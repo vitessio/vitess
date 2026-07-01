@@ -1065,7 +1065,8 @@ func TestAppendFromRow(t *testing.T) {
 		{
 			name: "simple",
 			tp: &TablePlan{
-				BulkInsertValues: sqlparser.BuildParsedQuery("values (%a, %a, %a)",
+				BulkInsertValues: sqlparser.BuildParsedQuery(
+					"values (%a, %a, %a)",
 					":c1", ":c2", ":c3",
 				),
 				Fields: []*querypb.Field{
@@ -1086,7 +1087,8 @@ func TestAppendFromRow(t *testing.T) {
 		{
 			name: "too few fields",
 			tp: &TablePlan{
-				BulkInsertValues: sqlparser.BuildParsedQuery("values (%a, %a, %a)",
+				BulkInsertValues: sqlparser.BuildParsedQuery(
+					"values (%a, %a, %a)",
 					":c1", ":c2", ":c3",
 				),
 				Fields: []*querypb.Field{
@@ -1099,7 +1101,8 @@ func TestAppendFromRow(t *testing.T) {
 		{
 			name: "skip half",
 			tp: &TablePlan{
-				BulkInsertValues: sqlparser.BuildParsedQuery("values (%a, %a, %a, %a)",
+				BulkInsertValues: sqlparser.BuildParsedQuery(
+					"values (%a, %a, %a, %a)",
 					":c1", ":c2", ":c4", ":c8",
 				),
 				Fields: []*querypb.Field{
@@ -1136,7 +1139,8 @@ func TestAppendFromRow(t *testing.T) {
 		{
 			name: "skip all but one",
 			tp: &TablePlan{
-				BulkInsertValues: sqlparser.BuildParsedQuery("values (%a)",
+				BulkInsertValues: sqlparser.BuildParsedQuery(
+					"values (%a)",
 					":c4",
 				),
 				Fields: []*querypb.Field{
@@ -1214,7 +1218,8 @@ func TestAppendFromRow(t *testing.T) {
 func TestApplyBulkInsertMaxQuerySize(t *testing.T) {
 	tp := &TablePlan{
 		BulkInsertFront: sqlparser.BuildParsedQuery("insert into t(c1, c2)"),
-		BulkInsertValues: sqlparser.BuildParsedQuery("(%a, %a)",
+		BulkInsertValues: sqlparser.BuildParsedQuery(
+			"(%a, %a)",
 			":c1", ":c2",
 		),
 		Fields: []*querypb.Field{
@@ -1305,7 +1310,8 @@ func TestApplyBulkInsertMaxQuerySize(t *testing.T) {
 	t.Run("ignores skipped JSON columns when enforcing limit", func(t *testing.T) {
 		jsonTP := &TablePlan{
 			BulkInsertFront: sqlparser.BuildParsedQuery("insert into t(j1)"),
-			BulkInsertValues: sqlparser.BuildParsedQuery("(%a)",
+			BulkInsertValues: sqlparser.BuildParsedQuery(
+				"(%a)",
 				":j1",
 			),
 			Fields: []*querypb.Field{
@@ -1338,7 +1344,8 @@ func TestApplyBulkInsertMaxQuerySize(t *testing.T) {
 func TestApplyBulkInsertChangesMaxQuerySize(t *testing.T) {
 	tp := &TablePlan{
 		BulkInsertFront: sqlparser.BuildParsedQuery("insert into t(c1, c2)"),
-		BulkInsertValues: sqlparser.BuildParsedQuery("(%a, %a)",
+		BulkInsertValues: sqlparser.BuildParsedQuery(
+			"(%a, %a)",
 			":a_c1", ":a_c2",
 		),
 		BulkInsertOnDup: sqlparser.BuildParsedQuery(" on duplicate key update c2=values(c2)"),
@@ -1394,7 +1401,8 @@ func TestApplyBulkInsertChangesMaxQuerySize(t *testing.T) {
 	t.Run("enforces max row JSON bytes", func(t *testing.T) {
 		jsonTP := &TablePlan{
 			BulkInsertFront: sqlparser.BuildParsedQuery("insert into t(j)"),
-			BulkInsertValues: sqlparser.BuildParsedQuery("(%a)",
+			BulkInsertValues: sqlparser.BuildParsedQuery(
+				"(%a)",
 				":a_j",
 			),
 			Fields: []*querypb.Field{
@@ -1419,7 +1427,8 @@ func TestApplyBulkInsertChangesMaxQuerySize(t *testing.T) {
 	t.Run("skips generated JSON columns before marshalling", func(t *testing.T) {
 		jsonTP := &TablePlan{
 			BulkInsertFront: sqlparser.BuildParsedQuery("insert into t(j)"),
-			BulkInsertValues: sqlparser.BuildParsedQuery("(%a)",
+			BulkInsertValues: sqlparser.BuildParsedQuery(
+				"(%a)",
 				":a_j",
 			),
 			Fields: []*querypb.Field{
@@ -1805,7 +1814,8 @@ func TestAppendFromRowLargeJSON(t *testing.T) {
 	largeJSON := `[` + strings.Repeat(`12345678,`, 150000) + `0]`
 
 	tp := &TablePlan{
-		BulkInsertValues: sqlparser.BuildParsedQuery("(%a)",
+		BulkInsertValues: sqlparser.BuildParsedQuery(
+			"(%a)",
 			":c1",
 		),
 		Fields: []*querypb.Field{
@@ -1829,7 +1839,8 @@ func TestAppendFromRowLargeJSON(t *testing.T) {
 func TestAppendFromRowSmallJSON(t *testing.T) {
 	// Verify that small JSON values use the tree encoding (JSON_OBJECT/JSON_ARRAY).
 	tp := &TablePlan{
-		BulkInsertValues: sqlparser.BuildParsedQuery("(%a)",
+		BulkInsertValues: sqlparser.BuildParsedQuery(
+			"(%a)",
 			":c1",
 		),
 		Fields: []*querypb.Field{
@@ -2097,10 +2108,12 @@ func TestApplyChangeChecksEffectiveJSONSizeForPartialDeleteInsert(t *testing.T) 
 	beforeJSON := []byte(`{"big":"` + strings.Repeat("x", 64) + `"}`)
 	tp := &TablePlan{
 		TargetName: "t",
-		Insert: sqlparser.BuildParsedQuery("insert into t(id, j) values (%a, %a)",
+		Insert: sqlparser.BuildParsedQuery(
+			"insert into t(id, j) values (%a, %a)",
 			":a_id", ":a_j",
 		),
-		Delete: sqlparser.BuildParsedQuery("delete from t where id=%a",
+		Delete: sqlparser.BuildParsedQuery(
+			"delete from t where id=%a",
 			":b_id",
 		),
 		Fields: []*querypb.Field{
@@ -2142,7 +2155,8 @@ func TestApplyChangeIgnoresSkippedJSONColumnsWhenCheckingUpdateLimit(t *testing.
 	skippedJSON := []byte(`{"big":"` + strings.Repeat("x", 64) + `"}`)
 	tp := &TablePlan{
 		TargetName: "t",
-		Update: sqlparser.BuildParsedQuery("update t set v=%a where id=%a",
+		Update: sqlparser.BuildParsedQuery(
+			"update t set v=%a where id=%a",
 			":a_v", ":b_id",
 		),
 		Fields: []*querypb.Field{
@@ -2186,7 +2200,8 @@ func TestApplyChangeSkipsMarshallingGeneratedJSONColumns(t *testing.T) {
 	validJSON := []byte(`{"ok":true}`)
 	tp := &TablePlan{
 		TargetName: "t",
-		Insert: sqlparser.BuildParsedQuery("insert into t(id, j) values (%a, %a)",
+		Insert: sqlparser.BuildParsedQuery(
+			"insert into t(id, j) values (%a, %a)",
 			":a_id", ":a_j",
 		),
 		Fields: []*querypb.Field{
@@ -2236,10 +2251,12 @@ func TestApplyChangePartialRebuildSkipsGeneratedJSONColumns(t *testing.T) {
 
 	tp := &TablePlan{
 		TargetName: "t",
-		Insert: sqlparser.BuildParsedQuery("insert into t(id, j) values (%a, %a)",
+		Insert: sqlparser.BuildParsedQuery(
+			"insert into t(id, j) values (%a, %a)",
 			":a_id", ":a_j",
 		),
-		Delete: sqlparser.BuildParsedQuery("delete from t where id=%a",
+		Delete: sqlparser.BuildParsedQuery(
+			"delete from t where id=%a",
 			":b_id",
 		),
 		Fields: []*querypb.Field{
@@ -2292,10 +2309,12 @@ func TestApplyChangeChecksPartialJSONDiffSizeForDeleteInsert(t *testing.T) {
 	diff := []byte(`JSON_INSERT(%s, _utf8mb4'$.big', CAST(JSON_QUOTE(_utf8mb4'` + strings.Repeat("x", 64) + `') as JSON))`)
 	tp := &TablePlan{
 		TargetName: "t",
-		Insert: sqlparser.BuildParsedQuery("insert into t(id, j) values (%a, %a)",
+		Insert: sqlparser.BuildParsedQuery(
+			"insert into t(id, j) values (%a, %a)",
 			":a_id", ":a_j",
 		),
-		Delete: sqlparser.BuildParsedQuery("delete from t where id=%a",
+		Delete: sqlparser.BuildParsedQuery(
+			"delete from t where id=%a",
 			":b_id",
 		),
 		Fields: []*querypb.Field{
@@ -2333,11 +2352,71 @@ func TestApplyChangeChecksPartialJSONDiffSizeForDeleteInsert(t *testing.T) {
 	require.Empty(t, executed)
 }
 
+// TestApplyChangePartialJSONDiffWithPercent verifies that a '%' embedded in a
+// partial JSON diff value is passed through to the generated SQL literally,
+// rather than being interpreted as a printf verb. See #20447.
+func TestApplyChangePartialJSONDiffWithPercent(t *testing.T) {
+	beforeJSON := []byte(`{"small":"x"}`)
+	// The diff generated by binlog.ParseBinaryJSONDiff embeds the JSON value
+	// verbatim, so it can contain a literal '%'.
+	diff := []byte(`JSON_INSERT(%s, _utf8mb4'$.msg', CAST(JSON_QUOTE(_utf8mb4'100% done') as JSON))`)
+	tp := &TablePlan{
+		TargetName: "t",
+		Insert: sqlparser.BuildParsedQuery(
+			"insert into t(id, j) values (%a, %a)",
+			":a_id", ":a_j",
+		),
+		Update: sqlparser.BuildParsedQuery(
+			"update t set j=%a where id=%a",
+			":a_j", ":b_id",
+		),
+		Delete: sqlparser.BuildParsedQuery(
+			"delete from t where id=%a",
+			":b_id",
+		),
+		Fields: []*querypb.Field{
+			{Name: "id", Type: querypb.Type_INT64},
+			{Name: "j", Type: querypb.Type_JSON},
+		},
+		PKReferences:   []string{"id"},
+		WorkflowConfig: &vttablet.VReplicationConfig{},
+	}
+	rowChange := &binlogdatapb.RowChange{
+		Before: &querypb.Row{
+			Lengths: []int64{1, int64(len(beforeJSON))},
+			Values:  append([]byte("1"), beforeJSON...),
+		},
+		After: &querypb.Row{
+			Lengths: []int64{1, int64(len(diff))},
+			Values:  append([]byte("1"), diff...),
+		},
+		DataColumns: &binlogdatapb.RowChange_Bitmap{
+			Count: 2,
+			Cols:  []byte{0x03},
+		},
+		JsonPartialValues: &binlogdatapb.RowChange_Bitmap{
+			Count: 1,
+			Cols:  []byte{0x01},
+		},
+	}
+
+	var executed []string
+	_, err := tp.applyChange(rowChange, func(sql string) (*sqltypes.Result, error) {
+		executed = append(executed, sql)
+		return &sqltypes.Result{RowsAffected: 1}, nil
+	})
+	require.NoError(t, err)
+	require.Len(t, executed, 1)
+	assert.Contains(t, executed[0], "100% done")
+	assert.NotContains(t, executed[0], "%!")
+}
+
 func TestApplyChangeChecksJSONSizeBeforeMarshalling(t *testing.T) {
 	raw := []byte(`{"big":"` + strings.Repeat("x", 64))
 	tp := &TablePlan{
 		TargetName: "t",
-		Insert: sqlparser.BuildParsedQuery("insert into t(j) values (%a)",
+		Insert: sqlparser.BuildParsedQuery(
+			"insert into t(j) values (%a)",
 			":a_j",
 		),
 		Fields: []*querypb.Field{
@@ -2430,7 +2509,8 @@ func TestApplyChangeFailsFastForLargeExistingJSONWithTinyPartialUpdate(t *testin
 func BenchmarkAppendFromRowLargeJSON(b *testing.B) {
 	raw := []byte(`[` + strings.Repeat(`12345678,`, 150000) + `0]`)
 	tp := &TablePlan{
-		BulkInsertValues: sqlparser.BuildParsedQuery("(%a)",
+		BulkInsertValues: sqlparser.BuildParsedQuery(
+			"(%a)",
 			":c1",
 		),
 		Fields: []*querypb.Field{
