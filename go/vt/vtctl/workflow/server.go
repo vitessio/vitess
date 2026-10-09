@@ -1488,6 +1488,9 @@ func (s *Server) MoveTablesComplete(ctx context.Context, req *vtctldatapb.MoveTa
 	if err != nil {
 		return nil, err
 	}
+	if err := validateMigrationWorkflowType(ts, "Complete"); err != nil {
+		return nil, err
+	}
 
 	// Lock the workflow while we complete it.
 	lockName := fmt.Sprintf("%s/%s", ts.TargetKeyspaceName(), ts.WorkflowName())
@@ -2780,6 +2783,20 @@ func (s *Server) finalizeMigrateWorkflow(ctx context.Context, ts *trafficSwitche
 	return sw.logs(), nil
 }
 
+// validateMigrationWorkflowType rejects workflow types that have no traffic to
+// switch. Materialize and CreateLookupIndex workflows replicate into tables that
+// are not a migration target: switching or completing them would route the
+// table's traffic onto the materialized copy and freeze the streams, and the
+// denied tables that the switch sets would outlive a later Materialize cancel.
+// Migrate workflows are handled separately by the callers.
+func validateMigrationWorkflowType(ts *trafficSwitcher, action string) error {
+	switch ts.workflowType {
+	case binlogdatapb.VReplicationWorkflowType_Materialize, binlogdatapb.VReplicationWorkflowType_CreateLookupIndex:
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid action for %s workflow: %s", ts.workflowType.String(), action)
+	}
+	return nil
+}
+
 // WorkflowSwitchTraffic switches traffic in the direction passed for specified tablet types.
 func (s *Server) WorkflowSwitchTraffic(ctx context.Context, req *vtctldatapb.WorkflowSwitchTrafficRequest) (*vtctldatapb.WorkflowSwitchTrafficResponse, error) {
 	span, ctx := trace.NewSpan(ctx, "workflow.Server.WorkflowSwitchTraffic")
@@ -2830,6 +2847,9 @@ func (s *Server) WorkflowSwitchTraffic(ctx context.Context, req *vtctldatapb.Wor
 		return nil, err
 	}
 	if err := validateMoveTablesSourceKeyspace(ts); err != nil {
+		return nil, err
+	}
+	if err := validateMigrationWorkflowType(ts, "SwitchTraffic"); err != nil {
 		return nil, err
 	}
 

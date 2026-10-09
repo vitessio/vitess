@@ -2220,7 +2220,8 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 						Workflow: workflowName,
 					},
 					res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
-						Options: `{"tenant_id": "1"}`, // This is all we need for it to be considered a multi-tenant workflow
+						WorkflowType: binlogdatapb.VReplicationWorkflowType_MoveTables,
+						Options:      `{"tenant_id": "1"}`, // This is all we need for it to be considered a multi-tenant workflow
 						Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
 							{
 								Id: 1,
@@ -2578,6 +2579,89 @@ func TestWorkflowSwitchTrafficFailsForInvalidMoveTablesSourceKeyspace(t *testing
 		Direction:   int32(DirectionForward),
 	})
 	require.EqualError(t, err, fmt.Sprintf("workflow %s.%s is invalid: MoveTables source keyspace matches target keyspace (%s)", targetKeyspaceName, workflowName, targetKeyspaceName))
+}
+
+// TestWorkflowSwitchTrafficRejectsNonMigrationWorkflows ensures that
+// SwitchTraffic and Complete refuse Materialize and CreateLookupIndex
+// workflows. They replicate into tables that are not a migration target, so
+// switching them would route the table's traffic onto the materialized copy
+// and freeze the streams, and the denied tables the switch sets would survive
+// a later Materialize cancel.
+func TestWorkflowSwitchTrafficRejectsNonMigrationWorkflows(t *testing.T) {
+	const (
+		workflowName       = "wf1"
+		tableName          = "t1"
+		sourceKeyspaceName = "sourceks"
+		targetKeyspaceName = "targetks"
+	)
+
+	for _, workflowType := range []binlogdatapb.VReplicationWorkflowType{
+		binlogdatapb.VReplicationWorkflowType_Materialize,
+		binlogdatapb.VReplicationWorkflowType_CreateLookupIndex,
+	} {
+		t.Run(workflowType.String(), func(t *testing.T) {
+			ctx := t.Context()
+			env := newTestEnv(t, ctx, defaultCellName, &testKeyspace{
+				KeyspaceName: sourceKeyspaceName,
+				ShardNames:   []string{"0"},
+			}, &testKeyspace{
+				KeyspaceName: targetKeyspaceName,
+				ShardNames:   []string{"0"},
+			})
+			t.Cleanup(env.close)
+
+			env.tmc.schema = map[string]*tabletmanagerdatapb.SchemaDefinition{
+				tableName: {
+					TableDefinitions: []*tabletmanagerdatapb.TableDefinition{{
+						Name:   tableName,
+						Schema: fmt.Sprintf("CREATE TABLE %s (id BIGINT, name VARCHAR(64), PRIMARY KEY (id))", tableName),
+					}},
+				},
+			}
+			expectRead := func() {
+				env.tmc.expectReadVReplicationWorkflowRequestOnTargetTablets(&readVReplicationWorkflowRequestResponse{
+					req: &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{
+						Workflow: workflowName,
+					},
+					res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
+						Workflow:     workflowName,
+						WorkflowType: workflowType,
+						Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{{
+							Id: 1,
+							Bls: &binlogdatapb.BinlogSource{
+								Keyspace: sourceKeyspaceName,
+								Shard:    "0",
+								Filter: &binlogdatapb.Filter{
+									Rules: []*binlogdatapb.Rule{{
+										Match: tableName,
+									}},
+								},
+							},
+						}},
+					},
+				})
+			}
+
+			expectRead()
+			_, err := env.ws.WorkflowSwitchTraffic(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:    targetKeyspaceName,
+				Workflow:    workflowName,
+				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
+				Direction:   int32(DirectionForward),
+			})
+			require.EqualError(t, err, fmt.Sprintf("invalid action for %s workflow: SwitchTraffic", workflowType))
+
+			expectRead()
+			_, err = env.ws.MoveTablesComplete(ctx, &vtctldatapb.MoveTablesCompleteRequest{
+				TargetKeyspace: targetKeyspaceName,
+				Workflow:       workflowName,
+			})
+			require.EqualError(t, err, fmt.Sprintf("invalid action for %s workflow: Complete", workflowType))
+			rr, err := env.ts.GetRoutingRules(ctx)
+			require.NoError(t, err)
+			require.Empty(t, rr.Rules, "no routing rules may be written for a rejected workflow")
+		})
+	}
 }
 
 func TestMoveTablesTrafficSwitchingDryRun(t *testing.T) {
