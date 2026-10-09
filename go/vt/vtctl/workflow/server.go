@@ -620,6 +620,12 @@ func (s *Server) LookupVindexCreate(ctx context.Context, req *vtctldatapb.Lookup
 	span.Annotate("cells", req.Cells)
 	span.Annotate("tablet_types", req.TabletTypes)
 
+	// Check the name before prepareCreate, so that the vschema is not saved
+	// and then restored for a workflow that can never be created.
+	if err := validateWorkflowName(req.Workflow); err != nil {
+		return nil, err
+	}
+
 	lv := newLookupVindex(s)
 
 	ms, sourceVSchema, targetVSchema, cancelFunc, err := lv.prepareCreate(ctx, req.Workflow, req.Keyspace, req.Vindex, req.ContinueAfterCopyWithOwner)
@@ -1082,6 +1088,9 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 	targetKeyspace := req.TargetKeyspace
 	if workflowType == binlogdatapb.VReplicationWorkflowType_MoveTables && sourceKeyspace == targetKeyspace {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "source and target keyspace must be different for MoveTables workflows")
+	}
+	if err := validateWorkflowName(req.Workflow); err != nil {
+		return nil, err
 	}
 
 	// Enforce the table-selection invariants at the RPC boundary, mirroring
@@ -1560,6 +1569,9 @@ func (s *Server) ReshardCreate(ctx context.Context, req *vtctldatapb.ReshardCrea
 
 	keyspace := req.Keyspace
 	cells := req.Cells
+	if err := validateWorkflowName(req.Workflow); err != nil {
+		return nil, err
+	}
 	// TODO: validate workflow does not exist.
 
 	if err := s.ts.ValidateSrvKeyspace(ctx, keyspace, strings.Join(cells, ",")); err != nil {
