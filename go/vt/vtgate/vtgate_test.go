@@ -19,6 +19,7 @@ package vtgate
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -315,6 +316,152 @@ func TestVTGateBindVarError(t *testing.T) {
 		err := tcase.f()
 		assert.ErrorContainsf(t, err, want, "%v error", tcase.name)
 	}
+}
+
+// TestVTGateJSONBindVariables verifies that client-supplied Type_JSON bind
+// variables (scalar and tuple elements) and JSON user-defined variables are
+// normalized to VARCHAR at VTGate ingress and SET execution so comparisons and
+// JSON functions match MySQL semantics across Execute, ExecuteBatch, and
+// StreamExecute without mutating caller inputs.
+func TestVTGateJSONBindVariables(t *testing.T) {
+	vtg, _, ctx := createVtgateEnv(t)
+
+	jsonStr := &querypb.BindVariable{Type: querypb.Type_JSON, Value: []byte(`"abc"`)}
+	jsonNum := &querypb.BindVariable{Type: querypb.Type_JSON, Value: []byte(`1.50`)}
+	jsonObj := &querypb.BindVariable{Type: querypb.Type_JSON, Value: []byte(`{"a":1}`)}
+	jsonTuple := &querypb.BindVariable{
+		Type: querypb.Type_TUPLE,
+		Values: []*querypb.Value{
+			{Type: querypb.Type_JSON, Value: []byte(`"abc"`)},
+			{Type: querypb.Type_INT64, Value: []byte(`1`)},
+		},
+	}
+
+	tcases := []struct {
+		name     string
+		sql      string
+		bindVars map[string]*querypb.BindVariable
+		want     string
+	}{
+		{
+			name: "json string vs unquoted varchar",
+			sql:  "SELECT :j = :s",
+			bindVars: map[string]*querypb.BindVariable{
+				"j": jsonStr,
+				"s": sqltypes.StringBindVariable("abc"),
+			},
+			want: "[[INT64(0)]]",
+		},
+		{
+			name: "json string vs quoted varchar",
+			sql:  "SELECT :j = :s",
+			bindVars: map[string]*querypb.BindVariable{
+				"j": jsonStr,
+				"s": sqltypes.StringBindVariable(`"abc"`),
+			},
+			want: "[[INT64(1)]]",
+		},
+		{
+			name: "json numeric vs varchar preserves formatting",
+			sql:  "SELECT :j = :s",
+			bindVars: map[string]*querypb.BindVariable{
+				"j": jsonNum,
+				"s": sqltypes.StringBindVariable("1.50"),
+			},
+			want: "[[INT64(1)]]",
+		},
+		{
+			name: "json tuple with literal lhs (compiled path)",
+			sql:  "SELECT 'abc' IN ::vals",
+			bindVars: map[string]*querypb.BindVariable{
+				"vals": jsonTuple,
+			},
+			want: "[[INT64(0)]]",
+		},
+		{
+			name: "json tuple with bindvar lhs (interpreted path)",
+			sql:  "SELECT :s IN ::vals",
+			bindVars: map[string]*querypb.BindVariable{
+				"s":    sqltypes.StringBindVariable("abc"),
+				"vals": jsonTuple,
+			},
+			want: "[[INT64(0)]]",
+		},
+		{
+			name: "json tuple matches quoted string",
+			sql:  "SELECT :s IN ::vals",
+			bindVars: map[string]*querypb.BindVariable{
+				"s":    sqltypes.StringBindVariable(`"abc"`),
+				"vals": jsonTuple,
+			},
+			want: "[[INT64(1)]]",
+		},
+		{
+			name: "json_extract parses client json parameter",
+			sql:  "SELECT JSON_EXTRACT(:j, '$.a')",
+			bindVars: map[string]*querypb.BindVariable{
+				"j": jsonObj,
+			},
+			want: `[[JSON("1")]]`,
+		},
+		{
+			name: "json_array treats client json parameter as text",
+			sql:  "SELECT JSON_ARRAY(:j)",
+			bindVars: map[string]*querypb.BindVariable{
+				"j": jsonStr,
+			},
+			want: `[[JSON("[\"\\\"abc\\\"\"]")]]`,
+		},
+	}
+
+	for _, tc := range tcases {
+		t.Run(tc.name, func(t *testing.T) {
+			session := &vtgatepb.Session{}
+			_, qr, err := vtg.Execute(ctx, nil, session, tc.sql, tc.bindVars, false)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, fmt.Sprintf("%v", qr.Rows))
+
+			_, qrs, err := vtg.ExecuteBatch(ctx, &vtgatepb.Session{}, []string{tc.sql}, []map[string]*querypb.BindVariable{tc.bindVars})
+			require.NoError(t, err)
+			require.Len(t, qrs, 1)
+			require.NoError(t, qrs[0].QueryError)
+			require.Equal(t, tc.want, fmt.Sprintf("%v", qrs[0].QueryResult.Rows))
+
+			var streamed *sqltypes.Result
+			_, err = vtg.StreamExecute(ctx, nil, &vtgatepb.Session{}, tc.sql, tc.bindVars, false, func(r *sqltypes.Result) error {
+				if len(r.Rows) > 0 {
+					streamed = r
+				}
+				return nil
+			})
+			require.NoError(t, err)
+			require.NotNil(t, streamed)
+			require.Equal(t, tc.want, fmt.Sprintf("%v", streamed.Rows))
+		})
+	}
+
+	// Caller-owned bind variable protos must not be mutated in place.
+	assert.Equal(t, querypb.Type_JSON, jsonStr.Type)
+	assert.Equal(t, querypb.Type_JSON, jsonNum.Type)
+	assert.Equal(t, querypb.Type_JSON, jsonObj.Type)
+	assert.Equal(t, querypb.Type_JSON, jsonTuple.Values[0].Type)
+
+	// SET @j = CAST('"abc"' AS JSON) stores @j as a string, matching MySQL.
+	session := &vtgatepb.Session{}
+	session, _, err := vtg.Execute(ctx, nil, session, `SET @j = CAST('"abc"' AS JSON)`, nil, false)
+	require.NoError(t, err)
+
+	_, qrEqUnquoted, err := vtg.Execute(ctx, nil, session, `SELECT @j = 'abc'`, nil, false)
+	require.NoError(t, err)
+	require.Equal(t, "[[INT64(0)]]", fmt.Sprintf("%v", qrEqUnquoted.Rows))
+
+	_, qrEqQuoted, err := vtg.Execute(ctx, nil, session, `SELECT @j = '"abc"'`, nil, false)
+	require.NoError(t, err)
+	require.Equal(t, "[[INT64(1)]]", fmt.Sprintf("%v", qrEqQuoted.Rows))
+
+	_, qrJSONArray, err := vtg.Execute(ctx, nil, session, `SELECT JSON_ARRAY(@j)`, nil, false)
+	require.NoError(t, err)
+	require.Equal(t, `[[JSON("[\"\\\"abc\\\"\"]")]]`, fmt.Sprintf("%v", qrJSONArray.Rows))
 }
 
 func testErrorPropagation(t *testing.T, ctx context.Context, vtg *VTGate, sbcs []*sandboxconn.SandboxConn, before func(sbc *sandboxconn.SandboxConn), after func(sbc *sandboxconn.SandboxConn), expected vtrpcpb.Code) {
