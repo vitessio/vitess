@@ -3942,3 +3942,208 @@ func TestOperateDropsMetricsOfUnprobedTablets(t *testing.T) {
 		cancel()
 	})
 }
+
+// lagResponseTMClient answers a throttler check with the given "lag" metric.
+type lagResponseTMClient struct {
+	tmclient.TabletManagerClient
+	lag *tabletmanagerdatapb.CheckThrottlerResponse_Metric
+}
+
+func (c lagResponseTMClient) CheckThrottler(context.Context, *topodatapb.Tablet, *tabletmanagerdatapb.CheckThrottlerRequest) (*tabletmanagerdatapb.CheckThrottlerResponse, error) {
+	return &tabletmanagerdatapb.CheckThrottlerResponse{
+		ResponseCode: tabletmanagerdatapb.CheckThrottlerResponseCode_OK,
+		Metrics:      map[string]*tabletmanagerdatapb.CheckThrottlerResponse_Metric{base.LagMetricName.String(): c.lag},
+	}, nil
+}
+
+// TestShardPercentileLeavesOutTabletsWithoutReading checks that a percentile ranks only the replicas that report a
+// current value. One replica reads 0.1 and then answers the next probe without a reading, while the other one lags by
+// 30. Without a percentile, the lagging replica decides either way.
+func TestShardPercentileLeavesOutTabletsWithoutReading(t *testing.T) {
+	const (
+		selfAlias    = "zone1-0000000100"
+		replicaAlias = "zone1-0000000101"
+		laggingAlias = "zone1-0000000102"
+	)
+	lagResponse := func(code tabletmanagerdatapb.CheckThrottlerResponseCode, value float64, err string) tmclient.TabletManagerClient {
+		return lagResponseTMClient{lag: &tabletmanagerdatapb.CheckThrottlerResponse_Metric{ResponseCode: code, Value: value, Error: err}}
+	}
+	healthy := lagResponse(tabletmanagerdatapb.CheckThrottlerResponseCode_OK, 0.1, "")
+	tcs := []struct {
+		name      string
+		response  tmclient.TabletManagerClient
+		expectP50 float64
+	}{
+		{name: "current reading", response: healthy, expectP50: 0.1},
+		{name: "reading above the threshold", response: lagResponse(tabletmanagerdatapb.CheckThrottlerResponseCode_THRESHOLD_EXCEEDED, 20, ""), expectP50: 20},
+		{name: "throttler not running", response: notRunningTMClient{}, expectP50: 30},
+		{name: "lag not read", response: lagResponse(tabletmanagerdatapb.CheckThrottlerResponseCode_OK, 0, base.ErrMetricNotRead.Error()), expectP50: 30},
+		{name: "lag not collected yet", response: lagResponse(tabletmanagerdatapb.CheckThrottlerResponseCode_INTERNAL_ERROR, 0, ""), expectP50: 30},
+		{name: "lag unknown", response: lagResponse(tabletmanagerdatapb.CheckThrottlerResponseCode_UNKNOWN_METRIC, 0, ""), expectP50: 30},
+		{name: "check denied", response: lagResponse(tabletmanagerdatapb.CheckThrottlerResponseCode_APP_DENIED, 0, ""), expectP50: 30},
+	}
+	for _, throttlerType := range []ThrottlerType{DefaultTabletThrottler, QueryTabletThrottler} {
+		for _, tc := range tcs {
+			for percentile, expect := range map[float64]float64{0: 30, 50: tc.expectP50} {
+				t.Run(fmt.Sprintf("%v/%s/p%v", throttlerType.ToProto(), tc.name, percentile), func(t *testing.T) {
+					throttler := newTestThrottler()
+					throttler.throttlerType = throttlerType
+					throttler.tabletAlias = &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}
+					throttler.isLeader.Store(true)
+					throttler.applyThrottlerConfig(t.Context(), &topodatapb.ThrottlerConfig{MetricShardPercentiles: map[string]float64{"lag": percentile}})
+					throttler.inventory.TabletMetrics = base.TabletResultMap{selfAlias: {base.LagMetricName: base.NewSimpleMetricResult(0)}}
+
+					probe := func(alias string, tmClient tmclient.TabletManagerClient) {
+						probeFunc := throttler.generateTabletProbeFunction(base.ShardScope, &base.Probe{Alias: alias, Tablet: &topodatapb.Tablet{}})
+						if throttler.inventory.TabletMetrics[alias] == nil {
+							throttler.inventory.TabletMetrics[alias] = base.NewMetricResultMap()
+						}
+						for _, metric := range probeFunc(t.Context(), tmClient) {
+							throttler.inventory.TabletMetrics[alias][metric.Name] = metric
+						}
+					}
+					probe(laggingAlias, lagResponse(tabletmanagerdatapb.CheckThrottlerResponseCode_THRESHOLD_EXCEEDED, 30, ""))
+					probe(replicaAlias, healthy)
+					probe(replicaAlias, tc.response)
+					require.NoError(t, throttler.aggregateMetrics())
+
+					shardLag, err := throttler.getAggregatedMetric(base.LagMetricName.AggregatedName(base.ShardScope)).Get()
+					require.NoError(t, err)
+					assert.Equal(t, expect, shardLag)
+				})
+			}
+		}
+	}
+}
+
+// TestProbeLeavesOutUnreadMetricOnlyWithPercentile checks that a probe turns an unread lag into an error only while lag
+// uses a percentile.
+func TestProbeLeavesOutUnreadMetricOnlyWithPercentile(t *testing.T) {
+	unread := lagResponseTMClient{lag: &tabletmanagerdatapb.CheckThrottlerResponse_Metric{
+		ResponseCode: tabletmanagerdatapb.CheckThrottlerResponseCode_OK,
+		Error:        base.ErrMetricNotRead.Error(),
+	}}
+	for percentile, expectErr := range map[float64]bool{0: false, 50: true, 100: false} {
+		t.Run(fmt.Sprintf("p%v", percentile), func(t *testing.T) {
+			throttler := newTestThrottler()
+			throttler.applyThrottlerConfig(t.Context(), &topodatapb.ThrottlerConfig{MetricShardPercentiles: map[string]float64{"lag": percentile}})
+			probe := &base.Probe{Alias: "zone1-0000000101", Tablet: &topodatapb.Tablet{}}
+
+			lag := throttler.generateTabletProbeFunction(base.ShardScope, probe)(t.Context(), unread)[base.LagMetricName]
+			require.NotNil(t, lag)
+			assert.Equal(t, expectErr, lag.Err != nil, "error: %v", lag.Err)
+		})
+	}
+}
+
+// TestCheckMarksUnreadMetrics checks that a replica whose own lag can't be read marks its result as unread, and keeps
+// answering OK with 0.
+func TestCheckMarksUnreadMetrics(t *testing.T) {
+	const selfAlias = "zone1-0000000101"
+	tcs := []struct {
+		name         string
+		selfLag      *base.ThrottleMetric
+		expectUnread bool
+	}{
+		{name: "read", selfLag: &base.ThrottleMetric{Value: 0}},
+		{name: "not read", selfLag: &base.ThrottleMetric{Err: errors.New("too many connections")}, expectUnread: true},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			throttler := newTestThrottler()
+			throttler.tabletAlias = &topodatapb.TabletAlias{Cell: "zone1", Uid: 101}
+			throttler.configSettings.MySQLStore.IgnoreTabletRPCErrors = true
+			throttler.metricThresholds.Set(base.LagMetricName.String(), 5.0, cache.DefaultExpiration)
+			throttler.inventory.TabletMetrics = base.TabletResultMap{selfAlias: {base.LagMetricName: tc.selfLag}}
+			require.NoError(t, throttler.aggregateMetrics())
+
+			result := NewThrottlerCheck(throttler).Check(t.Context(), throttlerapp.VitessName.String(), base.UndefinedScope, base.MetricNames{base.LagMetricName}, selfCheckFlags)
+			lag := result.Metrics[base.LagMetricName.String()]
+			require.NotNil(t, lag)
+			assert.Equal(t, tabletmanagerdatapb.CheckThrottlerResponseCode_OK, lag.ResponseCode)
+			assert.Zero(t, lag.Value)
+			assert.Equal(t, tc.expectUnread, lag.Unread)
+		})
+	}
+}
+
+func TestAggregateMetricsMetricShardPercentiles(t *testing.T) {
+	const selfAlias = "zone1-0000000100"
+	tabletsWithValues := func(selfValue float64, otherValues ...float64) base.TabletResultMap {
+		metricsWithValue := func(value float64) base.MetricResultMap {
+			return base.MetricResultMap{
+				base.LagMetricName:     base.NewSimpleMetricResult(value),
+				base.LoadAvgMetricName: base.NewSimpleMetricResult(value),
+			}
+		}
+		tablets := base.TabletResultMap{selfAlias: metricsWithValue(selfValue)}
+		for i, value := range otherValues {
+			tablets[fmt.Sprintf("zone1-%010d", 101+i)] = metricsWithValue(value)
+		}
+		return tablets
+	}
+	withUnreachableOthers := func(tablets base.TabletResultMap) base.TabletResultMap {
+		for alias := range tablets {
+			if alias == selfAlias {
+				continue
+			}
+			unreachable := func() base.MetricResult {
+				return (&base.ThrottleMetric{}).WithError(vterrors.New(vtrpcpb.Code_UNAVAILABLE, "unreachable"))
+			}
+			tablets[alias] = base.MetricResultMap{base.LagMetricName: unreachable(), base.LoadAvgMetricName: unreachable()}
+		}
+		return tablets
+	}
+	tcs := []struct {
+		name                string
+		previousPercentiles map[string]float64
+		percentiles         map[string]float64
+		isLeader            bool
+		tablets             base.TabletResultMap
+		expectShardLag      float64
+		expectShardLoadAvg  float64
+	}{
+		{name: "unset uses the worst tablet", isLeader: true, tablets: tabletsWithValues(0, 0.1, 0.2, 0.3, 30), expectShardLag: 30, expectShardLoadAvg: 30},
+		{name: "p100 uses the worst tablet", percentiles: map[string]float64{"lag": 100}, isLeader: true, tablets: tabletsWithValues(0, 0.1, 0.2, 0.3, 30), expectShardLag: 30, expectShardLoadAvg: 30},
+		{name: "removing the percentile restores the worst tablet", previousPercentiles: map[string]float64{"lag": 75}, isLeader: true, tablets: tabletsWithValues(0, 0.1, 0.2, 0.3, 30), expectShardLag: 30, expectShardLoadAvg: 30},
+		{name: "p75 ignores a single lagging replica", percentiles: map[string]float64{"lag": 75}, isLeader: true, tablets: tabletsWithValues(0, 0.1, 0.2, 0.3, 30), expectShardLag: 0.3, expectShardLoadAvg: 30},
+		{name: "p75 throttles on two of four lagging replicas", percentiles: map[string]float64{"lag": 75}, isLeader: true, tablets: tabletsWithValues(0, 0.1, 0.2, 20, 30), expectShardLag: 20, expectShardLoadAvg: 30},
+		{name: "each metric uses its own percentile", percentiles: map[string]float64{"lag": 75, "loadavg": 50}, isLeader: true, tablets: tabletsWithValues(0, 0.1, 0.2, 0.3, 30), expectShardLag: 0.3, expectShardLoadAvg: 0.2},
+		{name: "the leader's own value is not ranked with the other tablets", percentiles: map[string]float64{"lag": 75}, isLeader: true, tablets: tabletsWithValues(0, 0.1, 0.2, 30), expectShardLag: 30, expectShardLoadAvg: 30},
+		{name: "the leader's own value is a floor", percentiles: map[string]float64{"lag": 75}, isLeader: true, tablets: tabletsWithValues(50, 0.1, 0.2, 0.3), expectShardLag: 50, expectShardLoadAvg: 50},
+		{name: "a busy leader is not hidden on a non-lag metric", percentiles: map[string]float64{"loadavg": 99}, isLeader: true, tablets: tabletsWithValues(500, 10, 10, 10, 10), expectShardLag: 500, expectShardLoadAvg: 500},
+		{name: "a busy leader is not hidden by a single replica", percentiles: map[string]float64{"loadavg": 50}, isLeader: true, tablets: tabletsWithValues(500, 10), expectShardLag: 500, expectShardLoadAvg: 500},
+		{name: "leader without replicas uses its own value", percentiles: map[string]float64{"lag": 75}, isLeader: true, tablets: tabletsWithValues(4), expectShardLag: 4, expectShardLoadAvg: 4},
+		{name: "leader with every replica skipped uses its own value", percentiles: map[string]float64{"lag": 75, "loadavg": 75}, isLeader: true, tablets: withUnreachableOthers(tabletsWithValues(4, 0.1, 0.2, 0.3)), expectShardLag: 4, expectShardLoadAvg: 4},
+		{name: "non-leader uses its own value", percentiles: map[string]float64{"lag": 75}, tablets: tabletsWithValues(4), expectShardLag: 4, expectShardLoadAvg: 4},
+		{name: "non-leader uses the worst tablet", percentiles: map[string]float64{"lag": 75}, tablets: tabletsWithValues(30, 0.1, 0.2, 0.3), expectShardLag: 30, expectShardLoadAvg: 30},
+		{name: "non-leader does not apply the percentile", percentiles: map[string]float64{"lag": 75}, tablets: tabletsWithValues(0, 0.1, 0.2, 0.3, 30), expectShardLag: 30, expectShardLoadAvg: 30},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			throttler := newTestThrottler()
+			throttler.tabletAlias = &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}
+			throttler.isLeader.Store(tc.isLeader)
+			throttler.configSettings.MySQLStore.IgnoreTabletRPCErrors = true
+			if tc.previousPercentiles != nil {
+				throttler.applyThrottlerConfig(t.Context(), &topodatapb.ThrottlerConfig{MetricShardPercentiles: tc.previousPercentiles})
+			}
+			throttler.applyThrottlerConfig(t.Context(), &topodatapb.ThrottlerConfig{MetricShardPercentiles: tc.percentiles})
+			throttler.inventory.TabletMetrics = tc.tablets
+
+			require.NoError(t, throttler.aggregateMetrics())
+
+			shardLag, err := throttler.getAggregatedMetric(base.LagMetricName.AggregatedName(base.ShardScope)).Get()
+			require.NoError(t, err)
+			assert.Equal(t, tc.expectShardLag, shardLag)
+			shardLoadAvg, err := throttler.getAggregatedMetric(base.LoadAvgMetricName.AggregatedName(base.ShardScope)).Get()
+			require.NoError(t, err)
+			assert.Equal(t, tc.expectShardLoadAvg, shardLoadAvg)
+
+			selfLag, err := throttler.getAggregatedMetric(base.LagMetricName.AggregatedName(base.SelfScope)).Get()
+			require.NoError(t, err)
+			expectSelf, _ := tc.tablets[selfAlias][base.LagMetricName].Get()
+			assert.Equal(t, expectSelf, selfLag)
+		})
+	}
+}

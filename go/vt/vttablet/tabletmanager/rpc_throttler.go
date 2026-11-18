@@ -74,6 +74,9 @@ func (tm *TabletManager) CheckThrottler(ctx context.Context, req *tabletmanagerd
 			Threshold:    metric.Threshold,
 			Message:      metric.Message,
 		}
+		if metric.Unread {
+			resp.Metrics[name].Error = base.ErrMetricNotRead.Error()
+		}
 	}
 	if len(checkResult.Metrics) == 0 {
 		// For backwards compatibility, when the checked tablet is of lower version, it does not return a
