@@ -1128,7 +1128,7 @@ For the tablet throttler, `vtctldclient UpdateThrottlerConfig` has a new `--shar
 
 For the query throttler's `TABLET_THROTTLER` strategy, `tablet_strategy_config` has a new `metric_shard_percentiles` field with the same meaning, for example `"metric_shard_percentiles":{"lag":75}`. Every rule on that metric's shard scope uses the percentile. A rule on a self-scoped metric, such as `self/lag` or a bare `loadavg`, is not affected. `vtctldclient UpdateQueryThrottlerConfig` validates the map in the same way.
 
-A percentile only changes which value the primary compares with the threshold. A replica ignores the percentile. With p75 and four replicas, the primary uses the third lowest value, so a single lagging replica still does not throttle, but two lagging replicas do.
+A percentile only changes which value the primary compares with the threshold. A replica ignores the percentile. On the primary, `GetThrottlerStatus` reports the percentiles in the new `metric_shard_percentiles` field. On other tablets, the field is empty. With p75 and four replicas, the primary uses the third lowest value, so a single lagging replica still does not throttle, but two lagging replicas do.
 
 The percentile ranks only the tablets that report a current value of the metric. The primary leaves out a tablet that it cannot probe, whose throttler does not run, for example because its MySQL is down, or that cannot read the metric. A tablet that is left out does not count, so with p75 and four replicas, one replica that is down and one that lags throttle the shard.
 
