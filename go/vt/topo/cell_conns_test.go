@@ -282,11 +282,14 @@ func TestReadCellInfosFallbackPerCell(t *testing.T) {
 	_, err = cis.get(shortCtx, "zone2")
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 
-	// Once the Get returns, the record is there for later reads.
+	// Once the Get returns, the record is there for later reads, and the
+	// caller's wait for the reads it started returns.
 	close(stalled)
 	ci, err = cis.get(ctx, "zone2")
 	require.NoError(t, err)
 	assert.Equal(t, ciB.ServerAddress, ci.ServerAddress)
+	cis.wait()
+	assert.Equal(t, 2, global.getCount(), "both Gets have returned")
 
 	// A cell with no record gets NoNode, as GetCellInfo returns.
 	cis = ts.readCellInfos(ctx, []string{"zone3"}, false)

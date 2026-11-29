@@ -501,6 +501,7 @@ func (ts *Server) GetTabletMap(ctx context.Context, tabletAliases []*topodatapb.
 	}
 	// Read the CellInfo of each of the tablets' cells once.
 	cis := ts.readCellInfos(ctx, cellsOfTablets(tabletAliases), false /*strongRead*/)
+	defer cis.wait()
 	return ts.getTabletMap(ctx, tabletAliases, opt, ts.connForCellInfos(cis))
 }
 
@@ -562,6 +563,7 @@ func (ts *Server) GetTabletList(ctx context.Context, tabletAliases []*topodatapb
 	}
 	// Read the CellInfo of each of the tablets' cells once.
 	cis := ts.readCellInfos(ctx, cellsOfTablets(tabletAliases), false /*strongRead*/)
+	defer cis.wait()
 	return ts.getTabletList(ctx, tabletAliases, opt, ts.connForCellInfos(cis))
 }
 

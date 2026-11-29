@@ -589,6 +589,7 @@ func (ts *Server) FindAllTabletAliasesInShardByCell(ctx context.Context, keyspac
 	// Read the CellInfo of each of the cells once, of every cell if the
 	// caller named none.
 	cis := ts.readCellInfos(ctx, cells, false /*strongRead*/)
+	defer cis.wait()
 	return ts.findAllTabletAliasesInShardByCell(ctx, keyspace, shard, cells, cis)
 }
 
@@ -683,6 +684,7 @@ func (ts *Server) GetTabletsByShardCell(ctx context.Context, keyspace, shard str
 	// Read the cells' CellInfo records once, for the replication graphs
 	// and the tablet records alike.
 	cis := ts.readCellInfos(ctx, cells, false /*strongRead*/)
+	defer cis.wait()
 
 	// if we get a partial result, we keep going. It most likely means
 	// a cell is out of commission.
@@ -716,6 +718,7 @@ func (ts *Server) GetTabletMapForShardByCell(ctx context.Context, keyspace, shar
 	// Read the cells' CellInfo records once, for the replication graphs
 	// and the tablet records alike.
 	cis := ts.readCellInfos(ctx, cells, false /*strongRead*/)
+	defer cis.wait()
 
 	// if we get a partial result, we keep going. It most likely means
 	// a cell is out of commission.

@@ -137,6 +137,18 @@ func (cis *cellInfos) get(ctx context.Context, cell string) (*topodatapb.CellInf
 	return nil, NewError(NoNode, pathForCellInfo(cell))
 }
 
+// wait returns once every read started by readCellInfos has returned. A
+// read that spans cells defers it, so that no read outlives the call and
+// touches the Server after the caller closes it. The call's own results
+// do not wait: a cell's reads wait for that cell's record only, and the
+// call returns as soon as the last Get has returned, which on main's
+// cell-by-cell reads is also when it returned.
+func (cis *cellInfos) wait() {
+	for _, r := range cis.reads {
+		<-r.done
+	}
+}
+
 // cells returns the cells with a record, an error or a read, sorted.
 func (cis *cellInfos) cells() []string {
 	cells := make([]string, 0, len(cis.infos)+len(cis.errs)+len(cis.reads))
