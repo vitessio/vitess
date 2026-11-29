@@ -299,7 +299,13 @@ func (ts *Server) ConnForCell(ctx context.Context, cell string) (Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	return ts.connForCellInfo(cell, ci)
+}
 
+// connForCellInfo returns the connection to the topo server that ci
+// describes: the cached connection for the cell if it already points at
+// ci's address and root, or else a new connection that replaces it.
+func (ts *Server) connForCellInfo(cell string, ci *topodata.CellInfo) (Conn, error) {
 	// Return a cached client if present.
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
@@ -338,6 +344,42 @@ func (ts *Server) ConnForCell(ctx context.Context, cell string) (Conn, error) {
 	default:
 		return nil, vterrors.Wrap(err, fmt.Sprintf("failed to create topo connection to %v, %v", ci.ServerAddress, ci.Root))
 	}
+}
+
+// connForCellFunc returns the connection to use for a cell. ConnForCell is
+// one; connForCellInfos returns one that reads no CellInfo.
+type connForCellFunc func(ctx context.Context, cell string) (Conn, error)
+
+// connForCellInfos returns a connForCellFunc that connects to cells from
+// the given CellInfo records rather than reading each cell's CellInfo from
+// the global topo server. A read that spans cells, such as the tablets of a
+// shard, reads the CellInfo records once with GetCellInfos and connects to
+// every cell from them, as ConnForCell would from the records it reads.
+// A cell with no record gets a NoNode error, as ConnForCell would return.
+func (ts *Server) connForCellInfos(cellInfos map[string]*topodata.CellInfo) connForCellFunc {
+	return func(ctx context.Context, cell string) (Conn, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if cell == GlobalCell {
+			return ts.globalCell, nil
+		}
+		ci, ok := cellInfos[cell]
+		if !ok {
+			return nil, NewError(NoNode, pathForCellInfo(cell))
+		}
+		return ts.connForCellInfo(cell, ci)
+	}
+}
+
+// connForCells reads the CellInfo of each of the given cells once and
+// returns a connForCellFunc that connects to them from that read.
+func (ts *Server) connForCells(ctx context.Context, cells []string) (connForCellFunc, error) {
+	cellInfos, err := ts.cellInfosForCells(ctx, cells, false /*strongRead*/)
+	if err != nil {
+		return nil, err
+	}
+	return ts.connForCellInfos(cellInfos), nil
 }
 
 // GetAliasByCell returns the alias group this `cell` belongs to, if there's none, it returns the `cell` as alias.

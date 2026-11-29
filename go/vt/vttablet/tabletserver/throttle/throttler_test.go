@@ -207,13 +207,21 @@ func (ts *FakeTopoServer) GetShard(ctx context.Context, keyspace, shard string) 
 	}, nil), nil
 }
 
-func (ts *FakeTopoServer) FindAllTabletAliasesInShard(ctx context.Context, keyspace, shard string) ([]*topodatapb.TabletAlias, error) {
+func (ts *FakeTopoServer) GetTabletsByShard(ctx context.Context, keyspace, shard string) ([]*topo.TabletInfo, error) {
 	aliases := []*topodatapb.TabletAlias{
 		{Cell: "fakezone0", Uid: 100},
 		{Cell: "fakezone1", Uid: 101},
 		{Cell: "fakezone2", Uid: 102},
 	}
-	return aliases, nil
+	tablets := make([]*topo.TabletInfo, 0, len(aliases))
+	for _, alias := range aliases {
+		tablet, err := ts.GetTablet(ctx, alias)
+		if err != nil {
+			return nil, err
+		}
+		tablets = append(tablets, tablet)
+	}
+	return tablets, nil
 }
 
 func (ts *FakeTopoServer) GetSrvKeyspace(ctx context.Context, cell, keyspace string) (*topodatapb.SrvKeyspace, error) {
@@ -1413,6 +1421,31 @@ func TestRace(t *testing.T) {
 }
 
 // TestProbes enables a throttler for a few seconds, and afterwards expects to find probes and metrics.
+// TestRefreshInventoryReadsShardTabletsOnce checks that the primary's
+// inventory refresh reads the shard's tablets with one GetTabletsByShard,
+// which reads each cell's CellInfo once, rather than a GetTablet per
+// tablet, which reads the tablet's cell's CellInfo every time.
+func TestRefreshInventoryReadsShardTabletsOnce(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), waitForProbesTimeout)
+	defer cancel()
+
+	ts := &stimulateTopoServer{}
+	throttler := newTestThrottler()
+	throttler.ts = ts
+	throttler.isLeader.Store(true)
+
+	require.NoError(t, throttler.refreshInventory(ctx))
+	select {
+	case probes := <-throttler.clusterProbesChan:
+		// This tablet, and the two replicas of the fake GetTabletsByShard.
+		assert.Len(t, probes.TabletProbes, 3)
+	case <-ctx.Done():
+		require.FailNow(t, "waiting for cluster probes", ctx.Err())
+	}
+	assert.Equal(t, 1, ts.listReads, "GetTabletsByShard reads")
+	assert.Empty(t, ts.tabletReads, "GetTablet reads")
+}
+
 func TestProbesWhileOperating(t *testing.T) {
 	ctx := t.Context() // for development, replace with	ctx := utils.LeakCheckContext(t)
 	ctx, cancel := context.WithCancel(ctx)
@@ -1717,7 +1750,7 @@ func TestProbesPostDisable(t *testing.T) {
 
 	<-time.After(1 * time.Second) // throttler's context was cancelled, but still some functionality needs to complete
 	t.Run("probes", func(t *testing.T) {
-		assert.Len(t, probes, 3) // see fake FindAllTabletAliasesInShard above
+		assert.Len(t, probes, 3) // see fake GetTabletsByShard above
 		localTabletFound := 0
 		for _, probe := range probes {
 			require.NotNil(t, probe)
@@ -2616,9 +2649,9 @@ func (ts *stimulateTopoServer) GetTablet(ctx context.Context, alias *topodatapb.
 	return &topo.TabletInfo{Tablet: &topodatapb.Tablet{Alias: alias, Type: ts.tabletTypes[alias.Uid]}}, nil
 }
 
-func (ts *stimulateTopoServer) FindAllTabletAliasesInShard(ctx context.Context, keyspace, shard string) ([]*topodatapb.TabletAlias, error) {
+func (ts *stimulateTopoServer) GetTabletsByShard(ctx context.Context, keyspace, shard string) ([]*topo.TabletInfo, error) {
 	ts.listReads++
-	return ts.FakeTopoServer.FindAllTabletAliasesInShard(ctx, keyspace, shard)
+	return ts.FakeTopoServer.GetTabletsByShard(ctx, keyspace, shard)
 }
 
 // stimulateTMClient records which tablets were sent a CheckThrottler request, and the requests.

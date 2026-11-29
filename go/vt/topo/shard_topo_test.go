@@ -21,9 +21,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/exp/maps"
 
+	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 )
@@ -92,6 +94,133 @@ func TestGetTabletsAndMapByShardCell(t *testing.T) {
 			tabletList, err := ts.GetTabletsByShardCell(ctx, tt.keyspace, tt.shard, tt.cells)
 			require.NoError(t, err)
 			checkTabletListEqual(t, maps.Values(tt.want), tabletList)
+		})
+	}
+}
+
+// TestShardReadsReadEachCellInfoOnce counts the topo calls of the reads
+// that span cells. Each reads a cell's CellInfo once per call rather than
+// once per record, as ConnForCell does on every call: in one List of the
+// cells path where the topo server supports it, else once per cell.
+func TestShardReadsReadEachCellInfoOnce(t *testing.T) {
+	ctx := t.Context()
+	ts, factory := memorytopo.NewServerAndFactory(ctx, cells...)
+	t.Cleanup(ts.Close)
+	// This creates a tablet in each cell, keyspace, and shard, totalling 8 tablets.
+	setupFunc(t, ctx, ts)
+	// Shard "80-" of ks1 has one tablet in each of the two cells.
+	keyspace, shard := kss[0], shards[1]
+	aliases := []*topodatapb.TabletAlias{
+		{Cell: cells[0], Uid: 2},
+		{Cell: cells[1], Uid: 6},
+	}
+	// Shard "-80" of ks1 has its tablet in zone1 only.
+	oneCellAliases := []*topodatapb.TabletAlias{{Cell: cells[0], Uid: 1}}
+	numCells, numTablets := len(cells), len(aliases)
+
+	type counts struct{ list, listDir, get int }
+	tests := []struct {
+		name string
+		read func(t *testing.T)
+		// The calls with List: the CellInfo records come in the one List.
+		withList counts
+		// The calls without List (ZooKeeper): one Get per CellInfo record,
+		// after a ListDir of the cells when the caller named none. The
+		// refused List call counts too.
+		withoutList counts
+	}{
+		{
+			name: "FindAllTabletAliasesInShard",
+			read: func(t *testing.T) {
+				got, err := ts.FindAllTabletAliasesInShard(ctx, keyspace, shard)
+				require.NoError(t, err)
+				assert.Len(t, got, numTablets)
+			},
+			// The shard record and each cell's replication graph.
+			withList:    counts{list: 1, get: 1 + numCells},
+			withoutList: counts{list: 1, listDir: 1, get: numCells + 1 + numCells},
+		},
+		{
+			name: "GetTabletsByShard",
+			read: func(t *testing.T) {
+				got, err := ts.GetTabletsByShard(ctx, keyspace, shard)
+				require.NoError(t, err)
+				assert.Len(t, got, numTablets)
+			},
+			withList:    counts{list: 1, get: 1 + numCells + numTablets},
+			withoutList: counts{list: 1, listDir: 1, get: numCells + 1 + numCells + numTablets},
+		},
+		{
+			name: "GetTabletMapForShard",
+			read: func(t *testing.T) {
+				got, err := ts.GetTabletMapForShard(ctx, keyspace, shard)
+				require.NoError(t, err)
+				assert.Len(t, got, numTablets)
+			},
+			withList:    counts{list: 1, get: 1 + numCells + numTablets},
+			withoutList: counts{list: 1, listDir: 1, get: numCells + 1 + numCells + numTablets},
+		},
+		{
+			name: "GetTabletList across cells",
+			read: func(t *testing.T) {
+				got, err := ts.GetTabletList(ctx, aliases, nil)
+				require.NoError(t, err)
+				assert.Len(t, got, numTablets)
+			},
+			withList:    counts{list: 1, get: numTablets},
+			withoutList: counts{list: 1, get: numCells + numTablets},
+		},
+		{
+			name: "GetTabletMap across cells",
+			read: func(t *testing.T) {
+				got, err := ts.GetTabletMap(ctx, aliases, nil)
+				require.NoError(t, err)
+				assert.Len(t, got, numTablets)
+			},
+			withList:    counts{list: 1, get: numTablets},
+			withoutList: counts{list: 1, get: numCells + numTablets},
+		},
+		{
+			// One cell's CellInfo is read with a Get, as ConnForCell does.
+			name: "GetTabletList in one cell",
+			read: func(t *testing.T) {
+				got, err := ts.GetTabletList(ctx, oneCellAliases, nil)
+				require.NoError(t, err)
+				assert.Len(t, got, len(oneCellAliases))
+			},
+			withList:    counts{get: 1 + len(oneCellAliases)},
+			withoutList: counts{get: 1 + len(oneCellAliases)},
+		},
+		{
+			name: "GetTablet",
+			read: func(t *testing.T) {
+				_, err := ts.GetTablet(ctx, aliases[0])
+				require.NoError(t, err)
+			},
+			withList:    counts{get: 2},
+			withoutList: counts{get: 2},
+		},
+	}
+	check := func(t *testing.T, read func(t *testing.T), want counts) {
+		factory.GetCallStats().ResetAll()
+		read(t)
+		got := factory.GetCallStats().Counts()
+		assert.Equal(t, want, counts{
+			list:    int(got["List"]),
+			listDir: int(got["ListDir"]),
+			get:     int(got["Get"]),
+		}, "calls: %v", got)
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			check(t, tt.read, tt.withList)
+		})
+	}
+
+	factory.AddOperationError(memorytopo.List, ".*", topo.NewError(topo.NoImplementation, "List not supported"))
+	for _, tt := range tests {
+		t.Run(tt.name+" without List", func(t *testing.T) {
+			check(t, tt.read, tt.withoutList)
 		})
 	}
 }
