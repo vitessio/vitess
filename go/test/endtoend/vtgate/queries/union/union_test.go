@@ -159,13 +159,14 @@ func TestUnion(t *testing.T) {
 // wider than the union's own columns: a distinct arm carries the weight_string
 // columns its dedup needs, a recursive CTE arm keeps the columns the recursion
 // joins on, and an ApplyJoin arm carries its join columns. The planner trims the
-// wider arms so the Concatenate sees equal widths, and the results match MySQL.
-// Each arm also keeps its own literal column, so the projection above the union
-// resolves per-arm literals to real columns and the query returns the same rows
-// as MySQL. In setups where the dedup needs weight_string columns (see the plan
-// tests in union_cases.json), the union's own columns are padded and a
-// projection that resolves to one of those padding columns fails cleanly with
-// 1222 at execution instead of returning wrong data or panicking.
+// wider arms to the union's own visible width (its select list plus the columns
+// pushed above it), so the Concatenate sees equal widths, and the results match
+// MySQL. Each arm also keeps its own literal column, so the projection above the
+// union resolves per-arm literals to real columns and the query returns the same
+// rows as MySQL. In setups where a projection resolves to one of the padding
+// columns that Union.GetColumns adds (see the plan tests in union_cases.json),
+// reading that padding column is out of range after the trim and the query fails
+// cleanly with 1222 at execution instead of returning wrong data or panicking.
 func TestUnionArmsOfDifferentWidths(t *testing.T) {
 	mcmp, closer := start(t)
 	defer closer()
@@ -191,4 +192,13 @@ func TestUnionArmsOfDifferentWidths(t *testing.T) {
 	// the union reads per-arm literals and vitess returns the same rows as MySQL.
 	mcmp.AssertMatchesNoOrder(`select name, 0 from u1 union select name, 0 from u2 union all select name, 1 from u2`,
 		`[[VARCHAR("root") INT64(0)] [VARCHAR("alice") INT64(0)] [VARCHAR("bob") INT64(0)] [VARCHAR("carol") INT64(0)] [VARCHAR("dave") INT64(0)] [VARCHAR("alice") INT64(1)] [VARCHAR("dave") INT64(1)]]`)
+
+	// A limited, ordered arm adds its own sort columns, so every arm is wider than
+	// the union's select list. Trimming only to the narrowest arm would leave the
+	// padding column that the projection above the union resolved the literal to
+	// readable, silently returning the sort column's value. Trimming to the union's
+	// own visible width makes that read out of range, so it fails cleanly with 1222.
+	_, err := mcmp.VtConn.ExecuteFetch(`select name, 0 from u1 union select name, 0 from u2 union all (select name, 1 from u1 order by id limit 10)`, 1000, false)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "different number of columns")
 }

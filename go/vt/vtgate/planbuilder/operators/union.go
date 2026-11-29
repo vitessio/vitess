@@ -37,6 +37,13 @@ type Union struct {
 
 	unionColumns              []sqlparser.SelectExpr
 	unionColumnsAsAlisedExprs []*sqlparser.AliasedExpr
+
+	// visibleColumns is the number of columns this union exposes to the
+	// operators above it: its own select list plus every column that was
+	// explicitly added through AddColumn/AddWSColumn. The constant slots that
+	// GetColumns appends to pad the output up to the widest input are not part
+	// of it, and readers above the union must not address them.
+	visibleColumns int
 }
 
 func newUnion(srcs []Operator, sourceSelects [][]sqlparser.SelectExpr, columns []sqlparser.SelectExpr, distinct bool) *Union {
@@ -44,10 +51,11 @@ func newUnion(srcs []Operator, sourceSelects [][]sqlparser.SelectExpr, columns [
 		panic("rt")
 	}
 	return &Union{
-		Sources:      srcs,
-		Selects:      sourceSelects,
-		distinct:     distinct,
-		unionColumns: columns,
+		Sources:        srcs,
+		Selects:        sourceSelects,
+		distinct:       distinct,
+		unionColumns:   columns,
+		visibleColumns: len(columns),
 	}
 }
 
@@ -174,6 +182,23 @@ func (u *Union) AddWSColumn(ctx *plancontext.PlanningContext, offset int, underR
 	return outputOffset
 }
 
+// markVisible records that the column at offset is part of the union's output
+// contract with the operators above it.
+func (u *Union) markVisible(offset int) {
+	if offset+1 > u.visibleColumns {
+		u.visibleColumns = offset + 1
+	}
+}
+
+// VisibleColumnCount returns the number of columns the union exposes above its
+// own projection boundary: the union's select list plus the columns that were
+// explicitly pushed through AddColumn/AddWSColumn. Slots that GetColumns adds
+// only to pad narrower inputs up to the widest input are excluded; readers
+// above the union must never address them.
+func (u *Union) VisibleColumnCount() int {
+	return u.visibleColumns
+}
+
 func (u *Union) AddColumn(ctx *plancontext.PlanningContext, reuse bool, gb bool, expr *sqlparser.AliasedExpr) int {
 	if reuse {
 		offset := u.FindCol(ctx, expr.Expr, false)
@@ -277,6 +302,7 @@ func (u *Union) pushColumnToSources(ctx *plancontext.PlanningContext, ae *sqlpar
 	}
 
 	// Return the offset for the newly added/rewritten column across all sources.
+	u.markVisible(offset)
 	return offset
 }
 
@@ -293,6 +319,7 @@ func (u *Union) addConstantToUnion(ctx *plancontext.PlanningContext, aexpr *sqlp
 			}
 		}
 	}
+	u.markVisible(outputOffset)
 	return
 }
 
@@ -309,6 +336,7 @@ func (u *Union) addWeightStringToOffset(ctx *plancontext.PlanningContext, argIdx
 			}
 		}
 	}
+	u.markVisible(outputOffset)
 	return
 }
 

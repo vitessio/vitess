@@ -176,36 +176,48 @@
             "OperatorType": "Concatenate",
             "Inputs": [
               {
-                "OperatorType": "Limit",
-                "Count": "1",
+                "OperatorType": "SimpleProjection",
+                "Columns": "0",
                 "Inputs": [
                   {
-                    "OperatorType": "Route",
-                    "Variant": "Scatter",
-                    "Keyspace": {
-                      "Name": "user",
-                      "Sharded": true
-                    },
-                    "FieldQuery": "select id, weight_string(id) from `user` where 1 != 1",
-                    "OrderBy": "(0|1) DESC",
-                    "Query": "select id, weight_string(id) from `user` order by `user`.id desc limit 1"
+                    "OperatorType": "Limit",
+                    "Count": "1",
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select id, weight_string(id) from `user` where 1 != 1",
+                        "OrderBy": "(0|1) DESC",
+                        "Query": "select id, weight_string(id) from `user` order by `user`.id desc limit 1"
+                      }
+                    ]
                   }
                 ]
               },
               {
-                "OperatorType": "Limit",
-                "Count": "1",
+                "OperatorType": "SimpleProjection",
+                "Columns": "0",
                 "Inputs": [
                   {
-                    "OperatorType": "Route",
-                    "Variant": "Scatter",
-                    "Keyspace": {
-                      "Name": "user",
-                      "Sharded": true
-                    },
-                    "FieldQuery": "select id, weight_string(id) from music where 1 != 1",
-                    "OrderBy": "(0|1) DESC",
-                    "Query": "select id, weight_string(id) from music order by music.id desc limit 1"
+                    "OperatorType": "Limit",
+                    "Count": "1",
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select id, weight_string(id) from music where 1 != 1",
+                        "OrderBy": "(0|1) DESC",
+                        "Query": "select id, weight_string(id) from music order by music.id desc limit 1"
+                      }
+                    ]
                   }
                 ]
               }
@@ -266,7 +278,7 @@
     }
   },
   {
-    "comment": "union operations in derived table, without star expression (FROM)¡",
+    "comment": "union operations in derived table, without star expression (FROM)\u00a1",
     "query": "select col1,col2 from (select col1, col2 from user union all select col1, col2 from user_extra) as t",
     "plan": {
       "Type": "Scatter",
@@ -306,36 +318,48 @@
             "OperatorType": "Concatenate",
             "Inputs": [
               {
-                "OperatorType": "Limit",
-                "Count": "5",
+                "OperatorType": "SimpleProjection",
+                "Columns": "0",
                 "Inputs": [
                   {
-                    "OperatorType": "Route",
-                    "Variant": "Scatter",
-                    "Keyspace": {
-                      "Name": "user",
-                      "Sharded": true
-                    },
-                    "FieldQuery": "select id, weight_string(id) from `user` where 1 != 1",
-                    "OrderBy": "(0|1) ASC",
-                    "Query": "select id, weight_string(id) from `user` order by `user`.id asc limit 5"
+                    "OperatorType": "Limit",
+                    "Count": "5",
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select id, weight_string(id) from `user` where 1 != 1",
+                        "OrderBy": "(0|1) ASC",
+                        "Query": "select id, weight_string(id) from `user` order by `user`.id asc limit 5"
+                      }
+                    ]
                   }
                 ]
               },
               {
-                "OperatorType": "Limit",
-                "Count": "5",
+                "OperatorType": "SimpleProjection",
+                "Columns": "0",
                 "Inputs": [
                   {
-                    "OperatorType": "Route",
-                    "Variant": "Scatter",
-                    "Keyspace": {
-                      "Name": "user",
-                      "Sharded": true
-                    },
-                    "FieldQuery": "select id, weight_string(id) from music where 1 != 1",
-                    "OrderBy": "(0|1) DESC",
-                    "Query": "select id, weight_string(id) from music order by music.id desc limit 5"
+                    "OperatorType": "Limit",
+                    "Count": "5",
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select id, weight_string(id) from music where 1 != 1",
+                        "OrderBy": "(0|1) DESC",
+                        "Query": "select id, weight_string(id) from music order by music.id desc limit 5"
+                      }
+                    ]
                   }
                 ]
               }
@@ -1765,36 +1789,48 @@
             "OperatorType": "Concatenate",
             "Inputs": [
               {
-                "OperatorType": "Limit",
-                "Count": "5",
+                "OperatorType": "SimpleProjection",
+                "Columns": "0",
                 "Inputs": [
                   {
-                    "OperatorType": "Route",
-                    "Variant": "Scatter",
-                    "Keyspace": {
-                      "Name": "user",
-                      "Sharded": true
-                    },
-                    "FieldQuery": "select id, weight_string(id) from `user` where 1 != 1",
-                    "OrderBy": "(0|1) ASC",
-                    "Query": "select id, weight_string(id) from `user` order by `user`.id asc limit 5"
+                    "OperatorType": "Limit",
+                    "Count": "5",
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select id, weight_string(id) from `user` where 1 != 1",
+                        "OrderBy": "(0|1) ASC",
+                        "Query": "select id, weight_string(id) from `user` order by `user`.id asc limit 5"
+                      }
+                    ]
                   }
                 ]
               },
               {
-                "OperatorType": "Limit",
-                "Count": "5",
+                "OperatorType": "SimpleProjection",
+                "Columns": "0",
                 "Inputs": [
                   {
-                    "OperatorType": "Route",
-                    "Variant": "Scatter",
-                    "Keyspace": {
-                      "Name": "user",
-                      "Sharded": true
-                    },
-                    "FieldQuery": "select id, weight_string(id) from `user` where 1 != 1",
-                    "OrderBy": "(0|1) DESC",
-                    "Query": "select id, weight_string(id) from `user` order by `user`.id desc limit 5"
+                    "OperatorType": "Limit",
+                    "Count": "5",
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select id, weight_string(id) from `user` where 1 != 1",
+                        "OrderBy": "(0|1) DESC",
+                        "Query": "select id, weight_string(id) from `user` order by `user`.id desc limit 5"
+                      }
+                    ]
                   }
                 ]
               }
@@ -2691,36 +2727,48 @@
             "OperatorType": "Concatenate",
             "Inputs": [
               {
-                "OperatorType": "Limit",
-                "Count": "1",
+                "OperatorType": "SimpleProjection",
+                "Columns": "0",
                 "Inputs": [
                   {
-                    "OperatorType": "Route",
-                    "Variant": "Scatter",
-                    "Keyspace": {
-                      "Name": "user",
-                      "Sharded": true
-                    },
-                    "FieldQuery": "select team_id as foo, id, weight_string(id) from `user` where 1 != 1",
-                    "OrderBy": "(1|2) DESC",
-                    "Query": "select team_id as foo, id, weight_string(id) from `user` where team_id = 1 order by id desc limit 1"
+                    "OperatorType": "Limit",
+                    "Count": "1",
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select team_id as foo, id, weight_string(id) from `user` where 1 != 1",
+                        "OrderBy": "(1|2) DESC",
+                        "Query": "select team_id as foo, id, weight_string(id) from `user` where team_id = 1 order by id desc limit 1"
+                      }
+                    ]
                   }
                 ]
               },
               {
-                "OperatorType": "Limit",
-                "Count": "1",
+                "OperatorType": "SimpleProjection",
+                "Columns": "0",
                 "Inputs": [
                   {
-                    "OperatorType": "Route",
-                    "Variant": "Scatter",
-                    "Keyspace": {
-                      "Name": "user",
-                      "Sharded": true
-                    },
-                    "FieldQuery": "select team_id as foo, id, weight_string(id) from `user` where 1 != 1",
-                    "OrderBy": "(1|2) DESC",
-                    "Query": "select team_id as foo, id, weight_string(id) from `user` where team_id = 2 order by id desc limit 1"
+                    "OperatorType": "Limit",
+                    "Count": "1",
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select team_id as foo, id, weight_string(id) from `user` where 1 != 1",
+                        "OrderBy": "(1|2) DESC",
+                        "Query": "select team_id as foo, id, weight_string(id) from `user` where team_id = 2 order by id desc limit 1"
+                      }
+                    ]
                   }
                 ]
               }
@@ -2911,7 +2959,7 @@
     "skip_e2e": true
   },
   {
-    "comment": "union all over a recursive CTE — the CTE arm keeps the columns the recursion needs; the wider CTE arm is trimmed so the Concatenate sees equal widths (issue #21960)",
+    "comment": "union all over a recursive CTE \u2014 the CTE arm keeps the columns the recursion needs; the wider CTE arm is trimmed so the Concatenate sees equal widths (issue #21960)",
     "query": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from user e inner join cte on e.manager_id = cte.id) select name from cte union all select name from user",
     "plan": {
       "Type": "Complex",
@@ -2981,7 +3029,7 @@
     }
   },
   {
-    "comment": "a distinct union followed by a union all arm that is not merged — the distinct arm carries the weight_string columns its dedup needs, so the wider arm is trimmed (issue #21995)",
+    "comment": "a distinct union followed by a union all arm that is not merged \u2014 the distinct arm carries the weight_string columns its dedup needs, so the wider arm is trimmed (issue #21995)",
     "query": "select name from user union select name from music union all select name from user",
     "plan": {
       "Type": "Complex",
@@ -3310,26 +3358,32 @@
             "OperatorType": "Concatenate",
             "Inputs": [
               {
-                "OperatorType": "Distinct",
-                "Collations": [
-                  "(0:1)"
-                ],
+                "OperatorType": "SimpleProjection",
+                "Columns": "0",
                 "Inputs": [
                   {
-                    "OperatorType": "Route",
-                    "Variant": "Scatter",
-                    "Keyspace": {
-                      "Name": "user",
-                      "Sharded": true
-                    },
-                    "FieldQuery": "select `name`, weight_string(`name`) from `user` where 1 != 1 union select `name`, weight_string(`name`) from music where 1 != 1",
-                    "Query": "select `name`, weight_string(`name`) from `user` union select `name`, weight_string(`name`) from music"
+                    "OperatorType": "Distinct",
+                    "Collations": [
+                      "(0:1)"
+                    ],
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select `name`, weight_string(`name`) from `user` where 1 != 1 union select `name`, weight_string(`name`) from music where 1 != 1",
+                        "Query": "select `name`, weight_string(`name`) from `user` union select `name`, weight_string(`name`) from music"
+                      }
+                    ]
                   }
                 ]
               },
               {
                 "OperatorType": "SimpleProjection",
-                "Columns": "0,1",
+                "Columns": "0",
                 "Inputs": [
                   {
                     "OperatorType": "Limit",
@@ -3606,6 +3660,82 @@
       },
       "TablesUsed": [
         "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "a limited arm adds its own sort columns - the union is still trimmed to its own visible width (review point 1)",
+    "query": "select name, 0 from user union select name, 0 from music union all (select name, 1 from user_extra order by id limit 10)",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select name, 0 from user union select name, 0 from music union all (select name, 1 from user_extra order by id limit 10)",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:name"
+        ],
+        "Columns": "0,2",
+        "Inputs": [
+          {
+            "OperatorType": "Concatenate",
+            "Inputs": [
+              {
+                "OperatorType": "SimpleProjection",
+                "Columns": "0,1",
+                "Inputs": [
+                  {
+                    "OperatorType": "Distinct",
+                    "Collations": [
+                      "(0:2)",
+                      "1"
+                    ],
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select `name`, 0, weight_string(`name`) from `user` where 1 != 1 union select `name`, 0, weight_string(`name`) from music where 1 != 1",
+                        "Query": "select `name`, 0, weight_string(`name`) from `user` union select `name`, 0, weight_string(`name`) from music"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "OperatorType": "SimpleProjection",
+                "Columns": "0,1",
+                "Inputs": [
+                  {
+                    "OperatorType": "Limit",
+                    "Count": "10",
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select `name`, 1, id, weight_string(id) from user_extra where 1 != 1",
+                        "OrderBy": "(2|3) ASC",
+                        "Query": "select `name`, 1, id, weight_string(id) from user_extra order by id asc limit 10"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user",
+        "user.user_extra"
       ]
     }
   }
