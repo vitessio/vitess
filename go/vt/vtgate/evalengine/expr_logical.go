@@ -876,7 +876,8 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 	c.asm.jumpDestination(done...)
 
 	var f typeFlag
-	if ta.nullable {
+	// without an ELSE, no matching WHEN returns NULL
+	if ta.nullable || cs.Else == nil {
 		f |= flagNullable
 	}
 	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result(), Scale: ta.scale, Size: ta.size}

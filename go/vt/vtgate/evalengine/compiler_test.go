@@ -1722,6 +1722,9 @@ func TestCompilerShortCircuit(t *testing.T) {
 		{expression: "CASE WHEN :v = 1 THEN 'a' ELSE 9223372036854775807 + :v END", result: `VARCHAR("a")`},
 		{expression: "CASE WHEN :v = 0 THEN 1 WHEN :v = 1 THEN 2 WHEN 9223372036854775807 + :v THEN 3 END", result: "INT64(2)"},
 		{expression: "CASE WHEN :v = 0 THEN 1 END", result: "NULL"},
+		// a CASE without ELSE is nullable, so arithmetic on it checks for NULL
+		{expression: "CASE WHEN :v = 0 THEN 1 END + 1", result: "NULL"},
+		{expression: "CASE :v WHEN 0 THEN 1 END + 1", result: "NULL"},
 		{expression: "CASE WHEN :v = 1 THEN 1 ELSE 1.5e0 END", result: "FLOAT64(1)"},
 		{expression: "IFNULL(:v, 9223372036854775807 + :v)", result: "INT64(1)"},
 		{expression: "COALESCE(:v, 9223372036854775807 + :v)", result: "INT64(1)"},
