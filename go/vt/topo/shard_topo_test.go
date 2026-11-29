@@ -28,8 +28,10 @@ import (
 	"golang.org/x/exp/maps"
 
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
+	"vitess.io/vitess/go/vt/vterrors"
 )
 
 // TestGetTabletsAndMapByShardCell tests GetTabletMapForShardByCell and GetTabletsByShardCell calls.
@@ -342,6 +344,23 @@ func TestShardReadsWhenCellInfosAreIncomplete(t *testing.T) {
 		// One CellInfo per cell, the shard record, each cell's replication
 		// graph and each tablet record.
 		assert.EqualValues(t, numCells+1+numCells+numTablets, counts["Get"], "Gets: %v", counts)
+	})
+
+	t.Run("nil alias", func(t *testing.T) {
+		ts, factory := memorytopo.NewServerAndFactory(ctx, cells...)
+		t.Cleanup(ts.Close)
+		setupFunc(t, ctx, ts)
+		factory.GetCallStats().ResetAll()
+
+		// Rejected before any record is read.
+		_, err := ts.GetTabletList(ctx, []*topodatapb.TabletAlias{nil}, nil)
+		require.Error(t, err)
+		assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+		_, err = ts.GetTabletMap(ctx, append(slices.Clone(aliases), nil), nil)
+		require.Error(t, err)
+		assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+		counts := factory.GetCallStats().Counts()
+		assert.Zero(t, counts["List"]+counts["ListDir"]+counts["Get"], "topo calls: %v", counts)
 	})
 
 	t.Run("alias in a cell with no record", func(t *testing.T) {

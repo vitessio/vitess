@@ -499,6 +499,9 @@ func (ts *Server) GetTabletMap(ctx context.Context, tabletAliases []*topodatapb.
 	if len(tabletAliases) == 0 {
 		return map[string]*TabletInfo{}, nil
 	}
+	if slices.Contains(tabletAliases, nil) {
+		return nil, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "nil tablet alias in list")
+	}
 	// Read the CellInfo of each of the tablets' cells once.
 	cis := ts.readCellInfos(ctx, cellsOfTablets(tabletAliases), false /*strongRead*/)
 	defer cis.wait()
@@ -561,6 +564,9 @@ func (ts *Server) GetTabletList(ctx context.Context, tabletAliases []*topodatapb
 	if len(tabletAliases) == 0 {
 		return []*TabletInfo{}, nil
 	}
+	if slices.Contains(tabletAliases, nil) {
+		return nil, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "nil tablet alias in list")
+	}
 	// Read the CellInfo of each of the tablets' cells once.
 	cis := ts.readCellInfos(ctx, cellsOfTablets(tabletAliases), false /*strongRead*/)
 	defer cis.wait()
@@ -568,11 +574,11 @@ func (ts *Server) GetTabletList(ctx context.Context, tabletAliases []*topodatapb
 }
 
 // cellsOfTablets returns the distinct cells of the aliases, in order of
-// first appearance. A nil alias is skipped; the caller rejects it.
+// first appearance. The caller has rejected nil aliases.
 func cellsOfTablets(tabletAliases []*topodatapb.TabletAlias) []string {
 	cells := make([]string, 0, 1)
 	for _, alias := range tabletAliases {
-		if alias != nil && !slices.Contains(cells, alias.Cell) {
+		if !slices.Contains(cells, alias.Cell) {
 			cells = append(cells, alias.Cell)
 		}
 	}
