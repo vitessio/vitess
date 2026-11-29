@@ -133,10 +133,7 @@ func (route *Route) findRoute(ctx context.Context, vcursor VCursor, bindVars map
 	// Resolve IN fallbacks while the evaluated tuples are still available, so
 	// routing and fallback bindings use the same values.
 	if route.NoRoutesSpecialHandling && route.Opcode == IN {
-		switch route.Vindex.(type) {
-		case vindexes.MultiColumn:
-			return route.inMultiCol(ctx, vcursor, bindVars, true)
-		default:
+		if _, singleColumn := route.Vindex.(vindexes.SingleColumn); singleColumn {
 			return route.in(ctx, vcursor, bindVars, true)
 		}
 	}

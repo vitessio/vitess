@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/key"
 	querypb "vitess.io/vitess/go/vt/proto/query"
@@ -117,83 +118,58 @@ func TestINLookupMissReusesEvaluatedTuple(t *testing.T) {
 	}
 }
 
-// Composite IN routing must retain each original list under its indexed name,
-// omit scalar-column lists, and evaluate scalar expressions only once too.
-func TestMultiColumnINFallbackReusesEvaluatedValues(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		expressions []string
-		wantLists   map[string]*querypb.BindVariable
-	}{
-		{
-			name: "lists", expressions: []string{"(database(), 'a')", "(1, 2)"},
-			wantLists: map[string]*querypb.BindVariable{
-				"__vals0": {Type: querypb.Type_TUPLE, Values: []*querypb.Value{
-					{Type: sqltypes.VarChar, Value: []byte("evaluation-1")}, {Type: sqltypes.VarChar, Value: []byte("a")},
-				}},
-				"__vals1": {Type: querypb.Type_TUPLE, Values: []*querypb.Value{
-					{Type: sqltypes.Int64, Value: []byte("1")}, {Type: sqltypes.Int64, Value: []byte("2")},
-				}},
-			},
-		},
-		{
-			name: "scalar-first", expressions: []string{"database()", "(1, 2)"},
-			wantLists: map[string]*querypb.BindVariable{
-				"__vals1": {Type: querypb.Type_TUPLE, Values: []*querypb.Value{
-					{Type: sqltypes.Int64, Value: []byte("1")}, {Type: sqltypes.Int64, Value: []byte("2")},
-				}},
-			},
-		},
-		{
-			name: "scalar-last", expressions: []string{"(1, 2)", "database()"},
-			wantLists: map[string]*querypb.BindVariable{
-				"__vals0": {Type: querypb.Type_TUPLE, Values: []*querypb.Value{
-					{Type: sqltypes.Int64, Value: []byte("1")}, {Type: sqltypes.Int64, Value: []byte("2")},
-				}},
-			},
-		},
-	} {
-		for _, stream := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
-				vc := &changingINVCursor{loggingVCursor: &loggingVCursor{shards: []string{"-20", "20-"}}}
-				vindex, err := vindexes.CreateVindex("multicol", "", map[string]string{"column_count": "2", "column_vindex": "hash,hash"})
+// Ordinary IN misses must not execute a query on an arbitrary shard. Cover both
+// routing helpers so enabling fallback unconditionally cannot change this.
+func TestINNoRouteWithoutFallback(t *testing.T) {
+	for _, multiColumn := range []bool{false, true} {
+		for _, mode := range []string{"buffered", "streaming", "explain"} {
+			t.Run(fmt.Sprintf("multi-column=%t/%s", multiColumn, mode), func(t *testing.T) {
+				var (
+					vindex vindexes.Vindex
+					err    error
+				)
+				if multiColumn {
+					vindex, err = vindexes.CreateVindex("multicol", "", map[string]string{"column_count": "2", "column_vindex": "hash,hash"})
+				} else {
+					vindex, err = vindexes.CreateVindex("hash", "", nil)
+				}
 				require.NoError(t, err)
 				route := NewRoute(IN, &vindexes.Keyspace{Name: "ks", Sharded: true}, "dummy_select", "")
 				route.Vindex = vindex
-				route.NoRoutesSpecialHandling = true
-				for _, expression := range tc.expressions {
-					ast, err := sqlparser.NewTestParser().ParseExpr(expression)
-					require.NoError(t, err)
-					expr, err := evalengine.Translate(ast, &evalengine.Config{
-						Environment: vc.Environment(), Collation: vc.ConnCollation(), NoConstantFolding: true,
+				route.Values = []evalengine.Expr{evalengine.TupleExpr{
+					evalengine.NewLiteralString([]byte("abc"), collations.SystemCollation),
+					evalengine.NewLiteralString([]byte("def"), collations.SystemCollation),
+				}}
+				if multiColumn {
+					route.Values = append(route.Values, evalengine.TupleExpr{evalengine.NewLiteralInt(1), evalengine.NewLiteralInt(2)})
+				}
+				vc := &loggingVCursor{shards: []string{"-20", "20-"}}
+				executions := 0
+				vc.onExecuteMultiShardFn = func(_ context.Context, _ Primitive, _ []*srvtopo.ResolvedShard, _ []*querypb.BoundQuery, _, _ bool) {
+					executions++
+				}
+				vc.onStreamExecuteMultiFn = func(_ context.Context, _ Primitive, _ string, _ []*srvtopo.ResolvedShard, _ []map[string]*querypb.BindVariable, _, _ bool, _ func(*sqltypes.Result) error) {
+					executions++
+				}
+				switch mode {
+				case "streaming":
+					callbacks := 0
+					err = route.TryStreamExecute(t.Context(), vc, nil, false, func(*sqltypes.Result) error {
+						callbacks++
+						return nil
 					})
-					require.NoError(t, err)
-					route.Values = append(route.Values, expr)
-				}
-				var sent map[string]*querypb.BindVariable
-				vc.onExecuteMultiShardFn = func(_ context.Context, _ Primitive, _ []*srvtopo.ResolvedShard, queries []*querypb.BoundQuery, _, _ bool) {
-					require.Len(t, queries, 1)
-					sent = queries[0].BindVariables
-				}
-				vc.onStreamExecuteMultiFn = func(_ context.Context, _ Primitive, _ string, _ []*srvtopo.ResolvedShard, vars []map[string]*querypb.BindVariable, _, _ bool, _ func(*sqltypes.Result) error) {
-					require.Len(t, vars, 1)
-					sent = vars[0]
-				}
-				bindVars := map[string]*querypb.BindVariable{"kept": sqltypes.Int64BindVariable(7)}
-				if stream {
-					err = route.TryStreamExecute(t.Context(), vc, bindVars, false, func(*sqltypes.Result) error { return nil })
-				} else {
-					_, err = route.TryExecute(t.Context(), vc, bindVars, false)
+					assert.Zero(t, callbacks, "an unmarked miss must not stream a result")
+				case "explain":
+					var tasks []mysqlExplainTask
+					err = (&VExplain{}).collectMySQLExplainTasks(t.Context(), vc, route, nil, &tasks)
+					assert.Empty(t, tasks, "an unmarked miss must not produce a shard query")
+				default:
+					var result *sqltypes.Result
+					result, err = route.TryExecute(t.Context(), vc, nil, false)
+					assert.Equal(t, &sqltypes.Result{}, result)
 				}
 				require.NoError(t, err)
-				assert.Equal(t, 1, vc.evaluations)
-				require.Len(t, sent, len(tc.wantLists)+1)
-				for name, want := range tc.wantLists {
-					require.Contains(t, sent, name)
-					assert.True(t, proto.Equal(want, sent[name]), name)
-				}
-				assert.True(t, proto.Equal(sqltypes.Int64BindVariable(7), sent["kept"]))
-				require.Len(t, bindVars, 1)
+				assert.Zero(t, executions, "an unmarked miss must not execute on a shard")
 			})
 		}
 	}

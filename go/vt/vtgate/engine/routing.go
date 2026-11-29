@@ -161,7 +161,7 @@ func (rp *RoutingParameters) findRoute(ctx context.Context, vcursor VCursor, bin
 	case IN:
 		switch rp.Vindex.(type) {
 		case vindexes.MultiColumn:
-			return rp.inMultiCol(ctx, vcursor, bindVars, false)
+			return rp.inMultiCol(ctx, vcursor, bindVars)
 		default:
 			return rp.in(ctx, vcursor, bindVars, false)
 		}
@@ -485,8 +485,8 @@ func (rp *RoutingParameters) in(ctx context.Context, vcursor VCursor, bindVars m
 	return rss, shardVars(bindVars, values), nil
 }
 
-func (rp *RoutingParameters) inMultiCol(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, fallback bool) ([]*srvtopo.ResolvedShard, []map[string]*querypb.BindVariable, error) {
-	rowColValues, columnValues, isSingleVal, err := generateRowColValues(ctx, vcursor, bindVars, rp.Values)
+func (rp *RoutingParameters) inMultiCol(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable) ([]*srvtopo.ResolvedShard, []map[string]*querypb.BindVariable, error) {
+	rowColValues, isSingleVal, err := generateRowColValues(ctx, vcursor, bindVars, rp.Values)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -494,22 +494,6 @@ func (rp *RoutingParameters) inMultiCol(ctx context.Context, vcursor VCursor, bi
 	rss, mapVals, err := resolveShardsMultiCol(ctx, vcursor, rp.Vindex.(vindexes.MultiColumn), rp.Keyspace, rowColValues, true /* shardIdsNeeded */)
 	if err != nil {
 		return nil, nil, err
-	}
-	if len(rss) == 0 && fallback {
-		rss, _, err = rp.anyShard(ctx, vcursor, bindVars)
-		if err != nil {
-			return nil, nil, err
-		}
-		columns := make([][]*querypb.Value, len(columnValues))
-		for i, values := range columnValues {
-			for _, value := range values {
-				columns[i] = append(columns[i], sqltypes.ValueToProto(value))
-			}
-		}
-		mapVals = make([][][]*querypb.Value, len(rss))
-		for i := range mapVals {
-			mapVals[i] = columns
-		}
 	}
 	return rss, shardVarsMultiCol(bindVars, mapVals, isSingleVal), nil
 }
@@ -708,7 +692,7 @@ func shardVarsMultiCol(bv map[string]*querypb.BindVariable, mapVals [][][]*query
 	return shardVars
 }
 
-func generateRowColValues(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, values []evalengine.Expr) ([][]sqltypes.Value, [][]sqltypes.Value, map[int]any, error) {
+func generateRowColValues(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, values []evalengine.Expr) ([][]sqltypes.Value, map[int]any, error) {
 	// gather values from all the column in the vindex
 	var multiColValues [][]sqltypes.Value
 	var lv []sqltypes.Value
@@ -717,12 +701,16 @@ func generateRowColValues(ctx context.Context, vcursor VCursor, bindVars map[str
 	for colIdx, rvalue := range values {
 		result, err := env.Evaluate(rvalue)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 		lv = result.TupleValues()
 		if lv == nil {
+			v, err := env.Evaluate(rvalue)
+			if err != nil {
+				return nil, nil, err
+			}
 			isSingleVal[colIdx] = nil
-			lv = []sqltypes.Value{result.Value(vcursor.ConnCollation())}
+			lv = []sqltypes.Value{v.Value(vcursor.ConnCollation())}
 		}
 		multiColValues = append(multiColValues, lv)
 	}
@@ -742,7 +730,7 @@ func generateRowColValues(ctx context.Context, vcursor VCursor, bindVars map[str
 	for idx := 1; idx < len(multiColValues); idx++ {
 		rowColValues = buildRowColValues(rowColValues, multiColValues[idx])
 	}
-	return rowColValues, multiColValues, isSingleVal, nil
+	return rowColValues, isSingleVal, nil
 }
 
 // buildRowColValues will take [1,2][1,3] as left input and [4,5] as right input
