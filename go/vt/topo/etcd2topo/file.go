@@ -123,9 +123,7 @@ func (s *Server) List(ctx context.Context, filePathPrefix string) ([]topo.KVInfo
 
 	resp, err := s.cli.Get(ctx, nodePathPrefix, clientv3.WithPrefix())
 	if err != nil {
-		// A response above the client's receive limit is a
-		// ResourceExhausted error, which callers fall back on.
-		return []topo.KVInfo{}, convertError(err, nodePathPrefix)
+		return []topo.KVInfo{}, err
 	}
 	pairs := resp.Kvs
 	if len(pairs) == 0 {

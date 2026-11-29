@@ -18,11 +18,9 @@ package topo
 
 import (
 	"context"
-	"maps"
 	"path"
 	"slices"
 	"strings"
-	"sync"
 
 	"vitess.io/vitess/go/sets"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -87,47 +85,68 @@ func (ts *Server) GetCellInfo(ctx context.Context, cell string, strongRead bool)
 	return ci, nil
 }
 
-// GetCellInfos reads every cell's CellInfo from the global topo server
-// and returns them by cell name. It reads them all in one List where the
-// topo server supports it, and cell by cell where it does not (ZooKeeper),
-// or where the List response is too large. It returns an empty map if
-// there are no cells, and an error if any cell's record cannot be read or
-// decoded. Like ConnForCell, it reads from the global read-only cell
-// unless strongRead is set.
-func (ts *Server) GetCellInfos(ctx context.Context, strongRead bool) (map[string]*topodatapb.CellInfo, error) {
-	cis := ts.readCellInfos(ctx, nil, strongRead)
+// cellInfos is one read of some cells' CellInfo records, for a read that
+// spans cells to connect to each of them without reading its CellInfo
+// again. The records come from one List, or, on a topo server without
+// List, from one Get per cell that runs while the caller goes on; a cell's
+// reads then wait for that cell's own Get only. A cell whose record could
+// not be read or decoded keeps that error, and a failed List keeps its
+// error for every cell, so that a read that spans cells fails for a cell
+// exactly as it would have when it read the records itself, cell by cell.
+type cellInfos struct {
+	// infos has the records the List returned and decoded.
+	infos map[string]*topodatapb.CellInfo
+	// errs has the decode error of each record the List returned that
+	// is not a CellInfo.
+	errs map[string]error
+	// err is the error of the List, if it failed.
+	err error
+	// reads has the in-flight Get of each cell's record, on a topo server
+	// without List.
+	reads map[string]*cellInfoRead
+}
+
+// cellInfoRead is one cell's CellInfo being read.
+type cellInfoRead struct {
+	done chan struct{}
+	ci   *topodatapb.CellInfo
+	err  error
+}
+
+// get returns the cell's CellInfo, waiting for its read if it is still in
+// flight. A cell with no record gets a NoNode error, as GetCellInfo would
+// return.
+func (cis *cellInfos) get(ctx context.Context, cell string) (*topodatapb.CellInfo, error) {
+	if ci, ok := cis.infos[cell]; ok {
+		return ci, nil
+	}
+	if err, ok := cis.errs[cell]; ok {
+		return nil, err
+	}
+	if r, ok := cis.reads[cell]; ok {
+		select {
+		case <-r.done:
+			return r.ci, r.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if cis.err != nil {
 		return nil, cis.err
 	}
-	for _, cell := range slices.Sorted(maps.Keys(cis.errs)) {
-		return nil, vterrors.Wrapf(cis.errs[cell], "GetCellInfos: cell %s", cell)
-	}
-	return cis.infos, nil
+	return nil, NewError(NoNode, pathForCellInfo(cell))
 }
 
-// cellInfos is one read of some cells' CellInfo records, for a read that
-// spans cells to connect to each of them without reading its CellInfo
-// again. A cell whose record could not be read or decoded keeps that
-// error, and a failed read of all the records keeps its error for every
-// cell, so that a read that spans cells fails for those cells exactly as
-// it would have when it read the records itself, cell by cell.
-type cellInfos struct {
-	infos map[string]*topodatapb.CellInfo
-	// errs has the read or decode error of each cell whose record was
-	// listed or asked for but not got. A cell that does not exist is in
-	// neither infos nor errs.
-	errs map[string]error
-	// err is the error of the read of all the records, if it failed.
-	err error
-}
-
-// cells returns the cells with a record or an error, sorted.
+// cells returns the cells with a record, an error or a read, sorted.
 func (cis *cellInfos) cells() []string {
-	cells := make([]string, 0, len(cis.infos)+len(cis.errs))
+	cells := make([]string, 0, len(cis.infos)+len(cis.errs)+len(cis.reads))
 	for cell := range cis.infos {
 		cells = append(cells, cell)
 	}
 	for cell := range cis.errs {
+		cells = append(cells, cell)
+	}
+	for cell := range cis.reads {
 		cells = append(cells, cell)
 	}
 	slices.Sort(cells)
@@ -137,7 +156,9 @@ func (cis *cellInfos) cells() []string {
 // readCellInfos reads the CellInfo of each of the given cells once, or of
 // every cell if none is given: in one List of the cells path where the
 // topo server supports it and more than one cell is wanted, or else one Get
-// per cell. It reports errors through the returned cellInfos.
+// per cell, started here and waited for by the cell's reads. Like
+// ConnForCell, it reads from the global read-only cell unless strongRead is
+// set. It reports errors through the returned cellInfos.
 func (ts *Server) readCellInfos(ctx context.Context, cells []string, strongRead bool) *cellInfos {
 	if len(cells) != 1 {
 		cis, err := ts.listCellInfos(ctx, cells, strongRead)
@@ -179,10 +200,10 @@ func (ts *Server) listCellInfos(ctx context.Context, cells []string, strongRead 
 	case err == nil:
 	case IsErrType(err, NoNode):
 		return cis, nil
-	case IsErrType(err, NoImplementation), IsErrType(err, ResourceExhausted):
-		return nil, err
 	default:
-		return nil, vterrors.Wrapf(err, "List(%s)", CellsPath)
+		// A failed List, including one refused as NoImplementation or
+		// ResourceExhausted, is returned as is for the caller to act on.
+		return nil, err
 	}
 	for _, entry := range entries {
 		// A CellInfo key looks like /vitess/global/cells/zone1/CellInfo.
@@ -207,36 +228,21 @@ func (ts *Server) listCellInfos(ctx context.Context, cells []string, strongRead 
 	return cis, nil
 }
 
-// getCellInfos reads the given cells' CellInfo records one by one,
-// concurrently, as the reads they stand in for were: the global
-// connection's read semaphore bounds the concurrency.
+// getCellInfos starts a Get of each of the given cells' CellInfo and
+// returns at once; a cell's reads wait for its Get. The Gets run
+// concurrently, bounded by the global connection's read semaphore, as the
+// reads they stand in for did.
 func (ts *Server) getCellInfos(ctx context.Context, cells []string, strongRead bool) *cellInfos {
-	cis := &cellInfos{
-		infos: make(map[string]*topodatapb.CellInfo, len(cells)),
-		errs:  make(map[string]error),
+	cells = slices.Compact(slices.Sorted(slices.Values(cells)))
+	cis := &cellInfos{reads: make(map[string]*cellInfoRead, len(cells))}
+	for _, cell := range cells {
+		r := &cellInfoRead{done: make(chan struct{})}
+		cis.reads[cell] = r
+		go func() {
+			defer close(r.done)
+			r.ci, r.err = ts.GetCellInfo(ctx, cell, strongRead)
+		}()
 	}
-	var (
-		mu sync.Mutex
-		wg sync.WaitGroup
-	)
-	for _, cell := range slices.Compact(slices.Sorted(slices.Values(cells))) {
-		wg.Add(1)
-		go func(cell string) {
-			defer wg.Done()
-			ci, err := ts.GetCellInfo(ctx, cell, strongRead)
-			mu.Lock()
-			defer mu.Unlock()
-			switch {
-			case err == nil:
-				cis.infos[cell] = ci
-			case IsErrType(err, NoNode):
-				// The cell does not exist, or was deleted since it was listed.
-			default:
-				cis.errs[cell] = err
-			}
-		}(cell)
-	}
-	wg.Wait()
 	return cis
 }
 

@@ -379,8 +379,9 @@ func (ts *Server) readerForCell(ctx context.Context, cell string) (cellReader, e
 // CellInfo from the global topo server. A read that spans cells, such as
 // the tablets of a shard, reads the records once with readCellInfos and
 // connects to every cell from them, as ConnForCell would from the records
-// it reads. A cell whose record was not read gets the error of that read,
-// and a cell with no record a NoNode error, as ConnForCell would return.
+// it reads. A cell whose record could not be read gets the error of that
+// read, and a cell with no record a NoNode error, as ConnForCell would
+// return.
 func (ts *Server) connForCellInfos(cis *cellInfos) connForCellFunc {
 	return func(ctx context.Context, cell string) (cellReader, error) {
 		if err := ctx.Err(); err != nil {
@@ -389,24 +390,19 @@ func (ts *Server) connForCellInfos(cis *cellInfos) connForCellFunc {
 		if cell == GlobalCell {
 			return ts.globalCell, nil
 		}
-		if ci, ok := cis.infos[cell]; ok {
-			conn, err := ts.connForCellInfo(cell, ci, false /*replace*/)
-			if errors.Is(err, errCellConnReplaced) {
-				// Another caller connected to the cell at another address
-				// or root since the records were read, so ci may be
-				// superseded. Read it again, as ConnForCell does, rather
-				// than reinstall it over the newer connection.
-				return ts.ConnForCell(ctx, cell)
-			}
-			return conn, err
-		}
-		if err, ok := cis.errs[cell]; ok {
+		ci, err := cis.get(ctx, cell)
+		if err != nil {
 			return nil, err
 		}
-		if cis.err != nil {
-			return nil, cis.err
+		conn, err := ts.connForCellInfo(cell, ci, false /*replace*/)
+		if errors.Is(err, errCellConnReplaced) {
+			// Another caller connected to the cell at another address or
+			// root since the record was read, so ci may be superseded.
+			// Read it again, as ConnForCell does, rather than reinstall
+			// it over the newer connection.
+			return ts.ConnForCell(ctx, cell)
 		}
-		return nil, NewError(NoNode, pathForCellInfo(cell))
+		return conn, err
 	}
 }
 

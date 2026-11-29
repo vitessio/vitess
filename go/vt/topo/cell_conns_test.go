@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -29,7 +30,10 @@ import (
 )
 
 // repointConn is a fakeConn to a topo server at an address and root. As
-// the global connection, it serves the cells' current CellInfo records.
+// the global connection, it serves the cells' current CellInfo records:
+// one by one with Get and ListDir, and all at once with List if list is
+// set, or not at all if listErr is set. A Get of a path in stall waits
+// until its channel is closed, or the caller's context ends.
 type repointConn struct {
 	fakeConn
 	addr, root string
@@ -38,9 +42,22 @@ type repointConn struct {
 	mu        sync.Mutex
 	cellInfos map[string]*topodatapb.CellInfo
 	gets      int
+	list      []KVInfo
+	listErr   error
+	stall     map[string]chan struct{}
 }
 
 func (c *repointConn) Get(ctx context.Context, filePath string) ([]byte, Version, error) {
+	c.mu.Lock()
+	stalled := c.stall[filePath]
+	c.mu.Unlock()
+	if stalled != nil {
+		select {
+		case <-stalled:
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.gets++
@@ -53,8 +70,37 @@ func (c *repointConn) Get(ctx context.Context, filePath string) ([]byte, Version
 	return nil, nil, NewError(NoNode, filePath)
 }
 
+func (c *repointConn) ListDir(ctx context.Context, dirPath string, full bool) ([]DirEntry, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if dirPath != CellsPath {
+		return nil, NewError(NoNode, dirPath)
+	}
+	entries := make([]DirEntry, 0, len(c.cellInfos))
+	for cell := range c.cellInfos {
+		entries = append(entries, DirEntry{Name: cell})
+	}
+	return entries, nil
+}
+
+func (c *repointConn) List(ctx context.Context, filePathPrefix string) ([]KVInfo, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.listErr != nil {
+		return nil, c.listErr
+	}
+	return c.list, nil
+}
+
 func (c *repointConn) Close() {
 	c.closed.Store(true)
+}
+
+// getCount returns the number of Gets served so far.
+func (c *repointConn) getCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.gets
 }
 
 // repointFactory creates repointConns and records them.
@@ -94,11 +140,13 @@ func TestConnForCellInfosAfterRepoint(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(ts.Close)
 
-	// The records are read while the cell is at A: one Get.
+	// The record is read while the cell is at A: one Get, waited for by
+	// the first read of the cell.
 	cis := ts.readCellInfos(ctx, []string{cell}, false)
-	require.Empty(t, cis.errs)
 	require.NoError(t, cis.err)
-	require.Equal(t, 1, factory.global.gets)
+	_, err = cis.get(ctx, cell)
+	require.NoError(t, err)
+	require.Equal(t, 1, factory.global.getCount())
 
 	// No connection to the cell yet: connect to A from the record, with no
 	// further read of it.
@@ -106,13 +154,13 @@ func TestConnForCellInfosAfterRepoint(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, factory.created, 1)
 	assert.Equal(t, ciA.ServerAddress, factory.created[0].addr)
-	assert.Equal(t, 1, factory.global.gets)
+	assert.Equal(t, 1, factory.global.getCount())
 
 	// The connection matches the record: the same connection, no read.
 	conn, err := ts.connForCellInfos(cis)(ctx, cell)
 	require.NoError(t, err)
 	assert.Same(t, connA, conn)
-	assert.Equal(t, 1, factory.global.gets)
+	assert.Equal(t, 1, factory.global.getCount())
 
 	// Another caller re-points the cell to B and connects to it, closing
 	// the connection to A.
@@ -123,17 +171,125 @@ func TestConnForCellInfosAfterRepoint(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, factory.created, 2)
 	assert.True(t, factory.created[0].closed.Load(), "the connection to A is closed")
-	assert.Equal(t, 2, factory.global.gets)
+	assert.Equal(t, 2, factory.global.getCount())
 
 	// The record read before the re-point is stale: read it again and
 	// return the connection to B, which stays open and installed.
 	conn, err = ts.connForCellInfos(cis)(ctx, cell)
 	require.NoError(t, err)
 	assert.Same(t, connB, conn)
-	assert.Equal(t, 3, factory.global.gets, "the CellInfo is read again")
+	assert.Equal(t, 3, factory.global.getCount(), "the CellInfo is read again")
 	assert.Len(t, factory.created, 2, "no connection to A is created")
 	assert.False(t, factory.created[1].closed.Load(), "the connection to B stays open")
 	again, err := ts.ConnForCell(ctx, cell)
 	require.NoError(t, err)
 	assert.Same(t, connB, again)
+}
+
+// TestReadCellInfosFromList checks what readCellInfos keeps from one List
+// of the cells path: the CellInfo of each cell asked for, or of every cell,
+// skipping the other files under a cell and the entries of sibling paths
+// that share the prefix, such as cells_aliases; the decode error of a
+// record that is not a CellInfo; and a NoNode error for a cell with no
+// record.
+func TestReadCellInfosFromList(t *testing.T) {
+	ctx := t.Context()
+	ciA := &topodatapb.CellInfo{ServerAddress: "a:2379", Root: "/a"}
+	ciB := &topodatapb.CellInfo{ServerAddress: "b:2379", Root: "/b"}
+	a, err := ciA.MarshalVT()
+	require.NoError(t, err)
+	b, err := ciB.MarshalVT()
+	require.NoError(t, err)
+	global := &repointConn{cellInfos: map[string]*topodatapb.CellInfo{"zone1": ciA, "zone2": ciB}, list: []KVInfo{
+		{Key: []byte("/global/" + pathForCellInfo("zone1")), Value: a},
+		{Key: []byte("/global/" + pathForCellInfo("zone2")), Value: b},
+		{Key: []byte("/global/" + pathForCellInfo("zone3")), Value: []byte{0xff, 0xff, 0xff}},
+		{Key: []byte("/global/cells/zone1/locks/123"), Value: []byte("lock")},
+		{Key: []byte("/global/cells_aliases/region1/CellsAlias"), Value: []byte("alias")},
+	}}
+	ts, err := NewWithFactory(&repointFactory{global: global}, "global:2379", "/global")
+	require.NoError(t, err)
+	t.Cleanup(ts.Close)
+
+	t.Run("every cell", func(t *testing.T) {
+		cis := ts.readCellInfos(ctx, nil, false)
+		require.NoError(t, cis.err)
+		assert.Equal(t, []string{"zone1", "zone2", "zone3"}, cis.cells())
+		ci, err := cis.get(ctx, "zone1")
+		require.NoError(t, err)
+		assert.Equal(t, ciA.ServerAddress, ci.ServerAddress)
+		ci, err = cis.get(ctx, "zone2")
+		require.NoError(t, err)
+		assert.Equal(t, ciB.ServerAddress, ci.ServerAddress)
+		_, err = cis.get(ctx, "zone3")
+		require.ErrorContains(t, err, "invalid CellInfo")
+		_, err = cis.get(ctx, "zone4")
+		assert.True(t, IsErrType(err, NoNode), "zone4: %v", err)
+		assert.Zero(t, global.getCount(), "no Get")
+	})
+
+	t.Run("some cells", func(t *testing.T) {
+		cis := ts.readCellInfos(ctx, []string{"zone1", "zone4"}, false)
+		require.NoError(t, cis.err)
+		assert.Equal(t, []string{"zone1"}, cis.cells(), "zone3's bad record is not decoded")
+		_, err := cis.get(ctx, "zone3")
+		assert.True(t, IsErrType(err, NoNode), "zone3 was not asked for: %v", err)
+		assert.Zero(t, global.getCount(), "no Get")
+	})
+
+	t.Run("one cell", func(t *testing.T) {
+		global.listErr = NewError(Timeout, CellsPath)
+		cis := ts.readCellInfos(ctx, []string{"zone1"}, false)
+		require.NoError(t, cis.err)
+		ci, err := cis.get(ctx, "zone1")
+		require.NoError(t, err)
+		assert.Equal(t, ciA.ServerAddress, ci.ServerAddress)
+		assert.Equal(t, 1, global.getCount(), "one cell is read with one Get, not a List")
+	})
+}
+
+// TestReadCellInfosFallbackPerCell checks the cell-by-cell fallback on a
+// topo server without List: readCellInfos returns while the Gets run, and a
+// cell's record waits for that cell's Get only, so one Get that stalls
+// until the deadline holds up neither the caller nor the other cells.
+func TestReadCellInfosFallbackPerCell(t *testing.T) {
+	ctx := t.Context()
+	ciA := &topodatapb.CellInfo{ServerAddress: "a:2379", Root: "/a"}
+	ciB := &topodatapb.CellInfo{ServerAddress: "b:2379", Root: "/b"}
+	stalled := make(chan struct{})
+	global := &repointConn{
+		cellInfos: map[string]*topodatapb.CellInfo{"zone1": ciA, "zone2": ciB},
+		listErr:   NewError(NoImplementation, "List not supported"),
+		stall:     map[string]chan struct{}{pathForCellInfo("zone2"): stalled},
+	}
+	ts, err := NewWithFactory(&repointFactory{global: global}, "global:2379", "/global")
+	require.NoError(t, err)
+	t.Cleanup(ts.Close)
+
+	// The cells are listed, their Gets started, and the caller goes on.
+	cis := ts.readCellInfos(ctx, nil, false)
+	require.NoError(t, cis.err)
+	assert.Equal(t, []string{"zone1", "zone2"}, cis.cells())
+
+	// zone1's record is there as soon as its own Get returns.
+	ci, err := cis.get(ctx, "zone1")
+	require.NoError(t, err)
+	assert.Equal(t, ciA.ServerAddress, ci.ServerAddress)
+
+	// zone2's Get stalls: a read of zone2 waits for it, up to its deadline.
+	shortCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	_, err = cis.get(shortCtx, "zone2")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	// Once the Get returns, the record is there for later reads.
+	close(stalled)
+	ci, err = cis.get(ctx, "zone2")
+	require.NoError(t, err)
+	assert.Equal(t, ciB.ServerAddress, ci.ServerAddress)
+
+	// A cell with no record gets NoNode, as GetCellInfo returns.
+	cis = ts.readCellInfos(ctx, []string{"zone3"}, false)
+	_, err = cis.get(ctx, "zone3")
+	assert.True(t, IsErrType(err, NoNode), "zone3: %v", err)
 }

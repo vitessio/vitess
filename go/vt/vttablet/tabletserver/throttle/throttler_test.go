@@ -1420,7 +1420,6 @@ func TestRace(t *testing.T) {
 	runThrottler(t, ctx, throttler, 5*time.Second, nil)
 }
 
-// TestProbes enables a throttler for a few seconds, and afterwards expects to find probes and metrics.
 // TestRefreshInventoryReadsShardTabletsOnce checks that the primary's
 // inventory refresh reads the shard's tablets with one GetTabletsByShard,
 // which reads each cell's CellInfo once, rather than a GetTablet per
@@ -1446,6 +1445,7 @@ func TestRefreshInventoryReadsShardTabletsOnce(t *testing.T) {
 	assert.Empty(t, ts.tabletReads, "GetTablet reads")
 }
 
+// TestProbes enables a throttler for a few seconds, and afterwards expects to find probes and metrics.
 func TestProbesWhileOperating(t *testing.T) {
 	ctx := t.Context() // for development, replace with	ctx := utils.LeakCheckContext(t)
 	ctx, cancel := context.WithCancel(ctx)

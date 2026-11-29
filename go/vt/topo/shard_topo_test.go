@@ -19,6 +19,7 @@ package topo_test
 import (
 	"context"
 	"path"
+	"slices"
 	"testing"
 	"time"
 
@@ -280,13 +281,80 @@ func TestShardReadsKeepPartialResultsOnBadCellInfo(t *testing.T) {
 		got, err = ts.GetTabletsByShardCell(ctx, keyspace, shard, cells[:1])
 		require.NoError(t, err)
 		assert.Len(t, got, 1)
-
-		_, err = ts.GetCellInfos(ctx, false)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), cells[1])
 	}
 	t.Run("with List", check)
 
 	factory.AddOperationError(memorytopo.List, ".*", topo.NewError(topo.NoImplementation, "List not supported"))
 	t.Run("without List", check)
+}
+
+// TestShardReadsWhenCellInfosAreIncomplete checks the reads that span cells
+// when the CellInfo records could not all be read: a failed List fails
+// the reads that list the cells from it, as a failed ListDir does on main,
+// and leaves the reads that name their cells to return nothing with
+// PartialResult, as reads through ConnForCell would; a List refused as too
+// large falls back to reading the cells one by one; and an alias in a cell
+// with no record is skipped, as a NoNode from ConnForCell is.
+func TestShardReadsWhenCellInfosAreIncomplete(t *testing.T) {
+	ctx := t.Context()
+	keyspace, shard := kss[0], shards[1]
+	aliases := []*topodatapb.TabletAlias{
+		{Cell: cells[0], Uid: 2},
+		{Cell: cells[1], Uid: 6},
+	}
+	numCells, numTablets := len(cells), len(aliases)
+
+	t.Run("List fails", func(t *testing.T) {
+		ts, factory := memorytopo.NewServerAndFactory(ctx, cells...)
+		t.Cleanup(ts.Close)
+		setupFunc(t, ctx, ts)
+		factory.AddOperationError(memorytopo.List, ".*", topo.NewError(topo.Timeout, topo.CellsPath))
+
+		// With no cells named, the cells come from the List: its failure
+		// is the call's, with no partial result, as a failed ListDir was.
+		_, err := ts.FindAllTabletAliasesInShard(ctx, keyspace, shard)
+		require.True(t, topo.IsErrType(err, topo.Timeout), "FindAllTabletAliasesInShard: %v", err)
+		_, err = ts.GetTabletsByShard(ctx, keyspace, shard)
+		require.True(t, topo.IsErrType(err, topo.Timeout), "GetTabletsByShard: %v", err)
+
+		// With the cells named, each cell's reads fail with the List's
+		// error, and the call returns what it could read: nothing.
+		got, err := ts.GetTabletList(ctx, aliases, nil)
+		require.True(t, topo.IsErrType(err, topo.PartialResult), "GetTabletList: %v", err)
+		assert.Empty(t, got)
+		gotAliases, err := ts.FindAllTabletAliasesInShardByCell(ctx, keyspace, shard, cells)
+		require.True(t, topo.IsErrType(err, topo.PartialResult), "FindAllTabletAliasesInShardByCell: %v", err)
+		assert.Empty(t, gotAliases, "no shard has a primary in setupFunc")
+	})
+
+	t.Run("List too large", func(t *testing.T) {
+		ts, factory := memorytopo.NewServerAndFactory(ctx, cells...)
+		t.Cleanup(ts.Close)
+		setupFunc(t, ctx, ts)
+		factory.AddOperationError(memorytopo.List, ".*", topo.NewError(topo.ResourceExhausted, topo.CellsPath))
+
+		factory.GetCallStats().ResetAll()
+		got, err := ts.GetTabletsByShard(ctx, keyspace, shard)
+		require.NoError(t, err)
+		assert.Len(t, got, numTablets)
+		counts := factory.GetCallStats().Counts()
+		assert.EqualValues(t, 1, counts["ListDir"], "ListDir of the cells: %v", counts)
+		// One CellInfo per cell, the shard record, each cell's replication
+		// graph and each tablet record.
+		assert.EqualValues(t, numCells+1+numCells+numTablets, counts["Get"], "Gets: %v", counts)
+	})
+
+	t.Run("alias in a cell with no record", func(t *testing.T) {
+		ts, _ := memorytopo.NewServerAndFactory(ctx, cells...)
+		t.Cleanup(ts.Close)
+		setupFunc(t, ctx, ts)
+		withGhost := append(slices.Clone(aliases), &topodatapb.TabletAlias{Cell: "zone3", Uid: 9})
+
+		got, err := ts.GetTabletList(ctx, withGhost, nil)
+		require.NoError(t, err, "a NoNode is skipped, not reported")
+		assert.Len(t, got, numTablets)
+		gotMap, err := ts.GetTabletMap(ctx, withGhost, nil)
+		require.NoError(t, err)
+		assert.Len(t, gotMap, numTablets)
+	})
 }
