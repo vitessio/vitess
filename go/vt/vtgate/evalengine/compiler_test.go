@@ -1884,3 +1884,40 @@ func TestCaseCoalesceResultType(t *testing.T) {
 		}
 	}
 }
+
+// TestCaseCoalesceVMMatchesInterpreter checks that the VM, which compiles a
+// CASE or COALESCE against its static type, gives the interpreter's result
+// when the value is wider than that type.
+func TestCaseCoalesceVMMatchesInterpreter(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	bv := map[string]*querypb.BindVariable{"dt": {Type: sqltypes.Datetime, Value: []byte("2026-01-01 12:00:00.123456")}}
+
+	exprs := []string{
+		"CASE WHEN 1 THEN UNIX_TIMESTAMP(:dt) ELSE 0 END + 1",
+		"CASE WHEN 1 THEN :dt ELSE NULL END + 0",
+	}
+	for _, e := range exprs {
+		t.Run(e, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(e)
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				Collation:         collations.CollationUtf8mb4ID,
+				Environment:       venv,
+				NoConstantFolding: true,
+			})
+			require.NoError(t, err)
+			env := evalengine.NewExpressionEnv(t.Context(), bv, evalengine.NewEmptyVCursor(venv, nil))
+
+			want, err := env.Evaluate(translated)
+			require.NoError(t, err)
+
+			untyped, ok := translated.(*evalengine.UntypedExpr)
+			require.True(t, ok)
+			compiled, err := untyped.Compile(env)
+			require.NoError(t, err)
+			got, err := env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			assert.Equal(t, want.String(), got.String())
+		})
+	}
+}
