@@ -540,7 +540,14 @@ func (asm *assembler) Cmp_ne_n() {
 // ct, leaving NULL as is.
 func (asm *assembler) Coerce(ct ctype, allowZeroDate bool) {
 	asm.emit(func(env *ExpressionEnv) int {
-		env.vm.stack[env.vm.sp-1], env.vm.err = coerceResult(env.vm.stack[env.vm.sp-1], ct, env.now, allowZeroDate)
+		e, err := coerceResult(env.vm.stack[env.vm.sp-1], ct, env.now, allowZeroDate)
+		// the code after this op was compiled for ct: a value that is wider
+		// (another numeric type, more temporal precision) is left to the
+		// interpreter
+		if err == nil && e != nil && (e.SQLType() != ct.Type || sqltypes.IsDateOrTime(ct.Type) && e.Size() > ct.Size) {
+			err = errDeoptimize
+		}
+		env.vm.stack[env.vm.sp-1], env.vm.err = e, err
 		return 1
 	}, "COERCE (SP-1) %s", ct.Type)
 }
