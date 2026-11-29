@@ -1825,3 +1825,59 @@ func TestCaseTemporalColumnPrecision(t *testing.T) {
 		})
 	}
 }
+
+// TestCaseCoalesceResultType checks that CASE and COALESCE keep what the
+// static type of the expression cannot describe: the precision of a temporal
+// bind variable, a value whose type has no collation, and a JSON column.
+func TestCaseCoalesceResultType(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	fields := []*querypb.Field{{Name: "j", Type: sqltypes.TypeJSON, ColumnLength: 4, Charset: collations.CollationBinaryID}}
+	row := []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`{"a": 1}`))}
+	bv := map[string]*querypb.BindVariable{"dt": {Type: sqltypes.Datetime, Value: []byte("2026-01-01 12:00:00.123456")}}
+
+	cases := []struct {
+		expr string
+		want string
+	}{
+		{"CASE WHEN 1 THEN SEC_TO_TIME(1) END", `TIME("00:00:01")`},
+		{"COALESCE(SEC_TO_TIME(1), NULL)", `TIME("00:00:01")`},
+		{"CASE WHEN 1 THEN :dt ELSE NULL END", `DATETIME("2026-01-01 12:00:00.123456")`},
+		{"COALESCE(:dt, NULL)", `DATETIME("2026-01-01 12:00:00.123456")`},
+		{"COALESCE(j, NULL)", `JSON("{\"a\": 1}")`},
+		{"CASE WHEN 1 THEN j ELSE NULL END", `JSON("{\"a\": 1}")`},
+	}
+	for _, tc := range cases {
+		for _, folding := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/folding=%v", tc.expr, folding), func(t *testing.T) {
+				expr, err := venv.Parser().ParseExpr(tc.expr)
+				require.NoError(t, err)
+
+				translated, err := evalengine.Translate(expr, &evalengine.Config{
+					Collation:         collations.CollationUtf8mb4ID,
+					Environment:       venv,
+					NoConstantFolding: !folding,
+					ResolveColumn:     evalengine.FieldResolver(fields).Column,
+				})
+				require.NoError(t, err)
+
+				env := evalengine.NewExpressionEnv(t.Context(), bv, evalengine.NewEmptyVCursor(venv, nil))
+				env.Row = row
+				env.Fields = fields
+
+				res, err := env.Evaluate(translated)
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, res.String())
+
+				untyped, ok := translated.(*evalengine.UntypedExpr)
+				if !ok {
+					return
+				}
+				compiled, err := untyped.Compile(env)
+				require.NoError(t, err)
+				res, err = env.EvaluateVM(compiled)
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, res.String())
+			})
+		}
+	}
+}
