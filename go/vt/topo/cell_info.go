@@ -22,6 +22,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 
 	"vitess.io/vitess/go/sets"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -206,29 +207,36 @@ func (ts *Server) listCellInfos(ctx context.Context, cells []string, strongRead 
 	return cis, nil
 }
 
-// getCellInfos reads the given cells' CellInfo records one by one.
+// getCellInfos reads the given cells' CellInfo records one by one,
+// concurrently, as the reads they stand in for were: the global
+// connection's read semaphore bounds the concurrency.
 func (ts *Server) getCellInfos(ctx context.Context, cells []string, strongRead bool) *cellInfos {
 	cis := &cellInfos{
 		infos: make(map[string]*topodatapb.CellInfo, len(cells)),
 		errs:  make(map[string]error),
 	}
-	for _, cell := range cells {
-		if _, done := cis.infos[cell]; done {
-			continue
-		}
-		if _, done := cis.errs[cell]; done {
-			continue
-		}
-		ci, err := ts.GetCellInfo(ctx, cell, strongRead)
-		switch {
-		case err == nil:
-			cis.infos[cell] = ci
-		case IsErrType(err, NoNode):
-			// The cell does not exist, or was deleted since it was listed.
-		default:
-			cis.errs[cell] = err
-		}
+	var (
+		mu sync.Mutex
+		wg sync.WaitGroup
+	)
+	for _, cell := range slices.Compact(slices.Sorted(slices.Values(cells))) {
+		wg.Add(1)
+		go func(cell string) {
+			defer wg.Done()
+			ci, err := ts.GetCellInfo(ctx, cell, strongRead)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				cis.infos[cell] = ci
+			case IsErrType(err, NoNode):
+				// The cell does not exist, or was deleted since it was listed.
+			default:
+				cis.errs[cell] = err
+			}
+		}(cell)
 	}
+	wg.Wait()
 	return cis
 }
 

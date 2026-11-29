@@ -44,6 +44,7 @@ package topo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -299,13 +300,21 @@ func (ts *Server) ConnForCell(ctx context.Context, cell string) (Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ts.connForCellInfo(cell, ci)
+	return ts.connForCellInfo(cell, ci, true /*replace*/)
 }
+
+// errCellConnReplaced is returned by connForCellInfo when the cell's cached
+// connection points elsewhere than the given CellInfo and replace is false.
+var errCellConnReplaced = errors.New("the cell's connection was replaced since its CellInfo was read")
 
 // connForCellInfo returns the connection to the topo server that ci
 // describes: the cached connection for the cell if it already points at
-// ci's address and root, or else a new connection that replaces it.
-func (ts *Server) connForCellInfo(cell string, ci *topodata.CellInfo) (Conn, error) {
+// ci's address and root, or a new connection if the cell has none yet. If
+// the cached connection points elsewhere, the cell was re-pointed, and the
+// new connection replaces it when replace is set, as for a CellInfo just
+// read; otherwise ci may be the older of the two, and the caller gets
+// errCellConnReplaced rather than a superseded connection reinstalled.
+func (ts *Server) connForCellInfo(cell string, ci *topodata.CellInfo, replace bool) (Conn, error) {
 	// Return a cached client if present.
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
@@ -313,6 +322,9 @@ func (ts *Server) connForCellInfo(cell string, ci *topodata.CellInfo) (Conn, err
 	if cached && ci.ServerAddress == cc.cellInfo.ServerAddress && ci.Root == cc.cellInfo.Root {
 		// Client exists in cache, for the same ServerAddress and Root as the cell has now.
 		return cc.conn, nil
+	}
+	if cached && !replace {
+		return nil, errCellConnReplaced
 	}
 
 	// Either we have no client for the cell yet, or the cell name was re-used with a different ServerAddress
@@ -366,7 +378,15 @@ func (ts *Server) connForCellInfos(cis *cellInfos) connForCellFunc {
 			return ts.globalCell, nil
 		}
 		if ci, ok := cis.infos[cell]; ok {
-			return ts.connForCellInfo(cell, ci)
+			conn, err := ts.connForCellInfo(cell, ci, false /*replace*/)
+			if errors.Is(err, errCellConnReplaced) {
+				// Another caller connected to the cell at another address
+				// or root since the records were read, so ci may be
+				// superseded. Read it again, as ConnForCell does, rather
+				// than reinstall it over the newer connection.
+				return ts.ConnForCell(ctx, cell)
+			}
+			return conn, err
 		}
 		if err, ok := cis.errs[cell]; ok {
 			return nil, err
