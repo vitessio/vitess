@@ -469,7 +469,7 @@ func (ast *astCompiler) translateCaseExpr(node *sqlparser.CaseExpr) (IR, error) 
 		})
 	}
 
-	result.typing = ast.caseTyping(untypedFrom)
+	result.typing = ast.branchTyping(untypedFrom)
 	return &result, nil
 }
 

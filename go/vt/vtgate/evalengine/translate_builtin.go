@@ -62,16 +62,16 @@ func (ast *astCompiler) translateFuncExpr(fn *sqlparser.FuncExpr) (IR, error) {
 	case "isnull":
 		return builtinIsNullRewrite(args)
 	case "ifnull":
-		return builtinIfNullRewrite(args, ast.caseTyping(untypedFrom))
+		return builtinIfNullRewrite(args, ast.branchTyping(untypedFrom))
 	case "nullif":
-		return builtinNullIfRewrite(args, ast.caseTyping(untypedFrom))
+		return builtinNullIfRewrite(args, ast.branchTyping(untypedFrom))
 	case "if":
-		return builtinIfRewrite(args, ast.caseTyping(untypedFrom))
+		return builtinIfRewrite(args, ast.branchTyping(untypedFrom))
 	case "coalesce":
 		if len(args) == 0 {
 			return nil, argError(method)
 		}
-		return &builtinCoalesce{CallExpr: call}, nil
+		return &builtinCoalesce{CallExpr: call, typing: ast.branchTyping(untypedFrom)}, nil
 	case "greatest":
 		if len(args) == 0 {
 			return nil, argError(method)
@@ -1165,7 +1165,7 @@ func builtinIsNullRewrite(args []IR) (IR, error) {
 	}, nil
 }
 
-func builtinIfNullRewrite(args []IR, typing *caseTyping) (IR, error) {
+func builtinIfNullRewrite(args []IR, typing *branchTyping) (IR, error) {
 	if len(args) != 2 {
 		return nil, argError("IFNULL")
 	}
@@ -1185,7 +1185,7 @@ func builtinIfNullRewrite(args []IR, typing *caseTyping) (IR, error) {
 	}, nil
 }
 
-func builtinNullIfRewrite(args []IR, typing *caseTyping) (IR, error) {
+func builtinNullIfRewrite(args []IR, typing *branchTyping) (IR, error) {
 	if len(args) != 2 {
 		return nil, argError("NULLIF")
 	}
@@ -1203,7 +1203,7 @@ func builtinNullIfRewrite(args []IR, typing *caseTyping) (IR, error) {
 	}, nil
 }
 
-func builtinIfRewrite(args []IR, typing *caseTyping) (IR, error) {
+func builtinIfRewrite(args []IR, typing *branchTyping) (IR, error) {
 	if len(args) != 3 {
 		return nil, argError("IF")
 	}

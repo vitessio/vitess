@@ -76,12 +76,18 @@ func (c *Column) typeof(env *ExpressionEnv) (ctype, error) {
 			f = flagNullable
 		}
 
+		size, scale := int32(field.ColumnLength), int32(field.Decimals)
+		if sqltypes.IsDateOrTime(field.Type) {
+			// a temporal type's size is its fractional second precision,
+			// which a field reports in Decimals
+			size, scale = scale, 0
+		}
 		return ctype{
 			Type:  field.Type,
 			Col:   typedCoercionCollation(field.Type, collations.ID(field.Charset)),
 			Flag:  f,
-			Size:  int32(field.ColumnLength),
-			Scale: int32(field.Decimals),
+			Size:  size,
+			Scale: scale,
 		}, nil
 	}
 	if c.Offset < len(env.Row) {
