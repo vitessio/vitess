@@ -232,7 +232,7 @@ func (ts *Server) UpdateShardReplicationFields(ctx context.Context, cell, keyspa
 
 // GetShardReplication returns the ShardReplicationInfo object.
 func (ts *Server) GetShardReplication(ctx context.Context, cell, keyspace, shard string) (*ShardReplicationInfo, error) {
-	return ts.getShardReplication(ctx, cell, keyspace, shard, ts.ConnForCell)
+	return ts.getShardReplication(ctx, cell, keyspace, shard, ts.readerForCell)
 }
 
 // getShardReplication reads a ShardReplication through the connection that

@@ -358,9 +358,21 @@ func (ts *Server) connForCellInfo(cell string, ci *topodata.CellInfo, replace bo
 	}
 }
 
-// connForCellFunc returns the connection to use for a cell. ConnForCell is
-// one; connForCellInfos returns one that reads no CellInfo.
-type connForCellFunc func(ctx context.Context, cell string) (Conn, error)
+// cellReader is the part of a cell's connection that a read that spans
+// cells uses. A connection chosen from a CellInfo read earlier in the same
+// call can read, but not write or lock: the type enforces it.
+type cellReader interface {
+	Get(ctx context.Context, filePath string) ([]byte, Version, error)
+}
+
+// connForCellFunc returns the connection to read a cell with. readerForCell
+// is ConnForCell; connForCellInfos returns one that reads no CellInfo.
+type connForCellFunc func(ctx context.Context, cell string) (cellReader, error)
+
+// readerForCell is ConnForCell as a connForCellFunc.
+func (ts *Server) readerForCell(ctx context.Context, cell string) (cellReader, error) {
+	return ts.ConnForCell(ctx, cell)
+}
 
 // connForCellInfos returns a connForCellFunc that connects to cells from
 // one read of their CellInfo records rather than reading each cell's
@@ -370,7 +382,7 @@ type connForCellFunc func(ctx context.Context, cell string) (Conn, error)
 // it reads. A cell whose record was not read gets the error of that read,
 // and a cell with no record a NoNode error, as ConnForCell would return.
 func (ts *Server) connForCellInfos(cis *cellInfos) connForCellFunc {
-	return func(ctx context.Context, cell string) (Conn, error) {
+	return func(ctx context.Context, cell string) (cellReader, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}

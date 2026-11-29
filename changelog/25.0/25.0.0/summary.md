@@ -900,7 +900,7 @@ See [#20248](https://github.com/vitessio/vitess/issues/20248) for details.
 
 `topo.Server.ConnForCell` reads a cell's `CellInfo` from the global topo server on every call, to notice the cell being pointed at another topo server. The reads that span a shard's cells repeated that read for every record: `FindAllTabletAliasesInShard` read it once per cell for the replication graph, and `GetTabletsByShard`, `GetTabletMapForShard`, `GetTabletList` and `GetTabletMap` once more per tablet record, milliseconds apart. They now read each cell's `CellInfo` once per call and connect to the cells from that read: in one `List` of the cells path on topo servers that support it (etcd, Consul), and once per cell on ZooKeeper. `GetTablet` and the other single-record reads are unchanged.
 
-The tablet throttler's inventory refresh, which runs every 10 seconds on every primary while the throttler is enabled, now reads the shard's tablets with one `GetTabletsByShard`. Its global topo reads per refresh go from `1 + 2 × (cells + tablets)` to 2, whatever the number of cells and tablets: a shard of 4 cells and 4 tablets goes from 18 to 2.
+The tablet throttler's inventory refresh, which runs every 10 seconds on every primary while the throttler is enabled, now reads the shard's tablets with one `GetTabletsByShard`. Its global topo reads per refresh go from `2 + cells + tablets` to 2, whatever the number of cells and tablets: a shard of 4 cells and 4 tablets goes from 10 to 2.
 
 #### <a id="vttablet-ddl-commit-wait-timings"/>New `DDLCommitWait` type in the `Waits` timings</a>
 

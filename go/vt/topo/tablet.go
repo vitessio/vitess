@@ -173,7 +173,7 @@ func NewTabletInfo(tablet *topodatapb.Tablet, version Version) *TabletInfo {
 // GetTablet is a high level function to read tablet data.
 // It generates trace spans.
 func (ts *Server) GetTablet(ctx context.Context, alias *topodatapb.TabletAlias) (*TabletInfo, error) {
-	return ts.getTablet(ctx, alias, ts.ConnForCell)
+	return ts.getTablet(ctx, alias, ts.readerForCell)
 }
 
 // getTablet reads a tablet record through the connection that connForCell
