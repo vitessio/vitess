@@ -351,12 +351,13 @@ func (ts *Server) connForCellInfo(cell string, ci *topodata.CellInfo) (Conn, err
 type connForCellFunc func(ctx context.Context, cell string) (Conn, error)
 
 // connForCellInfos returns a connForCellFunc that connects to cells from
-// the given CellInfo records rather than reading each cell's CellInfo from
-// the global topo server. A read that spans cells, such as the tablets of a
-// shard, reads the CellInfo records once with GetCellInfos and connects to
-// every cell from them, as ConnForCell would from the records it reads.
-// A cell with no record gets a NoNode error, as ConnForCell would return.
-func (ts *Server) connForCellInfos(cellInfos map[string]*topodata.CellInfo) connForCellFunc {
+// one read of their CellInfo records rather than reading each cell's
+// CellInfo from the global topo server. A read that spans cells, such as
+// the tablets of a shard, reads the records once with readCellInfos and
+// connects to every cell from them, as ConnForCell would from the records
+// it reads. A cell whose record was not read gets the error of that read,
+// and a cell with no record a NoNode error, as ConnForCell would return.
+func (ts *Server) connForCellInfos(cis *cellInfos) connForCellFunc {
 	return func(ctx context.Context, cell string) (Conn, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -364,22 +365,17 @@ func (ts *Server) connForCellInfos(cellInfos map[string]*topodata.CellInfo) conn
 		if cell == GlobalCell {
 			return ts.globalCell, nil
 		}
-		ci, ok := cellInfos[cell]
-		if !ok {
-			return nil, NewError(NoNode, pathForCellInfo(cell))
+		if ci, ok := cis.infos[cell]; ok {
+			return ts.connForCellInfo(cell, ci)
 		}
-		return ts.connForCellInfo(cell, ci)
+		if err, ok := cis.errs[cell]; ok {
+			return nil, err
+		}
+		if cis.err != nil {
+			return nil, cis.err
+		}
+		return nil, NewError(NoNode, pathForCellInfo(cell))
 	}
-}
-
-// connForCells reads the CellInfo of each of the given cells once and
-// returns a connForCellFunc that connects to them from that read.
-func (ts *Server) connForCells(ctx context.Context, cells []string) (connForCellFunc, error) {
-	cellInfos, err := ts.cellInfosForCells(ctx, cells, false /*strongRead*/)
-	if err != nil {
-		return nil, err
-	}
-	return ts.connForCellInfos(cellInfos), nil
 }
 
 // GetAliasByCell returns the alias group this `cell` belongs to, if there's none, it returns the `cell` as alias.

@@ -18,6 +18,7 @@ package topo_test
 
 import (
 	"context"
+	"path"
 	"testing"
 	"time"
 
@@ -181,7 +182,20 @@ func TestShardReadsReadEachCellInfoOnce(t *testing.T) {
 			withoutList: counts{list: 1, get: numCells + numTablets},
 		},
 		{
-			// One cell's CellInfo is read with a Get, as ConnForCell does.
+			// One cell's CellInfo is read with a Get, as ConnForCell does,
+			// whether or not the topo server supports List.
+			name: "GetTabletsByShardCell in one cell",
+			read: func(t *testing.T) {
+				got, err := ts.GetTabletsByShardCell(ctx, keyspace, shard, cells[:1])
+				require.NoError(t, err)
+				assert.Len(t, got, 1)
+			},
+			// The cell's CellInfo, the shard record, the cell's replication
+			// graph and its tablet record.
+			withList:    counts{get: 1 + 1 + 1 + 1},
+			withoutList: counts{get: 1 + 1 + 1 + 1},
+		},
+		{
 			name: "GetTabletList in one cell",
 			read: func(t *testing.T) {
 				got, err := ts.GetTabletList(ctx, oneCellAliases, nil)
@@ -223,4 +237,56 @@ func TestShardReadsReadEachCellInfoOnce(t *testing.T) {
 			check(t, tt.read, tt.withoutList)
 		})
 	}
+}
+
+// TestShardReadsKeepPartialResultsOnBadCellInfo checks that a cell whose
+// CellInfo cannot be read or decoded fails the reads that span cells for
+// that cell only, as it did when they read the CellInfo cell by cell: the
+// other cells' records come back with a PartialResult error, a read that
+// names other cells does not read the bad record at all, and GetCellInfos
+// reports the error.
+func TestShardReadsKeepPartialResultsOnBadCellInfo(t *testing.T) {
+	ctx := t.Context()
+	ts, factory := memorytopo.NewServerAndFactory(ctx, cells...)
+	t.Cleanup(ts.Close)
+	setupFunc(t, ctx, ts)
+	keyspace, shard := kss[0], shards[1]
+	aliases := []*topodatapb.TabletAlias{
+		{Cell: cells[0], Uid: 2},
+		{Cell: cells[1], Uid: 6},
+	}
+
+	// Corrupt zone2's CellInfo in the global topo.
+	globalConn, err := ts.ConnForCell(ctx, topo.GlobalCell)
+	require.NoError(t, err)
+	_, err = globalConn.Update(ctx, path.Join(topo.CellsPath, cells[1], topo.CellInfoFile), []byte{0xff, 0xff, 0xff}, nil)
+	require.NoError(t, err)
+
+	check := func(t *testing.T) {
+		got, err := ts.GetTabletsByShard(ctx, keyspace, shard)
+		require.True(t, topo.IsErrType(err, topo.PartialResult), "GetTabletsByShard: %v", err)
+		require.Len(t, got, 1)
+		assert.Equal(t, cells[0], got[0].Alias.Cell)
+
+		gotMap, err := ts.GetTabletMapForShard(ctx, keyspace, shard)
+		require.True(t, topo.IsErrType(err, topo.PartialResult), "GetTabletMapForShard: %v", err)
+		assert.Len(t, gotMap, 1)
+
+		got, err = ts.GetTabletList(ctx, aliases, nil)
+		require.True(t, topo.IsErrType(err, topo.PartialResult), "GetTabletList: %v", err)
+		assert.Len(t, got, 1)
+
+		// Only zone1 is asked for, so zone2's record is not decoded.
+		got, err = ts.GetTabletsByShardCell(ctx, keyspace, shard, cells[:1])
+		require.NoError(t, err)
+		assert.Len(t, got, 1)
+
+		_, err = ts.GetCellInfos(ctx, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), cells[1])
+	}
+	t.Run("with List", check)
+
+	factory.AddOperationError(memorytopo.List, ".*", topo.NewError(topo.NoImplementation, "List not supported"))
+	t.Run("without List", check)
 }

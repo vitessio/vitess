@@ -496,11 +496,12 @@ func DeleteTabletReplicationData(ctx context.Context, ts *Server, tablet *topoda
 // incomplete, meaning some tablets couldn't be read.
 // The map is indexed by topoproto.TabletAliasString(tablet alias).
 func (ts *Server) GetTabletMap(ctx context.Context, tabletAliases []*topodatapb.TabletAlias, opt *GetTabletsByCellOptions) (map[string]*TabletInfo, error) {
-	connForCell, err := ts.connForCells(ctx, cellsOfTablets(tabletAliases))
-	if err != nil {
-		return nil, err
+	if len(tabletAliases) == 0 {
+		return map[string]*TabletInfo{}, nil
 	}
-	return ts.getTabletMap(ctx, tabletAliases, opt, connForCell)
+	// Read the CellInfo of each of the tablets' cells once.
+	cis := ts.readCellInfos(ctx, cellsOfTablets(tabletAliases), false /*strongRead*/)
+	return ts.getTabletMap(ctx, tabletAliases, opt, ts.connForCellInfos(cis))
 }
 
 // getTabletMap is GetTabletMap reading the tablets through the connections
@@ -556,11 +557,12 @@ func (ts *Server) getTabletMap(ctx context.Context, tabletAliases []*topodatapb.
 // If error is ErrPartialResult, the results in the list are
 // incomplete, meaning some tablets couldn't be read.
 func (ts *Server) GetTabletList(ctx context.Context, tabletAliases []*topodatapb.TabletAlias, opt *GetTabletsByCellOptions) ([]*TabletInfo, error) {
-	connForCell, err := ts.connForCells(ctx, cellsOfTablets(tabletAliases))
-	if err != nil {
-		return nil, err
+	if len(tabletAliases) == 0 {
+		return []*TabletInfo{}, nil
 	}
-	return ts.getTabletList(ctx, tabletAliases, opt, connForCell)
+	// Read the CellInfo of each of the tablets' cells once.
+	cis := ts.readCellInfos(ctx, cellsOfTablets(tabletAliases), false /*strongRead*/)
+	return ts.getTabletList(ctx, tabletAliases, opt, ts.connForCellInfos(cis))
 }
 
 // cellsOfTablets returns the distinct cells of the aliases, in order of
