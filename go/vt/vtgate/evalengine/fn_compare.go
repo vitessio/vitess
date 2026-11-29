@@ -31,6 +31,9 @@ import (
 type (
 	builtinCoalesce struct {
 		CallExpr
+		// typing types the result when the expression is interpreted; nil
+		// if the expression was not built by translation.
+		typing *branchTyping
 	}
 
 	multiComparisonFunc func(env *ExpressionEnv, args []eval, cmp, prec int) (eval, error)
@@ -48,12 +51,29 @@ var (
 )
 
 func (b *builtinCoalesce) eval(env *ExpressionEnv) (eval, error) {
-	// Like MySQL, stop at the first non-NULL argument without evaluating the rest.
+	// Like MySQL, stop at the first non-NULL argument without evaluating the
+	// rest. The result has the type of all the arguments, as in the compiled
+	// program, so the type comes from the compiler.
+	var ct ctype
+	typed := false
+	if b.typing != nil {
+		var err error
+		ct, err = b.typing.typeof(env, b)
+		typed = err == nil
+	}
 	for _, arg := range b.Arguments {
 		e, err := arg.eval(env)
-		if err != nil || e != nil {
-			return e, err
+		if err != nil || e == nil {
+			if err != nil {
+				return nil, err
+			}
+			continue
 		}
+		if !typed {
+			return e, nil
+		}
+		ct = widenType(ct, e)
+		return evalCoerce(e, ct.Type, ct.Size, ct.Scale, ct.Col.Collation, env.now, env.sqlmode.AllowZeroDate())
 	}
 	return nil, nil
 }
@@ -78,6 +98,7 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 		if err != nil {
 			return ctype{}, err
 		}
+		tt = c.constantBranchType(arg, tt)
 		if !tt.nullable() {
 			f = 0
 		}
@@ -95,7 +116,10 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 	}
 	c.asm.jumpDestination(done...)
 
-	return ctype{Type: ta.result(), Flag: f, Col: ca.result()}, nil
+	// the result has the type of all the arguments, whichever one it is
+	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result(), Size: ta.size, Scale: ta.scale}
+	c.asm.Coerce(ct.Type, ct.Size, ct.Scale, ct.Col, c.sqlmode.AllowZeroDate())
+	return ct, nil
 }
 
 func (call *builtinMultiComparison) getMultiComparisonFunc(args []eval) multiComparisonFunc {

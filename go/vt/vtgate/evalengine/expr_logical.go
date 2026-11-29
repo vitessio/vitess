@@ -72,7 +72,7 @@ type (
 		Else  IR
 		// typing types the expression when it is interpreted; nil if the
 		// expression was not built by translation.
-		typing *caseTyping
+		typing *branchTyping
 	}
 )
 
@@ -621,24 +621,45 @@ func (c *CaseExpr) eval(env *ExpressionEnv) (eval, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The compiler types some expressions optimistically and widens them
+	// when they run (e.g. -:x for x = -9223372036854775808 is a DECIMAL),
+	// so the value can be wider than the static type.
+	ct = widenType(ct, e)
 	return evalCoerce(e, ct.Type, ct.Size, ct.Scale, ct.Col.Collation, env.now, env.sqlmode.AllowZeroDate())
+}
+
+// widenType aggregates a numeric ct with the type of the numeric value e, so
+// that a value that is wider than its static type (a larger number or more
+// fractional digits) is not narrowed to it. Other types are kept: the static
+// type of a string or temporal result already decides its collation and
+// precision.
+func widenType(ct ctype, e eval) ctype {
+	if e == nil || !sqltypes.IsNumber(ct.Type) || !sqltypes.IsNumber(e.SQLType()) {
+		return ct
+	}
+	var ta typeAggregation
+	ta.add(ct.Type, ct.Flag, ct.Size, ct.Scale)
+	ta.addEval(e)
+	ct.Type, ct.Size, ct.Scale = ta.result(), ta.size, ta.scale
+	return ct
 }
 
 // typeof returns the type that the compiler gives the CASE expression, typing
 // the columns and bind variables that were not typed at translation from env.
 func (c *CaseExpr) typeof(env *ExpressionEnv) (ctype, error) {
 	if c.typing == nil {
-		return ctype{}, errCaseUntyped
+		return ctype{}, errUntypedBranches
 	}
 	return c.typing.typeof(env, c)
 }
 
-var errCaseUntyped = errors.New("CASE expression without typing information")
+var errUntypedBranches = errors.New("expression without typing information")
 
-// caseTyping caches the type of an interpreted CASE expression for each set
-// of types of its untyped columns and bind variables, like UntypedExpr does
-// for compiled programs.
-type caseTyping struct {
+// branchTyping caches the type of an interpreted CASE or COALESCE expression,
+// which evaluates only some of its arguments, for each set of types of its
+// untyped columns and bind variables, like UntypedExpr does for compiled
+// programs.
+type branchTyping struct {
 	env       *vtenv.Environment
 	collation collations.ID
 	untyped   []typedIR
@@ -653,15 +674,15 @@ type caseType struct {
 	err     error
 }
 
-func (ast *astCompiler) caseTyping(untypedFrom int) *caseTyping {
-	return &caseTyping{
+func (ast *astCompiler) branchTyping(untypedFrom int) *branchTyping {
+	return &branchTyping{
 		env:       ast.cfg.Environment,
 		collation: ast.cfg.Collation,
 		untyped:   slices.Clone(ast.untyped[untypedFrom:]),
 	}
 }
 
-func (t *caseTyping) typeof(env *ExpressionEnv, c *CaseExpr) (ctype, error) {
+func (t *branchTyping) typeof(env *ExpressionEnv, expr IR) (ctype, error) {
 	var dynamic []ctype
 	if len(t.untyped) > 0 {
 		dynamic = make([]ctype, len(t.untyped))
@@ -688,7 +709,7 @@ func (t *caseTyping) typeof(env *ExpressionEnv, c *CaseExpr) (ctype, error) {
 		sqlmode:   env.sqlmode,
 		typeEnv:   env,
 	}
-	ct, err := c.compile(&comp)
+	ct, err := expr.compile(&comp)
 	t.types = append(t.types, caseType{dynamic: dynamic, ct: ct, err: err})
 	return ct, err
 }
@@ -837,21 +858,20 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 	return ct, nil
 }
 
-// constantBranchType types a constant branch by its value, as constant folding
-// would. The compiler types some constants optimistically and corrects them
-// at run time (e.g. -9223372036854775809 is compiled as a BIGINT negation that
-// deoptimizes into a DECIMAL), which never happens for a branch that is not
-// taken. A branch that fails to evaluate keeps its compiled type.
+// constantBranchType widens the type of a constant branch with its value. The
+// compiler types some constants optimistically and widens them at run time
+// (e.g. -9223372036854775809 is compiled as a BIGINT negation that deoptimizes
+// into a DECIMAL), which never happens for a branch that is not taken. A branch
+// that fails to evaluate keeps its compiled type.
 func (c *compiler) constantBranchType(expr IR, ct ctype) ctype {
 	if !expr.constant() {
 		return ct
 	}
 	v, err := expr.eval(EmptyExpressionEnv(c.env))
-	if err != nil || v == nil || v.SQLType() == ct.Type {
+	if err != nil {
 		return ct
 	}
-	ct.Type, ct.Size, ct.Scale = v.SQLType(), v.Size(), v.Scale()
-	return ct
+	return widenType(ct, v)
 }
 
 // simplifyBranch folds a branch that is only evaluated when it is chosen. A

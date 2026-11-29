@@ -1691,6 +1691,17 @@ func TestCompilerShortCircuit(t *testing.T) {
 		{expression: "CASE WHEN :v = 0 THEN 0 ELSE 9223372036854775807 + 1 END", err: overflow},
 		{expression: "CASE WHEN :v = 1 THEN 0 ELSE -9223372036854775809 END", result: "DECIMAL(0)"},
 		{expression: "COALESCE(:v, 9223372036854775807 + 1)", result: "INT64(1)"},
+		// a nested COALESCE is typed by all of its arguments
+		{expression: "CASE WHEN :v = 1 THEN COALESCE(1, 1.5) ELSE 0 END", result: "DECIMAL(1)"},
+		// a constant child that fails to fold is kept, not replaced with nil
+		{expression: "IF(:v = 1, 0, :v + (9223372036854775807 + 1))", result: "INT64(0)"},
+		// COALESCE leaves its coerced type for the enclosing expression
+		{expression: "COALESCE(:v, 18446744073709551615 + :v) + 1", result: "DECIMAL(2)"},
+		// constant arguments are typed by their value
+		{expression: "COALESCE(NULL, -9223372036854775809, :v)", result: "DECIMAL(-9223372036854775809)"},
+		{expression: "COALESCE(:v, -9223372036854775809)", result: "DECIMAL(1)"},
+		// and by the evaluated value when it is wider than the static type
+		{expression: "COALESCE(NULL, -(:v - 9223372036854775807 - 2))", result: "DECIMAL(9223372036854775808)"},
 	}
 
 	venv := vtenv.NewTestEnv()
@@ -1729,5 +1740,46 @@ func TestCompilerShortCircuit(t *testing.T) {
 				check(env.EvaluateVM(compiled))
 			})
 		}
+	}
+}
+
+// TestCaseTemporalColumnPrecision checks that an untyped temporal column in a
+// CASE keeps its fractional seconds: the precision of the column is its
+// Decimals, not its ColumnLength.
+func TestCaseTemporalColumnPrecision(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	fields := []*querypb.Field{{Name: "col", Type: sqltypes.Datetime, ColumnLength: 26, Decimals: 6, Charset: collations.CollationBinaryID}}
+	row := []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Datetime, []byte("2026-01-01 12:00:00.123456"))}
+
+	for _, folding := range []bool{false, true} {
+		t.Run(fmt.Sprintf("folding=%v", folding), func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr("CASE WHEN 1 THEN col ELSE NULL END")
+			require.NoError(t, err)
+
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				Collation:         collations.CollationUtf8mb4ID,
+				Environment:       venv,
+				NoConstantFolding: !folding,
+				ResolveColumn:     evalengine.FieldResolver(fields).Column,
+			})
+			require.NoError(t, err)
+			untyped, ok := translated.(*evalengine.UntypedExpr)
+			require.True(t, ok)
+
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, nil))
+			env.Row = row
+			env.Fields = fields
+
+			const want = `DATETIME("2026-01-01 12:00:00.123456")`
+			res, err := env.EvaluateAST(untyped)
+			require.NoError(t, err)
+			assert.Equal(t, want, res.String())
+
+			compiled, err := untyped.Compile(env)
+			require.NoError(t, err)
+			res, err = env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			assert.Equal(t, want, res.String())
+		})
 	}
 }
