@@ -29,11 +29,12 @@ import (
 	"vitess.io/vitess/go/vt/vtgate/evalengine"
 )
 
-// TestRegexpNullArgumentWithBadPattern checks that MySQL compiles the pattern
-// of a regexp function before it looks at the subject and the other arguments:
-// a pattern that does not compile is an error even when one of them is NULL.
-// A NULL pattern or match type is still NULL. The expected results come from
-// MySQL 8.4.
+// TestRegexpNullArgumentWithBadPattern checks that MySQL checks the arguments
+// of a regexp function before it looks for NULL: the return option of
+// REGEXP_INSTR first, then the match type and then the pattern, so a bad one is
+// an error even when another argument, or the pattern, is NULL. A NULL match
+// type is still NULL, and so is a NULL pattern with a valid match type. The
+// expected results come from MySQL 8.4.
 func TestRegexpNullArgumentWithBadPattern(t *testing.T) {
 	// MySQL 8.4 fails with ER_REGEXP_MISSING_CLOSE_BRACKET (3696),
 	// ER_REGEXP_ILLEGAL_ARGUMENT (3685) and, for a bad match type,
@@ -77,6 +78,33 @@ func TestRegexpNullArgumentWithBadPattern(t *testing.T) {
 		{expr: `REGEXP_SUBSTR(:s, 'a', 1, 1, 'x')`, s: null, err: errWrong},
 		{expr: `REGEXP_REPLACE(:s, 'DOG', 'bar', 1, 1, 0)`, s: null, err: errWrong},
 
+		// A bad match type is reported for a NULL pattern too.
+		{expr: `REGEXP_LIKE(:s, :p, 'x')`, s: sqltypes.StringBindVariable("a"), p: null, err: errWrong},
+		{expr: `REGEXP_LIKE(:s, :p, 'x')`, s: null, p: null, err: errWrong},
+		{expr: `REGEXP_LIKE('a', :p, :r)`, s: null, p: null, r: sqltypes.StringBindVariable("x"), err: errWrong},
+		{expr: `REGEXP_INSTR('a', :p, 1, 1, 0, 'x')`, s: null, p: null, err: errWrong},
+		{expr: `REGEXP_SUBSTR('a', :p, 1, 1, 'x')`, s: null, p: null, err: errWrong},
+		{expr: `REGEXP_REPLACE('a', :p, 'b', 1, 0, 'x')`, s: null, p: null, err: errWrong},
+		{expr: `REGEXP_LIKE('a', :p, 'x')`, s: null, p: sqltypes.StringBindVariable("["), err: errWrong},
+
+		// The return option of REGEXP_INSTR is checked before everything else:
+		// a NULL argument, the match type, the pattern, the position and an
+		// empty subject.
+		{expr: `REGEXP_INSTR(:s, 'a', 1, 1, 5)`, s: null, err: errWrong},
+		{expr: `REGEXP_INSTR('a', :p, 1, 1, 5)`, s: null, p: null, err: errWrong},
+		{expr: `REGEXP_INSTR('a', 'a', 1, :s, 5)`, s: null, err: errWrong},
+		{expr: `REGEXP_INSTR(:s, 'a', 1, 1, :r)`, s: null, r: sqltypes.Int64BindVariable(5), err: errWrong},
+		{expr: `REGEXP_INSTR('a', 'a', 1, 1, :r, NULL)`, s: null, r: sqltypes.Int64BindVariable(5), err: errWrong},
+		{expr: `REGEXP_INSTR('a', 'a', 1, 1, :r, :s)`, s: null, r: sqltypes.Int64BindVariable(5), err: errWrong},
+		{expr: `REGEXP_INSTR(:s, '[', 1, 1, 5, 'i')`, s: null, err: errWrong},
+		{expr: `REGEXP_INSTR('a', :p, 1, 1, 5)`, s: null, p: sqltypes.StringBindVariable("["), err: errWrong},
+		{expr: `REGEXP_INSTR('a', '[', 1, 1, :r)`, s: null, r: sqltypes.Int64BindVariable(5), err: errWrong},
+		{expr: `REGEXP_INSTR(:s, 'a', 1, 1, :r, 'x')`, s: sqltypes.StringBindVariable("a"), r: sqltypes.Int64BindVariable(5), err: errWrong},
+		{expr: `REGEXP_INSTR(:s, 'a', 0, 1, :r)`, s: sqltypes.StringBindVariable("abc"), r: sqltypes.Int64BindVariable(5), err: errWrong},
+		{expr: `REGEXP_INSTR(:s, 'a', 1, 1, :r)`, s: sqltypes.StringBindVariable(""), r: sqltypes.Int64BindVariable(5), err: errWrong},
+		{expr: `REGEXP_INSTR('a', '[', 1, 1, :r)`, s: null, r: null, err: errBracket},
+		{expr: `REGEXP_INSTR(:s, 'a', 1, 1, :r, 'i')`, s: sqltypes.StringBindVariable("a"), r: sqltypes.Int64BindVariable(1), result: `INT64(2)`},
+
 		// A pattern that compiles, or a NULL pattern or match type, gives NULL.
 		{expr: `:s REGEXP :p`, s: null, p: sqltypes.StringBindVariable("a"), result: `NULL`},
 		{expr: `:s REGEXP 'a'`, s: null, result: `NULL`},
@@ -86,6 +114,8 @@ func TestRegexpNullArgumentWithBadPattern(t *testing.T) {
 		{expr: `REGEXP_LIKE(:s, :p)`, s: null, p: null, result: `NULL`},
 		{expr: `REGEXP_LIKE(:s, :p, 'i')`, s: null, p: null, result: `NULL`},
 		{expr: `REGEXP_LIKE(:s, :p, :r)`, s: null, p: null, r: sqltypes.StringBindVariable("i"), result: `NULL`},
+		{expr: `REGEXP_LIKE('a', :p, 'i')`, s: null, p: null, result: `NULL`},
+		{expr: `REGEXP_INSTR('a', :p, 1, 1, 1, :s)`, s: null, p: sqltypes.StringBindVariable("["), result: `NULL`},
 		{expr: `REGEXP_INSTR(:s, :p, NULL)`, s: null, p: null, result: `NULL`},
 		{expr: `REGEXP_INSTR(:s, :p, :r)`, s: null, p: null, r: null, result: `NULL`},
 		{expr: `REGEXP_SUBSTR(:s, :p, 1, NULL, 'i')`, s: null, p: null, result: `NULL`},

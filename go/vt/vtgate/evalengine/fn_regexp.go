@@ -262,15 +262,15 @@ func resultCollation(in collations.TypedCollation) collations.TypedCollation {
 }
 
 // compileRegexpNullCheck emits the NULL check of the arguments of a regexp
-// function other than the pattern and the match type (argument mt). They are
-// checked only after all the arguments have been evaluated, so that the pattern
-// can be compiled first like MySQL does; see Fn_REGEXP_NULLCHECK. p is the
-// pattern compiled ahead of time, if any.
-func compileRegexpNullCheck(c *compiler, args []ctype, p *icuregex.Pattern, merged collations.TypedCollation, flags icuregex.RegexpFlag, mt int, f string) *jump {
-	for i, arg := range args {
-		if i != 1 && i != mt && arg.nullable() {
+// function. They are checked only after all the arguments have been evaluated,
+// so that the return option (argument ret, or -1), the match type (argument mt)
+// and the pattern can be checked first like MySQL does; see
+// Fn_REGEXP_NULLCHECK. p is the pattern compiled ahead of time, if any.
+func compileRegexpNullCheck(c *compiler, args []ctype, p *icuregex.Pattern, merged collations.TypedCollation, flags icuregex.RegexpFlag, mt, ret int, f string) *jump {
+	for _, arg := range args {
+		if arg.nullable() {
 			j := c.asm.jumpFrom()
-			c.asm.Fn_REGEXP_NULLCHECK(j, p == nil, merged.Collation, flags, mt, len(args)-1, f)
+			c.asm.Fn_REGEXP_NULLCHECK(j, p == nil, merged.Collation, flags, mt, ret, len(args)-1, f)
 			return j
 		}
 	}
@@ -278,10 +278,18 @@ func compileRegexpNullCheck(c *compiler, args []ctype, p *icuregex.Pattern, merg
 }
 
 // regexpNullArg returns the result of a regexp function when an argument
-// other than the pattern and the match type is NULL: NULL, unless the pattern
-// does not compile, because MySQL compiles the pattern before it looks at
-// those arguments. input is nil when the subject itself is NULL.
+// other than the match type is NULL: NULL, unless the match type is invalid or
+// the pattern does not compile, because MySQL checks both before it looks at
+// the other arguments. input is nil when the subject itself is NULL, and pat
+// when the pattern is.
 func regexpNullArg(env *collations.Environment, input, pat, mt eval, f string) (eval, error) {
+	if pat == nil {
+		if mt != nil {
+			_, err := regexpFlags(mt, 0, f)
+			return nil, err
+		}
+		return nil, nil
+	}
 	if input == nil {
 		input = pat
 	}
@@ -311,13 +319,13 @@ func (r *builtinRegexpLike) eval(env *ExpressionEnv) (eval, error) {
 	}
 
 	pat, err := r.Arguments[1].eval(env)
-	if err != nil || pat == nil {
+	if err != nil {
 		return nil, err
 	}
 
 	var typedCol collations.TypedCollation
 	var flags icuregex.RegexpFlag
-	if input != nil {
+	if input != nil && pat != nil {
 		input, pat, typedCol, flags, err = evalRegexpCollation(env.collationEnv, input, pat, "regexp_like")
 		if err != nil {
 			return nil, err
@@ -332,7 +340,7 @@ func (r *builtinRegexpLike) eval(env *ExpressionEnv) (eval, error) {
 		}
 	}
 
-	if input == nil {
+	if input == nil || pat == nil {
 		return regexpNullArg(env.collationEnv, input, pat, mt, "regexp_like")
 	}
 
@@ -384,7 +392,6 @@ func (r *builtinRegexpLike) compile(c *compiler) (ctype, error) {
 	if err != nil {
 		return ctype{}, err
 	}
-	skips = append(skips, c.compileNullCheckArg(pat, 1))
 
 	var f ctype
 
@@ -393,7 +400,6 @@ func (r *builtinRegexpLike) compile(c *compiler) (ctype, error) {
 		if err != nil {
 			return ctype{}, err
 		}
-		skips = append(skips, c.compileNullCheckArg(f, 2))
 	}
 
 	merged, flags, err := compileRegexpCollation(c.env.CollationEnv(), input, pat, "regexp_like")
@@ -403,7 +409,7 @@ func (r *builtinRegexpLike) compile(c *compiler) (ctype, error) {
 	// We optimize for the case where the pattern is a constant. If not,
 	// we fall back to the slow path.
 	p, err := compileConstantRegex(c, r.Arguments, 1, 2, merged, flags, "regexp_like")
-	skips = append(skips, compileRegexpNullCheck(c, []ctype{input, pat, f}[:len(r.Arguments)], p, merged, flags, 2, "regexp_like"))
+	skips = append(skips, compileRegexpNullCheck(c, []ctype{input, pat, f}[:len(r.Arguments)], p, merged, flags, 2, -1, "regexp_like"))
 
 	if !input.isTextual() || input.Col.Collation != merged.Collation {
 		c.asm.Convert_xce(len(r.Arguments), sqltypes.VarChar, merged.Collation)
@@ -433,13 +439,13 @@ func (r *builtinRegexpInstr) eval(env *ExpressionEnv) (eval, error) {
 	hasNull := input == nil
 
 	pat, err := r.Arguments[1].eval(env)
-	if err != nil || pat == nil {
+	if err != nil {
 		return nil, err
 	}
 
 	var typedCol collations.TypedCollation
 	var flags icuregex.RegexpFlag
-	if input != nil {
+	if input != nil && pat != nil {
 		input, pat, typedCol, flags, err = evalRegexpCollation(env.collationEnv, input, pat, "regexp_instr")
 		if err != nil {
 			return nil, err
@@ -476,12 +482,25 @@ func (r *builtinRegexpInstr) eval(env *ExpressionEnv) (eval, error) {
 	var mtExpr eval
 	if len(r.Arguments) > 5 {
 		mtExpr, err = r.Arguments[5].eval(env)
-		if err != nil || mtExpr == nil {
+		if err != nil {
 			return nil, err
 		}
 	}
 
-	if hasNull {
+	// MySQL checks the return option before anything else.
+	returnOpt := int64(0)
+	if retExpr != nil {
+		returnOpt, err = returnOption(evalToInt64(retExpr), "regexp_instr")
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if len(r.Arguments) > 5 && mtExpr == nil {
+		return nil, nil
+	}
+
+	if hasNull || pat == nil {
 		return regexpNullArg(env.collationEnv, input, pat, mtExpr, "regexp_instr")
 	}
 
@@ -489,7 +508,6 @@ func (r *builtinRegexpInstr) eval(env *ExpressionEnv) (eval, error) {
 
 	pos := int64(1)
 	occ := int64(1)
-	returnOpt := int64(0)
 
 	if mtExpr != nil {
 		flags, err = regexpFlags(mtExpr, flags, "regexp_instr")
@@ -517,13 +535,6 @@ func (r *builtinRegexpInstr) eval(env *ExpressionEnv) (eval, error) {
 
 	if occExpr != nil {
 		occ = occurrence(evalToInt64(occExpr), occ)
-	}
-
-	if retExpr != nil {
-		returnOpt, err = returnOption(evalToInt64(retExpr), "regexp_instr")
-		if err != nil {
-			return nil, err
-		}
 	}
 
 	m := icuregex.NewMatcher(regexp)
@@ -569,7 +580,6 @@ func (r *builtinRegexpInstr) compile(c *compiler) (ctype, error) {
 	if err != nil {
 		return ctype{}, err
 	}
-	skips = append(skips, c.compileNullCheckArg(pat, 1))
 
 	var pos ctype
 	if len(r.Arguments) > 2 {
@@ -610,11 +620,10 @@ func (r *builtinRegexpInstr) compile(c *compiler) (ctype, error) {
 		if err != nil {
 			return ctype{}, err
 		}
-		skips = append(skips, c.compileNullCheckArg(matchType, 5))
-		switch {
-		case matchType.isTextual():
-		default:
+		if !matchType.isTextual() {
+			j := c.compileNullCheckOffset(matchType, 1)
 			c.asm.Convert_xb(1, sqltypes.VarBinary, nil)
+			c.asm.jumpDestination(j)
 		}
 	}
 
@@ -625,7 +634,7 @@ func (r *builtinRegexpInstr) compile(c *compiler) (ctype, error) {
 	// We optimize for the case where the pattern is a constant. If not,
 	// we fall back to the slow path.
 	p, err := compileConstantRegex(c, r.Arguments, 1, 5, merged, flags, "regexp_instr")
-	skips = append(skips, compileRegexpNullCheck(c, []ctype{input, pat, pos, occ, returnOpt, matchType}[:len(r.Arguments)], p, merged, flags, 5, "regexp_instr"))
+	skips = append(skips, compileRegexpNullCheck(c, []ctype{input, pat, pos, occ, returnOpt, matchType}[:len(r.Arguments)], p, merged, flags, 5, 4, "regexp_instr"))
 
 	if !input.isTextual() || input.Col.Collation != merged.Collation {
 		c.asm.Convert_xce(len(r.Arguments), sqltypes.VarChar, merged.Collation)
@@ -655,13 +664,13 @@ func (r *builtinRegexpSubstr) eval(env *ExpressionEnv) (eval, error) {
 	hasNull := input == nil
 
 	pat, err := r.Arguments[1].eval(env)
-	if err != nil || pat == nil {
+	if err != nil {
 		return nil, err
 	}
 
 	var typedCol collations.TypedCollation
 	var flags icuregex.RegexpFlag
-	if input != nil {
+	if input != nil && pat != nil {
 		input, pat, typedCol, flags, err = evalRegexpCollation(env.collationEnv, input, pat, "regexp_substr")
 		if err != nil {
 			return nil, err
@@ -695,7 +704,7 @@ func (r *builtinRegexpSubstr) eval(env *ExpressionEnv) (eval, error) {
 		}
 	}
 
-	if hasNull {
+	if hasNull || pat == nil {
 		return regexpNullArg(env.collationEnv, input, pat, mtExpr, "regexp_substr")
 	}
 
@@ -769,7 +778,6 @@ func (r *builtinRegexpSubstr) compile(c *compiler) (ctype, error) {
 	if err != nil {
 		return ctype{}, err
 	}
-	skips = append(skips, c.compileNullCheckArg(pat, 1))
 
 	var pos ctype
 	if len(r.Arguments) > 2 {
@@ -799,11 +807,10 @@ func (r *builtinRegexpSubstr) compile(c *compiler) (ctype, error) {
 		if err != nil {
 			return ctype{}, err
 		}
-		skips = append(skips, c.compileNullCheckArg(matchType, 4))
-		switch {
-		case matchType.isTextual():
-		default:
+		if !matchType.isTextual() {
+			j := c.compileNullCheckOffset(matchType, 1)
 			c.asm.Convert_xb(1, sqltypes.VarBinary, nil)
+			c.asm.jumpDestination(j)
 		}
 	}
 
@@ -814,7 +821,7 @@ func (r *builtinRegexpSubstr) compile(c *compiler) (ctype, error) {
 	// We optimize for the case where the pattern is a constant. If not,
 	// we fall back to the slow path.
 	p, err := compileConstantRegex(c, r.Arguments, 1, 4, merged, flags, "regexp_substr")
-	skips = append(skips, compileRegexpNullCheck(c, []ctype{input, pat, pos, occ, matchType}[:len(r.Arguments)], p, merged, flags, 4, "regexp_substr"))
+	skips = append(skips, compileRegexpNullCheck(c, []ctype{input, pat, pos, occ, matchType}[:len(r.Arguments)], p, merged, flags, 4, -1, "regexp_substr"))
 
 	if !input.isTextual() || input.Col.Collation != merged.Collation {
 		c.asm.Convert_xce(len(r.Arguments), sqltypes.VarChar, merged.Collation)
@@ -896,7 +903,7 @@ func (r *builtinRegexpReplace) eval(env *ExpressionEnv) (eval, error) {
 	hasNull := input == nil
 
 	pat, err := r.Arguments[1].eval(env)
-	if err != nil || pat == nil {
+	if err != nil {
 		return nil, err
 	}
 
@@ -908,7 +915,7 @@ func (r *builtinRegexpReplace) eval(env *ExpressionEnv) (eval, error) {
 
 	var typedCol collations.TypedCollation
 	var flags icuregex.RegexpFlag
-	if input != nil {
+	if input != nil && pat != nil {
 		input, pat, typedCol, flags, err = evalRegexpCollation(env.collationEnv, input, pat, "regexp_replace")
 		if err != nil {
 			return nil, err
@@ -942,7 +949,7 @@ func (r *builtinRegexpReplace) eval(env *ExpressionEnv) (eval, error) {
 		}
 	}
 
-	if hasNull {
+	if hasNull || pat == nil {
 		return regexpNullArg(env.collationEnv, input, pat, mtExpr, "regexp_replace")
 	}
 
@@ -1017,7 +1024,6 @@ func (r *builtinRegexpReplace) compile(c *compiler) (ctype, error) {
 	if err != nil {
 		return ctype{}, err
 	}
-	skips = append(skips, c.compileNullCheckArg(pat, 1))
 
 	repl, err := r.Arguments[2].compile(c)
 	if err != nil {
@@ -1052,11 +1058,10 @@ func (r *builtinRegexpReplace) compile(c *compiler) (ctype, error) {
 		if err != nil {
 			return ctype{}, err
 		}
-		skips = append(skips, c.compileNullCheckArg(matchType, 5))
-		switch {
-		case matchType.isTextual():
-		default:
+		if !matchType.isTextual() {
+			j := c.compileNullCheckOffset(matchType, 1)
 			c.asm.Convert_xb(1, sqltypes.VarBinary, nil)
+			c.asm.jumpDestination(j)
 		}
 	}
 
@@ -1067,7 +1072,7 @@ func (r *builtinRegexpReplace) compile(c *compiler) (ctype, error) {
 	// We optimize for the case where the pattern is a constant. If not,
 	// we fall back to the slow path.
 	p, err := compileConstantRegex(c, r.Arguments, 1, 5, merged, flags, "regexp_replace")
-	skips = append(skips, compileRegexpNullCheck(c, []ctype{input, pat, repl, pos, occ, matchType}[:len(r.Arguments)], p, merged, flags, 5, "regexp_replace"))
+	skips = append(skips, compileRegexpNullCheck(c, []ctype{input, pat, repl, pos, occ, matchType}[:len(r.Arguments)], p, merged, flags, 5, -1, "regexp_replace"))
 
 	if !input.isTextual() || input.Col.Collation != merged.Collation {
 		c.asm.Convert_xce(len(r.Arguments), sqltypes.VarChar, merged.Collation)
