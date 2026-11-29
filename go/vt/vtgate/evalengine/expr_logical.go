@@ -20,6 +20,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"time"
 
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/sqltypes"
@@ -621,11 +622,36 @@ func (c *CaseExpr) eval(env *ExpressionEnv) (eval, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The compiler types some expressions optimistically and widens them
-	// when they run (e.g. -:x for x = -9223372036854775808 is a DECIMAL),
-	// so the value can be wider than the static type.
+	return coerceResult(e, ct, env.now, env.sqlmode.AllowZeroDate())
+}
+
+// coerceResult converts e, the argument that a CASE or COALESCE returns, to
+// the type ct of the whole expression. The static type can be narrower than
+// the value: the compiler types some expressions optimistically and widens
+// them when they run (e.g. -:x for x = -9223372036854775808 is a DECIMAL), a
+// bind variable has no temporal precision, and some types have no collation
+// (e.g. SEC_TO_TIME). The value keeps what converting to ct would lose.
+func coerceResult(e eval, ct ctype, now time.Time, allowZeroDate bool) (eval, error) {
+	if e == nil {
+		return nil, nil
+	}
 	ct = widenType(ct, e)
-	return evalCoerce(e, ct.Type, ct.Size, ct.Scale, ct.Col.Collation, env.now, env.sqlmode.AllowZeroDate())
+	if e.SQLType() == ct.Type {
+		switch {
+		case sqltypes.IsDateOrTime(ct.Type):
+			ct.Size = max(ct.Size, e.Size())
+		case ct.Type != sqltypes.VarChar && ct.Type != sqltypes.Char:
+			return e, nil
+		}
+	}
+	col := ct.Col.Collation
+	if col == collations.Unknown {
+		if sqltypes.IsText(ct.Type) {
+			return e, nil
+		}
+		col = collations.CollationBinaryID
+	}
+	return evalCoerce(e, ct.Type, ct.Size, ct.Scale, col, now, allowZeroDate)
 }
 
 // widenType aggregates a numeric ct with the type of the numeric value e, so
@@ -854,7 +880,7 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 		f |= flagNullable
 	}
 	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result(), Scale: ta.scale, Size: ta.size}
-	c.asm.Coerce(ct.Type, ct.Size, ct.Scale, ct.Col, c.sqlmode.AllowZeroDate())
+	c.asm.Coerce(ct, c.sqlmode.AllowZeroDate())
 	return ct, nil
 }
 

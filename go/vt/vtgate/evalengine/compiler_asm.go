@@ -536,12 +536,13 @@ func (asm *assembler) Cmp_ne_n() {
 	}, "CMPFLAG NE [NULL]")
 }
 
-// Coerce converts the value at SP-1 to the given type, leaving NULL as is.
-func (asm *assembler) Coerce(tt sqltypes.Type, size, scale int32, cc collations.TypedCollation, allowZeroDate bool) {
+// Coerce converts the value at SP-1, the result of a CASE or COALESCE, to
+// ct, leaving NULL as is.
+func (asm *assembler) Coerce(ct ctype, allowZeroDate bool) {
 	asm.emit(func(env *ExpressionEnv) int {
-		env.vm.stack[env.vm.sp-1], env.vm.err = evalCoerce(env.vm.stack[env.vm.sp-1], tt, size, scale, cc.Collation, env.now, allowZeroDate)
+		env.vm.stack[env.vm.sp-1], env.vm.err = coerceResult(env.vm.stack[env.vm.sp-1], ct, env.now, allowZeroDate)
 		return 1
-	}, "COERCE (SP-1) %s", tt)
+	}, "COERCE (SP-1) %s", ct.Type)
 }
 
 func (asm *assembler) CmpNum_dd() {

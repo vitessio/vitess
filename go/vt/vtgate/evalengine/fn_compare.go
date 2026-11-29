@@ -72,8 +72,7 @@ func (b *builtinCoalesce) eval(env *ExpressionEnv) (eval, error) {
 		if !typed {
 			return e, nil
 		}
-		ct = widenType(ct, e)
-		return evalCoerce(e, ct.Type, ct.Size, ct.Scale, ct.Col.Collation, env.now, env.sqlmode.AllowZeroDate())
+		return coerceResult(e, ct, env.now, env.sqlmode.AllowZeroDate())
 	}
 	return nil, nil
 }
@@ -118,7 +117,7 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 
 	// the result has the type of all the arguments, whichever one it is
 	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result(), Size: ta.size, Scale: ta.scale}
-	c.asm.Coerce(ct.Type, ct.Size, ct.Scale, ct.Col, c.sqlmode.AllowZeroDate())
+	c.asm.Coerce(ct, c.sqlmode.AllowZeroDate())
 	return ct, nil
 }
 
