@@ -215,6 +215,91 @@ func TestStreamExecuteRecordsPlanStats(t *testing.T) {
 	assert.EqualValues(t, 0, errCount, "successful streamed query must not record an error in plan stats")
 }
 
+// olapReservedSession returns an autocommit OLAP session, as a MySQL client
+// gets after `set workload = olap`, that vtgate has marked as needing reserved
+// connections.
+func olapReservedSession(target string) *econtext.SafeSession {
+	return econtext.NewSafeSession(&vtgatepb.Session{
+		TargetString:   target,
+		Autocommit:     true,
+		Options:        &querypb.ExecuteOptions{Workload: querypb.ExecuteOptions_OLAP},
+		InReservedConn: true,
+	})
+}
+
+// TestStreamExecuteCommitAfterReservedConnLost checks that COMMIT commits a
+// write that a streamed statement made after vtgate replaced a lost reserved
+// connection. A shard-targeted session sends its statements, DML included,
+// through the streaming path.
+func TestStreamExecuteCommitAfterReservedConnLost(t *testing.T) {
+	for _, lost := range lostReservedConnErrors {
+		t.Run(lost.name, func(t *testing.T) {
+			executor, sbc1, _, _, ctx := createExecutorEnv(t)
+			session := olapReservedSession(KsTestSharded + ":-20@primary")
+			stream := func(sql string) error {
+				return executor.StreamExecute(ctx, nil, "TestExecuteStream", session, sql, nil, false,
+					func(*sqltypes.Result) error { return nil })
+			}
+
+			require.NoError(t, stream("select id from user"))
+			require.Len(t, session.ShardSessions, 1)
+			oldRId := session.ShardSessions[0].ReservedId
+			require.NotZero(t, oldRId)
+			require.Zero(t, session.ShardSessions[0].TransactionId, "autocommit select must not open a transaction")
+
+			require.NoError(t, stream("begin"))
+			// The tablet no longer has the reserved connection; vtgate retries the insert on a new one.
+			sbc1.EphemeralShardErr = lost.err(oldRId)
+			require.NoError(t, stream("insert into user(id, name) values (1, 'a')"))
+
+			sbc1.CommitCount.Store(0)
+			require.NoError(t, stream("commit"))
+			assert.EqualValues(t, 1, sbc1.CommitCount.Load(), "commit must reach the transaction that holds the insert")
+		})
+	}
+}
+
+// TestStreamExecuteForUpdateAfterReservedConnLost checks that a transaction
+// stays on one tablet transaction when its first statement, a streamed
+// SELECT ... FOR UPDATE, is retried on a new reserved connection. The UPDATE
+// that follows takes the non-streaming path and must run in the transaction
+// that holds the row locks, and COMMIT must end it.
+func TestStreamExecuteForUpdateAfterReservedConnLost(t *testing.T) {
+	for _, lost := range lostReservedConnErrors {
+		t.Run(lost.name, func(t *testing.T) {
+			executor, sbc1, _, _, ctx := createExecutorEnv(t)
+			session := olapReservedSession("@primary")
+			stream := func(sql string) error {
+				return executor.StreamExecute(ctx, nil, "TestExecuteStream", session, sql, nil, false,
+					func(*sqltypes.Result) error { return nil })
+			}
+
+			require.NoError(t, stream("select id from user where id = 1"))
+			require.Len(t, session.ShardSessions, 1)
+			oldRId := session.ShardSessions[0].ReservedId
+			require.NotZero(t, oldRId)
+			require.Zero(t, session.ShardSessions[0].TransactionId, "autocommit select must not open a transaction")
+
+			require.NoError(t, stream("begin"))
+			sbc1.BeginCount.Store(0)
+			// The tablet no longer has the reserved connection; vtgate retries the select on a new one.
+			sbc1.EphemeralShardErr = lost.err(oldRId)
+			require.NoError(t, stream("select id from user where id = 1 for update"))
+			lockRId := sbc1.ReserveID.Load() // the retry's reserved connection, whose transaction holds the row locks
+
+			require.NoError(t, stream("update user set a = 2 where id = 1"))
+			ids := sbc1.GetExecuteReservedIDs()
+			require.NotEmpty(t, ids)
+			assert.Equal(t, lockRId, ids[len(ids)-1], "the update must run on the connection that holds the FOR UPDATE locks")
+
+			sbc1.CommitCount.Store(0)
+			require.NoError(t, stream("commit"))
+			assert.EqualValues(t, 2, sbc1.BeginCount.Load(), "BEGIN on the lost connection, then on the retry's connection; the update must not open another transaction")
+			assert.EqualValues(t, 1, sbc1.CommitCount.Load(), "commit must reach the transaction that holds the FOR UPDATE locks and the update")
+		})
+	}
+}
+
 func executorStreamMessages(executor *Executor, sql string) (qr *sqltypes.Result, err error) {
 	results := make(chan *sqltypes.Result, 100)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
