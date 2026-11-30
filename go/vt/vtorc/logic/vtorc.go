@@ -152,10 +152,9 @@ func DiscoverInstance(tabletAlias *topodatapb.TabletAlias, forceDiscovery bool) 
 		"total",
 	})
 	var (
-		prevInstance *inst.Instance
-		instance     *inst.Instance
-		found        bool
-		err          error
+		instance *inst.Instance
+		found    bool
+		err      error
 	)
 	latency.Start("total") // start the total stopwatch (not changed anywhere else)
 	defer func() {
@@ -187,10 +186,9 @@ func DiscoverInstance(tabletAlias *topodatapb.TabletAlias, forceDiscovery bool) 
 	}
 
 	latency.Start("backend")
-	prevInstance, found, _ = inst.ReadInstance(tabletAlias)
-	instance = prevInstance
+	instance, found, _ = inst.ReadInstance(tabletAlias)
 	latency.Stop("backend")
-	if !forceDiscovery && found && prevInstance.IsUpToDate && prevInstance.IsLastCheckValid {
+	if !forceDiscovery && found && instance.IsUpToDate && instance.IsLastCheckValid {
 		// we've already discovered this one. Skip!
 		return
 	}
@@ -210,23 +208,20 @@ func DiscoverInstance(tabletAlias *topodatapb.TabletAlias, forceDiscovery bool) 
 	discoveryInstanceTimings.Add("Instance", instanceLatency)
 	discoveryInstanceTimings.Add("Other", otherLatency)
 
-	switch {
-	case err != nil:
+	if err != nil {
+		inst.ClearDiscovery(tabletAliasString)
 		log.Error("Failed to discover",
 			slog.String("tablet", tabletAliasString),
 			slog.Bool("force_discovery", forceDiscovery),
 			slog.Any("error", err),
 			slog.String("error_code", vterrors.Code(err).String()))
-	case shouldLogDiscoveryInfo(discoveryLogCheck{
-		prev:           prevInstance,
-		curr:           instance,
-		found:          found,
-		forceDiscovery: forceDiscovery,
-		lagThreshold:   config.GetReasonableReplicationLagSeconds(),
-	}):
-		log.Info("Discovered", instance.LogAttrs(slog.String("tablet", tabletAliasString), slog.Bool("force_discovery", forceDiscovery))...)
-	case log.Enabled(slog.LevelDebug):
-		log.Debug("Discovered", instance.LogAttrs(slog.String("tablet", tabletAliasString), slog.Bool("force_discovery", forceDiscovery))...)
+	} else {
+		changed := inst.RecordDiscovery(tabletAlias, tabletAliasString, instance, config.GetReasonableReplicationLagSeconds())
+		if changed || forceDiscovery {
+			log.Info("Discovered", instance.LogAttrs(slog.String("tablet", tabletAliasString), slog.Bool("force_discovery", forceDiscovery))...)
+		} else if log.Enabled(slog.LevelDebug) {
+			log.Debug("Discovered", instance.LogAttrs(slog.String("tablet", tabletAliasString), slog.Bool("force_discovery", forceDiscovery))...)
+		}
 	}
 
 	if instance == nil {

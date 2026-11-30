@@ -139,6 +139,8 @@ var (
 // error attributes.
 func TestDiscoverInstanceLogs(t *testing.T) {
 	t.Cleanup(db.ClearVTOrcDatabase)
+	inst.ResetDiscoveryStateForTest()
+	t.Cleanup(inst.ResetDiscoveryStateForTest)
 	inst.InitializeForgetAliasesCache()
 	prevKeys := recentDiscoveryOperationKeys
 	recentDiscoveryOperationKeys = cache.New(config.GetInstancePollTime(), time.Second)
@@ -362,14 +364,22 @@ func TestDiscoverInstanceLogs(t *testing.T) {
 			assert.Equal(t, true, forcedRecord["force_discovery"])
 		})
 
-		t.Run("recovery from invalid last check logs at INFO", func(t *testing.T) {
-			tablet := seedBaseline(t, 406, true)
-			expireInstance(t, tablet.Alias, "-10 SECOND", "-60 SECOND")
+		t.Run("discovery error clears state and subsequent recovery logs at INFO", func(t *testing.T) {
+			tablet := seedBaseline(t, 406+offset, true)
+			discoveryTMC.FullStatusResult = nil
 
-			cached, found, err := inst.ReadInstance(tablet.Alias)
-			require.NoError(t, err)
-			require.True(t, found)
-			require.False(t, cached.IsLastCheckValid)
+			errLogs := logtest.Capture(t, slog.LevelInfo)
+			DiscoverInstance(tablet.Alias, false)
+			errRecord := errLogs.Record(t, "Failed to discover")
+			assert.Equal(t, "ERROR", errRecord["level"])
+
+			discoveryTMC.FullStatusResult = makeStatus(
+				"MySQL56/11111111-1111-1111-1111-111111111111:1-10",
+				"FilePos/mysql-bin.000001:100",
+				0,
+				true,
+			)
+			expireInstance(t, tablet.Alias, "-60 SECOND", "-60 SECOND")
 
 			recoveryLogs := logtest.Capture(t, slog.LevelInfo)
 			DiscoverInstance(tablet.Alias, false)
@@ -396,6 +406,41 @@ func TestDiscoverInstanceLogs(t *testing.T) {
 			assert.Equal(t, "DEBUG", debugRecord["level"])
 			assert.Equal(t, topoproto.TabletAliasString(tablet.Alias), debugRecord["tablet"])
 			assert.NotContains(t, debugRecord, "mysql_hostname")
+		})
+
+		t.Run("healthy tablet transitioning to nil instance logs INFO once then demotes to DEBUG", func(t *testing.T) {
+			tablet := seedBaseline(t, 408+offset, false)
+			tablet.TabletShutdownTime = &vttimepb.Time{Seconds: 1}
+			require.NoError(t, inst.SaveTablet(tablet))
+
+			transitionLogs := logtest.Capture(t, slog.LevelInfo)
+			DiscoverInstance(tablet.Alias, false)
+			transitionRecord := transitionLogs.Record(t, "Discovered")
+			assert.Equal(t, "INFO", transitionRecord["level"])
+			assert.Equal(t, topoproto.TabletAliasString(tablet.Alias), transitionRecord["tablet"])
+			assert.NotContains(t, transitionRecord, "mysql_hostname")
+
+			recentDiscoveryOperationKeys.Flush()
+			repeatInfoLogs := logtest.Capture(t, slog.LevelInfo)
+			DiscoverInstance(tablet.Alias, false)
+			for _, rec := range repeatInfoLogs.Records(t) {
+				assert.NotEqual(t, "Discovered", rec["msg"], "repeated nil poll should not emit Discovered at INFO")
+			}
+
+			recentDiscoveryOperationKeys.Flush()
+			repeatDebugLogs := logtest.Capture(t, slog.LevelDebug)
+			DiscoverInstance(tablet.Alias, false)
+			debugRecord := repeatDebugLogs.Record(t, "Discovered")
+			assert.Equal(t, "DEBUG", debugRecord["level"])
+
+			tablet.TabletShutdownTime = nil
+			require.NoError(t, inst.SaveTablet(tablet))
+			expireInstance(t, tablet.Alias, "-60 SECOND", "-60 SECOND")
+
+			recoveryLogs := logtest.Capture(t, slog.LevelInfo)
+			DiscoverInstance(tablet.Alias, false)
+			recoveryRecord := recoveryLogs.Record(t, "Discovered")
+			assert.Equal(t, "INFO", recoveryRecord["level"])
 		})
 	})
 }

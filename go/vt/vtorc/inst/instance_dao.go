@@ -1184,6 +1184,8 @@ func ForgetInstance(tabletAlias *topodatapb.TabletAlias) error {
 	// stops counting toward the quorum denominator immediately.
 	RemoveShardPeerObserver(tabletAliasString)
 
+	ClearDiscovery(tabletAliasString)
+
 	// Delete from the 'vitess_tablet' table.
 	_, err := db.ExecVTOrc(`DELETE FROM
 			vitess_tablet
