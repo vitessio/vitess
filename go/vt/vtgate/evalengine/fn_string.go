@@ -614,11 +614,45 @@ func hasUnicaseFallback(id collations.ID) bool {
 	if coll == nil {
 		return false
 	}
-	switch coll.Charset().(type) {
+	return isUTF8Charset(coll.Charset())
+}
+
+func isUTF8Charset(cs charset.Charset) bool {
+	switch cs.(type) {
 	case charset.Charset_utf8mb4, charset.Charset_utf8mb3:
 		return true
 	}
 	return false
+}
+
+// caseAwareCollation returns the case mapping of a collation, if it has one that
+// can be used on the bytes of a value. The _bin Unicode collations map case with
+// MySQL's unicase table, but only for utf8mb4_bin and utf8mb3_bin: the values of a
+// column in utf16_bin, utf16le_bin, utf32_bin or ucs2_bin reach VTGate converted
+// to utf8mb4, so decoding them in their own character set would give wrong text.
+// Those collations are left unimplemented.
+func caseAwareCollation(id collations.ID) (colldata.CaseAwareCollation, bool) {
+	coll := colldata.Lookup(id)
+	csa, ok := coll.(colldata.CaseAwareCollation)
+	if !ok {
+		return nil, false
+	}
+	if _, bin := coll.(*colldata.Collation_unicode_bin); bin && !isUTF8Charset(coll.Charset()) {
+		return nil, false
+	}
+	return csa, true
+}
+
+// enumSetLabelCollation is the collation of the labels of an ENUM or SET: the one
+// of its column when it has one, and the fallback otherwise. The schema does not
+// give a collation to these types, so the planner types a column with the binary
+// collation, or with none, and the labels that reach VTGate are in the connection
+// character set, as MySQL converts them for the client.
+func enumSetLabelCollation(col, fallback collations.TypedCollation) collations.TypedCollation {
+	if col.Collation == collations.Unknown || col.Collation == collations.CollationBinaryID {
+		return fallback
+	}
+	return col
 }
 
 // changeCaseBytes changes the case of src using the case mapping of its
@@ -628,9 +662,9 @@ func hasUnicaseFallback(id collations.ID) bool {
 // for the labels of an ENUM or SET column in a collation that
 // hasUnicaseFallback.
 func changeCaseBytes(col collations.ID, src []byte, upcase, utf8Fallback bool) ([]byte, error) {
-	csa, ok := colldata.Lookup(col).(colldata.CaseAwareCollation)
+	csa, ok := caseAwareCollation(col)
 	if !ok && utf8Fallback {
-		csa, ok = colldata.Lookup(collations.CollationUtf8mb4BinID).(colldata.CaseAwareCollation)
+		csa, ok = caseAwareCollation(collations.CollationUtf8mb4BinID)
 	}
 	switch {
 	case !ok:
@@ -662,7 +696,7 @@ func (call *builtinChangeCase) eval(env *ExpressionEnv) (eval, error) {
 
 	case *evalEnum, *evalSet:
 		// The label bytes are in the character set of the column, which the value does not
-		// carry: take the collation from the column.
+		// carry: take the collation from the column, when it has one.
 		// A column the planner has no type for takes it from the fields of the row, as
 		// Column.typeof does, and has none to take otherwise.
 		col := typedCoercionCollation(sqltypes.VarChar, call.collate)
@@ -671,9 +705,7 @@ func (call *builtinChangeCase) eval(env *ExpressionEnv) (eval, error) {
 			if err != nil {
 				return nil, err
 			}
-			if typ.Col.Collation != collations.Unknown {
-				col = typ.Col
-			}
+			col = enumSetLabelCollation(typ.Col, col)
 		}
 		b = newEvalText(e.ToRawBytes(), col)
 		converted = hasUnicaseFallback(col.Collation)
@@ -711,13 +743,15 @@ func (call *builtinChangeCase) compile(c *compiler) (ctype, error) {
 	// is no longer a hex or bit literal.
 	res := ctype{Size: str.Size, Col: str.Col, Flag: nullableFlags(str.Flag) | str.Flag&flagExplicitCollation}
 	switch {
-	case (str.Type == sqltypes.Enum || str.Type == sqltypes.Set) && str.Col.Collation != collations.Unknown:
-		// The labels of an ENUM or SET are in the character set of the column: keep
-		// its collation, and change their case with it.
-		c.asm.Convert_xc(1, sqltypes.VarChar, str.Col.Collation, nil)
+	case str.Type == sqltypes.Enum || str.Type == sqltypes.Set:
+		// The labels of an ENUM or SET are in the character set of the column, when
+		// it has a collation: keep it, and change their case with it. Otherwise they
+		// are in the connection collation.
+		res.Col = enumSetLabelCollation(str.Col, typedCoercionCollation(sqltypes.VarChar, c.collation))
+		c.asm.Convert_xc(1, sqltypes.VarChar, res.Col.Collation, nil)
 		res.Size = 0
 		col = &res.Col
-		utf8Fallback = hasUnicaseFallback(str.Col.Collation)
+		utf8Fallback = hasUnicaseFallback(res.Col.Collation)
 	case str.Type == sqltypes.VarBinary && str.isHexOrBitLiteral() && str.Flag&flagExplicitCollation == 0:
 		// A hex or bit literal, such as a bind variable the normalizer made out
 		// of one, is a binary value whatever collation its static type names,
@@ -746,7 +780,9 @@ func (call *builtinChangeCase) compile(c *compiler) (ctype, error) {
 	}
 	res.Type = changeCaseType(res.Col.Collation)
 
-	c.asm.Fn_LUCASE(call.upcase, col, utf8Fallback)
+	// the label of an ENUM or SET value that a text-typed expression returns
+	label := enumSetLabelCollation(str.Col, typedCoercionCollation(sqltypes.VarChar, c.collation))
+	c.asm.Fn_LUCASE(call.upcase, col, utf8Fallback, label)
 	c.asm.jumpDestination(skip)
 
 	return res, nil
