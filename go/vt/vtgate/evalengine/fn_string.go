@@ -699,8 +699,16 @@ func (call *builtinChangeCase) eval(env *ExpressionEnv) (eval, error) {
 		// carry: take the collation from the column, when it has one.
 		// A column the planner has no type for takes it from the fields of the row, as
 		// Column.typeof does, and has none to take otherwise.
+		column, ok := call.Arguments[0].(*Column)
+		if !ok {
+			// An expression that returns the value as it is, such as COALESCE: its
+			// ENUM and SET type has the binary collation of the planner, which the
+			// expressions that aggregate it keep, so the label stays binary.
+			b = newEvalBinary(e.ToRawBytes())
+			break
+		}
 		col := typedCoercionCollation(sqltypes.VarChar, call.collate)
-		if column, ok := call.Arguments[0].(*Column); ok && (column.typed() || column.Offset < len(env.Fields)) {
+		if column.typed() || column.Offset < len(env.Fields) {
 			typ, err := column.typeof(env)
 			if err != nil {
 				return nil, err
@@ -739,9 +747,6 @@ func (call *builtinChangeCase) compile(c *compiler) (ctype, error) {
 
 	var col *collations.TypedCollation
 	var utf8Fallback bool
-	// the collation of the label of an ENUM or SET value that a text-typed
-	// expression returns
-	label := enumSetLabelCollation(str.Col, typedCoercionCollation(sqltypes.VarChar, c.collation))
 	// The result keeps the explicit collation of its argument, as in MySQL, and
 	// is no longer a hex or bit literal.
 	res := ctype{Size: str.Size, Col: str.Col, Flag: nullableFlags(str.Flag) | str.Flag&flagExplicitCollation}
@@ -762,17 +767,6 @@ func (call *builtinChangeCase) compile(c *compiler) (ctype, error) {
 		// flag of its argument although the result is no longer binary: only a
 		// binary value takes this arm, any other converts as its type does.
 		res.Col = collationBinary
-	case sqltypes.IsText(str.Type) && str.Col.Collation == collations.CollationBinaryID &&
-		str.Col.Repertoire == collations.RepertoireUnicode && str.Flag&flagExplicitCollation == 0:
-		// A text type in the binary collation, with a Unicode repertoire, is what an
-		// expression that returns an ENUM or SET value, such as COALESCE, is typed as
-		// when the column has no collation: the value becomes text in the label
-		// collation, and the type says so. The binary strings that other expressions
-		// declare this way, such as CONVERT ... USING binary (ASCII repertoire) or
-		// COLLATE binary (explicit), stay binary.
-		res.Col = label
-		col = &res.Col
-		utf8Fallback = hasUnicaseFallback(label.Collation)
 	case str.isTextual():
 	case str.Type == sqltypes.TypeJSON:
 		c.asm.Convert_xc(1, sqltypes.VarChar, collationJSON.Collation, nil)
@@ -794,7 +788,7 @@ func (call *builtinChangeCase) compile(c *compiler) (ctype, error) {
 	}
 	res.Type = changeCaseType(res.Col.Collation)
 
-	c.asm.Fn_LUCASE(call.upcase, col, utf8Fallback, label)
+	c.asm.Fn_LUCASE(call.upcase, col, utf8Fallback, str.Col)
 	c.asm.jumpDestination(skip)
 
 	return res, nil
