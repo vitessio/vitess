@@ -1463,16 +1463,6 @@ func (e *Executor) getCachedOrBuildPlan(
 	}
 	vcursor.SetForeignKeyCheckState(qh.ForeignKeyChecks)
 
-	// Plan the statement with marker blocks in place of its request-only
-	// directives, which VTGate has already read, so that requests that differ
-	// only in them share a plan. A prepared statement's plan is looked up by
-	// its text, which keeps the directives.
-	var rd *sqlparser.RequestDirectives
-	if !preparedPlan && !ignoreCache && sqlparser.CachePlan(stmt) && vcursor.CachePlan() {
-		rd = sqlparser.ReplaceRequestDirectives(stmt)
-		vcursor.SetRequestDirectives(rd)
-	}
-
 	paramsCount := uint16(0)
 	if preparedPlan {
 		// We need to count the number of arguments in the statement before we plan the query.
@@ -1500,11 +1490,24 @@ func (e *Executor) getCachedOrBuildPlan(
 	}
 	stmt = rewriteASTResult.AST
 	bindVarNeeds := rewriteASTResult.BindVarNeeds
+
+	planCachable := sqlparser.CachePlan(stmt) && vcursor.CachePlan()
+	// Plan the statement with marker blocks in place of its request-only
+	// directives, which VTGate has already read, so that requests that differ
+	// only in them share a plan. This runs on the normalized statement, whose
+	// text includes what normalizing added, such as the definitions of the
+	// views that the statement reads, so that a marker's name there also makes
+	// VTGate plan the statement as written. A prepared statement's plan is
+	// looked up by its text, which keeps the directives.
+	var rd *sqlparser.RequestDirectives
+	if planCachable && !ignoreCache && !preparedPlan {
+		rd = sqlparser.ReplaceRequestDirectives(stmt)
+		vcursor.SetRequestDirectives(rd)
+	}
 	if rewriteASTResult.UpdateQueryFromAST && !preparedPlan {
 		query = sqlparser.String(stmt)
 	}
 
-	planCachable := sqlparser.CachePlan(stmt) && vcursor.CachePlan()
 	if planCachable && !ignoreCache {
 		if !preparedPlan {
 			// build Plan key
@@ -1517,7 +1520,7 @@ func (e *Executor) getCachedOrBuildPlan(
 		return plan, cached, stmt, qh, rd.Restore(query), err
 	}
 	plan, err = e.buildStatement(ctx, vcursor, query, stmt, reservedVars, bindVarNeeds, qh, paramsCount)
-	return plan, false, stmt, qh, rd.Restore(query), err
+	return plan, false, stmt, qh, query, err
 }
 
 func buildPlanKey(ctx context.Context, vcursor *econtext.VCursorImpl, query string, setVarComment string) engine.PlanKey {

@@ -166,6 +166,46 @@ func flatten(queries [][]string) []string {
 	return all
 }
 
+// TestMarkerNameInViewDefinition checks that VTGate plans a statement as
+// written when the definition of a view that it reads contains the marker's
+// name, so that putting the request's directive block back doesn't change the
+// view's text. Normalizing the statement adds the view's definition, and
+// leaves its literals in the SQL whether or not it parameterizes the
+// statement's own.
+func TestMarkerNameInViewDefinition(t *testing.T) {
+	const (
+		view = "select id, '/*vt+ VTGATE_REQUEST_DIRECTIVES */' as note from user where textcol = '/*vt+ VTGATE_REQUEST_DIRECTIVES */'"
+		sql  = "select /*vt+ WORKLOAD_NAME=w */ id, note from marker_view"
+		want = "select /*vt+ WORKLOAD_NAME=w */ id, note from (select id, '/*vt+ VTGATE_REQUEST_DIRECTIVES */' as note from `user` where textcol = '/*vt+ VTGATE_REQUEST_DIRECTIVES */') as marker_view"
+	)
+	for _, normalize := range []bool{false, true} {
+		t.Run(fmt.Sprintf("normalize=%t", normalize), func(t *testing.T) {
+			config := createExecutorConfig()
+			config.Normalize = normalize
+			executor, sbc1, sbc2, _, ctx := createExecutorEnvWithConfig(t, config)
+			require.NoError(t, executor.vschema.AddView(KsTestSharded, "marker_view", view, executor.vm.parser))
+			logChan := executor.queryLogger.Subscribe("Test")
+			t.Cleanup(func() { executor.queryLogger.Unsubscribe(logChan) })
+
+			session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: "@primary"})
+			_, err := executorExecSession(ctx, executor, session, sql, nil)
+			require.NoError(t, err)
+
+			for _, sbc := range []*sandboxconn.SandboxConn{sbc1, sbc2} {
+				queries := sbc.GetQueries()
+				require.Len(t, queries, 1)
+				assert.Equal(t, want, queries[0].Sql)
+				options := sbc.GetOptions()
+				require.Len(t, options, 1)
+				assert.Equal(t, "w", options[0].GetWorkloadName())
+			}
+			logStats := getQueryLog(logChan)
+			require.NotNil(t, logStats)
+			assert.Equal(t, want, logStats.SQL)
+		})
+	}
+}
+
 // TestPlanWithMarkersIsKeptApart checks that a statement that VTGate plans as
 // written never finds a plan that was built with marker blocks, even when its
 // text is that plan's text. That plan's queries carry markers that only a
