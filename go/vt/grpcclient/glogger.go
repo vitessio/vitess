@@ -80,5 +80,5 @@ func (g *glogger) Fatalf(format string, args ...any) {
 }
 
 func (g *glogger) V(int) bool {
-	return false
+	return log.Enabled(slog.LevelDebug)
 }
