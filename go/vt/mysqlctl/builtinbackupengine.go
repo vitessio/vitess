@@ -1436,7 +1436,7 @@ func (be *BuiltinBackupEngine) executeRestoreIncrementalBackup(ctx context.Conte
 	params.Logger.Info("Restoring incremental backup to position", slog.String("position", replication.EncodePosition(bm.Position)))
 	createdDir, err := os.MkdirTemp(builtinIncrementalRestorePath, "restore-incremental-*")
 	if err != nil {
-		return err
+		return vterrors.Wrap(err, "failed to create the incremental restore directory")
 	}
 	defer os.RemoveAll(createdDir)
 	if err := be.restoreFiles(ctx, params, bh, bm, createdDir); err != nil {
