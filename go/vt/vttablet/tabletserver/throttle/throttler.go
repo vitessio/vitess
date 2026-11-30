@@ -407,7 +407,13 @@ func (throttler *Throttler) normalizeThrottlerConfig(throttlerConfig *topodatapb
 	return throttlerConfig
 }
 
-func (throttler *Throttler) WatchSrvKeyspaceCallback(srvks *topodatapb.SrvKeyspace, err error) bool {
+// WatchSrvKeyspaceCallback applies a SrvKeyspace change. ctx is the context of the Open that started the listener,
+// which Close cancels. Once it is cancelled, the callback returns false without applying the change, and a change
+// that it passed on to the Operate loop, which hasn't received it yet, is dropped.
+func (throttler *Throttler) WatchSrvKeyspaceCallback(ctx context.Context, srvks *topodatapb.SrvKeyspace, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	if err != nil {
 		if !topo.IsErrType(err, topo.Interrupted) && !errors.Is(err, context.Canceled) {
 			log.Error(fmt.Sprintf("WatchSrvKeyspaceCallback error: %v", err))
@@ -420,7 +426,12 @@ func (throttler *Throttler) WatchSrvKeyspaceCallback(srvks *topodatapb.SrvKeyspa
 		// Throttler is enabled and we should apply the config change
 		// through Operate() or else we get into race conditions.
 		go func() {
-			throttler.throttlerConfigChan <- throttlerConfig
+			select {
+			case throttler.throttlerConfigChan <- throttlerConfig:
+			case <-ctx.Done():
+				// The throttler was closed. The Operate of a later Enable mustn't apply the change after the next
+				// Open applied the current config.
+			}
 		}()
 	} else {
 		throttler.initMutex.Lock()
@@ -639,10 +650,7 @@ func (throttler *Throttler) retryReadAndApplyThrottlerConfig(ctx context.Context
 				// drops a listener that returns false for a change, so this one stops at the first change
 				// after ctx is cancelled, without applying it; the next Open starts its own.
 				throttler.srvTopoServer.WatchSrvKeyspace(ctx, throttler.tabletAlias.Cell, throttler.keyspace, func(srvks *topodatapb.SrvKeyspace, err error) bool {
-					if ctx.Err() != nil {
-						return false
-					}
-					return throttler.WatchSrvKeyspaceCallback(srvks, err)
+					return throttler.WatchSrvKeyspaceCallback(ctx, srvks, err)
 				})
 			})
 			return
