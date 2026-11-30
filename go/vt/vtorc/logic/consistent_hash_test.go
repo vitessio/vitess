@@ -18,6 +18,8 @@ package logic
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -49,6 +51,28 @@ func TestRingWeight_VariesWithIndexAndKey(t *testing.T) {
 		"different indices should (almost always) differ")
 	assert.NotEqual(t, ringWeight(0, "ks/0"), ringWeight(0, "ks/1"),
 		"different keys should (almost always) differ")
+}
+
+// TestRingWeight_Pinned pins ringWeight to fixed values. Instances that compute
+// weights differently disagree about which shards they own, which silently
+// leaves shards unwatched, so a change to the hash function or to the
+// "<index>#<keyspace>/<shard>" key layout has to fail here. The expected values
+// were computed with an independent xxhash64 implementation.
+func TestRingWeight_Pinned(t *testing.T) {
+	tests := []struct {
+		ringIndex     int
+		keyspaceShard string
+		want          uint64
+	}{
+		{ringIndex: 0, keyspaceShard: "ks/0", want: 0x9f8745d34cb8ba3a},
+		{ringIndex: 3, keyspaceShard: "ks/0", want: 0x1ce1f35fe4ad9f74},
+		{ringIndex: 1, keyspaceShard: "commerce/-80", want: 0xeb003a2a6fdc957f},
+		{ringIndex: 7, keyspaceShard: "customer/80-", want: 0x1547abe0f6f1a706},
+	}
+	for _, tc := range tests {
+		assert.Equal(t, tc.want, ringWeight(tc.ringIndex, tc.keyspaceShard),
+			"ringWeight(%d, %q)", tc.ringIndex, tc.keyspaceShard)
+	}
 }
 
 func TestHigherRank(t *testing.T) {
@@ -99,6 +123,34 @@ func TestIsInRingSegment_ExactlyKWatchersPerShard(t *testing.T) {
 	}
 }
 
+// TestIsInRingSegment_PinnedWatcherSets pins the watcher set of a few shards.
+// The sets are what every instance of a rolling upgrade must agree on, so they
+// must not change from one release to the next. The expected values were
+// computed with an independent xxhash64 implementation.
+func TestIsInRingSegment_PinnedWatcherSets(t *testing.T) {
+	tests := []struct {
+		keyspace         string
+		shard            string
+		ringSize         int
+		watchersPerShard int
+		want             []int
+	}{
+		{keyspace: "ks", shard: "0", ringSize: 8, watchersPerShard: 3, want: []int{4, 5, 6}},
+		{keyspace: "commerce", shard: "-80", ringSize: 8, watchersPerShard: 3, want: []int{0, 1, 4}},
+		{keyspace: "commerce", shard: "80-", ringSize: 8, watchersPerShard: 3, want: []int{0, 5, 6}},
+		{keyspace: "customer", shard: "0", ringSize: 8, watchersPerShard: 3, want: []int{0, 2, 3}},
+		{keyspace: "ks", shard: "0", ringSize: 5, watchersPerShard: 2, want: []int{0, 4}},
+		{keyspace: "commerce", shard: "-80", ringSize: 5, watchersPerShard: 2, want: []int{1, 4}},
+		{keyspace: "ks", shard: "0", ringSize: 12, watchersPerShard: 1, want: []int{5}},
+		{keyspace: "commerce", shard: "-80", ringSize: 12, watchersPerShard: 1, want: []int{1}},
+	}
+	for _, tc := range tests {
+		got := slices.Sorted(maps.Keys(watchersFor(tc.keyspace, tc.shard, tc.ringSize, tc.watchersPerShard)))
+		assert.Equal(t, tc.want, got, "watchers of %s/%s with ringSize=%d watchersPerShard=%d",
+			tc.keyspace, tc.shard, tc.ringSize, tc.watchersPerShard)
+	}
+}
+
 // TestIsInRingSegment_NoShardOrphaned verifies every shard keeps at least one
 // watcher across a range of ring sizes.
 func TestIsInRingSegment_NoShardOrphaned(t *testing.T) {
@@ -114,12 +166,14 @@ func TestIsInRingSegment_NoShardOrphaned(t *testing.T) {
 
 // TestIsInRingSegment_ResizePreservesCoverage is the core property: a resize of
 // m instances keeps at least max(0, watchersPerShard-m) of a shard's watchers.
-// For m=1 that is watchersPerShard-1, so a one-at-a-time rolling resize never
-// drops coverage below that; for a resize of at most watchersPerShard-1 it
-// keeps at least one watcher. This is what rendezvous hashing buys over modulo,
-// where nearly every shard would remap at once. It also documents the limit:
-// once m >= watchersPerShard the shared set can be empty, which is why the ring
-// must be resized in increments of at most watchersPerShard-1.
+// For m=1 that is watchersPerShard-1. This is what rendezvous hashing buys over
+// modulo, where nearly every shard would remap at once. It also documents the
+// limit: once m >= watchersPerShard the old and new watcher sets can be
+// disjoint.
+//
+// This bounds the overlap of the two watcher sets, not live coverage. Each
+// instance restarts to adopt a new ring size, so whether a shard stays watched
+// during a rollout also depends on the restart order; see isInRingSegment.
 func TestIsInRingSegment_ResizePreservesCoverage(t *testing.T) {
 	const (
 		watchersPerShard = 3
