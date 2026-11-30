@@ -2683,6 +2683,7 @@ func (asm *assembler) Fn_LUCASE(upcase bool, col *collations.TypedCollation, utf
 		name = "UPPER"
 	}
 	asm.emit(func(env *ExpressionEnv) int {
+		fallback := utf8Fallback
 		var str *evalBytes
 		switch e := env.vm.stack[env.vm.sp-1].(type) {
 		case *evalBytes:
@@ -2691,13 +2692,14 @@ func (asm *assembler) Fn_LUCASE(upcase bool, col *collations.TypedCollation, utf
 			// An expression such as COALESCE has a text type but returns the ENUM or SET
 			// value as it is: its label is text in the collation of the expression.
 			str = env.vm.arena.newEvalText(e.ToRawBytes(), label)
+			fallback = fallback || hasUnicaseFallback(label.Collation)
 			env.vm.stack[env.vm.sp-1] = str
 		}
 		if col != nil {
 			str.col = *col
 		}
 
-		newcase, err := changeCaseBytes(str.col.Collation, str.bytes, upcase, utf8Fallback)
+		newcase, err := changeCaseBytes(str.col.Collation, str.bytes, upcase, fallback)
 		if err != nil {
 			env.vm.err = err
 		} else {
