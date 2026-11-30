@@ -151,6 +151,9 @@ type FakeMysqlDaemon struct {
 	// will return an error.
 	SetReplicationPositionPos replication.Position
 
+	// GTIDPurged is returned by GetGTIDPurged.
+	GTIDPurged replication.Position
+
 	// StartReplicationUntilAfterPos is matched against the input.
 	StartReplicationUntilAfterPos replication.Position
 
@@ -225,6 +228,15 @@ type FakeMysqlDaemon struct {
 	SemiSyncPrimaryEnabled bool
 	// SemiSyncReplicaEnabled represents the state of rpl_semi_sync_replica_enabled.
 	SemiSyncReplicaEnabled bool
+	// RestartReplicationReceiverError is used by RestartReplicationReceiver.
+	RestartReplicationReceiverError error
+	// ReadSemiSyncEnabledError is returned by ReadSemiSyncEnabled. While it
+	// is set, SemiSyncEnabled reports semi-sync as disabled, as Mysqld does.
+	ReadSemiSyncEnabledError error
+
+	// SetSemiSyncEnabledFunc, if set, is called by SetSemiSyncEnabled, which
+	// returns its error without changing the settings.
+	SetSemiSyncEnabledFunc func(primary, replica bool) error
 
 	// GlobalReadLock is used to test if a lock has been acquired already or not
 	GlobalReadLock bool
@@ -410,7 +422,7 @@ func (fmd *FakeMysqlDaemon) CollectFullStatusData(context.Context) (*replication
 
 // GetGTIDPurged is part of the MysqlDaemon interface.
 func (fmd *FakeMysqlDaemon) GetGTIDPurged(ctx context.Context) (replication.Position, error) {
-	return replication.Position{}, nil
+	return fmd.GTIDPurged, nil
 }
 
 // ResetReplication is part of the MysqlDaemon interface.
@@ -573,6 +585,17 @@ func (fmd *FakeMysqlDaemon) StopIOThread(ctx context.Context) error {
 	})
 }
 
+// RestartReplicationReceiver is part of the MysqlDaemon interface.
+func (fmd *FakeMysqlDaemon) RestartReplicationReceiver(ctx context.Context, hookExtraEnv map[string]string) error {
+	if fmd.RestartReplicationReceiverError != nil {
+		return fmd.RestartReplicationReceiverError
+	}
+	return fmd.ExecuteSuperQueryList(ctx, []string{
+		"STOP REPLICA IO_THREAD",
+		"START REPLICA IO_THREAD",
+	})
+}
+
 // SetReplicationPosition is part of the MysqlDaemon interface.
 func (fmd *FakeMysqlDaemon) SetReplicationPosition(ctx context.Context, pos replication.Position) error {
 	if !reflect.DeepEqual(fmd.SetReplicationPositionPos, pos) {
@@ -653,6 +676,13 @@ func (fmd *FakeMysqlDaemon) Promote(ctx context.Context, hookExtraEnv map[string
 // ExecuteSuperQuery is part of the MysqlDaemon interface
 func (fmd *FakeMysqlDaemon) ExecuteSuperQuery(ctx context.Context, query string) error {
 	return fmd.ExecuteSuperQueryList(ctx, []string{query})
+}
+
+// ExecuteSuperQueryListMulti is part of the MysqlDaemon interface. There is no
+// connection here to allow a batch on, so an entry holding several statements is
+// checked against the expected list as it was written.
+func (fmd *FakeMysqlDaemon) ExecuteSuperQueryListMulti(ctx context.Context, queryList []string) error {
+	return fmd.ExecuteSuperQueryList(ctx, queryList)
 }
 
 // ExecuteSuperQueryListTainted is part of the MysqlDaemon interface. The fake
@@ -827,6 +857,11 @@ func (fmd *FakeMysqlDaemon) GetFilteredConnection(ctx context.Context) (*dbconnp
 
 // SetSemiSyncEnabled is part of the MysqlDaemon interface.
 func (fmd *FakeMysqlDaemon) SetSemiSyncEnabled(ctx context.Context, primary, replica bool) error {
+	if fmd.SetSemiSyncEnabledFunc != nil {
+		if err := fmd.SetSemiSyncEnabledFunc(primary, replica); err != nil {
+			return err
+		}
+	}
 	fmd.SemiSyncPrimaryEnabled = primary
 	fmd.SemiSyncReplicaEnabled = replica
 	return nil
@@ -834,7 +869,16 @@ func (fmd *FakeMysqlDaemon) SetSemiSyncEnabled(ctx context.Context, primary, rep
 
 // SemiSyncEnabled is part of the MysqlDaemon interface.
 func (fmd *FakeMysqlDaemon) SemiSyncEnabled(ctx context.Context) (primary, replica bool) {
-	return fmd.SemiSyncPrimaryEnabled, fmd.SemiSyncReplicaEnabled
+	primary, replica, _ = fmd.ReadSemiSyncEnabled(ctx)
+	return primary, replica
+}
+
+// ReadSemiSyncEnabled is part of the MysqlDaemon interface.
+func (fmd *FakeMysqlDaemon) ReadSemiSyncEnabled(ctx context.Context) (primary, replica bool, err error) {
+	if fmd.ReadSemiSyncEnabledError != nil {
+		return false, false, fmd.ReadSemiSyncEnabledError
+	}
+	return fmd.SemiSyncPrimaryEnabled, fmd.SemiSyncReplicaEnabled, nil
 }
 
 // SemiSyncStatus is part of the MysqlDaemon interface.

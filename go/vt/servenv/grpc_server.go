@@ -20,7 +20,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"fmt"
+	"log/slog"
 	"math"
 	"net"
 	"os"
@@ -72,6 +72,7 @@ var (
 
 	// GRPC server metrics recorder
 	GRPCServerMetricsRecorder orca.ServerMetricsRecorder
+	orcaUpdateInterval        = 30 * time.Second
 
 	authPlugin Authenticator
 )
@@ -160,7 +161,7 @@ func RegisterGRPCServerFlags() {
 		utils.SetFlagStringVar(fs, &gRPCKey, "grpc-key", gRPCKey, "server private key to use for gRPC connections, requires grpc-cert, enables TLS")
 		utils.SetFlagStringVar(fs, &gRPCCA, "grpc-ca", gRPCCA, "server CA to use for gRPC connections, requires TLS, and enforces client certificate check")
 		utils.SetFlagStringVar(fs, &gRPCCRL, "grpc-crl", gRPCCRL, "path to a certificate revocation list in PEM format, client certificates will be further verified against this file during TLS handshake")
-		utils.SetFlagBoolVar(fs, &gRPCEnableOptionalTLS, "grpc-enable-optional-tls", gRPCEnableOptionalTLS, "enable optional TLS mode when a server accepts both TLS and plain-text connections on the same port")
+		utils.SetFlagBoolVar(fs, &gRPCEnableOptionalTLS, "grpc-enable-optional-tls", gRPCEnableOptionalTLS, "enable optional TLS mode when a server accepts both TLS and plain-text connections on the same port; plain-text connections are served unauthenticated, even with --grpc-ca")
 		utils.SetFlagStringVar(fs, &gRPCServerCA, "grpc-server-ca", gRPCServerCA, "path to server CA in PEM format, which will be combine with server cert, return full certificate chain to clients")
 		utils.SetFlagDurationVar(fs, &gRPCKeepaliveTime, "grpc-server-keepalive-time", gRPCKeepaliveTime, "After a duration of this time, if the server doesn't see any activity, it pings the client to see if the transport is still alive.")
 		utils.SetFlagDurationVar(fs, &gRPCKeepaliveTimeout, "grpc-server-keepalive-timeout", gRPCKeepaliveTimeout, "After having pinged for keepalive check, the server waits for a duration of Timeout and if no activity is seen even after that the connection is closed.")
@@ -215,18 +216,36 @@ func createGRPCServer() {
 		return
 	}
 
+	tlsEnabled, err := vttls.ServerTLSEnabled(gRPCCert, gRPCKey, gRPCCRL)
+	if err != nil {
+		log.Error("Failed to configure gRPC TLS", slog.Any("error", err))
+		os.Exit(1)
+	}
+
 	var opts []grpc.ServerOption
-	if gRPCCert != "" && gRPCKey != "" {
+	if tlsEnabled {
 		config, err := vttls.ServerConfig(gRPCCert, gRPCKey, gRPCCA, gRPCCRL, gRPCServerCA, tls.VersionTLS12)
 		if err != nil {
-			log.Error(fmt.Sprintf("Failed to log gRPC cert/key/ca: %v", err))
+			log.Error("Failed to load gRPC cert/key/ca", slog.Any("error", err))
 			os.Exit(1)
 		}
 
 		// create the creds server options
 		creds := credentials.NewTLS(config)
 		if gRPCEnableOptionalTLS {
-			log.Warn("Optional TLS is active. Plain-text connections will be accepted")
+			// Optional TLS is for moving clients to TLS one at a time: the
+			// plain-text connections are served, unauthenticated, until the
+			// last client has moved and the flag is dropped. Say so plainly
+			// when a client CA is configured, since --grpc-ca then only holds
+			// for the TLS connections, and point at the stats that show the
+			// plain-text connections without claiming they prove that every
+			// client has moved: one that is offline or connects only now and
+			// then does not show in them.
+			if gRPCCA != "" {
+				log.Warn("Optional TLS is active. Plain-text connections will be accepted and are not authenticated: the client certificate check of --grpc-ca only applies to TLS connections. Drop --grpc-enable-optional-tls once every client uses TLS. The GrpcOptionalTlsOpenConnections and GrpcOptionalTlsConnections stats show whether plain-text connections are open now and whether new ones are still being made; a client that is offline or connects only now and then can show in neither")
+			} else {
+				log.Warn("Optional TLS is active. Plain-text connections will be accepted")
+			}
 			creds = grpcoptionaltls.New(creds)
 		}
 		opts = []grpc.ServerOption{grpc.Creds(creds)}
@@ -239,7 +258,7 @@ func createGRPCServer() {
 	// Note: For gRPC 1.0.0 it's sufficient to set the limit on the server only
 	// because it's not enforced on the client side.
 	msgSize := grpccommon.MaxMessageSize()
-	log.Info(fmt.Sprintf("Setting grpc max message size to %d", msgSize))
+	log.Info("Setting grpc max message size", slog.Int("max_message_size", msgSize))
 	opts = append(opts, grpc.MaxRecvMsgSize(msgSize))
 	opts = append(opts, grpc.MaxSendMsgSize(msgSize))
 
@@ -249,12 +268,12 @@ func createGRPCServer() {
 	}
 
 	if gRPCInitialConnWindowSize != 0 {
-		log.Info(fmt.Sprintf("Setting grpc server initial conn window size to %d", int32(gRPCInitialConnWindowSize)))
+		log.Info("Setting grpc server initial conn window size", slog.Int("initial_conn_window_size", int(int32(gRPCInitialConnWindowSize))))
 		opts = append(opts, grpc.InitialConnWindowSize(int32(gRPCInitialConnWindowSize)))
 	}
 
 	if gRPCInitialWindowSize != 0 {
-		log.Info(fmt.Sprintf("Setting grpc server initial window size to %d", int32(gRPCInitialWindowSize)))
+		log.Info("Setting grpc server initial window size", slog.Int("initial_window_size", int(int32(gRPCInitialWindowSize))))
 		opts = append(opts, grpc.InitialWindowSize(int32(gRPCInitialWindowSize)))
 	}
 
@@ -290,11 +309,11 @@ func interceptors() []grpc.ServerOption {
 	interceptors := &serverInterceptorBuilder{}
 
 	if gRPCAuth != "" {
-		log.Info(fmt.Sprintf("enabling auth plugin %v", gRPCAuth))
+		log.Info("enabling auth plugin", slog.String("auth_plugin", gRPCAuth))
 		pluginInitializer := GetAuthenticator(gRPCAuth)
 		authPluginImpl, err := pluginInitializer()
 		if err != nil {
-			log.Error(fmt.Sprintf("Failed to load auth plugin: %v", err))
+			log.Error("Failed to load auth plugin", slog.Any("error", err))
 			os.Exit(1)
 		}
 		authPlugin = authPluginImpl
@@ -303,6 +322,10 @@ func interceptors() []grpc.ServerOption {
 
 	if grpccommon.EnableGRPCPrometheus() {
 		interceptors.Add(grpc_prometheus.StreamServerInterceptor, grpc_prometheus.UnaryServerInterceptor)
+	}
+
+	if gRPCEnableOrcaMetrics {
+		interceptors.Add(orcaCountingStreamInterceptor, orcaCountingUnaryInterceptor)
 	}
 
 	trace.AddGrpcServerOptions(interceptors.Add)
@@ -339,11 +362,11 @@ func serveGRPC() (stopOrcaUpdater func()) {
 	}
 
 	// listen on the port
-	log.Info(fmt.Sprintf("Listening for gRPC calls on port %v", gRPCPort))
+	log.Info("Listening for gRPC calls on port", slog.Int("grpc_port", gRPCPort))
 
 	listener, err := Listen("tcp", net.JoinHostPort(gRPCBindAddress, strconv.Itoa(gRPCPort)))
 	if err != nil {
-		log.Error(fmt.Sprintf("Cannot listen on port %v for gRPC: %v", gRPCPort, err))
+		log.Error("Cannot listen on port for gRPC", slog.Int("grpc_port", gRPCPort), slog.Any("error", err))
 		os.Exit(1)
 	}
 
@@ -361,7 +384,7 @@ func serveGRPC() (stopOrcaUpdater func()) {
 		// Serve returns ErrServerStopped when Stop or GracefulStop was called
 		// before it started; that is a clean shutdown, not a startup failure.
 		if err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-			log.Error(fmt.Sprintf("Failed to start grpc server: %v", err))
+			log.Error("Failed to start grpc server", slog.Any("error", err))
 			os.Exit(1)
 		}
 	}()
@@ -384,7 +407,7 @@ func registerOrca() (stop func()) {
 		MinReportingInterval:  30 * time.Second,
 		ServerMetricsProvider: GRPCServerMetricsRecorder,
 	}); err != nil {
-		log.Error(fmt.Sprintf("Failed to register ORCA service: %v", err))
+		log.Error("Failed to register ORCA service", slog.Any("error", err))
 		os.Exit(1)
 	}
 
@@ -395,17 +418,26 @@ func registerOrca() (stop func()) {
 	// Capture the recorder so the goroutine below does not read the
 	// GRPCServerMetricsRecorder global, which tests swap out between runs.
 	recorder := GRPCServerMetricsRecorder
+	interval := orcaUpdateInterval
 	stopCh := make(chan struct{})
 	doneCh := make(chan struct{})
 	go func() {
 		defer close(doneCh)
-		ticker := time.NewTicker(30 * time.Second)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		lastReport := time.Now()
 		for {
 			select {
 			case <-ticker.C:
 				recorder.SetCPUUtilization(getCpuUsage())
 				recorder.SetMemoryUtilization(getMemoryUsage())
+				// gRPC's default weighted round robin (gRFC A58) weights
+				// backends by qps / (cpu + eps/qps * errorUtilizationPenalty).
+				now := time.Now()
+				elapsed := now.Sub(lastReport).Seconds()
+				recorder.SetQPS(float64(orcaEgressMessages.Swap(0)) / elapsed)
+				recorder.SetEPS(float64(orcaErrors.Swap(0)) / elapsed)
+				lastReport = now
 			case <-stopCh:
 				return
 			}
@@ -489,7 +521,7 @@ func (collector *serverInterceptorBuilder) AddUnary(u grpc.UnaryServerIntercepto
 
 // Build returns DialOptions to add to the grpc.Dial call
 func (collector *serverInterceptorBuilder) Build() []grpc.ServerOption {
-	log.Info(fmt.Sprintf("Building interceptors with %d unary interceptors and %d stream interceptors", len(collector.unaryInterceptors), len(collector.streamInterceptors)))
+	log.Info("Building interceptors", slog.Int("unary_interceptor_count", len(collector.unaryInterceptors)), slog.Int("stream_interceptor_count", len(collector.streamInterceptors)))
 	switch len(collector.unaryInterceptors) + len(collector.streamInterceptors) {
 	case 0:
 		return []grpc.ServerOption{}

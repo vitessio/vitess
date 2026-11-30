@@ -17,7 +17,10 @@ limitations under the License.
 package vreplication
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -27,9 +30,11 @@ import (
 	"vitess.io/vitess/go/bytes2"
 	"vitess.io/vitess/go/mysql/collations"
 	vjson "vitess.io/vitess/go/mysql/json"
+	"vitess.io/vitess/go/sqlescape"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/binlog/binlogplayer"
 	"vitess.io/vitess/go/vt/sqlparser"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/vstreamer/testenv"
 
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	querypb "vitess.io/vitess/go/vt/proto/query"
@@ -855,44 +860,51 @@ func TestBuildPlayerPlanExclude(t *testing.T) {
 // generateDeleteStatement: a count-decrementing UPDATE for insertOnDup and a
 // no-op for insertIgnore.
 func TestBuildPlayerPlanMultiDelete(t *testing.T) {
-	PrimaryKeyInfos := map[string][]*ColumnInfo{
-		"t1": {&ColumnInfo{Name: "c1", IsPK: true}},
-	}
-
 	vttablet.InitVReplicationConfigDefaults()
 	require.NotZero(t, vttablet.DefaultVReplicationConfig.ExperimentalFlags&vttablet.VReplicationExperimentalFlagVPlayerBatching,
 		"this test requires VPlayer batching to be enabled in the default config")
 
 	testcases := []struct {
 		name            string
+		table           string
 		filter          string
 		wantMultiDelete string
 	}{{
 		name:            "insertNormal builds a bulk delete",
+		table:           "t1",
 		filter:          "select c1, c2 from t1",
-		wantMultiDelete: "delete from t1 where c1 in ::bulk_pks",
+		wantMultiDelete: "delete /*+ INDEX(`t1`) */ from t1 where c1 in ::bulk_pks",
 	}, {
 		name:   "insertOnDup (partial group by) must not build a bulk delete",
+		table:  "t1",
 		filter: "select c1, count(*) as c2 from t1 group by c1",
 	}, {
 		name:   "insertIgnore (full group by) must not build a bulk delete",
+		table:  "t1",
 		filter: "select c1, c2 from t1 group by c1, c2",
+	}, {
+		name:   "table name that ends the hint's comment must not build a bulk delete",
+		table:  "a*/b",
+		filter: "select c1, c2 from `a*/b`",
 	}}
 
 	for _, tcase := range testcases {
 		t.Run(tcase.name, func(t *testing.T) {
 			input := &binlogdatapb.Filter{
 				Rules: []*binlogdatapb.Rule{{
-					Match:  "t1",
+					Match:  tcase.table,
 					Filter: tcase.filter,
 				}},
+			}
+			primaryKeyInfos := map[string][]*ColumnInfo{
+				tcase.table: {&ColumnInfo{Name: "c1", IsPK: true}},
 			}
 			vr := &vreplicator{
 				workflowConfig: vttablet.DefaultVReplicationConfig,
 			}
-			plan, err := vr.buildReplicatorPlan(getSource(input), PrimaryKeyInfos, nil, binlogplayer.NewStats(), collations.MySQL8(), sqlparser.NewTestParser())
+			plan, err := vr.buildReplicatorPlan(getSource(input), primaryKeyInfos, nil, binlogplayer.NewStats(), collations.MySQL8(), sqlparser.NewTestParser())
 			require.NoError(t, err)
-			tplan := plan.TargetTables["t1"]
+			tplan := plan.TargetTables[tcase.table]
 			require.NotNil(t, tplan)
 			if tcase.wantMultiDelete == "" {
 				require.Nil(t, tplan.MultiDelete)
@@ -902,6 +914,144 @@ func TestBuildPlayerPlanMultiDelete(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestBulkDeleteUsesKeyWithEmptyTableStats confirms that the bulk DELETE reads
+// through the key when the target's saved InnoDB stats are empty.
+func TestBulkDeleteUsesKeyWithEmptyTableStats(t *testing.T) {
+	if !env.HasCapability(testenv.ServerCapabilityIndexOptimizerHint) {
+		t.Skip("the INDEX optimizer hint requires MySQL 8.0.20 or later")
+	}
+
+	testcases := []struct {
+		name                   string
+		table                  string
+		definition             string
+		colInfos               []*ColumnInfo
+		targetUniqueKeyColumns string
+		wantKey                string
+	}{{
+		name:       "primary key",
+		table:      "bulk_delete_pk",
+		definition: "id varchar(36) not null, v int, primary key (id)",
+		colInfos:   []*ColumnInfo{{Name: "id", IsPK: true}, {Name: "v"}},
+		wantKey:    "PRIMARY",
+	}, {
+		name:       "unique key standing in for a missing primary key",
+		table:      "bulk_delete_pke",
+		definition: "id varchar(36) not null, v int, unique key uk_id (id)",
+		colInfos:   []*ColumnInfo{{Name: "id", IsPK: true}, {Name: "v"}},
+		wantKey:    "uk_id",
+	}, {
+		name:                   "unique key chosen over the primary key",
+		table:                  "bulk_delete_uk",
+		definition:             "pk int not null auto_increment, id varchar(36) not null, v int, primary key (pk), unique key uk_id (id)",
+		colInfos:               []*ColumnInfo{{Name: "pk", IsPK: true}, {Name: "id"}, {Name: "v"}},
+		targetUniqueKeyColumns: "id",
+		wantKey:                "uk_id",
+	}, {
+		name:       "table named after an optimizer hint keyword",
+		table:      "bnl",
+		definition: "id varchar(36) not null, v int, primary key (id)",
+		colInfos:   []*ColumnInfo{{Name: "id", IsPK: true}, {Name: "v"}},
+		wantKey:    "PRIMARY",
+	}}
+
+	for _, tcase := range testcases {
+		t.Run(tcase.name, func(t *testing.T) {
+			createTableWithEmptyStats(t, tcase.table, tcase.definition, 1000)
+			tplan := buildBulkDeletePlan(t, tcase.table, tcase.colInfos, tcase.targetUniqueKeyColumns)
+
+			qr := execOnTarget(t, "explain format=traditional "+bulkDeleteQuery(t, tplan, 10))
+			explained := qr.Named().Row()
+			assert.Equal(t, "range", explained.AsString("type", ""))
+			assert.Equal(t, tcase.wantKey, explained.AsString("key", ""))
+		})
+	}
+}
+
+// buildBulkDeletePlan returns the batching plan of a filter that copies id and v
+// from table, and requires that it has a bulk DELETE.
+func buildBulkDeletePlan(t *testing.T, table string, colInfos []*ColumnInfo, targetUniqueKeyColumns string) *TablePlan {
+	t.Helper()
+
+	workflowConfig := vttablet.GetDefaultVReplicationConfig()
+	workflowConfig.ExperimentalFlags |= vttablet.VReplicationExperimentalFlagVPlayerBatching
+
+	filter := &binlogdatapb.Filter{
+		Rules: []*binlogdatapb.Rule{{
+			Match:                  table,
+			Filter:                 "select id, v from " + sqlescape.EscapeID(table),
+			TargetUniqueKeyColumns: targetUniqueKeyColumns,
+		}},
+	}
+	vr := &vreplicator{workflowConfig: workflowConfig}
+	plan, err := vr.buildReplicatorPlan(getSource(filter), map[string][]*ColumnInfo{table: colInfos}, nil,
+		binlogplayer.NewStats(), collations.MySQL8(), sqlparser.NewTestParser())
+	require.NoError(t, err)
+
+	tplan := plan.TargetTables[table]
+	require.NotNil(t, tplan)
+	require.NotNil(t, tplan.MultiDelete)
+	return tplan
+}
+
+// createTableWithEmptyStats creates a STATS_AUTO_RECALC=0 table with rowCount
+// rows and flushes it to reload its empty saved stats.
+func createTableWithEmptyStats(t *testing.T, table, definition string, rowCount int) {
+	t.Helper()
+
+	values := make([]string, 0, rowCount)
+	for i := 1; i <= rowCount; i++ {
+		values = append(values, fmt.Sprintf("('%036d', %d)", i, i))
+	}
+
+	qualified := vrepldb + "." + sqlescape.EscapeID(table)
+	execStatements(t, []string{
+		fmt.Sprintf("create table %s (%s) stats_auto_recalc=0", qualified, definition),
+		fmt.Sprintf("insert into %s (id, v) values %s", qualified, strings.Join(values, ", ")),
+		"flush tables " + qualified,
+	})
+	t.Cleanup(func() {
+		// Drop with a live context. t.Context() is canceled before cleanups run.
+		ctx := context.WithoutCancel(t.Context())
+		assert.NoError(t, env.Mysqld.ExecuteSuperQuery(ctx, "drop table "+qualified))
+		deleteMockTable(vrepldb, table)
+	})
+
+	qr, err := env.Mysqld.FetchSuperQuery(t.Context(), fmt.Sprintf(
+		"select n_rows from mysql.innodb_table_stats where database_name = '%s' and table_name = '%s'", vrepldb, table))
+	require.NoError(t, err)
+	require.Len(t, qr.Rows, 1)
+	require.Equal(t, "0", qr.Rows[0][0].ToString(), "saved stats of %s must be empty", table)
+}
+
+// bulkDeleteQuery returns the plan's bulk DELETE for the first idCount ids.
+func bulkDeleteQuery(t *testing.T, tplan *TablePlan, idCount int) string {
+	t.Helper()
+
+	ids := make([]sqltypes.Value, 0, idCount)
+	for i := 1; i <= idCount; i++ {
+		ids = append(ids, sqltypes.NewVarChar(fmt.Sprintf("%036d", i)))
+	}
+	pksBV, err := sqltypes.BuildBindVariable(ids)
+	require.NoError(t, err)
+	query, err := tplan.MultiDelete.GenerateQuery(map[string]*querypb.BindVariable{"bulk_pks": pksBV}, nil)
+	require.NoError(t, err)
+	return query
+}
+
+// execOnTarget runs query on the vreplication target database.
+func execOnTarget(t *testing.T, query string) *sqltypes.Result {
+	t.Helper()
+
+	dbClient := &realDBClient{nolog: true}
+	require.NoError(t, dbClient.Connect())
+	t.Cleanup(dbClient.Close)
+
+	qr, err := dbClient.ExecuteFetch(query, 10)
+	require.NoError(t, err)
+	return qr
 }
 
 func TestAppendFromRow(t *testing.T) {
@@ -1022,6 +1172,29 @@ func TestAppendFromRow(t *testing.T) {
 				},
 			),
 			want: "values (4)",
+		},
+		{
+			// The copy path validates the row before slicing its values, so a
+			// short row fails with a terminal error instead of a panic.
+			// TestValidateRowImage covers the individual malformed shapes.
+			name: "malformed row is rejected before its values are read",
+			tp: &TablePlan{
+				TargetName: "t",
+				BulkInsertValues: sqlparser.BuildParsedQuery("values (%a, %a, %a)",
+					":c1", ":c2", ":c3",
+				),
+				Fields: []*querypb.Field{
+					{Name: "c1", Type: querypb.Type_INT32},
+					{Name: "c2", Type: querypb.Type_INT32},
+					{Name: "c3", Type: querypb.Type_INT32},
+				},
+			},
+			row: sqltypes.RowToProto3(
+				[]sqltypes.Value{
+					sqltypes.NewInt64(1),
+				},
+			),
+			wantErr: "vreplication: copy row for table t is malformed (1 values, expected 3)",
 		},
 	}
 	for _, tc := range testCases {
@@ -1319,6 +1492,28 @@ func TestApplyBulkDeleteChanges(t *testing.T) {
 		assert.Equal(t, "delete from t where id in (1, 2)", executed[0])
 	})
 
+	t.Run("malformed Before image is rejected before MakeRowTrusted", func(t *testing.T) {
+		// A Before image with fewer values than the table has fields used to
+		// make vals[pkIndex] index out of range once the PK column sat past
+		// the short row's end. TestValidateRowImage covers the individual
+		// malformed shapes; this pins that the bulk-delete path validates.
+		tp := newTablePlan()
+		tp.PKIndices = []bool{false, true}
+		rowDeletes := []*binlogdatapb.RowChange{{
+			Before: sqltypes.RowToProto3([]sqltypes.Value{
+				sqltypes.NewInt64(1),
+			}),
+		}}
+		var executed []string
+		_, err := tp.applyBulkDeleteChanges(rowDeletes, func(sql string) (*sqltypes.Result, error) {
+			executed = append(executed, sql)
+			return &sqltypes.Result{RowsAffected: 1}, nil
+		}, 1024)
+		require.ErrorContains(t, err, "Before image of bulk-delete change for table t is malformed (1 values, expected 2)")
+		assert.True(t, isUnrecoverableError(err), "malformed row image must be terminal")
+		require.Empty(t, executed)
+	})
+
 	t.Run("insert-shaped change returns an error instead of panicking", func(t *testing.T) {
 		// A change with no Before image (an insert) riding in a bulk-delete
 		// event used to panic with a nil pointer dereference in MakeRowTrusted,
@@ -1404,6 +1599,38 @@ func TestApplyBulkDeleteChanges(t *testing.T) {
 		assert.True(t, isUnrecoverableError(err), "error must be terminal")
 		assert.Empty(t, executed)
 	})
+}
+
+// TestApplyBulkInsertChangesMalformedRowImage confirms that the bulk-insert
+// path validates a change's After image before MakeRowTrusted indexes it, so
+// a short image fails with a terminal error instead of a panic.
+// TestValidateRowImage covers the individual malformed shapes.
+func TestApplyBulkInsertChangesMalformedRowImage(t *testing.T) {
+	tp := &TablePlan{
+		TargetName:      "t",
+		BulkInsertFront: sqlparser.BuildParsedQuery("insert into t(c1, c2)"),
+		BulkInsertValues: sqlparser.BuildParsedQuery("(%a, %a)",
+			":a_c1", ":a_c2",
+		),
+		Fields: []*querypb.Field{
+			{Name: "c1", Type: querypb.Type_INT32},
+			{Name: "c2", Type: querypb.Type_VARCHAR},
+		},
+		FieldsToSkip:     map[string]bool{},
+		TablePlanBuilder: &tablePlanBuilder{stats: binlogplayer.NewStats()},
+	}
+	rowChanges := []*binlogdatapb.RowChange{
+		{After: sqltypes.RowToProto3([]sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewVarChar("a")})},
+		{After: sqltypes.RowToProto3([]sqltypes.Value{sqltypes.NewInt64(2)})},
+	}
+	var executed []string
+	_, err := tp.applyBulkInsertChanges(rowChanges, func(sql string) (*sqltypes.Result, error) {
+		executed = append(executed, sql)
+		return &sqltypes.Result{RowsAffected: 1}, nil
+	}, 1024)
+	require.ErrorContains(t, err, "After image of bulk-insert change for table t is malformed (1 values, expected 2)")
+	assert.True(t, isUnrecoverableError(err), "malformed row image must be terminal")
+	assert.Empty(t, executed)
 }
 
 func TestApplyBulkInsertChangesMixedShapes(t *testing.T) {
@@ -1744,6 +1971,126 @@ func TestCheckJSONRowSize(t *testing.T) {
 		err := tp.checkJSONRowSize(row, 8)
 		require.ErrorContains(t, err, "vreplication: row JSON payload")
 	})
+}
+
+// TestValidateRowImage covers every malformed row shape that validateRowImage
+// rejects with a terminal error, and the well-formed shapes it must accept:
+// -1 for an omitted value and 0 for an empty one.
+func TestValidateRowImage(t *testing.T) {
+	tp := &TablePlan{
+		TargetName: "t",
+		Fields: []*querypb.Field{
+			{Name: "id", Type: querypb.Type_INT64},
+			{Name: "v", Type: querypb.Type_VARCHAR},
+		},
+	}
+
+	testCases := []struct {
+		name    string
+		row     *querypb.Row
+		wantErr string
+	}{{
+		name: "well-formed row",
+		row:  sqltypes.RowToProto3([]sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewVarChar("a")}),
+	}, {
+		name: "well-formed row with an omitted and an empty value",
+		row:  &querypb.Row{Lengths: []int64{-1, 0}},
+	}, {
+		name:    "fewer values than fields",
+		row:     sqltypes.RowToProto3([]sqltypes.Value{sqltypes.NewInt64(1)}),
+		wantErr: "row for table t is malformed (1 values, expected 2)",
+	}, {
+		name:    "more values than fields",
+		row:     sqltypes.RowToProto3([]sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewVarChar("a"), sqltypes.NewVarChar("extra")}),
+		wantErr: "row for table t is malformed (3 values, expected 2)",
+	}, {
+		// Only -1 denotes an omitted value. The readers treat any negative
+		// length as NULL, so a corrupted PK length would have produced
+		// "where id in (null)" and silently left the target row in place.
+		name:    "negative length other than -1",
+		row:     &querypb.Row{Lengths: []int64{-2, 1}, Values: []byte("a")},
+		wantErr: "row for table t is malformed (invalid length -2 at column 0)",
+	}, {
+		// A Values buffer shorter than the declared lengths used to make
+		// MakeRowTrusted slice out of range.
+		name:    "Values buffer shorter than the lengths",
+		row:     &querypb.Row{Lengths: []int64{1, 3}, Values: []byte("1a")},
+		wantErr: "row for table t is malformed (length 3 at column 1 exceeds the 1 bytes remaining)",
+	}, {
+		// Two lengths that would overflow an int64 sum must be caught by the
+		// per-column check against the remaining buffer, not slip through a
+		// wrapped total.
+		name:    "lengths that overflow when summed",
+		row:     &querypb.Row{Lengths: []int64{math.MaxInt64, math.MaxInt64}, Values: []byte("1")},
+		wantErr: "row for table t is malformed (length 9223372036854775807 at column 0 exceeds the 1 bytes remaining)",
+	}, {
+		// Values must be exactly the concatenation of the declared lengths. A
+		// length that under-declares a value leaves trailing bytes and would
+		// have made MakeRowTrusted return shifted, truncated values.
+		name:    "trailing bytes after the declared lengths",
+		row:     &querypb.Row{Lengths: []int64{1, 1}, Values: []byte("1ab")},
+		wantErr: "row for table t is malformed (1 trailing bytes after the declared lengths)",
+	}}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tp.validateRowImage(tc.row, "row")
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+			assert.True(t, isUnrecoverableError(err), "malformed row image must be terminal")
+		})
+	}
+}
+
+// TestApplyChangeMalformedRowImages confirms that the per-change apply path
+// validates both the Before and the After image before MakeRowTrusted indexes
+// them, so a short image fails with a terminal error instead of a panic.
+// TestValidateRowImage covers the individual malformed shapes.
+func TestApplyChangeMalformedRowImages(t *testing.T) {
+	newTablePlan := func() *TablePlan {
+		return &TablePlan{
+			TargetName: "t",
+			Insert:     sqlparser.BuildParsedQuery("insert into t(id, v) values (%a, %a)", ":a_id", ":a_v"),
+			Delete:     sqlparser.BuildParsedQuery("delete from t where id=%a", ":b_id"),
+			Fields: []*querypb.Field{
+				{Name: "id", Type: querypb.Type_INT64},
+				{Name: "v", Type: querypb.Type_VARCHAR},
+			},
+			PKReferences:   []string{"id"},
+			WorkflowConfig: &vttablet.VReplicationConfig{},
+		}
+	}
+	shortRow := sqltypes.RowToProto3([]sqltypes.Value{sqltypes.NewInt64(1)})
+
+	testCases := []struct {
+		name      string
+		rowChange *binlogdatapb.RowChange
+		wantErr   string
+	}{{
+		name:      "short Before image",
+		rowChange: &binlogdatapb.RowChange{Before: shortRow},
+		wantErr:   "Before image of change for table t is malformed (1 values, expected 2)",
+	}, {
+		name:      "short After image",
+		rowChange: &binlogdatapb.RowChange{After: shortRow},
+		wantErr:   "After image of change for table t is malformed (1 values, expected 2)",
+	}}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var executed []string
+			_, err := newTablePlan().applyChange(tc.rowChange, func(sql string) (*sqltypes.Result, error) {
+				executed = append(executed, sql)
+				return &sqltypes.Result{RowsAffected: 1}, nil
+			})
+			require.ErrorContains(t, err, tc.wantErr)
+			assert.True(t, isUnrecoverableError(err), "malformed row image must be terminal")
+			require.Empty(t, executed)
+		})
+	}
 }
 
 func TestApplyChangeChecksEffectiveJSONSizeForPartialDeleteInsert(t *testing.T) {
@@ -2107,4 +2454,38 @@ func BenchmarkAppendFromRowLargeJSON(b *testing.B) {
 			b.Fatal("appendFromRow returned empty SQL")
 		}
 	}
+}
+
+// TestClearEmptyPartialJSONDoesNotTouchPaddingBits pins the Count bound in
+// clearEmptyPartialJSONDataColumns: bits at index >= Count are padding in the
+// packed Cols byte and must not be cleared when an empty partial JSON value
+// sits at a field index past Count.
+func TestClearEmptyPartialJSONDoesNotTouchPaddingBits(t *testing.T) {
+	tp := &TablePlan{
+		Fields: []*querypb.Field{
+			{Name: "id", Type: querypb.Type_INT64},
+			{Name: "j", Type: querypb.Type_JSON},
+		},
+	}
+	// Count=1: only bit 0 is in range. Bit 1 is padding, left set so a
+	// len(Cols)*8 bound would clear it when unsetting the JSON field at i=1.
+	after := &binlogdatapb.RowChange_Bitmap{Count: 1, Cols: []byte{0x03}}
+	legacy := &binlogdatapb.RowChange_Bitmap{Count: 1, Cols: []byte{0x03}}
+	rowChange := &binlogdatapb.RowChange{
+		AfterDataColumns: after,
+		DataColumns:      legacy,
+		JsonPartialValues: &binlogdatapb.RowChange_Bitmap{
+			Count: 1,
+			Cols:  []byte{0x01},
+		},
+	}
+	afterVals := []sqltypes.Value{
+		sqltypes.NewInt64(1),
+		sqltypes.MakeTrusted(querypb.Type_JSON, []byte{}),
+	}
+
+	tp.clearEmptyPartialJSONDataColumns(rowChange, afterVals)
+
+	assert.Equal(t, []byte{0x03}, after.Cols, "AfterDataColumns padding bit must stay set")
+	assert.Equal(t, []byte{0x03}, legacy.Cols, "DataColumns padding bit must stay set")
 }

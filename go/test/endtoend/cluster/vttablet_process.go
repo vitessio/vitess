@@ -150,12 +150,14 @@ func (vttablet *VttabletProcess) Setup() (err error) {
 
 	vttablet.DbName = "vt_" + vttablet.Keyspace
 
-	vttablet.exit = make(chan error)
+	// The waiter captures this process and channel: TearDown returns once it
+	// receives the exit result, and a restart then replaces both fields, so
+	// the waiter must not read them again when it closes the channel.
+	proc, exit := vttablet.proc, make(chan error)
+	vttablet.exit = exit
 	go func() {
-		if vttablet.proc != nil {
-			vttablet.exit <- vttablet.proc.Wait()
-			close(vttablet.exit)
-		}
+		exit <- proc.Wait()
+		close(exit)
 	}()
 
 	if vttablet.ServingStatus != "" {
@@ -432,6 +434,12 @@ func (vttablet *VttabletProcess) Kill() error {
 	return err
 }
 
+// Exited returns a channel that receives the exit result of the process that
+// Setup started last, and is then closed.
+func (vttablet *VttabletProcess) Exited() <-chan error {
+	return vttablet.exit
+}
+
 // TearDownWithTimeout shuts down the running vttablet service and fails once the given
 // duration has elapsed.
 func (vttablet *VttabletProcess) TearDownWithTimeout(timeout time.Duration) error {
@@ -499,6 +507,29 @@ func (vttablet *VttabletProcess) SemiSyncExtensionLoaded() (mysql.SemiSyncType, 
 	}
 	defer conn.Close()
 	return conn.SemiSyncExtensionLoaded()
+}
+
+// DisableSemiSyncCommand returns the command to disable semi-sync on both the
+// source and replica side, or an empty string when no semi-sync extension is
+// loaded.
+func (vttablet *VttabletProcess) DisableSemiSyncCommand() (string, error) {
+	conn, err := vttablet.TabletConn("", false)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	semiSyncType, err := conn.SemiSyncExtensionLoaded()
+	if err != nil {
+		return "", err
+	}
+	switch semiSyncType {
+	case mysql.SemiSyncTypeSource:
+		return "SET GLOBAL rpl_semi_sync_source_enabled = false, GLOBAL rpl_semi_sync_replica_enabled = false", nil
+	case mysql.SemiSyncTypeMaster:
+		return "SET GLOBAL rpl_semi_sync_master_enabled = false, GLOBAL rpl_semi_sync_slave_enabled = false", nil
+	default:
+		return "", nil
+	}
 }
 
 // ResetBinaryLogsCommand returns the commands to reset binary logs
@@ -622,6 +653,14 @@ func executeQueryWithContext(ctx context.Context, dbConn *mysql.Conn, query stri
 // executeMultiQuery will retry the given multi query up to 10 times with a small sleep in between each try.
 // This allows the tests to be more robust in the face of transient failures.
 func executeMultiQuery(dbConn *mysql.Conn, query string) (err error) {
+	// This is the only helper here that sends a batch, so it is the one that
+	// asks for the capability rather than every connection the tests open. Both
+	// callers close the connection when they return, so it never outlives the
+	// batch it was needed for.
+	if err := dbConn.SetMultiStatements(true); err != nil {
+		return err
+	}
+
 	retries := 10
 	retryDelay := 1 * time.Second
 	for i := range retries {

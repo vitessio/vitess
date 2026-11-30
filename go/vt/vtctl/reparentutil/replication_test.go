@@ -18,7 +18,10 @@ package reparentutil
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -33,9 +36,12 @@ import (
 	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/mysqlctl"
 	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/topotools/events"
+	"vitess.io/vitess/go/vt/vtctl/grpcvtctldserver/testutil"
 	"vitess.io/vitess/go/vt/vtctl/reparentutil/policy"
+	"vitess.io/vitess/go/vt/vtctl/reparentutil/reparenttestutil"
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttablet/tmclient"
 
@@ -1936,6 +1942,188 @@ func Test_stopReplicationAndBuildStatusMaps(t *testing.T) {
 	}
 }
 
+// Test_stopReplicationAndBuildStatusMaps_waitsForAllButThePrimary checks that
+// stopReplicationAndBuildStatusMaps goes on without a tablet that hasn't
+// answered only when that tablet is the shard's primary. Any other tablet that
+// is cancelled may be the most advanced one.
+func Test_stopReplicationAndBuildStatusMaps_waitsForAllButThePrimary(t *testing.T) {
+	type stopResult = struct {
+		StopStatus *replicationdatapb.StopReplicationStatus
+		Err        error
+	}
+	type demoteResult = struct {
+		PrimaryStatus *replicationdatapb.PrimaryStatus
+		Err           error
+	}
+	stopStatus := func(pos string) *stopResult {
+		return &stopResult{
+			StopStatus: &replicationdatapb.StopReplicationStatus{
+				Before: &replicationdatapb.Status{Position: pos, IoState: int32(replication.ReplicationStateRunning), SqlState: int32(replication.ReplicationStateRunning)},
+				After:  &replicationdatapb.Status{Position: pos},
+			},
+		}
+	}
+	// notReplica is what a tablet that thinks it's the primary returns, so that
+	// it gets demoted.
+	notReplica := &stopResult{Err: vterrors.ToGRPC(vterrors.Wrap(mysql.ErrNotReplica, "before status failed"))}
+	demoted := func(pos string) *demoteResult {
+		return &demoteResult{PrimaryStatus: &replicationdatapb.PrimaryStatus{Position: pos}}
+	}
+	tabletInfo := func(uid uint32, tabletType topodatapb.TabletType) *topo.TabletInfo {
+		return &topo.TabletInfo{
+			Tablet: &topodatapb.Tablet{
+				Type:  tabletType,
+				Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: uid},
+			},
+		}
+	}
+	replicas := map[string]*topo.TabletInfo{
+		"zone1-0000000101": tabletInfo(101, topodatapb.TabletType_REPLICA),
+		"zone1-0000000102": tabletInfo(102, topodatapb.TabletType_REPLICA),
+		"zone1-0000000103": tabletInfo(103, topodatapb.TabletType_REPLICA),
+	}
+	withTablets := func(tablets map[string]*topo.TabletInfo, extra ...*topo.TabletInfo) map[string]*topo.TabletInfo {
+		tabletMap := maps.Clone(tablets)
+		for _, tablet := range extra {
+			tabletMap[topoproto.TabletAliasString(tablet.Alias)] = tablet
+		}
+		return tabletMap
+	}
+	withResults := func(results map[string]*stopResult, alias string, result *stopResult) map[string]*stopResult {
+		results = maps.Clone(results)
+		results[alias] = result
+		return results
+	}
+	// zone1-0000000103 is the most advanced replica and the last one to answer.
+	slowestReplicaResults := map[string]*stopResult{
+		"zone1-0000000101": stopStatus("MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429100:1-9"),
+		"zone1-0000000102": stopStatus("MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429100:1-9"),
+		"zone1-0000000103": stopStatus("MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429100:1-10"),
+	}
+	slowestReplicaDelays := map[string]time.Duration{
+		"zone1-0000000103": 100 * time.Millisecond,
+	}
+	primaryAlias := &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}
+
+	tests := []struct {
+		name                     string
+		tmc                      *stopReplicationAndBuildStatusMapsTestTMClient
+		tabletMap                map[string]*topo.TabletInfo
+		primaryAlias             *topodatapb.TabletAlias
+		ignoredTablets           sets.Set[string]
+		expectedStatusMap        []string
+		expectedPrimaryStatusMap []string
+	}{
+		{
+			name: "primary ignored",
+			tmc: &stopReplicationAndBuildStatusMapsTestTMClient{
+				stopReplicationAndGetStatusResults: slowestReplicaResults,
+				stopReplicationAndGetStatusDelays:  slowestReplicaDelays,
+			},
+			tabletMap:         withTablets(replicas, tabletInfo(100, topodatapb.TabletType_PRIMARY)),
+			primaryAlias:      primaryAlias,
+			ignoredTablets:    sets.New("zone1-0000000100"),
+			expectedStatusMap: []string{"zone1-0000000101", "zone1-0000000102", "zone1-0000000103"},
+		},
+		{
+			name: "primary not in tablet map",
+			tmc: &stopReplicationAndBuildStatusMapsTestTMClient{
+				stopReplicationAndGetStatusResults: slowestReplicaResults,
+				stopReplicationAndGetStatusDelays:  slowestReplicaDelays,
+			},
+			tabletMap:         replicas,
+			primaryAlias:      primaryAlias,
+			ignoredTablets:    sets.New[string](),
+			expectedStatusMap: []string{"zone1-0000000101", "zone1-0000000102", "zone1-0000000103"},
+		},
+		{
+			name: "no primary in the shard record",
+			tmc: &stopReplicationAndBuildStatusMapsTestTMClient{
+				stopReplicationAndGetStatusResults: slowestReplicaResults,
+				stopReplicationAndGetStatusDelays:  slowestReplicaDelays,
+			},
+			tabletMap:         replicas,
+			ignoredTablets:    sets.New[string](),
+			expectedStatusMap: []string{"zone1-0000000101", "zone1-0000000102", "zone1-0000000103"},
+		},
+		{
+			name: "primary answers before the slowest replica",
+			tmc: &stopReplicationAndBuildStatusMapsTestTMClient{
+				demotePrimaryResults: map[string]*demoteResult{
+					"zone1-0000000100": demoted("MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429100:1-10"),
+				},
+				stopReplicationAndGetStatusResults: withResults(slowestReplicaResults, "zone1-0000000100", notReplica),
+				stopReplicationAndGetStatusDelays:  slowestReplicaDelays,
+			},
+			tabletMap:                withTablets(replicas, tabletInfo(100, topodatapb.TabletType_PRIMARY)),
+			primaryAlias:             primaryAlias,
+			ignoredTablets:           sets.New[string](),
+			expectedStatusMap:        []string{"zone1-0000000101", "zone1-0000000102", "zone1-0000000103"},
+			expectedPrimaryStatusMap: []string{"zone1-0000000100"},
+		},
+		{
+			// The shard record still names zone1-0000000100, which is a replica by
+			// now. zone1-0000000103 is the actual primary and the most advanced
+			// tablet; its demotion must not be cancelled.
+			name: "stale primary in the shard record",
+			tmc: &stopReplicationAndBuildStatusMapsTestTMClient{
+				demotePrimaryResults: map[string]*demoteResult{
+					"zone1-0000000103": demoted("MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429100:1-12"),
+				},
+				demotePrimaryDelays: map[string]time.Duration{
+					"zone1-0000000103": 100 * time.Millisecond,
+				},
+				stopReplicationAndGetStatusResults: map[string]*stopResult{
+					"zone1-0000000100": stopStatus("MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429100:1-9"),
+					"zone1-0000000101": stopStatus("MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429100:1-9"),
+					"zone1-0000000102": stopStatus("MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429100:1-9"),
+					"zone1-0000000103": notReplica,
+				},
+			},
+			tabletMap: withTablets(map[string]*topo.TabletInfo{
+				"zone1-0000000101": replicas["zone1-0000000101"],
+				"zone1-0000000102": replicas["zone1-0000000102"],
+			}, tabletInfo(100, topodatapb.TabletType_REPLICA), tabletInfo(103, topodatapb.TabletType_PRIMARY)),
+			primaryAlias:             primaryAlias,
+			ignoredTablets:           sets.New[string](),
+			expectedStatusMap:        []string{"zone1-0000000100", "zone1-0000000101", "zone1-0000000102"},
+			expectedPrimaryStatusMap: []string{"zone1-0000000103"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			durability, err := policy.GetDurabilityPolicy(policy.DurabilitySemiSync)
+			require.NoError(t, err)
+
+			res, err := stopReplicationAndBuildStatusMaps(t.Context(), tt.tmc, &events.Reparent{}, tt.tabletMap, tt.primaryAlias, time.Minute, tt.ignoredTablets, nil, durability, false, logutil.NewMemoryLogger())
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tt.expectedStatusMap, slices.Collect(maps.Keys(res.statusMap)))
+			assert.ElementsMatch(t, tt.expectedPrimaryStatusMap, slices.Collect(maps.Keys(res.primaryStatusMap)))
+		})
+	}
+
+	t.Run("unreachable primary is not waited for", func(t *testing.T) {
+		tmc := &stopReplicationAndBuildStatusMapsTestTMClient{
+			demotePrimaryResults: map[string]*demoteResult{
+				"zone1-0000000100": demoted("MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429100:1-10"),
+			},
+			demotePrimaryDelays: map[string]time.Duration{
+				"zone1-0000000100": time.Minute,
+			},
+			stopReplicationAndGetStatusResults: withResults(slowestReplicaResults, "zone1-0000000100", notReplica),
+		}
+		durability, err := policy.GetDurabilityPolicy(policy.DurabilitySemiSync)
+		require.NoError(t, err)
+
+		start := time.Now()
+		res, err := stopReplicationAndBuildStatusMaps(t.Context(), tmc, &events.Reparent{}, withTablets(replicas, tabletInfo(100, topodatapb.TabletType_PRIMARY)), primaryAlias, time.Minute, sets.New[string](), nil, durability, false, logutil.NewMemoryLogger())
+		require.NoError(t, err)
+		assert.Less(t, time.Since(start), 30*time.Second)
+		assert.Len(t, res.statusMap, 3)
+		assert.Empty(t, res.primaryStatusMap)
+	})
+}
+
 func TestReplicaWasRunning(t *testing.T) {
 	t.Parallel()
 
@@ -2555,4 +2743,184 @@ func TestFilterToMostAdvancedCombined(t *testing.T) {
 			}
 		})
 	}
+}
+
+// blockingSourceTMC records the parent of each SetReplicationSource call and blocks
+// it until release is closed.
+type blockingSourceTMC struct {
+	tmclient.TabletManagerClient
+
+	parents chan *topodatapb.TabletAlias
+	release chan struct{}
+}
+
+func (fake *blockingSourceTMC) SetReplicationSource(ctx context.Context, tablet *topodatapb.Tablet, parent *topodatapb.TabletAlias, timeCreatedNS int64, waitPosition string, forceStartReplication bool, semiSync bool, heartbeatInterval float64) error {
+	fake.parents <- parent
+	<-fake.release
+	return nil
+}
+
+// newSetReplicationSourceTopo returns a topology whose shard record names
+// zone1-0000000100 as primary, with zone1-0000000101 also of type PRIMARY, and
+// the replica zone1-0000000102.
+func newSetReplicationSourceTopo(t *testing.T) (*topo.Server, *memorytopo.Factory, *topodatapb.Tablet) {
+	ctx := t.Context()
+	ts, factory := memorytopo.NewServerAndFactory(ctx, "zone1")
+	t.Cleanup(ts.Close)
+	testutil.AddTablet(ctx, t, ts, &topodatapb.Tablet{
+		Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}, Type: topodatapb.TabletType_PRIMARY, Keyspace: "ks", Shard: "-",
+	}, &testutil.AddTabletOptions{AlsoSetShardPrimary: true})
+	testutil.AddTablet(ctx, t, ts, &topodatapb.Tablet{
+		Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 101}, Type: topodatapb.TabletType_PRIMARY, Keyspace: "ks", Shard: "-",
+	}, nil)
+	replica := &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}, Type: topodatapb.TabletType_REPLICA, Keyspace: "ks", Shard: "-"}
+	testutil.AddTablet(ctx, t, ts, replica, nil)
+	reparenttestutil.SetKeyspaceDurability(ctx, t, ts, "ks", policy.DurabilitySemiSync)
+	return ts, factory, replica
+}
+
+// TestSetReplicationSourceHoldsShardLock checks that SetReplicationSource reads the
+// shard primary only once it holds the shard lock, and holds it through the RPC.
+func TestSetReplicationSourceHoldsShardLock(t *testing.T) {
+	ts, _, replica := newSetReplicationSourceTopo(t)
+	tmc := &blockingSourceTMC{parents: make(chan *topodatapb.TabletAlias, 1), release: make(chan struct{})}
+
+	// A reparent holds the lock and publishes the new primary before releasing it.
+	lockCtx, unlock, err := ts.LockShard(t.Context(), "ks", "-", "reparent")
+	require.NoError(t, err)
+	returned := make(chan error, 1)
+	go func() { returned <- SetReplicationSource(t.Context(), ts, tmc, replica) }()
+	assert.Never(t, func() bool { return len(tmc.parents) > 0 }, time.Second, 10*time.Millisecond, "the RPC was sent while the reparent held the lock")
+	_, err = ts.UpdateShardFields(lockCtx, "ks", "-", func(si *topo.ShardInfo) error {
+		si.PrimaryAlias = &topodatapb.TabletAlias{Cell: "zone1", Uid: 101}
+		return nil
+	})
+	require.NoError(t, err)
+	unlock(&err)
+	require.NoError(t, err)
+
+	select {
+	case parent := <-tmc.parents:
+		assert.Equal(t, "zone1-0000000101", topoproto.TabletAliasString(parent))
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "the RPC was not sent after the lock was released")
+	}
+	// The lock is held while the RPC runs.
+	_, _, err = ts.LockShard(t.Context(), "ks", "-", "contender", topo.WithAcquireTimeout(time.Second))
+	require.Error(t, err)
+	close(tmc.release)
+	select {
+	case err := <-returned:
+		require.NoError(t, err)
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "SetReplicationSource did not return")
+	}
+	_, unlock, err = ts.LockShard(t.Context(), "ks", "-", "contender", topo.WithAcquireTimeout(30*time.Second))
+	require.NoError(t, err)
+	unlock(&err)
+}
+
+// TestSetReplicationSourceLockCanceled checks that SetReplicationSource sends no RPC
+// if its context ends while it waits for the shard lock.
+func TestSetReplicationSourceLockCanceled(t *testing.T) {
+	ts, _, replica := newSetReplicationSourceTopo(t)
+	tmc := &blockingSourceTMC{parents: make(chan *topodatapb.TabletAlias, 1), release: make(chan struct{})}
+	close(tmc.release)
+	_, unlock, err := ts.LockShard(t.Context(), "ks", "-", "reparent")
+	require.NoError(t, err)
+	t.Cleanup(func() { unlock(&err) })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	require.Error(t, SetReplicationSource(ctx, ts, tmc, replica))
+	assert.Empty(t, tmc.parents)
+}
+
+// TestSetReplicationSourceLockLost checks that SetReplicationSource sends no RPC
+// once it has lost the shard lock.
+func TestSetReplicationSourceLockLost(t *testing.T) {
+	ts, factory, replica := newSetReplicationSourceTopo(t)
+	tmc := &blockingSourceTMC{parents: make(chan *topodatapb.TabletAlias, 1), release: make(chan struct{})}
+	close(tmc.release)
+	factory.AddOperationError(memorytopo.CheckLock, ".*", errors.New("lock lost"))
+
+	require.ErrorContains(t, SetReplicationSource(t.Context(), ts, tmc, replica), "lock lost")
+	assert.Empty(t, tmc.parents)
+}
+
+// stalledSourceTMC blocks each SetReplicationSource call until its context ends.
+type stalledSourceTMC struct {
+	tmclient.TabletManagerClient
+}
+
+func (stalledSourceTMC) SetReplicationSource(ctx context.Context, tablet *topodatapb.Tablet, parent *topodatapb.TabletAlias, timeCreatedNS int64, waitPosition string, forceStartReplication bool, semiSync bool, heartbeatInterval float64) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestSetReplicationSourceBoundsLockHold checks that a stalled RPC holds the shard lock
+// for at most topo.RemoteOperationTimeout, or less if the caller's deadline is shorter.
+func TestSetReplicationSourceBoundsLockHold(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		remoteTimeout time.Duration
+		callerTimeout time.Duration
+	}{
+		{name: "remote operation timeout", remoteTimeout: time.Second, callerTimeout: time.Hour},
+		{name: "shorter caller deadline", remoteTimeout: time.Hour, callerTimeout: time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			saved := topo.RemoteOperationTimeout
+			topo.RemoteOperationTimeout = tc.remoteTimeout
+			t.Cleanup(func() { topo.RemoteOperationTimeout = saved })
+			ts, _, replica := newSetReplicationSourceTopo(t)
+
+			ctx, cancel := context.WithTimeout(t.Context(), tc.callerTimeout)
+			defer cancel()
+			start := time.Now()
+			err := SetReplicationSource(ctx, ts, stalledSourceTMC{}, replica)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			assert.Less(t, time.Since(start), 30*time.Second)
+
+			topo.RemoteOperationTimeout = saved
+			_, unlock, err := ts.LockShard(t.Context(), "ks", "-", "contender", topo.WithAcquireTimeout(time.Second))
+			require.NoError(t, err, "the shard lock was not released")
+			unlock(&err)
+		})
+	}
+}
+
+// TestSetReplicationSourceLookupErrors checks that SetReplicationSource returns without an
+// error or an RPC only when the shard has no primary, and reports failures to read it.
+func TestSetReplicationSourceLookupErrors(t *testing.T) {
+	replica := &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}, Keyspace: "ks", Shard: "-", Type: topodatapb.TabletType_REPLICA}
+	// A nil client fails the test if an RPC is sent.
+	var tmc tmclient.TabletManagerClient
+
+	t.Run("no primary", func(t *testing.T) {
+		ts := memorytopo.NewServer(t.Context(), "zone1")
+		t.Cleanup(ts.Close)
+		_, err := ts.GetOrCreateShard(t.Context(), "ks", "-")
+		require.NoError(t, err)
+		require.NoError(t, SetReplicationSource(t.Context(), ts, tmc, replica))
+	})
+	for _, lookupErr := range []error{context.DeadlineExceeded, errors.New("topology unavailable")} {
+		t.Run(lookupErr.Error(), func(t *testing.T) {
+			ts, factory := memorytopo.NewServerAndFactory(t.Context(), "zone1")
+			t.Cleanup(ts.Close)
+			_, err := ts.GetOrCreateShard(t.Context(), "ks", "-")
+			require.NoError(t, err)
+			factory.AddOperationError(memorytopo.Get, "keyspaces/ks/shards/-/Shard", lookupErr)
+			require.ErrorIs(t, SetReplicationSource(t.Context(), ts, tmc, replica), lookupErr)
+		})
+	}
+	t.Run("primary of another type", func(t *testing.T) {
+		ts, _, _ := newSetReplicationSourceTopo(t)
+		_, err := ts.UpdateTabletFields(t.Context(), &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}, func(tablet *topodatapb.Tablet) error {
+			tablet.Type = topodatapb.TabletType_REPLICA
+			return nil
+		})
+		require.NoError(t, err)
+		require.ErrorContains(t, SetReplicationSource(t.Context(), ts, tmc, replica), "inconsistent state")
+	})
 }

@@ -19,6 +19,7 @@ package tabletserver
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ import (
 
 	"vitess.io/vitess/go/vt/callerid"
 	"vitess.io/vitess/go/vt/dbconfigs"
+	"vitess.io/vitess/go/vt/log/logtest"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/vtenv"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -385,7 +387,9 @@ func TestTxPoolGetConnRecentlyRemovedTransaction(t *testing.T) {
 }
 
 func TestTxPoolCloseKillsStrayTransactions(t *testing.T) {
-	_, txPool, _, closer := setup(t)
+	env := newEnv("TabletServerTest")
+	env.Config().SanitizeLogMessages = true
+	_, txPool, _, closer := setupWithEnv(t, env)
 	defer closer()
 
 	startingStray := txPool.env.Stats().InternalErrors.Counts()["StrayTransactions"]
@@ -393,12 +397,29 @@ func TestTxPoolCloseKillsStrayTransactions(t *testing.T) {
 	// Start stray transaction.
 	conn, _, _, err := txPool.Begin(t.Context(), &querypb.ExecuteOptions{}, false, 0, nil)
 	require.NoError(t, err)
+	conn.TxProperties().RecordQueryDetail("update t1 set name = 'stray-tx-literal' where id = 1", nil)
 	conn.Unlock()
+	connID := conn.ConnID
+	// And a reserved connection with no transaction.
+	reserved, err := txPool.scp.NewConn(t.Context(), &querypb.ExecuteOptions{}, nil)
+	require.NoError(t, err)
+	reserved.Unlock()
+	reservedID := reserved.ConnID
+	logs := logtest.Capture(t, slog.LevelWarn)
 
-	// Close kills stray transaction.
+	// Close kills both.
 	txPool.Close()
-	require.Equal(t, int64(1), txPool.env.Stats().InternalErrors.Counts()["StrayTransactions"]-startingStray)
+	require.Equal(t, int64(2), txPool.env.Stats().InternalErrors.Counts()["StrayTransactions"]-startingStray)
 	require.Equal(t, 0, txPool.scp.Capacity())
+	record := logs.Record(t, "killing transaction for shutdown")
+	assert.Equal(t, "WARN", record["level"])
+	assert.Equal(t, float64(connID), record["transaction_id"])
+	assert.Contains(t, record["transaction"], "update t1 set")
+	assert.NotContains(t, logs.String(), "stray-tx-literal")
+	record = logs.Record(t, "killing connection for shutdown")
+	assert.Equal(t, "WARN", record["level"])
+	assert.Equal(t, float64(reservedID), record["reserved_id"])
+	assert.NotContains(t, record, "transaction")
 }
 
 func TestTxTimeoutKillsTransactions(t *testing.T) {
@@ -407,6 +428,7 @@ func TestTxTimeoutKillsTransactions(t *testing.T) {
 	env := newEnv("TabletServerTest")
 	env.Config().TxPool.Size = 1
 	env.Config().Oltp.TxTimeout = time.Second
+	env.Config().SanitizeLogMessages = true
 	_, txPool, limiter, closer := setupWithEnv(t, env)
 	defer closer()
 	startingKills := txPool.env.Stats().KillCounters.Counts()["Transactions"]
@@ -421,15 +443,26 @@ func TestTxTimeoutKillsTransactions(t *testing.T) {
 	ctxWithCallerID := callerid.NewContext(ctx, ef, im)
 
 	// Start transaction.
+	logs := logtest.Capture(t, slog.LevelWarn)
 	conn, _, _, err := txPool.Begin(ctxWithCallerID, &querypb.ExecuteOptions{}, false, 0, nil)
 	require.NoError(t, err)
+	conn.TxProperties().RecordQueryDetail("update t1 set name = 'killed-tx-literal' where id = 1", nil)
 	conn.Unlock()
+	connID := conn.ConnID
 
 	// Let it time out and get killed by the tx killer.
 	time.Sleep(1200 * time.Millisecond)
 
 	// Verify that the tx killer ran.
 	require.Equal(t, int64(1), txPool.env.Stats().KillCounters.Counts()["Transactions"]-startingKills)
+	record := logs.Record(t, "killing transaction (exceeded timeout)")
+	assert.Equal(t, "WARN", record["level"])
+	assert.EqualValues(t, time.Second, record["timeout"])
+	assert.Equal(t, float64(connID), record["transaction_id"])
+	assert.Contains(t, record["transaction"], "principle")
+	assert.Contains(t, record["transaction"], "update t1 set")
+	assert.NotContains(t, logs.String(), "killed-tx-literal")
+	assert.NotContains(t, record, "reserved_id")
 
 	// Regression test for #6727: make sure the tx limiter is decremented when the tx killer closes
 	// a transaction.
@@ -1078,22 +1111,22 @@ func TestTxPoolGetAndLockWaitsOutKeepAlive(t *testing.T) {
 	held.Release(tx.ConnRelease)
 }
 
-// TestTxKillerTimeoutInterval pins the killer's tick derivation: the shortest
-// enabled timeout it enforces, including the temp-table idle timeout —
-// explicit or auto-published — so disabling both transaction timeouts does
-// not leave temp-table reservations without a reaper.
+// TestTxKillerTimeoutInterval pins the killer's initial tick derivation: the
+// shortest enabled timeout it enforces, including an explicit temp-table idle
+// timeout, so disabling both transaction timeouts does not leave temp-table
+// reservations without a reaper. Auto mode starts without the temp-table
+// term; TestTxPoolSetMysqlWaitTimeoutRetimesKiller covers the publish.
 func TestTxKillerTimeoutInterval(t *testing.T) {
 	cases := []struct {
-		name            string
-		oltp, olap      time.Duration
-		tempIdle        time.Duration
-		autoWaitTimeout time.Duration
-		want            time.Duration
+		name       string
+		oltp, olap time.Duration
+		tempIdle   time.Duration
+		want       time.Duration
 	}{
 		{name: "tx timeouts only", oltp: 30 * time.Second, olap: 30 * time.Second, tempIdle: 0, want: 3 * time.Second},
 		{name: "explicit temp idle with tx timeouts disabled", tempIdle: 100 * time.Second, want: 10 * time.Second},
-		{name: "auto temp idle with tx timeouts disabled", tempIdle: -1, autoWaitTimeout: 28800 * time.Second, want: 2880 * time.Second},
-		{name: "auto unknown keeps timer dormant", tempIdle: -1, want: 0},
+		{name: "auto mode starts dormant with tx timeouts disabled", tempIdle: -1, want: 0},
+		{name: "auto mode starts from the tx timeouts", oltp: 30 * time.Second, olap: 30 * time.Second, tempIdle: -1, want: 3 * time.Second},
 		{name: "everything disabled", tempIdle: 0, want: 0},
 		{name: "shorter temp idle tightens the tick", oltp: 30 * time.Second, olap: 30 * time.Second, tempIdle: 10 * time.Second, want: time.Second},
 	}
@@ -1103,7 +1136,7 @@ func TestTxKillerTimeoutInterval(t *testing.T) {
 			cfg.Oltp.TxTimeout = tc.oltp
 			cfg.Olap.TxTimeout = tc.olap
 			cfg.TempTableIdleTimeout = tc.tempIdle
-			assert.Equal(t, tc.want, txKillerTimeoutInterval(cfg, tc.autoWaitTimeout))
+			assert.Equal(t, tc.want, txKillerTimeoutInterval(cfg))
 		})
 	}
 }
@@ -1127,6 +1160,28 @@ func TestTxPoolSetMysqlWaitTimeoutRetimesKiller(t *testing.T) {
 
 	txPool.SetMysqlWaitTimeout(60 * time.Second)
 	require.Equal(t, 6*time.Second, txPool.ticks.Interval(), "a lowered wait_timeout must tighten the tick")
+}
+
+// TestTxPoolSetMysqlWaitTimeoutDoesNotReadTxTimeouts pins that the auto-mode
+// publisher, which runs on a background goroutine, never reads the
+// transaction timeouts off the config. The endtoend short-timeout tests
+// rewrite those at runtime, and the race detector flags the pair: this test
+// fails under -race when the publisher reads them.
+func TestTxPoolSetMysqlWaitTimeoutDoesNotReadTxTimeouts(t *testing.T) {
+	env := newEnv("TabletServerTest")
+	env.Config().TempTableIdleTimeout = -1
+	txPool, _ := newTxPoolWithEnv(env)
+
+	published := make(chan struct{})
+	go func() {
+		defer close(published)
+		txPool.SetMysqlWaitTimeout(600 * time.Second)
+	}()
+	env.Config().SetTxTimeoutForWorkload(10*time.Millisecond, querypb.ExecuteOptions_OLTP)
+	env.Config().SetTxTimeoutForWorkload(10*time.Millisecond, querypb.ExecuteOptions_OLAP)
+	<-published
+
+	require.Equal(t, 3*time.Second, txPool.ticks.Interval(), "the tick derived from the 30s OLTP timeout must not loosen to the 60s wait_timeout tick")
 }
 
 // TestTxPoolBeginWaitsOutKeepAlive verifies that starting a transaction on a

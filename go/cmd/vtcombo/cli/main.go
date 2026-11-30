@@ -24,6 +24,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
@@ -46,13 +47,15 @@ import (
 	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/utils"
 	"vitess.io/vitess/go/vt/vtcombo"
-	"vitess.io/vitess/go/vt/vtctld"
 	"vitess.io/vitess/go/vt/vtenv"
 	"vitess.io/vitess/go/vt/vtgate"
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/plancontext"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/tabletenv"
 	"vitess.io/vitess/go/vt/vttest"
 	"vitess.io/vitess/go/vt/wrangler"
+
+	// Imported for the flags its init registers for vtcombo.
+	_ "vitess.io/vitess/go/vt/vtctld"
 
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vttestpb "vitess.io/vitess/go/vt/proto/vttest"
@@ -114,7 +117,7 @@ func init() {
 	Main.Flags().StringVar(&vschemaPersistenceDir, "vschema-persistence-dir", vschemaPersistenceDir, "If set, per-keyspace vschema will be persisted in this directory "+
 		"and reloaded into the in-memory topology server across restarts. Bookkeeping is performed using a simple watcher goroutine. "+
 		"This is useful when running vtcombo as an application development container (e.g. vttestserver) where you want to keep the same "+
-		"vschema even if developer's machine reboots. This works in tandem with vttestserver's --persistent_mode flag. Needless to say, "+
+		"vschema even if developer's machine reboots. This works in tandem with vttestserver's --persistent-mode flag. Needless to say, "+
 		"this is neither a perfect nor a production solution for vschema persistence. Consider using the --external-topo-server flag if "+
 		"you require a more complete solution. This flag is ignored if --external-topo-server is set.")
 
@@ -175,8 +178,6 @@ func run(cmd *cobra.Command, args []string) (err error) {
 
 	cmd.Flags().Set("cells-to-watch", strings.Join(tpb.Cells, ","))
 
-	// vtctld UI requires the cell flag
-	cmd.Flags().Set("cell", tpb.Cells[0])
 	if f := cmd.Flags().Lookup("log_dir"); f != nil && !f.Changed {
 		cmd.Flags().Set("log_dir", "$VTDATAROOT/tmp")
 	}
@@ -187,7 +188,7 @@ func run(cmd *cobra.Command, args []string) (err error) {
 		TruncateErrLen:     servenv.TruncateErrLen,
 	})
 	if err != nil {
-		log.Error(fmt.Sprintf("unable to initialize env: %v", err))
+		log.Error("unable to initialize env", slog.Any("error", err))
 		os.Exit(1)
 	}
 
@@ -236,7 +237,7 @@ func run(cmd *cobra.Command, args []string) (err error) {
 	} else {
 		dbconfigs.GlobalDBConfigs.InitWithSocket("", env.CollationEnv())
 		mysqld.Mysqld = mysqlctl.NewMysqld(&dbconfigs.GlobalDBConfigs)
-		servenv.OnClose(mysqld.Close)
+		servenv.OnClose(mysqld.Mysqld.Close)
 	}
 
 	// Tablet configuration and init.
@@ -338,12 +339,6 @@ func run(cmd *cobra.Command, args []string) (err error) {
 	// pass nil for healthcheck, it will get created
 	vtg := vtgate.Init(ctx, env, nil, resilientServer, tpb.Cells[0], tabletTypes, plannerVersion)
 
-	// vtctld configuration and init
-	err = vtctld.InitVtctld(env, ts)
-	if err != nil {
-		return err
-	}
-
 	if vschemaPersistenceDir != "" && !externalTopoServer {
 		startVschemaWatcher(ctx, vschemaPersistenceDir, ts)
 	}
@@ -364,6 +359,10 @@ func run(cmd *cobra.Command, args []string) (err error) {
 type vtcomboMysqld struct {
 	*mysqlctl.Mysqld
 }
+
+// Close implements the MysqlDaemon interface. All tablets share this daemon,
+// so stopping one tablet must not close it; vtcombo closes it at shutdown.
+func (mysqld *vtcomboMysqld) Close() {}
 
 // SetReplicationSource implements the MysqlDaemon interface
 func (mysqld *vtcomboMysqld) SetReplicationSource(ctx context.Context, host string, port int32, heartbeatInterval float64, stopReplicationBefore bool, startReplicationAfter bool) error {

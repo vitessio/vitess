@@ -19,6 +19,7 @@ package vstreamer
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"slices"
 	"sync"
@@ -87,10 +88,10 @@ type rowStreamer struct {
 func newRowStreamer(ctx context.Context, cp dbconfigs.Connector, se *schema.Engine, query string,
 	lastpk []sqltypes.Value, vschema *localVSchema, send func(*binlogdatapb.VStreamRowsResponse) error, vse *Engine,
 	mode RowStreamerMode, conn *snapshotConn, options *binlogdatapb.VStreamOptions,
-) *rowStreamer {
+) (*rowStreamer, error) {
 	config, err := GetVReplicationConfig(options)
 	if err != nil {
-		return nil
+		return nil, vterrors.Wrapf(err, "invalid VStream options")
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	return &rowStreamer{
@@ -103,12 +104,12 @@ func newRowStreamer(ctx context.Context, cp dbconfigs.Connector, se *schema.Engi
 		send:    send,
 		vschema: vschema,
 		vse:     vse,
-		pktsize: DefaultPacketSizer(config.VStreamDynamicPacketSize, config.VStreamPacketSize),
+		pktsize: DefaultPacketSizer(config.VStreamDynamicPacketSize, config.VStreamPacketSize, config.VStreamMemoryBounds),
 		mode:    mode,
 		conn:    conn,
 		options: options,
 		config:  config,
-	}
+	}, nil
 }
 
 func (rs *rowStreamer) Cancel() {
@@ -172,7 +173,11 @@ func (rs *rowStreamer) buildPlan() error {
 	// filtering will work.
 	rs.plan, err = buildTablePlan(rs.se.Environment(), ti, rs.vschema, rs.query)
 	if err != nil {
-		log.Error(fmt.Sprintf("Failed to build table plan for %s in row streamer: %v", ti.Name, err))
+		log.Error("Failed to build table plan in row streamer",
+			slog.String("table", ti.Name),
+			slog.String("error_code", vterrors.Code(err).String()),
+			slog.Any("error", err),
+		)
 		return err
 	}
 
@@ -290,8 +295,16 @@ func (rs *rowStreamer) buildSelect(st *binlogdatapb.MinimalTable) (string, error
 	buf.Myprintf(" from %v%s", sqlparser.NewIdentifierCS(rs.plan.Table.Name), indexHint)
 	if len(rs.lastpk) != 0 { // We're in the Nth copy phase cycle and need to resume
 		if len(rs.lastpk) != len(rs.pkColumns) {
-			return "", fmt.Errorf("cannot build a row streamer plan for the %s table as a lastpk value was provided (%v) and the number of primary key values within it (%d) does not match the number of primary key columns in the table (%d)",
+			return "", vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "cannot build a row streamer plan for the %s table as a lastpk value was provided (%v) and the number of primary key values within it (%d) does not match the number of primary key columns in the table (%d)",
 				st.Name, rs.lastpk, len(rs.lastpk), len(rs.pkColumns))
+		}
+		// A lastpk can come straight from a client's VStream request, with types
+		// the client chose. Check the values against the table's own columns, and
+		// write the copies typed as those columns, before any of them reaches the
+		// query.
+		lastpk, err := validateLastPK(rs.lastpk, rs.plan.Table.Fields, rs.pkColumns)
+		if err != nil {
+			return "", err
 		}
 		buf.WriteString(" where ")
 		// This closure handles the case for composite PKs. For example,
@@ -306,11 +319,11 @@ func (rs *rowStreamer) buildSelect(st *binlogdatapb.MinimalTable) (string, error
 				prefix = " or "
 				for i, pk := range rs.pkColumns[:lastcol] {
 					buf.Myprintf("%v = ", sqlparser.NewIdentifierCI(rs.plan.Table.Fields[pk].Name))
-					rs.lastpk[i].EncodeSQL(buf)
+					writeLastPKValue(buf, lastpk[i])
 					buf.Myprintf(" and ")
 				}
 				buf.Myprintf("%v > ", sqlparser.NewIdentifierCI(rs.plan.Table.Fields[pkCol].Name))
-				rs.lastpk[lastcol].EncodeSQL(buf)
+				writeLastPKValue(buf, lastpk[lastcol])
 				buf.Myprintf(")")
 			}
 		}
@@ -365,7 +378,7 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 		rotatedLog bool
 		err        error
 	)
-	log.Info(fmt.Sprintf("Streaming rows for query: %s\n", rs.sendQuery))
+	log.Info("row streamer executing query", slog.String("query", rs.sendQuery))
 	if rs.mode == RowStreamerModeSingleTable {
 		gtid, rotatedLog, err = rs.conn.streamWithSnapshot(rs.ctx, rs.plan.Table.Name, rs.sendQuery)
 		if err != nil {
@@ -395,9 +408,14 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 	for i, fld := range rs.plan.Table.Fields {
 		charsets[i] = collations.ID(fld.Charset)
 	}
+	// Each sent row carries one length per selected column; the row pool's
+	// retention budget is derived from every packet's own footprint, see
+	// sqltypes.RowPoolBudget.
+	fields := rs.plan.fields()
+	fieldCount := len(fields)
 
 	err = safeSend(rs.ctx, &binlogdatapb.VStreamRowsResponse{
-		Fields:   rs.plan.fields(),
+		Fields:   fields,
 		Pkfields: pkfields,
 		Gtid:     gtid,
 	})
@@ -424,10 +442,11 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 	}()
 
 	var (
-		response binlogdatapb.VStreamRowsResponse
-		rows     []*querypb.Row
-		rowCount int
-		mysqlrow []sqltypes.Value
+		response  binlogdatapb.VStreamRowsResponse
+		rows      []*querypb.Row
+		rowCount  int
+		mysqlrow  []sqltypes.Value
+		poolBytes int // retained cap (Values + Lengths) across the reused rows
 	)
 
 	lastpk := make([]sqltypes.Value, len(rs.pkColumns))
@@ -444,7 +463,7 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 			throttleResponseRateLimiter.Do(func() error {
 				return safeSend(rs.ctx, &binlogdatapb.VStreamRowsResponse{Throttled: true, ThrottledReason: checkResult.Summary()})
 			})
-			logger.Infof("Throttled streaming rows for %s", rs.sendQuery)
+			logger.Info("Throttled streaming rows", slog.String("query", rs.sendQuery))
 			continue
 		}
 
@@ -477,7 +496,9 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 			if rowCount >= len(rows) {
 				rows = append(rows, &querypb.Row{})
 			}
+			prevCap := cap(rows[rowCount].Values) + cap(rows[rowCount].Lengths)*8
 			byteCount += sqltypes.RowToProto3Inplace(filtered, rows[rowCount])
+			poolBytes += cap(rows[rowCount].Values) + cap(rows[rowCount].Lengths)*8 - prevCap
 			rowCount++
 		}
 
@@ -493,6 +514,13 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 				return err
 			}
 			rs.pktsize.Record(byteCount, time.Since(startSend))
+			if rs.config.VStreamMemoryBounds {
+				budget := sqltypes.RowPoolBudget(byteCount, rowCount, fieldCount)
+				var dropped bool
+				if rows, poolBytes, dropped = trimRowPool(rows, poolBytes, budget); dropped {
+					response.Rows = nil // release the dropped pool's backing array
+				}
+			}
 			rowCount = 0
 			byteCount = 0
 		}
@@ -510,6 +538,16 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 	}
 
 	return nil
+}
+
+// trimRowPool drops the whole reused row pool once the capacity it retains
+// exceeds the budget of the packet it just carried (an O(1) reset, not a
+// walk; see sqltypes.RowPoolBudget). Call only after the packet is sent.
+func trimRowPool(rows []*querypb.Row, poolBytes, budget int) (_ []*querypb.Row, newPoolBytes int, dropped bool) {
+	if poolBytes <= budget {
+		return rows, poolBytes, false
+	}
+	return nil, 0, true
 }
 
 func GetVReplicationMaxExecutionTimeQueryHint(copyPhaseDuration time.Duration) string {

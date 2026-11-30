@@ -19,9 +19,11 @@ package ldapauthserver
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gopkg.in/ldap.v2"
@@ -71,12 +73,12 @@ func Init(ldapAuthConfigFile, ldapAuthConfigString, ldapAuthMethod string) {
 		var err error
 		data, err = os.ReadFile(ldapAuthConfigFile)
 		if err != nil {
-			log.Error(fmt.Sprintf("Failed to read mysql_ldap_auth_config_file: %v", err))
+			log.Error("Failed to read mysql_ldap_auth_config_file", slog.Any("error", err))
 			os.Exit(1)
 		}
 	}
 	if err := json.Unmarshal(data, ldapAuthServer); err != nil {
-		log.Error(fmt.Sprintf("Error parsing AuthServerLdap config: %v", err))
+		log.Error("Error parsing AuthServerLdap config", slog.Any("error", err))
 		os.Exit(1)
 	}
 
@@ -131,7 +133,7 @@ func (asl *AuthServerLdap) validate(username, password string) (mysql.Getter, er
 	if err != nil {
 		return nil, err
 	}
-	return &LdapUserData{asl: asl, groups: groups, username: username, lastUpdated: time.Now(), updating: false}, nil
+	return &LdapUserData{asl: asl, groups: groups, username: username, lastUpdated: time.Now()}, nil
 }
 
 // this needs to be passed an already connected client...should check for this
@@ -167,33 +169,33 @@ type LdapUserData struct {
 	groups      []string
 	username    string
 	lastUpdated time.Time
-	updating    bool
+	updating    atomic.Bool
 	sync.Mutex
 }
 
 func (lud *LdapUserData) update() {
-	lud.Lock()
-	if lud.updating {
-		lud.Unlock()
+	// Only one refresh runs at a time. CompareAndSwap claims the latch and the deferred Store
+	// releases it on every return path, so a refresh that fails on an LDAP connect, bind, or
+	// search error can't leave the latch stuck and freeze this user's cached groups until the
+	// process restarts.
+	if !lud.updating.CompareAndSwap(false, true) {
 		return
 	}
-	lud.updating = true
-	lud.Unlock()
+	defer lud.updating.Store(false)
 	err := lud.asl.Connect("tcp", &lud.asl.ServerConfig)
 	if err != nil {
-		log.Error(fmt.Sprintf("Error updating LDAP user data: %v", err))
+		log.Error("Error updating LDAP user data", slog.Any("error", err))
 		return
 	}
 	defer lud.asl.Close() // after the error check
 	groups, err := lud.asl.getGroups(lud.username)
 	if err != nil {
-		log.Error(fmt.Sprintf("Error updating LDAP user data: %v", err))
+		log.Error("Error updating LDAP user data", slog.Any("error", err))
 		return
 	}
 	lud.Lock()
 	lud.groups = groups
 	lud.lastUpdated = time.Now()
-	lud.updating = false
 	lud.Unlock()
 }
 

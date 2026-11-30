@@ -52,6 +52,7 @@ const (
 	sqlGetVDiffsToRun                = "select * from _vt.vdiff where state in ('started','pending') and db_name = %a" // what VDiffs have not been stopped or completed
 	sqlGetVDiffsToRetry              = "select * from _vt.vdiff where state = 'error' and json_unquote(json_extract(options, '$.core_options.auto_retry')) = 'true' and db_name = %a"
 	sqlGetVDiffID                    = "select id as id from _vt.vdiff where vdiff_uuid = %a and db_name = %a"
+	sqlUpdateVDiffOptions            = "update _vt.vdiff set options = %a where id = %a and db_name = %a"
 	sqlGetVDiffIDsByKeyspaceWorkflow = "select id as id from _vt.vdiff where keyspace = %a and workflow = %a and db_name = %a"
 	sqlGetTableRows                  = "select table_rows as table_rows from INFORMATION_SCHEMA.TABLES where table_schema = %a and table_name = %a"
 	sqlGetAllTableRows               = "select table_name as table_name, table_rows as table_rows from INFORMATION_SCHEMA.TABLES where table_schema = %s and table_name in (%s) order by table_name"
@@ -65,7 +66,7 @@ const (
 	sqlUpdateTableNoProgress     = "update _vt.vdiff_table set rows_compared = %a, report = %a where vdiff_id = %a and table_name = %a"
 	sqlUpdateTableState          = "update _vt.vdiff_table set state = %a where vdiff_id = %a and table_name = %a"
 	sqlUpdateTableStateAndReport = "update _vt.vdiff_table set state = %a, rows_compared = %a, report = %a where vdiff_id = %a and table_name = %a"
-	sqlUpdateTableMismatch       = "update _vt.vdiff_table set mismatch = true where vdiff_id = %a and table_name = %a"
+	sqlUpdateTableMismatch       = "update _vt.vdiff_table set mismatch = %a where vdiff_id = %a and table_name = %a"
 
 	sqlGetIncompleteTables = "select table_name as table_name from _vt.vdiff_table where vdiff_id = %a and state != 'completed' order by table_name"
 )

@@ -55,14 +55,20 @@ type testCase struct {
 	retryInsert string
 	resume      bool // test resume functionality with this workflow
 	// If testing resume, what new rows should be diff'd. These rows must have a PK > all initial rows and retry rows.
-	resumeInsert        string
+	resumeInserts       []string
 	stop                bool // test stop functionality with this workflow
+	update              bool // test the stop, update, resume flow with this workflow (only needs to be done once)
 	testCLIErrors       bool // test CLI errors against this workflow (only needs to be done once)
 	testCLICreateWait   bool // test CLI create and wait until done against this workflow (only needs to be done once)
 	testCLIFlagHandling bool // test vtctldclient flag handling from end-to-end
 	extraVDiffFlags     map[string]string
 	vdiffCount          int64 // Keep track of the number of vdiffs created to test the stats
 }
+
+// datzeTablePartitioned is the datze table partitioned by dt2, with a primary
+// key on (id,dt2) vs (id).
+const datzeTablePartitioned = `create table datze (id int, dt1 datetime not null default current_timestamp, dt2 datetime not null, ts1 timestamp default current_timestamp,
+	primary key (id, dt2), key (dt1)) partition by range columns (dt2) (partition p2022 values less than ('2023-01-01'), partition pmax values less than (maxvalue))`
 
 const (
 	sqlSimulateError = `update %s.vdiff as vd, %s.vdiff_table as vdt set vd.state = 'error', vdt.state = 'error', vd.completed_at = NULL,
@@ -73,22 +79,29 @@ const (
 
 var testCases = []*testCase{
 	{
-		name:                "MoveTables/unsharded to two shards",
-		workflow:            "p1c2",
-		typ:                 "MoveTables",
-		sourceKs:            defaultSourceKs,
-		targetKs:            defaultTargetKs,
-		sourceShards:        "0",
-		targetShards:        "-80,80-",
-		tabletBaseID:        200,
-		tables:              "customer,Lead,Lead-1,nopk,ukTable",
-		autoRetryError:      true,
-		retryInsert:         `insert into customer(cid, name, typ) values(2005149100, 'Testy McTester', 'soho')`,
-		resume:              true,
-		resumeInsert:        `insert into customer(cid, name, typ) values(2005149200, 'Testy McTester (redux)', 'enterprise')`,
+		name:           "MoveTables/unsharded to two shards",
+		workflow:       "p1c2",
+		typ:            "MoveTables",
+		sourceKs:       defaultSourceKs,
+		targetKs:       defaultTargetKs,
+		sourceShards:   "0",
+		targetShards:   "-80,80-",
+		tabletBaseID:   200,
+		tables:         "customer,Lead,Lead-1,nopk,ukTable,datze",
+		autoRetryError: true,
+		retryInsert:    `insert into customer(cid, name, typ) values(2005149100, 'Testy McTester', 'soho')`,
+		resume:         true,
+		resumeInserts: []string{
+			`insert into customer(cid, name, typ) values(2005149200, 'Testy McTester (redux)', 'enterprise')`,
+			// datze has a target PK that extends its source PK, so on each target
+			// shard this resumes the source after the last id diffed on that shard
+			// and the target after that row's (id, dt2).
+			`insert into datze(id, dt2) values(7, '2023-06-01 00:00:00')`,
+		},
 		testCLIErrors:       true, // test for errors in the simplest workflow
 		testCLICreateWait:   true, // test wait on create feature against simplest workflow
 		testCLIFlagHandling: true, // test flag handling end-to-end against simplest workflow
+		update:              true, // test the stop, update, resume flow against simplest workflow
 		extraVDiffFlags: map[string]string{
 			"--max-diff-duration": "2s",
 		},
@@ -105,7 +118,7 @@ var testCases = []*testCase{
 		autoRetryError: true,
 		retryInsert:    `insert into customer(cid, name, typ) values(2005149300, 'Testy McTester Jr', 'enterprise'), (2005149350, 'Testy McTester II', 'enterprise')`,
 		resume:         true,
-		resumeInsert:   `insert into customer(cid, name, typ) values(2005149400, 'Testy McTester III', 'enterprise')`,
+		resumeInserts:  []string{`insert into customer(cid, name, typ) values(2005149400, 'Testy McTester III', 'enterprise')`},
 		stop:           true,
 	},
 	{
@@ -120,7 +133,7 @@ var testCases = []*testCase{
 		autoRetryError: true,
 		retryInsert:    `insert into customer(cid, name, typ) values(2005149500, 'Testy McTester IV', 'enterprise')`,
 		resume:         true,
-		resumeInsert:   `insert into customer(cid, name, typ) values(2005149600, 'Testy McTester V', 'enterprise'), (2005149650, 'Testy McTester VI', 'enterprise')`,
+		resumeInserts:  []string{`insert into customer(cid, name, typ) values(2005149600, 'Testy McTester V', 'enterprise'), (2005149650, 'Testy McTester VI', 'enterprise')`},
 		stop:           true,
 	},
 }
@@ -188,6 +201,13 @@ func TestVDiff2(t *testing.T) {
 	require.NoError(t, err)
 	// Set the sql_mode back to the default.
 	_, err = execVtgateQuery(vtgateConn, defaultTargetKs, "set @@session.sql_mode='ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'")
+	require.NoError(t, err)
+	// Pre-create the datze table on the target keyspace partitioned by dt2. Every
+	// unique key of a partitioned table must include the partitioning column, so
+	// the primary key is (id,dt2) vs (id) on the source. This confirms that we are
+	// able to diff, and resume a diff of, a table whose target primary key extends
+	// its source primary key.
+	_, err = execVtgateQuery(vtgateConn, defaultTargetKs, datzeTablePartitioned)
 	require.NoError(t, err)
 
 	for _, tc := range testCases {
@@ -329,6 +349,11 @@ func testWorkflow(t *testing.T, vc *VitessCluster, tc *testCase, tks *Keyspace, 
 		tc.vdiffCount++
 	}
 
+	if tc.update {
+		testUpdate(t, ksWorkflow, allCellNames)
+		tc.vdiffCount++
+	}
+
 	if tc.testCLICreateWait {
 		testCLICreateWait(t, ksWorkflow, allCellNames)
 		tc.vdiffCount++
@@ -366,7 +391,7 @@ func testWorkflow(t *testing.T, vc *VitessCluster, tc *testCase, tks *Keyspace, 
 	checkVDiffCountStat(t, statsTablet, tc.vdiffCount)
 
 	// Confirm that VDiff queries did not use MAX_EXECUTION_TIME query hints using the logs.
-	grepCmd := fmt.Sprintf("grep 'Streaming rows for query:' %s | grep -c -v MAX_EXECUTION_TIME", path.Join(vc.ClusterConfig.tmpDir, "*-vttablet-stderr.txt"))
+	grepCmd := fmt.Sprintf("grep 'row streamer executing query query=' %s | grep -c -v MAX_EXECUTION_TIME", path.Join(vc.ClusterConfig.tmpDir, "*-vttablet-stderr.txt"))
 	out, err := exec.Command("bash", "-c", grepCmd).Output()
 	require.NoError(t, err)
 	logcnt, err := strconv.Atoi(strings.TrimSpace(string(out)))
@@ -555,10 +580,10 @@ func testResume(t *testing.T, tc *testCase, cells string) {
 		ogTime := time.Now() // The completed_at should be later than this after resuming
 
 		expectedNewRows := int64(0)
-		if tc.resumeInsert != "" {
-			res, err := execVtgateQuery(vtgateConn, tc.sourceKs, tc.resumeInsert)
+		for _, insert := range tc.resumeInserts {
+			res, err := execVtgateQuery(vtgateConn, tc.sourceKs, insert)
 			require.NoError(t, err)
-			expectedNewRows = int64(res.RowsAffected)
+			expectedNewRows += int64(res.RowsAffected)
 		}
 		expectedRows := rowsCompared + expectedNewRows
 
@@ -606,6 +631,71 @@ func testStop(t *testing.T, ksWorkflow, cells string) {
 		require.True(t, (jsonOutput.State == "stopped" || jsonOutput.State == "completed"), "expected vdiff state to be stopped or completed but it was %s", jsonOutput.State)
 		// Confirm that the context cancelled error was also cleared.
 		require.NotContains(t, output, `"Errors":`)
+	})
+}
+
+// testUpdate tests the stop, update, resume flow. A VDiff is created that
+// can only use REPLICA tablets, while the cluster only has PRIMARY tablets,
+// so it waits for a tablet. The update is refused while the VDiff is
+// running. After stopping it, the tablet types are updated to PRIMARY and
+// the resumed VDiff is able to complete.
+func testUpdate(t *testing.T, ksWorkflow, cells string) {
+	t.Run("Stop, update, resume", func(t *testing.T) {
+		targetKeyspace, workflowName, ok := strings.Cut(ksWorkflow, ".")
+		require.True(t, ok)
+		vdiffCmd := func(args ...string) (string, error) {
+			return vc.VtctldClient.ExecuteCommandWithOutput(append([]string{
+				"VDiff", "--target-keyspace", targetKeyspace,
+				"--workflow", workflowName, "--format=json",
+			}, args...)...)
+		}
+		showState := func(uuid string) (string, error) {
+			output, err := vdiffCmd("show", uuid)
+			if err != nil {
+				return "", err
+			}
+			return getVDiffInfo(output).State, nil
+		}
+		requireState := func(uuid, want string) {
+			state, err := showState(uuid)
+			require.NoError(t, err)
+			require.Equal(t, want, state)
+		}
+
+		output, err := vdiffCmd("create", "--tablet-types=REPLICA", "--source-cells="+cells, "--target-cells="+cells)
+		require.NoError(t, err)
+		uuid := gjson.Get(output, "UUID").String()
+		require.NotEmpty(t, uuid)
+
+		// There are no REPLICA tablets so the VDiff stays started while it
+		// waits for a tablet.
+		require.Eventually(t, func() bool {
+			state, err := showState(uuid)
+			return err == nil && state == "started"
+		}, vdiffTimeout, time.Second, "expected vdiff %s to be started", uuid)
+
+		output, err = vdiffCmd("update", uuid, "--tablet-types=PRIMARY")
+		require.Error(t, err, "expected update of a running vdiff to be refused, output: %s", output)
+		require.Contains(t, output, "run VDiff stop first")
+		requireState(uuid, "started")
+
+		_, err = vdiffCmd("stop", uuid)
+		require.NoError(t, err)
+		requireState(uuid, "stopped")
+
+		output, err = vdiffCmd("update", uuid, "--tablet-types=PRIMARY")
+		require.NoError(t, err, "update failed, output: %s", output)
+		requireState(uuid, "stopped")
+
+		ogTime := time.Now()
+		_, err = vdiffCmd("resume", uuid)
+		require.NoError(t, err)
+		info := waitForVDiff2ToComplete(t, ksWorkflow, cells, uuid, ogTime)
+		require.NotNil(t, info)
+		require.False(t, info.HasMismatch)
+		require.Positive(t, info.RowsCompared)
+
+		require.NoError(t, waitForWorkflowState(vc, ksWorkflow, binlogdatapb.VReplicationWorkflowState_Running.String()))
 	})
 }
 

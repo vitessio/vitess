@@ -20,6 +20,7 @@ package testenv
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"regexp"
 	"strings"
@@ -67,12 +68,12 @@ func init() {
 		panic("could not parse MySQL version: " + err.Error())
 	}
 	MySQLVersion = fmt.Sprintf("%d.%d.%d", mv.Major, mv.Minor, mv.Patch)
-	log.Info("MySQL version: " + MySQLVersion)
+	log.Info("MySQL version", slog.String("version", MySQLVersion))
 	CollationEnv = collations.NewEnvironment(MySQLVersion)
 	// utf8mb4_general_ci is the default for MySQL 5.7 and
 	// utf8mb4_0900_ai_ci is the default for MySQL 8.0.
 	DefaultCollationID = CollationEnv.DefaultConnectionCharset()
-	log.Info(fmt.Sprintf("Default collation ID: %d", DefaultCollationID))
+	log.Info("Default collation ID", slog.Int("collation_id", int(DefaultCollationID)))
 }
 
 // Env contains all the env vars for a test against a mysql instance.
@@ -245,6 +246,8 @@ type ServerCapability int32
 const (
 	ServerCapabilityInvisibleColumn              ServerCapability = 1
 	ServerCapabilityGeneratedInvisiblePrimaryKey ServerCapability = 2
+	// ServerCapabilityIndexOptimizerHint is the INDEX optimizer hint from MySQL 8.0.20.
+	ServerCapabilityIndexOptimizerHint ServerCapability = 3
 )
 
 // HasCapability returns true if the server has the given capability.
@@ -258,6 +261,8 @@ func (te *Env) HasCapability(cap ServerCapability) bool {
 		return te.DBMinorVersion > 0 || te.DBPatchVersion >= 23
 	case ServerCapabilityGeneratedInvisiblePrimaryKey:
 		return te.DBMinorVersion > 0 || te.DBPatchVersion >= 30
+	case ServerCapabilityIndexOptimizerHint:
+		return te.DBMajorVersion > 8 || te.DBMinorVersion > 0 || te.DBPatchVersion >= 20
 	}
 	return false
 }

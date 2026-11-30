@@ -17,7 +17,14 @@ permissions:
 jobs:
   build_and_push_vttestserver:
     name: Build and push vttestserver
-    runs-on: oracle-vm-16cpu-64gb-x86-64
+    runs-on: cncf-ubuntu-24.04-16-64-x86
+    environment:
+      name: dockerhub
+      deployment: false
+    permissions:
+      contents: read
+      # Signs in to Docker Hub through its OIDC connection, without a stored token.
+      id-token: write
     if: github.repository == 'vitessio/vitess'
 
     strategy:
@@ -27,7 +34,7 @@ jobs:
 
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@05e31511f85b41b11d1cf0ef85d0992719546e2c # v2.21.0
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -37,10 +44,11 @@ jobs:
           persist-credentials: 'false'
 
       - name: Login to Docker Hub
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          username: vitess
 
       - name: Set Dockerfile path
         run: |
@@ -49,7 +57,7 @@ jobs:
       - name: Build and push on main
         if: startsWith(github.ref, 'refs/tags/') == false
         timeout-minutes: 15
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ${{ env.DOCKERFILE }}
@@ -71,7 +79,7 @@ jobs:
       - name: Build and push on tags
         if: startsWith(github.ref, 'refs/tags/')
         timeout-minutes: 15
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ${{ env.DOCKERFILE }}
@@ -81,6 +89,13 @@ jobs:
   build_and_push_lite:
     name: Build and push lite
     runs-on: ubuntu-24.04
+    environment:
+      name: dockerhub
+      deployment: false
+    permissions:
+      contents: read
+      # Signs in to Docker Hub through its OIDC connection, without a stored token.
+      id-token: write
     if: github.repository == 'vitessio/vitess'
 
     strategy:
@@ -95,10 +110,11 @@ jobs:
           persist-credentials: 'false'
 
       - name: Login to Docker Hub
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          username: vitess
 
       - name: Set Dockerfile path
         run: |
@@ -111,7 +127,7 @@ jobs:
       - name: Build and push on main
         if: startsWith(github.ref, 'refs/tags/') == false
         timeout-minutes: 15
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ${{ env.DOCKERFILE }}
@@ -137,7 +153,7 @@ jobs:
       - name: Build and push on tags
         if: startsWith(github.ref, 'refs/tags/')
         timeout-minutes: 15
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ${{ env.DOCKERFILE }}
@@ -146,7 +162,14 @@ jobs:
 
   build_and_push_components:
     name: Build and push
-    runs-on: oracle-vm-16cpu-64gb-x86-64
+    runs-on: cncf-ubuntu-24.04-16-64-x86
+    environment:
+      name: dockerhub
+      deployment: false
+    permissions:
+      contents: read
+      # Signs in to Docker Hub through its OIDC connection, without a stored token.
+      id-token: write
     if: github.repository == 'vitessio/vitess' && needs.build_and_push_lite.result == 'success'
     needs:
       - build_and_push_lite
@@ -164,10 +187,11 @@ jobs:
           persist-credentials: 'false'
 
       - name: Login to Docker Hub
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          username: vitess
 
       - name: Set Docker context path
         run: |
@@ -176,7 +200,7 @@ jobs:
       - name: Build and push on main latest tag
         if: startsWith(github.ref, 'refs/tags/') == false && matrix.debian == 'bookworm'
         timeout-minutes: 15
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ env.DOCKER_CTX }}
           push: true
@@ -188,7 +212,7 @@ jobs:
       - name: Build and push on main debian specific tag
         if: startsWith(github.ref, 'refs/tags/') == false
         timeout-minutes: 15
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ env.DOCKER_CTX }}
           push: true
@@ -221,7 +245,7 @@ jobs:
       - name: Build and push on tags using Debian extension
         if: startsWith(github.ref, 'refs/tags/')
         timeout-minutes: 15
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ env.DOCKER_CTX }}
           push: true
@@ -235,7 +259,7 @@ jobs:
       - name: Build and push on tags without Debian extension
         if: startsWith(github.ref, 'refs/tags/') && matrix.debian == 'bookworm'
         timeout-minutes: 15
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ env.DOCKER_CTX }}
           push: true
@@ -247,6 +271,9 @@ jobs:
   slack_notification:
     name: Slack Notification if failed
     runs-on: ubuntu-24.04
+    environment:
+      name: slack
+      deployment: false
     permissions:
       actions: read
     needs:

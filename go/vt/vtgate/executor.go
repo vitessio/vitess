@@ -88,7 +88,8 @@ var (
 	commitMode       = stats.NewTimings("CommitModeTimings", "Commit Mode Time", "mode")
 	commitUnresolved = stats.NewCounter("CommitUnresolved", "Atomic Commit failed to conclude after commit decision is made")
 
-	exceedMemoryRowsLogger = logutil.NewThrottledLogger("ExceedMemoryRows", 1*time.Minute)
+	exceedMemoryRowsLogger    = logutil.NewThrottledLogger("ExceedMemoryRows", 1*time.Minute)
+	doubleSlashCommentsLogger = logutil.NewThrottledLogger("DoubleSlashComments", 1*time.Minute)
 
 	errorTransform errorTransformer = nullErrorTransformer{}
 )
@@ -291,7 +292,10 @@ func (e *Executor) Execute(
 			piiSafeSQL = logStats.StmtType
 		}
 		warningMsg := fmt.Sprintf("%q exceeds warning threshold of max memory rows: %v. Actual memory rows: %v", piiSafeSQL, warnMemoryRows, len(result.Rows))
-		exceedMemoryRowsLogger.Warningf(warningMsg)
+		exceedMemoryRowsLogger.Warn("query exceeds warning threshold of max memory rows",
+			slog.String("query", piiSafeSQL),
+			slog.Int("warn_memory_rows", warnMemoryRows),
+			slog.Int("row_count", len(result.Rows)))
 		safeSession.RecordWarning(&querypb.QueryWarning{
 			Code:    uint32(sqlerror.EROutOfMemory),
 			Message: warningMsg,
@@ -499,7 +503,10 @@ func (e *Executor) StreamExecute(
 			piiSafeSQL = logStats.StmtType
 		}
 		warningMsg := fmt.Sprintf("%q exceeds warning threshold of max memory rows: %v. Actual memory rows: %v", piiSafeSQL, warnMemoryRows, srr.rowsReturned)
-		exceedMemoryRowsLogger.Warningf(warningMsg)
+		exceedMemoryRowsLogger.Warn("query exceeds warning threshold of max memory rows",
+			slog.String("query", piiSafeSQL),
+			slog.Int("warn_memory_rows", warnMemoryRows),
+			slog.Int("row_count", srr.rowsReturned))
 		safeSession.RecordWarning(&querypb.QueryWarning{
 			Code:    uint32(sqlerror.EROutOfMemory),
 			Message: warningMsg,
@@ -697,6 +704,12 @@ func (e *Executor) addNeededBindVars(vcursor *econtext.VCursorImpl, bindVarNeeds
 		val := udvMap[udv]
 		if val == nil {
 			val = sqltypes.NullBindVariable
+		}
+		// The session arrives over the wire with the request, so a
+		// user-defined variable is as caller-controlled as a request bind
+		// variable and gets the same check before it reaches a tablet.
+		if err := sqltypes.ValidateBindVariable(val); err != nil {
+			return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "user-defined variable @%s: %v", udv, err)
 		}
 		bindVars[sqlparser.UserDefinedVariableName+udv] = val
 	}
@@ -954,7 +967,7 @@ func (e *Executor) ShowShards(ctx context.Context, filter *sqlparser.ShowFilter,
 
 		if filter.Filter != nil {
 			// TODO build a query planner I guess? lol that should be fun
-			log.Info(fmt.Sprintf("SHOW VITESS_SHARDS where clause %+v. Ignoring this (for now).", filter.Filter))
+			log.Info("SHOW VITESS_SHARDS where clause. Ignoring this (for now).")
 		}
 
 		return keyspaceFilters, shardFilters
@@ -1038,7 +1051,7 @@ func (e *Executor) ShowTablets(filter *sqlparser.ShowFilter) (*sqltypes.Result, 
 		}
 
 		if filter.Filter != nil {
-			log.Info(fmt.Sprintf("SHOW VITESS_TABLETS where clause: %+v. Ignoring this (for now).", filter.Filter))
+			log.Info("SHOW VITESS_TABLETS where clause. Ignoring this (for now).")
 		}
 
 		return filters
@@ -1117,7 +1130,7 @@ func (e *Executor) ShowVitessReplicationStatus(ctx context.Context, filter *sqlp
 			tabletHostPort := ts.GetTabletHostPort()
 			throttlerStatus, err := getTabletThrottlerStatus(tabletHostPort)
 			if err != nil {
-				log.Warn(fmt.Sprintf("Could not get throttler status from %s: %v", topoproto.TabletAliasString(ts.Tablet.Alias), err))
+				log.Warn("Could not get throttler status", slog.String("tablet", topoproto.TabletAliasString(ts.Tablet.Alias)), slog.Any("error", err))
 			}
 
 			replSourceHost := ""
@@ -1143,7 +1156,14 @@ func (e *Executor) ShowVitessReplicationStatus(ctx context.Context, filter *sqlp
 			}
 			results, err := e.txConn.tabletGateway.Execute(ctx, nil, ts.Target, sql, nil, 0, 0, nil)
 			if err != nil || results == nil {
-				log.Warn(fmt.Sprintf("Could not get replication status from %s: %v", tabletHostPort, err))
+				attrs := []slog.Attr{
+					slog.String("tablet", topoproto.TabletAliasString(ts.Tablet.Alias)),
+					slog.String("tablet_host_port", tabletHostPort),
+				}
+				if err != nil {
+					attrs = append(attrs, slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
+				}
+				log.Warn("Could not get replication status", attrs...)
 			} else if row := results.Named().Row(); row != nil {
 				replSourceHost = row[sourceHostField].ToString()
 				replSourcePort, _ = row[sourcePortField].ToInt64()
@@ -1241,6 +1261,23 @@ func (e *Executor) ParseDestinationTarget(targetString string) (string, topodata
 	return econtext.ParseDestinationTarget(targetString, defaultTabletType, e.VSchema())
 }
 
+// countDoubleSlashComment counts a statement that uses a deprecated //
+// comment and logs it.
+func (e *Executor) countDoubleSlashComment() {
+	warnings.Add("DoubleSlashComment", 1)
+	doubleSlashCommentsLogger.Warn("a statement uses a // comment, which is deprecated and will be removed in a future release; use --, # or /* */ instead")
+}
+
+// doubleSlashCommentWarning is the warning that a client gets for a statement
+// that uses a // comment. It has the shape of MySQL's warning for deprecated
+// syntax.
+func doubleSlashCommentWarning() *querypb.QueryWarning {
+	return &querypb.QueryWarning{
+		Code:    uint32(sqlerror.ERWarnDeprecatedSyntax),
+		Message: "'// comment' is deprecated and will be removed in a future release. Please use '-- ', '#' or '/* */' instead",
+	}
+}
+
 func (e *Executor) fetchOrCreatePlan(
 	ctx context.Context,
 	safeSession *econtext.SafeSession,
@@ -1257,7 +1294,18 @@ func (e *Executor) fetchOrCreatePlan(
 		return nil, nil, nil, vterrors.VT13001("vschema not initialized")
 	}
 
-	query, comments := sqlparser.SplitMarginComments(queryString)
+	// Plans can forward the statement text to MySQL as written, so MySQL must
+	// skip every comment that Vitess skips.
+	queryString, rewritten := e.env.Parser().RewriteDoubleSlashComments(queryString)
+	// Count each executed statement once: a binary protocol prepare is
+	// counted when the statement is executed, and a retry after buffering
+	// shares the statement's logStats. A SQL PREPARE is counted by
+	// PlanPrepareStmt, as the session keeps the rewritten text.
+	if rewritten && isExecutePath && !logStats.DoubleSlashComment {
+		logStats.DoubleSlashComment = true
+		e.countDoubleSlashComment()
+	}
+	query, comments := e.env.Parser().SplitMarginComments(queryString)
 	vcursor, _ = e.newVCursor(safeSession, comments, logStats)
 
 	var setVarComment string
@@ -1885,6 +1933,15 @@ func (e *Executor) ExecuteVStream(ctx context.Context, rss []*srvtopo.ResolvedSh
 }
 
 func (e *Executor) startVStream(ctx context.Context, rss []*srvtopo.ResolvedShard, filter *binlogdatapb.Filter, gtid string, callback func(evs []*binlogdatapb.VEvent) error) error {
+	vs, err := e.newSQLVStream(ctx, rss, filter, gtid, callback)
+	if err != nil {
+		return err
+	}
+	_ = vs.stream(ctx)
+	return nil
+}
+
+func (e *Executor) newSQLVStream(ctx context.Context, rss []*srvtopo.ResolvedShard, filter *binlogdatapb.Filter, gtid string, callback func(evs []*binlogdatapb.VEvent) error) (*vstream, error) {
 	shardGtids := make([]*binlogdatapb.ShardGtid, 0, len(rss))
 	for _, rs := range rss {
 		shardGtid := &binlogdatapb.ShardGtid{
@@ -1899,13 +1956,14 @@ func (e *Executor) startVStream(ctx context.Context, rss []*srvtopo.ResolvedShar
 	}
 	ts, err := e.serv.GetTopoServer()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	vsm := newVStreamManager(e.resolver.resolver, e.serv, e.cell)
-	vs := &vstream{
+	return &vstream{
 		vgtid:              vgtid,
 		tabletType:         topodatapb.TabletType_PRIMARY,
+		callerPrincipal:    vstreamCallerPrincipal(ctx),
 		filter:             filter,
 		send:               callback,
 		resolver:           e.resolver.resolver,
@@ -1916,9 +1974,7 @@ func (e *Executor) startVStream(ctx context.Context, rss []*srvtopo.ResolvedShar
 		eventCh:            make(chan []*binlogdatapb.VEvent),
 		ts:                 ts,
 		copyCompletedShard: make(map[string]struct{}),
-	}
-	_ = vs.stream(ctx)
-	return nil
+	}, nil
 }
 
 func (e *Executor) checkThatPlanIsValid(stmt sqlparser.Statement, plan *engine.Plan) error {
@@ -1992,6 +2048,13 @@ func (e *Executor) PlanPrepareStmt(ctx context.Context, safeSession *econtext.Sa
 	plan, _, _, err := e.fetchOrCreatePlan(ctx, safeSession, query, nil, false, true, lStats, false)
 	if err != nil {
 		return nil, err
+	}
+	// The session keeps the rewritten text of the statement, so this is the
+	// only time that a SQL PREPARE can be counted. Its statement clears the
+	// session warnings before it runs, so the warning stays.
+	if _, rewritten := e.env.Parser().RewriteDoubleSlashComments(query); rewritten {
+		e.countDoubleSlashComment()
+		safeSession.RecordWarning(doubleSlashCommentWarning())
 	}
 	return plan, nil
 }

@@ -648,6 +648,10 @@ options:PassthroughDMLs
     {
       "TableName": "a",
       "Role": 2
+    },
+    {
+      "TableName": "b",
+      "Role": 0
     }
   ],
   "FullQuery":"create view a as select * from b"
@@ -817,14 +821,16 @@ options:PassthroughDMLs
 "repair a"
 {
   "PlanID": "OtherAdmin",
-  "TableName": ""
+  "TableName": "",
+  "TablesUndetermined": true
 }
 
 # optimize
 "optimize a"
 {
   "PlanID": "OtherAdmin",
-  "TableName": ""
+  "TableName": "",
+  "TablesUndetermined": true
 }
 
 # syntax error
@@ -891,7 +897,8 @@ options:PassthroughDMLs
 "load data infile 'x.txt' into table a"
 {
     "PlanID":"Load",
-    "TableName":""
+    "TableName":"",
+    "TablesUndetermined":true
 }
 
 # alter view
@@ -903,6 +910,10 @@ options:PassthroughDMLs
     {
       "TableName": "a",
       "Role": 2
+    },
+    {
+      "TableName": "b",
+      "Role": 0
     }
   ],
   "FullQuery":"alter view a as select * from b"
@@ -982,7 +993,8 @@ options:PassthroughDMLs
 {
   "PlanID": "CallProcedure",
   "TableName": "",
-  "FullQuery": "call getAllTheThings()"
+  "FullQuery": "call getAllTheThings()",
+  "TablesUndetermined": true
 }
 
 # create table with function as a default value

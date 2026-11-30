@@ -22,6 +22,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -29,6 +30,7 @@ import (
 	"math"
 	"os"
 	"path"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -40,6 +42,7 @@ import (
 	"vitess.io/vitess/go/mysql/fakesqldb"
 	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/os2"
+	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/mysqlctl/backupstats"
 	"vitess.io/vitess/go/vt/mysqlctl/filebackupstorage"
@@ -50,6 +53,7 @@ import (
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/vterrors"
 
+	logutilpb "vitess.io/vitess/go/vt/proto/logutil"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
@@ -162,6 +166,26 @@ func TestFileEntryFullPath(t *testing.T) {
 			entry:    FileEntry{Base: backupData, Name: "mydb/../mydb/table1.ibd"},
 			wantPath: "/vt/data/mydb/table1.ibd",
 		},
+		{
+			name:     "stripped binlog resolves to the target basename",
+			entry:    FileEntry{Base: backupBinlogStripped, Name: "binlog.000123"},
+			wantPath: "/vt/binlogs/mysql-bin.000123",
+		},
+		{
+			name:      "stripped binlog with traversal is rejected",
+			entry:     FileEntry{Base: backupBinlogStripped, Name: "binlog.000123/../../x"},
+			wantError: errInvalidBinlogEntry,
+		},
+		{
+			name:      "stripped binlog with short sequence is rejected",
+			entry:     FileEntry{Base: backupBinlogStripped, Name: "binlog.12"},
+			wantError: errInvalidBinlogEntry,
+		},
+		{
+			name:      "stripped binlog with another prefix is rejected",
+			entry:     FileEntry{Base: backupBinlogStripped, Name: "foo.000001"},
+			wantError: errInvalidBinlogEntry,
+		},
 	}
 
 	// Test unknown base separately since it returns a different error type.
@@ -183,6 +207,35 @@ func TestFileEntryFullPath(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestManifestWithBinlogsDecodesInOlderShape proves that an N-1 restore, which
+// knows nothing of BinlogFileEntries, decodes the manifest and sees only data files.
+func TestManifestWithBinlogsDecodesInOlderShape(t *testing.T) {
+	base := BackupManifest{BackupMethod: builtinBackupEngineName, IncludesBinlogs: true}
+	bm := builtinBackupManifest{
+		BackupManifest:    base,
+		FileEntries:       []FileEntry{{Base: backupData, Name: "ks/t.ibd"}},
+		BinlogFileEntries: []FileEntry{{Base: backupBinlogStripped, Name: "binlog.000001", ModTime: time.Unix(1700000000, 0).UTC()}},
+	}
+	data, err := json.Marshal(bm)
+	require.NoError(t, err)
+
+	var roundTrip builtinBackupManifest
+	require.NoError(t, json.Unmarshal(data, &roundTrip))
+	assert.Equal(t, bm.BinlogFileEntries, roundTrip.BinlogFileEntries)
+	assert.True(t, roundTrip.IncludesBinlogs)
+
+	// The shape of builtinBackupManifest before this change.
+	var older struct {
+		BackupManifest
+		FileEntries []struct {
+			Base, Name, Hash, ParentPath string
+		}
+	}
+	require.NoError(t, json.Unmarshal(data, &older))
+	require.Len(t, older.FileEntries, 1)
+	assert.Equal(t, backupData, older.FileEntries[0].Base)
 }
 
 func TestParseBackupStorageName(t *testing.T) {
@@ -388,7 +441,7 @@ func TestRestoreChunkedRetryPreservesData(t *testing.T) {
 	be := &BuiltinBackupEngine{}
 
 	// Pre-create and pre-size destination files, as restoreFiles() would.
-	require.NoError(t, createChunkedDestinations(t.Context(), fes, cnf, "", logutil.NewConsoleLogger()))
+	require.NoError(t, createChunkedDestinations(t.Context(), fes, cnf, "", false, logutil.NewConsoleLogger()))
 
 	// First pass: chunk 0-1 will fail.
 	err := be.restoreFileEntries(t.Context(), fes, bh, bm, params, "")
@@ -531,7 +584,7 @@ func TestRestoreCloseErrorIsFatal(t *testing.T) {
 	}
 
 	be := &BuiltinBackupEngine{}
-	require.NoError(t, createChunkedDestinations(t.Context(), fes, cnf, "", logutil.NewConsoleLogger()))
+	require.NoError(t, createChunkedDestinations(t.Context(), fes, cnf, "", false, logutil.NewConsoleLogger()))
 
 	err := be.restoreFileEntries(t.Context(), fes, bh, bm, params, "")
 	require.Error(t, err)
@@ -554,6 +607,27 @@ func TestExecuteBackupRejectsOversizedChunkSize(t *testing.T) {
 	require.ErrorContains(t, err, "exceeds maximum allowed value")
 }
 
+// TestExecuteBackupRejectsUnalignedChunkSize checks that chunk sizes above the minimum must be a
+// multiple of 1MiB, including ones that are a multiple of the O_DIRECT alignment.
+func TestExecuteBackupRejectsUnalignedChunkSize(t *testing.T) {
+	for _, size := range []uint64{1_000_000_000, 5*1024*1024 + directIOAlignment} {
+		t.Run(fmt.Sprintf("size=%d", size), func(t *testing.T) {
+			oldThreshold := backupFileChunkThreshold
+			oldSize := backupFileChunkSize
+			t.Cleanup(func() {
+				backupFileChunkThreshold = oldThreshold
+				backupFileChunkSize = oldSize
+			})
+			backupFileChunkThreshold = 2_000_000_000
+			backupFileChunkSize = size
+
+			be := &BuiltinBackupEngine{}
+			_, err := be.ExecuteBackup(t.Context(), BackupParams{Logger: logutil.NewMemoryLogger()}, nil)
+			require.ErrorContains(t, err, "must be a multiple of 1048576")
+		})
+	}
+}
+
 func TestShouldDrainForBackupBuiltIn(t *testing.T) {
 	be := &BuiltinBackupEngine{}
 
@@ -568,7 +642,11 @@ type nopWriteCloser struct{}
 func (nopWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
 func (nopWriteCloser) Close() error                { return nil }
 
-func TestBackupFilesDoesNotCallEndBackup(t *testing.T) {
+// TestBackupFilesFinish tests how backupFiles finishes a backup. It verifies the
+// backup position before writing the MANIFEST, writes no MANIFEST and does not
+// retry when that check fails, and never calls EndBackup, which only the
+// top-level Backup() caller should.
+func TestBackupFilesFinish(t *testing.T) {
 	tmpDir := t.TempDir()
 	dataDir := path.Join(tmpDir, "datadir", "test1")
 	require.NoError(t, os.MkdirAll(dataDir, 0o755))
@@ -583,6 +661,9 @@ func TestBackupFilesDoesNotCallEndBackup(t *testing.T) {
 		require.NoError(t, f.Close())
 	}
 
+	var verified []replication.Position
+	var verifyErr error
+	var failManifestOnce bool
 	var addFileCalls sync.Map
 	bh := &FakeBackupHandle{
 		AddFileReturnF: func(filename string) FakeBackupHandleAddFileReturn {
@@ -597,37 +678,187 @@ func TestBackupFilesDoesNotCallEndBackup(t *testing.T) {
 			if filename == "0" && count == 1 {
 				return FakeBackupHandleAddFileReturn{WriteCloser: nil, Err: errors.New("simulated transient error")}
 			}
+			if filename == backupManifestFileName && failManifestOnce {
+				// A reparent during this attempt loses GTIDs that the backup holds.
+				failManifestOnce = false
+				verifyErr = vterrors.New(vtrpcpb.Code_FAILED_PRECONDITION, "errant GTIDs")
+				return FakeBackupHandleAddFileReturn{WriteCloser: nil, Err: errors.New("simulated transient error")}
+			}
 			return FakeBackupHandleAddFileReturn{WriteCloser: nopWriteCloser{}}
 		},
 	}
 
-	be := &BuiltinBackupEngine{}
-	err := be.backupFiles(
-		t.Context(),
-		BackupParams{
-			Cnf: &Mycnf{
-				InnodbDataHomeDir:     path.Join(tmpDir, "innodb"),
-				InnodbLogGroupHomeDir: path.Join(tmpDir, "log"),
-				DataDir:               path.Join(tmpDir, "datadir"),
-			},
-			Logger:      logutil.NewMemoryLogger(),
-			Stats:       backupstats.NoStats(),
-			Concurrency: 1,
+	pos, err := replication.DecodePosition("MySQL56/16b1039f-22b6-11ed-b765-0a43f95f28a3:1-10")
+	require.NoError(t, err)
+	params := BackupParams{
+		Cnf: &Mycnf{
+			InnodbDataHomeDir:     path.Join(tmpDir, "innodb"),
+			InnodbLogGroupHomeDir: path.Join(tmpDir, "log"),
+			DataDir:               path.Join(tmpDir, "datadir"),
 		},
-		bh,
-		replication.Position{},
-		replication.Position{},
-		replication.Position{},
-		"",
-		nil,
-		"",
-		"",
-		nil,
-	)
+		Logger:      logutil.NewMemoryLogger(),
+		Stats:       backupstats.NoStats(),
+		Concurrency: 1,
+		VerifyPosition: func(ctx context.Context, p replication.Position) error {
+			verified = append(verified, p)
+			return verifyErr
+		},
+	}
+	manifestAdds := func() int {
+		v, ok := addFileCalls.Load(backupManifestFileName)
+		if !ok {
+			return 0
+		}
+		return v.(int)
+	}
+
+	be := &BuiltinBackupEngine{}
+	err = be.backupFiles(t.Context(), params, bh, pos, replication.Position{}, replication.Position{}, "", nil, "", "", nil)
 	require.NoError(t, err)
 
 	assert.Empty(t, bh.EndBackupCalls, "backupFiles must not call EndBackup; only the top-level Backup() caller should")
 	assert.Positive(t, bh.WaitCalls, "backupFiles must call Wait() to flush pending async operations")
+	require.Len(t, verified, 1)
+	assert.True(t, pos.Equal(verified[0]), "verified %v, want %v", verified[0], pos)
+	assert.Equal(t, 1, manifestAdds())
+
+	// A failed check fails the backup before its MANIFEST, and is not retried.
+	verified = nil
+	verifyErr = vterrors.New(vtrpcpb.Code_FAILED_PRECONDITION, "errant GTIDs")
+	err = be.backupFiles(t.Context(), params, bh, pos, replication.Position{}, replication.Position{}, "", nil, "", "", nil)
+	require.ErrorContains(t, err, "errant GTIDs")
+	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+	assert.Len(t, verified, 1)
+	assert.Equal(t, 1, manifestAdds(), "a failed check must not write the MANIFEST")
+
+	// A failed MANIFEST attempt is retried only after the position passes the check again.
+	verified = nil
+	verifyErr = nil
+	failManifestOnce = true
+	err = be.backupFiles(t.Context(), params, bh, pos, replication.Position{}, replication.Position{}, "", nil, "", "", nil)
+	require.ErrorContains(t, err, "errant GTIDs")
+	assert.Len(t, verified, 2)
+	assert.Equal(t, 2, manifestAdds(), "a failed check must not retry the MANIFEST")
+}
+
+// TestExecuteFullBackupReportsBackupError checks that a full backup that fails
+// reports its own error, with its code, and adds a failure to restore mysqld's
+// state afterwards unless that failure comes from the backup's context being
+// done.
+func TestExecuteFullBackupReportsBackupError(t *testing.T) {
+	// runBackup runs a full builtin backup whose position check calls
+	// beforeFailing and then fails with "errant GTIDs", where restoring
+	// super_read_only afterwards fails with setSuperReadOnlyErr.
+	runBackup := func(t *testing.T, ctx context.Context, setSuperReadOnlyErr error, beforeFailing func(mysqld *FakeMysqlDaemon)) (BackupResult, error) {
+		backupRoot := t.TempDir()
+		filebackupstorage.FileBackupStorageRoot = backupRoot
+		require.NoError(t, os.MkdirAll(path.Join(backupRoot, "innodb"), 0o755))
+		require.NoError(t, os.MkdirAll(path.Join(backupRoot, "log"), 0o755))
+		dataDir := path.Join(backupRoot, "datadir", "test1")
+		require.NoError(t, os.MkdirAll(dataDir, 0o755))
+		require.NoError(t, os.WriteFile(path.Join(dataDir, "0.ibd"), []byte("test data for backup"), 0o644))
+
+		ts, keyspace, shard := newBackupTestTopo(t)
+		mysqld := newBackupTestMysqld(t)
+		// super_read_only is already on, so the backup sets it only when
+		// restoring mysqld's state afterwards.
+		mysqld.SuperReadOnly.Store(true)
+		mysqld.SetSuperReadOnlyError = setSuperReadOnlyErr
+
+		be := &BuiltinBackupEngine{}
+		return be.ExecuteBackup(ctx, BackupParams{
+			Logger: logutil.NewMemoryLogger(),
+			Mysqld: mysqld,
+			Cnf: &Mycnf{
+				InnodbDataHomeDir:     path.Join(backupRoot, "innodb"),
+				InnodbLogGroupHomeDir: path.Join(backupRoot, "log"),
+				DataDir:               path.Join(backupRoot, "datadir"),
+			},
+			Stats:                backupstats.NoStats(),
+			Concurrency:          1,
+			HookExtraEnv:         map[string]string{},
+			TopoServer:           ts,
+			Keyspace:             keyspace,
+			Shard:                shard,
+			MysqlShutdownTimeout: time.Minute,
+			VerifyPosition: func(context.Context, replication.Position) error {
+				if beforeFailing != nil {
+					beforeFailing(mysqld)
+				}
+				return vterrors.New(vtrpcpb.Code_FAILED_PRECONDITION, "errant GTIDs")
+			},
+		}, filebackupstorage.NewBackupHandle(nil, "", "", false))
+	}
+
+	t.Run("a done context reports only the backup's error", func(t *testing.T) {
+		// The run is cancelled while the position is checked, so restoring
+		// super_read_only with the backup's context fails too.
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+		backupResult, err := runBackup(t, ctx, errors.New("connection pool context already expired"), func(*FakeMysqlDaemon) { cancel() })
+		require.ErrorContains(t, err, "errant GTIDs")
+		assert.NotContains(t, err.Error(), "connection pool context already expired")
+		assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+		assert.Equal(t, BackupUnusable, backupResult)
+	})
+
+	t.Run("a failed restore of mysqld's state is reported with the backup's error", func(t *testing.T) {
+		backupResult, err := runBackup(t, t.Context(), errors.New("super_read_only is stuck"), nil)
+		require.EqualError(t, err, "not writing the backup MANIFEST: errant GTIDs; restoring mysqld's state afterwards also failed: super_read_only is stuck")
+		assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+		assert.Equal(t, BackupUnusable, backupResult)
+	})
+
+	t.Run("a failed mysqld restart is reported even after the context is done", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+		// Marking the stopped fake mysqld as running makes its restart fail.
+		backupResult, err := runBackup(t, ctx, nil, func(mysqld *FakeMysqlDaemon) {
+			mysqld.Running = true
+			cancel()
+		})
+		require.EqualError(t, err, "not writing the backup MANIFEST: errant GTIDs; restoring mysqld's state afterwards also failed: can't restart mysqld: fake mysql daemon already running")
+		assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+		assert.Equal(t, BackupUnusable, backupResult)
+	})
+}
+
+// newBackupTestTopo sets up the topo that ExecuteBackup needs for the MANIFEST
+// metadata, and shortens the mysqld shutdown timeout for the test.
+func newBackupTestTopo(t *testing.T) (ts *topo.Server, keyspace, shard string) {
+	ctx := t.Context()
+	keyspace, shard = "mykeyspace", "-"
+	ts = memorytopo.NewServer(ctx, "cell1")
+	t.Cleanup(ts.Close)
+
+	require.NoError(t, ts.CreateKeyspace(ctx, keyspace, &topodata.Keyspace{}))
+	require.NoError(t, ts.CreateShard(ctx, keyspace, shard))
+	tablet := topo.NewTablet(100, "cell1", "mykeyspace-00-80-0100")
+	tablet.Keyspace = keyspace
+	tablet.Shard = shard
+	require.NoError(t, ts.CreateTablet(ctx, tablet))
+	_, err := ts.UpdateShardFields(ctx, keyspace, shard, func(si *topo.ShardInfo) error {
+		si.PrimaryAlias = &topodata.TabletAlias{Uid: 100, Cell: "cell1"}
+		now := time.Now()
+		si.PrimaryTermStartTime = &vttime.Time{Seconds: now.Unix(), Nanoseconds: int32(now.Nanosecond())}
+		return nil
+	})
+	require.NoError(t, err)
+
+	oldDeadline := BuiltinBackupMysqldTimeout
+	BuiltinBackupMysqldTimeout = time.Second
+	t.Cleanup(func() { BuiltinBackupMysqldTimeout = oldDeadline })
+	return ts, keyspace, shard
+}
+
+// newBackupTestMysqld returns a fake mysqld that expects a replica to be stopped and started.
+func newBackupTestMysqld(t *testing.T) *FakeMysqlDaemon {
+	fakedb := fakesqldb.New(t)
+	t.Cleanup(fakedb.Close)
+	mysqld := NewFakeMysqlDaemon(fakedb)
+	t.Cleanup(mysqld.Close)
+	mysqld.ExpectedExecuteSuperQueryList = []string{"STOP REPLICA", "START REPLICA"}
+	return mysqld
 }
 
 // TestBackupRestoreWithManyChunks exercises backup and restore with a high
@@ -636,6 +867,34 @@ func TestBackupFilesDoesNotCallEndBackup(t *testing.T) {
 // fan-out without requiring the large file sizes that the 4MiB minimum would
 // impose.
 func TestBackupRestoreWithManyChunks(t *testing.T) {
+	backupRoot := t.TempDir()
+	bm := backupRestoreWithManyChunks(t, backupRoot, logutil.NewMemoryLogger())
+
+	// A backup without binlogs restores none and writes no binlog index.
+	assert.False(t, bm.IncludesBinlogs)
+	assert.NoFileExists(t, path.Join(backupRoot, "binlog.index"))
+}
+
+// backupRestoreWithManyChunks backs up a 16MiB file in 256 chunks to file backup storage under
+// backupRoot, restores it logging to logger, checks that the restored file matches and returns
+// the manifest.
+func backupRestoreWithManyChunks(t *testing.T, backupRoot string, logger logutil.Logger) *BackupManifest {
+	filePath, originalChecksum := backupWithManyChunks(t, backupRoot)
+
+	bm, err := restoreWithManyChunks(t, backupRoot, logger)
+	require.NoError(t, err)
+	require.NotNil(t, bm)
+
+	// Verify restored file matches the original.
+	restoredData, err := os.ReadFile(filePath)
+	require.NoError(t, err)
+	assert.Equal(t, originalChecksum, crc32.ChecksumIEEE(restoredData))
+	return bm
+}
+
+// backupWithManyChunks backs up a 16MiB file of random data in 256 chunks to file backup storage
+// under backupRoot, and returns the path and checksum of the file.
+func backupWithManyChunks(t *testing.T, backupRoot string) (string, uint32) {
 	ctx := context.Background()
 
 	const (
@@ -643,22 +902,24 @@ func TestBackupRestoreWithManyChunks(t *testing.T) {
 		chunkSize = 64 * 1024        // 64KiB → 256 chunks
 	)
 
-	// Override the minimum chunk size so we can use 64KiB chunks without
-	// hitting the 4MiB production floor validation in ExecuteBackup.
+	// Override the minimum chunk size and the multiple of chunk sizes so we can use 64KiB chunks
+	// without hitting the 4MiB production floor and the 1MiB multiple validation in ExecuteBackup.
 	oldThreshold := backupFileChunkThreshold
 	oldSize := backupFileChunkSize
 	oldMin := minBackupFileChunkSize
+	oldMultiple := backupFileChunkSizeMultiple
 	t.Cleanup(func() {
 		backupFileChunkThreshold = oldThreshold
 		backupFileChunkSize = oldSize
 		minBackupFileChunkSize = oldMin
+		backupFileChunkSizeMultiple = oldMultiple
 	})
 	backupFileChunkThreshold = chunkSize
 	backupFileChunkSize = chunkSize
 	minBackupFileChunkSize = chunkSize
+	backupFileChunkSizeMultiple = chunkSize
 
 	// Create a single 16MiB file filled with random (incompressible) data.
-	backupRoot := t.TempDir()
 	filebackupstorage.FileBackupStorageRoot = backupRoot
 	require.NoError(t, os.MkdirAll(path.Join(backupRoot, "innodb"), 0o755))
 	require.NoError(t, os.MkdirAll(path.Join(backupRoot, "log"), 0o755))
@@ -677,38 +938,13 @@ func TestBackupRestoreWithManyChunks(t *testing.T) {
 	require.NoError(t, err)
 	originalChecksum := crc32.ChecksumIEEE(originalData)
 
-	// Set up topo — required by ExecuteBackup for MANIFEST metadata.
-	keyspace, shard := "mykeyspace", "-"
-	ts := memorytopo.NewServer(ctx, "cell1")
-	t.Cleanup(ts.Close)
-
-	require.NoError(t, ts.CreateKeyspace(ctx, keyspace, &topodata.Keyspace{}))
-	require.NoError(t, ts.CreateShard(ctx, keyspace, shard))
-	tablet := topo.NewTablet(100, "cell1", "mykeyspace-00-80-0100")
-	tablet.Keyspace = keyspace
-	tablet.Shard = shard
-	require.NoError(t, ts.CreateTablet(ctx, tablet))
-	_, err = ts.UpdateShardFields(ctx, keyspace, shard, func(si *topo.ShardInfo) error {
-		si.PrimaryAlias = &topodata.TabletAlias{Uid: 100, Cell: "cell1"}
-		now := time.Now()
-		si.PrimaryTermStartTime = &vttime.Time{Seconds: now.Unix(), Nanoseconds: int32(now.Nanosecond())}
-		return nil
-	})
-	require.NoError(t, err)
-
-	oldDeadline := BuiltinBackupMysqldTimeout
-	BuiltinBackupMysqldTimeout = time.Second
-	t.Cleanup(func() { BuiltinBackupMysqldTimeout = oldDeadline })
+	ts, keyspace, shard := newBackupTestTopo(t)
 
 	// Backup: should split the 16MiB file into 256 chunks of 64KiB each.
 	be := &BuiltinBackupEngine{}
 	bh := filebackupstorage.NewBackupHandle(nil, "", "", false)
 
-	fakedb := fakesqldb.New(t)
-	t.Cleanup(fakedb.Close)
-	mysqld := NewFakeMysqlDaemon(fakedb)
-	t.Cleanup(mysqld.Close)
-	mysqld.ExpectedExecuteSuperQueryList = []string{"STOP REPLICA", "START REPLICA"}
+	mysqld := newBackupTestMysqld(t)
 
 	backupResult, err := be.ExecuteBackup(ctx, BackupParams{
 		Logger: logutil.NewMemoryLogger(),
@@ -729,16 +965,17 @@ func TestBackupRestoreWithManyChunks(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, BackupUsable, backupResult)
+	return filePath, originalChecksum
+}
 
+// restoreWithManyChunks restores the backup taken by backupWithManyChunks, logging to logger.
+func restoreWithManyChunks(t *testing.T, backupRoot string, logger logutil.Logger) (*BackupManifest, error) {
 	// Restore: read back all 256 chunks and reassemble into the original file.
 	restoreBh := filebackupstorage.NewBackupHandle(nil, "", "", true)
-	fakedb2 := fakesqldb.New(t)
-	t.Cleanup(fakedb2.Close)
-	mysqld2 := NewFakeMysqlDaemon(fakedb2)
-	t.Cleanup(mysqld2.Close)
-	mysqld2.ExpectedExecuteSuperQueryList = []string{"STOP REPLICA", "START REPLICA"}
+	mysqld2 := newBackupTestMysqld(t)
 
-	bm, err := be.ExecuteRestore(ctx, RestoreParams{
+	be := &BuiltinBackupEngine{}
+	return be.ExecuteRestore(context.Background(), RestoreParams{
 		Cnf: &Mycnf{
 			InnodbDataHomeDir:     path.Join(backupRoot, "innodb"),
 			InnodbLogGroupHomeDir: path.Join(backupRoot, "log"),
@@ -748,7 +985,7 @@ func TestBackupRestoreWithManyChunks(t *testing.T) {
 			RelayLogIndexPath:     path.Join(backupRoot, "relaylogindex"),
 			RelayLogInfoPath:      path.Join(backupRoot, "relayloginfo"),
 		},
-		Logger:               logutil.NewMemoryLogger(),
+		Logger:               logger,
 		Mysqld:               mysqld2,
 		Concurrency:          4,
 		HookExtraEnv:         map[string]string{},
@@ -763,14 +1000,167 @@ func TestBackupRestoreWithManyChunks(t *testing.T) {
 		Stats:                backupstats.NoStats(),
 		MysqlShutdownTimeout: time.Minute,
 	}, restoreBh)
+}
 
-	require.NoError(t, err)
-	require.NotNil(t, bm)
+// TestBackupRestoreWithBinlogs backs up a source with binlogs and checks that
+// the binlogs land in the manifest's BinlogFileEntries, apart from the data files.
+func TestBackupRestoreWithBinlogs(t *testing.T) {
+	ctx := t.Context()
+	backupRoot := t.TempDir()
+	filebackupstorage.FileBackupStorageRoot = backupRoot
+	require.NoError(t, os.MkdirAll(path.Join(backupRoot, "innodb"), 0o755))
+	require.NoError(t, os.MkdirAll(path.Join(backupRoot, "log"), 0o755))
+	dataDir := path.Join(backupRoot, "datadir")
+	require.NoError(t, os.MkdirAll(path.Join(dataDir, "test1"), 0o755))
+	require.NoError(t, os.WriteFile(path.Join(dataDir, "test1", "0.ibd"), []byte("data"), 0o644))
 
-	// Verify restored file matches the original.
-	restoredData, err := os.ReadFile(filePath)
+	// The source's binlogs, with distinct content and mtimes.
+	srcDir := path.Join(backupRoot, "src")
+	require.NoError(t, os.MkdirAll(srcDir, 0o755))
+	srcBase := path.Join(srcDir, "src-bin")
+	mtimes := map[string]time.Time{
+		"000001": time.Unix(1700000000, 0).UTC(),
+		"000002": time.Unix(1700000100, 0).UTC(),
+	}
+	var index strings.Builder
+	for _, seq := range []string{"000001", "000002"} {
+		p := srcBase + "." + seq
+		require.NoError(t, os.WriteFile(p, []byte("binlog "+seq), 0o644))
+		require.NoError(t, os.Chtimes(p, mtimes[seq], mtimes[seq]))
+		index.WriteString(p + "\n")
+	}
+	require.NoError(t, os.WriteFile(srcBase+".index", []byte(index.String()), 0o644))
+
+	ts, keyspace, shard := newBackupTestTopo(t)
+	mysqld := newBackupTestMysqld(t)
+	binlogVars := func(logBin string) map[string]*sqltypes.Result {
+		return map[string]*sqltypes.Result{
+			binlogBackupVarsQuery: sqltypes.MakeTestResult(
+				sqltypes.MakeTestFields("Variable_name|Value", "varchar|varchar"),
+				"log_bin|"+logBin, "log_replica_updates|ON"),
+			binlogLocationQuery: sqltypes.MakeTestResult(
+				sqltypes.MakeTestFields("log_bin_basename|log_bin_index", "varchar|varchar"),
+				srcBase+"|"+srcBase+".index"),
+		}
+	}
+	params := BackupParams{
+		Logger: logutil.NewMemoryLogger(),
+		Mysqld: mysqld,
+		Cnf: &Mycnf{
+			InnodbDataHomeDir:     path.Join(backupRoot, "innodb"),
+			InnodbLogGroupHomeDir: path.Join(backupRoot, "log"),
+			DataDir:               dataDir,
+			BinLogPath:            srcBase,
+		},
+		Stats:                backupstats.NoStats(),
+		Concurrency:          4,
+		HookExtraEnv:         map[string]string{},
+		TopoServer:           ts,
+		Keyspace:             keyspace,
+		Shard:                shard,
+		MysqlShutdownTimeout: time.Minute,
+		IncludeBinlogs:       true,
+	}
+
+	be := &BuiltinBackupEngine{}
+	bh := filebackupstorage.NewBackupHandle(nil, "", "", false)
+
+	// A source with the binlog off is refused before anything is backed up.
+	mysqld.FetchSuperQueryMap = binlogVars("OFF")
+	backupResult, err := be.ExecuteBackup(ctx, params, bh)
+	require.Error(t, err)
+	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+	assert.Equal(t, BackupUnusable, backupResult)
+
+	mysqld.FetchSuperQueryMap = binlogVars("ON")
+	backupResult, err = be.ExecuteBackup(ctx, params, bh)
 	require.NoError(t, err)
-	assert.Equal(t, originalChecksum, crc32.ChecksumIEEE(restoredData))
+	require.Equal(t, BackupUsable, backupResult)
+
+	// The file handle has no dir or name, so the MANIFEST is directly under the root.
+	data, err := os.ReadFile(path.Join(backupRoot, backupManifestFileName))
+	require.NoError(t, err)
+	var bm builtinBackupManifest
+	require.NoError(t, json.Unmarshal(data, &bm))
+	assert.True(t, bm.IncludesBinlogs)
+	require.Len(t, bm.BinlogFileEntries, 2)
+	for i, seq := range []string{"000001", "000002"} {
+		fe := bm.BinlogFileEntries[i]
+		assert.Equal(t, backupBinlogStripped, fe.Base)
+		assert.Equal(t, "binlog."+seq, fe.Name)
+		assert.True(t, mtimes[seq].Equal(fe.ModTime), "mtime of %s: %v", fe.Name, fe.ModTime)
+	}
+	require.NotEmpty(t, bm.FileEntries)
+	for _, fe := range bm.FileEntries {
+		assert.NotEqual(t, backupBinlogStripped, fe.Base, "data entries must not include binlogs: %v", fe)
+	}
+
+	// Restore into a target with another binlog basename, and an index in a
+	// directory of its own that doesn't exist yet.
+	dstDir := path.Join(backupRoot, "dst")
+	require.NoError(t, os.MkdirAll(dstDir, 0o755))
+	dstBase := path.Join(dstDir, "dst-bin")
+	restoreParams := RestoreParams{
+		Cnf: &Mycnf{
+			InnodbDataHomeDir:     path.Join(backupRoot, "innodb"),
+			InnodbLogGroupHomeDir: path.Join(backupRoot, "log"),
+			DataDir:               dataDir,
+			BinLogPath:            dstBase,
+			BinLogIndexPath:       "indexes/dst-bin.index",
+			RelayLogPath:          path.Join(backupRoot, "relaylog"),
+			RelayLogIndexPath:     path.Join(backupRoot, "relaylogindex"),
+			RelayLogInfoPath:      path.Join(backupRoot, "relayloginfo"),
+		},
+		Logger:               logutil.NewMemoryLogger(),
+		Mysqld:               newBackupTestMysqld(t),
+		Concurrency:          4,
+		HookExtraEnv:         map[string]string{},
+		DbName:               "test",
+		Keyspace:             "test",
+		Shard:                "-",
+		StartTime:            time.Now(),
+		Stats:                backupstats.NoStats(),
+		MysqlShutdownTimeout: time.Minute,
+	}
+
+	// A manifest whose binlog fields disagree is refused before anything is restored.
+	for name, corrupt := range map[string]func(*builtinBackupManifest){
+		"entries without IncludesBinlogs":  func(m *builtinBackupManifest) { m.IncludesBinlogs = false },
+		"IncludesBinlogs without entries":  func(m *builtinBackupManifest) { m.BinlogFileEntries = nil },
+		"binlogs in an incremental backup": func(m *builtinBackupManifest) { m.Incremental = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := bm
+			corrupt(&m)
+			corruptData, err := json.Marshal(m)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path.Join(backupRoot, backupManifestFileName), corruptData, 0o644))
+			_, err = be.ExecuteRestore(ctx, restoreParams, filebackupstorage.NewBackupHandle(nil, "", "", true))
+			require.ErrorContains(t, err, "invalid MANIFEST")
+			assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+			assert.NoFileExists(t, dstBase+".000001")
+		})
+	}
+	require.NoError(t, os.WriteFile(path.Join(backupRoot, backupManifestFileName), data, 0o644))
+
+	restored, err := be.ExecuteRestore(ctx, restoreParams, filebackupstorage.NewBackupHandle(nil, "", "", true))
+	require.NoError(t, err)
+	assert.True(t, restored.IncludesBinlogs)
+
+	var dstIndex strings.Builder
+	for _, seq := range []string{"000001", "000002"} {
+		p := dstBase + "." + seq
+		got, err := os.ReadFile(p)
+		require.NoError(t, err)
+		assert.Equal(t, "binlog "+seq, string(got))
+		st, err := os.Stat(p)
+		require.NoError(t, err)
+		assert.True(t, mtimes[seq].Equal(st.ModTime()), "mtime of %s: %v", p, st.ModTime())
+		dstIndex.WriteString(p + "\n")
+	}
+	gotIndex, err := os.ReadFile(path.Join(dataDir, "indexes", "dst-bin.index"))
+	require.NoError(t, err)
+	assert.Equal(t, dstIndex.String(), string(gotIndex))
 }
 
 func TestCreateChunkedDestinationsRejectsBadStorageName(t *testing.T) {
@@ -788,7 +1178,7 @@ func TestCreateChunkedDestinationsRejectsBadStorageName(t *testing.T) {
 		},
 	}
 
-	err := createChunkedDestinations(t.Context(), fes, cnf, "", logutil.NewConsoleLogger())
+	err := createChunkedDestinations(t.Context(), fes, cnf, "", false, logutil.NewConsoleLogger())
 	require.ErrorContains(t, err, "unexpected storage name")
 	require.ErrorContains(t, err, `got "wrong-name"`)
 	require.ErrorContains(t, err, `expected "0-1"`)
@@ -825,7 +1215,7 @@ func TestRestoreFileChunkRejectsDecompressedSizeMismatch(t *testing.T) {
 	}
 
 	be := &BuiltinBackupEngine{}
-	require.NoError(t, createChunkedDestinations(t.Context(), fes, cnf, "", logutil.NewConsoleLogger()))
+	require.NoError(t, createChunkedDestinations(t.Context(), fes, cnf, "", false, logutil.NewConsoleLogger()))
 
 	err := be.restoreFileEntries(t.Context(), fes, bh, bm, params, "")
 	require.ErrorContains(t, err, "decompressed size mismatch")
@@ -847,7 +1237,7 @@ func TestCreateChunkedDestinationsRejectsGap(t *testing.T) {
 		},
 	}
 
-	err := createChunkedDestinations(t.Context(), fes, cnf, "", logutil.NewConsoleLogger())
+	err := createChunkedDestinations(t.Context(), fes, cnf, "", false, logutil.NewConsoleLogger())
 	require.ErrorContains(t, err, "gap/overlap")
 	require.ErrorContains(t, err, "expected offset 10, got 20")
 }
@@ -867,7 +1257,7 @@ func TestCreateChunkedDestinationsRejectsOverlap(t *testing.T) {
 		},
 	}
 
-	err := createChunkedDestinations(t.Context(), fes, cnf, "", logutil.NewConsoleLogger())
+	err := createChunkedDestinations(t.Context(), fes, cnf, "", false, logutil.NewConsoleLogger())
 	require.ErrorContains(t, err, "gap/overlap")
 	require.ErrorContains(t, err, "expected offset 15, got 10")
 }
@@ -890,7 +1280,7 @@ func TestCreateChunkedDestinationsAcceptsOutOfOrderChunks(t *testing.T) {
 		},
 	}
 
-	err := createChunkedDestinations(t.Context(), fes, cnf, "", logutil.NewConsoleLogger())
+	err := createChunkedDestinations(t.Context(), fes, cnf, "", false, logutil.NewConsoleLogger())
 	require.NoError(t, err)
 }
 
@@ -965,4 +1355,75 @@ func TestHasErrorCode(t *testing.T) {
 			assert.Equal(t, tc.expected, hasErrorCode(tc.err, tc.code))
 		})
 	}
+}
+
+func TestRestoreWriteModeDefaultsToBuffered(t *testing.T) {
+	assert.Equal(t, restoreWriteModeBuffered, builtinBackupRestoreWriteMode.String())
+}
+
+// TestLogDirectRestore checks that a restore in direct write mode logs how many files it restores
+// with O_DIRECT, and warns when the backup has no chunked files, so that direct write mode has no
+// effect.
+func TestLogDirectRestore(t *testing.T) {
+	chunked := func(n int) []FileChunk { return make([]FileChunk, n) }
+	tests := []struct {
+		name          string
+		fes           []FileEntry
+		expectInfo    string
+		expectWarning string
+	}{
+		{
+			name: "some files are chunked",
+			fes: []FileEntry{
+				{Name: "vt_test/t1.ibd", Chunks: chunked(3)},
+				{Name: "vt_test/t2.ibd"},
+				{Name: "ibdata1", Chunks: chunked(2)},
+			},
+			expectInfo: "Restoring 2 of 3 files with O_DIRECT, in 5 chunks",
+		},
+		{
+			name: "no file is chunked",
+			fes: []FileEntry{
+				{Name: "vt_test/t1.ibd"},
+				{Name: "ibdata1"},
+			},
+			expectWarning: "--builtinbackup-restore-write-mode=direct has no effect: none of the 2 files of the backup is chunked",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logger := logutil.NewMemoryLogger()
+			logDirectRestore(logger, tt.fes)
+
+			infos, warnings := loggedAt(logger, logutilpb.Level_INFO), loggedAt(logger, logutilpb.Level_WARNING)
+			if tt.expectWarning != "" {
+				require.Len(t, warnings, 1)
+				assert.Contains(t, warnings[0], tt.expectWarning)
+				assert.Empty(t, infos)
+				return
+			}
+			assert.Empty(t, warnings)
+			require.Len(t, infos, 1)
+			assert.Contains(t, infos[0], tt.expectInfo)
+		})
+	}
+}
+
+// loggedAt returns the messages that were logged to logger at level.
+func loggedAt(logger *logutil.MemoryLogger, level logutilpb.Level) []string {
+	var messages []string
+	for _, e := range logger.LogEvents() {
+		if e.Level == level {
+			messages = append(messages, e.Value)
+		}
+	}
+	return messages
+}
+
+// setRestoreWriteMode sets --builtinbackup-restore-write-mode for the duration of the test.
+func setRestoreWriteMode(t *testing.T, mode string) {
+	t.Helper()
+	old := builtinBackupRestoreWriteMode.String()
+	t.Cleanup(func() { require.NoError(t, builtinBackupRestoreWriteMode.Set(old)) })
+	require.NoError(t, builtinBackupRestoreWriteMode.Set(mode))
 }

@@ -20,9 +20,11 @@ package fakesqldb
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -109,6 +111,8 @@ type DB struct {
 	queryCalled map[string]int
 	// querylog keeps track of all called queries
 	querylog []string
+	// queryConnIDs records, per logged query, the id of the connection it ran on.
+	queryConnIDs map[string][]uint32
 
 	// This next set of fields is used when ordering of the queries matters.
 
@@ -187,6 +191,7 @@ func NewWithEnv(t testing.TB, env *vtenv.Environment) *DB {
 		data:                     make(map[string]*ExpectedResult),
 		rejectedData:             make(map[string]error),
 		queryCalled:              make(map[string]int),
+		queryConnIDs:             make(map[string][]uint32),
 		connections:              make(map[uint32]*mysql.Conn),
 		queryPatternUserCallback: make(map[*regexp.Regexp]func(string)),
 		patternData:              make(map[string]exprResult),
@@ -383,6 +388,9 @@ func (db *DB) WarningCount(c *mysql.Conn) uint16 {
 
 // HandleQuery is the default implementation of the QueryHandler interface
 func (db *DB) HandleQuery(c *mysql.Conn, query string, callback func(*sqltypes.Result) error) (err error) {
+	// the transaction flag a previous reply set (see replyInTransaction) ends
+	// with that reply; nothing else sets it on a fakesqldb connection
+	c.StatusFlags &^= mysql.ServerStatusInTrans
 	defer func() {
 		if err != nil {
 			db.lastErrorMu.Lock()
@@ -399,10 +407,16 @@ func (db *DB) HandleQuery(c *mysql.Conn, query string, callback func(*sqltypes.R
 	// ordered expectations nor with per-test query registration. It counts in
 	// GetQueryCalledNum so coverage tests can assert it ran, but stays out of the
 	// query log, which tests use to assert the queries they are actually about.
-	if strings.EqualFold(query, sqlmode.NeutralizeSessionQuery) {
+	if sqlmode.IsSessionSetupQuery(query) {
 		db.mu.Lock()
 		db.queryCalled[strings.ToLower(query)]++
+		// A test can still reject a setup statement, to stand in for a server
+		// that does not accept it.
+		err, rejected := db.rejectedData[strings.ToLower(query)]
 		db.mu.Unlock()
+		if rejected {
+			return err
+		}
 		return callback(&sqltypes.Result{})
 	}
 
@@ -411,12 +425,13 @@ func (db *DB) HandleQuery(c *mysql.Conn, query string, callback func(*sqltypes.R
 		if err != nil {
 			return err
 		}
-		return callback(result)
+		return replyInTransaction(c, result, callback)
 	}
 	key := strings.ToLower(query)
 	db.mu.Lock()
 	db.queryCalled[key]++
 	db.querylog = append(db.querylog, key)
+	db.queryConnIDs[key] = append(db.queryConnIDs[key], c.ConnectionID)
 	// Check if we should close the connection and provoke errno 2013.
 	if db.shouldClose.Load() {
 		defer db.mu.Unlock()
@@ -424,7 +439,7 @@ func (db *DB) HandleQuery(c *mysql.Conn, query string, callback func(*sqltypes.R
 
 		// log error
 		if err := callback(&sqltypes.Result{}); err != nil {
-			log.Error(fmt.Sprintf("callback failed : %v", err))
+			log.Error("callback failed", slog.Any("error", err))
 		}
 		return nil
 	}
@@ -437,7 +452,7 @@ func (db *DB) HandleQuery(c *mysql.Conn, query string, callback func(*sqltypes.R
 
 		// log error
 		if err := callback(&sqltypes.Result{}); err != nil {
-			log.Error(fmt.Sprintf("callback failed : %v", err))
+			log.Error("callback failed", slog.Any("error", err))
 		}
 		return nil
 	}
@@ -455,7 +470,7 @@ func (db *DB) HandleQuery(c *mysql.Conn, query string, callback func(*sqltypes.R
 		if f := result.BeforeFunc; f != nil {
 			f()
 		}
-		return callback(result.Result)
+		return replyInTransaction(c, result.Result, callback)
 	}
 
 	// Check query patterns from AddQueryPattern().
@@ -469,7 +484,7 @@ func (db *DB) HandleQuery(c *mysql.Conn, query string, callback func(*sqltypes.R
 			if pat.err != "" {
 				return errors.New(pat.err)
 			}
-			return callback(pat.result)
+			return replyInTransaction(c, pat.result, callback)
 		}
 	}
 
@@ -482,9 +497,23 @@ func (db *DB) HandleQuery(c *mysql.Conn, query string, callback func(*sqltypes.R
 	parser := sqlparser.NewTestParser()
 	err = fmt.Errorf("fakesqldb:: query: '%s' is not supported on %v",
 		parser.TruncateForUI(query), db.name)
-	log.Error("Query not found: " + parser.TruncateForUI(query))
+	log.Error("Query not found", slog.String("query", parser.TruncateForUI(query)))
 
 	return err
+}
+
+// replyInTransaction sends a registered result. The server writes the status
+// flags of its connection, not the result's, so a result registered with
+// ServerStatusInTrans reports an open transaction by setting the flag on the
+// connection: a test can answer a statement the way MySQL answers it inside a
+// transaction, which fakesqldb does not track itself. The flag stays set until
+// the connection's next query (see HandleQuery), since the packet that ends a
+// result with rows is written after the handler returns.
+func replyInTransaction(c *mysql.Conn, result *sqltypes.Result, callback func(*sqltypes.Result) error) error {
+	if result != nil && result.StatusFlags&mysql.ServerStatusInTrans != 0 {
+		c.StatusFlags |= mysql.ServerStatusInTrans
+	}
+	return callback(result)
 }
 
 func (db *DB) comQueryOrdered(query string) (*sqltypes.Result, error) {
@@ -701,6 +730,24 @@ func (db *DB) GetQueryCalledNum(query string) int {
 	return num
 }
 
+// IsConnectionOpen reports whether the server still holds the connection with
+// the given id.
+func (db *DB) IsConnectionOpen(id uint32) bool {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	_, ok := db.connections[id]
+	return ok
+}
+
+// QueryConnIDs returns the ids of the connections the given query ran on, one
+// per execution in order, so a test can tell whether two queries shared a
+// connection.
+func (db *DB) QueryConnIDs(query string) []uint32 {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return slices.Clone(db.queryConnIDs[strings.ToLower(query)])
+}
+
 // QueryLog returns the query log in a semicomma separated string
 func (db *DB) QueryLog() string {
 	db.mu.Lock()
@@ -713,6 +760,7 @@ func (db *DB) ResetQueryLog() {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	db.querylog = nil
+	db.queryConnIDs = make(map[string][]uint32)
 }
 
 // EnableConnFail makes connection to this fake DB fail.

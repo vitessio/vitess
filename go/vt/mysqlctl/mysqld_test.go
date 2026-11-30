@@ -18,9 +18,12 @@ package mysqlctl
 
 import (
 	"context"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
+	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -34,6 +37,7 @@ import (
 	"vitess.io/vitess/go/protoutil"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/dbconfigs"
+	"vitess.io/vitess/go/vt/log/logtest"
 	_ "vitess.io/vitess/go/vt/mysqlctl/grpcmysqlctlclient"
 	mysqlctlpb "vitess.io/vitess/go/vt/proto/mysqlctl"
 )
@@ -328,6 +332,51 @@ func TestGetDbaConnection(t *testing.T) {
 	defer conn.Close()
 }
 
+// TestExecuteMysqlScript checks that a script runs as the batch of statements
+// it is, whether or not its connection parameters ask for multi statement
+// support.
+func TestExecuteMysqlScript(t *testing.T) {
+	const script = "create table t1 (id int primary key);create table t2 (id int primary key)"
+	statements := []string{"create table t1 (id int primary key)", "create table t2 (id int primary key)"}
+
+	testCases := []struct {
+		name                  string
+		enableMultiStatements bool
+	}{{
+		name: "connection without multi statement support",
+		// What the dba configuration hands out: the script path has to ask
+		// for the capability itself.
+		enableMultiStatements: false,
+	}, {
+		name: "connection with multi statement support",
+		// What mysqld bootstrap hands out: the capability is already there.
+		enableMultiStatements: true,
+	}}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := fakesqldb.New(t)
+			defer db.Close()
+			db.AddQueryPattern(".*", &sqltypes.Result{})
+
+			params := *db.ConnParams()
+			params.EnableMultiStatements = tc.enableMultiStatements
+
+			testMysqld := NewMysqld(dbconfigs.NewTestDBConfigs(params, params, "fakesqldb"))
+			defer testMysqld.Close()
+
+			require.NoError(t, testMysqld.executeMysqlScript(t.Context(), &params, script))
+
+			// Each statement of the script must reach the server on its own. A
+			// script that was sent without the capability is counted under the
+			// joined query.
+			for _, statement := range statements {
+				require.Equal(t, 1, db.GetQueryCalledNum(statement), "statement %q was not executed on its own, query log: %v", statement, db.QueryLog())
+			}
+		})
+	}
+}
+
 func TestGetVersionString(t *testing.T) {
 	db := fakesqldb.New(t)
 	defer db.Close()
@@ -427,6 +476,74 @@ func TestGetMycnfTemplateMySQL9(t *testing.T) {
 	// Should use MySQL 9.0 config for MySQL 9.x
 	assert.Contains(t, template, "# This file is auto-included when MySQL 9.0 or later is detected.")
 	assert.NotContains(t, template, "mysql_native_password = ON")
+}
+
+// TestStartNoWaitLogs checks that the started command is logged without its
+// environment and that a clean exit of mysqld_safe logs no error.
+func TestStartNoWaitLogs(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(path.Join(root, "bin"), 0o755))
+	require.NoError(t, os.WriteFile(path.Join(root, "bin", "mysqld_safe"), []byte("#!/bin/sh\n"), 0o755))
+	t.Setenv("VTROOT", root)
+	t.Setenv("VT_MYSQL_ROOT", root)
+	t.Setenv("VT_MYSQL_BASEDIR", root)
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "env-secret-sentinel")
+
+	logs := logtest.Capture(t, slog.LevelInfo)
+	require.NoError(t, (&Mysqld{}).startNoWait(&Mycnf{Path: path.Join(root, "my.cnf")}))
+
+	assert.NotContains(t, logs.Wait(t, "mysqld exited"), "error")
+	starting := logs.Record(t, "Starting mysqld")
+	assert.Equal(t, path.Join(root, "bin", "mysqld_safe")+" --defaults-file="+path.Join(root, "my.cnf")+" --basedir="+root, starting["exec_cmd"])
+	assert.NotContains(t, logs.String(), "env-secret-sentinel")
+}
+
+// TestApplyBinlogFileLogs checks that the mysqlbinlog and mysql commands are
+// logged without their environment.
+func TestApplyBinlogFileLogs(t *testing.T) {
+	db := fakesqldb.New(t)
+	t.Cleanup(db.Close)
+	db.AddQueryPattern(".*", &sqltypes.Result{})
+	params := *db.ConnParams()
+	// NewMysqld detects the version with the real mysqld, so VT_MYSQL_ROOT is set after it.
+	mysqld := NewMysqld(dbconfigs.NewTestDBConfigs(params, params, "fakesqldb"))
+	t.Cleanup(mysqld.Close)
+
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(path.Join(root, "bin"), 0o755))
+	for _, binary := range []string{"mysqlbinlog", "mysql"} {
+		require.NoError(t, os.WriteFile(path.Join(root, "bin", binary), []byte("#!/bin/sh\n"), 0o755))
+	}
+	t.Setenv("VT_MYSQL_ROOT", root)
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "env-secret-sentinel")
+
+	logs := logtest.Capture(t, slog.LevelInfo)
+	require.NoError(t, mysqld.ApplyBinlogFile(t.Context(), &mysqlctlpb.ApplyBinlogFileRequest{BinlogFileName: "binlog.000001"}))
+
+	assert.NotContains(t, logs.String(), "env-secret-sentinel")
+	mysqlbinlog := logs.Record(t, "ApplyBinlogFile: running mysqlbinlog command")
+	assert.Equal(t, path.Join(root, "bin", "mysqlbinlog")+" binlog.000001", mysqlbinlog["exec_cmd"])
+	mysql := logs.Record(t, "ApplyBinlogFile: running mysql command")
+	assert.Regexp(t, "^"+regexp.QuoteMeta(path.Join(root, "bin", "mysql")+" --defaults-extra-file=")+`\S+$`, mysql["exec_cmd"])
+}
+
+// TestReadBinlogFilesTimestampsLogs checks that the mysqlbinlog command is
+// logged without its environment.
+func TestReadBinlogFilesTimestampsLogs(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(path.Join(root, "bin"), 0o755))
+	// A timestamp lets the scan for the last timestamp reuse the first scan, so mysqlbinlog runs once.
+	require.NoError(t, os.WriteFile(path.Join(root, "bin", "mysqlbinlog"), []byte("#!/bin/sh\necho '# original_committed_timestamp=1'\n"), 0o755))
+	t.Setenv("VT_MYSQL_ROOT", root)
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "env-secret-sentinel")
+
+	logs := logtest.Capture(t, slog.LevelInfo)
+	_, err := (&Mysqld{}).ReadBinlogFilesTimestamps(t.Context(), &mysqlctlpb.ReadBinlogFilesTimestampsRequest{BinlogFileNames: []string{"binlog.000001"}})
+	require.NoError(t, err)
+
+	assert.NotContains(t, logs.String(), "env-secret-sentinel")
+	running := logs.Record(t, "ReadBinlogFilesTimestamps: running mysqlbinlog command")
+	assert.Equal(t, path.Join(root, "bin", "mysqlbinlog")+" binlog.000001", running["exec_cmd"])
 }
 
 func TestBuildLdPathsTZ(t *testing.T) {
@@ -543,4 +660,54 @@ func TestBoundShutdownWaitContext(t *testing.T) {
 		require.True(t, ok)
 		assert.WithinDuration(t, before.Add(MysqldShutdownGracePeriod), deadline, 5*time.Second)
 	})
+}
+
+// TestMysqlApplyArgsStayBinlogged pins that ApplyBinlogFile's replay is binlogged:
+// PITR on restored binlogs relies on the replayed transactions landing in the
+// server's own binlogs, so the mysql client must not disable sql_log_bin.
+func TestMysqlApplyArgsStayBinlogged(t *testing.T) {
+	args := mysqlApplyArgs("/tmp/defaults.cnf")
+	assert.Equal(t, []string{"--defaults-extra-file=/tmp/defaults.cnf"}, args)
+	for _, arg := range args {
+		assert.NotContains(t, arg, "sql_log_bin")
+		assert.NotContains(t, arg, "init-command")
+	}
+}
+
+// TestStartNoWaitMysqldOutput checks that each line the started mysqld_safe
+// writes to stdout or stderr is logged as an INFO record with its start_id.
+func TestStartNoWaitMysqldOutput(t *testing.T) {
+	const (
+		outLine = "mysqld_safe Logging to '/vt/output-sentinel.err'."
+		errLine = `{ "prio" : 1, "msg" : "Duplicate entry 'output-sentinel' for key 't.PRIMARY'", "label" : "Error" }`
+	)
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(path.Join(root, "bin"), 0o755))
+	outFile, errFile := path.Join(root, "out"), path.Join(root, "err")
+	require.NoError(t, os.WriteFile(outFile, []byte(outLine+"\n"), 0o644))
+	require.NoError(t, os.WriteFile(errFile, []byte(errLine+"\n"), 0o644))
+	script := "#!/bin/sh\ncat '" + outFile + "'\ncat '" + errFile + "' >&2\n"
+	require.NoError(t, os.WriteFile(path.Join(root, "bin", "mysqld_safe"), []byte(script), 0o755))
+	t.Setenv("VTROOT", root)
+	t.Setenv("VT_MYSQL_ROOT", root)
+	t.Setenv("VT_MYSQL_BASEDIR", root)
+
+	logs := logtest.Capture(t, slog.LevelInfo)
+	exited := make(chan struct{})
+	mysqld := &Mysqld{}
+	mysqld.OnTerm(func() { close(exited) })
+	require.NoError(t, mysqld.startNoWait(&Mycnf{Path: path.Join(root, "my.cnf")}))
+	select {
+	case <-exited:
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "mysqld_safe did not exit")
+	}
+
+	stdout, stderr := logs.Wait(t, "mysqld stdout"), logs.Wait(t, "mysqld stderr")
+	assert.Equal(t, "INFO", stdout["level"])
+	assert.Equal(t, "INFO", stderr["level"])
+	assert.Equal(t, outLine, stdout["stdout"])
+	assert.Equal(t, errLine, stderr["stderr"])
+	assert.NotEmpty(t, stderr["start_id"])
+	assert.Equal(t, stdout["start_id"], stderr["start_id"])
 }
