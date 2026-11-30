@@ -1200,15 +1200,15 @@ func TestIncrementalRestoreCleansUpAfterStorageReadFailure(t *testing.T) {
 		Concurrency: 1,
 	}
 	bm := builtinBackupManifest{
-		BackupManifest: BackupManifest{Incremental: true},
-		FileEntries:    []FileEntry{{Base: backupBinlogDir, Name: "binlog.000001"}},
-		SkipCompress:   true,
+		Incremental:  true,
+		FileEntries:  []FileEntry{{Base: backupBinlogDir, Name: "binlog.000001"}},
+		SkipCompress: true,
 	}
 
 	// No Mysqld is needed because a failed extraction must return before replay.
 	err := (&BuiltinBackupEngine{}).executeRestoreIncrementalBackup(t.Context(), params, bh, bm)
-	assert.ErrorContains(t, err, "failed to restore files")
-	assert.ErrorContains(t, err, readErr.Error())
+	require.ErrorContains(t, err, "failed to restore files")
+	require.ErrorContains(t, err, readErr.Error())
 	assert.NotEmpty(t, bh.ReadFileCalls)
 	entries, err := os.ReadDir(stagingRoot)
 	require.NoError(t, err)

@@ -761,7 +761,8 @@ func TestRestoreIncrementalBackupBuffered(t *testing.T) {
 	}
 
 	be := &BuiltinBackupEngine{}
-	createdDir, err := be.restoreFiles(t.Context(), params, bh, bm)
+	createdDir := t.TempDir()
+	err = be.restoreFiles(t.Context(), params, bh, bm, createdDir)
 	require.NoError(t, err)
 
 	fe.ParentPath = createdDir
