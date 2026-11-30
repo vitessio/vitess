@@ -102,14 +102,6 @@ func init() {
 	stats.NewGaugeFunc("VtorcRingWatchersPerShard", "Number of VTOrc instances that watch each shard under the consistent hash ring", func() int64 {
 		return int64(ringWatchersPerShard)
 	})
-	stats.NewGaugeFunc("KeyspaceShardsWatched", "Number of distinct keyspace/shard pairs currently tracked by this VTOrc instance", func() int64 {
-		shardStats, err := inst.ReadKeyspaceShardStats()
-		if err != nil {
-			log.Error(fmt.Sprintf("Failed to read keyspace shard stats for KeyspaceShardsWatched: %+v", err))
-			return 0
-		}
-		return int64(len(shardStats))
-	})
 }
 
 // getTabletsWatchedByCellStats returns the number of tablets watched by cell in stats format.
@@ -286,7 +278,7 @@ func logRingConfig() {
 		return
 	}
 	if ringWatchersPerShard < 2 {
-		log.Warn(fmt.Sprintf("VTOrc ring: --vtorc-ring-watchers-per-shard=%d provides no redundancy — each shard is watched by a single instance, so any restart or resize leaves that shard unwatched until a replacement picks it up. Set it to >= 2 for high availability.",
+		log.Warn(fmt.Sprintf("VTOrc ring: --vtorc-ring-watchers-per-shard=%d provides no redundancy; each shard is watched by a single instance, so any restart or failure of that instance leaves its shards unwatched until it is back, and a resize leaves the shards that change owner unwatched until their new watcher is running. Set it to >= 2 for high availability.",
 			ringWatchersPerShard))
 	}
 	log.Info(fmt.Sprintf("VTOrc ring: size %d, index %d, %d watchers/shard — each instance watches ~%d/%d of the fleet",

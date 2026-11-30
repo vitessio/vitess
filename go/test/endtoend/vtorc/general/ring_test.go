@@ -42,11 +42,33 @@ func startRingVTOrc(t *testing.T, config cluster.VTOrcConfiguration, cell string
 	return p
 }
 
-// ringShardsWatched returns the number of keyspace/shard pairs the given VTOrc
-// currently watches, as published by the KeyspaceShardsWatched var.
-func ringShardsWatched(t *testing.T, vtorc *cluster.VTOrcProcess) int {
+// ringWatchedShards returns the keyspace/shards the given VTOrc watches, as
+// published by its TabletsWatchedByShard var. The second return value is false
+// if the var cannot be read, for example because the VTOrc is not running, so
+// that an unreachable VTOrc is not mistaken for one that watches nothing.
+func ringWatchedShards(vtorc *cluster.VTOrcProcess) (map[string]any, bool) {
+	watched, ok := vtorc.GetVars()["TabletsWatchedByShard"].(map[string]any)
+	return watched, ok
+}
+
+// requireWatchesNoShards fails the test unless the given VTOrc is reachable and
+// watches no shards.
+func requireWatchesNoShards(t *testing.T, vtorc *cluster.VTOrcProcess, msg string) {
 	t.Helper()
-	return utils.GetIntFromValue(vtorc.GetVars()["KeyspaceShardsWatched"])
+	watched, ok := ringWatchedShards(vtorc)
+	require.True(t, ok, "%s: VTOrc must be reachable and publish TabletsWatchedByShard", msg)
+	require.Empty(t, watched, msg)
+}
+
+// ringRecoveryCount returns how many times the given VTOrc has attempted the
+// given recovery for the shard, whether or not it succeeded. It fails the test
+// if the RecoveriesCount var cannot be read, so that an unreachable VTOrc is not
+// mistaken for one that attempted no recoveries.
+func ringRecoveryCount(t *testing.T, vtorc *cluster.VTOrcProcess, recoveryName, keyspace, shard string) int {
+	t.Helper()
+	recoveries, ok := vtorc.GetVars()["RecoveriesCount"].(map[string]any)
+	require.True(t, ok, "VTOrc must be reachable and publish RecoveriesCount")
+	return utils.GetIntFromValue(recoveries[fmt.Sprintf("%s.%s.%s", recoveryName, keyspace, shard)])
 }
 
 // TestConsistentHashRing brings up two VTOrcs that together form a ring of size
@@ -55,7 +77,8 @@ func ringShardsWatched(t *testing.T, vtorc *cluster.VTOrcProcess) int {
 //   - the owner watches the shard's tablets and the non-owner watches none,
 //   - only the owner elects the initial primary,
 //   - when the primary is killed, only the owner recovers it and promotes a
-//     replica, while the non-owner keeps watching nothing.
+//     replica, while the non-owner keeps watching nothing and attempts no
+//     recovery.
 //
 // This exercises the partitioning itself: with the ring gating removed the
 // non-owner would watch the shard and the coverage assertions would fail.
@@ -103,11 +126,15 @@ func TestConsistentHashRing(t *testing.T) {
 	// Exactly one instance should own (watch) the shard. Identify which.
 	var owner, nonOwner *cluster.VTOrcProcess
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		w0, w1 := ringShardsWatched(t, vtorc0), ringShardsWatched(t, vtorc1)
-		if !assert.Equal(c, 1, w0+w1, "exactly one instance must watch the single shard (vtorc0=%d vtorc1=%d)", w0, w1) {
+		watched0, ok0 := ringWatchedShards(vtorc0)
+		watched1, ok1 := ringWatchedShards(vtorc1)
+		if !assert.True(c, ok0 && ok1, "both instances must publish TabletsWatchedByShard") {
 			return
 		}
-		if w0 == 1 {
+		if !assert.Equal(c, 1, len(watched0)+len(watched1), "exactly one instance must watch the single shard (vtorc0=%v vtorc1=%v)", watched0, watched1) {
+			return
+		}
+		if len(watched0) == 1 {
 			owner, nonOwner = vtorc0, vtorc1
 		} else {
 			owner, nonOwner = vtorc1, vtorc0
@@ -116,14 +143,14 @@ func TestConsistentHashRing(t *testing.T) {
 
 	// The owner watches the shard's tablets; the non-owner watches none.
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		tabletsByShard, ok := owner.GetVars()["TabletsWatchedByShard"].(map[string]any)
+		watched, ok := ringWatchedShards(owner)
 		if !assert.True(c, ok, "owner must publish TabletsWatchedByShard") {
 			return
 		}
-		assert.Positive(c, utils.GetIntFromValue(tabletsByShard[shardKey]),
+		assert.Positive(c, utils.GetIntFromValue(watched[shardKey]),
 			"owner must watch the shard's tablets")
 	}, 30*time.Second, time.Second, "owner did not report watching the shard's tablets")
-	require.Zero(t, ringShardsWatched(t, nonOwner), "non-owner must watch no shards")
+	requireWatchesNoShards(t, nonOwner, "non-owner must watch no shards")
 
 	// Only the owner elects the initial primary.
 	curPrimary := utils.ShardPrimaryTablet(t, clusterInfo, keyspace, shard0)
@@ -141,6 +168,11 @@ func TestConsistentHashRing(t *testing.T) {
 	utils.CheckPrimaryTablet(t, clusterInfo, replica, true)
 	utils.WaitForSuccessfulRecoveryCount(t, owner, logic.RecoverDeadPrimaryRecoveryName, keyspace.Name, shard0.Name, 1)
 
-	// The non-owner never watched the shard, so it still watches nothing.
-	require.Zero(t, ringShardsWatched(t, nonOwner), "non-owner must still watch no shards")
+	// The non-owner never watched the shard, so it still watches nothing and
+	// has attempted neither recovery.
+	requireWatchesNoShards(t, nonOwner, "non-owner must still watch no shards")
+	for _, recoveryName := range []string{logic.ElectNewPrimaryRecoveryName, logic.RecoverDeadPrimaryRecoveryName} {
+		require.Zero(t, ringRecoveryCount(t, nonOwner, recoveryName, keyspace.Name, shard0.Name),
+			"non-owner must not attempt %s for a shard it does not watch", recoveryName)
+	}
 }
