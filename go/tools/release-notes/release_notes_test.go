@@ -18,6 +18,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -77,6 +78,32 @@ func TestLoadSummaryReadme(t *testing.T) {
 	str, err := releaseSummary(readmeFile.Name())
 	require.NoError(t, err)
 	require.Equal(t, str, readmeContent)
+}
+
+func TestLoadPRsAndAuthorsFromFile(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "prs.json")
+	content := `[
+		{"number": 2, "title": "pr 2", "labels": [{"name": "Type: Bug"}, {"name": "Component: VTGate"}], "author": {"login": "bob"}},
+		{"number": 1, "title": "pr 1", "labels": [], "author": {"login": "alice"}},
+		{"number": 3, "title": "pr 3", "labels": [], "author": {"login": "bob"}}
+	]`
+	require.NoError(t, os.WriteFile(file, []byte(content), 0o644))
+
+	prs, authors, err := loadPRsAndAuthorsFromFile(file)
+	require.NoError(t, err)
+	require.Equal(t, []pullRequestInformation{
+		{Number: 2, Title: "pr 2", Labels: labels{{Name: "Type: Bug"}, {Name: "Component: VTGate"}}, Author: pullRequestAuthor{Login: "bob"}},
+		{Number: 1, Title: "pr 1", Labels: labels{}, Author: pullRequestAuthor{Login: "alice"}},
+		{Number: 3, Title: "pr 3", Labels: labels{}, Author: pullRequestAuthor{Login: "bob"}},
+	}, prs)
+	require.Equal(t, []string{"alice", "bob"}, authors)
+
+	_, _, err = loadPRsAndAuthorsFromFile(filepath.Join(t.TempDir(), "missing.json"))
+	require.Error(t, err)
+
+	require.NoError(t, os.WriteFile(file, []byte("not json"), 0o644))
+	_, _, err = loadPRsAndAuthorsFromFile(file)
+	require.ErrorContains(t, err, "cannot parse")
 }
 
 func TestGenerateReleaseNotes(t *testing.T) {

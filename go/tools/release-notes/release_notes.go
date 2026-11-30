@@ -195,7 +195,29 @@ func loadMergedPRsAndAuthors(name string) (pris []pullRequestInformation, author
 		return nil, nil, err
 	}
 
-	// Get the full list of distinct PRs authors and sort them
+	return pris, distinctAuthors(pris), nil
+}
+
+// loadPRsAndAuthorsFromFile reads the pull requests of a release from a JSON
+// file instead of asking GitHub for the pull requests of a milestone. The file
+// holds an array with the same fields that `gh pr list --json
+// number,title,labels,author` prints.
+func loadPRsAndAuthorsFromFile(file string) (pris []pullRequestInformation, authors []string, err error) {
+	content, err := os.ReadFile(file)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	err = json.Unmarshal(content, &pris)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cannot parse %s: %w", file, err)
+	}
+
+	return pris, distinctAuthors(pris), nil
+}
+
+// distinctAuthors returns the sorted list of distinct authors of the given pull requests.
+func distinctAuthors(pris []pullRequestInformation) (authors []string) {
 	authorMap := map[string]bool{}
 	for _, pri := range pris {
 		login := pri.Author.Login
@@ -209,8 +231,7 @@ func loadMergedPRsAndAuthors(name string) (pris []pullRequestInformation, author
 		}
 	}
 	sort.Strings(authors)
-
-	return
+	return authors
 }
 
 func execCmd(name string, arg ...string) ([]byte, error) {
@@ -334,9 +355,10 @@ func groupAndStringifyPullRequest(pris []pullRequestInformation) (string, error)
 }
 
 func main() {
-	var versionName, summaryFile string
+	var versionName, summaryFile, pullRequestsFile string
 	pflag.StringVarP(&versionName, "version", "v", "", "name of the version (has to be the following format: v11.0.0)")
 	pflag.StringVarP(&summaryFile, "summary", "s", "", "readme file on which there is a summary of the release")
+	pflag.StringVar(&pullRequestsFile, "pull-requests", "", "JSON file listing the pull requests of the release, to use instead of the pull requests of the version's milestone")
 	pflag.Parse()
 
 	// The -version flag must be of a valid format.
@@ -384,7 +406,13 @@ func main() {
 	releaseNotes.KnownIssues = knownIssuesStr
 
 	// changelog with pull requests
-	prs, authors, err := loadMergedPRsAndAuthors(versionName)
+	var prs []pullRequestInformation
+	var authors []string
+	if pullRequestsFile != "" {
+		prs, authors, err = loadPRsAndAuthorsFromFile(pullRequestsFile)
+	} else {
+		prs, authors, err = loadMergedPRsAndAuthors(versionName)
+	}
 	if err != nil {
 		log.Fatal(err)
 	}

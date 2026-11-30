@@ -157,6 +157,15 @@ jobs:
               - '.github/**'
               - 'Makefile'
               - '.github/workflows/static_checks_etc.yml'
+            release_tooling:
+              - 'tools/release/**'
+              - 'go/tools/release-notes/**'
+              - '.github/workflows/release.yml'
+              - '.github/actions/release-checkout/**'
+              - 'go/vt/servenv/version.go'
+              - 'java/**/pom.xml'
+              - 'examples/operator/**'
+              - '.github/workflows/static_checks_etc.yml'
 
       - name: Set up Go
         if: (steps.changes.outputs.go_files == 'true' || steps.changes.outputs.parser_changes == 'true' || steps.changes.outputs.proto_changes == 'true' || steps.changes.outputs.logcheck == 'true')
@@ -309,6 +318,12 @@ jobs:
           echo "$output"
           echo ""
           exit 1
+
+      - name: Check release tooling
+        if: steps.changes.outputs.release_tooling == 'true'
+        run: |
+          shellcheck -x tools/release/*.sh
+          tools/release/selftest.sh
 
       - name: Run zizmor 🌈
         uses: zizmorcore/zizmor-action@53290badfa369cb0bf7ad16342cb62c2fa47ac7b # v0.8.0
