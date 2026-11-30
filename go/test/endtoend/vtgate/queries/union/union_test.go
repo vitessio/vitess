@@ -201,6 +201,6 @@ func TestUnionArmsOfDifferentWidths(t *testing.T) {
 	// A distinct union over a recursive CTE whose seed carries an extra constant
 	// column: the padding slot that Union.GetColumns appends must not become a
 	// DISTINCT comparison, or the checks reference a column the trim removes.
-	mcmp.AssertMatches(`with recursive cte as (select id, 0 as extra from u1 where manager_id is null union all select id, 0 from cte where id > 100) select id from cte union select id from cte`,
-		`[[INT64(1)]]`)
+	mcmp.AssertMatchesNoOrder(`with recursive cte as (select id, 0 as extra from u1 where manager_id is null union all select e.id, 0 from u1 e inner join cte on e.manager_id = cte.id) select id from cte union select id from cte`,
+		`[[INT64(1)] [INT64(2)] [INT64(3)] [INT64(4)]]`)
 }
