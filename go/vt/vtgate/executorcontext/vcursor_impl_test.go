@@ -269,7 +269,8 @@ func TestFirstSortedKeyspace(t *testing.T) {
 // TestSetExecQueryTimeout checks that the statement's timeout is the
 // QUERY_TIMEOUT_MS directive, otherwise the session's or the default query
 // timeout, and that the calls to vttablet send it without the session keeping
-// it.
+// it. A statement that VTGate runs on another statement's behalf takes the
+// other statement's timeout, or none, instead.
 func TestSetExecQueryTimeout(t *testing.T) {
 	safeSession := NewSafeSession(nil)
 	vc, err := NewVCursorImpl(safeSession, sqlparser.MarginComments{}, nil, nil, nil, &vindexes.VSchema{}, nil, nil, fakeObserver{}, VCursorConfig{
@@ -324,6 +325,24 @@ func TestSetExecQueryTimeout(t *testing.T) {
 	timeout = sentTimeout(nil)
 	require.Equal(t, 0*time.Millisecond, vc.queryTimeout)
 	require.Nil(t, timeout)
+
+	// A statement that VTGate runs on another statement's behalf, such as a
+	// lookup vindex query, runs with the other statement's timeout rather
+	// than a shorter default.
+	vc.config.QueryTimeout = 20
+	outerTimeout := int64(1000)
+	outer := &StatementOptions{timeout: &outerTimeout}
+	vc.SetExecQueryTimeout(nil)
+	require.Equal(t, 20*time.Millisecond, vc.queryTimeout)
+	vc.SetStatementOptions(WithStatementOptions(t.Context(), outer), sqlparser.QueryHints{})
+	require.Equal(t, time.Second, vc.queryTimeout)
+
+	// The revert of a statement whose context is done runs without the
+	// statement's timeout, and without the default.
+	vc.SetExecQueryTimeout(nil)
+	require.Equal(t, 20*time.Millisecond, vc.queryTimeout)
+	vc.SetStatementOptions(WithStatementOptions(t.Context(), outer.WithoutTimeout()), sqlparser.QueryHints{})
+	require.Equal(t, 0*time.Millisecond, vc.queryTimeout)
 }
 
 func TestRecordMirrorStats(t *testing.T) {

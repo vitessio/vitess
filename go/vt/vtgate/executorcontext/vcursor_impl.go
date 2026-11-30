@@ -1342,6 +1342,8 @@ func (vc *VCursorImpl) getQueryTimeout() int {
 func (vc *VCursorImpl) SetStatementOptions(ctx context.Context, qh sqlparser.QueryHints) {
 	if opts, ok := StatementOptionsFromContext(ctx); ok {
 		vc.statementOptions = opts
+		// VTGate bounds the statement by the timeout that its calls to
+		// vttablet send, which may be none.
 		vc.queryTimeout = 0
 		if opts.timeout != nil {
 			vc.queryTimeout = time.Duration(*opts.timeout) * time.Millisecond
