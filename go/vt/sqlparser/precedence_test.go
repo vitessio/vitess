@@ -158,6 +158,9 @@ func TestParens(t *testing.T) {
 		{in: "a between 1 and (b = 1)", expected: "a between 1 and (b = 1)"},
 		{in: "(a = 1) member of ('[1]')", expected: "(a = 1) member of ('[1]')"},
 		{in: "(a = 1) regexp 'x'", expected: "(a = 1) regexp 'x'"},
+		{in: "(a = 1) not in (1)", expected: "(a = 1) not in (1)"},
+		{in: "(a = 1) not like 'x'", expected: "(a = 1) not like 'x'"},
+		{in: "(a = 1) not regexp 'x'", expected: "(a = 1) not regexp 'x'"},
 		{
 			in:       "foo is null and (bar = true or cast('1448364' as unsigned) member of (baz))",
 			expected: "foo is null and (bar = true or cast('1448364' as unsigned) member of (baz))",
