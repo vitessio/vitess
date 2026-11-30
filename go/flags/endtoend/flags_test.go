@@ -28,6 +28,7 @@ import (
 	"testing"
 	"text/template"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -139,4 +140,27 @@ func TestHelpOutput(t *testing.T) {
 			require.Equal(t, buf.String(), output.String())
 		})
 	}
+}
+
+func TestRemovedClientLogFlags(t *testing.T) {
+	t.Parallel()
+	for _, binary := range []string{"vtctl", "vtctlclient", "vtctldclient"} {
+		t.Run(binary, func(t *testing.T) {
+			t.Parallel()
+			cmd := exec.Command(binary, "--logtostderr", "--alsologtostderr", "--version")
+			output, err := cmd.CombinedOutput()
+			require.NoError(t, err, string(output))
+			assert.Contains(t, string(output), "Flag --logtostderr has been deprecated")
+			assert.Contains(t, string(output), "Flag --alsologtostderr has been deprecated")
+		})
+	}
+}
+
+func TestMysqlctlRejectsLogStructuredFalse(t *testing.T) {
+	t.Parallel()
+	const pos = "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5"
+	cmd := exec.Command("mysqlctl", "--log-structured=false", "--tablet-uid=1", "position", "equal", pos, pos)
+	output, err := cmd.CombinedOutput()
+	require.Error(t, err, string(output))
+	assert.Contains(t, string(output), "log: --log-structured=false is not supported, glog was removed in v25")
 }

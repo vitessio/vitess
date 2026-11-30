@@ -59,8 +59,8 @@ func registerRemovedFlags(fs *pflag.FlagSet) {
 	}
 }
 
-// RegisterRemovedClientFlags registers the removed glog flags that vtctldclient and vtctlclient accepted without a
-// deprecation warning in v24. The flags let old scripts run for one more release.
+// RegisterRemovedClientFlags registers the removed glog flags that vtctl, vtctldclient, and vtctlclient accepted
+// without a deprecation warning in v24. The flags let old scripts run for one more release.
 func RegisterRemovedClientFlags(fs *pflag.FlagSet) {
 	for _, name := range []string{"logtostderr", "alsologtostderr"} {
 		fs.Bool(name, false, "")
