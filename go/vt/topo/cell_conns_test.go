@@ -291,8 +291,77 @@ func TestReadCellInfosFallbackPerCell(t *testing.T) {
 	cis.wait()
 	assert.Equal(t, 2, global.getCount(), "both Gets have returned")
 
+	// A read starts only when its cell is first needed: a call that fails
+	// before that, such as on GetShard, has nothing to wait for. A read
+	// that was started and is still in flight when the call returns is
+	// canceled by wait, which returns once it has.
+	global.mu.Lock()
+	global.stall[pathForCellInfo("zone1")] = make(chan struct{})
+	global.mu.Unlock()
+	cis = ts.readCellInfos(ctx, nil, false)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cis.wait()
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "wait blocked with no read started")
+	}
+	assert.Equal(t, 2, global.getCount(), "no Get started")
+
+	cis = ts.readCellInfos(ctx, nil, false)
+	shortCtx, cancel = context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	_, err = cis.get(shortCtx, "zone1")
+	require.ErrorIs(t, err, context.DeadlineExceeded, "zone1's Get now stalls")
+	done = make(chan struct{})
+	go func() {
+		defer close(done)
+		cis.wait()
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "wait did not cancel the stalled read")
+	}
+
 	// A cell with no record gets NoNode, as GetCellInfo returns.
 	cis = ts.readCellInfos(ctx, []string{"zone3"}, false)
 	_, err = cis.get(ctx, "zone3")
 	assert.True(t, IsErrType(err, NoNode), "zone3: %v", err)
+}
+
+// TestShardReadReturnsAtOnceWhenShardIsMissing checks a read that fails
+// before it needs any cell's record, on a topo server without List: with
+// one cell's CellInfo Get stalled and no shard record, GetTabletsByShard
+// returns the shard's NoNode at once, having started no CellInfo read, as
+// on main, which reads no CellInfo before the shard record.
+func TestShardReadReturnsAtOnceWhenShardIsMissing(t *testing.T) {
+	ctx := t.Context()
+	global := &repointConn{
+		cellInfos: map[string]*topodatapb.CellInfo{
+			"zone1": {ServerAddress: "a:2379", Root: "/a"},
+			"zone2": {ServerAddress: "b:2379", Root: "/b"},
+		},
+		listErr: NewError(NoImplementation, "List not supported"),
+		stall:   map[string]chan struct{}{pathForCellInfo("zone1"): make(chan struct{})},
+	}
+	ts, err := NewWithFactory(&repointFactory{global: global}, "global:2379", "/global")
+	require.NoError(t, err)
+	t.Cleanup(ts.Close)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := ts.GetTabletsByShard(ctx, "ks", "0")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		assert.True(t, IsErrType(err, NoNode), "GetTabletsByShard: %v", err)
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "GetTabletsByShard waited on the stalled CellInfo read")
+	}
+	assert.Equal(t, 1, global.getCount(), "only the shard record was read, no CellInfo")
 }

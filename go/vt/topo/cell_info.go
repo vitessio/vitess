@@ -21,6 +21,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 
 	"vitess.io/vitess/go/sets"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -88,11 +89,11 @@ func (ts *Server) GetCellInfo(ctx context.Context, cell string, strongRead bool)
 // cellInfos is one read of some cells' CellInfo records, for a read that
 // spans cells to connect to each of them without reading its CellInfo
 // again. The records come from one List, or, on a topo server without
-// List, from one Get per cell that runs while the caller goes on; a cell's
-// reads then wait for that cell's own Get only. A cell whose record could
-// not be read or decoded keeps that error, and a failed List keeps its
-// error for every cell, so that a read that spans cells fails for a cell
-// exactly as it would have when it read the records itself, cell by cell.
+// List, from one Get per cell that starts when the cell is first needed
+// and that only that cell's reads wait for. A cell whose record could not
+// be read or decoded keeps that error, and a failed List keeps its error
+// for every cell, so that a read that spans cells fails for a cell exactly
+// as it would have when it read the records itself, cell by cell.
 type cellInfos struct {
 	// infos has the records the List returned and decoded.
 	infos map[string]*topodatapb.CellInfo
@@ -101,21 +102,30 @@ type cellInfos struct {
 	errs map[string]error
 	// err is the error of the List, if it failed.
 	err error
-	// reads has the in-flight Get of each cell's record, on a topo server
-	// without List.
+
+	// reads has, on a topo server without List, the Get of each cell's
+	// record, started by the first call to get for the cell.
 	reads map[string]*cellInfoRead
+	// readCtx is the context of the Gets, canceled by wait; ts and
+	// strongRead are what they read with.
+	readCtx    context.Context
+	cancel     context.CancelFunc
+	ts         *Server
+	strongRead bool
 }
 
-// cellInfoRead is one cell's CellInfo being read.
+// cellInfoRead is one cell's CellInfo being read, once started.
 type cellInfoRead struct {
-	done chan struct{}
-	ci   *topodatapb.CellInfo
-	err  error
+	start   sync.Once
+	started bool
+	done    chan struct{}
+	ci      *topodatapb.CellInfo
+	err     error
 }
 
-// get returns the cell's CellInfo, waiting for its read if it is still in
-// flight. A cell with no record gets a NoNode error, as GetCellInfo would
-// return.
+// get returns the cell's CellInfo, starting its read if it has not been
+// started and waiting for it. A cell with no record gets a NoNode error,
+// as GetCellInfo would return.
 func (cis *cellInfos) get(ctx context.Context, cell string) (*topodatapb.CellInfo, error) {
 	if ci, ok := cis.infos[cell]; ok {
 		return ci, nil
@@ -124,6 +134,13 @@ func (cis *cellInfos) get(ctx context.Context, cell string) (*topodatapb.CellInf
 		return nil, err
 	}
 	if r, ok := cis.reads[cell]; ok {
+		r.start.Do(func() {
+			r.started = true
+			go func() {
+				defer close(r.done)
+				r.ci, r.err = cis.ts.GetCellInfo(cis.readCtx, cell, cis.strongRead)
+			}()
+		})
 		select {
 		case <-r.done:
 			return r.ci, r.err
@@ -137,15 +154,20 @@ func (cis *cellInfos) get(ctx context.Context, cell string) (*topodatapb.CellInf
 	return nil, NewError(NoNode, pathForCellInfo(cell))
 }
 
-// wait returns once every read started by readCellInfos has returned. A
-// read that spans cells defers it, so that no read outlives the call and
-// touches the Server after the caller closes it. The call's own results
-// do not wait: a cell's reads wait for that cell's record only, and the
-// call returns as soon as the last Get has returned, which on main's
-// cell-by-cell reads is also when it returned.
+// wait cancels the reads that get started and returns once they have
+// returned. A read that spans cells defers it, so that no read outlives
+// the call and touches the Server after the caller closes it. A call that
+// fails before it needs any record, such as on GetShard, started none and
+// returns at once, as on main; one that needed a record waited for it
+// anyway, as main's cell-by-cell reads did.
 func (cis *cellInfos) wait() {
+	if cis.cancel != nil {
+		cis.cancel()
+	}
 	for _, r := range cis.reads {
-		<-r.done
+		if r.started {
+			<-r.done
+		}
 	}
 }
 
@@ -168,9 +190,10 @@ func (cis *cellInfos) cells() []string {
 // readCellInfos reads the CellInfo of each of the given cells once, or of
 // every cell if none is given: in one List of the cells path where the
 // topo server supports it and more than one cell is wanted, or else one Get
-// per cell, started here and waited for by the cell's reads. Like
-// ConnForCell, it reads from the global read-only cell unless strongRead is
-// set. It reports errors through the returned cellInfos.
+// per cell, started when the cell is first needed and waited for by that
+// cell's reads only. Like ConnForCell, it reads from the global read-only
+// cell unless strongRead is set. It reports errors through the returned
+// cellInfos, whose wait the caller defers.
 func (ts *Server) readCellInfos(ctx context.Context, cells []string, strongRead bool) *cellInfos {
 	if len(cells) != 1 {
 		cis, err := ts.listCellInfos(ctx, cells, strongRead)
@@ -240,20 +263,20 @@ func (ts *Server) listCellInfos(ctx context.Context, cells []string, strongRead 
 	return cis, nil
 }
 
-// getCellInfos starts a Get of each of the given cells' CellInfo and
-// returns at once; a cell's reads wait for its Get. The Gets run
-// concurrently, bounded by the global connection's read semaphore, as the
-// reads they stand in for did.
+// getCellInfos prepares a Get of each of the given cells' CellInfo, run
+// when the cell is first needed, on a context that wait cancels. The Gets
+// run concurrently, bounded by the global connection's read semaphore, as
+// the reads they stand in for did.
 func (ts *Server) getCellInfos(ctx context.Context, cells []string, strongRead bool) *cellInfos {
 	cells = slices.Compact(slices.Sorted(slices.Values(cells)))
-	cis := &cellInfos{reads: make(map[string]*cellInfoRead, len(cells))}
+	cis := &cellInfos{
+		reads:      make(map[string]*cellInfoRead, len(cells)),
+		ts:         ts,
+		strongRead: strongRead,
+	}
+	cis.readCtx, cis.cancel = context.WithCancel(ctx)
 	for _, cell := range cells {
-		r := &cellInfoRead{done: make(chan struct{})}
-		cis.reads[cell] = r
-		go func() {
-			defer close(r.done)
-			r.ci, r.err = ts.GetCellInfo(ctx, cell, strongRead)
-		}()
+		cis.reads[cell] = &cellInfoRead{done: make(chan struct{})}
 	}
 	return cis
 }

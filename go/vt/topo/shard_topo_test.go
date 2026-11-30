@@ -120,6 +120,8 @@ func TestShardReadsReadEachCellInfoOnce(t *testing.T) {
 	}
 	// Shard "-80" of ks1 has its tablet in zone1 only.
 	oneCellAliases := []*topodatapb.TabletAlias{{Cell: cells[0], Uid: 1}}
+	// ks1's two tablets in zone1, one per shard.
+	twoInOneCell := []*topodatapb.TabletAlias{{Cell: cells[0], Uid: 1}, {Cell: cells[0], Uid: 2}}
 	numCells, numTablets := len(cells), len(aliases)
 
 	type counts struct{ list, listDir, get int }
@@ -197,6 +199,18 @@ func TestShardReadsReadEachCellInfoOnce(t *testing.T) {
 			// graph and its tablet record.
 			withList:    counts{get: 1 + 1 + 1 + 1},
 			withoutList: counts{get: 1 + 1 + 1 + 1},
+		},
+		{
+			// Two tablets in one cell share the cell's one CellInfo read,
+			// however the reads are started.
+			name: "GetTabletList two tablets in one cell",
+			read: func(t *testing.T) {
+				got, err := ts.GetTabletList(ctx, twoInOneCell, nil)
+				require.NoError(t, err)
+				assert.Len(t, got, len(twoInOneCell))
+			},
+			withList:    counts{get: 1 + len(twoInOneCell)},
+			withoutList: counts{get: 1 + len(twoInOneCell)},
 		},
 		{
 			name: "GetTabletList in one cell",
@@ -344,6 +358,22 @@ func TestShardReadsWhenCellInfosAreIncomplete(t *testing.T) {
 		// One CellInfo per cell, the shard record, each cell's replication
 		// graph and each tablet record.
 		assert.EqualValues(t, numCells+1+numCells+numTablets, counts["Get"], "Gets: %v", counts)
+	})
+
+	t.Run("shard does not exist", func(t *testing.T) {
+		ts, factory := memorytopo.NewServerAndFactory(ctx, cells...)
+		t.Cleanup(ts.Close)
+		setupFunc(t, ctx, ts)
+		factory.AddOperationError(memorytopo.List, ".*", topo.NewError(topo.NoImplementation, "List not supported"))
+		factory.GetCallStats().ResetAll()
+
+		// The shard record is read first and fails: no cell's record is
+		// read, since none is needed.
+		_, err := ts.GetTabletsByShard(ctx, keyspace, "c0-")
+		require.True(t, topo.IsErrType(err, topo.NoNode), "GetTabletsByShard: %v", err)
+		counts := factory.GetCallStats().Counts()
+		assert.EqualValues(t, 1, counts["ListDir"], "ListDir of the cells: %v", counts)
+		assert.EqualValues(t, 1, counts["Get"], "only the shard record: %v", counts)
 	})
 
 	t.Run("nil alias", func(t *testing.T) {
