@@ -1319,7 +1319,10 @@ func TestCompilerNonConstant(t *testing.T) {
 	}
 }
 
-func TestIssueDecimalScaleDropped(t *testing.T) {
+// TestCompiledDecimalMetadata checks that ABS and COALESCE preserve decimal
+// precision and scale, including when TIME uses the scale as a fractional
+// precision.
+func TestCompiledDecimalMetadata(t *testing.T) {
 	venv := vtenv.NewTestEnv()
 	schema := []*querypb.Field{{
 		Name:         "d",
@@ -1337,6 +1340,22 @@ func TestIssueDecimalScaleDropped(t *testing.T) {
 		Collation:   collations.CollationUtf8mb4ID,
 		Environment: venv,
 	}
+	for _, query := range []string{"abs(d)", "coalesce(d, d)"} {
+		t.Run(query, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(query)
+			require.NoError(t, err)
+			converted, err := evalengine.Translate(expr, cfg)
+			require.NoError(t, err)
+			require.IsType(t, &evalengine.CompiledExpr{}, converted)
+
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, time.Local))
+			typ, err := env.TypeOf(converted)
+			require.NoError(t, err)
+			require.Equal(t, sqltypes.Decimal, typ.Type())
+			require.EqualValues(t, 10, typ.Size())
+			require.EqualValues(t, 2, typ.Scale())
+		})
+	}
 	for _, query := range []string{
 		"case when 1 then time(d) else time'00:00:00' end",
 		"case when 1 then time(abs(d)) else time'00:00:00' end",
@@ -1347,8 +1366,9 @@ func TestIssueDecimalScaleDropped(t *testing.T) {
 			require.NoError(t, err)
 			converted, err := evalengine.Translate(expr, cfg)
 			require.NoError(t, err)
+			require.IsType(t, &evalengine.CompiledExpr{}, converted)
 
-			env := evalengine.EmptyExpressionEnv(venv)
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, time.Local))
 			env.Row = []sqltypes.Value{sqltypes.NewDecimal("12.55")}
 			interpreted, err := env.EvaluateAST(converted)
 			require.NoError(t, err)
@@ -1356,6 +1376,67 @@ func TestIssueDecimalScaleDropped(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, `TIME("00:00:12.55")`, interpreted.String())
 			require.Equal(t, `TIME("00:00:12.55")`, compiled.String())
+		})
+	}
+}
+
+// TestCompiledCoalesceDatetimePrecision checks that COALESCE preserves fractional
+// precision when its DATETIME arguments have different declared precisions.
+func TestCompiledCoalesceDatetimePrecision(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	fields := evalengine.FieldResolver{
+		{Name: "dt3", Type: sqltypes.Datetime, Charset: uint32(collations.CollationBinaryID)},
+		{Name: "dt6", Type: sqltypes.Datetime, Charset: uint32(collations.CollationBinaryID)},
+	}
+	cfg := &evalengine.Config{
+		ResolveColumn: fields.Column,
+		ResolveType: func(expr sqlparser.Expr) (evalengine.Type, bool) {
+			col, ok := expr.(*sqlparser.ColName)
+			if !ok {
+				return evalengine.Type{}, false
+			}
+			switch col.Name.String() {
+			case "dt3":
+				return evalengine.NewTypeEx(sqltypes.Datetime, collations.CollationBinaryID, true, 3, 0, nil), true
+			case "dt6":
+				return evalengine.NewTypeEx(sqltypes.Datetime, collations.CollationBinaryID, true, 6, 0, nil), true
+			}
+			return evalengine.Type{}, false
+		},
+		Collation:   collations.CollationUtf8mb4ID,
+		Environment: venv,
+	}
+	for _, tc := range []struct {
+		query        string
+		want         string
+		compiledOnly bool
+	}{
+		{query: "coalesce(dt3, dt6) = 20200102030405", want: "INT64(0)"},
+		// The interpreter keeps the first argument's precision (.123) rather
+		// than MySQL's aggregated precision (.123000).
+		{query: "case when 1 then coalesce(dt3, dt6) end", want: `DATETIME("2020-01-02 03:04:05.123000")`, compiledOnly: true},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.query)
+			require.NoError(t, err)
+			converted, err := evalengine.Translate(expr, cfg)
+			require.NoError(t, err)
+			require.IsType(t, &evalengine.CompiledExpr{}, converted)
+
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, time.Local))
+			env.Row = []sqltypes.Value{
+				sqltypes.NewDatetime("2020-01-02 03:04:05.123"),
+				sqltypes.NewDatetime("2020-01-02 03:04:05.123456"),
+			}
+			compiled, err := env.Evaluate(converted)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, compiled.String())
+
+			if !tc.compiledOnly {
+				interpreted, err := env.EvaluateAST(converted)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, interpreted.String())
+			}
 		})
 	}
 }
