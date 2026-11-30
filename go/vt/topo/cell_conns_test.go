@@ -410,8 +410,11 @@ func TestShardReadWaitsForTheReadItNeeded(t *testing.T) {
 	served := make(chan time.Time, 1)
 	go func() {
 		time.Sleep(time.Second)
+		// Taken before the release, so that a call returning right after
+		// it is not mistaken for one that returned before it.
+		at := time.Now()
 		close(stalled)
-		served <- time.Now()
+		served <- at
 	}()
 	_, err = ts.GetTabletsByShard(ctx, "ks", "0")
 	returned := time.Now()
