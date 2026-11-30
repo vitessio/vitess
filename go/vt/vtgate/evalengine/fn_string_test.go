@@ -26,6 +26,7 @@ import (
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/sqltypes"
 	querypb "vitess.io/vitess/go/vt/proto/query"
+	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vtenv"
 )
 
@@ -185,6 +186,11 @@ func TestChangeCaseEnumSetCollation(t *testing.T) {
 		// big5_chinese_ci is a known collation that Vitess does not support
 		{"enum upper unsupported collation", sqltypes.Enum, 1, `UPPER(column0)`, "a", "", "not implemented"},
 		{"set lower unsupported collation", sqltypes.Set, 1, `LOWER(column0)`, "A", "", "not implemented"},
+		// the _bin collations of the other Unicode character sets have no mapping
+		{"enum upper utf16_bin", sqltypes.Enum, 55, `UPPER(column0)`, "\x00a", "", "not implemented"},
+		{"set lower utf32_bin", sqltypes.Set, 61, `LOWER(column0)`, "\x00\x00\x00A", "", "not implemented"},
+		{"enum upper utf8mb3_bin", sqltypes.Enum, 83, `UPPER(column0)`, "ab", "AB", ""},
+		{"enum upper utf8mb4_bin", sqltypes.Enum, 46, `UPPER(column0)`, "ab", "AB", ""},
 		// the table is for UTF-8 text, not for the UTF-16 bytes of these labels
 		{"enum upper utf16_general_ci", sqltypes.Enum, 54, `UPPER(column0)`, "\x00a", "", "not implemented"},
 		{"set lower utf16_general_ci", sqltypes.Set, 54, `LOWER(column0)`, "\x00A", "", "not implemented"},
@@ -294,6 +300,140 @@ func TestChangeCaseCastHexLiteral(t *testing.T) {
 			static, err := env.TypeOf(compiled)
 			require.NoError(t, err)
 			require.Equal(t, tc.typ, static.Type(), "bad static type from compiler")
+		})
+	}
+}
+
+// TestChangeCaseEnumSetPlannerType checks that LOWER and UPPER change the case of
+// an ENUM or SET column typed the way the planner types it: with the binary
+// collation, because the schema does not give a collation for these types, and
+// with no fields in the environment, as Filter evaluates it. The labels reach
+// VTGate in the connection character set, so they are text in the connection
+// collation, as before the columns had a collation.
+func TestChangeCaseEnumSetPlannerType(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+
+	for _, tc := range []struct {
+		name       string
+		typ        sqltypes.Type
+		collation  collations.ID
+		expression string
+		in, out    string
+	}{
+		{"enum lower", sqltypes.Enum, collations.CollationBinaryID, `LOWER(column0)`, "ACTIVE", "active"},
+		{"enum compare", sqltypes.Enum, collations.CollationBinaryID, `LOWER(column0) = 'active'`, "ACTIVE", "INT64(1)"},
+		{"set upper", sqltypes.Set, collations.CollationBinaryID, `UPPER(column0)`, "a,b", "A,B"},
+		{"enum lower unknown collation", sqltypes.Enum, collations.Unknown, `LOWER(column0)`, "ACTIVE", "active"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.expression)
+			require.NoError(t, err)
+			typ := NewTypeEx(tc.typ, tc.collation, false, 0, 0, nil)
+			cfg := &Config{
+				ResolveColumn:     func(*sqlparser.ColName) (int, error) { return 0, nil },
+				ResolveType:       func(sqlparser.Expr) (Type, bool) { return typ, true },
+				Collation:         collations.CollationUtf8mb4ID,
+				Environment:       venv,
+				NoConstantFolding: true,
+			}
+			compiled, err := Translate(expr, cfg)
+			require.NoError(t, err)
+			cfg.NoCompilation = true
+			interpreted, err := Translate(expr, cfg)
+			require.NoError(t, err)
+
+			env := EmptyExpressionEnv(venv)
+			env.Row = []sqltypes.Value{sqltypes.MakeTrusted(tc.typ, []byte(tc.in))}
+
+			for name, run := range map[string]func() (EvalResult, error){
+				"eval engine": func() (EvalResult, error) { return env.EvaluateAST(interpreted) },
+				"compiler":    func() (EvalResult, error) { return env.Evaluate(compiled) },
+			} {
+				res, err := run()
+				require.NoError(t, err, name)
+				if tc.out == "INT64(1)" {
+					require.Equal(t, tc.out, res.String(), name)
+					continue
+				}
+				b := res.v.(*evalBytes)
+				require.Equal(t, tc.out, string(b.bytes), name)
+				require.Equal(t, sqltypes.VarChar, b.SQLType(), name)
+				require.Equal(t, collations.ID(collations.CollationUtf8mb4ID), b.col.Collation, name)
+			}
+		})
+	}
+}
+
+// TestChangeCaseBytesUnicodeBin checks that the case mapping of the _bin Unicode
+// collations is only for the UTF-8 ones, as the values of the others reach VTGate
+// converted to utf8mb4.
+func TestChangeCaseBytesUnicodeBin(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ok   bool
+	}{
+		{"utf8mb4_bin", true},
+		{"utf8mb3_bin", true},
+		{"utf16_bin", false},
+		{"utf16le_bin", false},
+		{"utf32_bin", false},
+		{"ucs2_bin", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := collations.MySQL8().LookupByName(tc.name)
+			require.NotEqual(t, collations.Unknown, id)
+			for _, upcase := range []bool{false, true} {
+				_, err := changeCaseBytes(id, []byte("Ab"), upcase, false)
+				if tc.ok {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, "not implemented")
+				}
+			}
+		})
+	}
+}
+
+// TestChangeCaseWrappedEnumSet checks that LOWER and UPPER over an expression
+// that returns an ENUM or SET value, whose static type is text, change the case of
+// its label instead of panicking in the compiler.
+func TestChangeCaseWrappedEnumSet(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+
+	for _, tc := range []struct {
+		expression string
+		typ        sqltypes.Type
+		in, out    string
+	}{
+		{`LOWER(COALESCE(column0, column0))`, sqltypes.Enum, "ACTIVE", "active"},
+		{`UPPER(COALESCE(column0, column0))`, sqltypes.Set, "a,b", "A,B"},
+	} {
+		t.Run(tc.expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.expression)
+			require.NoError(t, err)
+			typ := NewTypeEx(tc.typ, collations.CollationBinaryID, false, 0, 0, nil)
+			cfg := &Config{
+				ResolveColumn:     func(*sqlparser.ColName) (int, error) { return 0, nil },
+				ResolveType:       func(sqlparser.Expr) (Type, bool) { return typ, true },
+				Collation:         collations.CollationUtf8mb4ID,
+				Environment:       venv,
+				NoConstantFolding: true,
+			}
+			compiled, err := Translate(expr, cfg)
+			require.NoError(t, err)
+			cfg.NoCompilation = true
+			interpreted, err := Translate(expr, cfg)
+			require.NoError(t, err)
+
+			env := EmptyExpressionEnv(venv)
+			env.Row = []sqltypes.Value{sqltypes.MakeTrusted(tc.typ, []byte(tc.in))}
+
+			ast, err := env.EvaluateAST(interpreted)
+			require.NoError(t, err)
+			require.Equal(t, tc.out, string(ast.v.ToRawBytes()), "bad value from eval engine")
+			vm, err := env.Evaluate(compiled)
+			require.NoError(t, err)
+			require.Equal(t, tc.out, string(vm.v.ToRawBytes()), "bad value from compiler")
 		})
 	}
 }

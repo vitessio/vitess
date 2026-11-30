@@ -2674,14 +2674,25 @@ func (asm *assembler) Fn_INSERT(col collations.TypedCollation) {
 // Fn_LUCASE changes the case of the string on the stack. When col is set, it
 // becomes the collation of the string (for a value that was just converted to
 // text), and utf8Fallback allows such a value to be case-mapped with the unicase
-// table of utf8mb4_bin when its collation has no case mapping of its own.
-func (asm *assembler) Fn_LUCASE(upcase bool, col *collations.TypedCollation, utf8Fallback bool) {
+// table of utf8mb4_bin when its collation has no case mapping of its own. A value
+// of an ENUM or SET type on the stack, which a text-typed expression can return,
+// becomes text in the label collation.
+func (asm *assembler) Fn_LUCASE(upcase bool, col *collations.TypedCollation, utf8Fallback bool, label collations.TypedCollation) {
 	name := "LOWER"
 	if upcase {
 		name = "UPPER"
 	}
 	asm.emit(func(env *ExpressionEnv) int {
-		str := env.vm.stack[env.vm.sp-1].(*evalBytes)
+		var str *evalBytes
+		switch e := env.vm.stack[env.vm.sp-1].(type) {
+		case *evalBytes:
+			str = e
+		case *evalEnum, *evalSet:
+			// An expression such as COALESCE has a text type but returns the ENUM or SET
+			// value as it is: its label is text in the collation of the expression.
+			str = env.vm.arena.newEvalText(e.ToRawBytes(), label)
+			env.vm.stack[env.vm.sp-1] = str
+		}
 		if col != nil {
 			str.col = *col
 		}
