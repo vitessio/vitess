@@ -66,6 +66,12 @@ func RegisterRemovedClientFlags(fs *pflag.FlagSet) {
 		fs.Bool(name, false, "")
 		_ = fs.MarkDeprecated(name, removedFlagMessage)
 	}
+
+	fs.String("log-link", "", "")
+	_ = fs.MarkDeprecated("log-link", removedFlagMessage)
+
+	fs.Int("logbuflevel", 0, "")
+	_ = fs.MarkDeprecated("logbuflevel", removedFlagMessage)
 }
 
 // Init configures the logger.

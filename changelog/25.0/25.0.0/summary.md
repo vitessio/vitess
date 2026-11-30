@@ -235,7 +235,7 @@ deprecation warning. v26 removes them.
 
 - `--log-structured`, `--log-rotate-max-size`, `--keep-logs`, `--keep-logs-by-mtime`, and `--purge-logs-interval` on
   all binaries that registered them
-- `--logtostderr` and `--alsologtostderr` on `vtctl`, `vtctldclient`, and `vtctlclient`
+- `--logtostderr`, `--alsologtostderr`, `--log_link`, and `--logbuflevel` on `vtctl`, `vtctldclient`, and `vtctlclient`
 
 A binary fails to start with `--log-structured=false`, because that value asks for `glog` log files.
 
@@ -386,7 +386,7 @@ The VTTablet and vtcombo flag `--query-throttler-config-refresh-interval` is now
 
 **Impact**: Remove any usage of the `--query-throttler-config-refresh-interval` flag from VTTablet and vtcombo startup scripts or configuration.
 
-The logging flags `--log-structured`, `--log-rotate-max-size`, `--keep-logs`, `--keep-logs-by-mtime`, and `--purge-logs-interval`, and the `vtctl`, `vtctldclient`, and `vtctlclient` flags `--logtostderr` and `--alsologtostderr`, are now deprecated and are no-ops, as the [`glog` backend has been removed](#glog-removed). The flags will be removed entirely in v26.
+The logging flags `--log-structured`, `--log-rotate-max-size`, `--keep-logs`, `--keep-logs-by-mtime`, and `--purge-logs-interval`, and the `vtctl`, `vtctldclient`, and `vtctlclient` flags `--logtostderr`, `--alsologtostderr`, `--log_link`, and `--logbuflevel`, are now deprecated and are no-ops, as the [`glog` backend has been removed](#glog-removed). The flags will be removed entirely in v26.
 
 **Impact**: Remove any usage of these flags from startup scripts or configuration.
 

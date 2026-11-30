@@ -147,11 +147,13 @@ func TestRemovedClientLogFlags(t *testing.T) {
 	for _, binary := range []string{"vtctl", "vtctlclient", "vtctldclient"} {
 		t.Run(binary, func(t *testing.T) {
 			t.Parallel()
-			cmd := exec.Command(binary, "--logtostderr", "--alsologtostderr", "--version")
+			cmd := exec.Command(binary, "--logtostderr", "--alsologtostderr", "--log_link=/tmp", "--logbuflevel=0", "--version")
 			output, err := cmd.CombinedOutput()
 			require.NoError(t, err, string(output))
 			assert.Contains(t, string(output), "Flag --logtostderr has been deprecated")
 			assert.Contains(t, string(output), "Flag --alsologtostderr has been deprecated")
+			assert.Contains(t, string(output), "Flag --log-link has been deprecated")
+			assert.Contains(t, string(output), "Flag --logbuflevel has been deprecated")
 		})
 	}
 }
