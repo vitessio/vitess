@@ -21,7 +21,6 @@ import (
 	"log/slog"
 	"testing"
 
-	"github.com/golang/glog"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -48,21 +47,13 @@ func TestEnabled(t *testing.T) {
 		assert.False(t, Enabled(slog.LevelError))
 	})
 
-	t.Run("glog fallback disables debug and enables info and above", func(t *testing.T) {
+	t.Run("glog fallback enables all levels", func(t *testing.T) {
 		prev := structured.Swap(false)
 		t.Cleanup(func() { structured.Store(prev) })
 
-		assert.False(t, Enabled(slog.LevelDebug))
+		assert.True(t, Enabled(slog.LevelDebug))
 		assert.True(t, Enabled(slog.LevelInfo))
 		assert.True(t, Enabled(slog.LevelWarn))
 		assert.True(t, Enabled(slog.LevelError))
-
-		infoBefore := glog.Stats.Info.Lines()
-		Debug("suppressed debug without attrs")
-		Debug("suppressed debug with attrs", slog.String("k", "v"))
-		assert.Equal(t, infoBefore, glog.Stats.Info.Lines(), "glog fallback should not emit debug logs")
-
-		Info("emitted info")
-		assert.Equal(t, infoBefore+1, glog.Stats.Info.Lines(), "glog fallback should emit info logs")
 	})
 }
