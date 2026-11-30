@@ -19,9 +19,12 @@ package servenv
 import (
 	"fmt"
 	"net/http"
+	"sync"
 
 	"vitess.io/vitess/go/vt/log"
 )
+
+var flushLogsWarnOnce sync.Once
 
 // init registers the deprecated /debug/flushlogs endpoint. v24 did not show a deprecation warning for it, so it
 // stays as a no-op until v26.
@@ -29,8 +32,10 @@ func init() {
 	HTTPHandleFunc("/debug/flushlogs", flushLogs)
 }
 
-// flushLogs responds with success and logs a deprecation warning. The logger writes each record immediately.
+// flushLogs responds with success and logs a deprecation warning once per process. The logger writes each record immediately.
 func flushLogs(w http.ResponseWriter, _ *http.Request) {
-	log.Warn("/debug/flushlogs is deprecated, it has no effect and will be removed in v26")
+	flushLogsWarnOnce.Do(func() {
+		log.Warn("/debug/flushlogs is deprecated, it has no effect and will be removed in v26")
+	})
 	fmt.Fprint(w, "flushed")
 }
