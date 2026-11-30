@@ -47,9 +47,6 @@ jobs:
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         env:
           DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
-          # The builds and pushes that follow need the Docker Hub token for up to 30 minutes (the step timeouts).
-          # Set explicitly: login-action releases before v4.8.0 default to a 5-minute token.
-          DOCKERHUB_OIDC_EXPIREIN: '3600'
         with:
           username: vitess
 
@@ -116,9 +113,6 @@ jobs:
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         env:
           DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
-          # The builds and pushes that follow need the Docker Hub token for up to 30 minutes (the step timeouts).
-          # Set explicitly: login-action releases before v4.8.0 default to a 5-minute token.
-          DOCKERHUB_OIDC_EXPIREIN: '3600'
         with:
           username: vitess
 
@@ -196,9 +190,6 @@ jobs:
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         env:
           DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
-          # The builds and pushes that follow need the Docker Hub token for up to 30 minutes (the step timeouts).
-          # Set explicitly: login-action releases before v4.8.0 default to a 5-minute token.
-          DOCKERHUB_OIDC_EXPIREIN: '3600'
         with:
           username: vitess
 
