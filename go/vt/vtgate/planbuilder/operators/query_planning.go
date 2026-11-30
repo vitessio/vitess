@@ -1011,6 +1011,15 @@ func addTruncationOrProjectionToReturnOutput(ctx *plancontext.PlanningContext, s
 		return output
 	}
 
+	if u, isUnion := output.(*Union); isUnion && len(selExprs) == u.OutputColumnCount() {
+		// A union defines its output columns by position: the first SELECT names
+		// them, and each input supplies its own value at the same offset. Resolve
+		// the select expressions to those offsets directly instead of through
+		// FindCol/AddColumn, which can land on one of the constant padding slots
+		// that Union.GetColumns appends up to the widest input.
+		return createSimpleProjectionAtOffsets(selExprs, u)
+	}
+
 	return createSimpleProjection(ctx, selExprs, output)
 }
 

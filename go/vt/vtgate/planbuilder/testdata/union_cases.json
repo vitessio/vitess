@@ -3215,7 +3215,7 @@
     }
   },
   {
-    "comment": "literal 0 in the select list - the wider arms are trimmed to the narrowest input (review point 1)",
+    "comment": "literal 0 in the select list - the arms are trimmed to the union's visible width and the projection above resolves the literal by position, so it reads each arm's own value instead of a padding slot (review point 2)",
     "query": "select name, 0 from user union select name, 0 from music union all select name, 0 from user_extra",
     "plan": {
       "Type": "Complex",
@@ -3226,7 +3226,7 @@
         "ColumnNames": [
           "0:name"
         ],
-        "Columns": "0,2",
+        "Columns": "0,1",
         "Inputs": [
           {
             "OperatorType": "Concatenate",
@@ -3278,7 +3278,7 @@
     }
   },
   {
-    "comment": "different literals in the select list - Union.GetColumns pads the union's own columns with constant columns up to the widest arm, so the projection above the union can resolve to one of those padding columns; with the trim in place that column no longer exists and SimpleProjection fails the query cleanly with 1222 at execution instead of returning wrong data or panicking (review point 2)",
+    "comment": "different literals in the select list - the projection above the union resolves its columns by position, so it reads the literal each arm supplies instead of one of the constant padding columns that Union.GetColumns appends (review point 2)",
     "query": "select name, 0 from user union select name, 0 from music union all select name, 1 from user_extra",
     "plan": {
       "Type": "Complex",
@@ -3289,7 +3289,7 @@
         "ColumnNames": [
           "0:name"
         ],
-        "Columns": "0,2",
+        "Columns": "0,1",
         "Inputs": [
           {
             "OperatorType": "Concatenate",
@@ -3675,7 +3675,7 @@
         "ColumnNames": [
           "0:name"
         ],
-        "Columns": "0,2",
+        "Columns": "0,1",
         "Inputs": [
           {
             "OperatorType": "Concatenate",
@@ -3736,6 +3736,176 @@
         "user.music",
         "user.user",
         "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "bind variables in the select list, as VTGate produces with query normalization - the projection above the union resolves its columns by position instead of pushing the argument as a new column on every arm (review point 1)",
+    "query": "select name, :a from user union select name, :a from music union all (select name, :b from user_extra order by id limit 10)",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select name, :a from user union select name, :a from music union all (select name, :b from user_extra order by id limit 10)",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:name"
+        ],
+        "Columns": "0,1",
+        "Inputs": [
+          {
+            "OperatorType": "Concatenate",
+            "Inputs": [
+              {
+                "OperatorType": "SimpleProjection",
+                "Columns": "0,1",
+                "Inputs": [
+                  {
+                    "OperatorType": "Distinct",
+                    "Collations": [
+                      "(0:2)",
+                      "(1:3)"
+                    ],
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select `name`, :a, weight_string(`name`), weight_string(:a) from `user` where 1 != 1 union select `name`, :a, weight_string(`name`), weight_string(:a) from music where 1 != 1",
+                        "Query": "select `name`, :a, weight_string(`name`), weight_string(:a) from `user` union select `name`, :a, weight_string(`name`), weight_string(:a) from music"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "OperatorType": "SimpleProjection",
+                "Columns": "0,1",
+                "Inputs": [
+                  {
+                    "OperatorType": "Limit",
+                    "Count": "10",
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select `name`, :b, id, weight_string(id) from user_extra where 1 != 1",
+                        "OrderBy": "(2|3) ASC",
+                        "Query": "select `name`, :b, id, weight_string(id) from user_extra order by id asc limit 10"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "distinct union over a recursive CTE whose seed carries an extra constant column - the DISTINCT checks are planned against the union's output columns, not the padding slots that GetColumns appends and the trim removes",
+    "query": "with recursive cte as (select id, 0 as extra from user where manager_id is null union all select e.id, 0 from user e inner join cte on e.manager_id = cte.id) select id from cte union select id from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select id, 0 as extra from user where manager_id is null union all select e.id, 0 from user e inner join cte on e.manager_id = cte.id) select id from cte union select id from cte",
+      "Instructions": {
+        "OperatorType": "Distinct",
+        "Collations": [
+          "(0:1)"
+        ],
+        "ResultColumns": 1,
+        "Inputs": [
+          {
+            "OperatorType": "Concatenate",
+            "Inputs": [
+              {
+                "OperatorType": "SimpleProjection",
+                "Columns": "0,2",
+                "Inputs": [
+                  {
+                    "OperatorType": "RecurseCTE",
+                    "JoinVars": {
+                      "cte_id": 0
+                    },
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select dt.c0 as id, dt.c1 as extra, weight_string(dt.c0) from (select id, 0 as extra from `user` where 1 != 1) as dt(c0, c1) where 1 != 1",
+                        "Query": "select dt.c0 as id, dt.c1 as extra, weight_string(dt.c0) from (select id, 0 as extra from `user` where manager_id is null) as dt(c0, c1)"
+                      },
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select e.id, 0, weight_string(e.id) from `user` as e where 1 != 1",
+                        "Query": "select e.id, 0, weight_string(e.id) from `user` as e where e.manager_id = :cte_id"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "OperatorType": "SimpleProjection",
+                "Columns": "0,2",
+                "Inputs": [
+                  {
+                    "OperatorType": "RecurseCTE",
+                    "JoinVars": {
+                      "cte_id": 0
+                    },
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select dt.c0 as id, dt.c1 as extra, weight_string(dt.c0) from (select id, 0 as extra from `user` where 1 != 1) as dt(c0, c1) where 1 != 1",
+                        "Query": "select dt.c0 as id, dt.c1 as extra, weight_string(dt.c0) from (select id, 0 as extra from `user` where manager_id is null) as dt(c0, c1)"
+                      },
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select e.id, 0, weight_string(e.id) from `user` as e where 1 != 1",
+                        "Query": "select e.id, 0, weight_string(e.id) from `user` as e where e.manager_id = :cte_id"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
       ]
     }
   }

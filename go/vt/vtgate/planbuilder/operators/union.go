@@ -199,6 +199,19 @@ func (u *Union) VisibleColumnCount() int {
 	return u.visibleColumns
 }
 
+// OutputColumnCount returns the number of columns the union's own select list
+// defines. The columns are addressed by position: the first SELECT names them,
+// and every other input supplies its own value at the same offset. GetColumns
+// may append constant slots to pad the output up to the widest input, but those
+// are not part of the output contract and are dropped by the trim in
+// transformUnionPlan.
+func (u *Union) OutputColumnCount() int {
+	if len(u.Selects) > 0 {
+		return len(u.Selects[0])
+	}
+	return len(u.unionColumns)
+}
+
 func (u *Union) AddColumn(ctx *plancontext.PlanningContext, reuse bool, gb bool, expr *sqlparser.AliasedExpr) int {
 	if reuse {
 		offset := u.FindCol(ctx, expr.Expr, false)

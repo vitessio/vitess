@@ -32,7 +32,7 @@ func start(t *testing.T) (utils.MySQLCompare, func()) {
 	deleteAll := func() {
 		_, _ = utils.ExecAllowError(t, mcmp.VtConn, "set workload = oltp")
 
-		tables := []string{"t1", "t1_id2_idx", "t2", "t2_id4_idx"}
+		tables := []string{"t1", "t1_id2_idx", "t2", "t2_id4_idx", "u1", "u2"}
 		for _, table := range tables {
 			_, _ = mcmp.ExecAndIgnore("delete from " + table)
 		}
@@ -160,13 +160,11 @@ func TestUnion(t *testing.T) {
 // columns its dedup needs, a recursive CTE arm keeps the columns the recursion
 // joins on, and an ApplyJoin arm carries its join columns. The planner trims the
 // wider arms to the union's own visible width (its select list plus the columns
-// pushed above it), so the Concatenate sees equal widths, and the results match
-// MySQL. Each arm also keeps its own literal column, so the projection above the
-// union resolves per-arm literals to real columns and the query returns the same
-// rows as MySQL. In setups where a projection resolves to one of the padding
-// columns that Union.GetColumns adds (see the plan tests in union_cases.json),
-// reading that padding column is out of range after the trim and the query fails
-// cleanly with 1222 at execution instead of returning wrong data or panicking.
+// pushed above it), so the Concatenate sees equal widths. The projection above
+// the union resolves its select expressions by position, so a literal in the
+// select list reads the value each arm supplies instead of one of the constant
+// padding slots that Union.GetColumns appends up to the widest input. The
+// results therefore match MySQL.
 func TestUnionArmsOfDifferentWidths(t *testing.T) {
 	mcmp, closer := start(t)
 	defer closer()
@@ -194,11 +192,15 @@ func TestUnionArmsOfDifferentWidths(t *testing.T) {
 		`[[VARCHAR("root") INT64(0)] [VARCHAR("alice") INT64(0)] [VARCHAR("bob") INT64(0)] [VARCHAR("carol") INT64(0)] [VARCHAR("dave") INT64(0)] [VARCHAR("alice") INT64(1)] [VARCHAR("dave") INT64(1)]]`)
 
 	// A limited, ordered arm adds its own sort columns, so every arm is wider than
-	// the union's select list. Trimming only to the narrowest arm would leave the
-	// padding column that the projection above the union resolved the literal to
-	// readable, silently returning the sort column's value. Trimming to the union's
-	// own visible width makes that read out of range, so it fails cleanly with 1222.
-	_, err := mcmp.VtConn.ExecuteFetch(`select name, 0 from u1 union select name, 0 from u2 union all (select name, 1 from u1 order by id limit 10)`, 1000, false)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "different number of columns")
+	// the union's select list. The projection above the union resolves its columns
+	// by position, so it reads the literal each arm supplies instead of the sort
+	// column, and the query returns the same rows as MySQL.
+	mcmp.AssertMatchesNoOrder(`select name, 0 from u1 union select name, 0 from u2 union all (select name, 1 from u1 order by id limit 10)`,
+		`[[VARCHAR("root") INT64(0)] [VARCHAR("alice") INT64(0)] [VARCHAR("bob") INT64(0)] [VARCHAR("carol") INT64(0)] [VARCHAR("dave") INT64(0)] [VARCHAR("root") INT64(1)] [VARCHAR("alice") INT64(1)] [VARCHAR("bob") INT64(1)] [VARCHAR("carol") INT64(1)]]`)
+
+	// A distinct union over a recursive CTE whose seed carries an extra constant
+	// column: the padding slot that Union.GetColumns appends must not become a
+	// DISTINCT comparison, or the checks reference a column the trim removes.
+	mcmp.AssertMatches(`with recursive cte as (select id, 0 as extra from u1 where manager_id is null union all select id, 0 from cte where id > 100) select id from cte union select id from cte`,
+		`[[INT64(1)]]`)
 }

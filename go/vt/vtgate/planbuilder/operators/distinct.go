@@ -55,6 +55,16 @@ func newDistinct(src Operator, qp *QueryProjection, required bool) *Distinct {
 
 func (d *Distinct) planOffsets(ctx *plancontext.PlanningContext) Operator {
 	columns := d.GetColumns(ctx)
+	// A UNION reports more columns than its own select list when one of its
+	// inputs is wider: Union.GetColumns pads the output up to the widest input,
+	// and the trim in transformUnionPlan drops those padding slots again. They
+	// must not take part in the comparison, or the checks reference columns that
+	// no longer exist (VT13001, or a short result row when truncating).
+	if u, ok := d.Source.(*Union); ok {
+		if arity := u.OutputColumnCount(); arity < len(columns) {
+			columns = columns[:arity]
+		}
+	}
 	for idx, col := range columns {
 		e := col.Expr
 		var wsCol *int
