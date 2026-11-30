@@ -458,3 +458,46 @@ func TestChangeCaseWrappedEnumSet(t *testing.T) {
 		})
 	}
 }
+
+// TestChangeCaseConvertUsingBinary checks that LOWER and UPPER keep a binary
+// string that CONVERT ... USING binary returns binary and unchanged, in both
+// paths: the compiler types it as text in the binary collation, as it does an
+// expression that returns an ENUM or SET value, which only that one is not.
+func TestChangeCaseConvertUsingBinary(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+
+	for _, expression := range []string{
+		`LOWER(CONVERT(column0 USING binary))`,
+		`UPPER(CONVERT(column0 USING binary))`,
+	} {
+		t.Run(expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(expression)
+			require.NoError(t, err)
+			typ := NewTypeEx(sqltypes.VarChar, collations.CollationUtf8mb4ID, false, 0, 0, nil)
+			cfg := &Config{
+				ResolveColumn:     func(*sqlparser.ColName) (int, error) { return 0, nil },
+				ResolveType:       func(sqlparser.Expr) (Type, bool) { return typ, true },
+				Collation:         collations.CollationUtf8mb4ID,
+				Environment:       venv,
+				NoConstantFolding: true,
+			}
+			compiled, err := Translate(expr, cfg)
+			require.NoError(t, err)
+			cfg.NoCompilation = true
+			interpreted, err := Translate(expr, cfg)
+			require.NoError(t, err)
+
+			env := EmptyExpressionEnv(venv)
+			env.Row = []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.VarChar, []byte("Ab"))}
+
+			ast, err := env.EvaluateAST(interpreted)
+			require.NoError(t, err)
+			vm, err := env.Evaluate(compiled)
+			require.NoError(t, err)
+			require.Equal(t, "Ab", string(ast.v.ToRawBytes()), "bad value from eval engine")
+			require.Equal(t, "Ab", string(vm.v.ToRawBytes()), "bad value from compiler")
+			require.Equal(t, sqltypes.VarBinary, ast.v.(*evalBytes).SQLType(), "bad type from eval engine")
+			require.Equal(t, sqltypes.VarBinary, vm.v.(*evalBytes).SQLType(), "bad type from compiler")
+		})
+	}
+}

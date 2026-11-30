@@ -762,11 +762,14 @@ func (call *builtinChangeCase) compile(c *compiler) (ctype, error) {
 		// flag of its argument although the result is no longer binary: only a
 		// binary value takes this arm, any other converts as its type does.
 		res.Col = collationBinary
-	case sqltypes.IsText(str.Type) && str.Col.Collation == collations.CollationBinaryID && str.Flag&flagExplicitCollation == 0:
-		// A text type in the binary collation is what an expression that returns an
-		// ENUM or SET value, such as COALESCE, is typed as when the column has no
-		// collation: the value becomes text in the label collation, and the type
-		// says so. An explicit COLLATE binary is a binary string, not that.
+	case sqltypes.IsText(str.Type) && str.Col.Collation == collations.CollationBinaryID &&
+		str.Col.Repertoire == collations.RepertoireUnicode && str.Flag&flagExplicitCollation == 0:
+		// A text type in the binary collation, with a Unicode repertoire, is what an
+		// expression that returns an ENUM or SET value, such as COALESCE, is typed as
+		// when the column has no collation: the value becomes text in the label
+		// collation, and the type says so. The binary strings that other expressions
+		// declare this way, such as CONVERT ... USING binary (ASCII repertoire) or
+		// COLLATE binary (explicit), stay binary.
 		res.Col = label
 		col = &res.Col
 		utf8Fallback = hasUnicaseFallback(label.Collation)
