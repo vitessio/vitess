@@ -44,7 +44,7 @@ var (
 			"This helps ensure that `mysqld` is automatically restarted after failures.",
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 			if err := servenv.CobraPreRunE(cmd, args); err != nil {
-				return nil
+				return err
 			}
 
 			if vtcmd.IsRunningAsRoot() {
