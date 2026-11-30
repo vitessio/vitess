@@ -15,6 +15,9 @@ jobs:
       pull-requests: write
     name: Update Golang Dependencies
     runs-on: ubuntu-24.04
+    environment:
+      name: github-app
+      deployment: false
     timeout-minutes: 15
     steps:
       - name: Harden the runner (Audit all outbound calls)
