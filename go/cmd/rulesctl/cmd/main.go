@@ -28,7 +28,7 @@ func Main() *cobra.Command {
 	rootCmd := &cobra.Command{
 		Use:  "rulesctl",
 		Args: cobra.NoArgs,
-		PreRunE: func(cmd *cobra.Command, args []string) error {
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 			if err := log.Init(); err != nil {
 				return err
 			}
