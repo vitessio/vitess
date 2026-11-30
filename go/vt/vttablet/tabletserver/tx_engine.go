@@ -19,6 +19,8 @@ package tabletserver
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -167,7 +169,7 @@ func (te *TxEngine) transition(state txEngineState) {
 		return
 	}
 
-	log.Info(fmt.Sprintf("TxEngine transition: %v", state))
+	log.Info("TxEngine transition", slog.String("state", state.String()))
 
 	// When we are transitioning from read write state, we should close all transactions.
 	if te.state == AcceptingReadAndWrite {
@@ -216,7 +218,7 @@ func (te *TxEngine) redoPreparedTransactionsLocked() {
 
 	if err := te.twoPC.Open(te.env.Config().DB); err != nil {
 		te.env.Stats().InternalErrors.Add("TwopcOpen", 1)
-		log.Error(fmt.Sprintf("Could not open TwoPC engine: %v", err))
+		log.Error("Could not open TwoPC engine", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		return
 	}
 
@@ -231,7 +233,7 @@ func (te *TxEngine) redoPreparedTransactionsLocked() {
 
 	if err := te.prepareFromRedo(); err != nil {
 		te.env.Stats().InternalErrors.Add("TwopcResurrection", 1)
-		log.Error(fmt.Sprintf("Could not prepare transactions: %v", err))
+		log.Error("Could not prepare transactions", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 	}
 }
 
@@ -470,7 +472,7 @@ func (te *TxEngine) prepareFromRedo() error {
 	}
 
 	te.txPool.AdjustLastID(maxID)
-	log.Info(fmt.Sprintf("TwoPC: Prepared %d transactions, and registered %d failures.", preparedCounter, failedCounter))
+	log.Info("TwoPC: Prepared transactions, and registered failures.", slog.Int("prepared_count", preparedCounter), slog.Int("failed_count", failedCounter))
 	return vterrors.Aggregate(allErrs)
 }
 
@@ -521,7 +523,7 @@ func (te *TxEngine) prepareTx(ctx context.Context, preparedTx *tx.PreparedTx) (f
 func (te *TxEngine) checkErrorAndMarkFailed(ctx context.Context, dtid string, receivedErr error, metricName string) (fail bool) {
 	state := RedoStateFailed
 	if isRetryableError(receivedErr) {
-		log.Info("retryable error for dtid: " + dtid)
+		log.Info("retryable error for dtid", slog.String("dtid", dtid))
 		state = RedoStatePrepared
 	} else {
 		fail = true
@@ -534,18 +536,18 @@ func (te *TxEngine) checkErrorAndMarkFailed(ctx context.Context, dtid string, re
 	// Non-retryable Error: Along with message, update the state as RedoStateFailed.
 	conn, _, _, err := te.txPool.Begin(ctx, &querypb.ExecuteOptions{}, false, 0, nil)
 	if err != nil {
-		log.Error(fmt.Sprintf("markFailed: Begin failed for dtid %s: %v", dtid, err))
+		log.Error("markFailed: Begin failed", slog.String("dtid", dtid), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		return
 	}
 	defer te.txPool.RollbackAndRelease(ctx, conn)
 
 	if err = te.twoPC.UpdateRedo(ctx, conn, dtid, state, receivedErr.Error()); err != nil {
-		log.Error(fmt.Sprintf("markFailed: UpdateRedo failed for dtid %s: %v", dtid, err))
+		log.Error("markFailed: UpdateRedo failed", slog.String("dtid", dtid), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		return
 	}
 
 	if _, err = te.txPool.Commit(ctx, conn); err != nil {
-		log.Error(fmt.Sprintf("markFailed: Commit failed for dtid %s: %v", dtid, err))
+		log.Error("markFailed: Commit failed", slog.String("dtid", dtid), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 	}
 	return
 }
@@ -600,7 +602,7 @@ func (te *TxEngine) startTransactionWatcher() {
 		count, err := te.twoPC.CountUnresolvedRedo(ctx, time.Now().Add(-te.abandonAge))
 		if err != nil {
 			te.env.Stats().InternalErrors.Add("RedoWatcherFail", 1)
-			log.Error(fmt.Sprintf("Error reading prepared transactions: %v", err))
+			log.Error("Error reading prepared transactions", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		}
 		te.env.Stats().Unresolved.Set("ResourceManager", count)
 
@@ -608,7 +610,7 @@ func (te *TxEngine) startTransactionWatcher() {
 		count, err = te.twoPC.CountUnresolvedTransaction(ctx, time.Now().Add(-te.abandonAge))
 		if err != nil {
 			te.env.Stats().InternalErrors.Add("TransactionWatcherFail", 1)
-			log.Error(fmt.Sprintf("Error reading unresolved transactions: %v", err))
+			log.Error("Error reading unresolved transactions", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 			return
 		}
 		te.env.Stats().Unresolved.Set("MetadataManager", count)
@@ -621,6 +623,27 @@ func (te *TxEngine) startTransactionWatcher() {
 // stopTransactionWatcher stops the watchdog goroutine.
 func (te *TxEngine) stopTransactionWatcher() {
 	te.ticks.Stop()
+}
+
+// rewriteDoubleSlashComments returns queries with each "//" comment rewritten
+// to "#/", for queries that are executed as written, so that MySQL skips the
+// comments that Vitess skips. It copies queries only if one of them changes.
+func rewriteDoubleSlashComments(parser *sqlparser.Parser, queries []string) []string {
+	var rewritten []string
+	for i, query := range queries {
+		query, changed := parser.RewriteDoubleSlashComments(query)
+		if !changed {
+			continue
+		}
+		if rewritten == nil {
+			rewritten = slices.Clone(queries)
+		}
+		rewritten[i] = query
+	}
+	if rewritten == nil {
+		return queries
+	}
+	return rewritten
 }
 
 // validateSettings validates the pre-queries of a reservation, which are
@@ -644,6 +667,7 @@ func (te *TxEngine) ReserveBegin(ctx context.Context, options *querypb.ExecuteOp
 	// The pre-queries are executed directly on the reserved connection, without the
 	// settings pool's BuildSettingQuery pass, so the settings validation must run here —
 	// before any connection is acquired or state is changed.
+	preQueries = rewriteDoubleSlashComments(te.env.Environment().Parser(), preQueries)
 	if err := te.validateSettings(preQueries); err != nil {
 		return 0, "", err
 	}
@@ -674,6 +698,7 @@ func (te *TxEngine) Reserve(ctx context.Context, options *querypb.ExecuteOptions
 	span, ctx := trace.NewSpan(ctx, "TxEngine.Reserve")
 	defer span.Finish()
 	// see ReserveBegin: validate before any connection is acquired or tainted
+	preQueries = rewriteDoubleSlashComments(te.env.Environment().Parser(), preQueries)
 	if err := te.validateSettings(preQueries); err != nil {
 		return 0, err
 	}

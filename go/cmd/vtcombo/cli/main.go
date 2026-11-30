@@ -24,6 +24,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
@@ -116,7 +117,7 @@ func init() {
 	Main.Flags().StringVar(&vschemaPersistenceDir, "vschema-persistence-dir", vschemaPersistenceDir, "If set, per-keyspace vschema will be persisted in this directory "+
 		"and reloaded into the in-memory topology server across restarts. Bookkeeping is performed using a simple watcher goroutine. "+
 		"This is useful when running vtcombo as an application development container (e.g. vttestserver) where you want to keep the same "+
-		"vschema even if developer's machine reboots. This works in tandem with vttestserver's --persistent_mode flag. Needless to say, "+
+		"vschema even if developer's machine reboots. This works in tandem with vttestserver's --persistent-mode flag. Needless to say, "+
 		"this is neither a perfect nor a production solution for vschema persistence. Consider using the --external-topo-server flag if "+
 		"you require a more complete solution. This flag is ignored if --external-topo-server is set.")
 
@@ -183,7 +184,7 @@ func run(cmd *cobra.Command, args []string) (err error) {
 		TruncateErrLen:     servenv.TruncateErrLen,
 	})
 	if err != nil {
-		log.Error(fmt.Sprintf("unable to initialize env: %v", err))
+		log.Error("unable to initialize env", slog.Any("error", err))
 		os.Exit(1)
 	}
 
@@ -232,7 +233,7 @@ func run(cmd *cobra.Command, args []string) (err error) {
 	} else {
 		dbconfigs.GlobalDBConfigs.InitWithSocket("", env.CollationEnv())
 		mysqld.Mysqld = mysqlctl.NewMysqld(&dbconfigs.GlobalDBConfigs)
-		servenv.OnClose(mysqld.Close)
+		servenv.OnClose(mysqld.Mysqld.Close)
 	}
 
 	// Tablet configuration and init.
@@ -354,6 +355,10 @@ func run(cmd *cobra.Command, args []string) (err error) {
 type vtcomboMysqld struct {
 	*mysqlctl.Mysqld
 }
+
+// Close implements the MysqlDaemon interface. All tablets share this daemon,
+// so stopping one tablet must not close it; vtcombo closes it at shutdown.
+func (mysqld *vtcomboMysqld) Close() {}
 
 // SetReplicationSource implements the MysqlDaemon interface
 func (mysqld *vtcomboMysqld) SetReplicationSource(ctx context.Context, host string, port int32, heartbeatInterval float64, stopReplicationBefore bool, startReplicationAfter bool) error {

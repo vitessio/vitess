@@ -39110,6 +39110,9 @@ export namespace tabletmanagerdata {
         /** BackupRequest init_sql. */
         init_sql?: (tabletmanagerdata.BackupRequest.InitSQL.$Properties|null);
 
+        /** BackupRequest include_binlogs. */
+        include_binlogs: boolean;
+
         /**
          * Creates a new BackupRequest instance using the specified properties.
          * @param [properties] Properties to set
@@ -39214,6 +39217,9 @@ export namespace tabletmanagerdata {
 
             /** BackupRequest init_sql */
             init_sql?: (tabletmanagerdata.BackupRequest.InitSQL.$Properties|null);
+
+            /** BackupRequest include_binlogs */
+            include_binlogs?: (boolean|null);
 
             /** Unknown fields preserved while decoding when enabled */
             $unknowns?: Uint8Array[];
@@ -43508,6 +43514,9 @@ export namespace tabletmanagerdata {
         /** CheckThrottlerRequest ok_if_not_exists. */
         ok_if_not_exists: boolean;
 
+        /** CheckThrottlerRequest throttler_type. */
+        throttler_type: tabletmanagerdata.ThrottlerType;
+
         /**
          * Creates a new CheckThrottlerRequest instance using the specified properties.
          * @param [properties] Properties to set
@@ -43604,6 +43613,9 @@ export namespace tabletmanagerdata {
             /** CheckThrottlerRequest ok_if_not_exists */
             ok_if_not_exists?: (boolean|null);
 
+            /** CheckThrottlerRequest throttler_type */
+            throttler_type?: (tabletmanagerdata.ThrottlerType|null);
+
             /** Unknown fields preserved while decoding when enabled */
             $unknowns?: Uint8Array[];
         }
@@ -43632,6 +43644,16 @@ export namespace tabletmanagerdata {
 
         /** INTERNAL_ERROR value */
         INTERNAL_ERROR = 5
+    }
+
+    /** ThrottlerType enum. */
+    enum ThrottlerType {
+
+        /** DEFAULT_LAG_THROTTLER value */
+        DEFAULT_LAG_THROTTLER = 0,
+
+        /** DEDICATED_QUERY_THROTTLER value */
+        DEDICATED_QUERY_THROTTLER = 1
     }
 
     /**
@@ -43679,6 +43701,9 @@ export namespace tabletmanagerdata {
 
         /** CheckThrottlerResponse response_code. */
         response_code: tabletmanagerdata.CheckThrottlerResponseCode;
+
+        /** CheckThrottlerResponse throttler_type. */
+        throttler_type: tabletmanagerdata.ThrottlerType;
 
         /**
          * Creates a new CheckThrottlerResponse instance using the specified properties.
@@ -43790,6 +43815,9 @@ export namespace tabletmanagerdata {
 
             /** CheckThrottlerResponse response_code */
             response_code?: (tabletmanagerdata.CheckThrottlerResponseCode|null);
+
+            /** CheckThrottlerResponse throttler_type */
+            throttler_type?: (tabletmanagerdata.ThrottlerType|null);
 
             /** Unknown fields preserved while decoding when enabled */
             $unknowns?: Uint8Array[];
@@ -43971,6 +43999,9 @@ export namespace tabletmanagerdata {
         /** Unknown fields preserved while decoding when enabled */
         $unknowns?: Uint8Array[];
 
+        /** GetThrottlerStatusRequest throttler_type. */
+        throttler_type: tabletmanagerdata.ThrottlerType;
+
         /**
          * Creates a new GetThrottlerStatusRequest instance using the specified properties.
          * @param [properties] Properties to set
@@ -44055,6 +44086,9 @@ export namespace tabletmanagerdata {
         /** Properties of a GetThrottlerStatusRequest. */
         interface $Properties {
 
+            /** GetThrottlerStatusRequest throttler_type */
+            throttler_type?: (tabletmanagerdata.ThrottlerType|null);
+
             /** Unknown fields preserved while decoding when enabled */
             $unknowns?: Uint8Array[];
         }
@@ -44135,6 +44169,9 @@ export namespace tabletmanagerdata {
 
         /** GetThrottlerStatusResponse recent_apps. */
         recent_apps: { [k: string]: tabletmanagerdata.GetThrottlerStatusResponse.RecentApp.$Properties };
+
+        /** GetThrottlerStatusResponse throttler_type. */
+        throttler_type: tabletmanagerdata.ThrottlerType;
 
         /**
          * Creates a new GetThrottlerStatusResponse instance using the specified properties.
@@ -44273,6 +44310,9 @@ export namespace tabletmanagerdata {
 
             /** GetThrottlerStatusResponse recent_apps */
             recent_apps?: ({ [k: string]: tabletmanagerdata.GetThrottlerStatusResponse.RecentApp.$Properties }|null);
+
+            /** GetThrottlerStatusResponse throttler_type */
+            throttler_type?: (tabletmanagerdata.ThrottlerType|null);
 
             /** Unknown fields preserved while decoding when enabled */
             $unknowns?: Uint8Array[];
@@ -47327,6 +47367,9 @@ export namespace binlogdata {
         /** RowChange before_data_columns. */
         before_data_columns?: (binlogdata.RowChange.Bitmap.$Properties|null);
 
+        /** RowChange after_data_columns. */
+        after_data_columns?: (binlogdata.RowChange.Bitmap.$Properties|null);
+
         /**
          * Creates a new RowChange instance using the specified properties.
          * @param [properties] Properties to set
@@ -47425,6 +47468,9 @@ export namespace binlogdata {
 
             /** RowChange before_data_columns */
             before_data_columns?: (binlogdata.RowChange.Bitmap.$Properties|null);
+
+            /** RowChange after_data_columns */
+            after_data_columns?: (binlogdata.RowChange.Bitmap.$Properties|null);
 
             /** Unknown fields preserved while decoding when enabled */
             $unknowns?: Uint8Array[];
@@ -67938,6 +67984,9 @@ export namespace vtctldata {
         /** BackupRequest init_sql. */
         init_sql?: (tabletmanagerdata.BackupRequest.InitSQL.$Properties|null);
 
+        /** BackupRequest include_binlogs. */
+        include_binlogs: boolean;
+
         /**
          * Creates a new BackupRequest instance using the specified properties.
          * @param [properties] Properties to set
@@ -68045,6 +68094,9 @@ export namespace vtctldata {
 
             /** BackupRequest init_sql */
             init_sql?: (tabletmanagerdata.BackupRequest.InitSQL.$Properties|null);
+
+            /** BackupRequest include_binlogs */
+            include_binlogs?: (boolean|null);
 
             /** Unknown fields preserved while decoding when enabled */
             $unknowns?: Uint8Array[];
@@ -68232,6 +68284,12 @@ export namespace vtctldata {
         /** BackupShardRequest init_sql. */
         init_sql?: (tabletmanagerdata.BackupRequest.InitSQL.$Properties|null);
 
+        /** BackupShardRequest include_binlogs. */
+        include_binlogs: boolean;
+
+        /** BackupShardRequest tablet_types. */
+        tablet_types: topodata.TabletType[];
+
         /**
          * Creates a new BackupShardRequest instance using the specified properties.
          * @param [properties] Properties to set
@@ -68339,6 +68397,12 @@ export namespace vtctldata {
 
             /** BackupShardRequest init_sql */
             init_sql?: (tabletmanagerdata.BackupRequest.InitSQL.$Properties|null);
+
+            /** BackupShardRequest include_binlogs */
+            include_binlogs?: (boolean|null);
+
+            /** BackupShardRequest tablet_types */
+            tablet_types?: (topodata.TabletType[]|null);
 
             /** Unknown fields preserved while decoding when enabled */
             $unknowns?: Uint8Array[];
@@ -69138,6 +69202,9 @@ export namespace vtctldata {
         /** CheckThrottlerRequest ok_if_not_exists. */
         ok_if_not_exists: boolean;
 
+        /** CheckThrottlerRequest throttler_type. */
+        throttler_type: tabletmanagerdata.ThrottlerType;
+
         /**
          * Creates a new CheckThrottlerRequest instance using the specified properties.
          * @param [properties] Properties to set
@@ -69236,6 +69303,9 @@ export namespace vtctldata {
 
             /** CheckThrottlerRequest ok_if_not_exists */
             ok_if_not_exists?: (boolean|null);
+
+            /** CheckThrottlerRequest throttler_type */
+            throttler_type?: (tabletmanagerdata.ThrottlerType|null);
 
             /** Unknown fields preserved while decoding when enabled */
             $unknowns?: Uint8Array[];
@@ -79341,6 +79411,9 @@ export namespace vtctldata {
         /** GetThrottlerStatusRequest tablet_alias. */
         tablet_alias?: (topodata.TabletAlias.$Properties|null);
 
+        /** GetThrottlerStatusRequest throttler_type. */
+        throttler_type: tabletmanagerdata.ThrottlerType;
+
         /**
          * Creates a new GetThrottlerStatusRequest instance using the specified properties.
          * @param [properties] Properties to set
@@ -79427,6 +79500,9 @@ export namespace vtctldata {
 
             /** GetThrottlerStatusRequest tablet_alias */
             tablet_alias?: (topodata.TabletAlias.$Properties|null);
+
+            /** GetThrottlerStatusRequest throttler_type */
+            throttler_type?: (tabletmanagerdata.ThrottlerType|null);
 
             /** Unknown fields preserved while decoding when enabled */
             $unknowns?: Uint8Array[];
@@ -97317,6 +97393,417 @@ export namespace vtctldata {
     }
 
     /**
+     * Properties of a VDiffUpdateRequest.
+     * @deprecated Use vtctldata.VDiffUpdateRequest.$Properties instead.
+     */
+    interface IVDiffUpdateRequest extends vtctldata.VDiffUpdateRequest.$Properties {
+    }
+
+    /** Represents a VDiffUpdateRequest. */
+    class VDiffUpdateRequest {
+
+        /**
+         * Constructs a new VDiffUpdateRequest.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: vtctldata.VDiffUpdateRequest.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /** VDiffUpdateRequest workflow. */
+        workflow: string;
+
+        /** VDiffUpdateRequest target_keyspace. */
+        target_keyspace: string;
+
+        /** VDiffUpdateRequest uuid. */
+        uuid: string;
+
+        /** VDiffUpdateRequest target_shards. */
+        target_shards: string[];
+
+        /** VDiffUpdateRequest tablet_types. */
+        tablet_types: topodata.TabletType[];
+
+        /** VDiffUpdateRequest tablet_selection_preference. */
+        tablet_selection_preference?: (tabletmanagerdata.TabletSelectionPreference|null);
+
+        /** VDiffUpdateRequest source_cells. */
+        source_cells: string[];
+
+        /** VDiffUpdateRequest target_cells. */
+        target_cells: string[];
+
+        /** VDiffUpdateRequest clear_source_cells. */
+        clear_source_cells: boolean;
+
+        /** VDiffUpdateRequest clear_target_cells. */
+        clear_target_cells: boolean;
+
+        /**
+         * Creates a new VDiffUpdateRequest instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns VDiffUpdateRequest instance
+         */
+        static create(properties: vtctldata.VDiffUpdateRequest.$Shape): vtctldata.VDiffUpdateRequest & vtctldata.VDiffUpdateRequest.$Shape;
+        static create(properties?: vtctldata.VDiffUpdateRequest.$Properties): vtctldata.VDiffUpdateRequest;
+
+        /**
+         * Encodes the specified VDiffUpdateRequest message. Does not implicitly {@link vtctldata.VDiffUpdateRequest.verify|verify} messages.
+         * @param message VDiffUpdateRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: vtctldata.VDiffUpdateRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified VDiffUpdateRequest message, length delimited. Does not implicitly {@link vtctldata.VDiffUpdateRequest.verify|verify} messages.
+         * @param message VDiffUpdateRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: vtctldata.VDiffUpdateRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a VDiffUpdateRequest message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {vtctldata.VDiffUpdateRequest & vtctldata.VDiffUpdateRequest.$Shape} VDiffUpdateRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): vtctldata.VDiffUpdateRequest & vtctldata.VDiffUpdateRequest.$Shape;
+
+        /**
+         * Decodes a VDiffUpdateRequest message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {vtctldata.VDiffUpdateRequest & vtctldata.VDiffUpdateRequest.$Shape} VDiffUpdateRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): vtctldata.VDiffUpdateRequest & vtctldata.VDiffUpdateRequest.$Shape;
+
+        /**
+         * Verifies a VDiffUpdateRequest message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a VDiffUpdateRequest message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns VDiffUpdateRequest
+         */
+        static fromObject(object: { [k: string]: any }): vtctldata.VDiffUpdateRequest;
+
+        /**
+         * Creates a plain object from a VDiffUpdateRequest message. Also converts values to other types if specified.
+         * @param message VDiffUpdateRequest
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: vtctldata.VDiffUpdateRequest, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this VDiffUpdateRequest to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for VDiffUpdateRequest
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace VDiffUpdateRequest {
+
+        /** Properties of a VDiffUpdateRequest. */
+        interface $Properties {
+
+            /** VDiffUpdateRequest workflow */
+            workflow?: (string|null);
+
+            /** VDiffUpdateRequest target_keyspace */
+            target_keyspace?: (string|null);
+
+            /** VDiffUpdateRequest uuid */
+            uuid?: (string|null);
+
+            /** VDiffUpdateRequest target_shards */
+            target_shards?: (string[]|null);
+
+            /** VDiffUpdateRequest tablet_types */
+            tablet_types?: (topodata.TabletType[]|null);
+
+            /** VDiffUpdateRequest tablet_selection_preference */
+            tablet_selection_preference?: (tabletmanagerdata.TabletSelectionPreference|null);
+
+            /** VDiffUpdateRequest source_cells */
+            source_cells?: (string[]|null);
+
+            /** VDiffUpdateRequest target_cells */
+            target_cells?: (string[]|null);
+
+            /** VDiffUpdateRequest clear_source_cells */
+            clear_source_cells?: (boolean|null);
+
+            /** VDiffUpdateRequest clear_target_cells */
+            clear_target_cells?: (boolean|null);
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a VDiffUpdateRequest. */
+        type $Shape = vtctldata.VDiffUpdateRequest.$Properties;
+    }
+
+    /**
+     * Properties of a VDiffUpdateResponse.
+     * @deprecated Use vtctldata.VDiffUpdateResponse.$Properties instead.
+     */
+    interface IVDiffUpdateResponse extends vtctldata.VDiffUpdateResponse.$Properties {
+    }
+
+    /** Represents a VDiffUpdateResponse. */
+    class VDiffUpdateResponse {
+
+        /**
+         * Constructs a new VDiffUpdateResponse.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: vtctldata.VDiffUpdateResponse.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /** VDiffUpdateResponse results. */
+        results: vtctldata.VDiffUpdateResponse.ShardResult.$Properties[];
+
+        /**
+         * Creates a new VDiffUpdateResponse instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns VDiffUpdateResponse instance
+         */
+        static create(properties: vtctldata.VDiffUpdateResponse.$Shape): vtctldata.VDiffUpdateResponse & vtctldata.VDiffUpdateResponse.$Shape;
+        static create(properties?: vtctldata.VDiffUpdateResponse.$Properties): vtctldata.VDiffUpdateResponse;
+
+        /**
+         * Encodes the specified VDiffUpdateResponse message. Does not implicitly {@link vtctldata.VDiffUpdateResponse.verify|verify} messages.
+         * @param message VDiffUpdateResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: vtctldata.VDiffUpdateResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified VDiffUpdateResponse message, length delimited. Does not implicitly {@link vtctldata.VDiffUpdateResponse.verify|verify} messages.
+         * @param message VDiffUpdateResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: vtctldata.VDiffUpdateResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a VDiffUpdateResponse message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {vtctldata.VDiffUpdateResponse & vtctldata.VDiffUpdateResponse.$Shape} VDiffUpdateResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): vtctldata.VDiffUpdateResponse & vtctldata.VDiffUpdateResponse.$Shape;
+
+        /**
+         * Decodes a VDiffUpdateResponse message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {vtctldata.VDiffUpdateResponse & vtctldata.VDiffUpdateResponse.$Shape} VDiffUpdateResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): vtctldata.VDiffUpdateResponse & vtctldata.VDiffUpdateResponse.$Shape;
+
+        /**
+         * Verifies a VDiffUpdateResponse message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a VDiffUpdateResponse message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns VDiffUpdateResponse
+         */
+        static fromObject(object: { [k: string]: any }): vtctldata.VDiffUpdateResponse;
+
+        /**
+         * Creates a plain object from a VDiffUpdateResponse message. Also converts values to other types if specified.
+         * @param message VDiffUpdateResponse
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: vtctldata.VDiffUpdateResponse, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this VDiffUpdateResponse to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for VDiffUpdateResponse
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace VDiffUpdateResponse {
+
+        /** Properties of a VDiffUpdateResponse. */
+        interface $Properties {
+
+            /** VDiffUpdateResponse results */
+            results?: (vtctldata.VDiffUpdateResponse.ShardResult.$Properties[]|null);
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a VDiffUpdateResponse. */
+        type $Shape = vtctldata.VDiffUpdateResponse.$Properties;
+
+        /**
+         * Properties of a ShardResult.
+         * @deprecated Use vtctldata.VDiffUpdateResponse.ShardResult.$Properties instead.
+         */
+        interface IShardResult extends vtctldata.VDiffUpdateResponse.ShardResult.$Properties {
+        }
+
+        /** Represents a ShardResult. */
+        class ShardResult {
+
+            /**
+             * Constructs a new ShardResult.
+             * @param [properties] Properties to set
+             */
+            constructor(properties?: vtctldata.VDiffUpdateResponse.ShardResult.$Properties);
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+
+            /** ShardResult shard. */
+            shard: string;
+
+            /** ShardResult state. */
+            state: string;
+
+            /**
+             * Creates a new ShardResult instance using the specified properties.
+             * @param [properties] Properties to set
+             * @returns ShardResult instance
+             */
+            static create(properties: vtctldata.VDiffUpdateResponse.ShardResult.$Shape): vtctldata.VDiffUpdateResponse.ShardResult & vtctldata.VDiffUpdateResponse.ShardResult.$Shape;
+            static create(properties?: vtctldata.VDiffUpdateResponse.ShardResult.$Properties): vtctldata.VDiffUpdateResponse.ShardResult;
+
+            /**
+             * Encodes the specified ShardResult message. Does not implicitly {@link vtctldata.VDiffUpdateResponse.ShardResult.verify|verify} messages.
+             * @param message ShardResult message or plain object to encode
+             * @param [writer] Writer to encode to
+             * @returns Writer
+             */
+            static encode(message: vtctldata.VDiffUpdateResponse.ShardResult.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+            /**
+             * Encodes the specified ShardResult message, length delimited. Does not implicitly {@link vtctldata.VDiffUpdateResponse.ShardResult.verify|verify} messages.
+             * @param message ShardResult message or plain object to encode
+             * @param [writer] Writer to encode to
+             * @returns Writer
+             */
+            static encodeDelimited(message: vtctldata.VDiffUpdateResponse.ShardResult.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+            /**
+             * Decodes a ShardResult message from the specified reader or buffer.
+             * @param reader Reader or buffer to decode from
+             * @param [length] Message length if known beforehand
+             * @returns {vtctldata.VDiffUpdateResponse.ShardResult & vtctldata.VDiffUpdateResponse.ShardResult.$Shape} ShardResult
+             * @throws {Error} If the payload is not a reader or valid buffer
+             * @throws {$protobuf.util.ProtocolError} If required fields are missing
+             */
+            static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): vtctldata.VDiffUpdateResponse.ShardResult & vtctldata.VDiffUpdateResponse.ShardResult.$Shape;
+
+            /**
+             * Decodes a ShardResult message from the specified reader or buffer, length delimited.
+             * @param reader Reader or buffer to decode from
+             * @returns {vtctldata.VDiffUpdateResponse.ShardResult & vtctldata.VDiffUpdateResponse.ShardResult.$Shape} ShardResult
+             * @throws {Error} If the payload is not a reader or valid buffer
+             * @throws {$protobuf.util.ProtocolError} If required fields are missing
+             */
+            static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): vtctldata.VDiffUpdateResponse.ShardResult & vtctldata.VDiffUpdateResponse.ShardResult.$Shape;
+
+            /**
+             * Verifies a ShardResult message.
+             * @param message Plain object to verify
+             * @returns `null` if valid, otherwise the reason why it is not
+             */
+            static verify(message: { [k: string]: any }): (string|null);
+
+            /**
+             * Creates a ShardResult message from a plain object. Also converts values to their respective internal types.
+             * @param object Plain object
+             * @returns ShardResult
+             */
+            static fromObject(object: { [k: string]: any }): vtctldata.VDiffUpdateResponse.ShardResult;
+
+            /**
+             * Creates a plain object from a ShardResult message. Also converts values to other types if specified.
+             * @param message ShardResult
+             * @param [options] Conversion options
+             * @returns Plain object
+             */
+            static toObject(message: vtctldata.VDiffUpdateResponse.ShardResult, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+            /**
+             * Converts this ShardResult to JSON.
+             * @returns JSON object
+             */
+            toJSON(): { [k: string]: any };
+
+            /**
+             * Gets the type url for ShardResult
+             * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+             * @returns The type url
+             */
+            static getTypeUrl(prefix?: string): string;
+        }
+
+        namespace ShardResult {
+
+            /** Properties of a ShardResult. */
+            interface $Properties {
+
+                /** ShardResult shard */
+                shard?: (string|null);
+
+                /** ShardResult state */
+                state?: (string|null);
+
+                /** Unknown fields preserved while decoding when enabled */
+                $unknowns?: Uint8Array[];
+            }
+
+            /** Shape of a ShardResult. */
+            type $Shape = vtctldata.VDiffUpdateResponse.ShardResult.$Properties;
+        }
+    }
+
+    /**
      * Properties of a WorkflowDeleteRequest.
      * @deprecated Use vtctldata.WorkflowDeleteRequest.$Properties instead.
      */
@@ -99829,5 +100316,239 @@ export namespace vtctldata {
 
         /** Shape of a SetVtorcEmergencyReparentResponse. */
         type $Shape = vtctldata.SetVtorcEmergencyReparentResponse.$Properties;
+    }
+
+    /**
+     * Properties of an UpdateQueryThrottlerConfigRequest.
+     * @deprecated Use vtctldata.UpdateQueryThrottlerConfigRequest.$Properties instead.
+     */
+    interface IUpdateQueryThrottlerConfigRequest extends vtctldata.UpdateQueryThrottlerConfigRequest.$Properties {
+    }
+
+    /** Represents an UpdateQueryThrottlerConfigRequest. */
+    class UpdateQueryThrottlerConfigRequest {
+
+        /**
+         * Constructs a new UpdateQueryThrottlerConfigRequest.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: vtctldata.UpdateQueryThrottlerConfigRequest.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /** UpdateQueryThrottlerConfigRequest keyspace. */
+        keyspace: string;
+
+        /** UpdateQueryThrottlerConfigRequest query_throttler_config. */
+        query_throttler_config?: (querythrottler.Config.$Properties|null);
+
+        /**
+         * Creates a new UpdateQueryThrottlerConfigRequest instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns UpdateQueryThrottlerConfigRequest instance
+         */
+        static create(properties: vtctldata.UpdateQueryThrottlerConfigRequest.$Shape): vtctldata.UpdateQueryThrottlerConfigRequest & vtctldata.UpdateQueryThrottlerConfigRequest.$Shape;
+        static create(properties?: vtctldata.UpdateQueryThrottlerConfigRequest.$Properties): vtctldata.UpdateQueryThrottlerConfigRequest;
+
+        /**
+         * Encodes the specified UpdateQueryThrottlerConfigRequest message. Does not implicitly {@link vtctldata.UpdateQueryThrottlerConfigRequest.verify|verify} messages.
+         * @param message UpdateQueryThrottlerConfigRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: vtctldata.UpdateQueryThrottlerConfigRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified UpdateQueryThrottlerConfigRequest message, length delimited. Does not implicitly {@link vtctldata.UpdateQueryThrottlerConfigRequest.verify|verify} messages.
+         * @param message UpdateQueryThrottlerConfigRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: vtctldata.UpdateQueryThrottlerConfigRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes an UpdateQueryThrottlerConfigRequest message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {vtctldata.UpdateQueryThrottlerConfigRequest & vtctldata.UpdateQueryThrottlerConfigRequest.$Shape} UpdateQueryThrottlerConfigRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): vtctldata.UpdateQueryThrottlerConfigRequest & vtctldata.UpdateQueryThrottlerConfigRequest.$Shape;
+
+        /**
+         * Decodes an UpdateQueryThrottlerConfigRequest message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {vtctldata.UpdateQueryThrottlerConfigRequest & vtctldata.UpdateQueryThrottlerConfigRequest.$Shape} UpdateQueryThrottlerConfigRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): vtctldata.UpdateQueryThrottlerConfigRequest & vtctldata.UpdateQueryThrottlerConfigRequest.$Shape;
+
+        /**
+         * Verifies an UpdateQueryThrottlerConfigRequest message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates an UpdateQueryThrottlerConfigRequest message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns UpdateQueryThrottlerConfigRequest
+         */
+        static fromObject(object: { [k: string]: any }): vtctldata.UpdateQueryThrottlerConfigRequest;
+
+        /**
+         * Creates a plain object from an UpdateQueryThrottlerConfigRequest message. Also converts values to other types if specified.
+         * @param message UpdateQueryThrottlerConfigRequest
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: vtctldata.UpdateQueryThrottlerConfigRequest, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this UpdateQueryThrottlerConfigRequest to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for UpdateQueryThrottlerConfigRequest
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace UpdateQueryThrottlerConfigRequest {
+
+        /** Properties of an UpdateQueryThrottlerConfigRequest. */
+        interface $Properties {
+
+            /** UpdateQueryThrottlerConfigRequest keyspace */
+            keyspace?: (string|null);
+
+            /** UpdateQueryThrottlerConfigRequest query_throttler_config */
+            query_throttler_config?: (querythrottler.Config.$Properties|null);
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of an UpdateQueryThrottlerConfigRequest. */
+        type $Shape = vtctldata.UpdateQueryThrottlerConfigRequest.$Properties;
+    }
+
+    /**
+     * Properties of an UpdateQueryThrottlerConfigResponse.
+     * @deprecated Use vtctldata.UpdateQueryThrottlerConfigResponse.$Properties instead.
+     */
+    interface IUpdateQueryThrottlerConfigResponse extends vtctldata.UpdateQueryThrottlerConfigResponse.$Properties {
+    }
+
+    /** Represents an UpdateQueryThrottlerConfigResponse. */
+    class UpdateQueryThrottlerConfigResponse {
+
+        /**
+         * Constructs a new UpdateQueryThrottlerConfigResponse.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: vtctldata.UpdateQueryThrottlerConfigResponse.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /**
+         * Creates a new UpdateQueryThrottlerConfigResponse instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns UpdateQueryThrottlerConfigResponse instance
+         */
+        static create(properties: vtctldata.UpdateQueryThrottlerConfigResponse.$Shape): vtctldata.UpdateQueryThrottlerConfigResponse & vtctldata.UpdateQueryThrottlerConfigResponse.$Shape;
+        static create(properties?: vtctldata.UpdateQueryThrottlerConfigResponse.$Properties): vtctldata.UpdateQueryThrottlerConfigResponse;
+
+        /**
+         * Encodes the specified UpdateQueryThrottlerConfigResponse message. Does not implicitly {@link vtctldata.UpdateQueryThrottlerConfigResponse.verify|verify} messages.
+         * @param message UpdateQueryThrottlerConfigResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: vtctldata.UpdateQueryThrottlerConfigResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified UpdateQueryThrottlerConfigResponse message, length delimited. Does not implicitly {@link vtctldata.UpdateQueryThrottlerConfigResponse.verify|verify} messages.
+         * @param message UpdateQueryThrottlerConfigResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: vtctldata.UpdateQueryThrottlerConfigResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes an UpdateQueryThrottlerConfigResponse message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {vtctldata.UpdateQueryThrottlerConfigResponse & vtctldata.UpdateQueryThrottlerConfigResponse.$Shape} UpdateQueryThrottlerConfigResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): vtctldata.UpdateQueryThrottlerConfigResponse & vtctldata.UpdateQueryThrottlerConfigResponse.$Shape;
+
+        /**
+         * Decodes an UpdateQueryThrottlerConfigResponse message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {vtctldata.UpdateQueryThrottlerConfigResponse & vtctldata.UpdateQueryThrottlerConfigResponse.$Shape} UpdateQueryThrottlerConfigResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): vtctldata.UpdateQueryThrottlerConfigResponse & vtctldata.UpdateQueryThrottlerConfigResponse.$Shape;
+
+        /**
+         * Verifies an UpdateQueryThrottlerConfigResponse message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates an UpdateQueryThrottlerConfigResponse message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns UpdateQueryThrottlerConfigResponse
+         */
+        static fromObject(object: { [k: string]: any }): vtctldata.UpdateQueryThrottlerConfigResponse;
+
+        /**
+         * Creates a plain object from an UpdateQueryThrottlerConfigResponse message. Also converts values to other types if specified.
+         * @param message UpdateQueryThrottlerConfigResponse
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: vtctldata.UpdateQueryThrottlerConfigResponse, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this UpdateQueryThrottlerConfigResponse to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for UpdateQueryThrottlerConfigResponse
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace UpdateQueryThrottlerConfigResponse {
+
+        /** Properties of an UpdateQueryThrottlerConfigResponse. */
+        interface $Properties {
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of an UpdateQueryThrottlerConfigResponse. */
+        type $Shape = vtctldata.UpdateQueryThrottlerConfigResponse.$Properties;
     }
 }

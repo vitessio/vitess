@@ -266,19 +266,34 @@ func (vc *VCursorImpl) GetSafeSession() *SafeSession {
 	return vc.SafeSession
 }
 
-// PrepareSetVarComment returns the SET_VAR query hint content for the session's system
-// variables. The variables are listed sorted by name, so that the same session renders
-// the same hint on every request: the hint is part of the plan cache key and of the
-// query text sent to the tablets.
+// PrepareSetVarComment builds the body of the /*+ ... */ optimizer hint that
+// carries the session's system variables to MySQL. The variables are listed
+// sorted by name, so that the same session renders the same hint on every
+// request: the hint is part of the plan cache key and of the query text sent
+// to the tablets. A value that cannot be carried in the hint (it would
+// terminate the comment, letting the rest of the value run as statement text)
+// is left out and applied through a reserved connection instead, so the
+// session is marked as needing one.
 func (vc *VCursorImpl) PrepareSetVarComment() string {
 	var keys []string
 	values := make(map[string]string)
+	needsReservedConn := false
 	vc.Session().GetSystemVariables(func(k, v string) {
-		if sysvars.SupportsSetVar(k) {
-			keys = append(keys, k)
-			values[k] = v
+		if !sysvars.SupportsSetVar(k) {
+			return
 		}
+		if !sysvars.IsSafeSetVarValue(v) {
+			needsReservedConn = true
+			return
+		}
+		keys = append(keys, k)
+		values[k] = v
 	})
+	// GetSystemVariables holds the session lock while it iterates, so the
+	// session can only be marked once the visitor has returned.
+	if needsReservedConn {
+		vc.NeedsReservedConn()
+	}
 	sort.Strings(keys)
 
 	res := make([]string, 0, len(keys))
@@ -761,7 +776,7 @@ func (vc *VCursorImpl) ExecutePrimitive(ctx context.Context, primitive engine.Pr
 		}
 		vc.logOpTraffic(primitive, res)
 		if res != nil && res.InsertIDUpdated() {
-			vc.SafeSession.LastInsertId = res.InsertID
+			vc.SetLastInsertID(res.InsertID)
 		}
 		return res, err
 	}
@@ -812,7 +827,7 @@ func (vc *VCursorImpl) wrapCallback(callback func(*sqltypes.Result) error, primi
 	if vc.interOpStats == nil {
 		return func(r *sqltypes.Result) error {
 			if r.InsertIDUpdated() {
-				vc.SafeSession.LastInsertId = r.InsertID
+				vc.SetLastInsertID(r.InsertID)
 			}
 			return callback(r)
 		}
@@ -820,7 +835,7 @@ func (vc *VCursorImpl) wrapCallback(callback func(*sqltypes.Result) error, primi
 
 	return func(r *sqltypes.Result) error {
 		if r.InsertIDUpdated() {
-			vc.SafeSession.LastInsertId = r.InsertID
+			vc.SetLastInsertID(r.InsertID)
 		}
 		vc.logOpTraffic(primitive, r)
 		return callback(r)
@@ -912,7 +927,7 @@ func (vc *VCursorImpl) ExecuteMultiShard(ctx context.Context, primitive engine.P
 	vc.setRollbackOnPartialExecIfRequired(len(errs) != len(rss), rollbackOnError)
 	vc.logShardsQueried(primitive, len(rss))
 	if qr != nil && qr.InsertIDUpdated() {
-		vc.SafeSession.LastInsertId = qr.InsertID
+		vc.SetLastInsertID(qr.InsertID)
 	}
 	return qr, errs
 }
@@ -973,7 +988,7 @@ func (vc *VCursorImpl) ExecuteStandalone(ctx context.Context, primitive engine.P
 	qr, errs := vc.executor.ExecuteMultiShard(ctx, primitive, rss, bqs, NewAutocommitSession(vc.SafeSession.Session), false /* autocommit */, vc.ignoreMaxMemoryRows, vc.observer, fetchLastInsertID)
 	vc.logShardsQueried(primitive, len(rss))
 	if qr.InsertIDUpdated() {
-		vc.SafeSession.LastInsertId = qr.InsertID
+		vc.SetLastInsertID(qr.InsertID)
 	}
 	return qr, vterrors.Aggregate(errs)
 }

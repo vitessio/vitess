@@ -494,6 +494,14 @@ func (e *Executor) TabletAliasString() string {
 	return topoproto.TabletAliasString(e.tabletAlias)
 }
 
+// migrationLogAttrs returns the attributes that identify onlineDDL in log
+// records, followed by attrs.
+func (e *Executor) migrationLogAttrs(onlineDDL *schema.OnlineDDL, attrs ...slog.Attr) []slog.Attr {
+	logAttrs := make([]slog.Attr, 0, 3+len(attrs))
+	logAttrs = append(logAttrs, slog.String("uuid", onlineDDL.UUID), slog.String("table", onlineDDL.Table), slog.String("tablet", e.TabletAliasString()))
+	return append(logAttrs, attrs...)
+}
+
 // InitDBConfig initializes keyspace
 func (e *Executor) InitDBConfig(keyspace, shard, dbName string) {
 	e.keyspace = keyspace
@@ -650,11 +658,73 @@ func (e *Executor) isAnyConflictingMigrationRunning(onlineDDL *schema.OnlineDDL)
 	return (conflictingMigration != nil), conflictingMigration
 }
 
+// buildIdentifierQuery builds a query from a template whose %a placeholders are
+// all identifiers, escaping each one.
+//
+// sqlparser.BuildParsedQuery writes a %a argument verbatim; the escaping in
+// ParsedQuery.GenerateQuery only happens for callers that bind variables, and
+// the callers here execute the statement text as it stands. A table name reaches
+// us straight from the tenant's DDL, so it has to be escaped before the
+// statement text exists. Otherwise a name holding a back quote closes its own
+// quoting, and the rest of the name becomes part of the statement, which can then
+// name other tables or add clauses, and some of these statements run on the DBA
+// connection. The connections do not negotiate CLIENT_MULTI_STATEMENTS, so a ';'
+// does not start another statement, but the one statement is already the wrong
+// one.
+//
+// sqlescape.EscapeID supplies the back quotes and doubles any inside the name,
+// so the templates must not quote %a themselves.
+//
+// The template type is what pairs a template with this builder rather than with
+// buildLiteralQuery or with sqlparser.BuildParsedQuery; see the note on
+// identifierQueryTemplate.
+//
+// What comes back is the statement text, not the *ParsedQuery BuildParsedQuery
+// produced. That ParsedQuery still holds a bind location for every %a, now
+// pointing at text we have already escaped, so binding it would fail with a
+// missing bind variable. No caller wants that, and returning a string leaves
+// nothing to misuse.
+func buildIdentifierQuery(template identifierQueryTemplate, identifiers ...string) string {
+	args := make([]any, len(identifiers))
+	for i, identifier := range identifiers {
+		args[i] = sqlescape.EscapeID(identifier)
+	}
+	return sqlparser.BuildParsedQuery(string(template), args...).Query
+}
+
+// buildLiteralQuery builds a query from a template whose %a placeholders are all
+// string literals, encoding each one. See buildIdentifierQuery for why the
+// encoding cannot be left to GenerateQuery. The encoder supplies the quotes, so
+// the templates must not quote %a themselves.
+func buildLiteralQuery(template literalQueryTemplate, literals ...string) string {
+	args := make([]any, len(literals))
+	for i, literal := range literals {
+		args[i] = sqltypes.EncodeStringSQL(literal)
+	}
+	return sqlparser.BuildParsedQuery(string(template), args...).Query
+}
+
+// likePatternEscaper escapes a table name for use as a LIKE pattern that matches
+// only that name: the escape character itself first, then the '%' and '_'
+// wildcards, all of which a table name may hold.
+var likePatternEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+// buildTableExistsQuery builds the SHOW TABLES LIKE query used to test for the
+// existence of a single table, with a pattern that matches only that table.
+func buildTableExistsQuery(tableName string) string {
+	return buildLiteralQuery(sqlShowTablesLike, likePatternEscaper.Replace(tableName))
+}
+
+// buildTableStatusQuery builds the SHOW TABLE STATUS LIKE query for a single
+// table, with a pattern that matches only that table: its caller requires
+// exactly one row.
+func buildTableStatusQuery(tableName string) string {
+	return buildLiteralQuery(sqlShowTableStatus, likePatternEscaper.Replace(tableName))
+}
+
 // tableExists checks if a given table exists.
 func (e *Executor) tableExists(ctx context.Context, tableName string) (bool, error) {
-	tableName = strings.ReplaceAll(tableName, `_`, `\_`)
-	parsed := sqlparser.BuildParsedQuery(sqlShowTablesLike, tableName)
-	rs, err := e.execQuery(ctx, parsed.Query)
+	rs, err := e.execQuery(ctx, buildTableExistsQuery(tableName))
 	if err != nil {
 		return false, err
 	}
@@ -664,8 +734,8 @@ func (e *Executor) tableExists(ctx context.Context, tableName string) (bool, err
 
 // showCreateTable returns the SHOW CREATE statement for a table or a view
 func (e *Executor) showCreateTable(ctx context.Context, tableName string) (string, error) {
-	parsed := sqlparser.BuildParsedQuery(sqlShowCreateTable, tableName)
-	rs, err := e.execQuery(ctx, parsed.Query)
+	showCreateQuery := buildIdentifierQuery(sqlShowCreateTable, tableName)
+	rs, err := e.execQuery(ctx, showCreateQuery)
 	if err != nil {
 		return "", err
 	}
@@ -849,7 +919,12 @@ func (e *Executor) terminateVReplMigration(ctx context.Context, uuid string, del
 	// on it, and swallowing it would fail the migration while its stream
 	// keeps applying changes.
 	if _, err := e.vreplicationExec(ctx, tablet.Tablet, query); err != nil {
-		log.Error(fmt.Sprintf("FAIL vreplicationExec: uuid=%s, query=%v, error=%v", uuid, query, err))
+		log.Error("FAIL vreplicationExec",
+			slog.String("uuid", uuid),
+			slog.String("query", query),
+			slog.Any("error", err),
+			slog.String("error_code", vterrors.Code(err).String()),
+		)
 		if !deleteEntry {
 			return err
 		}
@@ -882,7 +957,7 @@ func (e *Executor) startVReplication(ctx context.Context, tablet *topodatapb.Tab
 // This is done on a best-effort basis, by issuing `KILL` and `KILL QUERY` commands. As MySQL goes,
 // it is not guaranteed that the queries/transactions will terminate in a timely manner.
 func (e *Executor) killTableLockHoldersAndAccessors(ctx context.Context, uuid string, tableName string, excludeIds ...int64) error {
-	log.Info(fmt.Sprintf("killTableLockHoldersAndAccessors %v:, table-%v", uuid, tableName))
+	log.Info("killTableLockHoldersAndAccessors", slog.String("uuid", uuid), slog.String("table", tableName))
 	conn, err := dbconnpool.NewDBConnection(ctx, e.env.Config().DB.DbaWithDB())
 	if err != nil {
 		return err
@@ -905,18 +980,23 @@ func (e *Executor) killTableLockHoldersAndAccessors(ctx context.Context, uuid st
 			return vterrors.Wrapf(err, "finding queries potentially operating on table")
 		}
 
-		log.Info(fmt.Sprintf("killTableLockHoldersAndAccessors %v: found %v potential queries", uuid, len(rs.Rows)))
+		log.Info("killTableLockHoldersAndAccessors: found potential queries", slog.String("uuid", uuid), slog.Int("query_count", len(rs.Rows)))
 		// Now that we have some list of queries, we actually parse them to find whether the query actually references our table:
 		for _, row := range rs.Named().Rows {
 			threadId := row.AsInt64("id", 0)
 			if skipKill(threadId) {
-				log.Info(fmt.Sprintf("killTableLockHoldersAndAccessors %v: skipping thread %v as it is excluded", uuid, threadId))
+				log.Info("killTableLockHoldersAndAccessors: skipping thread as it is excluded", slog.String("uuid", uuid), slog.Int64("connection_id", threadId))
 				continue
 			}
 			infoQuery := row.AsString("info", "")
 			stmt, err := e.env.Environment().Parser().Parse(infoQuery)
 			if err != nil {
-				log.Error(fmt.Sprint(vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unable to parse processlist Info query: %v", infoQuery)))
+				log.Error("unable to parse processlist Info query",
+					slog.String("uuid", uuid),
+					slog.String("query", infoQuery),
+					slog.Any("error", err),
+					slog.String("error_code", vterrors.Code(err).String()),
+				)
 				continue
 			}
 			queryUsesTable := false
@@ -939,10 +1019,18 @@ func (e *Executor) killTableLockHoldersAndAccessors(ctx context.Context, uuid st
 			}, stmt)
 
 			if queryUsesTable {
-				log.Info(fmt.Sprintf("killTableLockHoldersAndAccessors %v: killing query %v: %.100s", uuid, threadId, infoQuery))
+				log.Info("killTableLockHoldersAndAccessors: killing query",
+					slog.String("uuid", uuid),
+					slog.Int64("connection_id", threadId),
+					slog.String("query", fmt.Sprintf("%.100s", infoQuery)),
+				)
 				killQuery := fmt.Sprintf("KILL QUERY %d", threadId)
 				if _, err := conn.Conn.ExecuteFetch(killQuery, 1, false); err != nil {
-					log.Error(fmt.Sprint(vterrors.Errorf(vtrpcpb.Code_ABORTED, "could not kill query %v. Ignoring", threadId)))
+					log.Error("could not kill query. Ignoring",
+						slog.String("uuid", uuid),
+						slog.Int64("connection_id", threadId),
+						slog.Any("error", err),
+					)
 				}
 			}
 		}
@@ -964,18 +1052,34 @@ func (e *Executor) killTableLockHoldersAndAccessors(ctx context.Context, uuid st
 		if err != nil {
 			return vterrors.Wrapf(err, "finding transactions locking table `%s` %s", tableName, description)
 		}
-		log.Info(fmt.Sprintf("terminateTransactions %v: found %v transactions locking table `%s` %s", uuid, len(rs.Rows), tableName, description))
+		log.Info("terminateTransactions: found transactions locking table",
+			slog.String("uuid", uuid),
+			slog.Int("transaction_count", len(rs.Rows)),
+			slog.String("table", tableName),
+			slog.String("lock_type", description),
+		)
 		for _, row := range rs.Named().Rows {
 			threadId := row.AsInt64(column, 0)
 			if skipKill(threadId) {
-				log.Info(fmt.Sprintf("terminateTransactions %v: skipping thread %v as it is excluded", uuid, threadId))
+				log.Info("terminateTransactions: skipping thread as it is excluded", slog.String("uuid", uuid), slog.Int64("connection_id", threadId))
 				continue
 			}
-			log.Info(fmt.Sprintf("terminateTransactions %v: killing connection %v with transaction locking table `%s` %s", uuid, threadId, tableName, description))
+			log.Info("terminateTransactions: killing connection with transaction locking table",
+				slog.String("uuid", uuid),
+				slog.Int64("connection_id", threadId),
+				slog.String("table", tableName),
+				slog.String("lock_type", description),
+			)
 			killConnection := fmt.Sprintf("KILL %d", threadId)
 			_, err = conn.Conn.ExecuteFetch(killConnection, 1, false)
 			if err != nil {
-				log.Error(fmt.Sprintf("terminateTransactions %v: unable to kill the connection %d locking table `%s` %s: %v", uuid, threadId, tableName, description, err))
+				log.Error("terminateTransactions: unable to kill the connection locking table",
+					slog.String("uuid", uuid),
+					slog.Int64("connection_id", threadId),
+					slog.String("table", tableName),
+					slog.String("lock_type", description),
+					slog.Any("error", err),
+				)
 			}
 		}
 		return nil
@@ -1016,6 +1120,9 @@ func (e *Executor) cutOverVReplMigration(ctx context.Context, s *VReplStream, sh
 	if err != nil {
 		return vterrors.Wrapf(err, "cutover: failed reading migration")
 	}
+	cutOverLogAttrs := func(attrs ...slog.Attr) []slog.Attr {
+		return e.migrationLogAttrs(onlineDDL, append([]slog.Attr{slog.String("workflow", s.workflow), slog.Int64("stream_id", int64(s.id))}, attrs...)...)
+	}
 	needsShadowTableAnalysis := row["shadow_analyzed_timestamp"].IsNull()
 	isVreplicationTestSuite := onlineDDL.StrategySetting().IsVreplicationTestSuite()
 	e.updateMigrationStage(ctx, onlineDDL.UUID, "starting cut-over")
@@ -1054,7 +1161,7 @@ func (e *Executor) cutOverVReplMigration(ctx context.Context, s *VReplStream, sh
 			return vterrors.Wrapf(err, "failed updating artifacts with sentry table name")
 		}
 
-		dropSentryTableQuery := sqlparser.BuildParsedQuery(sqlDropTableIfExists, sentryTableName)
+		dropSentryTableQuery := buildIdentifierQuery(sqlDropTableIfExists, sentryTableName)
 		defer func() {
 			// cut-over attempts may fail. We create a new, unique sentry table for every
 			// cut-over attempt. We could just leave them hanging around, and let gcArtifacts()
@@ -1065,7 +1172,7 @@ func (e *Executor) cutOverVReplMigration(ctx context.Context, s *VReplStream, sh
 			// step is done (whether successful or failed). So, it's a cheap operation to drop the
 			// table right away, which we do, and then also reduce the `artifact` column length by
 			// removing the entry
-			_, err := e.execQuery(ctx, dropSentryTableQuery.Query)
+			_, err := e.execQuery(ctx, dropSentryTableQuery)
 			if err == nil {
 				e.clearSingleArtifact(ctx, onlineDDL.UUID, sentryTableName)
 			}
@@ -1092,18 +1199,14 @@ func (e *Executor) cutOverVReplMigration(ctx context.Context, s *VReplStream, sh
 				// Run `ANALYZE TABLE` on the vreplication table so that it has up-to-date statistics at cut-over.
 				// The statement will be replicated, so that in case there's a PRS/ERS shortly after cut-over, the
 				// promoted replica will have good statistics.
-				parsed := sqlparser.BuildParsedQuery(sqlAnalyzeTable, vreplTable)
-				if _, err := preparationsConn.Conn.Exec(ctx, parsed.Query, -1, false); err != nil {
-					// Best effort only. Do not fail the mgiration if this fails.
-					_ = e.updateMigrationMessage(ctx, "failed ANALYZE shadow table", s.workflow)
-				} else {
-					_ = e.updateMigrationTimestamp(ctx, "shadow_analyzed_timestamp", s.workflow)
-				}
+				analyzeQuery := buildIdentifierQuery(sqlAnalyzeTable, vreplTable)
+				_, analyzeErr := preparationsConn.Conn.Exec(ctx, analyzeQuery, -1, false)
+				e.recordShadowTableAnalysis(ctx, s.workflow, analyzeErr)
 				// This command will have blocked the table for writes, presumably only for a brief time. But this can cause
 				// vreplication to now lag. Thankfully we're gonna create the sentry table and waitForPos.
 			}
-			parsed := sqlparser.BuildParsedQuery(sqlCreateSentryTable, sentryTableName)
-			if _, err := preparationsConn.Conn.Exec(ctx, parsed.Query, 1, false); err != nil {
+			createSentryQuery := buildIdentifierQuery(sqlCreateSentryTable, sentryTableName)
+			if _, err := preparationsConn.Conn.Exec(ctx, createSentryQuery, 1, false); err != nil {
 				return vterrors.Wrapf(err, "failed creating sentry table")
 			}
 			e.updateMigrationStage(ctx, onlineDDL.UUID, "sentry table created: %s", sentryTableName)
@@ -1140,10 +1243,16 @@ func (e *Executor) cutOverVReplMigration(ctx context.Context, s *VReplStream, sh
 		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if _, err := lockConn.Conn.Exec(unlockCtx, sqlUnlockTables, 1, false); err != nil {
-			log.Warn(fmt.Sprintf("Failed to UNLOCK TABLES in OnlineDDL migration %s: %v", onlineDDL.UUID, err))
+			log.Warn("Failed to UNLOCK TABLES in OnlineDDL migration", e.migrationLogAttrs(onlineDDL,
+				slog.Any("error", err),
+				slog.String("error_code", vterrors.Code(err).String()),
+			)...)
 		}
 		if err := lockConn.Conn.Kill("closing lock tables connection", 0); err != nil {
-			log.Error(fmt.Sprintf("Failed to kill lock tables connection in OnlineDDL migration %s: %v", onlineDDL.UUID, err))
+			log.Error("Failed to kill lock tables connection in OnlineDDL migration", e.migrationLogAttrs(onlineDDL,
+				slog.Any("error", err),
+				slog.String("error_code", vterrors.Code(err).String()),
+			)...)
 		}
 	}()
 
@@ -1170,7 +1279,10 @@ func (e *Executor) cutOverVReplMigration(ctx context.Context, s *VReplStream, sh
 		if !renameWasSuccessful {
 			err := renameConn.Conn.Kill("premature exit while renaming tables", 0)
 			if err != nil {
-				log.Warn(fmt.Sprintf("Failed to kill connection being used to rename tables in OnlineDDL migration %s: %v", onlineDDL.UUID, err))
+				log.Warn("Failed to kill connection being used to rename tables in OnlineDDL migration", e.migrationLogAttrs(onlineDDL,
+					slog.Any("error", err),
+					slog.String("error_code", vterrors.Code(err).String()),
+				)...)
 			}
 		}
 	}()
@@ -1202,7 +1314,7 @@ func (e *Executor) cutOverVReplMigration(ctx context.Context, s *VReplStream, sh
 		log.Info("@@rename_table_preserve_foreign_key supported")
 	}
 
-	renameQuery := sqlparser.BuildParsedQuery(sqlSwapTables, onlineDDL.Table, sentryTableName, vreplTable, onlineDDL.Table, sentryTableName, vreplTable)
+	renameQuery := buildIdentifierQuery(sqlSwapTables, onlineDDL.Table, sentryTableName, vreplTable, onlineDDL.Table, sentryTableName, vreplTable)
 	waitForRenameProcess := func() error {
 		// This function waits until it finds the RENAME TABLE... query running in MySQL's PROCESSLIST, or until timeout
 		// The function assumes that one of the renamed tables is locked, thus causing the RENAME to block. If nothing
@@ -1220,7 +1332,7 @@ func (e *Executor) cutOverVReplMigration(ctx context.Context, s *VReplStream, sh
 			}
 			select {
 			case <-renameWaitCtx.Done():
-				return vterrors.Errorf(vtrpcpb.Code_ABORTED, "timeout for rename query: %s", renameQuery.Query)
+				return vterrors.Errorf(vtrpcpb.Code_ABORTED, "timeout for rename query: %s", renameQuery)
 			case err := <-renameCompleteChan:
 				// We expect the RENAME to run and block, not yet complete. The caller of this function
 				// will only unblock the RENAME after the function is complete
@@ -1235,7 +1347,7 @@ func (e *Executor) cutOverVReplMigration(ctx context.Context, s *VReplStream, sh
 	defer bufferingContextCancel()
 	// Preparation is complete. We proceed to cut-over.
 	toggleBuffering := func(bufferQueries bool) error {
-		log.Info(fmt.Sprintf("toggling buffering: %t in migration %v", bufferQueries, onlineDDL.UUID))
+		log.Info("toggling buffering in migration", e.migrationLogAttrs(onlineDDL, slog.Bool("buffer_queries", bufferQueries))...)
 		timeout := onlineDDL.CutOverThreshold + qrBufferExtraTimeout
 
 		e.toggleBufferTableFunc(bufferingCtx, onlineDDL.Table, timeout, bufferQueries)
@@ -1250,16 +1362,16 @@ func (e *Executor) cutOverVReplMigration(ctx context.Context, s *VReplStream, sh
 				return vterrors.Wrapf(err, "refreshing table state")
 			}
 		}
-		log.Info(fmt.Sprintf("toggled buffering: %t in migration %v", bufferQueries, onlineDDL.UUID))
+		log.Info("toggled buffering in migration", e.migrationLogAttrs(onlineDDL, slog.Bool("buffer_queries", bufferQueries))...)
 		return nil
 	}
 
 	var reenableOnce sync.Once
 	reenableWritesOnce := func() {
 		reenableOnce.Do(func() {
-			log.Info(fmt.Sprintf("re-enabling writes in migration %v", onlineDDL.UUID))
+			log.Info("re-enabling writes in migration", e.migrationLogAttrs(onlineDDL)...)
 			toggleBuffering(false)
-			go log.Info(fmt.Sprintf("cutOverVReplMigration %v: unbuffered queries", s.workflow))
+			go log.Info("cutOverVReplMigration: unbuffered queries", cutOverLogAttrs()...)
 		})
 	}
 	e.updateMigrationStage(ctx, onlineDDL.UUID, "buffering queries")
@@ -1287,15 +1399,24 @@ func (e *Executor) cutOverVReplMigration(ctx context.Context, s *VReplStream, sh
 		}
 	}
 
+	var postWritesPos replication.Position
 	if isVreplicationTestSuite {
 		// The testing suite may inject queries internally from the server via a recurring EVENT.
 		// Those queries are unaffected by query rules (ACLs) because they don't go through Vitess.
 		// We therefore hard-rename the table into an agreed upon name, and we won't swap it with
 		// the original table. We will actually make the table disappear, creating a void.
 		testSuiteBeforeTableName := onlineDDL.Table + "_before"
-		parsed := sqlparser.BuildParsedQuery(sqlRenameTable, onlineDDL.Table, testSuiteBeforeTableName)
-		if _, err := e.execQuery(ctx, parsed.Query); err != nil {
+		renameBeforeQuery := buildIdentifierQuery(sqlRenameTable, onlineDDL.Table, testSuiteBeforeTableName)
+		if _, err := e.execQuery(ctx, renameBeforeQuery); err != nil {
 			return err
+		}
+		// No write to the table can follow the RENAME, so the position right after it covers
+		// all of them. Reading it before the stage writes below makes the position end in the
+		// RENAME itself, which VReplication saves at once, rather than in the stage writes,
+		// which reach the stream as empty transactions that it saves only after its idle
+		// timeout.
+		if postWritesPos, err = e.primaryPosition(ctx); err != nil {
+			return vterrors.Wrapf(err, "failed reading pos after renaming")
 		}
 		e.updateMigrationStage(ctx, onlineDDL.UUID, "test suite 'before' table renamed")
 	} else {
@@ -1304,8 +1425,8 @@ func (e *Executor) cutOverVReplMigration(ctx context.Context, s *VReplStream, sh
 		e.updateMigrationStage(ctx, onlineDDL.UUID, "locking tables")
 		lockCtx, killWhileRenamingCancel := context.WithTimeout(ctx, onlineDDL.CutOverThreshold)
 		defer killWhileRenamingCancel()
-		lockTableQuery := sqlparser.BuildParsedQuery(sqlLockTwoTablesWrite, sentryTableName, onlineDDL.Table)
-		if _, err := lockConn.Conn.Exec(lockCtx, lockTableQuery.Query, 1, false); err != nil {
+		lockTableQuery := buildIdentifierQuery(sqlLockTwoTablesWrite, sentryTableName, onlineDDL.Table)
+		if _, err := lockConn.Conn.Exec(lockCtx, lockTableQuery, 1, false); err != nil {
 			return vterrors.Wrapf(err, "failed locking tables")
 		}
 
@@ -1315,7 +1436,7 @@ func (e *Executor) cutOverVReplMigration(ctx context.Context, s *VReplStream, sh
 		// We run the RENAME in a goroutine, so that we can wait for
 		go func() {
 			defer close(renameCompleteChan)
-			_, err := renameConn.Conn.Exec(ctx, renameQuery.Query, 1, false)
+			_, err := renameConn.Conn.Exec(ctx, renameQuery, 1, false)
 			renameCompleteChan <- err
 			killWhileRenamingCancel() // RENAME is done, no need to kill queries anymore
 		}()
@@ -1327,17 +1448,16 @@ func (e *Executor) cutOverVReplMigration(ctx context.Context, s *VReplStream, sh
 		e.updateMigrationStage(ctx, onlineDDL.UUID, "RENAME found")
 
 		if shouldForceCutOver {
-			log.Info(fmt.Sprintf("cutOverVReplMigration %v: force cut-over requested, killing table lock holders and accessors while RENAME is in place", s.workflow))
+			log.Info("cutOverVReplMigration: force cut-over requested, killing table lock holders and accessors while RENAME is in place", cutOverLogAttrs()...)
 			if err := e.killTableLockHoldersAndAccessors(killWhileRenamingContext, onlineDDL.UUID, onlineDDL.Table, lockConn.Conn.ID(), renameConn.Conn.ID()); err != nil {
 				return vterrors.Wrapf(err, "failed killing table lock holders and accessors")
 			}
 		}
-	}
 
-	e.updateMigrationStage(ctx, onlineDDL.UUID, "reading post-lock pos")
-	postWritesPos, err := e.primaryPosition(ctx)
-	if err != nil {
-		return vterrors.Wrapf(err, "failed reading pos after locking")
+		e.updateMigrationStage(ctx, onlineDDL.UUID, "reading post-lock pos")
+		if postWritesPos, err = e.primaryPosition(ctx); err != nil {
+			return vterrors.Wrapf(err, "failed reading pos after locking")
+		}
 	}
 
 	// Right now: new queries are buffered, any existing query will have executed, and worst case scenario is
@@ -1357,21 +1477,24 @@ func (e *Executor) cutOverVReplMigration(ctx context.Context, s *VReplStream, sh
 		e.updateMigrationStage(ctx, onlineDDL.UUID, "timeout while waiting for post-lock pos: %v", err)
 		return vterrors.Wrapf(err, "failed waiting for pos after locking")
 	}
-	go log.Info(fmt.Sprintf("cutOverVReplMigration %v: done waiting for position %v", s.workflow, replication.EncodePosition(postWritesPos)))
+	go log.Info("cutOverVReplMigration: done waiting for position", cutOverLogAttrs(slog.String("position", replication.EncodePosition(postWritesPos)))...)
 	// Stop vreplication
 	e.updateMigrationStage(ctx, onlineDDL.UUID, "stopping vreplication")
 	if _, err := e.vreplicationExec(ctx, tablet.Tablet, binlogplayer.StopVReplication(s.id, "stopped for online DDL cutover")); err != nil {
 		return vterrors.Wrapf(err, "failed stopping vreplication")
 	}
-	go log.Info(fmt.Sprintf("cutOverVReplMigration %v: stopped vreplication", s.workflow))
+	go log.Info("cutOverVReplMigration: stopped vreplication", cutOverLogAttrs()...)
 
 	defer func() {
 		if !renameWasSuccessful {
 			// Restarting vreplication
 			if err := e.startVReplication(ctx, tablet.Tablet, s.workflow); err != nil {
-				log.Error(fmt.Sprintf("cutOverVReplMigration %v: failed restarting vreplication after cutover failure: %v", s.workflow, err))
+				log.Error("cutOverVReplMigration: failed restarting vreplication after cutover failure", cutOverLogAttrs(
+					slog.Any("error", err),
+					slog.String("error_code", vterrors.Code(err).String()),
+				)...)
 			}
-			go log.Info(fmt.Sprintf("cutOverVReplMigration %v: started vreplication after cutover failure", s.workflow))
+			go log.Info("cutOverVReplMigration: started vreplication after cutover failure", cutOverLogAttrs()...)
 		}
 	}()
 
@@ -1380,8 +1503,8 @@ func (e *Executor) cutOverVReplMigration(ctx context.Context, s *VReplStream, sh
 		if isVreplicationTestSuite {
 			// this is used in Vitess endtoend testing suite
 			testSuiteAfterTableName := onlineDDL.Table + "_after"
-			parsed := sqlparser.BuildParsedQuery(sqlRenameTable, vreplTable, testSuiteAfterTableName)
-			if _, err := e.execQuery(ctx, parsed.Query); err != nil {
+			renameAfterQuery := buildIdentifierQuery(sqlRenameTable, vreplTable, testSuiteAfterTableName)
+			if _, err := e.execQuery(ctx, renameAfterQuery); err != nil {
 				return err
 			}
 			e.updateMigrationStage(ctx, onlineDDL.UUID, "test suite 'after' table renamed")
@@ -1395,10 +1518,10 @@ func (e *Executor) cutOverVReplMigration(ctx context.Context, s *VReplStream, sh
 			e.updateMigrationStage(ctx, onlineDDL.UUID, "dropping sentry table")
 
 			{
-				dropTableQuery := sqlparser.BuildParsedQuery(sqlDropTable, sentryTableName)
+				dropTableQuery := buildIdentifierQuery(sqlDropTable, sentryTableName)
 				lockCtx, cancel := context.WithTimeout(ctx, onlineDDL.CutOverThreshold)
 				defer cancel()
-				if _, err := lockConn.Conn.Exec(lockCtx, dropTableQuery.Query, 1, false); err != nil {
+				if _, err := lockConn.Conn.Exec(lockCtx, dropTableQuery, 1, false); err != nil {
 					return vterrors.Wrapf(err, "failed dropping sentry table")
 				}
 			}
@@ -1438,7 +1561,7 @@ func (e *Executor) cutOverVReplMigration(ctx context.Context, s *VReplStream, sh
 	// Tables are now swapped! Migration is successful
 	e.updateMigrationStage(ctx, onlineDDL.UUID, "re-enabling writes")
 	reenableWritesOnce() // this function is also deferred, in case of early return; but now would be a good time to resume writes, before we publish the migration as "complete"
-	go log.Info(fmt.Sprintf("cutOverVReplMigration %v: marking as complete", s.workflow))
+	go log.Info("cutOverVReplMigration: marking as complete", cutOverLogAttrs()...)
 	_ = e.onSchemaMigrationStatus(ctx, onlineDDL.UUID, schema.OnlineDDLStatusComplete, false, progressPctFull, etaSecondsNow, s.rowsCopied, emptyHint)
 	return nil
 
@@ -1676,7 +1799,7 @@ func (e *Executor) postInitVreplicationOriginalMigration(ctx context.Context, on
 		}
 
 		// Apply ALTER TABLE AUTO_INCREMENT=?
-		parsed := sqlparser.BuildParsedQuery(sqlAlterTableAutoIncrement, v.targetTableName(), ":auto_increment")
+		parsed := sqlparser.BuildParsedQuery(sqlAlterTableAutoIncrement, sqlescape.EscapeID(v.targetTableName()), ":auto_increment")
 		bindVars := map[string]*querypb.BindVariable{
 			"auto_increment": sqltypes.Uint64BindVariable(v.analysis.SourceAutoIncrement),
 		}
@@ -1885,7 +2008,7 @@ func (e *Executor) readPendingMigrations(ctx context.Context) ([]pendingMigratio
 
 // terminateMigration attempts to interrupt and hard-stop a running migration
 func (e *Executor) terminateMigration(ctx context.Context, onlineDDL *schema.OnlineDDL) (foundRunning bool, err error) {
-	log.Info("terminateMigration: request to terminate " + onlineDDL.UUID)
+	log.Info("terminateMigration: request to terminate", e.migrationLogAttrs(onlineDDL)...)
 	// It's possible the killing the migration fails for whatever reason, in which case
 	// the logic will retry killing it later on.
 	// Whatever happens in this function, this executor stops owning the given migration.
@@ -1910,7 +2033,7 @@ func (e *Executor) CancelMigration(ctx context.Context, uuid string, message str
 	if e.isOpen.Load() == 0 {
 		return nil, vterrors.New(vtrpcpb.Code_FAILED_PRECONDITION, schema.ErrOnlineDDLDisabled.Error())
 	}
-	log.Info(fmt.Sprintf("CancelMigration: request to cancel %s with message: %v", uuid, message))
+	log.Info("CancelMigration: request to cancel with message", slog.String("uuid", uuid), slog.String("message", message))
 
 	e.migrationMutex.Lock()
 	defer e.migrationMutex.Unlock()
@@ -1924,7 +2047,7 @@ func (e *Executor) CancelMigration(ctx context.Context, uuid string, message str
 
 	switch onlineDDL.Status {
 	case schema.OnlineDDLStatusComplete, schema.OnlineDDLStatusFailed, schema.OnlineDDLStatusCancelled:
-		log.Info(fmt.Sprintf("CancelMigration: migration %s is in non-cancellable status: %v", uuid, onlineDDL.Status))
+		log.Info("CancelMigration: migration is in non-cancellable status", e.migrationLogAttrs(onlineDDL, slog.String("status", string(onlineDDL.Status)))...)
 		return emptyResult, nil
 	}
 	// From this point on, we're actually cancelling a migration
@@ -1981,16 +2104,16 @@ func (e *Executor) CancelMigration(ctx context.Context, uuid string, message str
 
 	switch onlineDDL.Status {
 	case schema.OnlineDDLStatusQueued, schema.OnlineDDLStatusReady:
-		log.Info(fmt.Sprintf("CancelMigration: cancelling %s with status: %v", uuid, onlineDDL.Status))
+		log.Info("CancelMigration: cancelling with status", e.migrationLogAttrs(onlineDDL, slog.String("status", string(onlineDDL.Status)))...)
 		return &sqltypes.Result{RowsAffected: 1}, nil
 	}
 
 	migrationFound, err := e.terminateMigration(ctx, onlineDDL)
 	if migrationFound {
-		log.Info(fmt.Sprintf("CancelMigration: terminated %s with status: %v", uuid, onlineDDL.Status))
+		log.Info("CancelMigration: terminated with status", e.migrationLogAttrs(onlineDDL, slog.String("status", string(onlineDDL.Status)))...)
 		rowsAffected = 1
 	} else {
-		log.Info(fmt.Sprintf("CancelMigration: migration %s wasn't found to be running", uuid))
+		log.Info("CancelMigration: migration wasn't found to be running", e.migrationLogAttrs(onlineDDL)...)
 	}
 	if err != nil {
 		return result, err
@@ -2012,7 +2135,7 @@ func (e *Executor) cancelMigrations(ctx context.Context, cancellable []*cancella
 	result = &sqltypes.Result{}
 	var errs []error
 	for _, migration := range cancellable {
-		log.Info(fmt.Sprintf("cancelMigrations: cancelling %s; reason: %s", migration.uuid, migration.message))
+		log.Info("cancelMigrations: cancelling migration", slog.String("uuid", migration.uuid), slog.String("message", migration.message))
 		res, err := e.CancelMigration(ctx, migration.uuid, migration.message, issuedByUser)
 		if err != nil {
 			errs = append(errs, vterrors.Wrapf(err, "cancelling migration %s", migration.uuid))
@@ -2036,7 +2159,7 @@ func (e *Executor) CancelPendingMigrations(ctx context.Context, migrationContext
 	if err != nil {
 		return result, err
 	}
-	log.Info(fmt.Sprintf("CancelPendingMigrations: iterating %v migrations", len(pendingMigrations)))
+	log.Info("CancelPendingMigrations: iterating migrations", slog.Int("migration_count", len(pendingMigrations)))
 
 	message := "CANCEL ALL issued by user"
 	if migrationContext != "" {
@@ -2049,7 +2172,7 @@ func (e *Executor) CancelPendingMigrations(ctx context.Context, migrationContext
 			cancellable = append(cancellable, newCancellableMigration(pending.uuid, message))
 		}
 	}
-	log.Info(fmt.Sprintf("CancelPendingMigrations: matched %d of %v pending migrations", len(cancellable), len(pendingMigrations)))
+	log.Info("CancelPendingMigrations: matched pending migrations", slog.Int("matched_count", len(cancellable)), slog.Int("migration_count", len(pendingMigrations)))
 	return e.cancelMigrations(ctx, cancellable, issuedByUser)
 }
 
@@ -2200,7 +2323,11 @@ func (e *Executor) scheduleNextMigration(ctx context.Context) error {
 			// We only schedule a single migration in the execution of this function
 			onlyScheduleOneMigration.Do(func() {
 				err = e.updateMigrationStatus(ctx, uuid, schema.OnlineDDLStatusReady)
-				log.Info(fmt.Sprintf("Executor.scheduleNextMigration: scheduling migration %s; err: %v", uuid, err))
+				attrs := []slog.Attr{slog.String("uuid", uuid)}
+				if err != nil {
+					attrs = append(attrs, slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
+				}
+				log.Info("Executor.scheduleNextMigration: scheduling migration", attrs...)
 				e.triggerNextCheckInterval()
 			})
 			if err != nil {
@@ -2494,7 +2621,7 @@ func (e *Executor) executeRevert(ctx context.Context, onlineDDL *schema.OnlineDD
 				if err := e.updateArtifacts(ctx, onlineDDL.UUID, artifactTable); err != nil {
 					return err
 				}
-				onlineDDL.SQL = sqlparser.BuildParsedQuery(sqlRenameTable, revertMigration.Table, artifactTable).Query
+				onlineDDL.SQL = buildIdentifierQuery(sqlRenameTable, revertMigration.Table, artifactTable)
 				if _, err := e.executeDirectly(ctx, onlineDDL); err != nil {
 					return err
 				}
@@ -2519,7 +2646,7 @@ func (e *Executor) executeRevert(ctx context.Context, onlineDDL *schema.OnlineDD
 				if err := e.updateArtifacts(ctx, onlineDDL.UUID, artifactTable); err != nil {
 					return err
 				}
-				onlineDDL.SQL = sqlparser.BuildParsedQuery(sqlRenameTable, artifactTable, revertMigration.Table).Query
+				onlineDDL.SQL = buildIdentifierQuery(sqlRenameTable, artifactTable, revertMigration.Table)
 				if _, err := e.executeDirectly(ctx, onlineDDL); err != nil {
 					return err
 				}
@@ -2605,8 +2732,8 @@ func (e *Executor) evaluateDeclarativeDiff(ctx context.Context, onlineDDL *schem
 
 		defer func() {
 			// Drop the comparison table
-			parsed := sqlparser.BuildParsedQuery(sqlDropTable, comparisonTableName)
-			_, _ = conn.ExecuteFetch(parsed.Query, 0, false)
+			dropComparisonTableQuery := buildIdentifierQuery(sqlDropTable, comparisonTableName)
+			_, _ = conn.ExecuteFetch(dropComparisonTableQuery, 0, false)
 			// Nothing bad happens for not checking the error code. The table is GC/HOLD. If we
 			// can't drop it now, it still gets collected later by tablegc mechanism
 		}()
@@ -2927,12 +3054,12 @@ func (e *Executor) generateSwapTablesStatement(ctx context.Context, tableName1, 
 	if err != nil {
 		return "", swapTableName, err
 	}
-	parsed := sqlparser.BuildParsedQuery(sqlSwapTables,
+	swapQuery := buildIdentifierQuery(sqlSwapTables,
 		tableName1, swapTableName,
 		tableName2, tableName1,
 		swapTableName, tableName2,
 	)
-	return parsed.Query, swapTableName, nil
+	return swapQuery, swapTableName, nil
 }
 
 func (e *Executor) executeAlterViewOnline(ctx context.Context, onlineDDL *schema.OnlineDDL) (err error) {
@@ -3023,7 +3150,7 @@ func (e *Executor) executeSpecialAlterDirectDDLActionMigration(ctx context.Conte
 	// Buffer queries while issuing the ALTER TABLE statement (we assume this ALTER is going to be quick,
 	// as in ALGORITHM=INSTANT or a quick partition operation)
 	toggleBuffering := func(bufferQueries bool) {
-		log.Info(fmt.Sprintf("toggling buffering: %t in migration %v", bufferQueries, onlineDDL.UUID))
+		log.Info("toggling buffering in migration", e.migrationLogAttrs(onlineDDL, slog.Bool("buffer_queries", bufferQueries))...)
 		timeout := onlineDDL.CutOverThreshold + qrBufferExtraTimeout
 
 		e.toggleBufferTableFunc(bufferingCtx, onlineDDL.Table, timeout, bufferQueries)
@@ -3031,7 +3158,7 @@ func (e *Executor) executeSpecialAlterDirectDDLActionMigration(ctx context.Conte
 			// unbuffer existing queries:
 			bufferingContextCancel()
 		}
-		log.Info(fmt.Sprintf("toggled buffering: %t in migration %v", bufferQueries, onlineDDL.UUID))
+		log.Info("toggled buffering in migration", e.migrationLogAttrs(onlineDDL, slog.Bool("buffer_queries", bufferQueries))...)
 	}
 	defer toggleBuffering(false)
 	toggleBuffering(true)
@@ -3415,7 +3542,8 @@ func (e *Executor) reviewInOrderMigrations(ctx context.Context) error {
 			return err
 		}
 		if wasFailed {
-			log.Info(fmt.Sprintf("reviewInOrderMigrations: failing in-order migration uuid=%s due to previous failed/cancelled migrations in same context", uuid))
+			log.Info("reviewInOrderMigrations: failing in-order migration due to previous failed/cancelled migrations in same context",
+				e.migrationLogAttrs(onlineDDL, slog.String("migration_context", onlineDDL.MigrationContext))...)
 		} else {
 			pendingMigrationsCount := getInOrderCompletionPendingCount(onlineDDL, pendingMigrations)
 			if err := e.updateInOrderCompletionPendingCount(ctx, uuid, pendingMigrationsCount); err != nil {
@@ -3463,7 +3591,7 @@ func (e *Executor) runNextMigration(ctx context.Context) error {
 			onlineDDL.SQL = sqlparser.String(ddlStmt)
 		}
 	}
-	log.Info(fmt.Sprintf("Executor.runNextMigration: migration %s is non conflicting and will be executed next", onlineDDL.UUID))
+	log.Info("Executor.runNextMigration: migration is non conflicting and will be executed next", e.migrationLogAttrs(onlineDDL)...)
 	e.executeMigration(ctx, onlineDDL)
 	return nil
 }
@@ -3969,7 +4097,8 @@ func (e *Executor) reviewRunningMigrations(ctx context.Context) (countRunnning i
 					return nil
 				}
 				if !s.isRunning() {
-					log.Info(fmt.Sprintf("migration %s in 'running' state but vreplication state is '%s'", uuid, s.state.String()))
+					log.Info("migration in 'running' state but vreplication state is not running",
+						e.migrationLogAttrs(onlineDDL, slog.String("vreplication_state", s.state.String()))...)
 					return nil
 				}
 				// This VRepl migration may have started from outside this tablet, so
@@ -3997,7 +4126,7 @@ func (e *Executor) reviewRunningMigrations(ctx context.Context) (countRunnning i
 				e.refreshMigrationLiveness(ctx, uuid, s, migrationRow.AsInt64("rows_copied", 0), migrationRow.AsInt64("vitess_liveness_indicator", 0))
 				if onlineDDL.TabletAlias != e.TabletAliasString() {
 					_ = e.updateMigrationTablet(ctx, uuid)
-					log.Info(fmt.Sprintf("migration %s adopted by tablet %s", uuid, e.TabletAliasString()))
+					log.Info("migration adopted by tablet", e.migrationLogAttrs(onlineDDL)...)
 				}
 				_ = e.updateRowsCopied(ctx, uuid, s.rowsCopied)
 				_ = e.updateMigrationProgressByRowsCopied(ctx, uuid, s.rowsCopied)
@@ -4062,7 +4191,10 @@ func (e *Executor) reviewRunningMigrations(ctx context.Context) (countRunnning i
 				}
 				if err := e.cutOverVReplMigration(ctx, s, shouldForceCutOver); err != nil {
 					_ = e.updateMigrationMessage(ctx, uuid, err.Error())
-					log.Error(fmt.Sprintf("cutOverVReplMigration failed %s: err=%v", onlineDDL.UUID, err))
+					log.Error("cutOverVReplMigration failed", e.migrationLogAttrs(onlineDDL,
+						slog.Any("error", err),
+						slog.String("error_code", vterrors.Code(err).String()),
+					)...)
 
 					if sqlErr, isSQLErr := sqlerror.NewSQLErrorFromError(err).(*sqlerror.SQLError); isSQLErr && sqlErr != nil {
 						// let's see if this error is actually acceptable
@@ -4110,7 +4242,7 @@ func (e *Executor) reviewRunningMigrations(ctx context.Context) (countRunnning i
 			// If we find such a migration, we do nothing. We're only looking for migrations we really
 			// don't have any information of.
 			if !uuidsFoundRunning[uuid] && !uuidsFoundPending[uuid] {
-				log.Info(fmt.Sprintf("removing migration %s from ownedRunningMigrations because it's not running and not pending", uuid))
+				log.Info("removing migration from ownedRunningMigrations because it's not running and not pending", slog.String("uuid", uuid))
 				e.ownedRunningMigrations.Delete(uuid)
 			}
 			return true
@@ -4152,8 +4284,10 @@ func (e *Executor) monitorStaleMigrations(ctx context.Context) error {
 			return err
 		}
 		livenessTimestamp := row.AsString("liveness_timestamp", "")
-		message := fmt.Sprintf("stale migration %s: found running but indicates no liveness for %v minutes, since %v", onlineDDL.UUID, staleMinutes, livenessTimestamp)
-		log.Warn("warnStaleMigrations: " + message)
+		log.Warn("monitorStaleMigrations: stale migration found running but indicates no liveness", e.migrationLogAttrs(onlineDDL,
+			slog.Int64("stale_minutes", staleMinutes),
+			slog.String("liveness_timestamp", livenessTimestamp),
+		)...)
 
 		maxStaleMinutes = max(maxStaleMinutes, staleMinutes)
 	}
@@ -4185,7 +4319,7 @@ func (e *Executor) reviewStaleMigrations(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		log.Info("reviewStaleMigrations: stale migration found: " + onlineDDL.UUID)
+		log.Info("reviewStaleMigrations: stale migration found", e.migrationLogAttrs(onlineDDL)...)
 		message := fmt.Sprintf("stale migration %s: found running but indicates no liveness in the past %v minutes", onlineDDL.UUID, staleMigrationFailMinutes)
 		if onlineDDL.TabletAlias != e.TabletAliasString() {
 			// This means another tablet started the migration, and the migration has failed due to the tablet failure (e.g. primary failover)
@@ -4338,7 +4472,7 @@ func (e *Executor) gcArtifacts(ctx context.Context) error {
 		artifacts := row["artifacts"].ToString()
 		logPath := row["log_path"].ToString()
 
-		log.Info("Executor.gcArtifacts: will GC artifacts for migration " + uuid)
+		log.Info("Executor.gcArtifacts: will GC artifacts for migration", slog.String("uuid", uuid))
 		// Remove tables:
 		artifactTables := textutil.SplitDelimitedList(artifacts)
 
@@ -4349,7 +4483,7 @@ func (e *Executor) gcArtifacts(ctx context.Context) error {
 			// is shared for multiple artifacts in this loop, we differentiate via timestamp.
 			// Also, the timestamp we create is in the past, so that the table GC mechanism can
 			// take it away from there on next iteration.
-			log.Info(fmt.Sprintf("Executor.gcArtifacts: will GC artifact %s for migration %s", artifactTable, uuid))
+			log.Info("Executor.gcArtifacts: will GC artifact for migration", slog.String("uuid", uuid), slog.String("artifact_table", artifactTable))
 			timestampInThePast := timeNow.Add(time.Duration(-i) * time.Second).UTC()
 			toTableName, err := e.gcArtifactTable(ctx, artifactTable, uuid, timestampInThePast)
 			if err == nil {
@@ -4359,7 +4493,11 @@ func (e *Executor) gcArtifacts(ctx context.Context) error {
 			} else {
 				return vterrors.Wrapf(err, "in gcArtifacts() for %s", artifactTable)
 			}
-			log.Info(fmt.Sprintf("Executor.gcArtifacts: renamed away artifact %s to %s", artifactTable, toTableName))
+			log.Info("Executor.gcArtifacts: renamed away artifact",
+				slog.String("uuid", uuid),
+				slog.String("artifact_table", artifactTable),
+				slog.String("to_table", toTableName),
+			)
 		}
 
 		// Remove logs:
@@ -4381,7 +4519,7 @@ func (e *Executor) gcArtifacts(ctx context.Context) error {
 		if err := e.updateMigrationTimestamp(ctx, "cleanup_timestamp", uuid); err != nil {
 			return err
 		}
-		log.Info("Executor.gcArtifacts: done migration " + uuid)
+		log.Info("Executor.gcArtifacts: done migration", slog.String("uuid", uuid))
 	}
 
 	return nil
@@ -4411,35 +4549,38 @@ func (e *Executor) onMigrationCheckTick() {
 		return
 	}
 
+	errAttrs := func(err error) []slog.Attr {
+		return []slog.Attr{slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String())}
+	}
 	ctx := context.Background()
 	if err := e.retryTabletFailureMigrations(ctx); err != nil {
-		log.Error(fmt.Sprint(err))
+		log.Error("Executor.onMigrationCheckTick(): retryTabletFailureMigrations failed", errAttrs(err)...)
 	}
 	if err := e.reviewQueuedMigrations(ctx); err != nil {
-		log.Error(fmt.Sprint(err))
+		log.Error("Executor.onMigrationCheckTick(): reviewQueuedMigrations failed", errAttrs(err)...)
 	}
 	if err := e.scheduleNextMigration(ctx); err != nil {
-		log.Error(fmt.Sprint(err))
+		log.Error("Executor.onMigrationCheckTick(): scheduleNextMigration failed", errAttrs(err)...)
 	}
 	if err := e.reviewInOrderMigrations(ctx); err != nil {
-		log.Error(fmt.Sprint(err))
+		log.Error("Executor.onMigrationCheckTick(): reviewInOrderMigrations failed", errAttrs(err)...)
 	}
 	if err := e.runNextMigration(ctx); err != nil {
-		log.Error(fmt.Sprint(err))
+		log.Error("Executor.onMigrationCheckTick(): runNextMigration failed", errAttrs(err)...)
 	}
 	if _, cancellable, err := e.reviewRunningMigrations(ctx); err != nil {
-		log.Error(fmt.Sprint(err))
+		log.Error("Executor.onMigrationCheckTick(): reviewRunningMigrations failed", errAttrs(err)...)
 	} else if _, err := e.cancelMigrations(ctx, cancellable, false); err != nil {
-		log.Error(fmt.Sprint(err))
+		log.Error("Executor.onMigrationCheckTick(): cancelMigrations failed", errAttrs(err)...)
 	}
 	if err := e.monitorStaleMigrations(ctx); err != nil {
-		log.Error(fmt.Sprint(err))
+		log.Error("Executor.onMigrationCheckTick(): monitorStaleMigrations failed", errAttrs(err)...)
 	}
 	if err := e.reviewStaleMigrations(ctx); err != nil {
-		log.Error(fmt.Sprint(err))
+		log.Error("Executor.onMigrationCheckTick(): reviewStaleMigrations failed", errAttrs(err)...)
 	}
 	if err := e.gcArtifacts(ctx); err != nil {
-		log.Error(fmt.Sprint(err))
+		log.Error("Executor.onMigrationCheckTick(): gcArtifacts failed", errAttrs(err)...)
 	}
 }
 
@@ -4456,7 +4597,11 @@ func (e *Executor) updateMigrationStartedTimestamp(ctx context.Context, uuid str
 	}
 	_, err = e.execQuery(ctx, bound)
 	if err != nil {
-		log.Error(fmt.Sprintf("FAIL updateMigrationStartedTimestamp: uuid=%s, error=%v", uuid, err))
+		log.Error("FAIL updateMigrationStartedTimestamp",
+			slog.String("uuid", uuid),
+			slog.Any("error", err),
+			slog.String("error_code", vterrors.Code(err).String()),
+		)
 	}
 	return err
 }
@@ -4474,9 +4619,24 @@ func (e *Executor) updateMigrationTimestamp(ctx context.Context, timestampColumn
 	}
 	_, err = e.execQuery(ctx, bound)
 	if err != nil {
-		log.Error(fmt.Sprintf("FAIL updateMigrationStartedTimestamp: uuid=%s, timestampColumn=%v, error=%v", uuid, timestampColumn, err))
+		log.Error("FAIL updateMigrationTimestamp",
+			slog.String("uuid", uuid),
+			slog.String("timestamp_column", timestampColumn),
+			slog.Any("error", err),
+			slog.String("error_code", vterrors.Code(err).String()),
+		)
 	}
 	return err
+}
+
+// recordShadowTableAnalysis records the result of running `ANALYZE TABLE` on the shadow table while
+// preparing the cut-over. It's best effort only: a failure doesn't fail the migration.
+func (e *Executor) recordShadowTableAnalysis(ctx context.Context, uuid string, analyzeErr error) {
+	if analyzeErr != nil {
+		_ = e.updateMigrationMessage(ctx, uuid, "failed ANALYZE shadow table")
+		return
+	}
+	_ = e.updateMigrationTimestamp(ctx, "shadow_analyzed_timestamp", uuid)
 }
 
 func (e *Executor) updateArtifacts(ctx context.Context, uuid string, artifacts ...string) error {
@@ -4529,7 +4689,7 @@ func (e *Executor) updateMigrationSpecialPlan(ctx context.Context, uuid string, 
 
 func (e *Executor) updateMigrationStage(ctx context.Context, uuid string, stage string, args ...any) error {
 	msg := fmt.Sprintf(stage, args...)
-	log.Info(fmt.Sprintf("updateMigrationStage: uuid=%s, stage=%s", uuid, msg))
+	log.Info("updateMigrationStage", slog.String("uuid", uuid), slog.String("stage", msg))
 	query, err := sqlparser.ParseAndBind(sqlUpdateStage,
 		sqltypes.StringBindVariable(msg),
 		sqltypes.StringBindVariable(uuid),
@@ -4582,7 +4742,7 @@ func (e *Executor) updateTabletFailure(ctx context.Context, uuid string) error {
 }
 
 func (e *Executor) updateMigrationStatusFailedOrCancelled(ctx context.Context, uuid string) error {
-	log.Info(fmt.Sprintf("updateMigrationStatus: transitioning migration: %s into status failed or cancelled", uuid))
+	log.Info("updateMigrationStatus: transitioning migration into status failed or cancelled", slog.String("uuid", uuid))
 	query, err := sqlparser.ParseAndBind(sqlUpdateMigrationStatusFailedOrCancelled,
 		sqltypes.StringBindVariable(uuid),
 	)
@@ -4594,7 +4754,7 @@ func (e *Executor) updateMigrationStatusFailedOrCancelled(ctx context.Context, u
 }
 
 func (e *Executor) updateMigrationStatus(ctx context.Context, uuid string, status schema.OnlineDDLStatus) error {
-	log.Info(fmt.Sprintf("updateMigrationStatus: transitioning migration: %s into status: %s", uuid, string(status)))
+	log.Info("updateMigrationStatus: transitioning migration into status", slog.String("uuid", uuid), slog.String("status", string(status)))
 	query, err := sqlparser.ParseAndBind(sqlUpdateMigrationStatus,
 		sqltypes.StringBindVariable(string(status)),
 		sqltypes.StringBindVariable(uuid),
@@ -4604,7 +4764,12 @@ func (e *Executor) updateMigrationStatus(ctx context.Context, uuid string, statu
 	}
 	_, err = e.execQuery(ctx, query)
 	if err != nil {
-		log.Error(fmt.Sprintf("FAIL updateMigrationStatus: uuid=%s, query=%v, error=%v", uuid, query, err))
+		log.Error("FAIL updateMigrationStatus",
+			slog.String("uuid", uuid),
+			slog.String("query", query),
+			slog.Any("error", err),
+			slog.String("error_code", vterrors.Code(err).String()),
+		)
 	}
 	return err
 }
@@ -4622,7 +4787,7 @@ func (e *Executor) updateDDLAction(ctx context.Context, uuid string, actionStr s
 }
 
 func (e *Executor) updateMigrationMessage(ctx context.Context, uuid string, message string) error {
-	log.Info(fmt.Sprintf("updateMigrationMessage: uuid=%s, message=%s", uuid, message))
+	log.Info("updateMigrationMessage", slog.String("uuid", uuid), slog.String("message", message))
 
 	maxlen := 16383
 	update := func(message string) error {
@@ -4860,7 +5025,7 @@ func (e *Executor) updateMigrationReadyToComplete(ctx context.Context, uuid stri
 			atomic.StoreInt64(&runningMigration.ReadyToComplete, storeValue)
 		}
 	}
-	log.Info(fmt.Sprintf("updateMigrationReadyToComplete: uuid=%s, isReady=%t", uuid, isReady))
+	log.Info("updateMigrationReadyToComplete", slog.String("uuid", uuid), slog.Bool("ready_to_complete", isReady))
 
 	if isReady {
 		// We set progress to 100%. Remember that progress is based on table rows estimation. We can get here
@@ -4963,7 +5128,7 @@ func (e *Executor) CleanupMigration(ctx context.Context, uuid string) (result *s
 	if !schema.IsOnlineDDLUUID(uuid) {
 		return nil, vterrors.Errorf(vtrpcpb.Code_UNKNOWN, "Not a valid migration ID in CLEANUP: %s", uuid)
 	}
-	log.Info("CleanupMigration: request to cleanup migration " + uuid)
+	log.Info("CleanupMigration: request to cleanup migration", slog.String("uuid", uuid))
 	e.migrationMutex.Lock()
 	defer e.migrationMutex.Unlock()
 
@@ -4977,7 +5142,7 @@ func (e *Executor) CleanupMigration(ctx context.Context, uuid string) (result *s
 	if err != nil {
 		return nil, err
 	}
-	log.Info(fmt.Sprintf("CleanupMigration: migration %s marked as ready to clean up", uuid))
+	log.Info("CleanupMigration: migration marked as ready to clean up", slog.String("uuid", uuid))
 	defer e.triggerNextCheckInterval()
 	return rs, nil
 }
@@ -5010,7 +5175,7 @@ func (e *Executor) CleanupAllMigrations(ctx context.Context, migrationContext st
 	if err != nil {
 		return nil, err
 	}
-	log.Info(fmt.Sprintf("CleanupMigration: %v migrations marked as ready to clean up", rs.RowsAffected))
+	log.Info("CleanupAllMigrations: migrations marked as ready to clean up", slog.Uint64("migration_count", rs.RowsAffected))
 	defer e.triggerNextCheckInterval()
 	return rs, nil
 }
@@ -5030,7 +5195,7 @@ func (e *Executor) ForceCutOverMigration(ctx context.Context, uuid string) (resu
 	if !schema.IsOnlineDDLUUID(uuid) {
 		return nil, vterrors.Errorf(vtrpcpb.Code_UNKNOWN, "Not a valid migration ID in FORCE_CUTOVER: %s", uuid)
 	}
-	log.Info("ForceCutOverMigration: request to force cut-over migration " + uuid)
+	log.Info("ForceCutOverMigration: request to force cut-over migration", slog.String("uuid", uuid))
 	e.migrationMutex.Lock()
 	defer e.migrationMutex.Unlock()
 
@@ -5045,7 +5210,7 @@ func (e *Executor) ForceCutOverMigration(ctx context.Context, uuid string) (resu
 		return nil, err
 	}
 	e.triggerNextCheckInterval()
-	log.Info(fmt.Sprintf("ForceCutOverMigration: migration %s marked for forced cut-over", uuid))
+	log.Info("ForceCutOverMigration: migration marked for forced cut-over", slog.String("uuid", uuid))
 	return rs, nil
 }
 
@@ -5062,7 +5227,7 @@ func (e *Executor) ForceCutOverPendingMigrations(ctx context.Context, migrationC
 	if err != nil {
 		return result, err
 	}
-	log.Info(fmt.Sprintf("ForceCutOverPendingMigrations: iterating %v migrations", len(pendingMigrations)))
+	log.Info("ForceCutOverPendingMigrations: iterating migrations", slog.Int("migration_count", len(pendingMigrations)))
 
 	result = &sqltypes.Result{}
 	matched := 0
@@ -5071,14 +5236,14 @@ func (e *Executor) ForceCutOverPendingMigrations(ctx context.Context, migrationC
 			continue
 		}
 		matched++
-		log.Info("ForceCutOverPendingMigrations: applying to " + pm.uuid)
+		log.Info("ForceCutOverPendingMigrations: applying to migration", slog.String("uuid", pm.uuid))
 		res, err := e.ForceCutOverMigration(ctx, pm.uuid)
 		if err != nil {
 			return result, err
 		}
 		result.AppendResult(res)
 	}
-	log.Info(fmt.Sprintf("ForceCutOverPendingMigrations: done iterating %v migrations, matched %d", len(pendingMigrations), matched))
+	log.Info("ForceCutOverPendingMigrations: done iterating migrations", slog.Int("migration_count", len(pendingMigrations)), slog.Int("matched_count", matched))
 	return result, nil
 }
 
@@ -5094,7 +5259,7 @@ func (e *Executor) SetMigrationCutOverThreshold(ctx context.Context, uuid string
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid cut-over threshold value: %s. Try '5s' to '30s'", thresholdString)
 	}
 
-	log.Info(fmt.Sprintf("SetMigrationCutOverThreshold: request to set cut-over threshold to %v on migration %s", threshold, uuid))
+	log.Info("SetMigrationCutOverThreshold: request to set cut-over threshold on migration", slog.String("uuid", uuid), slog.Duration("cut_over_threshold", threshold))
 	e.migrationMutex.Lock()
 	defer e.migrationMutex.Unlock()
 
@@ -5114,7 +5279,7 @@ func (e *Executor) SetMigrationCutOverThreshold(ctx context.Context, uuid string
 		return nil, err
 	}
 	e.triggerNextCheckInterval()
-	log.Info(fmt.Sprintf("SetMigrationCutOverThreshold: migration %s cut-over threshold was set to %v", uuid, threshold))
+	log.Info("SetMigrationCutOverThreshold: migration cut-over threshold was set", slog.String("uuid", uuid), slog.Duration("cut_over_threshold", threshold))
 	return rs, nil
 }
 
@@ -5130,7 +5295,7 @@ func (e *Executor) CompleteMigration(ctx context.Context, uuid string, shardsArg
 		// Does not apply to this shard!
 		return &sqltypes.Result{}, nil
 	}
-	log.Info("CompleteMigration: request to complete migration " + uuid)
+	log.Info("CompleteMigration: request to complete migration", slog.String("uuid", uuid))
 
 	e.migrationMutex.Lock()
 	defer e.migrationMutex.Unlock()
@@ -5146,7 +5311,7 @@ func (e *Executor) CompleteMigration(ctx context.Context, uuid string, shardsArg
 	if err != nil {
 		return nil, err
 	}
-	log.Info(fmt.Sprintf("CompleteMigration: migration %s marked as unpostponed", uuid))
+	log.Info("CompleteMigration: migration marked as unpostponed", slog.String("uuid", uuid))
 	return rs, nil
 }
 
@@ -5163,7 +5328,7 @@ func (e *Executor) CompletePendingMigrations(ctx context.Context, migrationConte
 	if err != nil {
 		return result, err
 	}
-	log.Info(fmt.Sprintf("CompletePendingMigrations: iterating %v migrations", len(pendingMigrations)))
+	log.Info("CompletePendingMigrations: iterating migrations", slog.Int("migration_count", len(pendingMigrations)))
 
 	result = &sqltypes.Result{}
 	matched := 0
@@ -5172,14 +5337,14 @@ func (e *Executor) CompletePendingMigrations(ctx context.Context, migrationConte
 			continue
 		}
 		matched++
-		log.Info("CompletePendingMigrations: completing " + pm.uuid)
+		log.Info("CompletePendingMigrations: completing migration", slog.String("uuid", pm.uuid))
 		res, err := e.CompleteMigration(ctx, pm.uuid, "")
 		if err != nil {
 			return result, err
 		}
 		result.AppendResult(res)
 	}
-	log.Info(fmt.Sprintf("CompletePendingMigrations: done iterating %v migrations, matched %d", len(pendingMigrations), matched))
+	log.Info("CompletePendingMigrations: done iterating migrations", slog.Int("migration_count", len(pendingMigrations)), slog.Int("matched_count", matched))
 	return result, nil
 }
 
@@ -5191,7 +5356,7 @@ func (e *Executor) PostponeCompleteMigration(ctx context.Context, uuid string) (
 	if !schema.IsOnlineDDLUUID(uuid) {
 		return nil, vterrors.Errorf(vtrpcpb.Code_UNKNOWN, "Not a valid migration ID in POSTPONE COMPLETE: %s", uuid)
 	}
-	log.Info("PostponeCompleteMigration: request to postpone complete migration " + uuid)
+	log.Info("PostponeCompleteMigration: request to postpone complete migration", slog.String("uuid", uuid))
 
 	e.migrationMutex.Lock()
 	defer e.migrationMutex.Unlock()
@@ -5207,7 +5372,7 @@ func (e *Executor) PostponeCompleteMigration(ctx context.Context, uuid string) (
 	if err != nil {
 		return nil, err
 	}
-	log.Info(fmt.Sprintf("PostponeCompleteMigration: migration %s marked as postponed", uuid))
+	log.Info("PostponeCompleteMigration: migration marked as postponed", slog.String("uuid", uuid))
 	return rs, nil
 }
 
@@ -5224,7 +5389,7 @@ func (e *Executor) PostponeCompletePendingMigrations(ctx context.Context, migrat
 	if err != nil {
 		return result, err
 	}
-	log.Info(fmt.Sprintf("PostponeCompletePendingMigrations: iterating %v migrations", len(pendingMigrations)))
+	log.Info("PostponeCompletePendingMigrations: iterating migrations", slog.Int("migration_count", len(pendingMigrations)))
 
 	result = &sqltypes.Result{}
 	matched := 0
@@ -5233,14 +5398,14 @@ func (e *Executor) PostponeCompletePendingMigrations(ctx context.Context, migrat
 			continue
 		}
 		matched++
-		log.Info("PostponeCompletePendingMigrations: postpone completion of " + pm.uuid)
+		log.Info("PostponeCompletePendingMigrations: postpone completion of migration", slog.String("uuid", pm.uuid))
 		res, err := e.PostponeCompleteMigration(ctx, pm.uuid)
 		if err != nil {
 			return result, err
 		}
 		result.AppendResult(res)
 	}
-	log.Info(fmt.Sprintf("PostponeCompletePendingMigrations: done iterating %v migrations, matched %d", len(pendingMigrations), matched))
+	log.Info("PostponeCompletePendingMigrations: done iterating migrations", slog.Int("migration_count", len(pendingMigrations)), slog.Int("matched_count", matched))
 	return result, nil
 }
 
@@ -5256,7 +5421,7 @@ func (e *Executor) LaunchMigration(ctx context.Context, uuid string, shardsArg s
 		// Does not apply  to this shard!
 		return &sqltypes.Result{}, nil
 	}
-	log.Info("LaunchMigration: request to launch migration " + uuid)
+	log.Info("LaunchMigration: request to launch migration", slog.String("uuid", uuid))
 
 	e.migrationMutex.Lock()
 	defer e.migrationMutex.Unlock()
@@ -5272,7 +5437,7 @@ func (e *Executor) LaunchMigration(ctx context.Context, uuid string, shardsArg s
 	if err != nil {
 		return nil, err
 	}
-	log.Info(fmt.Sprintf("LaunchMigration: migration %s marked as unpostponed", uuid))
+	log.Info("LaunchMigration: migration marked as unpostponed", slog.String("uuid", uuid))
 	return rs, nil
 }
 
@@ -5290,7 +5455,7 @@ func (e *Executor) LaunchMigrations(ctx context.Context, migrationContext string
 		return result, err
 	}
 	rows := r.Named().Rows
-	log.Info(fmt.Sprintf("LaunchMigrations: iterating %v migrations", len(rows)))
+	log.Info("LaunchMigrations: iterating migrations", slog.Int("migration_count", len(rows)))
 	result = &sqltypes.Result{}
 	for _, row := range rows {
 		uuid := row["migration_uuid"].ToString()
@@ -5298,14 +5463,14 @@ func (e *Executor) LaunchMigrations(ctx context.Context, migrationContext string
 		if migrationContext != "" && migrationContext != mc {
 			continue
 		}
-		log.Info("LaunchMigrations: unpostponing " + uuid)
+		log.Info("LaunchMigrations: unpostponing migration", slog.String("uuid", uuid))
 		res, err := e.LaunchMigration(ctx, uuid, "")
 		if err != nil {
 			return result, err
 		}
 		result.AppendResult(res)
 	}
-	log.Info(fmt.Sprintf("LaunchMigrations: done iterating %v migrations", len(rows)))
+	log.Info("LaunchMigrations: done iterating migrations", slog.Int("migration_count", len(rows)))
 	return result, nil
 }
 
@@ -5416,7 +5581,7 @@ func (e *Executor) SubmitMigration(
 		return nil, vterrors.New(vtrpcpb.Code_FAILED_PRECONDITION, schema.ErrOnlineDDLDisabled.Error())
 	}
 
-	log.Info(fmt.Sprintf("SubmitMigration: request to submit migration with statement: %0.50s...", sqlparser.CanonicalString(stmt)))
+	log.Info("SubmitMigration: request to submit migration with statement", slog.String("query", fmt.Sprintf("%0.50s...", sqlparser.CanonicalString(stmt))))
 	if ddlStmt, ok := stmt.(sqlparser.DDLStatement); ok {
 		// This validation should have taken place on submission. However, the query may have mutated
 		// during transfer, and this validation is here to catch any malformed mutation.
@@ -5440,7 +5605,7 @@ func (e *Executor) SubmitMigration(
 		return nil, vterrors.Wrapf(err, "while checking whether migration %s exists", onlineDDL.UUID)
 	}
 	if storedMigration != nil {
-		log.Info(fmt.Sprintf("SubmitMigration: migration %s already exists with migration_context=%s, table=%s", onlineDDL.UUID, storedMigration.MigrationContext, onlineDDL.Table))
+		log.Info("SubmitMigration: migration already exists", e.migrationLogAttrs(onlineDDL, slog.String("migration_context", storedMigration.MigrationContext))...)
 		// A migration already exists with the same UUID. This is fine, we allow re-submitting migrations
 		// with the same UUID, as we provide idempotency.
 		// So we will _mostly_ ignore the request: we will not submit a new migration. However, we will do
@@ -5465,7 +5630,10 @@ func (e *Executor) SubmitMigration(
 	if err != nil {
 		return nil, err
 	}
-	log.Info(fmt.Sprintf("SubmitMigration: request to submit migration %s; action=%s, table=%s", onlineDDL.UUID, actionStr, onlineDDL.Table))
+	log.Info("SubmitMigration: request to submit migration", e.migrationLogAttrs(onlineDDL,
+		slog.String("ddl_action", actionStr),
+		slog.String("ddl_strategy", string(onlineDDL.Strategy)),
+	)...)
 
 	revertedUUID, _ := onlineDDL.GetRevertUUID(e.env.Environment().Parser()) // Empty value if the migration is not actually a REVERT. Safe to ignore error.
 	retainArtifactsSeconds := int64(retainOnlineDDLTables.Seconds())
@@ -5513,7 +5681,7 @@ func (e *Executor) SubmitMigration(
 	if err != nil {
 		return nil, vterrors.Wrapf(err, "submitting migration %v", onlineDDL.UUID)
 	}
-	log.Info(fmt.Sprintf("SubmitMigration: migration %s submitted", onlineDDL.UUID))
+	log.Info("SubmitMigration: migration submitted", e.migrationLogAttrs(onlineDDL)...)
 
 	defer e.triggerNextCheckInterval()
 

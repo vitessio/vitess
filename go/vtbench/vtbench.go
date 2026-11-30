@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
@@ -134,7 +135,7 @@ func (b *Bench) Run(ctx context.Context) error {
 }
 
 func (b *Bench) createConns(ctx context.Context) error {
-	log.Debug(fmt.Sprintf("creating %d client connections...", b.Threads))
+	log.Debug("creating client connections...", slog.Int("thread_count", b.Threads))
 	start := time.Now()
 	reportInterval := 2 * time.Second
 	report := start.Add(reportInterval)
@@ -148,15 +149,15 @@ func (b *Bench) createConns(ctx context.Context) error {
 
 		switch b.ConnParams.Protocol {
 		case MySQL:
-			log.Debug(fmt.Sprintf("connecting to %s using mysql protocol...", host))
+			log.Debug("connecting to host using mysql protocol...", slog.String("host", host))
 			conn = &mysqlClientConn{}
 			err = conn.connect(ctx, cp)
 		case GRPCVtgate:
-			log.Debug(fmt.Sprintf("connecting to %s using grpc vtgate protocol...", host))
+			log.Debug("connecting to host using grpc vtgate protocol...", slog.String("host", host))
 			conn = &grpcVtgateConn{}
 			err = conn.connect(ctx, cp)
 		case GRPCVttablet:
-			log.Debug(fmt.Sprintf("connecting to %s using grpc vttablet protocol...", host))
+			log.Debug("connecting to host using grpc vttablet protocol...", slog.String("host", host))
 			conn = &grpcVttabletConn{}
 			err = conn.connect(ctx, cp)
 		default:
@@ -196,13 +197,13 @@ func (b *Bench) createThreads(ctx context.Context) {
 	// Create a barrier so all the threads start at the same time
 	b.lock.Lock()
 
-	log.Debug(fmt.Sprintf("starting %d threads", b.Threads))
+	log.Debug("starting threads", slog.Int("thread_count", b.Threads))
 	for i := 0; i < b.Threads; i++ {
 		b.wg.Add(1)
 		go b.threads[i].clientLoop(ctx)
 	}
 
-	log.Debug(fmt.Sprintf("waiting for %d threads to start", b.Threads))
+	log.Debug("waiting for threads to start", slog.Int("thread_count", b.Threads))
 	b.wg.Wait()
 
 	b.wg.Add(b.Threads)
@@ -214,7 +215,7 @@ func (b *Bench) runTest(ctx context.Context) error {
 	b.lock.Unlock()
 
 	// Then wait for them all to finish looping
-	log.Debug(fmt.Sprintf("waiting for %d threads to finish", b.Threads))
+	log.Debug("waiting for threads to finish", slog.Int("thread_count", b.Threads))
 	b.wg.Wait()
 	b.TotalTime = time.Since(start)
 
@@ -227,9 +228,9 @@ func (bt *benchThread) clientLoop(ctx context.Context) {
 	// Declare that startup is finished and wait for
 	// the barrier
 	b.wg.Done()
-	log.Debug(fmt.Sprintf("thread %d waiting for startup barrier", bt.i))
+	log.Debug("thread waiting for startup barrier", slog.Int("thread", bt.i))
 	b.lock.RLock()
-	log.Debug(fmt.Sprintf("thread %d starting loop", bt.i))
+	log.Debug("thread starting loop", slog.Int("thread", bt.i))
 
 	for i := 0; i < b.Count; i++ {
 		// Enforce the deadline across all protocols, even if execute()
@@ -241,12 +242,13 @@ func (bt *benchThread) clientLoop(ctx context.Context) {
 		result, err := bt.conn.execute(ctx, bt.query, bt.bindVars)
 		b.Timings.Record("query", start)
 		if err != nil {
-			b.Errors.Add(errorCode(err).String(), 1)
+			code := errorCode(err).String()
+			b.Errors.Add(code, 1)
 			if b.ContinueOnError && ctx.Err() == nil {
-				log.Debug(fmt.Sprintf("query error: %v", err))
+				log.Debug("query error", slog.Any("error", err), slog.String("error_code", code))
 				continue
 			}
-			log.Error(fmt.Sprintf("query error: %v", err))
+			log.Error("query error", slog.Any("error", err), slog.String("error_code", code))
 			break
 		} else {
 			b.Rows.Add(int64(len(result.Rows)))

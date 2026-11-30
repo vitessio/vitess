@@ -61,12 +61,14 @@ type MysqlDaemon interface {
 	StartReplicationUntilAfter(ctx context.Context, pos replication.Position) error
 	StopReplication(ctx context.Context, hookExtraEnv map[string]string) error
 	StopIOThread(ctx context.Context) error
+	RestartReplicationReceiver(ctx context.Context, hookExtraEnv map[string]string) error
 	ReplicationStatus(ctx context.Context) (replication.ReplicationStatus, error)
 	PrimaryStatus(ctx context.Context) (replication.PrimaryStatus, error)
 	CollectFullStatusData(ctx context.Context) (*replicationdatapb.FullStatus, error)
 	GetGTIDPurged(ctx context.Context) (replication.Position, error)
 	SetSemiSyncEnabled(ctx context.Context, source, replica bool) error
 	SemiSyncEnabled(ctx context.Context) (source, replica bool)
+	ReadSemiSyncEnabled(ctx context.Context) (source, replica bool, err error)
 	SemiSyncExtensionLoaded(ctx context.Context) (mysql.SemiSyncType, error)
 	SemiSyncStatus(ctx context.Context) (source, replica bool)
 	SemiSyncReplicationStatus(ctx context.Context) (bool, error)

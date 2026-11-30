@@ -3240,7 +3240,7 @@ export const vtadmin = $root.vtadmin = (() => {
         Cluster.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -3500,13 +3500,13 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.backup = $root.mysqlctl.BackupInfo.decode(reader, reader.uint32(), $undefined, _depth + 1, message.backup);
+                        message.backup = $root.mysqlctl.BackupInfo.decode(reader, reader.size(), $undefined, _depth + 1, message.backup);
                         continue;
                     }
                 }
@@ -3539,7 +3539,7 @@ export const vtadmin = $root.vtadmin = (() => {
         ClusterBackup.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -3811,7 +3811,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 case 2: {
@@ -3819,7 +3819,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (message.aliases === $util.emptyObject)
                             message.aliases = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -3837,7 +3837,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.topodata.CellsAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.topodata.CellsAlias.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -3880,7 +3880,7 @@ export const vtadmin = $root.vtadmin = (() => {
         ClusterCellsAliases.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -4178,7 +4178,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 case 2: {
@@ -4193,7 +4193,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.cell_info = $root.topodata.CellInfo.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cell_info);
+                        message.cell_info = $root.topodata.CellInfo.decode(reader, reader.size(), $undefined, _depth + 1, message.cell_info);
                         continue;
                     }
                 }
@@ -4226,7 +4226,7 @@ export const vtadmin = $root.vtadmin = (() => {
         ClusterCellInfo.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -4525,7 +4525,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 case 2: {
@@ -4549,7 +4549,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.position_info = $root.vtctldata.ShardReplicationPositionsResponse.decode(reader, reader.uint32(), $undefined, _depth + 1, message.position_info);
+                        message.position_info = $root.vtctldata.ShardReplicationPositionsResponse.decode(reader, reader.size(), $undefined, _depth + 1, message.position_info);
                         continue;
                     }
                 }
@@ -4582,7 +4582,7 @@ export const vtadmin = $root.vtadmin = (() => {
         ClusterShardReplicationPosition.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -4874,7 +4874,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.workflows && message.workflows.length))
                             message.workflows = [];
-                        message.workflows.push($root.vtadmin.Workflow.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.workflows.push($root.vtadmin.Workflow.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 2: {
@@ -4915,7 +4915,7 @@ export const vtadmin = $root.vtadmin = (() => {
         ClusterWorkflows.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -5217,13 +5217,13 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.keyspace = $root.vtctldata.Keyspace.decode(reader, reader.uint32(), $undefined, _depth + 1, message.keyspace);
+                        message.keyspace = $root.vtctldata.Keyspace.decode(reader, reader.size(), $undefined, _depth + 1, message.keyspace);
                         continue;
                     }
                 case 3: {
@@ -5231,7 +5231,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (message.shards === $util.emptyObject)
                             message.shards = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -5249,7 +5249,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.vtctldata.Shard.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.vtctldata.Shard.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -5292,7 +5292,7 @@ export const vtadmin = $root.vtadmin = (() => {
         Keyspace.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -5621,7 +5621,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 case 2: {
@@ -5638,7 +5638,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.table_definitions && message.table_definitions.length))
                             message.table_definitions = [];
-                        message.table_definitions.push($root.tabletmanagerdata.TableDefinition.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.table_definitions.push($root.tabletmanagerdata.TableDefinition.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 4: {
@@ -5646,7 +5646,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (message.table_sizes === $util.emptyObject)
                             message.table_sizes = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -5664,7 +5664,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.vtadmin.Schema.TableSize.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.vtadmin.Schema.TableSize.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -5707,7 +5707,7 @@ export const vtadmin = $root.vtadmin = (() => {
         Schema.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -6072,7 +6072,7 @@ export const vtadmin = $root.vtadmin = (() => {
             ShardTableSize.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -6399,7 +6399,7 @@ export const vtadmin = $root.vtadmin = (() => {
                                 break;
                             if (message.by_shard === $util.emptyObject)
                                 message.by_shard = {};
-                            let end2 = reader.uint32() + reader.pos;
+                            let end2 = reader.size() + reader.pos;
                             if (end2 > reader.len)
                                 throw $RangeError("index out of range");
                             reader.len = end2;
@@ -6417,7 +6417,7 @@ export const vtadmin = $root.vtadmin = (() => {
                                 case 2:
                                     if (wireType !== 2)
                                         break;
-                                    value = $root.vtadmin.Schema.ShardTableSize.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                    value = $root.vtadmin.Schema.ShardTableSize.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                     continue;
                                 }
                                 reader.skipType(wireType, _depth, tag2);
@@ -6460,7 +6460,7 @@ export const vtadmin = $root.vtadmin = (() => {
             TableSize.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -6788,13 +6788,13 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.schema_migration = $root.vtctldata.SchemaMigration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.schema_migration);
+                        message.schema_migration = $root.vtctldata.SchemaMigration.decode(reader, reader.size(), $undefined, _depth + 1, message.schema_migration);
                         continue;
                     }
                 }
@@ -6827,7 +6827,7 @@ export const vtadmin = $root.vtadmin = (() => {
         SchemaMigration.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -7095,13 +7095,13 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.shard = $root.vtctldata.Shard.decode(reader, reader.uint32(), $undefined, _depth + 1, message.shard);
+                        message.shard = $root.vtctldata.Shard.decode(reader, reader.size(), $undefined, _depth + 1, message.shard);
                         continue;
                     }
                 }
@@ -7134,7 +7134,7 @@ export const vtadmin = $root.vtadmin = (() => {
         Shard.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -7422,13 +7422,13 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.srv_v_schema = $root.vschema.SrvVSchema.decode(reader, reader.uint32(), $undefined, _depth + 1, message.srv_v_schema);
+                        message.srv_v_schema = $root.vschema.SrvVSchema.decode(reader, reader.size(), $undefined, _depth + 1, message.srv_v_schema);
                         continue;
                     }
                 }
@@ -7461,7 +7461,7 @@ export const vtadmin = $root.vtadmin = (() => {
         SrvVSchema.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -7760,13 +7760,13 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.tablet = $root.topodata.Tablet.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet);
+                        message.tablet = $root.topodata.Tablet.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet);
                         continue;
                     }
                 case 3: {
@@ -7817,7 +7817,7 @@ export const vtadmin = $root.vtadmin = (() => {
         Tablet.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -8145,7 +8145,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 case 2: {
@@ -8160,7 +8160,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.v_schema = $root.vschema.Keyspace.decode(reader, reader.uint32(), $undefined, _depth + 1, message.v_schema);
+                        message.v_schema = $root.vschema.Keyspace.decode(reader, reader.size(), $undefined, _depth + 1, message.v_schema);
                         continue;
                     }
                 }
@@ -8193,7 +8193,7 @@ export const vtadmin = $root.vtadmin = (() => {
         VSchema.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -8490,7 +8490,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 case 3: {
@@ -8532,7 +8532,7 @@ export const vtadmin = $root.vtadmin = (() => {
         Vtctld.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -8878,7 +8878,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 case 5: {
@@ -8928,7 +8928,7 @@ export const vtadmin = $root.vtadmin = (() => {
         VTGate.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -9251,7 +9251,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 case 2: {
@@ -9266,7 +9266,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.workflow = $root.vtctldata.Workflow.decode(reader, reader.uint32(), $undefined, _depth + 1, message.workflow);
+                        message.workflow = $root.vtctldata.Workflow.decode(reader, reader.size(), $undefined, _depth + 1, message.workflow);
                         continue;
                     }
                 }
@@ -9299,7 +9299,7 @@ export const vtadmin = $root.vtadmin = (() => {
         Workflow.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -9585,7 +9585,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.request = $root.vtctldata.WorkflowDeleteRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.request);
+                        message.request = $root.vtctldata.WorkflowDeleteRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.request);
                         continue;
                     }
                 }
@@ -9618,7 +9618,7 @@ export const vtadmin = $root.vtadmin = (() => {
         WorkflowDeleteRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -9891,7 +9891,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.request = $root.vtctldata.WorkflowSwitchTrafficRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.request);
+                        message.request = $root.vtctldata.WorkflowSwitchTrafficRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.request);
                         continue;
                     }
                 }
@@ -9924,7 +9924,7 @@ export const vtadmin = $root.vtadmin = (() => {
         WorkflowSwitchTrafficRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -10237,7 +10237,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.request = $root.vtctldata.ApplySchemaRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.request);
+                        message.request = $root.vtctldata.ApplySchemaRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.request);
                         continue;
                     }
                 }
@@ -10270,7 +10270,7 @@ export const vtadmin = $root.vtadmin = (() => {
         ApplySchemaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -10561,7 +10561,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.request = $root.vtctldata.CancelSchemaMigrationRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.request);
+                        message.request = $root.vtctldata.CancelSchemaMigrationRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.request);
                         continue;
                     }
                 }
@@ -10594,7 +10594,7 @@ export const vtadmin = $root.vtadmin = (() => {
         CancelSchemaMigrationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -10867,7 +10867,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.request = $root.vtctldata.CleanupSchemaMigrationRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.request);
+                        message.request = $root.vtctldata.CleanupSchemaMigrationRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.request);
                         continue;
                     }
                 }
@@ -10900,7 +10900,7 @@ export const vtadmin = $root.vtadmin = (() => {
         CleanupSchemaMigrationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -11173,7 +11173,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.request = $root.vtctldata.CompleteSchemaMigrationRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.request);
+                        message.request = $root.vtctldata.CompleteSchemaMigrationRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.request);
                         continue;
                     }
                 }
@@ -11206,7 +11206,7 @@ export const vtadmin = $root.vtadmin = (() => {
         CompleteSchemaMigrationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -11515,7 +11515,7 @@ export const vtadmin = $root.vtadmin = (() => {
         ConcludeTransactionRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -11784,7 +11784,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.options = $root.vtctldata.CreateKeyspaceRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.options);
+                        message.options = $root.vtctldata.CreateKeyspaceRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.options);
                         continue;
                     }
                 }
@@ -11817,7 +11817,7 @@ export const vtadmin = $root.vtadmin = (() => {
         CreateKeyspaceRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -12070,7 +12070,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.keyspace = $root.vtadmin.Keyspace.decode(reader, reader.uint32(), $undefined, _depth + 1, message.keyspace);
+                        message.keyspace = $root.vtadmin.Keyspace.decode(reader, reader.size(), $undefined, _depth + 1, message.keyspace);
                         continue;
                     }
                 }
@@ -12103,7 +12103,7 @@ export const vtadmin = $root.vtadmin = (() => {
         CreateKeyspaceResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -12366,7 +12366,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.options = $root.vtctldata.CreateShardRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.options);
+                        message.options = $root.vtctldata.CreateShardRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.options);
                         continue;
                     }
                 }
@@ -12399,7 +12399,7 @@ export const vtadmin = $root.vtadmin = (() => {
         CreateShardRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -12672,7 +12672,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.options = $root.vtctldata.DeleteKeyspaceRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.options);
+                        message.options = $root.vtctldata.DeleteKeyspaceRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.options);
                         continue;
                     }
                 }
@@ -12705,7 +12705,7 @@ export const vtadmin = $root.vtadmin = (() => {
         DeleteKeyspaceRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -12978,7 +12978,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.options = $root.vtctldata.DeleteShardsRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.options);
+                        message.options = $root.vtctldata.DeleteShardsRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.options);
                         continue;
                     }
                 }
@@ -13011,7 +13011,7 @@ export const vtadmin = $root.vtadmin = (() => {
         DeleteShardsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -13288,7 +13288,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.alias);
+                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.alias);
                         continue;
                     }
                 case 2: {
@@ -13338,7 +13338,7 @@ export const vtadmin = $root.vtadmin = (() => {
         DeleteTabletRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -13632,7 +13632,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 }
@@ -13665,7 +13665,7 @@ export const vtadmin = $root.vtadmin = (() => {
         DeleteTabletResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -13938,7 +13938,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.options = $root.vtctldata.EmergencyReparentShardRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.options);
+                        message.options = $root.vtctldata.EmergencyReparentShardRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.options);
                         continue;
                     }
                 }
@@ -13971,7 +13971,7 @@ export const vtadmin = $root.vtadmin = (() => {
         EmergencyFailoverShardRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -14270,7 +14270,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 case 2: {
@@ -14294,7 +14294,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.promoted_primary = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.promoted_primary);
+                        message.promoted_primary = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.promoted_primary);
                         continue;
                     }
                 case 5: {
@@ -14302,7 +14302,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.events && message.events.length))
                             message.events = [];
-                        message.events.push($root.logutil.Event.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.events.push($root.logutil.Event.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -14335,7 +14335,7 @@ export const vtadmin = $root.vtadmin = (() => {
         EmergencyFailoverShardResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -14677,7 +14677,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.table_size_options = $root.vtadmin.GetSchemaTableSizeOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.table_size_options);
+                        message.table_size_options = $root.vtadmin.GetSchemaTableSizeOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.table_size_options);
                         continue;
                     }
                 }
@@ -14710,7 +14710,7 @@ export const vtadmin = $root.vtadmin = (() => {
         FindSchemaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -15047,7 +15047,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.request_options = $root.vtctldata.GetBackupsRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.request_options);
+                        message.request_options = $root.vtctldata.GetBackupsRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.request_options);
                         continue;
                     }
                 }
@@ -15080,7 +15080,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetBackupsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -15389,7 +15389,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.backups && message.backups.length))
                             message.backups = [];
-                        message.backups.push($root.vtadmin.ClusterBackup.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.backups.push($root.vtadmin.ClusterBackup.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -15422,7 +15422,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetBackupsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -15755,7 +15755,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetCellInfosRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -16040,7 +16040,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.cell_infos && message.cell_infos.length))
                             message.cell_infos = [];
-                        message.cell_infos.push($root.vtadmin.ClusterCellInfo.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.cell_infos.push($root.vtadmin.ClusterCellInfo.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -16073,7 +16073,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetCellInfosResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -16365,7 +16365,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetCellsAliasesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -16619,7 +16619,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.aliases && message.aliases.length))
                             message.aliases = [];
-                        message.aliases.push($root.vtadmin.ClusterCellsAliases.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.aliases.push($root.vtadmin.ClusterCellsAliases.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -16652,7 +16652,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetCellsAliasesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -16920,7 +16920,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetClustersRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -17145,7 +17145,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.clusters && message.clusters.length))
                             message.clusters = [];
-                        message.clusters.push($root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.clusters.push($root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -17178,7 +17178,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetClustersResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -17453,7 +17453,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.alias);
+                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.alias);
                         continue;
                     }
                 }
@@ -17486,7 +17486,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetFullStatusRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -17776,7 +17776,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetGatesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -18030,7 +18030,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.gates && message.gates.length))
                             message.gates = [];
-                        message.gates.push($root.vtadmin.VTGate.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.gates.push($root.vtadmin.VTGate.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -18063,7 +18063,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetGatesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -18374,7 +18374,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetKeyspaceRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -18660,7 +18660,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetKeyspacesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -18914,7 +18914,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.keyspaces && message.keyspaces.length))
                             message.keyspaces = [];
-                        message.keyspaces.push($root.vtadmin.Keyspace.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.keyspaces.push($root.vtadmin.Keyspace.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -18947,7 +18947,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetKeyspacesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -19262,7 +19262,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.table_size_options = $root.vtadmin.GetSchemaTableSizeOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.table_size_options);
+                        message.table_size_options = $root.vtadmin.GetSchemaTableSizeOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.table_size_options);
                         continue;
                     }
                 }
@@ -19295,7 +19295,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetSchemaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -19587,7 +19587,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.table_size_options = $root.vtadmin.GetSchemaTableSizeOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.table_size_options);
+                        message.table_size_options = $root.vtadmin.GetSchemaTableSizeOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.table_size_options);
                         continue;
                     }
                 }
@@ -19620,7 +19620,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetSchemasRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -19888,7 +19888,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.schemas && message.schemas.length))
                             message.schemas = [];
-                        message.schemas.push($root.vtadmin.Schema.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.schemas.push($root.vtadmin.Schema.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -19921,7 +19921,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetSchemasResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -20180,7 +20180,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.cluster_requests && message.cluster_requests.length))
                             message.cluster_requests = [];
-                        message.cluster_requests.push($root.vtadmin.GetSchemaMigrationsRequest.ClusterRequest.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.cluster_requests.push($root.vtadmin.GetSchemaMigrationsRequest.ClusterRequest.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -20213,7 +20213,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetSchemaMigrationsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -20485,7 +20485,7 @@ export const vtadmin = $root.vtadmin = (() => {
                     case 2: {
                             if (wireType !== 2)
                                 break;
-                            message.request = $root.vtctldata.GetSchemaMigrationsRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.request);
+                            message.request = $root.vtctldata.GetSchemaMigrationsRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.request);
                             continue;
                         }
                     }
@@ -20518,7 +20518,7 @@ export const vtadmin = $root.vtadmin = (() => {
             ClusterRequest.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -20778,7 +20778,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.schema_migrations && message.schema_migrations.length))
                             message.schema_migrations = [];
-                        message.schema_migrations.push($root.vtadmin.SchemaMigration.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.schema_migrations.push($root.vtadmin.SchemaMigration.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -20811,7 +20811,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetSchemaMigrationsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -21145,7 +21145,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetShardReplicationPositionsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -21440,7 +21440,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.replication_positions && message.replication_positions.length))
                             message.replication_positions = [];
-                        message.replication_positions.push($root.vtadmin.ClusterShardReplicationPosition.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.replication_positions.push($root.vtadmin.ClusterShardReplicationPosition.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -21473,7 +21473,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetShardReplicationPositionsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -21805,7 +21805,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetSrvKeyspaceRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -22133,7 +22133,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetSrvKeyspacesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -22410,7 +22410,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (message.srv_keyspaces === $util.emptyObject)
                             message.srv_keyspaces = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -22428,7 +22428,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.vtctldata.GetSrvKeyspacesResponse.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.vtctldata.GetSrvKeyspacesResponse.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -22471,7 +22471,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetSrvKeyspacesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -22789,7 +22789,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetSrvVSchemaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -23096,7 +23096,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetSrvVSchemasRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -23371,7 +23371,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.srv_v_schemas && message.srv_v_schemas.length))
                             message.srv_v_schemas = [];
-                        message.srv_v_schemas.push($root.vtadmin.SrvVSchema.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.srv_v_schemas.push($root.vtadmin.SrvVSchema.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -23404,7 +23404,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetSrvVSchemasResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -23715,7 +23715,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetSchemaTableSizeOptions.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -23977,7 +23977,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.alias);
+                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.alias);
                         continue;
                     }
                 case 2: {
@@ -24018,7 +24018,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetTabletRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -24319,7 +24319,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetTabletsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -24573,7 +24573,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.tablets && message.tablets.length))
                             message.tablets = [];
-                        message.tablets.push($root.vtadmin.Tablet.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.tablets.push($root.vtadmin.Tablet.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -24606,7 +24606,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetTabletsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -24917,7 +24917,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetTopologyPathRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -25186,7 +25186,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.request = $root.vtctldata.GetTransactionInfoRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.request);
+                        message.request = $root.vtctldata.GetTransactionInfoRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.request);
                         continue;
                     }
                 }
@@ -25219,7 +25219,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetTransactionInfoRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -25548,7 +25548,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetUnresolvedTransactionsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -25878,7 +25878,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetVSchemaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -26164,7 +26164,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetVSchemasRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -26418,7 +26418,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.v_schemas && message.v_schemas.length))
                             message.v_schemas = [];
-                        message.v_schemas.push($root.vtadmin.VSchema.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.v_schemas.push($root.vtadmin.VSchema.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -26451,7 +26451,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetVSchemasResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -26743,7 +26743,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetVtctldsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -26997,7 +26997,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.vtctlds && message.vtctlds.length))
                             message.vtctlds = [];
-                        message.vtctlds.push($root.vtadmin.Vtctld.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.vtctlds.push($root.vtadmin.Vtctld.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -27030,7 +27030,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetVtctldsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -27381,7 +27381,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetWorkflowRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -27724,7 +27724,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetWorkflowStatusRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -28058,7 +28058,7 @@ export const vtadmin = $root.vtadmin = (() => {
         StartWorkflowRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -28392,7 +28392,7 @@ export const vtadmin = $root.vtadmin = (() => {
         StopWorkflowRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -28749,7 +28749,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetWorkflowsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -29056,7 +29056,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (message.workflows_by_cluster === $util.emptyObject)
                             message.workflows_by_cluster = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -29074,7 +29074,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.vtadmin.ClusterWorkflows.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.vtadmin.ClusterWorkflows.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -29117,7 +29117,7 @@ export const vtadmin = $root.vtadmin = (() => {
         GetWorkflowsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -29399,7 +29399,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.request = $root.vtctldata.LaunchSchemaMigrationRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.request);
+                        message.request = $root.vtctldata.LaunchSchemaMigrationRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.request);
                         continue;
                     }
                 }
@@ -29432,7 +29432,7 @@ export const vtadmin = $root.vtadmin = (() => {
         LaunchSchemaMigrationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -29725,7 +29725,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.request = $root.vtctldata.MaterializeCreateRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.request);
+                        message.request = $root.vtctldata.MaterializeCreateRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.request);
                         continue;
                     }
                 }
@@ -29758,7 +29758,7 @@ export const vtadmin = $root.vtadmin = (() => {
         MaterializeCreateRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -30040,7 +30040,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.request = $root.vtctldata.MoveTablesCompleteRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.request);
+                        message.request = $root.vtctldata.MoveTablesCompleteRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.request);
                         continue;
                     }
                 }
@@ -30073,7 +30073,7 @@ export const vtadmin = $root.vtadmin = (() => {
         MoveTablesCompleteRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -30346,7 +30346,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.request = $root.vtctldata.MoveTablesCreateRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.request);
+                        message.request = $root.vtctldata.MoveTablesCreateRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.request);
                         continue;
                     }
                 }
@@ -30379,7 +30379,7 @@ export const vtadmin = $root.vtadmin = (() => {
         MoveTablesCreateRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -30645,7 +30645,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.alias);
+                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.alias);
                         continue;
                     }
                 case 2: {
@@ -30686,7 +30686,7 @@ export const vtadmin = $root.vtadmin = (() => {
         PingTabletRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -30970,7 +30970,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 }
@@ -31003,7 +31003,7 @@ export const vtadmin = $root.vtadmin = (() => {
         PingTabletResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -31276,7 +31276,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.options = $root.vtctldata.PlannedReparentShardRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.options);
+                        message.options = $root.vtctldata.PlannedReparentShardRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.options);
                         continue;
                     }
                 }
@@ -31309,7 +31309,7 @@ export const vtadmin = $root.vtadmin = (() => {
         PlannedFailoverShardRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -31608,7 +31608,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 case 2: {
@@ -31632,7 +31632,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.promoted_primary = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.promoted_primary);
+                        message.promoted_primary = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.promoted_primary);
                         continue;
                     }
                 case 5: {
@@ -31640,7 +31640,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.events && message.events.length))
                             message.events = [];
-                        message.events.push($root.logutil.Event.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.events.push($root.logutil.Event.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -31673,7 +31673,7 @@ export const vtadmin = $root.vtadmin = (() => {
         PlannedFailoverShardResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -32071,7 +32071,7 @@ export const vtadmin = $root.vtadmin = (() => {
         RebuildKeyspaceGraphRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -32386,7 +32386,7 @@ export const vtadmin = $root.vtadmin = (() => {
         RebuildKeyspaceGraphResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -32638,7 +32638,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.alias);
+                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.alias);
                         continue;
                     }
                 case 2: {
@@ -32679,7 +32679,7 @@ export const vtadmin = $root.vtadmin = (() => {
         RefreshStateRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -32963,7 +32963,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 }
@@ -32996,7 +32996,7 @@ export const vtadmin = $root.vtadmin = (() => {
         RefreshStateResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -33341,7 +33341,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.tablets && message.tablets.length))
                             message.tablets = [];
-                        message.tablets.push($root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.tablets.push($root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 4: {
@@ -33409,7 +33409,7 @@ export const vtadmin = $root.vtadmin = (() => {
         ReloadSchemasRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -33784,7 +33784,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.keyspace_results && message.keyspace_results.length))
                             message.keyspace_results = [];
-                        message.keyspace_results.push($root.vtadmin.ReloadSchemasResponse.KeyspaceResult.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.keyspace_results.push($root.vtadmin.ReloadSchemasResponse.KeyspaceResult.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 2: {
@@ -33792,7 +33792,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.shard_results && message.shard_results.length))
                             message.shard_results = [];
-                        message.shard_results.push($root.vtadmin.ReloadSchemasResponse.ShardResult.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.shard_results.push($root.vtadmin.ReloadSchemasResponse.ShardResult.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 3: {
@@ -33800,7 +33800,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.tablet_results && message.tablet_results.length))
                             message.tablet_results = [];
-                        message.tablet_results.push($root.vtadmin.ReloadSchemasResponse.TabletResult.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.tablet_results.push($root.vtadmin.ReloadSchemasResponse.TabletResult.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -33833,7 +33833,7 @@ export const vtadmin = $root.vtadmin = (() => {
         ReloadSchemasResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -34149,7 +34149,7 @@ export const vtadmin = $root.vtadmin = (() => {
                     case 1: {
                             if (wireType !== 2)
                                 break;
-                            message.keyspace = $root.vtadmin.Keyspace.decode(reader, reader.uint32(), $undefined, _depth + 1, message.keyspace);
+                            message.keyspace = $root.vtadmin.Keyspace.decode(reader, reader.size(), $undefined, _depth + 1, message.keyspace);
                             continue;
                         }
                     case 2: {
@@ -34157,7 +34157,7 @@ export const vtadmin = $root.vtadmin = (() => {
                                 break;
                             if (!(message.events && message.events.length))
                                 message.events = [];
-                            message.events.push($root.logutil.Event.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                            message.events.push($root.logutil.Event.decode(reader, reader.size(), $undefined, _depth + 1));
                             continue;
                         }
                     }
@@ -34190,7 +34190,7 @@ export const vtadmin = $root.vtadmin = (() => {
             KeyspaceResult.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -34472,7 +34472,7 @@ export const vtadmin = $root.vtadmin = (() => {
                     case 1: {
                             if (wireType !== 2)
                                 break;
-                            message.shard = $root.vtadmin.Shard.decode(reader, reader.uint32(), $undefined, _depth + 1, message.shard);
+                            message.shard = $root.vtadmin.Shard.decode(reader, reader.size(), $undefined, _depth + 1, message.shard);
                             continue;
                         }
                     case 2: {
@@ -34480,7 +34480,7 @@ export const vtadmin = $root.vtadmin = (() => {
                                 break;
                             if (!(message.events && message.events.length))
                                 message.events = [];
-                            message.events.push($root.logutil.Event.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                            message.events.push($root.logutil.Event.decode(reader, reader.size(), $undefined, _depth + 1));
                             continue;
                         }
                     }
@@ -34513,7 +34513,7 @@ export const vtadmin = $root.vtadmin = (() => {
             ShardResult.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -34793,7 +34793,7 @@ export const vtadmin = $root.vtadmin = (() => {
                     case 1: {
                             if (wireType !== 2)
                                 break;
-                            message.tablet = $root.vtadmin.Tablet.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet);
+                            message.tablet = $root.vtadmin.Tablet.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet);
                             continue;
                         }
                     case 2: {
@@ -34835,7 +34835,7 @@ export const vtadmin = $root.vtadmin = (() => {
             TabletResult.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -35227,7 +35227,7 @@ export const vtadmin = $root.vtadmin = (() => {
         ReloadSchemaShardRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -35516,7 +35516,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (!(message.events && message.events.length))
                             message.events = [];
-                        message.events.push($root.logutil.Event.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.events.push($root.logutil.Event.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -35549,7 +35549,7 @@ export const vtadmin = $root.vtadmin = (() => {
         ReloadSchemaShardResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -35817,7 +35817,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.alias);
+                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.alias);
                         continue;
                     }
                 case 2: {
@@ -35858,7 +35858,7 @@ export const vtadmin = $root.vtadmin = (() => {
         RefreshTabletReplicationSourceRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -36173,13 +36173,13 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.primary = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.primary);
+                        message.primary = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.primary);
                         continue;
                     }
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 }
@@ -36212,7 +36212,7 @@ export const vtadmin = $root.vtadmin = (() => {
         RefreshTabletReplicationSourceResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -36603,7 +36603,7 @@ export const vtadmin = $root.vtadmin = (() => {
         RemoveKeyspaceCellRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -36915,7 +36915,7 @@ export const vtadmin = $root.vtadmin = (() => {
         RemoveKeyspaceCellResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -37174,7 +37174,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.request = $root.vtctldata.RetrySchemaMigrationRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.request);
+                        message.request = $root.vtctldata.RetrySchemaMigrationRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.request);
                         continue;
                     }
                 }
@@ -37207,7 +37207,7 @@ export const vtadmin = $root.vtadmin = (() => {
         RetrySchemaMigrationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -37473,7 +37473,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.alias);
+                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.alias);
                         continue;
                     }
                 case 2: {
@@ -37514,7 +37514,7 @@ export const vtadmin = $root.vtadmin = (() => {
         RunHealthCheckRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -37798,7 +37798,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 }
@@ -37831,7 +37831,7 @@ export const vtadmin = $root.vtadmin = (() => {
         RunHealthCheckResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -38104,7 +38104,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.request = $root.vtctldata.ReshardCreateRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.request);
+                        message.request = $root.vtctldata.ReshardCreateRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.request);
                         continue;
                     }
                 }
@@ -38137,7 +38137,7 @@ export const vtadmin = $root.vtadmin = (() => {
         ReshardCreateRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -38403,7 +38403,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.alias);
+                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.alias);
                         continue;
                     }
                 case 2: {
@@ -38444,7 +38444,7 @@ export const vtadmin = $root.vtadmin = (() => {
         SetReadOnlyRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -38721,7 +38721,7 @@ export const vtadmin = $root.vtadmin = (() => {
         SetReadOnlyResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -38955,7 +38955,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.alias);
+                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.alias);
                         continue;
                     }
                 case 2: {
@@ -38996,7 +38996,7 @@ export const vtadmin = $root.vtadmin = (() => {
         SetReadWriteRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -39273,7 +39273,7 @@ export const vtadmin = $root.vtadmin = (() => {
         SetReadWriteResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -39507,7 +39507,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.alias);
+                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.alias);
                         continue;
                     }
                 case 2: {
@@ -39548,7 +39548,7 @@ export const vtadmin = $root.vtadmin = (() => {
         StartReplicationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -39832,7 +39832,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 }
@@ -39865,7 +39865,7 @@ export const vtadmin = $root.vtadmin = (() => {
         StartReplicationResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -40131,7 +40131,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.alias);
+                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.alias);
                         continue;
                     }
                 case 2: {
@@ -40172,7 +40172,7 @@ export const vtadmin = $root.vtadmin = (() => {
         StopReplicationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -40456,7 +40456,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 }
@@ -40489,7 +40489,7 @@ export const vtadmin = $root.vtadmin = (() => {
         StopReplicationResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -40755,7 +40755,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.alias);
+                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.alias);
                         continue;
                     }
                 case 2: {
@@ -40796,7 +40796,7 @@ export const vtadmin = $root.vtadmin = (() => {
         TabletExternallyPromotedRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -41104,7 +41104,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cluster);
+                        message.cluster = $root.vtadmin.Cluster.decode(reader, reader.size(), $undefined, _depth + 1, message.cluster);
                         continue;
                     }
                 case 2: {
@@ -41128,13 +41128,13 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.new_primary = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.new_primary);
+                        message.new_primary = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.new_primary);
                         continue;
                     }
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.old_primary = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.old_primary);
+                        message.old_primary = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.old_primary);
                         continue;
                     }
                 }
@@ -41167,7 +41167,7 @@ export const vtadmin = $root.vtadmin = (() => {
         TabletExternallyPromotedResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -41468,7 +41468,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.alias);
+                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.alias);
                         continue;
                     }
                 case 2: {
@@ -41509,7 +41509,7 @@ export const vtadmin = $root.vtadmin = (() => {
         TabletExternallyReparentedRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -41829,7 +41829,7 @@ export const vtadmin = $root.vtadmin = (() => {
         ValidateRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -42154,7 +42154,7 @@ export const vtadmin = $root.vtadmin = (() => {
         ValidateKeyspaceRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -42468,7 +42468,7 @@ export const vtadmin = $root.vtadmin = (() => {
         ValidateSchemaKeyspaceRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -42813,7 +42813,7 @@ export const vtadmin = $root.vtadmin = (() => {
         ValidateShardRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -43136,7 +43136,7 @@ export const vtadmin = $root.vtadmin = (() => {
         ValidateVersionKeyspaceRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -43461,7 +43461,7 @@ export const vtadmin = $root.vtadmin = (() => {
         ValidateVersionShardRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -43739,7 +43739,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.request = $root.vtctldata.VDiffCreateRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.request);
+                        message.request = $root.vtctldata.VDiffCreateRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.request);
                         continue;
                     }
                 }
@@ -43772,7 +43772,7 @@ export const vtadmin = $root.vtadmin = (() => {
         VDiffCreateRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -44045,7 +44045,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.request = $root.vtctldata.VDiffShowRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.request);
+                        message.request = $root.vtctldata.VDiffShowRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.request);
                         continue;
                     }
                 }
@@ -44078,7 +44078,7 @@ export const vtadmin = $root.vtadmin = (() => {
         VDiffShowRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -44387,7 +44387,7 @@ export const vtadmin = $root.vtadmin = (() => {
         VDiffProgress.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -44736,7 +44736,7 @@ export const vtadmin = $root.vtadmin = (() => {
                 case 6: {
                         if (wireType !== 2)
                             break;
-                        message.progress = $root.vtadmin.VDiffProgress.decode(reader, reader.uint32(), $undefined, _depth + 1, message.progress);
+                        message.progress = $root.vtadmin.VDiffProgress.decode(reader, reader.size(), $undefined, _depth + 1, message.progress);
                         continue;
                     }
                 }
@@ -44769,7 +44769,7 @@ export const vtadmin = $root.vtadmin = (() => {
         VDiffShardReport.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -45080,7 +45080,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             break;
                         if (message.shard_report === $util.emptyObject)
                             message.shard_report = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -45098,7 +45098,7 @@ export const vtadmin = $root.vtadmin = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.vtadmin.VDiffShardReport.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.vtadmin.VDiffShardReport.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -45141,7 +45141,7 @@ export const vtadmin = $root.vtadmin = (() => {
         VDiffShowResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -45479,7 +45479,7 @@ export const vtadmin = $root.vtadmin = (() => {
         VTExplainRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -45773,7 +45773,7 @@ export const vtadmin = $root.vtadmin = (() => {
         VTExplainResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -46088,7 +46088,7 @@ export const vtadmin = $root.vtadmin = (() => {
         VExplainRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -46382,7 +46382,7 @@ export const vtadmin = $root.vtadmin = (() => {
         VExplainResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -46695,7 +46695,7 @@ export const logutil = $root.logutil = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.time = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.time);
+                        message.time = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.time);
                         continue;
                     }
                 case 2: {
@@ -46764,7 +46764,7 @@ export const logutil = $root.logutil = (() => {
         Event.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -47147,7 +47147,7 @@ export const vttime = $root.vttime = (() => {
         Time.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -47468,7 +47468,7 @@ export const vttime = $root.vttime = (() => {
         Duration.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -47782,7 +47782,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
         StartRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -48045,7 +48045,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
         StartResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -48286,7 +48286,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.mysql_shutdown_timeout = $root.vttime.Duration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.mysql_shutdown_timeout);
+                        message.mysql_shutdown_timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.mysql_shutdown_timeout);
                         continue;
                     }
                 }
@@ -48319,7 +48319,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
         ShutdownRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -48585,7 +48585,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
         ShutdownResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -48819,7 +48819,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
         RunMysqlUpgradeRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -49053,7 +49053,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
         RunMysqlUpgradeResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -49314,7 +49314,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.binlog_restore_datetime = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.binlog_restore_datetime);
+                        message.binlog_restore_datetime = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.binlog_restore_datetime);
                         continue;
                     }
                 }
@@ -49347,7 +49347,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
         ApplyBinlogFileRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -49622,7 +49622,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
         ApplyBinlogFileResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -49880,7 +49880,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
         ReadBinlogFilesTimestampsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -50163,7 +50163,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.first_timestamp = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.first_timestamp);
+                        message.first_timestamp = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.first_timestamp);
                         continue;
                     }
                 case 2: {
@@ -50178,7 +50178,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.last_timestamp = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.last_timestamp);
+                        message.last_timestamp = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.last_timestamp);
                         continue;
                     }
                 case 4: {
@@ -50220,7 +50220,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
         ReadBinlogFilesTimestampsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -50508,7 +50508,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
         ReinitConfigRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -50742,7 +50742,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
         ReinitConfigResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -50976,7 +50976,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
         RefreshConfigRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -51210,7 +51210,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
         RefreshConfigResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -51444,7 +51444,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
         VersionStringRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -51701,7 +51701,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
         VersionStringResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -51953,7 +51953,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
         HostMetricsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -52180,7 +52180,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
                             break;
                         if (message.metrics === $util.emptyObject)
                             message.metrics = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -52198,7 +52198,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.mysqlctl.HostMetricsResponse.Metric.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.mysqlctl.HostMetricsResponse.Metric.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -52241,7 +52241,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
         HostMetricsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -52540,7 +52540,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
                     case 3: {
                             if (wireType !== 2)
                                 break;
-                            message.error = $root.vtrpc.RPCError.decode(reader, reader.uint32(), $undefined, _depth + 1, message.error);
+                            message.error = $root.vtrpc.RPCError.decode(reader, reader.size(), $undefined, _depth + 1, message.error);
                             continue;
                         }
                     }
@@ -52573,7 +52573,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
             Metric.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -53355,13 +53355,13 @@ export const mysqlctl = $root.mysqlctl = (() => {
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 6: {
                         if (wireType !== 2)
                             break;
-                        message.time = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.time);
+                        message.time = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.time);
                         continue;
                     }
                 case 7: {
@@ -53412,7 +53412,7 @@ export const mysqlctl = $root.mysqlctl = (() => {
         BackupInfo.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -53834,7 +53834,7 @@ export const topodata = $root.topodata = (() => {
         KeyRange.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -54171,7 +54171,7 @@ export const topodata = $root.topodata = (() => {
         TabletAlias.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -54610,7 +54610,7 @@ export const topodata = $root.topodata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.alias);
+                        message.alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.alias);
                         continue;
                     }
                 case 2: {
@@ -54627,7 +54627,7 @@ export const topodata = $root.topodata = (() => {
                             break;
                         if (message.port_map === $util.emptyObject)
                             message.port_map = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -54679,7 +54679,7 @@ export const topodata = $root.topodata = (() => {
                 case 7: {
                         if (wireType !== 2)
                             break;
-                        message.key_range = $root.topodata.KeyRange.decode(reader, reader.uint32(), $undefined, _depth + 1, message.key_range);
+                        message.key_range = $root.topodata.KeyRange.decode(reader, reader.size(), $undefined, _depth + 1, message.key_range);
                         continue;
                     }
                 case 8: {
@@ -54705,7 +54705,7 @@ export const topodata = $root.topodata = (() => {
                             break;
                         if (message.tags === $util.emptyObject)
                             message.tags = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -54757,7 +54757,7 @@ export const topodata = $root.topodata = (() => {
                 case 14: {
                         if (wireType !== 2)
                             break;
-                        message.primary_term_start_time = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.primary_term_start_time);
+                        message.primary_term_start_time = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.primary_term_start_time);
                         continue;
                     }
                 case 16: {
@@ -54772,13 +54772,13 @@ export const topodata = $root.topodata = (() => {
                 case 17: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_start_time = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_start_time);
+                        message.tablet_start_time = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_start_time);
                         continue;
                     }
                 case 18: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_shutdown_time = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_shutdown_time);
+                        message.tablet_shutdown_time = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_shutdown_time);
                         continue;
                     }
                 }
@@ -54811,7 +54811,7 @@ export const topodata = $root.topodata = (() => {
         Tablet.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -55353,19 +55353,19 @@ export const topodata = $root.topodata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.primary_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.primary_alias);
+                        message.primary_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.primary_alias);
                         continue;
                     }
                 case 8: {
                         if (wireType !== 2)
                             break;
-                        message.primary_term_start_time = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.primary_term_start_time);
+                        message.primary_term_start_time = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.primary_term_start_time);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.key_range = $root.topodata.KeyRange.decode(reader, reader.uint32(), $undefined, _depth + 1, message.key_range);
+                        message.key_range = $root.topodata.KeyRange.decode(reader, reader.size(), $undefined, _depth + 1, message.key_range);
                         continue;
                     }
                 case 4: {
@@ -55373,7 +55373,7 @@ export const topodata = $root.topodata = (() => {
                             break;
                         if (!(message.source_shards && message.source_shards.length))
                             message.source_shards = [];
-                        message.source_shards.push($root.topodata.Shard.SourceShard.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.source_shards.push($root.topodata.Shard.SourceShard.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 6: {
@@ -55381,7 +55381,7 @@ export const topodata = $root.topodata = (() => {
                             break;
                         if (!(message.tablet_controls && message.tablet_controls.length))
                             message.tablet_controls = [];
-                        message.tablet_controls.push($root.topodata.Shard.TabletControl.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.tablet_controls.push($root.topodata.Shard.TabletControl.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 7: {
@@ -55396,7 +55396,7 @@ export const topodata = $root.topodata = (() => {
                 case 9: {
                         if (wireType !== 2)
                             break;
-                        message.vtorc_state = $root.vtorcdata.Shard.decode(reader, reader.uint32(), $undefined, _depth + 1, message.vtorc_state);
+                        message.vtorc_state = $root.vtorcdata.Shard.decode(reader, reader.size(), $undefined, _depth + 1, message.vtorc_state);
                         continue;
                     }
                 }
@@ -55429,7 +55429,7 @@ export const topodata = $root.topodata = (() => {
         Shard.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -55843,7 +55843,7 @@ export const topodata = $root.topodata = (() => {
                     case 4: {
                             if (wireType !== 2)
                                 break;
-                            message.key_range = $root.topodata.KeyRange.decode(reader, reader.uint32(), $undefined, _depth + 1, message.key_range);
+                            message.key_range = $root.topodata.KeyRange.decode(reader, reader.size(), $undefined, _depth + 1, message.key_range);
                             continue;
                         }
                     case 5: {
@@ -55884,7 +55884,7 @@ export const topodata = $root.topodata = (() => {
             SourceShard.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -56294,7 +56294,7 @@ export const topodata = $root.topodata = (() => {
             TabletControl.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -56739,7 +56739,7 @@ export const topodata = $root.topodata = (() => {
                 case 7: {
                         if (wireType !== 2)
                             break;
-                        message.snapshot_time = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.snapshot_time);
+                        message.snapshot_time = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.snapshot_time);
                         continue;
                     }
                 case 8: {
@@ -56754,7 +56754,7 @@ export const topodata = $root.topodata = (() => {
                 case 9: {
                         if (wireType !== 2)
                             break;
-                        message.throttler_config = $root.topodata.ThrottlerConfig.decode(reader, reader.uint32(), $undefined, _depth + 1, message.throttler_config);
+                        message.throttler_config = $root.topodata.ThrottlerConfig.decode(reader, reader.size(), $undefined, _depth + 1, message.throttler_config);
                         continue;
                     }
                 case 10: {
@@ -56769,13 +56769,13 @@ export const topodata = $root.topodata = (() => {
                 case 11: {
                         if (wireType !== 2)
                             break;
-                        message.vtorc_state = $root.vtorcdata.Keyspace.decode(reader, reader.uint32(), $undefined, _depth + 1, message.vtorc_state);
+                        message.vtorc_state = $root.vtorcdata.Keyspace.decode(reader, reader.size(), $undefined, _depth + 1, message.vtorc_state);
                         continue;
                     }
                 case 12: {
                         if (wireType !== 2)
                             break;
-                        message.query_throttler_config = $root.querythrottler.Config.decode(reader, reader.uint32(), $undefined, _depth + 1, message.query_throttler_config);
+                        message.query_throttler_config = $root.querythrottler.Config.decode(reader, reader.size(), $undefined, _depth + 1, message.query_throttler_config);
                         continue;
                     }
                 }
@@ -56808,7 +56808,7 @@ export const topodata = $root.topodata = (() => {
         Keyspace.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -57142,7 +57142,7 @@ export const topodata = $root.topodata = (() => {
                             break;
                         if (!(message.nodes && message.nodes.length))
                             message.nodes = [];
-                        message.nodes.push($root.topodata.ShardReplication.Node.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.nodes.push($root.topodata.ShardReplication.Node.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -57175,7 +57175,7 @@ export const topodata = $root.topodata = (() => {
         ShardReplication.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -57427,7 +57427,7 @@ export const topodata = $root.topodata = (() => {
                     case 1: {
                             if (wireType !== 2)
                                 break;
-                            message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                            message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                             continue;
                         }
                     }
@@ -57460,7 +57460,7 @@ export const topodata = $root.topodata = (() => {
             Node.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -57726,7 +57726,7 @@ export const topodata = $root.topodata = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 }
@@ -57759,7 +57759,7 @@ export const topodata = $root.topodata = (() => {
         ShardReplicationError.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -58063,7 +58063,7 @@ export const topodata = $root.topodata = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.key_range = $root.topodata.KeyRange.decode(reader, reader.uint32(), $undefined, _depth + 1, message.key_range);
+                        message.key_range = $root.topodata.KeyRange.decode(reader, reader.size(), $undefined, _depth + 1, message.key_range);
                         continue;
                     }
                 }
@@ -58096,7 +58096,7 @@ export const topodata = $root.topodata = (() => {
         ShardReference.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -58380,7 +58380,7 @@ export const topodata = $root.topodata = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.key_range = $root.topodata.KeyRange.decode(reader, reader.uint32(), $undefined, _depth + 1, message.key_range);
+                        message.key_range = $root.topodata.KeyRange.decode(reader, reader.size(), $undefined, _depth + 1, message.key_range);
                         continue;
                     }
                 case 3: {
@@ -58422,7 +58422,7 @@ export const topodata = $root.topodata = (() => {
         ShardTabletControl.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -58735,7 +58735,7 @@ export const topodata = $root.topodata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.expires_at = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.expires_at);
+                        message.expires_at = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.expires_at);
                         continue;
                     }
                 case 4: {
@@ -58777,7 +58777,7 @@ export const topodata = $root.topodata = (() => {
         ThrottledAppRule.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -59162,7 +59162,7 @@ export const topodata = $root.topodata = (() => {
                             break;
                         if (message.throttled_apps === $util.emptyObject)
                             message.throttled_apps = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -59180,7 +59180,7 @@ export const topodata = $root.topodata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.topodata.ThrottledAppRule.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.topodata.ThrottledAppRule.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -59198,7 +59198,7 @@ export const topodata = $root.topodata = (() => {
                             break;
                         if (message.app_checked_metrics === $util.emptyObject)
                             message.app_checked_metrics = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -59216,7 +59216,7 @@ export const topodata = $root.topodata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.topodata.ThrottlerConfig.MetricNames.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.topodata.ThrottlerConfig.MetricNames.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -59234,7 +59234,7 @@ export const topodata = $root.topodata = (() => {
                             break;
                         if (message.metric_thresholds === $util.emptyObject)
                             message.metric_thresholds = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -59295,7 +59295,7 @@ export const topodata = $root.topodata = (() => {
         ThrottlerConfig.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -59688,7 +59688,7 @@ export const topodata = $root.topodata = (() => {
             MetricNames.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -59967,19 +59967,19 @@ export const topodata = $root.topodata = (() => {
                             break;
                         if (!(message.partitions && message.partitions.length))
                             message.partitions = [];
-                        message.partitions.push($root.topodata.SrvKeyspace.KeyspacePartition.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.partitions.push($root.topodata.SrvKeyspace.KeyspacePartition.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 6: {
                         if (wireType !== 2)
                             break;
-                        message.throttler_config = $root.topodata.ThrottlerConfig.decode(reader, reader.uint32(), $undefined, _depth + 1, message.throttler_config);
+                        message.throttler_config = $root.topodata.ThrottlerConfig.decode(reader, reader.size(), $undefined, _depth + 1, message.throttler_config);
                         continue;
                     }
                 case 7: {
                         if (wireType !== 2)
                             break;
-                        message.query_throttler_config = $root.querythrottler.Config.decode(reader, reader.uint32(), $undefined, _depth + 1, message.query_throttler_config);
+                        message.query_throttler_config = $root.querythrottler.Config.decode(reader, reader.size(), $undefined, _depth + 1, message.query_throttler_config);
                         continue;
                     }
                 }
@@ -60012,7 +60012,7 @@ export const topodata = $root.topodata = (() => {
         SrvKeyspace.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -60329,7 +60329,7 @@ export const topodata = $root.topodata = (() => {
                                 break;
                             if (!(message.shard_references && message.shard_references.length))
                                 message.shard_references = [];
-                            message.shard_references.push($root.topodata.ShardReference.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                            message.shard_references.push($root.topodata.ShardReference.decode(reader, reader.size(), $undefined, _depth + 1));
                             continue;
                         }
                     case 3: {
@@ -60337,7 +60337,7 @@ export const topodata = $root.topodata = (() => {
                                 break;
                             if (!(message.shard_tablet_controls && message.shard_tablet_controls.length))
                                 message.shard_tablet_controls = [];
-                            message.shard_tablet_controls.push($root.topodata.ShardTabletControl.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                            message.shard_tablet_controls.push($root.topodata.ShardTabletControl.decode(reader, reader.size(), $undefined, _depth + 1));
                             continue;
                         }
                     }
@@ -60370,7 +60370,7 @@ export const topodata = $root.topodata = (() => {
             KeyspacePartition.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -60767,7 +60767,7 @@ export const topodata = $root.topodata = (() => {
         CellInfo.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -61053,7 +61053,7 @@ export const topodata = $root.topodata = (() => {
         CellsAlias.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -61379,7 +61379,7 @@ export const topodata = $root.topodata = (() => {
         TopoConfig.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -61637,7 +61637,7 @@ export const topodata = $root.topodata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.topo_config = $root.topodata.TopoConfig.decode(reader, reader.uint32(), $undefined, _depth + 1, message.topo_config);
+                        message.topo_config = $root.topodata.TopoConfig.decode(reader, reader.size(), $undefined, _depth + 1, message.topo_config);
                         continue;
                     }
                 }
@@ -61670,7 +61670,7 @@ export const topodata = $root.topodata = (() => {
         ExternalVitessCluster.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -61917,7 +61917,7 @@ export const topodata = $root.topodata = (() => {
                             break;
                         if (!(message.vitess_cluster && message.vitess_cluster.length))
                             message.vitess_cluster = [];
-                        message.vitess_cluster.push($root.topodata.ExternalVitessCluster.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.vitess_cluster.push($root.topodata.ExternalVitessCluster.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -61950,7 +61950,7 @@ export const topodata = $root.topodata = (() => {
         ExternalClusters.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -62253,7 +62253,7 @@ export const vtorcdata = $root.vtorcdata = (() => {
         Keyspace.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -62528,7 +62528,7 @@ export const vtorcdata = $root.vtorcdata = (() => {
         Shard.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -62823,7 +62823,7 @@ export const vtorcdata = $root.vtorcdata = (() => {
         PrimaryHealthEvent.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -63103,7 +63103,7 @@ export const vtorcdata = $root.vtorcdata = (() => {
                             break;
                         if (!(message.events && message.events.length))
                             message.events = [];
-                        message.events.push($root.vtorcdata.PrimaryHealthEvent.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.events.push($root.vtorcdata.PrimaryHealthEvent.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 2: {
@@ -63145,7 +63145,7 @@ export const vtorcdata = $root.vtorcdata = (() => {
         PrimaryHealthState.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -63487,7 +63487,7 @@ export const querythrottler = $root.querythrottler = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_strategy_config = $root.querythrottler.TabletStrategyConfig.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_strategy_config);
+                        message.tablet_strategy_config = $root.querythrottler.TabletStrategyConfig.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_strategy_config);
                         continue;
                     }
                 case 4: {
@@ -63529,7 +63529,7 @@ export const querythrottler = $root.querythrottler = (() => {
         Config.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -63817,7 +63817,7 @@ export const querythrottler = $root.querythrottler = (() => {
                             break;
                         if (message.tablet_rules === $util.emptyObject)
                             message.tablet_rules = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -63835,7 +63835,7 @@ export const querythrottler = $root.querythrottler = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.querythrottler.StatementRuleSet.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.querythrottler.StatementRuleSet.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -63878,7 +63878,7 @@ export const querythrottler = $root.querythrottler = (() => {
         TabletStrategyConfig.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -64146,7 +64146,7 @@ export const querythrottler = $root.querythrottler = (() => {
                             break;
                         if (message.statement_rules === $util.emptyObject)
                             message.statement_rules = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -64164,7 +64164,7 @@ export const querythrottler = $root.querythrottler = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.querythrottler.MetricRuleSet.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.querythrottler.MetricRuleSet.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -64207,7 +64207,7 @@ export const querythrottler = $root.querythrottler = (() => {
         StatementRuleSet.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -64475,7 +64475,7 @@ export const querythrottler = $root.querythrottler = (() => {
                             break;
                         if (message.metric_rules === $util.emptyObject)
                             message.metric_rules = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -64493,7 +64493,7 @@ export const querythrottler = $root.querythrottler = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.querythrottler.MetricRule.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.querythrottler.MetricRule.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -64536,7 +64536,7 @@ export const querythrottler = $root.querythrottler = (() => {
         MetricRuleSet.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -64802,7 +64802,7 @@ export const querythrottler = $root.querythrottler = (() => {
                             break;
                         if (!(message.thresholds && message.thresholds.length))
                             message.thresholds = [];
-                        message.thresholds.push($root.querythrottler.ThrottleThreshold.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.thresholds.push($root.querythrottler.ThrottleThreshold.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -64835,7 +64835,7 @@ export const querythrottler = $root.querythrottler = (() => {
         MetricRule.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -65146,7 +65146,7 @@ export const querythrottler = $root.querythrottler = (() => {
         ThrottleThreshold.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -65504,7 +65504,7 @@ export const vtrpc = $root.vtrpc = (() => {
         CallerID.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -65887,7 +65887,7 @@ export const vtrpc = $root.vtrpc = (() => {
         RPCError.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -66389,7 +66389,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (!(message.fields && message.fields.length))
                             message.fields = [];
-                        message.fields.push($root.query.Field.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.fields.push($root.query.Field.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -66422,7 +66422,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         TableDefinition.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -66821,7 +66821,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (!(message.table_definitions && message.table_definitions.length))
                             message.table_definitions = [];
-                        message.table_definitions.push($root.tabletmanagerdata.TableDefinition.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.table_definitions.push($root.tabletmanagerdata.TableDefinition.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -66854,7 +66854,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         SchemaDefinition.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -67130,13 +67130,13 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.before_schema = $root.tabletmanagerdata.SchemaDefinition.decode(reader, reader.uint32(), $undefined, _depth + 1, message.before_schema);
+                        message.before_schema = $root.tabletmanagerdata.SchemaDefinition.decode(reader, reader.size(), $undefined, _depth + 1, message.before_schema);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.after_schema = $root.tabletmanagerdata.SchemaDefinition.decode(reader, reader.uint32(), $undefined, _depth + 1, message.after_schema);
+                        message.after_schema = $root.tabletmanagerdata.SchemaDefinition.decode(reader, reader.size(), $undefined, _depth + 1, message.after_schema);
                         continue;
                     }
                 }
@@ -67169,7 +67169,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         SchemaChangeResult.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -67490,7 +67490,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (message.privileges === $util.emptyObject)
                             message.privileges = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -67551,7 +67551,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         UserPermission.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -67918,7 +67918,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (message.privileges === $util.emptyObject)
                             message.privileges = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -67979,7 +67979,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         DbPermission.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -68283,7 +68283,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (!(message.user_permissions && message.user_permissions.length))
                             message.user_permissions = [];
-                        message.user_permissions.push($root.tabletmanagerdata.UserPermission.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.user_permissions.push($root.tabletmanagerdata.UserPermission.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 2: {
@@ -68291,7 +68291,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (!(message.db_permissions && message.db_permissions.length))
                             message.db_permissions = [];
-                        message.db_permissions.push($root.tabletmanagerdata.DbPermission.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.db_permissions.push($root.tabletmanagerdata.DbPermission.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -68324,7 +68324,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         Permissions.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -68641,7 +68641,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         PingRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -68916,7 +68916,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         PingResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -69191,7 +69191,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         SleepRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -69459,7 +69459,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         SleepResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -69725,7 +69725,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (message.extra_env === $util.emptyObject)
                             message.extra_env = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -69786,7 +69786,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ExecuteHookRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -70151,7 +70151,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ExecuteHookResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -70523,7 +70523,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         GetSchemaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -70814,7 +70814,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.schema_definition = $root.tabletmanagerdata.SchemaDefinition.decode(reader, reader.uint32(), $undefined, _depth + 1, message.schema_definition);
+                        message.schema_definition = $root.tabletmanagerdata.SchemaDefinition.decode(reader, reader.size(), $undefined, _depth + 1, message.schema_definition);
                         continue;
                     }
                 }
@@ -70847,7 +70847,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         GetSchemaResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -71103,7 +71103,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         GetPermissionsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -71324,7 +71324,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.permissions = $root.tabletmanagerdata.Permissions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.permissions);
+                        message.permissions = $root.tabletmanagerdata.Permissions.decode(reader, reader.size(), $undefined, _depth + 1, message.permissions);
                         continue;
                     }
                 }
@@ -71357,7 +71357,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         GetPermissionsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -71637,7 +71637,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         GetGlobalStatusVarsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -71891,7 +71891,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (message.status_values === $util.emptyObject)
                             message.status_values = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -71952,7 +71952,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         GetGlobalStatusVarsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -72223,7 +72223,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         SetReadOnlyRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -72457,7 +72457,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         SetReadOnlyResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -72691,7 +72691,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         SetReadWriteRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -72925,7 +72925,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         SetReadWriteResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -73202,7 +73202,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ChangeTypeRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -73511,7 +73511,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ChangeTypeResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -73745,7 +73745,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         RefreshStateRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -73979,7 +73979,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         RefreshStateResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -74213,7 +74213,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         RunHealthCheckRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -74447,7 +74447,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         RunHealthCheckResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -74704,7 +74704,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ReloadSchemaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -74956,7 +74956,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ReloadSchemaResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -75214,7 +75214,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         PreflightSchemaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -75468,7 +75468,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (!(message.change_results && message.change_results.length))
                             message.change_results = [];
-                        message.change_results.push($root.tabletmanagerdata.SchemaChangeResult.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.change_results.push($root.tabletmanagerdata.SchemaChangeResult.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -75501,7 +75501,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         PreflightSchemaResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -75860,13 +75860,13 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.before_schema = $root.tabletmanagerdata.SchemaDefinition.decode(reader, reader.uint32(), $undefined, _depth + 1, message.before_schema);
+                        message.before_schema = $root.tabletmanagerdata.SchemaDefinition.decode(reader, reader.size(), $undefined, _depth + 1, message.before_schema);
                         continue;
                     }
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.after_schema = $root.tabletmanagerdata.SchemaDefinition.decode(reader, reader.uint32(), $undefined, _depth + 1, message.after_schema);
+                        message.after_schema = $root.tabletmanagerdata.SchemaDefinition.decode(reader, reader.size(), $undefined, _depth + 1, message.after_schema);
                         continue;
                     }
                 case 6: {
@@ -75926,7 +75926,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ApplySchemaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -76264,13 +76264,13 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.before_schema = $root.tabletmanagerdata.SchemaDefinition.decode(reader, reader.uint32(), $undefined, _depth + 1, message.before_schema);
+                        message.before_schema = $root.tabletmanagerdata.SchemaDefinition.decode(reader, reader.size(), $undefined, _depth + 1, message.before_schema);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.after_schema = $root.tabletmanagerdata.SchemaDefinition.decode(reader, reader.uint32(), $undefined, _depth + 1, message.after_schema);
+                        message.after_schema = $root.tabletmanagerdata.SchemaDefinition.decode(reader, reader.size(), $undefined, _depth + 1, message.after_schema);
                         continue;
                     }
                 }
@@ -76303,7 +76303,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ApplySchemaResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -76573,7 +76573,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         LockTablesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -76807,7 +76807,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         LockTablesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -77041,7 +77041,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         UnlockTablesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -77275,7 +77275,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         UnlockTablesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -77556,7 +77556,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.caller_id);
+                        message.caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.caller_id);
                         continue;
                     }
                 }
@@ -77589,7 +77589,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ExecuteQueryRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -77885,7 +77885,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 }
@@ -77918,7 +77918,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ExecuteQueryResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -78297,7 +78297,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ExecuteFetchAsDbaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -78607,7 +78607,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 }
@@ -78640,7 +78640,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ExecuteFetchAsDbaResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -78939,7 +78939,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         SessionVariable.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -79312,7 +79312,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (!(message.session_variables && message.session_variables.length))
                             message.session_variables = [];
-                        message.session_variables.push($root.tabletmanagerdata.SessionVariable.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.session_variables.push($root.tabletmanagerdata.SessionVariable.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -79345,7 +79345,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ExecuteMultiFetchAsDbaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -79685,7 +79685,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (!(message.results && message.results.length))
                             message.results = [];
-                        message.results.push($root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.results.push($root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -79718,7 +79718,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ExecuteMultiFetchAsDbaResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -80069,7 +80069,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ExecuteFetchAsAllPrivsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -80361,7 +80361,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 }
@@ -80394,7 +80394,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ExecuteFetchAsAllPrivsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -80693,7 +80693,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ExecuteFetchAsAppRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -80967,7 +80967,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 }
@@ -81000,7 +81000,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ExecuteFetchAsAppResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -81279,7 +81279,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         GetUnresolvedTransactionsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -81538,7 +81538,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (!(message.transactions && message.transactions.length))
                             message.transactions = [];
-                        message.transactions.push($root.query.TransactionMetadata.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.transactions.push($root.query.TransactionMetadata.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -81571,7 +81571,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         GetUnresolvedTransactionsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -81862,7 +81862,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ReadTransactionRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -82101,7 +82101,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.transaction = $root.query.TransactionMetadata.decode(reader, reader.uint32(), $undefined, _depth + 1, message.transaction);
+                        message.transaction = $root.query.TransactionMetadata.decode(reader, reader.size(), $undefined, _depth + 1, message.transaction);
                         continue;
                     }
                 }
@@ -82134,7 +82134,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ReadTransactionResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -82413,7 +82413,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         GetTransactionInfoRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -82749,7 +82749,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         GetTransactionInfoResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -83100,7 +83100,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ConcludeTransactionRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -83362,7 +83362,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ConcludeTransactionResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -83596,7 +83596,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         MysqlHostMetricsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -83817,7 +83817,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.HostMetrics = $root.mysqlctl.HostMetricsResponse.decode(reader, reader.uint32(), $undefined, _depth + 1, message.HostMetrics);
+                        message.HostMetrics = $root.mysqlctl.HostMetricsResponse.decode(reader, reader.size(), $undefined, _depth + 1, message.HostMetrics);
                         continue;
                     }
                 }
@@ -83850,7 +83850,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         MysqlHostMetricsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -84106,7 +84106,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ReplicationStatusRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -84327,7 +84327,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.status = $root.replicationdata.Status.decode(reader, reader.uint32(), $undefined, _depth + 1, message.status);
+                        message.status = $root.replicationdata.Status.decode(reader, reader.size(), $undefined, _depth + 1, message.status);
                         continue;
                     }
                 }
@@ -84360,7 +84360,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ReplicationStatusResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -84616,7 +84616,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         PrimaryStatusRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -84837,7 +84837,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.status = $root.replicationdata.PrimaryStatus.decode(reader, reader.uint32(), $undefined, _depth + 1, message.status);
+                        message.status = $root.replicationdata.PrimaryStatus.decode(reader, reader.size(), $undefined, _depth + 1, message.status);
                         continue;
                     }
                 }
@@ -84870,7 +84870,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         PrimaryStatusResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -85126,7 +85126,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         PrimaryPositionRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -85383,7 +85383,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         PrimaryPositionResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -85658,7 +85658,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         WaitForPositionRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -85910,7 +85910,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         WaitForPositionResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -86144,7 +86144,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         StopReplicationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -86378,7 +86378,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         StopReplicationResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -86655,7 +86655,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         StopReplicationMinimumRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -86956,7 +86956,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         StopReplicationMinimumResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -87231,7 +87231,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         StartReplicationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -87483,7 +87483,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         StartReplicationResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -87740,7 +87740,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         RestartReplicationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -87992,7 +87992,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         RestartReplicationResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -88269,7 +88269,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         StartReplicationUntilAfterRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -88547,7 +88547,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         StartReplicationUntilAfterResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -88781,7 +88781,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         GetReplicasRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -89039,7 +89039,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         GetReplicasResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -89302,7 +89302,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ResetReplicationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -89536,7 +89536,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ResetReplicationResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -89793,7 +89793,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         VReplicationExecRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -90032,7 +90032,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 }
@@ -90065,7 +90065,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         VReplicationExecResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -90364,7 +90364,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         VReplicationWaitForPosRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -90626,7 +90626,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         VReplicationWaitForPosResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -90883,7 +90883,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         InitPrimaryRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -91158,7 +91158,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         InitPrimaryResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -91448,7 +91448,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.primary_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.primary_alias);
+                        message.primary_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.primary_alias);
                         continue;
                     }
                 case 4: {
@@ -91490,7 +91490,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         PopulateReparentJournalRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -91790,7 +91790,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         PopulateReparentJournalResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -92024,7 +92024,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ReadReparentJournalInfoRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -92281,7 +92281,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ReadReparentJournalInfoResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -92553,7 +92553,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.parent = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.parent);
+                        message.parent = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.parent);
                         continue;
                     }
                 case 2: {
@@ -92613,7 +92613,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         InitReplicaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -92913,7 +92913,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         InitReplicaResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -93170,7 +93170,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         DemotePrimaryRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -93409,7 +93409,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.primary_status = $root.replicationdata.PrimaryStatus.decode(reader, reader.uint32(), $undefined, _depth + 1, message.primary_status);
+                        message.primary_status = $root.replicationdata.PrimaryStatus.decode(reader, reader.size(), $undefined, _depth + 1, message.primary_status);
                         continue;
                     }
                 }
@@ -93442,7 +93442,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         DemotePrimaryResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -93721,7 +93721,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         UndoDemotePrimaryRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -93973,7 +93973,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         UndoDemotePrimaryResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -94207,7 +94207,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ReplicaWasPromotedRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -94441,7 +94441,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ReplicaWasPromotedResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -94675,7 +94675,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ResetReplicationParametersRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -94909,7 +94909,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ResetReplicationParametersResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -95143,7 +95143,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         FullStatusRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -95364,7 +95364,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.status = $root.replicationdata.FullStatus.decode(reader, reader.uint32(), $undefined, _depth + 1, message.status);
+                        message.status = $root.replicationdata.FullStatus.decode(reader, reader.size(), $undefined, _depth + 1, message.status);
                         continue;
                     }
                 }
@@ -95397,7 +95397,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         FullStatusResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -95695,7 +95695,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.parent = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.parent);
+                        message.parent = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.parent);
                         continue;
                     }
                 case 2: {
@@ -95773,7 +95773,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         SetReplicationSourceRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -96091,7 +96091,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         SetReplicationSourceResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -96312,7 +96312,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.parent = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.parent);
+                        message.parent = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.parent);
                         continue;
                     }
                 }
@@ -96345,7 +96345,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ReplicaWasRestartedRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -96601,7 +96601,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ReplicaWasRestartedResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -96858,7 +96858,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         StopReplicationAndGetStatusRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -97108,7 +97108,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.status = $root.replicationdata.StopReplicationStatus.decode(reader, reader.uint32(), $undefined, _depth + 1, message.status);
+                        message.status = $root.replicationdata.StopReplicationStatus.decode(reader, reader.size(), $undefined, _depth + 1, message.status);
                         continue;
                     }
                 }
@@ -97141,7 +97141,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         StopReplicationAndGetStatusResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -97420,7 +97420,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         PromoteReplicaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -97695,7 +97695,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         PromoteReplicaResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -97807,6 +97807,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
          * @property {string|null} [backup_engine] BackupRequest backup_engine
          * @property {vttime.Duration.$Properties|null} [mysql_shutdown_timeout] BackupRequest mysql_shutdown_timeout
          * @property {tabletmanagerdata.BackupRequest.InitSQL.$Properties|null} [init_sql] BackupRequest init_sql
+         * @property {boolean|null} [include_binlogs] BackupRequest include_binlogs
          * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
          */
 
@@ -97894,6 +97895,14 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
          */
         BackupRequest.prototype.init_sql = null;
 
+        /**
+         * BackupRequest include_binlogs.
+         * @member {boolean} include_binlogs
+         * @memberof tabletmanagerdata.BackupRequest
+         * @instance
+         */
+        BackupRequest.prototype.include_binlogs = false;
+
         // OneOf field names bound to virtual getters and setters
         let $oneOfFields;
 
@@ -97949,6 +97958,8 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 $root.vttime.Duration.encode(message.mysql_shutdown_timeout, writer.uint32(/* id 6, wireType 2 =*/50).fork(), _depth + 1).ldelim();
             if (message.init_sql != null && $Object.hasOwnProperty.call(message, "init_sql"))
                 $root.tabletmanagerdata.BackupRequest.InitSQL.encode(message.init_sql, writer.uint32(/* id 7, wireType 2 =*/58).fork(), _depth + 1).ldelim();
+            if (message.include_binlogs != null && $Object.hasOwnProperty.call(message, "include_binlogs") && message.include_binlogs !== false)
+                writer.uint32(/* id 8, wireType 0 =*/64).bool(message.include_binlogs);
             if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                 for (let i = 0; i < message.$unknowns.length; ++i)
                     writer.raw(message.$unknowns[i]);
@@ -98052,13 +98063,22 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 6: {
                         if (wireType !== 2)
                             break;
-                        message.mysql_shutdown_timeout = $root.vttime.Duration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.mysql_shutdown_timeout);
+                        message.mysql_shutdown_timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.mysql_shutdown_timeout);
                         continue;
                     }
                 case 7: {
                         if (wireType !== 2)
                             break;
-                        message.init_sql = $root.tabletmanagerdata.BackupRequest.InitSQL.decode(reader, reader.uint32(), $undefined, _depth + 1, message.init_sql);
+                        message.init_sql = $root.tabletmanagerdata.BackupRequest.InitSQL.decode(reader, reader.size(), $undefined, _depth + 1, message.init_sql);
+                        continue;
+                    }
+                case 8: {
+                        if (wireType !== 0)
+                            break;
+                        if (value = reader.bool())
+                            message.include_binlogs = value;
+                        else
+                            delete message.include_binlogs;
                         continue;
                     }
                 }
@@ -98091,7 +98111,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         BackupRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -98137,6 +98157,9 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 if (error)
                     return "init_sql." + error;
             }
+            if (message.include_binlogs != null && $Object.hasOwnProperty.call(message, "include_binlogs"))
+                if (typeof message.include_binlogs !== "boolean")
+                    return "include_binlogs: boolean expected";
             return null;
         };
 
@@ -98182,6 +98205,9 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                     throw $TypeError(".tabletmanagerdata.BackupRequest.init_sql: object expected");
                 message.init_sql = $root.tabletmanagerdata.BackupRequest.InitSQL.fromObject(object.init_sql, _depth + 1);
             }
+            if (object.include_binlogs != null)
+                if (object.include_binlogs)
+                    message.include_binlogs = $Boolean(object.include_binlogs);
             return message;
         };
 
@@ -98209,6 +98235,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 object.upgrade_safe = false;
                 object.mysql_shutdown_timeout = null;
                 object.init_sql = null;
+                object.include_binlogs = false;
             }
             if (message.concurrency != null && $Object.hasOwnProperty.call(message, "concurrency"))
                 object.concurrency = message.concurrency;
@@ -98224,6 +98251,8 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 object.mysql_shutdown_timeout = $root.vttime.Duration.toObject(message.mysql_shutdown_timeout, options, _depth + 1);
             if (message.init_sql != null && $Object.hasOwnProperty.call(message, "init_sql"))
                 object.init_sql = $root.tabletmanagerdata.BackupRequest.InitSQL.toObject(message.init_sql, options, _depth + 1);
+            if (message.include_binlogs != null && $Object.hasOwnProperty.call(message, "include_binlogs"))
+                object.include_binlogs = message.include_binlogs;
             return object;
         };
 
@@ -98449,7 +98478,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                     case 3: {
                             if (wireType !== 2)
                                 break;
-                            message.timeout = $root.vttime.Duration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.timeout);
+                            message.timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.timeout);
                             continue;
                         }
                     case 4: {
@@ -98491,7 +98520,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
             InitSQL.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -98837,7 +98866,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.event = $root.logutil.Event.decode(reader, reader.uint32(), $undefined, _depth + 1, message.event);
+                        message.event = $root.logutil.Event.decode(reader, reader.size(), $undefined, _depth + 1, message.event);
                         continue;
                     }
                 }
@@ -98870,7 +98899,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         BackupResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -99159,7 +99188,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.backup_time = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.backup_time);
+                        message.backup_time = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.backup_time);
                         continue;
                     }
                 case 2: {
@@ -99183,7 +99212,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.restore_to_timestamp = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.restore_to_timestamp);
+                        message.restore_to_timestamp = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.restore_to_timestamp);
                         continue;
                     }
                 case 5: {
@@ -99224,7 +99253,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         RestoreFromBackupRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -99520,7 +99549,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.event = $root.logutil.Event.decode(reader, reader.uint32(), $undefined, _depth + 1, message.event);
+                        message.event = $root.logutil.Event.decode(reader, reader.size(), $undefined, _depth + 1, message.event);
                         continue;
                     }
                 }
@@ -99553,7 +99582,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         RestoreFromBackupResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -99922,7 +99951,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (!(message.binlog_source && message.binlog_source.length))
                             message.binlog_source = [];
-                        message.binlog_source.push($root.binlogdata.BinlogSource.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.binlog_source.push($root.binlogdata.BinlogSource.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 3: {
@@ -100040,7 +100069,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         CreateVReplicationWorkflowRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -100515,7 +100544,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 }
@@ -100548,7 +100577,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         CreateVReplicationWorkflowResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -100806,7 +100835,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (message.table_filters === $util.emptyObject)
                             message.table_filters = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -100876,7 +100905,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         DeleteTableDataRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -101173,7 +101202,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         DeleteTableDataResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -101430,7 +101459,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         DeleteVReplicationWorkflowRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -101669,7 +101698,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 }
@@ -101702,7 +101731,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         DeleteVReplicationWorkflowResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -101958,7 +101987,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         HasVReplicationWorkflowsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -102215,7 +102244,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         HasVReplicationWorkflowsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -102610,7 +102639,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ReadVReplicationWorkflowsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -103019,7 +103048,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (!(message.workflows && message.workflows.length))
                             message.workflows = [];
-                        message.workflows.push($root.tabletmanagerdata.ReadVReplicationWorkflowResponse.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.workflows.push($root.tabletmanagerdata.ReadVReplicationWorkflowResponse.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -103052,7 +103081,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ReadVReplicationWorkflowsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -103343,7 +103372,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ReadVReplicationWorkflowRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -103796,7 +103825,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (!(message.streams && message.streams.length))
                             message.streams = [];
-                        message.streams.push($root.tabletmanagerdata.ReadVReplicationWorkflowResponse.Stream.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.streams.push($root.tabletmanagerdata.ReadVReplicationWorkflowResponse.Stream.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 12: {
@@ -103813,7 +103842,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (message.config_overrides === $util.emptyObject)
                             message.config_overrides = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -103874,7 +103903,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ReadVReplicationWorkflowResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -104516,7 +104545,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                     case 2: {
                             if (wireType !== 2)
                                 break;
-                            message.bls = $root.binlogdata.BinlogSource.decode(reader, reader.uint32(), $undefined, _depth + 1, message.bls);
+                            message.bls = $root.binlogdata.BinlogSource.decode(reader, reader.size(), $undefined, _depth + 1, message.bls);
                             continue;
                         }
                     case 3: {
@@ -104558,13 +104587,13 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                     case 7: {
                             if (wireType !== 2)
                                 break;
-                            message.time_updated = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.time_updated);
+                            message.time_updated = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.time_updated);
                             continue;
                         }
                     case 8: {
                             if (wireType !== 2)
                                 break;
-                            message.transaction_timestamp = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.transaction_timestamp);
+                            message.transaction_timestamp = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.transaction_timestamp);
                             continue;
                         }
                     case 9: {
@@ -104597,13 +104626,13 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                     case 12: {
                             if (wireType !== 2)
                                 break;
-                            message.time_heartbeat = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.time_heartbeat);
+                            message.time_heartbeat = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.time_heartbeat);
                             continue;
                         }
                     case 13: {
                             if (wireType !== 2)
                                 break;
-                            message.time_throttled = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.time_throttled);
+                            message.time_throttled = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.time_throttled);
                             continue;
                         }
                     case 14: {
@@ -104645,7 +104674,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
             Stream.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -105117,7 +105146,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ValidateVReplicationPermissionsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -105414,7 +105443,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ValidateVReplicationPermissionsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -105772,7 +105801,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 6: {
                         if (wireType !== 2)
                             break;
-                        message.options = $root.tabletmanagerdata.VDiffOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.options);
+                        message.options = $root.tabletmanagerdata.VDiffOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.options);
                         continue;
                     }
                 }
@@ -105805,7 +105834,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         VDiffRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -106125,7 +106154,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.output = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.output);
+                        message.output = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.output);
                         continue;
                     }
                 case 3: {
@@ -106167,7 +106196,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         VDiffResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -106521,7 +106550,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         VDiffPickerOptions.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -106915,7 +106944,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         VDiffReportOptions.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -107455,7 +107484,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         VDiffCoreOptions.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -107879,19 +107908,19 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.picker_options = $root.tabletmanagerdata.VDiffPickerOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.picker_options);
+                        message.picker_options = $root.tabletmanagerdata.VDiffPickerOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.picker_options);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.core_options = $root.tabletmanagerdata.VDiffCoreOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.core_options);
+                        message.core_options = $root.tabletmanagerdata.VDiffCoreOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.core_options);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.report_options = $root.tabletmanagerdata.VDiffReportOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.report_options);
+                        message.report_options = $root.tabletmanagerdata.VDiffReportOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.report_options);
                         continue;
                     }
                 }
@@ -107924,7 +107953,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         VDiffOptions.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -108214,13 +108243,13 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.source = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.source);
+                        message.source = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.source);
                         message._source = "source";
                         continue;
                     }
@@ -108254,7 +108283,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         VDiffTableLastPK.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -108710,7 +108739,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (message.config_overrides === $util.emptyObject)
                             message.config_overrides = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -108753,7 +108782,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (!(message.filter_rules && message.filter_rules.length))
                             message.filter_rules = [];
-                        message.filter_rules.push($root.binlogdata.Rule.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.filter_rules.push($root.binlogdata.Rule.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -108786,7 +108815,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         UpdateVReplicationWorkflowRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -109291,7 +109320,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 }
@@ -109324,7 +109353,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         UpdateVReplicationWorkflowResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -109720,7 +109749,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         UpdateVReplicationWorkflowsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -110060,7 +110089,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 }
@@ -110093,7 +110122,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         UpdateVReplicationWorkflowsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -110373,7 +110402,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ResetSequencesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -110636,7 +110665,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ResetSequencesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -110727,6 +110756,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
          * @property {string|null} [scope] CheckThrottlerRequest scope
          * @property {boolean|null} [skip_request_heartbeats] CheckThrottlerRequest skip_request_heartbeats
          * @property {boolean|null} [ok_if_not_exists] CheckThrottlerRequest ok_if_not_exists
+         * @property {tabletmanagerdata.ThrottlerType|null} [throttler_type] CheckThrottlerRequest throttler_type
          * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
          */
 
@@ -110791,6 +110821,14 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         CheckThrottlerRequest.prototype.ok_if_not_exists = false;
 
         /**
+         * CheckThrottlerRequest throttler_type.
+         * @member {tabletmanagerdata.ThrottlerType} throttler_type
+         * @memberof tabletmanagerdata.CheckThrottlerRequest
+         * @instance
+         */
+        CheckThrottlerRequest.prototype.throttler_type = 0;
+
+        /**
          * Creates a new CheckThrottlerRequest instance using the specified properties.
          * @function create
          * @memberof tabletmanagerdata.CheckThrottlerRequest
@@ -110830,6 +110868,8 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 writer.uint32(/* id 3, wireType 0 =*/24).bool(message.skip_request_heartbeats);
             if (message.ok_if_not_exists != null && $Object.hasOwnProperty.call(message, "ok_if_not_exists") && message.ok_if_not_exists !== false)
                 writer.uint32(/* id 4, wireType 0 =*/32).bool(message.ok_if_not_exists);
+            if (message.throttler_type != null && $Object.hasOwnProperty.call(message, "throttler_type") && message.throttler_type !== 0)
+                writer.uint32(/* id 6, wireType 0 =*/48).int32(message.throttler_type);
             if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                 for (let i = 0; i < message.$unknowns.length; ++i)
                     writer.raw(message.$unknowns[i]);
@@ -110923,6 +110963,15 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             delete message.ok_if_not_exists;
                         continue;
                     }
+                case 6: {
+                        if (wireType !== 0)
+                            break;
+                        if (value = reader.int32())
+                            message.throttler_type = value;
+                        else
+                            delete message.throttler_type;
+                        continue;
+                    }
                 }
                 reader.skipType(wireType, _depth, tag);
                 if (!reader.discardUnknown) {
@@ -110953,7 +111002,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         CheckThrottlerRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -110983,6 +111032,9 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
             if (message.ok_if_not_exists != null && $Object.hasOwnProperty.call(message, "ok_if_not_exists"))
                 if (typeof message.ok_if_not_exists !== "boolean")
                     return "ok_if_not_exists: boolean expected";
+            if (message.throttler_type != null && $Object.hasOwnProperty.call(message, "throttler_type"))
+                if (typeof message.throttler_type !== "number" || (message.throttler_type | 0) !== message.throttler_type)
+                    return "throttler_type: enum value expected";
             return null;
         };
 
@@ -111016,6 +111068,20 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
             if (object.ok_if_not_exists != null)
                 if (object.ok_if_not_exists)
                     message.ok_if_not_exists = $Boolean(object.ok_if_not_exists);
+            if (object.throttler_type !== 0 && (typeof object.throttler_type !== "string" || $root.tabletmanagerdata.ThrottlerType[object.throttler_type] !== 0))
+                switch (object.throttler_type) {
+                case "DEFAULT_LAG_THROTTLER":
+                case 0:
+                    message.throttler_type = 0;
+                    break;
+                case "DEDICATED_QUERY_THROTTLER":
+                case 1:
+                    message.throttler_type = 1;
+                    break;
+                default:
+                    if (typeof object.throttler_type === "number" && (object.throttler_type | 0) === object.throttler_type)
+                        message.throttler_type = object.throttler_type;
+                }
             return message;
         };
 
@@ -111041,6 +111107,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 object.scope = "";
                 object.skip_request_heartbeats = false;
                 object.ok_if_not_exists = false;
+                object.throttler_type = options.enums === $String ? "DEFAULT_LAG_THROTTLER" : 0;
             }
             if (message.app_name != null && $Object.hasOwnProperty.call(message, "app_name"))
                 object.app_name = message.app_name;
@@ -111050,6 +111117,8 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 object.skip_request_heartbeats = message.skip_request_heartbeats;
             if (message.ok_if_not_exists != null && $Object.hasOwnProperty.call(message, "ok_if_not_exists"))
                 object.ok_if_not_exists = message.ok_if_not_exists;
+            if (message.throttler_type != null && $Object.hasOwnProperty.call(message, "throttler_type"))
+                object.throttler_type = options.enums === $String ? $root.tabletmanagerdata.ThrottlerType[message.throttler_type] === $undefined ? message.throttler_type : $root.tabletmanagerdata.ThrottlerType[message.throttler_type] : message.throttler_type;
             return object;
         };
 
@@ -111103,6 +111172,20 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         return values;
     })();
 
+    /**
+     * ThrottlerType enum.
+     * @name tabletmanagerdata.ThrottlerType
+     * @enum {number}
+     * @property {number} DEFAULT_LAG_THROTTLER=0 DEFAULT_LAG_THROTTLER value
+     * @property {number} DEDICATED_QUERY_THROTTLER=1 DEDICATED_QUERY_THROTTLER value
+     */
+    tabletmanagerdata.ThrottlerType = (function() {
+        const valuesById = $Object.create(null), values = $Object.create(valuesById);
+        values[valuesById[0] = "DEFAULT_LAG_THROTTLER"] = 0;
+        values[valuesById[1] = "DEDICATED_QUERY_THROTTLER"] = 1;
+        return values;
+    })();
+
     tabletmanagerdata.CheckThrottlerResponse = (function() {
 
         /**
@@ -111117,6 +111200,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
          * @property {string|null} [app_name] CheckThrottlerResponse app_name
          * @property {string|null} [summary] CheckThrottlerResponse summary
          * @property {tabletmanagerdata.CheckThrottlerResponseCode|null} [response_code] CheckThrottlerResponse response_code
+         * @property {tabletmanagerdata.ThrottlerType|null} [throttler_type] CheckThrottlerResponse throttler_type
          * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
          */
 
@@ -111222,6 +111306,14 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         CheckThrottlerResponse.prototype.response_code = 0;
 
         /**
+         * CheckThrottlerResponse throttler_type.
+         * @member {tabletmanagerdata.ThrottlerType} throttler_type
+         * @memberof tabletmanagerdata.CheckThrottlerResponse
+         * @instance
+         */
+        CheckThrottlerResponse.prototype.throttler_type = 0;
+
+        /**
          * Creates a new CheckThrottlerResponse instance using the specified properties.
          * @function create
          * @memberof tabletmanagerdata.CheckThrottlerResponse
@@ -111274,6 +111366,8 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 writer.uint32(/* id 9, wireType 2 =*/74).string(message.summary);
             if (message.response_code != null && $Object.hasOwnProperty.call(message, "response_code") && message.response_code !== 0)
                 writer.uint32(/* id 10, wireType 0 =*/80).int32(message.response_code);
+            if (message.throttler_type != null && $Object.hasOwnProperty.call(message, "throttler_type") && message.throttler_type !== 0)
+                writer.uint32(/* id 11, wireType 0 =*/88).int32(message.throttler_type);
             if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                 for (let i = 0; i < message.$unknowns.length; ++i)
                     writer.raw(message.$unknowns[i]);
@@ -111381,7 +111475,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (message.metrics === $util.emptyObject)
                             message.metrics = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -111399,7 +111493,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.tabletmanagerdata.CheckThrottlerResponse.Metric.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.tabletmanagerdata.CheckThrottlerResponse.Metric.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -111439,6 +111533,15 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             delete message.response_code;
                         continue;
                     }
+                case 11: {
+                        if (wireType !== 0)
+                            break;
+                        if (value = reader.int32())
+                            message.throttler_type = value;
+                        else
+                            delete message.throttler_type;
+                        continue;
+                    }
                 }
                 reader.skipType(wireType, _depth, tag);
                 if (!reader.discardUnknown) {
@@ -111469,7 +111572,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         CheckThrottlerResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -111521,6 +111624,9 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
             if (message.response_code != null && $Object.hasOwnProperty.call(message, "response_code"))
                 if (typeof message.response_code !== "number" || (message.response_code | 0) !== message.response_code)
                     return "response_code: enum value expected";
+            if (message.throttler_type != null && $Object.hasOwnProperty.call(message, "throttler_type"))
+                if (typeof message.throttler_type !== "number" || (message.throttler_type | 0) !== message.throttler_type)
+                    return "throttler_type: enum value expected";
             return null;
         };
 
@@ -111605,6 +111711,20 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                     if (typeof object.response_code === "number" && (object.response_code | 0) === object.response_code)
                         message.response_code = object.response_code;
                 }
+            if (object.throttler_type !== 0 && (typeof object.throttler_type !== "string" || $root.tabletmanagerdata.ThrottlerType[object.throttler_type] !== 0))
+                switch (object.throttler_type) {
+                case "DEFAULT_LAG_THROTTLER":
+                case 0:
+                    message.throttler_type = 0;
+                    break;
+                case "DEDICATED_QUERY_THROTTLER":
+                case 1:
+                    message.throttler_type = 1;
+                    break;
+                default:
+                    if (typeof object.throttler_type === "number" && (object.throttler_type | 0) === object.throttler_type)
+                        message.throttler_type = object.throttler_type;
+                }
             return message;
         };
 
@@ -111636,6 +111756,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 object.app_name = "";
                 object.summary = "";
                 object.response_code = options.enums === $String ? "UNDEFINED" : 0;
+                object.throttler_type = options.enums === $String ? "DEFAULT_LAG_THROTTLER" : 0;
             }
             if (message.value != null && $Object.hasOwnProperty.call(message, "value"))
                 object.value = options.json && !$isFinite(message.value) ? $String(message.value) : message.value;
@@ -111662,6 +111783,8 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 object.summary = message.summary;
             if (message.response_code != null && $Object.hasOwnProperty.call(message, "response_code"))
                 object.response_code = options.enums === $String ? $root.tabletmanagerdata.CheckThrottlerResponseCode[message.response_code] === $undefined ? message.response_code : $root.tabletmanagerdata.CheckThrottlerResponseCode[message.response_code] : message.response_code;
+            if (message.throttler_type != null && $Object.hasOwnProperty.call(message, "throttler_type"))
+                object.throttler_type = options.enums === $String ? $root.tabletmanagerdata.ThrottlerType[message.throttler_type] === $undefined ? message.throttler_type : $root.tabletmanagerdata.ThrottlerType[message.throttler_type] : message.throttler_type;
             return object;
         };
 
@@ -111985,7 +112108,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
             Metric.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -112175,6 +112298,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         /**
          * Properties of a GetThrottlerStatusRequest.
          * @typedef {Object} tabletmanagerdata.GetThrottlerStatusRequest.$Properties
+         * @property {tabletmanagerdata.ThrottlerType|null} [throttler_type] GetThrottlerStatusRequest throttler_type
          * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
          */
 
@@ -112205,6 +112329,14 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                     if (properties[keys[i]] != null && keys[i] !== "__proto__")
                         this[keys[i]] = properties[keys[i]];
         };
+
+        /**
+         * GetThrottlerStatusRequest throttler_type.
+         * @member {tabletmanagerdata.ThrottlerType} throttler_type
+         * @memberof tabletmanagerdata.GetThrottlerStatusRequest
+         * @instance
+         */
+        GetThrottlerStatusRequest.prototype.throttler_type = 0;
 
         /**
          * Creates a new GetThrottlerStatusRequest instance using the specified properties.
@@ -112238,6 +112370,8 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 _depth = 0;
             if (_depth > $util.recursionLimit)
                 throw $Error("max depth exceeded");
+            if (message.throttler_type != null && $Object.hasOwnProperty.call(message, "throttler_type") && message.throttler_type !== 0)
+                writer.uint32(/* id 1, wireType 0 =*/8).int32(message.throttler_type);
             if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                 for (let i = 0; i < message.$unknowns.length; ++i)
                     writer.raw(message.$unknowns[i]);
@@ -112275,7 +112409,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 _depth = 0;
             if (_depth > $Reader.recursionLimit)
                 throw $Error("max depth exceeded");
-            let end, message;
+            let end, message, value;
             if (length === $undefined)
                 end = reader.len;
             else {
@@ -112293,7 +112427,19 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                     _end = $undefined;
                     break;
                 }
-                reader.skipType(tag & 7, _depth, tag);
+                let wireType = tag & 7;
+                switch (tag >>>= 3) {
+                case 1: {
+                        if (wireType !== 0)
+                            break;
+                        if (value = reader.int32())
+                            message.throttler_type = value;
+                        else
+                            delete message.throttler_type;
+                        continue;
+                    }
+                }
+                reader.skipType(wireType, _depth, tag);
                 if (!reader.discardUnknown) {
                     $util.makeProp(message, "$unknowns", false);
                     (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
@@ -112322,7 +112468,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         GetThrottlerStatusRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -112340,6 +112486,9 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 _depth = 0;
             if (_depth > $util.recursionLimit)
                 return "max depth exceeded";
+            if (message.throttler_type != null && $Object.hasOwnProperty.call(message, "throttler_type"))
+                if (typeof message.throttler_type !== "number" || (message.throttler_type | 0) !== message.throttler_type)
+                    return "throttler_type: enum value expected";
             return null;
         };
 
@@ -112360,7 +112509,22 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 _depth = 0;
             if (_depth > $util.recursionLimit)
                 throw $Error("max depth exceeded");
-            return new $root.tabletmanagerdata.GetThrottlerStatusRequest();
+            let message = new $root.tabletmanagerdata.GetThrottlerStatusRequest();
+            if (object.throttler_type !== 0 && (typeof object.throttler_type !== "string" || $root.tabletmanagerdata.ThrottlerType[object.throttler_type] !== 0))
+                switch (object.throttler_type) {
+                case "DEFAULT_LAG_THROTTLER":
+                case 0:
+                    message.throttler_type = 0;
+                    break;
+                case "DEDICATED_QUERY_THROTTLER":
+                case 1:
+                    message.throttler_type = 1;
+                    break;
+                default:
+                    if (typeof object.throttler_type === "number" && (object.throttler_type | 0) === object.throttler_type)
+                        message.throttler_type = object.throttler_type;
+                }
+            return message;
         };
 
         /**
@@ -112372,8 +112536,19 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
          * @param {$protobuf.IConversionOptions} [options] Conversion options
          * @returns {Object.<string,*>} Plain object
          */
-        GetThrottlerStatusRequest.toObject = function () {
-            return {};
+        GetThrottlerStatusRequest.toObject = function (message, options, _depth) {
+            if (!options)
+                options = {};
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let object = {};
+            if (options.defaults)
+                object.throttler_type = options.enums === $String ? "DEFAULT_LAG_THROTTLER" : 0;
+            if (message.throttler_type != null && $Object.hasOwnProperty.call(message, "throttler_type"))
+                object.throttler_type = options.enums === $String ? $root.tabletmanagerdata.ThrottlerType[message.throttler_type] === $undefined ? message.throttler_type : $root.tabletmanagerdata.ThrottlerType[message.throttler_type] : message.throttler_type;
+            return object;
         };
 
         /**
@@ -112427,6 +112602,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
          * @property {Object.<string,string>|null} [app_checked_metrics] GetThrottlerStatusResponse app_checked_metrics
          * @property {boolean|null} [recently_checked] GetThrottlerStatusResponse recently_checked
          * @property {Object.<string,tabletmanagerdata.GetThrottlerStatusResponse.RecentApp.$Properties>|null} [recent_apps] GetThrottlerStatusResponse recent_apps
+         * @property {tabletmanagerdata.ThrottlerType|null} [throttler_type] GetThrottlerStatusResponse throttler_type
          * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
          */
 
@@ -112609,6 +112785,14 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         GetThrottlerStatusResponse.prototype.recent_apps = $util.emptyObject;
 
         /**
+         * GetThrottlerStatusResponse throttler_type.
+         * @member {tabletmanagerdata.ThrottlerType} throttler_type
+         * @memberof tabletmanagerdata.GetThrottlerStatusResponse
+         * @instance
+         */
+        GetThrottlerStatusResponse.prototype.throttler_type = 0;
+
+        /**
          * Creates a new GetThrottlerStatusResponse instance using the specified properties.
          * @function create
          * @memberof tabletmanagerdata.GetThrottlerStatusResponse
@@ -112690,6 +112874,8 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                     writer.uint32(/* id 18, wireType 2 =*/146).fork().uint32(/* id 1, wireType 2 =*/10).string(keys[i]);
                     $root.tabletmanagerdata.GetThrottlerStatusResponse.RecentApp.encode(message.recent_apps[keys[i]], writer.uint32(/* id 2, wireType 2 =*/18).fork(), _depth + 1).ldelim().ldelim();
                 }
+            if (message.throttler_type != null && $Object.hasOwnProperty.call(message, "throttler_type") && message.throttler_type !== 0)
+                writer.uint32(/* id 19, wireType 0 =*/152).int32(message.throttler_type);
             if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                 for (let i = 0; i < message.$unknowns.length; ++i)
                     writer.raw(message.$unknowns[i]);
@@ -112851,7 +113037,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (message.aggregated_metrics === $util.emptyObject)
                             message.aggregated_metrics = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -112869,7 +113055,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.tabletmanagerdata.GetThrottlerStatusResponse.MetricResult.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.tabletmanagerdata.GetThrottlerStatusResponse.MetricResult.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -112887,7 +113073,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (message.metric_thresholds === $util.emptyObject)
                             message.metric_thresholds = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -112923,7 +113109,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (message.metrics_health === $util.emptyObject)
                             message.metrics_health = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -112941,7 +113127,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.tabletmanagerdata.GetThrottlerStatusResponse.MetricHealth.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.tabletmanagerdata.GetThrottlerStatusResponse.MetricHealth.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -112959,7 +113145,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (message.throttled_apps === $util.emptyObject)
                             message.throttled_apps = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -112977,7 +113163,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.topodata.ThrottledAppRule.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.topodata.ThrottledAppRule.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -112995,7 +113181,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (message.app_checked_metrics === $util.emptyObject)
                             message.app_checked_metrics = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -113040,7 +113226,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (message.recent_apps === $util.emptyObject)
                             message.recent_apps = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -113058,7 +113244,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.tabletmanagerdata.GetThrottlerStatusResponse.RecentApp.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.tabletmanagerdata.GetThrottlerStatusResponse.RecentApp.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -113069,6 +113255,15 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                         if (key === "__proto__")
                             $util.makeProp(message.recent_apps, key);
                         message.recent_apps[key] = value || new $root.tabletmanagerdata.GetThrottlerStatusResponse.RecentApp();
+                        continue;
+                    }
+                case 19: {
+                        if (wireType !== 0)
+                            break;
+                        if (value = reader.int32())
+                            message.throttler_type = value;
+                        else
+                            delete message.throttler_type;
                         continue;
                     }
                 }
@@ -113101,7 +113296,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         GetThrottlerStatusResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -113211,6 +113406,9 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                         return "recent_apps." + error;
                 }
             }
+            if (message.throttler_type != null && $Object.hasOwnProperty.call(message, "throttler_type"))
+                if (typeof message.throttler_type !== "number" || (message.throttler_type | 0) !== message.throttler_type)
+                    return "throttler_type: enum value expected";
             return null;
         };
 
@@ -113336,6 +113534,20 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                     message.recent_apps[keys[i]] = $root.tabletmanagerdata.GetThrottlerStatusResponse.RecentApp.fromObject(object.recent_apps[keys[i]], _depth + 1);
                 }
             }
+            if (object.throttler_type !== 0 && (typeof object.throttler_type !== "string" || $root.tabletmanagerdata.ThrottlerType[object.throttler_type] !== 0))
+                switch (object.throttler_type) {
+                case "DEFAULT_LAG_THROTTLER":
+                case 0:
+                    message.throttler_type = 0;
+                    break;
+                case "DEDICATED_QUERY_THROTTLER":
+                case 1:
+                    message.throttler_type = 1;
+                    break;
+                default:
+                    if (typeof object.throttler_type === "number" && (object.throttler_type | 0) === object.throttler_type)
+                        message.throttler_type = object.throttler_type;
+                }
             return message;
         };
 
@@ -113377,6 +113589,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 object.default_threshold = 0;
                 object.metric_name_used_as_default = "";
                 object.recently_checked = false;
+                object.throttler_type = options.enums === $String ? "DEFAULT_LAG_THROTTLER" : 0;
             }
             if (message.tablet_alias != null && $Object.hasOwnProperty.call(message, "tablet_alias"))
                 object.tablet_alias = message.tablet_alias;
@@ -113451,6 +113664,8 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                     object.recent_apps[keys2[j]] = $root.tabletmanagerdata.GetThrottlerStatusResponse.RecentApp.toObject(message.recent_apps[keys2[j]], options, _depth + 1);
                 }
             }
+            if (message.throttler_type != null && $Object.hasOwnProperty.call(message, "throttler_type"))
+                object.throttler_type = options.enums === $String ? $root.tabletmanagerdata.ThrottlerType[message.throttler_type] === $undefined ? message.throttler_type : $root.tabletmanagerdata.ThrottlerType[message.throttler_type] : message.throttler_type;
             return object;
         };
 
@@ -113674,7 +113889,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
             MetricResult.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -113934,7 +114149,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                     case 1: {
                             if (wireType !== 2)
                                 break;
-                            message.last_healthy_at = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.last_healthy_at);
+                            message.last_healthy_at = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.last_healthy_at);
                             continue;
                         }
                     case 2: {
@@ -113976,7 +114191,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
             MetricHealth.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -114256,7 +114471,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                     case 1: {
                             if (wireType !== 2)
                                 break;
-                            message.checked_at = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.checked_at);
+                            message.checked_at = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.checked_at);
                             continue;
                         }
                     case 3: {
@@ -114298,7 +114513,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
             RecentApp.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -114596,7 +114811,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (message.tags === $util.emptyObject)
                             message.tags = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -114666,7 +114881,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ChangeTagsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -114938,7 +115153,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (message.tags === $util.emptyObject)
                             message.tags = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -114999,7 +115214,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         ChangeTagsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -115261,7 +115476,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (!(message.sequences && message.sequences.length))
                             message.sequences = [];
-                        message.sequences.push($root.tabletmanagerdata.UpdateSequenceTablesRequest.SequenceMetadata.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.sequences.push($root.tabletmanagerdata.UpdateSequenceTablesRequest.SequenceMetadata.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -115294,7 +115509,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         UpdateSequenceTablesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -115622,7 +115837,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
             SequenceMetadata.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -115912,7 +116127,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         UpdateSequenceTablesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -116137,7 +116352,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (!(message.sequences && message.sequences.length))
                             message.sequences = [];
-                        message.sequences.push($root.tabletmanagerdata.GetMaxValueForSequencesRequest.SequenceMetadata.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.sequences.push($root.tabletmanagerdata.GetMaxValueForSequencesRequest.SequenceMetadata.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -116170,7 +116385,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         GetMaxValueForSequencesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -116518,7 +116733,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
             SequenceMetadata.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -116792,7 +117007,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                             break;
                         if (message.max_values_by_sequence_table === $util.emptyObject)
                             message.max_values_by_sequence_table = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -116853,7 +117068,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         GetMaxValueForSequencesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -117211,7 +117426,7 @@ export const binlogdata = $root.binlogdata = (() => {
         Charset.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -117484,13 +117699,13 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (!(message.statements && message.statements.length))
                             message.statements = [];
-                        message.statements.push($root.binlogdata.BinlogTransaction.Statement.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.statements.push($root.binlogdata.BinlogTransaction.Statement.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.event_token = $root.query.EventToken.decode(reader, reader.uint32(), $undefined, _depth + 1, message.event_token);
+                        message.event_token = $root.query.EventToken.decode(reader, reader.size(), $undefined, _depth + 1, message.event_token);
                         continue;
                     }
                 }
@@ -117523,7 +117738,7 @@ export const binlogdata = $root.binlogdata = (() => {
         BinlogTransaction.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -117820,7 +118035,7 @@ export const binlogdata = $root.binlogdata = (() => {
                     case 2: {
                             if (wireType !== 2)
                                 break;
-                            message.charset = $root.binlogdata.Charset.decode(reader, reader.uint32(), $undefined, _depth + 1, message.charset);
+                            message.charset = $root.binlogdata.Charset.decode(reader, reader.size(), $undefined, _depth + 1, message.charset);
                             continue;
                         }
                     case 3: {
@@ -117862,7 +118077,7 @@ export const binlogdata = $root.binlogdata = (() => {
             Statement.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -118240,13 +118455,13 @@ export const binlogdata = $root.binlogdata = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.key_range = $root.topodata.KeyRange.decode(reader, reader.uint32(), $undefined, _depth + 1, message.key_range);
+                        message.key_range = $root.topodata.KeyRange.decode(reader, reader.size(), $undefined, _depth + 1, message.key_range);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.charset = $root.binlogdata.Charset.decode(reader, reader.uint32(), $undefined, _depth + 1, message.charset);
+                        message.charset = $root.binlogdata.Charset.decode(reader, reader.size(), $undefined, _depth + 1, message.charset);
                         continue;
                     }
                 }
@@ -118279,7 +118494,7 @@ export const binlogdata = $root.binlogdata = (() => {
         StreamKeyRangeRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -118545,7 +118760,7 @@ export const binlogdata = $root.binlogdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.binlog_transaction = $root.binlogdata.BinlogTransaction.decode(reader, reader.uint32(), $undefined, _depth + 1, message.binlog_transaction);
+                        message.binlog_transaction = $root.binlogdata.BinlogTransaction.decode(reader, reader.size(), $undefined, _depth + 1, message.binlog_transaction);
                         continue;
                     }
                 }
@@ -118578,7 +118793,7 @@ export const binlogdata = $root.binlogdata = (() => {
         StreamKeyRangeResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -118862,7 +119077,7 @@ export const binlogdata = $root.binlogdata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.charset = $root.binlogdata.Charset.decode(reader, reader.uint32(), $undefined, _depth + 1, message.charset);
+                        message.charset = $root.binlogdata.Charset.decode(reader, reader.size(), $undefined, _depth + 1, message.charset);
                         continue;
                     }
                 }
@@ -118895,7 +119110,7 @@ export const binlogdata = $root.binlogdata = (() => {
         StreamTablesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -119169,7 +119384,7 @@ export const binlogdata = $root.binlogdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.binlog_transaction = $root.binlogdata.BinlogTransaction.decode(reader, reader.uint32(), $undefined, _depth + 1, message.binlog_transaction);
+                        message.binlog_transaction = $root.binlogdata.BinlogTransaction.decode(reader, reader.size(), $undefined, _depth + 1, message.binlog_transaction);
                         continue;
                     }
                 }
@@ -119202,7 +119417,7 @@ export const binlogdata = $root.binlogdata = (() => {
         StreamTablesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -119501,7 +119716,7 @@ export const binlogdata = $root.binlogdata = (() => {
         CharsetConversion.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -119866,7 +120081,7 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (message.convert_enum_to_text === $util.emptyObject)
                             message.convert_enum_to_text = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -119902,7 +120117,7 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (message.convert_charset === $util.emptyObject)
                             message.convert_charset = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -119920,7 +120135,7 @@ export const binlogdata = $root.binlogdata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.binlogdata.CharsetConversion.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.binlogdata.CharsetConversion.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -119965,7 +120180,7 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (message.convert_int_to_enum === $util.emptyObject)
                             message.convert_int_to_enum = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -120035,7 +120250,7 @@ export const binlogdata = $root.binlogdata = (() => {
         Rule.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -120445,7 +120660,7 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (!(message.rules && message.rules.length))
                             message.rules = [];
-                        message.rules.push($root.binlogdata.Rule.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.rules.push($root.binlogdata.Rule.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 2: {
@@ -120505,7 +120720,7 @@ export const binlogdata = $root.binlogdata = (() => {
         Filter.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -121060,7 +121275,7 @@ export const binlogdata = $root.binlogdata = (() => {
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.key_range = $root.topodata.KeyRange.decode(reader, reader.uint32(), $undefined, _depth + 1, message.key_range);
+                        message.key_range = $root.topodata.KeyRange.decode(reader, reader.size(), $undefined, _depth + 1, message.key_range);
                         continue;
                     }
                 case 5: {
@@ -121074,7 +121289,7 @@ export const binlogdata = $root.binlogdata = (() => {
                 case 6: {
                         if (wireType !== 2)
                             break;
-                        message.filter = $root.binlogdata.Filter.decode(reader, reader.uint32(), $undefined, _depth + 1, message.filter);
+                        message.filter = $root.binlogdata.Filter.decode(reader, reader.size(), $undefined, _depth + 1, message.filter);
                         continue;
                     }
                 case 7: {
@@ -121161,7 +121376,7 @@ export const binlogdata = $root.binlogdata = (() => {
         BinlogSource.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -121513,6 +121728,7 @@ export const binlogdata = $root.binlogdata = (() => {
          * @property {binlogdata.RowChange.Bitmap.$Properties|null} [data_columns] RowChange data_columns
          * @property {binlogdata.RowChange.Bitmap.$Properties|null} [json_partial_values] RowChange json_partial_values
          * @property {binlogdata.RowChange.Bitmap.$Properties|null} [before_data_columns] RowChange before_data_columns
+         * @property {binlogdata.RowChange.Bitmap.$Properties|null} [after_data_columns] RowChange after_data_columns
          * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
          */
 
@@ -121585,6 +121801,14 @@ export const binlogdata = $root.binlogdata = (() => {
         RowChange.prototype.before_data_columns = null;
 
         /**
+         * RowChange after_data_columns.
+         * @member {binlogdata.RowChange.Bitmap.$Properties|null|undefined} after_data_columns
+         * @memberof binlogdata.RowChange
+         * @instance
+         */
+        RowChange.prototype.after_data_columns = null;
+
+        /**
          * Creates a new RowChange instance using the specified properties.
          * @function create
          * @memberof binlogdata.RowChange
@@ -121626,6 +121850,8 @@ export const binlogdata = $root.binlogdata = (() => {
                 $root.binlogdata.RowChange.Bitmap.encode(message.json_partial_values, writer.uint32(/* id 4, wireType 2 =*/34).fork(), _depth + 1).ldelim();
             if (message.before_data_columns != null && $Object.hasOwnProperty.call(message, "before_data_columns"))
                 $root.binlogdata.RowChange.Bitmap.encode(message.before_data_columns, writer.uint32(/* id 5, wireType 2 =*/42).fork(), _depth + 1).ldelim();
+            if (message.after_data_columns != null && $Object.hasOwnProperty.call(message, "after_data_columns"))
+                $root.binlogdata.RowChange.Bitmap.encode(message.after_data_columns, writer.uint32(/* id 6, wireType 2 =*/50).fork(), _depth + 1).ldelim();
             if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                 for (let i = 0; i < message.$unknowns.length; ++i)
                     writer.raw(message.$unknowns[i]);
@@ -121686,31 +121912,37 @@ export const binlogdata = $root.binlogdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.before = $root.query.Row.decode(reader, reader.uint32(), $undefined, _depth + 1, message.before);
+                        message.before = $root.query.Row.decode(reader, reader.size(), $undefined, _depth + 1, message.before);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.after = $root.query.Row.decode(reader, reader.uint32(), $undefined, _depth + 1, message.after);
+                        message.after = $root.query.Row.decode(reader, reader.size(), $undefined, _depth + 1, message.after);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.data_columns = $root.binlogdata.RowChange.Bitmap.decode(reader, reader.uint32(), $undefined, _depth + 1, message.data_columns);
+                        message.data_columns = $root.binlogdata.RowChange.Bitmap.decode(reader, reader.size(), $undefined, _depth + 1, message.data_columns);
                         continue;
                     }
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.json_partial_values = $root.binlogdata.RowChange.Bitmap.decode(reader, reader.uint32(), $undefined, _depth + 1, message.json_partial_values);
+                        message.json_partial_values = $root.binlogdata.RowChange.Bitmap.decode(reader, reader.size(), $undefined, _depth + 1, message.json_partial_values);
                         continue;
                     }
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.before_data_columns = $root.binlogdata.RowChange.Bitmap.decode(reader, reader.uint32(), $undefined, _depth + 1, message.before_data_columns);
+                        message.before_data_columns = $root.binlogdata.RowChange.Bitmap.decode(reader, reader.size(), $undefined, _depth + 1, message.before_data_columns);
+                        continue;
+                    }
+                case 6: {
+                        if (wireType !== 2)
+                            break;
+                        message.after_data_columns = $root.binlogdata.RowChange.Bitmap.decode(reader, reader.size(), $undefined, _depth + 1, message.after_data_columns);
                         continue;
                     }
                 }
@@ -121743,7 +121975,7 @@ export const binlogdata = $root.binlogdata = (() => {
         RowChange.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -121785,6 +122017,11 @@ export const binlogdata = $root.binlogdata = (() => {
                 let error = $root.binlogdata.RowChange.Bitmap.verify(message.before_data_columns, _depth + 1);
                 if (error)
                     return "before_data_columns." + error;
+            }
+            if (message.after_data_columns != null && $Object.hasOwnProperty.call(message, "after_data_columns")) {
+                let error = $root.binlogdata.RowChange.Bitmap.verify(message.after_data_columns, _depth + 1);
+                if (error)
+                    return "after_data_columns." + error;
             }
             return null;
         };
@@ -121832,6 +122069,11 @@ export const binlogdata = $root.binlogdata = (() => {
                     throw $TypeError(".binlogdata.RowChange.before_data_columns: object expected");
                 message.before_data_columns = $root.binlogdata.RowChange.Bitmap.fromObject(object.before_data_columns, _depth + 1);
             }
+            if (object.after_data_columns != null) {
+                if (!$util.isObject(object.after_data_columns))
+                    throw $TypeError(".binlogdata.RowChange.after_data_columns: object expected");
+                message.after_data_columns = $root.binlogdata.RowChange.Bitmap.fromObject(object.after_data_columns, _depth + 1);
+            }
             return message;
         };
 
@@ -121858,6 +122100,7 @@ export const binlogdata = $root.binlogdata = (() => {
                 object.data_columns = null;
                 object.json_partial_values = null;
                 object.before_data_columns = null;
+                object.after_data_columns = null;
             }
             if (message.before != null && $Object.hasOwnProperty.call(message, "before"))
                 object.before = $root.query.Row.toObject(message.before, options, _depth + 1);
@@ -121869,6 +122112,8 @@ export const binlogdata = $root.binlogdata = (() => {
                 object.json_partial_values = $root.binlogdata.RowChange.Bitmap.toObject(message.json_partial_values, options, _depth + 1);
             if (message.before_data_columns != null && $Object.hasOwnProperty.call(message, "before_data_columns"))
                 object.before_data_columns = $root.binlogdata.RowChange.Bitmap.toObject(message.before_data_columns, options, _depth + 1);
+            if (message.after_data_columns != null && $Object.hasOwnProperty.call(message, "after_data_columns"))
+                object.after_data_columns = $root.binlogdata.RowChange.Bitmap.toObject(message.after_data_columns, options, _depth + 1);
             return object;
         };
 
@@ -122092,7 +122337,7 @@ export const binlogdata = $root.binlogdata = (() => {
             Bitmap.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -122437,7 +122682,7 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (!(message.row_changes && message.row_changes.length))
                             message.row_changes = [];
-                        message.row_changes.push($root.binlogdata.RowChange.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.row_changes.push($root.binlogdata.RowChange.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 3: {
@@ -122506,7 +122751,7 @@ export const binlogdata = $root.binlogdata = (() => {
         RowEvent.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -122876,7 +123121,7 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (!(message.fields && message.fields.length))
                             message.fields = [];
-                        message.fields.push($root.query.Field.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.fields.push($root.query.Field.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 3: {
@@ -122945,7 +123190,7 @@ export const binlogdata = $root.binlogdata = (() => {
         FieldEvent.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -123311,7 +123556,7 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (!(message.table_p_ks && message.table_p_ks.length))
                             message.table_p_ks = [];
-                        message.table_p_ks.push($root.binlogdata.TableLastPK.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.table_p_ks.push($root.binlogdata.TableLastPK.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -123344,7 +123589,7 @@ export const binlogdata = $root.binlogdata = (() => {
         ShardGtid.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -123632,7 +123877,7 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (!(message.shard_gtids && message.shard_gtids.length))
                             message.shard_gtids = [];
-                        message.shard_gtids.push($root.binlogdata.ShardGtid.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.shard_gtids.push($root.binlogdata.ShardGtid.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -123665,7 +123910,7 @@ export const binlogdata = $root.binlogdata = (() => {
         VGtid.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -123976,7 +124221,7 @@ export const binlogdata = $root.binlogdata = (() => {
         KeyspaceShard.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -124350,7 +124595,7 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (!(message.shard_gtids && message.shard_gtids.length))
                             message.shard_gtids = [];
-                        message.shard_gtids.push($root.binlogdata.ShardGtid.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.shard_gtids.push($root.binlogdata.ShardGtid.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 6: {
@@ -124358,7 +124603,7 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (!(message.participants && message.participants.length))
                             message.participants = [];
-                        message.participants.push($root.binlogdata.KeyspaceShard.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.participants.push($root.binlogdata.KeyspaceShard.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 7: {
@@ -124399,7 +124644,7 @@ export const binlogdata = $root.binlogdata = (() => {
         Journal.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -124999,25 +125244,25 @@ export const binlogdata = $root.binlogdata = (() => {
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.row_event = $root.binlogdata.RowEvent.decode(reader, reader.uint32(), $undefined, _depth + 1, message.row_event);
+                        message.row_event = $root.binlogdata.RowEvent.decode(reader, reader.size(), $undefined, _depth + 1, message.row_event);
                         continue;
                     }
                 case 6: {
                         if (wireType !== 2)
                             break;
-                        message.field_event = $root.binlogdata.FieldEvent.decode(reader, reader.uint32(), $undefined, _depth + 1, message.field_event);
+                        message.field_event = $root.binlogdata.FieldEvent.decode(reader, reader.size(), $undefined, _depth + 1, message.field_event);
                         continue;
                     }
                 case 7: {
                         if (wireType !== 2)
                             break;
-                        message.vgtid = $root.binlogdata.VGtid.decode(reader, reader.uint32(), $undefined, _depth + 1, message.vgtid);
+                        message.vgtid = $root.binlogdata.VGtid.decode(reader, reader.size(), $undefined, _depth + 1, message.vgtid);
                         continue;
                     }
                 case 8: {
                         if (wireType !== 2)
                             break;
-                        message.journal = $root.binlogdata.Journal.decode(reader, reader.uint32(), $undefined, _depth + 1, message.journal);
+                        message.journal = $root.binlogdata.Journal.decode(reader, reader.size(), $undefined, _depth + 1, message.journal);
                         continue;
                     }
                 case 9: {
@@ -125041,7 +125286,7 @@ export const binlogdata = $root.binlogdata = (() => {
                 case 21: {
                         if (wireType !== 2)
                             break;
-                        message.last_p_k_event = $root.binlogdata.LastPKEvent.decode(reader, reader.uint32(), $undefined, _depth + 1, message.last_p_k_event);
+                        message.last_p_k_event = $root.binlogdata.LastPKEvent.decode(reader, reader.size(), $undefined, _depth + 1, message.last_p_k_event);
                         continue;
                     }
                 case 22: {
@@ -125137,7 +125382,7 @@ export const binlogdata = $root.binlogdata = (() => {
         VEvent.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -125756,7 +126001,7 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (!(message.fields && message.fields.length))
                             message.fields = [];
-                        message.fields.push($root.query.Field.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.fields.push($root.query.Field.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 3: {
@@ -125812,7 +126057,7 @@ export const binlogdata = $root.binlogdata = (() => {
         MinimalTable.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -126124,7 +126369,7 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (!(message.tables && message.tables.length))
                             message.tables = [];
-                        message.tables.push($root.binlogdata.MinimalTable.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.tables.push($root.binlogdata.MinimalTable.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -126157,7 +126402,7 @@ export const binlogdata = $root.binlogdata = (() => {
         MinimalSchema.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -126473,7 +126718,7 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (message.config_overrides === $util.emptyObject)
                             message.config_overrides = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -126565,7 +126810,7 @@ export const binlogdata = $root.binlogdata = (() => {
         VStreamOptions.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -127059,19 +127304,19 @@ export const binlogdata = $root.binlogdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
@@ -127086,7 +127331,7 @@ export const binlogdata = $root.binlogdata = (() => {
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.filter = $root.binlogdata.Filter.decode(reader, reader.uint32(), $undefined, _depth + 1, message.filter);
+                        message.filter = $root.binlogdata.Filter.decode(reader, reader.size(), $undefined, _depth + 1, message.filter);
                         continue;
                     }
                 case 6: {
@@ -127094,13 +127339,13 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (!(message.table_last_p_ks && message.table_last_p_ks.length))
                             message.table_last_p_ks = [];
-                        message.table_last_p_ks.push($root.binlogdata.TableLastPK.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.table_last_p_ks.push($root.binlogdata.TableLastPK.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 7: {
                         if (wireType !== 2)
                             break;
-                        message.options = $root.binlogdata.VStreamOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.options);
+                        message.options = $root.binlogdata.VStreamOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.options);
                         continue;
                     }
                 }
@@ -127133,7 +127378,7 @@ export const binlogdata = $root.binlogdata = (() => {
         VStreamRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -127468,7 +127713,7 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (!(message.events && message.events.length))
                             message.events = [];
-                        message.events.push($root.binlogdata.VEvent.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.events.push($root.binlogdata.VEvent.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -127501,7 +127746,7 @@ export const binlogdata = $root.binlogdata = (() => {
         VStreamResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -127811,19 +128056,19 @@ export const binlogdata = $root.binlogdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
@@ -127838,13 +128083,13 @@ export const binlogdata = $root.binlogdata = (() => {
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.lastpk = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.lastpk);
+                        message.lastpk = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.lastpk);
                         continue;
                     }
                 case 6: {
                         if (wireType !== 2)
                             break;
-                        message.options = $root.binlogdata.VStreamOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.options);
+                        message.options = $root.binlogdata.VStreamOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.options);
                         continue;
                     }
                 }
@@ -127877,7 +128122,7 @@ export const binlogdata = $root.binlogdata = (() => {
         VStreamRowsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -128267,7 +128512,7 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (!(message.fields && message.fields.length))
                             message.fields = [];
-                        message.fields.push($root.query.Field.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.fields.push($root.query.Field.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 2: {
@@ -128275,7 +128520,7 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (!(message.pkfields && message.pkfields.length))
                             message.pkfields = [];
-                        message.pkfields.push($root.query.Field.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.pkfields.push($root.query.Field.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 3: {
@@ -128292,13 +128537,13 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (!(message.rows && message.rows.length))
                             message.rows = [];
-                        message.rows.push($root.query.Row.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.rows.push($root.query.Row.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.lastpk = $root.query.Row.decode(reader, reader.uint32(), $undefined, _depth + 1, message.lastpk);
+                        message.lastpk = $root.query.Row.decode(reader, reader.size(), $undefined, _depth + 1, message.lastpk);
                         continue;
                     }
                 case 6: {
@@ -128358,7 +128603,7 @@ export const binlogdata = $root.binlogdata = (() => {
         VStreamRowsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -128748,25 +128993,25 @@ export const binlogdata = $root.binlogdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.options = $root.binlogdata.VStreamOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.options);
+                        message.options = $root.binlogdata.VStreamOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.options);
                         continue;
                     }
                 }
@@ -128799,7 +129044,7 @@ export const binlogdata = $root.binlogdata = (() => {
         VStreamTablesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -129154,7 +129399,7 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (!(message.fields && message.fields.length))
                             message.fields = [];
-                        message.fields.push($root.query.Field.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.fields.push($root.query.Field.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 3: {
@@ -129162,7 +129407,7 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (!(message.pkfields && message.pkfields.length))
                             message.pkfields = [];
-                        message.pkfields.push($root.query.Field.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.pkfields.push($root.query.Field.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 4: {
@@ -129179,13 +129424,13 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (!(message.rows && message.rows.length))
                             message.rows = [];
-                        message.rows.push($root.query.Row.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.rows.push($root.query.Row.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 6: {
                         if (wireType !== 2)
                             break;
-                        message.lastpk = $root.query.Row.decode(reader, reader.uint32(), $undefined, _depth + 1, message.lastpk);
+                        message.lastpk = $root.query.Row.decode(reader, reader.size(), $undefined, _depth + 1, message.lastpk);
                         continue;
                     }
                 }
@@ -129218,7 +129463,7 @@ export const binlogdata = $root.binlogdata = (() => {
         VStreamTablesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -129568,7 +129813,7 @@ export const binlogdata = $root.binlogdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.table_last_p_k = $root.binlogdata.TableLastPK.decode(reader, reader.uint32(), $undefined, _depth + 1, message.table_last_p_k);
+                        message.table_last_p_k = $root.binlogdata.TableLastPK.decode(reader, reader.size(), $undefined, _depth + 1, message.table_last_p_k);
                         continue;
                     }
                 case 2: {
@@ -129610,7 +129855,7 @@ export const binlogdata = $root.binlogdata = (() => {
         LastPKEvent.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -129883,7 +130128,7 @@ export const binlogdata = $root.binlogdata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.lastpk = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.lastpk);
+                        message.lastpk = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.lastpk);
                         continue;
                     }
                 }
@@ -129916,7 +130161,7 @@ export const binlogdata = $root.binlogdata = (() => {
         TableLastPK.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -130202,19 +130447,19 @@ export const binlogdata = $root.binlogdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
@@ -130256,7 +130501,7 @@ export const binlogdata = $root.binlogdata = (() => {
         VStreamResultsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -130563,7 +130808,7 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (!(message.fields && message.fields.length))
                             message.fields = [];
-                        message.fields.push($root.query.Field.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.fields.push($root.query.Field.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 3: {
@@ -130580,7 +130825,7 @@ export const binlogdata = $root.binlogdata = (() => {
                             break;
                         if (!(message.rows && message.rows.length))
                             message.rows = [];
-                        message.rows.push($root.query.Row.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.rows.push($root.query.Row.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -130613,7 +130858,7 @@ export const binlogdata = $root.binlogdata = (() => {
         VStreamResultsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -130970,19 +131215,19 @@ export const binlogdata = $root.binlogdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
@@ -131051,7 +131296,7 @@ export const binlogdata = $root.binlogdata = (() => {
         BinlogDumpGTIDRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -131409,7 +131654,7 @@ export const binlogdata = $root.binlogdata = (() => {
         BinlogDumpResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -131765,7 +132010,7 @@ export const query = $root.query = (() => {
         Target.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -132136,7 +132381,7 @@ export const query = $root.query = (() => {
         VTGateCallerID.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -132472,7 +132717,7 @@ export const query = $root.query = (() => {
         EventToken.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -132962,7 +133207,7 @@ export const query = $root.query = (() => {
         Value.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -133419,7 +133664,7 @@ export const query = $root.query = (() => {
                             break;
                         if (!(message.values && message.values.length))
                             message.values = [];
-                        message.values.push($root.query.Value.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.values.push($root.query.Value.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -133452,7 +133697,7 @@ export const query = $root.query = (() => {
         BindVariable.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -133917,7 +134162,7 @@ export const query = $root.query = (() => {
                             break;
                         if (message.bind_variables === $util.emptyObject)
                             message.bind_variables = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -133935,7 +134180,7 @@ export const query = $root.query = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.query.BindVariable.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.query.BindVariable.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -133978,7 +134223,7 @@ export const query = $root.query = (() => {
         BoundQuery.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -134650,7 +134895,7 @@ export const query = $root.query = (() => {
         ExecuteOptions.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -135579,7 +135824,7 @@ export const query = $root.query = (() => {
         Field.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -136126,7 +136371,7 @@ export const query = $root.query = (() => {
         Row.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -136479,7 +136724,7 @@ export const query = $root.query = (() => {
                             break;
                         if (!(message.fields && message.fields.length))
                             message.fields = [];
-                        message.fields.push($root.query.Field.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.fields.push($root.query.Field.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 2: {
@@ -136505,7 +136750,7 @@ export const query = $root.query = (() => {
                             break;
                         if (!(message.rows && message.rows.length))
                             message.rows = [];
-                        message.rows.push($root.query.Row.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.rows.push($root.query.Row.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 6: {
@@ -136565,7 +136810,7 @@ export const query = $root.query = (() => {
         QueryResult.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -136981,7 +137226,7 @@ export const query = $root.query = (() => {
         QueryWarning.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -137245,13 +137490,13 @@ export const query = $root.query = (() => {
                             break;
                         if (!(message.statements && message.statements.length))
                             message.statements = [];
-                        message.statements.push($root.query.StreamEvent.Statement.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.statements.push($root.query.StreamEvent.Statement.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.event_token = $root.query.EventToken.decode(reader, reader.uint32(), $undefined, _depth + 1, message.event_token);
+                        message.event_token = $root.query.EventToken.decode(reader, reader.size(), $undefined, _depth + 1, message.event_token);
                         continue;
                     }
                 }
@@ -137284,7 +137529,7 @@ export const query = $root.query = (() => {
         StreamEvent.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -137618,7 +137863,7 @@ export const query = $root.query = (() => {
                                 break;
                             if (!(message.primary_key_fields && message.primary_key_fields.length))
                                 message.primary_key_fields = [];
-                            message.primary_key_fields.push($root.query.Field.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                            message.primary_key_fields.push($root.query.Field.decode(reader, reader.size(), $undefined, _depth + 1));
                             continue;
                         }
                     case 4: {
@@ -137626,7 +137871,7 @@ export const query = $root.query = (() => {
                                 break;
                             if (!(message.primary_key_values && message.primary_key_values.length))
                                 message.primary_key_values = [];
-                            message.primary_key_values.push($root.query.Row.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                            message.primary_key_values.push($root.query.Row.decode(reader, reader.size(), $undefined, _depth + 1));
                             continue;
                         }
                     case 5: {
@@ -137668,7 +137913,7 @@ export const query = $root.query = (() => {
             Statement.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -138133,25 +138378,25 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.query = $root.query.BoundQuery.decode(reader, reader.uint32(), $undefined, _depth + 1, message.query);
+                        message.query = $root.query.BoundQuery.decode(reader, reader.size(), $undefined, _depth + 1, message.query);
                         continue;
                     }
                 case 5: {
@@ -138166,7 +138411,7 @@ export const query = $root.query = (() => {
                 case 6: {
                         if (wireType !== 2)
                             break;
-                        message.options = $root.query.ExecuteOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.options);
+                        message.options = $root.query.ExecuteOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.options);
                         continue;
                     }
                 case 7: {
@@ -138240,7 +138485,7 @@ export const query = $root.query = (() => {
         ExecuteRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -138637,7 +138882,7 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 }
@@ -138670,7 +138915,7 @@ export const query = $root.query = (() => {
         ExecuteResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -138924,13 +139169,13 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.error = $root.vtrpc.RPCError.decode(reader, reader.uint32(), $undefined, _depth + 1, message.error);
+                        message.error = $root.vtrpc.RPCError.decode(reader, reader.size(), $undefined, _depth + 1, message.error);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 }
@@ -138963,7 +139208,7 @@ export const query = $root.query = (() => {
         ResultWithError.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -139295,31 +139540,31 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.query = $root.query.BoundQuery.decode(reader, reader.uint32(), $undefined, _depth + 1, message.query);
+                        message.query = $root.query.BoundQuery.decode(reader, reader.size(), $undefined, _depth + 1, message.query);
                         continue;
                     }
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.options = $root.query.ExecuteOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.options);
+                        message.options = $root.query.ExecuteOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.options);
                         continue;
                     }
                 case 6: {
@@ -139370,7 +139615,7 @@ export const query = $root.query = (() => {
         StreamExecuteRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -139716,7 +139961,7 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 }
@@ -139749,7 +139994,7 @@ export const query = $root.query = (() => {
         StreamExecuteResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -140031,25 +140276,25 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.options = $root.query.ExecuteOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.options);
+                        message.options = $root.query.ExecuteOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.options);
                         continue;
                     }
                 }
@@ -140082,7 +140327,7 @@ export const query = $root.query = (() => {
         BeginRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -140396,7 +140641,7 @@ export const query = $root.query = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 3: {
@@ -140438,7 +140683,7 @@ export const query = $root.query = (() => {
         BeginResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -140749,19 +140994,19 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
@@ -140803,7 +141048,7 @@ export const query = $root.query = (() => {
         CommitRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -141134,7 +141379,7 @@ export const query = $root.query = (() => {
         CommitResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -141422,19 +141667,19 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
@@ -141476,7 +141721,7 @@ export const query = $root.query = (() => {
         RollbackRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -141807,7 +142052,7 @@ export const query = $root.query = (() => {
         RollbackResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -142106,19 +142351,19 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
@@ -142169,7 +142414,7 @@ export const query = $root.query = (() => {
         PrepareRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -142486,7 +142731,7 @@ export const query = $root.query = (() => {
         PrepareResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -142740,19 +142985,19 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
@@ -142794,7 +143039,7 @@ export const query = $root.query = (() => {
         CommitPreparedRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -143086,7 +143331,7 @@ export const query = $root.query = (() => {
         CommitPreparedResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -143351,19 +143596,19 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
@@ -143414,7 +143659,7 @@ export const query = $root.query = (() => {
         RollbackPreparedRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -143731,7 +143976,7 @@ export const query = $root.query = (() => {
         RollbackPreparedResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -143998,19 +144243,19 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
@@ -144027,7 +144272,7 @@ export const query = $root.query = (() => {
                             break;
                         if (!(message.participants && message.participants.length))
                             message.participants = [];
-                        message.participants.push($root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.participants.push($root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -144060,7 +144305,7 @@ export const query = $root.query = (() => {
         CreateTransactionRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -144378,7 +144623,7 @@ export const query = $root.query = (() => {
         CreateTransactionResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -144643,19 +144888,19 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
@@ -144706,7 +144951,7 @@ export const query = $root.query = (() => {
         StartCommitRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -145062,7 +145307,7 @@ export const query = $root.query = (() => {
         StartCommitResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -145360,19 +145605,19 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
@@ -145423,7 +145668,7 @@ export const query = $root.query = (() => {
         SetRollbackRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -145740,7 +145985,7 @@ export const query = $root.query = (() => {
         SetRollbackResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -145994,19 +146239,19 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
@@ -146048,7 +146293,7 @@ export const query = $root.query = (() => {
         ConcludeTransactionRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -146340,7 +146585,7 @@ export const query = $root.query = (() => {
         ConcludeTransactionResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -146594,19 +146839,19 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
@@ -146648,7 +146893,7 @@ export const query = $root.query = (() => {
         ReadTransactionRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -146927,7 +147172,7 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.metadata = $root.query.TransactionMetadata.decode(reader, reader.uint32(), $undefined, _depth + 1, message.metadata);
+                        message.metadata = $root.query.TransactionMetadata.decode(reader, reader.size(), $undefined, _depth + 1, message.metadata);
                         continue;
                     }
                 }
@@ -146960,7 +147205,7 @@ export const query = $root.query = (() => {
         ReadTransactionResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -147236,19 +147481,19 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
@@ -147290,7 +147535,7 @@ export const query = $root.query = (() => {
         UnresolvedTransactionsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -147589,7 +147834,7 @@ export const query = $root.query = (() => {
                             break;
                         if (!(message.transactions && message.transactions.length))
                             message.transactions = [];
-                        message.transactions.push($root.query.TransactionMetadata.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.transactions.push($root.query.TransactionMetadata.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -147622,7 +147867,7 @@ export const query = $root.query = (() => {
         UnresolvedTransactionsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -147954,31 +148199,31 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.query = $root.query.BoundQuery.decode(reader, reader.uint32(), $undefined, _depth + 1, message.query);
+                        message.query = $root.query.BoundQuery.decode(reader, reader.size(), $undefined, _depth + 1, message.query);
                         continue;
                     }
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.options = $root.query.ExecuteOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.options);
+                        message.options = $root.query.ExecuteOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.options);
                         continue;
                     }
                 case 6: {
@@ -148028,7 +148273,7 @@ export const query = $root.query = (() => {
         BeginExecuteRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -148414,13 +148659,13 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.error = $root.vtrpc.RPCError.decode(reader, reader.uint32(), $undefined, _depth + 1, message.error);
+                        message.error = $root.vtrpc.RPCError.decode(reader, reader.size(), $undefined, _depth + 1, message.error);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 case 3: {
@@ -148435,7 +148680,7 @@ export const query = $root.query = (() => {
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 5: {
@@ -148477,7 +148722,7 @@ export const query = $root.query = (() => {
         BeginExecuteResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -148858,31 +149103,31 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.query = $root.query.BoundQuery.decode(reader, reader.uint32(), $undefined, _depth + 1, message.query);
+                        message.query = $root.query.BoundQuery.decode(reader, reader.size(), $undefined, _depth + 1, message.query);
                         continue;
                     }
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.options = $root.query.ExecuteOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.options);
+                        message.options = $root.query.ExecuteOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.options);
                         continue;
                     }
                 case 6: {
@@ -148932,7 +149177,7 @@ export const query = $root.query = (() => {
         BeginStreamExecuteRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -149318,13 +149563,13 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.error = $root.vtrpc.RPCError.decode(reader, reader.uint32(), $undefined, _depth + 1, message.error);
+                        message.error = $root.vtrpc.RPCError.decode(reader, reader.size(), $undefined, _depth + 1, message.error);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 case 3: {
@@ -149339,7 +149584,7 @@ export const query = $root.query = (() => {
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 5: {
@@ -149381,7 +149626,7 @@ export const query = $root.query = (() => {
         BeginStreamExecuteResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -149718,19 +149963,19 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
@@ -149772,7 +150017,7 @@ export const query = $root.query = (() => {
         MessageStreamRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -150051,7 +150296,7 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 }
@@ -150084,7 +150329,7 @@ export const query = $root.query = (() => {
         MessageStreamResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -150373,19 +150618,19 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
@@ -150402,7 +150647,7 @@ export const query = $root.query = (() => {
                             break;
                         if (!(message.ids && message.ids.length))
                             message.ids = [];
-                        message.ids.push($root.query.Value.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.ids.push($root.query.Value.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -150435,7 +150680,7 @@ export const query = $root.query = (() => {
         MessageAckRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -150740,7 +150985,7 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 }
@@ -150773,7 +151018,7 @@ export const query = $root.query = (() => {
         MessageAckResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -151093,25 +151338,25 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.query = $root.query.BoundQuery.decode(reader, reader.uint32(), $undefined, _depth + 1, message.query);
+                        message.query = $root.query.BoundQuery.decode(reader, reader.size(), $undefined, _depth + 1, message.query);
                         continue;
                     }
                 case 5: {
@@ -151126,7 +151371,7 @@ export const query = $root.query = (() => {
                 case 6: {
                         if (wireType !== 2)
                             break;
-                        message.options = $root.query.ExecuteOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.options);
+                        message.options = $root.query.ExecuteOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.options);
                         continue;
                     }
                 case 7: {
@@ -151167,7 +151412,7 @@ export const query = $root.query = (() => {
         ReserveExecuteRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -151542,13 +151787,13 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.error = $root.vtrpc.RPCError.decode(reader, reader.uint32(), $undefined, _depth + 1, message.error);
+                        message.error = $root.vtrpc.RPCError.decode(reader, reader.size(), $undefined, _depth + 1, message.error);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 case 3: {
@@ -151563,7 +151808,7 @@ export const query = $root.query = (() => {
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 }
@@ -151596,7 +151841,7 @@ export const query = $root.query = (() => {
         ReserveExecuteResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -151968,31 +152213,31 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.query = $root.query.BoundQuery.decode(reader, reader.uint32(), $undefined, _depth + 1, message.query);
+                        message.query = $root.query.BoundQuery.decode(reader, reader.size(), $undefined, _depth + 1, message.query);
                         continue;
                     }
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.options = $root.query.ExecuteOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.options);
+                        message.options = $root.query.ExecuteOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.options);
                         continue;
                     }
                 case 6: {
@@ -152042,7 +152287,7 @@ export const query = $root.query = (() => {
         ReserveStreamExecuteRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -152417,13 +152662,13 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.error = $root.vtrpc.RPCError.decode(reader, reader.uint32(), $undefined, _depth + 1, message.error);
+                        message.error = $root.vtrpc.RPCError.decode(reader, reader.size(), $undefined, _depth + 1, message.error);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 case 3: {
@@ -152438,7 +152683,7 @@ export const query = $root.query = (() => {
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 }
@@ -152471,7 +152716,7 @@ export const query = $root.query = (() => {
         ReserveStreamExecuteResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -152845,31 +153090,31 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.query = $root.query.BoundQuery.decode(reader, reader.uint32(), $undefined, _depth + 1, message.query);
+                        message.query = $root.query.BoundQuery.decode(reader, reader.size(), $undefined, _depth + 1, message.query);
                         continue;
                     }
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.options = $root.query.ExecuteOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.options);
+                        message.options = $root.query.ExecuteOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.options);
                         continue;
                     }
                 case 6: {
@@ -152918,7 +153163,7 @@ export const query = $root.query = (() => {
         ReserveBeginExecuteRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -153311,13 +153556,13 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.error = $root.vtrpc.RPCError.decode(reader, reader.uint32(), $undefined, _depth + 1, message.error);
+                        message.error = $root.vtrpc.RPCError.decode(reader, reader.size(), $undefined, _depth + 1, message.error);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 case 3: {
@@ -153341,7 +153586,7 @@ export const query = $root.query = (() => {
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 6: {
@@ -153383,7 +153628,7 @@ export const query = $root.query = (() => {
         ReserveBeginExecuteResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -153791,31 +154036,31 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.query = $root.query.BoundQuery.decode(reader, reader.uint32(), $undefined, _depth + 1, message.query);
+                        message.query = $root.query.BoundQuery.decode(reader, reader.size(), $undefined, _depth + 1, message.query);
                         continue;
                     }
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.options = $root.query.ExecuteOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.options);
+                        message.options = $root.query.ExecuteOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.options);
                         continue;
                     }
                 case 6: {
@@ -153864,7 +154109,7 @@ export const query = $root.query = (() => {
         ReserveBeginStreamExecuteRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -154257,13 +154502,13 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.error = $root.vtrpc.RPCError.decode(reader, reader.uint32(), $undefined, _depth + 1, message.error);
+                        message.error = $root.vtrpc.RPCError.decode(reader, reader.size(), $undefined, _depth + 1, message.error);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 case 3: {
@@ -154287,7 +154532,7 @@ export const query = $root.query = (() => {
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 6: {
@@ -154329,7 +154574,7 @@ export const query = $root.query = (() => {
         ReserveBeginStreamExecuteResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -154702,19 +154947,19 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.effective_caller_id);
+                        message.effective_caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.effective_caller_id);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.immediate_caller_id);
+                        message.immediate_caller_id = $root.query.VTGateCallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.immediate_caller_id);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
@@ -154765,7 +155010,7 @@ export const query = $root.query = (() => {
         ReleaseRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -155098,7 +155343,7 @@ export const query = $root.query = (() => {
         ReleaseResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -155332,7 +155577,7 @@ export const query = $root.query = (() => {
         StreamHealthRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -155771,7 +156016,7 @@ export const query = $root.query = (() => {
         RealtimeStats.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -156228,7 +156473,7 @@ export const query = $root.query = (() => {
         AggregateStats.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -156539,7 +156784,7 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 2: {
@@ -156563,13 +156808,13 @@ export const query = $root.query = (() => {
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.realtime_stats = $root.query.RealtimeStats.decode(reader, reader.uint32(), $undefined, _depth + 1, message.realtime_stats);
+                        message.realtime_stats = $root.query.RealtimeStats.decode(reader, reader.size(), $undefined, _depth + 1, message.realtime_stats);
                         continue;
                     }
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 }
@@ -156602,7 +156847,7 @@ export const query = $root.query = (() => {
         StreamHealthResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -156988,7 +157233,7 @@ export const query = $root.query = (() => {
                             break;
                         if (!(message.participants && message.participants.length))
                             message.participants = [];
-                        message.participants.push($root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.participants.push($root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -157021,7 +157266,7 @@ export const query = $root.query = (() => {
         TransactionMetadata.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -157382,7 +157627,7 @@ export const query = $root.query = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 2: {
@@ -157432,7 +157677,7 @@ export const query = $root.query = (() => {
         GetSchemaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -157801,7 +158046,7 @@ export const query = $root.query = (() => {
         UDFInfo.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -158231,7 +158476,7 @@ export const query = $root.query = (() => {
                             break;
                         if (!(message.udfs && message.udfs.length))
                             message.udfs = [];
-                        message.udfs.push($root.query.UDFInfo.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.udfs.push($root.query.UDFInfo.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 2: {
@@ -158239,7 +158484,7 @@ export const query = $root.query = (() => {
                             break;
                         if (message.table_definition === $util.emptyObject)
                             message.table_definition = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -158300,7 +158545,7 @@ export const query = $root.query = (() => {
         GetSchemaResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -159172,7 +159417,7 @@ export const replicationdata = $root.replicationdata = (() => {
         Status.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -159711,7 +159956,7 @@ export const replicationdata = $root.replicationdata = (() => {
         Configuration.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -159971,13 +160216,13 @@ export const replicationdata = $root.replicationdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.before = $root.replicationdata.Status.decode(reader, reader.uint32(), $undefined, _depth + 1, message.before);
+                        message.before = $root.replicationdata.Status.decode(reader, reader.size(), $undefined, _depth + 1, message.before);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.after = $root.replicationdata.Status.decode(reader, reader.uint32(), $undefined, _depth + 1, message.after);
+                        message.after = $root.replicationdata.Status.decode(reader, reader.size(), $undefined, _depth + 1, message.after);
                         continue;
                     }
                 }
@@ -160010,7 +160255,7 @@ export const replicationdata = $root.replicationdata = (() => {
         StopReplicationStatus.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -160377,7 +160622,7 @@ export const replicationdata = $root.replicationdata = (() => {
         PrimaryStatus.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -160688,7 +160933,7 @@ export const replicationdata = $root.replicationdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 2: {
@@ -160703,19 +160948,19 @@ export const replicationdata = $root.replicationdata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.last_successful_ping = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.last_successful_ping);
+                        message.last_successful_ping = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.last_successful_ping);
                         continue;
                     }
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.last_attempted_ping = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.last_attempted_ping);
+                        message.last_attempted_ping = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.last_attempted_ping);
                         continue;
                     }
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.time_since_last_attempted_ping = $root.vttime.Duration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.time_since_last_attempted_ping);
+                        message.time_since_last_attempted_ping = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.time_since_last_attempted_ping);
                         continue;
                     }
                 }
@@ -160748,7 +160993,7 @@ export const replicationdata = $root.replicationdata = (() => {
         ShardPeerHealth.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -161351,13 +161596,13 @@ export const replicationdata = $root.replicationdata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.replication_status = $root.replicationdata.Status.decode(reader, reader.uint32(), $undefined, _depth + 1, message.replication_status);
+                        message.replication_status = $root.replicationdata.Status.decode(reader, reader.size(), $undefined, _depth + 1, message.replication_status);
                         continue;
                     }
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.primary_status = $root.replicationdata.PrimaryStatus.decode(reader, reader.uint32(), $undefined, _depth + 1, message.primary_status);
+                        message.primary_status = $root.replicationdata.PrimaryStatus.decode(reader, reader.size(), $undefined, _depth + 1, message.primary_status);
                         continue;
                     }
                 case 5: {
@@ -161516,7 +161761,7 @@ export const replicationdata = $root.replicationdata = (() => {
                 case 22: {
                         if (wireType !== 2)
                             break;
-                        message.replication_configuration = $root.replicationdata.Configuration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.replication_configuration);
+                        message.replication_configuration = $root.replicationdata.Configuration.decode(reader, reader.size(), $undefined, _depth + 1, message.replication_configuration);
                         continue;
                     }
                 case 23: {
@@ -161551,7 +161796,7 @@ export const replicationdata = $root.replicationdata = (() => {
                             break;
                         if (!(message.shard_peer_health && message.shard_peer_health.length))
                             message.shard_peer_health = [];
-                        message.shard_peer_health.push($root.replicationdata.ShardPeerHealth.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.shard_peer_health.push($root.replicationdata.ShardPeerHealth.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -161584,7 +161829,7 @@ export const replicationdata = $root.replicationdata = (() => {
         FullStatus.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -162157,7 +162402,7 @@ export const vschema = $root.vschema = (() => {
                             break;
                         if (!(message.rules && message.rules.length))
                             message.rules = [];
-                        message.rules.push($root.vschema.RoutingRule.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.rules.push($root.vschema.RoutingRule.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -162190,7 +162435,7 @@ export const vschema = $root.vschema = (() => {
         RoutingRules.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -162502,7 +162747,7 @@ export const vschema = $root.vschema = (() => {
         RoutingRule.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -162847,7 +163092,7 @@ export const vschema = $root.vschema = (() => {
                             break;
                         if (message.vindexes === $util.emptyObject)
                             message.vindexes = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -162865,7 +163110,7 @@ export const vschema = $root.vschema = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.vschema.Vindex.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.vschema.Vindex.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -162883,7 +163128,7 @@ export const vschema = $root.vschema = (() => {
                             break;
                         if (message.tables === $util.emptyObject)
                             message.tables = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -162901,7 +163146,7 @@ export const vschema = $root.vschema = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.vschema.Table.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.vschema.Table.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -162935,7 +163180,7 @@ export const vschema = $root.vschema = (() => {
                 case 6: {
                         if (wireType !== 2)
                             break;
-                        message.multi_tenant_spec = $root.vschema.MultiTenantSpec.decode(reader, reader.uint32(), $undefined, _depth + 1, message.multi_tenant_spec);
+                        message.multi_tenant_spec = $root.vschema.MultiTenantSpec.decode(reader, reader.size(), $undefined, _depth + 1, message.multi_tenant_spec);
                         continue;
                     }
                 case 7: {
@@ -162977,7 +163222,7 @@ export const vschema = $root.vschema = (() => {
         Keyspace.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -163415,7 +163660,7 @@ export const vschema = $root.vschema = (() => {
         MultiTenantSpec.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -163854,7 +164099,7 @@ export const vschema = $root.vschema = (() => {
                             break;
                         if (message.params === $util.emptyObject)
                             message.params = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -163924,7 +164169,7 @@ export const vschema = $root.vschema = (() => {
         Vindex.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -164283,13 +164528,13 @@ export const vschema = $root.vschema = (() => {
                             break;
                         if (!(message.column_vindexes && message.column_vindexes.length))
                             message.column_vindexes = [];
-                        message.column_vindexes.push($root.vschema.ColumnVindex.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.column_vindexes.push($root.vschema.ColumnVindex.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.auto_increment = $root.vschema.AutoIncrement.decode(reader, reader.uint32(), $undefined, _depth + 1, message.auto_increment);
+                        message.auto_increment = $root.vschema.AutoIncrement.decode(reader, reader.size(), $undefined, _depth + 1, message.auto_increment);
                         continue;
                     }
                 case 4: {
@@ -164297,7 +164542,7 @@ export const vschema = $root.vschema = (() => {
                             break;
                         if (!(message.columns && message.columns.length))
                             message.columns = [];
-                        message.columns.push($root.vschema.Column.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.columns.push($root.vschema.Column.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 5: {
@@ -164357,7 +164602,7 @@ export const vschema = $root.vschema = (() => {
         Table.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -164766,7 +165011,7 @@ export const vschema = $root.vschema = (() => {
         ColumnVindex.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -165092,7 +165337,7 @@ export const vschema = $root.vschema = (() => {
         AutoIncrement.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -165545,7 +165790,7 @@ export const vschema = $root.vschema = (() => {
         Column.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -166075,7 +166320,7 @@ export const vschema = $root.vschema = (() => {
                             break;
                         if (message.keyspaces === $util.emptyObject)
                             message.keyspaces = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -166093,7 +166338,7 @@ export const vschema = $root.vschema = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.vschema.Keyspace.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.vschema.Keyspace.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -166109,25 +166354,25 @@ export const vschema = $root.vschema = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.routing_rules = $root.vschema.RoutingRules.decode(reader, reader.uint32(), $undefined, _depth + 1, message.routing_rules);
+                        message.routing_rules = $root.vschema.RoutingRules.decode(reader, reader.size(), $undefined, _depth + 1, message.routing_rules);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.shard_routing_rules = $root.vschema.ShardRoutingRules.decode(reader, reader.uint32(), $undefined, _depth + 1, message.shard_routing_rules);
+                        message.shard_routing_rules = $root.vschema.ShardRoutingRules.decode(reader, reader.size(), $undefined, _depth + 1, message.shard_routing_rules);
                         continue;
                     }
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.keyspace_routing_rules = $root.vschema.KeyspaceRoutingRules.decode(reader, reader.uint32(), $undefined, _depth + 1, message.keyspace_routing_rules);
+                        message.keyspace_routing_rules = $root.vschema.KeyspaceRoutingRules.decode(reader, reader.size(), $undefined, _depth + 1, message.keyspace_routing_rules);
                         continue;
                     }
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.mirror_rules = $root.vschema.MirrorRules.decode(reader, reader.uint32(), $undefined, _depth + 1, message.mirror_rules);
+                        message.mirror_rules = $root.vschema.MirrorRules.decode(reader, reader.size(), $undefined, _depth + 1, message.mirror_rules);
                         continue;
                     }
                 }
@@ -166160,7 +166405,7 @@ export const vschema = $root.vschema = (() => {
         SrvVSchema.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -166480,7 +166725,7 @@ export const vschema = $root.vschema = (() => {
                             break;
                         if (!(message.rules && message.rules.length))
                             message.rules = [];
-                        message.rules.push($root.vschema.ShardRoutingRule.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.rules.push($root.vschema.ShardRoutingRule.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -166513,7 +166758,7 @@ export const vschema = $root.vschema = (() => {
         ShardRoutingRules.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -166844,7 +167089,7 @@ export const vschema = $root.vschema = (() => {
         ShardRoutingRule.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -167106,7 +167351,7 @@ export const vschema = $root.vschema = (() => {
                             break;
                         if (!(message.rules && message.rules.length))
                             message.rules = [];
-                        message.rules.push($root.vschema.KeyspaceRoutingRule.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.rules.push($root.vschema.KeyspaceRoutingRule.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -167139,7 +167384,7 @@ export const vschema = $root.vschema = (() => {
         KeyspaceRoutingRules.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -167450,7 +167695,7 @@ export const vschema = $root.vschema = (() => {
         KeyspaceRoutingRule.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -167703,7 +167948,7 @@ export const vschema = $root.vschema = (() => {
                             break;
                         if (!(message.rules && message.rules.length))
                             message.rules = [];
-                        message.rules.push($root.vschema.MirrorRule.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.rules.push($root.vschema.MirrorRule.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -167736,7 +167981,7 @@ export const vschema = $root.vschema = (() => {
         MirrorRules.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -168067,7 +168312,7 @@ export const vschema = $root.vschema = (() => {
         MirrorRule.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -168394,7 +168639,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ExecuteVtctlCommandRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -168670,7 +168915,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.event = $root.logutil.Event.decode(reader, reader.uint32(), $undefined, _depth + 1, message.event);
+                        message.event = $root.logutil.Event.decode(reader, reader.size(), $undefined, _depth + 1, message.event);
                         continue;
                     }
                 }
@@ -168703,7 +168948,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ExecuteVtctlCommandResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -169040,7 +169285,7 @@ export const vtctldata = $root.vtctldata = (() => {
         TableMaterializeSettings.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -169529,7 +169774,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.table_settings && message.table_settings.length))
                             message.table_settings = [];
-                        message.table_settings.push($root.vtctldata.TableMaterializeSettings.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.table_settings.push($root.vtctldata.TableMaterializeSettings.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 6: {
@@ -169633,7 +169878,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 17: {
                         if (wireType !== 2)
                             break;
-                        message.workflow_options = $root.vtctldata.WorkflowOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.workflow_options);
+                        message.workflow_options = $root.vtctldata.WorkflowOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.workflow_options);
                         continue;
                     }
                 case 18: {
@@ -169674,7 +169919,7 @@ export const vtctldata = $root.vtctldata = (() => {
         MaterializeSettings.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -170165,7 +170410,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.keyspace = $root.topodata.Keyspace.decode(reader, reader.uint32(), $undefined, _depth + 1, message.keyspace);
+                        message.keyspace = $root.topodata.Keyspace.decode(reader, reader.size(), $undefined, _depth + 1, message.keyspace);
                         continue;
                     }
                 }
@@ -170198,7 +170443,7 @@ export const vtctldata = $root.vtctldata = (() => {
         Keyspace.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -171133,43 +171378,43 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 9: {
                         if (wireType !== 2)
                             break;
-                        message.added_at = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.added_at);
+                        message.added_at = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.added_at);
                         continue;
                     }
                 case 10: {
                         if (wireType !== 2)
                             break;
-                        message.requested_at = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.requested_at);
+                        message.requested_at = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.requested_at);
                         continue;
                     }
                 case 11: {
                         if (wireType !== 2)
                             break;
-                        message.ready_at = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.ready_at);
+                        message.ready_at = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.ready_at);
                         continue;
                     }
                 case 12: {
                         if (wireType !== 2)
                             break;
-                        message.started_at = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.started_at);
+                        message.started_at = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.started_at);
                         continue;
                     }
                 case 13: {
                         if (wireType !== 2)
                             break;
-                        message.liveness_timestamp = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.liveness_timestamp);
+                        message.liveness_timestamp = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.liveness_timestamp);
                         continue;
                     }
                 case 14: {
                         if (wireType !== 2)
                             break;
-                        message.completed_at = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.completed_at);
+                        message.completed_at = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.completed_at);
                         continue;
                     }
                 case 15: {
                         if (wireType !== 2)
                             break;
-                        message.cleaned_up_at = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cleaned_up_at);
+                        message.cleaned_up_at = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.cleaned_up_at);
                         continue;
                     }
                 case 16: {
@@ -171211,7 +171456,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 20: {
                         if (wireType !== 2)
                             break;
-                        message.tablet = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet);
+                        message.tablet = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet);
                         continue;
                     }
                 case 21: {
@@ -171316,7 +171561,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 32: {
                         if (wireType !== 2)
                             break;
-                        message.artifact_retention = $root.vttime.Duration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.artifact_retention);
+                        message.artifact_retention = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.artifact_retention);
                         continue;
                     }
                 case 33: {
@@ -171430,7 +171675,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 45: {
                         if (wireType !== 2)
                             break;
-                        message.last_throttled_at = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.last_throttled_at);
+                        message.last_throttled_at = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.last_throttled_at);
                         continue;
                     }
                 case 46: {
@@ -171445,7 +171690,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 47: {
                         if (wireType !== 2)
                             break;
-                        message.cancelled_at = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cancelled_at);
+                        message.cancelled_at = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.cancelled_at);
                         continue;
                     }
                 case 48: {
@@ -171487,13 +171732,13 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 52: {
                         if (wireType !== 2)
                             break;
-                        message.reviewed_at = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.reviewed_at);
+                        message.reviewed_at = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.reviewed_at);
                         continue;
                     }
                 case 53: {
                         if (wireType !== 2)
                             break;
-                        message.ready_to_complete_at = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.ready_to_complete_at);
+                        message.ready_to_complete_at = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.ready_to_complete_at);
                         continue;
                     }
                 case 54: {
@@ -171544,7 +171789,7 @@ export const vtctldata = $root.vtctldata = (() => {
         SchemaMigration.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -172556,7 +172801,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.shard = $root.topodata.Shard.decode(reader, reader.uint32(), $undefined, _depth + 1, message.shard);
+                        message.shard = $root.topodata.Shard.decode(reader, reader.size(), $undefined, _depth + 1, message.shard);
                         continue;
                     }
                 }
@@ -172589,7 +172834,7 @@ export const vtctldata = $root.vtctldata = (() => {
         Shard.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -172956,7 +173201,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.config === $util.emptyObject)
                             message.config = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -173034,7 +173279,7 @@ export const vtctldata = $root.vtctldata = (() => {
         WorkflowOptions.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -173490,13 +173735,13 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.source = $root.vtctldata.Workflow.ReplicationLocation.decode(reader, reader.uint32(), $undefined, _depth + 1, message.source);
+                        message.source = $root.vtctldata.Workflow.ReplicationLocation.decode(reader, reader.size(), $undefined, _depth + 1, message.source);
                         continue;
                     }
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.vtctldata.Workflow.ReplicationLocation.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.vtctldata.Workflow.ReplicationLocation.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 4: {
@@ -173513,7 +173758,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.shard_streams === $util.emptyObject)
                             message.shard_streams = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -173531,7 +173776,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.vtctldata.Workflow.ShardStream.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.vtctldata.Workflow.ShardStream.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -173583,7 +173828,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 10: {
                         if (wireType !== 2)
                             break;
-                        message.options = $root.vtctldata.WorkflowOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.options);
+                        message.options = $root.vtctldata.WorkflowOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.options);
                         continue;
                     }
                 }
@@ -173616,7 +173861,7 @@ export const vtctldata = $root.vtctldata = (() => {
         Workflow.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -174059,7 +174304,7 @@ export const vtctldata = $root.vtctldata = (() => {
             ReplicationLocation.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -174347,7 +174592,7 @@ export const vtctldata = $root.vtctldata = (() => {
                                 break;
                             if (!(message.streams && message.streams.length))
                                 message.streams = [];
-                            message.streams.push($root.vtctldata.Workflow.Stream.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                            message.streams.push($root.vtctldata.Workflow.Stream.decode(reader, reader.size(), $undefined, _depth + 1));
                             continue;
                         }
                     case 2: {
@@ -174355,7 +174600,7 @@ export const vtctldata = $root.vtctldata = (() => {
                                 break;
                             if (!(message.tablet_controls && message.tablet_controls.length))
                                 message.tablet_controls = [];
-                            message.tablet_controls.push($root.topodata.Shard.TabletControl.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                            message.tablet_controls.push($root.topodata.Shard.TabletControl.decode(reader, reader.size(), $undefined, _depth + 1));
                             continue;
                         }
                     case 3: {
@@ -174397,7 +174642,7 @@ export const vtctldata = $root.vtctldata = (() => {
             ShardStream.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -174924,13 +175169,13 @@ export const vtctldata = $root.vtctldata = (() => {
                     case 3: {
                             if (wireType !== 2)
                                 break;
-                            message.tablet = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet);
+                            message.tablet = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet);
                             continue;
                         }
                     case 4: {
                             if (wireType !== 2)
                                 break;
-                            message.binlog_source = $root.binlogdata.BinlogSource.decode(reader, reader.uint32(), $undefined, _depth + 1, message.binlog_source);
+                            message.binlog_source = $root.binlogdata.BinlogSource.decode(reader, reader.size(), $undefined, _depth + 1, message.binlog_source);
                             continue;
                         }
                     case 5: {
@@ -174972,13 +175217,13 @@ export const vtctldata = $root.vtctldata = (() => {
                     case 9: {
                             if (wireType !== 2)
                                 break;
-                            message.transaction_timestamp = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.transaction_timestamp);
+                            message.transaction_timestamp = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.transaction_timestamp);
                             continue;
                         }
                     case 10: {
                             if (wireType !== 2)
                                 break;
-                            message.time_updated = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.time_updated);
+                            message.time_updated = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.time_updated);
                             continue;
                         }
                     case 11: {
@@ -174995,7 +175240,7 @@ export const vtctldata = $root.vtctldata = (() => {
                                 break;
                             if (!(message.copy_states && message.copy_states.length))
                                 message.copy_states = [];
-                            message.copy_states.push($root.vtctldata.Workflow.Stream.CopyState.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                            message.copy_states.push($root.vtctldata.Workflow.Stream.CopyState.decode(reader, reader.size(), $undefined, _depth + 1));
                             continue;
                         }
                     case 13: {
@@ -175003,7 +175248,7 @@ export const vtctldata = $root.vtctldata = (() => {
                                 break;
                             if (!(message.logs && message.logs.length))
                                 message.logs = [];
-                            message.logs.push($root.vtctldata.Workflow.Stream.Log.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                            message.logs.push($root.vtctldata.Workflow.Stream.Log.decode(reader, reader.size(), $undefined, _depth + 1));
                             continue;
                         }
                     case 14: {
@@ -175035,7 +175280,7 @@ export const vtctldata = $root.vtctldata = (() => {
                     case 17: {
                             if (wireType !== 2)
                                 break;
-                            message.throttler_status = $root.vtctldata.Workflow.Stream.ThrottlerStatus.decode(reader, reader.uint32(), $undefined, _depth + 1, message.throttler_status);
+                            message.throttler_status = $root.vtctldata.Workflow.Stream.ThrottlerStatus.decode(reader, reader.size(), $undefined, _depth + 1, message.throttler_status);
                             continue;
                         }
                     case 18: {
@@ -175099,7 +175344,7 @@ export const vtctldata = $root.vtctldata = (() => {
             Stream.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -175765,7 +176010,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 CopyState.decodeDelimited = function(reader) {
                     if (!(reader instanceof $Reader))
                         reader = new $Reader(reader);
-                    return this.decode(reader, reader.uint32());
+                    return this.decode(reader, reader.size());
                 };
 
                 /**
@@ -176152,13 +176397,13 @@ export const vtctldata = $root.vtctldata = (() => {
                         case 5: {
                                 if (wireType !== 2)
                                     break;
-                                message.created_at = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.created_at);
+                                message.created_at = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.created_at);
                                 continue;
                             }
                         case 6: {
                                 if (wireType !== 2)
                                     break;
-                                message.updated_at = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.updated_at);
+                                message.updated_at = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.updated_at);
                                 continue;
                             }
                         case 7: {
@@ -176209,7 +176454,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 Log.decodeDelimited = function(reader) {
                     if (!(reader instanceof $Reader))
                         reader = new $Reader(reader);
-                    return this.decode(reader, reader.uint32());
+                    return this.decode(reader, reader.size());
                 };
 
                 /**
@@ -176588,7 +176833,7 @@ export const vtctldata = $root.vtctldata = (() => {
                         case 2: {
                                 if (wireType !== 2)
                                     break;
-                                message.time_throttled = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.time_throttled);
+                                message.time_throttled = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.time_throttled);
                                 continue;
                             }
                         }
@@ -176621,7 +176866,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 ThrottlerStatus.decodeDelimited = function(reader) {
                     if (!(reader instanceof $Reader))
                         reader = new $Reader(reader);
-                    return this.decode(reader, reader.uint32());
+                    return this.decode(reader, reader.size());
                 };
 
                 /**
@@ -176900,7 +177145,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.cell_info = $root.topodata.CellInfo.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cell_info);
+                        message.cell_info = $root.topodata.CellInfo.decode(reader, reader.size(), $undefined, _depth + 1, message.cell_info);
                         continue;
                     }
                 }
@@ -176933,7 +177178,7 @@ export const vtctldata = $root.vtctldata = (() => {
         AddCellInfoRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -177199,7 +177444,7 @@ export const vtctldata = $root.vtctldata = (() => {
         AddCellInfoResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -177477,7 +177722,7 @@ export const vtctldata = $root.vtctldata = (() => {
         AddCellsAliasRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -177750,7 +177995,7 @@ export const vtctldata = $root.vtctldata = (() => {
         AddCellsAliasResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -177995,7 +178240,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.keyspace_routing_rules = $root.vschema.KeyspaceRoutingRules.decode(reader, reader.uint32(), $undefined, _depth + 1, message.keyspace_routing_rules);
+                        message.keyspace_routing_rules = $root.vschema.KeyspaceRoutingRules.decode(reader, reader.size(), $undefined, _depth + 1, message.keyspace_routing_rules);
                         continue;
                     }
                 case 2: {
@@ -178045,7 +178290,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ApplyKeyspaceRoutingRulesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -178319,7 +178564,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.keyspace_routing_rules = $root.vschema.KeyspaceRoutingRules.decode(reader, reader.uint32(), $undefined, _depth + 1, message.keyspace_routing_rules);
+                        message.keyspace_routing_rules = $root.vschema.KeyspaceRoutingRules.decode(reader, reader.size(), $undefined, _depth + 1, message.keyspace_routing_rules);
                         continue;
                     }
                 }
@@ -178352,7 +178597,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ApplyKeyspaceRoutingRulesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -178619,7 +178864,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.routing_rules = $root.vschema.RoutingRules.decode(reader, reader.uint32(), $undefined, _depth + 1, message.routing_rules);
+                        message.routing_rules = $root.vschema.RoutingRules.decode(reader, reader.size(), $undefined, _depth + 1, message.routing_rules);
                         continue;
                     }
                 case 2: {
@@ -178669,7 +178914,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ApplyRoutingRulesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -178956,7 +179201,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ApplyRoutingRulesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -179201,7 +179446,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.shard_routing_rules = $root.vschema.ShardRoutingRules.decode(reader, reader.uint32(), $undefined, _depth + 1, message.shard_routing_rules);
+                        message.shard_routing_rules = $root.vschema.ShardRoutingRules.decode(reader, reader.size(), $undefined, _depth + 1, message.shard_routing_rules);
                         continue;
                     }
                 case 2: {
@@ -179251,7 +179496,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ApplyShardRoutingRulesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -179538,7 +179783,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ApplyShardRoutingRulesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -179883,13 +180128,13 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 7: {
                         if (wireType !== 2)
                             break;
-                        message.wait_replicas_timeout = $root.vttime.Duration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.wait_replicas_timeout);
+                        message.wait_replicas_timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.wait_replicas_timeout);
                         continue;
                     }
                 case 9: {
                         if (wireType !== 2)
                             break;
-                        message.caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.caller_id);
+                        message.caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.caller_id);
                         continue;
                     }
                 case 10: {
@@ -179931,7 +180176,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ApplySchemaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -180307,7 +180552,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.rows_affected_by_shard === $util.emptyObject)
                             message.rows_affected_by_shard = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -180368,7 +180613,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ApplySchemaResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -180762,7 +181007,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.v_schema = $root.vschema.Keyspace.decode(reader, reader.uint32(), $undefined, _depth + 1, message.v_schema);
+                        message.v_schema = $root.vschema.Keyspace.decode(reader, reader.size(), $undefined, _depth + 1, message.v_schema);
                         continue;
                     }
                 case 6: {
@@ -180813,7 +181058,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ApplyVSchemaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -181138,7 +181383,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.v_schema = $root.vschema.Keyspace.decode(reader, reader.uint32(), $undefined, _depth + 1, message.v_schema);
+                        message.v_schema = $root.vschema.Keyspace.decode(reader, reader.size(), $undefined, _depth + 1, message.v_schema);
                         continue;
                     }
                 case 2: {
@@ -181146,7 +181391,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.unknown_vindex_params === $util.emptyObject)
                             message.unknown_vindex_params = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -181164,7 +181409,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.vtctldata.ApplyVSchemaResponse.ParamList.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.vtctldata.ApplyVSchemaResponse.ParamList.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -181207,7 +181452,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ApplyVSchemaResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -181517,7 +181762,7 @@ export const vtctldata = $root.vtctldata = (() => {
             ParamList.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -181644,6 +181889,7 @@ export const vtctldata = $root.vtctldata = (() => {
          * @property {string|null} [backup_engine] BackupRequest backup_engine
          * @property {vttime.Duration.$Properties|null} [mysql_shutdown_timeout] BackupRequest mysql_shutdown_timeout
          * @property {tabletmanagerdata.BackupRequest.InitSQL.$Properties|null} [init_sql] BackupRequest init_sql
+         * @property {boolean|null} [include_binlogs] BackupRequest include_binlogs
          * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
          */
 
@@ -181739,6 +181985,14 @@ export const vtctldata = $root.vtctldata = (() => {
          */
         BackupRequest.prototype.init_sql = null;
 
+        /**
+         * BackupRequest include_binlogs.
+         * @member {boolean} include_binlogs
+         * @memberof vtctldata.BackupRequest
+         * @instance
+         */
+        BackupRequest.prototype.include_binlogs = false;
+
         // OneOf field names bound to virtual getters and setters
         let $oneOfFields;
 
@@ -181796,6 +182050,8 @@ export const vtctldata = $root.vtctldata = (() => {
                 $root.vttime.Duration.encode(message.mysql_shutdown_timeout, writer.uint32(/* id 7, wireType 2 =*/58).fork(), _depth + 1).ldelim();
             if (message.init_sql != null && $Object.hasOwnProperty.call(message, "init_sql"))
                 $root.tabletmanagerdata.BackupRequest.InitSQL.encode(message.init_sql, writer.uint32(/* id 8, wireType 2 =*/66).fork(), _depth + 1).ldelim();
+            if (message.include_binlogs != null && $Object.hasOwnProperty.call(message, "include_binlogs") && message.include_binlogs !== false)
+                writer.uint32(/* id 9, wireType 0 =*/72).bool(message.include_binlogs);
             if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                 for (let i = 0; i < message.$unknowns.length; ++i)
                     writer.raw(message.$unknowns[i]);
@@ -181856,7 +182112,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 2: {
@@ -181905,13 +182161,22 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 7: {
                         if (wireType !== 2)
                             break;
-                        message.mysql_shutdown_timeout = $root.vttime.Duration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.mysql_shutdown_timeout);
+                        message.mysql_shutdown_timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.mysql_shutdown_timeout);
                         continue;
                     }
                 case 8: {
                         if (wireType !== 2)
                             break;
-                        message.init_sql = $root.tabletmanagerdata.BackupRequest.InitSQL.decode(reader, reader.uint32(), $undefined, _depth + 1, message.init_sql);
+                        message.init_sql = $root.tabletmanagerdata.BackupRequest.InitSQL.decode(reader, reader.size(), $undefined, _depth + 1, message.init_sql);
+                        continue;
+                    }
+                case 9: {
+                        if (wireType !== 0)
+                            break;
+                        if (value = reader.bool())
+                            message.include_binlogs = value;
+                        else
+                            delete message.include_binlogs;
                         continue;
                     }
                 }
@@ -181944,7 +182209,7 @@ export const vtctldata = $root.vtctldata = (() => {
         BackupRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -181995,6 +182260,9 @@ export const vtctldata = $root.vtctldata = (() => {
                 if (error)
                     return "init_sql." + error;
             }
+            if (message.include_binlogs != null && $Object.hasOwnProperty.call(message, "include_binlogs"))
+                if (typeof message.include_binlogs !== "boolean")
+                    return "include_binlogs: boolean expected";
             return null;
         };
 
@@ -182045,6 +182313,9 @@ export const vtctldata = $root.vtctldata = (() => {
                     throw $TypeError(".vtctldata.BackupRequest.init_sql: object expected");
                 message.init_sql = $root.tabletmanagerdata.BackupRequest.InitSQL.fromObject(object.init_sql, _depth + 1);
             }
+            if (object.include_binlogs != null)
+                if (object.include_binlogs)
+                    message.include_binlogs = $Boolean(object.include_binlogs);
             return message;
         };
 
@@ -182073,6 +182344,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 object.upgrade_safe = false;
                 object.mysql_shutdown_timeout = null;
                 object.init_sql = null;
+                object.include_binlogs = false;
             }
             if (message.tablet_alias != null && $Object.hasOwnProperty.call(message, "tablet_alias"))
                 object.tablet_alias = $root.topodata.TabletAlias.toObject(message.tablet_alias, options, _depth + 1);
@@ -182090,6 +182362,8 @@ export const vtctldata = $root.vtctldata = (() => {
                 object.mysql_shutdown_timeout = $root.vttime.Duration.toObject(message.mysql_shutdown_timeout, options, _depth + 1);
             if (message.init_sql != null && $Object.hasOwnProperty.call(message, "init_sql"))
                 object.init_sql = $root.tabletmanagerdata.BackupRequest.InitSQL.toObject(message.init_sql, options, _depth + 1);
+            if (message.include_binlogs != null && $Object.hasOwnProperty.call(message, "include_binlogs"))
+                object.include_binlogs = message.include_binlogs;
             return object;
         };
 
@@ -182293,7 +182567,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 2: {
@@ -182317,7 +182591,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.event = $root.logutil.Event.decode(reader, reader.uint32(), $undefined, _depth + 1, message.event);
+                        message.event = $root.logutil.Event.decode(reader, reader.size(), $undefined, _depth + 1, message.event);
                         continue;
                     }
                 }
@@ -182350,7 +182624,7 @@ export const vtctldata = $root.vtctldata = (() => {
         BackupResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -182499,6 +182773,8 @@ export const vtctldata = $root.vtctldata = (() => {
          * @property {string|null} [incremental_from_pos] BackupShardRequest incremental_from_pos
          * @property {vttime.Duration.$Properties|null} [mysql_shutdown_timeout] BackupShardRequest mysql_shutdown_timeout
          * @property {tabletmanagerdata.BackupRequest.InitSQL.$Properties|null} [init_sql] BackupShardRequest init_sql
+         * @property {boolean|null} [include_binlogs] BackupShardRequest include_binlogs
+         * @property {Array.<topodata.TabletType>|null} [tablet_types] BackupShardRequest tablet_types
          * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
          */
 
@@ -182524,6 +182800,7 @@ export const vtctldata = $root.vtctldata = (() => {
          * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
          */
         const BackupShardRequest = function (properties) {
+            this.tablet_types = [];
             if (properties)
                 for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
                     if (properties[keys[i]] != null && keys[i] !== "__proto__")
@@ -182595,6 +182872,22 @@ export const vtctldata = $root.vtctldata = (() => {
         BackupShardRequest.prototype.init_sql = null;
 
         /**
+         * BackupShardRequest include_binlogs.
+         * @member {boolean} include_binlogs
+         * @memberof vtctldata.BackupShardRequest
+         * @instance
+         */
+        BackupShardRequest.prototype.include_binlogs = false;
+
+        /**
+         * BackupShardRequest tablet_types.
+         * @member {Array.<topodata.TabletType>} tablet_types
+         * @memberof vtctldata.BackupShardRequest
+         * @instance
+         */
+        BackupShardRequest.prototype.tablet_types = $util.emptyArray;
+
+        /**
          * Creates a new BackupShardRequest instance using the specified properties.
          * @function create
          * @memberof vtctldata.BackupShardRequest
@@ -182642,6 +182935,10 @@ export const vtctldata = $root.vtctldata = (() => {
                 $root.vttime.Duration.encode(message.mysql_shutdown_timeout, writer.uint32(/* id 7, wireType 2 =*/58).fork(), _depth + 1).ldelim();
             if (message.init_sql != null && $Object.hasOwnProperty.call(message, "init_sql"))
                 $root.tabletmanagerdata.BackupRequest.InitSQL.encode(message.init_sql, writer.uint32(/* id 8, wireType 2 =*/66).fork(), _depth + 1).ldelim();
+            if (message.include_binlogs != null && $Object.hasOwnProperty.call(message, "include_binlogs") && message.include_binlogs !== false)
+                writer.uint32(/* id 9, wireType 0 =*/72).bool(message.include_binlogs);
+            if (message.tablet_types != null && message.tablet_types.length)
+                writer.uint32(/* id 10, wireType 2 =*/82).int32s(message.tablet_types);
             if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                 for (let i = 0; i < message.$unknowns.length; ++i)
                     writer.raw(message.$unknowns[i]);
@@ -182756,13 +183053,36 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 7: {
                         if (wireType !== 2)
                             break;
-                        message.mysql_shutdown_timeout = $root.vttime.Duration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.mysql_shutdown_timeout);
+                        message.mysql_shutdown_timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.mysql_shutdown_timeout);
                         continue;
                     }
                 case 8: {
                         if (wireType !== 2)
                             break;
-                        message.init_sql = $root.tabletmanagerdata.BackupRequest.InitSQL.decode(reader, reader.uint32(), $undefined, _depth + 1, message.init_sql);
+                        message.init_sql = $root.tabletmanagerdata.BackupRequest.InitSQL.decode(reader, reader.size(), $undefined, _depth + 1, message.init_sql);
+                        continue;
+                    }
+                case 9: {
+                        if (wireType !== 0)
+                            break;
+                        if (value = reader.bool())
+                            message.include_binlogs = value;
+                        else
+                            delete message.include_binlogs;
+                        continue;
+                    }
+                case 10: {
+                        if (wireType === 2) {
+                            if (!(message.tablet_types && message.tablet_types.length))
+                                message.tablet_types = [];
+                            reader.int32s(message.tablet_types);
+                            continue;
+                        }
+                        if (wireType !== 0)
+                            break;
+                        if (!(message.tablet_types && message.tablet_types.length))
+                            message.tablet_types = [];
+                        message.tablet_types.push(reader.int32());
                         continue;
                     }
                 }
@@ -182795,7 +183115,7 @@ export const vtctldata = $root.vtctldata = (() => {
         BackupShardRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -182840,6 +183160,16 @@ export const vtctldata = $root.vtctldata = (() => {
                 let error = $root.tabletmanagerdata.BackupRequest.InitSQL.verify(message.init_sql, _depth + 1);
                 if (error)
                     return "init_sql." + error;
+            }
+            if (message.include_binlogs != null && $Object.hasOwnProperty.call(message, "include_binlogs"))
+                if (typeof message.include_binlogs !== "boolean")
+                    return "include_binlogs: boolean expected";
+            if (message.tablet_types != null && $Object.hasOwnProperty.call(message, "tablet_types")) {
+                if (!$Array.isArray(message.tablet_types))
+                    return "tablet_types: array expected";
+                for (let i = 0; i < message.tablet_types.length; ++i)
+                    if (typeof message.tablet_types[i] !== "number" || (message.tablet_types[i] | 0) !== message.tablet_types[i])
+                        return "tablet_types: enum value[] expected";
             }
             return null;
         };
@@ -182890,6 +183220,64 @@ export const vtctldata = $root.vtctldata = (() => {
                     throw $TypeError(".vtctldata.BackupShardRequest.init_sql: object expected");
                 message.init_sql = $root.tabletmanagerdata.BackupRequest.InitSQL.fromObject(object.init_sql, _depth + 1);
             }
+            if (object.include_binlogs != null)
+                if (object.include_binlogs)
+                    message.include_binlogs = $Boolean(object.include_binlogs);
+            if (object.tablet_types) {
+                if (!$Array.isArray(object.tablet_types))
+                    throw $TypeError(".vtctldata.BackupShardRequest.tablet_types: array expected");
+                message.tablet_types = [];
+                for (let i = 0; i < object.tablet_types.length; ++i)
+                    switch (object.tablet_types[i]) {
+                    case "UNKNOWN":
+                    case 0:
+                        message.tablet_types[message.tablet_types.length] = 0;
+                        break;
+                    case "PRIMARY":
+                    case 1:
+                        message.tablet_types[message.tablet_types.length] = 1;
+                        break;
+                    case "MASTER":
+                    case 1:
+                        message.tablet_types[message.tablet_types.length] = 1;
+                        break;
+                    case "REPLICA":
+                    case 2:
+                        message.tablet_types[message.tablet_types.length] = 2;
+                        break;
+                    case "RDONLY":
+                    case 3:
+                        message.tablet_types[message.tablet_types.length] = 3;
+                        break;
+                    case "BATCH":
+                    case 3:
+                        message.tablet_types[message.tablet_types.length] = 3;
+                        break;
+                    case "SPARE":
+                    case 4:
+                        message.tablet_types[message.tablet_types.length] = 4;
+                        break;
+                    case "EXPERIMENTAL":
+                    case 5:
+                        message.tablet_types[message.tablet_types.length] = 5;
+                        break;
+                    case "BACKUP":
+                    case 6:
+                        message.tablet_types[message.tablet_types.length] = 6;
+                        break;
+                    case "RESTORE":
+                    case 7:
+                        message.tablet_types[message.tablet_types.length] = 7;
+                        break;
+                    case "DRAINED":
+                    case 8:
+                        message.tablet_types[message.tablet_types.length] = 8;
+                        break;
+                    default:
+                        if (typeof object.tablet_types[i] === "number" && (object.tablet_types[i] | 0) === object.tablet_types[i])
+                            message.tablet_types[message.tablet_types.length] = object.tablet_types[i];
+                    }
+            }
             return message;
         };
 
@@ -182910,6 +183298,8 @@ export const vtctldata = $root.vtctldata = (() => {
             if (_depth > $util.recursionLimit)
                 throw $Error("max depth exceeded");
             let object = {};
+            if (options.arrays || options.defaults)
+                object.tablet_types = [];
             if (options.defaults) {
                 object.keyspace = "";
                 object.shard = "";
@@ -182919,6 +183309,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 object.incremental_from_pos = "";
                 object.mysql_shutdown_timeout = null;
                 object.init_sql = null;
+                object.include_binlogs = false;
             }
             if (message.keyspace != null && $Object.hasOwnProperty.call(message, "keyspace"))
                 object.keyspace = message.keyspace;
@@ -182936,6 +183327,13 @@ export const vtctldata = $root.vtctldata = (() => {
                 object.mysql_shutdown_timeout = $root.vttime.Duration.toObject(message.mysql_shutdown_timeout, options, _depth + 1);
             if (message.init_sql != null && $Object.hasOwnProperty.call(message, "init_sql"))
                 object.init_sql = $root.tabletmanagerdata.BackupRequest.InitSQL.toObject(message.init_sql, options, _depth + 1);
+            if (message.include_binlogs != null && $Object.hasOwnProperty.call(message, "include_binlogs"))
+                object.include_binlogs = message.include_binlogs;
+            if (message.tablet_types && message.tablet_types.length) {
+                object.tablet_types = $Array(message.tablet_types.length);
+                for (let j = 0; j < message.tablet_types.length; ++j)
+                    object.tablet_types[j] = options.enums === $String ? $root.topodata.TabletType[message.tablet_types[j]] === $undefined ? message.tablet_types[j] : $root.topodata.TabletType[message.tablet_types[j]] : message.tablet_types[j];
+            }
             return object;
         };
 
@@ -183146,7 +183544,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.caller_id);
+                        message.caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.caller_id);
                         continue;
                     }
                 }
@@ -183179,7 +183577,7 @@ export const vtctldata = $root.vtctldata = (() => {
         CancelSchemaMigrationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -183445,7 +183843,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.rows_affected_by_shard === $util.emptyObject)
                             message.rows_affected_by_shard = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -183506,7 +183904,7 @@ export const vtctldata = $root.vtctldata = (() => {
         CancelSchemaMigrationResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -183800,7 +184198,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 2: {
@@ -183808,7 +184206,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.tags === $util.emptyObject)
                             message.tags = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -183878,7 +184276,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ChangeTabletTagsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -184177,7 +184575,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.before_tags === $util.emptyObject)
                             message.before_tags = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -184213,7 +184611,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.after_tags === $util.emptyObject)
                             message.after_tags = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -184274,7 +184672,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ChangeTabletTagsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -184582,7 +184980,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 2: {
@@ -184633,7 +185031,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ChangeTabletTypeRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -184964,13 +185362,13 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.before_tablet = $root.topodata.Tablet.decode(reader, reader.uint32(), $undefined, _depth + 1, message.before_tablet);
+                        message.before_tablet = $root.topodata.Tablet.decode(reader, reader.size(), $undefined, _depth + 1, message.before_tablet);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.after_tablet = $root.topodata.Tablet.decode(reader, reader.uint32(), $undefined, _depth + 1, message.after_tablet);
+                        message.after_tablet = $root.topodata.Tablet.decode(reader, reader.size(), $undefined, _depth + 1, message.after_tablet);
                         continue;
                     }
                 case 3: {
@@ -185012,7 +185410,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ChangeTabletTypeResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -185149,6 +185547,7 @@ export const vtctldata = $root.vtctldata = (() => {
          * @property {string|null} [scope] CheckThrottlerRequest scope
          * @property {boolean|null} [skip_request_heartbeats] CheckThrottlerRequest skip_request_heartbeats
          * @property {boolean|null} [ok_if_not_exists] CheckThrottlerRequest ok_if_not_exists
+         * @property {tabletmanagerdata.ThrottlerType|null} [throttler_type] CheckThrottlerRequest throttler_type
          * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
          */
 
@@ -185221,6 +185620,14 @@ export const vtctldata = $root.vtctldata = (() => {
         CheckThrottlerRequest.prototype.ok_if_not_exists = false;
 
         /**
+         * CheckThrottlerRequest throttler_type.
+         * @member {tabletmanagerdata.ThrottlerType} throttler_type
+         * @memberof vtctldata.CheckThrottlerRequest
+         * @instance
+         */
+        CheckThrottlerRequest.prototype.throttler_type = 0;
+
+        /**
          * Creates a new CheckThrottlerRequest instance using the specified properties.
          * @function create
          * @memberof vtctldata.CheckThrottlerRequest
@@ -185262,6 +185669,8 @@ export const vtctldata = $root.vtctldata = (() => {
                 writer.uint32(/* id 4, wireType 0 =*/32).bool(message.skip_request_heartbeats);
             if (message.ok_if_not_exists != null && $Object.hasOwnProperty.call(message, "ok_if_not_exists") && message.ok_if_not_exists !== false)
                 writer.uint32(/* id 5, wireType 0 =*/40).bool(message.ok_if_not_exists);
+            if (message.throttler_type != null && $Object.hasOwnProperty.call(message, "throttler_type") && message.throttler_type !== 0)
+                writer.uint32(/* id 6, wireType 0 =*/48).int32(message.throttler_type);
             if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                 for (let i = 0; i < message.$unknowns.length; ++i)
                     writer.raw(message.$unknowns[i]);
@@ -185322,7 +185731,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 2: {
@@ -185361,6 +185770,15 @@ export const vtctldata = $root.vtctldata = (() => {
                             delete message.ok_if_not_exists;
                         continue;
                     }
+                case 6: {
+                        if (wireType !== 0)
+                            break;
+                        if (value = reader.int32())
+                            message.throttler_type = value;
+                        else
+                            delete message.throttler_type;
+                        continue;
+                    }
                 }
                 reader.skipType(wireType, _depth, tag);
                 if (!reader.discardUnknown) {
@@ -185391,7 +185809,7 @@ export const vtctldata = $root.vtctldata = (() => {
         CheckThrottlerRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -185426,6 +185844,9 @@ export const vtctldata = $root.vtctldata = (() => {
             if (message.ok_if_not_exists != null && $Object.hasOwnProperty.call(message, "ok_if_not_exists"))
                 if (typeof message.ok_if_not_exists !== "boolean")
                     return "ok_if_not_exists: boolean expected";
+            if (message.throttler_type != null && $Object.hasOwnProperty.call(message, "throttler_type"))
+                if (typeof message.throttler_type !== "number" || (message.throttler_type | 0) !== message.throttler_type)
+                    return "throttler_type: enum value expected";
             return null;
         };
 
@@ -185464,6 +185885,20 @@ export const vtctldata = $root.vtctldata = (() => {
             if (object.ok_if_not_exists != null)
                 if (object.ok_if_not_exists)
                     message.ok_if_not_exists = $Boolean(object.ok_if_not_exists);
+            if (object.throttler_type !== 0 && (typeof object.throttler_type !== "string" || $root.tabletmanagerdata.ThrottlerType[object.throttler_type] !== 0))
+                switch (object.throttler_type) {
+                case "DEFAULT_LAG_THROTTLER":
+                case 0:
+                    message.throttler_type = 0;
+                    break;
+                case "DEDICATED_QUERY_THROTTLER":
+                case 1:
+                    message.throttler_type = 1;
+                    break;
+                default:
+                    if (typeof object.throttler_type === "number" && (object.throttler_type | 0) === object.throttler_type)
+                        message.throttler_type = object.throttler_type;
+                }
             return message;
         };
 
@@ -185490,6 +185925,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 object.scope = "";
                 object.skip_request_heartbeats = false;
                 object.ok_if_not_exists = false;
+                object.throttler_type = options.enums === $String ? "DEFAULT_LAG_THROTTLER" : 0;
             }
             if (message.tablet_alias != null && $Object.hasOwnProperty.call(message, "tablet_alias"))
                 object.tablet_alias = $root.topodata.TabletAlias.toObject(message.tablet_alias, options, _depth + 1);
@@ -185501,6 +185937,8 @@ export const vtctldata = $root.vtctldata = (() => {
                 object.skip_request_heartbeats = message.skip_request_heartbeats;
             if (message.ok_if_not_exists != null && $Object.hasOwnProperty.call(message, "ok_if_not_exists"))
                 object.ok_if_not_exists = message.ok_if_not_exists;
+            if (message.throttler_type != null && $Object.hasOwnProperty.call(message, "throttler_type"))
+                object.throttler_type = options.enums === $String ? $root.tabletmanagerdata.ThrottlerType[message.throttler_type] === $undefined ? message.throttler_type : $root.tabletmanagerdata.ThrottlerType[message.throttler_type] : message.throttler_type;
             return object;
         };
 
@@ -185682,13 +186120,13 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.Check = $root.tabletmanagerdata.CheckThrottlerResponse.decode(reader, reader.uint32(), $undefined, _depth + 1, message.Check);
+                        message.Check = $root.tabletmanagerdata.CheckThrottlerResponse.decode(reader, reader.size(), $undefined, _depth + 1, message.Check);
                         continue;
                     }
                 }
@@ -185721,7 +186159,7 @@ export const vtctldata = $root.vtctldata = (() => {
         CheckThrottlerResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -186018,7 +186456,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.caller_id);
+                        message.caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.caller_id);
                         continue;
                     }
                 }
@@ -186051,7 +186489,7 @@ export const vtctldata = $root.vtctldata = (() => {
         CleanupSchemaMigrationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -186317,7 +186755,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.rows_affected_by_shard === $util.emptyObject)
                             message.rows_affected_by_shard = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -186378,7 +186816,7 @@ export const vtctldata = $root.vtctldata = (() => {
         CleanupSchemaMigrationResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -186688,7 +187126,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.caller_id);
+                        message.caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.caller_id);
                         continue;
                     }
                 }
@@ -186721,7 +187159,7 @@ export const vtctldata = $root.vtctldata = (() => {
         CompleteSchemaMigrationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -186987,7 +187425,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.rows_affected_by_shard === $util.emptyObject)
                             message.rows_affected_by_shard = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -187048,7 +187486,7 @@ export const vtctldata = $root.vtctldata = (() => {
         CompleteSchemaMigrationResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -187399,7 +187837,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.source_tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.source_tablet_alias);
+                        message.source_tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.source_tablet_alias);
                         continue;
                     }
                 case 2: {
@@ -187439,7 +187877,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 6: {
                         if (wireType !== 2)
                             break;
-                        message.wait_replicas_timeout = $root.vttime.Duration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.wait_replicas_timeout);
+                        message.wait_replicas_timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.wait_replicas_timeout);
                         continue;
                     }
                 case 7: {
@@ -187490,7 +187928,7 @@ export const vtctldata = $root.vtctldata = (() => {
         CopySchemaShardRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -187838,7 +188276,7 @@ export const vtctldata = $root.vtctldata = (() => {
         CopySchemaShardResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -188181,7 +188619,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 9: {
                         if (wireType !== 2)
                             break;
-                        message.snapshot_time = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.snapshot_time);
+                        message.snapshot_time = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.snapshot_time);
                         continue;
                     }
                 case 10: {
@@ -188232,7 +188670,7 @@ export const vtctldata = $root.vtctldata = (() => {
         CreateKeyspaceRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -188550,7 +188988,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.keyspace = $root.vtctldata.Keyspace.decode(reader, reader.uint32(), $undefined, _depth + 1, message.keyspace);
+                        message.keyspace = $root.vtctldata.Keyspace.decode(reader, reader.size(), $undefined, _depth + 1, message.keyspace);
                         continue;
                     }
                 }
@@ -188583,7 +189021,7 @@ export const vtctldata = $root.vtctldata = (() => {
         CreateKeyspaceResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -188922,7 +189360,7 @@ export const vtctldata = $root.vtctldata = (() => {
         CreateShardRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -189211,13 +189649,13 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.keyspace = $root.vtctldata.Keyspace.decode(reader, reader.uint32(), $undefined, _depth + 1, message.keyspace);
+                        message.keyspace = $root.vtctldata.Keyspace.decode(reader, reader.size(), $undefined, _depth + 1, message.keyspace);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.shard = $root.vtctldata.Shard.decode(reader, reader.uint32(), $undefined, _depth + 1, message.shard);
+                        message.shard = $root.vtctldata.Shard.decode(reader, reader.size(), $undefined, _depth + 1, message.shard);
                         continue;
                     }
                 case 3: {
@@ -189259,7 +189697,7 @@ export const vtctldata = $root.vtctldata = (() => {
         CreateShardResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -189581,7 +190019,7 @@ export const vtctldata = $root.vtctldata = (() => {
         DeleteCellInfoRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -189843,7 +190281,7 @@ export const vtctldata = $root.vtctldata = (() => {
         DeleteCellInfoResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -190100,7 +190538,7 @@ export const vtctldata = $root.vtctldata = (() => {
         DeleteCellsAliasRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -190352,7 +190790,7 @@ export const vtctldata = $root.vtctldata = (() => {
         DeleteCellsAliasResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -190649,7 +191087,7 @@ export const vtctldata = $root.vtctldata = (() => {
         DeleteKeyspaceRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -190920,7 +191358,7 @@ export const vtctldata = $root.vtctldata = (() => {
         DeleteKeyspaceResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -191178,7 +191616,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.shards && message.shards.length))
                             message.shards = [];
-                        message.shards.push($root.vtctldata.Shard.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.shards.push($root.vtctldata.Shard.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 2: {
@@ -191238,7 +191676,7 @@ export const vtctldata = $root.vtctldata = (() => {
         DeleteShardsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -191535,7 +191973,7 @@ export const vtctldata = $root.vtctldata = (() => {
         DeleteShardsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -191792,7 +192230,7 @@ export const vtctldata = $root.vtctldata = (() => {
         DeleteSrvVSchemaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -192044,7 +192482,7 @@ export const vtctldata = $root.vtctldata = (() => {
         DeleteSrvVSchemaResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -192280,7 +192718,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.tablet_aliases && message.tablet_aliases.length))
                             message.tablet_aliases = [];
-                        message.tablet_aliases.push($root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.tablet_aliases.push($root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 2: {
@@ -192322,7 +192760,7 @@ export const vtctldata = $root.vtctldata = (() => {
         DeleteTabletsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -192600,7 +193038,7 @@ export const vtctldata = $root.vtctldata = (() => {
         DeleteTabletsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -192940,7 +193378,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.new_primary = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.new_primary);
+                        message.new_primary = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.new_primary);
                         continue;
                     }
                 case 4: {
@@ -192948,13 +193386,13 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.ignore_replicas && message.ignore_replicas.length))
                             message.ignore_replicas = [];
-                        message.ignore_replicas.push($root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.ignore_replicas.push($root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.wait_replicas_timeout = $root.vttime.Duration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.wait_replicas_timeout);
+                        message.wait_replicas_timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.wait_replicas_timeout);
                         continue;
                     }
                 case 6: {
@@ -192978,7 +193416,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 8: {
                         if (wireType !== 2)
                             break;
-                        message.expected_primary = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.expected_primary);
+                        message.expected_primary = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.expected_primary);
                         continue;
                     }
                 case 9: {
@@ -193029,7 +193467,7 @@ export const vtctldata = $root.vtctldata = (() => {
         EmergencyReparentShardRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -193432,7 +193870,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.promoted_primary = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.promoted_primary);
+                        message.promoted_primary = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.promoted_primary);
                         continue;
                     }
                 case 4: {
@@ -193440,7 +193878,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.events && message.events.length))
                             message.events = [];
-                        message.events.push($root.logutil.Event.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.events.push($root.logutil.Event.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -193473,7 +193911,7 @@ export const vtctldata = $root.vtctldata = (() => {
         EmergencyReparentShardResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -193794,7 +194232,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 2: {
@@ -193854,7 +194292,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ExecuteFetchAsAppRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -194141,7 +194579,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 }
@@ -194174,7 +194612,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ExecuteFetchAsAppResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -194461,7 +194899,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 2: {
@@ -194530,7 +194968,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ExecuteFetchAsDBARequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -194826,7 +195264,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.result = $root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1, message.result);
+                        message.result = $root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1, message.result);
                         continue;
                     }
                 }
@@ -194859,7 +195297,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ExecuteFetchAsDBAResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -195113,13 +195551,13 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_hook_request = $root.tabletmanagerdata.ExecuteHookRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_hook_request);
+                        message.tablet_hook_request = $root.tabletmanagerdata.ExecuteHookRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_hook_request);
                         continue;
                     }
                 }
@@ -195152,7 +195590,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ExecuteHookRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -195409,7 +195847,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.hook_result = $root.tabletmanagerdata.ExecuteHookResponse.decode(reader, reader.uint32(), $undefined, _depth + 1, message.hook_result);
+                        message.hook_result = $root.tabletmanagerdata.ExecuteHookResponse.decode(reader, reader.size(), $undefined, _depth + 1, message.hook_result);
                         continue;
                     }
                 }
@@ -195442,7 +195880,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ExecuteHookResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -195729,7 +196167,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 2: {
@@ -195798,7 +196236,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ExecuteMultiFetchAsDBARequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -196098,7 +196536,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.results && message.results.length))
                             message.results = [];
-                        message.results.push($root.query.QueryResult.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.results.push($root.query.QueryResult.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -196131,7 +196569,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ExecuteMultiFetchAsDBAResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -196422,7 +196860,7 @@ export const vtctldata = $root.vtctldata = (() => {
         FindAllShardsInKeyspaceRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -196667,7 +197105,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.shards === $util.emptyObject)
                             message.shards = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -196685,7 +197123,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.vtctldata.Shard.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.vtctldata.Shard.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -196728,7 +197166,7 @@ export const vtctldata = $root.vtctldata = (() => {
         FindAllShardsInKeyspaceResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -197030,7 +197468,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.caller_id);
+                        message.caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.caller_id);
                         continue;
                     }
                 }
@@ -197063,7 +197501,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ForceCutOverSchemaMigrationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -197329,7 +197767,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.rows_affected_by_shard === $util.emptyObject)
                             message.rows_affected_by_shard = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -197390,7 +197828,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ForceCutOverSchemaMigrationResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -197776,7 +198214,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetBackupsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -198056,7 +198494,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.backups && message.backups.length))
                             message.backups = [];
-                        message.backups.push($root.mysqlctl.BackupInfo.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.backups.push($root.mysqlctl.BackupInfo.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -198089,7 +198527,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetBackupsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -198380,7 +198818,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetCellInfoRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -198619,7 +199057,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.cell_info = $root.topodata.CellInfo.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cell_info);
+                        message.cell_info = $root.topodata.CellInfo.decode(reader, reader.size(), $undefined, _depth + 1, message.cell_info);
                         continue;
                     }
                 }
@@ -198652,7 +199090,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetCellInfoResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -198908,7 +199346,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetCellInfoNamesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -199166,7 +199604,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetCellInfoNamesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -199429,7 +199867,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetCellsAliasesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -199656,7 +200094,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.aliases === $util.emptyObject)
                             message.aliases = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -199674,7 +200112,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.topodata.CellsAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.topodata.CellsAlias.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -199717,7 +200155,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetCellsAliasesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -199979,7 +200417,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 }
@@ -200012,7 +200450,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetFullStatusRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -200255,7 +200693,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.status = $root.replicationdata.FullStatus.decode(reader, reader.uint32(), $undefined, _depth + 1, message.status);
+                        message.status = $root.replicationdata.FullStatus.decode(reader, reader.size(), $undefined, _depth + 1, message.status);
                         continue;
                     }
                 }
@@ -200288,7 +200726,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetFullStatusResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -200544,7 +200982,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetKeyspacesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -200769,7 +201207,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.keyspaces && message.keyspaces.length))
                             message.keyspaces = [];
-                        message.keyspaces.push($root.vtctldata.Keyspace.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.keyspaces.push($root.vtctldata.Keyspace.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -200802,7 +201240,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetKeyspacesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -201093,7 +201531,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetKeyspaceRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -201332,7 +201770,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.keyspace = $root.vtctldata.Keyspace.decode(reader, reader.uint32(), $undefined, _depth + 1, message.keyspace);
+                        message.keyspace = $root.vtctldata.Keyspace.decode(reader, reader.size(), $undefined, _depth + 1, message.keyspace);
                         continue;
                     }
                 }
@@ -201365,7 +201803,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetKeyspaceResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -201608,7 +202046,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 }
@@ -201641,7 +202079,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetPermissionsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -201884,7 +202322,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.permissions = $root.tabletmanagerdata.Permissions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.permissions);
+                        message.permissions = $root.tabletmanagerdata.Permissions.decode(reader, reader.size(), $undefined, _depth + 1, message.permissions);
                         continue;
                     }
                 }
@@ -201917,7 +202355,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetPermissionsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -202173,7 +202611,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetKeyspaceRoutingRulesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -202394,7 +202832,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.keyspace_routing_rules = $root.vschema.KeyspaceRoutingRules.decode(reader, reader.uint32(), $undefined, _depth + 1, message.keyspace_routing_rules);
+                        message.keyspace_routing_rules = $root.vschema.KeyspaceRoutingRules.decode(reader, reader.size(), $undefined, _depth + 1, message.keyspace_routing_rules);
                         continue;
                     }
                 }
@@ -202427,7 +202865,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetKeyspaceRoutingRulesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -202683,7 +203121,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetRoutingRulesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -202904,7 +203342,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.routing_rules = $root.vschema.RoutingRules.decode(reader, reader.uint32(), $undefined, _depth + 1, message.routing_rules);
+                        message.routing_rules = $root.vschema.RoutingRules.decode(reader, reader.size(), $undefined, _depth + 1, message.routing_rules);
                         continue;
                     }
                 }
@@ -202937,7 +203375,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetRoutingRulesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -203250,7 +203688,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 2: {
@@ -203335,7 +203773,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetSchemaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -203657,7 +204095,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.schema = $root.tabletmanagerdata.SchemaDefinition.decode(reader, reader.uint32(), $undefined, _depth + 1, message.schema);
+                        message.schema = $root.tabletmanagerdata.SchemaDefinition.decode(reader, reader.size(), $undefined, _depth + 1, message.schema);
                         continue;
                     }
                 }
@@ -203690,7 +204128,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetSchemaResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -204046,7 +204484,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.recent = $root.vttime.Duration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.recent);
+                        message.recent = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.recent);
                         continue;
                     }
                 case 6: {
@@ -204106,7 +204544,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetSchemaMigrationsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -204499,7 +204937,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.migrations && message.migrations.length))
                             message.migrations = [];
-                        message.migrations.push($root.vtctldata.SchemaMigration.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.migrations.push($root.vtctldata.SchemaMigration.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -204532,7 +204970,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetSchemaMigrationsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -204864,7 +205302,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetShardReplicationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -205140,7 +205578,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.shard_replication_by_cell === $util.emptyObject)
                             message.shard_replication_by_cell = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -205158,7 +205596,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.topodata.ShardReplication.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.topodata.ShardReplication.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -205201,7 +205639,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetShardReplicationResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -205519,7 +205957,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetShardRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -205768,7 +206206,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.shard = $root.vtctldata.Shard.decode(reader, reader.uint32(), $undefined, _depth + 1, message.shard);
+                        message.shard = $root.vtctldata.Shard.decode(reader, reader.size(), $undefined, _depth + 1, message.shard);
                         continue;
                     }
                 }
@@ -205801,7 +206239,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetShardResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -206057,7 +206495,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetShardRoutingRulesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -206278,7 +206716,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.shard_routing_rules = $root.vschema.ShardRoutingRules.decode(reader, reader.uint32(), $undefined, _depth + 1, message.shard_routing_rules);
+                        message.shard_routing_rules = $root.vschema.ShardRoutingRules.decode(reader, reader.size(), $undefined, _depth + 1, message.shard_routing_rules);
                         continue;
                     }
                 }
@@ -206311,7 +206749,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetShardRoutingRulesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -206591,7 +207029,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetSrvKeyspaceNamesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -206847,7 +207285,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.names === $util.emptyObject)
                             message.names = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -206865,7 +207303,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.vtctldata.GetSrvKeyspaceNamesResponse.NameList.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.vtctldata.GetSrvKeyspaceNamesResponse.NameList.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -206908,7 +207346,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetSrvKeyspaceNamesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -207204,7 +207642,7 @@ export const vtctldata = $root.vtctldata = (() => {
             NameList.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -207514,7 +207952,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetSrvKeyspacesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -207780,7 +208218,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.srv_keyspaces === $util.emptyObject)
                             message.srv_keyspaces = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -207798,7 +208236,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.topodata.SrvKeyspace.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.topodata.SrvKeyspace.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -207841,7 +208279,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetSrvKeyspacesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -208298,7 +208736,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 9: {
                         if (wireType !== 2)
                             break;
-                        message.throttled_app = $root.topodata.ThrottledAppRule.decode(reader, reader.uint32(), $undefined, _depth + 1, message.throttled_app);
+                        message.throttled_app = $root.topodata.ThrottledAppRule.decode(reader, reader.size(), $undefined, _depth + 1, message.throttled_app);
                         continue;
                     }
                 case 10: {
@@ -208357,7 +208795,7 @@ export const vtctldata = $root.vtctldata = (() => {
         UpdateThrottlerConfigRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -208725,7 +209163,7 @@ export const vtctldata = $root.vtctldata = (() => {
         UpdateThrottlerConfigResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -208982,7 +209420,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetSrvVSchemaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -209221,7 +209659,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.srv_v_schema = $root.vschema.SrvVSchema.decode(reader, reader.uint32(), $undefined, _depth + 1, message.srv_v_schema);
+                        message.srv_v_schema = $root.vschema.SrvVSchema.decode(reader, reader.size(), $undefined, _depth + 1, message.srv_v_schema);
                         continue;
                     }
                 }
@@ -209254,7 +209692,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetSrvVSchemaResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -209534,7 +209972,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetSrvVSchemasRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -209790,7 +210228,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.srv_v_schemas === $util.emptyObject)
                             message.srv_v_schemas = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -209808,7 +210246,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.vschema.SrvVSchema.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.vschema.SrvVSchema.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -209851,7 +210289,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetSrvVSchemasResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -210113,7 +210551,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 }
@@ -210146,7 +210584,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetTabletRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -210389,7 +210827,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet = $root.topodata.Tablet.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet);
+                        message.tablet = $root.topodata.Tablet.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet);
                         continue;
                     }
                 }
@@ -210422,7 +210860,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetTabletResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -210761,7 +211199,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.tablet_aliases && message.tablet_aliases.length))
                             message.tablet_aliases = [];
-                        message.tablet_aliases.push($root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.tablet_aliases.push($root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 6: {
@@ -210803,7 +211241,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetTabletsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -211168,7 +211606,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.tablets && message.tablets.length))
                             message.tablets = [];
-                        message.tablets.push($root.topodata.Tablet.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.tablets.push($root.topodata.Tablet.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -211201,7 +211639,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetTabletsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -211323,6 +211761,7 @@ export const vtctldata = $root.vtctldata = (() => {
          * Properties of a GetThrottlerStatusRequest.
          * @typedef {Object} vtctldata.GetThrottlerStatusRequest.$Properties
          * @property {topodata.TabletAlias.$Properties|null} [tablet_alias] GetThrottlerStatusRequest tablet_alias
+         * @property {tabletmanagerdata.ThrottlerType|null} [throttler_type] GetThrottlerStatusRequest throttler_type
          * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
          */
 
@@ -211363,6 +211802,14 @@ export const vtctldata = $root.vtctldata = (() => {
         GetThrottlerStatusRequest.prototype.tablet_alias = null;
 
         /**
+         * GetThrottlerStatusRequest throttler_type.
+         * @member {tabletmanagerdata.ThrottlerType} throttler_type
+         * @memberof vtctldata.GetThrottlerStatusRequest
+         * @instance
+         */
+        GetThrottlerStatusRequest.prototype.throttler_type = 0;
+
+        /**
          * Creates a new GetThrottlerStatusRequest instance using the specified properties.
          * @function create
          * @memberof vtctldata.GetThrottlerStatusRequest
@@ -211396,6 +211843,8 @@ export const vtctldata = $root.vtctldata = (() => {
                 throw $Error("max depth exceeded");
             if (message.tablet_alias != null && $Object.hasOwnProperty.call(message, "tablet_alias"))
                 $root.topodata.TabletAlias.encode(message.tablet_alias, writer.uint32(/* id 1, wireType 2 =*/10).fork(), _depth + 1).ldelim();
+            if (message.throttler_type != null && $Object.hasOwnProperty.call(message, "throttler_type") && message.throttler_type !== 0)
+                writer.uint32(/* id 2, wireType 0 =*/16).int32(message.throttler_type);
             if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                 for (let i = 0; i < message.$unknowns.length; ++i)
                     writer.raw(message.$unknowns[i]);
@@ -211456,7 +211905,16 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
+                        continue;
+                    }
+                case 2: {
+                        if (wireType !== 0)
+                            break;
+                        if (value = reader.int32())
+                            message.throttler_type = value;
+                        else
+                            delete message.throttler_type;
                         continue;
                     }
                 }
@@ -211489,7 +211947,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetThrottlerStatusRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -211512,6 +211970,9 @@ export const vtctldata = $root.vtctldata = (() => {
                 if (error)
                     return "tablet_alias." + error;
             }
+            if (message.throttler_type != null && $Object.hasOwnProperty.call(message, "throttler_type"))
+                if (typeof message.throttler_type !== "number" || (message.throttler_type | 0) !== message.throttler_type)
+                    return "throttler_type: enum value expected";
             return null;
         };
 
@@ -211538,6 +211999,20 @@ export const vtctldata = $root.vtctldata = (() => {
                     throw $TypeError(".vtctldata.GetThrottlerStatusRequest.tablet_alias: object expected");
                 message.tablet_alias = $root.topodata.TabletAlias.fromObject(object.tablet_alias, _depth + 1);
             }
+            if (object.throttler_type !== 0 && (typeof object.throttler_type !== "string" || $root.tabletmanagerdata.ThrottlerType[object.throttler_type] !== 0))
+                switch (object.throttler_type) {
+                case "DEFAULT_LAG_THROTTLER":
+                case 0:
+                    message.throttler_type = 0;
+                    break;
+                case "DEDICATED_QUERY_THROTTLER":
+                case 1:
+                    message.throttler_type = 1;
+                    break;
+                default:
+                    if (typeof object.throttler_type === "number" && (object.throttler_type | 0) === object.throttler_type)
+                        message.throttler_type = object.throttler_type;
+                }
             return message;
         };
 
@@ -211558,10 +212033,14 @@ export const vtctldata = $root.vtctldata = (() => {
             if (_depth > $util.recursionLimit)
                 throw $Error("max depth exceeded");
             let object = {};
-            if (options.defaults)
+            if (options.defaults) {
                 object.tablet_alias = null;
+                object.throttler_type = options.enums === $String ? "DEFAULT_LAG_THROTTLER" : 0;
+            }
             if (message.tablet_alias != null && $Object.hasOwnProperty.call(message, "tablet_alias"))
                 object.tablet_alias = $root.topodata.TabletAlias.toObject(message.tablet_alias, options, _depth + 1);
+            if (message.throttler_type != null && $Object.hasOwnProperty.call(message, "throttler_type"))
+                object.throttler_type = options.enums === $String ? $root.tabletmanagerdata.ThrottlerType[message.throttler_type] === $undefined ? message.throttler_type : $root.tabletmanagerdata.ThrottlerType[message.throttler_type] : message.throttler_type;
             return object;
         };
 
@@ -211732,7 +212211,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.status = $root.tabletmanagerdata.GetThrottlerStatusResponse.decode(reader, reader.uint32(), $undefined, _depth + 1, message.status);
+                        message.status = $root.tabletmanagerdata.GetThrottlerStatusResponse.decode(reader, reader.size(), $undefined, _depth + 1, message.status);
                         continue;
                     }
                 }
@@ -211765,7 +212244,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetThrottlerStatusResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -212084,7 +212563,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetTopologyPathRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -212358,7 +212837,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.cell = $root.vtctldata.TopologyCell.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cell);
+                        message.cell = $root.vtctldata.TopologyCell.decode(reader, reader.size(), $undefined, _depth + 1, message.cell);
                         continue;
                     }
                 }
@@ -212391,7 +212870,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetTopologyPathResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -212751,7 +213230,7 @@ export const vtctldata = $root.vtctldata = (() => {
         TopologyCell.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -213111,7 +213590,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetUnresolvedTransactionsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -213380,7 +213859,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.transactions && message.transactions.length))
                             message.transactions = [];
-                        message.transactions.push($root.query.TransactionMetadata.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.transactions.push($root.query.TransactionMetadata.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -213413,7 +213892,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetUnresolvedTransactionsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -213704,7 +214183,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetTransactionInfoRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -214060,7 +214539,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ShardTransactionState.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -214377,7 +214856,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.metadata = $root.query.TransactionMetadata.decode(reader, reader.uint32(), $undefined, _depth + 1, message.metadata);
+                        message.metadata = $root.query.TransactionMetadata.decode(reader, reader.size(), $undefined, _depth + 1, message.metadata);
                         continue;
                     }
                 case 2: {
@@ -214385,7 +214864,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.shard_states && message.shard_states.length))
                             message.shard_states = [];
-                        message.shard_states.push($root.vtctldata.ShardTransactionState.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.shard_states.push($root.vtctldata.ShardTransactionState.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -214418,7 +214897,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetTransactionInfoResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -214711,7 +215190,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.participants && message.participants.length))
                             message.participants = [];
-                        message.participants.push($root.query.Target.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.participants.push($root.query.Target.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -214744,7 +215223,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ConcludeTransactionRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -215022,7 +215501,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ConcludeTransactionResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -215279,7 +215758,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetVSchemaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -215518,7 +215997,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 }
@@ -215551,7 +216030,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetVersionRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -215830,7 +216309,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetVersionResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -216069,7 +216548,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.v_schema = $root.vschema.Keyspace.decode(reader, reader.uint32(), $undefined, _depth + 1, message.v_schema);
+                        message.v_schema = $root.vschema.Keyspace.decode(reader, reader.size(), $undefined, _depth + 1, message.v_schema);
                         continue;
                     }
                 }
@@ -216102,7 +216581,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetVSchemaResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -216482,7 +216961,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetWorkflowsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -216783,7 +217262,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.workflows && message.workflows.length))
                             message.workflows = [];
-                        message.workflows.push($root.vtctldata.Workflow.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.workflows.push($root.vtctldata.Workflow.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -216816,7 +217295,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetWorkflowsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -217133,7 +217612,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.primary_elect_tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.primary_elect_tablet_alias);
+                        message.primary_elect_tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.primary_elect_tablet_alias);
                         continue;
                     }
                 case 4: {
@@ -217148,7 +217627,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.wait_replicas_timeout = $root.vttime.Duration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.wait_replicas_timeout);
+                        message.wait_replicas_timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.wait_replicas_timeout);
                         continue;
                     }
                 }
@@ -217181,7 +217660,7 @@ export const vtctldata = $root.vtctldata = (() => {
         InitShardPrimaryRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -217469,7 +217948,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.events && message.events.length))
                             message.events = [];
-                        message.events.push($root.logutil.Event.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.events.push($root.logutil.Event.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -217502,7 +217981,7 @@ export const vtctldata = $root.vtctldata = (() => {
         InitShardPrimaryResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -217797,7 +218276,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.caller_id);
+                        message.caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.caller_id);
                         continue;
                     }
                 }
@@ -217830,7 +218309,7 @@ export const vtctldata = $root.vtctldata = (() => {
         LaunchSchemaMigrationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -218096,7 +218575,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.rows_affected_by_shard === $util.emptyObject)
                             message.rows_affected_by_shard = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -218157,7 +218636,7 @@ export const vtctldata = $root.vtctldata = (() => {
         LaunchSchemaMigrationResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -218503,7 +218982,7 @@ export const vtctldata = $root.vtctldata = (() => {
         LookupVindexCompleteRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -218774,7 +219253,7 @@ export const vtctldata = $root.vtctldata = (() => {
         LookupVindexCompleteResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -219090,7 +219569,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.vindex = $root.vschema.Keyspace.decode(reader, reader.uint32(), $undefined, _depth + 1, message.vindex);
+                        message.vindex = $root.vschema.Keyspace.decode(reader, reader.size(), $undefined, _depth + 1, message.vindex);
                         continue;
                     }
                 case 5: {
@@ -219155,7 +219634,7 @@ export const vtctldata = $root.vtctldata = (() => {
         LookupVindexCreateRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -219553,7 +220032,7 @@ export const vtctldata = $root.vtctldata = (() => {
         LookupVindexCreateResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -219870,7 +220349,7 @@ export const vtctldata = $root.vtctldata = (() => {
         LookupVindexExternalizeRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -220193,7 +220672,7 @@ export const vtctldata = $root.vtctldata = (() => {
         LookupVindexExternalizeResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -220518,7 +220997,7 @@ export const vtctldata = $root.vtctldata = (() => {
         LookupVindexInternalizeRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -220789,7 +221268,7 @@ export const vtctldata = $root.vtctldata = (() => {
         LookupVindexInternalizeResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -221010,7 +221489,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.settings = $root.vtctldata.MaterializeSettings.decode(reader, reader.uint32(), $undefined, _depth + 1, message.settings);
+                        message.settings = $root.vtctldata.MaterializeSettings.decode(reader, reader.size(), $undefined, _depth + 1, message.settings);
                         continue;
                     }
                 }
@@ -221043,7 +221522,7 @@ export const vtctldata = $root.vtctldata = (() => {
         MaterializeCreateRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -221299,7 +221778,7 @@ export const vtctldata = $root.vtctldata = (() => {
         MaterializeCreateResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -221575,7 +222054,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.table_settings && message.table_settings.length))
                             message.table_settings = [];
-                        message.table_settings.push($root.vtctldata.TableMaterializeSettings.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.table_settings.push($root.vtctldata.TableMaterializeSettings.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 4: {
@@ -221617,7 +222096,7 @@ export const vtctldata = $root.vtctldata = (() => {
         WorkflowAddTablesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -221933,7 +222412,7 @@ export const vtctldata = $root.vtctldata = (() => {
         WorkflowAddTablesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -222519,7 +222998,7 @@ export const vtctldata = $root.vtctldata = (() => {
         MigrateCreateRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -223148,7 +223627,7 @@ export const vtctldata = $root.vtctldata = (() => {
         MigrateCompleteRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -223490,7 +223969,7 @@ export const vtctldata = $root.vtctldata = (() => {
         MigrateCompleteResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -223846,7 +224325,7 @@ export const vtctldata = $root.vtctldata = (() => {
         MountRegisterRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -224126,7 +224605,7 @@ export const vtctldata = $root.vtctldata = (() => {
         MountRegisterResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -224383,7 +224862,7 @@ export const vtctldata = $root.vtctldata = (() => {
         MountUnregisterRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -224635,7 +225114,7 @@ export const vtctldata = $root.vtctldata = (() => {
         MountUnregisterResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -224892,7 +225371,7 @@ export const vtctldata = $root.vtctldata = (() => {
         MountShowRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -225227,7 +225706,7 @@ export const vtctldata = $root.vtctldata = (() => {
         MountShowResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -225507,7 +225986,7 @@ export const vtctldata = $root.vtctldata = (() => {
         MountListRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -225765,7 +226244,7 @@ export const vtctldata = $root.vtctldata = (() => {
         MountListResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -226405,7 +226884,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 20: {
                         if (wireType !== 2)
                             break;
-                        message.workflow_options = $root.vtctldata.WorkflowOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.workflow_options);
+                        message.workflow_options = $root.vtctldata.WorkflowOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.workflow_options);
                         continue;
                     }
                 }
@@ -226438,7 +226917,7 @@ export const vtctldata = $root.vtctldata = (() => {
         MoveTablesCreateRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -226997,7 +227476,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.details && message.details.length))
                             message.details = [];
-                        message.details.push($root.vtctldata.MoveTablesCreateResponse.TabletInfo.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.details.push($root.vtctldata.MoveTablesCreateResponse.TabletInfo.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -227030,7 +227509,7 @@ export const vtctldata = $root.vtctldata = (() => {
         MoveTablesCreateResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -227303,7 +227782,7 @@ export const vtctldata = $root.vtctldata = (() => {
                     case 1: {
                             if (wireType !== 2)
                                 break;
-                            message.tablet = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet);
+                            message.tablet = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet);
                             continue;
                         }
                     case 2: {
@@ -227345,7 +227824,7 @@ export const vtctldata = $root.vtctldata = (() => {
             TabletInfo.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -227785,7 +228264,7 @@ export const vtctldata = $root.vtctldata = (() => {
         MoveTablesCompleteRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -228179,7 +228658,7 @@ export const vtctldata = $root.vtctldata = (() => {
         MoveTablesCompleteResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -228460,7 +228939,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 }
@@ -228493,7 +228972,7 @@ export const vtctldata = $root.vtctldata = (() => {
         PingTabletRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -228749,7 +229228,7 @@ export const vtctldata = $root.vtctldata = (() => {
         PingTabletResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -229065,25 +229544,25 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.new_primary = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.new_primary);
+                        message.new_primary = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.new_primary);
                         continue;
                     }
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.avoid_primary = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.avoid_primary);
+                        message.avoid_primary = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.avoid_primary);
                         continue;
                     }
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.wait_replicas_timeout = $root.vttime.Duration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.wait_replicas_timeout);
+                        message.wait_replicas_timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.wait_replicas_timeout);
                         continue;
                     }
                 case 6: {
                         if (wireType !== 2)
                             break;
-                        message.tolerable_replication_lag = $root.vttime.Duration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tolerable_replication_lag);
+                        message.tolerable_replication_lag = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.tolerable_replication_lag);
                         continue;
                     }
                 case 7: {
@@ -229098,7 +229577,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 8: {
                         if (wireType !== 2)
                             break;
-                        message.expected_primary = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.expected_primary);
+                        message.expected_primary = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.expected_primary);
                         continue;
                     }
                 }
@@ -229131,7 +229610,7 @@ export const vtctldata = $root.vtctldata = (() => {
         PlannedReparentShardRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -229507,7 +229986,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.promoted_primary = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.promoted_primary);
+                        message.promoted_primary = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.promoted_primary);
                         continue;
                     }
                 case 4: {
@@ -229515,7 +229994,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.events && message.events.length))
                             message.events = [];
-                        message.events.push($root.logutil.Event.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.events.push($root.logutil.Event.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -229548,7 +230027,7 @@ export const vtctldata = $root.vtctldata = (() => {
         PlannedReparentShardResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -229913,7 +230392,7 @@ export const vtctldata = $root.vtctldata = (() => {
         RebuildKeyspaceGraphRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -230196,7 +230675,7 @@ export const vtctldata = $root.vtctldata = (() => {
         RebuildKeyspaceGraphResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -230454,7 +230933,7 @@ export const vtctldata = $root.vtctldata = (() => {
         RebuildVSchemaGraphRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -230717,7 +231196,7 @@ export const vtctldata = $root.vtctldata = (() => {
         RebuildVSchemaGraphResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -230938,7 +231417,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 }
@@ -230971,7 +231450,7 @@ export const vtctldata = $root.vtctldata = (() => {
         RefreshStateRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -231227,7 +231706,7 @@ export const vtctldata = $root.vtctldata = (() => {
         RefreshStateResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -231525,7 +232004,7 @@ export const vtctldata = $root.vtctldata = (() => {
         RefreshStateByShardRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -231851,7 +232330,7 @@ export const vtctldata = $root.vtctldata = (() => {
         RefreshStateByShardResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -232100,7 +232579,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 }
@@ -232133,7 +232612,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ReloadSchemaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -232389,7 +232868,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ReloadSchemaResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -232706,7 +233185,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ReloadSchemaKeyspaceRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -232977,7 +233456,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.events && message.events.length))
                             message.events = [];
-                        message.events.push($root.logutil.Event.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.events.push($root.logutil.Event.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -233010,7 +233489,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ReloadSchemaKeyspaceResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -233381,7 +233860,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ReloadSchemaShardRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -233661,7 +234140,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.events && message.events.length))
                             message.events = [];
-                        message.events.push($root.logutil.Event.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.events.push($root.logutil.Event.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -233694,7 +234173,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ReloadSchemaShardResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -234025,7 +234504,7 @@ export const vtctldata = $root.vtctldata = (() => {
         RemoveBackupRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -234296,7 +234775,7 @@ export const vtctldata = $root.vtctldata = (() => {
         RemoveBackupResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -234613,7 +235092,7 @@ export const vtctldata = $root.vtctldata = (() => {
         RemoveKeyspaceCellRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -234893,7 +235372,7 @@ export const vtctldata = $root.vtctldata = (() => {
         RemoveKeyspaceCellResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -235230,7 +235709,7 @@ export const vtctldata = $root.vtctldata = (() => {
         RemoveShardCellRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -235519,7 +235998,7 @@ export const vtctldata = $root.vtctldata = (() => {
         RemoveShardCellResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -235740,7 +236219,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet);
+                        message.tablet = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet);
                         continue;
                     }
                 }
@@ -235773,7 +236252,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ReparentTabletRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -236056,7 +236535,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.primary = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.primary);
+                        message.primary = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.primary);
                         continue;
                     }
                 }
@@ -236089,7 +236568,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ReparentTabletResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -236600,7 +237079,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 13: {
                         if (wireType !== 2)
                             break;
-                        message.workflow_options = $root.vtctldata.WorkflowOptions.decode(reader, reader.uint32(), $undefined, _depth + 1, message.workflow_options);
+                        message.workflow_options = $root.vtctldata.WorkflowOptions.decode(reader, reader.size(), $undefined, _depth + 1, message.workflow_options);
                         continue;
                     }
                 }
@@ -236633,7 +237112,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ReshardCreateRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -237151,13 +237630,13 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.backup_time = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.backup_time);
+                        message.backup_time = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.backup_time);
                         continue;
                     }
                 case 3: {
@@ -237181,7 +237660,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.restore_to_timestamp = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.restore_to_timestamp);
+                        message.restore_to_timestamp = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.restore_to_timestamp);
                         continue;
                     }
                 case 6: {
@@ -237222,7 +237701,7 @@ export const vtctldata = $root.vtctldata = (() => {
         RestoreFromBackupRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -237564,7 +238043,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 2: {
@@ -237588,7 +238067,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.event = $root.logutil.Event.decode(reader, reader.uint32(), $undefined, _depth + 1, message.event);
+                        message.event = $root.logutil.Event.decode(reader, reader.size(), $undefined, _depth + 1, message.event);
                         continue;
                     }
                 }
@@ -237621,7 +238100,7 @@ export const vtctldata = $root.vtctldata = (() => {
         RestoreFromBackupResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -237936,7 +238415,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.caller_id = $root.vtrpc.CallerID.decode(reader, reader.uint32(), $undefined, _depth + 1, message.caller_id);
+                        message.caller_id = $root.vtrpc.CallerID.decode(reader, reader.size(), $undefined, _depth + 1, message.caller_id);
                         continue;
                     }
                 }
@@ -237969,7 +238448,7 @@ export const vtctldata = $root.vtctldata = (() => {
         RetrySchemaMigrationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -238235,7 +238714,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.rows_affected_by_shard === $util.emptyObject)
                             message.rows_affected_by_shard = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -238296,7 +238775,7 @@ export const vtctldata = $root.vtctldata = (() => {
         RetrySchemaMigrationResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -238566,7 +239045,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 }
@@ -238599,7 +239078,7 @@ export const vtctldata = $root.vtctldata = (() => {
         RunHealthCheckRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -238855,7 +239334,7 @@ export const vtctldata = $root.vtctldata = (() => {
         RunHealthCheckResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -239132,7 +239611,7 @@ export const vtctldata = $root.vtctldata = (() => {
         SetKeyspaceDurabilityPolicyRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -239381,7 +239860,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.keyspace = $root.topodata.Keyspace.decode(reader, reader.uint32(), $undefined, _depth + 1, message.keyspace);
+                        message.keyspace = $root.topodata.Keyspace.decode(reader, reader.size(), $undefined, _depth + 1, message.keyspace);
                         continue;
                     }
                 }
@@ -239414,7 +239893,7 @@ export const vtctldata = $root.vtctldata = (() => {
         SetKeyspaceDurabilityPolicyResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -239713,7 +240192,7 @@ export const vtctldata = $root.vtctldata = (() => {
         SetKeyspaceShardingInfoRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -239962,7 +240441,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.keyspace = $root.topodata.Keyspace.decode(reader, reader.uint32(), $undefined, _depth + 1, message.keyspace);
+                        message.keyspace = $root.topodata.Keyspace.decode(reader, reader.size(), $undefined, _depth + 1, message.keyspace);
                         continue;
                     }
                 }
@@ -239995,7 +240474,7 @@ export const vtctldata = $root.vtctldata = (() => {
         SetKeyspaceShardingInfoResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -240314,7 +240793,7 @@ export const vtctldata = $root.vtctldata = (() => {
         SetShardIsPrimaryServingRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -240572,7 +241051,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.shard = $root.topodata.Shard.decode(reader, reader.uint32(), $undefined, _depth + 1, message.shard);
+                        message.shard = $root.topodata.Shard.decode(reader, reader.size(), $undefined, _depth + 1, message.shard);
                         continue;
                     }
                 }
@@ -240605,7 +241084,7 @@ export const vtctldata = $root.vtctldata = (() => {
         SetShardIsPrimaryServingResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -241006,7 +241485,7 @@ export const vtctldata = $root.vtctldata = (() => {
         SetShardTabletControlRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -241371,7 +241850,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.shard = $root.topodata.Shard.decode(reader, reader.uint32(), $undefined, _depth + 1, message.shard);
+                        message.shard = $root.topodata.Shard.decode(reader, reader.size(), $undefined, _depth + 1, message.shard);
                         continue;
                     }
                 }
@@ -241404,7 +241883,7 @@ export const vtctldata = $root.vtctldata = (() => {
         SetShardTabletControlResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -241658,7 +242137,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 2: {
@@ -241700,7 +242179,7 @@ export const vtctldata = $root.vtctldata = (() => {
         SetWritableRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -241966,7 +242445,7 @@ export const vtctldata = $root.vtctldata = (() => {
         SetWritableResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -242227,7 +242706,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 }
@@ -242260,7 +242739,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ShardReplicationAddRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -242535,7 +243014,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ShardReplicationAddResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -242832,7 +243311,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ShardReplicationFixRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -243090,7 +243569,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.error = $root.topodata.ShardReplicationError.decode(reader, reader.uint32(), $undefined, _depth + 1, message.error);
+                        message.error = $root.topodata.ShardReplicationError.decode(reader, reader.size(), $undefined, _depth + 1, message.error);
                         continue;
                     }
                 }
@@ -243123,7 +243602,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ShardReplicationFixResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -243422,7 +243901,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ShardReplicationPositionsRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -243692,7 +244171,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.replication_statuses === $util.emptyObject)
                             message.replication_statuses = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -243710,7 +244189,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.replicationdata.Status.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.replicationdata.Status.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -243728,7 +244207,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.tablet_map === $util.emptyObject)
                             message.tablet_map = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -243746,7 +244225,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.topodata.Tablet.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.topodata.Tablet.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -243789,7 +244268,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ShardReplicationPositionsResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -244123,7 +244602,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 }
@@ -244156,7 +244635,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ShardReplicationRemoveRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -244431,7 +244910,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ShardReplicationRemoveResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -244663,13 +245142,13 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.duration = $root.vttime.Duration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.duration);
+                        message.duration = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.duration);
                         continue;
                     }
                 }
@@ -244702,7 +245181,7 @@ export const vtctldata = $root.vtctldata = (() => {
         SleepTabletRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -244972,7 +245451,7 @@ export const vtctldata = $root.vtctldata = (() => {
         SleepTabletResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -245306,7 +245785,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 6: {
                         if (wireType !== 2)
                             break;
-                        message.key_range = $root.topodata.KeyRange.decode(reader, reader.uint32(), $undefined, _depth + 1, message.key_range);
+                        message.key_range = $root.topodata.KeyRange.decode(reader, reader.size(), $undefined, _depth + 1, message.key_range);
                         continue;
                     }
                 case 7: {
@@ -245347,7 +245826,7 @@ export const vtctldata = $root.vtctldata = (() => {
         SourceShardAddRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -245657,7 +246136,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.shard = $root.topodata.Shard.decode(reader, reader.uint32(), $undefined, _depth + 1, message.shard);
+                        message.shard = $root.topodata.Shard.decode(reader, reader.size(), $undefined, _depth + 1, message.shard);
                         continue;
                     }
                 }
@@ -245690,7 +246169,7 @@ export const vtctldata = $root.vtctldata = (() => {
         SourceShardAddResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -246009,7 +246488,7 @@ export const vtctldata = $root.vtctldata = (() => {
         SourceShardDeleteRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -246267,7 +246746,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.shard = $root.topodata.Shard.decode(reader, reader.uint32(), $undefined, _depth + 1, message.shard);
+                        message.shard = $root.topodata.Shard.decode(reader, reader.size(), $undefined, _depth + 1, message.shard);
                         continue;
                     }
                 }
@@ -246300,7 +246779,7 @@ export const vtctldata = $root.vtctldata = (() => {
         SourceShardDeleteResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -246543,7 +247022,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 }
@@ -246576,7 +247055,7 @@ export const vtctldata = $root.vtctldata = (() => {
         StartReplicationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -246832,7 +247311,7 @@ export const vtctldata = $root.vtctldata = (() => {
         StartReplicationResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -247053,7 +247532,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_alias);
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
                         continue;
                     }
                 }
@@ -247086,7 +247565,7 @@ export const vtctldata = $root.vtctldata = (() => {
         StopReplicationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -247342,7 +247821,7 @@ export const vtctldata = $root.vtctldata = (() => {
         StopReplicationResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -247563,7 +248042,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet);
+                        message.tablet = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet);
                         continue;
                     }
                 }
@@ -247596,7 +248075,7 @@ export const vtctldata = $root.vtctldata = (() => {
         TabletExternallyReparentedRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -247890,13 +248369,13 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 3: {
                         if (wireType !== 2)
                             break;
-                        message.new_primary = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.new_primary);
+                        message.new_primary = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.new_primary);
                         continue;
                     }
                 case 4: {
                         if (wireType !== 2)
                             break;
-                        message.old_primary = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.old_primary);
+                        message.old_primary = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.old_primary);
                         continue;
                     }
                 }
@@ -247929,7 +248408,7 @@ export const vtctldata = $root.vtctldata = (() => {
         TabletExternallyReparentedResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -248224,7 +248703,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.cell_info = $root.topodata.CellInfo.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cell_info);
+                        message.cell_info = $root.topodata.CellInfo.decode(reader, reader.size(), $undefined, _depth + 1, message.cell_info);
                         continue;
                     }
                 }
@@ -248257,7 +248736,7 @@ export const vtctldata = $root.vtctldata = (() => {
         UpdateCellInfoRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -248530,7 +249009,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.cell_info = $root.topodata.CellInfo.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cell_info);
+                        message.cell_info = $root.topodata.CellInfo.decode(reader, reader.size(), $undefined, _depth + 1, message.cell_info);
                         continue;
                     }
                 }
@@ -248563,7 +249042,7 @@ export const vtctldata = $root.vtctldata = (() => {
         UpdateCellInfoResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -248836,7 +249315,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.cells_alias = $root.topodata.CellsAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cells_alias);
+                        message.cells_alias = $root.topodata.CellsAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.cells_alias);
                         continue;
                     }
                 }
@@ -248869,7 +249348,7 @@ export const vtctldata = $root.vtctldata = (() => {
         UpdateCellsAliasRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -249142,7 +249621,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.cells_alias = $root.topodata.CellsAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.cells_alias);
+                        message.cells_alias = $root.topodata.CellsAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.cells_alias);
                         continue;
                     }
                 }
@@ -249175,7 +249654,7 @@ export const vtctldata = $root.vtctldata = (() => {
         UpdateCellsAliasResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -249464,7 +249943,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ValidateRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -249730,7 +250209,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.results_by_keyspace === $util.emptyObject)
                             message.results_by_keyspace = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -249748,7 +250227,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.vtctldata.ValidateKeyspaceResponse.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.vtctldata.ValidateKeyspaceResponse.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -249791,7 +250270,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ValidateResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -250130,7 +250609,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ValidateKeyspaceRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -250406,7 +250885,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.results_by_shard === $util.emptyObject)
                             message.results_by_shard = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -250424,7 +250903,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.vtctldata.ValidateShardResponse.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.vtctldata.ValidateShardResponse.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -250467,7 +250946,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ValidateKeyspaceResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -250807,7 +251286,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ValidatePermissionsKeyspaceRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -251080,7 +251559,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ValidatePermissionsKeyspaceResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -251439,7 +251918,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ValidateSchemaKeyspaceRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -251775,7 +252254,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.results_by_shard === $util.emptyObject)
                             message.results_by_shard = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -251793,7 +252272,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.vtctldata.ValidateShardResponse.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.vtctldata.ValidateShardResponse.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -251836,7 +252315,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ValidateSchemaKeyspaceResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -252195,7 +252674,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ValidateShardRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -252490,7 +252969,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ValidateShardResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -252776,7 +253255,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ValidateVersionKeyspaceRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -253042,7 +253521,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.results_by_shard === $util.emptyObject)
                             message.results_by_shard = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -253060,7 +253539,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.vtctldata.ValidateShardResponse.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.vtctldata.ValidateShardResponse.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -253103,7 +253582,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ValidateVersionKeyspaceResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -253442,7 +253921,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ValidateVersionShardRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -253728,7 +254207,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ValidateVersionShardResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -254076,7 +254555,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ValidateVSchemaRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -254394,7 +254873,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.results_by_shard === $util.emptyObject)
                             message.results_by_shard = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -254412,7 +254891,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.vtctldata.ValidateShardResponse.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.vtctldata.ValidateShardResponse.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -254455,7 +254934,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ValidateVSchemaResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -255068,7 +255547,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 10: {
                         if (wireType !== 2)
                             break;
-                        message.filtered_replication_wait_time = $root.vttime.Duration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.filtered_replication_wait_time);
+                        message.filtered_replication_wait_time = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.filtered_replication_wait_time);
                         continue;
                     }
                 case 11: {
@@ -255119,7 +255598,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 16: {
                         if (wireType !== 2)
                             break;
-                        message.wait_update_interval = $root.vttime.Duration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.wait_update_interval);
+                        message.wait_update_interval = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.wait_update_interval);
                         continue;
                     }
                 case 17: {
@@ -255152,7 +255631,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 20: {
                         if (wireType !== 2)
                             break;
-                        message.max_diff_duration = $root.vttime.Duration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.max_diff_duration);
+                        message.max_diff_duration = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.max_diff_duration);
                         continue;
                     }
                 case 21: {
@@ -255201,7 +255680,7 @@ export const vtctldata = $root.vtctldata = (() => {
         VDiffCreateRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -255852,7 +256331,7 @@ export const vtctldata = $root.vtctldata = (() => {
         VDiffCreateResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -256167,7 +256646,7 @@ export const vtctldata = $root.vtctldata = (() => {
         VDiffDeleteRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -256438,7 +256917,7 @@ export const vtctldata = $root.vtctldata = (() => {
         VDiffDeleteResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -256756,7 +257235,7 @@ export const vtctldata = $root.vtctldata = (() => {
         VDiffResumeRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -257048,7 +257527,7 @@ export const vtctldata = $root.vtctldata = (() => {
         VDiffResumeResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -257365,7 +257844,7 @@ export const vtctldata = $root.vtctldata = (() => {
         VDiffShowRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -257638,7 +258117,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.tablet_responses === $util.emptyObject)
                             message.tablet_responses = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -257656,7 +258135,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.tabletmanagerdata.VDiffResponse.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.tabletmanagerdata.VDiffResponse.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -257699,7 +258178,7 @@ export const vtctldata = $root.vtctldata = (() => {
         VDiffShowResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -258058,7 +258537,7 @@ export const vtctldata = $root.vtctldata = (() => {
         VDiffStopRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -258350,7 +258829,7 @@ export const vtctldata = $root.vtctldata = (() => {
         VDiffStopResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -258430,6 +258909,1266 @@ export const vtctldata = $root.vtctldata = (() => {
         };
 
         return VDiffStopResponse;
+    })();
+
+    vtctldata.VDiffUpdateRequest = (function() {
+
+        /**
+         * Properties of a VDiffUpdateRequest.
+         * @typedef {Object} vtctldata.VDiffUpdateRequest.$Properties
+         * @property {string|null} [workflow] VDiffUpdateRequest workflow
+         * @property {string|null} [target_keyspace] VDiffUpdateRequest target_keyspace
+         * @property {string|null} [uuid] VDiffUpdateRequest uuid
+         * @property {Array.<string>|null} [target_shards] VDiffUpdateRequest target_shards
+         * @property {Array.<topodata.TabletType>|null} [tablet_types] VDiffUpdateRequest tablet_types
+         * @property {tabletmanagerdata.TabletSelectionPreference|null} [tablet_selection_preference] VDiffUpdateRequest tablet_selection_preference
+         * @property {Array.<string>|null} [source_cells] VDiffUpdateRequest source_cells
+         * @property {Array.<string>|null} [target_cells] VDiffUpdateRequest target_cells
+         * @property {boolean|null} [clear_source_cells] VDiffUpdateRequest clear_source_cells
+         * @property {boolean|null} [clear_target_cells] VDiffUpdateRequest clear_target_cells
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a VDiffUpdateRequest.
+         * @memberof vtctldata
+         * @interface IVDiffUpdateRequest
+         * @augments vtctldata.VDiffUpdateRequest.$Properties
+         * @deprecated Use vtctldata.VDiffUpdateRequest.$Properties instead.
+         */
+
+        /**
+         * Shape of a VDiffUpdateRequest.
+         * @typedef {vtctldata.VDiffUpdateRequest.$Properties} vtctldata.VDiffUpdateRequest.$Shape
+         */
+
+        /**
+         * Constructs a new VDiffUpdateRequest.
+         * @memberof vtctldata
+         * @classdesc Represents a VDiffUpdateRequest.
+         * @constructor
+         * @param {vtctldata.VDiffUpdateRequest.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const VDiffUpdateRequest = function (properties) {
+            this.target_shards = [];
+            this.tablet_types = [];
+            this.source_cells = [];
+            this.target_cells = [];
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * VDiffUpdateRequest workflow.
+         * @member {string} workflow
+         * @memberof vtctldata.VDiffUpdateRequest
+         * @instance
+         */
+        VDiffUpdateRequest.prototype.workflow = "";
+
+        /**
+         * VDiffUpdateRequest target_keyspace.
+         * @member {string} target_keyspace
+         * @memberof vtctldata.VDiffUpdateRequest
+         * @instance
+         */
+        VDiffUpdateRequest.prototype.target_keyspace = "";
+
+        /**
+         * VDiffUpdateRequest uuid.
+         * @member {string} uuid
+         * @memberof vtctldata.VDiffUpdateRequest
+         * @instance
+         */
+        VDiffUpdateRequest.prototype.uuid = "";
+
+        /**
+         * VDiffUpdateRequest target_shards.
+         * @member {Array.<string>} target_shards
+         * @memberof vtctldata.VDiffUpdateRequest
+         * @instance
+         */
+        VDiffUpdateRequest.prototype.target_shards = $util.emptyArray;
+
+        /**
+         * VDiffUpdateRequest tablet_types.
+         * @member {Array.<topodata.TabletType>} tablet_types
+         * @memberof vtctldata.VDiffUpdateRequest
+         * @instance
+         */
+        VDiffUpdateRequest.prototype.tablet_types = $util.emptyArray;
+
+        /**
+         * VDiffUpdateRequest tablet_selection_preference.
+         * @member {tabletmanagerdata.TabletSelectionPreference|null|undefined} tablet_selection_preference
+         * @memberof vtctldata.VDiffUpdateRequest
+         * @instance
+         */
+        VDiffUpdateRequest.prototype.tablet_selection_preference = null;
+
+        /**
+         * VDiffUpdateRequest source_cells.
+         * @member {Array.<string>} source_cells
+         * @memberof vtctldata.VDiffUpdateRequest
+         * @instance
+         */
+        VDiffUpdateRequest.prototype.source_cells = $util.emptyArray;
+
+        /**
+         * VDiffUpdateRequest target_cells.
+         * @member {Array.<string>} target_cells
+         * @memberof vtctldata.VDiffUpdateRequest
+         * @instance
+         */
+        VDiffUpdateRequest.prototype.target_cells = $util.emptyArray;
+
+        /**
+         * VDiffUpdateRequest clear_source_cells.
+         * @member {boolean} clear_source_cells
+         * @memberof vtctldata.VDiffUpdateRequest
+         * @instance
+         */
+        VDiffUpdateRequest.prototype.clear_source_cells = false;
+
+        /**
+         * VDiffUpdateRequest clear_target_cells.
+         * @member {boolean} clear_target_cells
+         * @memberof vtctldata.VDiffUpdateRequest
+         * @instance
+         */
+        VDiffUpdateRequest.prototype.clear_target_cells = false;
+
+        // OneOf field names bound to virtual getters and setters
+        let $oneOfFields;
+
+        // Virtual OneOf for proto3 optional field
+        $Object.defineProperty(VDiffUpdateRequest.prototype, "_tablet_selection_preference", {
+            get: $util.oneOfGetter($oneOfFields = ["tablet_selection_preference"]),
+            set: $util.oneOfSetter($oneOfFields)
+        });
+
+        /**
+         * Creates a new VDiffUpdateRequest instance using the specified properties.
+         * @function create
+         * @memberof vtctldata.VDiffUpdateRequest
+         * @static
+         * @param {vtctldata.VDiffUpdateRequest.$Properties=} [properties] Properties to set
+         * @returns {vtctldata.VDiffUpdateRequest} VDiffUpdateRequest instance
+         * @type {{
+         *   (properties: vtctldata.VDiffUpdateRequest.$Shape): vtctldata.VDiffUpdateRequest & vtctldata.VDiffUpdateRequest.$Shape;
+         *   (properties?: vtctldata.VDiffUpdateRequest.$Properties): vtctldata.VDiffUpdateRequest;
+         * }}
+         */
+        VDiffUpdateRequest.create = function(properties) {
+            return new VDiffUpdateRequest(properties);
+        };
+
+        /**
+         * Encodes the specified VDiffUpdateRequest message. Does not implicitly {@link vtctldata.VDiffUpdateRequest.verify|verify} messages.
+         * @function encode
+         * @memberof vtctldata.VDiffUpdateRequest
+         * @static
+         * @param {vtctldata.VDiffUpdateRequest.$Properties} message VDiffUpdateRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        VDiffUpdateRequest.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.workflow != null && $Object.hasOwnProperty.call(message, "workflow") && message.workflow !== "")
+                writer.uint32(/* id 1, wireType 2 =*/10).string(message.workflow);
+            if (message.target_keyspace != null && $Object.hasOwnProperty.call(message, "target_keyspace") && message.target_keyspace !== "")
+                writer.uint32(/* id 2, wireType 2 =*/18).string(message.target_keyspace);
+            if (message.uuid != null && $Object.hasOwnProperty.call(message, "uuid") && message.uuid !== "")
+                writer.uint32(/* id 3, wireType 2 =*/26).string(message.uuid);
+            if (message.target_shards != null && message.target_shards.length)
+                for (let i = 0; i < message.target_shards.length; ++i)
+                    writer.uint32(/* id 4, wireType 2 =*/34).string(message.target_shards[i]);
+            if (message.tablet_types != null && message.tablet_types.length)
+                writer.uint32(/* id 5, wireType 2 =*/42).int32s(message.tablet_types);
+            if (message.tablet_selection_preference != null && $Object.hasOwnProperty.call(message, "tablet_selection_preference"))
+                writer.uint32(/* id 6, wireType 0 =*/48).int32(message.tablet_selection_preference);
+            if (message.source_cells != null && message.source_cells.length)
+                for (let i = 0; i < message.source_cells.length; ++i)
+                    writer.uint32(/* id 7, wireType 2 =*/58).string(message.source_cells[i]);
+            if (message.target_cells != null && message.target_cells.length)
+                for (let i = 0; i < message.target_cells.length; ++i)
+                    writer.uint32(/* id 8, wireType 2 =*/66).string(message.target_cells[i]);
+            if (message.clear_source_cells != null && $Object.hasOwnProperty.call(message, "clear_source_cells") && message.clear_source_cells !== false)
+                writer.uint32(/* id 9, wireType 0 =*/72).bool(message.clear_source_cells);
+            if (message.clear_target_cells != null && $Object.hasOwnProperty.call(message, "clear_target_cells") && message.clear_target_cells !== false)
+                writer.uint32(/* id 10, wireType 0 =*/80).bool(message.clear_target_cells);
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified VDiffUpdateRequest message, length delimited. Does not implicitly {@link vtctldata.VDiffUpdateRequest.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof vtctldata.VDiffUpdateRequest
+         * @static
+         * @param {vtctldata.VDiffUpdateRequest.$Properties} message VDiffUpdateRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        VDiffUpdateRequest.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a VDiffUpdateRequest message from the specified reader or buffer.
+         * @function decode
+         * @memberof vtctldata.VDiffUpdateRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {vtctldata.VDiffUpdateRequest & vtctldata.VDiffUpdateRequest.$Shape} VDiffUpdateRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        VDiffUpdateRequest.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message, value;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.vtctldata.VDiffUpdateRequest();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                let wireType = tag & 7;
+                switch (tag >>>= 3) {
+                case 1: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.workflow = value;
+                        else
+                            delete message.workflow;
+                        continue;
+                    }
+                case 2: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.target_keyspace = value;
+                        else
+                            delete message.target_keyspace;
+                        continue;
+                    }
+                case 3: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.uuid = value;
+                        else
+                            delete message.uuid;
+                        continue;
+                    }
+                case 4: {
+                        if (wireType !== 2)
+                            break;
+                        if (!(message.target_shards && message.target_shards.length))
+                            message.target_shards = [];
+                        message.target_shards.push(reader.stringVerify());
+                        continue;
+                    }
+                case 5: {
+                        if (wireType === 2) {
+                            if (!(message.tablet_types && message.tablet_types.length))
+                                message.tablet_types = [];
+                            reader.int32s(message.tablet_types);
+                            continue;
+                        }
+                        if (wireType !== 0)
+                            break;
+                        if (!(message.tablet_types && message.tablet_types.length))
+                            message.tablet_types = [];
+                        message.tablet_types.push(reader.int32());
+                        continue;
+                    }
+                case 6: {
+                        if (wireType !== 0)
+                            break;
+                        message.tablet_selection_preference = reader.int32();
+                        message._tablet_selection_preference = "tablet_selection_preference";
+                        continue;
+                    }
+                case 7: {
+                        if (wireType !== 2)
+                            break;
+                        if (!(message.source_cells && message.source_cells.length))
+                            message.source_cells = [];
+                        message.source_cells.push(reader.stringVerify());
+                        continue;
+                    }
+                case 8: {
+                        if (wireType !== 2)
+                            break;
+                        if (!(message.target_cells && message.target_cells.length))
+                            message.target_cells = [];
+                        message.target_cells.push(reader.stringVerify());
+                        continue;
+                    }
+                case 9: {
+                        if (wireType !== 0)
+                            break;
+                        if (value = reader.bool())
+                            message.clear_source_cells = value;
+                        else
+                            delete message.clear_source_cells;
+                        continue;
+                    }
+                case 10: {
+                        if (wireType !== 0)
+                            break;
+                        if (value = reader.bool())
+                            message.clear_target_cells = value;
+                        else
+                            delete message.clear_target_cells;
+                        continue;
+                    }
+                }
+                reader.skipType(wireType, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a VDiffUpdateRequest message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof vtctldata.VDiffUpdateRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {vtctldata.VDiffUpdateRequest & vtctldata.VDiffUpdateRequest.$Shape} VDiffUpdateRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        VDiffUpdateRequest.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a VDiffUpdateRequest message.
+         * @function verify
+         * @memberof vtctldata.VDiffUpdateRequest
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        VDiffUpdateRequest.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            let properties = {};
+            if (message.workflow != null && $Object.hasOwnProperty.call(message, "workflow"))
+                if (!$util.isString(message.workflow))
+                    return "workflow: string expected";
+            if (message.target_keyspace != null && $Object.hasOwnProperty.call(message, "target_keyspace"))
+                if (!$util.isString(message.target_keyspace))
+                    return "target_keyspace: string expected";
+            if (message.uuid != null && $Object.hasOwnProperty.call(message, "uuid"))
+                if (!$util.isString(message.uuid))
+                    return "uuid: string expected";
+            if (message.target_shards != null && $Object.hasOwnProperty.call(message, "target_shards")) {
+                if (!$Array.isArray(message.target_shards))
+                    return "target_shards: array expected";
+                for (let i = 0; i < message.target_shards.length; ++i)
+                    if (!$util.isString(message.target_shards[i]))
+                        return "target_shards: string[] expected";
+            }
+            if (message.tablet_types != null && $Object.hasOwnProperty.call(message, "tablet_types")) {
+                if (!$Array.isArray(message.tablet_types))
+                    return "tablet_types: array expected";
+                for (let i = 0; i < message.tablet_types.length; ++i)
+                    if (typeof message.tablet_types[i] !== "number" || (message.tablet_types[i] | 0) !== message.tablet_types[i])
+                        return "tablet_types: enum value[] expected";
+            }
+            if (message.tablet_selection_preference != null && $Object.hasOwnProperty.call(message, "tablet_selection_preference")) {
+                properties._tablet_selection_preference = 1;
+                if (typeof message.tablet_selection_preference !== "number" || (message.tablet_selection_preference | 0) !== message.tablet_selection_preference)
+                    return "tablet_selection_preference: enum value expected";
+            }
+            if (message.source_cells != null && $Object.hasOwnProperty.call(message, "source_cells")) {
+                if (!$Array.isArray(message.source_cells))
+                    return "source_cells: array expected";
+                for (let i = 0; i < message.source_cells.length; ++i)
+                    if (!$util.isString(message.source_cells[i]))
+                        return "source_cells: string[] expected";
+            }
+            if (message.target_cells != null && $Object.hasOwnProperty.call(message, "target_cells")) {
+                if (!$Array.isArray(message.target_cells))
+                    return "target_cells: array expected";
+                for (let i = 0; i < message.target_cells.length; ++i)
+                    if (!$util.isString(message.target_cells[i]))
+                        return "target_cells: string[] expected";
+            }
+            if (message.clear_source_cells != null && $Object.hasOwnProperty.call(message, "clear_source_cells"))
+                if (typeof message.clear_source_cells !== "boolean")
+                    return "clear_source_cells: boolean expected";
+            if (message.clear_target_cells != null && $Object.hasOwnProperty.call(message, "clear_target_cells"))
+                if (typeof message.clear_target_cells !== "boolean")
+                    return "clear_target_cells: boolean expected";
+            return null;
+        };
+
+        /**
+         * Creates a VDiffUpdateRequest message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof vtctldata.VDiffUpdateRequest
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {vtctldata.VDiffUpdateRequest} VDiffUpdateRequest
+         */
+        VDiffUpdateRequest.fromObject = function (object, _depth) {
+            if (object instanceof $root.vtctldata.VDiffUpdateRequest)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".vtctldata.VDiffUpdateRequest: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let message = new $root.vtctldata.VDiffUpdateRequest();
+            if (object.workflow != null)
+                if (typeof object.workflow !== "string" || object.workflow.length)
+                    message.workflow = $String(object.workflow);
+            if (object.target_keyspace != null)
+                if (typeof object.target_keyspace !== "string" || object.target_keyspace.length)
+                    message.target_keyspace = $String(object.target_keyspace);
+            if (object.uuid != null)
+                if (typeof object.uuid !== "string" || object.uuid.length)
+                    message.uuid = $String(object.uuid);
+            if (object.target_shards) {
+                if (!$Array.isArray(object.target_shards))
+                    throw $TypeError(".vtctldata.VDiffUpdateRequest.target_shards: array expected");
+                message.target_shards = $Array(object.target_shards.length);
+                for (let i = 0; i < object.target_shards.length; ++i)
+                    message.target_shards[i] = $String(object.target_shards[i]);
+            }
+            if (object.tablet_types) {
+                if (!$Array.isArray(object.tablet_types))
+                    throw $TypeError(".vtctldata.VDiffUpdateRequest.tablet_types: array expected");
+                message.tablet_types = [];
+                for (let i = 0; i < object.tablet_types.length; ++i)
+                    switch (object.tablet_types[i]) {
+                    case "UNKNOWN":
+                    case 0:
+                        message.tablet_types[message.tablet_types.length] = 0;
+                        break;
+                    case "PRIMARY":
+                    case 1:
+                        message.tablet_types[message.tablet_types.length] = 1;
+                        break;
+                    case "MASTER":
+                    case 1:
+                        message.tablet_types[message.tablet_types.length] = 1;
+                        break;
+                    case "REPLICA":
+                    case 2:
+                        message.tablet_types[message.tablet_types.length] = 2;
+                        break;
+                    case "RDONLY":
+                    case 3:
+                        message.tablet_types[message.tablet_types.length] = 3;
+                        break;
+                    case "BATCH":
+                    case 3:
+                        message.tablet_types[message.tablet_types.length] = 3;
+                        break;
+                    case "SPARE":
+                    case 4:
+                        message.tablet_types[message.tablet_types.length] = 4;
+                        break;
+                    case "EXPERIMENTAL":
+                    case 5:
+                        message.tablet_types[message.tablet_types.length] = 5;
+                        break;
+                    case "BACKUP":
+                    case 6:
+                        message.tablet_types[message.tablet_types.length] = 6;
+                        break;
+                    case "RESTORE":
+                    case 7:
+                        message.tablet_types[message.tablet_types.length] = 7;
+                        break;
+                    case "DRAINED":
+                    case 8:
+                        message.tablet_types[message.tablet_types.length] = 8;
+                        break;
+                    default:
+                        if (typeof object.tablet_types[i] === "number" && (object.tablet_types[i] | 0) === object.tablet_types[i])
+                            message.tablet_types[message.tablet_types.length] = object.tablet_types[i];
+                    }
+            }
+            switch (object.tablet_selection_preference) {
+            case "ANY":
+            case 0:
+                message.tablet_selection_preference = 0;
+                break;
+            case "INORDER":
+            case 1:
+                message.tablet_selection_preference = 1;
+                break;
+            case "UNKNOWN":
+            case 3:
+                message.tablet_selection_preference = 3;
+                break;
+            default:
+                if (typeof object.tablet_selection_preference === "number" && (object.tablet_selection_preference | 0) === object.tablet_selection_preference)
+                    message.tablet_selection_preference = object.tablet_selection_preference;
+            }
+            if (object.source_cells) {
+                if (!$Array.isArray(object.source_cells))
+                    throw $TypeError(".vtctldata.VDiffUpdateRequest.source_cells: array expected");
+                message.source_cells = $Array(object.source_cells.length);
+                for (let i = 0; i < object.source_cells.length; ++i)
+                    message.source_cells[i] = $String(object.source_cells[i]);
+            }
+            if (object.target_cells) {
+                if (!$Array.isArray(object.target_cells))
+                    throw $TypeError(".vtctldata.VDiffUpdateRequest.target_cells: array expected");
+                message.target_cells = $Array(object.target_cells.length);
+                for (let i = 0; i < object.target_cells.length; ++i)
+                    message.target_cells[i] = $String(object.target_cells[i]);
+            }
+            if (object.clear_source_cells != null)
+                if (object.clear_source_cells)
+                    message.clear_source_cells = $Boolean(object.clear_source_cells);
+            if (object.clear_target_cells != null)
+                if (object.clear_target_cells)
+                    message.clear_target_cells = $Boolean(object.clear_target_cells);
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a VDiffUpdateRequest message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof vtctldata.VDiffUpdateRequest
+         * @static
+         * @param {vtctldata.VDiffUpdateRequest} message VDiffUpdateRequest
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        VDiffUpdateRequest.toObject = function (message, options, _depth) {
+            if (!options)
+                options = {};
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let object = {};
+            if (options.arrays || options.defaults) {
+                object.target_shards = [];
+                object.tablet_types = [];
+                object.source_cells = [];
+                object.target_cells = [];
+            }
+            if (options.defaults) {
+                object.workflow = "";
+                object.target_keyspace = "";
+                object.uuid = "";
+                object.clear_source_cells = false;
+                object.clear_target_cells = false;
+            }
+            if (message.workflow != null && $Object.hasOwnProperty.call(message, "workflow"))
+                object.workflow = message.workflow;
+            if (message.target_keyspace != null && $Object.hasOwnProperty.call(message, "target_keyspace"))
+                object.target_keyspace = message.target_keyspace;
+            if (message.uuid != null && $Object.hasOwnProperty.call(message, "uuid"))
+                object.uuid = message.uuid;
+            if (message.target_shards && message.target_shards.length) {
+                object.target_shards = $Array(message.target_shards.length);
+                for (let j = 0; j < message.target_shards.length; ++j)
+                    object.target_shards[j] = message.target_shards[j];
+            }
+            if (message.tablet_types && message.tablet_types.length) {
+                object.tablet_types = $Array(message.tablet_types.length);
+                for (let j = 0; j < message.tablet_types.length; ++j)
+                    object.tablet_types[j] = options.enums === $String ? $root.topodata.TabletType[message.tablet_types[j]] === $undefined ? message.tablet_types[j] : $root.topodata.TabletType[message.tablet_types[j]] : message.tablet_types[j];
+            }
+            if (message.tablet_selection_preference != null && $Object.hasOwnProperty.call(message, "tablet_selection_preference"))
+                object.tablet_selection_preference = options.enums === $String ? $root.tabletmanagerdata.TabletSelectionPreference[message.tablet_selection_preference] === $undefined ? message.tablet_selection_preference : $root.tabletmanagerdata.TabletSelectionPreference[message.tablet_selection_preference] : message.tablet_selection_preference;
+            if (message.source_cells && message.source_cells.length) {
+                object.source_cells = $Array(message.source_cells.length);
+                for (let j = 0; j < message.source_cells.length; ++j)
+                    object.source_cells[j] = message.source_cells[j];
+            }
+            if (message.target_cells && message.target_cells.length) {
+                object.target_cells = $Array(message.target_cells.length);
+                for (let j = 0; j < message.target_cells.length; ++j)
+                    object.target_cells[j] = message.target_cells[j];
+            }
+            if (message.clear_source_cells != null && $Object.hasOwnProperty.call(message, "clear_source_cells"))
+                object.clear_source_cells = message.clear_source_cells;
+            if (message.clear_target_cells != null && $Object.hasOwnProperty.call(message, "clear_target_cells"))
+                object.clear_target_cells = message.clear_target_cells;
+            return object;
+        };
+
+        /**
+         * Converts this VDiffUpdateRequest to JSON.
+         * @function toJSON
+         * @memberof vtctldata.VDiffUpdateRequest
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        VDiffUpdateRequest.prototype.toJSON = function() {
+            return VDiffUpdateRequest.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for VDiffUpdateRequest
+         * @function getTypeUrl
+         * @memberof vtctldata.VDiffUpdateRequest
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        VDiffUpdateRequest.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/vtctldata.VDiffUpdateRequest";
+        };
+
+        return VDiffUpdateRequest;
+    })();
+
+    vtctldata.VDiffUpdateResponse = (function() {
+
+        /**
+         * Properties of a VDiffUpdateResponse.
+         * @typedef {Object} vtctldata.VDiffUpdateResponse.$Properties
+         * @property {Array.<vtctldata.VDiffUpdateResponse.ShardResult.$Properties>|null} [results] VDiffUpdateResponse results
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a VDiffUpdateResponse.
+         * @memberof vtctldata
+         * @interface IVDiffUpdateResponse
+         * @augments vtctldata.VDiffUpdateResponse.$Properties
+         * @deprecated Use vtctldata.VDiffUpdateResponse.$Properties instead.
+         */
+
+        /**
+         * Shape of a VDiffUpdateResponse.
+         * @typedef {vtctldata.VDiffUpdateResponse.$Properties} vtctldata.VDiffUpdateResponse.$Shape
+         */
+
+        /**
+         * Constructs a new VDiffUpdateResponse.
+         * @memberof vtctldata
+         * @classdesc Represents a VDiffUpdateResponse.
+         * @constructor
+         * @param {vtctldata.VDiffUpdateResponse.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const VDiffUpdateResponse = function (properties) {
+            this.results = [];
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * VDiffUpdateResponse results.
+         * @member {Array.<vtctldata.VDiffUpdateResponse.ShardResult.$Properties>} results
+         * @memberof vtctldata.VDiffUpdateResponse
+         * @instance
+         */
+        VDiffUpdateResponse.prototype.results = $util.emptyArray;
+
+        /**
+         * Creates a new VDiffUpdateResponse instance using the specified properties.
+         * @function create
+         * @memberof vtctldata.VDiffUpdateResponse
+         * @static
+         * @param {vtctldata.VDiffUpdateResponse.$Properties=} [properties] Properties to set
+         * @returns {vtctldata.VDiffUpdateResponse} VDiffUpdateResponse instance
+         * @type {{
+         *   (properties: vtctldata.VDiffUpdateResponse.$Shape): vtctldata.VDiffUpdateResponse & vtctldata.VDiffUpdateResponse.$Shape;
+         *   (properties?: vtctldata.VDiffUpdateResponse.$Properties): vtctldata.VDiffUpdateResponse;
+         * }}
+         */
+        VDiffUpdateResponse.create = function(properties) {
+            return new VDiffUpdateResponse(properties);
+        };
+
+        /**
+         * Encodes the specified VDiffUpdateResponse message. Does not implicitly {@link vtctldata.VDiffUpdateResponse.verify|verify} messages.
+         * @function encode
+         * @memberof vtctldata.VDiffUpdateResponse
+         * @static
+         * @param {vtctldata.VDiffUpdateResponse.$Properties} message VDiffUpdateResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        VDiffUpdateResponse.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.results != null && message.results.length)
+                for (let i = 0; i < message.results.length; ++i)
+                    $root.vtctldata.VDiffUpdateResponse.ShardResult.encode(message.results[i], writer.uint32(/* id 1, wireType 2 =*/10).fork(), _depth + 1).ldelim();
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified VDiffUpdateResponse message, length delimited. Does not implicitly {@link vtctldata.VDiffUpdateResponse.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof vtctldata.VDiffUpdateResponse
+         * @static
+         * @param {vtctldata.VDiffUpdateResponse.$Properties} message VDiffUpdateResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        VDiffUpdateResponse.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a VDiffUpdateResponse message from the specified reader or buffer.
+         * @function decode
+         * @memberof vtctldata.VDiffUpdateResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {vtctldata.VDiffUpdateResponse & vtctldata.VDiffUpdateResponse.$Shape} VDiffUpdateResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        VDiffUpdateResponse.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.vtctldata.VDiffUpdateResponse();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                let wireType = tag & 7;
+                switch (tag >>>= 3) {
+                case 1: {
+                        if (wireType !== 2)
+                            break;
+                        if (!(message.results && message.results.length))
+                            message.results = [];
+                        message.results.push($root.vtctldata.VDiffUpdateResponse.ShardResult.decode(reader, reader.size(), $undefined, _depth + 1));
+                        continue;
+                    }
+                }
+                reader.skipType(wireType, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a VDiffUpdateResponse message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof vtctldata.VDiffUpdateResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {vtctldata.VDiffUpdateResponse & vtctldata.VDiffUpdateResponse.$Shape} VDiffUpdateResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        VDiffUpdateResponse.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a VDiffUpdateResponse message.
+         * @function verify
+         * @memberof vtctldata.VDiffUpdateResponse
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        VDiffUpdateResponse.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            if (message.results != null && $Object.hasOwnProperty.call(message, "results")) {
+                if (!$Array.isArray(message.results))
+                    return "results: array expected";
+                for (let i = 0; i < message.results.length; ++i) {
+                    let error = $root.vtctldata.VDiffUpdateResponse.ShardResult.verify(message.results[i], _depth + 1);
+                    if (error)
+                        return "results." + error;
+                }
+            }
+            return null;
+        };
+
+        /**
+         * Creates a VDiffUpdateResponse message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof vtctldata.VDiffUpdateResponse
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {vtctldata.VDiffUpdateResponse} VDiffUpdateResponse
+         */
+        VDiffUpdateResponse.fromObject = function (object, _depth) {
+            if (object instanceof $root.vtctldata.VDiffUpdateResponse)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".vtctldata.VDiffUpdateResponse: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let message = new $root.vtctldata.VDiffUpdateResponse();
+            if (object.results) {
+                if (!$Array.isArray(object.results))
+                    throw $TypeError(".vtctldata.VDiffUpdateResponse.results: array expected");
+                message.results = $Array(object.results.length);
+                for (let i = 0; i < object.results.length; ++i) {
+                    if (!$util.isObject(object.results[i]))
+                        throw $TypeError(".vtctldata.VDiffUpdateResponse.results: object expected");
+                    message.results[i] = $root.vtctldata.VDiffUpdateResponse.ShardResult.fromObject(object.results[i], _depth + 1);
+                }
+            }
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a VDiffUpdateResponse message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof vtctldata.VDiffUpdateResponse
+         * @static
+         * @param {vtctldata.VDiffUpdateResponse} message VDiffUpdateResponse
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        VDiffUpdateResponse.toObject = function (message, options, _depth) {
+            if (!options)
+                options = {};
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let object = {};
+            if (options.arrays || options.defaults)
+                object.results = [];
+            if (message.results && message.results.length) {
+                object.results = $Array(message.results.length);
+                for (let j = 0; j < message.results.length; ++j)
+                    object.results[j] = $root.vtctldata.VDiffUpdateResponse.ShardResult.toObject(message.results[j], options, _depth + 1);
+            }
+            return object;
+        };
+
+        /**
+         * Converts this VDiffUpdateResponse to JSON.
+         * @function toJSON
+         * @memberof vtctldata.VDiffUpdateResponse
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        VDiffUpdateResponse.prototype.toJSON = function() {
+            return VDiffUpdateResponse.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for VDiffUpdateResponse
+         * @function getTypeUrl
+         * @memberof vtctldata.VDiffUpdateResponse
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        VDiffUpdateResponse.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/vtctldata.VDiffUpdateResponse";
+        };
+
+        VDiffUpdateResponse.ShardResult = (function() {
+
+            /**
+             * Properties of a ShardResult.
+             * @typedef {Object} vtctldata.VDiffUpdateResponse.ShardResult.$Properties
+             * @property {string|null} [shard] ShardResult shard
+             * @property {string|null} [state] ShardResult state
+             * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+             */
+
+            /**
+             * Properties of a ShardResult.
+             * @memberof vtctldata.VDiffUpdateResponse
+             * @interface IShardResult
+             * @augments vtctldata.VDiffUpdateResponse.ShardResult.$Properties
+             * @deprecated Use vtctldata.VDiffUpdateResponse.ShardResult.$Properties instead.
+             */
+
+            /**
+             * Shape of a ShardResult.
+             * @typedef {vtctldata.VDiffUpdateResponse.ShardResult.$Properties} vtctldata.VDiffUpdateResponse.ShardResult.$Shape
+             */
+
+            /**
+             * Constructs a new ShardResult.
+             * @memberof vtctldata.VDiffUpdateResponse
+             * @classdesc Represents a ShardResult.
+             * @constructor
+             * @param {vtctldata.VDiffUpdateResponse.ShardResult.$Properties=} [properties] Properties to set
+             * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+             */
+            const ShardResult = function (properties) {
+                if (properties)
+                    for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                        if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                            this[keys[i]] = properties[keys[i]];
+            };
+
+            /**
+             * ShardResult shard.
+             * @member {string} shard
+             * @memberof vtctldata.VDiffUpdateResponse.ShardResult
+             * @instance
+             */
+            ShardResult.prototype.shard = "";
+
+            /**
+             * ShardResult state.
+             * @member {string} state
+             * @memberof vtctldata.VDiffUpdateResponse.ShardResult
+             * @instance
+             */
+            ShardResult.prototype.state = "";
+
+            /**
+             * Creates a new ShardResult instance using the specified properties.
+             * @function create
+             * @memberof vtctldata.VDiffUpdateResponse.ShardResult
+             * @static
+             * @param {vtctldata.VDiffUpdateResponse.ShardResult.$Properties=} [properties] Properties to set
+             * @returns {vtctldata.VDiffUpdateResponse.ShardResult} ShardResult instance
+             * @type {{
+             *   (properties: vtctldata.VDiffUpdateResponse.ShardResult.$Shape): vtctldata.VDiffUpdateResponse.ShardResult & vtctldata.VDiffUpdateResponse.ShardResult.$Shape;
+             *   (properties?: vtctldata.VDiffUpdateResponse.ShardResult.$Properties): vtctldata.VDiffUpdateResponse.ShardResult;
+             * }}
+             */
+            ShardResult.create = function(properties) {
+                return new ShardResult(properties);
+            };
+
+            /**
+             * Encodes the specified ShardResult message. Does not implicitly {@link vtctldata.VDiffUpdateResponse.ShardResult.verify|verify} messages.
+             * @function encode
+             * @memberof vtctldata.VDiffUpdateResponse.ShardResult
+             * @static
+             * @param {vtctldata.VDiffUpdateResponse.ShardResult.$Properties} message ShardResult message or plain object to encode
+             * @param {$protobuf.Writer} [writer] Writer to encode to
+             * @returns {$protobuf.Writer} Writer
+             */
+            ShardResult.encode = function (message, writer, _depth) {
+                if (!writer)
+                    writer = $Writer.create();
+                if (_depth === $undefined)
+                    _depth = 0;
+                if (_depth > $util.recursionLimit)
+                    throw $Error("max depth exceeded");
+                if (message.shard != null && $Object.hasOwnProperty.call(message, "shard") && message.shard !== "")
+                    writer.uint32(/* id 1, wireType 2 =*/10).string(message.shard);
+                if (message.state != null && $Object.hasOwnProperty.call(message, "state") && message.state !== "")
+                    writer.uint32(/* id 2, wireType 2 =*/18).string(message.state);
+                if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                    for (let i = 0; i < message.$unknowns.length; ++i)
+                        writer.raw(message.$unknowns[i]);
+                return writer;
+            };
+
+            /**
+             * Encodes the specified ShardResult message, length delimited. Does not implicitly {@link vtctldata.VDiffUpdateResponse.ShardResult.verify|verify} messages.
+             * @function encodeDelimited
+             * @memberof vtctldata.VDiffUpdateResponse.ShardResult
+             * @static
+             * @param {vtctldata.VDiffUpdateResponse.ShardResult.$Properties} message ShardResult message or plain object to encode
+             * @param {$protobuf.Writer} [writer] Writer to encode to
+             * @returns {$protobuf.Writer} Writer
+             */
+            ShardResult.encodeDelimited = function(message, writer) {
+                return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+            };
+
+            /**
+             * Decodes a ShardResult message from the specified reader or buffer.
+             * @function decode
+             * @memberof vtctldata.VDiffUpdateResponse.ShardResult
+             * @static
+             * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+             * @param {number} [length] Message length if known beforehand
+             * @returns {vtctldata.VDiffUpdateResponse.ShardResult & vtctldata.VDiffUpdateResponse.ShardResult.$Shape} ShardResult
+             * @throws {Error} If the payload is not a reader or valid buffer
+             * @throws {$protobuf.util.ProtocolError} If required fields are missing
+             */
+            ShardResult.decode = function (reader, length, _end, _depth, _target) {
+                if (!(reader instanceof $Reader))
+                    reader = $Reader.create(reader);
+                if (_depth === $undefined)
+                    _depth = 0;
+                if (_depth > $Reader.recursionLimit)
+                    throw $Error("max depth exceeded");
+                let end, message, value;
+                if (length === $undefined)
+                    end = reader.len;
+                else {
+                    end = reader.pos + length;
+                    if (end > reader.len)
+                        throw $RangeError("index out of range");
+                    length = reader.len;
+                    reader.len = end;
+                }
+                message = _target || new $root.vtctldata.VDiffUpdateResponse.ShardResult();
+                while (reader.pos < end) {
+                    let start = reader.pos;
+                    let tag = reader.tag();
+                    if (tag === _end) {
+                        _end = $undefined;
+                        break;
+                    }
+                    let wireType = tag & 7;
+                    switch (tag >>>= 3) {
+                    case 1: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.shard = value;
+                            else
+                                delete message.shard;
+                            continue;
+                        }
+                    case 2: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.state = value;
+                            else
+                                delete message.state;
+                            continue;
+                        }
+                    }
+                    reader.skipType(wireType, _depth, tag);
+                    if (!reader.discardUnknown) {
+                        $util.makeProp(message, "$unknowns", false);
+                        (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                    }
+                }
+                if (length !== $undefined) {
+                    if (reader.pos !== end)
+                        throw $RangeError("index out of range");
+                    reader.len = length;
+                }
+                if (_end !== $undefined)
+                    throw $Error("missing end group");
+                return message;
+            };
+
+            /**
+             * Decodes a ShardResult message from the specified reader or buffer, length delimited.
+             * @function decodeDelimited
+             * @memberof vtctldata.VDiffUpdateResponse.ShardResult
+             * @static
+             * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+             * @returns {vtctldata.VDiffUpdateResponse.ShardResult & vtctldata.VDiffUpdateResponse.ShardResult.$Shape} ShardResult
+             * @throws {Error} If the payload is not a reader or valid buffer
+             * @throws {$protobuf.util.ProtocolError} If required fields are missing
+             */
+            ShardResult.decodeDelimited = function(reader) {
+                if (!(reader instanceof $Reader))
+                    reader = new $Reader(reader);
+                return this.decode(reader, reader.size());
+            };
+
+            /**
+             * Verifies a ShardResult message.
+             * @function verify
+             * @memberof vtctldata.VDiffUpdateResponse.ShardResult
+             * @static
+             * @param {Object.<string,*>} message Plain object to verify
+             * @returns {string|null} `null` if valid, otherwise the reason why it is not
+             */
+            ShardResult.verify = function (message, _depth) {
+                if (typeof message !== "object" || message === null)
+                    return "object expected";
+                if (_depth === $undefined)
+                    _depth = 0;
+                if (_depth > $util.recursionLimit)
+                    return "max depth exceeded";
+                if (message.shard != null && $Object.hasOwnProperty.call(message, "shard"))
+                    if (!$util.isString(message.shard))
+                        return "shard: string expected";
+                if (message.state != null && $Object.hasOwnProperty.call(message, "state"))
+                    if (!$util.isString(message.state))
+                        return "state: string expected";
+                return null;
+            };
+
+            /**
+             * Creates a ShardResult message from a plain object. Also converts values to their respective internal types.
+             * @function fromObject
+             * @memberof vtctldata.VDiffUpdateResponse.ShardResult
+             * @static
+             * @param {Object.<string,*>} object Plain object
+             * @returns {vtctldata.VDiffUpdateResponse.ShardResult} ShardResult
+             */
+            ShardResult.fromObject = function (object, _depth) {
+                if (object instanceof $root.vtctldata.VDiffUpdateResponse.ShardResult)
+                    return object;
+                if (!$util.isObject(object))
+                    throw $TypeError(".vtctldata.VDiffUpdateResponse.ShardResult: object expected");
+                if (_depth === $undefined)
+                    _depth = 0;
+                if (_depth > $util.recursionLimit)
+                    throw $Error("max depth exceeded");
+                let message = new $root.vtctldata.VDiffUpdateResponse.ShardResult();
+                if (object.shard != null)
+                    if (typeof object.shard !== "string" || object.shard.length)
+                        message.shard = $String(object.shard);
+                if (object.state != null)
+                    if (typeof object.state !== "string" || object.state.length)
+                        message.state = $String(object.state);
+                return message;
+            };
+
+            /**
+             * Creates a plain object from a ShardResult message. Also converts values to other types if specified.
+             * @function toObject
+             * @memberof vtctldata.VDiffUpdateResponse.ShardResult
+             * @static
+             * @param {vtctldata.VDiffUpdateResponse.ShardResult} message ShardResult
+             * @param {$protobuf.IConversionOptions} [options] Conversion options
+             * @returns {Object.<string,*>} Plain object
+             */
+            ShardResult.toObject = function (message, options, _depth) {
+                if (!options)
+                    options = {};
+                if (_depth === $undefined)
+                    _depth = 0;
+                if (_depth > $util.recursionLimit)
+                    throw $Error("max depth exceeded");
+                let object = {};
+                if (options.defaults) {
+                    object.shard = "";
+                    object.state = "";
+                }
+                if (message.shard != null && $Object.hasOwnProperty.call(message, "shard"))
+                    object.shard = message.shard;
+                if (message.state != null && $Object.hasOwnProperty.call(message, "state"))
+                    object.state = message.state;
+                return object;
+            };
+
+            /**
+             * Converts this ShardResult to JSON.
+             * @function toJSON
+             * @memberof vtctldata.VDiffUpdateResponse.ShardResult
+             * @instance
+             * @returns {Object.<string,*>} JSON object
+             */
+            ShardResult.prototype.toJSON = function() {
+                return ShardResult.toObject(this, $protobuf.util.toJSONOptions);
+            };
+
+            /**
+             * Gets the type url for ShardResult
+             * @function getTypeUrl
+             * @memberof vtctldata.VDiffUpdateResponse.ShardResult
+             * @static
+             * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+             * @returns {string} The type url
+             */
+            ShardResult.getTypeUrl = function(prefix) {
+                if (prefix === $undefined)
+                    prefix = "type.googleapis.com";
+                return prefix + "/vtctldata.VDiffUpdateResponse.ShardResult";
+            };
+
+            return ShardResult;
+        })();
+
+        return VDiffUpdateResponse;
     })();
 
     vtctldata.WorkflowDeleteRequest = (function() {
@@ -258735,7 +260474,7 @@ export const vtctldata = $root.vtctldata = (() => {
         WorkflowDeleteRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -259095,7 +260834,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.details && message.details.length))
                             message.details = [];
-                        message.details.push($root.vtctldata.WorkflowDeleteResponse.TabletInfo.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.details.push($root.vtctldata.WorkflowDeleteResponse.TabletInfo.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 3: {
@@ -259136,7 +260875,7 @@ export const vtctldata = $root.vtctldata = (() => {
         WorkflowDeleteResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -259430,7 +261169,7 @@ export const vtctldata = $root.vtctldata = (() => {
                     case 1: {
                             if (wireType !== 2)
                                 break;
-                            message.tablet = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet);
+                            message.tablet = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet);
                             continue;
                         }
                     case 2: {
@@ -259472,7 +261211,7 @@ export const vtctldata = $root.vtctldata = (() => {
             TabletInfo.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -259805,7 +261544,7 @@ export const vtctldata = $root.vtctldata = (() => {
         WorkflowStatusRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -260125,7 +261864,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.table_copy_state === $util.emptyObject)
                             message.table_copy_state = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -260143,7 +261882,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.vtctldata.WorkflowStatusResponse.TableCopyState.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.vtctldata.WorkflowStatusResponse.TableCopyState.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -260161,7 +261900,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (message.shard_streams === $util.emptyObject)
                             message.shard_streams = {};
-                        let end2 = reader.uint32() + reader.pos;
+                        let end2 = reader.size() + reader.pos;
                         if (end2 > reader.len)
                             throw $RangeError("index out of range");
                         reader.len = end2;
@@ -260179,7 +261918,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             case 2:
                                 if (wireType !== 2)
                                     break;
-                                value = $root.vtctldata.WorkflowStatusResponse.ShardStreams.decode(reader, reader.uint32(), $undefined, _depth + 1, value);
+                                value = $root.vtctldata.WorkflowStatusResponse.ShardStreams.decode(reader, reader.size(), $undefined, _depth + 1, value);
                                 continue;
                             }
                             reader.skipType(wireType, _depth, tag2);
@@ -260231,7 +261970,7 @@ export const vtctldata = $root.vtctldata = (() => {
         WorkflowStatusResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -260688,7 +262427,7 @@ export const vtctldata = $root.vtctldata = (() => {
             TableCopyState.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -261129,7 +262868,7 @@ export const vtctldata = $root.vtctldata = (() => {
                     case 2: {
                             if (wireType !== 2)
                                 break;
-                            message.tablet = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet);
+                            message.tablet = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet);
                             continue;
                         }
                     case 3: {
@@ -261198,7 +262937,7 @@ export const vtctldata = $root.vtctldata = (() => {
             ShardStreamState.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -261491,7 +263230,7 @@ export const vtctldata = $root.vtctldata = (() => {
                                 break;
                             if (!(message.streams && message.streams.length))
                                 message.streams = [];
-                            message.streams.push($root.vtctldata.WorkflowStatusResponse.ShardStreamState.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                            message.streams.push($root.vtctldata.WorkflowStatusResponse.ShardStreamState.decode(reader, reader.size(), $undefined, _depth + 1));
                             continue;
                         }
                     }
@@ -261524,7 +263263,7 @@ export const vtctldata = $root.vtctldata = (() => {
             ShardStreams.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -261948,7 +263687,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.max_replication_lag_allowed = $root.vttime.Duration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.max_replication_lag_allowed);
+                        message.max_replication_lag_allowed = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.max_replication_lag_allowed);
                         continue;
                     }
                 case 6: {
@@ -261972,7 +263711,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 8: {
                         if (wireType !== 2)
                             break;
-                        message.timeout = $root.vttime.Duration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.timeout);
+                        message.timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.timeout);
                         continue;
                     }
                 case 9: {
@@ -262040,7 +263779,7 @@ export const vtctldata = $root.vtctldata = (() => {
         WorkflowSwitchTrafficRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -262567,7 +264306,7 @@ export const vtctldata = $root.vtctldata = (() => {
         WorkflowSwitchTrafficResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -262866,7 +264605,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.tablet_request = $root.tabletmanagerdata.UpdateVReplicationWorkflowRequest.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet_request);
+                        message.tablet_request = $root.tabletmanagerdata.UpdateVReplicationWorkflowRequest.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_request);
                         continue;
                     }
                 }
@@ -262899,7 +264638,7 @@ export const vtctldata = $root.vtctldata = (() => {
         WorkflowUpdateRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -263176,7 +264915,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.details && message.details.length))
                             message.details = [];
-                        message.details.push($root.vtctldata.WorkflowUpdateResponse.TabletInfo.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.details.push($root.vtctldata.WorkflowUpdateResponse.TabletInfo.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -263209,7 +264948,7 @@ export const vtctldata = $root.vtctldata = (() => {
         WorkflowUpdateResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -263482,7 +265221,7 @@ export const vtctldata = $root.vtctldata = (() => {
                     case 1: {
                             if (wireType !== 2)
                                 break;
-                            message.tablet = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet);
+                            message.tablet = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet);
                             continue;
                         }
                     case 2: {
@@ -263524,7 +265263,7 @@ export const vtctldata = $root.vtctldata = (() => {
             TabletInfo.decodeDelimited = function(reader) {
                 if (!(reader instanceof $Reader))
                     reader = new $Reader(reader);
-                return this.decode(reader, reader.uint32());
+                return this.decode(reader, reader.size());
             };
 
             /**
@@ -263793,7 +265532,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetMirrorRulesRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -264014,7 +265753,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.mirror_rules = $root.vschema.MirrorRules.decode(reader, reader.uint32(), $undefined, _depth + 1, message.mirror_rules);
+                        message.mirror_rules = $root.vschema.MirrorRules.decode(reader, reader.size(), $undefined, _depth + 1, message.mirror_rules);
                         continue;
                     }
                 }
@@ -264047,7 +265786,7 @@ export const vtctldata = $root.vtctldata = (() => {
         GetMirrorRulesResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -264392,7 +266131,7 @@ export const vtctldata = $root.vtctldata = (() => {
         WorkflowMirrorTrafficRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -264795,7 +266534,7 @@ export const vtctldata = $root.vtctldata = (() => {
         WorkflowMirrorTrafficResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -265129,7 +266868,7 @@ export const vtctldata = $root.vtctldata = (() => {
         SetVtorcEmergencyReparentRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -265400,7 +267139,7 @@ export const vtctldata = $root.vtctldata = (() => {
         SetVtorcEmergencyReparentResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -265480,6 +267219,546 @@ export const vtctldata = $root.vtctldata = (() => {
         };
 
         return SetVtorcEmergencyReparentResponse;
+    })();
+
+    vtctldata.UpdateQueryThrottlerConfigRequest = (function() {
+
+        /**
+         * Properties of an UpdateQueryThrottlerConfigRequest.
+         * @typedef {Object} vtctldata.UpdateQueryThrottlerConfigRequest.$Properties
+         * @property {string|null} [keyspace] UpdateQueryThrottlerConfigRequest keyspace
+         * @property {querythrottler.Config.$Properties|null} [query_throttler_config] UpdateQueryThrottlerConfigRequest query_throttler_config
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of an UpdateQueryThrottlerConfigRequest.
+         * @memberof vtctldata
+         * @interface IUpdateQueryThrottlerConfigRequest
+         * @augments vtctldata.UpdateQueryThrottlerConfigRequest.$Properties
+         * @deprecated Use vtctldata.UpdateQueryThrottlerConfigRequest.$Properties instead.
+         */
+
+        /**
+         * Shape of an UpdateQueryThrottlerConfigRequest.
+         * @typedef {vtctldata.UpdateQueryThrottlerConfigRequest.$Properties} vtctldata.UpdateQueryThrottlerConfigRequest.$Shape
+         */
+
+        /**
+         * Constructs a new UpdateQueryThrottlerConfigRequest.
+         * @memberof vtctldata
+         * @classdesc Represents an UpdateQueryThrottlerConfigRequest.
+         * @constructor
+         * @param {vtctldata.UpdateQueryThrottlerConfigRequest.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const UpdateQueryThrottlerConfigRequest = function (properties) {
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * UpdateQueryThrottlerConfigRequest keyspace.
+         * @member {string} keyspace
+         * @memberof vtctldata.UpdateQueryThrottlerConfigRequest
+         * @instance
+         */
+        UpdateQueryThrottlerConfigRequest.prototype.keyspace = "";
+
+        /**
+         * UpdateQueryThrottlerConfigRequest query_throttler_config.
+         * @member {querythrottler.Config.$Properties|null|undefined} query_throttler_config
+         * @memberof vtctldata.UpdateQueryThrottlerConfigRequest
+         * @instance
+         */
+        UpdateQueryThrottlerConfigRequest.prototype.query_throttler_config = null;
+
+        /**
+         * Creates a new UpdateQueryThrottlerConfigRequest instance using the specified properties.
+         * @function create
+         * @memberof vtctldata.UpdateQueryThrottlerConfigRequest
+         * @static
+         * @param {vtctldata.UpdateQueryThrottlerConfigRequest.$Properties=} [properties] Properties to set
+         * @returns {vtctldata.UpdateQueryThrottlerConfigRequest} UpdateQueryThrottlerConfigRequest instance
+         * @type {{
+         *   (properties: vtctldata.UpdateQueryThrottlerConfigRequest.$Shape): vtctldata.UpdateQueryThrottlerConfigRequest & vtctldata.UpdateQueryThrottlerConfigRequest.$Shape;
+         *   (properties?: vtctldata.UpdateQueryThrottlerConfigRequest.$Properties): vtctldata.UpdateQueryThrottlerConfigRequest;
+         * }}
+         */
+        UpdateQueryThrottlerConfigRequest.create = function(properties) {
+            return new UpdateQueryThrottlerConfigRequest(properties);
+        };
+
+        /**
+         * Encodes the specified UpdateQueryThrottlerConfigRequest message. Does not implicitly {@link vtctldata.UpdateQueryThrottlerConfigRequest.verify|verify} messages.
+         * @function encode
+         * @memberof vtctldata.UpdateQueryThrottlerConfigRequest
+         * @static
+         * @param {vtctldata.UpdateQueryThrottlerConfigRequest.$Properties} message UpdateQueryThrottlerConfigRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        UpdateQueryThrottlerConfigRequest.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.keyspace != null && $Object.hasOwnProperty.call(message, "keyspace") && message.keyspace !== "")
+                writer.uint32(/* id 1, wireType 2 =*/10).string(message.keyspace);
+            if (message.query_throttler_config != null && $Object.hasOwnProperty.call(message, "query_throttler_config"))
+                $root.querythrottler.Config.encode(message.query_throttler_config, writer.uint32(/* id 2, wireType 2 =*/18).fork(), _depth + 1).ldelim();
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified UpdateQueryThrottlerConfigRequest message, length delimited. Does not implicitly {@link vtctldata.UpdateQueryThrottlerConfigRequest.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof vtctldata.UpdateQueryThrottlerConfigRequest
+         * @static
+         * @param {vtctldata.UpdateQueryThrottlerConfigRequest.$Properties} message UpdateQueryThrottlerConfigRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        UpdateQueryThrottlerConfigRequest.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes an UpdateQueryThrottlerConfigRequest message from the specified reader or buffer.
+         * @function decode
+         * @memberof vtctldata.UpdateQueryThrottlerConfigRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {vtctldata.UpdateQueryThrottlerConfigRequest & vtctldata.UpdateQueryThrottlerConfigRequest.$Shape} UpdateQueryThrottlerConfigRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        UpdateQueryThrottlerConfigRequest.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message, value;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.vtctldata.UpdateQueryThrottlerConfigRequest();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                let wireType = tag & 7;
+                switch (tag >>>= 3) {
+                case 1: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.keyspace = value;
+                        else
+                            delete message.keyspace;
+                        continue;
+                    }
+                case 2: {
+                        if (wireType !== 2)
+                            break;
+                        message.query_throttler_config = $root.querythrottler.Config.decode(reader, reader.size(), $undefined, _depth + 1, message.query_throttler_config);
+                        continue;
+                    }
+                }
+                reader.skipType(wireType, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes an UpdateQueryThrottlerConfigRequest message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof vtctldata.UpdateQueryThrottlerConfigRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {vtctldata.UpdateQueryThrottlerConfigRequest & vtctldata.UpdateQueryThrottlerConfigRequest.$Shape} UpdateQueryThrottlerConfigRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        UpdateQueryThrottlerConfigRequest.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies an UpdateQueryThrottlerConfigRequest message.
+         * @function verify
+         * @memberof vtctldata.UpdateQueryThrottlerConfigRequest
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        UpdateQueryThrottlerConfigRequest.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            if (message.keyspace != null && $Object.hasOwnProperty.call(message, "keyspace"))
+                if (!$util.isString(message.keyspace))
+                    return "keyspace: string expected";
+            if (message.query_throttler_config != null && $Object.hasOwnProperty.call(message, "query_throttler_config")) {
+                let error = $root.querythrottler.Config.verify(message.query_throttler_config, _depth + 1);
+                if (error)
+                    return "query_throttler_config." + error;
+            }
+            return null;
+        };
+
+        /**
+         * Creates an UpdateQueryThrottlerConfigRequest message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof vtctldata.UpdateQueryThrottlerConfigRequest
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {vtctldata.UpdateQueryThrottlerConfigRequest} UpdateQueryThrottlerConfigRequest
+         */
+        UpdateQueryThrottlerConfigRequest.fromObject = function (object, _depth) {
+            if (object instanceof $root.vtctldata.UpdateQueryThrottlerConfigRequest)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".vtctldata.UpdateQueryThrottlerConfigRequest: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let message = new $root.vtctldata.UpdateQueryThrottlerConfigRequest();
+            if (object.keyspace != null)
+                if (typeof object.keyspace !== "string" || object.keyspace.length)
+                    message.keyspace = $String(object.keyspace);
+            if (object.query_throttler_config != null) {
+                if (!$util.isObject(object.query_throttler_config))
+                    throw $TypeError(".vtctldata.UpdateQueryThrottlerConfigRequest.query_throttler_config: object expected");
+                message.query_throttler_config = $root.querythrottler.Config.fromObject(object.query_throttler_config, _depth + 1);
+            }
+            return message;
+        };
+
+        /**
+         * Creates a plain object from an UpdateQueryThrottlerConfigRequest message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof vtctldata.UpdateQueryThrottlerConfigRequest
+         * @static
+         * @param {vtctldata.UpdateQueryThrottlerConfigRequest} message UpdateQueryThrottlerConfigRequest
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        UpdateQueryThrottlerConfigRequest.toObject = function (message, options, _depth) {
+            if (!options)
+                options = {};
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let object = {};
+            if (options.defaults) {
+                object.keyspace = "";
+                object.query_throttler_config = null;
+            }
+            if (message.keyspace != null && $Object.hasOwnProperty.call(message, "keyspace"))
+                object.keyspace = message.keyspace;
+            if (message.query_throttler_config != null && $Object.hasOwnProperty.call(message, "query_throttler_config"))
+                object.query_throttler_config = $root.querythrottler.Config.toObject(message.query_throttler_config, options, _depth + 1);
+            return object;
+        };
+
+        /**
+         * Converts this UpdateQueryThrottlerConfigRequest to JSON.
+         * @function toJSON
+         * @memberof vtctldata.UpdateQueryThrottlerConfigRequest
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        UpdateQueryThrottlerConfigRequest.prototype.toJSON = function() {
+            return UpdateQueryThrottlerConfigRequest.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for UpdateQueryThrottlerConfigRequest
+         * @function getTypeUrl
+         * @memberof vtctldata.UpdateQueryThrottlerConfigRequest
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        UpdateQueryThrottlerConfigRequest.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/vtctldata.UpdateQueryThrottlerConfigRequest";
+        };
+
+        return UpdateQueryThrottlerConfigRequest;
+    })();
+
+    vtctldata.UpdateQueryThrottlerConfigResponse = (function() {
+
+        /**
+         * Properties of an UpdateQueryThrottlerConfigResponse.
+         * @typedef {Object} vtctldata.UpdateQueryThrottlerConfigResponse.$Properties
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of an UpdateQueryThrottlerConfigResponse.
+         * @memberof vtctldata
+         * @interface IUpdateQueryThrottlerConfigResponse
+         * @augments vtctldata.UpdateQueryThrottlerConfigResponse.$Properties
+         * @deprecated Use vtctldata.UpdateQueryThrottlerConfigResponse.$Properties instead.
+         */
+
+        /**
+         * Shape of an UpdateQueryThrottlerConfigResponse.
+         * @typedef {vtctldata.UpdateQueryThrottlerConfigResponse.$Properties} vtctldata.UpdateQueryThrottlerConfigResponse.$Shape
+         */
+
+        /**
+         * Constructs a new UpdateQueryThrottlerConfigResponse.
+         * @memberof vtctldata
+         * @classdesc Represents an UpdateQueryThrottlerConfigResponse.
+         * @constructor
+         * @param {vtctldata.UpdateQueryThrottlerConfigResponse.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const UpdateQueryThrottlerConfigResponse = function (properties) {
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * Creates a new UpdateQueryThrottlerConfigResponse instance using the specified properties.
+         * @function create
+         * @memberof vtctldata.UpdateQueryThrottlerConfigResponse
+         * @static
+         * @param {vtctldata.UpdateQueryThrottlerConfigResponse.$Properties=} [properties] Properties to set
+         * @returns {vtctldata.UpdateQueryThrottlerConfigResponse} UpdateQueryThrottlerConfigResponse instance
+         * @type {{
+         *   (properties: vtctldata.UpdateQueryThrottlerConfigResponse.$Shape): vtctldata.UpdateQueryThrottlerConfigResponse & vtctldata.UpdateQueryThrottlerConfigResponse.$Shape;
+         *   (properties?: vtctldata.UpdateQueryThrottlerConfigResponse.$Properties): vtctldata.UpdateQueryThrottlerConfigResponse;
+         * }}
+         */
+        UpdateQueryThrottlerConfigResponse.create = function(properties) {
+            return new UpdateQueryThrottlerConfigResponse(properties);
+        };
+
+        /**
+         * Encodes the specified UpdateQueryThrottlerConfigResponse message. Does not implicitly {@link vtctldata.UpdateQueryThrottlerConfigResponse.verify|verify} messages.
+         * @function encode
+         * @memberof vtctldata.UpdateQueryThrottlerConfigResponse
+         * @static
+         * @param {vtctldata.UpdateQueryThrottlerConfigResponse.$Properties} message UpdateQueryThrottlerConfigResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        UpdateQueryThrottlerConfigResponse.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified UpdateQueryThrottlerConfigResponse message, length delimited. Does not implicitly {@link vtctldata.UpdateQueryThrottlerConfigResponse.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof vtctldata.UpdateQueryThrottlerConfigResponse
+         * @static
+         * @param {vtctldata.UpdateQueryThrottlerConfigResponse.$Properties} message UpdateQueryThrottlerConfigResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        UpdateQueryThrottlerConfigResponse.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes an UpdateQueryThrottlerConfigResponse message from the specified reader or buffer.
+         * @function decode
+         * @memberof vtctldata.UpdateQueryThrottlerConfigResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {vtctldata.UpdateQueryThrottlerConfigResponse & vtctldata.UpdateQueryThrottlerConfigResponse.$Shape} UpdateQueryThrottlerConfigResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        UpdateQueryThrottlerConfigResponse.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.vtctldata.UpdateQueryThrottlerConfigResponse();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                reader.skipType(tag & 7, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes an UpdateQueryThrottlerConfigResponse message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof vtctldata.UpdateQueryThrottlerConfigResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {vtctldata.UpdateQueryThrottlerConfigResponse & vtctldata.UpdateQueryThrottlerConfigResponse.$Shape} UpdateQueryThrottlerConfigResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        UpdateQueryThrottlerConfigResponse.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies an UpdateQueryThrottlerConfigResponse message.
+         * @function verify
+         * @memberof vtctldata.UpdateQueryThrottlerConfigResponse
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        UpdateQueryThrottlerConfigResponse.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            return null;
+        };
+
+        /**
+         * Creates an UpdateQueryThrottlerConfigResponse message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof vtctldata.UpdateQueryThrottlerConfigResponse
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {vtctldata.UpdateQueryThrottlerConfigResponse} UpdateQueryThrottlerConfigResponse
+         */
+        UpdateQueryThrottlerConfigResponse.fromObject = function (object, _depth) {
+            if (object instanceof $root.vtctldata.UpdateQueryThrottlerConfigResponse)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".vtctldata.UpdateQueryThrottlerConfigResponse: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            return new $root.vtctldata.UpdateQueryThrottlerConfigResponse();
+        };
+
+        /**
+         * Creates a plain object from an UpdateQueryThrottlerConfigResponse message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof vtctldata.UpdateQueryThrottlerConfigResponse
+         * @static
+         * @param {vtctldata.UpdateQueryThrottlerConfigResponse} message UpdateQueryThrottlerConfigResponse
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        UpdateQueryThrottlerConfigResponse.toObject = function () {
+            return {};
+        };
+
+        /**
+         * Converts this UpdateQueryThrottlerConfigResponse to JSON.
+         * @function toJSON
+         * @memberof vtctldata.UpdateQueryThrottlerConfigResponse
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        UpdateQueryThrottlerConfigResponse.prototype.toJSON = function() {
+            return UpdateQueryThrottlerConfigResponse.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for UpdateQueryThrottlerConfigResponse
+         * @function getTypeUrl
+         * @memberof vtctldata.UpdateQueryThrottlerConfigResponse
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        UpdateQueryThrottlerConfigResponse.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/vtctldata.UpdateQueryThrottlerConfigResponse";
+        };
+
+        return UpdateQueryThrottlerConfigResponse;
     })();
 
     return vtctldata;

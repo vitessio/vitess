@@ -277,13 +277,27 @@ func transformSubQuery(ctx *plancontext.PlanningContext, op *operators.SubQuery)
 	}
 	if len(cols) == 0 {
 		// no correlation, so uncorrelated it is
-		return &engine.UncorrelatedSubquery{
+		sq := &engine.UncorrelatedSubquery{
 			Opcode:         op.FilterType,
 			SubqueryResult: op.SubqueryValueName,
 			HasValues:      op.HasValuesName,
 			Subquery:       inner,
 			Outer:          outer,
-		}, nil
+		}
+		if rowColumns := op.RowColumns(); rowColumns > 1 {
+			switch op.FilterType {
+			case opcode.PulloutValue:
+				sq.RowResults = ctx.RowSubqueryArgs[op.ArgName]
+			case opcode.PulloutIn, opcode.PulloutNotIn:
+				// Only a comparison guarded by HasValues is safe to bind as a list of rows: without the guard, an
+				// empty result would be compared with the placeholder row. In select expressions and UPDATE ... SET
+				// there is no guard, so leave those as they were, which MySQL rejects for a row.
+				if op.HasValuesName != "" {
+					sq.RowColumns = rowColumns
+				}
+			}
+		}
+		return sq, nil
 	}
 
 	return &engine.SemiJoin{
@@ -767,6 +781,9 @@ func buildUpdatePrimitive(
 	hints *queryHints,
 ) (engine.Primitive, error) {
 	upd := dmlOp.(*operators.Update)
+	if err := checkReferenceWrite(rb, upd.Target.VTable); err != nil {
+		return nil, err
+	}
 	var vindexes []*vindexes.ColumnVindex
 	vQuery := ""
 	if rb.Routing.OpCode() == engine.None {
@@ -796,6 +813,9 @@ func buildUpdatePrimitive(
 
 func buildDeletePrimitive(ctx *plancontext.PlanningContext, rb *operators.Route, dmlOp operators.Operator, stmt *sqlparser.Delete, hints *queryHints) (engine.Primitive, error) {
 	del := dmlOp.(*operators.Delete)
+	if err := checkReferenceWrite(rb, del.Target.VTable); err != nil {
+		return nil, err
+	}
 
 	var vindexes []*vindexes.ColumnVindex
 	vQuery := ""
@@ -809,6 +829,19 @@ func buildDeletePrimitive(ctx *plancontext.PlanningContext, rb *operators.Route,
 	edml := createDMLPrimitive(ctx, rb, hints, del.Target.VTable, generateQuery(stmt), vindexes, vQuery)
 
 	return &engine.Delete{DML: edml}, nil
+}
+
+// checkReferenceWrite rejects a reference table written through a sharded route, where each
+// shard would pick the rows of its own copy. A table with a source is written as that source,
+// so a route in any other keyspace writes a copy of it.
+func checkReferenceWrite(rb *operators.Route, vTbl *vindexes.BaseTable) error {
+	if _, sharded := rb.Routing.(*operators.ShardedRouting); !sharded {
+		return nil
+	}
+	if vTbl.Type == vindexes.TypeReference || vTbl.Keyspace.Name != rb.Routing.Keyspace().Name {
+		return vterrors.VT12001("DML on reference table through a sharded route")
+	}
+	return nil
 }
 
 func createDMLPrimitive(ctx *plancontext.PlanningContext, rb *operators.Route, hints *queryHints, vTbl *vindexes.BaseTable, query string, colVindexes []*vindexes.ColumnVindex, vindexQuery string) *engine.DML {

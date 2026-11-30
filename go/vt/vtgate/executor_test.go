@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -39,8 +40,11 @@ import (
 
 	"vitess.io/vitess/go/streamlog"
 	"vitess.io/vitess/go/vt/key"
+	"vitess.io/vitess/go/vt/log/logtest"
+	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/srvtopo"
 	"vitess.io/vitess/go/vt/srvtopo/fakesrvtopo"
+	"vitess.io/vitess/go/vt/topo/topoproto"
 
 	econtext "vitess.io/vitess/go/vt/vtgate/executorcontext"
 
@@ -141,11 +145,18 @@ func TestPlanKey(t *testing.T) {
 }
 
 func TestExecutorResultsExceeded(t *testing.T) {
+	logs := logtest.Capture(t, slog.LevelInfo)
 	executor, _, _, sbclookup, ctx := createExecutorEnv(t)
 
 	save := warnMemoryRows
 	warnMemoryRows = 3
 	defer func() { warnMemoryRows = save }()
+
+	// The logger is throttled and shared by the whole package, so use a fresh
+	// one to make sure the warning is emitted here.
+	savedLogger := exceedMemoryRowsLogger
+	exceedMemoryRowsLogger = logutil.NewThrottledLogger("ExceedMemoryRows", time.Minute)
+	t.Cleanup(func() { exceedMemoryRowsLogger = savedLogger })
 
 	session := econtext.NewSafeSession(&vtgatepb.Session{TargetString: "@primary"})
 
@@ -159,9 +170,24 @@ func TestExecutorResultsExceeded(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, initial, warnings.Counts()["ResultsExceeded"], "warnings count")
 
-	_, err = executorExecSession(ctx, executor, session, "select * from main1", nil)
+	const msg = "query exceeds warning threshold of max memory rows"
+	_, err = executorExecSession(ctx, executor, session, "select * from main1 where name = 'rows-sentinel'", nil)
 	require.NoError(t, err)
 	assert.Equal(t, initial+1, warnings.Counts()["ResultsExceeded"], "warnings count")
+	record := logs.Record(t, msg)
+	assert.Equal(t, "WARN", record["level"])
+	assert.Contains(t, record["query"], "main1")
+	assert.NotContains(t, logs.String(), "rows-sentinel")
+
+	logs.Reset()
+	exceedMemoryRowsLogger = logutil.NewThrottledLogger("ExceedMemoryRows", time.Minute)
+	sbclookup.SetResults([]*sqltypes.Result{result2})
+	err = executor.StreamExecute(ctx, nil, "TestExecutorResultsExceeded", session, "select * from main1 where name = 'rows-sentinel'", nil, false, func(*sqltypes.Result) error { return nil })
+	require.NoError(t, err)
+	record = logs.Record(t, msg)
+	assert.Equal(t, "WARN", record["level"])
+	assert.Contains(t, record["query"], "main1")
+	assert.NotContains(t, logs.String(), "rows-sentinel")
 }
 
 func TestExecutorMaxMemoryRowsExceeded(t *testing.T) {
@@ -2472,6 +2498,134 @@ func TestExecutorOtherAdmin(t *testing.T) {
 	}
 }
 
+// TestExecutorRewritesDoubleSlashComments checks that a statement that vtgate
+// forwards as written reaches the tablet with each "//" comment rewritten to
+// "#/", so that MySQL skips the text that Vitess skipped.
+func TestExecutorRewritesDoubleSlashComments(t *testing.T) {
+	executor, _, _, sbclookup, _ := createExecutorEnv(t)
+
+	_, err := executorExec(t.Context(), executor, &vtgatepb.Session{TargetString: KsTestUnsharded}, "repair table t1 //*x*/ , t2\n", nil)
+	require.NoError(t, err)
+	queries := sbclookup.GetQueries()
+	require.Len(t, queries, 1)
+	assert.Equal(t, "repair table t1 #/*x*/ , t2", queries[0].Sql)
+}
+
+// doubleSlashWarnings returns the warnings in the session that report a
+// deprecated // comment.
+func doubleSlashWarnings(session *vtgatepb.Session) []*querypb.QueryWarning {
+	var found []*querypb.QueryWarning
+	for _, w := range session.Warnings {
+		if w.Code == uint32(sqlerror.ERWarnDeprecatedSyntax) {
+			found = append(found, w)
+		}
+	}
+	return found
+}
+
+// TestExecutorCountsDoubleSlashComments checks that each executed statement
+// that uses a // comment is counted and warned about once, and that preparing
+// a statement is not.
+func TestExecutorCountsDoubleSlashComments(t *testing.T) {
+	executor, _, _, _, _ := createExecutorEnv(t)
+	ctx := t.Context()
+	before := warnings.Counts()["DoubleSlashComment"]
+
+	t.Run("execute", func(t *testing.T) {
+		session := &vtgatepb.Session{TargetString: KsTestUnsharded}
+		_, err := executorExec(ctx, executor, session, "select id from music_user_map where id = 1 // x", nil)
+		require.NoError(t, err)
+		assert.Equal(t, before+1, warnings.Counts()["DoubleSlashComment"])
+		require.Len(t, doubleSlashWarnings(session), 1)
+		assert.Equal(t, "'// comment' is deprecated and will be removed in a future release. Please use '-- ', '#' or '/* */' instead", doubleSlashWarnings(session)[0].Message)
+
+		// The next statement clears the warning.
+		_, err = executorExec(ctx, executor, session, "select id from music_user_map where id = 1 -- x", nil)
+		require.NoError(t, err)
+		assert.Equal(t, before+1, warnings.Counts()["DoubleSlashComment"])
+		assert.Empty(t, doubleSlashWarnings(session))
+	})
+
+	t.Run("show warnings", func(t *testing.T) {
+		session := &vtgatepb.Session{TargetString: KsTestUnsharded}
+		_, err := executorExec(ctx, executor, session, "select id from music_user_map where id = 1 // x", nil)
+		require.NoError(t, err)
+		qr, err := executorExec(ctx, executor, session, "show warnings", nil)
+		require.NoError(t, err)
+		require.Len(t, qr.Rows, 1)
+		assert.Contains(t, qr.Rows[0][2].ToString(), "'// comment' is deprecated")
+
+		// A SHOW that has the comment neither counts nor adds a warning.
+		session = &vtgatepb.Session{TargetString: KsTestUnsharded}
+		before := warnings.Counts()["DoubleSlashComment"]
+		_, err = executorExec(ctx, executor, session, "show warnings // x", nil)
+		require.NoError(t, err)
+		assert.Empty(t, doubleSlashWarnings(session))
+		assert.Equal(t, before+1, warnings.Counts()["DoubleSlashComment"])
+	})
+
+	t.Run("binary protocol prepare", func(t *testing.T) {
+		session := &vtgatepb.Session{TargetString: KsTestUnsharded}
+		before := warnings.Counts()["DoubleSlashComment"]
+		sql := "select id from music_user_map where id = :v1 // x"
+		bv := map[string]*querypb.BindVariable{"v1": sqltypes.Int64BindVariable(1)}
+
+		_, _, err := executorPrepare(ctx, executor, session, sql)
+		require.NoError(t, err)
+		assert.Equal(t, before, warnings.Counts()["DoubleSlashComment"])
+		assert.Empty(t, doubleSlashWarnings(session))
+
+		_, err = executor.Execute(ctx, nil, "TestExecute", econtext.NewSafeSession(session), sql, bv, true)
+		require.NoError(t, err)
+		assert.Equal(t, before+1, warnings.Counts()["DoubleSlashComment"])
+		assert.Len(t, doubleSlashWarnings(session), 1)
+
+		_, err = executor.Execute(ctx, nil, "TestExecute", econtext.NewSafeSession(session), sql, bv, true)
+		require.NoError(t, err)
+		assert.Equal(t, before+2, warnings.Counts()["DoubleSlashComment"])
+	})
+
+	t.Run("SQL prepare", func(t *testing.T) {
+		session := econtext.NewSafeSession(&vtgatepb.Session{TargetString: KsTestUnsharded})
+		before := warnings.Counts()["DoubleSlashComment"]
+
+		// The session keeps the rewritten text, so PREPARE is where the
+		// comment is counted and warned about.
+		_, err := executorExecSession(ctx, executor, session, "prepare p from 'select id from music_user_map where id = ? // x'", nil)
+		require.NoError(t, err)
+		assert.Equal(t, before+1, warnings.Counts()["DoubleSlashComment"])
+		assert.Len(t, doubleSlashWarnings(session.Session), 1)
+
+		_, err = executorExecSession(ctx, executor, session, "set @id = 1", nil)
+		require.NoError(t, err)
+		_, err = executorExecSession(ctx, executor, session, "execute p using @id", nil)
+		require.NoError(t, err)
+		assert.Equal(t, before+1, warnings.Counts()["DoubleSlashComment"])
+		assert.Empty(t, doubleSlashWarnings(session.Session))
+	})
+}
+
+// TestExecutorCountsDoubleSlashCommentsOnceOnRetry checks that a statement
+// that VTGate retries after a denied-tables error is counted once, and that
+// the client gets one warning.
+func TestExecutorCountsDoubleSlashCommentsOnceOnRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		executor, sbc1, _, _, ctx := createExecutorEnv(t)
+		sbc1.EphemeralShardErr = errors.New("enforce denied tables")
+
+		oldTimeout := vschemaWaitTimeout
+		vschemaWaitTimeout = 500 * time.Millisecond
+		t.Cleanup(func() { vschemaWaitTimeout = oldTimeout })
+
+		before := warnings.Counts()["DoubleSlashComment"]
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: "@primary"})
+		_, err := executorExecSession(ctx, executor, session, "select * from user // x", nil)
+		require.NoError(t, err)
+		assert.Equal(t, before+1, warnings.Counts()["DoubleSlashComment"])
+		assert.Len(t, doubleSlashWarnings(session.Session), 1)
+	})
+}
+
 func TestExecutorSavepointInTx(t *testing.T) {
 	executor, sbc1, sbc2, _, _ := createExecutorEnv(t)
 
@@ -3717,4 +3871,49 @@ func TestExecutorShowShards(t *testing.T) {
 			assert.Truef(t, tt.want.Equal(got), "Results got - %v", got)
 		})
 	}
+}
+
+// TestExecutorShowIgnoredWhereClause checks that the ignored where clause of
+// SHOW VITESS_SHARDS and SHOW VITESS_TABLETS stays out of the log.
+func TestExecutorShowIgnoredWhereClause(t *testing.T) {
+	logs := logtest.Capture(t, slog.LevelInfo)
+	executor, _, _, _, ctx := createExecutorEnv(t)
+	session := econtext.NewSafeSession(&vtgatepb.Session{TargetString: "@primary"})
+
+	for _, tc := range []struct {
+		query, msg string
+	}{{
+		query: "show vitess_shards where keyspace = 'where-sentinel'",
+		msg:   "SHOW VITESS_SHARDS where clause. Ignoring this (for now).",
+	}, {
+		query: "show vitess_tablets where hostname = 'where-sentinel'",
+		msg:   "SHOW VITESS_TABLETS where clause. Ignoring this (for now).",
+	}} {
+		_, err := executorExecSession(ctx, executor, session, tc.query, nil)
+		require.NoError(t, err, tc.query)
+		record := logs.Record(t, tc.msg)
+		assert.Equal(t, "INFO", record["level"])
+	}
+
+	assert.NotContains(t, logs.String(), "sentinel")
+	assert.NotContains(t, logs.String(), "0x")
+}
+
+func TestExecutorShowReplicationStatusNoResult(t *testing.T) {
+	logs := logtest.Capture(t, slog.LevelInfo)
+	executor, _, replica := createExecutorEnvWithPrimaryReplicaConn(t, t.Context(), 0)
+	replica.SetResults([]*sqltypes.Result{nil})
+	session := econtext.NewSafeSession(&vtgatepb.Session{TargetString: "@primary"})
+
+	_, err := executorExecSession(t.Context(), executor, session, "show vitess_replication_status", nil)
+	require.NoError(t, err)
+
+	// The tablet returned no result and no error, so there's no error to log.
+	record := logs.Record(t, "Could not get replication status")
+	assert.Equal(t, "WARN", record["level"])
+	assert.Equal(t, topoproto.TabletAliasString(replica.Tablet().Alias), record["tablet"])
+	assert.NotEmpty(t, record["tablet_host_port"])
+	assert.NotContains(t, record, "error")
+	assert.NotContains(t, record, "error_code")
+	assert.NotContains(t, logs.String(), "<nil>")
 }
