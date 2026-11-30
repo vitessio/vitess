@@ -674,7 +674,7 @@ func readInstanceRow(m sqlutils.RowMap) (*Instance, error) {
 		instance.Problems = append(instance.Problems, "not_recently_checked")
 	} else if instance.ReplicationThreadsExist() && !instance.ReplicaRunning() {
 		instance.Problems = append(instance.Problems, "not_replicating")
-	} else if instance.ReplicationLagSeconds.Valid && util.AbsInt64(instance.ReplicationLagSeconds.Int64-int64(instance.SQLDelay)) > int64(config.GetReasonableReplicationLagSeconds()) {
+	} else if lagExceedsThreshold(instance.ReplicationLagSeconds, instance.SQLDelay, config.GetReasonableReplicationLagSeconds()) {
 		instance.Problems = append(instance.Problems, "replication_lag")
 	}
 	if instance.GtidErrant != "" {
