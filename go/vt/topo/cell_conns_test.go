@@ -393,62 +393,94 @@ func TestShardReadReturnsAtOnceWhenShardIsMissing(t *testing.T) {
 	assert.Equal(t, 1, global.getCount(), "only the shard record was read, no CellInfo")
 }
 
-// TestShardReadWaitsForTheReadItNeeded checks the case that wait guards: a
-// CellInfo read that the call needed and that is still in flight when the
-// call returns at its deadline. On ZooKeeper that read ignores the
-// canceled context, so the call waits for it rather than let it outlive
-// the call and use the global connection after the caller closes the
-// Server. Here zone2's Get stalls, ignoring ctx; once it is waiting, the
-// call's context is canceled, and the Get is released only after that.
-// GetTabletsByShard returns with PartialResult only once that Get has been
-// served. Nothing here depends on how fast the worker is: the cancel waits
-// for the stall and the assertions are on what had happened by the return.
+// TestShardReadWaitsForTheReadItNeeded checks the case that wait guards,
+// for each read that spans cells: a CellInfo read that the call needed and
+// that is still in flight when the call returns at its deadline. On
+// ZooKeeper that read ignores the canceled context, so the call waits for
+// it rather than let it outlive the call and use the global connection
+// after the caller closes the Server. Here zone2's Get stalls, ignoring
+// ctx; once it is waiting, the call's context is canceled, and the Get is
+// released only after that. The call returns with PartialResult only once
+// that Get has been served. Nothing here depends on how fast the worker
+// is: the cancel waits for the stall and the assertions are on what had
+// happened by the return.
 func TestShardReadWaitsForTheReadItNeeded(t *testing.T) {
+	aliases := []*topodatapb.TabletAlias{{Cell: "zone1", Uid: 1}, {Cell: "zone2", Uid: 2}}
+	reads := []struct {
+		name string
+		read func(ctx context.Context, ts *Server) error
+	}{
+		{"FindAllTabletAliasesInShardByCell", func(ctx context.Context, ts *Server) error {
+			_, err := ts.FindAllTabletAliasesInShardByCell(ctx, "ks", "0", nil)
+			return err
+		}},
+		{"GetTabletsByShardCell", func(ctx context.Context, ts *Server) error {
+			_, err := ts.GetTabletsByShardCell(ctx, "ks", "0", nil)
+			return err
+		}},
+		{"GetTabletMapForShardByCell", func(ctx context.Context, ts *Server) error {
+			_, err := ts.GetTabletMapForShardByCell(ctx, "ks", "0", nil)
+			return err
+		}},
+		{"GetTabletMap", func(ctx context.Context, ts *Server) error {
+			_, err := ts.GetTabletMap(ctx, aliases, nil)
+			return err
+		}},
+		{"GetTabletList", func(ctx context.Context, ts *Server) error {
+			_, err := ts.GetTabletList(ctx, aliases, nil)
+			return err
+		}},
+	}
 	shardRecord, err := (&topodatapb.Shard{}).MarshalVT()
 	require.NoError(t, err)
-	stalled := make(chan struct{})
 	zone2 := pathForCellInfo("zone2")
-	global := &repointConn{
-		cellInfos: map[string]*topodatapb.CellInfo{
-			"zone1": {ServerAddress: "a:2379", Root: "/a"},
-			"zone2": {ServerAddress: "b:2379", Root: "/b"},
-		},
-		files:           map[string][]byte{shardFilePath("ks", "0"): shardRecord},
-		listErr:         NewError(NoImplementation, "List not supported"),
-		stall:           map[string]chan struct{}{zone2: stalled},
-		stallIgnoresCtx: true,
-		stallEntered:    make(chan struct{}),
-	}
-	ts, err := NewWithFactory(&repointFactory{global: global}, "global:2379", "/global")
-	require.NoError(t, err)
-	t.Cleanup(ts.Close)
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	released := make(chan time.Time, 1)
-	go func() {
-		// Once zone2's Get is stalled, the call's deadline passes; the Get
-		// is served a while later. A call that did not wait for it would
-		// return in between.
-		select {
-		case <-global.stallEntered:
-		case <-time.After(30 * time.Second):
-			return
-		}
-		cancel()
-		time.Sleep(200 * time.Millisecond)
-		at := time.Now()
-		close(stalled)
-		released <- at
-	}()
-	_, err = ts.GetTabletsByShard(ctx, "ks", "0")
-	returned := time.Now()
-	require.True(t, IsErrType(err, PartialResult), "GetTabletsByShard: %v", err)
-	assert.True(t, global.hasServed(zone2), "the call returned before zone2's Get was served; served: %v", global.served)
-	select {
-	case at := <-released:
-		assert.False(t, returned.Before(at), "returned %v before the stalled Get was released at %v", returned, at)
-	case <-time.After(30 * time.Second):
-		require.FailNow(t, "zone2's Get never stalled")
+	for _, tt := range reads {
+		t.Run(tt.name, func(t *testing.T) {
+			stalled := make(chan struct{})
+			global := &repointConn{
+				cellInfos: map[string]*topodatapb.CellInfo{
+					"zone1": {ServerAddress: "a:2379", Root: "/a"},
+					"zone2": {ServerAddress: "b:2379", Root: "/b"},
+				},
+				files:           map[string][]byte{shardFilePath("ks", "0"): shardRecord},
+				listErr:         NewError(NoImplementation, "List not supported"),
+				stall:           map[string]chan struct{}{zone2: stalled},
+				stallIgnoresCtx: true,
+				stallEntered:    make(chan struct{}),
+			}
+			ts, err := NewWithFactory(&repointFactory{global: global}, "global:2379", "/global")
+			require.NoError(t, err)
+			t.Cleanup(ts.Close)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			released := make(chan time.Time, 1)
+			go func() {
+				// Once zone2's Get is stalled, the call's deadline passes;
+				// the Get is served a while later. A call that did not
+				// wait for it would return in between.
+				select {
+				case <-global.stallEntered:
+				case <-time.After(30 * time.Second):
+					return
+				}
+				cancel()
+				time.Sleep(200 * time.Millisecond)
+				at := time.Now()
+				close(stalled)
+				released <- at
+			}()
+			err = tt.read(ctx, ts)
+			returned := time.Now()
+			require.True(t, IsErrType(err, PartialResult), "%s: %v", tt.name, err)
+			assert.True(t, global.hasServed(zone2), "the call returned before zone2's Get was served; served: %v", global.served)
+			select {
+			case at := <-released:
+				assert.False(t, returned.Before(at), "returned %v before the stalled Get was released at %v", returned, at)
+			case <-time.After(30 * time.Second):
+				require.FailNow(t, "zone2's Get never stalled")
+			}
+		})
 	}
 }
