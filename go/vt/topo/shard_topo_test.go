@@ -259,9 +259,8 @@ func TestShardReadsReadEachCellInfoOnce(t *testing.T) {
 // TestShardReadsKeepPartialResultsOnBadCellInfo checks that a cell whose
 // CellInfo cannot be read or decoded fails the reads that span cells for
 // that cell only, as it did when they read the CellInfo cell by cell: the
-// other cells' records come back with a PartialResult error, a read that
-// names other cells does not read the bad record at all, and GetCellInfos
-// reports the error.
+// other cells' records come back with a PartialResult error, and a read
+// that names other cells does not read the bad record at all.
 func TestShardReadsKeepPartialResultsOnBadCellInfo(t *testing.T) {
 	ctx := t.Context()
 	ts, factory := memorytopo.NewServerAndFactory(ctx, cells...)
@@ -358,22 +357,6 @@ func TestShardReadsWhenCellInfosAreIncomplete(t *testing.T) {
 		// One CellInfo per cell, the shard record, each cell's replication
 		// graph and each tablet record.
 		assert.EqualValues(t, numCells+1+numCells+numTablets, counts["Get"], "Gets: %v", counts)
-	})
-
-	t.Run("shard does not exist", func(t *testing.T) {
-		ts, factory := memorytopo.NewServerAndFactory(ctx, cells...)
-		t.Cleanup(ts.Close)
-		setupFunc(t, ctx, ts)
-		factory.AddOperationError(memorytopo.List, ".*", topo.NewError(topo.NoImplementation, "List not supported"))
-		factory.GetCallStats().ResetAll()
-
-		// The shard record is read first and fails: no cell's record is
-		// read, since none is needed.
-		_, err := ts.GetTabletsByShard(ctx, keyspace, "c0-")
-		require.True(t, topo.IsErrType(err, topo.NoNode), "GetTabletsByShard: %v", err)
-		counts := factory.GetCallStats().Counts()
-		assert.EqualValues(t, 1, counts["ListDir"], "ListDir of the cells: %v", counts)
-		assert.EqualValues(t, 1, counts["Get"], "only the shard record: %v", counts)
 	})
 
 	t.Run("nil alias", func(t *testing.T) {

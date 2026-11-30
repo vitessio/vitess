@@ -45,6 +45,7 @@ type repointConn struct {
 	cellInfos       map[string]*topodatapb.CellInfo
 	files           map[string][]byte
 	gets            int
+	entered         []string
 	served          []string
 	list            []KVInfo
 	listErr         error
@@ -57,6 +58,7 @@ type repointConn struct {
 
 func (c *repointConn) Get(ctx context.Context, filePath string) ([]byte, Version, error) {
 	c.mu.Lock()
+	c.entered = append(c.entered, filePath)
 	stalled := c.stall[filePath]
 	ignoresCtx := c.stallIgnoresCtx
 	c.mu.Unlock()
@@ -121,6 +123,13 @@ func (c *repointConn) getCount() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.gets
+}
+
+// hasEntered reports whether a Get of the path has started, served or not.
+func (c *repointConn) hasEntered(filePath string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Contains(c.entered, filePath)
 }
 
 // hasServed reports whether a Get of the path has been served.
@@ -276,9 +285,10 @@ func TestReadCellInfosFromList(t *testing.T) {
 }
 
 // TestReadCellInfosFallbackPerCell checks the cell-by-cell fallback on a
-// topo server without List: readCellInfos returns while the Gets run, and a
-// cell's record waits for that cell's Get only, so one Get that stalls
-// until the deadline holds up neither the caller nor the other cells.
+// topo server without List: readCellInfos returns at once, a cell's Get
+// starts when the cell is first needed, and a cell's record waits for that
+// cell's Get only, so one Get that stalls until the deadline holds up
+// neither the caller nor the other cells.
 func TestReadCellInfosFallbackPerCell(t *testing.T) {
 	ctx := t.Context()
 	ciA := &topodatapb.CellInfo{ServerAddress: "a:2379", Root: "/a"}
@@ -293,7 +303,7 @@ func TestReadCellInfosFallbackPerCell(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(ts.Close)
 
-	// The cells are listed, their Gets started, and the caller goes on.
+	// The cells are listed and the caller goes on; no Get has started.
 	cis := ts.readCellInfos(ctx, nil, false)
 	require.NoError(t, cis.err)
 	assert.Equal(t, []string{"zone1", "zone2"}, cis.cells())
@@ -361,19 +371,26 @@ func TestReadCellInfosFallbackPerCell(t *testing.T) {
 }
 
 // TestShardReadReturnsAtOnceWhenShardIsMissing checks a read that fails
-// before it needs any cell's record, on a topo server without List: with
-// one cell's CellInfo Get stalled and no shard record, GetTabletsByShard
-// returns the shard's NoNode at once, having started no CellInfo read, as
-// on main, which reads no CellInfo before the shard record.
+// before it needs any cell's record, on a topo server without List: while
+// the shard record's Get is held open, no cell's CellInfo Get starts, and
+// once the shard record is found missing, GetTabletsByShard returns its
+// NoNode at once, having started no CellInfo read, as on main, which reads
+// no CellInfo before the shard record. Were the reads started up front,
+// one would start while the shard record is still being read, whether or
+// not wait cancelled it afterwards.
 func TestShardReadReturnsAtOnceWhenShardIsMissing(t *testing.T) {
 	ctx := t.Context()
+	shardRecord := shardFilePath("ks", "0")
+	zone1, zone2 := pathForCellInfo("zone1"), pathForCellInfo("zone2")
+	shardStalled := make(chan struct{})
 	global := &repointConn{
 		cellInfos: map[string]*topodatapb.CellInfo{
 			"zone1": {ServerAddress: "a:2379", Root: "/a"},
 			"zone2": {ServerAddress: "b:2379", Root: "/b"},
 		},
-		listErr: NewError(NoImplementation, "List not supported"),
-		stall:   map[string]chan struct{}{pathForCellInfo("zone1"): make(chan struct{})},
+		listErr:      NewError(NoImplementation, "List not supported"),
+		stall:        map[string]chan struct{}{shardRecord: shardStalled},
+		stallEntered: make(chan struct{}),
 	}
 	ts, err := NewWithFactory(&repointFactory{global: global}, "global:2379", "/global")
 	require.NoError(t, err)
@@ -384,13 +401,29 @@ func TestShardReadReturnsAtOnceWhenShardIsMissing(t *testing.T) {
 		_, err := ts.GetTabletsByShard(ctx, "ks", "0")
 		done <- err
 	}()
+
+	// The shard record is being read: no cell's record is, since none is
+	// needed yet.
+	select {
+	case <-global.stallEntered:
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "the shard record's Get never started")
+	}
+	assert.Never(t, func() bool {
+		return global.hasEntered(zone1) || global.hasEntered(zone2)
+	}, 500*time.Millisecond, 10*time.Millisecond, "a CellInfo Get started while the shard record was being read; entered: %v", global.entered)
+
+	// The shard record is missing: the call returns at once, still with no
+	// CellInfo read.
+	close(shardStalled)
 	select {
 	case err := <-done:
 		assert.True(t, IsErrType(err, NoNode), "GetTabletsByShard: %v", err)
 	case <-time.After(30 * time.Second):
-		require.FailNow(t, "GetTabletsByShard waited on the stalled CellInfo read")
+		require.FailNow(t, "GetTabletsByShard did not return once the shard record was found missing")
 	}
-	assert.Equal(t, 1, global.getCount(), "only the shard record was read, no CellInfo")
+	assert.False(t, global.hasEntered(zone1) || global.hasEntered(zone2), "a CellInfo Get started; entered: %v", global.entered)
+	assert.Equal(t, 1, global.getCount(), "only the shard record was read")
 }
 
 // TestShardReadWaitsForTheReadItNeeded checks the case that wait guards,
