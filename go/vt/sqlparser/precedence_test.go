@@ -216,6 +216,49 @@ func TestRandom(t *testing.T) {
 	}
 }
 
+func TestRandomAssignment(t *testing.T) {
+	// TestRandom compares strings, which does not catch a dropped parenthesis when the printed text reparses into a
+	// different tree that prints the same text, e.g. `(@v := 1) is null` printed as `@v := 1 is null`.
+	// This test wraps random subexpressions in `@v := ...` and compares the reparsed tree with the generated one.
+	// `:=` is kept out of random_expr.go because VTGate rejects it, and that generator also feeds the end-to-end tests.
+	g := NewGenerator(5)
+	endBy := time.Now().Add(1 * time.Second)
+
+	parser := NewTestParser()
+	for !time.Now().After(endBy) {
+		// Given a random expression, parsed once so that it has the shape the parser produces (e.g. for negative numbers)
+		randomExpr, err := parser.ParseExpr(String(g.Expression(ExprGeneratorConfig{})))
+		require.NoError(t, err)
+
+		// with some subexpressions assigned to a user variable
+		assignedExpr := Rewrite(randomExpr, func(cursor *Cursor) bool {
+			switch expr := cursor.Node().(type) {
+			case *Subquery:
+				// the parser records the text of select expressions, so an assignment added in there never compares equal
+				return false
+			case ValTuple:
+				// a tuple cannot be assigned to a variable
+			case Expr:
+				if g.randomBool(0.2) {
+					cursor.Replace(&AssignmentExpr{
+						Left:  NewVariableExpression("v", SingleAt),
+						Right: expr,
+					})
+				}
+			}
+			return true
+		}, nil).(Expr)
+		inputQ := String(assignedExpr)
+
+		// When it's parsed
+		parsedExpr, err := parser.ParseExpr(inputQ)
+		require.NoError(t, err, inputQ)
+
+		// Then the parsed tree should be the tree that was printed
+		require.Truef(t, Equals.Expr(assignedExpr, parsedExpr), "%s parsed as %s", inputQ, readable(parsedExpr))
+	}
+}
+
 func TestPrecedenceOfMemberOfWithAndWithoutParser(t *testing.T) {
 	// This test was used to expose the difference in precedence between the parser and the ast formatter
 	expression := "a and b member of (c)"
