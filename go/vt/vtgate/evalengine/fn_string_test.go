@@ -403,19 +403,34 @@ func TestChangeCaseWrappedEnumSet(t *testing.T) {
 	for _, tc := range []struct {
 		expression string
 		typ        sqltypes.Type
+		collation  collations.ID
 		in, out    string
+		// result is the type of the expression
+		result sqltypes.Type
+		// column is the collation of the column, binary when it is not set
+		column collations.ID
 	}{
-		{`LOWER(COALESCE(column0, column0))`, sqltypes.Enum, "ACTIVE", "active"},
-		{`UPPER(COALESCE(column0, column0))`, sqltypes.Set, "a,b", "A,B"},
+		{`LOWER(COALESCE(column0, column0))`, sqltypes.Enum, collations.CollationUtf8mb4ID, "ACTIVE", "active", sqltypes.VarChar, 0},
+		{`UPPER(COALESCE(column0, column0))`, sqltypes.Set, collations.CollationUtf8mb4ID, "a,b", "A,B", sqltypes.VarChar, 0},
+		// a connection collation without a case mapping of its own uses the unicase table
+		{`LOWER(COALESCE(column0, column0))`, sqltypes.Enum, 45, "ACTIVE", "active", sqltypes.VarChar, 0},
+		// the result is text, not binary, so the bit functions see the characters
+		{`BIT_COUNT(LOWER(COALESCE(column0, column0)))`, sqltypes.Enum, collations.CollationUtf8mb4ID, "A", "0", sqltypes.Int64, 0},
+		// a column with a collation of its own keeps it for the label
+		{`LOWER(COALESCE(column0, column0))`, sqltypes.Enum, collations.CollationUtf8mb4ID, "ACTIVE", "active", sqltypes.VarChar, 45},
 	} {
-		t.Run(tc.expression, func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s/%d/%d", tc.expression, tc.collation, tc.column), func(t *testing.T) {
 			expr, err := venv.Parser().ParseExpr(tc.expression)
 			require.NoError(t, err)
-			typ := NewTypeEx(tc.typ, collations.CollationBinaryID, false, 0, 0, nil)
+			column := tc.column
+			if column == 0 {
+				column = collations.CollationBinaryID
+			}
+			typ := NewTypeEx(tc.typ, column, false, 0, 0, nil)
 			cfg := &Config{
 				ResolveColumn:     func(*sqlparser.ColName) (int, error) { return 0, nil },
 				ResolveType:       func(sqlparser.Expr) (Type, bool) { return typ, true },
-				Collation:         collations.CollationUtf8mb4ID,
+				Collation:         tc.collation,
 				Environment:       venv,
 				NoConstantFolding: true,
 			}
@@ -434,6 +449,12 @@ func TestChangeCaseWrappedEnumSet(t *testing.T) {
 			vm, err := env.Evaluate(compiled)
 			require.NoError(t, err)
 			require.Equal(t, tc.out, string(vm.v.ToRawBytes()), "bad value from compiler")
+
+			// the static type of the compiler is the type of the value
+			static, err := env.TypeOf(compiled)
+			require.NoError(t, err)
+			require.Equal(t, tc.result, static.Type(), "bad static type from compiler")
+			require.Equal(t, tc.result, vm.v.(interface{ SQLType() sqltypes.Type }).SQLType(), "bad type from compiler")
 		})
 	}
 }
