@@ -67,6 +67,7 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 	)
 
 	f := flagNullable
+	argTypes := make([]sqltypes.Type, 0, len(b.Arguments))
 	for _, arg := range b.Arguments {
 		tt, err := arg.compile(c)
 		if err != nil {
@@ -75,9 +76,25 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 		if !tt.nullable() {
 			f = 0
 		}
+		argTypes = append(argTypes, tt.Type)
 		ta.add(tt.Type, tt.Flag, tt.Size, tt.Scale)
 		if err := ca.add(tt.Col, c.env.CollationEnv()); err != nil {
 			return ctype{}, err
+		}
+	}
+
+	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result(), Size: ta.size, Scale: ta.scale}
+
+	// Widen the selected value to the precision we report, unless the
+	// temporal types are mixed
+	var prec uint8
+	if ct.Type == sqltypes.Datetime || ct.Type == sqltypes.Timestamp || ct.Type == sqltypes.Time {
+		prec = uint8(ct.Size)
+		for _, tt := range argTypes {
+			if tt != ct.Type && tt != sqltypes.Null {
+				prec = 0
+				break
+			}
 		}
 	}
 
@@ -85,8 +102,11 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 	c.asm.adjustStack(-(args - 1))
 	c.asm.emit(func(env *ExpressionEnv) int {
 		for sp := env.vm.sp - args; sp < env.vm.sp; sp++ {
-			if env.vm.stack[sp] != nil {
-				env.vm.stack[env.vm.sp-args] = env.vm.stack[sp]
+			if arg := env.vm.stack[sp]; arg != nil {
+				if t, ok := arg.(*evalTemporal); ok && t.prec < prec {
+					arg = &evalTemporal{t: t.t, dt: t.dt, prec: prec}
+				}
+				env.vm.stack[env.vm.sp-args] = arg
 				break
 			}
 		}
@@ -94,7 +114,7 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 		return 1
 	}, "COALESCE (SP-%d) ... (SP-1)", args)
 
-	return ctype{Type: ta.result(), Flag: f, Col: ca.result(), Size: ta.size, Scale: ta.scale}, nil
+	return ct, nil
 }
 
 func (call *builtinMultiComparison) getMultiComparisonFunc(args []eval) multiComparisonFunc {

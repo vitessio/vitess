@@ -1415,6 +1415,7 @@ func TestCompiledCoalesceDatetimePrecision(t *testing.T) {
 		// The interpreter keeps the first argument's precision (.123) rather
 		// than MySQL's aggregated precision (.123000).
 		{query: "case when 1 then coalesce(dt3, dt6) end", want: `DATETIME("2020-01-02 03:04:05.123000")`, compiledOnly: true},
+		{query: "least(coalesce(dt3, dt6), dt6)", want: `DATETIME("2020-01-02 03:04:05.123000")`},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
 			expr, err := venv.Parser().ParseExpr(tc.query)
