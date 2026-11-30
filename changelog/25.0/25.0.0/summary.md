@@ -59,6 +59,7 @@
         - [`EmergencyReparentShard` can require a position on the new primary](#ers-required-position)
     - **[VTOrc](#minor-changes-vtorc)**
         - [VTOrc can require the last known primary position in an emergency reparent](#vtorc-emergency-reparent-require-primary-position)
+        - [Routine `Discovered` logs move to `DEBUG`](#vtorc-discovered-log-debug)
     - **[VTTablet](#minor-changes-vttablet)**
         - [VTTablet rejects unsupported `sql_mode` values](#vttablet-reject-unsupported-sql-modes)
         - [Consolidator Reject on Waiter Cap](#vttablet-consolidator-reject-on-cap)
@@ -716,6 +717,29 @@ If no replica received the stored set, the failover fails with `FAILED_PRECONDIT
 VTOrc can only require a position that it had observed on the primary before the primary failed. VTOrc does not keep its stored instance data across a restart, and it cannot poll a dead primary. For these reasons, VTOrc has no stored set if it restarted after the primary failed or if the primary failed before the first poll. In these cases VTOrc runs the failover without the requirement and records a warning in the recovery audit. It does not block the failover until an operator acts. More than one VTOrc per shard makes this less likely, but does not prevent it as VTOrcs do not have shared state and a restarted VTOrc can be the first one to take the shard lock and execute a recovery.
 
 See [#21109](https://github.com/vitessio/vitess/issues/21109).
+
+#### <a id="vtorc-discovered-log-debug"/>Routine `Discovered` logs move to `DEBUG`</a>
+
+VTOrc no longer logs a `Discovered` record at `INFO` on every successful tablet poll. A poll that finds nothing changed now logs `Discovered` at `DEBUG`, so these steady-state records no longer crowd out topology and replication transitions in VTOrc's logs.
+
+VTOrc still logs `Discovered` at `INFO` when:
+
+- It discovers a tablet for the first time.
+- The discovery is forced.
+- The previous or current check of the tablet is invalid.
+- The tablet's role, replication source, or replication thread state or errors change.
+- The tablet's errant GTIDs, semi-sync settings or status, or MySQL replication or TLS configuration change.
+- Its replication lag crosses `--reasonable-replication-lag` in either direction.
+
+GTID position advancement, binary log coordinates, and timestamps do not count as changes. Failed discoveries are still logged at `ERROR`.
+
+With the deprecated glog backend (`--log-structured=false`), Vitess now drops `DEBUG` log records in every binary instead of writing them at glog's `INFO` level. This affects all `DEBUG` records, including those from vttablet's schema historian.
+
+**Impact**: log searches, dashboards and alerts that rely on a `Discovered` record for every poll stop receiving most of them.
+
+**Migration**: to keep logging every poll, run VTOrc with the default structured logger and `--log-level=debug`.
+
+See [#22174](https://github.com/vitessio/vitess/pull/22174).
 
 ### <a id="minor-changes-vttablet"/>VTTablet</a>
 
