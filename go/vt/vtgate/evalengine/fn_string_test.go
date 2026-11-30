@@ -407,6 +407,8 @@ func TestChangeCaseWrappedEnumSet(t *testing.T) {
 	set := NewTypeEx(sqltypes.Set, collations.CollationBinaryID, true, 0, 0, nil)
 	text := NewTypeEx(sqltypes.VarChar, collations.CollationBinaryID, true, 0, 0, nil)
 	binary := NewTypeEx(sqltypes.VarBinary, collations.CollationBinaryID, true, 0, 0, nil)
+	// an ENUM with a collation of its own, latin1_swedish_ci (8)
+	latin1Enum := NewTypeEx(sqltypes.Enum, 8, true, 0, 0, nil)
 
 	for _, tc := range []struct {
 		expression string
@@ -439,6 +441,8 @@ func TestChangeCaseWrappedEnumSet(t *testing.T) {
 		{`LOWER(COALESCE(column0, 'X'))`, [2]Type{enum, enum}, [2]sqltypes.Value{sqltypes.NULL}, 255, `VARCHAR("x")`, sqltypes.Null, ""},
 		// and fails as any text does when that collation has no case mapping, in both paths
 		{`LOWER(COALESCE(column0, 'X'))`, [2]Type{enum, enum}, [2]sqltypes.Value{sqltypes.NULL}, 45, "", sqltypes.VarChar, "not implemented"},
+		// an ENUM with a collation of its own keeps it through the wrapper, in both paths
+		{`LOWER(COALESCE(column0, column0))`, [2]Type{latin1Enum, latin1Enum}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("ACTIVE"))}, 255, `VARCHAR("active")`, sqltypes.VarChar, ""},
 		// a binary value next to the ENUM keeps the result binary
 		{`LOWER(COALESCE(column0, column1))`, [2]Type{enum, binary}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("ACTIVE")), sqltypes.MakeTrusted(sqltypes.VarBinary, []byte("v"))}, 255, `VARBINARY("ACTIVE")`, sqltypes.VarBinary, ""},
 	} {

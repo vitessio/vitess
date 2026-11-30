@@ -676,6 +676,29 @@ func changeCaseBytes(col collations.ID, src []byte, upcase, utf8Fallback bool) (
 	}
 }
 
+// wrappedLabelCollation returns the collation of the labels of an ENUM or SET value
+// that the argument returns through another expression, which is the one of the type
+// of the argument. The interpreter has no static types, so it takes the type from
+// compiling the argument. It reports false for the binary collation of the planner,
+// and when the argument cannot be typed ahead of the row, as for a column without a
+// type.
+func (call *builtinChangeCase) wrappedLabelCollation(env *ExpressionEnv) (col collations.TypedCollation, ok bool) {
+	defer func() {
+		if recover() != nil {
+			col, ok = collations.TypedCollation{}, false
+		}
+	}()
+	if env.vc == nil {
+		return collations.TypedCollation{}, false
+	}
+	c := compiler{collation: call.collate, sqlmode: env.sqlmode, env: env.vc.Environment()}
+	typ, err := call.Arguments[0].compile(&c)
+	if err != nil || typ.Col.Collation == collations.Unknown || typ.Col.Collation == collations.CollationBinaryID {
+		return collations.TypedCollation{}, false
+	}
+	return typ.Col, true
+}
+
 func (call *builtinChangeCase) eval(env *ExpressionEnv) (eval, error) {
 	arg, err := call.arg1(env)
 	if err != nil {
@@ -701,10 +724,17 @@ func (call *builtinChangeCase) eval(env *ExpressionEnv) (eval, error) {
 		// Column.typeof does, and has none to take otherwise.
 		column, ok := call.Arguments[0].(*Column)
 		if !ok {
-			// An expression that returns the value as it is, such as COALESCE: its
-			// ENUM and SET type has the binary collation of the planner, which the
-			// expressions that aggregate it keep, so the label stays binary.
-			b = newEvalBinary(e.ToRawBytes())
+			// An expression that returns the value as it is, such as COALESCE: the label
+			// has the collation of the type of the expression, as in the compiler. With
+			// the binary collation of the planner, or when the type is not known, the
+			// label stays binary.
+			col, ok := call.wrappedLabelCollation(env)
+			if !ok {
+				b = newEvalBinary(e.ToRawBytes())
+				break
+			}
+			b = newEvalText(e.ToRawBytes(), col)
+			converted = hasUnicaseFallback(col.Collation)
 			break
 		}
 		col := typedCoercionCollation(sqltypes.VarChar, call.collate)
