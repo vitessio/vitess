@@ -2690,7 +2690,8 @@ func (asm *assembler) Fn_LUCASE(upcase bool, col *collations.TypedCollation, utf
 			str = e
 		case *evalEnum, *evalSet:
 			// An expression such as COALESCE has a text type but returns the ENUM or SET
-			// value as it is: its label is text in the collation of the expression.
+			// value as it is: its label is text in the collation of the expression,
+			// which is binary for a column the planner typed.
 			str = env.vm.arena.newEvalText(e.ToRawBytes(), label)
 			fallback = fallback || hasUnicaseFallback(label.Collation)
 			env.vm.stack[env.vm.sp-1] = str
