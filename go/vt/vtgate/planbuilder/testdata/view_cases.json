@@ -160,5 +160,15 @@
     "comment": "Drop view with mixed destinations",
     "query": "drop view `user:-80`.a, `user:80-`.b",
     "plan": "VT12001: unsupported: Tables or Views specified in the query do not belong to the same destination"
+  },
+  {
+    "comment": "Drop view mixing unqualified destination with shard destination",
+    "query": "drop view user.a, `user:-80`.b",
+    "plan": "VT12001: unsupported: Tables or Views specified in the query do not belong to the same destination"
+  },
+  {
+    "comment": "Drop view mixing shard destination with unqualified destination",
+    "query": "drop view `user:-80`.a, user.b",
+    "plan": "VT12001: unsupported: Tables or Views specified in the query do not belong to the same destination"
   }
 ]
