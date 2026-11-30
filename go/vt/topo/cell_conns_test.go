@@ -32,30 +32,38 @@ import (
 // repointConn is a fakeConn to a topo server at an address and root. As
 // the global connection, it serves the cells' current CellInfo records:
 // one by one with Get and ListDir, and all at once with List if list is
-// set, or not at all if listErr is set. A Get of a path in stall waits
-// until its channel is closed, or the caller's context ends.
+// set, or not at all if listErr is set; and the files in files. A Get of
+// a path in stall waits until its channel is closed, or until the caller's
+// context ends, unless stallIgnoresCtx is set, as zk2topo's Get ignores it.
 type repointConn struct {
 	fakeConn
 	addr, root string
 	closed     atomic.Bool
 
-	mu        sync.Mutex
-	cellInfos map[string]*topodatapb.CellInfo
-	gets      int
-	list      []KVInfo
-	listErr   error
-	stall     map[string]chan struct{}
+	mu              sync.Mutex
+	cellInfos       map[string]*topodatapb.CellInfo
+	files           map[string][]byte
+	gets            int
+	list            []KVInfo
+	listErr         error
+	stall           map[string]chan struct{}
+	stallIgnoresCtx bool
 }
 
 func (c *repointConn) Get(ctx context.Context, filePath string) ([]byte, Version, error) {
 	c.mu.Lock()
 	stalled := c.stall[filePath]
+	ignoresCtx := c.stallIgnoresCtx
 	c.mu.Unlock()
 	if stalled != nil {
-		select {
-		case <-stalled:
-		case <-ctx.Done():
-			return nil, nil, ctx.Err()
+		if ignoresCtx {
+			<-stalled
+		} else {
+			select {
+			case <-stalled:
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
 		}
 	}
 	c.mu.Lock()
@@ -66,6 +74,9 @@ func (c *repointConn) Get(ctx context.Context, filePath string) ([]byte, Version
 			contents, err := ci.MarshalVT()
 			return contents, nil, err
 		}
+	}
+	if contents, ok := c.files[filePath]; ok {
+		return contents, nil, nil
 	}
 	return nil, nil, NewError(NoNode, filePath)
 }
@@ -364,4 +375,54 @@ func TestShardReadReturnsAtOnceWhenShardIsMissing(t *testing.T) {
 		require.FailNow(t, "GetTabletsByShard waited on the stalled CellInfo read")
 	}
 	assert.Equal(t, 1, global.getCount(), "only the shard record was read, no CellInfo")
+}
+
+// TestShardReadWaitsForTheReadItNeeded checks the case that wait guards: a
+// CellInfo read that the call needed and that is still in flight when the
+// call returns at its deadline. On ZooKeeper that read ignores the
+// canceled context, so the call waits for it rather than let it outlive
+// the call and use the global connection after the caller closes the
+// Server. Here one cell's Get stalls past the call's deadline, ignoring
+// ctx; GetTabletsByShard returns with PartialResult only once that Get has
+// been served.
+func TestShardReadWaitsForTheReadItNeeded(t *testing.T) {
+	shardRecord, err := (&topodatapb.Shard{}).MarshalVT()
+	require.NoError(t, err)
+	stalled := make(chan struct{})
+	global := &repointConn{
+		cellInfos: map[string]*topodatapb.CellInfo{
+			"zone1": {ServerAddress: "a:2379", Root: "/a"},
+			"zone2": {ServerAddress: "b:2379", Root: "/b"},
+		},
+		files:           map[string][]byte{shardFilePath("ks", "0"): shardRecord},
+		listErr:         NewError(NoImplementation, "List not supported"),
+		stall:           map[string]chan struct{}{pathForCellInfo("zone2"): stalled},
+		stallIgnoresCtx: true,
+	}
+	ts, err := NewWithFactory(&repointFactory{global: global}, "global:2379", "/global")
+	require.NoError(t, err)
+	t.Cleanup(ts.Close)
+
+	// The call's deadline passes while zone2's Get is stalled; the Get is
+	// served well after it.
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	served := make(chan time.Time, 1)
+	go func() {
+		time.Sleep(time.Second)
+		close(stalled)
+		served <- time.Now()
+	}()
+	_, err = ts.GetTabletsByShard(ctx, "ks", "0")
+	returned := time.Now()
+	require.True(t, IsErrType(err, PartialResult), "GetTabletsByShard: %v", err)
+	// The shard record, zone1's CellInfo and zone2's CellInfo: the call did
+	// not return before zone2's Get was served.
+	assert.Equal(t, 3, global.getCount(), "Gets served by the time the call returned")
+	select {
+	case at := <-served:
+		assert.False(t, returned.Before(at), "returned %v before the stalled Get was served at %v", returned, at)
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "the stalled Get was never released")
+	}
 }
