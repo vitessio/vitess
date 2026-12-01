@@ -249,7 +249,7 @@ func wsColFor(checkCols []CheckCol, col int) int {
 // store converts the term's values that aren't integers to the type of the CTE's integer columns,
 // as MySQL stores them, so 1.5 becomes 2, and one that MySQL rejects is an error. An integer is
 // kept as it is, also out of the column's range, a DECIMAL column's scale isn't applied, and a
-// value that isn't a number or text, such as a BIT or an ENUM, is unsupported.
+// value that isn't a number or text, such as a BIT or an ENUM, or under a YEAR column, is unsupported.
 func (r *RecurseCTE) store(rows []sqltypes.Row) error {
 	for _, checkCol := range r.TermCheckCols {
 		// sqltypes.Unknown has all the flag bits set, so it also looks integral

@@ -87,6 +87,8 @@ func TestCastToIntegral(t *testing.T) {
 		{name: "enum", value: sqltypes.MakeTrusted(sqltypes.Enum, []byte("b")), typ: sqltypes.Int64, code: vtrpcpb.Code_UNIMPLEMENTED},
 		{name: "set", value: sqltypes.MakeTrusted(sqltypes.Set, []byte("a,c")), typ: sqltypes.Int64, code: vtrpcpb.Code_UNIMPLEMENTED},
 		{name: "datetime", value: sqltypes.NewDatetime("2026-11-14 12:34:56"), typ: sqltypes.Int64, code: vtrpcpb.Code_UNIMPLEMENTED},
+		// MySQL stores '0' as 2000 under a YEAR, not 0
+		{name: "year", value: sqltypes.NewVarChar("0"), typ: sqltypes.Year, code: vtrpcpb.Code_UNIMPLEMENTED},
 	}
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
