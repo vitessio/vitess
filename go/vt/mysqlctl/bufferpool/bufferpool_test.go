@@ -101,10 +101,12 @@ func TestTranslate(t *testing.T) {
 	assert.Equal(t, uint64(1), n)
 	assert.Equal(t, "0,1\n", out.String())
 
+	// At a clean io.EOF, a last line without a newline counts.
 	out.Reset()
-	_, err = Translate(iotest.OneByteReader(strings.NewReader("5,2\n5,3")), &out,
+	n, err = Translate(iotest.OneByteReader(strings.NewReader("5,2\n5,3")), &out,
 		primary, replica, 100)
 	require.NoError(t, err)
+	assert.Equal(t, uint64(2), n)
 	assert.Equal(t, "50,2\n50,3\n", out.String())
 
 	for _, bad := range []string{"5\n", "5,x\n", "4294967296,1\n", "5,1,2\n", "\n"} {
@@ -122,6 +124,22 @@ func TestTranslate(t *testing.T) {
 	require.ErrorContains(t, err, "boom")
 	assert.NotEqual(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
 
+	// A read error cuts "5,12" short to "5,1", which is not a page, even when
+	// it would be the last page needed.
+	for _, maxPages := range []uint64{100, 1} {
+		cut := io.MultiReader(strings.NewReader("5,1"), iotest.ErrReader(boom))
+		n, err = Translate(cut, io.Discard, primary, replica, maxPages)
+		require.ErrorContains(t, err, "boom", "maxPages %d", maxPages)
+		assert.Zero(t, n, "maxPages %d", maxPages)
+	}
+
+	// A read error fails the call even when the read that fails also returns
+	// the last page needed.
+	n, err = Translate(&dataErrReader{data: "5,2\n", err: boom}, io.Discard,
+		primary, replica, 1)
+	require.ErrorContains(t, err, "boom")
+	assert.Equal(t, uint64(1), n)
+
 	// A small output fails at the final flush, a large one inside the loop.
 	for _, lines := range []int{1, 5000} {
 		_, err = Translate(strings.NewReader(strings.Repeat("0,1\n", lines)), failWriter{boom},
@@ -132,6 +150,18 @@ func TestTranslate(t *testing.T) {
 }
 
 type failWriter struct{ err error }
+
+// dataErrReader returns the rest of data, and err, from each Read.
+type dataErrReader struct {
+	data string
+	err  error
+}
+
+func (r *dataErrReader) Read(p []byte) (int, error) {
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, r.err
+}
 
 func (w failWriter) Write([]byte) (int, error) { return 0, w.err }
 

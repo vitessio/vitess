@@ -21,6 +21,7 @@ package bufferpool
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 	"path/filepath"
@@ -135,7 +136,9 @@ func ByName(ids map[uint32]string) map[string]uint32 {
 // tablespace is temporary or an undo tablespace, or when the replica has no
 // tablespace of that name. It stops without error after maxPages lines are
 // written, and fails with INVALID_ARGUMENT after MaxLines lines are read or on
-// a malformed line. It returns the number of lines written.
+// a malformed line. A read error fails it, even after maxPages lines, and the
+// line that the error cut short is not written; at io.EOF, a last line without
+// a newline is. It returns the number of lines written.
 func Translate(
 	r io.Reader,
 	w io.Writer,
@@ -143,7 +146,9 @@ func Translate(
 	replica map[string]uint32,
 	maxPages uint64,
 ) (uint64, error) {
-	scanner := bufio.NewScanner(r)
+	input := &readErrRecorder{r: r}
+	scanner := bufio.NewScanner(input)
+	scanner.Split(input.splitLines)
 	out := bufio.NewWriter(w)
 	var read, written uint64
 	var buf []byte
@@ -172,8 +177,7 @@ func Translate(
 		}
 		written++
 	}
-	if written < maxPages && scanner.Err() != nil {
-		err := scanner.Err()
+	if err := scanner.Err(); err != nil {
 		if errors.Is(err, bufio.ErrTooLong) {
 			return written, vterrors.Errorf(
 				vtrpcpb.Code_INVALID_ARGUMENT, "page list line %d: %v", read+1, err)
@@ -184,6 +188,36 @@ func Translate(
 		return written, vterrors.Wrapf(err, "writing page list")
 	}
 	return written, nil
+}
+
+// readErrRecorder reads from r and keeps the first error other than io.EOF, so
+// that its split function can tell a line that a read error cut short from a
+// last line without a newline.
+type readErrRecorder struct {
+	r   io.Reader
+	err error
+}
+
+func (rec *readErrRecorder) Read(p []byte) (int, error) {
+	n, err := rec.r.Read(p)
+	if err == nil || errors.Is(err, io.EOF) {
+		return n, err
+	}
+	if rec.err == nil {
+		rec.err = err
+	}
+	return n, err
+}
+
+// splitLines is bufio.ScanLines, except that it fails with the read error
+// instead of returning the unterminated rest of the input as a last line.
+func (rec *readErrRecorder) splitLines(data []byte, atEOF bool) (int, []byte, error) {
+	if atEOF && rec.err != nil {
+		if bytes.IndexByte(data, '\n') < 0 {
+			return 0, nil, rec.err
+		}
+	}
+	return bufio.ScanLines(data, atEOF)
 }
 
 // translateID maps a primary tablespace ID to the replica's, reporting false
