@@ -1839,6 +1839,18 @@ func TestDormant(t *testing.T) {
 	})
 }
 
+// probesCount reads the inventory's probe count on the Operate goroutine, so the read does not race with
+// updateClusterProbes.
+func probesCount(ctx context.Context, throttler *Throttler) int {
+	result := make(chan int, 1)
+	select {
+	case throttler.serialFuncChan <- func() { result <- len(throttler.inventory.ClustersProbes) }:
+		return <-result
+	case <-ctx.Done():
+		return -1
+	}
+}
+
 // The inventory refresh follows dormancy: a dormant throttler refreshes at dormantInventoryRefreshInterval, and the
 // first check after the quiet period forces a refresh at once and restores inventoryRefreshInterval.
 func TestInventoryRefreshFollowsDormancy(t *testing.T) {
@@ -1854,13 +1866,17 @@ func TestInventoryRefreshFollowsDormancy(t *testing.T) {
 		// runThrottler hands over after a few seconds without checks: the throttler is dormant by now.
 		require.Eventually(t, throttler.isDormant, throttler.dormantPeriod+3*recentCheckRateLimiterInterval, 50*time.Millisecond)
 
-		// Dormant: paced by dormantInventoryRefreshInterval (400ms), so 2 or 3 refreshes in 1.2s, where the active
-		// 10ms pace would give over a hundred.
+		// Dormant: paced by dormantInventoryRefreshInterval (400ms). Sync with the next refresh, then time two more:
+		// they are at least 800ms apart, where the active 10ms pace would land them within tens of milliseconds.
 		before := throttler.inventoryRefreshes.Load()
-		time.Sleep(1200 * time.Millisecond)
-		dormantRefreshes := throttler.inventoryRefreshes.Load() - before
-		assert.GreaterOrEqual(t, dormantRefreshes, int64(2), "a dormant throttler still refreshes at the dormant pace")
-		assert.LessOrEqual(t, dormantRefreshes, int64(4), "a dormant throttler must not refresh at the active pace")
+		require.Eventually(t, func() bool { return throttler.inventoryRefreshes.Load() > before }, 2*time.Second, 5*time.Millisecond,
+			"a dormant throttler still refreshes at the dormant pace")
+		synced := throttler.inventoryRefreshes.Load()
+		started := time.Now()
+		require.Eventually(t, func() bool { return throttler.inventoryRefreshes.Load() >= synced+2 }, 3*time.Second, 5*time.Millisecond,
+			"a dormant throttler still refreshes at the dormant pace")
+		// The refresh lands a few goroutine hops after the tick that paces it, so allow a small skew below 800ms.
+		assert.GreaterOrEqual(t, time.Since(started), 750*time.Millisecond, "a dormant throttler must not refresh at the active pace")
 
 		// A check ends dormancy: the transition forces a refresh and the active pace resumes.
 		before = throttler.inventoryRefreshes.Load()
@@ -1872,8 +1888,9 @@ func TestInventoryRefreshFollowsDormancy(t *testing.T) {
 	})
 }
 
-// Waking from dormancy forces an inventory refresh on its own: with the regular refresh a minute away, only the
-// dormant-to-active transition can produce the refresh observed right after the first check.
+// Waking from dormancy forces exactly one inventory refresh: with both refresh intervals a minute away, only the
+// dormant-to-active transition can produce the refresh observed right after the first check, and the active ticks
+// that follow must not refresh again.
 func TestInventoryRefreshForcedOnWake(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -1888,12 +1905,62 @@ func TestInventoryRefreshForcedOnWake(t *testing.T) {
 		// Startup and leadership refreshes are long done; the next regular tick is at least a minute away.
 		require.Eventually(t, throttler.isDormant, throttler.dormantPeriod+3*recentCheckRateLimiterInterval, 50*time.Millisecond)
 		before := throttler.inventoryRefreshes.Load()
-		time.Sleep(300 * time.Millisecond)
-		require.Equal(t, before, throttler.inventoryRefreshes.Load(), "no refresh expected while dormant with a one-minute pace")
+		assert.Never(t, func() bool { return throttler.inventoryRefreshes.Load() != before }, 300*time.Millisecond, 10*time.Millisecond,
+			"no refresh expected while dormant with a one-minute pace")
 
 		throttler.Check(ctx, throttlerapp.OnlineDDLName.String(), nil, &CheckFlags{Scope: base.SelfScope})
 		require.Eventually(t, func() bool { return throttler.inventoryRefreshes.Load() > before }, time.Second, 10*time.Millisecond,
 			"the first check after dormancy must force an inventory refresh")
+		// The throttler is active for dormantPeriod after the check. Active ticks every 10ms must not refresh again:
+		// the forced refresh belongs to the transition, not to every active tick.
+		forced := throttler.inventoryRefreshes.Load()
+		assert.Never(t, func() bool { return throttler.inventoryRefreshes.Load() != forced }, 300*time.Millisecond, 10*time.Millisecond,
+			"an active throttler must refresh at inventoryRefreshInterval, not at every active tick")
+		assert.False(t, throttler.isDormant())
+		cancel()
+	})
+}
+
+// A leadership transition forces an inventory refresh whatever the pace: with both refresh intervals a minute
+// away and the throttler dormant, a promotion reads the shard's tablets from the topo at once, and a demotion
+// drops the shard probes at once.
+func TestInventoryRefreshOnLeadershipTransition(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	throttler := newTestThrottler()
+	throttler.dormantPeriod = time.Second
+	throttler.recentCheckDormantDiff = int64(throttler.dormantPeriod / recentCheckRateLimiterInterval)
+	throttler.inventoryRefreshInterval = time.Minute
+	throttler.dormantInventoryRefreshInterval = time.Minute
+	var tabletType atomic.Int32
+	tabletType.Store(int32(topodatapb.TabletType_REPLICA))
+	throttler.tabletTypeFunc = func() topodatapb.TabletType { return topodatapb.TabletType(tabletType.Load()) }
+
+	runThrottler(t, ctx, throttler, 20*time.Second, func(t *testing.T, ctx context.Context) {
+		require.Eventually(t, throttler.isDormant, throttler.dormantPeriod+3*recentCheckRateLimiterInterval, 50*time.Millisecond)
+		// A replica's startup refresh writes the self probe only and reads nothing from the topo.
+		require.False(t, throttler.isLeader.Load())
+		assert.Equal(t, 1, probesCount(ctx, throttler), "a replica probes itself only")
+		assert.Zero(t, throttler.inventoryRefreshes.Load(), "a replica's inventory refresh reads no topo")
+
+		// Promotion: the transition into leadership refreshes at once, although the dormant pace is a minute.
+		tabletType.Store(int32(topodatapb.TabletType_PRIMARY))
+		require.Eventually(t, func() bool { return throttler.inventoryRefreshes.Load() == 1 }, time.Second, 10*time.Millisecond,
+			"promotion must force an inventory refresh")
+		require.Eventually(t, func() bool { return probesCount(ctx, throttler) == 3 }, time.Second, 10*time.Millisecond,
+			"the new leader must probe the shard's tablets (see FakeTopoServer.FindAllTabletAliasesInShard)")
+		// Still dormant: the forced refresh is the only one.
+		assert.Never(t, func() bool { return throttler.inventoryRefreshes.Load() != 1 }, 300*time.Millisecond, 10*time.Millisecond,
+			"a dormant leader must not refresh beyond the forced refresh")
+		assert.True(t, throttler.isDormant())
+
+		// Demotion: the transition out of leadership drops the shard probes at once, and reads no topo.
+		tabletType.Store(int32(topodatapb.TabletType_REPLICA))
+		require.Eventually(t, func() bool { return probesCount(ctx, throttler) == 1 }, time.Second, 10*time.Millisecond,
+			"demotion must drop the shard probes at once")
+		assert.False(t, throttler.isLeader.Load())
+		assert.Equal(t, int64(1), throttler.inventoryRefreshes.Load(), "a demoted tablet's refresh reads no topo")
 		cancel()
 	})
 }

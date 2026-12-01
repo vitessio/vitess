@@ -185,7 +185,7 @@ type Throttler struct {
 	throttledAppsSnapshotInterval   time.Duration
 	dormantPeriod                   time.Duration
 
-	// inventoryRefreshes counts refreshInventory runs; tests use it to observe the refresh pacing.
+	// inventoryRefreshes counts the inventory refreshes that read the topo (leader only); tests use it to observe the pacing.
 	inventoryRefreshes atomic.Int64
 
 	configSettings   *config.ConfigurationSettings
@@ -1277,8 +1277,6 @@ func (throttler *Throttler) collectShardMetrics(ctx context.Context, tmClient tm
 
 // refreshInventory will re-structure the inventory based on reading config settings
 func (throttler *Throttler) refreshInventory(ctx context.Context) error {
-	throttler.inventoryRefreshes.Add(1)
-	throttler.counter(statsThrottlerInventoryRefreshes, "InventoryRefreshes", "tablet inventory refreshes (topo reads)").Add(1)
 	// distribute the query/threshold from the throttler down to the cluster settings and from there to the probes
 	addProbe := func(alias string, tablet *topodatapb.Tablet, scope base.Scope, mysqlSettings *config.MySQLConfigurationSettings, probes base.Probes) bool {
 		for _, ignore := range mysqlSettings.IgnoreHosts {
@@ -1338,6 +1336,9 @@ func (throttler *Throttler) refreshInventory(ctx context.Context) error {
 			return attemptWriteProbes(clusterProbes)
 			// not the leader (primary tablet)? Then no more work for us.
 		}
+		// Only the leader reads the topo below; a replica's refresh is just the self probe, so it is not counted.
+		throttler.inventoryRefreshes.Add(1)
+		throttler.counter(statsThrottlerInventoryRefreshes, "InventoryRefreshes", "tablet inventory refreshes (topo reads)").Add(1)
 		// The primary tablet is also in charge of collecting the shard's metrics
 		ctx, cancel := context.WithTimeout(ctx, inventoryRefreshInterval)
 		defer cancel()
