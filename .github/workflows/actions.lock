@@ -5,8 +5,6 @@ version: 'v0.0.3'
 workflows:
     '.github/workflows/assign_milestone.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-    '.github/workflows/auto_approve_pr.yml':
-        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
     '.github/workflows/check_label.yml': []
     '.github/workflows/check_make_vtadmin_authz_testgen.yml':
         - 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
