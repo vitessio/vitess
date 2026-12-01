@@ -24,9 +24,13 @@ jobs:
   tag:
     name: Tag Go module dev version
     permissions:
-      # Creates the tag.
-      contents: write
+      contents: read
     runs-on: ubuntu-24.04
+    # The tag ruleset only lets the GitHub App create v0.*-dev tags, and only
+    # main and the release branches can read its key from this environment.
+    environment:
+      name: github-app
+      deployment: false
     timeout-minutes: 10
     # Only vitessio/vitess publishes the vitess.io/vitess module.
     if: github.repository == 'vitessio/vitess'
@@ -44,9 +48,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: 'false'
 
-      - name: Tag the commit that started this version
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Find the commit that started this version
+        id: find
         run: |
           set -euo pipefail
           version=$(sed -n 's/^const versionName = "\(.*\)"$/\1/p' go/vt/servenv/version.go)
@@ -64,5 +67,27 @@ jobs:
             echo "Could not find the commit that set versionName to ${version}"
             exit 1
           fi
-          gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${tag}" -f sha="${sha}" --silent
-          echo "Tagged ${sha} as ${tag}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+      # Only when a tag is missing, so most runs never mint a token.
+      - name: Generate GitHub App token
+        if: steps.find.outputs.tag != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        id: app-token
+        with:
+          app-id: ${{ vars.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          # Creates the tag.
+          permission-contents: write
+
+      - name: Tag the commit that started this version
+        if: steps.find.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          TAG: ${{ steps.find.outputs.tag }}
+          SHA: ${{ steps.find.outputs.sha }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${TAG}" -f sha="${SHA}" --silent
+          echo "Tagged ${SHA} as ${TAG}"
