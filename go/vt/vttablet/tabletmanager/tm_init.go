@@ -253,6 +253,9 @@ type TabletManager struct {
 	_lockTablesTimer      *time.Timer
 	// _isBackupRunning tells us whether there is a backup that is currently running
 	_isBackupRunning bool
+	// _bufferPoolLoad is the latest buffer pool warm-up or self-restart job, or
+	// nil if none has started since vttablet started.
+	_bufferPoolLoad *bufferPoolLoad
 
 	// mysqlVersion caches the MySQL server version string. It has its own lock
 	// (not tm.mutex) so reads never contend with unrelated TabletManager
