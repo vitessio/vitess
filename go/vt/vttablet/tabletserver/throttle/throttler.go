@@ -89,7 +89,9 @@ const (
 	inventoryRefreshInterval = 10 * time.Second       // Refreshing tablet inventory
 	// dormantInventoryRefreshInterval paces the inventory refresh while the throttler is dormant (no recent checks).
 	// Nobody reads the aggregates then, so the topo reads that feed them slow down with the probes; the first
-	// check after a quiet period forces a refresh (see Operate).
+	// check after a quiet period forces a refresh (see Operate). Only checks that request heartbeats end
+	// dormancy, so a check that skips them (CheckThrottler without --request-heartbeats, /throttler/check?s=true,
+	// the "vitess" app) may read a shard inventory up to this old on a dormant primary.
 	dormantInventoryRefreshInterval = time.Minute
 	metricsAggregateInterval        = 125 * time.Millisecond
 	throttledAppsSnapshotInterval   = 5 * time.Second
