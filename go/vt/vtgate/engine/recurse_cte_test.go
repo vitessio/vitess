@@ -17,6 +17,7 @@ limitations under the License.
 package engine
 
 import (
+	"cmp"
 	"fmt"
 	"strconv"
 	"strings"
@@ -302,14 +303,14 @@ func TestRecurseCTEDistinctWeightStrings(t *testing.T) {
 // that MySQL rejects.
 func TestRecurseCTEDistinctStoredValues(t *testing.T) {
 	testcases := []struct {
-		name   string
-		typ    evalengine.Type
-		fields []*querypb.Field
-		seed   []string
-		term   []string
-		text   bool
-		expect []string
-		err    string
+		name     string
+		typ      evalengine.Type
+		fields   []*querypb.Field
+		seed     []string
+		term     []string
+		termType string
+		expect   []string
+		err      string
 	}{{
 		// the planner couldn't type the column
 		name:   "unknown type",
@@ -317,9 +318,9 @@ func TestRecurseCTEDistinctStoredValues(t *testing.T) {
 		fields: sqltypes.MakeTestFields("n|ws", "varchar|varbinary"),
 		seed:   []string{"alice|A", "bob|B", "alice|A"},
 		// the term's text must not be converted to a number
-		term:   []string{"carol|C"},
-		text:   true,
-		expect: []string{"alice", "bob", "carol"},
+		term:     []string{"carol|C"},
+		termType: "varchar",
+		expect:   []string{"alice", "bob", "carol"},
 	}, {
 		name:   "bit",
 		typ:    evalengine.NewType(sqltypes.Bit, collations.CollationBinaryID),
@@ -342,13 +343,13 @@ func TestRecurseCTEDistinctStoredValues(t *testing.T) {
 		expect: []string{"1", "2"},
 	}, {
 		// the same for text, unlike CAST('1.5' AS SIGNED)
-		name:   "non-integer text under an integer column",
-		typ:    evalengine.NewType(sqltypes.Int64, collations.CollationBinaryID),
-		fields: sqltypes.MakeTestFields("n|ws", "int64|varbinary"),
-		seed:   []string{"1|"},
-		term:   []string{"1.5|"},
-		text:   true,
-		expect: []string{"1", "2"},
+		name:     "non-integer text under an integer column",
+		typ:      evalengine.NewType(sqltypes.Int64, collations.CollationBinaryID),
+		fields:   sqltypes.MakeTestFields("n|ws", "int64|varbinary"),
+		seed:     []string{"1|"},
+		term:     []string{"1.5|"},
+		termType: "varchar",
+		expect:   []string{"1", "2"},
 	}, {
 		// MySQL rounds a double half to even, so 0.5 is stored as 0 and isn't a duplicate of 1
 		name:   "double rounds half to even",
@@ -359,13 +360,13 @@ func TestRecurseCTEDistinctStoredValues(t *testing.T) {
 		expect: []string{"1", "0"},
 	}, {
 		// MySQL fails this with error 1366, it doesn't store 0
-		name:   "text that isn't a number under an integer column",
-		typ:    evalengine.NewType(sqltypes.Int64, collations.CollationBinaryID),
-		fields: sqltypes.MakeTestFields("n|ws", "int64|varbinary"),
-		seed:   []string{"1|"},
-		term:   []string{"abc|"},
-		text:   true,
-		err:    "Incorrect integer value: 'abc'",
+		name:     "text that isn't a number under an integer column",
+		typ:      evalengine.NewType(sqltypes.Int64, collations.CollationBinaryID),
+		fields:   sqltypes.MakeTestFields("n|ws", "int64|varbinary"),
+		seed:     []string{"1|"},
+		term:     []string{"abc|"},
+		termType: "varchar",
+		err:      "Incorrect integer value: 'abc'",
 	}, {
 		// MySQL fails this with error 1264
 		name:   "value out of range under an integer column",
@@ -382,6 +383,24 @@ func TestRecurseCTEDistinctStoredValues(t *testing.T) {
 		term:   []string{"-2.5|"},
 		err:    "BIGINT UNSIGNED value is out of range in '-2.5'",
 	}, {
+		// MySQL stores b'11' and b'101' as 3 and 5, which the term must not turn into one row
+		name:     "bit under an integer column",
+		typ:      evalengine.NewType(sqltypes.Int64, collations.CollationBinaryID),
+		fields:   sqltypes.MakeTestFields("n|ws", "int64|varbinary"),
+		seed:     []string{"1|"},
+		term:     []string{"\x03|", "\x05|"},
+		termType: "bit",
+		err:      "VT12001: unsupported: converting BIT to BIGINT",
+	}, {
+		// MySQL stores an ENUM by its index, which the value doesn't carry
+		name:     "enum under an integer column",
+		typ:      evalengine.NewType(sqltypes.Int64, collations.CollationBinaryID),
+		fields:   sqltypes.MakeTestFields("n|ws", "int64|varbinary"),
+		seed:     []string{"1|"},
+		term:     []string{"b|", "c|"},
+		termType: "enum",
+		err:      "VT12001: unsupported: converting ENUM to BIGINT",
+	}, {
 		// decimals above 2^53 aren't the same value, as they would be as floats
 		name:   "unknown type with large decimals",
 		typ:    evalengine.NewUnknownType(),
@@ -392,14 +411,14 @@ func TestRecurseCTEDistinctStoredValues(t *testing.T) {
 	// without a type, every value that isn't a number is compared by its weight string
 	for _, typ := range []string{"enum", "set", "json", "bit", "geometry", "vector", "date"} {
 		testcases = append(testcases, struct {
-			name   string
-			typ    evalengine.Type
-			fields []*querypb.Field
-			seed   []string
-			term   []string
-			text   bool
-			expect []string
-			err    string
+			name     string
+			typ      evalengine.Type
+			fields   []*querypb.Field
+			seed     []string
+			term     []string
+			termType string
+			expect   []string
+			err      string
 		}{
 			name:   "unknown type with " + typ + " values",
 			typ:    evalengine.NewUnknownType(),
@@ -411,10 +430,8 @@ func TestRecurseCTEDistinctStoredValues(t *testing.T) {
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
 			seed := &fakePrimitive{results: []*sqltypes.Result{sqltypes.MakeTestResult(tc.fields, tc.seed...)}, noLog: true}
-			termFields := sqltypes.MakeTestFields("n|ws", "float64|varbinary")
-			if tc.text {
-				termFields = sqltypes.MakeTestFields("n|ws", "varchar|varbinary")
-			}
+			termType := cmp.Or(tc.termType, "float64")
+			termFields := sqltypes.MakeTestFields("n|ws", termType+"|varbinary")
 			term := &fakePrimitive{
 				results: []*sqltypes.Result{sqltypes.MakeTestResult(termFields, tc.term...), {}, {}, {}},
 				noLog:   true,

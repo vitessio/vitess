@@ -64,7 +64,6 @@ func (r *RecurseCTE) TryExecute(ctx context.Context, vcursor VCursor, bindVars m
 	}
 
 	seed, term := r.newProbeTables(vcursor)
-	sqlmode := evalengine.ParseSQLMode(vcursor.SQLMode())
 	res.Rows, err = seed.filter(res.Rows)
 	if err != nil {
 		return nil, err
@@ -98,7 +97,7 @@ func (r *RecurseCTE) TryExecute(ctx context.Context, vcursor VCursor, bindVars m
 				return nil, err
 			}
 			r.copyWeightStrings(rresult.Rows, row, parentsFromSeed)
-			if err := r.store(rresult.Rows, sqlmode); err != nil {
+			if err := r.store(rresult.Rows); err != nil {
 				return nil, err
 			}
 			newRows, err := term.filter(rresult.Rows)
@@ -127,7 +126,6 @@ func (r *RecurseCTE) TryStreamExecute(ctx context.Context, vcursor VCursor, bind
 	var mu sync.Mutex
 	var recurseRows []sqltypes.Row
 	seed, term := r.newProbeTables(vcursor)
-	sqlmode := evalengine.ParseSQLMode(vcursor.SQLMode())
 	// the row that the Term is running for
 	var parent sqltypes.Row
 	var parentIsSeed bool
@@ -137,7 +135,7 @@ func (r *RecurseCTE) TryStreamExecute(ctx context.Context, vcursor VCursor, bind
 			defer mu.Unlock()
 			if isTerm {
 				r.copyWeightStrings(result.Rows, parent, parentIsSeed)
-				if err := r.store(result.Rows, sqlmode); err != nil {
+				if err := r.store(result.Rows); err != nil {
 					return err
 				}
 			}
@@ -251,16 +249,17 @@ func wsColFor(checkCols []CheckCol, col int) int {
 // store converts the term's values that aren't integers to the type of the CTE's integer columns,
 // as MySQL stores them, so 1.5 becomes 2, and one that MySQL rejects is an error. An integer is
 // kept as it is, also out of the column's range, a DECIMAL column's scale isn't applied, and a
-// value that isn't a number, such as a BIT or a DATE, can convert differently from MySQL.
-func (r *RecurseCTE) store(rows []sqltypes.Row, sqlmode evalengine.SQLMode) error {
+// value that isn't a number or text, such as a BIT or an ENUM, is unsupported.
+func (r *RecurseCTE) store(rows []sqltypes.Row) error {
 	for _, checkCol := range r.TermCheckCols {
 		// sqltypes.Unknown has all the flag bits set, so it also looks integral
-		if typ := checkCol.Type.Type(); typ == sqltypes.Unknown || !sqltypes.IsIntegral(typ) {
+		typ := checkCol.Type.Type()
+		if typ == sqltypes.Unknown || !sqltypes.IsIntegral(typ) {
 			continue
 		}
 		for _, row := range rows {
 			if v := row[checkCol.Col]; !v.IsNull() && !v.IsIntegral() {
-				stored, err := evalengine.CastTo(v, checkCol.Type, sqlmode)
+				stored, err := evalengine.CastToIntegral(v, typ)
 				if err != nil {
 					return err
 				}

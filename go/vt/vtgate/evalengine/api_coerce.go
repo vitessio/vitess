@@ -17,6 +17,7 @@ limitations under the License.
 package evalengine
 
 import (
+	"fmt"
 	"math"
 	"math/bits"
 	"strconv"
@@ -36,19 +37,11 @@ func CoerceTo(value sqltypes.Value, typ Type, sqlmode SQLMode) (sqltypes.Value, 
 	return evalToSQLValueWithType(cast, typ), nil
 }
 
-// CastTo converts value to typ the way MySQL does when it stores the value in a
-// column of that type, so a non-integer value is rounded for an integer type.
-// A value that MySQL rejects in strict mode, which vttablet enforces by default, is an error.
-func CastTo(value sqltypes.Value, typ Type, sqlmode SQLMode) (sqltypes.Value, error) {
-	numeric := value.IsIntegral() || value.IsDecimal() || value.IsFloat() || value.IsText() || value.IsBinary()
-	if !sqltypes.IsIntegral(typ.typ) || !numeric {
-		cast, err := valueToEvalCast(value, typ.typ, typ.collation, typ.values, sqlmode)
-		if err != nil {
-			return sqltypes.Value{}, err
-		}
-		return evalToSQLValueWithType(cast, typ), nil
-	}
-
+// CastToIntegral converts a number, or text that holds one, to the integral type typ the way MySQL
+// does when it stores the value in a column of that type, so 1.5 becomes 2. A value that MySQL
+// rejects in strict mode, which vttablet enforces by default, is an error. Any other value, such as
+// a BIT, an ENUM or a DATE, is unsupported, as MySQL converts it by rules of its own.
+func CastToIntegral(value sqltypes.Value, typ sqltypes.Type) (sqltypes.Value, error) {
 	// A decimal keeps integers exact, where a float64 would round them above 2^53.
 	var dec decimal.Decimal
 	var err error
@@ -59,31 +52,34 @@ func CastTo(value sqltypes.Value, typ Type, sqlmode SQLMode) (sqltypes.Value, er
 		var f float64
 		f, err = value.ToFloat64()
 		if math.IsNaN(f) || math.IsInf(f, 0) {
-			return sqltypes.Value{}, outOfRangeError(value, typ.typ)
+			return sqltypes.Value{}, outOfRangeError(value, typ)
 		}
 		// MySQL rounds a double half to even, and a decimal or a string half away from zero
 		dec = decimal.NewFromFloat(math.RoundToEven(f))
 	case value.IsText(), value.IsBinary():
 		dec, err = decimal.NewFromString(value.RawStr())
+	default:
+		name, _ := integralName(typ)
+		return sqltypes.Value{}, vterrors.VT12001(fmt.Sprintf("converting %s to %s", value.Type(), name))
 	}
 	if err != nil {
 		return sqltypes.Value{}, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "Incorrect integer value: '%s'", sanitizeErrorValue(value.Raw()))
 	}
 
 	dec = dec.Round(0)
-	_, size := integralName(typ.typ)
-	if sqltypes.IsUnsigned(typ.typ) {
+	_, size := integralName(typ)
+	if sqltypes.IsUnsigned(typ) {
 		u, ok := dec.Uint64()
 		if !ok || dec.Sign() < 0 || bits.Len64(u) > size {
-			return sqltypes.Value{}, outOfRangeError(value, typ.typ)
+			return sqltypes.Value{}, outOfRangeError(value, typ)
 		}
-		return sqltypes.MakeTrusted(typ.typ, strconv.AppendUint(nil, u, 10)), nil
+		return sqltypes.MakeTrusted(typ, strconv.AppendUint(nil, u, 10)), nil
 	}
 	i, ok := dec.Int64()
 	if !ok || (size < 64 && (i < -1<<(size-1) || i >= 1<<(size-1))) {
-		return sqltypes.Value{}, outOfRangeError(value, typ.typ)
+		return sqltypes.Value{}, outOfRangeError(value, typ)
 	}
-	return sqltypes.MakeTrusted(typ.typ, strconv.AppendInt(nil, i, 10)), nil
+	return sqltypes.MakeTrusted(typ, strconv.AppendInt(nil, i, 10)), nil
 }
 
 // integralName returns the name and the size in bits of an integral type.
