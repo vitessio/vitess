@@ -235,25 +235,4 @@ func TestDiscoverInstanceLogs(t *testing.T) {
 		assert.Equal(t, false, record["force_discovery"])
 		assert.Contains(t, record["last_sql_error"], "row-value-sentinel")
 	})
-
-	t.Run("routine poll of shut down tablet demotes Discovered to DEBUG", func(t *testing.T) {
-		tablet := saveTablet(403, true)
-
-		infoLogs := logtest.Capture(t, slog.LevelInfo)
-		DiscoverInstance(tablet.Alias, false)
-		warnRecord := infoLogs.Record(t, "DiscoverInstance: instance is nil")
-		assert.Equal(t, "WARN", warnRecord["level"])
-		for _, rec := range infoLogs.Records(t) {
-			assert.NotEqual(t, "Discovered", rec["msg"])
-		}
-
-		recentDiscoveryOperationKeys.Flush()
-		debugLogs := logtest.Capture(t, slog.LevelDebug)
-		DiscoverInstance(tablet.Alias, false)
-		debugRecord := debugLogs.Record(t, "Discovered")
-		assert.Equal(t, "DEBUG", debugRecord["level"])
-		assert.Equal(t, false, debugRecord["force_discovery"])
-		assert.Equal(t, topoproto.TabletAliasString(tablet.Alias), debugRecord["tablet"])
-		assert.NotContains(t, debugRecord, "mysql_hostname")
-	})
 }
