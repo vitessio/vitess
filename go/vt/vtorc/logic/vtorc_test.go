@@ -188,6 +188,7 @@ func TestDiscoverInstanceLogs(t *testing.T) {
 			LastSqlError: "Duplicate entry 'row-value-sentinel' for key 'PRIMARY'",
 		},
 	}
+	require.NoError(t, inst.SaveShard(topo.NewShardInfo("ks", "0", &topodatapb.Shard{}, nil)))
 
 	t.Run("discovered", func(t *testing.T) {
 		tablet := saveTablet(100, false)
@@ -220,8 +221,6 @@ func TestDiscoverInstanceLogs(t *testing.T) {
 	})
 
 	t.Run("routine poll demotes Discovered to DEBUG", func(t *testing.T) {
-		require.NoError(t, inst.SaveShard(topo.NewShardInfo("ks", "0", &topodatapb.Shard{}, nil)))
-
 		infoTablet := saveTablet(401, false)
 		infoLogs := logtest.Capture(t, slog.LevelInfo)
 		DiscoverInstance(infoTablet.Alias, false)
