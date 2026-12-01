@@ -217,12 +217,16 @@ func (sm *StreamMigrator) CancelStreamMigrations(ctx context.Context) error {
 	}
 
 	// Restart the source streams, but leave the Reshard workflow's reverse
-	// variant stopped.
+	// variant stopped. Online DDL migrations' streams are left alone too: the
+	// migrator never stops them (see readSourceStreams), and restarting the
+	// stopped stream of a complete, failed or cancelled migration would make
+	// it run again until the Online DDL executor collects it.
 	err := sm.ts.ForAllSources(func(source *MigrationSource) error {
 		// We intend to update all but our workflow's reverse streams, so we
 		// indicate that it's safe in this case using the comment diretive.
-		query := fmt.Sprintf("update /*vt+ %s */ _vt.vreplication set state='Running', stop_pos=null, message='' where db_name=%s and workflow != %s",
-			vreplication.AllowUnsafeWriteCommentDirective, encodeString(source.GetPrimary().DbName()), encodeString(sm.ts.ReverseWorkflowName()))
+		query := fmt.Sprintf("update /*vt+ %s */ _vt.vreplication set state='Running', stop_pos=null, message='' where db_name=%s and workflow != %s and workflow_type != %d",
+			vreplication.AllowUnsafeWriteCommentDirective, encodeString(source.GetPrimary().DbName()), encodeString(sm.ts.ReverseWorkflowName()),
+			binlogdatapb.VReplicationWorkflowType_OnlineDDL)
 		_, err := sm.ts.VReplicationExec(ctx, source.GetPrimary().Alias, query)
 		return err
 	})
@@ -565,12 +569,21 @@ func (sm *StreamMigrator) readSourceStreams(ctx context.Context, cancelMigrate b
 				return err
 			}
 
-			if len(stoppedStreams) != 0 {
+			// Online DDL migrations' streams are classified below, from the full
+			// read: a complete, failed or cancelled migration leaves its stream
+			// stopped until the Online DDL executor collects it, and that must
+			// not block the switch.
+			if len(withoutOnlineDDLStreams(stoppedStreams)) != 0 {
 				return fmt.Errorf("cannot migrate until all streams are running: %s: %d", source.GetShard().ShardName(), source.GetPrimary().Alias.Uid)
 			}
 		}
 
 		tabletStreams, err := sm.readTabletStreams(ctx, source.GetPrimary(), nil, nil, false)
+		if err != nil {
+			return err
+		}
+
+		tabletStreams, err = sm.excludeOnlineDDLStreams(ctx, source, tabletStreams)
 		if err != nil {
 			return err
 		}
@@ -643,6 +656,108 @@ func (sm *StreamMigrator) readSourceStreams(ctx context.Context, cancelMigrate b
 	}
 
 	return streams, nil
+}
+
+// withoutOnlineDDLStreams returns the streams that do not belong to an Online DDL migration.
+func withoutOnlineDDLStreams(streams []*VReplicationStream) []*VReplicationStream {
+	kept := make([]*VReplicationStream, 0, len(streams))
+	for _, vrs := range streams {
+		if vrs.WorkflowType != binlogdatapb.VReplicationWorkflowType_OnlineDDL {
+			kept = append(kept, vrs)
+		}
+	}
+	return kept
+}
+
+// excludeOnlineDDLStreams removes the Online DDL migrations' streams from the
+// source shard's streams, as they are never migrated to the target shards. Each
+// migration is classified once, from its status in the shard's schema_migrations
+// table: a complete, failed or cancelled migration leaves its stream stopped
+// until the Online DDL executor collects it, so the stream is dropped and
+// logged; a migration in any other status is still running on the source
+// shard, and resharding under it is refused with an error that names it. Each
+// source shard classifies its own rows: a migration that the executor has
+// already collected on one shard, but not yet on another, is simply absent from
+// the first shard's streams.
+func (sm *StreamMigrator) excludeOnlineDDLStreams(ctx context.Context, source *MigrationSource, tabletStreams []*VReplicationStream) ([]*VReplicationStream, error) {
+	uuids := make([]string, 0)
+	seen := make(map[string]bool)
+	for _, vrs := range tabletStreams {
+		if vrs.WorkflowType == binlogdatapb.VReplicationWorkflowType_OnlineDDL && !seen[vrs.Workflow] {
+			seen[vrs.Workflow] = true
+			uuids = append(uuids, vrs.Workflow)
+		}
+	}
+	if len(uuids) == 0 {
+		return tabletStreams, nil
+	}
+
+	shard := source.GetShard().ShardName()
+	statuses, err := sm.readOnlineDDLStatuses(ctx, source.GetPrimary().Tablet, uuids)
+	if err != nil {
+		return nil, vterrors.Wrapf(err, "failed to read the status of the Online DDL migrations with vreplication streams on source shard %s", shard)
+	}
+
+	kept := make([]*VReplicationStream, 0, len(tabletStreams))
+	for _, vrs := range tabletStreams {
+		if vrs.WorkflowType != binlogdatapb.VReplicationWorkflowType_OnlineDDL {
+			kept = append(kept, vrs)
+			continue
+		}
+		status, ok := statuses[vrs.Workflow]
+		switch {
+		case !ok:
+			return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+				"cannot migrate: vreplication stream %d on source shard %s belongs to Online DDL migration %s, which has no schema_migrations record",
+				vrs.ID, shard, vrs.Workflow)
+		case onlineDDLMigrationIsTerminal(status):
+			sm.logger.Infof("Not migrating vreplication stream %d on source shard %s: it belongs to Online DDL migration %s, which is %s, and it is waiting to be collected",
+				vrs.ID, shard, vrs.Workflow, status)
+		default:
+			return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+				"cannot migrate while Online DDL migration %s is %s on source shard %s: wait for it to complete, or cancel it, and retry",
+				vrs.Workflow, status, shard)
+		}
+	}
+	return kept, nil
+}
+
+// onlineDDLMigrationIsTerminal reports whether a migration in the given status
+// is done, successfully or not. These are the statuses whose artifacts, the
+// vreplication stream among them, the Online DDL executor collects.
+func onlineDDLMigrationIsTerminal(status schema.OnlineDDLStatus) bool {
+	switch status {
+	case schema.OnlineDDLStatusComplete, schema.OnlineDDLStatusFailed, schema.OnlineDDLStatusCancelled:
+		return true
+	}
+	return false
+}
+
+// readOnlineDDLStatuses reads the status of the given Online DDL migrations from
+// the schema_migrations table on the given tablet, keyed by migration UUID. A
+// migration with no record is absent from the result.
+func (sm *StreamMigrator) readOnlineDDLStatuses(ctx context.Context, tablet *topodatapb.Tablet, uuids []string) (map[string]schema.OnlineDDLStatus, error) {
+	sidecarDBName, err := sm.ts.TopoServer().GetSidecarDBName(ctx, tablet.Keyspace)
+	if err != nil {
+		return nil, err
+	}
+	query := fmt.Sprintf("select migration_uuid, migration_status from %s.schema_migrations where migration_uuid in (%s)",
+		sqlparser.String(sqlparser.NewIdentifierCS(sidecarDBName)), stringListify(uuids))
+	p3qr, err := sm.ts.TabletManagerClient().ExecuteFetchAsDba(ctx, tablet, true, &tabletmanagerdatapb.ExecuteFetchAsDbaRequest{
+		Query:   []byte(query),
+		MaxRows: uint64(len(uuids)),
+	})
+	if err != nil {
+		return nil, err
+	}
+	statuses := make(map[string]schema.OnlineDDLStatus, len(uuids))
+	for _, row := range sqltypes.Proto3ToResult(p3qr).Rows {
+		if len(row) != 2 {
+			return nil, fmt.Errorf("unexpected row in schema_migrations: %v", row)
+		}
+		statuses[row[0].ToString()] = schema.OnlineDDLStatus(row[1].ToString())
+	}
+	return statuses, nil
 }
 
 // legacyStopSourceStreams stops the source streams using the legacy VReplicationExec
