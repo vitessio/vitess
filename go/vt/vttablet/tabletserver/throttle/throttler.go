@@ -91,7 +91,8 @@ const (
 	// Nobody reads the aggregates then, so the topo reads that feed them slow down with the probes; the first
 	// check after a quiet period forces a refresh (see Operate). Only checks that request heartbeats end
 	// dormancy, so a check that skips them (CheckThrottler without --request-heartbeats, /throttler/check?s=true,
-	// the "vitess" app) may read a shard inventory up to this old on a dormant primary.
+	// the "vitess" app) may read a shard inventory up to this old on a dormant primary. Operate evaluates the
+	// pace on inventoryRefreshInterval ticks with half a tick of slack, so the pace holds at this interval.
 	dormantInventoryRefreshInterval = time.Minute
 	metricsAggregateInterval        = 125 * time.Millisecond
 	throttledAppsSnapshotInterval   = 5 * time.Second
@@ -1070,7 +1071,12 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 			case <-inventoryRefreshTicker.C:
 				// sparse
 				if throttler.IsOpen() {
-					if !throttler.isDormant() || time.Since(lastInventoryRefresh) >= throttler.dormantInventoryRefreshInterval {
+					// The dormant gate is evaluated on inventoryRefreshInterval ticks, which keep their own schedule,
+					// so the elapsed time at the tick a dormantInventoryRefreshInterval after the last refresh can
+					// fall a hair short of it and the refresh would slip a whole tick. Half a tick of slack keeps
+					// the dormant pace at the interval rather than at the interval plus one tick.
+					dormantPaceDue := time.Since(lastInventoryRefresh) >= throttler.dormantInventoryRefreshInterval-throttler.inventoryRefreshInterval/2
+					if !throttler.isDormant() || dormantPaceDue {
 						lastInventoryRefresh = time.Now()
 						throttler.refreshInventory(ctx)
 					}
