@@ -40,12 +40,16 @@ func CoerceTo(value sqltypes.Value, typ Type, sqlmode SQLMode) (sqltypes.Value, 
 // CastToIntegral converts a number, or text that holds one, to the integral type typ the way MySQL
 // does when it stores the value in a column of that type, so 1.5 becomes 2. A value that MySQL
 // rejects in strict mode, which vttablet enforces by default, is an error. Any other value, such as
-// a BIT, an ENUM or a DATE, is unsupported, as MySQL converts it by rules of its own.
+// a BIT, an ENUM or a DATE, and any value for a YEAR, is unsupported, as MySQL converts it by rules
+// of its own.
 func CastToIntegral(value sqltypes.Value, typ sqltypes.Type) (sqltypes.Value, error) {
 	// A decimal keeps integers exact, where a float64 would round them above 2^53.
 	var dec decimal.Decimal
 	var err error
 	switch {
+	case typ == sqltypes.Year:
+		// MySQL stores '0' as 2000, '0000' as 0 and 70.4 as 1970
+		return sqltypes.Value{}, vterrors.VT12001(fmt.Sprintf("converting %s to YEAR", value.Type()))
 	case value.IsIntegral(), value.IsDecimal():
 		dec, err = decimal.NewFromMySQL(value.Raw())
 	case value.IsFloat():

@@ -401,6 +401,15 @@ func TestRecurseCTEDistinctStoredValues(t *testing.T) {
 		termType: "enum",
 		err:      "VT12001: unsupported: converting ENUM to BIGINT",
 	}, {
+		// MySQL stores '0' as 2000 and '0000' as 0 under a YEAR, which integer rules would turn into one row
+		name:     "text under a year column",
+		typ:      evalengine.NewType(sqltypes.Year, collations.CollationBinaryID),
+		fields:   sqltypes.MakeTestFields("n|ws", "year|varbinary"),
+		seed:     []string{"2001|"},
+		term:     []string{"0|", "0000|"},
+		termType: "varchar",
+		err:      "VT12001: unsupported: converting VARCHAR to YEAR",
+	}, {
 		// decimals above 2^53 aren't the same value, as they would be as floats
 		name:   "unknown type with large decimals",
 		typ:    evalengine.NewUnknownType(),
