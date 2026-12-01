@@ -196,8 +196,8 @@ type Throttler struct {
 
 	throttleMetricChan  chan *base.ThrottleMetric
 	clusterProbesChan   chan *base.ClusterProbes
-	throttlerConfigChan chan *topodatapb.ThrottlerConfig
-	serialFuncChan      chan func() // Used by unit tests to inject non-racy behavior
+	throttlerConfigChan chan struct{} // Tells Operate to apply pendingThrottlerConfig
+	serialFuncChan      chan func()   // Used by unit tests to inject non-racy behavior
 
 	inventory *base.Inventory
 
@@ -216,6 +216,12 @@ type Throttler struct {
 	cancelOpenContext   context.CancelFunc
 	cancelEnableContext context.CancelFunc
 	throttledAppsMutex  sync.Mutex
+
+	// pendingThrottlerConfig is the latest config that WatchSrvKeyspaceCallback left for Operate to apply while
+	// the throttler is enabled. Enable gives each Operate a throttlerConfigChan of its own, so that an Operate
+	// whose throttler was disabled can't take the signal meant for the next one. Outside tests, initMutex
+	// protects both fields.
+	pendingThrottlerConfig *topodatapb.ThrottlerConfig
 
 	readSelfThrottleMetrics func(context.Context, tmclient.TabletManagerClient) base.ThrottleMetrics // overwritten by unit test
 }
@@ -261,7 +267,6 @@ func NewThrottler(env tabletenv.Env, srvTopoServer srvtopo.Server, ts *topo.Serv
 
 	throttler.throttleMetricChan = make(chan *base.ThrottleMetric)
 	throttler.clusterProbesChan = make(chan *base.ClusterProbes)
-	throttler.throttlerConfigChan = make(chan *topodatapb.ThrottlerConfig)
 	throttler.serialFuncChan = make(chan func())
 	throttler.inventory = base.NewInventory()
 
@@ -404,7 +409,13 @@ func (throttler *Throttler) normalizeThrottlerConfig(throttlerConfig *topodatapb
 	return throttlerConfig
 }
 
-func (throttler *Throttler) WatchSrvKeyspaceCallback(srvks *topodatapb.SrvKeyspace, err error) bool {
+// WatchSrvKeyspaceCallback applies a SrvKeyspace change. ctx is the context of the Open that started the listener,
+// which Close cancels. Once it is cancelled, the callback returns false without applying the change, and a change
+// that it passed on to the Operate loop, which hasn't received it yet, is dropped.
+func (throttler *Throttler) WatchSrvKeyspaceCallback(ctx context.Context, srvks *topodatapb.SrvKeyspace, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	if err != nil {
 		if !topo.IsErrType(err, topo.Interrupted) && !errors.Is(err, context.Canceled) {
 			log.Errorf("WatchSrvKeyspaceCallback error: %v", err)
@@ -413,15 +424,24 @@ func (throttler *Throttler) WatchSrvKeyspaceCallback(srvks *topodatapb.SrvKeyspa
 	}
 	throttlerConfig := throttler.normalizeThrottlerConfig(srvks.ThrottlerConfig)
 
+	// Outside tests, the throttler is only enabled and disabled while initMutex is held, so it stays as it is
+	// until we're done.
+	throttler.initMutex.Lock()
+	defer throttler.initMutex.Unlock()
 	if throttler.IsEnabled() {
 		// Throttler is enabled and we should apply the config change
 		// through Operate() or else we get into race conditions.
-		go func() {
-			throttler.throttlerConfigChan <- throttlerConfig
-		}()
+		// slack-22.0 backport note: vitessio#21899 (applied just before this commit) replaced the per-change goroutine
+		// with pendingThrottlerConfig plus a non-blocking signal on the Operate's own channel, so there is no send
+		// left to cancel here; Close drops pendingThrottlerConfig instead, which is what this commit's select on
+		// ctx.Done achieved upstream.
+		throttler.pendingThrottlerConfig = throttlerConfig
+		select {
+		case throttler.throttlerConfigChan <- struct{}{}:
+		default:
+			// Operate has yet to apply the previous config, and will apply this one instead.
+		}
 	} else {
-		throttler.initMutex.Lock()
-		defer throttler.initMutex.Unlock()
 		// Throttler is not enabled, we should apply directly.
 		throttler.applyThrottlerConfig(context.Background(), throttlerConfig)
 	}
@@ -516,10 +536,29 @@ func (throttler *Throttler) applyThrottlerConfig(ctx context.Context, throttlerC
 		}
 		throttler.convergeMetricThresholds()
 	}
+	// The throttler is enabled or disabled before the next config is applied, so that it ends up as the latest
+	// config says. Neither Enable nor Disable waits for Operate, which calls them when it applies a config.
 	if throttlerConfig.Enabled {
-		go throttler.Enable()
+		throttler.Enable()
 	} else {
-		go throttler.Disable()
+		throttler.Disable()
+	}
+}
+
+// applyPendingThrottlerConfig applies the config that WatchSrvKeyspaceCallback left for Operate, if any.
+// ctx is the context of the Operate that calls it.
+func (throttler *Throttler) applyPendingThrottlerConfig(ctx context.Context) {
+	throttler.initMutex.Lock()
+	defer throttler.initMutex.Unlock()
+
+	if ctx.Err() != nil {
+		// The throttler was disabled since this Operate started, by Close or by a newer config. If it's
+		// enabled again, the next Operate gets the configs that arrive from then on.
+		return
+	}
+	if throttlerConfig := throttler.pendingThrottlerConfig; throttlerConfig != nil {
+		throttler.pendingThrottlerConfig = nil
+		throttler.applyThrottlerConfig(ctx, throttlerConfig)
 	}
 }
 
@@ -548,11 +587,19 @@ func (throttler *Throttler) IsRunning() bool {
 // Enable activates the throttler probes; when enabled, the throttler responds to check queries based on
 // the collected metrics.
 // The function returns a WaitGroup that can be used to wait for the throttler to be fully disabled, ie when
-// the Operate() goroutine function terminates and caches are invalidated.
+// the Operate() goroutine function terminates and caches are invalidated. It returns nil if the throttler is
+// closed or already enabled.
 func (throttler *Throttler) Enable() *sync.WaitGroup {
 	throttler.enableMutex.Lock()
 	defer throttler.enableMutex.Unlock()
 
+	// This check must stay under enableMutex: Close marks the throttler closed before it takes enableMutex to
+	// disable it, so either we see the throttler closed here, or that Disable undoes what we do.
+	if !throttler.IsOpen() {
+		// Close disables the throttler, which applies the config again on the next Open.
+		log.Info("Throttler: not enabling, since the throttler is closed")
+		return nil
+	}
 	if wasEnabled := throttler.isEnabled.Swap(true); wasEnabled {
 		log.Infof("Throttler: already enabled")
 		return nil
@@ -562,6 +609,7 @@ func (throttler *Throttler) Enable() *sync.WaitGroup {
 	wg := &sync.WaitGroup{}
 	var ctx context.Context
 	ctx, throttler.cancelEnableContext = context.WithCancel(context.Background())
+	throttler.throttlerConfigChan = make(chan struct{}, 1)
 	throttler.check.SelfChecks(ctx)
 	throttler.Operate(ctx, wg)
 
@@ -616,11 +664,20 @@ func (throttler *Throttler) retryReadAndApplyThrottlerConfig(ctx context.Context
 			// while applying the changes.
 			throttler.initMutex.Lock()
 			defer throttler.initMutex.Unlock()
+			if ctx.Err() != nil {
+				// The throttler was closed while we read the config. The next Open reads it again.
+				log.Info("Throttler.retryReadAndApplyThrottlerConfig(): throttler was closed, not applying the config")
+				return
+			}
 			throttler.applyThrottlerConfig(ctx, throttlerConfig) // may issue an Enable
 			go watchSrvKeyspaceOnce.Do(func() {
 				// We start watching SrvKeyspace only after we know it's been created. Now is that time!
-				// We watch using the given ctx, which is cancelled when the throttler is Close()d.
-				throttler.srvTopoServer.WatchSrvKeyspace(ctx, throttler.tabletAlias.Cell, throttler.keyspace, throttler.WatchSrvKeyspaceCallback)
+				// We watch using the given ctx, which is cancelled when the throttler is Close()d. srvtopo
+				// drops a listener that returns false for a change, so this one stops at the first change
+				// after ctx is cancelled, without applying it; the next Open starts its own.
+				throttler.srvTopoServer.WatchSrvKeyspace(ctx, throttler.tabletAlias.Cell, throttler.keyspace, func(srvks *topodatapb.SrvKeyspace, err error) bool {
+					return throttler.WatchSrvKeyspaceCallback(ctx, srvks, err)
+				})
 			})
 			return
 		}
@@ -674,6 +731,9 @@ func (throttler *Throttler) Close() {
 	}
 	throttler.Disable()
 	throttler.isLeader.Store(false)
+	// A change that the SrvKeyspace listener left for the Operate loop must not be applied by the Operate of a
+	// later Enable, after the next Open has applied the current config (vitessio#21900). initMutex is held here.
+	throttler.pendingThrottlerConfig = nil
 
 	// The below " != nil " checks are relevant to unit tests, where perhaps not all
 	// fields are supplied.
@@ -767,6 +827,9 @@ func (throttler *Throttler) recentlyChecked() bool {
 // Operate is the main entry point for the throttler operation and logic. It will
 // run the probes, collect metrics, refresh inventory, etc.
 func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
+	// Enable makes a channel for each Operate. This one keeps to its own, so that once its throttler is disabled,
+	// it can't take a signal meant for the next Operate.
+	throttlerConfigChan := throttler.throttlerConfigChan
 	tickers := [](*timer.SuspendableTicker){}
 	addTicker := func(d time.Duration) *timer.SuspendableTicker {
 		t := timer.NewSuspendableTicker(d, false)
@@ -907,8 +970,8 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 				if throttler.IsOpen() {
 					go throttler.expireThrottledApps()
 				}
-			case throttlerConfig := <-throttler.throttlerConfigChan:
-				throttler.applyThrottlerConfig(ctx, throttlerConfig)
+			case <-throttlerConfigChan:
+				throttler.applyPendingThrottlerConfig(ctx)
 			case f := <-throttler.serialFuncChan:
 				// Used in unit testing to serialize operations and avoid race conditions
 				f()
