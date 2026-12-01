@@ -4295,6 +4295,109 @@
     }
   },
   {
+    "comment": "Recursive CTE with UNION DISTINCT whose seed leaves a column NULL, which is compared by its weight string or bytes rather than as NULL",
+    "query": "with recursive cte as (select id, cast(null as signed) as b from user where id = 1 union select e.id, e.manager_id from user e join cte on e.manager_id = cte.id) select id, b from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select id, cast(null as signed) as b from user where id = 1 union select e.id, e.manager_id from user e join cte on e.manager_id = cte.id) select id, b from cte",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "Collations": [
+          "(0:2)",
+          "(1:3)"
+        ],
+        "JoinVars": {
+          "cte_id": 0
+        },
+        "ResultColumns": 2,
+        "TermCollations": [
+          "(0:2)",
+          "(1:1)"
+        ],
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select dt.c0 as id, dt.c1 as b, weight_string(dt.c0), weight_string(dt.c1) from (select id, cast(null as signed) as b from `user` where 1 != 1) as dt(c0, c1) where 1 != 1",
+            "Query": "select dt.c0 as id, dt.c1 as b, weight_string(dt.c0), weight_string(dt.c1) from (select id, cast(null as signed) as b from `user` where id = 1) as dt(c0, c1)",
+            "Values": [
+              "1"
+            ],
+            "Vindex": "user_index"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select e.id, e.manager_id, weight_string(e.id) from `user` as e where 1 != 1",
+            "Query": "select e.id, e.manager_id, weight_string(e.id) from `user` as e where e.manager_id = :cte_id"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE whose comma join has two predicates on the CTE alone, which are sent without their join predicate containers",
+    "query": "with recursive cte as (select id, 1 as lvl from user where manager_id is null union all select e.id, cte.lvl + 1 from user e, cte where e.manager_id = cte.id and cte.lvl < 5 and cte.id > 0) select id from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select id, 1 as lvl from user where manager_id is null union all select e.id, cte.lvl + 1 from user e, cte where e.manager_id = cte.id and cte.lvl < 5 and cte.id > 0) select id from cte",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:id"
+        ],
+        "Columns": "0",
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "cte_id": 0,
+              "cte_lvl": 1
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select id, 1 as lvl from `user` where 1 != 1",
+                "Query": "select id, 1 as lvl from `user` where manager_id is null"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.id, :cte_lvl + 1 as `cte.lvl + 1` from `user` as e where 1 != 1",
+                "Query": "select e.id, :cte_lvl + 1 as `cte.lvl + 1` from `user` as e where e.manager_id = :cte_id and :cte_lvl < 5 and :cte_id > 0"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
     "comment": "Recursive CTE with UNION DISTINCT whose pass-throughs chain to a column compared by its bytes",
     "query": "with recursive cte as (select id, quote(name) as a, quote(textcol1) as b, quote(textcol2) as c from user where id = 1 union select e.id, cte.b, cte.c, concat(cte.a, 'x') from user e join cte on e.manager_id = cte.id) select * from cte",
     "plan": {

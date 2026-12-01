@@ -152,7 +152,13 @@ func (qb *queryBuilder) addPredicate(expr sqlparser.Expr) {
 	}
 
 	for _, exp := range sqlparser.SplitAndExpression(nil, expr) {
-		addPred(exp)
+		// the predicates that need no table, as on a recursive CTE alone, are ANDed in their containers
+		if jp, ok := exp.(*predicates.JoinPredicate); ok {
+			exp = jp.Current()
+		}
+		if exp != nil {
+			addPred(exp)
+		}
 	}
 }
 

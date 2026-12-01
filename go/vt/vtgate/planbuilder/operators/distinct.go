@@ -80,7 +80,7 @@ func (d *Distinct) planOffsets(ctx *plancontext.PlanningContext) Operator {
 // collation, and its values are compared by their weight string.
 func checkColType(ctx *plancontext.PlanningContext, expr sqlparser.Expr) evalengine.Type {
 	typ, _ := ctx.TypeForExpr(expr)
-	if typ.Type() == sqltypes.Unknown {
+	if typ.Type() == sqltypes.Unknown || typ.Type() == sqltypes.Null {
 		return evalengine.NewUnknownType()
 	}
 	return typ
