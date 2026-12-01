@@ -50,6 +50,8 @@ func TestEnabled(t *testing.T) {
 	t.Run("glog fallback enables all levels", func(t *testing.T) {
 		prev := structured.Swap(false)
 		t.Cleanup(func() { structured.Store(prev) })
+		prevLogger := SwapLogger(nil)
+		t.Cleanup(func() { SwapLogger(prevLogger) })
 
 		assert.True(t, Enabled(slog.LevelDebug))
 		assert.True(t, Enabled(slog.LevelInfo))
