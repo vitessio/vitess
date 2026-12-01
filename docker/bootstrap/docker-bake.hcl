@@ -18,10 +18,6 @@ variable "BOOTSTRAP_FLAVOR" {
   default = "mysql84"
 }
 
-variable "VITESS_ADDONS_DEPLOY_KEY" {
-  default = ""
-}
-
 group "default" {
   targets = ["common", "flavor"]
 }
@@ -30,9 +26,6 @@ target "common" {
   context    = "."
   dockerfile = "docker/bootstrap/Dockerfile.common"
   tags       = ["vitess/bootstrap:${BOOTSTRAP_VERSION}-common"]
-  # Pass the deploy key as a BuildKit secret rather than a build ARG so it is
-  # not baked into the image config / history (which bake echoes into CI logs).
-  secret = ["id=vitess_addons_deploy_key,env=VITESS_ADDONS_DEPLOY_KEY"]
 }
 
 target "flavor" {

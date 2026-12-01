@@ -17,7 +17,6 @@ env:
   LAUNCHABLE_ORGANIZATION: "vitess"
   LAUNCHABLE_WORKSPACE: "vitess-app"
   GITHUB_PR_HEAD_SHA: "${{`{{ github.event.pull_request.head.sha }}`}}"
-{{if .GoPrivate}}  GOPRIVATE: "{{.GoPrivate}}"{{end}}
 
 jobs:
   build:
@@ -64,19 +63,6 @@ jobs:
       uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
       with:
         go-version-file: go.mod
-
-{{if .GoPrivate}}
-    - name: Setup SSH deploy key
-      if: steps.changes.outputs.end_to_end == 'true'
-      env:
-        VITESS_ADDONS_DEPLOY_KEY: ${{`{{ secrets.VITESS_ADDONS_DEPLOY_KEY }}`}}
-      run: |
-        mkdir -p ~/.ssh
-        echo "$VITESS_ADDONS_DEPLOY_KEY" > ~/.ssh/id_ed25519
-        chmod 600 ~/.ssh/id_ed25519
-        ssh-keyscan github.com >> ~/.ssh/known_hosts
-        git config --global url.git@github.com:.insteadOf https://github.com/
-{{end}}
 
     - name: Set up python
       if: steps.changes.outputs.end_to_end == 'true'

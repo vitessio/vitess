@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 FROM --platform=linux/amd64 golang:1.26.10-bookworm@sha256:5de7c99eb78ca5e515a4c340235d0955ec5964a5071c492c15503d7c267da473
 
 # Install Vitess build dependencies
@@ -37,23 +36,6 @@ COPY tools /vt/src/vitess.io/vitess/tools
 RUN groupadd -r vitess && useradd -r -g vitess vitess && \
     mkdir -p /vt/vtdataroot /home/vitess && \
     chown -R vitess:vitess /vt /home/vitess
-
-# Setup private repo access.
-# The deploy key is provided as a BuildKit secret (not a build ARG) so it is
-# never recorded in the image config / layer history / provenance -- otherwise
-# docker bake echoes it (base64-encoded) into CI logs, defeating secret masking.
-ENV GOPRIVATE=github.com/slackhq/vitess-addons
-RUN --mount=type=secret,id=vitess_addons_deploy_key \
-    mkdir -p /root/.ssh /home/vitess/.ssh && \
-    printf '%s\n' "$(cat /run/secrets/vitess_addons_deploy_key)" > /root/.ssh/id_ed25519 && \
-    cp /root/.ssh/id_ed25519 /home/vitess/.ssh/id_ed25519 && \
-    chmod 600 /root/.ssh/id_ed25519 /home/vitess/.ssh/id_ed25519 && \
-    chown vitess:vitess /home/vitess/.ssh/id_ed25519 && \
-    ssh-keyscan github.com >> /root/.ssh/known_hosts && \
-    cp /root/.ssh/known_hosts /home/vitess/.ssh/known_hosts && \
-    chown vitess:vitess /home/vitess/.ssh/known_hosts && \
-    git config --global url.git@github.com:.insteadOf https://github.com/ && \
-    su vitess -c "git config --global url.git@github.com:.insteadOf https://github.com/"
 
 # Download vendored Go dependencies
 RUN cd /vt/src/vitess.io/vitess && \

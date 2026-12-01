@@ -51,12 +51,6 @@ const (
 	unitTestRunnerName = "ubuntu-24.04"
 )
 
-// To support a private git repository, set goPrivate to a repo in
-// github.com/org/repo format. This assumes an SSH deploy key is
-// set as a repo secret named VITESS_ADDONS_DEPLOY_KEY with read access to
-// the private dependency repo.
-const goPrivate = "github.com/slackhq/vitess-addons"
-
 const (
 	workflowConfigDir = "../.github/workflows"
 
@@ -177,8 +171,8 @@ var (
 )
 
 type unitTest struct {
-	Name, RunsOn, Platform, FileName, GoPrivate, Evalengine string
-	Race                                                    bool
+	Name, RunsOn, Platform, FileName, Evalengine string
+	Race                                         bool
 }
 
 type clusterTest struct {
@@ -186,7 +180,6 @@ type clusterTest struct {
 	FileName                           string
 	BuildTag                           string
 	RunsOn                             string
-	GoPrivate                          string
 	MemoryCheck                        bool
 	MakeTools, InstallXtraBackup       bool
 	Docker                             bool
@@ -198,11 +191,10 @@ type clusterTest struct {
 }
 
 type vitessTesterTest struct {
-	FileName  string
-	Name      string
-	RunsOn    string
-	GoPrivate string
-	Path      string
+	FileName string
+	Name     string
+	RunsOn   string
+	Path     string
 }
 
 // clusterMySQLVersions return list of mysql versions (one or more) that this cluster needs to test against
@@ -258,10 +250,9 @@ func canonnizeList(list []string) []string {
 func generateVitessTesterWorkflows(mp map[string]string, tpl string) {
 	for test, testPath := range mp {
 		tt := &vitessTesterTest{
-			Name:      fmt.Sprintf("Vitess Tester (%v)", test),
-			RunsOn:    defaultRunnerName,
-			GoPrivate: goPrivate,
-			Path:      testPath,
+			Name:   fmt.Sprintf("Vitess Tester (%v)", test),
+			RunsOn: defaultRunnerName,
+			Path:   testPath,
 		}
 
 		templateFileName := tpl
@@ -279,11 +270,10 @@ func generateClusterWorkflows(list []string, tpl string) {
 	for _, cluster := range clusters {
 		for _, mysqlVersion := range clusterMySQLVersions() {
 			test := &clusterTest{
-				Name:      fmt.Sprintf("Cluster (%s)", cluster),
-				Shard:     cluster,
-				BuildTag:  buildTag[cluster],
-				RunsOn:    defaultRunnerName,
-				GoPrivate: goPrivate,
+				Name:     fmt.Sprintf("Cluster (%s)", cluster),
+				Shard:    cluster,
+				BuildTag: buildTag[cluster],
+				RunsOn:   defaultRunnerName,
 			}
 			cores16Clusters := canonnizeList(clusterRequiring16CoresMachines)
 			for _, cores16Cluster := range cores16Clusters {
@@ -362,7 +352,6 @@ func generateUnitTestWorkflows() {
 				Name:       fmt.Sprintf("Unit Test (%s%s)", evalengineToString(evalengine), platform),
 				RunsOn:     unitTestRunnerName,
 				Platform:   string(platform),
-				GoPrivate:  goPrivate,
 				Evalengine: evalengine,
 			}
 			test.FileName = fmt.Sprintf("unit_test_%s%s.yml", evalengineToString(evalengine), platform)
@@ -380,7 +369,6 @@ func generateUnitTestWorkflows() {
 			Name:       fmt.Sprintf("Unit Test (%sRace)", evalengineToRaceNamePrefix(evalengine)),
 			RunsOn:     cores16RunnerName,
 			Platform:   string(mysql80),
-			GoPrivate:  goPrivate,
 			Evalengine: evalengine,
 			Race:       true,
 		}

@@ -20,7 +20,11 @@
 
 # github.base_ref $1
 
-target_release="slack-19.0"
-# target_release="release-21.0"
+# The upgrade/downgrade tests build this ref as the "previous" version.
+# It was slack-19.0, which needs a private Go module that CI can no longer
+# fetch. Upstream v22.0.3 is on this fork, is on the same release line, and
+# has no private dependencies (v22.0.4 is not on the fork). Switch to the
+# first Slack tag built without the private module once one exists.
+target_release="v22.0.3"
 
 echo "$target_release"

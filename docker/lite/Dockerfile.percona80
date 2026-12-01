@@ -32,15 +32,6 @@ WORKDIR /vt/src/vitess.io/vitess
 RUN groupadd -r vitess && useradd -r -g vitess vitess
 RUN mkdir -p /vt/vtdataroot /home/vitess
 RUN chown -R vitess:vitess /vt /home/vitess
-
-# Setup private repo
-ARG VITESS_ADDONS_DEPLOY_KEY
-RUN mkdir -p /root/.ssh && \
-    echo "$VITESS_ADDONS_DEPLOY_KEY" > /root/.ssh/id_ed25519 && \
-    chmod 600 /root/.ssh/id_ed25519 && \
-    ssh-keyscan github.com >> /root/.ssh/known_hosts && \
-    git config --global url.git@github.com:.insteadOf https://github.com/
-
 USER vitess
 
 # Re-copy sources from working tree.
@@ -63,7 +54,6 @@ RUN mkdir -p /vt/vtdataroot && chown -R vitess:vitess /vt
 ENV VTROOT /vt
 ENV VTDATAROOT /vt/vtdataroot
 ENV PATH $VTROOT/bin:$PATH
-ENV GOPRIVATE=github.com/slackhq/vitess-addons
 
 # Copy artifacts from builder layer.
 COPY --from=builder --chown=vitess:vitess /vt/install /vt

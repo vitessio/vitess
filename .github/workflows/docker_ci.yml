@@ -10,8 +10,6 @@ on:
 permissions: read-all
 
 env:
-  GOPRIVATE: github.com/slackhq/vitess-addons
-  VITESS_ADDONS_DEPLOY_KEY: "${{ secrets.VITESS_ADDONS_DEPLOY_KEY }}"
   BOOTSTRAP_VERSION: "ci"
   BOOTSTRAP_FLAVOR: "mysql84"
 
@@ -69,22 +67,12 @@ jobs:
               - 'java/**'
               - '.github/workflows/docker_ci.yml'
 
-      - name: Setup SSH deploy key
-        if: steps.changes.outputs.end_to_end == 'true'
-        run: |
-          mkdir -p ~/.ssh
-          echo "$VITESS_ADDONS_DEPLOY_KEY" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-          ssh-keyscan github.com >> ~/.ssh/known_hosts
-          git config --global url.git@github.com:.insteadOf https://github.com/
-
       - name: Build bootstrap images
         if: steps.changes.outputs.end_to_end == 'true'
         uses: ./.github/actions/build-bootstrap
         with:
           bootstrap-version: ${{ env.BOOTSTRAP_VERSION }}
           bootstrap-flavor: ${{ env.BOOTSTRAP_FLAVOR }}
-          vitess-addons-deploy-key: ${{ env.VITESS_ADDONS_DEPLOY_KEY }}
 
       - name: Set up Go
         if: steps.changes.outputs.end_to_end == 'true'

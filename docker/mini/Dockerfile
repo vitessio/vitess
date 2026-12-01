@@ -16,14 +16,6 @@ FROM vitess/lite
 
 USER root
 
-# Setup private repo
-ARG VITESS_ADDONS_DEPLOY_KEY
-RUN mkdir -p /root/.ssh && \
-    echo "$VITESS_ADDONS_DEPLOY_KEY" > /root/.ssh/id_ed25519 && \
-    chmod 600 /root/.ssh/id_ed25519 && \
-    ssh-keyscan github.com >> /root/.ssh/known_hosts && \
-    git config --global url.git@github.com:.insteadOf https://github.com/
-
 # Install dependencies
 COPY docker/utils/install_dependencies.sh /vt/dist/install_dependencies.sh
 RUN /vt/dist/install_dependencies.sh mysql80
@@ -52,7 +44,6 @@ ENV PATH $VTROOT/bin:$PATH
 ENV PATH="/vt/bin:${PATH}"
 ENV PATH="/var/opt/etcd:${PATH}"
 ENV TOPO="etcd"
-ENV GOPRIVATE=github.com/slackhq/vitess-addons
 
 # Create mount point for actual data (e.g. MySQL data dir)
 VOLUME /vt/vtdataroot

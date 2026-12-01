@@ -10,10 +10,6 @@ inputs:
     description: "Bootstrap image flavor (e.g. mysql84)"
     required: false
     default: "mysql84"
-  vitess-addons-deploy-key:
-    description: "SSH deploy key for private dependencies"
-    required: false
-    default: ""
 
 runs:
   using: "composite"
@@ -32,4 +28,3 @@ runs:
       env:
         BOOTSTRAP_VERSION: ${{ inputs.bootstrap-version }}
         BOOTSTRAP_FLAVOR: ${{ inputs.bootstrap-flavor }}
-        VITESS_ADDONS_DEPLOY_KEY: ${{ inputs.vitess-addons-deploy-key }}

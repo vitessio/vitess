@@ -43,17 +43,6 @@ jobs:
             - 'go/vt/vtadmin/**'
             - '.github/workflows/check_make_vtadmin_authz_testgen.yml'
 
-    - name: Setup SSH deploy key
-      if: steps.changes.outputs.vtadmin_changes == 'true'
-      env:
-        VITESS_ADDONS_DEPLOY_KEY: ${{ secrets.VITESS_ADDONS_DEPLOY_KEY }}
-      run: |
-        mkdir -p ~/.ssh
-        echo "$VITESS_ADDONS_DEPLOY_KEY" > ~/.ssh/id_ed25519
-        chmod 600 ~/.ssh/id_ed25519
-        ssh-keyscan github.com >> ~/.ssh/known_hosts
-        git config --global url.git@github.com:.insteadOf https://github.com/
-
     - name: Tune the OS
       if: steps.changes.outputs.vtadmin_changes == 'true'
       uses: ./.github/actions/tune-os
