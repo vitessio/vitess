@@ -59,6 +59,7 @@
         - [`EmergencyReparentShard` can require a position on the new primary](#ers-required-position)
     - **[VTOrc](#minor-changes-vtorc)**
         - [VTOrc can require the last known primary position in an emergency reparent](#vtorc-emergency-reparent-require-primary-position)
+        - [Routine VTOrc `Discovered` poll logs moved to `DEBUG`](#vtorc-routine-discovered-debug)
     - **[VTTablet](#minor-changes-vttablet)**
         - [VTTablet rejects unsupported `sql_mode` values](#vttablet-reject-unsupported-sql-modes)
         - [Consolidator Reject on Waiter Cap](#vttablet-consolidator-reject-on-cap)
@@ -716,6 +717,12 @@ If no replica received the stored set, the failover fails with `FAILED_PRECONDIT
 VTOrc can only require a position that it had observed on the primary before the primary failed. VTOrc does not keep its stored instance data across a restart, and it cannot poll a dead primary. For these reasons, VTOrc has no stored set if it restarted after the primary failed or if the primary failed before the first poll. In these cases VTOrc runs the failover without the requirement and records a warning in the recovery audit. It does not block the failover until an operator acts. More than one VTOrc per shard makes this less likely, but does not prevent it as VTOrcs do not have shared state and a restarted VTOrc can be the first one to take the shard lock and execute a recovery.
 
 See [#21109](https://github.com/vitessio/vitess/issues/21109).
+
+#### <a id="vtorc-routine-discovered-debug"/>Routine VTOrc `Discovered` poll logs moved to `DEBUG`</a>
+
+Routine `DiscoverInstance` polls (`force_discovery=false`) now log `"Discovered"` at `DEBUG` rather than `INFO` under the default structured logger (`--log-structured=true`). Forced discoveries during recovery (`force_discovery=true`) remain at `INFO`, discovery failures (`"Failed to discover"`) remain at `ERROR`, and nil-instance warnings (`"DiscoverInstance: instance is nil"`) remain at `WARN`.
+
+Operators who want routine `Discovered` records in structured logs can pass `--log-level=debug`. Behavior under the deprecated `--log-structured=false` glog fallback is unchanged.
 
 ### <a id="minor-changes-vttablet"/>VTTablet</a>
 
