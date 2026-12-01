@@ -75,7 +75,7 @@ jobs:
         id: approver-token
         continue-on-error: true
         with:
-          app-id: ${{ vars.APPROVER_APP_ID }}
+          client-id: ${{ vars.APPROVER_APP_CLIENT_ID }}
           private-key: ${{ secrets.APPROVER_PRIVATE_KEY }}
           permission-pull-requests: write
 
