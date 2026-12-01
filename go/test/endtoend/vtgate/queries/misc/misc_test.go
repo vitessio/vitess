@@ -1268,3 +1268,37 @@ func TestRecursiveCTEUnionDistinctTypes(t *testing.T) {
 		})
 	}
 }
+
+// TestDistinctUnknownTypes checks that DISTINCT and UNION deduplicate the values of a column that
+// vtgate can't type like MySQL does: text by MySQL's weight_string(), and a DECIMAL, whose
+// weight_string() is NULL, as a number.
+func TestDistinctUnknownTypes(t *testing.T) {
+	require.NoError(t, utils.WaitForAuthoritative(t, keyspaceName, "cte_text", clusterInstance.VtgateProcess.ReadVSchema))
+	mcmp, closer := start(t)
+	t.Cleanup(closer)
+
+	// 'a' and 'A' differ in case only, so whether they are duplicates depends on the collation
+	mcmp.Exec(`insert into cte_text(id, ci, bin, amt) values
+		(1, 'a', 'a', 4.50), (2, 'A', 'A', 4.50), (3, 'abc', 'abc', 5.50), (4, 'xyz', 'xyz', 6.50)`)
+
+	// vtgate can't type quote() or json_value(), so it deduplicates these rows itself
+	queries := []string{
+		"select distinct quote(ci) from cte_text",
+		"select distinct quote(bin) from cte_text",
+		"select quote(ci) from cte_text union select quote(ci) from cte_text where id > 2",
+		"select distinct json_value(json_object('v', amt), '$.v' returning decimal(5, 2)) from cte_text",
+	}
+	for _, query := range queries {
+		require.Contains(t, mcmp.VExplain(query), `"Distinct"`, query)
+	}
+
+	for _, workload := range []string{"olap", "oltp"} {
+		mcmp.Run(workload, func(mcmp *utils.MySQLCompare) {
+			_, err := mcmp.VtConn.ExecuteFetch("set workload = "+workload, 1, false)
+			require.NoError(t, err)
+			for _, query := range queries {
+				mcmp.Exec(query)
+			}
+		})
+	}
+}

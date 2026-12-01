@@ -22,7 +22,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/sqltypes"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -76,12 +75,22 @@ func TestCastToIntegral(t *testing.T) {
 		{name: "int too large", value: sqltypes.NewFloat64(3e9), typ: sqltypes.Int32, code: vtrpcpb.Code_INVALID_ARGUMENT},
 		{name: "unsigned int max", value: sqltypes.NewFloat64(4294967295), typ: sqltypes.Uint32, expect: "4294967295"},
 
-		// a value that isn't a number goes through the generic cast
-		{name: "datetime", value: sqltypes.NewDatetime("2026-11-14 12:34:56"), typ: sqltypes.Int64, expect: "20261114123456"},
+		// MySQL accepts a sign after leading spaces, and a '+'
+		{name: "plus", value: sqltypes.NewVarChar("+5"), typ: sqltypes.Int64, expect: "5"},
+		{name: "plus fraction", value: sqltypes.NewVarChar("+.5"), typ: sqltypes.Int64, expect: "1"},
+		{name: "plus exponent", value: sqltypes.NewVarChar("1e+3"), typ: sqltypes.Int64, expect: "1000"},
+		{name: "spaces and sign", value: sqltypes.NewVarChar(" -5"), typ: sqltypes.Int64, expect: "-5"},
+		{name: "two signs", value: sqltypes.NewVarChar("+-5"), typ: sqltypes.Int64, code: vtrpcpb.Code_INVALID_ARGUMENT},
+
+		// MySQL stores these by rules of their own, such as an ENUM's index, which the value doesn't carry
+		{name: "bit", value: sqltypes.MakeTrusted(sqltypes.Bit, []byte{3}), typ: sqltypes.Int64, code: vtrpcpb.Code_UNIMPLEMENTED},
+		{name: "enum", value: sqltypes.MakeTrusted(sqltypes.Enum, []byte("b")), typ: sqltypes.Int64, code: vtrpcpb.Code_UNIMPLEMENTED},
+		{name: "set", value: sqltypes.MakeTrusted(sqltypes.Set, []byte("a,c")), typ: sqltypes.Int64, code: vtrpcpb.Code_UNIMPLEMENTED},
+		{name: "datetime", value: sqltypes.NewDatetime("2026-11-14 12:34:56"), typ: sqltypes.Int64, code: vtrpcpb.Code_UNIMPLEMENTED},
 	}
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := CastTo(tc.value, NewType(tc.typ, collations.CollationBinaryID), 0)
+			got, err := CastToIntegral(tc.value, tc.typ)
 			if tc.code != vtrpcpb.Code_OK {
 				require.Error(t, err)
 				assert.Equal(t, tc.code, vterrors.Code(err))
@@ -96,9 +105,12 @@ func TestCastToIntegral(t *testing.T) {
 
 // TestCastToErrorValue checks that a binary value is escaped in the error.
 func TestCastToErrorValue(t *testing.T) {
-	_, err := CastTo(sqltypes.NewVarBinary("1\xff"), NewType(sqltypes.Int64, collations.CollationBinaryID), 0)
+	_, err := CastToIntegral(sqltypes.NewVarBinary("1\xff"), sqltypes.Int64)
 	require.EqualError(t, err, `Incorrect integer value: '1\xFF'`)
 
-	_, err = CastTo(sqltypes.NewFloat64(-1), NewType(sqltypes.Uint64, collations.CollationBinaryID), 0)
+	_, err = CastToIntegral(sqltypes.NewFloat64(-1), sqltypes.Uint64)
 	require.EqualError(t, err, `BIGINT UNSIGNED value is out of range in '-1'`)
+
+	_, err = CastToIntegral(sqltypes.MakeTrusted(sqltypes.Enum, []byte("b")), sqltypes.Int32)
+	require.EqualError(t, err, `VT12001: unsupported: converting ENUM to INT`)
 }

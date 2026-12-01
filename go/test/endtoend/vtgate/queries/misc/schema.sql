@@ -100,5 +100,6 @@ create table cte_text
     bt  bit(8),
     bt2 bit(8),
     pt  point,
+    amt decimal(5, 2),
     primary key (id)
 ) Engine = InnoDB;

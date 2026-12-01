@@ -4233,6 +4233,68 @@
     }
   },
   {
+    "comment": "Recursive CTE with UNION DISTINCT whose pass-through column's weight string is also read by the parent's ORDER BY, so it isn't overwritten with the previous row's",
+    "query": "with recursive cte as (select id, quote(name) as s from user where id = 1 union select e.id, cte.s from user e join cte on e.manager_id = cte.id) select id, s from cte order by s",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select id, quote(name) as s from user where id = 1 union select e.id, cte.s from user e join cte on e.manager_id = cte.id) select id, s from cte order by s",
+      "Instructions": {
+        "OperatorType": "Sort",
+        "Variant": "Memory",
+        "OrderBy": "(1|2) ASC",
+        "ResultColumns": 2,
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "Collations": [
+              "(0:3)",
+              "(1:2)"
+            ],
+            "JoinVars": {
+              "cte_id": 0,
+              "cte_s": 1
+            },
+            "ResultColumns": 3,
+            "TermCollations": [
+              "(0:3)",
+              "(1:1)"
+            ],
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "EqualUnique",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select dt.c0 as id, dt.c1 as s, weight_string(dt.c1), weight_string(dt.c0) from (select id, quote(`name`) as s from `user` where 1 != 1) as dt(c0, c1) where 1 != 1",
+                "Query": "select dt.c0 as id, dt.c1 as s, weight_string(dt.c1), weight_string(dt.c0) from (select id, quote(`name`) as s from `user` where id = 1) as dt(c0, c1)",
+                "Values": [
+                  "1"
+                ],
+                "Vindex": "user_index"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.id, :cte_s as s, weight_string(:cte_s), weight_string(e.id) from `user` as e where 1 != 1",
+                "Query": "select e.id, :cte_s as s, weight_string(:cte_s), weight_string(e.id) from `user` as e where e.manager_id = :cte_id"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
     "comment": "Recursive CTE with UNION DISTINCT whose pass-throughs chain to a column compared by its bytes",
     "query": "with recursive cte as (select id, quote(name) as a, quote(textcol1) as b, quote(textcol2) as c from user where id = 1 union select e.id, cte.b, cte.c, concat(cte.a, 'x') from user e join cte on e.manager_id = cte.id) select * from cte",
     "plan": {
