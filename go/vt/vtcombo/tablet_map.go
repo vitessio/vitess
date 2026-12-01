@@ -1069,6 +1069,22 @@ func (itmc *internalTabletManagerClient) RestoreFromBackup(context.Context, *top
 	return nil, errors.New("not implemented in vtcombo")
 }
 
+func (itmc *internalTabletManagerClient) LoadBufferPoolPagesFromPrimary(context.Context, *topodatapb.Tablet, *tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryRequest) (*tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryResponse, error) {
+	return nil, vterrors.New(vtrpcpb.Code_UNIMPLEMENTED, "not implemented in vtcombo")
+}
+
+func (itmc *internalTabletManagerClient) RestartWithBufferPoolPrewarm(context.Context, *topodatapb.Tablet, *tabletmanagerdatapb.RestartWithBufferPoolPrewarmRequest) (*tabletmanagerdatapb.RestartWithBufferPoolPrewarmResponse, error) {
+	return nil, vterrors.New(vtrpcpb.Code_UNIMPLEMENTED, "not implemented in vtcombo")
+}
+
+func (itmc *internalTabletManagerClient) SendBufferPoolPages(context.Context, *topodatapb.Tablet, *tabletmanagerdatapb.SendBufferPoolPagesRequest) (tmclient.BufferPoolPagesStream, error) {
+	return nil, vterrors.New(vtrpcpb.Code_UNIMPLEMENTED, "not implemented in vtcombo")
+}
+
+func (itmc *internalTabletManagerClient) GetBufferPoolPageLoadStatus(context.Context, *topodatapb.Tablet, *tabletmanagerdatapb.GetBufferPoolPageLoadStatusRequest) (*tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse, error) {
+	return nil, vterrors.New(vtrpcpb.Code_UNIMPLEMENTED, "not implemented in vtcombo")
+}
+
 func (itmc *internalTabletManagerClient) CheckThrottler(context.Context, *topodatapb.Tablet, *tabletmanagerdatapb.CheckThrottlerRequest) (*tabletmanagerdatapb.CheckThrottlerResponse, error) {
 	return nil, errors.New("not implemented in vtcombo")
 }

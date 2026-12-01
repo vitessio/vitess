@@ -99003,6 +99003,2725 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         return BackupResponse;
     })();
 
+    tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest = (function() {
+
+        /**
+         * Properties of a LoadBufferPoolPagesFromPrimaryRequest.
+         * @typedef {Object} tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Properties
+         * @property {vttime.Duration.$Properties|null} [mysql_shutdown_timeout] LoadBufferPoolPagesFromPrimaryRequest mysql_shutdown_timeout
+         * @property {vttime.Duration.$Properties|null} [load_timeout] LoadBufferPoolPagesFromPrimaryRequest load_timeout
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a LoadBufferPoolPagesFromPrimaryRequest.
+         * @memberof tabletmanagerdata
+         * @interface ILoadBufferPoolPagesFromPrimaryRequest
+         * @augments tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Properties
+         * @deprecated Use tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Properties instead.
+         */
+
+        /**
+         * Shape of a LoadBufferPoolPagesFromPrimaryRequest.
+         * @typedef {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Properties} tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Shape
+         */
+
+        /**
+         * Constructs a new LoadBufferPoolPagesFromPrimaryRequest.
+         * @memberof tabletmanagerdata
+         * @classdesc Represents a LoadBufferPoolPagesFromPrimaryRequest.
+         * @constructor
+         * @param {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const LoadBufferPoolPagesFromPrimaryRequest = function (properties) {
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * LoadBufferPoolPagesFromPrimaryRequest mysql_shutdown_timeout.
+         * @member {vttime.Duration.$Properties|null|undefined} mysql_shutdown_timeout
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest
+         * @instance
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.prototype.mysql_shutdown_timeout = null;
+
+        /**
+         * LoadBufferPoolPagesFromPrimaryRequest load_timeout.
+         * @member {vttime.Duration.$Properties|null|undefined} load_timeout
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest
+         * @instance
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.prototype.load_timeout = null;
+
+        /**
+         * Creates a new LoadBufferPoolPagesFromPrimaryRequest instance using the specified properties.
+         * @function create
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest
+         * @static
+         * @param {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Properties=} [properties] Properties to set
+         * @returns {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest} LoadBufferPoolPagesFromPrimaryRequest instance
+         * @type {{
+         *   (properties: tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Shape): tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest & tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Shape;
+         *   (properties?: tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Properties): tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest;
+         * }}
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.create = function(properties) {
+            return new LoadBufferPoolPagesFromPrimaryRequest(properties);
+        };
+
+        /**
+         * Encodes the specified LoadBufferPoolPagesFromPrimaryRequest message. Does not implicitly {@link tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.verify|verify} messages.
+         * @function encode
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest
+         * @static
+         * @param {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Properties} message LoadBufferPoolPagesFromPrimaryRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.mysql_shutdown_timeout != null && $Object.hasOwnProperty.call(message, "mysql_shutdown_timeout"))
+                $root.vttime.Duration.encode(message.mysql_shutdown_timeout, writer.uint32(/* id 1, wireType 2 =*/10).fork(), _depth + 1).ldelim();
+            if (message.load_timeout != null && $Object.hasOwnProperty.call(message, "load_timeout"))
+                $root.vttime.Duration.encode(message.load_timeout, writer.uint32(/* id 2, wireType 2 =*/18).fork(), _depth + 1).ldelim();
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified LoadBufferPoolPagesFromPrimaryRequest message, length delimited. Does not implicitly {@link tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest
+         * @static
+         * @param {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Properties} message LoadBufferPoolPagesFromPrimaryRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a LoadBufferPoolPagesFromPrimaryRequest message from the specified reader or buffer.
+         * @function decode
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest & tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Shape} LoadBufferPoolPagesFromPrimaryRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message, value;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                let wireType = tag & 7;
+                switch (tag >>>= 3) {
+                case 1: {
+                        if (wireType !== 2)
+                            break;
+                        message.mysql_shutdown_timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.mysql_shutdown_timeout);
+                        continue;
+                    }
+                case 2: {
+                        if (wireType !== 2)
+                            break;
+                        message.load_timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.load_timeout);
+                        continue;
+                    }
+                }
+                reader.skipType(wireType, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a LoadBufferPoolPagesFromPrimaryRequest message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest & tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Shape} LoadBufferPoolPagesFromPrimaryRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a LoadBufferPoolPagesFromPrimaryRequest message.
+         * @function verify
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            if (message.mysql_shutdown_timeout != null && $Object.hasOwnProperty.call(message, "mysql_shutdown_timeout")) {
+                let error = $root.vttime.Duration.verify(message.mysql_shutdown_timeout, _depth + 1);
+                if (error)
+                    return "mysql_shutdown_timeout." + error;
+            }
+            if (message.load_timeout != null && $Object.hasOwnProperty.call(message, "load_timeout")) {
+                let error = $root.vttime.Duration.verify(message.load_timeout, _depth + 1);
+                if (error)
+                    return "load_timeout." + error;
+            }
+            return null;
+        };
+
+        /**
+         * Creates a LoadBufferPoolPagesFromPrimaryRequest message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest} LoadBufferPoolPagesFromPrimaryRequest
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.fromObject = function (object, _depth) {
+            if (object instanceof $root.tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let message = new $root.tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest();
+            if (object.mysql_shutdown_timeout != null) {
+                if (!$util.isObject(object.mysql_shutdown_timeout))
+                    throw $TypeError(".tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.mysql_shutdown_timeout: object expected");
+                message.mysql_shutdown_timeout = $root.vttime.Duration.fromObject(object.mysql_shutdown_timeout, _depth + 1);
+            }
+            if (object.load_timeout != null) {
+                if (!$util.isObject(object.load_timeout))
+                    throw $TypeError(".tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.load_timeout: object expected");
+                message.load_timeout = $root.vttime.Duration.fromObject(object.load_timeout, _depth + 1);
+            }
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a LoadBufferPoolPagesFromPrimaryRequest message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest
+         * @static
+         * @param {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest} message LoadBufferPoolPagesFromPrimaryRequest
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.toObject = function (message, options, _depth) {
+            if (!options)
+                options = {};
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let object = {};
+            if (options.defaults) {
+                object.mysql_shutdown_timeout = null;
+                object.load_timeout = null;
+            }
+            if (message.mysql_shutdown_timeout != null && $Object.hasOwnProperty.call(message, "mysql_shutdown_timeout"))
+                object.mysql_shutdown_timeout = $root.vttime.Duration.toObject(message.mysql_shutdown_timeout, options, _depth + 1);
+            if (message.load_timeout != null && $Object.hasOwnProperty.call(message, "load_timeout"))
+                object.load_timeout = $root.vttime.Duration.toObject(message.load_timeout, options, _depth + 1);
+            return object;
+        };
+
+        /**
+         * Converts this LoadBufferPoolPagesFromPrimaryRequest to JSON.
+         * @function toJSON
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.prototype.toJSON = function() {
+            return LoadBufferPoolPagesFromPrimaryRequest.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for LoadBufferPoolPagesFromPrimaryRequest
+         * @function getTypeUrl
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest";
+        };
+
+        return LoadBufferPoolPagesFromPrimaryRequest;
+    })();
+
+    tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse = (function() {
+
+        /**
+         * Properties of a LoadBufferPoolPagesFromPrimaryResponse.
+         * @typedef {Object} tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Properties
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a LoadBufferPoolPagesFromPrimaryResponse.
+         * @memberof tabletmanagerdata
+         * @interface ILoadBufferPoolPagesFromPrimaryResponse
+         * @augments tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Properties
+         * @deprecated Use tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Properties instead.
+         */
+
+        /**
+         * Shape of a LoadBufferPoolPagesFromPrimaryResponse.
+         * @typedef {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Properties} tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Shape
+         */
+
+        /**
+         * Constructs a new LoadBufferPoolPagesFromPrimaryResponse.
+         * @memberof tabletmanagerdata
+         * @classdesc Represents a LoadBufferPoolPagesFromPrimaryResponse.
+         * @constructor
+         * @param {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const LoadBufferPoolPagesFromPrimaryResponse = function (properties) {
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * Creates a new LoadBufferPoolPagesFromPrimaryResponse instance using the specified properties.
+         * @function create
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse
+         * @static
+         * @param {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Properties=} [properties] Properties to set
+         * @returns {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse} LoadBufferPoolPagesFromPrimaryResponse instance
+         * @type {{
+         *   (properties: tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Shape): tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse & tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Shape;
+         *   (properties?: tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Properties): tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse;
+         * }}
+         */
+        LoadBufferPoolPagesFromPrimaryResponse.create = function(properties) {
+            return new LoadBufferPoolPagesFromPrimaryResponse(properties);
+        };
+
+        /**
+         * Encodes the specified LoadBufferPoolPagesFromPrimaryResponse message. Does not implicitly {@link tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.verify|verify} messages.
+         * @function encode
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse
+         * @static
+         * @param {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Properties} message LoadBufferPoolPagesFromPrimaryResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        LoadBufferPoolPagesFromPrimaryResponse.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified LoadBufferPoolPagesFromPrimaryResponse message, length delimited. Does not implicitly {@link tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse
+         * @static
+         * @param {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Properties} message LoadBufferPoolPagesFromPrimaryResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        LoadBufferPoolPagesFromPrimaryResponse.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a LoadBufferPoolPagesFromPrimaryResponse message from the specified reader or buffer.
+         * @function decode
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse & tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Shape} LoadBufferPoolPagesFromPrimaryResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        LoadBufferPoolPagesFromPrimaryResponse.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                reader.skipType(tag & 7, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a LoadBufferPoolPagesFromPrimaryResponse message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse & tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Shape} LoadBufferPoolPagesFromPrimaryResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        LoadBufferPoolPagesFromPrimaryResponse.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a LoadBufferPoolPagesFromPrimaryResponse message.
+         * @function verify
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        LoadBufferPoolPagesFromPrimaryResponse.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            return null;
+        };
+
+        /**
+         * Creates a LoadBufferPoolPagesFromPrimaryResponse message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse} LoadBufferPoolPagesFromPrimaryResponse
+         */
+        LoadBufferPoolPagesFromPrimaryResponse.fromObject = function (object, _depth) {
+            if (object instanceof $root.tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            return new $root.tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse();
+        };
+
+        /**
+         * Creates a plain object from a LoadBufferPoolPagesFromPrimaryResponse message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse
+         * @static
+         * @param {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse} message LoadBufferPoolPagesFromPrimaryResponse
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        LoadBufferPoolPagesFromPrimaryResponse.toObject = function () {
+            return {};
+        };
+
+        /**
+         * Converts this LoadBufferPoolPagesFromPrimaryResponse to JSON.
+         * @function toJSON
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        LoadBufferPoolPagesFromPrimaryResponse.prototype.toJSON = function() {
+            return LoadBufferPoolPagesFromPrimaryResponse.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for LoadBufferPoolPagesFromPrimaryResponse
+         * @function getTypeUrl
+         * @memberof tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        LoadBufferPoolPagesFromPrimaryResponse.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse";
+        };
+
+        return LoadBufferPoolPagesFromPrimaryResponse;
+    })();
+
+    tabletmanagerdata.RestartWithBufferPoolPrewarmRequest = (function() {
+
+        /**
+         * Properties of a RestartWithBufferPoolPrewarmRequest.
+         * @typedef {Object} tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Properties
+         * @property {vttime.Duration.$Properties|null} [mysql_shutdown_timeout] RestartWithBufferPoolPrewarmRequest mysql_shutdown_timeout
+         * @property {vttime.Duration.$Properties|null} [load_timeout] RestartWithBufferPoolPrewarmRequest load_timeout
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a RestartWithBufferPoolPrewarmRequest.
+         * @memberof tabletmanagerdata
+         * @interface IRestartWithBufferPoolPrewarmRequest
+         * @augments tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Properties
+         * @deprecated Use tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Properties instead.
+         */
+
+        /**
+         * Shape of a RestartWithBufferPoolPrewarmRequest.
+         * @typedef {tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Properties} tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Shape
+         */
+
+        /**
+         * Constructs a new RestartWithBufferPoolPrewarmRequest.
+         * @memberof tabletmanagerdata
+         * @classdesc Represents a RestartWithBufferPoolPrewarmRequest.
+         * @constructor
+         * @param {tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const RestartWithBufferPoolPrewarmRequest = function (properties) {
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * RestartWithBufferPoolPrewarmRequest mysql_shutdown_timeout.
+         * @member {vttime.Duration.$Properties|null|undefined} mysql_shutdown_timeout
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmRequest
+         * @instance
+         */
+        RestartWithBufferPoolPrewarmRequest.prototype.mysql_shutdown_timeout = null;
+
+        /**
+         * RestartWithBufferPoolPrewarmRequest load_timeout.
+         * @member {vttime.Duration.$Properties|null|undefined} load_timeout
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmRequest
+         * @instance
+         */
+        RestartWithBufferPoolPrewarmRequest.prototype.load_timeout = null;
+
+        /**
+         * Creates a new RestartWithBufferPoolPrewarmRequest instance using the specified properties.
+         * @function create
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmRequest
+         * @static
+         * @param {tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Properties=} [properties] Properties to set
+         * @returns {tabletmanagerdata.RestartWithBufferPoolPrewarmRequest} RestartWithBufferPoolPrewarmRequest instance
+         * @type {{
+         *   (properties: tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Shape): tabletmanagerdata.RestartWithBufferPoolPrewarmRequest & tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Shape;
+         *   (properties?: tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Properties): tabletmanagerdata.RestartWithBufferPoolPrewarmRequest;
+         * }}
+         */
+        RestartWithBufferPoolPrewarmRequest.create = function(properties) {
+            return new RestartWithBufferPoolPrewarmRequest(properties);
+        };
+
+        /**
+         * Encodes the specified RestartWithBufferPoolPrewarmRequest message. Does not implicitly {@link tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.verify|verify} messages.
+         * @function encode
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmRequest
+         * @static
+         * @param {tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Properties} message RestartWithBufferPoolPrewarmRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        RestartWithBufferPoolPrewarmRequest.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.mysql_shutdown_timeout != null && $Object.hasOwnProperty.call(message, "mysql_shutdown_timeout"))
+                $root.vttime.Duration.encode(message.mysql_shutdown_timeout, writer.uint32(/* id 1, wireType 2 =*/10).fork(), _depth + 1).ldelim();
+            if (message.load_timeout != null && $Object.hasOwnProperty.call(message, "load_timeout"))
+                $root.vttime.Duration.encode(message.load_timeout, writer.uint32(/* id 2, wireType 2 =*/18).fork(), _depth + 1).ldelim();
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified RestartWithBufferPoolPrewarmRequest message, length delimited. Does not implicitly {@link tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmRequest
+         * @static
+         * @param {tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Properties} message RestartWithBufferPoolPrewarmRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        RestartWithBufferPoolPrewarmRequest.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a RestartWithBufferPoolPrewarmRequest message from the specified reader or buffer.
+         * @function decode
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.RestartWithBufferPoolPrewarmRequest & tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Shape} RestartWithBufferPoolPrewarmRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        RestartWithBufferPoolPrewarmRequest.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message, value;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.tabletmanagerdata.RestartWithBufferPoolPrewarmRequest();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                let wireType = tag & 7;
+                switch (tag >>>= 3) {
+                case 1: {
+                        if (wireType !== 2)
+                            break;
+                        message.mysql_shutdown_timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.mysql_shutdown_timeout);
+                        continue;
+                    }
+                case 2: {
+                        if (wireType !== 2)
+                            break;
+                        message.load_timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.load_timeout);
+                        continue;
+                    }
+                }
+                reader.skipType(wireType, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a RestartWithBufferPoolPrewarmRequest message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.RestartWithBufferPoolPrewarmRequest & tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Shape} RestartWithBufferPoolPrewarmRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        RestartWithBufferPoolPrewarmRequest.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a RestartWithBufferPoolPrewarmRequest message.
+         * @function verify
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmRequest
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        RestartWithBufferPoolPrewarmRequest.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            if (message.mysql_shutdown_timeout != null && $Object.hasOwnProperty.call(message, "mysql_shutdown_timeout")) {
+                let error = $root.vttime.Duration.verify(message.mysql_shutdown_timeout, _depth + 1);
+                if (error)
+                    return "mysql_shutdown_timeout." + error;
+            }
+            if (message.load_timeout != null && $Object.hasOwnProperty.call(message, "load_timeout")) {
+                let error = $root.vttime.Duration.verify(message.load_timeout, _depth + 1);
+                if (error)
+                    return "load_timeout." + error;
+            }
+            return null;
+        };
+
+        /**
+         * Creates a RestartWithBufferPoolPrewarmRequest message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmRequest
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {tabletmanagerdata.RestartWithBufferPoolPrewarmRequest} RestartWithBufferPoolPrewarmRequest
+         */
+        RestartWithBufferPoolPrewarmRequest.fromObject = function (object, _depth) {
+            if (object instanceof $root.tabletmanagerdata.RestartWithBufferPoolPrewarmRequest)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".tabletmanagerdata.RestartWithBufferPoolPrewarmRequest: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let message = new $root.tabletmanagerdata.RestartWithBufferPoolPrewarmRequest();
+            if (object.mysql_shutdown_timeout != null) {
+                if (!$util.isObject(object.mysql_shutdown_timeout))
+                    throw $TypeError(".tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.mysql_shutdown_timeout: object expected");
+                message.mysql_shutdown_timeout = $root.vttime.Duration.fromObject(object.mysql_shutdown_timeout, _depth + 1);
+            }
+            if (object.load_timeout != null) {
+                if (!$util.isObject(object.load_timeout))
+                    throw $TypeError(".tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.load_timeout: object expected");
+                message.load_timeout = $root.vttime.Duration.fromObject(object.load_timeout, _depth + 1);
+            }
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a RestartWithBufferPoolPrewarmRequest message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmRequest
+         * @static
+         * @param {tabletmanagerdata.RestartWithBufferPoolPrewarmRequest} message RestartWithBufferPoolPrewarmRequest
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        RestartWithBufferPoolPrewarmRequest.toObject = function (message, options, _depth) {
+            if (!options)
+                options = {};
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let object = {};
+            if (options.defaults) {
+                object.mysql_shutdown_timeout = null;
+                object.load_timeout = null;
+            }
+            if (message.mysql_shutdown_timeout != null && $Object.hasOwnProperty.call(message, "mysql_shutdown_timeout"))
+                object.mysql_shutdown_timeout = $root.vttime.Duration.toObject(message.mysql_shutdown_timeout, options, _depth + 1);
+            if (message.load_timeout != null && $Object.hasOwnProperty.call(message, "load_timeout"))
+                object.load_timeout = $root.vttime.Duration.toObject(message.load_timeout, options, _depth + 1);
+            return object;
+        };
+
+        /**
+         * Converts this RestartWithBufferPoolPrewarmRequest to JSON.
+         * @function toJSON
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmRequest
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        RestartWithBufferPoolPrewarmRequest.prototype.toJSON = function() {
+            return RestartWithBufferPoolPrewarmRequest.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for RestartWithBufferPoolPrewarmRequest
+         * @function getTypeUrl
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmRequest
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        RestartWithBufferPoolPrewarmRequest.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/tabletmanagerdata.RestartWithBufferPoolPrewarmRequest";
+        };
+
+        return RestartWithBufferPoolPrewarmRequest;
+    })();
+
+    tabletmanagerdata.RestartWithBufferPoolPrewarmResponse = (function() {
+
+        /**
+         * Properties of a RestartWithBufferPoolPrewarmResponse.
+         * @typedef {Object} tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Properties
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a RestartWithBufferPoolPrewarmResponse.
+         * @memberof tabletmanagerdata
+         * @interface IRestartWithBufferPoolPrewarmResponse
+         * @augments tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Properties
+         * @deprecated Use tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Properties instead.
+         */
+
+        /**
+         * Shape of a RestartWithBufferPoolPrewarmResponse.
+         * @typedef {tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Properties} tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Shape
+         */
+
+        /**
+         * Constructs a new RestartWithBufferPoolPrewarmResponse.
+         * @memberof tabletmanagerdata
+         * @classdesc Represents a RestartWithBufferPoolPrewarmResponse.
+         * @constructor
+         * @param {tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const RestartWithBufferPoolPrewarmResponse = function (properties) {
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * Creates a new RestartWithBufferPoolPrewarmResponse instance using the specified properties.
+         * @function create
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmResponse
+         * @static
+         * @param {tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Properties=} [properties] Properties to set
+         * @returns {tabletmanagerdata.RestartWithBufferPoolPrewarmResponse} RestartWithBufferPoolPrewarmResponse instance
+         * @type {{
+         *   (properties: tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Shape): tabletmanagerdata.RestartWithBufferPoolPrewarmResponse & tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Shape;
+         *   (properties?: tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Properties): tabletmanagerdata.RestartWithBufferPoolPrewarmResponse;
+         * }}
+         */
+        RestartWithBufferPoolPrewarmResponse.create = function(properties) {
+            return new RestartWithBufferPoolPrewarmResponse(properties);
+        };
+
+        /**
+         * Encodes the specified RestartWithBufferPoolPrewarmResponse message. Does not implicitly {@link tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.verify|verify} messages.
+         * @function encode
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmResponse
+         * @static
+         * @param {tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Properties} message RestartWithBufferPoolPrewarmResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        RestartWithBufferPoolPrewarmResponse.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified RestartWithBufferPoolPrewarmResponse message, length delimited. Does not implicitly {@link tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmResponse
+         * @static
+         * @param {tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Properties} message RestartWithBufferPoolPrewarmResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        RestartWithBufferPoolPrewarmResponse.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a RestartWithBufferPoolPrewarmResponse message from the specified reader or buffer.
+         * @function decode
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.RestartWithBufferPoolPrewarmResponse & tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Shape} RestartWithBufferPoolPrewarmResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        RestartWithBufferPoolPrewarmResponse.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.tabletmanagerdata.RestartWithBufferPoolPrewarmResponse();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                reader.skipType(tag & 7, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a RestartWithBufferPoolPrewarmResponse message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.RestartWithBufferPoolPrewarmResponse & tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Shape} RestartWithBufferPoolPrewarmResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        RestartWithBufferPoolPrewarmResponse.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a RestartWithBufferPoolPrewarmResponse message.
+         * @function verify
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmResponse
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        RestartWithBufferPoolPrewarmResponse.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            return null;
+        };
+
+        /**
+         * Creates a RestartWithBufferPoolPrewarmResponse message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmResponse
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {tabletmanagerdata.RestartWithBufferPoolPrewarmResponse} RestartWithBufferPoolPrewarmResponse
+         */
+        RestartWithBufferPoolPrewarmResponse.fromObject = function (object, _depth) {
+            if (object instanceof $root.tabletmanagerdata.RestartWithBufferPoolPrewarmResponse)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".tabletmanagerdata.RestartWithBufferPoolPrewarmResponse: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            return new $root.tabletmanagerdata.RestartWithBufferPoolPrewarmResponse();
+        };
+
+        /**
+         * Creates a plain object from a RestartWithBufferPoolPrewarmResponse message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmResponse
+         * @static
+         * @param {tabletmanagerdata.RestartWithBufferPoolPrewarmResponse} message RestartWithBufferPoolPrewarmResponse
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        RestartWithBufferPoolPrewarmResponse.toObject = function () {
+            return {};
+        };
+
+        /**
+         * Converts this RestartWithBufferPoolPrewarmResponse to JSON.
+         * @function toJSON
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmResponse
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        RestartWithBufferPoolPrewarmResponse.prototype.toJSON = function() {
+            return RestartWithBufferPoolPrewarmResponse.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for RestartWithBufferPoolPrewarmResponse
+         * @function getTypeUrl
+         * @memberof tabletmanagerdata.RestartWithBufferPoolPrewarmResponse
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        RestartWithBufferPoolPrewarmResponse.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/tabletmanagerdata.RestartWithBufferPoolPrewarmResponse";
+        };
+
+        return RestartWithBufferPoolPrewarmResponse;
+    })();
+
+    tabletmanagerdata.SendBufferPoolPagesRequest = (function() {
+
+        /**
+         * Properties of a SendBufferPoolPagesRequest.
+         * @typedef {Object} tabletmanagerdata.SendBufferPoolPagesRequest.$Properties
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a SendBufferPoolPagesRequest.
+         * @memberof tabletmanagerdata
+         * @interface ISendBufferPoolPagesRequest
+         * @augments tabletmanagerdata.SendBufferPoolPagesRequest.$Properties
+         * @deprecated Use tabletmanagerdata.SendBufferPoolPagesRequest.$Properties instead.
+         */
+
+        /**
+         * Shape of a SendBufferPoolPagesRequest.
+         * @typedef {tabletmanagerdata.SendBufferPoolPagesRequest.$Properties} tabletmanagerdata.SendBufferPoolPagesRequest.$Shape
+         */
+
+        /**
+         * Constructs a new SendBufferPoolPagesRequest.
+         * @memberof tabletmanagerdata
+         * @classdesc Represents a SendBufferPoolPagesRequest.
+         * @constructor
+         * @param {tabletmanagerdata.SendBufferPoolPagesRequest.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const SendBufferPoolPagesRequest = function (properties) {
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * Creates a new SendBufferPoolPagesRequest instance using the specified properties.
+         * @function create
+         * @memberof tabletmanagerdata.SendBufferPoolPagesRequest
+         * @static
+         * @param {tabletmanagerdata.SendBufferPoolPagesRequest.$Properties=} [properties] Properties to set
+         * @returns {tabletmanagerdata.SendBufferPoolPagesRequest} SendBufferPoolPagesRequest instance
+         * @type {{
+         *   (properties: tabletmanagerdata.SendBufferPoolPagesRequest.$Shape): tabletmanagerdata.SendBufferPoolPagesRequest & tabletmanagerdata.SendBufferPoolPagesRequest.$Shape;
+         *   (properties?: tabletmanagerdata.SendBufferPoolPagesRequest.$Properties): tabletmanagerdata.SendBufferPoolPagesRequest;
+         * }}
+         */
+        SendBufferPoolPagesRequest.create = function(properties) {
+            return new SendBufferPoolPagesRequest(properties);
+        };
+
+        /**
+         * Encodes the specified SendBufferPoolPagesRequest message. Does not implicitly {@link tabletmanagerdata.SendBufferPoolPagesRequest.verify|verify} messages.
+         * @function encode
+         * @memberof tabletmanagerdata.SendBufferPoolPagesRequest
+         * @static
+         * @param {tabletmanagerdata.SendBufferPoolPagesRequest.$Properties} message SendBufferPoolPagesRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        SendBufferPoolPagesRequest.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified SendBufferPoolPagesRequest message, length delimited. Does not implicitly {@link tabletmanagerdata.SendBufferPoolPagesRequest.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof tabletmanagerdata.SendBufferPoolPagesRequest
+         * @static
+         * @param {tabletmanagerdata.SendBufferPoolPagesRequest.$Properties} message SendBufferPoolPagesRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        SendBufferPoolPagesRequest.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a SendBufferPoolPagesRequest message from the specified reader or buffer.
+         * @function decode
+         * @memberof tabletmanagerdata.SendBufferPoolPagesRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.SendBufferPoolPagesRequest & tabletmanagerdata.SendBufferPoolPagesRequest.$Shape} SendBufferPoolPagesRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        SendBufferPoolPagesRequest.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.tabletmanagerdata.SendBufferPoolPagesRequest();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                reader.skipType(tag & 7, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a SendBufferPoolPagesRequest message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof tabletmanagerdata.SendBufferPoolPagesRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.SendBufferPoolPagesRequest & tabletmanagerdata.SendBufferPoolPagesRequest.$Shape} SendBufferPoolPagesRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        SendBufferPoolPagesRequest.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a SendBufferPoolPagesRequest message.
+         * @function verify
+         * @memberof tabletmanagerdata.SendBufferPoolPagesRequest
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        SendBufferPoolPagesRequest.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            return null;
+        };
+
+        /**
+         * Creates a SendBufferPoolPagesRequest message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof tabletmanagerdata.SendBufferPoolPagesRequest
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {tabletmanagerdata.SendBufferPoolPagesRequest} SendBufferPoolPagesRequest
+         */
+        SendBufferPoolPagesRequest.fromObject = function (object, _depth) {
+            if (object instanceof $root.tabletmanagerdata.SendBufferPoolPagesRequest)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".tabletmanagerdata.SendBufferPoolPagesRequest: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            return new $root.tabletmanagerdata.SendBufferPoolPagesRequest();
+        };
+
+        /**
+         * Creates a plain object from a SendBufferPoolPagesRequest message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof tabletmanagerdata.SendBufferPoolPagesRequest
+         * @static
+         * @param {tabletmanagerdata.SendBufferPoolPagesRequest} message SendBufferPoolPagesRequest
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        SendBufferPoolPagesRequest.toObject = function () {
+            return {};
+        };
+
+        /**
+         * Converts this SendBufferPoolPagesRequest to JSON.
+         * @function toJSON
+         * @memberof tabletmanagerdata.SendBufferPoolPagesRequest
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        SendBufferPoolPagesRequest.prototype.toJSON = function() {
+            return SendBufferPoolPagesRequest.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for SendBufferPoolPagesRequest
+         * @function getTypeUrl
+         * @memberof tabletmanagerdata.SendBufferPoolPagesRequest
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        SendBufferPoolPagesRequest.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/tabletmanagerdata.SendBufferPoolPagesRequest";
+        };
+
+        return SendBufferPoolPagesRequest;
+    })();
+
+    tabletmanagerdata.BufferPoolTablespace = (function() {
+
+        /**
+         * Properties of a BufferPoolTablespace.
+         * @typedef {Object} tabletmanagerdata.BufferPoolTablespace.$Properties
+         * @property {number|null} [id] BufferPoolTablespace id
+         * @property {string|null} [name] BufferPoolTablespace name
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a BufferPoolTablespace.
+         * @memberof tabletmanagerdata
+         * @interface IBufferPoolTablespace
+         * @augments tabletmanagerdata.BufferPoolTablespace.$Properties
+         * @deprecated Use tabletmanagerdata.BufferPoolTablespace.$Properties instead.
+         */
+
+        /**
+         * Shape of a BufferPoolTablespace.
+         * @typedef {tabletmanagerdata.BufferPoolTablespace.$Properties} tabletmanagerdata.BufferPoolTablespace.$Shape
+         */
+
+        /**
+         * Constructs a new BufferPoolTablespace.
+         * @memberof tabletmanagerdata
+         * @classdesc Represents a BufferPoolTablespace.
+         * @constructor
+         * @param {tabletmanagerdata.BufferPoolTablespace.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const BufferPoolTablespace = function (properties) {
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * BufferPoolTablespace id.
+         * @member {number} id
+         * @memberof tabletmanagerdata.BufferPoolTablespace
+         * @instance
+         */
+        BufferPoolTablespace.prototype.id = 0;
+
+        /**
+         * BufferPoolTablespace name.
+         * @member {string} name
+         * @memberof tabletmanagerdata.BufferPoolTablespace
+         * @instance
+         */
+        BufferPoolTablespace.prototype.name = "";
+
+        /**
+         * Creates a new BufferPoolTablespace instance using the specified properties.
+         * @function create
+         * @memberof tabletmanagerdata.BufferPoolTablespace
+         * @static
+         * @param {tabletmanagerdata.BufferPoolTablespace.$Properties=} [properties] Properties to set
+         * @returns {tabletmanagerdata.BufferPoolTablespace} BufferPoolTablespace instance
+         * @type {{
+         *   (properties: tabletmanagerdata.BufferPoolTablespace.$Shape): tabletmanagerdata.BufferPoolTablespace & tabletmanagerdata.BufferPoolTablespace.$Shape;
+         *   (properties?: tabletmanagerdata.BufferPoolTablespace.$Properties): tabletmanagerdata.BufferPoolTablespace;
+         * }}
+         */
+        BufferPoolTablespace.create = function(properties) {
+            return new BufferPoolTablespace(properties);
+        };
+
+        /**
+         * Encodes the specified BufferPoolTablespace message. Does not implicitly {@link tabletmanagerdata.BufferPoolTablespace.verify|verify} messages.
+         * @function encode
+         * @memberof tabletmanagerdata.BufferPoolTablespace
+         * @static
+         * @param {tabletmanagerdata.BufferPoolTablespace.$Properties} message BufferPoolTablespace message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        BufferPoolTablespace.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.id != null && $Object.hasOwnProperty.call(message, "id") && message.id !== 0)
+                writer.uint32(/* id 1, wireType 0 =*/8).uint32(message.id);
+            if (message.name != null && $Object.hasOwnProperty.call(message, "name") && message.name !== "")
+                writer.uint32(/* id 2, wireType 2 =*/18).string(message.name);
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified BufferPoolTablespace message, length delimited. Does not implicitly {@link tabletmanagerdata.BufferPoolTablespace.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof tabletmanagerdata.BufferPoolTablespace
+         * @static
+         * @param {tabletmanagerdata.BufferPoolTablespace.$Properties} message BufferPoolTablespace message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        BufferPoolTablespace.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a BufferPoolTablespace message from the specified reader or buffer.
+         * @function decode
+         * @memberof tabletmanagerdata.BufferPoolTablespace
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.BufferPoolTablespace & tabletmanagerdata.BufferPoolTablespace.$Shape} BufferPoolTablespace
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        BufferPoolTablespace.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message, value;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.tabletmanagerdata.BufferPoolTablespace();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                let wireType = tag & 7;
+                switch (tag >>>= 3) {
+                case 1: {
+                        if (wireType !== 0)
+                            break;
+                        if (value = reader.uint32())
+                            message.id = value;
+                        else
+                            delete message.id;
+                        continue;
+                    }
+                case 2: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.name = value;
+                        else
+                            delete message.name;
+                        continue;
+                    }
+                }
+                reader.skipType(wireType, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a BufferPoolTablespace message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof tabletmanagerdata.BufferPoolTablespace
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.BufferPoolTablespace & tabletmanagerdata.BufferPoolTablespace.$Shape} BufferPoolTablespace
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        BufferPoolTablespace.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a BufferPoolTablespace message.
+         * @function verify
+         * @memberof tabletmanagerdata.BufferPoolTablespace
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        BufferPoolTablespace.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            if (message.id != null && $Object.hasOwnProperty.call(message, "id"))
+                if (!$util.isInteger(message.id))
+                    return "id: integer expected";
+            if (message.name != null && $Object.hasOwnProperty.call(message, "name"))
+                if (!$util.isString(message.name))
+                    return "name: string expected";
+            return null;
+        };
+
+        /**
+         * Creates a BufferPoolTablespace message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof tabletmanagerdata.BufferPoolTablespace
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {tabletmanagerdata.BufferPoolTablespace} BufferPoolTablespace
+         */
+        BufferPoolTablespace.fromObject = function (object, _depth) {
+            if (object instanceof $root.tabletmanagerdata.BufferPoolTablespace)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".tabletmanagerdata.BufferPoolTablespace: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let message = new $root.tabletmanagerdata.BufferPoolTablespace();
+            if (object.id != null)
+                if ($Number(object.id) !== 0)
+                    message.id = object.id >>> 0;
+            if (object.name != null)
+                if (typeof object.name !== "string" || object.name.length)
+                    message.name = $String(object.name);
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a BufferPoolTablespace message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof tabletmanagerdata.BufferPoolTablespace
+         * @static
+         * @param {tabletmanagerdata.BufferPoolTablespace} message BufferPoolTablespace
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        BufferPoolTablespace.toObject = function (message, options, _depth) {
+            if (!options)
+                options = {};
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let object = {};
+            if (options.defaults) {
+                object.id = 0;
+                object.name = "";
+            }
+            if (message.id != null && $Object.hasOwnProperty.call(message, "id"))
+                object.id = message.id;
+            if (message.name != null && $Object.hasOwnProperty.call(message, "name"))
+                object.name = message.name;
+            return object;
+        };
+
+        /**
+         * Converts this BufferPoolTablespace to JSON.
+         * @function toJSON
+         * @memberof tabletmanagerdata.BufferPoolTablespace
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        BufferPoolTablespace.prototype.toJSON = function() {
+            return BufferPoolTablespace.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for BufferPoolTablespace
+         * @function getTypeUrl
+         * @memberof tabletmanagerdata.BufferPoolTablespace
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        BufferPoolTablespace.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/tabletmanagerdata.BufferPoolTablespace";
+        };
+
+        return BufferPoolTablespace;
+    })();
+
+    tabletmanagerdata.SendBufferPoolPagesResponse = (function() {
+
+        /**
+         * Properties of a SendBufferPoolPagesResponse.
+         * @typedef {Object} tabletmanagerdata.SendBufferPoolPagesResponse.$Properties
+         * @property {Array.<tabletmanagerdata.BufferPoolTablespace.$Properties>|null} [tablespaces] SendBufferPoolPagesResponse tablespaces
+         * @property {Uint8Array|null} [pages] SendBufferPoolPagesResponse pages
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a SendBufferPoolPagesResponse.
+         * @memberof tabletmanagerdata
+         * @interface ISendBufferPoolPagesResponse
+         * @augments tabletmanagerdata.SendBufferPoolPagesResponse.$Properties
+         * @deprecated Use tabletmanagerdata.SendBufferPoolPagesResponse.$Properties instead.
+         */
+
+        /**
+         * Shape of a SendBufferPoolPagesResponse.
+         * @typedef {tabletmanagerdata.SendBufferPoolPagesResponse.$Properties} tabletmanagerdata.SendBufferPoolPagesResponse.$Shape
+         */
+
+        /**
+         * Constructs a new SendBufferPoolPagesResponse.
+         * @memberof tabletmanagerdata
+         * @classdesc Represents a SendBufferPoolPagesResponse.
+         * @constructor
+         * @param {tabletmanagerdata.SendBufferPoolPagesResponse.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const SendBufferPoolPagesResponse = function (properties) {
+            this.tablespaces = [];
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * SendBufferPoolPagesResponse tablespaces.
+         * @member {Array.<tabletmanagerdata.BufferPoolTablespace.$Properties>} tablespaces
+         * @memberof tabletmanagerdata.SendBufferPoolPagesResponse
+         * @instance
+         */
+        SendBufferPoolPagesResponse.prototype.tablespaces = $util.emptyArray;
+
+        /**
+         * SendBufferPoolPagesResponse pages.
+         * @member {Uint8Array} pages
+         * @memberof tabletmanagerdata.SendBufferPoolPagesResponse
+         * @instance
+         */
+        SendBufferPoolPagesResponse.prototype.pages = $util.newBuffer([]);
+
+        /**
+         * Creates a new SendBufferPoolPagesResponse instance using the specified properties.
+         * @function create
+         * @memberof tabletmanagerdata.SendBufferPoolPagesResponse
+         * @static
+         * @param {tabletmanagerdata.SendBufferPoolPagesResponse.$Properties=} [properties] Properties to set
+         * @returns {tabletmanagerdata.SendBufferPoolPagesResponse} SendBufferPoolPagesResponse instance
+         * @type {{
+         *   (properties: tabletmanagerdata.SendBufferPoolPagesResponse.$Shape): tabletmanagerdata.SendBufferPoolPagesResponse & tabletmanagerdata.SendBufferPoolPagesResponse.$Shape;
+         *   (properties?: tabletmanagerdata.SendBufferPoolPagesResponse.$Properties): tabletmanagerdata.SendBufferPoolPagesResponse;
+         * }}
+         */
+        SendBufferPoolPagesResponse.create = function(properties) {
+            return new SendBufferPoolPagesResponse(properties);
+        };
+
+        /**
+         * Encodes the specified SendBufferPoolPagesResponse message. Does not implicitly {@link tabletmanagerdata.SendBufferPoolPagesResponse.verify|verify} messages.
+         * @function encode
+         * @memberof tabletmanagerdata.SendBufferPoolPagesResponse
+         * @static
+         * @param {tabletmanagerdata.SendBufferPoolPagesResponse.$Properties} message SendBufferPoolPagesResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        SendBufferPoolPagesResponse.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.tablespaces != null && message.tablespaces.length)
+                for (let i = 0; i < message.tablespaces.length; ++i)
+                    $root.tabletmanagerdata.BufferPoolTablespace.encode(message.tablespaces[i], writer.uint32(/* id 1, wireType 2 =*/10).fork(), _depth + 1).ldelim();
+            if (message.pages != null && $Object.hasOwnProperty.call(message, "pages") && message.pages.length)
+                writer.uint32(/* id 2, wireType 2 =*/18).bytes(message.pages);
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified SendBufferPoolPagesResponse message, length delimited. Does not implicitly {@link tabletmanagerdata.SendBufferPoolPagesResponse.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof tabletmanagerdata.SendBufferPoolPagesResponse
+         * @static
+         * @param {tabletmanagerdata.SendBufferPoolPagesResponse.$Properties} message SendBufferPoolPagesResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        SendBufferPoolPagesResponse.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a SendBufferPoolPagesResponse message from the specified reader or buffer.
+         * @function decode
+         * @memberof tabletmanagerdata.SendBufferPoolPagesResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.SendBufferPoolPagesResponse & tabletmanagerdata.SendBufferPoolPagesResponse.$Shape} SendBufferPoolPagesResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        SendBufferPoolPagesResponse.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message, value;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.tabletmanagerdata.SendBufferPoolPagesResponse();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                let wireType = tag & 7;
+                switch (tag >>>= 3) {
+                case 1: {
+                        if (wireType !== 2)
+                            break;
+                        if (!(message.tablespaces && message.tablespaces.length))
+                            message.tablespaces = [];
+                        message.tablespaces.push($root.tabletmanagerdata.BufferPoolTablespace.decode(reader, reader.size(), $undefined, _depth + 1));
+                        continue;
+                    }
+                case 2: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.bytes()).length)
+                            message.pages = value;
+                        else
+                            delete message.pages;
+                        continue;
+                    }
+                }
+                reader.skipType(wireType, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a SendBufferPoolPagesResponse message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof tabletmanagerdata.SendBufferPoolPagesResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.SendBufferPoolPagesResponse & tabletmanagerdata.SendBufferPoolPagesResponse.$Shape} SendBufferPoolPagesResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        SendBufferPoolPagesResponse.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a SendBufferPoolPagesResponse message.
+         * @function verify
+         * @memberof tabletmanagerdata.SendBufferPoolPagesResponse
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        SendBufferPoolPagesResponse.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            if (message.tablespaces != null && $Object.hasOwnProperty.call(message, "tablespaces")) {
+                if (!$Array.isArray(message.tablespaces))
+                    return "tablespaces: array expected";
+                for (let i = 0; i < message.tablespaces.length; ++i) {
+                    let error = $root.tabletmanagerdata.BufferPoolTablespace.verify(message.tablespaces[i], _depth + 1);
+                    if (error)
+                        return "tablespaces." + error;
+                }
+            }
+            if (message.pages != null && $Object.hasOwnProperty.call(message, "pages"))
+                if (!(message.pages && typeof message.pages.length === "number" || $util.isString(message.pages)))
+                    return "pages: buffer expected";
+            return null;
+        };
+
+        /**
+         * Creates a SendBufferPoolPagesResponse message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof tabletmanagerdata.SendBufferPoolPagesResponse
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {tabletmanagerdata.SendBufferPoolPagesResponse} SendBufferPoolPagesResponse
+         */
+        SendBufferPoolPagesResponse.fromObject = function (object, _depth) {
+            if (object instanceof $root.tabletmanagerdata.SendBufferPoolPagesResponse)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".tabletmanagerdata.SendBufferPoolPagesResponse: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let message = new $root.tabletmanagerdata.SendBufferPoolPagesResponse();
+            if (object.tablespaces) {
+                if (!$Array.isArray(object.tablespaces))
+                    throw $TypeError(".tabletmanagerdata.SendBufferPoolPagesResponse.tablespaces: array expected");
+                message.tablespaces = $Array(object.tablespaces.length);
+                for (let i = 0; i < object.tablespaces.length; ++i) {
+                    if (!$util.isObject(object.tablespaces[i]))
+                        throw $TypeError(".tabletmanagerdata.SendBufferPoolPagesResponse.tablespaces: object expected");
+                    message.tablespaces[i] = $root.tabletmanagerdata.BufferPoolTablespace.fromObject(object.tablespaces[i], _depth + 1);
+                }
+            }
+            if (object.pages != null)
+                if (object.pages.length)
+                    if (typeof object.pages === "string")
+                        $util.base64.decode(object.pages, message.pages = $util.newBuffer($util.base64.length(object.pages)), 0);
+                    else if (object.pages.length >= 0)
+                        message.pages = object.pages;
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a SendBufferPoolPagesResponse message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof tabletmanagerdata.SendBufferPoolPagesResponse
+         * @static
+         * @param {tabletmanagerdata.SendBufferPoolPagesResponse} message SendBufferPoolPagesResponse
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        SendBufferPoolPagesResponse.toObject = function (message, options, _depth) {
+            if (!options)
+                options = {};
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let object = {};
+            if (options.arrays || options.defaults)
+                object.tablespaces = [];
+            if (options.defaults)
+                if (options.bytes === $String)
+                    object.pages = "";
+                else {
+                    object.pages = [];
+                    if (options.bytes !== $Array)
+                        object.pages = $util.newBuffer(object.pages);
+                }
+            if (message.tablespaces && message.tablespaces.length) {
+                object.tablespaces = $Array(message.tablespaces.length);
+                for (let j = 0; j < message.tablespaces.length; ++j)
+                    object.tablespaces[j] = $root.tabletmanagerdata.BufferPoolTablespace.toObject(message.tablespaces[j], options, _depth + 1);
+            }
+            if (message.pages != null && $Object.hasOwnProperty.call(message, "pages"))
+                object.pages = options.bytes === $String ? $util.base64.encode(message.pages, 0, message.pages.length) : options.bytes === $Array ? $Array.prototype.slice.call(message.pages) : message.pages;
+            return object;
+        };
+
+        /**
+         * Converts this SendBufferPoolPagesResponse to JSON.
+         * @function toJSON
+         * @memberof tabletmanagerdata.SendBufferPoolPagesResponse
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        SendBufferPoolPagesResponse.prototype.toJSON = function() {
+            return SendBufferPoolPagesResponse.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for SendBufferPoolPagesResponse
+         * @function getTypeUrl
+         * @memberof tabletmanagerdata.SendBufferPoolPagesResponse
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        SendBufferPoolPagesResponse.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/tabletmanagerdata.SendBufferPoolPagesResponse";
+        };
+
+        return SendBufferPoolPagesResponse;
+    })();
+
+    tabletmanagerdata.GetBufferPoolPageLoadStatusRequest = (function() {
+
+        /**
+         * Properties of a GetBufferPoolPageLoadStatusRequest.
+         * @typedef {Object} tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Properties
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a GetBufferPoolPageLoadStatusRequest.
+         * @memberof tabletmanagerdata
+         * @interface IGetBufferPoolPageLoadStatusRequest
+         * @augments tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Properties
+         * @deprecated Use tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Properties instead.
+         */
+
+        /**
+         * Shape of a GetBufferPoolPageLoadStatusRequest.
+         * @typedef {tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Properties} tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Shape
+         */
+
+        /**
+         * Constructs a new GetBufferPoolPageLoadStatusRequest.
+         * @memberof tabletmanagerdata
+         * @classdesc Represents a GetBufferPoolPageLoadStatusRequest.
+         * @constructor
+         * @param {tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const GetBufferPoolPageLoadStatusRequest = function (properties) {
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * Creates a new GetBufferPoolPageLoadStatusRequest instance using the specified properties.
+         * @function create
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusRequest
+         * @static
+         * @param {tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Properties=} [properties] Properties to set
+         * @returns {tabletmanagerdata.GetBufferPoolPageLoadStatusRequest} GetBufferPoolPageLoadStatusRequest instance
+         * @type {{
+         *   (properties: tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Shape): tabletmanagerdata.GetBufferPoolPageLoadStatusRequest & tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Shape;
+         *   (properties?: tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Properties): tabletmanagerdata.GetBufferPoolPageLoadStatusRequest;
+         * }}
+         */
+        GetBufferPoolPageLoadStatusRequest.create = function(properties) {
+            return new GetBufferPoolPageLoadStatusRequest(properties);
+        };
+
+        /**
+         * Encodes the specified GetBufferPoolPageLoadStatusRequest message. Does not implicitly {@link tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.verify|verify} messages.
+         * @function encode
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusRequest
+         * @static
+         * @param {tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Properties} message GetBufferPoolPageLoadStatusRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        GetBufferPoolPageLoadStatusRequest.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified GetBufferPoolPageLoadStatusRequest message, length delimited. Does not implicitly {@link tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusRequest
+         * @static
+         * @param {tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Properties} message GetBufferPoolPageLoadStatusRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        GetBufferPoolPageLoadStatusRequest.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a GetBufferPoolPageLoadStatusRequest message from the specified reader or buffer.
+         * @function decode
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.GetBufferPoolPageLoadStatusRequest & tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Shape} GetBufferPoolPageLoadStatusRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        GetBufferPoolPageLoadStatusRequest.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.tabletmanagerdata.GetBufferPoolPageLoadStatusRequest();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                reader.skipType(tag & 7, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a GetBufferPoolPageLoadStatusRequest message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.GetBufferPoolPageLoadStatusRequest & tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Shape} GetBufferPoolPageLoadStatusRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        GetBufferPoolPageLoadStatusRequest.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a GetBufferPoolPageLoadStatusRequest message.
+         * @function verify
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusRequest
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        GetBufferPoolPageLoadStatusRequest.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            return null;
+        };
+
+        /**
+         * Creates a GetBufferPoolPageLoadStatusRequest message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusRequest
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {tabletmanagerdata.GetBufferPoolPageLoadStatusRequest} GetBufferPoolPageLoadStatusRequest
+         */
+        GetBufferPoolPageLoadStatusRequest.fromObject = function (object, _depth) {
+            if (object instanceof $root.tabletmanagerdata.GetBufferPoolPageLoadStatusRequest)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".tabletmanagerdata.GetBufferPoolPageLoadStatusRequest: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            return new $root.tabletmanagerdata.GetBufferPoolPageLoadStatusRequest();
+        };
+
+        /**
+         * Creates a plain object from a GetBufferPoolPageLoadStatusRequest message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusRequest
+         * @static
+         * @param {tabletmanagerdata.GetBufferPoolPageLoadStatusRequest} message GetBufferPoolPageLoadStatusRequest
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        GetBufferPoolPageLoadStatusRequest.toObject = function () {
+            return {};
+        };
+
+        /**
+         * Converts this GetBufferPoolPageLoadStatusRequest to JSON.
+         * @function toJSON
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusRequest
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        GetBufferPoolPageLoadStatusRequest.prototype.toJSON = function() {
+            return GetBufferPoolPageLoadStatusRequest.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for GetBufferPoolPageLoadStatusRequest
+         * @function getTypeUrl
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusRequest
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        GetBufferPoolPageLoadStatusRequest.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/tabletmanagerdata.GetBufferPoolPageLoadStatusRequest";
+        };
+
+        return GetBufferPoolPageLoadStatusRequest;
+    })();
+
+    tabletmanagerdata.GetBufferPoolPageLoadStatusResponse = (function() {
+
+        /**
+         * Properties of a GetBufferPoolPageLoadStatusResponse.
+         * @typedef {Object} tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Properties
+         * @property {tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.Phase|null} [phase] GetBufferPoolPageLoadStatusResponse phase
+         * @property {string|null} [error] GetBufferPoolPageLoadStatusResponse error
+         * @property {vttime.Time.$Properties|null} [started_at] GetBufferPoolPageLoadStatusResponse started_at
+         * @property {vttime.Time.$Properties|null} [finished_at] GetBufferPoolPageLoadStatusResponse finished_at
+         * @property {number|Long|null} [pages_loaded] GetBufferPoolPageLoadStatusResponse pages_loaded
+         * @property {number|Long|null} [pages_total] GetBufferPoolPageLoadStatusResponse pages_total
+         * @property {string|null} [mysql_load_status] GetBufferPoolPageLoadStatusResponse mysql_load_status
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a GetBufferPoolPageLoadStatusResponse.
+         * @memberof tabletmanagerdata
+         * @interface IGetBufferPoolPageLoadStatusResponse
+         * @augments tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Properties
+         * @deprecated Use tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Properties instead.
+         */
+
+        /**
+         * Shape of a GetBufferPoolPageLoadStatusResponse.
+         * @typedef {tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Properties} tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Shape
+         */
+
+        /**
+         * Constructs a new GetBufferPoolPageLoadStatusResponse.
+         * @memberof tabletmanagerdata
+         * @classdesc Represents a GetBufferPoolPageLoadStatusResponse.
+         * @constructor
+         * @param {tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const GetBufferPoolPageLoadStatusResponse = function (properties) {
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * GetBufferPoolPageLoadStatusResponse phase.
+         * @member {tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.Phase} phase
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusResponse
+         * @instance
+         */
+        GetBufferPoolPageLoadStatusResponse.prototype.phase = 0;
+
+        /**
+         * GetBufferPoolPageLoadStatusResponse error.
+         * @member {string} error
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusResponse
+         * @instance
+         */
+        GetBufferPoolPageLoadStatusResponse.prototype.error = "";
+
+        /**
+         * GetBufferPoolPageLoadStatusResponse started_at.
+         * @member {vttime.Time.$Properties|null|undefined} started_at
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusResponse
+         * @instance
+         */
+        GetBufferPoolPageLoadStatusResponse.prototype.started_at = null;
+
+        /**
+         * GetBufferPoolPageLoadStatusResponse finished_at.
+         * @member {vttime.Time.$Properties|null|undefined} finished_at
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusResponse
+         * @instance
+         */
+        GetBufferPoolPageLoadStatusResponse.prototype.finished_at = null;
+
+        /**
+         * GetBufferPoolPageLoadStatusResponse pages_loaded.
+         * @member {number|Long} pages_loaded
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusResponse
+         * @instance
+         */
+        GetBufferPoolPageLoadStatusResponse.prototype.pages_loaded = $util.Long ? $util.Long.fromBits(0,0,true) : 0;
+
+        /**
+         * GetBufferPoolPageLoadStatusResponse pages_total.
+         * @member {number|Long} pages_total
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusResponse
+         * @instance
+         */
+        GetBufferPoolPageLoadStatusResponse.prototype.pages_total = $util.Long ? $util.Long.fromBits(0,0,true) : 0;
+
+        /**
+         * GetBufferPoolPageLoadStatusResponse mysql_load_status.
+         * @member {string} mysql_load_status
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusResponse
+         * @instance
+         */
+        GetBufferPoolPageLoadStatusResponse.prototype.mysql_load_status = "";
+
+        /**
+         * Creates a new GetBufferPoolPageLoadStatusResponse instance using the specified properties.
+         * @function create
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusResponse
+         * @static
+         * @param {tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Properties=} [properties] Properties to set
+         * @returns {tabletmanagerdata.GetBufferPoolPageLoadStatusResponse} GetBufferPoolPageLoadStatusResponse instance
+         * @type {{
+         *   (properties: tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Shape): tabletmanagerdata.GetBufferPoolPageLoadStatusResponse & tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Shape;
+         *   (properties?: tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Properties): tabletmanagerdata.GetBufferPoolPageLoadStatusResponse;
+         * }}
+         */
+        GetBufferPoolPageLoadStatusResponse.create = function(properties) {
+            return new GetBufferPoolPageLoadStatusResponse(properties);
+        };
+
+        /**
+         * Encodes the specified GetBufferPoolPageLoadStatusResponse message. Does not implicitly {@link tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.verify|verify} messages.
+         * @function encode
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusResponse
+         * @static
+         * @param {tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Properties} message GetBufferPoolPageLoadStatusResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        GetBufferPoolPageLoadStatusResponse.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.phase != null && $Object.hasOwnProperty.call(message, "phase") && message.phase !== 0)
+                writer.uint32(/* id 1, wireType 0 =*/8).int32(message.phase);
+            if (message.error != null && $Object.hasOwnProperty.call(message, "error") && message.error !== "")
+                writer.uint32(/* id 2, wireType 2 =*/18).string(message.error);
+            if (message.started_at != null && $Object.hasOwnProperty.call(message, "started_at"))
+                $root.vttime.Time.encode(message.started_at, writer.uint32(/* id 3, wireType 2 =*/26).fork(), _depth + 1).ldelim();
+            if (message.finished_at != null && $Object.hasOwnProperty.call(message, "finished_at"))
+                $root.vttime.Time.encode(message.finished_at, writer.uint32(/* id 4, wireType 2 =*/34).fork(), _depth + 1).ldelim();
+            if (message.pages_loaded != null && $Object.hasOwnProperty.call(message, "pages_loaded") && (typeof message.pages_loaded === "object" ? message.pages_loaded.low || message.pages_loaded.high : message.pages_loaded !== 0))
+                writer.uint32(/* id 5, wireType 0 =*/40).uint64(message.pages_loaded);
+            if (message.pages_total != null && $Object.hasOwnProperty.call(message, "pages_total") && (typeof message.pages_total === "object" ? message.pages_total.low || message.pages_total.high : message.pages_total !== 0))
+                writer.uint32(/* id 6, wireType 0 =*/48).uint64(message.pages_total);
+            if (message.mysql_load_status != null && $Object.hasOwnProperty.call(message, "mysql_load_status") && message.mysql_load_status !== "")
+                writer.uint32(/* id 7, wireType 2 =*/58).string(message.mysql_load_status);
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified GetBufferPoolPageLoadStatusResponse message, length delimited. Does not implicitly {@link tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusResponse
+         * @static
+         * @param {tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Properties} message GetBufferPoolPageLoadStatusResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        GetBufferPoolPageLoadStatusResponse.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a GetBufferPoolPageLoadStatusResponse message from the specified reader or buffer.
+         * @function decode
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.GetBufferPoolPageLoadStatusResponse & tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Shape} GetBufferPoolPageLoadStatusResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        GetBufferPoolPageLoadStatusResponse.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message, value;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.tabletmanagerdata.GetBufferPoolPageLoadStatusResponse();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                let wireType = tag & 7;
+                switch (tag >>>= 3) {
+                case 1: {
+                        if (wireType !== 0)
+                            break;
+                        if (value = reader.int32())
+                            message.phase = value;
+                        else
+                            delete message.phase;
+                        continue;
+                    }
+                case 2: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.error = value;
+                        else
+                            delete message.error;
+                        continue;
+                    }
+                case 3: {
+                        if (wireType !== 2)
+                            break;
+                        message.started_at = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.started_at);
+                        continue;
+                    }
+                case 4: {
+                        if (wireType !== 2)
+                            break;
+                        message.finished_at = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.finished_at);
+                        continue;
+                    }
+                case 5: {
+                        if (wireType !== 0)
+                            break;
+                        if (typeof (value = reader.uint64()) === "object" ? value.low || value.high : value !== 0)
+                            message.pages_loaded = value;
+                        else
+                            delete message.pages_loaded;
+                        continue;
+                    }
+                case 6: {
+                        if (wireType !== 0)
+                            break;
+                        if (typeof (value = reader.uint64()) === "object" ? value.low || value.high : value !== 0)
+                            message.pages_total = value;
+                        else
+                            delete message.pages_total;
+                        continue;
+                    }
+                case 7: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.mysql_load_status = value;
+                        else
+                            delete message.mysql_load_status;
+                        continue;
+                    }
+                }
+                reader.skipType(wireType, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a GetBufferPoolPageLoadStatusResponse message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.GetBufferPoolPageLoadStatusResponse & tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Shape} GetBufferPoolPageLoadStatusResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        GetBufferPoolPageLoadStatusResponse.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a GetBufferPoolPageLoadStatusResponse message.
+         * @function verify
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusResponse
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        GetBufferPoolPageLoadStatusResponse.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            if (message.phase != null && $Object.hasOwnProperty.call(message, "phase"))
+                if (typeof message.phase !== "number" || (message.phase | 0) !== message.phase)
+                    return "phase: enum value expected";
+            if (message.error != null && $Object.hasOwnProperty.call(message, "error"))
+                if (!$util.isString(message.error))
+                    return "error: string expected";
+            if (message.started_at != null && $Object.hasOwnProperty.call(message, "started_at")) {
+                let error = $root.vttime.Time.verify(message.started_at, _depth + 1);
+                if (error)
+                    return "started_at." + error;
+            }
+            if (message.finished_at != null && $Object.hasOwnProperty.call(message, "finished_at")) {
+                let error = $root.vttime.Time.verify(message.finished_at, _depth + 1);
+                if (error)
+                    return "finished_at." + error;
+            }
+            if (message.pages_loaded != null && $Object.hasOwnProperty.call(message, "pages_loaded"))
+                if (!$util.isInteger(message.pages_loaded) && !(message.pages_loaded && $util.isInteger(message.pages_loaded.low) && $util.isInteger(message.pages_loaded.high)))
+                    return "pages_loaded: integer|Long expected";
+            if (message.pages_total != null && $Object.hasOwnProperty.call(message, "pages_total"))
+                if (!$util.isInteger(message.pages_total) && !(message.pages_total && $util.isInteger(message.pages_total.low) && $util.isInteger(message.pages_total.high)))
+                    return "pages_total: integer|Long expected";
+            if (message.mysql_load_status != null && $Object.hasOwnProperty.call(message, "mysql_load_status"))
+                if (!$util.isString(message.mysql_load_status))
+                    return "mysql_load_status: string expected";
+            return null;
+        };
+
+        /**
+         * Creates a GetBufferPoolPageLoadStatusResponse message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusResponse
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {tabletmanagerdata.GetBufferPoolPageLoadStatusResponse} GetBufferPoolPageLoadStatusResponse
+         */
+        GetBufferPoolPageLoadStatusResponse.fromObject = function (object, _depth) {
+            if (object instanceof $root.tabletmanagerdata.GetBufferPoolPageLoadStatusResponse)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".tabletmanagerdata.GetBufferPoolPageLoadStatusResponse: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let message = new $root.tabletmanagerdata.GetBufferPoolPageLoadStatusResponse();
+            if (object.phase !== 0 && (typeof object.phase !== "string" || $root.tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.Phase[object.phase] !== 0))
+                switch (object.phase) {
+                case "NONE":
+                case 0:
+                    message.phase = 0;
+                    break;
+                case "FETCHING":
+                case 1:
+                    message.phase = 1;
+                    break;
+                case "RESTARTING":
+                case 2:
+                    message.phase = 2;
+                    break;
+                case "LOADING":
+                case 3:
+                    message.phase = 3;
+                    break;
+                case "COMPLETE":
+                case 4:
+                    message.phase = 4;
+                    break;
+                case "FAILED":
+                case 5:
+                    message.phase = 5;
+                    break;
+                default:
+                    if (typeof object.phase === "number" && (object.phase | 0) === object.phase)
+                        message.phase = object.phase;
+                }
+            if (object.error != null)
+                if (typeof object.error !== "string" || object.error.length)
+                    message.error = $String(object.error);
+            if (object.started_at != null) {
+                if (!$util.isObject(object.started_at))
+                    throw $TypeError(".tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.started_at: object expected");
+                message.started_at = $root.vttime.Time.fromObject(object.started_at, _depth + 1);
+            }
+            if (object.finished_at != null) {
+                if (!$util.isObject(object.finished_at))
+                    throw $TypeError(".tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.finished_at: object expected");
+                message.finished_at = $root.vttime.Time.fromObject(object.finished_at, _depth + 1);
+            }
+            if (object.pages_loaded != null)
+                if (typeof object.pages_loaded === "object" ? object.pages_loaded.low || object.pages_loaded.high : $Number(object.pages_loaded) !== 0)
+                    if ($util.Long)
+                        message.pages_loaded = $util.Long.fromValue(object.pages_loaded, true);
+                    else if (typeof object.pages_loaded === "string")
+                        message.pages_loaded = $parseInt(object.pages_loaded, 10);
+                    else if (typeof object.pages_loaded === "number")
+                        message.pages_loaded = object.pages_loaded;
+                    else if (typeof object.pages_loaded === "object")
+                        message.pages_loaded = new $util.LongBits(object.pages_loaded.low >>> 0, object.pages_loaded.high >>> 0).toNumber(true);
+            if (object.pages_total != null)
+                if (typeof object.pages_total === "object" ? object.pages_total.low || object.pages_total.high : $Number(object.pages_total) !== 0)
+                    if ($util.Long)
+                        message.pages_total = $util.Long.fromValue(object.pages_total, true);
+                    else if (typeof object.pages_total === "string")
+                        message.pages_total = $parseInt(object.pages_total, 10);
+                    else if (typeof object.pages_total === "number")
+                        message.pages_total = object.pages_total;
+                    else if (typeof object.pages_total === "object")
+                        message.pages_total = new $util.LongBits(object.pages_total.low >>> 0, object.pages_total.high >>> 0).toNumber(true);
+            if (object.mysql_load_status != null)
+                if (typeof object.mysql_load_status !== "string" || object.mysql_load_status.length)
+                    message.mysql_load_status = $String(object.mysql_load_status);
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a GetBufferPoolPageLoadStatusResponse message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusResponse
+         * @static
+         * @param {tabletmanagerdata.GetBufferPoolPageLoadStatusResponse} message GetBufferPoolPageLoadStatusResponse
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        GetBufferPoolPageLoadStatusResponse.toObject = function (message, options, _depth) {
+            if (!options)
+                options = {};
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let object = {};
+            if (options.defaults) {
+                object.phase = options.enums === $String ? "NONE" : 0;
+                object.error = "";
+                object.started_at = null;
+                object.finished_at = null;
+                if ($util.Long) {
+                    let long = new $util.Long(0, 0, true);
+                    object.pages_loaded = options.longs === $String ? long.toString() : options.longs === $Number ? long.toNumber() : typeof $BigInt !== "undefined" && options.longs === $BigInt ? long.toBigInt() : long;
+                } else
+                    object.pages_loaded = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
+                if ($util.Long) {
+                    let long = new $util.Long(0, 0, true);
+                    object.pages_total = options.longs === $String ? long.toString() : options.longs === $Number ? long.toNumber() : typeof $BigInt !== "undefined" && options.longs === $BigInt ? long.toBigInt() : long;
+                } else
+                    object.pages_total = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
+                object.mysql_load_status = "";
+            }
+            if (message.phase != null && $Object.hasOwnProperty.call(message, "phase"))
+                object.phase = options.enums === $String ? $root.tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.Phase[message.phase] === $undefined ? message.phase : $root.tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.Phase[message.phase] : message.phase;
+            if (message.error != null && $Object.hasOwnProperty.call(message, "error"))
+                object.error = message.error;
+            if (message.started_at != null && $Object.hasOwnProperty.call(message, "started_at"))
+                object.started_at = $root.vttime.Time.toObject(message.started_at, options, _depth + 1);
+            if (message.finished_at != null && $Object.hasOwnProperty.call(message, "finished_at"))
+                object.finished_at = $root.vttime.Time.toObject(message.finished_at, options, _depth + 1);
+            if (message.pages_loaded != null && $Object.hasOwnProperty.call(message, "pages_loaded"))
+                if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
+                    object.pages_loaded = typeof message.pages_loaded === "number" ? $BigInt(message.pages_loaded) : $util.Long.fromBits(message.pages_loaded.low >>> 0, message.pages_loaded.high >>> 0, true).toBigInt();
+                else if (typeof message.pages_loaded === "number")
+                    object.pages_loaded = options.longs === $String ? $String(message.pages_loaded) : message.pages_loaded;
+                else
+                    object.pages_loaded = options.longs === $String ? $util.Long.prototype.toString.call(message.pages_loaded) : options.longs === $Number ? new $util.LongBits(message.pages_loaded.low >>> 0, message.pages_loaded.high >>> 0).toNumber(true) : message.pages_loaded;
+            if (message.pages_total != null && $Object.hasOwnProperty.call(message, "pages_total"))
+                if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
+                    object.pages_total = typeof message.pages_total === "number" ? $BigInt(message.pages_total) : $util.Long.fromBits(message.pages_total.low >>> 0, message.pages_total.high >>> 0, true).toBigInt();
+                else if (typeof message.pages_total === "number")
+                    object.pages_total = options.longs === $String ? $String(message.pages_total) : message.pages_total;
+                else
+                    object.pages_total = options.longs === $String ? $util.Long.prototype.toString.call(message.pages_total) : options.longs === $Number ? new $util.LongBits(message.pages_total.low >>> 0, message.pages_total.high >>> 0).toNumber(true) : message.pages_total;
+            if (message.mysql_load_status != null && $Object.hasOwnProperty.call(message, "mysql_load_status"))
+                object.mysql_load_status = message.mysql_load_status;
+            return object;
+        };
+
+        /**
+         * Converts this GetBufferPoolPageLoadStatusResponse to JSON.
+         * @function toJSON
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusResponse
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        GetBufferPoolPageLoadStatusResponse.prototype.toJSON = function() {
+            return GetBufferPoolPageLoadStatusResponse.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for GetBufferPoolPageLoadStatusResponse
+         * @function getTypeUrl
+         * @memberof tabletmanagerdata.GetBufferPoolPageLoadStatusResponse
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        GetBufferPoolPageLoadStatusResponse.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/tabletmanagerdata.GetBufferPoolPageLoadStatusResponse";
+        };
+
+        /**
+         * Phase enum.
+         * @name tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.Phase
+         * @enum {number}
+         * @property {number} NONE=0 NONE value
+         * @property {number} FETCHING=1 FETCHING value
+         * @property {number} RESTARTING=2 RESTARTING value
+         * @property {number} LOADING=3 LOADING value
+         * @property {number} COMPLETE=4 COMPLETE value
+         * @property {number} FAILED=5 FAILED value
+         */
+        GetBufferPoolPageLoadStatusResponse.Phase = (function() {
+            const valuesById = $Object.create(null), values = $Object.create(valuesById);
+            values[valuesById[0] = "NONE"] = 0;
+            values[valuesById[1] = "FETCHING"] = 1;
+            values[valuesById[2] = "RESTARTING"] = 2;
+            values[valuesById[3] = "LOADING"] = 3;
+            values[valuesById[4] = "COMPLETE"] = 4;
+            values[valuesById[5] = "FAILED"] = 5;
+            return values;
+        })();
+
+        return GetBufferPoolPageLoadStatusResponse;
+    })();
+
     tabletmanagerdata.RestoreFromBackupRequest = (function() {
 
         /**

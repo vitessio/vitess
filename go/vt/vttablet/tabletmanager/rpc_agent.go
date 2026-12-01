@@ -170,6 +170,16 @@ type RPCTM interface {
 
 	RestoreFromBackup(ctx context.Context, logger logutil.Logger, request *tabletmanagerdatapb.RestoreFromBackupRequest) error
 
+	// Buffer pool warm-up related methods
+
+	LoadBufferPoolPagesFromPrimary(ctx context.Context, req *tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryRequest) (*tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryResponse, error)
+
+	RestartWithBufferPoolPrewarm(ctx context.Context, req *tabletmanagerdatapb.RestartWithBufferPoolPrewarmRequest) (*tabletmanagerdatapb.RestartWithBufferPoolPrewarmResponse, error)
+
+	SendBufferPoolPages(ctx context.Context, req *tabletmanagerdatapb.SendBufferPoolPagesRequest, send func(*tabletmanagerdatapb.SendBufferPoolPagesResponse) error) error
+
+	GetBufferPoolPageLoadStatus(ctx context.Context, req *tabletmanagerdatapb.GetBufferPoolPageLoadStatusRequest) (*tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse, error)
+
 	IsBackupRunning() bool
 
 	// HandleRPCPanic is to be called in a defer statement in each

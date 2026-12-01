@@ -39482,6 +39482,1117 @@ export namespace tabletmanagerdata {
     }
 
     /**
+     * Properties of a LoadBufferPoolPagesFromPrimaryRequest.
+     * @deprecated Use tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Properties instead.
+     */
+    interface ILoadBufferPoolPagesFromPrimaryRequest extends tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Properties {
+    }
+
+    /** Represents a LoadBufferPoolPagesFromPrimaryRequest. */
+    class LoadBufferPoolPagesFromPrimaryRequest {
+
+        /**
+         * Constructs a new LoadBufferPoolPagesFromPrimaryRequest.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /** LoadBufferPoolPagesFromPrimaryRequest mysql_shutdown_timeout. */
+        mysql_shutdown_timeout?: (vttime.Duration.$Properties|null);
+
+        /** LoadBufferPoolPagesFromPrimaryRequest load_timeout. */
+        load_timeout?: (vttime.Duration.$Properties|null);
+
+        /**
+         * Creates a new LoadBufferPoolPagesFromPrimaryRequest instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns LoadBufferPoolPagesFromPrimaryRequest instance
+         */
+        static create(properties: tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Shape): tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest & tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Shape;
+        static create(properties?: tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Properties): tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest;
+
+        /**
+         * Encodes the specified LoadBufferPoolPagesFromPrimaryRequest message. Does not implicitly {@link tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.verify|verify} messages.
+         * @param message LoadBufferPoolPagesFromPrimaryRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified LoadBufferPoolPagesFromPrimaryRequest message, length delimited. Does not implicitly {@link tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.verify|verify} messages.
+         * @param message LoadBufferPoolPagesFromPrimaryRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a LoadBufferPoolPagesFromPrimaryRequest message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest & tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Shape} LoadBufferPoolPagesFromPrimaryRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest & tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Shape;
+
+        /**
+         * Decodes a LoadBufferPoolPagesFromPrimaryRequest message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest & tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Shape} LoadBufferPoolPagesFromPrimaryRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest & tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Shape;
+
+        /**
+         * Verifies a LoadBufferPoolPagesFromPrimaryRequest message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a LoadBufferPoolPagesFromPrimaryRequest message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns LoadBufferPoolPagesFromPrimaryRequest
+         */
+        static fromObject(object: { [k: string]: any }): tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest;
+
+        /**
+         * Creates a plain object from a LoadBufferPoolPagesFromPrimaryRequest message. Also converts values to other types if specified.
+         * @param message LoadBufferPoolPagesFromPrimaryRequest
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this LoadBufferPoolPagesFromPrimaryRequest to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for LoadBufferPoolPagesFromPrimaryRequest
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace LoadBufferPoolPagesFromPrimaryRequest {
+
+        /** Properties of a LoadBufferPoolPagesFromPrimaryRequest. */
+        interface $Properties {
+
+            /** LoadBufferPoolPagesFromPrimaryRequest mysql_shutdown_timeout */
+            mysql_shutdown_timeout?: (vttime.Duration.$Properties|null);
+
+            /** LoadBufferPoolPagesFromPrimaryRequest load_timeout */
+            load_timeout?: (vttime.Duration.$Properties|null);
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a LoadBufferPoolPagesFromPrimaryRequest. */
+        type $Shape = tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest.$Properties;
+    }
+
+    /**
+     * Properties of a LoadBufferPoolPagesFromPrimaryResponse.
+     * @deprecated Use tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Properties instead.
+     */
+    interface ILoadBufferPoolPagesFromPrimaryResponse extends tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Properties {
+    }
+
+    /** Represents a LoadBufferPoolPagesFromPrimaryResponse. */
+    class LoadBufferPoolPagesFromPrimaryResponse {
+
+        /**
+         * Constructs a new LoadBufferPoolPagesFromPrimaryResponse.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /**
+         * Creates a new LoadBufferPoolPagesFromPrimaryResponse instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns LoadBufferPoolPagesFromPrimaryResponse instance
+         */
+        static create(properties: tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Shape): tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse & tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Shape;
+        static create(properties?: tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Properties): tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse;
+
+        /**
+         * Encodes the specified LoadBufferPoolPagesFromPrimaryResponse message. Does not implicitly {@link tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.verify|verify} messages.
+         * @param message LoadBufferPoolPagesFromPrimaryResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified LoadBufferPoolPagesFromPrimaryResponse message, length delimited. Does not implicitly {@link tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.verify|verify} messages.
+         * @param message LoadBufferPoolPagesFromPrimaryResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a LoadBufferPoolPagesFromPrimaryResponse message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse & tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Shape} LoadBufferPoolPagesFromPrimaryResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse & tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Shape;
+
+        /**
+         * Decodes a LoadBufferPoolPagesFromPrimaryResponse message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse & tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Shape} LoadBufferPoolPagesFromPrimaryResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse & tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Shape;
+
+        /**
+         * Verifies a LoadBufferPoolPagesFromPrimaryResponse message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a LoadBufferPoolPagesFromPrimaryResponse message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns LoadBufferPoolPagesFromPrimaryResponse
+         */
+        static fromObject(object: { [k: string]: any }): tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse;
+
+        /**
+         * Creates a plain object from a LoadBufferPoolPagesFromPrimaryResponse message. Also converts values to other types if specified.
+         * @param message LoadBufferPoolPagesFromPrimaryResponse
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this LoadBufferPoolPagesFromPrimaryResponse to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for LoadBufferPoolPagesFromPrimaryResponse
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace LoadBufferPoolPagesFromPrimaryResponse {
+
+        /** Properties of a LoadBufferPoolPagesFromPrimaryResponse. */
+        interface $Properties {
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a LoadBufferPoolPagesFromPrimaryResponse. */
+        type $Shape = tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse.$Properties;
+    }
+
+    /**
+     * Properties of a RestartWithBufferPoolPrewarmRequest.
+     * @deprecated Use tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Properties instead.
+     */
+    interface IRestartWithBufferPoolPrewarmRequest extends tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Properties {
+    }
+
+    /** Represents a RestartWithBufferPoolPrewarmRequest. */
+    class RestartWithBufferPoolPrewarmRequest {
+
+        /**
+         * Constructs a new RestartWithBufferPoolPrewarmRequest.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /** RestartWithBufferPoolPrewarmRequest mysql_shutdown_timeout. */
+        mysql_shutdown_timeout?: (vttime.Duration.$Properties|null);
+
+        /** RestartWithBufferPoolPrewarmRequest load_timeout. */
+        load_timeout?: (vttime.Duration.$Properties|null);
+
+        /**
+         * Creates a new RestartWithBufferPoolPrewarmRequest instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns RestartWithBufferPoolPrewarmRequest instance
+         */
+        static create(properties: tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Shape): tabletmanagerdata.RestartWithBufferPoolPrewarmRequest & tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Shape;
+        static create(properties?: tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Properties): tabletmanagerdata.RestartWithBufferPoolPrewarmRequest;
+
+        /**
+         * Encodes the specified RestartWithBufferPoolPrewarmRequest message. Does not implicitly {@link tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.verify|verify} messages.
+         * @param message RestartWithBufferPoolPrewarmRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified RestartWithBufferPoolPrewarmRequest message, length delimited. Does not implicitly {@link tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.verify|verify} messages.
+         * @param message RestartWithBufferPoolPrewarmRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a RestartWithBufferPoolPrewarmRequest message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.RestartWithBufferPoolPrewarmRequest & tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Shape} RestartWithBufferPoolPrewarmRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): tabletmanagerdata.RestartWithBufferPoolPrewarmRequest & tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Shape;
+
+        /**
+         * Decodes a RestartWithBufferPoolPrewarmRequest message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.RestartWithBufferPoolPrewarmRequest & tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Shape} RestartWithBufferPoolPrewarmRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): tabletmanagerdata.RestartWithBufferPoolPrewarmRequest & tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Shape;
+
+        /**
+         * Verifies a RestartWithBufferPoolPrewarmRequest message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a RestartWithBufferPoolPrewarmRequest message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns RestartWithBufferPoolPrewarmRequest
+         */
+        static fromObject(object: { [k: string]: any }): tabletmanagerdata.RestartWithBufferPoolPrewarmRequest;
+
+        /**
+         * Creates a plain object from a RestartWithBufferPoolPrewarmRequest message. Also converts values to other types if specified.
+         * @param message RestartWithBufferPoolPrewarmRequest
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: tabletmanagerdata.RestartWithBufferPoolPrewarmRequest, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this RestartWithBufferPoolPrewarmRequest to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for RestartWithBufferPoolPrewarmRequest
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace RestartWithBufferPoolPrewarmRequest {
+
+        /** Properties of a RestartWithBufferPoolPrewarmRequest. */
+        interface $Properties {
+
+            /** RestartWithBufferPoolPrewarmRequest mysql_shutdown_timeout */
+            mysql_shutdown_timeout?: (vttime.Duration.$Properties|null);
+
+            /** RestartWithBufferPoolPrewarmRequest load_timeout */
+            load_timeout?: (vttime.Duration.$Properties|null);
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a RestartWithBufferPoolPrewarmRequest. */
+        type $Shape = tabletmanagerdata.RestartWithBufferPoolPrewarmRequest.$Properties;
+    }
+
+    /**
+     * Properties of a RestartWithBufferPoolPrewarmResponse.
+     * @deprecated Use tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Properties instead.
+     */
+    interface IRestartWithBufferPoolPrewarmResponse extends tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Properties {
+    }
+
+    /** Represents a RestartWithBufferPoolPrewarmResponse. */
+    class RestartWithBufferPoolPrewarmResponse {
+
+        /**
+         * Constructs a new RestartWithBufferPoolPrewarmResponse.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /**
+         * Creates a new RestartWithBufferPoolPrewarmResponse instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns RestartWithBufferPoolPrewarmResponse instance
+         */
+        static create(properties: tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Shape): tabletmanagerdata.RestartWithBufferPoolPrewarmResponse & tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Shape;
+        static create(properties?: tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Properties): tabletmanagerdata.RestartWithBufferPoolPrewarmResponse;
+
+        /**
+         * Encodes the specified RestartWithBufferPoolPrewarmResponse message. Does not implicitly {@link tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.verify|verify} messages.
+         * @param message RestartWithBufferPoolPrewarmResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified RestartWithBufferPoolPrewarmResponse message, length delimited. Does not implicitly {@link tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.verify|verify} messages.
+         * @param message RestartWithBufferPoolPrewarmResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a RestartWithBufferPoolPrewarmResponse message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.RestartWithBufferPoolPrewarmResponse & tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Shape} RestartWithBufferPoolPrewarmResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): tabletmanagerdata.RestartWithBufferPoolPrewarmResponse & tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Shape;
+
+        /**
+         * Decodes a RestartWithBufferPoolPrewarmResponse message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.RestartWithBufferPoolPrewarmResponse & tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Shape} RestartWithBufferPoolPrewarmResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): tabletmanagerdata.RestartWithBufferPoolPrewarmResponse & tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Shape;
+
+        /**
+         * Verifies a RestartWithBufferPoolPrewarmResponse message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a RestartWithBufferPoolPrewarmResponse message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns RestartWithBufferPoolPrewarmResponse
+         */
+        static fromObject(object: { [k: string]: any }): tabletmanagerdata.RestartWithBufferPoolPrewarmResponse;
+
+        /**
+         * Creates a plain object from a RestartWithBufferPoolPrewarmResponse message. Also converts values to other types if specified.
+         * @param message RestartWithBufferPoolPrewarmResponse
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: tabletmanagerdata.RestartWithBufferPoolPrewarmResponse, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this RestartWithBufferPoolPrewarmResponse to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for RestartWithBufferPoolPrewarmResponse
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace RestartWithBufferPoolPrewarmResponse {
+
+        /** Properties of a RestartWithBufferPoolPrewarmResponse. */
+        interface $Properties {
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a RestartWithBufferPoolPrewarmResponse. */
+        type $Shape = tabletmanagerdata.RestartWithBufferPoolPrewarmResponse.$Properties;
+    }
+
+    /**
+     * Properties of a SendBufferPoolPagesRequest.
+     * @deprecated Use tabletmanagerdata.SendBufferPoolPagesRequest.$Properties instead.
+     */
+    interface ISendBufferPoolPagesRequest extends tabletmanagerdata.SendBufferPoolPagesRequest.$Properties {
+    }
+
+    /** Represents a SendBufferPoolPagesRequest. */
+    class SendBufferPoolPagesRequest {
+
+        /**
+         * Constructs a new SendBufferPoolPagesRequest.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: tabletmanagerdata.SendBufferPoolPagesRequest.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /**
+         * Creates a new SendBufferPoolPagesRequest instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns SendBufferPoolPagesRequest instance
+         */
+        static create(properties: tabletmanagerdata.SendBufferPoolPagesRequest.$Shape): tabletmanagerdata.SendBufferPoolPagesRequest & tabletmanagerdata.SendBufferPoolPagesRequest.$Shape;
+        static create(properties?: tabletmanagerdata.SendBufferPoolPagesRequest.$Properties): tabletmanagerdata.SendBufferPoolPagesRequest;
+
+        /**
+         * Encodes the specified SendBufferPoolPagesRequest message. Does not implicitly {@link tabletmanagerdata.SendBufferPoolPagesRequest.verify|verify} messages.
+         * @param message SendBufferPoolPagesRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: tabletmanagerdata.SendBufferPoolPagesRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified SendBufferPoolPagesRequest message, length delimited. Does not implicitly {@link tabletmanagerdata.SendBufferPoolPagesRequest.verify|verify} messages.
+         * @param message SendBufferPoolPagesRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: tabletmanagerdata.SendBufferPoolPagesRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a SendBufferPoolPagesRequest message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.SendBufferPoolPagesRequest & tabletmanagerdata.SendBufferPoolPagesRequest.$Shape} SendBufferPoolPagesRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): tabletmanagerdata.SendBufferPoolPagesRequest & tabletmanagerdata.SendBufferPoolPagesRequest.$Shape;
+
+        /**
+         * Decodes a SendBufferPoolPagesRequest message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.SendBufferPoolPagesRequest & tabletmanagerdata.SendBufferPoolPagesRequest.$Shape} SendBufferPoolPagesRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): tabletmanagerdata.SendBufferPoolPagesRequest & tabletmanagerdata.SendBufferPoolPagesRequest.$Shape;
+
+        /**
+         * Verifies a SendBufferPoolPagesRequest message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a SendBufferPoolPagesRequest message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns SendBufferPoolPagesRequest
+         */
+        static fromObject(object: { [k: string]: any }): tabletmanagerdata.SendBufferPoolPagesRequest;
+
+        /**
+         * Creates a plain object from a SendBufferPoolPagesRequest message. Also converts values to other types if specified.
+         * @param message SendBufferPoolPagesRequest
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: tabletmanagerdata.SendBufferPoolPagesRequest, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this SendBufferPoolPagesRequest to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for SendBufferPoolPagesRequest
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace SendBufferPoolPagesRequest {
+
+        /** Properties of a SendBufferPoolPagesRequest. */
+        interface $Properties {
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a SendBufferPoolPagesRequest. */
+        type $Shape = tabletmanagerdata.SendBufferPoolPagesRequest.$Properties;
+    }
+
+    /**
+     * Properties of a BufferPoolTablespace.
+     * @deprecated Use tabletmanagerdata.BufferPoolTablespace.$Properties instead.
+     */
+    interface IBufferPoolTablespace extends tabletmanagerdata.BufferPoolTablespace.$Properties {
+    }
+
+    /** Represents a BufferPoolTablespace. */
+    class BufferPoolTablespace {
+
+        /**
+         * Constructs a new BufferPoolTablespace.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: tabletmanagerdata.BufferPoolTablespace.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /** BufferPoolTablespace id. */
+        id: number;
+
+        /** BufferPoolTablespace name. */
+        name: string;
+
+        /**
+         * Creates a new BufferPoolTablespace instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns BufferPoolTablespace instance
+         */
+        static create(properties: tabletmanagerdata.BufferPoolTablespace.$Shape): tabletmanagerdata.BufferPoolTablespace & tabletmanagerdata.BufferPoolTablespace.$Shape;
+        static create(properties?: tabletmanagerdata.BufferPoolTablespace.$Properties): tabletmanagerdata.BufferPoolTablespace;
+
+        /**
+         * Encodes the specified BufferPoolTablespace message. Does not implicitly {@link tabletmanagerdata.BufferPoolTablespace.verify|verify} messages.
+         * @param message BufferPoolTablespace message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: tabletmanagerdata.BufferPoolTablespace.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified BufferPoolTablespace message, length delimited. Does not implicitly {@link tabletmanagerdata.BufferPoolTablespace.verify|verify} messages.
+         * @param message BufferPoolTablespace message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: tabletmanagerdata.BufferPoolTablespace.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a BufferPoolTablespace message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.BufferPoolTablespace & tabletmanagerdata.BufferPoolTablespace.$Shape} BufferPoolTablespace
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): tabletmanagerdata.BufferPoolTablespace & tabletmanagerdata.BufferPoolTablespace.$Shape;
+
+        /**
+         * Decodes a BufferPoolTablespace message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.BufferPoolTablespace & tabletmanagerdata.BufferPoolTablespace.$Shape} BufferPoolTablespace
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): tabletmanagerdata.BufferPoolTablespace & tabletmanagerdata.BufferPoolTablespace.$Shape;
+
+        /**
+         * Verifies a BufferPoolTablespace message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a BufferPoolTablespace message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns BufferPoolTablespace
+         */
+        static fromObject(object: { [k: string]: any }): tabletmanagerdata.BufferPoolTablespace;
+
+        /**
+         * Creates a plain object from a BufferPoolTablespace message. Also converts values to other types if specified.
+         * @param message BufferPoolTablespace
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: tabletmanagerdata.BufferPoolTablespace, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this BufferPoolTablespace to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for BufferPoolTablespace
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace BufferPoolTablespace {
+
+        /** Properties of a BufferPoolTablespace. */
+        interface $Properties {
+
+            /** BufferPoolTablespace id */
+            id?: (number|null);
+
+            /** BufferPoolTablespace name */
+            name?: (string|null);
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a BufferPoolTablespace. */
+        type $Shape = tabletmanagerdata.BufferPoolTablespace.$Properties;
+    }
+
+    /**
+     * Properties of a SendBufferPoolPagesResponse.
+     * @deprecated Use tabletmanagerdata.SendBufferPoolPagesResponse.$Properties instead.
+     */
+    interface ISendBufferPoolPagesResponse extends tabletmanagerdata.SendBufferPoolPagesResponse.$Properties {
+    }
+
+    /** Represents a SendBufferPoolPagesResponse. */
+    class SendBufferPoolPagesResponse {
+
+        /**
+         * Constructs a new SendBufferPoolPagesResponse.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: tabletmanagerdata.SendBufferPoolPagesResponse.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /** SendBufferPoolPagesResponse tablespaces. */
+        tablespaces: tabletmanagerdata.BufferPoolTablespace.$Properties[];
+
+        /** SendBufferPoolPagesResponse pages. */
+        pages: Uint8Array;
+
+        /**
+         * Creates a new SendBufferPoolPagesResponse instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns SendBufferPoolPagesResponse instance
+         */
+        static create(properties: tabletmanagerdata.SendBufferPoolPagesResponse.$Shape): tabletmanagerdata.SendBufferPoolPagesResponse & tabletmanagerdata.SendBufferPoolPagesResponse.$Shape;
+        static create(properties?: tabletmanagerdata.SendBufferPoolPagesResponse.$Properties): tabletmanagerdata.SendBufferPoolPagesResponse;
+
+        /**
+         * Encodes the specified SendBufferPoolPagesResponse message. Does not implicitly {@link tabletmanagerdata.SendBufferPoolPagesResponse.verify|verify} messages.
+         * @param message SendBufferPoolPagesResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: tabletmanagerdata.SendBufferPoolPagesResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified SendBufferPoolPagesResponse message, length delimited. Does not implicitly {@link tabletmanagerdata.SendBufferPoolPagesResponse.verify|verify} messages.
+         * @param message SendBufferPoolPagesResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: tabletmanagerdata.SendBufferPoolPagesResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a SendBufferPoolPagesResponse message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.SendBufferPoolPagesResponse & tabletmanagerdata.SendBufferPoolPagesResponse.$Shape} SendBufferPoolPagesResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): tabletmanagerdata.SendBufferPoolPagesResponse & tabletmanagerdata.SendBufferPoolPagesResponse.$Shape;
+
+        /**
+         * Decodes a SendBufferPoolPagesResponse message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.SendBufferPoolPagesResponse & tabletmanagerdata.SendBufferPoolPagesResponse.$Shape} SendBufferPoolPagesResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): tabletmanagerdata.SendBufferPoolPagesResponse & tabletmanagerdata.SendBufferPoolPagesResponse.$Shape;
+
+        /**
+         * Verifies a SendBufferPoolPagesResponse message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a SendBufferPoolPagesResponse message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns SendBufferPoolPagesResponse
+         */
+        static fromObject(object: { [k: string]: any }): tabletmanagerdata.SendBufferPoolPagesResponse;
+
+        /**
+         * Creates a plain object from a SendBufferPoolPagesResponse message. Also converts values to other types if specified.
+         * @param message SendBufferPoolPagesResponse
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: tabletmanagerdata.SendBufferPoolPagesResponse, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this SendBufferPoolPagesResponse to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for SendBufferPoolPagesResponse
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace SendBufferPoolPagesResponse {
+
+        /** Properties of a SendBufferPoolPagesResponse. */
+        interface $Properties {
+
+            /** SendBufferPoolPagesResponse tablespaces */
+            tablespaces?: (tabletmanagerdata.BufferPoolTablespace.$Properties[]|null);
+
+            /** SendBufferPoolPagesResponse pages */
+            pages?: (Uint8Array|null);
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a SendBufferPoolPagesResponse. */
+        type $Shape = tabletmanagerdata.SendBufferPoolPagesResponse.$Properties;
+    }
+
+    /**
+     * Properties of a GetBufferPoolPageLoadStatusRequest.
+     * @deprecated Use tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Properties instead.
+     */
+    interface IGetBufferPoolPageLoadStatusRequest extends tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Properties {
+    }
+
+    /** Represents a GetBufferPoolPageLoadStatusRequest. */
+    class GetBufferPoolPageLoadStatusRequest {
+
+        /**
+         * Constructs a new GetBufferPoolPageLoadStatusRequest.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /**
+         * Creates a new GetBufferPoolPageLoadStatusRequest instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns GetBufferPoolPageLoadStatusRequest instance
+         */
+        static create(properties: tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Shape): tabletmanagerdata.GetBufferPoolPageLoadStatusRequest & tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Shape;
+        static create(properties?: tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Properties): tabletmanagerdata.GetBufferPoolPageLoadStatusRequest;
+
+        /**
+         * Encodes the specified GetBufferPoolPageLoadStatusRequest message. Does not implicitly {@link tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.verify|verify} messages.
+         * @param message GetBufferPoolPageLoadStatusRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified GetBufferPoolPageLoadStatusRequest message, length delimited. Does not implicitly {@link tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.verify|verify} messages.
+         * @param message GetBufferPoolPageLoadStatusRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a GetBufferPoolPageLoadStatusRequest message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.GetBufferPoolPageLoadStatusRequest & tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Shape} GetBufferPoolPageLoadStatusRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): tabletmanagerdata.GetBufferPoolPageLoadStatusRequest & tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Shape;
+
+        /**
+         * Decodes a GetBufferPoolPageLoadStatusRequest message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.GetBufferPoolPageLoadStatusRequest & tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Shape} GetBufferPoolPageLoadStatusRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): tabletmanagerdata.GetBufferPoolPageLoadStatusRequest & tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Shape;
+
+        /**
+         * Verifies a GetBufferPoolPageLoadStatusRequest message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a GetBufferPoolPageLoadStatusRequest message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns GetBufferPoolPageLoadStatusRequest
+         */
+        static fromObject(object: { [k: string]: any }): tabletmanagerdata.GetBufferPoolPageLoadStatusRequest;
+
+        /**
+         * Creates a plain object from a GetBufferPoolPageLoadStatusRequest message. Also converts values to other types if specified.
+         * @param message GetBufferPoolPageLoadStatusRequest
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: tabletmanagerdata.GetBufferPoolPageLoadStatusRequest, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this GetBufferPoolPageLoadStatusRequest to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for GetBufferPoolPageLoadStatusRequest
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace GetBufferPoolPageLoadStatusRequest {
+
+        /** Properties of a GetBufferPoolPageLoadStatusRequest. */
+        interface $Properties {
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a GetBufferPoolPageLoadStatusRequest. */
+        type $Shape = tabletmanagerdata.GetBufferPoolPageLoadStatusRequest.$Properties;
+    }
+
+    /**
+     * Properties of a GetBufferPoolPageLoadStatusResponse.
+     * @deprecated Use tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Properties instead.
+     */
+    interface IGetBufferPoolPageLoadStatusResponse extends tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Properties {
+    }
+
+    /** Represents a GetBufferPoolPageLoadStatusResponse. */
+    class GetBufferPoolPageLoadStatusResponse {
+
+        /**
+         * Constructs a new GetBufferPoolPageLoadStatusResponse.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /** GetBufferPoolPageLoadStatusResponse phase. */
+        phase: tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.Phase;
+
+        /** GetBufferPoolPageLoadStatusResponse error. */
+        error: string;
+
+        /** GetBufferPoolPageLoadStatusResponse started_at. */
+        started_at?: (vttime.Time.$Properties|null);
+
+        /** GetBufferPoolPageLoadStatusResponse finished_at. */
+        finished_at?: (vttime.Time.$Properties|null);
+
+        /** GetBufferPoolPageLoadStatusResponse pages_loaded. */
+        pages_loaded: (number|Long);
+
+        /** GetBufferPoolPageLoadStatusResponse pages_total. */
+        pages_total: (number|Long);
+
+        /** GetBufferPoolPageLoadStatusResponse mysql_load_status. */
+        mysql_load_status: string;
+
+        /**
+         * Creates a new GetBufferPoolPageLoadStatusResponse instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns GetBufferPoolPageLoadStatusResponse instance
+         */
+        static create(properties: tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Shape): tabletmanagerdata.GetBufferPoolPageLoadStatusResponse & tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Shape;
+        static create(properties?: tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Properties): tabletmanagerdata.GetBufferPoolPageLoadStatusResponse;
+
+        /**
+         * Encodes the specified GetBufferPoolPageLoadStatusResponse message. Does not implicitly {@link tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.verify|verify} messages.
+         * @param message GetBufferPoolPageLoadStatusResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified GetBufferPoolPageLoadStatusResponse message, length delimited. Does not implicitly {@link tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.verify|verify} messages.
+         * @param message GetBufferPoolPageLoadStatusResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a GetBufferPoolPageLoadStatusResponse message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.GetBufferPoolPageLoadStatusResponse & tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Shape} GetBufferPoolPageLoadStatusResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): tabletmanagerdata.GetBufferPoolPageLoadStatusResponse & tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Shape;
+
+        /**
+         * Decodes a GetBufferPoolPageLoadStatusResponse message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.GetBufferPoolPageLoadStatusResponse & tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Shape} GetBufferPoolPageLoadStatusResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): tabletmanagerdata.GetBufferPoolPageLoadStatusResponse & tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Shape;
+
+        /**
+         * Verifies a GetBufferPoolPageLoadStatusResponse message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a GetBufferPoolPageLoadStatusResponse message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns GetBufferPoolPageLoadStatusResponse
+         */
+        static fromObject(object: { [k: string]: any }): tabletmanagerdata.GetBufferPoolPageLoadStatusResponse;
+
+        /**
+         * Creates a plain object from a GetBufferPoolPageLoadStatusResponse message. Also converts values to other types if specified.
+         * @param message GetBufferPoolPageLoadStatusResponse
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: tabletmanagerdata.GetBufferPoolPageLoadStatusResponse, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this GetBufferPoolPageLoadStatusResponse to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for GetBufferPoolPageLoadStatusResponse
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace GetBufferPoolPageLoadStatusResponse {
+
+        /** Properties of a GetBufferPoolPageLoadStatusResponse. */
+        interface $Properties {
+
+            /** GetBufferPoolPageLoadStatusResponse phase */
+            phase?: (tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.Phase|null);
+
+            /** GetBufferPoolPageLoadStatusResponse error */
+            error?: (string|null);
+
+            /** GetBufferPoolPageLoadStatusResponse started_at */
+            started_at?: (vttime.Time.$Properties|null);
+
+            /** GetBufferPoolPageLoadStatusResponse finished_at */
+            finished_at?: (vttime.Time.$Properties|null);
+
+            /** GetBufferPoolPageLoadStatusResponse pages_loaded */
+            pages_loaded?: (number|Long|null);
+
+            /** GetBufferPoolPageLoadStatusResponse pages_total */
+            pages_total?: (number|Long|null);
+
+            /** GetBufferPoolPageLoadStatusResponse mysql_load_status */
+            mysql_load_status?: (string|null);
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a GetBufferPoolPageLoadStatusResponse. */
+        type $Shape = tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Properties;
+
+        /** Phase enum. */
+        enum Phase {
+
+            /** NONE value */
+            NONE = 0,
+
+            /** FETCHING value */
+            FETCHING = 1,
+
+            /** RESTARTING value */
+            RESTARTING = 2,
+
+            /** LOADING value */
+            LOADING = 3,
+
+            /** COMPLETE value */
+            COMPLETE = 4,
+
+            /** FAILED value */
+            FAILED = 5
+        }
+    }
+
+    /**
      * Properties of a RestoreFromBackupRequest.
      * @deprecated Use tabletmanagerdata.RestoreFromBackupRequest.$Properties instead.
      */

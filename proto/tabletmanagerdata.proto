@@ -608,6 +608,58 @@ message BackupResponse {
   logutil.Event event = 1;
 }
 
+message LoadBufferPoolPagesFromPrimaryRequest {
+  // mysql_shutdown_timeout bounds the replica's mysqld shutdown; unset uses the tablet default.
+  vttime.Duration mysql_shutdown_timeout = 1;
+  // load_timeout bounds the wait for the load while the tablet is drained; unset means 1 hour.
+  vttime.Duration load_timeout = 2;
+}
+
+message LoadBufferPoolPagesFromPrimaryResponse {}
+
+message RestartWithBufferPoolPrewarmRequest {
+  // mysql_shutdown_timeout bounds the mysqld shutdown, which writes the full page list.
+  vttime.Duration mysql_shutdown_timeout = 1;
+  // load_timeout bounds the wait for the load while the tablet is drained; unset means 1 hour.
+  vttime.Duration load_timeout = 2;
+}
+
+message RestartWithBufferPoolPrewarmResponse {}
+
+message SendBufferPoolPagesRequest {}
+
+message BufferPoolTablespace {
+  uint32 id = 1;
+  string name = 2;
+}
+
+message SendBufferPoolPagesResponse {
+  // tablespaces is set only on the first messages, before any pages.
+  repeated BufferPoolTablespace tablespaces = 1;
+  // pages is the next chunk of the ib_buffer_pool file ("space_id,page_no" lines).
+  bytes pages = 2;
+}
+
+message GetBufferPoolPageLoadStatusRequest {}
+
+message GetBufferPoolPageLoadStatusResponse {
+  enum Phase {
+    NONE = 0;
+    FETCHING = 1;
+    RESTARTING = 2;
+    LOADING = 3;
+    COMPLETE = 4;
+    FAILED = 5;
+  }
+  Phase phase = 1;
+  string error = 2;
+  vttime.Time started_at = 3;
+  vttime.Time finished_at = 4;
+  uint64 pages_loaded = 5;
+  uint64 pages_total = 6;
+  string mysql_load_status = 7;
+}
+
 message RestoreFromBackupRequest {
   vttime.Time backup_time = 1;
   // RestoreToPos indicates a position for a point-in-time recovery. The recovery
