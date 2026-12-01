@@ -978,6 +978,10 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 					}
 					if !shouldBeLeader && isLeader {
 						log.Info("Throttler: transition out of leadership")
+						// Drop the shard probes now rather than at the next dormant-paced refresh: a demoted dormant
+						// primary would otherwise keep probing its former replicas for up to dormantInventoryRefreshInterval.
+						lastInventoryRefresh = time.Time{}
+						go inventoryRefreshTicker.TickNow()
 					}
 
 					if transitionedIntoLeader {
@@ -1254,7 +1258,7 @@ func (throttler *Throttler) collectShardMetrics(ctx context.Context, tmClient tm
 // refreshInventory will re-structure the inventory based on reading config settings
 func (throttler *Throttler) refreshInventory(ctx context.Context) error {
 	throttler.inventoryRefreshes.Add(1)
-	statsThrottlerInventoryRefreshes.Add(1)
+	throttler.counter(statsThrottlerInventoryRefreshes, "InventoryRefreshes", "tablet inventory refreshes (topo reads)").Add(1)
 	// distribute the query/threshold from the throttler down to the cluster settings and from there to the probes
 	addProbe := func(alias string, tablet *topodatapb.Tablet, scope base.Scope, mysqlSettings *config.MySQLConfigurationSettings, probes base.Probes) bool {
 		for _, ignore := range mysqlSettings.IgnoreHosts {
