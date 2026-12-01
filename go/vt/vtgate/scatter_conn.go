@@ -70,13 +70,20 @@ type shardActionFunc func(rs *srvtopo.ResolvedShard, i int) error
 // multiGoTransaction is capable of executing multiple
 // shardActionTransactionFunc actions in parallel and consolidating
 // the results and errors for the caller.
+type shardActionTransactionFunc func(ctx context.Context, args shardActionArgs) (*shardActionInfo, error)
+
+// shardActionArgs holds the per-shard arguments passed to a
+// shardActionTransactionFunc.
 type shardActionArgs struct {
-	rs   *srvtopo.ResolvedShard
-	i    int
+	// rs is the resolved shard target and gateway to execute against.
+	rs *srvtopo.ResolvedShard
+
+	// i is the shard's index in the caller's resolved shard slice.
+	i int
+
+	// info holds the transaction and reserved-connection state for the shard.
 	info *shardActionInfo
 }
-
-type shardActionTransactionFunc func(ctx context.Context, args shardActionArgs) (*shardActionInfo, error)
 
 type (
 	nullResultsObserver struct{}
