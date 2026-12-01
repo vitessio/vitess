@@ -157,6 +157,11 @@ func TestParens(t *testing.T) {
 		{in: "a between (b = 1) and 2", expected: "a between (b = 1) and 2"},
 		{in: "a between 1 and (b = 1)", expected: "a between 1 and (b = 1)"},
 		{in: "(a = 1) member of ('[1]')", expected: "(a = 1) member of ('[1]')"},
+		{in: "a = 1 member of (j)", expected: "a = (1 member of (j))"},
+		{in: "a = (1 member of (j))", expected: "a = (1 member of (j))"},
+		{in: "1 member of (j) = a", expected: "1 member of (j) = a"},
+		{in: "a + 1 member of (j)", expected: "a + 1 member of (j)"},
+		{in: "(a not in (1)) member of (j)", expected: "(a not in (1)) member of (j)"},
 		{in: "(a = 1) regexp 'x'", expected: "(a = 1) regexp 'x'"},
 		{in: "(a = 1) not in (1)", expected: "(a = 1) not in (1)"},
 		{in: "(a = 1) not like 'x'", expected: "(a = 1) not like 'x'"},
@@ -220,4 +225,19 @@ func TestPrecedenceOfMemberOfWithAndWithoutParser(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, expression, String(ast2))
+}
+
+func TestMemberOfBindsTighterThanComparison(t *testing.T) {
+	// MySQL's left operand of MEMBER OF is a bit_expr, so `a = 1 member of (j)` is `a = (1 member of (j))`.
+	expr, err := NewTestParser().ParseExpr("a = 1 member of (j)")
+	require.NoError(t, err)
+
+	cmp, ok := expr.(*ComparisonExpr)
+	require.True(t, ok, "expected ComparisonExpr, got %T", expr)
+	assert.Equal(t, EqualOp, cmp.Operator)
+	assert.Equal(t, "a", String(cmp.Left))
+	member, ok := cmp.Right.(*MemberOfExpr)
+	require.True(t, ok, "expected MemberOfExpr, got %T", cmp.Right)
+	assert.Equal(t, "1", String(member.Value))
+	assert.Equal(t, "j", String(member.JSONArr))
 }
