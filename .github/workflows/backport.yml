@@ -69,10 +69,11 @@ jobs:
           git config --global merge.conflictStyle zdiff3
 
       # vitess-bot cannot approve the pull requests it opens, so a separate App approves the
-      # ports that cherry-picked cleanly.
+      # ports that cherry-picked cleanly. If this fails, the ports are still opened, unapproved.
       - name: Generate approver App token
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         id: approver-token
+        continue-on-error: true
         with:
           app-id: ${{ vars.APPROVER_APP_ID }}
           private-key: ${{ secrets.APPROVER_PRIVATE_KEY }}
@@ -102,6 +103,10 @@ jobs:
           # request is still open, not a draft, and at that commit.
           approve_port() {
             local pr_number="$1" head_sha="$2" current
+            if [ -z "$APPROVER_TOKEN" ]; then
+              echo "::warning::Not approving #${pr_number}: no approver App token"
+              return 0
+            fi
             if ! current=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr_number}" --jq '"\(.state) \(.draft) \(.head.sha)"'); then
               echo "::warning::Not approving #${pr_number}: failed to read the pull request"
               return 0
@@ -182,9 +187,10 @@ jobs:
             exit 1
           fi
 
-          # Only port pull requests that went through review on main or a release branch.
-          if [[ "$PR_BASE" != "main" && ! "$PR_BASE" =~ ^release-[0-9]+\.[0-9]+$ ]]; then
-            echo "Error: PR #$PR_NUMBER was merged into $PR_BASE, not main or a release branch. Cannot port it."
+          # Only port pull requests that went through review. These are the branches the
+          # require-pull-request ruleset covers; keep them in sync with it.
+          if [[ ! "$PR_BASE" =~ ^(main|release-([0-9]|[1-9][0-9])\.[0-9])$ ]]; then
+            echo "Error: PR #$PR_NUMBER was merged into $PR_BASE, which the require-pull-request ruleset does not cover. Cannot port it."
             exit 1
           fi
 
