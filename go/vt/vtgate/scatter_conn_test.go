@@ -17,6 +17,8 @@ limitations under the License.
 package vtgate
 
 import (
+	"context"
+	"fmt"
 	"log/slog"
 	"sync"
 	"testing"
@@ -37,7 +39,9 @@ import (
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/srvtopo"
 	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vtgate/engine"
 	econtext "vitess.io/vitess/go/vt/vtgate/executorcontext"
+	"vitess.io/vitess/go/vt/vttablet/sandboxconn"
 )
 
 // This file uses the sandbox_test framework.
@@ -803,4 +807,237 @@ func TestActionInfoWithTabletAlias(t *testing.T) {
 		assert.Equal(t, nothing, info.actionNeeded)
 		assert.Nil(t, info.alias)
 	})
+}
+
+func TestStreamExecuteMultiSavepointsAndPreQueries(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+	ks := "TestStreamExecuteMultiSavepointsAndPreQueries"
+
+	t.Run("mixed shard action states", func(t *testing.T) {
+		hc := discovery.NewFakeHealthCheck(nil)
+		sc := newTestScatterConn(ctx, hc, newSandboxForCells(ctx, []string{"aa"}), "aa")
+
+		shards := []string{"-40", "40-80", "80-c0", "c0-"}
+		rss := make([]*srvtopo.ResolvedShard, len(shards))
+		sbcs := make([]*sandboxconn.SandboxConn, len(shards))
+		bindVars := make([]map[string]*querypb.BindVariable, len(shards))
+		for i, shard := range shards {
+			sbc := hc.AddTestTablet("aa", shard, int32(i)+1, ks, shard, topodatapb.TabletType_PRIMARY, true, 1, nil)
+			sbcs[i] = sbc
+			rss[i] = &srvtopo.ResolvedShard{
+				Target: &querypb.Target{
+					Keyspace:   ks,
+					Shard:      shard,
+					TabletType: topodatapb.TabletType_PRIMARY,
+				},
+				Gateway: sbc,
+			}
+		}
+
+		session := econtext.NewSafeSession(&vtgatepb.Session{
+			InTransaction:   true,
+			InReservedConn:  true,
+			Savepoints:      []string{"savepoint sp1"},
+			SystemVariables: map[string]string{"sql_mode": "''"},
+			ShardSessions: []*vtgatepb.Session_ShardSession{
+				{Target: rss[0].Target, TransactionId: 10, ReservedId: 20},
+				{Target: rss[1].Target, ReservedId: 21},
+				{Target: rss[2].Target, TransactionId: 12},
+			},
+		})
+
+		errs := sc.StreamExecuteMulti(ctx, nil, "select 1", rss, bindVars, session, false, func(*sqltypes.Result) error {
+			return nil
+		}, nullResultsObserver{}, false)
+		require.Empty(t, errs)
+
+		assert.Equal(t, []string{"select 1"}, sbcs[0].StringQueries())
+		assert.Equal(t, []string{"savepoint sp1", "select 1"}, sbcs[1].StringQueries())
+		assert.Equal(t, []string{"set sql_mode = ''", "select 1"}, sbcs[2].StringQueries())
+		assert.Equal(t, []string{"set sql_mode = ''", "savepoint sp1", "select 1"}, sbcs[3].StringQueries())
+	})
+
+	t.Run("begin retry forwards savepoints and prequeries", func(t *testing.T) {
+		hc := discovery.NewFakeHealthCheck(nil)
+		sc := newTestScatterConn(ctx, hc, newSandboxForCells(ctx, []string{"aa"}), "aa")
+
+		sbc0 := hc.AddTestTablet("aa", "-80", 1, ks, "-80", topodatapb.TabletType_PRIMARY, true, 1, nil)
+		sbc1 := hc.AddTestTablet("aa", "80-", 2, ks, "80-", topodatapb.TabletType_PRIMARY, true, 1, nil)
+		sbc0.EphemeralShardErr = sqlerror.NewSQLError(sqlerror.CRServerGone, sqlerror.SSUnknownSQLState, "MySQL server has gone away")
+
+		rss := []*srvtopo.ResolvedShard{
+			{Target: &querypb.Target{Keyspace: ks, Shard: "-80", TabletType: topodatapb.TabletType_PRIMARY}, Gateway: sbc0},
+			{Target: &querypb.Target{Keyspace: ks, Shard: "80-", TabletType: topodatapb.TabletType_PRIMARY}, Gateway: sbc1},
+		}
+		bindVars := []map[string]*querypb.BindVariable{nil, nil}
+
+		session := econtext.NewSafeSession(&vtgatepb.Session{
+			InTransaction:   true,
+			InReservedConn:  true,
+			Savepoints:      []string{"savepoint sp1"},
+			SystemVariables: map[string]string{"sql_mode": "''"},
+			ShardSessions: []*vtgatepb.Session_ShardSession{
+				{Target: rss[0].Target, ReservedId: 21, TabletAlias: sbc0.Tablet().Alias},
+				{Target: rss[1].Target, TransactionId: 10, ReservedId: 22, TabletAlias: sbc1.Tablet().Alias},
+			},
+		})
+
+		errs := sc.StreamExecuteMulti(ctx, nil, "select 1", rss, bindVars, session, false, func(*sqltypes.Result) error {
+			return nil
+		}, nullResultsObserver{}, false)
+		require.Empty(t, errs)
+
+		assert.Equal(t, []string{"set sql_mode = ''", "savepoint sp1", "select 1"}, sbc0.StringQueries())
+		assert.Equal(t, []string{"select 1"}, sbc1.StringQueries())
+	})
+}
+
+func TestExecuteMultiShardActionBehaviors(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+	ks := "TestExecuteMultiShardActionBehaviors"
+
+	t.Run("begin retry forwards savepoints and prequeries", func(t *testing.T) {
+		hc := discovery.NewFakeHealthCheck(nil)
+		sc := newTestScatterConn(ctx, hc, newSandboxForCells(ctx, []string{"aa"}), "aa")
+
+		sbc0 := hc.AddTestTablet("aa", "-80", 1, ks, "-80", topodatapb.TabletType_PRIMARY, true, 1, nil)
+		sbc1 := hc.AddTestTablet("aa", "80-", 2, ks, "80-", topodatapb.TabletType_PRIMARY, true, 1, nil)
+		sbc0.EphemeralShardErr = sqlerror.NewSQLError(sqlerror.CRServerGone, sqlerror.SSUnknownSQLState, "MySQL server has gone away")
+
+		rss := []*srvtopo.ResolvedShard{
+			{Target: &querypb.Target{Keyspace: ks, Shard: "-80", TabletType: topodatapb.TabletType_PRIMARY}, Gateway: sbc0},
+			{Target: &querypb.Target{Keyspace: ks, Shard: "80-", TabletType: topodatapb.TabletType_PRIMARY}, Gateway: sbc1},
+		}
+		queries := []*querypb.BoundQuery{{Sql: "select 1"}, {Sql: "select 1"}}
+
+		session := econtext.NewSafeSession(&vtgatepb.Session{
+			InTransaction:   true,
+			InReservedConn:  true,
+			Savepoints:      []string{"savepoint sp1"},
+			SystemVariables: map[string]string{"sql_mode": "''"},
+			ShardSessions: []*vtgatepb.Session_ShardSession{
+				{Target: rss[0].Target, ReservedId: 21, TabletAlias: sbc0.Tablet().Alias},
+				{Target: rss[1].Target, TransactionId: 10, ReservedId: 22, TabletAlias: sbc1.Tablet().Alias},
+			},
+		})
+
+		_, errs := sc.ExecuteMultiShard(ctx, nil, rss, queries, session, false, false, nullResultsObserver{}, false)
+		require.Empty(t, errs)
+
+		assert.Equal(t, []string{"set sql_mode = ''", "savepoint sp1", "select 1"}, sbc0.StringQueries())
+		assert.Equal(t, []string{"select 1"}, sbc1.StringQueries())
+	})
+
+	t.Run("per-shard tablet alias mismatch rejects before execution", func(t *testing.T) {
+		hc := discovery.NewFakeHealthCheck(nil)
+		sc := newTestScatterConn(ctx, hc, newSandboxForCells(ctx, []string{"aa"}), "aa")
+
+		sbc0 := hc.AddTestTablet("aa", "-80", 50, ks, "-80", topodatapb.TabletType_PRIMARY, true, 1, nil)
+		sbc1 := hc.AddTestTablet("aa", "80-", 100, ks, "80-", topodatapb.TabletType_PRIMARY, true, 1, nil)
+
+		rss := []*srvtopo.ResolvedShard{
+			{Target: &querypb.Target{Keyspace: ks, Shard: "-80", TabletType: topodatapb.TabletType_PRIMARY}, Gateway: sbc0},
+			{Target: &querypb.Target{Keyspace: ks, Shard: "80-", TabletType: topodatapb.TabletType_PRIMARY}, Gateway: sbc1},
+		}
+		queries := []*querypb.BoundQuery{{Sql: "select 1"}, {Sql: "select 1"}}
+
+		session := econtext.NewSafeSession(&vtgatepb.Session{
+			InTransaction: true,
+			ShardSessions: []*vtgatepb.Session_ShardSession{{
+				Target:        rss[0].Target,
+				TransactionId: 12345,
+				TabletAlias:   sbc0.Tablet().Alias,
+			}},
+		})
+		session.SetTargetTabletAlias(sbc1.Tablet().Alias)
+
+		_, errs := sc.ExecuteMultiShard(ctx, nil, rss, queries, session, false, false, nullResultsObserver{}, false)
+		require.Len(t, errs, 1)
+		require.ErrorContains(t, errs[0], "cannot change tablet target mid-transaction")
+		assert.EqualValues(t, 0, sbc0.ExecCount.Load())
+		assert.EqualValues(t, 1, sbc1.ExecCount.Load())
+	})
+
+	t.Run("ignore reserve txn skips begin and reserve", func(t *testing.T) {
+		hc := discovery.NewFakeHealthCheck(nil)
+		sc := newTestScatterConn(ctx, hc, newSandboxForCells(ctx, []string{"aa"}), "aa")
+
+		sbc0 := hc.AddTestTablet("aa", "-80", 1, ks, "-80", topodatapb.TabletType_PRIMARY, true, 1, nil)
+		sbc1 := hc.AddTestTablet("aa", "80-", 2, ks, "80-", topodatapb.TabletType_PRIMARY, true, 1, nil)
+
+		rss := []*srvtopo.ResolvedShard{
+			{Target: &querypb.Target{Keyspace: ks, Shard: "-80", TabletType: topodatapb.TabletType_PRIMARY}, Gateway: sbc0},
+			{Target: &querypb.Target{Keyspace: ks, Shard: "80-", TabletType: topodatapb.TabletType_PRIMARY}, Gateway: sbc1},
+		}
+		queries := []*querypb.BoundQuery{{Sql: "select 1"}, {Sql: "select 1"}}
+
+		session := econtext.NewSafeSession(&vtgatepb.Session{
+			InTransaction:  true,
+			InReservedConn: true,
+		})
+		ignoreCtx := context.WithValue(ctx, engine.IgnoreReserveTxn, true)
+
+		_, errs := sc.ExecuteMultiShard(ignoreCtx, nil, rss, queries, session, false, false, nullResultsObserver{}, false)
+		require.Empty(t, errs)
+		assert.Empty(t, session.ShardSessions)
+		for _, sbc := range []*sandboxconn.SandboxConn{sbc0, sbc1} {
+			assert.EqualValues(t, 1, sbc.ExecCount.Load())
+			assert.EqualValues(t, 0, sbc.BeginCount.Load())
+			assert.EqualValues(t, 0, sbc.ReserveCount.Load())
+		}
+	})
+}
+
+func TestExecuteMultiShardSingleModeCrossShardReadOnlyPromotion(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+	ks := "TestExecuteMultiShardSingleModeCrossShardReadOnlyPromotion"
+	hc := discovery.NewFakeHealthCheck(nil)
+	sc := newTestScatterConn(ctx, hc, newSandboxForCells(ctx, []string{"aa"}), "aa")
+	sc.txConn.txMode = &StaticConfig{TxMode: vtgatepb.TransactionMode_SINGLE}
+
+	const numShards = 40
+	rss := make([]*srvtopo.ResolvedShard, numShards)
+	queries := make([]*querypb.BoundQuery, numShards)
+	sbcs := make([]*sandboxconn.SandboxConn, numShards)
+	for i := range numShards {
+		shard := fmt.Sprintf("shard-%02d", i)
+		sbc := hc.AddTestTablet("aa", shard, int32(i)+1, ks, shard, topodatapb.TabletType_PRIMARY, true, 1, nil)
+		sbcs[i] = sbc
+		rss[i] = &srvtopo.ResolvedShard{
+			Target: &querypb.Target{
+				Keyspace:   ks,
+				Shard:      shard,
+				TabletType: topodatapb.TabletType_PRIMARY,
+			},
+			Gateway: sbc,
+		}
+		queries[i] = &querypb.BoundQuery{Sql: "select 1"}
+	}
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{
+		InTransaction:   true,
+		TransactionMode: vtgatepb.TransactionMode_SINGLE,
+	})
+	session.SetExecReadQuery(true)
+
+	_, errs := sc.ExecuteMultiShard(ctx, nil, rss, queries, session, false, false, nullResultsObserver{}, false)
+	require.Empty(t, errs)
+	require.Len(t, session.ShardSessions, numShards)
+
+	session.SetExecReadQuery(false)
+	_, errs = sc.ExecuteMultiShard(ctx, nil, rss, queries, session, false, false, nullResultsObserver{}, false)
+	require.Len(t, errs, numShards-1)
+	for _, err := range errs {
+		require.ErrorContains(t, err, "multi-db transaction attempted")
+		assert.Equal(t, vtrpcpb.Code_ABORTED, vterrors.Code(err))
+	}
+	assert.False(t, session.InTransaction())
+
+	assert.EqualValues(t, 2, sbcs[0].ExecCount.Load())
+	assert.EqualValues(t, 1, sbcs[0].RollbackCount.Load())
+	for i := 1; i < numShards; i++ {
+		assert.EqualValues(t, 1, sbcs[i].ExecCount.Load())
+		assert.EqualValues(t, 1, sbcs[i].BeginCount.Load())
+		assert.EqualValues(t, 1, sbcs[i].RollbackCount.Load())
+	}
 }
