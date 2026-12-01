@@ -501,6 +501,24 @@ func (throttler *Throttler) WatchSrvKeyspaceCallback(srvks *topodatapb.SrvKeyspa
 	return true
 }
 
+// applyInventoryThresholds derives the inventory default threshold of every metric, including the legacy
+// single threshold and custom query, and converges them with the throttler config. It runs on every inventory
+// refresh and whenever a config is applied, so a threshold change takes effect at once rather than at the next
+// refresh, which a dormant throttler paces at dormantInventoryRefreshInterval.
+func (throttler *Throttler) applyInventoryThresholds() {
+	metricNameUsedAsDefault := throttler.metricNameUsedAsDefault()
+	metricsThreshold := throttler.GetMetricsThreshold()
+	for metricName, selfMetric := range base.RegisteredSelfMetrics {
+		threshold := selfMetric.DefaultThreshold()
+		if (metricName == metricNameUsedAsDefault || metricName == base.DefaultMetricName) && metricsThreshold != 0 {
+			// backwards compatibility to v20:
+			threshold = metricsThreshold
+		}
+		throttler.metricThresholds.Set(inventoryPrefix+metricName.String(), threshold, cache.DefaultExpiration)
+	}
+	throttler.convergeMetricThresholds()
+}
+
 // convergeMetricThresholds looks at metric thresholds as defined by:
 //   - inventory (also includes changes to throttler.MetricsThreshold). This always includes all known metrics
 //     ie lag, threads_running, etc...
@@ -586,7 +604,9 @@ func (throttler *Throttler) applyThrottlerConfig(ctx context.Context, throttlerC
 				throttler.metricThresholds.Delete(throttlerConfigPrefix + metricName.String())
 			}
 		}
-		throttler.convergeMetricThresholds()
+		// Also re-derive the inventory defaults from the legacy threshold and custom query stored above, so the
+		// change is effective now and does not wait for the next inventory refresh.
+		throttler.applyInventoryThresholds()
 	}
 	if throttlerConfig.Enabled {
 		go throttler.Enable()
@@ -1296,17 +1316,7 @@ func (throttler *Throttler) refreshInventory(ctx context.Context) error {
 		}
 	}
 
-	metricNameUsedAsDefault := throttler.metricNameUsedAsDefault()
-	metricsThreshold := throttler.GetMetricsThreshold()
-	for metricName, selfMetric := range base.RegisteredSelfMetrics {
-		threshold := selfMetric.DefaultThreshold()
-		if (metricName == metricNameUsedAsDefault || metricName == base.DefaultMetricName) && metricsThreshold != 0 {
-			// backwards compatibility to v20:
-			threshold = metricsThreshold
-		}
-		throttler.metricThresholds.Set(inventoryPrefix+metricName.String(), threshold, cache.DefaultExpiration)
-	}
-	throttler.convergeMetricThresholds()
+	throttler.applyInventoryThresholds()
 
 	clusterSettingsCopy := throttler.configSettings.MySQLStore
 	// config may dynamically change, but internal structure (config.Settings().MySQLStore.Clusters in our case)

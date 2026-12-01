@@ -437,9 +437,11 @@ func TestApplyThrottlerConfig(t *testing.T) {
 	})
 	t.Run("metric thresholds", func(t *testing.T) {
 		{
+			// The legacy threshold applies to the default metric as soon as the config is applied, without
+			// waiting for an inventory refresh (the throttler was disabled by this config, so none ran).
 			val, ok := throttler.metricThresholds.Get("lag")
 			require.True(t, ok)
-			assert.Equal(t, float64(0.75), val)
+			assert.Equal(t, float64(14), val)
 		}
 		{
 			val, ok := throttler.metricThresholds.Get("threads_running")
@@ -1868,6 +1870,47 @@ func TestInventoryRefreshFollowsDormancy(t *testing.T) {
 		assert.False(t, throttler.isDormant())
 		cancel()
 	})
+}
+
+// Waking from dormancy forces an inventory refresh on its own: with the regular refresh a minute away, only the
+// dormant-to-active transition can produce the refresh observed right after the first check.
+func TestInventoryRefreshForcedOnWake(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	throttler := newTestThrottler()
+	throttler.dormantPeriod = time.Second
+	throttler.recentCheckDormantDiff = int64(throttler.dormantPeriod / recentCheckRateLimiterInterval)
+	throttler.inventoryRefreshInterval = time.Minute
+	throttler.dormantInventoryRefreshInterval = time.Minute
+
+	runThrottler(t, ctx, throttler, 20*time.Second, func(t *testing.T, ctx context.Context) {
+		// Startup and leadership refreshes are long done; the next regular tick is at least a minute away.
+		require.Eventually(t, throttler.isDormant, throttler.dormantPeriod+3*recentCheckRateLimiterInterval, 50*time.Millisecond)
+		before := throttler.inventoryRefreshes.Load()
+		time.Sleep(300 * time.Millisecond)
+		require.Equal(t, before, throttler.inventoryRefreshes.Load(), "no refresh expected while dormant with a one-minute pace")
+
+		throttler.Check(ctx, throttlerapp.OnlineDDLName.String(), nil, &CheckFlags{Scope: base.SelfScope})
+		require.Eventually(t, func() bool { return throttler.inventoryRefreshes.Load() > before }, time.Second, 10*time.Millisecond,
+			"the first check after dormancy must force an inventory refresh")
+		cancel()
+	})
+}
+
+// A legacy threshold or custom query applied through the throttler config takes effect at once, not at the next
+// inventory refresh, which a dormant throttler paces slowly.
+func TestApplyThrottlerConfigLegacyThresholdWithoutRefresh(t *testing.T) {
+	throttler := newTestThrottler()
+	// Nothing has refreshed the inventory yet, so no effective threshold exists.
+	_, ok := throttler.metricThresholds.Get("lag")
+	require.False(t, ok)
+
+	throttler.applyThrottlerConfig(t.Context(), &topodatapb.ThrottlerConfig{Enabled: false, Threshold: 7.5})
+	assert.Equal(t, 7.5, throttler.GetMetricsThreshold())
+	val, ok := throttler.metricThresholds.Get("lag")
+	require.True(t, ok)
+	assert.Equal(t, 7.5, val)
 }
 
 // Enable marks the throttler enabled before Operate creates the rate limiter that checks mark, and the query
