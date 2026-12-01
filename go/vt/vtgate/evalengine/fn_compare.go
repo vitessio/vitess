@@ -62,12 +62,12 @@ func (b *builtinCoalesce) eval(env *ExpressionEnv) (eval, error) {
 
 func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 	var (
-		ta typeAggregation
-		ca collationAggregation
+		ta           typeAggregation
+		ca           collationAggregation
+		temporalPrec int32
 	)
 
 	f := flagNullable
-	argTypes := make([]sqltypes.Type, 0, len(b.Arguments))
 	for _, arg := range b.Arguments {
 		tt, err := arg.compile(c)
 		if err != nil {
@@ -76,8 +76,15 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 		if !tt.nullable() {
 			f = 0
 		}
-		argTypes = append(argTypes, tt.Type)
 		ta.add(tt.Type, tt.Flag, tt.Size, tt.Scale)
+		switch tt.Type {
+		case sqltypes.Datetime, sqltypes.Timestamp, sqltypes.Time:
+			size := tt.Size
+			if size > datetime2.DefaultPrecision {
+				size = tt.Scale
+			}
+			temporalPrec = max(temporalPrec, size)
+		}
 		if err := ca.add(tt.Col, c.env.CollationEnv()); err != nil {
 			return ctype{}, err
 		}
@@ -85,17 +92,9 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 
 	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result(), Size: ta.size, Scale: ta.scale}
 
-	// Widen the selected value to the precision we report, unless the
-	// temporal types are mixed
-	var prec uint8
-	if ct.Type == sqltypes.Datetime || ct.Type == sqltypes.Timestamp || ct.Type == sqltypes.Time {
-		prec = uint8(ct.Size)
-		for _, tt := range argTypes {
-			if tt != ct.Type && tt != sqltypes.Null {
-				prec = 0
-				break
-			}
-		}
+	switch ct.Type {
+	case sqltypes.Datetime, sqltypes.Timestamp, sqltypes.Time:
+		ct.Size = min(temporalPrec, datetime2.DefaultPrecision)
 	}
 
 	args := len(b.Arguments)
@@ -103,8 +102,20 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 	c.asm.emit(func(env *ExpressionEnv) int {
 		for sp := env.vm.sp - args; sp < env.vm.sp; sp++ {
 			if arg := env.vm.stack[sp]; arg != nil {
-				if t, ok := arg.(*evalTemporal); ok && t.prec < prec {
-					arg = &evalTemporal{t: t.t, dt: t.dt, prec: prec}
+				switch ct.Type {
+				case sqltypes.Datetime, sqltypes.Timestamp, sqltypes.Time:
+					if t, ok := arg.(*evalTemporal); ok {
+						prec := uint8(ct.Size)
+						if ct.Type == sqltypes.Datetime && t.t != ct.Type {
+							arg = t.toDateTime(int(prec), env.now)
+						} else if t.prec < prec {
+							arg = &evalTemporal{t: t.t, dt: t.dt, prec: prec}
+						}
+					}
+				case sqltypes.Decimal:
+					if d, ok := arg.(*evalDecimal); ok && d.length < ct.Scale {
+						arg = env.vm.arena.newEvalDecimalWithPrec(d.dec, ct.Scale)
+					}
 				}
 				env.vm.stack[env.vm.sp-args] = arg
 				break
