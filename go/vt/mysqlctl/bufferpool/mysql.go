@@ -1,0 +1,228 @@
+/*
+Copyright 2026 The Vitess Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package bufferpool
+
+import (
+	"context"
+	"strconv"
+	"time"
+
+	"vitess.io/vitess/go/sqltypes"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
+	"vitess.io/vitess/go/vt/vterrors"
+)
+
+const (
+	dumpStatusQuery = "select variable_value from performance_schema.global_status " +
+		"where variable_name = 'Innodb_buffer_pool_dump_status'"
+	loadStatusQuery = "select variable_value from performance_schema.global_status " +
+		"where variable_name = 'Innodb_buffer_pool_load_status'"
+	dumpPctQuery = "select @@global.innodb_buffer_pool_dump_pct"
+	pathQuery    = "select @@global.innodb_data_home_dir, @@global.datadir, " +
+		"@@global.innodb_buffer_pool_filename"
+	tablespacesQuery = "select space, name from information_schema.innodb_tablespaces"
+	poolPagesQuery   = "select @@global.innodb_buffer_pool_size div @@global.innodb_page_size"
+
+	// restoreTimeout bounds the restore of dump_pct, which must run even when
+	// the caller's context has ended.
+	restoreTimeout = 30 * time.Second
+	// sameSecondWait outlasts the one-second resolution of dump timestamps.
+	sameSecondWait = time.Second
+)
+
+// DBA is the part of mysqlctl.MysqlDaemon that this package needs.
+type DBA interface {
+	ExecuteSuperQuery(ctx context.Context, query string) error
+	FetchSuperQuery(ctx context.Context, query string) (*sqltypes.Result, error)
+}
+
+func setDumpPctQuery(pct uint64) string {
+	return "set global innodb_buffer_pool_dump_pct = " + strconv.FormatUint(pct, 10)
+}
+
+// fetchRow runs query and returns its only row, which must have cols columns.
+func fetchRow(ctx context.Context, db DBA, query string, cols int) ([]sqltypes.Value, error) {
+	res, err := db.FetchSuperQuery(ctx, query)
+	if err != nil {
+		return nil, vterrors.Wrapf(err, "running %q", query)
+	}
+	if len(res.Rows) != 1 || len(res.Rows[0]) != cols {
+		return nil, vterrors.VT13001("unexpected result shape for " + query)
+	}
+	return res.Rows[0], nil
+}
+
+// ReadPath returns the path of the buffer pool dump file on this MySQL.
+func ReadPath(ctx context.Context, db DBA) (string, error) {
+	row, err := fetchRow(ctx, db, pathQuery, 3)
+	if err != nil {
+		return "", err
+	}
+	return FilePath(row[0].ToString(), row[1].ToString(), row[2].ToString()), nil
+}
+
+// ReadTablespaces returns the tablespace names by ID of this MySQL.
+func ReadTablespaces(ctx context.Context, db DBA) (map[uint32]string, error) {
+	res, err := db.FetchSuperQuery(ctx, tablespacesQuery)
+	if err != nil {
+		return nil, vterrors.Wrapf(err, "running %q", tablespacesQuery)
+	}
+	spaces := make(map[uint32]string, len(res.Rows))
+	for _, row := range res.Rows {
+		if len(row) != 2 {
+			return nil, vterrors.VT13001("unexpected result shape for " + tablespacesQuery)
+		}
+		id, err := strconv.ParseUint(row[0].ToString(), 10, 32)
+		if err != nil {
+			return nil, vterrors.Wrapf(err, "parsing tablespace ID %q", row[0].ToString())
+		}
+		spaces[uint32(id)] = row[1].ToString()
+	}
+	return spaces, nil
+}
+
+// ReadPoolPages returns the number of pages the buffer pool holds when full.
+func ReadPoolPages(ctx context.Context, db DBA) (uint64, error) {
+	row, err := fetchRow(ctx, db, poolPagesQuery, 1)
+	if err != nil {
+		return 0, err
+	}
+	pages, err := strconv.ParseUint(row[0].ToString(), 10, 64)
+	if err != nil {
+		return 0, vterrors.Wrapf(err, "parsing buffer pool pages %q", row[0].ToString())
+	}
+	if pages == 0 {
+		return 0, vterrors.VT13001("buffer pool has zero pages")
+	}
+	return pages, nil
+}
+
+// ReadDumpStatus returns the status of the latest buffer pool dump.
+func ReadDumpStatus(ctx context.Context, db DBA) (Status, error) {
+	row, err := fetchRow(ctx, db, dumpStatusQuery, 1)
+	if err != nil {
+		return Status{}, err
+	}
+	return ParseDumpStatus(row[0].ToString()), nil
+}
+
+// ReadLoadStatus returns the status of the latest buffer pool load.
+func ReadLoadStatus(ctx context.Context, db DBA) (Status, error) {
+	row, err := fetchRow(ctx, db, loadStatusQuery, 1)
+	if err != nil {
+		return Status{}, err
+	}
+	return ParseLoadStatus(row[0].ToString()), nil
+}
+
+// readDumpPct returns innodb_buffer_pool_dump_pct, which is from 1 to 100.
+func readDumpPct(ctx context.Context, db DBA) (uint64, error) {
+	row, err := fetchRow(ctx, db, dumpPctQuery, 1)
+	if err != nil {
+		return 0, err
+	}
+	pct, err := strconv.ParseUint(row[0].ToString(), 10, 64)
+	if err != nil || pct < 1 || pct > 100 {
+		return 0, vterrors.VT13001("innodb_buffer_pool_dump_pct is " + row[0].ToString())
+	}
+	return pct, nil
+}
+
+// Dump writes every page of the buffer pool to the dump file, whatever
+// innodb_buffer_pool_dump_pct is, and waits until MySQL is done. It sets
+// dump_pct to 100 for the dump and restores it on every path.
+func Dump(ctx context.Context, db DBA, poll time.Duration) (err error) {
+	if poll <= 0 {
+		return vterrors.VT13001("buffer pool dump poll interval must be positive")
+	}
+	pct, err := readDumpPct(ctx, db)
+	if err != nil {
+		return err
+	}
+	before, err := ReadDumpStatus(ctx, db)
+	if err != nil {
+		return err
+	}
+	if before.State == StateCompleted {
+		// The status has one-second resolution, so a completion in the same
+		// second as the earlier one would look the same.
+		select {
+		case <-time.After(sameSecondWait):
+		case <-ctx.Done():
+			return vterrors.Wrap(ctx.Err(), "waiting to start the buffer pool dump")
+		}
+	}
+	// Restoring is idempotent, so register it before the set: a set that
+	// fails after MySQL applied it must not leave dump_pct at 100.
+	defer restoreDumpPct(ctx, db, pct, &err)
+	if err = db.ExecuteSuperQuery(ctx, setDumpPctQuery(100)); err != nil {
+		return vterrors.Wrap(err, "setting innodb_buffer_pool_dump_pct to 100")
+	}
+	err = db.ExecuteSuperQuery(ctx, "set global innodb_buffer_pool_dump_now = on")
+	if err != nil {
+		return vterrors.Wrap(err, "starting the buffer pool dump")
+	}
+	return waitForDump(ctx, db, before, poll)
+}
+
+// restoreDumpPct restores dump_pct on a context that outlives cancellation. A
+// failure is joined to *errp, which is nil only when the dump succeeded.
+func restoreDumpPct(ctx context.Context, db DBA, pct uint64, errp *error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
+	defer cancel()
+	if err := db.ExecuteSuperQuery(ctx, setDumpPctQuery(pct)); err != nil {
+		if *errp == nil {
+			*errp = vterrors.Wrapf(err, "restoring innodb_buffer_pool_dump_pct to %d", pct)
+			return
+		}
+		*errp = vterrors.Wrapf(*errp,
+			"restoring innodb_buffer_pool_dump_pct to %d also failed: %v", pct, err)
+	}
+}
+
+// waitForDump polls until the dump status is a completion other than before,
+// or a failure of this dump, or ctx ends. A failure with the same text as
+// before, with no in-progress status seen since the trigger, is treated as the
+// earlier dump's, so it is kept polling.
+func waitForDump(ctx context.Context, db DBA, before Status, poll time.Duration) error {
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+	last := before
+	sawInProgress := false
+	for {
+		select {
+		case <-ctx.Done():
+			return vterrors.Wrapf(ctx.Err(),
+				"waiting for the buffer pool dump, last status %q", last.Raw)
+		case <-ticker.C:
+		}
+		status, err := ReadDumpStatus(ctx, db)
+		if err != nil {
+			return err
+		}
+		last = status
+		switch {
+		case status.State == StateInProgress:
+			sawInProgress = true
+		case status.State == StateCompleted && status.Raw != before.Raw:
+			return nil
+		case status.State == StateFailed && (sawInProgress || status.Raw != before.Raw):
+			return vterrors.Errorf(vtrpcpb.Code_INTERNAL,
+				"buffer pool dump failed: %s", status.Raw)
+		}
+	}
+}
