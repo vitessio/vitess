@@ -212,6 +212,12 @@ type TabletManager struct {
 	// first before other mutexes.
 	actionSema *semaphore.Weighted
 
+	// bufferPoolDumpSem serializes the buffer pool dumps that SendBufferPoolPages
+	// runs: a concurrent second call would take the raised dump_pct as the original
+	// and could not tell its dump's completion status from the first one's. A waiter
+	// gives up when its context ends.
+	bufferPoolDumpSem *semaphore.Weighted
+
 	// mutex protects all the following fields (that start with '_'),
 	// only hold the mutex to update the fields, nothing else.
 	mutex sync.Mutex
@@ -470,6 +476,7 @@ func (tm *TabletManager) Start(tablet *topodatapb.Tablet, config *tabletenv.Tabl
 
 	tm.tmState = newTMState(tm, tablet)
 	tm.actionSema = semaphore.NewWeighted(1)
+	tm.bufferPoolDumpSem = semaphore.NewWeighted(1)
 	tm._waitForGrantsComplete = make(chan struct{})
 
 	tm.baseTabletType = tablet.Type
