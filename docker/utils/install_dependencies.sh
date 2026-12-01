@@ -101,8 +101,12 @@ mysql80)
     ;;
 mysql84)
     if [ -z "$VERSION" ]; then
-        VERSION=8.4.6
+        VERSION=8.4.13.1
     fi
+    # MySQL Shell has its own version: as of 26.7, it has one release series
+    # for all supported MySQL Server versions, and its 8.4 series is
+    # discontinued.
+    MYSQL_SHELL_VERSION=26.10.0.1
     do_fetch "https://repo.mysql.com/apt/debian/pool/mysql-8.4-lts/m/mysql-community/mysql-common_${VERSION}-1debian12_amd64.deb" "/tmp/mysql-common_${VERSION}-1debian12_amd64.deb"
     do_fetch "https://repo.mysql.com/apt/debian/pool/mysql-8.4-lts/m/mysql-community/libmysqlclient24_${VERSION}-1debian12_amd64.deb" "/tmp/libmysqlclient24_${VERSION}-1debian12_amd64.deb"
     do_fetch "https://repo.mysql.com/apt/debian/pool/mysql-8.4-lts/m/mysql-community/mysql-community-client-core_${VERSION}-1debian12_amd64.deb" "/tmp/mysql-community-client-core_${VERSION}-1debian12_amd64.deb"
@@ -112,7 +116,7 @@ mysql84)
     do_fetch "https://repo.mysql.com/apt/debian/pool/mysql-8.4-lts/m/mysql-community/mysql-community-server-core_${VERSION}-1debian12_amd64.deb" "/tmp/mysql-community-server-core_${VERSION}-1debian12_amd64.deb"
     do_fetch "https://repo.mysql.com/apt/debian/pool/mysql-8.4-lts/m/mysql-community/mysql-community-server_${VERSION}-1debian12_amd64.deb" "/tmp/mysql-community-server_${VERSION}-1debian12_amd64.deb"
     do_fetch "https://repo.mysql.com/apt/debian/pool/mysql-8.4-lts/m/mysql-community/mysql-server_${VERSION}-1debian12_amd64.deb" "/tmp/mysql-server_${VERSION}-1debian12_amd64.deb"
-    do_fetch "https://repo.mysql.com/apt/debian/pool/mysql-8.4-lts/m/mysql-shell/mysql-shell_${VERSION}-1debian12_amd64.deb" "/tmp/mysql-shell_${VERSION}-1debian12_amd64.deb"
+    do_fetch "https://repo.mysql.com/apt/debian/pool/mysql-innovation/m/mysql-shell/mysql-shell_${MYSQL_SHELL_VERSION}-1debian12_amd64.deb" "/tmp/mysql-shell_${MYSQL_SHELL_VERSION}-1debian12_amd64.deb"
     PACKAGES=(
         "/tmp/mysql-common_${VERSION}-1debian12_amd64.deb"
         "/tmp/libmysqlclient24_${VERSION}-1debian12_amd64.deb"
@@ -123,7 +127,7 @@ mysql84)
         "/tmp/mysql-community-server-core_${VERSION}-1debian12_amd64.deb"
         "/tmp/mysql-community-server_${VERSION}-1debian12_amd64.deb"
         "/tmp/mysql-server_${VERSION}-1debian12_amd64.deb"
-        "/tmp/mysql-shell_${VERSION}-1debian12_amd64.deb"
+        "/tmp/mysql-shell_${MYSQL_SHELL_VERSION}-1debian12_amd64.deb"
         percona-xtrabackup-84
     )
     ;;
