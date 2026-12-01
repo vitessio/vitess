@@ -31,6 +31,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"vitess.io/vitess/go/json2"
+	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/test/utils"
 	"vitess.io/vitess/go/vt/key"
@@ -3604,4 +3605,20 @@ func assertColumnWithDefault(t *testing.T, col Column, expectedName string, expe
 	if expDefault != nil {
 		assert.Equal(t, expDefault, col.Default, "column default does not match")
 	}
+}
+
+// TestColumnToEvalengineTypeEnumSet checks that an ENUM or SET column is typed with the
+// connection collation: the schema gives no collation for these types, and the labels
+// reach VTGate in the connection character set, which a case change of the labels needs.
+func TestColumnToEvalengineTypeEnumSet(t *testing.T) {
+	collationEnv := collations.MySQL8()
+	for _, typ := range []sqltypes.Type{sqltypes.Enum, sqltypes.Set} {
+		col := &Column{Name: sqlparser.NewIdentifierCI("c"), Type: typ, Values: []string{"a", "b"}}
+		got := col.ToEvalengineType(collationEnv)
+		assert.Equal(t, collationEnv.DefaultConnectionCharset(), got.Collation(), typ.String())
+	}
+	// other types that are not text keep the binary collation
+	col := &Column{Name: sqlparser.NewIdentifierCI("c"), Type: sqltypes.Int64}
+	got := col.ToEvalengineType(collationEnv)
+	assert.Equal(t, collations.ID(collations.CollationBinaryID), got.Collation())
 }

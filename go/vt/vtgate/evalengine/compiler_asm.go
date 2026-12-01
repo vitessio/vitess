@@ -2671,36 +2671,46 @@ func (asm *assembler) Fn_INSERT(col collations.TypedCollation) {
 	}, "FN INSERT VARCHAR(SP-4) INT64(SP-3) INT64(SP-2) VARCHAR(SP-1)")
 }
 
-func (asm *assembler) Fn_LUCASE(upcase bool) {
+// Fn_LUCASE changes the case of the string on the stack. When col is set, it
+// becomes the collation of the string (for a value that was just converted to
+// text), and utf8Fallback allows such a value to be case-mapped with the unicase
+// table of utf8mb4_bin when its collation has no case mapping of its own. A value
+// of an ENUM or SET type on the stack, which a text-typed expression can return,
+// becomes text in the label collation.
+func (asm *assembler) Fn_LUCASE(upcase bool, col *collations.TypedCollation, utf8Fallback bool, label collations.TypedCollation) {
+	name := "LOWER"
 	if upcase {
-		asm.emit(func(env *ExpressionEnv) int {
-			str := env.vm.stack[env.vm.sp-1].(*evalBytes)
-
-			coll := colldata.Lookup(str.col.Collation)
-			csa, ok := coll.(colldata.CaseAwareCollation)
-			if !ok {
-				env.vm.err = vterrors.Errorf(vtrpc.Code_UNIMPLEMENTED, "not implemented")
-			} else {
-				str.bytes = csa.ToUpper(nil, str.bytes)
-			}
-			str.tt = int16(sqltypes.VarChar)
-			return 1
-		}, "FN UPPER VARCHAR(SP-1)")
-	} else {
-		asm.emit(func(env *ExpressionEnv) int {
-			str := env.vm.stack[env.vm.sp-1].(*evalBytes)
-
-			coll := colldata.Lookup(str.col.Collation)
-			csa, ok := coll.(colldata.CaseAwareCollation)
-			if !ok {
-				env.vm.err = vterrors.Errorf(vtrpc.Code_UNIMPLEMENTED, "not implemented")
-			} else {
-				str.bytes = csa.ToLower(nil, str.bytes)
-			}
-			str.tt = int16(sqltypes.VarChar)
-			return 1
-		}, "FN LOWER VARCHAR(SP-1)")
+		name = "UPPER"
 	}
+	asm.emit(func(env *ExpressionEnv) int {
+		fallback := utf8Fallback
+		var str *evalBytes
+		switch e := env.vm.stack[env.vm.sp-1].(type) {
+		case *evalBytes:
+			str = e
+		case *evalEnum, *evalSet:
+			// An expression such as COALESCE has a text type but returns the ENUM or SET
+			// value as it is: its label is text in the collation of the expression,
+			// which is binary for a column the planner typed.
+			str = env.vm.arena.newEvalText(e.ToRawBytes(), label)
+			fallback = fallback || hasUnicaseFallback(label.Collation)
+			env.vm.stack[env.vm.sp-1] = str
+		}
+		if col != nil {
+			str.col = *col
+		}
+
+		newcase, err := changeCaseBytes(str.col.Collation, str.bytes, upcase, fallback)
+		if err != nil {
+			env.vm.err = err
+		} else {
+			str.bytes = newcase
+		}
+		str.tt = int16(changeCaseType(str.col.Collation))
+		// The result is no longer a hex or bit literal, but keeps an explicit collation.
+		str.flag &= flagExplicitCollation
+		return 1
+	}, "FN "+name+" VARCHAR(SP-1)")
 }
 
 func (asm *assembler) Fn_MULTICMP_b(args int, lessThan bool) {
