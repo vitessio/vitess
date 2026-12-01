@@ -62,14 +62,27 @@ type VStreamerClient interface {
 
 type externalConnector struct {
 	env        *vtenv.Environment
+	config     *tabletenv.TabletConfig
 	mu         sync.Mutex
 	dbconfigs  map[string]*dbconfigs.DBConfigs
 	connectors map[string]*mysqlConnector
 }
 
-func newExternalConnector(env *vtenv.Environment, dbcfgs map[string]*dbconfigs.DBConfigs) *externalConnector {
+func newExternalConnector(
+	env *vtenv.Environment,
+	dbcfgs map[string]*dbconfigs.DBConfigs,
+) *externalConnector {
+	return newExternalConnectorWithConfig(env, nil, dbcfgs)
+}
+
+func newExternalConnectorWithConfig(
+	env *vtenv.Environment,
+	config *tabletenv.TabletConfig,
+	dbcfgs map[string]*dbconfigs.DBConfigs,
+) *externalConnector {
 	return &externalConnector{
 		env:        env,
+		config:     config,
 		dbconfigs:  dbcfgs,
 		connectors: make(map[string]*mysqlConnector),
 	}
@@ -89,11 +102,9 @@ func (ec *externalConnector) Get(name string) (*mysqlConnector, error) {
 		return c, nil
 	}
 
-	// Construct
-	config := tabletenv.NewDefaultConfig()
-	config.DB = ec.dbconfigs[name]
-	if config.DB == nil {
-		return nil, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "external mysqlConnector %v not found", name)
+	config, err := ec.newConfig(name)
+	if err != nil {
+		return nil, err
 	}
 	c := &mysqlConnector{}
 	c.env = tabletenv.NewEnv(ec.env, config, name)
@@ -111,6 +122,23 @@ func (ec *externalConnector) Get(name string) (*mysqlConnector, error) {
 	// Register
 	ec.connectors[name] = c
 	return c, nil
+}
+
+func (ec *externalConnector) newConfig(name string) (*tabletenv.TabletConfig, error) {
+	config := tabletenv.NewDefaultConfig()
+	config.DB = ec.dbconfigs[name]
+	if config.DB == nil {
+		return nil, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "external mysqlConnector %v not found", name)
+	}
+
+	if ec.config != nil {
+		config.SchemaReloadInterval = ec.config.SchemaReloadInterval
+		config.SchemaChangeReloadTimeout = ec.config.SchemaChangeReloadTimeout
+		config.SignalWhenSchemaChange = ec.config.SignalWhenSchemaChange
+		config.RowStreamer = ec.config.RowStreamer
+	}
+
+	return config, nil
 }
 
 // -----------------------------------------------------------
