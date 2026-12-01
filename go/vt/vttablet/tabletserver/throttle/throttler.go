@@ -83,13 +83,17 @@ import (
 )
 
 const (
-	leaderCheckInterval            = 5 * time.Second
-	activeCollectInterval          = 250 * time.Millisecond // PRIMARY polls replicas
-	dormantCollectInterval         = 5 * time.Second        // PRIMARY polls replicas when dormant (no recent checks)
-	inventoryRefreshInterval       = 10 * time.Second       // Refreshing tablet inventory
-	metricsAggregateInterval       = 125 * time.Millisecond
-	throttledAppsSnapshotInterval  = 5 * time.Second
-	recentCheckRateLimiterInterval = 1 * time.Second // Ticker assisting in determining when the throttler was last checked
+	leaderCheckInterval      = 5 * time.Second
+	activeCollectInterval    = 250 * time.Millisecond // PRIMARY polls replicas
+	dormantCollectInterval   = 5 * time.Second        // PRIMARY polls replicas when dormant (no recent checks)
+	inventoryRefreshInterval = 10 * time.Second       // Refreshing tablet inventory
+	// dormantInventoryRefreshInterval paces the inventory refresh while the throttler is dormant (no recent checks).
+	// Nobody reads the aggregates then, so the topo reads that feed them slow down with the probes; the first
+	// check after a quiet period forces a refresh (see Operate).
+	dormantInventoryRefreshInterval = time.Minute
+	metricsAggregateInterval        = 125 * time.Millisecond
+	throttledAppsSnapshotInterval   = 5 * time.Second
+	recentCheckRateLimiterInterval  = 1 * time.Second // Ticker assisting in determining when the throttler was last checked
 	// cachedPrimaryTTL is how long a non-primary reuses the primary tablet record it stimulates, before reading it
 	// from the topo again. A primary restarted on another host or port fails the check, which drops the record at
 	// once. A demoted primary still answers it, so after a reparent this bounds how long the tablet keeps
@@ -130,6 +134,7 @@ const (
 var (
 	statsThrottlerHeartbeatRequests    = stats.NewCounter(lagThrottlerMetricsPrefix+"HeartbeatRequests", "heartbeat requests")
 	statsThrottlerProbeRecentlyChecked = stats.NewCounter(lagThrottlerMetricsPrefix+"ProbeRecentlyChecked", "probe recently checked")
+	statsThrottlerInventoryRefreshes   = stats.NewCounter(lagThrottlerMetricsPrefix+"InventoryRefreshes", "tablet inventory refreshes (topo reads)")
 
 	// stimulationErrorLogger logs failed stimulations of the primary at most once a minute: a tablet that the primary
 	// does not probe stimulates it every few seconds, including while the primary is unreachable.
@@ -171,13 +176,17 @@ type Throttler struct {
 	isLeader  atomic.Bool
 	isOpen    atomic.Bool
 
-	leaderCheckInterval           time.Duration
-	activeCollectInterval         time.Duration
-	dormantCollectInterval        time.Duration
-	inventoryRefreshInterval      time.Duration
-	metricsAggregateInterval      time.Duration
-	throttledAppsSnapshotInterval time.Duration
-	dormantPeriod                 time.Duration
+	leaderCheckInterval             time.Duration
+	activeCollectInterval           time.Duration
+	dormantCollectInterval          time.Duration
+	inventoryRefreshInterval        time.Duration
+	dormantInventoryRefreshInterval time.Duration
+	metricsAggregateInterval        time.Duration
+	throttledAppsSnapshotInterval   time.Duration
+	dormantPeriod                   time.Duration
+
+	// inventoryRefreshes counts refreshInventory runs; tests use it to observe the refresh pacing.
+	inventoryRefreshes atomic.Int64
 
 	configSettings   *config.ConfigurationSettings
 	env              tabletenv.Env
@@ -307,6 +316,7 @@ func NewThrottler(env tabletenv.Env, srvTopoServer srvtopo.Server, ts *topo.Serv
 	throttler.activeCollectInterval = activeCollectInterval
 	throttler.dormantCollectInterval = dormantCollectInterval
 	throttler.inventoryRefreshInterval = inventoryRefreshInterval
+	throttler.dormantInventoryRefreshInterval = dormantInventoryRefreshInterval
 	throttler.metricsAggregateInterval = metricsAggregateInterval
 	throttler.throttledAppsSnapshotInterval = throttledAppsSnapshotInterval
 	throttler.dormantPeriod = dormantPeriod
@@ -942,6 +952,12 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 		var stimulations sync.WaitGroup
 		defer stimulations.Wait()
 
+		// The inventory refresh follows dormancy like metric collection does: every inventoryRefreshInterval while
+		// checks arrive, every dormantInventoryRefreshInterval while dormant. lastInventoryRefresh paces the dormant
+		// case; a zero value forces the next tick to refresh, which the transitions below use.
+		var lastInventoryRefresh time.Time
+		wasDormant := false
+
 		for {
 			select {
 			case <-ctx.Done():
@@ -965,7 +981,9 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 					}
 
 					if transitionedIntoLeader {
-						// transitioned into leadership, let's speed up the next 'refresh' and 'collect' ticks
+						// transitioned into leadership, let's speed up the next 'refresh' and 'collect' ticks.
+						// A new leader is usually dormant; the zero timestamp makes the forced tick refresh anyway.
+						lastInventoryRefresh = time.Time{}
 						go inventoryRefreshTicker.TickNow()
 						throttler.requestHeartbeats()
 					}
@@ -975,9 +993,15 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 					// frequent
 					// Always collect self metrics:
 					throttler.collectSelfMetrics(ctx, tmClient)
-					if !throttler.isDormant() {
+					dormant := throttler.isDormant()
+					if !dormant {
 						throttler.collectShardMetrics(ctx, tmClient)
 					}
+					if wasDormant && !dormant {
+						// Checks resumed after a quiet period: refresh the inventory now, not at the dormant pace.
+						go inventoryRefreshTicker.TickNow()
+					}
+					wasDormant = dormant
 					//
 					if throttler.recentlyChecked() {
 						if !throttler.isLeader.Load() {
@@ -1020,7 +1044,10 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 			case <-inventoryRefreshTicker.C:
 				// sparse
 				if throttler.IsOpen() {
-					throttler.refreshInventory(ctx)
+					if !throttler.isDormant() || time.Since(lastInventoryRefresh) >= throttler.dormantInventoryRefreshInterval {
+						lastInventoryRefresh = time.Now()
+						throttler.refreshInventory(ctx)
+					}
 				}
 			case probes := <-throttler.clusterProbesChan:
 				// incoming structural update, sparse, as result of refreshInventory()
@@ -1226,6 +1253,8 @@ func (throttler *Throttler) collectShardMetrics(ctx context.Context, tmClient tm
 
 // refreshInventory will re-structure the inventory based on reading config settings
 func (throttler *Throttler) refreshInventory(ctx context.Context) error {
+	throttler.inventoryRefreshes.Add(1)
+	statsThrottlerInventoryRefreshes.Add(1)
 	// distribute the query/threshold from the throttler down to the cluster settings and from there to the probes
 	addProbe := func(alias string, tablet *topodatapb.Tablet, scope base.Scope, mysqlSettings *config.MySQLConfigurationSettings, probes base.Probes) bool {
 		for _, ignore := range mysqlSettings.IgnoreHosts {

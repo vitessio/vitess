@@ -322,6 +322,7 @@ func newTestThrottler() *Throttler {
 	throttler.activeCollectInterval = 10 * time.Millisecond
 	throttler.dormantCollectInterval = 10 * time.Millisecond
 	throttler.inventoryRefreshInterval = 10 * time.Millisecond
+	throttler.dormantInventoryRefreshInterval = 10 * time.Millisecond // same as active: existing tests expect the fast pace while dormant
 	throttler.metricsAggregateInterval = 10 * time.Millisecond
 	throttler.throttledAppsSnapshotInterval = 10 * time.Millisecond
 	throttler.dormantPeriod = 5 * time.Second
@@ -1833,6 +1834,39 @@ func TestDormant(t *testing.T) {
 				assert.True(t, throttler.isDormant())
 			}
 		}()
+	})
+}
+
+// The inventory refresh follows dormancy: a dormant throttler refreshes at dormantInventoryRefreshInterval, and the
+// first check after the quiet period forces a refresh at once and restores inventoryRefreshInterval.
+func TestInventoryRefreshFollowsDormancy(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	throttler := newTestThrottler()
+	throttler.dormantPeriod = time.Second
+	throttler.recentCheckDormantDiff = int64(throttler.dormantPeriod / recentCheckRateLimiterInterval)
+	throttler.dormantInventoryRefreshInterval = 400 * time.Millisecond
+
+	runThrottler(t, ctx, throttler, 20*time.Second, func(t *testing.T, ctx context.Context) {
+		// runThrottler hands over after a few seconds without checks: the throttler is dormant by now.
+		require.Eventually(t, throttler.isDormant, throttler.dormantPeriod+3*recentCheckRateLimiterInterval, 50*time.Millisecond)
+
+		// Dormant: paced by dormantInventoryRefreshInterval (400ms), so 2 or 3 refreshes in 1.2s, where the active
+		// 10ms pace would give over a hundred.
+		before := throttler.inventoryRefreshes.Load()
+		time.Sleep(1200 * time.Millisecond)
+		dormantRefreshes := throttler.inventoryRefreshes.Load() - before
+		assert.GreaterOrEqual(t, dormantRefreshes, int64(2), "a dormant throttler still refreshes at the dormant pace")
+		assert.LessOrEqual(t, dormantRefreshes, int64(4), "a dormant throttler must not refresh at the active pace")
+
+		// A check ends dormancy: the transition forces a refresh and the active pace resumes.
+		before = throttler.inventoryRefreshes.Load()
+		throttler.Check(ctx, throttlerapp.OnlineDDLName.String(), nil, &CheckFlags{Scope: base.SelfScope})
+		require.Eventually(t, func() bool { return throttler.inventoryRefreshes.Load() >= before+10 }, 2*time.Second, 10*time.Millisecond,
+			"checks resumed but the inventory refresh stayed at the dormant pace")
+		assert.False(t, throttler.isDormant())
+		cancel()
 	})
 }
 
