@@ -1070,9 +1070,17 @@ func TestRecursiveCTEUnionDistinct(t *testing.T) {
 		`with recursive cte as (select id1 as node from t1 where id1 in (1, 4)
 			union select t.id2 from t1 t, cte where t.id1 = cte.node)
 			select node from cte order by node`,
+		// a comma join with two predicates on the CTE alone
+		`with recursive cte as (select id1 as node, 1 as lvl from t1 where id1 = 1
+			union select t.id2, cte.lvl + 1 from t1 t, cte where t.id1 = cte.node and cte.lvl < 5 and cte.node > 0)
+			select node, lvl from cte`,
 		`with recursive cte as (select id2 as node from t1 where id1 in (5, 6)
 			union select t.id2 from t1 t inner join cte on t.id1 = cte.node)
 			select node from cte`,
+		// the seed leaves prev NULL, so 1 is reached again with prev 3, which isn't a duplicate
+		`with recursive cte as (select id1 as node, cast(null as signed) as prev from t1 where id1 = 1
+			union select t.id2, cte.node from t1 t inner join cte on t.id1 = cte.node)
+			select node, prev from cte`,
 	}
 
 	requireRecurseCTE(t, &mcmp, queries...)
