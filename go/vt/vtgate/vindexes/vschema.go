@@ -273,9 +273,14 @@ func (col *Column) MarshalJSON() ([]byte, error) {
 
 func (col *Column) ToEvalengineType(collationEnv *collations.Environment) evalengine.Type {
 	var collation collations.ID
-	if sqltypes.IsText(col.Type) {
+	switch {
+	case sqltypes.IsText(col.Type):
 		collation, _ = collationEnv.LookupID(col.CollationName)
-	} else {
+	case col.Type == sqltypes.Enum || col.Type == sqltypes.Set:
+		// The schema gives no collation for these types, and the labels reach VTGate in
+		// the connection character set.
+		collation = collationEnv.DefaultConnectionCharset()
+	default:
 		collation = collations.CollationForType(col.Type, collationEnv.DefaultConnectionCharset())
 	}
 	return evalengine.NewTypeEx(col.Type, collation, col.Nullable, col.Size, col.Scale, new(evalengine.EnumSetValues(col.Values)))
