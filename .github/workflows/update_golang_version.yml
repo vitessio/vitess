@@ -95,6 +95,7 @@ jobs:
           echo "create-pr=true" >> $GITHUB_OUTPUT
 
       - name: Create Pull Request
+        id: create-pr
         if: steps.detect-and-update.outputs.create-pr == 'true'
         uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         with:
@@ -119,3 +120,29 @@ jobs:
             Benchmark me
             Component: General
             Type: CI/Build
+
+      # vitess-bot cannot approve the pull requests it opens, so a separate App approves the ones
+      # this job created, at the commit it pushed.
+      - name: Generate approver App token
+        if: steps.create-pr.outputs.pull-request-operation == 'created'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        id: approver-token
+        with:
+          app-id: ${{ vars.APPROVER_APP_ID }}
+          private-key: ${{ secrets.APPROVER_PRIVATE_KEY }}
+          permission-pull-requests: write
+
+      - name: Approve Pull Request
+        if: steps.create-pr.outputs.pull-request-operation == 'created'
+        env:
+          GH_TOKEN: ${{ steps.approver-token.outputs.token }}
+          PR_NUMBER: ${{ steps.create-pr.outputs.pull-request-number }}
+          HEAD_SHA: ${{ steps.create-pr.outputs.pull-request-head-sha }}
+        run: |
+          current=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '"\(.state) \(.draft) \(.head.sha)"')
+          if [[ "$current" != "open false ${HEAD_SHA}" ]]; then
+            echo "::warning::Not approving #${PR_NUMBER}: it changed since this job created it (${current})"
+            exit 0
+          fi
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews" \
+            -f commit_id="$HEAD_SHA" -f event=APPROVE --silent
