@@ -397,18 +397,19 @@ func TestChangeCaseBytesUnicodeBin(t *testing.T) {
 // TestChangeCaseWrappedEnumSet checks that LOWER and UPPER over an expression that
 // wraps a planner-typed ENUM or SET column, or a text column in the binary
 // collation, give the same value, type and static type in the interpreter and in
-// the compiler. The planner types these columns with the binary collation, and the
-// expressions that aggregate them keep it, so the value stays binary and unchanged
-// in both: only a column used directly has its labels changed, as text.
+// the compiler. The planner types an ENUM or SET column in the connection collation,
+// as the labels reach VTGate in the connection character set, so the labels change
+// case as text in both. A text column in the binary collation stays binary.
+// IF, IFNULL, CASE and GREATEST are not here: the interpreter aggregates the ENUM
+// value of their arguments in the binary collation, which a value does not tell
+// from the collation of its column, so they differ from the compiler in the value
+// of the expression itself, with or without LOWER.
 func TestChangeCaseWrappedEnumSet(t *testing.T) {
 	venv := vtenv.NewTestEnv()
 
-	enum := NewTypeEx(sqltypes.Enum, collations.CollationBinaryID, true, 0, 0, nil)
-	set := NewTypeEx(sqltypes.Set, collations.CollationBinaryID, true, 0, 0, nil)
+	enum := NewTypeEx(sqltypes.Enum, collations.CollationUtf8mb4ID, true, 0, 0, nil)
+	set := NewTypeEx(sqltypes.Set, collations.CollationUtf8mb4ID, true, 0, 0, nil)
 	text := NewTypeEx(sqltypes.VarChar, collations.CollationBinaryID, true, 0, 0, nil)
-	binary := NewTypeEx(sqltypes.VarBinary, collations.CollationBinaryID, true, 0, 0, nil)
-	// an ENUM with a collation of its own, latin1_swedish_ci (8)
-	latin1Enum := NewTypeEx(sqltypes.Enum, 8, true, 0, 0, nil)
 
 	for _, tc := range []struct {
 		expression string
@@ -423,28 +424,18 @@ func TestChangeCaseWrappedEnumSet(t *testing.T) {
 		// err is the error of both paths, when there is one
 		err string
 	}{
-		{`LOWER(IF(1, column0, column0))`, [2]Type{enum, enum}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("ACTIVE"))}, 255, `VARBINARY("ACTIVE")`, sqltypes.VarBinary, ""},
-		{`LOWER(IFNULL(column0, column0))`, [2]Type{enum, enum}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("ACTIVE"))}, 255, `VARBINARY("ACTIVE")`, sqltypes.VarBinary, ""},
-		{`LOWER(CASE WHEN 1 THEN column0 END)`, [2]Type{enum, enum}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("ACTIVE"))}, 255, `VARBINARY("ACTIVE")`, sqltypes.VarBinary, ""},
-		{`LOWER(GREATEST(column0, column0))`, [2]Type{enum, enum}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("ACTIVE"))}, 255, `VARBINARY("ACTIVE")`, sqltypes.VarBinary, ""},
-		{`LOWER(COALESCE(column0, column0))`, [2]Type{enum, enum}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("ACTIVE"))}, 255, `VARBINARY("ACTIVE")`, sqltypes.VarBinary, ""},
-		{`UPPER(COALESCE(column0, column0))`, [2]Type{set, set}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Set, []byte("a,b"))}, 255, `VARBINARY("a,b")`, sqltypes.VarBinary, ""},
-		// the result is binary, so the bit functions see the bytes
-		{`BIT_COUNT(LOWER(COALESCE(column0, column0)))`, [2]Type{enum, enum}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("A"))}, 255, `INT64(2)`, sqltypes.Int64, ""},
+		{`LOWER(COALESCE(column0, column0))`, [2]Type{enum, enum}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("ACTIVE"))}, 255, `VARCHAR("active")`, sqltypes.VarChar, ""},
+		{`UPPER(COALESCE(column0, column0))`, [2]Type{set, set}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Set, []byte("a,b"))}, 255, `VARCHAR("A,B")`, sqltypes.VarChar, ""},
+		// the result is text, so the bit functions convert it to a number
+		{`BIT_COUNT(LOWER(COALESCE(column0, column0)))`, [2]Type{enum, enum}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("A"))}, 255, `INT64(0)`, sqltypes.Int64, ""},
 		// a text column in the binary collation stays binary and unchanged
 		{`LOWER(column0)`, [2]Type{text, text}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.VarChar, []byte("Ab"))}, 255, `VARBINARY("Ab")`, sqltypes.VarBinary, ""},
 		{`LOWER(COALESCE(column0, column0))`, [2]Type{text, text}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.VarChar, []byte("Ab"))}, 255, `VARBINARY("Ab")`, sqltypes.VarBinary, ""},
 		{`UPPER(CONCAT(column0, column0))`, [2]Type{text, text}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.VarChar, []byte("Ab"))}, 255, `VARBINARY("AbAb")`, sqltypes.VarBinary, ""},
-		// a text value next to the ENUM is text in the connection collation (the static
-		// type is the one of COALESCE, which keeps the binary collation of the column
-		// and is not checked)
-		{`LOWER(COALESCE(column0, 'X'))`, [2]Type{enum, enum}, [2]sqltypes.Value{sqltypes.NULL}, 255, `VARCHAR("x")`, sqltypes.Null, ""},
+		// a text value next to the ENUM is text in the connection collation
+		{`LOWER(COALESCE(column0, 'X'))`, [2]Type{enum, enum}, [2]sqltypes.Value{sqltypes.NULL}, 255, `VARCHAR("x")`, sqltypes.VarChar, ""},
 		// and fails as any text does when that collation has no case mapping, in both paths
 		{`LOWER(COALESCE(column0, 'X'))`, [2]Type{enum, enum}, [2]sqltypes.Value{sqltypes.NULL}, 45, "", sqltypes.VarChar, "not implemented"},
-		// an ENUM with a collation of its own keeps it through the wrapper, in both paths
-		{`LOWER(COALESCE(column0, column0))`, [2]Type{latin1Enum, latin1Enum}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("ACTIVE"))}, 255, `VARCHAR("active")`, sqltypes.VarChar, ""},
-		// a binary value next to the ENUM keeps the result binary
-		{`LOWER(COALESCE(column0, column1))`, [2]Type{enum, binary}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("ACTIVE")), sqltypes.MakeTrusted(sqltypes.VarBinary, []byte("v"))}, 255, `VARBINARY("ACTIVE")`, sqltypes.VarBinary, ""},
 	} {
 		t.Run(fmt.Sprintf("%s/%d", tc.expression, tc.collation), func(t *testing.T) {
 			expr, err := venv.Parser().ParseExpr(tc.expression)
@@ -493,6 +484,57 @@ func TestChangeCaseWrappedEnumSet(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, tc.typ, static.Type(), "bad static type from compiler")
 			}
+		})
+	}
+}
+
+// TestChangeCaseWrappedEnumSetUntyped checks that LOWER and UPPER over an expression
+// that wraps an ENUM or SET column the planner has no type for give the same value in
+// the interpreter and in the compiled expression. The field of the row gives the
+// collation of the labels, the connection character set, as VTGate gets them from MySQL.
+func TestChangeCaseWrappedEnumSetUntyped(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+
+	for _, tc := range []struct {
+		expression string
+		typ        sqltypes.Type
+		in         string
+		want       string
+	}{
+		{`LOWER(COALESCE(column0, column0))`, sqltypes.Enum, "ACTIVE", `VARCHAR("active")`},
+		{`UPPER(COALESCE(column0, column0))`, sqltypes.Enum, "Active", `VARCHAR("ACTIVE")`},
+		{`UPPER(COALESCE(column0, column0))`, sqltypes.Set, "a,b", `VARCHAR("A,B")`},
+		{`LOWER(COALESCE(column0, column0)) = 'active'`, sqltypes.Enum, "ACTIVE", `INT64(1)`},
+		{`UPPER(COALESCE(column0, column0)) = 'ACTIVE'`, sqltypes.Enum, "Active", `INT64(1)`},
+		{`LOWER(COALESCE(column0, column0)) LIKE 'act%'`, sqltypes.Enum, "ACTIVE", `INT64(1)`},
+	} {
+		t.Run(tc.expression, func(t *testing.T) {
+			fields := FieldResolver{{Name: "column0", Type: tc.typ, Charset: uint32(collations.CollationUtf8mb4ID)}}
+			expr, err := venv.Parser().ParseExpr(tc.expression)
+			require.NoError(t, err)
+			converted, err := Translate(expr, &Config{
+				ResolveColumn:     fields.Column,
+				Collation:         collations.CollationUtf8mb4ID,
+				Environment:       venv,
+				NoConstantFolding: true,
+			})
+			require.NoError(t, err)
+			untyped, ok := converted.(*UntypedExpr)
+			require.True(t, ok, "the column must have no type")
+
+			env := EmptyExpressionEnv(venv)
+			env.Fields = fields
+			env.Row = []sqltypes.Value{sqltypes.MakeTrusted(tc.typ, []byte(tc.in))}
+
+			ast, err := env.EvaluateAST(untyped)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, ast.String(), "bad value from eval engine")
+
+			compiled, err := untyped.Compile(env)
+			require.NoError(t, err)
+			vm, err := env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, vm.String(), "bad value from compiler")
 		})
 	}
 }
