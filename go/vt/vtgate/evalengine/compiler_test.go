@@ -255,6 +255,17 @@ func TestCompilerSingle(t *testing.T) {
 			result:     `VARCHAR("")`,
 		},
 		{
+			// MySQL reads a 64-bit bit literal as signed (-1), unlike a hex literal.
+			expression: "left(column0, 0b" + strings.Repeat("1", 64) + ")",
+			values:     []sqltypes.Value{sqltypes.NewVarChar("abc")},
+			result:     `VARCHAR("")`,
+		},
+		{
+			expression: "substring(column0, 0b" + strings.Repeat("1", 64) + ")",
+			values:     []sqltypes.Value{sqltypes.NewVarChar("abc")},
+			result:     `VARCHAR("c")`,
+		},
+		{
 			// A NULL string operand must collapse both LOCATE operands before outer
 			// expressions consume the result.
 			expression: "null <=> locate('foo', column0)",

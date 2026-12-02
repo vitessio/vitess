@@ -307,6 +307,7 @@ func evalToLengthInt64(e eval) int64 {
 		if e.u > math.MaxInt64 {
 			return math.MaxInt64
 		}
+		return int64(e.u)
 	case *evalBytes:
 		// a hex literal is an unsigned number in a numeric context
 		if e.isHexLiteral() {
