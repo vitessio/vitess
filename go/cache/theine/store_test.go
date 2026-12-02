@@ -71,6 +71,51 @@ func TestProcessDeque(t *testing.T) {
 	require.Equal(t, []keyint{3, 4, 123}, keys)
 }
 
+// TestCloseResetsPolicy reproduces a vttablet plan cache that stayed at about one
+// entry per shard after its query engine was closed and reopened: Close emptied the
+// hashmaps but left the policy full of entries no lookup could reach, so new entries
+// for the same hot keys were rejected in favor of their own stale copies.
+func TestCloseResetsPolicy(t *testing.T) {
+	store := NewStore[keyint, cachedint](2000, false)
+	t.Cleanup(store.Close)
+
+	const hotKeys = 1000
+	nextCold := keyint(hotKeys)
+	runRound := func() int {
+		hits := 0
+		for k := range keyint(hotKeys) {
+			if _, ok := store.Get(k, 0); ok {
+				hits++
+			} else {
+				store.Set(k, cachedint(k), 0, 0)
+			}
+		}
+		for range 2000 {
+			if _, ok := store.Get(nextCold, 0); !ok {
+				store.Set(nextCold, cachedint(nextCold), 0, 0)
+			}
+			nextCold++
+		}
+		return hits
+	}
+	warmHits := func() int {
+		hits := 0
+		for range 30 {
+			hits = runRound()
+		}
+		return hits
+	}
+
+	before := warmHits()
+	require.Greater(t, before, hotKeys*8/10, "hot keys should be cached before Close")
+
+	store.Close()
+	store.EnsureOpen()
+
+	after := warmHits()
+	require.Greater(t, after, hotKeys*8/10, "hot keys should be cached again after Close and EnsureOpen")
+}
+
 func TestDoorKeeperDynamicSize(t *testing.T) {
 	store := NewStore[keyint, cachedint](200000, true)
 	shard := store.shards[0]

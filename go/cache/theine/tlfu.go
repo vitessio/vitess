@@ -46,6 +46,18 @@ func NewTinyLfu[K cachekey, V any](size uint) *TinyLfu[K, V] {
 	return tlfu
 }
 
+func (t *TinyLfu[K, V]) reset() {
+	t.slru = NewSlru[K, V](t.size)
+	t.sketch = NewCountMinSketch()
+	t.counter = 0
+	t.total.Store(0)
+	t.hit.Store(0)
+	t.hr = 0
+	t.threshold.Store(-1)
+	t.lruFactor = 0
+	t.step = 1
+}
+
 func (t *TinyLfu[K, V]) climb() {
 	total := t.total.Load()
 	hit := t.hit.Load()
