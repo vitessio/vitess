@@ -81,6 +81,10 @@ jobs:
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           # Creates the tag.
           permission-contents: write
+          # Without it, GitHub refuses to create the tag ("Resource not
+          # accessible by integration"), apparently because the tagged commit's
+          # workflow files differ from main's.
+          permission-workflows: write
 
       - name: Tag the commit that started this version
         if: steps.find.outputs.tag != ''
