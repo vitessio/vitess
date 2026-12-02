@@ -103,9 +103,15 @@ const (
 	table_name=%a and id=%a`
 	sqlUpdatePostCopyAction     = `update _vt.post_copy_action set action=convert(%a using utf8mb4) where id=%a`
 	sqlGetStreamPostCopyActions = `select id, table_name, action from _vt.post_copy_action where vrepl_id=%a`
-	sqlGetTableStatsAutoRecalc  = `select engine, create_options, @@global.innodb_stats_persistent, @@global.innodb_stats_auto_recalc from information_schema.tables where table_schema=%a and table_name=%a`
-	SqlMaxAllowedPacket         = "select @@session.max_allowed_packet as max_allowed_packet"
-	maxQuerySizeHeadroom        = int64(64)
+	// sqlGetReferencingForeignKeys gets the referenced columns of the foreign
+	// keys that reference the tables of a database, one row per column.
+	sqlGetReferencingForeignKeys = `select referenced_table_name, table_schema, table_name, constraint_name, referenced_column_name
+	from information_schema.key_column_usage
+	where referenced_table_schema=%a
+	order by referenced_table_name, table_schema, table_name, constraint_name, ordinal_position`
+	sqlGetTableStatsAutoRecalc = `select engine, create_options, @@global.innodb_stats_persistent, @@global.innodb_stats_auto_recalc from information_schema.tables where table_schema=%a and table_name=%a`
+	SqlMaxAllowedPacket        = "select @@session.max_allowed_packet as max_allowed_packet"
+	maxQuerySizeHeadroom       = int64(64)
 )
 
 // vreplicator provides the core logic to start vreplication streams
@@ -920,14 +926,16 @@ func recalculatePKColsInfoByColumnNames(uniqueKeyColumnNames []string, colInfos 
 
 // stashSecondaryKeys temporarily DROPs all secondary keys from the table schema
 // and stashes an ALTER TABLE statement that will be used to recreate them at the
-// end of the copy phase. earlier is the stream's post copy action for the table
-// from an earlier attempt, if there is one, see getPostCopyActions.
-func (vr *vreplicator) stashSecondaryKeys(ctx context.Context, tableName string, earlier *savedPostCopyAction) error {
+// end of the copy phase. referencingFKs are the referenced columns of the foreign
+// keys that reference the table, see getReferencingForeignKeys. earlier is the
+// stream's post copy action for the table from an earlier attempt, if there is
+// one, see getPostCopyActions.
+func (vr *vreplicator) stashSecondaryKeys(ctx context.Context, tableName string, referencingFKs [][]string, earlier *savedPostCopyAction) error {
 	if !vr.supportsDeferredSecondaryKeys() {
 		return fmt.Errorf("deferring secondary key creation is not supported for %s workflows",
 			binlogdatapb.VReplicationWorkflowType_name[vr.WorkflowType])
 	}
-	secondaryKeys, err := vr.getTableSecondaryKeys(ctx, tableName)
+	secondaryKeys, err := vr.getTableSecondaryKeys(ctx, tableName, referencingFKs)
 	if err != nil {
 		return err
 	}
@@ -989,7 +997,7 @@ func (vr *vreplicator) stashSecondaryKeys(ctx context.Context, tableName string,
 		// If they've already been dropped, e.g. by another controller running on the tablet
 		// when doing a shard merge, then we can ignore the error.
 		if sqlErr, ok := err.(*sqlerror.SQLError); ok && sqlErr.Num == sqlerror.ERCantDropFieldOrKey {
-			secondaryKeys, err := vr.getTableSecondaryKeys(ctx, tableName)
+			secondaryKeys, err := vr.getTableSecondaryKeys(ctx, tableName, referencingFKs)
 			if err == nil && len(secondaryKeys) == 0 {
 				return nil
 			}
@@ -1170,64 +1178,129 @@ func (vr *vreplicator) getTableSpec(ctx context.Context, tableName string) (*sql
 //     adding one requires a full table rebuild to add the internal
 //     FTS_DOC_ID field to each record, and you can not add/remove multiple
 //     fulltext keys in a single ALTER statement.
-//   - The keys needed for a FK constraint.
-//   - The key needed for the AUTO_INCREMENT column: MySQL requires it to be
-//     the first column of an index, and refuses to drop the last such index
-//     (ER_WRONG_AUTO_KEY).
-func (vr *vreplicator) getTableSecondaryKeys(ctx context.Context, tableName string) ([]*sqlparser.IndexDefinition, error) {
+//   - The keys that MySQL won't drop, see deferrableSecondaryKeys.
+func (vr *vreplicator) getTableSecondaryKeys(ctx context.Context, tableName string, referencingFKs [][]string) ([]*sqlparser.IndexDefinition, error) {
 	tableSpec, err := vr.getTableSpec(ctx, tableName)
 	if err != nil {
 		return nil, err
 	}
-	fkIndexCols := make(map[string]bool)
+	return deferrableSecondaryKeys(tableSpec, referencingFKs), nil
+}
+
+// keyRequirement is a list of columns that MySQL needs an index to start
+// with, and won't drop the last such index of.
+type keyRequirement struct {
+	cols []string
+	// referenced is set for the referenced columns of a foreign key. MySQL
+	// 8.4 with restrict_fk_on_non_standard_key needs the primary key or a
+	// unique key on exactly those columns, so those are preferred.
+	referenced bool
+}
+
+// deferrableSecondaryKeys returns the secondary keys of the table that can be
+// dropped for the copy phase. MySQL needs an index that starts with:
+//   - the AUTO_INCREMENT column (ER_WRONG_AUTO_KEY);
+//   - the columns of each of the table's foreign keys (ER_DROP_INDEX_FK);
+//   - the referenced columns of each foreign key that references the table
+//     (referencingFKs), whether on another table or on itself
+//     (ER_DROP_INDEX_FK).
+//
+// For each of those that the primary key or an index kept for another one
+// doesn't serve, the first secondary key that does is kept.
+func deferrableSecondaryKeys(tableSpec *sqlparser.TableSpec, referencingFKs [][]string) []*sqlparser.IndexDefinition {
+	var required []keyRequirement
+	if col := autoIncrementColumn(tableSpec); col != "" {
+		required = append(required, keyRequirement{cols: []string{col}})
+	}
 	for _, constraint := range tableSpec.Constraints {
 		if fkDef, ok := constraint.Details.(*sqlparser.ForeignKeyDefinition); ok {
 			fkCols := make([]string, len(fkDef.Source))
 			for i, fkCol := range fkDef.Source {
 				fkCols[i] = fkCol.Lowered()
 			}
-			fkIndexCols[strings.Join(fkCols, ",")] = true
+			required = append(required, keyRequirement{cols: fkCols})
 		}
 	}
-	indexCols := func(index *sqlparser.IndexDefinition) []string {
-		cols := make([]string, len(index.Columns))
-		for i, col := range index.Columns {
-			cols[i] = col.Column.Lowered()
-		}
-		return cols
+	for _, cols := range referencingFKs {
+		required = append(required, keyRequirement{cols: cols, referenced: true})
 	}
-	// Unless the primary key or an index that we keep for a FK constraint
-	// starts with the AUTO_INCREMENT column, we keep the first secondary key
-	// that does.
-	autoIncCol := autoIncrementColumn(tableSpec)
-	autoIncIndexed := autoIncCol == ""
-	for _, index := range tableSpec.Indexes {
-		cols := indexCols(index)
-		if len(cols) == 0 || cols[0] != autoIncCol {
+	// Serve the referenced columns first, as only some indexes are preferred
+	// for them, and then the longest column lists, so that an index kept for
+	// a longer list also serves the shorter lists it starts with.
+	slices.SortStableFunc(required, func(a, b keyRequirement) int {
+		if a.referenced != b.referenced {
+			if a.referenced {
+				return -1
+			}
+			return 1
+		}
+		return len(b.cols) - len(a.cols)
+	})
+
+	kept := make(map[*sqlparser.IndexDefinition]bool)
+	isPrimary := func(index *sqlparser.IndexDefinition) bool {
+		return index.Info.Type == sqlparser.IndexTypePrimary
+	}
+	// serve keeps the first secondary key that serves cols, unless the primary
+	// key or a kept index already does, and reports whether any index does.
+	serve := func(cols []string, serves func(*sqlparser.IndexDefinition, []string) bool) bool {
+		for _, index := range tableSpec.Indexes {
+			if (isPrimary(index) || kept[index]) && serves(index, cols) {
+				return true
+			}
+		}
+		for _, index := range tableSpec.Indexes {
+			if !isPrimary(index) && serves(index, cols) {
+				kept[index] = true
+				return true
+			}
+		}
+		return false
+	}
+	for _, req := range required {
+		if req.referenced && serve(req.cols, indexIsUniqueOn) {
 			continue
 		}
-		if index.Info.Type == sqlparser.IndexTypePrimary || fkIndexCols[strings.Join(cols, ",")] {
-			autoIncIndexed = true
-		}
+		serve(req.cols, indexStartsWith)
 	}
+
 	var secondaryKeys []*sqlparser.IndexDefinition
 	for _, index := range tableSpec.Indexes {
-		if index.Info.Type == sqlparser.IndexTypePrimary || index.Info.Type == sqlparser.IndexTypeFullText {
-			continue
-		}
-		cols := indexCols(index)
-		if fkIndexCols[strings.Join(cols, ",")] {
-			// This index is needed for a FK constraint so we cannot drop it.
-			continue
-		}
-		if !autoIncIndexed && len(cols) > 0 && cols[0] == autoIncCol {
-			// This index is needed for the AUTO_INCREMENT column so we cannot drop it.
-			autoIncIndexed = true
+		if isPrimary(index) || index.Info.Type == sqlparser.IndexTypeFullText || kept[index] {
 			continue
 		}
 		secondaryKeys = append(secondaryKeys, index)
 	}
-	return secondaryKeys, nil
+	return secondaryKeys
+}
+
+// indexStartsWith reports whether the index can serve a foreign key or an
+// AUTO_INCREMENT column on cols: its first key parts must be those columns,
+// in that order, and use the whole column. Fulltext and spatial indexes can't.
+func indexStartsWith(index *sqlparser.IndexDefinition, cols []string) bool {
+	if index.Info.Type == sqlparser.IndexTypeFullText || index.Info.Type == sqlparser.IndexTypeSpatial {
+		return false
+	}
+	if len(cols) == 0 || len(index.Columns) < len(cols) {
+		return false
+	}
+	for i, col := range cols {
+		part := index.Columns[i]
+		if part.Expression != nil || part.Length != nil || part.Column.Lowered() != col {
+			return false
+		}
+	}
+	return true
+}
+
+// indexIsUniqueOn reports whether the index is the primary key or a unique key
+// on exactly cols, which is what MySQL 8.4 with restrict_fk_on_non_standard_key
+// needs for the referenced columns of a foreign key.
+func indexIsUniqueOn(index *sqlparser.IndexDefinition, cols []string) bool {
+	if index.Info.Type != sqlparser.IndexTypePrimary && index.Info.Type != sqlparser.IndexTypeUnique {
+		return false
+	}
+	return len(index.Columns) == len(cols) && indexStartsWith(index, cols)
 }
 
 // autoIncrementColumn returns the lowered name of the table's AUTO_INCREMENT
@@ -1239,6 +1312,37 @@ func autoIncrementColumn(tableSpec *sqlparser.TableSpec) string {
 		}
 	}
 	return ""
+}
+
+// getReferencingForeignKeys returns the foreign keys that reference the tables
+// of the stream's database, including those on other databases and those on
+// the table itself: for each referenced table, the referenced columns of each
+// foreign key, in the foreign key's order.
+func (vr *vreplicator) getReferencingForeignKeys(ctx context.Context) (map[string][][]string, error) {
+	query, err := sqlparser.ParseAndBind(sqlGetReferencingForeignKeys, sqltypes.StringBindVariable(vr.dbClient.DBName()))
+	if err != nil {
+		return nil, err
+	}
+	qr, err := vr.mysqld.FetchSuperQuery(ctx, query)
+	if err != nil {
+		return nil, vterrors.Wrap(err, "failed to read the foreign keys that reference the tables")
+	}
+	fks := make(map[string][][]string)
+	var last []sqltypes.Value
+	for _, row := range qr.Rows {
+		referencedTable := row[0].ToString()
+		col := strings.ToLower(row[4].ToString())
+		// A foreign key is identified by its table and name.
+		sameFK := last != nil && last[0].ToString() == referencedTable && last[1].ToString() == row[1].ToString() &&
+			last[2].ToString() == row[2].ToString() && last[3].ToString() == row[3].ToString()
+		if !sameFK {
+			fks[referencedTable] = append(fks[referencedTable], nil)
+		}
+		tableFKs := fks[referencedTable]
+		tableFKs[len(tableFKs)-1] = append(tableFKs[len(tableFKs)-1], col)
+		last = row
+	}
+	return fks, nil
 }
 
 // killActionsConnectionTimeout bounds the single attempt to kill the
@@ -1434,10 +1538,14 @@ func (vr *vreplicator) execPostCopyActions(ctx, stopCtx context.Context, tableNa
 					if !ok {
 						return failedAlterErr
 					}
-					currentSKs, err := vr.getTableSecondaryKeys(ctx, tableName)
+					// Compare against all of the table's indexes, as the keys that
+					// getTableSecondaryKeys would defer depend on the foreign keys
+					// that reference the table.
+					tableSpec, err := vr.getTableSpec(ctx, tableName)
 					if err != nil {
 						return failedAlterErr
 					}
+					currentSKs := tableSpec.Indexes
 					if len(currentSKs) < len(alterStmt.AlterOptions) {
 						return failedAlterErr
 					}

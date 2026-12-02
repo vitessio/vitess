@@ -268,8 +268,12 @@ func (vc *vcopier) initTablesForCopy(ctx context.Context) error {
 			}
 			if settings.DeferSecondaryKeys {
 				vc.vr.insertLog(LogCopyStart, fmt.Sprintf("Copy phase temporarily dropping secondary keys for %d table(s)", len(plan.TargetTables)))
+				referencingFKs, err := vc.vr.getReferencingForeignKeys(ctx)
+				if err != nil {
+					return err
+				}
 				for _, tableName := range tableNames {
-					if err := vc.vr.stashSecondaryKeys(ctx, tableName, earlierActions[tableName]); err != nil {
+					if err := vc.vr.stashSecondaryKeys(ctx, tableName, referencingFKs[tableName], earlierActions[tableName]); err != nil {
 						return err
 					}
 				}

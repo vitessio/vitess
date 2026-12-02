@@ -812,6 +812,234 @@ func TestDeferSecondaryKeys(t *testing.T) {
 	}
 }
 
+// TestDeferrableSecondaryKeys tests which secondary keys can be dropped for
+// the copy phase: MySQL needs an index that starts with the AUTO_INCREMENT
+// column and with the columns of each foreign key, on either side of it.
+func TestDeferrableSecondaryKeys(t *testing.T) {
+	tests := []struct {
+		name           string
+		createTable    string
+		referencingFKs [][]string
+		want           []string
+	}{
+		{
+			name:        "no requirements",
+			createTable: "create table t1 (id int not null, c1 int, c2 int, primary key (id), key c1 (c1), key c2 (c2))",
+			want:        []string{"c1", "c2"},
+		},
+		{
+			name:        "fulltext keys aren't deferred",
+			createTable: "create table t1 (id int not null, c1 int, txt text, primary key (id), key c1 (c1), fulltext key txt (txt))",
+			want:        []string{"c1"},
+		},
+		{
+			name:        "auto_increment column not first in the primary key",
+			createTable: "create table t1 (id int not null, c1 int not null auto_increment, c2 int, primary key (id, c1), key c2 (c2), key c1 (c1))",
+			want:        []string{"c2"},
+		},
+		{
+			name:        "auto_increment column first in the primary key",
+			createTable: "create table t1 (id int not null auto_increment, c1 int, primary key (id), key id_c1 (id, c1))",
+			want:        []string{"id_c1"},
+		},
+		{
+			name:        "foreign key served by an index that starts with its columns",
+			createTable: "create table t1 (id int not null, a int, b int, primary key (id), key a_b (a, b), key b (b), foreign key (a) references t2 (id))",
+			want:        []string{"b"},
+		},
+		{
+			name:        "foreign key served by the primary key",
+			createTable: "create table t1 (id int not null, c1 int, primary key (id), key id (id), key c1 (c1), foreign key (id) references t2 (id))",
+			want:        []string{"id", "c1"},
+		},
+		{
+			name:        "foreign key columns in another order don't count",
+			createTable: "create table t1 (id int not null, a int, b int, primary key (id), key b_a (b, a), key a_b (a, b), foreign key (a, b) references t2 (x, y))",
+			want:        []string{"b_a"},
+		},
+		{
+			name:        "column prefix index doesn't count",
+			createTable: "create table t1 (id int not null, s varchar(100), primary key (id), key s10 (s(10)), key s (s), foreign key (s) references t2 (s))",
+			want:        []string{"s10"},
+		},
+		{
+			name:           "referenced by another table",
+			createTable:    "create table t1 (id int not null, c1 int not null, c2 int, primary key (id), unique key c1 (c1), key c2 (c2))",
+			referencingFKs: [][]string{{"c1"}},
+			want:           []string{"c2"},
+		},
+		{
+			name:           "referenced by another table on the primary key",
+			createTable:    "create table t1 (id int not null, c1 int, primary key (id), key c1 (c1))",
+			referencingFKs: [][]string{{"id"}},
+			want:           []string{"c1"},
+		},
+		{
+			// MySQL 8.4 with restrict_fk_on_non_standard_key only accepts c1 for the foreign key.
+			name:           "referenced columns prefer a unique key on exactly them",
+			createTable:    "create table t1 (id int not null, c1 int not null, c2 int not null, primary key (id), unique key c1_c2 (c1, c2), unique key c1 (c1))",
+			referencingFKs: [][]string{{"c1"}},
+			want:           []string{"c1_c2"},
+		},
+		{
+			name:           "referenced columns fall back to an index that starts with them",
+			createTable:    "create table t1 (id int not null, c1 int not null, c2 int not null, primary key (id), key c2 (c2), key c1_c2 (c1, c2))",
+			referencingFKs: [][]string{{"c1"}},
+			want:           []string{"c2"},
+		},
+		{
+			name:           "one index serves several requirements",
+			createTable:    "create table t1 (id int not null, a int not null, b int not null, primary key (id), key a (a), unique key a_b (a, b), foreign key (a) references t2 (id))",
+			referencingFKs: [][]string{{"a", "b"}},
+			want:           []string{"a"},
+		},
+		{
+			name:           "self-referencing foreign key",
+			createTable:    "create table t1 (id int not null, code int not null, parent_code int, c1 int, primary key (id), unique key code (code), key parent_code (parent_code), key c1 (c1), foreign key (parent_code) references t1 (code))",
+			referencingFKs: [][]string{{"code"}},
+			want:           []string{"c1"},
+		},
+	}
+	parser := sqlparser.NewTestParser()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stmt, err := parser.ParseStrictDDL(tt.createTable)
+			require.NoError(t, err)
+			createTable, ok := stmt.(*sqlparser.CreateTable)
+			require.True(t, ok)
+			var got []string
+			for _, index := range deferrableSecondaryKeys(createTable.GetTableSpec(), tt.referencingFKs) {
+				got = append(got, index.Info.Name.String())
+			}
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestStashSecondaryKeysReferencedTable tests that the keys of a table that
+// foreign keys reference are deferred, except the ones that the foreign keys
+// need, and that they are restored after the copy.
+func TestStashSecondaryKeysReferencedTable(t *testing.T) {
+	ctx := t.Context()
+	tests := []struct {
+		name         string
+		parent       string
+		children     []string
+		wantStripped []string
+	}{
+		{
+			name:         "single column",
+			parent:       "create table stash_parent (id int not null, c1 int not null, c2 int, primary key (id), unique key c1 (c1), key c2 (c2))",
+			children:     []string{"create table stash_child (id int not null, p_c1 int not null, primary key (id), key p_c1 (p_c1), foreign key (p_c1) references stash_parent (c1))"},
+			wantStripped: []string{"c1", "PRIMARY"},
+		},
+		{
+			// The foreign key references (y, x), so x_y doesn't serve it.
+			name:         "multiple columns in index order",
+			parent:       "create table stash_parent (id int not null, x int not null, y int not null, primary key (id), unique key x_y (x, y), unique key y_x (y, x))",
+			children:     []string{"create table stash_child (id int not null, p_y int not null, p_x int not null, primary key (id), key p_y_p_x (p_y, p_x), foreign key (p_y, p_x) references stash_parent (y, x))"},
+			wantStripped: []string{"PRIMARY", "y_x"},
+		},
+		{
+			name:         "child in another database",
+			parent:       "create table stash_parent (id int not null, c1 int not null, c2 int, primary key (id), unique key c1 (c1), key c2 (c2))",
+			children:     []string{"create table stash_other.stash_child (id int not null, p_c1 int not null, primary key (id), key p_c1 (p_c1), foreign key (p_c1) references " + vrepldb + ".stash_parent (c1))"},
+			wantStripped: []string{"c1", "PRIMARY"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vr, dbClient := newStashTestVReplicator(t)
+			_, err := dbClient.ExecuteFetch("create database if not exists stash_other", 1)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := dbClient.ExecuteFetch("drop database if exists stash_other", 1)
+				assert.NoError(t, err)
+			})
+			createStashTestTable(t, dbClient, "stash_parent", tt.parent)
+			for _, child := range tt.children {
+				_, err := dbClient.ExecuteFetch(child, 1)
+				require.NoError(t, err)
+			}
+			t.Cleanup(func() {
+				for _, child := range []string{"stash_child", "stash_other.stash_child"} {
+					_, err := dbClient.ExecuteFetch("drop table if exists "+child, 1)
+					assert.NoError(t, err)
+				}
+			})
+			wantIndexes := tableIndexNames(t, dbClient, "stash_parent")
+
+			referencingFKs, err := vr.getReferencingForeignKeys(ctx)
+			require.NoError(t, err)
+			require.NoError(t, vr.stashSecondaryKeys(ctx, "stash_parent", referencingFKs["stash_parent"], nil))
+			assert.Equal(t, tt.wantStripped, tableIndexNames(t, dbClient, "stash_parent"))
+
+			require.NoError(t, vr.execPostCopyActions(ctx, ctx, "stash_parent"))
+			assert.Equal(t, wantIndexes, tableIndexNames(t, dbClient, "stash_parent"))
+		})
+	}
+}
+
+// newStashTestVReplicator returns a vreplicator for a MoveTables stream and a
+// DB client using the test database, for tests that stash secondary keys.
+func newStashTestVReplicator(t *testing.T) (*vreplicator, binlogplayer.DBClient) {
+	tablet := addTablet(100)
+	t.Cleanup(func() { deleteTablet(tablet) })
+	bls := &binlogdatapb.BinlogSource{
+		Keyspace: env.KeyspaceName,
+		Shard:    env.ShardName,
+		Filter: &binlogdatapb.Filter{
+			Rules: []*binlogdatapb.Rule{{Match: "/.*"}},
+		},
+	}
+	id := int32(1)
+	stats := binlogplayer.NewStats()
+	t.Cleanup(stats.Stop)
+	dbClient := playerEngine.dbClientFactoryFiltered()
+	require.NoError(t, dbClient.Connect())
+	t.Cleanup(dbClient.Close)
+	dbName := dbClient.DBName()
+	_, err := dbClient.ExecuteFetch(fmt.Sprintf("insert into _vt.vreplication (id, workflow, source, pos, max_tps, max_replication_lag, time_updated, transaction_timestamp, state, db_name, options) values (%d, 'test', '', '', 99999, 99999, 0, 0, 'Running', '%s', '{}') on duplicate key update workflow='test', source='', pos='', max_tps=99999, max_replication_lag=99999, time_updated=0, transaction_timestamp=0, state='Running', db_name='%s'",
+		id, dbName, dbName), 1)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		for _, query := range []string{
+			"delete from _vt.post_copy_action",
+			fmt.Sprintf("delete from _vt.vreplication where id = %d", id),
+		} {
+			_, err := dbClient.ExecuteFetch(query, 1)
+			assert.NoError(t, err)
+		}
+	})
+	_, err = dbClient.ExecuteFetch("use "+dbName, 1)
+	require.NoError(t, err)
+	vr := newVReplicator(id, bls, newTabletConnector(tablet), stats, dbClient, env.Mysqld, playerEngine, vttablet.DefaultVReplicationConfig)
+	vr.WorkflowType = int32(binlogdatapb.VReplicationWorkflowType_MoveTables)
+	return vr, dbClient
+}
+
+// createStashTestTable creates a table in the test database and drops it when
+// the test ends.
+func createStashTestTable(t *testing.T, dbClient binlogplayer.DBClient, name, createTable string) {
+	t.Cleanup(func() {
+		_, err := dbClient.ExecuteFetch("drop table if exists "+name, 1)
+		assert.NoError(t, err)
+	})
+	_, err := dbClient.ExecuteFetch(createTable, 1)
+	require.NoError(t, err)
+}
+
+// tableIndexNames returns the names of the table's indexes, in order.
+func tableIndexNames(t *testing.T, dbClient binlogplayer.DBClient, tableName string) []string {
+	res, err := dbClient.ExecuteFetch(fmt.Sprintf("select distinct index_name from information_schema.statistics where table_schema=database() and table_name='%s' order by index_name", tableName), 10)
+	require.NoError(t, err)
+	var names []string
+	for _, row := range res.Rows {
+		names = append(names, row[0].ToString())
+	}
+	return names
+}
+
 // TestDeferSecondaryKeysShardMergeEarlierActions tests a shard merge whose two
 // streams an earlier version left with the same post copy action, after it
 // failed to drop the AUTO_INCREMENT column's only key. One stream then defers
@@ -1080,7 +1308,7 @@ func stashSecondaryKeysAsRetry(ctx context.Context, vr *vreplicator, tableName s
 	if err != nil {
 		return err
 	}
-	return vr.stashSecondaryKeys(ctx, tableName, earlier[tableName])
+	return vr.stashSecondaryKeys(ctx, tableName, nil, earlier[tableName])
 }
 
 // TestCancelledDeferSecondaryKeys tests that the ALTER
@@ -1373,7 +1601,7 @@ func TestCancelledDeferSecondaryKeys(t *testing.T) {
 			})
 
 			// Setup the ALTER work.
-			err = vr.stashSecondaryKeys(ctx, tableName, nil)
+			err = vr.stashSecondaryKeys(ctx, tableName, nil, nil)
 			require.NoError(t, err)
 
 			stopCtx, interrupt := tc.setup(t)
