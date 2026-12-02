@@ -23,7 +23,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"text/template"
 
 	"golang.org/x/exp/maps"
 	"golang.org/x/sync/errgroup"
@@ -68,6 +67,11 @@ const (
 	StreamTypeSharded
 	StreamTypeReference
 )
+
+// keyRangePlaceholder stands for the target shard's key range in the filters
+// of the streams that a Reshard migrates. createTargetStreams substitutes it
+// literally for each target shard.
+const keyRangePlaceholder = "{{.}}"
 
 // StreamMigrator contains information needed to migrate VReplication
 // streams during Reshard workflows when the keyspace's VReplication
@@ -987,21 +991,17 @@ func (sm *StreamMigrator) createTargetStreams(ctx context.Context, tmpl []*VRepl
 		tabletStreams := VReplicationStreams(tmpl).Copy().ToSlice()
 		var err error
 
-		addStreamRow := func(vrs *VReplicationStream) error {
+		keyRange := key.KeyRangeString(target.GetShard().GetKeyRange())
+		addStreamRow := func(vrs *VReplicationStream) {
 			for _, rule := range vrs.BinlogSource.Filter.Rules {
-				buf := &strings.Builder{}
-
-				t := template.Must(template.New("").Parse(rule.Filter))
-				if err := t.Execute(buf, key.KeyRangeString(target.GetShard().GetKeyRange())); err != nil {
-					return err
-				}
-
-				rule.Filter = buf.String()
+				// The filter can contain user defined schema text, such as
+				// table names, so it is never interpreted as a template: only
+				// the placeholder that templatizeRule put in is substituted.
+				rule.Filter = strings.ReplaceAll(rule.Filter, keyRangePlaceholder, keyRange)
 			}
 
 			ig.AddRow(vrs.Workflow, vrs.BinlogSource, replication.EncodePosition(vrs.Position), "", "",
 				vrs.WorkflowType, vrs.WorkflowSubType, vrs.DeferSecondaryKeys, "")
-			return nil
 		}
 
 		var intraKeyspaceStreams map[string]bool
@@ -1036,15 +1036,11 @@ func (sm *StreamMigrator) createTargetStreams(ctx context.Context, tmpl []*VRepl
 						return err
 					}
 					intraKeyspaceStreams[key] = true
-					if err := addStreamRow(&stream); err != nil {
-						return err
-					}
+					addStreamRow(&stream)
 				}
 				continue
 			}
-			if err := addStreamRow(vrs); err != nil {
-				return err
-			}
+			addStreamRow(vrs)
 		}
 
 		_, err = sm.ts.VReplicationExec(ctx, target.GetPrimary().GetAlias(), ig.String())
@@ -1107,8 +1103,8 @@ func (sm *StreamMigrator) templatize(ctx context.Context, tabletStreams []*VRepl
 	return shardedStreams, nil
 }
 
-// templatizeRule replaces keyrange values with {{.}}.
-// This can then be used by go's template package to substitute other keyrange values.
+// templatizeRule replaces keyrange values with keyRangePlaceholder, which
+// createTargetStreams then substitutes with each target shard's key range.
 func (sm *StreamMigrator) templatizeRule(ctx context.Context, rule *binlogdatapb.Rule) (StreamType, error) {
 	vtable, ok := sm.ts.SourceKeyspaceSchema().Tables[rule.Match]
 	if !ok && !schema.IsInternalOperationTableName(rule.Match) {
@@ -1123,7 +1119,7 @@ func (sm *StreamMigrator) templatizeRule(ctx context.Context, rule *binlogdatapb
 	case rule.Filter == "":
 		return StreamTypeUnknown, fmt.Errorf("rule %v does not have a select expression in vreplication", rule)
 	case key.IsValidKeyRange(rule.Filter):
-		rule.Filter = "{{.}}"
+		rule.Filter = keyRangePlaceholder
 		return StreamTypeSharded, nil
 	case rule.Filter == vreplication.ExcludeStr:
 		return StreamTypeUnknown, fmt.Errorf("unexpected rule in vreplication: %v", rule)
@@ -1174,13 +1170,8 @@ func (sm *StreamMigrator) templatizeKeyRange(ctx context.Context, rule *binlogda
 			return fmt.Errorf("unexpected in_keyrange parameters: %v", sqlparser.String(funcExpr))
 		}
 
-		if strings.Contains(rule.Filter, "{{") {
-			return fmt.Errorf("cannot migrate queries that contain '{{' in their string: %s", rule.Filter)
-		}
-
-		val.Val = "{{.}}"
-		rule.Filter = sqlparser.String(statement)
-		return nil
+		val.Val = keyRangePlaceholder
+		return setTemplatizedFilter(rule, statement)
 	}
 
 	// There was no in_keyrange expression. Create a new one.
@@ -1188,9 +1179,24 @@ func (sm *StreamMigrator) templatizeKeyRange(ctx context.Context, rule *binlogda
 	inkr := sqlparser.NewFuncExpr("in_keyrange",
 		sqlparser.NewColName(vtable.ColumnVindexes[0].Columns[0].String()),
 		sqlparser.NewStrLiteral(vtable.ColumnVindexes[0].Type),
-		sqlparser.NewStrLiteral("{{.}}"))
+		sqlparser.NewStrLiteral(keyRangePlaceholder))
 	sel.AddWhere(inkr)
-	rule.Filter = sqlparser.String(statement)
+	return setTemplatizedFilter(rule, statement)
+}
+
+// setTemplatizedFilter sets rule's filter to statement, into which exactly one
+// keyRangePlaceholder was put. The filter can contain user defined schema
+// text, such as table names, so it is refused if its final text has any "{{"
+// besides the placeholder's: only the placeholder may be substituted. The
+// final text is checked because formatting can turn an escaped "\{\{" in a
+// string into "{{".
+func setTemplatizedFilter(rule *binlogdatapb.Rule, statement sqlparser.Statement) error {
+	filter := sqlparser.String(statement)
+	if strings.Count(filter, "{{") != 1 {
+		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"cannot migrate queries that contain '{{' in their string: %s", rule.Filter)
+	}
+	rule.Filter = filter
 	return nil
 }
 
