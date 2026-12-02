@@ -25,7 +25,7 @@ import (
 )
 
 func TestEnabled(t *testing.T) {
-	t.Run("structured logger respects configured level", func(t *testing.T) {
+	t.Run("logger respects configured level", func(t *testing.T) {
 		prev := SwapLogger(slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelInfo})))
 		t.Cleanup(func() { SwapLogger(prev) })
 
@@ -45,17 +45,5 @@ func TestEnabled(t *testing.T) {
 
 		assert.False(t, Enabled(slog.LevelInfo))
 		assert.False(t, Enabled(slog.LevelError))
-	})
-
-	t.Run("glog fallback enables all levels", func(t *testing.T) {
-		prev := structured.Swap(false)
-		t.Cleanup(func() { structured.Store(prev) })
-		prevLogger := SwapLogger(nil)
-		t.Cleanup(func() { SwapLogger(prevLogger) })
-
-		assert.True(t, Enabled(slog.LevelDebug))
-		assert.True(t, Enabled(slog.LevelInfo))
-		assert.True(t, Enabled(slog.LevelWarn))
-		assert.True(t, Enabled(slog.LevelError))
 	})
 }

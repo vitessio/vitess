@@ -13,6 +13,7 @@
         - [Query throttler `TABLET_THROTTLER` strategy](#vttablet-query-throttler-tablet-throttler)
         - [Back up binary logs with full builtin backups](#backup-include-binlogs)
     - **[Breaking Changes](#breaking-changes)**
+        - [`glog` logging removed](#glog-removed)
         - [`--watch-replication-stream` flag removed](#vttablet-watch-replication-stream-removed)
         - [VRLog feature removed](#vttablet-vrlog-removed)
         - [Snapshot Topology feature removed](#vtorc-snapshot-topology-removed)
@@ -23,6 +24,7 @@
         - [VTGate reports `REPLACE` statements as `REPLACE`](#vtgate-replace-statement-type)
         - [Qualified stars are no longer coalesced by `JOIN ... USING`](#vtgate-qualified-star-join-using)
         - [Log messages are becoming constant, with values in attributes](#log-constant-messages)
+        - [gRPC mTLS authorization checks only the verified client certificate and refuses empty entries](#grpc-mtls-verified-leaf)
     - **[Deprecations](#deprecations)**
         - [CLI Flags](#deprecated-cli-flags)
         - [Legacy streaming-path plan types in query rules](#deprecated-selectstream-rule-plan)
@@ -219,6 +221,38 @@ See [#17667](https://github.com/vitessio/vitess/issues/17667).
 
 ### <a id="breaking-changes"/>Breaking Changes</a>
 
+#### <a id="glog-removed"/>`glog` logging removed</a>
+
+The `glog` backend and its command-line flags have been removed after their deprecation in
+[v24](../../24.0/24.0.0/summary.md#structured-logging). Vitess uses structured logging only.
+
+This release removes the following `glog` flags from each binary that registered them.
+
+- `--logtostderr`, `--alsologtostderr`, `--stderrthreshold`
+- `--log_dir`, `--log_link`, `--log_backtrace_at`
+- `--v`, `--vmodule`, `--logbuflevel`
+
+The following flags did not show a deprecation warning in v24. This release keeps them as no-ops that show a
+deprecation warning. v26 removes them.
+
+- `--log-structured`, `--log-rotate-max-size`, `--keep-logs`, `--keep-logs-by-mtime`, and `--purge-logs-interval` on
+  all binaries that registered them
+- `--logtostderr`, `--alsologtostderr`, `--stderrthreshold`, `--log_dir`, `--log_link`, `--log_backtrace_at`, `--v`,
+  `--vmodule`, and `--logbuflevel` on `vtctl`, `vtctldclient`, `vtctlclient`, `vtclient`, and `vtbench`
+
+A binary fails to start with `--log-structured=false`, because that value asks for `glog` log files.
+
+`vtctldclient` uses `-v` as the shorthand for `--version`, the same as the other binaries. `-v` does not set a log level.
+
+The `/debug/flushlogs` HTTP endpoint is deprecated and is a no-op. It responds with success and logs a deprecation
+warning. v26 removes it.
+
+**Migration**: remove the flags above from startup arguments.
+
+**Impact**: a binary fails to start when it receives a removed flag or `--log-structured=false`.
+
+See [#21310](https://github.com/vitessio/vitess/issues/21310).
+
 #### <a id="vttablet-watch-replication-stream-removed"/>`--watch-replication-stream` flag removed</a>
 
 The deprecated `--watch-replication-stream` VTTablet flag has been removed.
@@ -331,6 +365,16 @@ Some attributes can contain user data, such as query text, row values, column de
 
 **Migration**: if you search or alert on a log line's text, match on its new constant message and filter on its attributes instead. For example, search for the message `Error applying event` with `table` set to `users`, rather than for the text `Error applying event for table users`. The pull requests linked from [#21323](https://github.com/vitessio/vitess/issues/21323) list, in their Deployment Notes, the changed lines you're most likely to be matching on.
 
+#### <a id="grpc-mtls-verified-leaf"/>gRPC mTLS authorization checks only the verified client certificate and refuses empty entries</a>
+
+With `--grpc-auth-mode=mtls`, `--grpc-auth-mtls-allowed-substrings` is now matched only against the subject of the client's verified leaf certificate, rather than against every certificate the client presents. In that mode, the flag also can no longer have an empty entry, which matched every subject: an unset or empty value (the flag is empty by default), or a leading, trailing or repeated colon, such as the trailing colon in `CN=vtctld:`.
+
+**Impact**: a process started with `--grpc-auth-mode=mtls` fails to start if `--grpc-auth-mtls-allowed-substrings` has an empty entry. An entry that matches only a non-leaf certificate that the client presents, such as an intermediate CA's subject, no longer admits that client, so RPCs between components, such as VTGate, VTOrc or vtctld calling an upgraded VTTablet, can start failing with `client certificate not authorized` (gRPC code `Unauthenticated`). The error is returned to the client, and the server doesn't log it.
+
+**Migration**: before upgrading, set `--grpc-auth-mtls-allowed-substrings` to a list of non-empty entries, and check that each client's certificate subject contains at least one of them. Entries are matched, as before, against the subject as Go formats it, such as `CN=vtctld,OU=Vitess,O=Example,C=US`. A client certificate with an empty subject, such as one that names the client only in its SANs, matches no entry: reissue it with a subject, or use the alternative below.
+
+If a server only needs its clients to hold a certificate issued by the `--grpc-ca` CA, `--grpc-ca` without `--grpc-auth-mode=mtls` already requires one on TLS connections; unlike mtls mode, though, it serves the plain-text connections that `--grpc-enable-optional-tls` accepts, without authenticating them. vttestserver can't use this alternative: it passes `--grpc-cert`, `--grpc-key` and `--grpc-ca` to vtcombo only in mtls mode, so to require client certificates it needs mtls mode, with `--grpc-auth-mtls-allowed-substrings` set.
+
 ### <a id="deprecations"/>Deprecations</a>
 
 #### <a id="deprecated-cli-flags"/>CLI Flags</a>
@@ -352,6 +396,14 @@ The vtctld and vtcombo flags `--cell`, `--proxy-tablets`, `--action-timeout`, an
 The VTTablet and vtcombo flag `--query-throttler-config-refresh-interval` is now deprecated. It has had no effect since v24, when the query throttler started applying configuration changes as its `SrvKeyspace` topology watch delivers them, instead of polling on an interval. The flag will be removed entirely in v26.
 
 **Impact**: Remove any usage of the `--query-throttler-config-refresh-interval` flag from VTTablet and vtcombo startup scripts or configuration.
+
+The logging flags `--log-structured`, `--log-rotate-max-size`, `--keep-logs`, `--keep-logs-by-mtime`, and `--purge-logs-interval`, and the `glog` flags on `vtctl`, `vtctldclient`, `vtctlclient`, `vtclient`, and `vtbench`, are now deprecated and are no-ops, as the [`glog` backend has been removed](#glog-removed). The flags will be removed entirely in v26.
+
+**Impact**: Remove any usage of these flags from startup scripts or configuration.
+
+The `/debug/flushlogs` HTTP endpoint is now deprecated and is a no-op, as the [`glog` backend has been removed](#glog-removed). The endpoint will be removed entirely in v26.
+
+**Impact**: Remove any calls to `/debug/flushlogs`.
 
 #### <a id="deprecated-selectstream-rule-plan"/>Legacy streaming-path plan types in query rules</a>
 
@@ -720,9 +772,9 @@ See [#21109](https://github.com/vitessio/vitess/issues/21109).
 
 #### <a id="vtorc-routine-discovered-debug"/>Routine VTOrc `Discovered` poll logs moved to `DEBUG`</a>
 
-Routine `DiscoverInstance` polls (`force_discovery=false`) now log `"Discovered"` at `DEBUG` rather than `INFO` under the default structured logger (`--log-structured=true`). Forced discoveries during recovery (`force_discovery=true`) remain at `INFO`, discovery failures (`"Failed to discover"`) remain at `ERROR`, and nil-instance warnings (`"DiscoverInstance: instance is nil"`) remain at `WARN`.
+Routine `DiscoverInstance` polls (`force_discovery=false`) now log `"Discovered"` at `DEBUG` rather than `INFO`. Forced discoveries during recovery (`force_discovery=true`) remain at `INFO`, discovery failures (`"Failed to discover"`) remain at `ERROR`, and nil-instance warnings (`"DiscoverInstance: instance is nil"`) remain at `WARN`.
 
-Operators who want routine `Discovered` records in structured logs can pass `--log-level=debug`. Behavior under the deprecated `--log-structured=false` glog fallback is unchanged.
+Operators who want routine `Discovered` records can pass `--log-level=debug`.
 
 ### <a id="minor-changes-vttablet"/>VTTablet</a>
 

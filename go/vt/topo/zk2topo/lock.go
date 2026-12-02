@@ -82,7 +82,7 @@ func (zs *Server) lock(ctx context.Context, dirPath, contents string, wait bool)
 	locksDir := path.Join(zs.root, dirPath, locksPath) + "/"
 
 	// Create the lock path, creating the parents as needed.
-	nodePath, err := CreateRecursive(ctx, zs.conn, locksDir, []byte(contents), zk.FlagSequence|zk.FlagEphemeral, zk.WorldACL(PermFile), -1)
+	nodePath, err := CreateRecursive(ctx, zs.conn, locksDir, []byte(contents), zk.FlagSequence|zk.FlagEphemeral, ACL(PermFile), -1)
 	if err != nil {
 		return nil, convertError(err, locksDir)
 	}
