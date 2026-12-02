@@ -38,6 +38,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/protoutil"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/test/utils"
@@ -677,6 +678,9 @@ type bufferPoolOrderedDaemon struct {
 	stopDeadline time.Time
 	// registered is whether the receiver acks, when registers is set.
 	registered bool
+	// connecting makes a running receiver report that it is still
+	// connecting, until it stops or starts again.
+	connecting bool
 }
 
 // modelRegistration makes the receiver ack only if semi-sync was on when it
@@ -687,11 +691,33 @@ func (d *bufferPoolOrderedDaemon) modelRegistration() {
 	d.register(d.Replicating && d.SemiSyncReplicaEnabled)
 }
 
-// register sets whether the receiver acks.
+// register sets whether the receiver acks, after it stopped or started, which
+// ends any connecting.
 func (d *bufferPoolOrderedDaemon) register(acks bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.registered = acks
+	d.connecting = false
+}
+
+// setConnecting makes a running receiver report that it is still connecting,
+// until it stops or starts again.
+func (d *bufferPoolOrderedDaemon) setConnecting() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.connecting = true
+}
+
+func (d *bufferPoolOrderedDaemon) ReplicationStatus(
+	ctx context.Context,
+) (replication.ReplicationStatus, error) {
+	status, err := d.FakeMysqlDaemon.ReplicationStatus(ctx)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.connecting && status.IOState == replication.ReplicationStateRunning {
+		status.IOState = replication.ReplicationStateConnecting
+	}
+	return status, err
 }
 
 // acking reports whether the receiver acks, when registers is set.
@@ -867,6 +893,14 @@ func newBufferPoolReplica(t *testing.T) *bufferPoolReplica {
 	require.NoError(t, err)
 	reparenttestutil.SetKeyspaceDurability(t.Context(), t, ts, "ks", policy.DurabilitySemiSync)
 	return &bufferPoolReplica{bufferPoolFake: f, tmc: tmc, primary: primary, ordered: ordered}
+}
+
+// modelRegistration makes the receiver ack only if semi-sync was on when it
+// last started, and the primary count the replica only while its receiver
+// acks. Call it before a job starts.
+func (r *bufferPoolReplica) modelRegistration() {
+	r.ordered.modelRegistration()
+	r.tmc.replicaAcks = r.ordered.acking
 }
 
 // cancellable gives the replica's jobs a context that the returned function
@@ -1392,22 +1426,70 @@ func TestLoadBufferPoolPagesFromPrimary(t *testing.T) {
 	})
 
 	t.Run("leaves stopped replication stopped", func(t *testing.T) {
+		// A wait for the count to fall would fail at once.
+		setBufferPoolTestWait(t, &bufferPoolAckerDropWait, 100*time.Millisecond)
 		r := newBufferPoolReplica(t)
 		r.daemon.Replicating = false
-		// The stopped receiver does not ack, and the acks coming back must
-		// not restart it.
-		r.ordered.modelRegistration()
+		// The stopped receiver does not ack, though semi-sync is on, so the
+		// primary does not count it among its two other ackers, and the acks
+		// coming back must not restart it.
+		r.modelRegistration()
+		r.tmc.fullStatus.SemiSyncPrimaryClients = 3
 		// Neither the repoint after the restart nor the return's starts it.
 		r.daemon.ExpectedExecuteSuperQueryList = bufferPoolRestartStatements[:1]
 		_, err := r.tm.LoadBufferPoolPagesFromPrimary(t.Context(),
 			&tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryRequest{})
 		require.NoError(t, err)
-		assert.Equal(t, bufferPoolPhaseComplete, waitBufferPoolJob(t, r.tm).Phase)
+		st := waitBufferPoolJob(t, r.tm)
+		assert.Equal(t, bufferPoolPhaseComplete, st.Phase, st.Error)
 		require.NoError(t, r.daemon.CheckSuperQueryList())
 		assert.Equal(t, topodatapb.TabletType_REPLICA, r.tm.Tablet().Type)
 		assert.False(t, r.daemon.Replicating)
 		assert.True(t, r.daemon.SemiSyncReplicaEnabled)
+		// The RPC's check and the re-check; the drain does not wait for the count.
+		assert.Equal(t, int32(2), r.tmc.statusCalls.Load())
 	})
+
+	// Semi-sync is on, but the primary counts only the two other ackers.
+	for _, c := range []struct {
+		name  string
+		setup func(r *bufferPoolReplica)
+		// statements are the replica's statements in order.
+		statements []string
+	}{{
+		// MySQL reports that the receiver acks as soon as it starts with
+		// semi-sync on, before it connects. The drain restarts it, as it acks.
+		name:       "does not wait for the count of a receiver that is connecting",
+		setup:      func(r *bufferPoolReplica) { r.ordered.setConnecting() },
+		statements: slices.Concat(bufferPoolReceiverRestart, bufferPoolRestartStatements),
+	}, {
+		name:       "does not wait for the count of a receiver that started without semi-sync",
+		setup:      func(r *bufferPoolReplica) { r.ordered.register(false) },
+		statements: bufferPoolRestartStatements,
+	}} {
+		t.Run(c.name, func(t *testing.T) {
+			// A wait for the count to fall would fail at once.
+			setBufferPoolTestWait(t, &bufferPoolAckerDropWait, 100*time.Millisecond)
+			r := newBufferPoolReplica(t)
+			r.ordered.modelRegistration()
+			c.setup(r)
+			r.tmc.replicaAcks = nil
+			// The return restarts the receiver to ack again.
+			r.daemon.ExpectedExecuteSuperQueryList = slices.Concat(c.statements,
+				bufferPoolReceiverRestart)
+			_, err := r.tm.LoadBufferPoolPagesFromPrimary(t.Context(),
+				&tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryRequest{})
+			require.NoError(t, err)
+			st := waitBufferPoolJob(t, r.tm)
+			assert.Equal(t, bufferPoolPhaseComplete, st.Phase, st.Error)
+			require.NoError(t, r.daemon.CheckSuperQueryList())
+			assert.Equal(t, topodatapb.TabletType_REPLICA, r.tm.Tablet().Type)
+			assert.True(t, r.ordered.acking(), "the receiver acks")
+			// The RPC's check and the re-check; the drain does not wait for the
+			// count.
+			assert.Equal(t, int32(2), r.tmc.statusCalls.Load())
+		})
+	}
 
 	t.Run("retries the return's locks after a topo error", func(t *testing.T) {
 		setBufferPoolTestWait(t, &bufferPoolLoadPoll, 10*time.Millisecond)
@@ -1744,6 +1826,12 @@ func TestLoadBufferPoolPagesFromPrimaryFailsBeforeDrain(t *testing.T) {
 		},
 		want: failed.Error(),
 	}, {
+		name: "whether the receiver acks is unreadable",
+		setup: func(_ *testing.T, r *bufferPoolReplica) {
+			r.ordered.ackStatusErr = failed
+		},
+		want: "reading whether the replication receiver acks: " + failed.Error(),
+	}, {
 		name: "the shard lock is lost before the drain",
 		setup: func(_ *testing.T, r *bufferPoolReplica) {
 			r.factory.AddOperationError(memorytopo.CheckLock, "keyspaces/ks/shards/0$", failed)
@@ -1777,22 +1865,39 @@ func TestLoadBufferPoolPagesFromPrimaryDrainFails(t *testing.T) {
 			r.tmc.replicaAcks = nil
 		},
 		want: "primary cell1-0000000002 did not count fewer than 2 semi-sync replicas within " +
-			"100ms after the drain; last count: 2",
+			"100ms after the drain; last count: 2, last read error: none",
 		code:       vtrpcpb.Code_DEADLINE_EXCEEDED,
 		statements: bufferPoolReturnStatements,
 	}, {
-		name: "the primary is unreachable after the drain",
+		name: "the primary becomes unreachable after the drain",
 		setup: func(t *testing.T, r *bufferPoolReplica) {
-			setBufferPoolTestWait(t, &bufferPoolAckerDropWait, 100*time.Millisecond)
-			// The RPC's check and the re-check reach it.
+			// Long enough for a second count, which fails.
+			setBufferPoolTestWait(t, &bufferPoolAckerDropWait, 2*bufferPoolAckerDropPoll+
+				bufferPoolAckerDropPoll/2)
+			r.tmc.replicaAcks = nil
+			// The RPC's check, the re-check and the first count reach it.
 			r.tmc.onFullStatus = func() {
-				if r.tmc.statusCalls.Load() > 2 {
+				if r.tmc.statusCalls.Load() > 3 {
 					r.tmc.fullStatus = nil
 				}
 			}
 		},
-		want:       "after the drain; last count: unreadable: primary is unreachable",
+		want:       "after the drain; last count: 2, last read error: primary is unreachable",
 		code:       vtrpcpb.Code_DEADLINE_EXCEEDED,
+		statements: bufferPoolReturnStatements,
+	}, {
+		name: "vttablet shuts down while the drain waits for the count",
+		setup: func(t *testing.T, r *bufferPoolReplica) {
+			cancel := r.cancellable(t)
+			r.tmc.replicaAcks = nil
+			r.tmc.onFullStatus = func() {
+				if r.tmc.statusCalls.Load() > 2 {
+					cancel()
+				}
+			}
+		},
+		want: "waiting for primary cell1-0000000002 to count fewer than 2 semi-sync replicas: " +
+			"context canceled",
 		statements: bufferPoolReturnStatements,
 	}, {
 		name: "publishing DRAINED fails",
@@ -1977,7 +2082,7 @@ func TestLoadBufferPoolPagesFromPrimaryFailsAfterRestart(t *testing.T) {
 	// for the drain and the repoints.
 	atAcksOn := func(inject func(r *bufferPoolReplica)) func(*testing.T, *bufferPoolReplica) {
 		return func(_ *testing.T, r *bufferPoolReplica) {
-			r.ordered.modelRegistration()
+			r.modelRegistration()
 			r.daemon.SetSemiSyncEnabledFunc = func(_, acks bool) error {
 				if acks {
 					inject(r)
@@ -2351,7 +2456,7 @@ func TestRestartWithBufferPoolPrewarm(t *testing.T) {
 				r.daemon.RestartReplicationReceiverError = mysqlctl.ErrReceiverRestartUnsupported
 			}
 			r.daemon.SemiSyncReplicaEnabled = c.acks
-			r.ordered.modelRegistration()
+			r.modelRegistration()
 			r.daemon.ExpectedExecuteSuperQueryList = slices.Concat(c.restart,
 				bufferPoolPrewarmPrepared, bufferPoolReturnStatements, bufferPoolReturnStatements,
 				c.restart)

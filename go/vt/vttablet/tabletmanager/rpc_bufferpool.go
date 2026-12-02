@@ -68,7 +68,7 @@ const (
 	bufferPoolReceiverPoll = 100 * time.Millisecond
 	// bufferPoolAckerDropPoll is how often the primary's semi-sync replicas
 	// are counted while the drain waits for the count to fall.
-	bufferPoolAckerDropPoll = 100 * time.Millisecond
+	bufferPoolAckerDropPoll = 250 * time.Millisecond
 
 	bufferPoolDumpAtShutdownQuery = "select @@global.innodb_buffer_pool_dump_at_shutdown"
 	bufferPoolLoadAtStartupQuery  = "select @@global.innodb_buffer_pool_load_at_startup"
@@ -615,10 +615,11 @@ func (tm *TabletManager) lockForBufferPool(
 // return after the load, retrying for at most bufferPoolReturnLockWait. Each
 // attempt waits at most bufferPoolShardLockWait for each lock, so while
 // tm.lock is busy the job holds the shard lock, which reparents and VTOrc's
-// recoveries wait for, no longer than that. A failed attempt releases what it
-// took, and the next one starts bufferPoolLockRetryDelay later. It returns the
-// last attempt's error. ctx cannot be cancelled: the return runs whatever
-// ended the job.
+// recoveries wait for, no longer than that. It also waits at most half the
+// time left for each, so the last attempt ends by the deadline. A failed
+// attempt releases what it took, and the next one starts
+// bufferPoolLockRetryDelay later. It returns the last attempt's error. ctx
+// cannot be cancelled: the return runs whatever ended the job.
 func (tm *TabletManager) lockForBufferPoolReturn(
 	ctx context.Context,
 ) (context.Context, func() error, error) {
@@ -626,7 +627,7 @@ func (tm *TabletManager) lockForBufferPoolReturn(
 		return nil, nil, vterrors.VT13001("the buffer pool lock retry delay must be positive")
 	}
 	deadline := time.Now().Add(bufferPoolReturnLockWait)
-	wait := min(bufferPoolShardLockWait, bufferPoolReturnLockWait)
+	wait := min(bufferPoolShardLockWait, bufferPoolReturnLockWait/2)
 	// Every attempt but the last is followed by the delay, so the deadline
 	// leaves room for no more attempts than this.
 	attempts := 1 + max(0, int(bufferPoolReturnLockWait/bufferPoolLockRetryDelay))
@@ -637,7 +638,7 @@ func (tm *TabletManager) lockForBufferPoolReturn(
 			return shardCtx, release, nil
 		}
 		lastErr = err
-		wait = min(bufferPoolShardLockWait, time.Until(deadline)-bufferPoolLockRetryDelay)
+		wait = min(bufferPoolShardLockWait, (time.Until(deadline)-bufferPoolLockRetryDelay)/2)
 		if wait <= 0 {
 			break
 		}
@@ -662,9 +663,9 @@ func checkBufferPoolShardLock(shardCtx context.Context, tablet *topodatapb.Table
 // after publishing DRAINED. The caller holds the shard lock, which shardCtx
 // carries, and tm.lock.
 //
-// After the drain of an acker it waits for the primary to count it no more,
-// so that another job's check, which the shard lock holds off until then,
-// does not count it either.
+// After the drain of an acker that the primary counts, it waits for the
+// primary to count it no more, so that another job's check, which the shard
+// lock holds off until then, does not count it either.
 func (tm *TabletManager) drainForBufferPoolLoadLocked(
 	ctx, shardCtx context.Context, r bufferPoolRestart,
 ) (bufferPoolDrain, bool, error) {
@@ -673,11 +674,15 @@ func (tm *TabletManager) drainForBufferPoolLoadLocked(
 		return bufferPoolDrain{}, false, err
 	}
 	tm.setBufferPoolPhase(tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse_RESTARTING, nil)
-	statusCtx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	statusCtx, cancelStatus := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	defer cancelStatus()
 	status, err := tm.MysqlDaemon.ReplicationStatus(statusCtx)
-	cancel()
 	if err != nil {
 		return bufferPoolDrain{}, false, vterrors.Wrap(err, "reading the replication status")
+	}
+	counted, err := tm.bufferPoolAckerCounted(statusCtx, clients, status)
+	if err != nil {
+		return bufferPoolDrain{}, false, err
 	}
 	drain := bufferPoolDrain{
 		origType:       tm.Tablet().Type,
@@ -691,10 +696,33 @@ func (tm *TabletManager) drainForBufferPoolLoadLocked(
 	if err != nil {
 		return drain, true, vterrors.Wrap(err, "draining the tablet")
 	}
-	if clients == 0 {
+	// Only the drain of a tablet that the primary counts lowers the count.
+	if !counted {
 		return drain, true, nil
 	}
 	return drain, true, tm.waitForBufferPoolAckerDrop(ctx, primary.Tablet, clients)
+}
+
+// bufferPoolAckerCounted reports whether the primary counts this tablet among
+// its semi-sync replicas, from clients, what the acker check returned, and
+// status, this tablet's replication status. Only a receiver that connected
+// with semi-sync on is counted. MySQL reports Rpl_semi_sync_replica_status ON
+// as soon as a receiver starts with semi-sync on, before it connects, so the
+// receiver must also be running.
+func (tm *TabletManager) bufferPoolAckerCounted(
+	ctx context.Context, clients uint32, status replication.ReplicationStatus,
+) (bool, error) {
+	if clients == 0 {
+		return false, nil
+	}
+	if status.IOState != replication.ReplicationStateRunning {
+		return false, nil
+	}
+	acking, err := tm.MysqlDaemon.SemiSyncReplicationStatus(ctx)
+	if err != nil {
+		return false, vterrors.Wrap(err, "reading whether the replication receiver acks")
+	}
+	return acking, nil
 }
 
 // waitForBufferPoolAckerDrop waits until primary counts fewer semi-sync
@@ -704,29 +732,36 @@ func (tm *TabletManager) drainForBufferPoolLoadLocked(
 func (tm *TabletManager) waitForBufferPoolAckerDrop(
 	ctx context.Context, primary *topodatapb.Tablet, clients uint32,
 ) error {
-	ctx, cancel := context.WithTimeout(ctx, bufferPoolAckerDropWait)
+	waitCtx, cancel := context.WithTimeout(ctx, bufferPoolAckerDropWait)
 	defer cancel()
 	ticker := time.NewTicker(bufferPoolAckerDropPoll)
 	defer ticker.Stop()
-	// last is the latest count, or why it could not be read.
-	var last string
+	alias := topoproto.TabletAliasString(primary.Alias)
+	// count is the latest count read, and readErr the error of the latest read
+	// that failed, which can be the deadline's.
+	count, readErr := "none", "none"
 	// The deadline ends the loop.
 	for {
-		status, err := tm.tmc.FullStatus(ctx, primary)
+		status, err := tm.tmc.FullStatus(waitCtx, primary)
 		switch {
 		case err != nil:
-			last = "unreadable: " + err.Error()
+			readErr = err.Error()
 		case status.SemiSyncPrimaryClients < clients:
 			return nil
 		default:
-			last = strconv.FormatUint(uint64(status.SemiSyncPrimaryClients), 10)
+			count = strconv.FormatUint(uint64(status.SemiSyncPrimaryClients), 10)
 		}
 		select {
-		case <-ctx.Done():
+		case <-waitCtx.Done():
+			if err := ctx.Err(); err != nil {
+				return vterrors.Wrapf(err,
+					"waiting for primary %v to count fewer than %d semi-sync replicas",
+					alias, clients)
+			}
 			return vterrors.Errorf(vtrpcpb.Code_DEADLINE_EXCEEDED,
 				"primary %v did not count fewer than %d semi-sync replicas within %v after "+
-					"the drain; last count: %s", topoproto.TabletAliasString(primary.Alias),
-				clients, bufferPoolAckerDropWait, last)
+					"the drain; last count: %s, last read error: %s",
+				alias, clients, bufferPoolAckerDropWait, count, readErr)
 		case <-ticker.C:
 		}
 	}
@@ -1038,8 +1073,10 @@ func (tm *TabletManager) returnFromBufferPoolDrainLocked(
 
 // restoreBufferPoolAcksLocked turns on the semi-sync acks that the keyspace's
 // durability policy gives tabletType as a replica of primary, and restarts
-// the receiver to apply them. A tablet whose type could not be changed back
-// is still DRAINED, so it gets none. The caller holds tm.lock.
+// the receiver to apply them. It applies them to the tablet's current type,
+// which the type change back sets even when its topo write fails; for a
+// tablet that was still DRAINED, fixSemiSync would turn them off instead. The
+// caller holds tm.lock.
 //
 // It does not use fixSemiSyncAndReplication, which restarts the receiver when
 // the type's primary eligibility, rather than the policy, differs from
