@@ -664,3 +664,42 @@ func TestBackupPrimaryWithoutReplicationConfiguration(t *testing.T) {
 	assert.True(t, fake.SemiSyncPrimaryEnabled)
 	assert.Len(t, handle.EndBackupCalls, 1)
 }
+
+// TestBackupAndRestoreRefusedDuringBufferPoolJob checks that a backup refuses
+// before its init SQL queries run, and a restore before it changes the tablet,
+// while a buffer pool job runs.
+func TestBackupAndRestoreRefusedDuringBufferPoolJob(t *testing.T) {
+	ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+	tm.mutex.Lock()
+	tm._bufferPoolLoad = &bufferPoolLoad{
+		phase: tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse_LOADING,
+	}
+	tm.mutex.Unlock()
+	engine := mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine)
+	// The fake counts the init SQL query if it runs.
+	fake.ExpectedExecuteSuperQueryList = []string{"OPTIMIZE TABLE t"}
+
+	err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{
+		BackupEngine: new(primaryDrainEngine),
+		InitSql: &tabletmanagerdatapb.BackupRequest_InitSQL{
+			Queries:     []string{"OPTIMIZE TABLE t"},
+			TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA},
+			Timeout:     &vttime.Duration{Seconds: 30},
+		},
+	})
+	require.ErrorContains(t, err, "a buffer pool job is running on tablet: cell1-0000000001")
+	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+	assert.Zero(t, fake.ExpectedExecuteSuperQueryCurrent, "the init SQL queries ran")
+	assert.Empty(t, engine.ExecuteBackupCalls)
+	assert.False(t, tm.IsBackupRunning())
+
+	// A job can start between that check and the backup's start.
+	require.ErrorContains(t, tm.beginBackup(backupModeOnline), "a buffer pool job is running")
+	assert.False(t, tm.IsBackupRunning())
+
+	err = tm.RestoreFromBackup(ctx, logutil.NewMemoryLogger(),
+		&tabletmanagerdatapb.RestoreFromBackupRequest{})
+	require.ErrorContains(t, err, "a buffer pool job is running")
+	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+	assert.Equal(t, topodatapb.TabletType_REPLICA, tm.Tablet().Type)
+}

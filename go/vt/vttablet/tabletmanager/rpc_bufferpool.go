@@ -20,11 +20,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"slices"
+	"sync"
 	"time"
 
+	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/protoutil"
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/logutil"
@@ -32,6 +35,7 @@ import (
 	"vitess.io/vitess/go/vt/mysqlctl/bufferpool"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/topoproto"
+	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttablet/tmclient"
 
@@ -58,6 +62,42 @@ const (
 	// bufferPoolIncomingSuffix names the fetched page list, next to the dump
 	// file, until it replaces that file.
 	bufferPoolIncomingSuffix = ".vtincoming"
+	// bufferPoolReceiverPoll is how often the replication receiver's state is
+	// read while the restart waits for it to run.
+	bufferPoolReceiverPoll = 100 * time.Millisecond
+
+	bufferPoolDumpAtShutdownQuery = "select @@global.innodb_buffer_pool_dump_at_shutdown"
+	bufferPoolLoadAtStartupQuery  = "select @@global.innodb_buffer_pool_load_at_startup"
+	bufferPoolDumpAtShutdownOff   = "set global innodb_buffer_pool_dump_at_shutdown = off"
+	bufferPoolDumpAtShutdownOn    = "set global innodb_buffer_pool_dump_at_shutdown = on"
+	bufferPoolLoadNow             = "set global innodb_buffer_pool_load_now = on"
+	// bufferPoolProbeQuery asks whether mysqld still answers.
+	bufferPoolProbeQuery = "select 1"
+)
+
+// The waits of a buffer pool restart. They are variables so that tests can
+// shorten them.
+var (
+	// bufferPoolShardLockWait bounds the wait for the shard lock, and then for
+	// tm.lock, before the drain.
+	bufferPoolShardLockWait = time.Minute
+	// bufferPoolShutdownMargin is how much longer than its own timeout the
+	// shutdown of mysqld may take.
+	bufferPoolShutdownMargin = time.Minute
+	// bufferPoolProbeTimeout bounds the query that asks whether mysqld still
+	// answers after a failed shutdown.
+	bufferPoolProbeTimeout = 5 * time.Second
+	// bufferPoolStartTimeout bounds the start of mysqld.
+	bufferPoolStartTimeout = 10 * time.Minute
+	// bufferPoolLoadPoll is how often the load status is read.
+	bufferPoolLoadPoll = time.Second
+	// bufferPoolReturnLockWait bounds the wait for the shard lock, and then
+	// for tm.lock, after the load. Others can hold them then, since the job
+	// does not.
+	bufferPoolReturnLockWait = 10 * time.Minute
+	// bufferPoolReceiverWait bounds the wait for the replication receiver to
+	// run after the restart.
+	bufferPoolReceiverWait = 30 * time.Second
 )
 
 // bufferPoolLoad is a buffer pool warm-up or self-restart job.
@@ -114,9 +154,8 @@ func (tm *TabletManager) bufferPoolJobPreconditions(
 	ctx context.Context, allowed ...topodatapb.TabletType,
 ) (*topo.TabletInfo, error) {
 	tablet := tm.Tablet()
-	if !slices.Contains(allowed, tablet.Type) {
-		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
-			"tablet type %v cannot run a buffer pool job, only %v can", tablet.Type, allowed)
+	if err := checkBufferPoolType(tablet.Type, allowed); err != nil {
+		return nil, err
 	}
 	if tm.Cnf == nil {
 		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
@@ -137,10 +176,29 @@ func (tm *TabletManager) bufferPoolJobPreconditions(
 		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
 			"a deferred replication initialization is pending on this tablet")
 	}
+	return tm.checkBufferPoolPrimary(ctx, tablet, nil)
+}
+
+// checkBufferPoolType refuses with FAILED_PRECONDITION a tablet type that is
+// not one of allowed.
+func checkBufferPoolType(tabletType topodatapb.TabletType, allowed []topodatapb.TabletType) error {
+	if slices.Contains(allowed, tabletType) {
+		return nil
+	}
+	return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+		"tablet type %v cannot run a buffer pool job, only %v can", tabletType, allowed)
+}
+
+// checkBufferPoolPrimary returns the primary of tablet's shard after checking
+// that it is not tablet, that it is source when source is set, and that
+// draining tablet leaves it enough semi-sync ackers.
+func (tm *TabletManager) checkBufferPoolPrimary(
+	ctx context.Context, tablet *topodatapb.Tablet, source *topodatapb.TabletAlias,
+) (*topo.TabletInfo, error) {
 	// A job's context has no deadline, so bound the reads and the call to the primary.
 	ctx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
 	defer cancel()
-	primary, err := tm.bufferPoolShardPrimary(ctx, tablet)
+	primary, err := tm.bufferPoolShardPrimary(ctx, tablet, source)
 	if err != nil {
 		return nil, err
 	}
@@ -151,9 +209,10 @@ func (tm *TabletManager) bufferPoolJobPreconditions(
 }
 
 // bufferPoolShardPrimary returns the primary of tablet's shard, and refuses
-// with FAILED_PRECONDITION when the shard has none or tablet is the primary.
+// with FAILED_PRECONDITION when the shard has none, tablet is the primary, or
+// source is set and is not the primary.
 func (tm *TabletManager) bufferPoolShardPrimary(
-	ctx context.Context, tablet *topodatapb.Tablet,
+	ctx context.Context, tablet *topodatapb.Tablet, source *topodatapb.TabletAlias,
 ) (*topo.TabletInfo, error) {
 	shard, err := tm.TopoServer.GetShard(ctx, tablet.Keyspace, tablet.Shard)
 	if err != nil {
@@ -166,6 +225,13 @@ func (tm *TabletManager) bufferPoolShardPrimary(
 	if topoproto.TabletAliasEqual(shard.PrimaryAlias, tablet.Alias) {
 		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
 			"this tablet is the shard primary")
+	}
+	// Compared before the read, so a new primary whose record is missing is
+	// still reported as a change.
+	if source != nil && !topoproto.TabletAliasEqual(shard.PrimaryAlias, source) {
+		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"the shard primary changed from %v to %v", topoproto.TabletAliasString(source),
+			topoproto.TabletAliasString(shard.PrimaryAlias))
 	}
 	primary, err := tm.TopoServer.GetTablet(ctx, shard.PrimaryAlias)
 	if err != nil {
@@ -270,6 +336,24 @@ func (tm *TabletManager) bufferPoolJobActiveLocked() bool {
 	return false
 }
 
+// refuseDuringBufferPoolJob refuses with FAILED_PRECONDITION while a buffer
+// pool job runs, for a backup or a restore, which the job excludes.
+func (tm *TabletManager) refuseDuringBufferPoolJob() error {
+	tm.mutex.Lock()
+	defer tm.mutex.Unlock()
+	return tm.refuseDuringBufferPoolJobLocked()
+}
+
+// refuseDuringBufferPoolJobLocked is refuseDuringBufferPoolJob for a caller
+// that holds tm.mutex.
+func (tm *TabletManager) refuseDuringBufferPoolJobLocked() error {
+	if !tm.bufferPoolJobActiveLocked() {
+		return nil
+	}
+	return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+		"a buffer pool job is running on tablet: %v", topoproto.TabletAliasString(tm.tabletAlias))
+}
+
 // setBufferPoolPhase moves the current job to phase, with err, and stamps the
 // job's end when phase is COMPLETE or FAILED.
 func (tm *TabletManager) setBufferPoolPhase(
@@ -291,14 +375,533 @@ func (tm *TabletManager) setBufferPoolPhase(
 	}
 }
 
-// runBufferPoolWarmUp is the warm-up job: it fetches the primary's page list.
-// stopTimeout and loadTimeout are for the restart that loads the list; until
-// that exists, the job ends after the fetch.
+// runBufferPoolWarmUp is the warm-up job: it fetches the primary's page list,
+// then restarts mysqld to load it. stopTimeout bounds the shutdown of mysqld
+// and loadTimeout the load. No fetched file is left behind on any path.
 func (tm *TabletManager) runBufferPoolWarmUp(
 	ctx context.Context, primary *topo.TabletInfo, stopTimeout, loadTimeout time.Duration,
+) (err error) {
+	// On error the fetch removes its file itself.
+	tmpPath, path, err := tm.fetchBufferPoolPages(ctx, primary.Tablet)
+	if err != nil {
+		return err
+	}
+	// Once the prepare step moved the file over the dump file, none is left.
+	defer func() {
+		removeErr := os.Remove(tmpPath)
+		if removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
+			err = joinBufferPoolErrors(err, vterrors.Wrapf(removeErr, "removing %q", tmpPath))
+		}
+	}()
+	return tm.restartForBufferPoolLoad(ctx, bufferPoolRestart{
+		allowed:     []topodatapb.TabletType{topodatapb.TabletType_REPLICA},
+		source:      primary.Alias,
+		prepare:     tm.bufferPoolWarmUpPrepare(tmpPath, path),
+		stopTimeout: stopTimeout,
+		loadTimeout: loadTimeout,
+	})
+}
+
+// bufferPoolWarmUpPrepare returns the warm-up's prepare step. It turns off
+// innodb_buffer_pool_dump_at_shutdown, so the shutdown does not overwrite the
+// fetched list, then moves the list at tmpPath over the dump file at path. Its
+// undo turns the variable back on if it was on.
+func (tm *TabletManager) bufferPoolWarmUpPrepare(
+	tmpPath, path string,
+) func(context.Context) (func(context.Context) error, error) {
+	return func(ctx context.Context) (func(context.Context) error, error) {
+		dumpAtShutdown, err := tm.readBufferPoolSwitch(ctx, bufferPoolDumpAtShutdownQuery)
+		if err != nil {
+			return nil, err
+		}
+		undo := func(ctx context.Context) error {
+			if !dumpAtShutdown {
+				return nil
+			}
+			err := tm.MysqlDaemon.ExecuteSuperQuery(ctx, bufferPoolDumpAtShutdownOn)
+			return vterrors.Wrap(err, "turning innodb_buffer_pool_dump_at_shutdown back on")
+		}
+		// A set that fails may still have taken effect, so it is undone too.
+		if err := tm.MysqlDaemon.ExecuteSuperQuery(ctx, bufferPoolDumpAtShutdownOff); err != nil {
+			err = vterrors.Wrap(err, "turning off innodb_buffer_pool_dump_at_shutdown")
+			return nil, joinBufferPoolErrors(err, runBufferPoolUndo(ctx, undo))
+		}
+		if err := os.Rename(tmpPath, path); err != nil {
+			err = vterrors.Wrapf(err, "moving %q over %q", tmpPath, path)
+			return nil, joinBufferPoolErrors(err, runBufferPoolUndo(ctx, undo))
+		}
+		return undo, nil
+	}
+}
+
+// readBufferPoolSwitch runs query, which selects one boolean variable.
+func (tm *TabletManager) readBufferPoolSwitch(ctx context.Context, query string) (bool, error) {
+	res, err := tm.MysqlDaemon.FetchSuperQuery(ctx, query)
+	if err != nil {
+		return false, vterrors.Wrapf(err, "running %q", query)
+	}
+	if len(res.Rows) != 1 || len(res.Rows[0]) != 1 {
+		return false, vterrors.VT13001("unexpected result shape for " + query)
+	}
+	on, err := res.Rows[0][0].ToBool()
+	if err != nil {
+		return false, vterrors.Wrapf(err, "reading the result of %q", query)
+	}
+	return on, nil
+}
+
+// runBufferPoolUndo runs undo on a context that the job's end does not cancel.
+func runBufferPoolUndo(ctx context.Context, undo func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), topo.RemoteOperationTimeout)
+	defer cancel()
+	return vterrors.Wrap(undo(ctx), "undoing the preparation of the restart")
+}
+
+// joinBufferPoolErrors combines the errors that are set. Unlike errors.Join,
+// it keeps a lone error as it is, and several get the most important of their
+// codes, so the job's error keeps its code.
+func joinBufferPoolErrors(errs ...error) error {
+	set := make([]error, 0, len(errs))
+	for _, err := range errs {
+		if err != nil {
+			set = append(set, err)
+		}
+	}
+	return vterrors.Aggregate(set)
+}
+
+// bufferPoolRestart says how a job restarts mysqld; the warm-up and the self-restart
+// differ only in these fields.
+type bufferPoolRestart struct {
+	allowed []topodatapb.TabletType
+	// source, when set, must still be the shard primary at the re-check (the warm-up's
+	// list came from it).
+	source *topodatapb.TabletAlias
+	// prepare runs after the drain and before the shutdown. It undoes its own partial
+	// work on error, and returns an undo for a later failure before the shutdown.
+	prepare     func(ctx context.Context) (undo func(ctx context.Context) error, err error)
+	stopTimeout time.Duration
+	loadTimeout time.Duration
+}
+
+// bufferPoolDrain is what the return to serving restores.
+type bufferPoolDrain struct {
+	origType       topodatapb.TabletType
+	wasReplicating bool
+}
+
+// restartForBufferPoolLoad drains this tablet under the shard lock and
+// tm.lock, restarts its mysqld, waits for the buffer pool load while still
+// DRAINED but without tm.lock, and returns the tablet to its type. A failure
+// before the shutdown, or after mysqld is back, returns the tablet to its
+// type; one that may leave mysqld down leaves it DRAINED.
+//
+// ctx is the job's. Until the shutdown, the steps' contexts derive from it,
+// so a vttablet shutdown ends the job before mysqld goes down. From the
+// shutdown on, they don't, so mysqld comes back and the tablet returns.
+func (tm *TabletManager) restartForBufferPoolLoad(
+	ctx context.Context, r bufferPoolRestart,
+) (err error) {
+	if len(r.allowed) == 0 {
+		return vterrors.VT13001("a buffer pool restart allows no tablet type")
+	}
+	if r.prepare == nil {
+		return vterrors.VT13001("a buffer pool restart has no prepare step")
+	}
+	shardCtx, releaseShard, err := tm.lockForBufferPool(ctx, "buffer pool restart",
+		bufferPoolShardLockWait)
+	if err != nil {
+		return err
+	}
+	// The release runs once; this reports a failed one with the job's result.
+	defer func() { err = joinBufferPoolErrors(err, releaseShard()) }()
+	drain, drained, err := tm.drainForBufferPoolLoadLocked(ctx, shardCtx, r)
+	if !drained {
+		tm.unlock()
+		return err
+	}
+	if err != nil {
+		// Both locks are still held, as the return needs.
+		returnErr := tm.returnFromBufferPoolDrainLocked(ctx, drain, releaseShard)
+		tm.unlock()
+		return joinBufferPoolErrors(err, returnErr)
+	}
+	if shardErr := releaseShard(); shardErr != nil {
+		log.Error("Releasing the shard lock after a buffer pool drain failed",
+			slog.Any("error", shardErr))
+	}
+	stayDrained, err := tm.restartMysqldForBufferPoolLoadLocked(ctx, r, drain)
+	// The return takes the shard lock before tm.lock, so it releases tm.lock first.
+	tm.unlock()
+	if stayDrained {
+		return err
+	}
+	if err != nil {
+		return tm.returnAfterBufferPoolDrain(ctx, drain, err)
+	}
+	// ERS waits for tm.lock on every tablet it asks, so the load runs without it.
+	tm.setBufferPoolPhase(tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse_LOADING, nil)
+	loadErr := tm.waitForBufferPoolLoad(ctx, r.loadTimeout)
+	return tm.returnAfterBufferPoolDrain(ctx, drain, loadErr)
+}
+
+// lockForBufferPool takes the shard lock for action, then tm.lock, in the
+// order that reparents take them, waiting at most wait for each. On success
+// the caller holds tm.lock, and releases the shard lock with the returned
+// function, which runs once however often it is called. The returned context
+// carries the shard lock, for topo.CheckShardLocked; its deadline is ctx's.
+func (tm *TabletManager) lockForBufferPool(
+	ctx context.Context, action string, wait time.Duration,
+) (context.Context, func() error, error) {
+	tablet := tm.Tablet()
+	shard := tablet.Keyspace + "/" + tablet.Shard
+	shardCtx, unlock, err := tm.TopoServer.LockShard(ctx, tablet.Keyspace, tablet.Shard, action,
+		topo.WithAcquireTimeout(wait))
+	if err != nil {
+		return nil, nil, vterrors.Wrapf(err, "locking shard %v", shard)
+	}
+	release := sync.OnceValue(func() error {
+		var unlockErr error
+		unlock(&unlockErr)
+		return vterrors.Wrapf(unlockErr, "releasing the lock of shard %v", shard)
+	})
+	lockCtx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	if err := tm.lock(lockCtx); err != nil {
+		err = vterrors.Wrap(err, "waiting for the action lock")
+		return nil, nil, joinBufferPoolErrors(err, release())
+	}
+	return shardCtx, release, nil
+}
+
+// drainForBufferPoolLoadLocked checks the job again and drains the tablet. It
+// reports whether the drain began: from then on the tablet must return to its
+// type even if the drain fails, which it can after revoking semi-sync acks or
+// after publishing DRAINED. The caller holds the shard lock, which shardCtx
+// carries, and tm.lock.
+func (tm *TabletManager) drainForBufferPoolLoadLocked(
+	ctx, shardCtx context.Context, r bufferPoolRestart,
+) (bufferPoolDrain, bool, error) {
+	if err := tm.recheckBufferPoolJob(ctx, shardCtx, r); err != nil {
+		return bufferPoolDrain{}, false, err
+	}
+	tm.setBufferPoolPhase(tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse_RESTARTING, nil)
+	statusCtx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	status, err := tm.MysqlDaemon.ReplicationStatus(statusCtx)
+	cancel()
+	if err != nil {
+		return bufferPoolDrain{}, false, vterrors.Wrap(err, "reading the replication status")
+	}
+	drain := bufferPoolDrain{
+		origType:       tm.Tablet().Type,
+		wasReplicating: status.IOHealthy() || status.SQLHealthy(),
+	}
+	drainCtx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	defer cancel()
+	// SemiSyncActionUnset revokes this tablet's acks before it is DRAINED.
+	err = tm.changeTypeLocked(drainCtx, topodatapb.TabletType_DRAINED, DBActionNone,
+		SemiSyncActionUnset)
+	return drain, true, vterrors.Wrap(err, "draining the tablet")
+}
+
+// recheckBufferPoolJob repeats, under the shard lock and tm.lock, the checks
+// that can change while the job runs without them: the type, the shard
+// primary, which must still be r.source when that is set, and the semi-sync
+// ackers. Then it checks that the shard lock, which shardCtx carries, is still
+// held, since a lease can expire during the checks. Every failure is
+// FAILED_PRECONDITION, since the job changed nothing.
+func (tm *TabletManager) recheckBufferPoolJob(
+	ctx, shardCtx context.Context, r bufferPoolRestart,
 ) error {
-	_, _, err := tm.fetchBufferPoolPages(ctx, primary.Tablet)
+	tablet := tm.Tablet()
+	err := checkBufferPoolType(tablet.Type, r.allowed)
+	if err == nil {
+		_, err = tm.checkBufferPoolPrimary(ctx, tablet, r.source)
+	}
+	if err == nil {
+		checkCtx, cancel := context.WithTimeout(shardCtx, topo.RemoteOperationTimeout)
+		err = topo.CheckShardLocked(checkCtx, tablet.Keyspace, tablet.Shard)
+		cancel()
+	}
+	if err != nil && vterrors.Code(err) != vtrpcpb.Code_FAILED_PRECONDITION {
+		err = vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"rechecking the buffer pool job: %v", err)
+	}
 	return err
+}
+
+// restartMysqldForBufferPoolLoadLocked prepares the restart, restarts mysqld
+// and points replication at the shard primary. It reports whether the tablet
+// must stay DRAINED, because mysqld may be down. The caller holds tm.lock.
+func (tm *TabletManager) restartMysqldForBufferPoolLoadLocked(
+	ctx context.Context, r bufferPoolRestart, drain bufferPoolDrain,
+) (stayDrained bool, err error) {
+	prepareCtx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	undo, err := r.prepare(prepareCtx)
+	cancel()
+	if err != nil {
+		return false, vterrors.Wrap(err, "preparing the restart")
+	}
+	if undo == nil {
+		return false, vterrors.VT13001("the prepare step of a buffer pool restart returned no undo")
+	}
+	// A vttablet that shuts down ends the job here, before mysqld goes down.
+	if err := ctx.Err(); err != nil {
+		err = vterrors.Wrap(err, "the buffer pool job ended before the restart")
+		return false, joinBufferPoolErrors(err, runBufferPoolUndo(ctx, undo))
+	}
+	stayDrained, err = tm.shutdownForBufferPoolLoad(ctx, r.stopTimeout, undo)
+	if err != nil {
+		return stayDrained, err
+	}
+	ctx = context.WithoutCancel(ctx)
+	startCtx, cancel := context.WithTimeout(ctx, bufferPoolStartTimeout)
+	defer cancel()
+	if err := tm.MysqlDaemon.Start(startCtx, tm.Cnf); err != nil {
+		return true, vterrors.Wrap(err, "starting mysqld after the shutdown for the buffer "+
+			"pool load; the tablet stays DRAINED")
+	}
+	return false, tm.reconnectAfterBufferPoolRestartLocked(ctx, drain.wasReplicating)
+}
+
+// shutdownForBufferPoolLoad shuts mysqld down. After a failed shutdown it asks
+// mysqld for a query. A mysqld that answers is not going down, so the restart
+// is undone. One that does not may be, so the tablet must stay DRAINED, which
+// it reports.
+func (tm *TabletManager) shutdownForBufferPoolLoad(
+	ctx context.Context, stopTimeout time.Duration, undo func(context.Context) error,
+) (stayDrained bool, err error) {
+	ctx = context.WithoutCancel(ctx)
+	shutdownCtx, cancel := context.WithTimeout(ctx, stopTimeout+bufferPoolShutdownMargin)
+	err = tm.MysqlDaemon.Shutdown(shutdownCtx, tm.Cnf, true, stopTimeout)
+	cancel()
+	if err == nil {
+		return false, nil
+	}
+	err = vterrors.Wrap(err, "shutting down mysqld")
+	probeCtx, cancel := context.WithTimeout(ctx, bufferPoolProbeTimeout)
+	_, probeErr := tm.MysqlDaemon.FetchSuperQuery(probeCtx, bufferPoolProbeQuery)
+	cancel()
+	if probeErr != nil {
+		return true, vterrors.Wrapf(err, "mysqld does not answer (%v), so it may be going "+
+			"down; the tablet stays DRAINED", probeErr)
+	}
+	return false, joinBufferPoolErrors(err, runBufferPoolUndo(ctx, undo))
+}
+
+// reconnectAfterBufferPoolRestartLocked starts the load if mysqld does not
+// load at startup, then points replication at the shard primary, which an ERS
+// may have changed during the restart. If replication ran before the drain,
+// it starts it and waits until the receiver runs. The tablet is still
+// DRAINED, so it does not ack. The caller holds tm.lock.
+func (tm *TabletManager) reconnectAfterBufferPoolRestartLocked(
+	ctx context.Context, wasReplicating bool,
+) error {
+	loadCtx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	defer cancel()
+	loadAtStartup, err := tm.readBufferPoolSwitch(loadCtx, bufferPoolLoadAtStartupQuery)
+	if err != nil {
+		return err
+	}
+	if !loadAtStartup {
+		if err := tm.MysqlDaemon.ExecuteSuperQuery(loadCtx, bufferPoolLoadNow); err != nil {
+			return vterrors.Wrap(err, "starting the buffer pool load")
+		}
+	}
+	if _, err := tm.repointBufferPoolReplicaLocked(ctx, wasReplicating); err != nil {
+		return vterrors.Wrap(err, "after the restart")
+	}
+	if !wasReplicating {
+		return nil
+	}
+	return tm.waitForBufferPoolReceiver(ctx)
+}
+
+// repointBufferPoolReplicaLocked points replication at the shard primary
+// without semi-sync acks, starts it if wasReplicating, and returns the
+// primary. The caller holds tm.lock.
+func (tm *TabletManager) repointBufferPoolReplicaLocked(
+	ctx context.Context, wasReplicating bool,
+) (*topo.TabletInfo, error) {
+	ctx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	defer cancel()
+	primary, err := topotools.GetShardPrimaryForTablet(ctx, tm.TopoServer, tm.Tablet())
+	if err != nil {
+		return nil, vterrors.Wrap(err, "reading the shard primary")
+	}
+	err = tm.setReplicationSourceLocked(ctx, primary.Alias, 0, "", wasReplicating,
+		SemiSyncActionUnset, 0)
+	return primary, vterrors.Wrap(err, "pointing replication at the shard primary")
+}
+
+// waitForBufferPoolReceiver waits until the replication receiver runs, at
+// most bufferPoolReceiverWait. A status that cannot be read is retried.
+func (tm *TabletManager) waitForBufferPoolReceiver(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, bufferPoolReceiverWait)
+	defer cancel()
+	ticker := time.NewTicker(bufferPoolReceiverPoll)
+	defer ticker.Stop()
+	// The deadline ends the loop.
+	for {
+		status, err := tm.MysqlDaemon.ReplicationStatus(ctx)
+		if err == nil && status.IOState == replication.ReplicationStateRunning {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return vterrors.Errorf(vtrpcpb.Code_DEADLINE_EXCEEDED,
+				"the replication receiver did not run within %v: state %v, error %v",
+				bufferPoolReceiverWait, status.IOState, err)
+		case <-ticker.C:
+		}
+	}
+}
+
+// waitForBufferPoolLoad polls the buffer pool load until it completes or
+// stops, timeout passes, or the tablet is no longer DRAINED. A status that
+// cannot be read is retried. A load that does not complete in time keeps
+// running: it is never aborted.
+func (tm *TabletManager) waitForBufferPoolLoad(ctx context.Context, timeout time.Duration) error {
+	if timeout <= 0 {
+		return vterrors.VT13001("the buffer pool load timeout must be positive")
+	}
+	loadCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	ticker := time.NewTicker(bufferPoolLoadPoll)
+	defer ticker.Stop()
+	// The deadline ends the loop.
+	for {
+		done, last, err := tm.bufferPoolLoadEnded(ctx)
+		if done {
+			return err
+		}
+		select {
+		case <-loadCtx.Done():
+			if err := ctx.Err(); err != nil {
+				return vterrors.Wrap(err, "waiting for the buffer pool load")
+			}
+			return vterrors.Errorf(vtrpcpb.Code_DEADLINE_EXCEEDED,
+				"the buffer pool load did not complete within %v; it continues in the "+
+					"background; last status: %s", timeout, last)
+		case <-ticker.C:
+		}
+	}
+}
+
+// bufferPoolLoadEnded reports whether the wait for the load ends, and with
+// which error: the load completed or stopped, or the tablet's type changed.
+// Otherwise it returns the load's status, or why it could not be read.
+func (tm *TabletManager) bufferPoolLoadEnded(ctx context.Context) (bool, string, error) {
+	if tabletType := tm.Tablet().Type; tabletType != topodatapb.TabletType_DRAINED {
+		return true, "", vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"tablet type changed to %v during the buffer pool load", tabletType)
+	}
+	ctx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	defer cancel()
+	status, err := bufferpool.ReadLoadStatus(ctx, tm.MysqlDaemon)
+	if err != nil {
+		log.Warn("Reading the buffer pool load status failed", slog.Any("error", err))
+		return false, "unreadable: " + err.Error(), nil
+	}
+	switch status.State {
+	case bufferpool.StateCompleted:
+		return true, status.Raw, nil
+	case bufferpool.StateAborted, bufferpool.StateFailed:
+		return true, status.Raw, vterrors.Errorf(vtrpcpb.Code_INTERNAL,
+			"the buffer pool load stopped: %s", status.Raw)
+	}
+	return false, status.Raw, nil
+}
+
+// returnAfterBufferPoolDrain returns the tablet to its type after the drain,
+// when the job no longer holds the locks: it takes the shard lock, then
+// tm.lock, as the drain did, waiting at most bufferPoolReturnLockWait for
+// each. Without them the tablet stays DRAINED, and the error says to change
+// its type back by hand. A tablet whose type someone changed is left as it
+// is. It reports cause with any error of its own.
+func (tm *TabletManager) returnAfterBufferPoolDrain(
+	ctx context.Context, drain bufferPoolDrain, cause error,
+) error {
+	// The load may have ended because ctx did: the tablet still returns.
+	ctx = context.WithoutCancel(ctx)
+	_, releaseShard, err := tm.lockForBufferPool(ctx, "buffer pool return",
+		bufferPoolReturnLockWait)
+	if err != nil {
+		alias := topoproto.TabletAliasString(tm.tabletAlias)
+		err = vterrors.Wrapf(err, "tablet %v is still DRAINED; change its type back to %v by hand",
+			alias, drain.origType)
+		log.Error("A buffer pool job left its tablet DRAINED",
+			slog.String("tablet", alias), slog.Any("error", err))
+		return joinBufferPoolErrors(cause, err)
+	}
+	defer tm.unlock()
+	if tabletType := tm.Tablet().Type; tabletType != topodatapb.TabletType_DRAINED {
+		if cause == nil {
+			cause = vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+				"tablet type changed to %v after the buffer pool load; the job left it", tabletType)
+		}
+		return joinBufferPoolErrors(cause, releaseShard())
+	}
+	err = tm.returnFromBufferPoolDrainLocked(ctx, drain, releaseShard)
+	return joinBufferPoolErrors(cause, err, releaseShard())
+}
+
+// returnFromBufferPoolDrainLocked returns the tablet to its type. The caller
+// holds the shard lock, which releaseShard releases, and tm.lock.
+//
+// Under the shard lock it points replication at the shard primary without
+// acks, starting it if it ran before the drain. Without the lock, an ERS
+// could stop this tablet's receiver during the load and replace the primary
+// after the repoint read the old one: this tablet would then ack writes of a
+// partitioned old primary that ERS's choice of the new one did not see. It
+// then releases the shard lock, and under tm.lock alone changes the type back
+// and turns on the acks that the durability policy gives the type, unless the
+// repoint failed. An ERS that starts later stops this tablet only after that,
+// and sees its acks.
+//
+// The steps run on contexts that the job's end does not cancel. As in Backup,
+// the type change bounds only its topo writes: a slow read of the denied
+// tables must not let the tablet serve without their rule.
+func (tm *TabletManager) returnFromBufferPoolDrainLocked(
+	ctx context.Context, drain bufferPoolDrain, releaseShard func() error,
+) error {
+	ctx = context.WithoutCancel(ctx)
+	primary, repointErr := tm.repointBufferPoolReplicaLocked(ctx, drain.wasReplicating)
+	repointErr = vterrors.Wrap(repointErr, "returning the tablet")
+	// The caller reports a failed release with its result.
+	if err := releaseShard(); err != nil {
+		log.Error("Releasing the shard lock to return a buffer pool job's tablet failed",
+			slog.Any("error", err))
+	}
+	topoCtx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	typeErr := tm.changeTypeLockedWithTopoContext(ctx, topoCtx, drain.origType, DBActionNone,
+		SemiSyncActionNone)
+	cancel()
+	typeErr = vterrors.Wrapf(typeErr, "changing the tablet type back to %v", drain.origType)
+	if repointErr != nil {
+		// Replication may still run from a source that is no longer the
+		// primary, which must not get acks; VTOrc repairs the replica.
+		return joinBufferPoolErrors(repointErr, typeErr)
+	}
+	return joinBufferPoolErrors(typeErr,
+		tm.restoreBufferPoolAcksLocked(ctx, primary.Tablet, drain.origType))
+}
+
+// restoreBufferPoolAcksLocked turns on the semi-sync acks that the keyspace's
+// durability policy gives tabletType as a replica of primary, and restarts
+// the receiver to apply them. A tablet whose type could not be changed back
+// is still DRAINED, so it gets none. The caller holds tm.lock.
+func (tm *TabletManager) restoreBufferPoolAcksLocked(
+	ctx context.Context, primary *topodatapb.Tablet, tabletType topodatapb.TabletType,
+) error {
+	ctx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	defer cancel()
+	action, err := tm.replicaSemiSyncAction(ctx, primary, tabletType)
+	if err != nil {
+		return err
+	}
+	err = tm.fixSemiSyncAndReplication(ctx, tm.Tablet().Type, action)
+	return vterrors.Wrap(err, "turning the tablet's semi-sync acks back on")
 }
 
 // fetchBufferPoolPages streams the primary's page list into a temporary file
