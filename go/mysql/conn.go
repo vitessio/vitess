@@ -521,9 +521,12 @@ func (c *Conn) readHeaderFrom(r io.Reader) (int, error) {
 	return int(uint32(c.header[0]) | uint32(c.header[1])<<8 | uint32(c.header[2])<<16), nil
 }
 
-// readEphemeralPacket attempts to read a packet into buffer from sync.Pool.  Do
-// not use this method if the contents of the packet needs to be kept
-// after the next readEphemeralPacket.
+// readEphemeralPacket attempts to read a packet into buffer from sync.Pool.
+// The caller must call recycleReadPacket when it is done with the packet, and
+// must not read the packet after that: recycleReadPacket clears the packet and
+// returns it to the pool, where another connection can take it and overwrite
+// it at once. Copy anything that is needed later, or parse the packet, before
+// recycling it.
 //
 // Note if the connection is closed already, an error will be
 // returned, and it may not be io.EOF. If the connection closes while
@@ -627,6 +630,14 @@ func (c *Conn) recycleReadPacket() {
 		panic(vterrors.Errorf(vtrpcpb.Code_INTERNAL, "trying to call recycleReadPacket while currentEphemeralPolicy is %d", c.currentEphemeralPolicy))
 	}
 	if c.currentEphemeralBuffer != nil {
+		// Zero the packet before another connection can take the buffer, so
+		// that this packet's bytes, such as a query or an auth response, do
+		// not stay in the pool, and a read of the packet after it was recycled
+		// sees zeroes until the buffer is reused. Only read packets are
+		// cleared: recycleWritePacket puts write buffers back in the same pool
+		// as they are, so the pool can still hold queries and rows that this
+		// process wrote. Don't rely on a buffer from the pool being clean.
+		clear(*c.currentEphemeralBuffer)
 		// We are using the pool, put the buffer back in.
 		bufPool.Put(c.currentEphemeralBuffer)
 		c.currentEphemeralBuffer = nil
@@ -1094,7 +1105,9 @@ func (c *Conn) handleNextCommand(handler Handler) bool {
 	case ComPing:
 		return c.handleComPing()
 	case ComSetOption:
-		return c.handleComSetOption(data)
+		operation, ok := c.parseComSetOption(data)
+		c.recycleReadPacket()
+		return c.handleComSetOption(operation, ok)
 	case ComPrepare:
 		return c.handleComPrepare(handler, data)
 	case ComStmtExecute:
@@ -1108,13 +1121,15 @@ func (c *Conn) handleNextCommand(handler Handler) bool {
 			delete(c.PrepareData, stmtID)
 		}
 	case ComStmtReset:
-		return c.handleComStmtReset(data)
+		stmtID, ok := c.parseComStmtReset(data)
+		c.recycleReadPacket()
+		return c.handleComStmtReset(stmtID, ok)
 	case ComResetConnection:
 		c.handleComResetConnection(handler)
 		return true
 	case ComFieldList:
 		c.recycleReadPacket()
-		if !c.writeErrorAndLog(sqlerror.ERUnknownComError, sqlerror.SSNetError, "command handling not implemented yet: %v", data[0]) {
+		if !c.writeErrorAndLog(sqlerror.ERUnknownComError, sqlerror.SSNetError, "command handling not implemented yet: %v", ComFieldList) {
 			return false
 		}
 	case ComBinlogDump:
@@ -1124,9 +1139,10 @@ func (c *Conn) handleNextCommand(handler Handler) bool {
 	case ComRegisterReplica:
 		return c.handleComRegisterReplica(handler, data)
 	default:
-		log.Error(fmt.Sprintf("Got unhandled packet (default) from %s, returning error: %v", c, data))
+		command := data[0]
+		log.Error(fmt.Sprintf("Got unhandled packet (default) from %s, returning error: command %v, %d bytes", c, command, len(data)))
 		c.recycleReadPacket()
-		if !c.writeErrorAndLog(sqlerror.ERUnknownComError, sqlerror.SSNetError, "command handling not implemented yet: %v", data[0]) {
+		if !c.writeErrorAndLog(sqlerror.ERUnknownComError, sqlerror.SSNetError, "command handling not implemented yet: %v", command) {
 			return false
 		}
 	}
@@ -1135,9 +1151,8 @@ func (c *Conn) handleNextCommand(handler Handler) bool {
 }
 
 func (c *Conn) handleComRegisterReplica(handler Handler, data []byte) (kontinue bool) {
-	c.recycleReadPacket()
-
 	replicaHost, replicaPort, replicaUser, replicaPassword, err := c.parseComRegisterReplica(data)
+	c.recycleReadPacket()
 	if err != nil {
 		log.Error(fmt.Sprintf("conn %v: parseComRegisterReplica failed: %v", c.ID(), err))
 		return false
@@ -1153,10 +1168,10 @@ func (c *Conn) handleComRegisterReplica(handler Handler, data []byte) (kontinue 
 }
 
 func (c *Conn) handleComBinlogDump(handler Handler, data []byte) (kontinue bool) {
-	c.recycleReadPacket()
 	kontinue = true
 
 	logfile, binlogPos, err := c.parseComBinlogDump(data)
+	c.recycleReadPacket()
 	if err != nil {
 		log.Error(fmt.Sprintf("conn %v: parseComBinlogDumpGTID failed: %v", c.ID(), err))
 		if writeErr := c.writeErrorPacketFromError(err); writeErr != nil {
@@ -1175,10 +1190,10 @@ func (c *Conn) handleComBinlogDump(handler Handler, data []byte) (kontinue bool)
 }
 
 func (c *Conn) handleComBinlogDumpGTID(handler Handler, data []byte) (kontinue bool) {
-	c.recycleReadPacket()
 	kontinue = true
 
 	logFile, logPos, position, flags, err := c.parseComBinlogDumpGTID(data)
+	c.recycleReadPacket()
 	if err != nil {
 		log.Error(fmt.Sprintf("conn %v: parseComBinlogDumpGTID failed: %v", c.ID(), err))
 		if writeErr := c.writeErrorPacketFromError(err); writeErr != nil {
@@ -1215,22 +1230,20 @@ func (c *Conn) handleComResetConnection(handler Handler) {
 	}
 }
 
-func (c *Conn) handleComStmtReset(data []byte) bool {
-	stmtID, ok := c.parseComStmtReset(data)
-	c.recycleReadPacket()
+// handleComStmtReset handles a COM_STMT_RESET for the statement id parsed from
+// the packet; ok is false if the packet was malformed. It takes the parsed
+// values rather than the packet because the caller has already recycled the
+// packet, so its bytes may belong to another connection by now.
+func (c *Conn) handleComStmtReset(stmtID uint32, ok bool) bool {
 	if !ok {
-		log.Error(fmt.Sprintf("Got unhandled packet from client %v, returning error: %v", c.ConnectionID, data))
-		if !c.writeErrorAndLog(sqlerror.ERUnknownComError, sqlerror.SSNetError, "error handling packet: %v", data) {
-			return false
-		}
+		log.Error(fmt.Sprintf("Got malformed ComStmtReset packet from client %v, returning error", c.ConnectionID))
+		return c.writeErrorAndLog(sqlerror.ERUnknownComError, sqlerror.SSNetError, "error handling packet: malformed COM_STMT_RESET")
 	}
 
 	prepare, ok := c.PrepareData[stmtID]
 	if !ok {
-		log.Error(fmt.Sprintf("Commands were executed in an improper order from client %v, packet: %v", c.ConnectionID, data))
-		if !c.writeErrorAndLog(sqlerror.CRCommandsOutOfSync, sqlerror.SSNetError, "commands were executed in an improper order: %v", data) {
-			return false
-		}
+		log.Error(fmt.Sprintf("Commands were executed in an improper order from client %v, unknown statement id: %v", c.ConnectionID, stmtID))
+		return c.writeErrorAndLog(sqlerror.CRCommandsOutOfSync, sqlerror.SSNetError, "commands were executed in an improper order: unknown statement id %v", stmtID)
 	}
 
 	if prepare.BindVars != nil {
@@ -1250,7 +1263,7 @@ func (c *Conn) handleComStmtSendLongData(data []byte) bool {
 	stmtID, paramID, chunk, ok := c.parseComStmtSendLongData(data)
 	c.recycleReadPacket()
 	if !ok {
-		err := fmt.Errorf("error parsing statement send long data from client %v, returning error: %v", c.ConnectionID, data)
+		err := fmt.Errorf("error parsing statement send long data from client %v", c.ConnectionID)
 		return c.writeErrorPacketFromErrorAndLog(err)
 	}
 
@@ -1422,9 +1435,11 @@ func (c *Conn) handleComPrepare(handler Handler, data []byte) (kontinue bool) {
 	return true
 }
 
-func (c *Conn) handleComSetOption(data []byte) bool {
-	operation, ok := c.parseComSetOption(data)
-	c.recycleReadPacket()
+// handleComSetOption handles a COM_SET_OPTION for the operation parsed from
+// the packet; ok is false if the packet was malformed. It takes the parsed
+// values rather than the packet because the caller has already recycled the
+// packet, so its bytes may belong to another connection by now.
+func (c *Conn) handleComSetOption(operation uint16, ok bool) bool {
 	if ok {
 		switch operation {
 		case 0:
@@ -1432,20 +1447,16 @@ func (c *Conn) handleComSetOption(data []byte) bool {
 		case 1:
 			c.Capabilities &^= CapabilityClientMultiStatements
 		default:
-			log.Error(fmt.Sprintf("Got unhandled packet (ComSetOption default) from client %v, returning error: %v", c.ConnectionID, data))
-			if !c.writeErrorAndLog(sqlerror.ERUnknownComError, sqlerror.SSNetError, "error handling packet: %v", data) {
-				return false
-			}
+			log.Error(fmt.Sprintf("Got unhandled packet (ComSetOption default) from client %v, returning error: unknown operation %v", c.ConnectionID, operation))
+			return c.writeErrorAndLog(sqlerror.ERUnknownComError, sqlerror.SSNetError, "error handling packet: unknown COM_SET_OPTION operation %v", operation)
 		}
 		if err := c.writeEndResult(false, 0, 0, 0); err != nil {
 			log.Error(fmt.Sprintf("Error writeEndResult error %v ", err))
 			return false
 		}
 	} else {
-		log.Error(fmt.Sprintf("Got unhandled packet (ComSetOption else) from client %v, returning error: %v", c.ConnectionID, data))
-		if !c.writeErrorAndLog(sqlerror.ERUnknownComError, sqlerror.SSNetError, "error handling packet: %v", data) {
-			return false
-		}
+		log.Error(fmt.Sprintf("Got malformed ComSetOption packet from client %v, returning error", c.ConnectionID))
+		return c.writeErrorAndLog(sqlerror.ERUnknownComError, sqlerror.SSNetError, "error handling packet: malformed COM_SET_OPTION")
 	}
 	return true
 }
