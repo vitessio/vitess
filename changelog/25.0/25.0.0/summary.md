@@ -23,6 +23,7 @@
         - [VTGate reports `REPLACE` statements as `REPLACE`](#vtgate-replace-statement-type)
         - [Qualified stars are no longer coalesced by `JOIN ... USING`](#vtgate-qualified-star-join-using)
         - [Log messages are becoming constant, with values in attributes](#log-constant-messages)
+        - [`--topo-zk-auth-file` restricts ZooKeeper znodes to the authenticated identity](#topo-zk-auth-file-acls)
     - **[Deprecations](#deprecations)**
         - [CLI Flags](#deprecated-cli-flags)
         - [Legacy streaming-path plan types in query rules](#deprecated-selectstream-rule-plan)
@@ -329,6 +330,25 @@ Some attributes can contain user data, such as query text, row values, column de
 **Impact**: alerts, dashboards, log searches, log-based rules and redaction rules that match on a line's old message text, or on a value inside it, stop matching once that line is converted. For example, `Error applying event for table <table> while processing position <position>: <error>` is now `Error applying event`, with `table`, `processing_position` and `error` attributes.
 
 **Migration**: if you search or alert on a log line's text, match on its new constant message and filter on its attributes instead. For example, search for the message `Error applying event` with `table` set to `users`, rather than for the text `Error applying event for table users`. The pull requests linked from [#21323](https://github.com/vitessio/vitess/issues/21323) list, in their Deployment Notes, the changed lines you're most likely to be matching on.
+
+#### <a id="topo-zk-auth-file-acls"/>`--topo-zk-auth-file` restricts ZooKeeper znodes to the authenticated identity</a>
+
+When `--topo-zk-auth-file` is set, the `zk2` topology implementation now creates znodes, including directories and lock and election nodes, with ZooKeeper's `auth` ACL scheme, so only the identity in the auth file can access them. Previously the auth file only authenticated the session, and znodes got the open `world:anyone` ACL. Without an auth file, behavior is unchanged.
+
+The auth file is also validated more strictly. A missing, unreadable, or malformed auth file, or a failed `AddAuth`, now fails the connection instead of continuing without authentication. A `digest` auth file must contain `digest:<user>:<password>` with both the user and the password set. A trailing CR is dropped like a trailing LF, so a file with CRLF line endings gives the same identity as `addauth digest <user>:<password>` in `zkCli.sh`.
+
+So that every component can authenticate, `vtctldclient` (for `--server internal`) and `topo2topo` now accept the `--topo-zk-*` flags. `vttestserver` passes `--topo-zk-auth-file` and the `--topo-zk-tls-*` flags on to vtcombo when it uses an external topology.
+
+**Migration**: this only affects deployments that set `--topo-zk-auth-file`.
+
+- Before upgrading, check that no component logs `failed to read topo-zk-auth-file`, `failed to parse topo-zk-auth-file contents`, or `failed to add auth from topo-zk-auth-file`. Also check that a `digest` auth file holds both a user and a password and doesn't end in CRLF.
+- Give every Vitess component that shares a topology the same auth file, including `vtctldclient --server internal` and `topo2topo`. Other ZooKeeper clients must authenticate as that identity, for example with `addauth digest <user>:<password>` in `zkCli.sh`.
+- When setting the auth file for the first time, set it on all components before upgrading any of them. Otherwise restart all components with it in one rollout, and avoid reparents, resharding, other workflows, and adding tablets until all of them have restarted.
+- Znodes created before the upgrade keep their existing ACLs. Once every component runs v25, run `addauth digest <user>:<password>` in `zkCli.sh` in each ZooKeeper ensemble. Then run `setAcl -R <parent> auth::cdrwa` on the common parent of the global and cell roots, for example `/vitess`. If the roots are directly under `/`, run `setAcl -R` on each root instead.
+
+**Impact**: a component whose auth file can't be read or parsed, or whose credentials ZooKeeper rejects, fails every topology call. A component with a different identity, or none, gets `zk: not authenticated` for znodes it can't access.
+
+See the [Transport Security Model](https://vitess.io/docs/25.0/user-guides/configuration-advanced/transport-security-model/) guide for credential rotation steps, and [#22231](https://github.com/vitessio/vitess/pull/22231) for details.
 
 ### <a id="deprecations"/>Deprecations</a>
 
