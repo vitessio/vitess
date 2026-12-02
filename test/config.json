@@ -1730,6 +1730,20 @@
       "Tags": [],
       "Needs": []
     },
+    "topo_zk2_auth": {
+      "File": "unused.go",
+      "Packages": [
+        "vitess.io/vitess/go/test/endtoend/topotest/zk2auth"
+      ],
+      "Args": [
+        "--topo-flavor=zk2"
+      ],
+      "Command": [],
+      "Manual": false,
+      "Shard": "docker_cluster",
+      "Tags": [],
+      "Needs": []
+    },
     "topo_consul": {
       "File": "unused.go",
       "Packages": [
