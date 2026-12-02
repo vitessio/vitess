@@ -229,6 +229,15 @@ func (vc *vcopier) initTablesForCopy(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Read the post copy actions of earlier attempts before the transaction,
+	// see getPostCopyActions.
+	var earlierActions map[string]*savedPostCopyAction
+	if vc.vr.supportsDeferredSecondaryKeys() {
+		earlierActions, err = vc.vr.getPostCopyActions()
+		if err != nil {
+			return err
+		}
+	}
 	if err := vc.vr.dbClient.Begin(); err != nil {
 		return err
 	}
@@ -260,7 +269,7 @@ func (vc *vcopier) initTablesForCopy(ctx context.Context) error {
 			if settings.DeferSecondaryKeys {
 				vc.vr.insertLog(LogCopyStart, fmt.Sprintf("Copy phase temporarily dropping secondary keys for %d table(s)", len(plan.TargetTables)))
 				for _, tableName := range tableNames {
-					if err := vc.vr.stashSecondaryKeys(ctx, tableName); err != nil {
+					if err := vc.vr.stashSecondaryKeys(ctx, tableName, earlierActions[tableName]); err != nil {
 						return err
 					}
 				}

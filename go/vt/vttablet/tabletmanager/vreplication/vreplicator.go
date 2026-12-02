@@ -101,9 +101,11 @@ const (
 	json_unquote(json_extract(action, '$.type'))=%a and vrepl_id=%a and table_name=%a`
 	sqlDeletePostCopyAction = `delete from _vt.post_copy_action where vrepl_id=%a and
 	table_name=%a and id=%a`
-	sqlGetTableStatsAutoRecalc = `select engine, create_options, @@global.innodb_stats_persistent, @@global.innodb_stats_auto_recalc from information_schema.tables where table_schema=%a and table_name=%a`
-	SqlMaxAllowedPacket        = "select @@session.max_allowed_packet as max_allowed_packet"
-	maxQuerySizeHeadroom       = int64(64)
+	sqlUpdatePostCopyAction     = `update _vt.post_copy_action set action=convert(%a using utf8mb4) where id=%a`
+	sqlGetStreamPostCopyActions = `select id, table_name, action from _vt.post_copy_action where vrepl_id=%a`
+	sqlGetTableStatsAutoRecalc  = `select engine, create_options, @@global.innodb_stats_persistent, @@global.innodb_stats_auto_recalc from information_schema.tables where table_schema=%a and table_name=%a`
+	SqlMaxAllowedPacket         = "select @@session.max_allowed_packet as max_allowed_packet"
+	maxQuerySizeHeadroom        = int64(64)
 )
 
 // vreplicator provides the core logic to start vreplication streams
@@ -918,8 +920,9 @@ func recalculatePKColsInfoByColumnNames(uniqueKeyColumnNames []string, colInfos 
 
 // stashSecondaryKeys temporarily DROPs all secondary keys from the table schema
 // and stashes an ALTER TABLE statement that will be used to recreate them at the
-// end of the copy phase.
-func (vr *vreplicator) stashSecondaryKeys(ctx context.Context, tableName string) error {
+// end of the copy phase. earlier is the stream's post copy action for the table
+// from an earlier attempt, if there is one, see getPostCopyActions.
+func (vr *vreplicator) stashSecondaryKeys(ctx context.Context, tableName string, earlier *savedPostCopyAction) error {
 	if !vr.supportsDeferredSecondaryKeys() {
 		return fmt.Errorf("deferring secondary key creation is not supported for %s workflows",
 			binlogdatapb.VReplicationWorkflowType_name[vr.WorkflowType])
@@ -928,92 +931,215 @@ func (vr *vreplicator) stashSecondaryKeys(ctx context.Context, tableName string)
 	if err != nil {
 		return err
 	}
-	if len(secondaryKeys) > 0 {
-		alterDrop := &sqlparser.AlterTable{
-			Table: sqlparser.TableName{
-				Qualifier: sqlparser.NewIdentifierCS(vr.dbClient.DBName()),
-				Name:      sqlparser.NewIdentifierCS(tableName),
+	alterDrop := &sqlparser.AlterTable{
+		Table: sqlparser.TableName{
+			Qualifier: sqlparser.NewIdentifierCS(vr.dbClient.DBName()),
+			Name:      sqlparser.NewIdentifierCS(tableName),
+		},
+	}
+	alterReAdd := &sqlparser.AlterTable{
+		Table: sqlparser.TableName{
+			Qualifier: sqlparser.NewIdentifierCS(vr.dbClient.DBName()),
+			Name:      sqlparser.NewIdentifierCS(tableName),
+		},
+	}
+	for _, secondaryKey := range secondaryKeys {
+		alterDrop.AlterOptions = append(alterDrop.AlterOptions,
+			&sqlparser.DropKey{
+				Name: secondaryKey.Info.Name,
+				Type: sqlparser.NormalKeyType,
 			},
-		}
-		alterReAdd := &sqlparser.AlterTable{
-			Table: sqlparser.TableName{
-				Qualifier: sqlparser.NewIdentifierCS(vr.dbClient.DBName()),
-				Name:      sqlparser.NewIdentifierCS(tableName),
+		)
+		alterReAdd.AlterOptions = append(alterReAdd.AlterOptions,
+			&sqlparser.AddIndexDefinition{
+				IndexDefinition: secondaryKey,
 			},
-		}
-		for _, secondaryKey := range secondaryKeys {
-			// Primary should never happen. Fulltext keys are
-			// not supported for deferral and retained during
-			// the copy phase as they have some unique
-			// behaviors and constraints:
-			// - Adding a fulltext key requires a full table
-			//   rebuild to add the internal FTS_DOC_ID field
-			//   to each record.
-			// - You can not add/remove multiple fulltext keys
-			//   in a single ALTER statement.
-			if secondaryKey.Info.Type == sqlparser.IndexTypePrimary || secondaryKey.Info.Type == sqlparser.IndexTypeFullText {
-				continue
+		)
+	}
+	id, err := vr.mergeEarlierPostCopyAction(ctx, tableName, earlier, alterReAdd)
+	if err != nil {
+		return err
+	}
+	if id == 0 && len(alterReAdd.AlterOptions) == 0 {
+		return nil
+	}
+	// Use a new DB client to avoid interfering with open transactions
+	// in the shared client as DDL includes an implied commit.
+	// We're also NOT using a DBA connection here because we want to
+	// be sure that the commit fails if the instance is somehow in
+	// READ-ONLY mode.
+	dbClient, err := vr.newClientConnection(ctx)
+	if err != nil {
+		log.Error("Unable to connect to the database when saving secondary keys for deferred creation",
+			vr.logAttrs(
+				slog.String("table", tableName),
+				slog.Any("error", err),
+				slog.String("error_code", vterrors.Code(err).String()),
+			)...)
+		return vterrors.Wrap(err, "unable to connect to the database when saving secondary keys for deferred creation")
+	}
+	defer dbClient.Close()
+	if err := vr.savePostCopyAction(dbClient, tableName, id, alterReAdd); err != nil {
+		return err
+	}
+	if len(secondaryKeys) == 0 {
+		return nil
+	}
+	if _, err := dbClient.ExecuteFetch(sqlparser.String(alterDrop), 1); err != nil {
+		// If they've already been dropped, e.g. by another controller running on the tablet
+		// when doing a shard merge, then we can ignore the error.
+		if sqlErr, ok := err.(*sqlerror.SQLError); ok && sqlErr.Num == sqlerror.ERCantDropFieldOrKey {
+			secondaryKeys, err := vr.getTableSecondaryKeys(ctx, tableName)
+			if err == nil && len(secondaryKeys) == 0 {
+				return nil
 			}
-			alterDrop.AlterOptions = append(alterDrop.AlterOptions,
-				&sqlparser.DropKey{
-					Name: secondaryKey.Info.Name,
-					Type: sqlparser.NormalKeyType,
-				},
-			)
-			alterReAdd.AlterOptions = append(alterReAdd.AlterOptions,
-				&sqlparser.AddIndexDefinition{
-					IndexDefinition: secondaryKey,
-				},
-			)
 		}
-		action, err := json.Marshal(PostCopyAction{
+		return err
+	}
+
+	return nil
+}
+
+// savedPostCopyAction is a post copy action that the stream saved for a table.
+type savedPostCopyAction struct {
+	id     uint64
+	action string
+}
+
+// getPostCopyActions returns the stream's post copy actions, by table name.
+//
+// It must run before the transaction that initializes the copy phase: with the
+// SERIALIZABLE isolation level, reading them in that transaction would lock
+// them, and the gaps where they go, until it commits, which is after
+// stashSecondaryKeys saves them on another connection.
+func (vr *vreplicator) getPostCopyActions() (map[string]*savedPostCopyAction, error) {
+	query, err := sqlparser.ParseAndBind(sqlGetStreamPostCopyActions, sqltypes.Int32BindVariable(vr.id))
+	if err != nil {
+		return nil, err
+	}
+	qr, err := vr.dbClient.ExecuteFetch(query, -1)
+	if err != nil {
+		return nil, err
+	}
+	actions := make(map[string]*savedPostCopyAction, len(qr.Rows))
+	for _, row := range qr.Rows {
+		id, err := row[0].ToCastUint64()
+		if err != nil {
+			return nil, err
+		}
+		actions[row[1].ToString()] = &savedPostCopyAction{id: id, action: row[2].ToString()}
+	}
+	return actions, nil
+}
+
+// mergeEarlierPostCopyAction merges the stream's post copy action for the
+// table from an earlier attempt, if there is one, into alterReAdd, which
+// re-adds the secondary keys that the stream is about to drop from the table,
+// and returns its id, or 0.
+//
+// An earlier attempt saved it and then failed, e.g. because the DROP failed or
+// the tablet stopped. DDL is atomic, so that attempt dropped either all of its
+// keys or none. The ones it dropped are no longer on the table and still need
+// to be re-added, so they are added to alterReAdd. The ones that are still on
+// the table are left out, also when there is nothing to drop now, so that in a
+// shard merge the post copy actions of all streams stay the same. A key that
+// someone else dropped while the stream was failing is re-added, too, as it
+// can't be told apart from one that the stream dropped.
+func (vr *vreplicator) mergeEarlierPostCopyAction(ctx context.Context, tableName string, earlier *savedPostCopyAction, alterReAdd *sqlparser.AlterTable) (uint64, error) {
+	if earlier == nil {
+		return 0, nil
+	}
+	id := earlier.id
+	earlierKeys, err := vr.postCopyActionKeys(earlier.action)
+	if err != nil {
+		return 0, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "cannot merge post copy action %d for table %s: %v", id, tableName, err)
+	}
+	tableSpec, err := vr.getTableSpec(ctx, tableName)
+	if err != nil {
+		return 0, err
+	}
+	// Leave out the keys that are dropped now, too: another stream of a
+	// shard merge can drop them after we decided to.
+	skip := make(map[string]bool, len(tableSpec.Indexes)+len(alterReAdd.AlterOptions))
+	for _, index := range tableSpec.Indexes {
+		skip[index.Info.Name.Lowered()] = true
+	}
+	for _, option := range alterReAdd.AlterOptions {
+		skip[option.(*sqlparser.AddIndexDefinition).IndexDefinition.Info.Name.Lowered()] = true
+	}
+	for _, key := range earlierKeys {
+		if !skip[key.IndexDefinition.Info.Name.Lowered()] {
+			alterReAdd.AlterOptions = append(alterReAdd.AlterOptions, key)
+		}
+	}
+	return id, nil
+}
+
+// savePostCopyAction saves the post copy action that re-adds the secondary
+// keys in alterReAdd, replacing the one with the given id from an earlier
+// attempt, see mergeEarlierPostCopyAction, or deleting it if there are no keys
+// to re-add.
+func (vr *vreplicator) savePostCopyAction(dbClient *vdbClient, tableName string, id uint64, alterReAdd *sqlparser.AlterTable) error {
+	var err error
+	var write string
+	switch {
+	case len(alterReAdd.AlterOptions) == 0:
+		write, err = sqlparser.ParseAndBind(sqlDeletePostCopyAction, sqltypes.Int32BindVariable(vr.id),
+			sqltypes.StringBindVariable(tableName), sqltypes.Uint64BindVariable(id))
+	default:
+		var action []byte
+		action, err = json.Marshal(PostCopyAction{
 			Type: PostCopyActionSQL,
 			Task: sqlparser.String(alterReAdd),
 		})
 		if err != nil {
 			return err
 		}
-		insert, err := sqlparser.ParseAndBind(sqlCreatePostCopyAction, sqltypes.Int32BindVariable(vr.id),
-			sqltypes.StringBindVariable(tableName), sqltypes.StringBindVariable(string(action)))
-		if err != nil {
-			return err
-		}
-		// Use a new DB client to avoid interfering with open transactions
-		// in the shared client as DDL includes an implied commit.
-		// We're also NOT using a DBA connection here because we want to
-		// be sure that the commit fails if the instance is somehow in
-		// READ-ONLY mode.
-		dbClient, err := vr.newClientConnection(ctx)
-		if err != nil {
-			log.Error("Unable to connect to the database when saving secondary keys for deferred creation",
-				vr.logAttrs(
-					slog.String("table", tableName),
-					slog.Any("error", err),
-					slog.String("error_code", vterrors.Code(err).String()),
-				)...)
-			return vterrors.Wrap(err, "unable to connect to the database when saving secondary keys for deferred creation")
-		}
-		defer dbClient.Close()
-		if _, err := dbClient.ExecuteFetch(insert, 1); err != nil {
-			return err
-		}
-		if _, err := dbClient.ExecuteFetch(sqlparser.String(alterDrop), 1); err != nil {
-			// If they've already been dropped, e.g. by another controller running on the tablet
-			// when doing a shard merge, then we can ignore the error.
-			if sqlErr, ok := err.(*sqlerror.SQLError); ok && sqlErr.Num == sqlerror.ERCantDropFieldOrKey {
-				secondaryKeys, err := vr.getTableSecondaryKeys(ctx, tableName)
-				if err == nil && len(secondaryKeys) == 0 {
-					return nil
-				}
-			}
-			return err
+		if id == 0 {
+			write, err = sqlparser.ParseAndBind(sqlCreatePostCopyAction, sqltypes.Int32BindVariable(vr.id),
+				sqltypes.StringBindVariable(tableName), sqltypes.StringBindVariable(string(action)))
+		} else {
+			write, err = sqlparser.ParseAndBind(sqlUpdatePostCopyAction, sqltypes.StringBindVariable(string(action)),
+				sqltypes.Uint64BindVariable(id))
 		}
 	}
-
-	return nil
+	if err != nil {
+		return err
+	}
+	_, err = dbClient.ExecuteFetch(write, 1)
+	return err
 }
 
-func (vr *vreplicator) getTableSecondaryKeys(ctx context.Context, tableName string) ([]*sqlparser.IndexDefinition, error) {
+// postCopyActionKeys returns the keys that a saved post copy action re-adds.
+func (vr *vreplicator) postCopyActionKeys(saved string) ([]*sqlparser.AddIndexDefinition, error) {
+	var action PostCopyAction
+	if err := json.Unmarshal([]byte(saved), &action); err != nil {
+		return nil, err
+	}
+	if action.Type != PostCopyActionSQL {
+		return nil, fmt.Errorf("unexpected post copy action type %d", action.Type)
+	}
+	stmt, err := vr.vre.env.Parser().ParseStrictDDL(action.Task)
+	if err != nil {
+		return nil, err
+	}
+	alter, ok := stmt.(*sqlparser.AlterTable)
+	if !ok {
+		return nil, fmt.Errorf("unexpected post copy action statement %q", action.Task)
+	}
+	keys := make([]*sqlparser.AddIndexDefinition, 0, len(alter.AlterOptions))
+	for _, option := range alter.AlterOptions {
+		addKey, ok := option.(*sqlparser.AddIndexDefinition)
+		if !ok {
+			return nil, fmt.Errorf("unexpected post copy action statement %q", action.Task)
+		}
+		keys = append(keys, addKey)
+	}
+	return keys, nil
+}
+
+// getTableSpec returns the parsed definition of the table.
+func (vr *vreplicator) getTableSpec(ctx context.Context, tableName string) (*sqlparser.TableSpec, error) {
 	req := &tabletmanagerdatapb.GetSchemaRequest{Tables: []string{tableName}}
 	schema, err := vr.mysqld.GetSchema(ctx, vr.dbClient.DBName(), req)
 	if err != nil {
@@ -1025,10 +1151,9 @@ func (vr *vreplicator) getTableSecondaryKeys(ctx context.Context, tableName stri
 			tableName, len(schema.TableDefinitions))
 	}
 	tableSchema := schema.TableDefinitions[0].Schema
-	var secondaryKeys []*sqlparser.IndexDefinition
 	parsedDDL, err := vr.vre.env.Parser().ParseStrictDDL(tableSchema)
 	if err != nil {
-		return secondaryKeys, err
+		return nil, err
 	}
 	createTable, ok := parsedDDL.(*sqlparser.CreateTable)
 	// createTable or createTable.TableSpec should never be nil
@@ -1036,8 +1161,24 @@ func (vr *vreplicator) getTableSecondaryKeys(ctx context.Context, tableName stri
 	if !ok || createTable == nil || createTable.GetTableSpec() == nil {
 		return nil, fmt.Errorf("could not determine CREATE TABLE statement from table schema %q", tableSchema)
 	}
+	return createTable.GetTableSpec(), nil
+}
 
-	tableSpec := createTable.GetTableSpec()
+// getTableSecondaryKeys returns the secondary keys of the table that can be
+// dropped for the copy phase. It leaves out:
+//   - Fulltext keys, as they have some unique behaviors and constraints:
+//     adding one requires a full table rebuild to add the internal
+//     FTS_DOC_ID field to each record, and you can not add/remove multiple
+//     fulltext keys in a single ALTER statement.
+//   - The keys needed for a FK constraint.
+//   - The key needed for the AUTO_INCREMENT column: MySQL requires it to be
+//     the first column of an index, and refuses to drop the last such index
+//     (ER_WRONG_AUTO_KEY).
+func (vr *vreplicator) getTableSecondaryKeys(ctx context.Context, tableName string) ([]*sqlparser.IndexDefinition, error) {
+	tableSpec, err := vr.getTableSpec(ctx, tableName)
+	if err != nil {
+		return nil, err
+	}
 	fkIndexCols := make(map[string]bool)
 	for _, constraint := range tableSpec.Constraints {
 		if fkDef, ok := constraint.Details.(*sqlparser.ForeignKeyDefinition); ok {
@@ -1048,20 +1189,56 @@ func (vr *vreplicator) getTableSecondaryKeys(ctx context.Context, tableName stri
 			fkIndexCols[strings.Join(fkCols, ",")] = true
 		}
 	}
+	indexCols := func(index *sqlparser.IndexDefinition) []string {
+		cols := make([]string, len(index.Columns))
+		for i, col := range index.Columns {
+			cols[i] = col.Column.Lowered()
+		}
+		return cols
+	}
+	// Unless the primary key or an index that we keep for a FK constraint
+	// starts with the AUTO_INCREMENT column, we keep the first secondary key
+	// that does.
+	autoIncCol := autoIncrementColumn(tableSpec)
+	autoIncIndexed := autoIncCol == ""
 	for _, index := range tableSpec.Indexes {
-		if index.Info.Type != sqlparser.IndexTypePrimary {
-			cols := make([]string, len(index.Columns))
-			for i, col := range index.Columns {
-				cols[i] = col.Column.Lowered()
-			}
-			if fkIndexCols[strings.Join(cols, ",")] {
-				// This index is needed for a FK constraint so we cannot drop it.
-				continue
-			}
-			secondaryKeys = append(secondaryKeys, index)
+		cols := indexCols(index)
+		if len(cols) == 0 || cols[0] != autoIncCol {
+			continue
+		}
+		if index.Info.Type == sqlparser.IndexTypePrimary || fkIndexCols[strings.Join(cols, ",")] {
+			autoIncIndexed = true
 		}
 	}
-	return secondaryKeys, err
+	var secondaryKeys []*sqlparser.IndexDefinition
+	for _, index := range tableSpec.Indexes {
+		if index.Info.Type == sqlparser.IndexTypePrimary || index.Info.Type == sqlparser.IndexTypeFullText {
+			continue
+		}
+		cols := indexCols(index)
+		if fkIndexCols[strings.Join(cols, ",")] {
+			// This index is needed for a FK constraint so we cannot drop it.
+			continue
+		}
+		if !autoIncIndexed && len(cols) > 0 && cols[0] == autoIncCol {
+			// This index is needed for the AUTO_INCREMENT column so we cannot drop it.
+			autoIncIndexed = true
+			continue
+		}
+		secondaryKeys = append(secondaryKeys, index)
+	}
+	return secondaryKeys, nil
+}
+
+// autoIncrementColumn returns the lowered name of the table's AUTO_INCREMENT
+// column, or "" if it has none. A table can have at most one.
+func autoIncrementColumn(tableSpec *sqlparser.TableSpec) string {
+	for _, col := range tableSpec.Columns {
+		if col.Type != nil && col.Type.Options != nil && col.Type.Options.Autoincrement {
+			return col.Name.Lowered()
+		}
+	}
+	return ""
 }
 
 // killActionsConnectionTimeout bounds the single attempt to kill the
