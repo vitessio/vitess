@@ -173,7 +173,9 @@ func (td *tableDiffer) genDebugQueryDiff(sel *sqlparser.Select, row []sqltypes.V
 		sel.SelectExprs.Format(buf)
 	}
 	buf.Myprintf(" from ")
-	buf.Myprintf(sqlparser.ToString(sel.From))
+	// The FROM clause, such as a table name, can contain '%', so it must not
+	// be used as a format.
+	buf.WriteString(sqlparser.ToString(sel.From))
 	buf.Myprintf(" where ")
 	for i, pkI := range td.tablePlan.selectPks {
 		sel.SelectExprs.Exprs[pkI].Format(buf)

@@ -222,6 +222,38 @@ func TestMoveTablesAllAndExclude(t *testing.T) {
 	}
 }
 
+// TestMoveTablesAllTemplateSyntax confirms that MoveTables with all tables
+// copies the source table names into the streams that it creates literally,
+// even when they contain Go template syntax: the names come from the user
+// defined source schema, so nothing in them may be interpreted.
+func TestMoveTablesAllTemplateSyntax(t *testing.T) {
+	ms := &vtctldatapb.MaterializeSettings{
+		Workflow:       "workflow",
+		SourceKeyspace: "sourceks",
+		TargetKeyspace: "targetks",
+		TableSettings: []*vtctldatapb.TableMaterializeSettings{{
+			TargetTable:      "{{.dbname}}",
+			SourceExpression: "select * from `{{.dbname}}`",
+		}},
+	}
+	env, ctx := newTestMaterializerEnv(t, ms, []string{"0"}, []string{"0"})
+	env.tmc.expectVRQuery(100, mzCheckJournal, &sqltypes.Result{})
+	env.tmc.expectVRQuery(200, mzSelectFrozenQuery, &sqltypes.Result{})
+	source := "keyspace:\"sourceks\" shard:\"0\" " +
+		"filter:{rules:{match:\"{{.dbname}}\" filter:\"select * from `{{.dbname}}`\"}}"
+	insert := insertPrefix + regexp.QuoteMeta("('workflow', '"+source+"', '', ") +
+		`[0-9]*, [0-9]*, '', '', [0-9]*, 0, 'Stopped', 'vt_targetks', 1, 0, false, ` +
+		`'\{\}'\)` + eol
+	env.tmc.expectVRQuery(200, insert, &sqltypes.Result{})
+	env.tmc.expectVRQuery(200, mzSelectIDQuery, &sqltypes.Result{})
+	env.tmc.expectVRQuery(200, mzUpdateQuery, &sqltypes.Result{})
+
+	err := env.wr.MoveTables(ctx, "workflow", "sourceks", "targetks", "", "", "", true, "",
+		true, false, "", false, false, "", defaultOnDDL, nil, false, false)
+	require.NoError(t, err)
+	env.tmc.verifyQueries(t)
+}
+
 func TestMoveTablesStopFlags(t *testing.T) {
 	ms := &vtctldatapb.MaterializeSettings{
 		Workflow:       "workflow",
