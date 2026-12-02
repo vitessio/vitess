@@ -506,6 +506,10 @@ type bufferPoolTMC struct {
 	hang bool
 	// fullStatus is the primary's FullStatus; nil fails the call.
 	fullStatus *replicationdatapb.FullStatus
+	// replicaAcks, when set, reports whether the replica acks. While it does
+	// not, FullStatus counts one semi-sync replica fewer than fullStatus, as
+	// the primary does once the replica's old receiver is gone.
+	replicaAcks func() bool
 	// onFullStatus, when set, runs at the start of each FullStatus call.
 	onFullStatus func()
 	// beforeEOF, when set, runs once per stream, before the stream ends.
@@ -550,7 +554,11 @@ func (c *bufferPoolTMC) FullStatus(
 	if c.fullStatus == nil {
 		return nil, vterrors.Errorf(vtrpcpb.Code_UNAVAILABLE, "primary is unreachable")
 	}
-	return c.fullStatus.CloneVT(), nil
+	status := c.fullStatus.CloneVT()
+	if c.replicaAcks != nil && !c.replicaAcks() && status.SemiSyncPrimaryClients > 0 {
+		status.SemiSyncPrimaryClients--
+	}
+	return status, nil
 }
 
 // PrimaryStatus answers the errant GTID check of a repoint.
@@ -785,7 +793,8 @@ var bufferPoolReceiverRestart = []string{"STOP REPLICA IO_THREAD", "START REPLIC
 // acks semi-sync writes, in a keyspace with the semi_sync durability policy.
 // Its MySQL has the tablespace vt_ks/t with ID 50 and a pool of 100 pages,
 // dumps at shutdown and loads at startup, and reports a completed load. Its
-// shard primary is in topo, has one acker to spare, and streams the tablespace
+// shard primary is in topo, has one acker to spare, counts the replica among
+// its semi-sync replicas only while it acks, and streams the tablespace
 // vt_ks/t with ID 5 and its pages 1 and 2, split across two chunks. Its fakes
 // expect the statements of one warm-up.
 type bufferPoolReplica struct {
@@ -820,6 +829,7 @@ func newBufferPoolReplica(t *testing.T) *bufferPoolReplica {
 			SemiSyncPrimaryClients:      2,
 			SemiSyncWaitForReplicaCount: 1,
 		},
+		replicaAcks: func() bool { return f.daemon.SemiSyncReplicaEnabled },
 	}
 	f.tm.tmc = tmc
 
@@ -1065,7 +1075,11 @@ func TestLoadBufferPoolPagesFromPrimaryAllowsSpareAcker(t *testing.T) {
 		// acks is whether this tablet acks semi-sync writes.
 		acks   bool
 		status *replicationdatapb.FullStatus
+		// calls are the FullStatus calls to the primary.
+		calls int32
 	}{{
+		// The RPC's check, the job's under the locks, and the job's count after
+		// the drain, which has fallen.
 		name: "another acker is connected",
 		acks: true,
 		status: &replicationdatapb.FullStatus{
@@ -1073,13 +1087,16 @@ func TestLoadBufferPoolPagesFromPrimaryAllowsSpareAcker(t *testing.T) {
 			SemiSyncPrimaryClients:      2,
 			SemiSyncWaitForReplicaCount: 1,
 		},
+		calls: 3,
 	}, {
+		// Nothing waits for the count to fall.
 		name: "the primary does not wait for acks",
 		acks: true,
 		status: &replicationdatapb.FullStatus{
 			SemiSyncPrimaryClients:      0,
 			SemiSyncWaitForReplicaCount: 1,
 		},
+		calls: 2,
 	}, {
 		// A nil status would fail the call, so the primary must not be asked.
 		name: "this tablet does not ack",
@@ -1093,12 +1110,10 @@ func TestLoadBufferPoolPagesFromPrimaryAllowsSpareAcker(t *testing.T) {
 				&tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryRequest{})
 			require.NoError(t, err)
 			assert.Equal(t, bufferPoolPhaseComplete, waitBufferPoolJob(t, r.tm).Phase)
+			assert.Equal(t, c.calls, r.tmc.statusCalls.Load())
 			if !c.acks {
-				assert.Zero(t, r.tmc.statusCalls.Load())
 				return
 			}
-			// The RPC asks the primary, then the job asks it again under the locks.
-			assert.Equal(t, int32(2), r.tmc.statusCalls.Load())
 			ctx, alias := r.tmc.lastStatusCall()
 			assert.True(t, topoproto.TabletAliasEqual(r.primary.Alias, alias),
 				"FullStatus went to %v, not the primary", alias)
@@ -1490,8 +1505,9 @@ func TestBufferPoolRestartHoldsShardLock(t *testing.T) {
 
 		mu.Lock()
 		defer mu.Unlock()
-		// The RPC's check runs without the lock, the re-check under it.
-		assert.Equal(t, []bool{false, true}, atStatus)
+		// The RPC's check runs without the lock; the re-check, and the count
+		// after the drain, under it.
+		assert.Equal(t, []bool{false, true, true}, atStatus)
 		replica, drained := topodatapb.TabletType_REPLICA, topodatapb.TabletType_DRAINED
 		assert.Equal(t, []semiSyncCall{
 			// The drain's revoke runs under the lock.
@@ -1744,6 +1760,30 @@ func TestLoadBufferPoolPagesFromPrimaryDrainFails(t *testing.T) {
 			r.daemon.RestartReplicationReceiverError = failed
 		},
 		want:       failed.Error(),
+		statements: bufferPoolReturnStatements,
+	}, {
+		name: "the primary still counts the tablet after the drain",
+		setup: func(t *testing.T, r *bufferPoolReplica) {
+			setBufferPoolTestWait(t, &bufferPoolAckerDropWait, 100*time.Millisecond)
+			r.tmc.replicaAcks = nil
+		},
+		want: "primary cell1-0000000002 did not count fewer than 2 semi-sync replicas within " +
+			"100ms after the drain; last count: 2",
+		code:       vtrpcpb.Code_DEADLINE_EXCEEDED,
+		statements: bufferPoolReturnStatements,
+	}, {
+		name: "the primary is unreachable after the drain",
+		setup: func(t *testing.T, r *bufferPoolReplica) {
+			setBufferPoolTestWait(t, &bufferPoolAckerDropWait, 100*time.Millisecond)
+			// The RPC's check and the re-check reach it.
+			r.tmc.onFullStatus = func() {
+				if r.tmc.statusCalls.Load() > 2 {
+					r.tmc.fullStatus = nil
+				}
+			}
+		},
+		want:       "after the drain; last count: unreadable: primary is unreachable",
+		code:       vtrpcpb.Code_DEADLINE_EXCEEDED,
 		statements: bufferPoolReturnStatements,
 	}, {
 		name: "publishing DRAINED fails",

@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"os"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -65,6 +66,9 @@ const (
 	// bufferPoolReceiverPoll is how often the replication receiver's state is
 	// read while the restart waits for it to run.
 	bufferPoolReceiverPoll = 100 * time.Millisecond
+	// bufferPoolAckerDropPoll is how often the primary's semi-sync replicas
+	// are counted while the drain waits for the count to fall.
+	bufferPoolAckerDropPoll = 100 * time.Millisecond
 
 	bufferPoolDumpAtShutdownQuery = "select @@global.innodb_buffer_pool_dump_at_shutdown"
 	bufferPoolLoadAtStartupQuery  = "select @@global.innodb_buffer_pool_load_at_startup"
@@ -81,6 +85,9 @@ var (
 	// bufferPoolShardLockWait bounds the wait for the shard lock, and then for
 	// tm.lock, before the drain and in each attempt of the return.
 	bufferPoolShardLockWait = time.Minute
+	// bufferPoolAckerDropWait bounds the wait, after the drain of an acker,
+	// for the primary to count one semi-sync replica fewer.
+	bufferPoolAckerDropWait = 30 * time.Second
 	// bufferPoolShutdownMargin is how much longer than its own timeout the
 	// shutdown of mysqld may take.
 	bufferPoolShutdownMargin = time.Minute
@@ -198,7 +205,8 @@ func (tm *TabletManager) bufferPoolJobPreconditions(
 		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
 			"a deferred replication initialization is pending on this tablet")
 	}
-	return tm.checkBufferPoolPrimary(ctx, tablet, nil)
+	primary, _, err := tm.checkBufferPoolPrimary(ctx, tablet, nil)
+	return primary, err
 }
 
 // checkBufferPoolType refuses with FAILED_PRECONDITION a tablet type that is
@@ -213,21 +221,23 @@ func checkBufferPoolType(tabletType topodatapb.TabletType, allowed []topodatapb.
 
 // checkBufferPoolPrimary returns the primary of tablet's shard after checking
 // that it is not tablet, that it is source when source is set, and that
-// draining tablet leaves it enough semi-sync ackers.
+// draining tablet leaves it enough semi-sync ackers. It also returns what
+// checkSemiSyncAckers does.
 func (tm *TabletManager) checkBufferPoolPrimary(
 	ctx context.Context, tablet *topodatapb.Tablet, source *topodatapb.TabletAlias,
-) (*topo.TabletInfo, error) {
+) (*topo.TabletInfo, uint32, error) {
 	// A job's context has no deadline, so bound the reads and the call to the primary.
 	ctx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
 	defer cancel()
 	primary, err := tm.bufferPoolShardPrimary(ctx, tablet, source)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	if err := tm.checkSemiSyncAckers(ctx, primary.Tablet); err != nil {
-		return nil, err
+	clients, err := tm.checkSemiSyncAckers(ctx, primary.Tablet)
+	if err != nil {
+		return nil, 0, err
 	}
-	return primary, nil
+	return primary, clients, nil
 }
 
 // bufferPoolShardPrimary returns the primary of tablet's shard, and refuses
@@ -269,36 +279,40 @@ func (tm *TabletManager) bufferPoolShardPrimary(
 // timeout, so every write on the primary would block for that long. It also
 // refuses when it cannot read whether this tablet acks. ctx bounds the call to
 // the primary.
+//
+// When this tablet acks and the primary waits for acks, it returns the number
+// of semi-sync replicas that the primary counts, this tablet among them, so at
+// least 1. Otherwise it returns 0.
 func (tm *TabletManager) checkSemiSyncAckers(
 	ctx context.Context, primary *topodatapb.Tablet,
-) error {
+) (uint32, error) {
 	// Not SemiSyncEnabled, which reports a state it cannot read as off: the
 	// check would then pass an acker. An unreadable state refuses instead.
 	_, acks, err := tm.MysqlDaemon.ReadSemiSyncEnabled(ctx)
 	if err != nil {
-		return vterrors.Wrap(err, "reading whether this tablet acks semi-sync writes")
+		return 0, vterrors.Wrap(err, "reading whether this tablet acks semi-sync writes")
 	}
 	if !acks {
-		return nil
+		return 0, nil
 	}
 	alias := topoproto.TabletAliasString(primary.Alias)
 	status, err := tm.tmc.FullStatus(ctx, primary)
 	if err != nil {
-		return vterrors.Wrapf(err, "reading the semi-sync state of primary %v", alias)
+		return 0, vterrors.Wrapf(err, "reading the semi-sync state of primary %v", alias)
 	}
 	if !status.SemiSyncPrimaryEnabled {
-		return nil
+		return 0, nil
 	}
 	// This tablet is one of the clients while it is connected. When it is not,
 	// the count is lower and the check refuses sooner.
 	others := int64(status.SemiSyncPrimaryClients) - 1
 	if others < int64(status.SemiSyncWaitForReplicaCount) {
-		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+		return 0, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
 			"primary %v has %d semi-sync replicas connected and waits for %d of them "+
 				"to ack: draining this tablet would block its writes",
 			alias, status.SemiSyncPrimaryClients, status.SemiSyncWaitForReplicaCount)
 	}
-	return nil
+	return status.SemiSyncPrimaryClients, nil
 }
 
 // startBufferPoolJob starts a buffer pool job in phase first. The job runs run
@@ -646,10 +660,15 @@ func checkBufferPoolShardLock(shardCtx context.Context, tablet *topodatapb.Table
 // type even if the drain fails, which it can after revoking semi-sync acks or
 // after publishing DRAINED. The caller holds the shard lock, which shardCtx
 // carries, and tm.lock.
+//
+// After the drain of an acker it waits for the primary to count it no more,
+// so that another job's check, which the shard lock holds off until then,
+// does not count it either.
 func (tm *TabletManager) drainForBufferPoolLoadLocked(
 	ctx, shardCtx context.Context, r bufferPoolRestart,
 ) (bufferPoolDrain, bool, error) {
-	if err := tm.recheckBufferPoolJob(ctx, shardCtx, r); err != nil {
+	primary, clients, err := tm.recheckBufferPoolJob(ctx, shardCtx, r)
+	if err != nil {
 		return bufferPoolDrain{}, false, err
 	}
 	tm.setBufferPoolPhase(tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse_RESTARTING, nil)
@@ -668,7 +687,48 @@ func (tm *TabletManager) drainForBufferPoolLoadLocked(
 	// SemiSyncActionUnset revokes this tablet's acks before it is DRAINED.
 	err = tm.changeTypeLocked(drainCtx, topodatapb.TabletType_DRAINED, DBActionNone,
 		SemiSyncActionUnset)
-	return drain, true, vterrors.Wrap(err, "draining the tablet")
+	if err != nil {
+		return drain, true, vterrors.Wrap(err, "draining the tablet")
+	}
+	if clients == 0 {
+		return drain, true, nil
+	}
+	return drain, true, tm.waitForBufferPoolAckerDrop(ctx, primary.Tablet, clients)
+}
+
+// waitForBufferPoolAckerDrop waits until primary counts fewer semi-sync
+// replicas than clients, at most bufferPoolAckerDropWait: the count falls
+// only when the primary's dump thread for this tablet's old receiver ends. A
+// count that cannot be read is retried.
+func (tm *TabletManager) waitForBufferPoolAckerDrop(
+	ctx context.Context, primary *topodatapb.Tablet, clients uint32,
+) error {
+	ctx, cancel := context.WithTimeout(ctx, bufferPoolAckerDropWait)
+	defer cancel()
+	ticker := time.NewTicker(bufferPoolAckerDropPoll)
+	defer ticker.Stop()
+	// last is the latest count, or why it could not be read.
+	var last string
+	// The deadline ends the loop.
+	for {
+		status, err := tm.tmc.FullStatus(ctx, primary)
+		switch {
+		case err != nil:
+			last = "unreadable: " + err.Error()
+		case status.SemiSyncPrimaryClients < clients:
+			return nil
+		default:
+			last = strconv.FormatUint(uint64(status.SemiSyncPrimaryClients), 10)
+		}
+		select {
+		case <-ctx.Done():
+			return vterrors.Errorf(vtrpcpb.Code_DEADLINE_EXCEEDED,
+				"primary %v did not count fewer than %d semi-sync replicas within %v after "+
+					"the drain; last count: %s", topoproto.TabletAliasString(primary.Alias),
+				clients, bufferPoolAckerDropWait, last)
+		case <-ticker.C:
+		}
+	}
 }
 
 // recheckBufferPoolJob repeats, under the shard lock and tm.lock, the checks
@@ -676,23 +736,29 @@ func (tm *TabletManager) drainForBufferPoolLoadLocked(
 // primary, which must still be r.source when that is set, and the semi-sync
 // ackers. Then it checks that the shard lock, which shardCtx carries, is still
 // held, since a lease can expire during the checks. Every failure is
-// FAILED_PRECONDITION, since the job changed nothing.
+// FAILED_PRECONDITION, since the job changed nothing. It returns what
+// checkBufferPoolPrimary does.
 func (tm *TabletManager) recheckBufferPoolJob(
 	ctx, shardCtx context.Context, r bufferPoolRestart,
-) error {
+) (*topo.TabletInfo, uint32, error) {
 	tablet := tm.Tablet()
+	var primary *topo.TabletInfo
+	var clients uint32
 	err := checkBufferPoolType(tablet.Type, r.allowed)
 	if err == nil {
-		_, err = tm.checkBufferPoolPrimary(ctx, tablet, r.source)
+		primary, clients, err = tm.checkBufferPoolPrimary(ctx, tablet, r.source)
 	}
 	if err == nil {
 		err = checkBufferPoolShardLock(shardCtx, tablet)
 	}
-	if err != nil && vterrors.Code(err) != vtrpcpb.Code_FAILED_PRECONDITION {
+	if err == nil {
+		return primary, clients, nil
+	}
+	if vterrors.Code(err) != vtrpcpb.Code_FAILED_PRECONDITION {
 		err = vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
 			"rechecking the buffer pool job: %v", err)
 	}
-	return err
+	return nil, 0, err
 }
 
 // restartMysqldForBufferPoolLoadLocked prepares the restart, restarts mysqld
