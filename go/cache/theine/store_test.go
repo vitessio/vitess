@@ -160,6 +160,34 @@ func TestCloseDetachesStaleEntries(t *testing.T) {
 	assert.Nil(t, slru.protected.Front())
 }
 
+// TestDelayedNewForDeletedEntryIsIgnored covers a Set whose NEW reaches the policy
+// only after a Delete removed the entry from the hashmap and Close/EnsureOpen ran,
+// with the Delete's REMOVE still pending. The deleted entry must not be admitted.
+func TestDelayedNewForDeletedEntryIsIgnored(t *testing.T) {
+	store := NewStore[keyint, cachedint](2000, false)
+	t.Cleanup(store.Close)
+
+	const key = keyint(1)
+	store.Set(key, cachedint(key), 0, 0)
+	_, index := store.index(key)
+	shard := store.shards[index]
+	shard.mu.Lock()
+	entry, ok := shard.get(key)
+	require.True(t, ok)
+	require.True(t, shard.delete(entry))
+	shard.mu.Unlock()
+
+	store.Close()
+	store.EnsureOpen()
+
+	store.maintenanceItem(WriteBufItem[keyint, cachedint]{entry: entry, code: NEW})
+
+	store.mlock.Lock()
+	defer store.mlock.Unlock()
+	assert.Zero(t, store.policy.slru.probation.Len())
+	assert.Nil(t, store.policy.slru.probation.Front())
+}
+
 func TestDoorKeeperDynamicSize(t *testing.T) {
 	store := NewStore[keyint, cachedint](200000, true)
 	shard := store.shards[0]

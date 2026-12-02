@@ -512,6 +512,18 @@ func (s *Store[K, V]) drainRead() {
 	s.readCounter.Store(0)
 }
 
+// isMapped reports whether the entry's shard still maps its key to this entry.
+// A NEW for an entry that a Delete or Close already dropped from the hashmap
+// must not be admitted, even if the Delete's REMOVE hasn't been processed yet.
+func (s *Store[K, V]) isMapped(entry *Entry[K, V]) bool {
+	_, index := s.index(entry.key)
+	shard := s.shards[index]
+	shard.mu.RLock()
+	defer shard.mu.RUnlock()
+	exist, ok := shard.get(entry.key)
+	return ok && exist == entry
+}
+
 func (s *Store[K, V]) maintenanceItem(item WriteBufItem[K, V]) {
 	s.mlock.Lock()
 	defer s.mlock.Unlock()
@@ -524,7 +536,7 @@ func (s *Store[K, V]) maintenanceItem(item WriteBufItem[K, V]) {
 	// lock free because store API never read/modify entry metadata
 	switch item.code {
 	case NEW:
-		if entry.removed {
+		if entry.removed || !s.isMapped(entry) {
 			return
 		}
 		evicted := s.policy.Set(entry)
@@ -610,7 +622,8 @@ func (s *Store[K, V]) Close() {
 
 	// A Get, Set or Delete that found an entry before the hashmaps are cleared can
 	// still hand it to the policy after EnsureOpen. Unlink the old entries from the
-	// SLRU and mark them removed, so the new policy ignores them.
+	// SLRU so late reads and updates ignore them; a late NEW is rejected because the
+	// entry is no longer mapped.
 	for _, l := range []*List[K, V]{s.policy.slru.probation, s.policy.slru.protected} {
 		for e := l.Front(); e != nil; e = l.Front() {
 			l.remove(e)
@@ -627,9 +640,6 @@ func (s *Store[K, V]) Close() {
 
 	for _, shard := range s.shards {
 		shard.mu.Lock()
-		for _, e := range shard.hashmap {
-			e.removed = true
-		}
 		clear(shard.hashmap)
 		shard.deque.Clear()
 		shard.qlen = 0
