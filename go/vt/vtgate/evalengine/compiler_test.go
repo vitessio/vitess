@@ -257,6 +257,23 @@ func TestCompilerSingle(t *testing.T) {
 			result:     `VARCHAR("n")`,
 		},
 		{
+			// A zero bit literal decodes to no bytes, but it is 0, not empty.
+			expression: "conv(0b0, 10, 2)",
+			result:     `VARCHAR("0")`,
+		},
+		{
+			expression: "bin(0b0)",
+			result:     `VARCHAR("0")`,
+		},
+		{
+			expression: "oct(b'0')",
+			result:     `VARCHAR("0")`,
+		},
+		{
+			expression: "conv(b'00000000', 10, 2)",
+			result:     `VARCHAR("0")`,
+		},
+		{
 			// A NULL string operand must collapse both LOCATE operands before outer
 			// expressions consume the result.
 			expression: "null <=> locate('foo', column0)",

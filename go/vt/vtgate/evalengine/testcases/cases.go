@@ -761,7 +761,7 @@ func FnConv(yield Query) {
 	}
 
 	bases := append(append([]string{}, radianInputs...), inputBitwise...)
-	for _, num1 := range []string{"''", "X''"} {
+	for _, num1 := range []string{"''", "X''", "0b0", "b'0'", "b'00000000'"} {
 		for _, num2 := range bases {
 			for _, num3 := range bases {
 				yield(fmt.Sprintf("CONV(%s, %s, %s)", num1, num2, num3), nil, false)
@@ -777,8 +777,9 @@ func FnBin(yield Query) {
 	for _, num := range inputBitwise {
 		yield(fmt.Sprintf("BIN(%s)", num), nil, false)
 	}
-	yield("BIN('')", nil, false)
-	yield("BIN(X'')", nil, false)
+	for _, num := range []string{"''", "X''", "0b0", "b'0'", "b'00000000'"} {
+		yield(fmt.Sprintf("BIN(%s)", num), nil, false)
+	}
 }
 
 func FnOct(yield Query) {
@@ -788,8 +789,9 @@ func FnOct(yield Query) {
 	for _, num := range inputBitwise {
 		yield(fmt.Sprintf("OCT(%s)", num), nil, false)
 	}
-	yield("OCT('')", nil, false)
-	yield("OCT(X'')", nil, false)
+	for _, num := range []string{"''", "X''", "0b0", "b'0'", "b'00000000'"} {
+		yield(fmt.Sprintf("OCT(%s)", num), nil, false)
+	}
 }
 
 func FnMD5(yield Query) {

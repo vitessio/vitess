@@ -1325,9 +1325,10 @@ func (call *builtinConv) eval(env *ExpressionEnv) (eval, error) {
 
 	// MySQL returns NULL for an empty string (including an empty ENUM or SET
 	// value), which it distinguishes from a string without digits such as ' '.
+	// A zero bit literal also decodes to no bytes, but it is 0, not empty.
 	var u uint64
 	if b, ok := n.(*evalBytes); ok && b.isHexOrBitLiteral() {
-		if len(b.bytes) == 0 {
+		if b.isHexLiteral() && len(b.bytes) == 0 {
 			return nil, nil
 		}
 		nh, _ := b.toNumericHex()
