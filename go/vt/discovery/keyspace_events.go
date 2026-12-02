@@ -363,7 +363,7 @@ func (kss *keyspaceState) ensureConsistentLocked() {
 			Serving: sstate.serving,
 		})
 
-		log.V(2).Info("keyspace event resolved: shard is now consistent",
+		log.Debug("keyspace event resolved: shard is now consistent",
 			slog.String("keyspace", sstate.target.Keyspace),
 			slog.String("shard", sstate.target.Shard),
 			slog.Bool("serving", sstate.serving))
