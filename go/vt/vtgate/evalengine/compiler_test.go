@@ -247,6 +247,16 @@ func TestCompilerSingle(t *testing.T) {
 			result:     `VARCHAR("0")`,
 		},
 		{
+			expression: "ifnull(bin(column0), 'n')",
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte(""))},
+			result:     `VARCHAR("n")`,
+		},
+		{
+			expression: "ifnull(oct(column0), 'n')",
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Set, []byte(""))},
+			result:     `VARCHAR("n")`,
+		},
+		{
 			// A NULL string operand must collapse both LOCATE operands before outer
 			// expressions consume the result.
 			expression: "null <=> locate('foo', column0)",
