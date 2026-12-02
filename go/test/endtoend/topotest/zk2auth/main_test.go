@@ -21,6 +21,7 @@ limitations under the License.
 package zk2auth
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -41,6 +42,7 @@ import (
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/topo/zk2topo"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttest"
 
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
@@ -259,6 +261,48 @@ func TestRejectedAuthFile(t *testing.T) {
 	_, err = ts.GetCellInfoNames(t.Context())
 	want := "failed to add auth from topo-zk-auth-file: " + zk.ErrAuthFailed.Error()
 	require.EqualError(t, err, want)
+}
+
+// TestDeleteRecursiveACL checks that when DeleteRecursive fails partway, the
+// directory it leaves behind is still accessible only to the auth file's
+// identity. Before deleting a directory's children, DeleteRecursive replaces
+// the directory's ACL, so this ACL is the one the directory keeps. The child
+// directory's ACL lacks the admin permission, so DeleteRecursive cannot
+// replace it and fails.
+func TestDeleteRecursiveACL(t *testing.T) {
+	ctx := t.Context()
+	addr := clusterInstance.VtctldClientProcess.TopoGlobalAddress
+	// owner authenticates from the auth file, as every component does.
+	owner := zk2topo.Connect(addr)
+	t.Cleanup(func() { assert.NoError(t, owner.Close()) })
+	anonymous := connectAnonymous(t, addr)
+
+	const top = "/zk2auth-delete-recursive"
+	child := path.Join(top, "child")
+	grandchild := path.Join(child, "grandchild")
+	_, err := owner.Create(ctx, top, nil, 0, zk2topo.ACL(zk.PermAll))
+	require.NoError(t, err)
+	_, err = owner.Create(ctx, child, nil, 0, zk2topo.ACL(zk.PermRead|zk.PermCreate|zk.PermDelete))
+	require.NoError(t, err)
+	_, err = owner.Create(ctx, grandchild, nil, 0, zk2topo.ACL(zk.PermAll))
+	require.NoError(t, err)
+	// The ACLs that DeleteRecursive leaves still let the owner delete
+	// these, deepest first. t.Context is canceled before cleanups run.
+	cleanupCtx := context.WithoutCancel(ctx)
+	t.Cleanup(func() {
+		for _, zkPath := range []string{grandchild, child, top} {
+			err := owner.Delete(cleanupCtx, zkPath, -1)
+			if !errors.Is(err, zk.ErrNoNode) {
+				assert.NoError(t, err, zkPath)
+			}
+		}
+	})
+
+	err = zk2topo.DeleteRecursive(ctx, owner, top, -1)
+	require.Error(t, err)
+	require.Equal(t, zk.ErrNoAuth, vterrors.RootCause(err), "DeleteRecursive error: %v", err)
+	wantACL := zk.DigestACL(zk.PermAll, authUser, authPassword)[0]
+	assert.True(t, checkZnodeACL(t, owner, anonymous, top, wantACL), "%s was deleted", top)
 }
 
 // leadElection takes part in an election in the global topology, and waits
