@@ -200,8 +200,8 @@ func readDumpAtShutdown(ctx context.Context, db DBA) (bool, error) {
 
 // PrepareFullDumpAtShutdown makes the next shutdown of MySQL dump every page of
 // the buffer pool: it sets dump_pct to 100 and dump_at_shutdown on. The undo sets
-// both back to the values it read. On an error, the function has put dump_pct
-// back itself, and returns no undo.
+// both back to the values it read. On an error, the function has set back
+// itself each variable that it tried to set, and returns no undo.
 func PrepareFullDumpAtShutdown(
 	ctx context.Context, db DBA,
 ) (undo func(ctx context.Context) error, err error) {
@@ -222,6 +222,8 @@ func PrepareFullDumpAtShutdown(
 	}
 	if err := db.ExecuteSuperQuery(ctx, setDumpAtShutdownQuery(true)); err != nil {
 		err = vterrors.Wrap(err, "turning on innodb_buffer_pool_dump_at_shutdown")
+		restoreVariable(ctx, db, setDumpAtShutdownQuery(atShutdown),
+			"innodb_buffer_pool_dump_at_shutdown", &err)
 		restoreDumpPct(ctx, db, pct, &err)
 		return nil, err
 	}
@@ -281,15 +283,22 @@ func Dump(ctx context.Context, db DBA, poll time.Duration) (err error) {
 // restoreDumpPct restores dump_pct on a context that outlives cancellation. A
 // failure is joined to *errp, which is nil only when the dump succeeded.
 func restoreDumpPct(ctx context.Context, db DBA, pct uint64, errp *error) {
+	restoreVariable(ctx, db, setDumpPctQuery(pct),
+		"innodb_buffer_pool_dump_pct to "+strconv.FormatUint(pct, 10), errp)
+}
+
+// restoreVariable runs set, which sets back the variable that what names, on
+// a context that outlives cancellation. A failure is joined to *errp, which is
+// nil only when the caller's work succeeded.
+func restoreVariable(ctx context.Context, db DBA, set, what string, errp *error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
 	defer cancel()
-	if err := db.ExecuteSuperQuery(ctx, setDumpPctQuery(pct)); err != nil {
+	if err := db.ExecuteSuperQuery(ctx, set); err != nil {
 		if *errp == nil {
-			*errp = vterrors.Wrapf(err, "restoring innodb_buffer_pool_dump_pct to %d", pct)
+			*errp = vterrors.Wrapf(err, "restoring %s", what)
 			return
 		}
-		*errp = vterrors.Wrapf(*errp,
-			"restoring innodb_buffer_pool_dump_pct to %d also failed: %v", pct, err)
+		*errp = vterrors.Wrapf(*errp, "restoring %s also failed: %v", what, err)
 	}
 }
 

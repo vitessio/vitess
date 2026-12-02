@@ -389,6 +389,12 @@ func TestPrepareFullDumpAtShutdown(t *testing.T) {
 			execErr: func(string) error { return errBoom }, execs: []string{setPct100, restorePct},
 			errWant: "restoring innodb_buffer_pool_dump_pct to 25 also failed: boom",
 		},
+		{
+			// A set that fails may have taken effect, so both are set back.
+			name: "the dump_at_shutdown set fails", pct: "25", atShutdown: 0,
+			execErr: failing(setAtOn), execs: []string{setPct100, setAtOn, restoreOff, restorePct},
+			errWant: "turning on innodb_buffer_pool_dump_at_shutdown: boom",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -404,22 +410,10 @@ func TestPrepareFullDumpAtShutdown(t *testing.T) {
 }
 
 func TestPrepareFullDumpAtShutdownSecondSetFails(t *testing.T) {
-	db := newFakeDBA("25")
-	db.atShutdown = 0
-	db.execErr = func(query string) error {
-		if query == "set global innodb_buffer_pool_dump_at_shutdown = on" {
-			return errors.New("boom")
-		}
-		return nil
-	}
-	undo, err := PrepareFullDumpAtShutdown(t.Context(), db)
-	require.ErrorContains(t, err, "turning on innodb_buffer_pool_dump_at_shutdown: boom")
-	assert.Nil(t, undo)
-	assert.Equal(t, "set global innodb_buffer_pool_dump_pct = 25", db.execs[len(db.execs)-1])
-	// The restore must run even when the caller's context has ended.
+	// The restores must run even when the caller's context has ended.
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	db = newFakeDBA("25")
+	db := newFakeDBA("25")
 	db.atShutdown = 0
 	db.execErr = func(query string) error {
 		if query == "set global innodb_buffer_pool_dump_at_shutdown = on" {
@@ -428,9 +422,11 @@ func TestPrepareFullDumpAtShutdownSecondSetFails(t *testing.T) {
 		}
 		return nil
 	}
-	_, err = PrepareFullDumpAtShutdown(ctx, db)
+	_, err := PrepareFullDumpAtShutdown(ctx, db)
 	require.Error(t, err)
-	assert.NoError(t, db.execCtxErrs[len(db.execCtxErrs)-1])
+	require.Len(t, db.execCtxErrs, 4)
+	assert.NoError(t, db.execCtxErrs[2], "the dump_at_shutdown restore")
+	assert.NoError(t, db.execCtxErrs[3], "the dump_pct restore")
 }
 
 func TestReadPath(t *testing.T) {

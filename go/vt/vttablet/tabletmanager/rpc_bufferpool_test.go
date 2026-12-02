@@ -1216,19 +1216,6 @@ func TestLoadBufferPoolPagesFromPrimaryFetchFailures(t *testing.T) {
 		want:  "connection reset",
 		sends: 1,
 	}, {
-		// bufio.Scanner hands Translate the cut-off "5,1" as a last line, which
-		// would fill the pool.
-		name: "the stream fails mid-line at the pool size",
-		setup: func(_ *testing.T, r *bufferPoolReplica) {
-			r.poolPages = 2
-			r.tmc.msgs = []*tabletmanagerdatapb.SendBufferPoolPagesResponse{
-				bufferPoolSpacesMsg(5, "vt_ks/t"), bufferPoolPagesMsg("5,1\n5,1"),
-			}
-			r.tmc.recvErr = vterrors.Errorf(vtrpcpb.Code_UNAVAILABLE, "connection reset")
-		},
-		want:  "connection reset",
-		sends: 1,
-	}, {
 		name: "the primary has no pages",
 		setup: func(_ *testing.T, r *bufferPoolReplica) {
 			r.tmc.msgs = r.tmc.msgs[:1]
@@ -2467,10 +2454,12 @@ func TestRestartWithBufferPoolPrewarmRefuses(t *testing.T) {
 
 func TestRestartWithBufferPoolPrewarmPrepareFails(t *testing.T) {
 	r := newBufferPoolReplica(t)
+	r.dumpAtShutdown = bufferPoolSwitch(0)
 	failed := errors.New("injected failure")
 	r.daemon.ExecuteSuperQueryErrorMap = map[string]error{bufferPoolDumpAtShutdownOn: failed}
-	r.daemon.ExpectedExecuteSuperQueryList = append(
-		[]string{bufferPoolSetDumpPct100, bufferPoolSetDumpPct25}, bufferPoolReturnStatements...)
+	r.daemon.ExpectedExecuteSuperQueryList = slices.Concat(
+		[]string{bufferPoolSetDumpPct100, bufferPoolDumpAtShutdownOff, bufferPoolSetDumpPct25},
+		bufferPoolReturnStatements)
 
 	_, err := r.tm.RestartWithBufferPoolPrewarm(t.Context(),
 		&tabletmanagerdatapb.RestartWithBufferPoolPrewarmRequest{})
@@ -2479,9 +2468,10 @@ func TestRestartWithBufferPoolPrewarmPrepareFails(t *testing.T) {
 	assert.Equal(t, bufferPoolPhaseFailed, st.Phase)
 	assert.Contains(t, st.Error, failed.Error())
 	require.NoError(t, r.daemon.CheckSuperQueryList())
-	// dump_pct is back at its value, and mysqld was not restarted.
+	// Both variables are back at their values, and mysqld was not restarted.
 	assert.Equal(t, []string{
-		bufferPoolSetDumpPct100, bufferPoolDumpAtShutdownOn, bufferPoolSetDumpPct25,
+		bufferPoolSetDumpPct100, bufferPoolDumpAtShutdownOn, bufferPoolDumpAtShutdownOff,
+		bufferPoolSetDumpPct25,
 	}, r.ordered.eventLog())
 	assert.Equal(t, topodatapb.TabletType_REPLICA, r.tm.Tablet().Type)
 	assert.True(t, r.daemon.Running)

@@ -1621,7 +1621,7 @@ func tmRPCTestGetBufferPoolPageLoadStatus(ctx context.Context, t *testing.T, cli
 
 func tmRPCTestGetBufferPoolPageLoadStatusPanic(ctx context.Context, t *testing.T, client tmclient.TabletManagerClient, tablet *topodatapb.Tablet) {
 	_, err := client.GetBufferPoolPageLoadStatus(ctx, tablet, &tabletmanagerdatapb.GetBufferPoolPageLoadStatusRequest{})
-	expectHandleRPCPanic(t, "GetBufferPoolPageLoadStatus", true /*verbose*/, err)
+	expectHandleRPCPanic(t, "GetBufferPoolPageLoadStatus", false /*verbose*/, err)
 }
 
 func (fra *fakeRPCTM) RestoreFromBackup(ctx context.Context, logger logutil.Logger, request *tabletmanagerdatapb.RestoreFromBackupRequest) error {

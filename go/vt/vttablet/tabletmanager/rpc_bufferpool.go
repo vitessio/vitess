@@ -373,7 +373,8 @@ func (tm *TabletManager) bufferPoolJobActiveLocked() bool {
 }
 
 // refuseDuringBufferPoolJob refuses with FAILED_PRECONDITION while a buffer
-// pool job runs, for a backup or a restore, which the job excludes.
+// pool job runs, for a backup, a restore or a SendBufferPoolPages dump, which
+// the job excludes.
 func (tm *TabletManager) refuseDuringBufferPoolJob() error {
 	tm.mutex.Lock()
 	defer tm.mutex.Unlock()
@@ -796,9 +797,10 @@ func (tm *TabletManager) restartMysqldForBufferPoolLoadLocked(
 }
 
 // shutdownForBufferPoolLoad shuts mysqld down. After a failed shutdown it asks
-// mysqld for a query. A mysqld that answers is not going down, so the restart
-// is undone. One that does not may be, so the tablet must stay DRAINED, which
-// it reports.
+// mysqld for a new query. MySQL closes client connections early in its
+// shutdown, so a mysqld that answers is taken to be up, and the restart is
+// undone. One that does not may be going down, so the tablet must stay
+// DRAINED, which it reports.
 func (tm *TabletManager) shutdownForBufferPoolLoad(
 	ctx context.Context, stopTimeout time.Duration, undo func(context.Context) error,
 ) (stayDrained bool, err error) {

@@ -153,7 +153,8 @@ Valid output formats are "awk" and "json".`, strings.Join(topoproto.MakeUniqueSt
 The tablet is DRAINED for the restart and the load.
 
 If the job fails after mysqld shuts down (mysqld won't start or stops answering, or the
-locks can't be retaken), the tablet stays DRAINED: change its type back with ChangeTabletType.
+locks can't be retaken), the tablet stays DRAINED. If mysqld is down, start it first, then
+change the tablet's type back with ChangeTabletType.
 If vttablet dies after the shutdown, nothing restarts mysqld: start it by hand. A restarted
 vttablet returns to its --init-tablet-type; DRAINED survives only with
 --init-tablet-type-lookup.
@@ -200,7 +201,8 @@ list (MySQL dumps 25% by default).
 The tablet is DRAINED for the restart and the load.
 
 If the job fails after mysqld shuts down (mysqld won't start or stops answering, or the
-locks can't be retaken), the tablet stays DRAINED: change its type back with ChangeTabletType.
+locks can't be retaken), the tablet stays DRAINED. If mysqld is down, start it first, then
+change the tablet's type back with ChangeTabletType.
 If vttablet dies after the shutdown, nothing restarts mysqld: start it by hand. A restarted
 vttablet returns to its --init-tablet-type; DRAINED survives only with
 --init-tablet-type-lookup.

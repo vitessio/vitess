@@ -716,7 +716,9 @@ func (s *server) SendBufferPoolPages(request *tabletmanagerdatapb.SendBufferPool
 }
 
 func (s *server) GetBufferPoolPageLoadStatus(ctx context.Context, request *tabletmanagerdatapb.GetBufferPoolPageLoadStatusRequest) (response *tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse, err error) {
-	defer s.tm.HandleRPCPanic(ctx, "GetBufferPoolPageLoadStatus", request, response, true /*verbose*/, &err)
+	// Not verbose: callers poll the status.
+	defer s.tm.HandleRPCPanic(ctx, "GetBufferPoolPageLoadStatus", request, response,
+		false /*verbose*/, &err)
 	ctx = callinfo.GRPCCallInfo(ctx)
 	return s.tm.GetBufferPoolPageLoadStatus(ctx, request)
 }
