@@ -18,7 +18,6 @@ limitations under the License.
 package theine
 
 import (
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -112,10 +111,9 @@ func TestWritesDuringCloseDoNotPanic(t *testing.T) {
 
 	for range 20 {
 		start := next.Load()
-		deadline := time.Now().Add(time.Second)
-		for next.Load() < start+500 && time.Now().Before(deadline) {
-			runtime.Gosched()
-		}
+		assert.Eventually(t, func() bool {
+			return next.Load() >= start+500
+		}, 30*time.Second, time.Millisecond, "writers should make progress between closes")
 		store.Close()
 		store.EnsureOpen()
 	}
@@ -139,6 +137,52 @@ func TestSetOnClosedStoreIsIgnored(t *testing.T) {
 	assert.Zero(t, store.Len())
 	_, ok := store.Get(1, 0)
 	assert.False(t, ok)
+}
+
+// TestOnRemovalCanCloseStore checks that an OnRemoval callback run by Set can close and
+// reopen the store. Set used to run the callback while holding writeMu, so Close deadlocked.
+func TestOnRemovalCanCloseStore(t *testing.T) {
+	store := NewStore[keyint, cachedint](20000, false)
+
+	var evicted atomic.Int64
+	store.OnRemoval = func(keyint, cachedint, RemoveReason) {
+		if evicted.Add(1) == 1 {
+			store.Close()
+			store.EnsureOpen()
+		}
+	}
+
+	// Fill a shard's deque with entries from epoch 0, so the epoch 1 Set below
+	// evicts them and calls OnRemoval.
+	_, index := store.index(123)
+	shard := store.shards[index]
+	shard.qsize = 10
+	for i := range keyint(5) {
+		entry := &Entry[keyint, cachedint]{key: i}
+		entry.cost.Store(1)
+		shard.deque.PushFront(entry)
+		shard.qlen += 1
+		shard.hashmap[i] = entry
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		store.Set(123, 123, 8, 1)
+	}()
+	returned := assert.Eventually(t, func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}, 30*time.Second, 10*time.Millisecond, "Set should return after OnRemoval closes the store")
+	assert.Positive(t, evicted.Load())
+	if returned {
+		// Only close when Set returned; a deadlocked Set would block Close too.
+		store.Close()
+	}
 }
 
 func TestDoorKeeperDynamicSize(t *testing.T) {

@@ -288,21 +288,21 @@ func (s *Store[K, V]) GetOrLoad(key K, epoch uint32, load func() (V, error)) (V,
 	return v, true, nil
 }
 
-func (s *Store[K, V]) setEntry(shard *Shard[K, V], cost int64, epoch uint32, entry *Entry[K, V]) {
+func (s *Store[K, V]) setEntry(shard *Shard[K, V], cost int64, epoch uint32, entry *Entry[K, V]) []dequeKV[K, V] {
 	shard.set(entry.key, entry)
 	// cost larger than deque size, send to policy directly
 	if cost > int64(shard.qsize) {
 		shard.mu.Unlock()
 		s.writebuf <- WriteBufItem[K, V]{entry: entry, code: NEW}
-		return
+		return nil
 	}
 	entry.deque = true
 	shard.deque.PushFront(entry)
 	shard.qlen += int(cost)
-	s.processDeque(shard, epoch)
+	return s.processDeque(shard, epoch)
 }
 
-func (s *Store[K, V]) setInternal(key K, value V, cost int64, epoch uint32) (*Shard[K, V], *Entry[K, V], bool) {
+func (s *Store[K, V]) setInternal(key K, value V, cost int64, epoch uint32) (*Shard[K, V], *Entry[K, V], bool, []dequeKV[K, V]) {
 	h, index := s.index(key)
 	shard := s.shards[index]
 	shard.mu.Lock()
@@ -324,7 +324,7 @@ func (s *Store[K, V]) setInternal(key K, value V, cost int64, epoch uint32) (*Sh
 				entry: exist, code: UPDATE, costChange: costChange,
 			}
 		}
-		return shard, exist, true
+		return shard, exist, true, nil
 	}
 	if s.doorkeeper {
 		if shard.counter > uint(shard.doorkeeper.Capacity) {
@@ -335,7 +335,7 @@ func (s *Store[K, V]) setInternal(key K, value V, cost int64, epoch uint32) (*Sh
 		if !hit {
 			shard.counter += 1
 			shard.mu.Unlock()
-			return shard, nil, false
+			return shard, nil, false, nil
 		}
 	}
 	entry := s.entryPool.Get().(*Entry[K, V])
@@ -344,24 +344,35 @@ func (s *Store[K, V]) setInternal(key K, value V, cost int64, epoch uint32) (*Sh
 	entry.value = value
 	entry.cost.Store(cost)
 	entry.epoch.Store(epoch)
-	s.setEntry(shard, cost, epoch, entry)
-	return shard, entry, true
+	evicted := s.setEntry(shard, cost, epoch, entry)
+	return shard, entry, true, evicted
 }
 
 func (s *Store[K, V]) Set(key K, value V, cost int64, epoch uint32) bool {
+	ok, evicted := s.set(key, value, cost, epoch)
+	// Run the callbacks after releasing writeMu, so they can use the store.
+	if s.OnRemoval != nil {
+		for _, kv := range evicted {
+			s.OnRemoval(kv.k, kv.v, EVICTED)
+		}
+	}
+	return ok
+}
+
+func (s *Store[K, V]) set(key K, value V, cost int64, epoch uint32) (bool, []dequeKV[K, V]) {
 	s.writeMu.RLock()
 	defer s.writeMu.RUnlock()
 	if !s.open.Load() {
-		return false
+		return false, nil
 	}
 	if cost == 0 {
 		cost = value.CachedSize(true)
 	}
 	if cost > int64(s.cap) {
-		return false
+		return false, nil
 	}
-	_, _, ok := s.setInternal(key, value, cost, epoch)
-	return ok
+	_, _, ok, evicted := s.setInternal(key, value, cost, epoch)
+	return ok, evicted
 }
 
 type dequeKV[K cachekey, V cacheval] struct {
@@ -369,10 +380,10 @@ type dequeKV[K cachekey, V cacheval] struct {
 	v V
 }
 
-func (s *Store[K, V]) processDeque(shard *Shard[K, V], epoch uint32) {
+func (s *Store[K, V]) processDeque(shard *Shard[K, V], epoch uint32) []dequeKV[K, V] {
 	if shard.qlen <= int(shard.qsize) {
 		shard.mu.Unlock()
-		return
+		return nil
 	}
 	var evictedkv []dequeKV[K, V]
 
@@ -419,11 +430,7 @@ func (s *Store[K, V]) processDeque(shard *Shard[K, V], epoch uint32) {
 	for _, entry := range send {
 		s.writebuf <- WriteBufItem[K, V]{entry: entry, code: NEW}
 	}
-	if s.OnRemoval != nil {
-		for _, kv := range evictedkv {
-			s.OnRemoval(kv.k, kv.v, EVICTED)
-		}
-	}
+	return evictedkv
 }
 
 func (s *Store[K, V]) Delete(key K) {
