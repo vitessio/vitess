@@ -21,7 +21,6 @@
     "downshift": "^9.4.0",
     "history": "^5.3.0",
     "lodash-es": "^4.17.23",
-    "path-to-regexp": "^9.0.0",
     "postcss-flexbugs-fixes": "^5.0.2",
     "postcss-preset-env": "^11.6.2",
     "protobufjs": "^8.8.1",
