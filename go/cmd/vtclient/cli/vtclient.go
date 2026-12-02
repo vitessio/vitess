@@ -100,6 +100,7 @@ func InitializeFlags() {
 	Main.Flags().IntVar(&qps, "qps", qps, "queries per second to throttle each thread at.")
 
 	acl.RegisterFlags(Main.Flags())
+	log.RegisterRemovedClientFlags(Main.Flags())
 	grpccommon.RegisterFlags(Main.Flags())
 	servenv.RegisterMySQLServerFlags(Main.Flags())
 

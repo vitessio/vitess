@@ -236,13 +236,12 @@ deprecation warning. v26 removes them.
 
 - `--log-structured`, `--log-rotate-max-size`, `--keep-logs`, `--keep-logs-by-mtime`, and `--purge-logs-interval` on
   all binaries that registered them
-- `--logtostderr`, `--alsologtostderr`, `--log_link`, and `--logbuflevel` on `vtctl`, `vtctldclient`, and `vtctlclient`
+- `--logtostderr`, `--alsologtostderr`, `--stderrthreshold`, `--log_dir`, `--log_link`, `--log_backtrace_at`, `--v`,
+  `--vmodule`, and `--logbuflevel` on `vtctl`, `vtctldclient`, `vtctlclient`, `vtclient`, and `vtbench`
 
 A binary fails to start with `--log-structured=false`, because that value asks for `glog` log files.
 
-The other `glog` flags on `vtctl`, `vtctldclient`, and `vtctlclient` did not show a deprecation warning in v24, but this release
-removes them. `vtctldclient` uses `-v` as the shorthand for `--version`, the same as the other binaries. `-v` does not
-set a log level.
+`vtctldclient` uses `-v` as the shorthand for `--version`, the same as the other binaries. `-v` does not set a log level.
 
 The `/debug/flushlogs` HTTP endpoint is deprecated and is a no-op. It responds with success and logs a deprecation
 warning. v26 removes it.
@@ -397,7 +396,7 @@ The VTTablet and vtcombo flag `--query-throttler-config-refresh-interval` is now
 
 **Impact**: Remove any usage of the `--query-throttler-config-refresh-interval` flag from VTTablet and vtcombo startup scripts or configuration.
 
-The logging flags `--log-structured`, `--log-rotate-max-size`, `--keep-logs`, `--keep-logs-by-mtime`, and `--purge-logs-interval`, and the `vtctl`, `vtctldclient`, and `vtctlclient` flags `--logtostderr`, `--alsologtostderr`, `--log_link`, and `--logbuflevel`, are now deprecated and are no-ops, as the [`glog` backend has been removed](#glog-removed). The flags will be removed entirely in v26.
+The logging flags `--log-structured`, `--log-rotate-max-size`, `--keep-logs`, `--keep-logs-by-mtime`, and `--purge-logs-interval`, and the `glog` flags on `vtctl`, `vtctldclient`, `vtctlclient`, `vtclient`, and `vtbench`, are now deprecated and are no-ops, as the [`glog` backend has been removed](#glog-removed). The flags will be removed entirely in v26.
 
 **Impact**: Remove any usage of these flags from startup scripts or configuration.
 

@@ -30,6 +30,7 @@ import (
 	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/vt/dbconfigs"
 	"vitess.io/vitess/go/vt/grpccommon"
+	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/servenv"
 	"vitess.io/vitess/go/vt/utils"
@@ -158,6 +159,7 @@ func init() {
 
 	grpccommon.RegisterFlags(Main.Flags())
 	acl.RegisterFlags(Main.Flags())
+	log.RegisterRemovedClientFlags(Main.Flags())
 	servenv.RegisterMySQLServerFlags(Main.Flags())
 }
 
