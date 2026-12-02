@@ -809,6 +809,8 @@ func TestActionInfoWithTabletAlias(t *testing.T) {
 	})
 }
 
+// TestStreamExecuteMultiSavepointsAndPreQueries verifies that StreamExecuteMulti
+// forwards hoisted savepoints and pre-queries across mixed shard states and begin retries.
 func TestStreamExecuteMultiSavepointsAndPreQueries(t *testing.T) {
 	ctx := utils.LeakCheckContext(t)
 	ks := "TestStreamExecuteMultiSavepointsAndPreQueries"
@@ -892,6 +894,8 @@ func TestStreamExecuteMultiSavepointsAndPreQueries(t *testing.T) {
 	})
 }
 
+// TestExecuteMultiShardActionBehaviors verifies begin-retry query forwarding,
+// per-shard tablet alias mismatch errors, and IgnoreReserveTxn handling in ExecuteMultiShard.
 func TestExecuteMultiShardActionBehaviors(t *testing.T) {
 	ctx := utils.LeakCheckContext(t)
 	ks := "TestExecuteMultiShardActionBehaviors"
@@ -988,6 +992,8 @@ func TestExecuteMultiShardActionBehaviors(t *testing.T) {
 	})
 }
 
+// TestExecuteMultiShardSingleModeCrossShardReadOnlyPromotion verifies that promoting
+// read-only shard sessions across shards in SINGLE mode rolls back the transaction.
 func TestExecuteMultiShardSingleModeCrossShardReadOnlyPromotion(t *testing.T) {
 	ctx := utils.LeakCheckContext(t)
 	ks := "TestExecuteMultiShardSingleModeCrossShardReadOnlyPromotion"

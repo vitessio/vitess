@@ -32,10 +32,17 @@ import (
 	"vitess.io/vitess/go/vt/vttablet/sandboxconn"
 )
 
+// noopQueryService is a minimal QueryService stub for scatter-conn benchmarks.
 type noopQueryService struct {
 	*sandboxconn.SandboxConn
-	alias  *topodatapb.TabletAlias
+
+	// alias is the tablet alias returned by BeginExecute.
+	alias *topodatapb.TabletAlias
+
+	// result is the shared query result returned on every execution.
 	result *sqltypes.Result
+
+	// nextTx generates monotonically increasing transaction IDs for BeginExecute.
 	nextTx atomic.Int64
 }
 
@@ -102,6 +109,8 @@ func newBenchScatter(n int, sharedResult *sqltypes.Result) (*ScatterConn, []*srv
 	return sc, rss, qs
 }
 
+// BenchmarkScatterConnExecuteMultiShardInTx benchmarks transactional multi-shard
+// scatter execution for cold and warm sessions across shard counts.
 func BenchmarkScatterConnExecuteMultiShardInTx(b *testing.B) {
 	shardCounts := []int{1, 64, 512, 2048}
 	ctx := b.Context()

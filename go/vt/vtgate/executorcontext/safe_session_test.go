@@ -325,6 +325,8 @@ func makeResolvedShards(ks string, n int, tabletType topodatapb.TabletType) []*s
 	return rss
 }
 
+// TestFindAndChangeSessionsIfInSingleTxMode verifies batched shard-session lookups,
+// commit orders, duplicate first-match behavior, and SINGLE-mode ReadOnly promotion.
 func TestFindAndChangeSessionsIfInSingleTxMode(t *testing.T) {
 	t.Run("empty rss", func(t *testing.T) {
 		session := NewSafeSession(&vtgatepb.Session{InTransaction: true})
@@ -573,6 +575,8 @@ func TestFindAndChangeSessionsIfInSingleTxMode(t *testing.T) {
 	}
 }
 
+// TestFindAndChangeSessionsIfInSingleTxModeSmallLookupAvoidsMapAlloc verifies that
+// small target or session counts stay on the linear scan without allocating an index map.
 func TestFindAndChangeSessionsIfInSingleTxModeSmallLookupAvoidsMapAlloc(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

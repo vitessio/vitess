@@ -72,7 +72,7 @@ type shardActionFunc func(rs *srvtopo.ResolvedShard, i int) error
 // the results and errors for the caller.
 type shardActionTransactionFunc func(ctx context.Context, args shardActionArgs) (*shardActionInfo, error)
 
-// shardActionArgs holds the per-shard arguments passed to a
+// shardActionArgs holds the arguments passed to a
 // shardActionTransactionFunc.
 type shardActionArgs struct {
 	// rs is the resolved shard target and gateway to execute against.
@@ -760,14 +760,27 @@ type panicData struct {
 	trace []byte
 }
 
+// shardExecContext holds the scatter-wide state shared across shard executions
+// in multiGoTransaction.
 type shardExecContext struct {
-	name      string
+	// name is the operation name recorded in scatter timings and stats.
+	name string
+
+	// allErrors collects per-shard execution errors across the scatter.
 	allErrors *concurrency.AllErrorRecorder
-	session   *econtext.SafeSession
-	txMode    vtgatepb.TransactionMode
-	action    shardActionTransactionFunc
+
+	// session is the client session updated with shard transaction state.
+	session *econtext.SafeSession
+
+	// txMode is the effective transaction mode for the scatter.
+	txMode vtgatepb.TransactionMode
+
+	// action is the per-shard callback invoked for each resolved shard.
+	action shardActionTransactionFunc
 }
 
+// execShard runs a single shard action, records stats and errors, and updates
+// the session with any new transaction or reserved-connection state.
 func (stc *ScatterConn) execShard(
 	ctx context.Context,
 	exec shardExecContext,
@@ -790,8 +803,6 @@ func (stc *ScatterConn) execShard(
 		shardSession = nil
 	}
 	if shardSession != nil && info.rowsAffected {
-		// We might not always update or append in the session.
-		// We need to track if rows were affected in the transaction.
 		shardSession.RowsAffected = info.rowsAffected
 	}
 	if info.actionNeeded != nothing && (info.transactionID != 0 || info.reservedID != 0) {
@@ -1007,12 +1018,21 @@ func requireNewQS(err error, target *querypb.Target) bool {
 	return false
 }
 
+// resolvedShardAction holds the pre-resolved session state or lookup error for
+// one shard in a multi-shard scatter.
 type resolvedShardAction struct {
-	info         shardActionInfo
+	// info holds the transaction and reserved-connection state for the shard.
+	info shardActionInfo
+
+	// shardSession is the existing shard session matched for the target, if any.
 	shardSession *vtgatepb.Session_ShardSession
-	err          error
+
+	// err holds any session-resolution or target-routing error for the shard.
+	err error
 }
 
+// newShardActionInfo computes the shard action state from an existing shard
+// session and validates any tablet-specific routing target.
 func newShardActionInfo(
 	inTransaction bool,
 	inReservedConn bool,
@@ -1043,7 +1063,6 @@ func newShardActionInfo(
 		info.rowsAffected = shardSession.RowsAffected
 	}
 
-	// Set tablet alias for routing if tablet-specific targeting is active
 	if targetAlias != nil {
 		if info.alias == nil {
 			info.alias = targetAlias
@@ -1057,12 +1076,12 @@ func newShardActionInfo(
 	return info, nil
 }
 
-// actionInfo looks at the current session, and returns information about what needs to be done for this tablet
+// actionInfo looks at the current session and returns information about what needs to be done for this tablet.
+// Callers ensure duplicate target tuples do not execute concurrently, so Find and AppendOrUpdate need no shared lock.
 func actionInfo(ctx context.Context, target *querypb.Target, session *econtext.SafeSession, autocommit bool, txMode vtgatepb.TransactionMode) (*shardActionInfo, *vtgatepb.Session_ShardSession, error) {
 	inTransaction := session.InTransaction()
 	inReservedConn := session.InReservedConn()
 	if !inTransaction && !inReservedConn {
-		// Check for tablet-specific routing for non-transactional queries
 		return &shardActionInfo{
 			actionNeeded: nothing,
 			alias:        session.GetTargetTabletAlias(),
@@ -1072,10 +1091,6 @@ func actionInfo(ctx context.Context, target *querypb.Target, session *econtext.S
 		return &shardActionInfo{}, nil, nil
 	}
 
-	// No need to protect ourselves from the race condition between
-	// Find and AppendOrUpdate. The higher level functions ensure that no
-	// duplicate (target) tuples can execute
-	// this at the same time.
 	shardSession, err := session.FindAndChangeSessionIfInSingleTxMode(target.Keyspace, target.Shard, target.TabletType, txMode)
 	if err != nil {
 		return nil, nil, err
@@ -1089,6 +1104,8 @@ func actionInfo(ctx context.Context, target *querypb.Target, session *econtext.S
 	return &info, shardSession, nil
 }
 
+// actionInfos resolves per-shard action state and hoisted session setup queries
+// for all targets in a multi-shard scatter.
 func actionInfos(
 	ctx context.Context,
 	rss []*srvtopo.ResolvedShard,

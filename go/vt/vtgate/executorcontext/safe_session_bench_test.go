@@ -26,11 +26,19 @@ import (
 	"vitess.io/vitess/go/vt/srvtopo"
 )
 
+// benchActionInfo implements ShardActionInfo for safe-session lookup benchmarks.
 type benchActionInfo struct {
-	txID         int64
-	reservedID   int64
+	// txID is the simulated shard transaction ID.
+	txID int64
+
+	// reservedID is the simulated reserved connection ID.
+	reservedID int64
+
+	// rowsAffected reports whether the simulated query affected rows.
 	rowsAffected bool
-	alias        *topodatapb.TabletAlias
+
+	// alias is the simulated target tablet alias.
+	alias *topodatapb.TabletAlias
 }
 
 func (b benchActionInfo) TransactionID() int64           { return b.txID }
@@ -104,6 +112,7 @@ func populateWarmSession(b *testing.B, rss []*srvtopo.ResolvedShard, infos []ben
 	return ss
 }
 
+// BenchmarkSafeSessionFindWarm compares per-shard and batched lookups when shard sessions already exist.
 func BenchmarkSafeSessionFindWarm(b *testing.B) {
 	shardCounts := []int{1, 16, 64, 512, 2048}
 	for _, n := range shardCounts {
@@ -138,6 +147,7 @@ func BenchmarkSafeSessionFindWarm(b *testing.B) {
 	}
 }
 
+// BenchmarkSafeSessionFindCold compares per-shard and batched lookups on an empty session.
 func BenchmarkSafeSessionFindCold(b *testing.B) {
 	shardCounts := []int{1, 16, 64, 512, 2048}
 	for _, n := range shardCounts {

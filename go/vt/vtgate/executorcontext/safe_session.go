@@ -480,9 +480,15 @@ func (session *SafeSession) ShardSessionsForReleaseAll() []*vtgatepb.Session_Sha
 
 const shardSessionIndexMin = 32
 
+// shardSessionKey identifies a shard session by its routing target.
 type shardSessionKey struct {
-	keyspace   string
-	shard      string
+	// keyspace is the target keyspace name.
+	keyspace string
+
+	// shard is the target shard name.
+	shard string
+
+	// tabletType is the target tablet type.
 	tabletType topodatapb.TabletType
 }
 
@@ -596,6 +602,8 @@ func (session *SafeSession) FindAndChangeSessionsIfInSingleTxMode(rss []*srvtopo
 	return found, errs
 }
 
+// buildShardSessionIndex indexes sessions by target key, keeping the first
+// matching entry when duplicate targets exist.
 func buildShardSessionIndex(sessions []*vtgatepb.Session_ShardSession) map[shardSessionKey]*vtgatepb.Session_ShardSession {
 	index := make(map[shardSessionKey]*vtgatepb.Session_ShardSession, len(sessions))
 	for _, shardSession := range slices.Backward(sessions) {
@@ -608,8 +616,9 @@ func buildShardSessionIndex(sessions []*vtgatepb.Session_ShardSession) map[shard
 	return index
 }
 
+// currentSessionsLocked returns the session slice for the current commit order.
+// Caller must hold session.mu.
 func (session *SafeSession) currentSessionsLocked() []*vtgatepb.Session_ShardSession {
-	// Select the appropriate session list based on the commit order.
 	switch session.commitOrder {
 	case vtgatepb.CommitOrder_PRE:
 		return session.PreSessions
@@ -620,8 +629,9 @@ func (session *SafeSession) currentSessionsLocked() []*vtgatepb.Session_ShardSes
 	}
 }
 
+// findShardSession returns the first session matching the given keyspace,
+// shard, and tablet type, or nil if none exists.
 func findShardSession(sessions []*vtgatepb.Session_ShardSession, keyspace, shard string, tabletType topodatapb.TabletType) *vtgatepb.Session_ShardSession {
-	// Find and return the matching shard session.
 	for _, shardSession := range sessions {
 		if shardSession.Target.Keyspace == keyspace &&
 			shardSession.Target.Shard == shard &&
