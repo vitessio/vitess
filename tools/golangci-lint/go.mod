@@ -1,6 +1,6 @@
 module vitess.io/vitess/tools/golangci-lint
 
-go 1.25.10
+go 1.26.11
 
 tool github.com/golangci/golangci-lint/v2/cmd/golangci-lint
 
