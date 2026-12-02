@@ -24,6 +24,7 @@
         - [Qualified stars are no longer coalesced by `JOIN ... USING`](#vtgate-qualified-star-join-using)
         - [Log messages are becoming constant, with values in attributes](#log-constant-messages)
         - [Backup, restore, healthcheck, reparent, and VTOrc log lines use constant messages](#constant-log-messages)
+        - [gRPC mTLS authorization checks only the verified client certificate and refuses empty entries](#grpc-mtls-verified-leaf)
     - **[Deprecations](#deprecations)**
         - [CLI Flags](#deprecated-cli-flags)
         - [Legacy streaming-path plan types in query rules](#deprecated-selectstream-rule-plan)
@@ -32,6 +33,7 @@
     - **[VReplication](#minor-changes-vreplication)**
         - [Default data protection for `_reverse` workflow cancel/complete](#vreplication-reverse-workflow-data-protection)
         - [`vdiff show --no-samples` strips the per-table row-sample report](#vreplication-vdiff-no-samples)
+        - [`vdiff update` changes tablet picker options on an existing VDiff](#vreplication-vdiff-update)
         - [Preserve Materialize target data on cancel by default](#vreplication-materialize-cancel-data-protection)
         - [Online DDL migrations are no longer failed by recoverable vreplication errors](#onlineddl-vrepl-auto-resume)
         - [VStream: `before_data_columns` bitmap for partial before images](#vstream-before-data-columns)
@@ -73,6 +75,8 @@
         - [Table ACL: statements whose tables cannot be determined are denied under strict table ACL](#vttablet-table-acl-undetermined-table-set)
         - [Table ACL: reads embedded in non-SELECT statements are now checked](#vttablet-table-acl-embedded-reads)
         - [Tablets outside `--throttle-tablet-types` keep their on-demand heartbeats running](#vttablet-throttler-unprobed-heartbeats)
+        - [New `DDLCommitWait` type in the `Waits` timings](#vttablet-ddl-commit-wait-timings)
+        - [Replication initialization is serialized with reparents](#vttablet-replication-init-shard-lock)
     - **[VTCtld](#minor-changes-vtctld)**
         - [MySQL version-aware reparent candidate election](#vtctld-version-aware-reparent)
     - **[Backup/Restore](#minor-changes-backup)**
@@ -360,6 +364,16 @@ For code built on Vitess's Go packages, the `logutil.Logger` interface has new `
 
 See [#21986](https://github.com/vitessio/vitess/pull/21986) for details.
 
+#### <a id="grpc-mtls-verified-leaf"/>gRPC mTLS authorization checks only the verified client certificate and refuses empty entries</a>
+
+With `--grpc-auth-mode=mtls`, `--grpc-auth-mtls-allowed-substrings` is now matched only against the subject of the client's verified leaf certificate, rather than against every certificate the client presents. In that mode, the flag also can no longer have an empty entry, which matched every subject: an unset or empty value (the flag is empty by default), or a leading, trailing or repeated colon, such as the trailing colon in `CN=vtctld:`.
+
+**Impact**: a process started with `--grpc-auth-mode=mtls` fails to start if `--grpc-auth-mtls-allowed-substrings` has an empty entry. An entry that matches only a non-leaf certificate that the client presents, such as an intermediate CA's subject, no longer admits that client, so RPCs between components, such as VTGate, VTOrc or vtctld calling an upgraded VTTablet, can start failing with `client certificate not authorized` (gRPC code `Unauthenticated`). The error is returned to the client, and the server doesn't log it.
+
+**Migration**: before upgrading, set `--grpc-auth-mtls-allowed-substrings` to a list of non-empty entries, and check that each client's certificate subject contains at least one of them. Entries are matched, as before, against the subject as Go formats it, such as `CN=vtctld,OU=Vitess,O=Example,C=US`. A client certificate with an empty subject, such as one that names the client only in its SANs, matches no entry: reissue it with a subject, or use the alternative below.
+
+If a server only needs its clients to hold a certificate issued by the `--grpc-ca` CA, `--grpc-ca` without `--grpc-auth-mode=mtls` already requires one on TLS connections; unlike mtls mode, though, it serves the plain-text connections that `--grpc-enable-optional-tls` accepts, without authenticating them. vttestserver can't use this alternative: it passes `--grpc-cert`, `--grpc-key` and `--grpc-ca` to vtcombo only in mtls mode, so to require client certificates it needs mtls mode, with `--grpc-auth-mtls-allowed-substrings` set.
+
 ### <a id="deprecations"/>Deprecations</a>
 
 #### <a id="deprecated-cli-flags"/>CLI Flags</a>
@@ -428,6 +442,14 @@ See [#19906](https://github.com/vitessio/vitess/pull/19906) for details.
 `vdiff create --wait` also uses `no_samples` for its internal progress polls. Text output is unchanged; with `--format json`, the per-interval progress output no longer includes the row samples (they remain available via `vdiff show --verbose` once the diff completes).
 
 See [#20870](https://github.com/vitessio/vitess/pull/20870) for details.
+
+#### <a id="vreplication-vdiff-update"/>`vdiff update` changes tablet picker options on an existing VDiff</a>
+
+`vtctldclient vdiff ... update <uuid>` merges tablet types (`PRIMARY`, `REPLICA`, `RDONLY`) and cells into the stored `_vt.vdiff.options` tablet picker options on each target shard primary, without changing lastpk/progress or core/report options. Only stopped or completed VDiffs can be updated: if the VDiff is pending, started, or in the error state on an affected shard, or a live controller exists there, the update is rejected. Stop it with `VDiff stop`, update, then `VDiff resume` so the new options take effect. Resume and retry continue from the stored progress, so the new tablet types and cells only apply to rows that have not been compared yet; rows already compared are not re-checked. To re-compare everything, create a new VDiff. Tablet types other than `PRIMARY`, `REPLICA`, and `RDONLY`, and cells that are not a cell or cell alias in the topology, are rejected before anything is stored. If a shard rejects the update, other shards may already have been updated; rerunning the update after stopping the remaining shards is safe. `--clear-source-cells` resets source cells to all cells in the source cluster (for Mount/Migrate workflows, the external cluster), and `--clear-target-cells` resets target cells to all cells in the local cluster. They are mutually exclusive with `--source-cells` / `--target-cells`. Optional `--target-shards` limits the fan-out. The RPC is `VDiffUpdate` on vtctld; there is no legacy vtctl command.
+
+The target tablets must run v25 or later. During an upgrade, a shard whose primary tablet still runs an older version rejects the update with a `FAILED_PRECONDITION` error, while shards with upgraded primaries may already have been updated. Rerun the update once all target primaries are upgraded.
+
+See [#21853](https://github.com/vitessio/vitess/issues/21853) for details.
 
 #### <a id="vreplication-materialize-cancel-data-protection"/>Preserve Materialize target data on cancel by default</a>
 
@@ -916,6 +938,18 @@ Each tablet decides from its own `--throttle-tablet-types` whether the primary p
 
 See [#20248](https://github.com/vitessio/vitess/issues/20248) for details.
 
+#### <a id="vttablet-ddl-commit-wait-timings"/>New `DDLCommitWait` type in the `Waits` timings</a>
+
+The `Waits` timings have a new `DDLCommitWait` type. Before a VStream reloads the schema at a schema-changing DDL that it has read from the binlog, VTTablet waits up to `--schema-change-reload-timeout` for MySQL to commit the DDL, if the DDL has a MySQL GTID. `DDLCommitWait` times that wait, so a DDL that is slow to commit, such as one held for a semi-sync acknowledgement, shows in `Waits`. VStreams that reach a DDL while it is being waited for share one wait, which is timed once.
+
+See [#21887](https://github.com/vitessio/vitess/pull/21887) for details.
+
+
+#### <a id="vttablet-replication-init-shard-lock"/>Replication initialization is serialized with reparents</a>
+
+A replica now initializes replication at startup, and after a restore, under the shard lock, so a tablet that restarts or finishes a restore while an `EmergencyReparentShard` holds the shard lock no longer reconnects to the old primary. If another operation holds the lock for longer than the new `--init-replication-lock-wait` flag (default `1s`), the replica leaves replication unchanged and stays `NOT_SERVING` until VTOrc, a reparent or an operator starts replication; VTOrc has been required since v16. Replicas that restart together contend for the lock as well. The new `ReplicationInitDeferred` gauge is `1` while a replica waits this way. A longer wait lets replicas that restart together take turns, but a reparent that holds the lock can wait as long for the tablet's RPCs, so keep it well below the reparent's `--wait-replicas-timeout`. A tablet that waits out a reparent also initializes right after the reparent releases the lock, while the shard record can still name the old primary until the new primary publishes itself ([#21670](https://github.com/vitessio/vitess/issues/21670)): it then fails to start if the old primary doesn't answer, or can replicate from it if it does.
+
+See [#21802](https://github.com/vitessio/vitess/pull/21802) for details.
 
 ### <a id="minor-changes-vtctld"/>VTCtld</a>
 
@@ -972,7 +1006,11 @@ The builtin backup engine now supports splitting large files into chunks for par
 Two new flags control chunking behavior:
 
 - `--builtinbackup-file-chunk-threshold` (default `0`, chunking disabled): files larger than this size in bytes are split into chunks during backup.
-- `--builtinbackup-file-chunk-size` (default `1073741824` / 1 GiB): the target size in bytes for each chunk.
+- `--builtinbackup-file-chunk-size` (default `1073741824` / 1 GiB): the target size in bytes for each chunk. It must be a multiple of 1 MiB (`1048576`), so that chunks can be restored with `O_DIRECT`.
+
+A third flag controls how chunks are written to disk during restores:
+
+- `--builtinbackup-restore-write-mode` (default `buffered`): `buffered` writes chunks through the page cache. `direct` writes them with `O_DIRECT`, bypassing the page cache, and preallocates chunked files so that chunks of the same file are written in parallel. Direct mode requires Linux, a filesystem that supports `O_DIRECT` and `fallocate`, and a backup taken with a `--builtinbackup-file-chunk-size` that is a multiple of 1 MiB (`1048576`). If any of these is missing, the restore fails before the existing data is removed, and the backup can be restored with `buffered` instead. Direct mode only applies to files that were chunked when the backup was taken, i.e. backups taken with `--builtinbackup-file-chunk-threshold` greater than `0`, and only to their files above that threshold. All other files are still written buffered, and so are incremental backups, whose binlogs are written to a temporary directory and only read once.
 
 **Compatibility note:** Backups created with chunking enabled are **not restorable by older Vitess versions** that do not understand the `Chunks` field in the backup MANIFEST. Non-chunked backups (the default) remain fully compatible with older versions.
 

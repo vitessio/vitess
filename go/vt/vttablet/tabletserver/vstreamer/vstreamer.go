@@ -72,6 +72,12 @@ var HeartbeatTime = 900 * time.Millisecond
 // us a natural backoff period.
 var fullyThrottledTimeout = 10 * time.Minute
 
+// FullyThrottledErrorPrefix starts the error a vstreamer returns when it has
+// been fully throttled for longer than fullyThrottledTimeout. VReplication
+// matches it in the error text, the only part of the error that reaches it
+// from a remote source tablet.
+const FullyThrottledErrorPrefix = "vstreamer has been fully throttled for more than"
+
 // vstreamer is for serving a single vreplication stream on the source side.
 type vstreamer struct {
 	ctx    context.Context
@@ -99,6 +105,11 @@ type vstreamer struct {
 	// eventGTID is the formatted GTID of the current transaction, or empty
 	// outside one. It is set by setEventGTID and stamped on each VEvent.
 	eventGTID string
+	// gtid is the GTID of the last GTID event. For a DDL, it is the DDL's own GTID, which
+	// parseEvent passes to ReloadAtDDL. It is nil before the first GTID event, and from
+	// each binlog file boundary (a rotate, stop, format description or previous-GTIDs event)
+	// until the next GTID event. setEventGTID sets and clears it together with eventGTID.
+	gtid replication.GTID
 
 	phase   string
 	vse     *Engine
@@ -187,8 +198,10 @@ func (vs *vstreamer) SetVSchema(vschema *localVSchema) {
 	}
 }
 
-// setEventGTID formats gtid into eventGTID, or clears it if gtid is nil.
+// setEventGTID records gtid and formats it into eventGTID, or clears both if
+// gtid is nil.
 func (vs *vstreamer) setEventGTID(gtid replication.GTID) {
+	vs.gtid = gtid
 	vs.eventGTID = ""
 	if gtid != nil {
 		vs.eventGTID = gtid.String()
@@ -424,7 +437,7 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 				curtime := time.Now().Unix()
 				if !throttledTime.CompareAndSwap(0, curtime) {
 					if curtime-throttledTime.Load() > int64(fullyThrottledTimeout.Seconds()) {
-						throttlerErrs <- vterrors.Errorf(vtrpcpb.Code_INTERNAL, "vstreamer has been fully throttled for more than %v, giving up so that we can retry", fullyThrottledTimeout)
+						throttlerErrs <- vterrors.Errorf(vtrpcpb.Code_INTERNAL, "%s %v, giving up so that we can retry", FullyThrottledErrorPrefix, fullyThrottledTimeout)
 						return
 					}
 				}
@@ -698,7 +711,7 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 				})
 			}
 			if schema.MustReloadSchemaOnDDL(q.SQL, vs.cp.DBName(), vs.vse.env.Environment().Parser()) {
-				if err := vs.se.ReloadAt(vs.ctx, vs.pos); err != nil {
+				if err := vs.se.ReloadAtDDL(vs.ctx, vs.pos, vs.gtid); err != nil {
 					return nil, vterrors.Wrap(err, "failed to reload schema after DDL encountered in stream")
 				}
 				if err := vs.rebuildPlans(); err != nil {

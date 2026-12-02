@@ -1113,6 +1113,21 @@ func TestVDiffFindPKs(t *testing.T) {
 	}
 }
 
+// TestVDiffGenRowDiffDebugQuery confirms that the table name is copied into
+// a mismatched row's debug query as is, and is not used as a format, as it
+// can contain '%'.
+func TestVDiffGenRowDiffDebugQuery(t *testing.T) {
+	td := &tableDiffer{
+		selectPks: []int{0},
+		env:       vtenv.NewTestEnv(),
+	}
+	row := []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewInt64(2)}
+
+	got, err := td.genRowDiff("select c1, c2 from `t%v`", row, true, false)
+	require.NoError(t, err)
+	require.Equal(t, "select c1, c2 from `t%v` where c1=1;", got.Query)
+}
+
 func TestVDiffPlanInclude(t *testing.T) {
 	schm := &tabletmanagerdatapb.SchemaDefinition{
 		TableDefinitions: []*tabletmanagerdatapb.TableDefinition{{
