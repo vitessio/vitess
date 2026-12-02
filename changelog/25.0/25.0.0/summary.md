@@ -348,12 +348,12 @@ When `--topo-zk-auth-file` is set, the `zk2` topology implementation now creates
 
 The auth file is also validated more strictly. A missing, unreadable, or malformed auth file, or a failed `AddAuth`, now fails the connection instead of continuing without authentication. A `digest` auth file must contain `digest:<user>:<password>` with both the user and the password set. A trailing CR is dropped like a trailing LF, so a file with CRLF line endings gives the same identity as `addauth digest <user>:<password>` in `zkCli.sh`.
 
-So that every component can authenticate, `vtctldclient` (for `--server internal`) and `topo2topo` now accept the `--topo-zk-*` flags. `vttestserver` passes `--topo-zk-auth-file` and the `--topo-zk-tls-*` flags on to vtcombo when it uses an external topology.
+So that every component can authenticate, `vtctldclient` (for `--server internal`), `topo2topo`, and the `zk` tool now accept the `--topo-zk-*` flags. The znodes that `zk touch`, `zk cp`, and `zk unzip` create get the same ACL as those the components create. `vttestserver` passes `--topo-zk-auth-file` and the `--topo-zk-tls-*` flags on to vtcombo when it uses an external topology.
 
 **Migration**: this only affects deployments that set `--topo-zk-auth-file`.
 
 - Before upgrading, check that no component logs `failed to read topo-zk-auth-file`, `failed to parse topo-zk-auth-file contents`, or `failed to add auth from topo-zk-auth-file`. Also check that a `digest` auth file holds both a user and a password and doesn't end in CRLF.
-- Give every Vitess component that shares a topology the same auth file, including `vtctldclient --server internal` and `topo2topo`. Other ZooKeeper clients must authenticate as that identity, for example with `addauth digest <user>:<password>` in `zkCli.sh`.
+- Give every Vitess component that shares a topology the same auth file, including `vtctldclient --server internal` and `topo2topo`. Other ZooKeeper clients must authenticate as that identity, for example with `addauth digest <user>:<password>` in `zkCli.sh`, or with `--topo-zk-auth-file` for the `zk` tool.
 - When setting the auth file for the first time, set it on all components before upgrading any of them. Otherwise restart all components with it in one rollout, and avoid reparents, resharding, other workflows, and adding tablets until all of them have restarted.
 - Znodes created before the upgrade keep their existing ACLs. Once every component runs v25, run `addauth digest <user>:<password>` in `zkCli.sh` in each ZooKeeper ensemble. Then run `setAcl -R <parent> auth::cdrwa` on the common parent of the global and cell roots, for example `/vitess`. If the roots are directly under `/`, run `setAcl -R` on each root instead.
 
