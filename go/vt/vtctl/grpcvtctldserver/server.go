@@ -1696,6 +1696,29 @@ func (s *VtctldServer) GetCellsAliases(ctx context.Context, req *vtctldatapb.Get
 	return &vtctldatapb.GetCellsAliasesResponse{Aliases: aliases}, nil
 }
 
+// GetBufferPoolPageLoadStatus is part of the vtctlservicepb.VtctldServer interface.
+func (s *VtctldServer) GetBufferPoolPageLoadStatus(ctx context.Context, req *vtctldatapb.GetBufferPoolPageLoadStatusRequest) (resp *vtctldatapb.GetBufferPoolPageLoadStatusResponse, err error) {
+	span, ctx := trace.NewSpan(ctx, "VtctldServer.GetBufferPoolPageLoadStatus")
+	defer span.Finish()
+
+	defer panicHandler(&err)
+
+	span.Annotate("tablet_alias", topoproto.TabletAliasString(req.TabletAlias))
+
+	ti, err := s.ts.GetTablet(ctx, req.TabletAlias)
+	if err != nil {
+		return nil, err
+	}
+
+	res, err := s.tmc.GetBufferPoolPageLoadStatus(ctx, ti.Tablet,
+		&tabletmanagerdatapb.GetBufferPoolPageLoadStatusRequest{})
+	if err != nil {
+		return nil, err
+	}
+
+	return &vtctldatapb.GetBufferPoolPageLoadStatusResponse{Status: res}, nil
+}
+
 // GetFullStatus is part of the vtctlservicepb.VtctldServer interface.
 func (s *VtctldServer) GetFullStatus(ctx context.Context, req *vtctldatapb.GetFullStatusRequest) (resp *vtctldatapb.GetFullStatusResponse, err error) {
 	span, ctx := trace.NewSpan(ctx, "VtctldServer.GetFullStatus")
@@ -3176,6 +3199,32 @@ func (s *VtctldServer) LaunchSchemaMigration(ctx context.Context, req *vtctldata
 	return resp, nil
 }
 
+// LoadBufferPoolPagesFromPrimary is part of the vtctlservicepb.VtctldServer interface.
+func (s *VtctldServer) LoadBufferPoolPagesFromPrimary(ctx context.Context, req *vtctldatapb.LoadBufferPoolPagesFromPrimaryRequest) (resp *vtctldatapb.LoadBufferPoolPagesFromPrimaryResponse, err error) {
+	span, ctx := trace.NewSpan(ctx, "VtctldServer.LoadBufferPoolPagesFromPrimary")
+	defer span.Finish()
+
+	defer panicHandler(&err)
+
+	span.Annotate("tablet_alias", topoproto.TabletAliasString(req.TabletAlias))
+
+	ti, err := s.ts.GetTablet(ctx, req.TabletAlias)
+	if err != nil {
+		return nil, err
+	}
+
+	_, err = s.tmc.LoadBufferPoolPagesFromPrimary(ctx, ti.Tablet,
+		&tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryRequest{
+			MysqlShutdownTimeout: req.MysqlShutdownTimeout,
+			LoadTimeout:          req.LoadTimeout,
+		})
+	if err != nil {
+		return nil, err
+	}
+
+	return &vtctldatapb.LoadBufferPoolPagesFromPrimaryResponse{}, nil
+}
+
 // LookupVindexComplete is part of the vtctlservicepb.VtctldServer interface.
 func (s *VtctldServer) LookupVindexComplete(ctx context.Context, req *vtctldatapb.LookupVindexCompleteRequest) (resp *vtctldatapb.LookupVindexCompleteResponse, err error) {
 	span, ctx := trace.NewSpan(ctx, "VtctldServer.LookupVindexComplete")
@@ -3862,6 +3911,32 @@ func (s *VtctldServer) ReshardCreate(ctx context.Context, req *vtctldatapb.Resha
 
 	resp, err = s.ws.ReshardCreate(ctx, req)
 	return resp, err
+}
+
+// RestartWithBufferPoolPrewarm is part of the vtctlservicepb.VtctldServer interface.
+func (s *VtctldServer) RestartWithBufferPoolPrewarm(ctx context.Context, req *vtctldatapb.RestartWithBufferPoolPrewarmRequest) (resp *vtctldatapb.RestartWithBufferPoolPrewarmResponse, err error) {
+	span, ctx := trace.NewSpan(ctx, "VtctldServer.RestartWithBufferPoolPrewarm")
+	defer span.Finish()
+
+	defer panicHandler(&err)
+
+	span.Annotate("tablet_alias", topoproto.TabletAliasString(req.TabletAlias))
+
+	ti, err := s.ts.GetTablet(ctx, req.TabletAlias)
+	if err != nil {
+		return nil, err
+	}
+
+	_, err = s.tmc.RestartWithBufferPoolPrewarm(ctx, ti.Tablet,
+		&tabletmanagerdatapb.RestartWithBufferPoolPrewarmRequest{
+			MysqlShutdownTimeout: req.MysqlShutdownTimeout,
+			LoadTimeout:          req.LoadTimeout,
+		})
+	if err != nil {
+		return nil, err
+	}
+
+	return &vtctldatapb.RestartWithBufferPoolPrewarmResponse{}, nil
 }
 
 func (s *VtctldServer) RestoreFromBackup(req *vtctldatapb.RestoreFromBackupRequest, stream vtctlservicepb.Vtctld_RestoreFromBackupServer) (err error) {

@@ -310,12 +310,18 @@ type TabletManagerClient struct {
 	ReadReparentJournalInfoResults map[string]int32
 	// keyed by tablet alias
 	LoadBufferPoolPagesFromPrimaryResults map[string]error
+	// keyed by tablet alias; the last LoadBufferPoolPagesFromPrimary request
+	LoadBufferPoolPagesFromPrimaryRequests map[string]*tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryRequest
 	// keyed by tablet alias
 	RestartWithBufferPoolPrewarmResults map[string]error
+	// keyed by tablet alias; the last RestartWithBufferPoolPrewarm request
+	RestartWithBufferPoolPrewarmRequests map[string]*tabletmanagerdatapb.RestartWithBufferPoolPrewarmRequest
 	// keyed by tablet alias; the messages that SendBufferPoolPages streams
 	SendBufferPoolPagesResults map[string][]*tabletmanagerdatapb.SendBufferPoolPagesResponse
 	// keyed by tablet alias
 	GetBufferPoolPageLoadStatusResults map[string]*tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse
+	// keyed by tablet alias; the last GetBufferPoolPageLoadStatus request
+	GetBufferPoolPageLoadStatusRequests map[string]*tabletmanagerdatapb.GetBufferPoolPageLoadStatusRequest
 	// keyed by tablet alias; takes precedence over ReadReparentJournalInfoResults
 	ReadReparentJournalInfoErrors map[string]error
 	// keyed by tablet alias. once a WaitForPosition call for the tablet has
@@ -1048,6 +1054,10 @@ func (fake *TabletManagerClient) ReadReparentJournalInfo(ctx context.Context, ta
 // LoadBufferPoolPagesFromPrimary is part of the tmclient.TabletManagerClient interface.
 func (fake *TabletManagerClient) LoadBufferPoolPagesFromPrimary(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryRequest) (*tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryResponse, error) {
 	key := topoproto.TabletAliasString(tablet.Alias)
+	if fake.LoadBufferPoolPagesFromPrimaryRequests == nil {
+		fake.LoadBufferPoolPagesFromPrimaryRequests = map[string]*tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryRequest{}
+	}
+	fake.LoadBufferPoolPagesFromPrimaryRequests[key] = req
 	err, ok := fake.LoadBufferPoolPagesFromPrimaryResults[key]
 	if !ok {
 		return nil, fmt.Errorf("no LoadBufferPoolPagesFromPrimary fake result set for %s", key)
@@ -1061,6 +1071,10 @@ func (fake *TabletManagerClient) LoadBufferPoolPagesFromPrimary(ctx context.Cont
 // RestartWithBufferPoolPrewarm is part of the tmclient.TabletManagerClient interface.
 func (fake *TabletManagerClient) RestartWithBufferPoolPrewarm(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.RestartWithBufferPoolPrewarmRequest) (*tabletmanagerdatapb.RestartWithBufferPoolPrewarmResponse, error) {
 	key := topoproto.TabletAliasString(tablet.Alias)
+	if fake.RestartWithBufferPoolPrewarmRequests == nil {
+		fake.RestartWithBufferPoolPrewarmRequests = map[string]*tabletmanagerdatapb.RestartWithBufferPoolPrewarmRequest{}
+	}
+	fake.RestartWithBufferPoolPrewarmRequests[key] = req
 	err, ok := fake.RestartWithBufferPoolPrewarmResults[key]
 	if !ok {
 		return nil, fmt.Errorf("no RestartWithBufferPoolPrewarm fake result set for %s", key)
@@ -1098,6 +1112,10 @@ func (fake *TabletManagerClient) SendBufferPoolPages(ctx context.Context, tablet
 // GetBufferPoolPageLoadStatus is part of the tmclient.TabletManagerClient interface.
 func (fake *TabletManagerClient) GetBufferPoolPageLoadStatus(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.GetBufferPoolPageLoadStatusRequest) (*tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse, error) {
 	key := topoproto.TabletAliasString(tablet.Alias)
+	if fake.GetBufferPoolPageLoadStatusRequests == nil {
+		fake.GetBufferPoolPageLoadStatusRequests = map[string]*tabletmanagerdatapb.GetBufferPoolPageLoadStatusRequest{}
+	}
+	fake.GetBufferPoolPageLoadStatusRequests[key] = req
 	status, ok := fake.GetBufferPoolPageLoadStatusResults[key]
 	if !ok {
 		return nil, fmt.Errorf("no GetBufferPoolPageLoadStatus fake result set for %s", key)

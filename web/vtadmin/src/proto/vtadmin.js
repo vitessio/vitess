@@ -202997,6 +202997,558 @@ export const vtctldata = $root.vtctldata = (() => {
         return GetCellsAliasesResponse;
     })();
 
+    vtctldata.GetBufferPoolPageLoadStatusRequest = (function() {
+
+        /**
+         * Properties of a GetBufferPoolPageLoadStatusRequest.
+         * @typedef {Object} vtctldata.GetBufferPoolPageLoadStatusRequest.$Properties
+         * @property {topodata.TabletAlias.$Properties|null} [tablet_alias] GetBufferPoolPageLoadStatusRequest tablet_alias
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a GetBufferPoolPageLoadStatusRequest.
+         * @memberof vtctldata
+         * @interface IGetBufferPoolPageLoadStatusRequest
+         * @augments vtctldata.GetBufferPoolPageLoadStatusRequest.$Properties
+         * @deprecated Use vtctldata.GetBufferPoolPageLoadStatusRequest.$Properties instead.
+         */
+
+        /**
+         * Shape of a GetBufferPoolPageLoadStatusRequest.
+         * @typedef {vtctldata.GetBufferPoolPageLoadStatusRequest.$Properties} vtctldata.GetBufferPoolPageLoadStatusRequest.$Shape
+         */
+
+        /**
+         * Constructs a new GetBufferPoolPageLoadStatusRequest.
+         * @memberof vtctldata
+         * @classdesc Represents a GetBufferPoolPageLoadStatusRequest.
+         * @constructor
+         * @param {vtctldata.GetBufferPoolPageLoadStatusRequest.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const GetBufferPoolPageLoadStatusRequest = function (properties) {
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * GetBufferPoolPageLoadStatusRequest tablet_alias.
+         * @member {topodata.TabletAlias.$Properties|null|undefined} tablet_alias
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusRequest
+         * @instance
+         */
+        GetBufferPoolPageLoadStatusRequest.prototype.tablet_alias = null;
+
+        /**
+         * Creates a new GetBufferPoolPageLoadStatusRequest instance using the specified properties.
+         * @function create
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusRequest
+         * @static
+         * @param {vtctldata.GetBufferPoolPageLoadStatusRequest.$Properties=} [properties] Properties to set
+         * @returns {vtctldata.GetBufferPoolPageLoadStatusRequest} GetBufferPoolPageLoadStatusRequest instance
+         * @type {{
+         *   (properties: vtctldata.GetBufferPoolPageLoadStatusRequest.$Shape): vtctldata.GetBufferPoolPageLoadStatusRequest & vtctldata.GetBufferPoolPageLoadStatusRequest.$Shape;
+         *   (properties?: vtctldata.GetBufferPoolPageLoadStatusRequest.$Properties): vtctldata.GetBufferPoolPageLoadStatusRequest;
+         * }}
+         */
+        GetBufferPoolPageLoadStatusRequest.create = function(properties) {
+            return new GetBufferPoolPageLoadStatusRequest(properties);
+        };
+
+        /**
+         * Encodes the specified GetBufferPoolPageLoadStatusRequest message. Does not implicitly {@link vtctldata.GetBufferPoolPageLoadStatusRequest.verify|verify} messages.
+         * @function encode
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusRequest
+         * @static
+         * @param {vtctldata.GetBufferPoolPageLoadStatusRequest.$Properties} message GetBufferPoolPageLoadStatusRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        GetBufferPoolPageLoadStatusRequest.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.tablet_alias != null && $Object.hasOwnProperty.call(message, "tablet_alias"))
+                $root.topodata.TabletAlias.encode(message.tablet_alias, writer.uint32(/* id 1, wireType 2 =*/10).fork(), _depth + 1).ldelim();
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified GetBufferPoolPageLoadStatusRequest message, length delimited. Does not implicitly {@link vtctldata.GetBufferPoolPageLoadStatusRequest.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusRequest
+         * @static
+         * @param {vtctldata.GetBufferPoolPageLoadStatusRequest.$Properties} message GetBufferPoolPageLoadStatusRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        GetBufferPoolPageLoadStatusRequest.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a GetBufferPoolPageLoadStatusRequest message from the specified reader or buffer.
+         * @function decode
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {vtctldata.GetBufferPoolPageLoadStatusRequest & vtctldata.GetBufferPoolPageLoadStatusRequest.$Shape} GetBufferPoolPageLoadStatusRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        GetBufferPoolPageLoadStatusRequest.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message, value;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.vtctldata.GetBufferPoolPageLoadStatusRequest();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                let wireType = tag & 7;
+                switch (tag >>>= 3) {
+                case 1: {
+                        if (wireType !== 2)
+                            break;
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
+                        continue;
+                    }
+                }
+                reader.skipType(wireType, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a GetBufferPoolPageLoadStatusRequest message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {vtctldata.GetBufferPoolPageLoadStatusRequest & vtctldata.GetBufferPoolPageLoadStatusRequest.$Shape} GetBufferPoolPageLoadStatusRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        GetBufferPoolPageLoadStatusRequest.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a GetBufferPoolPageLoadStatusRequest message.
+         * @function verify
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusRequest
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        GetBufferPoolPageLoadStatusRequest.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            if (message.tablet_alias != null && $Object.hasOwnProperty.call(message, "tablet_alias")) {
+                let error = $root.topodata.TabletAlias.verify(message.tablet_alias, _depth + 1);
+                if (error)
+                    return "tablet_alias." + error;
+            }
+            return null;
+        };
+
+        /**
+         * Creates a GetBufferPoolPageLoadStatusRequest message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusRequest
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {vtctldata.GetBufferPoolPageLoadStatusRequest} GetBufferPoolPageLoadStatusRequest
+         */
+        GetBufferPoolPageLoadStatusRequest.fromObject = function (object, _depth) {
+            if (object instanceof $root.vtctldata.GetBufferPoolPageLoadStatusRequest)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".vtctldata.GetBufferPoolPageLoadStatusRequest: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let message = new $root.vtctldata.GetBufferPoolPageLoadStatusRequest();
+            if (object.tablet_alias != null) {
+                if (!$util.isObject(object.tablet_alias))
+                    throw $TypeError(".vtctldata.GetBufferPoolPageLoadStatusRequest.tablet_alias: object expected");
+                message.tablet_alias = $root.topodata.TabletAlias.fromObject(object.tablet_alias, _depth + 1);
+            }
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a GetBufferPoolPageLoadStatusRequest message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusRequest
+         * @static
+         * @param {vtctldata.GetBufferPoolPageLoadStatusRequest} message GetBufferPoolPageLoadStatusRequest
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        GetBufferPoolPageLoadStatusRequest.toObject = function (message, options, _depth) {
+            if (!options)
+                options = {};
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let object = {};
+            if (options.defaults)
+                object.tablet_alias = null;
+            if (message.tablet_alias != null && $Object.hasOwnProperty.call(message, "tablet_alias"))
+                object.tablet_alias = $root.topodata.TabletAlias.toObject(message.tablet_alias, options, _depth + 1);
+            return object;
+        };
+
+        /**
+         * Converts this GetBufferPoolPageLoadStatusRequest to JSON.
+         * @function toJSON
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusRequest
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        GetBufferPoolPageLoadStatusRequest.prototype.toJSON = function() {
+            return GetBufferPoolPageLoadStatusRequest.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for GetBufferPoolPageLoadStatusRequest
+         * @function getTypeUrl
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusRequest
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        GetBufferPoolPageLoadStatusRequest.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/vtctldata.GetBufferPoolPageLoadStatusRequest";
+        };
+
+        return GetBufferPoolPageLoadStatusRequest;
+    })();
+
+    vtctldata.GetBufferPoolPageLoadStatusResponse = (function() {
+
+        /**
+         * Properties of a GetBufferPoolPageLoadStatusResponse.
+         * @typedef {Object} vtctldata.GetBufferPoolPageLoadStatusResponse.$Properties
+         * @property {tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Properties|null} [status] GetBufferPoolPageLoadStatusResponse status
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a GetBufferPoolPageLoadStatusResponse.
+         * @memberof vtctldata
+         * @interface IGetBufferPoolPageLoadStatusResponse
+         * @augments vtctldata.GetBufferPoolPageLoadStatusResponse.$Properties
+         * @deprecated Use vtctldata.GetBufferPoolPageLoadStatusResponse.$Properties instead.
+         */
+
+        /**
+         * Shape of a GetBufferPoolPageLoadStatusResponse.
+         * @typedef {vtctldata.GetBufferPoolPageLoadStatusResponse.$Properties} vtctldata.GetBufferPoolPageLoadStatusResponse.$Shape
+         */
+
+        /**
+         * Constructs a new GetBufferPoolPageLoadStatusResponse.
+         * @memberof vtctldata
+         * @classdesc Represents a GetBufferPoolPageLoadStatusResponse.
+         * @constructor
+         * @param {vtctldata.GetBufferPoolPageLoadStatusResponse.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const GetBufferPoolPageLoadStatusResponse = function (properties) {
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * GetBufferPoolPageLoadStatusResponse status.
+         * @member {tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Properties|null|undefined} status
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusResponse
+         * @instance
+         */
+        GetBufferPoolPageLoadStatusResponse.prototype.status = null;
+
+        /**
+         * Creates a new GetBufferPoolPageLoadStatusResponse instance using the specified properties.
+         * @function create
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusResponse
+         * @static
+         * @param {vtctldata.GetBufferPoolPageLoadStatusResponse.$Properties=} [properties] Properties to set
+         * @returns {vtctldata.GetBufferPoolPageLoadStatusResponse} GetBufferPoolPageLoadStatusResponse instance
+         * @type {{
+         *   (properties: vtctldata.GetBufferPoolPageLoadStatusResponse.$Shape): vtctldata.GetBufferPoolPageLoadStatusResponse & vtctldata.GetBufferPoolPageLoadStatusResponse.$Shape;
+         *   (properties?: vtctldata.GetBufferPoolPageLoadStatusResponse.$Properties): vtctldata.GetBufferPoolPageLoadStatusResponse;
+         * }}
+         */
+        GetBufferPoolPageLoadStatusResponse.create = function(properties) {
+            return new GetBufferPoolPageLoadStatusResponse(properties);
+        };
+
+        /**
+         * Encodes the specified GetBufferPoolPageLoadStatusResponse message. Does not implicitly {@link vtctldata.GetBufferPoolPageLoadStatusResponse.verify|verify} messages.
+         * @function encode
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusResponse
+         * @static
+         * @param {vtctldata.GetBufferPoolPageLoadStatusResponse.$Properties} message GetBufferPoolPageLoadStatusResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        GetBufferPoolPageLoadStatusResponse.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.status != null && $Object.hasOwnProperty.call(message, "status"))
+                $root.tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.encode(message.status, writer.uint32(/* id 1, wireType 2 =*/10).fork(), _depth + 1).ldelim();
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified GetBufferPoolPageLoadStatusResponse message, length delimited. Does not implicitly {@link vtctldata.GetBufferPoolPageLoadStatusResponse.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusResponse
+         * @static
+         * @param {vtctldata.GetBufferPoolPageLoadStatusResponse.$Properties} message GetBufferPoolPageLoadStatusResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        GetBufferPoolPageLoadStatusResponse.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a GetBufferPoolPageLoadStatusResponse message from the specified reader or buffer.
+         * @function decode
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {vtctldata.GetBufferPoolPageLoadStatusResponse & vtctldata.GetBufferPoolPageLoadStatusResponse.$Shape} GetBufferPoolPageLoadStatusResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        GetBufferPoolPageLoadStatusResponse.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message, value;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.vtctldata.GetBufferPoolPageLoadStatusResponse();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                let wireType = tag & 7;
+                switch (tag >>>= 3) {
+                case 1: {
+                        if (wireType !== 2)
+                            break;
+                        message.status = $root.tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.decode(reader, reader.size(), $undefined, _depth + 1, message.status);
+                        continue;
+                    }
+                }
+                reader.skipType(wireType, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a GetBufferPoolPageLoadStatusResponse message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {vtctldata.GetBufferPoolPageLoadStatusResponse & vtctldata.GetBufferPoolPageLoadStatusResponse.$Shape} GetBufferPoolPageLoadStatusResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        GetBufferPoolPageLoadStatusResponse.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a GetBufferPoolPageLoadStatusResponse message.
+         * @function verify
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusResponse
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        GetBufferPoolPageLoadStatusResponse.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            if (message.status != null && $Object.hasOwnProperty.call(message, "status")) {
+                let error = $root.tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.verify(message.status, _depth + 1);
+                if (error)
+                    return "status." + error;
+            }
+            return null;
+        };
+
+        /**
+         * Creates a GetBufferPoolPageLoadStatusResponse message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusResponse
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {vtctldata.GetBufferPoolPageLoadStatusResponse} GetBufferPoolPageLoadStatusResponse
+         */
+        GetBufferPoolPageLoadStatusResponse.fromObject = function (object, _depth) {
+            if (object instanceof $root.vtctldata.GetBufferPoolPageLoadStatusResponse)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".vtctldata.GetBufferPoolPageLoadStatusResponse: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let message = new $root.vtctldata.GetBufferPoolPageLoadStatusResponse();
+            if (object.status != null) {
+                if (!$util.isObject(object.status))
+                    throw $TypeError(".vtctldata.GetBufferPoolPageLoadStatusResponse.status: object expected");
+                message.status = $root.tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.fromObject(object.status, _depth + 1);
+            }
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a GetBufferPoolPageLoadStatusResponse message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusResponse
+         * @static
+         * @param {vtctldata.GetBufferPoolPageLoadStatusResponse} message GetBufferPoolPageLoadStatusResponse
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        GetBufferPoolPageLoadStatusResponse.toObject = function (message, options, _depth) {
+            if (!options)
+                options = {};
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let object = {};
+            if (options.defaults)
+                object.status = null;
+            if (message.status != null && $Object.hasOwnProperty.call(message, "status"))
+                object.status = $root.tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.toObject(message.status, options, _depth + 1);
+            return object;
+        };
+
+        /**
+         * Converts this GetBufferPoolPageLoadStatusResponse to JSON.
+         * @function toJSON
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusResponse
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        GetBufferPoolPageLoadStatusResponse.prototype.toJSON = function() {
+            return GetBufferPoolPageLoadStatusResponse.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for GetBufferPoolPageLoadStatusResponse
+         * @function getTypeUrl
+         * @memberof vtctldata.GetBufferPoolPageLoadStatusResponse
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        GetBufferPoolPageLoadStatusResponse.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/vtctldata.GetBufferPoolPageLoadStatusResponse";
+        };
+
+        return GetBufferPoolPageLoadStatusResponse;
+    })();
+
     vtctldata.GetFullStatusRequest = (function() {
 
         /**
@@ -221484,6 +222036,1148 @@ export const vtctldata = $root.vtctldata = (() => {
         };
 
         return LaunchSchemaMigrationResponse;
+    })();
+
+    vtctldata.LoadBufferPoolPagesFromPrimaryRequest = (function() {
+
+        /**
+         * Properties of a LoadBufferPoolPagesFromPrimaryRequest.
+         * @typedef {Object} vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Properties
+         * @property {topodata.TabletAlias.$Properties|null} [tablet_alias] LoadBufferPoolPagesFromPrimaryRequest tablet_alias
+         * @property {vttime.Duration.$Properties|null} [mysql_shutdown_timeout] LoadBufferPoolPagesFromPrimaryRequest mysql_shutdown_timeout
+         * @property {vttime.Duration.$Properties|null} [load_timeout] LoadBufferPoolPagesFromPrimaryRequest load_timeout
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a LoadBufferPoolPagesFromPrimaryRequest.
+         * @memberof vtctldata
+         * @interface ILoadBufferPoolPagesFromPrimaryRequest
+         * @augments vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Properties
+         * @deprecated Use vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Properties instead.
+         */
+
+        /**
+         * Shape of a LoadBufferPoolPagesFromPrimaryRequest.
+         * @typedef {vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Properties} vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Shape
+         */
+
+        /**
+         * Constructs a new LoadBufferPoolPagesFromPrimaryRequest.
+         * @memberof vtctldata
+         * @classdesc Represents a LoadBufferPoolPagesFromPrimaryRequest.
+         * @constructor
+         * @param {vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const LoadBufferPoolPagesFromPrimaryRequest = function (properties) {
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * LoadBufferPoolPagesFromPrimaryRequest tablet_alias.
+         * @member {topodata.TabletAlias.$Properties|null|undefined} tablet_alias
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryRequest
+         * @instance
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.prototype.tablet_alias = null;
+
+        /**
+         * LoadBufferPoolPagesFromPrimaryRequest mysql_shutdown_timeout.
+         * @member {vttime.Duration.$Properties|null|undefined} mysql_shutdown_timeout
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryRequest
+         * @instance
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.prototype.mysql_shutdown_timeout = null;
+
+        /**
+         * LoadBufferPoolPagesFromPrimaryRequest load_timeout.
+         * @member {vttime.Duration.$Properties|null|undefined} load_timeout
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryRequest
+         * @instance
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.prototype.load_timeout = null;
+
+        /**
+         * Creates a new LoadBufferPoolPagesFromPrimaryRequest instance using the specified properties.
+         * @function create
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryRequest
+         * @static
+         * @param {vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Properties=} [properties] Properties to set
+         * @returns {vtctldata.LoadBufferPoolPagesFromPrimaryRequest} LoadBufferPoolPagesFromPrimaryRequest instance
+         * @type {{
+         *   (properties: vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Shape): vtctldata.LoadBufferPoolPagesFromPrimaryRequest & vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Shape;
+         *   (properties?: vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Properties): vtctldata.LoadBufferPoolPagesFromPrimaryRequest;
+         * }}
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.create = function(properties) {
+            return new LoadBufferPoolPagesFromPrimaryRequest(properties);
+        };
+
+        /**
+         * Encodes the specified LoadBufferPoolPagesFromPrimaryRequest message. Does not implicitly {@link vtctldata.LoadBufferPoolPagesFromPrimaryRequest.verify|verify} messages.
+         * @function encode
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryRequest
+         * @static
+         * @param {vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Properties} message LoadBufferPoolPagesFromPrimaryRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.tablet_alias != null && $Object.hasOwnProperty.call(message, "tablet_alias"))
+                $root.topodata.TabletAlias.encode(message.tablet_alias, writer.uint32(/* id 1, wireType 2 =*/10).fork(), _depth + 1).ldelim();
+            if (message.mysql_shutdown_timeout != null && $Object.hasOwnProperty.call(message, "mysql_shutdown_timeout"))
+                $root.vttime.Duration.encode(message.mysql_shutdown_timeout, writer.uint32(/* id 2, wireType 2 =*/18).fork(), _depth + 1).ldelim();
+            if (message.load_timeout != null && $Object.hasOwnProperty.call(message, "load_timeout"))
+                $root.vttime.Duration.encode(message.load_timeout, writer.uint32(/* id 3, wireType 2 =*/26).fork(), _depth + 1).ldelim();
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified LoadBufferPoolPagesFromPrimaryRequest message, length delimited. Does not implicitly {@link vtctldata.LoadBufferPoolPagesFromPrimaryRequest.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryRequest
+         * @static
+         * @param {vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Properties} message LoadBufferPoolPagesFromPrimaryRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a LoadBufferPoolPagesFromPrimaryRequest message from the specified reader or buffer.
+         * @function decode
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {vtctldata.LoadBufferPoolPagesFromPrimaryRequest & vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Shape} LoadBufferPoolPagesFromPrimaryRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message, value;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.vtctldata.LoadBufferPoolPagesFromPrimaryRequest();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                let wireType = tag & 7;
+                switch (tag >>>= 3) {
+                case 1: {
+                        if (wireType !== 2)
+                            break;
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
+                        continue;
+                    }
+                case 2: {
+                        if (wireType !== 2)
+                            break;
+                        message.mysql_shutdown_timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.mysql_shutdown_timeout);
+                        continue;
+                    }
+                case 3: {
+                        if (wireType !== 2)
+                            break;
+                        message.load_timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.load_timeout);
+                        continue;
+                    }
+                }
+                reader.skipType(wireType, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a LoadBufferPoolPagesFromPrimaryRequest message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {vtctldata.LoadBufferPoolPagesFromPrimaryRequest & vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Shape} LoadBufferPoolPagesFromPrimaryRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a LoadBufferPoolPagesFromPrimaryRequest message.
+         * @function verify
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryRequest
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            if (message.tablet_alias != null && $Object.hasOwnProperty.call(message, "tablet_alias")) {
+                let error = $root.topodata.TabletAlias.verify(message.tablet_alias, _depth + 1);
+                if (error)
+                    return "tablet_alias." + error;
+            }
+            if (message.mysql_shutdown_timeout != null && $Object.hasOwnProperty.call(message, "mysql_shutdown_timeout")) {
+                let error = $root.vttime.Duration.verify(message.mysql_shutdown_timeout, _depth + 1);
+                if (error)
+                    return "mysql_shutdown_timeout." + error;
+            }
+            if (message.load_timeout != null && $Object.hasOwnProperty.call(message, "load_timeout")) {
+                let error = $root.vttime.Duration.verify(message.load_timeout, _depth + 1);
+                if (error)
+                    return "load_timeout." + error;
+            }
+            return null;
+        };
+
+        /**
+         * Creates a LoadBufferPoolPagesFromPrimaryRequest message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryRequest
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {vtctldata.LoadBufferPoolPagesFromPrimaryRequest} LoadBufferPoolPagesFromPrimaryRequest
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.fromObject = function (object, _depth) {
+            if (object instanceof $root.vtctldata.LoadBufferPoolPagesFromPrimaryRequest)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".vtctldata.LoadBufferPoolPagesFromPrimaryRequest: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let message = new $root.vtctldata.LoadBufferPoolPagesFromPrimaryRequest();
+            if (object.tablet_alias != null) {
+                if (!$util.isObject(object.tablet_alias))
+                    throw $TypeError(".vtctldata.LoadBufferPoolPagesFromPrimaryRequest.tablet_alias: object expected");
+                message.tablet_alias = $root.topodata.TabletAlias.fromObject(object.tablet_alias, _depth + 1);
+            }
+            if (object.mysql_shutdown_timeout != null) {
+                if (!$util.isObject(object.mysql_shutdown_timeout))
+                    throw $TypeError(".vtctldata.LoadBufferPoolPagesFromPrimaryRequest.mysql_shutdown_timeout: object expected");
+                message.mysql_shutdown_timeout = $root.vttime.Duration.fromObject(object.mysql_shutdown_timeout, _depth + 1);
+            }
+            if (object.load_timeout != null) {
+                if (!$util.isObject(object.load_timeout))
+                    throw $TypeError(".vtctldata.LoadBufferPoolPagesFromPrimaryRequest.load_timeout: object expected");
+                message.load_timeout = $root.vttime.Duration.fromObject(object.load_timeout, _depth + 1);
+            }
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a LoadBufferPoolPagesFromPrimaryRequest message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryRequest
+         * @static
+         * @param {vtctldata.LoadBufferPoolPagesFromPrimaryRequest} message LoadBufferPoolPagesFromPrimaryRequest
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.toObject = function (message, options, _depth) {
+            if (!options)
+                options = {};
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let object = {};
+            if (options.defaults) {
+                object.tablet_alias = null;
+                object.mysql_shutdown_timeout = null;
+                object.load_timeout = null;
+            }
+            if (message.tablet_alias != null && $Object.hasOwnProperty.call(message, "tablet_alias"))
+                object.tablet_alias = $root.topodata.TabletAlias.toObject(message.tablet_alias, options, _depth + 1);
+            if (message.mysql_shutdown_timeout != null && $Object.hasOwnProperty.call(message, "mysql_shutdown_timeout"))
+                object.mysql_shutdown_timeout = $root.vttime.Duration.toObject(message.mysql_shutdown_timeout, options, _depth + 1);
+            if (message.load_timeout != null && $Object.hasOwnProperty.call(message, "load_timeout"))
+                object.load_timeout = $root.vttime.Duration.toObject(message.load_timeout, options, _depth + 1);
+            return object;
+        };
+
+        /**
+         * Converts this LoadBufferPoolPagesFromPrimaryRequest to JSON.
+         * @function toJSON
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryRequest
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.prototype.toJSON = function() {
+            return LoadBufferPoolPagesFromPrimaryRequest.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for LoadBufferPoolPagesFromPrimaryRequest
+         * @function getTypeUrl
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryRequest
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        LoadBufferPoolPagesFromPrimaryRequest.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/vtctldata.LoadBufferPoolPagesFromPrimaryRequest";
+        };
+
+        return LoadBufferPoolPagesFromPrimaryRequest;
+    })();
+
+    vtctldata.LoadBufferPoolPagesFromPrimaryResponse = (function() {
+
+        /**
+         * Properties of a LoadBufferPoolPagesFromPrimaryResponse.
+         * @typedef {Object} vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Properties
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a LoadBufferPoolPagesFromPrimaryResponse.
+         * @memberof vtctldata
+         * @interface ILoadBufferPoolPagesFromPrimaryResponse
+         * @augments vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Properties
+         * @deprecated Use vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Properties instead.
+         */
+
+        /**
+         * Shape of a LoadBufferPoolPagesFromPrimaryResponse.
+         * @typedef {vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Properties} vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Shape
+         */
+
+        /**
+         * Constructs a new LoadBufferPoolPagesFromPrimaryResponse.
+         * @memberof vtctldata
+         * @classdesc Represents a LoadBufferPoolPagesFromPrimaryResponse.
+         * @constructor
+         * @param {vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const LoadBufferPoolPagesFromPrimaryResponse = function (properties) {
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * Creates a new LoadBufferPoolPagesFromPrimaryResponse instance using the specified properties.
+         * @function create
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryResponse
+         * @static
+         * @param {vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Properties=} [properties] Properties to set
+         * @returns {vtctldata.LoadBufferPoolPagesFromPrimaryResponse} LoadBufferPoolPagesFromPrimaryResponse instance
+         * @type {{
+         *   (properties: vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Shape): vtctldata.LoadBufferPoolPagesFromPrimaryResponse & vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Shape;
+         *   (properties?: vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Properties): vtctldata.LoadBufferPoolPagesFromPrimaryResponse;
+         * }}
+         */
+        LoadBufferPoolPagesFromPrimaryResponse.create = function(properties) {
+            return new LoadBufferPoolPagesFromPrimaryResponse(properties);
+        };
+
+        /**
+         * Encodes the specified LoadBufferPoolPagesFromPrimaryResponse message. Does not implicitly {@link vtctldata.LoadBufferPoolPagesFromPrimaryResponse.verify|verify} messages.
+         * @function encode
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryResponse
+         * @static
+         * @param {vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Properties} message LoadBufferPoolPagesFromPrimaryResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        LoadBufferPoolPagesFromPrimaryResponse.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified LoadBufferPoolPagesFromPrimaryResponse message, length delimited. Does not implicitly {@link vtctldata.LoadBufferPoolPagesFromPrimaryResponse.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryResponse
+         * @static
+         * @param {vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Properties} message LoadBufferPoolPagesFromPrimaryResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        LoadBufferPoolPagesFromPrimaryResponse.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a LoadBufferPoolPagesFromPrimaryResponse message from the specified reader or buffer.
+         * @function decode
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {vtctldata.LoadBufferPoolPagesFromPrimaryResponse & vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Shape} LoadBufferPoolPagesFromPrimaryResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        LoadBufferPoolPagesFromPrimaryResponse.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.vtctldata.LoadBufferPoolPagesFromPrimaryResponse();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                reader.skipType(tag & 7, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a LoadBufferPoolPagesFromPrimaryResponse message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {vtctldata.LoadBufferPoolPagesFromPrimaryResponse & vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Shape} LoadBufferPoolPagesFromPrimaryResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        LoadBufferPoolPagesFromPrimaryResponse.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a LoadBufferPoolPagesFromPrimaryResponse message.
+         * @function verify
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryResponse
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        LoadBufferPoolPagesFromPrimaryResponse.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            return null;
+        };
+
+        /**
+         * Creates a LoadBufferPoolPagesFromPrimaryResponse message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryResponse
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {vtctldata.LoadBufferPoolPagesFromPrimaryResponse} LoadBufferPoolPagesFromPrimaryResponse
+         */
+        LoadBufferPoolPagesFromPrimaryResponse.fromObject = function (object, _depth) {
+            if (object instanceof $root.vtctldata.LoadBufferPoolPagesFromPrimaryResponse)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".vtctldata.LoadBufferPoolPagesFromPrimaryResponse: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            return new $root.vtctldata.LoadBufferPoolPagesFromPrimaryResponse();
+        };
+
+        /**
+         * Creates a plain object from a LoadBufferPoolPagesFromPrimaryResponse message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryResponse
+         * @static
+         * @param {vtctldata.LoadBufferPoolPagesFromPrimaryResponse} message LoadBufferPoolPagesFromPrimaryResponse
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        LoadBufferPoolPagesFromPrimaryResponse.toObject = function () {
+            return {};
+        };
+
+        /**
+         * Converts this LoadBufferPoolPagesFromPrimaryResponse to JSON.
+         * @function toJSON
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryResponse
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        LoadBufferPoolPagesFromPrimaryResponse.prototype.toJSON = function() {
+            return LoadBufferPoolPagesFromPrimaryResponse.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for LoadBufferPoolPagesFromPrimaryResponse
+         * @function getTypeUrl
+         * @memberof vtctldata.LoadBufferPoolPagesFromPrimaryResponse
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        LoadBufferPoolPagesFromPrimaryResponse.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/vtctldata.LoadBufferPoolPagesFromPrimaryResponse";
+        };
+
+        return LoadBufferPoolPagesFromPrimaryResponse;
+    })();
+
+    vtctldata.RestartWithBufferPoolPrewarmRequest = (function() {
+
+        /**
+         * Properties of a RestartWithBufferPoolPrewarmRequest.
+         * @typedef {Object} vtctldata.RestartWithBufferPoolPrewarmRequest.$Properties
+         * @property {topodata.TabletAlias.$Properties|null} [tablet_alias] RestartWithBufferPoolPrewarmRequest tablet_alias
+         * @property {vttime.Duration.$Properties|null} [mysql_shutdown_timeout] RestartWithBufferPoolPrewarmRequest mysql_shutdown_timeout
+         * @property {vttime.Duration.$Properties|null} [load_timeout] RestartWithBufferPoolPrewarmRequest load_timeout
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a RestartWithBufferPoolPrewarmRequest.
+         * @memberof vtctldata
+         * @interface IRestartWithBufferPoolPrewarmRequest
+         * @augments vtctldata.RestartWithBufferPoolPrewarmRequest.$Properties
+         * @deprecated Use vtctldata.RestartWithBufferPoolPrewarmRequest.$Properties instead.
+         */
+
+        /**
+         * Shape of a RestartWithBufferPoolPrewarmRequest.
+         * @typedef {vtctldata.RestartWithBufferPoolPrewarmRequest.$Properties} vtctldata.RestartWithBufferPoolPrewarmRequest.$Shape
+         */
+
+        /**
+         * Constructs a new RestartWithBufferPoolPrewarmRequest.
+         * @memberof vtctldata
+         * @classdesc Represents a RestartWithBufferPoolPrewarmRequest.
+         * @constructor
+         * @param {vtctldata.RestartWithBufferPoolPrewarmRequest.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const RestartWithBufferPoolPrewarmRequest = function (properties) {
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * RestartWithBufferPoolPrewarmRequest tablet_alias.
+         * @member {topodata.TabletAlias.$Properties|null|undefined} tablet_alias
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmRequest
+         * @instance
+         */
+        RestartWithBufferPoolPrewarmRequest.prototype.tablet_alias = null;
+
+        /**
+         * RestartWithBufferPoolPrewarmRequest mysql_shutdown_timeout.
+         * @member {vttime.Duration.$Properties|null|undefined} mysql_shutdown_timeout
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmRequest
+         * @instance
+         */
+        RestartWithBufferPoolPrewarmRequest.prototype.mysql_shutdown_timeout = null;
+
+        /**
+         * RestartWithBufferPoolPrewarmRequest load_timeout.
+         * @member {vttime.Duration.$Properties|null|undefined} load_timeout
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmRequest
+         * @instance
+         */
+        RestartWithBufferPoolPrewarmRequest.prototype.load_timeout = null;
+
+        /**
+         * Creates a new RestartWithBufferPoolPrewarmRequest instance using the specified properties.
+         * @function create
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmRequest
+         * @static
+         * @param {vtctldata.RestartWithBufferPoolPrewarmRequest.$Properties=} [properties] Properties to set
+         * @returns {vtctldata.RestartWithBufferPoolPrewarmRequest} RestartWithBufferPoolPrewarmRequest instance
+         * @type {{
+         *   (properties: vtctldata.RestartWithBufferPoolPrewarmRequest.$Shape): vtctldata.RestartWithBufferPoolPrewarmRequest & vtctldata.RestartWithBufferPoolPrewarmRequest.$Shape;
+         *   (properties?: vtctldata.RestartWithBufferPoolPrewarmRequest.$Properties): vtctldata.RestartWithBufferPoolPrewarmRequest;
+         * }}
+         */
+        RestartWithBufferPoolPrewarmRequest.create = function(properties) {
+            return new RestartWithBufferPoolPrewarmRequest(properties);
+        };
+
+        /**
+         * Encodes the specified RestartWithBufferPoolPrewarmRequest message. Does not implicitly {@link vtctldata.RestartWithBufferPoolPrewarmRequest.verify|verify} messages.
+         * @function encode
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmRequest
+         * @static
+         * @param {vtctldata.RestartWithBufferPoolPrewarmRequest.$Properties} message RestartWithBufferPoolPrewarmRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        RestartWithBufferPoolPrewarmRequest.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.tablet_alias != null && $Object.hasOwnProperty.call(message, "tablet_alias"))
+                $root.topodata.TabletAlias.encode(message.tablet_alias, writer.uint32(/* id 1, wireType 2 =*/10).fork(), _depth + 1).ldelim();
+            if (message.mysql_shutdown_timeout != null && $Object.hasOwnProperty.call(message, "mysql_shutdown_timeout"))
+                $root.vttime.Duration.encode(message.mysql_shutdown_timeout, writer.uint32(/* id 2, wireType 2 =*/18).fork(), _depth + 1).ldelim();
+            if (message.load_timeout != null && $Object.hasOwnProperty.call(message, "load_timeout"))
+                $root.vttime.Duration.encode(message.load_timeout, writer.uint32(/* id 3, wireType 2 =*/26).fork(), _depth + 1).ldelim();
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified RestartWithBufferPoolPrewarmRequest message, length delimited. Does not implicitly {@link vtctldata.RestartWithBufferPoolPrewarmRequest.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmRequest
+         * @static
+         * @param {vtctldata.RestartWithBufferPoolPrewarmRequest.$Properties} message RestartWithBufferPoolPrewarmRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        RestartWithBufferPoolPrewarmRequest.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a RestartWithBufferPoolPrewarmRequest message from the specified reader or buffer.
+         * @function decode
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {vtctldata.RestartWithBufferPoolPrewarmRequest & vtctldata.RestartWithBufferPoolPrewarmRequest.$Shape} RestartWithBufferPoolPrewarmRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        RestartWithBufferPoolPrewarmRequest.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message, value;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.vtctldata.RestartWithBufferPoolPrewarmRequest();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                let wireType = tag & 7;
+                switch (tag >>>= 3) {
+                case 1: {
+                        if (wireType !== 2)
+                            break;
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
+                        continue;
+                    }
+                case 2: {
+                        if (wireType !== 2)
+                            break;
+                        message.mysql_shutdown_timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.mysql_shutdown_timeout);
+                        continue;
+                    }
+                case 3: {
+                        if (wireType !== 2)
+                            break;
+                        message.load_timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.load_timeout);
+                        continue;
+                    }
+                }
+                reader.skipType(wireType, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a RestartWithBufferPoolPrewarmRequest message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {vtctldata.RestartWithBufferPoolPrewarmRequest & vtctldata.RestartWithBufferPoolPrewarmRequest.$Shape} RestartWithBufferPoolPrewarmRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        RestartWithBufferPoolPrewarmRequest.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a RestartWithBufferPoolPrewarmRequest message.
+         * @function verify
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmRequest
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        RestartWithBufferPoolPrewarmRequest.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            if (message.tablet_alias != null && $Object.hasOwnProperty.call(message, "tablet_alias")) {
+                let error = $root.topodata.TabletAlias.verify(message.tablet_alias, _depth + 1);
+                if (error)
+                    return "tablet_alias." + error;
+            }
+            if (message.mysql_shutdown_timeout != null && $Object.hasOwnProperty.call(message, "mysql_shutdown_timeout")) {
+                let error = $root.vttime.Duration.verify(message.mysql_shutdown_timeout, _depth + 1);
+                if (error)
+                    return "mysql_shutdown_timeout." + error;
+            }
+            if (message.load_timeout != null && $Object.hasOwnProperty.call(message, "load_timeout")) {
+                let error = $root.vttime.Duration.verify(message.load_timeout, _depth + 1);
+                if (error)
+                    return "load_timeout." + error;
+            }
+            return null;
+        };
+
+        /**
+         * Creates a RestartWithBufferPoolPrewarmRequest message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmRequest
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {vtctldata.RestartWithBufferPoolPrewarmRequest} RestartWithBufferPoolPrewarmRequest
+         */
+        RestartWithBufferPoolPrewarmRequest.fromObject = function (object, _depth) {
+            if (object instanceof $root.vtctldata.RestartWithBufferPoolPrewarmRequest)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".vtctldata.RestartWithBufferPoolPrewarmRequest: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let message = new $root.vtctldata.RestartWithBufferPoolPrewarmRequest();
+            if (object.tablet_alias != null) {
+                if (!$util.isObject(object.tablet_alias))
+                    throw $TypeError(".vtctldata.RestartWithBufferPoolPrewarmRequest.tablet_alias: object expected");
+                message.tablet_alias = $root.topodata.TabletAlias.fromObject(object.tablet_alias, _depth + 1);
+            }
+            if (object.mysql_shutdown_timeout != null) {
+                if (!$util.isObject(object.mysql_shutdown_timeout))
+                    throw $TypeError(".vtctldata.RestartWithBufferPoolPrewarmRequest.mysql_shutdown_timeout: object expected");
+                message.mysql_shutdown_timeout = $root.vttime.Duration.fromObject(object.mysql_shutdown_timeout, _depth + 1);
+            }
+            if (object.load_timeout != null) {
+                if (!$util.isObject(object.load_timeout))
+                    throw $TypeError(".vtctldata.RestartWithBufferPoolPrewarmRequest.load_timeout: object expected");
+                message.load_timeout = $root.vttime.Duration.fromObject(object.load_timeout, _depth + 1);
+            }
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a RestartWithBufferPoolPrewarmRequest message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmRequest
+         * @static
+         * @param {vtctldata.RestartWithBufferPoolPrewarmRequest} message RestartWithBufferPoolPrewarmRequest
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        RestartWithBufferPoolPrewarmRequest.toObject = function (message, options, _depth) {
+            if (!options)
+                options = {};
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let object = {};
+            if (options.defaults) {
+                object.tablet_alias = null;
+                object.mysql_shutdown_timeout = null;
+                object.load_timeout = null;
+            }
+            if (message.tablet_alias != null && $Object.hasOwnProperty.call(message, "tablet_alias"))
+                object.tablet_alias = $root.topodata.TabletAlias.toObject(message.tablet_alias, options, _depth + 1);
+            if (message.mysql_shutdown_timeout != null && $Object.hasOwnProperty.call(message, "mysql_shutdown_timeout"))
+                object.mysql_shutdown_timeout = $root.vttime.Duration.toObject(message.mysql_shutdown_timeout, options, _depth + 1);
+            if (message.load_timeout != null && $Object.hasOwnProperty.call(message, "load_timeout"))
+                object.load_timeout = $root.vttime.Duration.toObject(message.load_timeout, options, _depth + 1);
+            return object;
+        };
+
+        /**
+         * Converts this RestartWithBufferPoolPrewarmRequest to JSON.
+         * @function toJSON
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmRequest
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        RestartWithBufferPoolPrewarmRequest.prototype.toJSON = function() {
+            return RestartWithBufferPoolPrewarmRequest.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for RestartWithBufferPoolPrewarmRequest
+         * @function getTypeUrl
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmRequest
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        RestartWithBufferPoolPrewarmRequest.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/vtctldata.RestartWithBufferPoolPrewarmRequest";
+        };
+
+        return RestartWithBufferPoolPrewarmRequest;
+    })();
+
+    vtctldata.RestartWithBufferPoolPrewarmResponse = (function() {
+
+        /**
+         * Properties of a RestartWithBufferPoolPrewarmResponse.
+         * @typedef {Object} vtctldata.RestartWithBufferPoolPrewarmResponse.$Properties
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a RestartWithBufferPoolPrewarmResponse.
+         * @memberof vtctldata
+         * @interface IRestartWithBufferPoolPrewarmResponse
+         * @augments vtctldata.RestartWithBufferPoolPrewarmResponse.$Properties
+         * @deprecated Use vtctldata.RestartWithBufferPoolPrewarmResponse.$Properties instead.
+         */
+
+        /**
+         * Shape of a RestartWithBufferPoolPrewarmResponse.
+         * @typedef {vtctldata.RestartWithBufferPoolPrewarmResponse.$Properties} vtctldata.RestartWithBufferPoolPrewarmResponse.$Shape
+         */
+
+        /**
+         * Constructs a new RestartWithBufferPoolPrewarmResponse.
+         * @memberof vtctldata
+         * @classdesc Represents a RestartWithBufferPoolPrewarmResponse.
+         * @constructor
+         * @param {vtctldata.RestartWithBufferPoolPrewarmResponse.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const RestartWithBufferPoolPrewarmResponse = function (properties) {
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * Creates a new RestartWithBufferPoolPrewarmResponse instance using the specified properties.
+         * @function create
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmResponse
+         * @static
+         * @param {vtctldata.RestartWithBufferPoolPrewarmResponse.$Properties=} [properties] Properties to set
+         * @returns {vtctldata.RestartWithBufferPoolPrewarmResponse} RestartWithBufferPoolPrewarmResponse instance
+         * @type {{
+         *   (properties: vtctldata.RestartWithBufferPoolPrewarmResponse.$Shape): vtctldata.RestartWithBufferPoolPrewarmResponse & vtctldata.RestartWithBufferPoolPrewarmResponse.$Shape;
+         *   (properties?: vtctldata.RestartWithBufferPoolPrewarmResponse.$Properties): vtctldata.RestartWithBufferPoolPrewarmResponse;
+         * }}
+         */
+        RestartWithBufferPoolPrewarmResponse.create = function(properties) {
+            return new RestartWithBufferPoolPrewarmResponse(properties);
+        };
+
+        /**
+         * Encodes the specified RestartWithBufferPoolPrewarmResponse message. Does not implicitly {@link vtctldata.RestartWithBufferPoolPrewarmResponse.verify|verify} messages.
+         * @function encode
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmResponse
+         * @static
+         * @param {vtctldata.RestartWithBufferPoolPrewarmResponse.$Properties} message RestartWithBufferPoolPrewarmResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        RestartWithBufferPoolPrewarmResponse.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified RestartWithBufferPoolPrewarmResponse message, length delimited. Does not implicitly {@link vtctldata.RestartWithBufferPoolPrewarmResponse.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmResponse
+         * @static
+         * @param {vtctldata.RestartWithBufferPoolPrewarmResponse.$Properties} message RestartWithBufferPoolPrewarmResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        RestartWithBufferPoolPrewarmResponse.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a RestartWithBufferPoolPrewarmResponse message from the specified reader or buffer.
+         * @function decode
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {vtctldata.RestartWithBufferPoolPrewarmResponse & vtctldata.RestartWithBufferPoolPrewarmResponse.$Shape} RestartWithBufferPoolPrewarmResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        RestartWithBufferPoolPrewarmResponse.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.vtctldata.RestartWithBufferPoolPrewarmResponse();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                reader.skipType(tag & 7, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a RestartWithBufferPoolPrewarmResponse message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {vtctldata.RestartWithBufferPoolPrewarmResponse & vtctldata.RestartWithBufferPoolPrewarmResponse.$Shape} RestartWithBufferPoolPrewarmResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        RestartWithBufferPoolPrewarmResponse.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a RestartWithBufferPoolPrewarmResponse message.
+         * @function verify
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmResponse
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        RestartWithBufferPoolPrewarmResponse.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            return null;
+        };
+
+        /**
+         * Creates a RestartWithBufferPoolPrewarmResponse message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmResponse
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {vtctldata.RestartWithBufferPoolPrewarmResponse} RestartWithBufferPoolPrewarmResponse
+         */
+        RestartWithBufferPoolPrewarmResponse.fromObject = function (object, _depth) {
+            if (object instanceof $root.vtctldata.RestartWithBufferPoolPrewarmResponse)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".vtctldata.RestartWithBufferPoolPrewarmResponse: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            return new $root.vtctldata.RestartWithBufferPoolPrewarmResponse();
+        };
+
+        /**
+         * Creates a plain object from a RestartWithBufferPoolPrewarmResponse message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmResponse
+         * @static
+         * @param {vtctldata.RestartWithBufferPoolPrewarmResponse} message RestartWithBufferPoolPrewarmResponse
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        RestartWithBufferPoolPrewarmResponse.toObject = function () {
+            return {};
+        };
+
+        /**
+         * Converts this RestartWithBufferPoolPrewarmResponse to JSON.
+         * @function toJSON
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmResponse
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        RestartWithBufferPoolPrewarmResponse.prototype.toJSON = function() {
+            return RestartWithBufferPoolPrewarmResponse.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for RestartWithBufferPoolPrewarmResponse
+         * @function getTypeUrl
+         * @memberof vtctldata.RestartWithBufferPoolPrewarmResponse
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        RestartWithBufferPoolPrewarmResponse.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/vtctldata.RestartWithBufferPoolPrewarmResponse";
+        };
+
+        return RestartWithBufferPoolPrewarmResponse;
     })();
 
     vtctldata.LookupVindexCompleteRequest = (function() {

@@ -76004,6 +76004,240 @@ export namespace vtctldata {
     }
 
     /**
+     * Properties of a GetBufferPoolPageLoadStatusRequest.
+     * @deprecated Use vtctldata.GetBufferPoolPageLoadStatusRequest.$Properties instead.
+     */
+    interface IGetBufferPoolPageLoadStatusRequest extends vtctldata.GetBufferPoolPageLoadStatusRequest.$Properties {
+    }
+
+    /** Represents a GetBufferPoolPageLoadStatusRequest. */
+    class GetBufferPoolPageLoadStatusRequest {
+
+        /**
+         * Constructs a new GetBufferPoolPageLoadStatusRequest.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: vtctldata.GetBufferPoolPageLoadStatusRequest.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /** GetBufferPoolPageLoadStatusRequest tablet_alias. */
+        tablet_alias?: (topodata.TabletAlias.$Properties|null);
+
+        /**
+         * Creates a new GetBufferPoolPageLoadStatusRequest instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns GetBufferPoolPageLoadStatusRequest instance
+         */
+        static create(properties: vtctldata.GetBufferPoolPageLoadStatusRequest.$Shape): vtctldata.GetBufferPoolPageLoadStatusRequest & vtctldata.GetBufferPoolPageLoadStatusRequest.$Shape;
+        static create(properties?: vtctldata.GetBufferPoolPageLoadStatusRequest.$Properties): vtctldata.GetBufferPoolPageLoadStatusRequest;
+
+        /**
+         * Encodes the specified GetBufferPoolPageLoadStatusRequest message. Does not implicitly {@link vtctldata.GetBufferPoolPageLoadStatusRequest.verify|verify} messages.
+         * @param message GetBufferPoolPageLoadStatusRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: vtctldata.GetBufferPoolPageLoadStatusRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified GetBufferPoolPageLoadStatusRequest message, length delimited. Does not implicitly {@link vtctldata.GetBufferPoolPageLoadStatusRequest.verify|verify} messages.
+         * @param message GetBufferPoolPageLoadStatusRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: vtctldata.GetBufferPoolPageLoadStatusRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a GetBufferPoolPageLoadStatusRequest message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {vtctldata.GetBufferPoolPageLoadStatusRequest & vtctldata.GetBufferPoolPageLoadStatusRequest.$Shape} GetBufferPoolPageLoadStatusRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): vtctldata.GetBufferPoolPageLoadStatusRequest & vtctldata.GetBufferPoolPageLoadStatusRequest.$Shape;
+
+        /**
+         * Decodes a GetBufferPoolPageLoadStatusRequest message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {vtctldata.GetBufferPoolPageLoadStatusRequest & vtctldata.GetBufferPoolPageLoadStatusRequest.$Shape} GetBufferPoolPageLoadStatusRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): vtctldata.GetBufferPoolPageLoadStatusRequest & vtctldata.GetBufferPoolPageLoadStatusRequest.$Shape;
+
+        /**
+         * Verifies a GetBufferPoolPageLoadStatusRequest message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a GetBufferPoolPageLoadStatusRequest message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns GetBufferPoolPageLoadStatusRequest
+         */
+        static fromObject(object: { [k: string]: any }): vtctldata.GetBufferPoolPageLoadStatusRequest;
+
+        /**
+         * Creates a plain object from a GetBufferPoolPageLoadStatusRequest message. Also converts values to other types if specified.
+         * @param message GetBufferPoolPageLoadStatusRequest
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: vtctldata.GetBufferPoolPageLoadStatusRequest, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this GetBufferPoolPageLoadStatusRequest to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for GetBufferPoolPageLoadStatusRequest
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace GetBufferPoolPageLoadStatusRequest {
+
+        /** Properties of a GetBufferPoolPageLoadStatusRequest. */
+        interface $Properties {
+
+            /** GetBufferPoolPageLoadStatusRequest tablet_alias */
+            tablet_alias?: (topodata.TabletAlias.$Properties|null);
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a GetBufferPoolPageLoadStatusRequest. */
+        type $Shape = vtctldata.GetBufferPoolPageLoadStatusRequest.$Properties;
+    }
+
+    /**
+     * Properties of a GetBufferPoolPageLoadStatusResponse.
+     * @deprecated Use vtctldata.GetBufferPoolPageLoadStatusResponse.$Properties instead.
+     */
+    interface IGetBufferPoolPageLoadStatusResponse extends vtctldata.GetBufferPoolPageLoadStatusResponse.$Properties {
+    }
+
+    /** Represents a GetBufferPoolPageLoadStatusResponse. */
+    class GetBufferPoolPageLoadStatusResponse {
+
+        /**
+         * Constructs a new GetBufferPoolPageLoadStatusResponse.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: vtctldata.GetBufferPoolPageLoadStatusResponse.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /** GetBufferPoolPageLoadStatusResponse status. */
+        status?: (tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Properties|null);
+
+        /**
+         * Creates a new GetBufferPoolPageLoadStatusResponse instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns GetBufferPoolPageLoadStatusResponse instance
+         */
+        static create(properties: vtctldata.GetBufferPoolPageLoadStatusResponse.$Shape): vtctldata.GetBufferPoolPageLoadStatusResponse & vtctldata.GetBufferPoolPageLoadStatusResponse.$Shape;
+        static create(properties?: vtctldata.GetBufferPoolPageLoadStatusResponse.$Properties): vtctldata.GetBufferPoolPageLoadStatusResponse;
+
+        /**
+         * Encodes the specified GetBufferPoolPageLoadStatusResponse message. Does not implicitly {@link vtctldata.GetBufferPoolPageLoadStatusResponse.verify|verify} messages.
+         * @param message GetBufferPoolPageLoadStatusResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: vtctldata.GetBufferPoolPageLoadStatusResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified GetBufferPoolPageLoadStatusResponse message, length delimited. Does not implicitly {@link vtctldata.GetBufferPoolPageLoadStatusResponse.verify|verify} messages.
+         * @param message GetBufferPoolPageLoadStatusResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: vtctldata.GetBufferPoolPageLoadStatusResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a GetBufferPoolPageLoadStatusResponse message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {vtctldata.GetBufferPoolPageLoadStatusResponse & vtctldata.GetBufferPoolPageLoadStatusResponse.$Shape} GetBufferPoolPageLoadStatusResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): vtctldata.GetBufferPoolPageLoadStatusResponse & vtctldata.GetBufferPoolPageLoadStatusResponse.$Shape;
+
+        /**
+         * Decodes a GetBufferPoolPageLoadStatusResponse message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {vtctldata.GetBufferPoolPageLoadStatusResponse & vtctldata.GetBufferPoolPageLoadStatusResponse.$Shape} GetBufferPoolPageLoadStatusResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): vtctldata.GetBufferPoolPageLoadStatusResponse & vtctldata.GetBufferPoolPageLoadStatusResponse.$Shape;
+
+        /**
+         * Verifies a GetBufferPoolPageLoadStatusResponse message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a GetBufferPoolPageLoadStatusResponse message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns GetBufferPoolPageLoadStatusResponse
+         */
+        static fromObject(object: { [k: string]: any }): vtctldata.GetBufferPoolPageLoadStatusResponse;
+
+        /**
+         * Creates a plain object from a GetBufferPoolPageLoadStatusResponse message. Also converts values to other types if specified.
+         * @param message GetBufferPoolPageLoadStatusResponse
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: vtctldata.GetBufferPoolPageLoadStatusResponse, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this GetBufferPoolPageLoadStatusResponse to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for GetBufferPoolPageLoadStatusResponse
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace GetBufferPoolPageLoadStatusResponse {
+
+        /** Properties of a GetBufferPoolPageLoadStatusResponse. */
+        interface $Properties {
+
+            /** GetBufferPoolPageLoadStatusResponse status */
+            status?: (tabletmanagerdata.GetBufferPoolPageLoadStatusResponse.$Properties|null);
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a GetBufferPoolPageLoadStatusResponse. */
+        type $Shape = vtctldata.GetBufferPoolPageLoadStatusResponse.$Properties;
+    }
+
+    /**
      * Properties of a GetFullStatusRequest.
      * @deprecated Use vtctldata.GetFullStatusRequest.$Properties instead.
      */
@@ -83216,6 +83450,486 @@ export namespace vtctldata {
 
         /** Shape of a LaunchSchemaMigrationResponse. */
         type $Shape = vtctldata.LaunchSchemaMigrationResponse.$Properties;
+    }
+
+    /**
+     * Properties of a LoadBufferPoolPagesFromPrimaryRequest.
+     * @deprecated Use vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Properties instead.
+     */
+    interface ILoadBufferPoolPagesFromPrimaryRequest extends vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Properties {
+    }
+
+    /** Represents a LoadBufferPoolPagesFromPrimaryRequest. */
+    class LoadBufferPoolPagesFromPrimaryRequest {
+
+        /**
+         * Constructs a new LoadBufferPoolPagesFromPrimaryRequest.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /** LoadBufferPoolPagesFromPrimaryRequest tablet_alias. */
+        tablet_alias?: (topodata.TabletAlias.$Properties|null);
+
+        /** LoadBufferPoolPagesFromPrimaryRequest mysql_shutdown_timeout. */
+        mysql_shutdown_timeout?: (vttime.Duration.$Properties|null);
+
+        /** LoadBufferPoolPagesFromPrimaryRequest load_timeout. */
+        load_timeout?: (vttime.Duration.$Properties|null);
+
+        /**
+         * Creates a new LoadBufferPoolPagesFromPrimaryRequest instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns LoadBufferPoolPagesFromPrimaryRequest instance
+         */
+        static create(properties: vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Shape): vtctldata.LoadBufferPoolPagesFromPrimaryRequest & vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Shape;
+        static create(properties?: vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Properties): vtctldata.LoadBufferPoolPagesFromPrimaryRequest;
+
+        /**
+         * Encodes the specified LoadBufferPoolPagesFromPrimaryRequest message. Does not implicitly {@link vtctldata.LoadBufferPoolPagesFromPrimaryRequest.verify|verify} messages.
+         * @param message LoadBufferPoolPagesFromPrimaryRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified LoadBufferPoolPagesFromPrimaryRequest message, length delimited. Does not implicitly {@link vtctldata.LoadBufferPoolPagesFromPrimaryRequest.verify|verify} messages.
+         * @param message LoadBufferPoolPagesFromPrimaryRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a LoadBufferPoolPagesFromPrimaryRequest message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {vtctldata.LoadBufferPoolPagesFromPrimaryRequest & vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Shape} LoadBufferPoolPagesFromPrimaryRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): vtctldata.LoadBufferPoolPagesFromPrimaryRequest & vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Shape;
+
+        /**
+         * Decodes a LoadBufferPoolPagesFromPrimaryRequest message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {vtctldata.LoadBufferPoolPagesFromPrimaryRequest & vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Shape} LoadBufferPoolPagesFromPrimaryRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): vtctldata.LoadBufferPoolPagesFromPrimaryRequest & vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Shape;
+
+        /**
+         * Verifies a LoadBufferPoolPagesFromPrimaryRequest message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a LoadBufferPoolPagesFromPrimaryRequest message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns LoadBufferPoolPagesFromPrimaryRequest
+         */
+        static fromObject(object: { [k: string]: any }): vtctldata.LoadBufferPoolPagesFromPrimaryRequest;
+
+        /**
+         * Creates a plain object from a LoadBufferPoolPagesFromPrimaryRequest message. Also converts values to other types if specified.
+         * @param message LoadBufferPoolPagesFromPrimaryRequest
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: vtctldata.LoadBufferPoolPagesFromPrimaryRequest, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this LoadBufferPoolPagesFromPrimaryRequest to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for LoadBufferPoolPagesFromPrimaryRequest
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace LoadBufferPoolPagesFromPrimaryRequest {
+
+        /** Properties of a LoadBufferPoolPagesFromPrimaryRequest. */
+        interface $Properties {
+
+            /** LoadBufferPoolPagesFromPrimaryRequest tablet_alias */
+            tablet_alias?: (topodata.TabletAlias.$Properties|null);
+
+            /** LoadBufferPoolPagesFromPrimaryRequest mysql_shutdown_timeout */
+            mysql_shutdown_timeout?: (vttime.Duration.$Properties|null);
+
+            /** LoadBufferPoolPagesFromPrimaryRequest load_timeout */
+            load_timeout?: (vttime.Duration.$Properties|null);
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a LoadBufferPoolPagesFromPrimaryRequest. */
+        type $Shape = vtctldata.LoadBufferPoolPagesFromPrimaryRequest.$Properties;
+    }
+
+    /**
+     * Properties of a LoadBufferPoolPagesFromPrimaryResponse.
+     * @deprecated Use vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Properties instead.
+     */
+    interface ILoadBufferPoolPagesFromPrimaryResponse extends vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Properties {
+    }
+
+    /** Represents a LoadBufferPoolPagesFromPrimaryResponse. */
+    class LoadBufferPoolPagesFromPrimaryResponse {
+
+        /**
+         * Constructs a new LoadBufferPoolPagesFromPrimaryResponse.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /**
+         * Creates a new LoadBufferPoolPagesFromPrimaryResponse instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns LoadBufferPoolPagesFromPrimaryResponse instance
+         */
+        static create(properties: vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Shape): vtctldata.LoadBufferPoolPagesFromPrimaryResponse & vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Shape;
+        static create(properties?: vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Properties): vtctldata.LoadBufferPoolPagesFromPrimaryResponse;
+
+        /**
+         * Encodes the specified LoadBufferPoolPagesFromPrimaryResponse message. Does not implicitly {@link vtctldata.LoadBufferPoolPagesFromPrimaryResponse.verify|verify} messages.
+         * @param message LoadBufferPoolPagesFromPrimaryResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified LoadBufferPoolPagesFromPrimaryResponse message, length delimited. Does not implicitly {@link vtctldata.LoadBufferPoolPagesFromPrimaryResponse.verify|verify} messages.
+         * @param message LoadBufferPoolPagesFromPrimaryResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a LoadBufferPoolPagesFromPrimaryResponse message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {vtctldata.LoadBufferPoolPagesFromPrimaryResponse & vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Shape} LoadBufferPoolPagesFromPrimaryResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): vtctldata.LoadBufferPoolPagesFromPrimaryResponse & vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Shape;
+
+        /**
+         * Decodes a LoadBufferPoolPagesFromPrimaryResponse message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {vtctldata.LoadBufferPoolPagesFromPrimaryResponse & vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Shape} LoadBufferPoolPagesFromPrimaryResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): vtctldata.LoadBufferPoolPagesFromPrimaryResponse & vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Shape;
+
+        /**
+         * Verifies a LoadBufferPoolPagesFromPrimaryResponse message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a LoadBufferPoolPagesFromPrimaryResponse message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns LoadBufferPoolPagesFromPrimaryResponse
+         */
+        static fromObject(object: { [k: string]: any }): vtctldata.LoadBufferPoolPagesFromPrimaryResponse;
+
+        /**
+         * Creates a plain object from a LoadBufferPoolPagesFromPrimaryResponse message. Also converts values to other types if specified.
+         * @param message LoadBufferPoolPagesFromPrimaryResponse
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: vtctldata.LoadBufferPoolPagesFromPrimaryResponse, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this LoadBufferPoolPagesFromPrimaryResponse to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for LoadBufferPoolPagesFromPrimaryResponse
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace LoadBufferPoolPagesFromPrimaryResponse {
+
+        /** Properties of a LoadBufferPoolPagesFromPrimaryResponse. */
+        interface $Properties {
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a LoadBufferPoolPagesFromPrimaryResponse. */
+        type $Shape = vtctldata.LoadBufferPoolPagesFromPrimaryResponse.$Properties;
+    }
+
+    /**
+     * Properties of a RestartWithBufferPoolPrewarmRequest.
+     * @deprecated Use vtctldata.RestartWithBufferPoolPrewarmRequest.$Properties instead.
+     */
+    interface IRestartWithBufferPoolPrewarmRequest extends vtctldata.RestartWithBufferPoolPrewarmRequest.$Properties {
+    }
+
+    /** Represents a RestartWithBufferPoolPrewarmRequest. */
+    class RestartWithBufferPoolPrewarmRequest {
+
+        /**
+         * Constructs a new RestartWithBufferPoolPrewarmRequest.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: vtctldata.RestartWithBufferPoolPrewarmRequest.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /** RestartWithBufferPoolPrewarmRequest tablet_alias. */
+        tablet_alias?: (topodata.TabletAlias.$Properties|null);
+
+        /** RestartWithBufferPoolPrewarmRequest mysql_shutdown_timeout. */
+        mysql_shutdown_timeout?: (vttime.Duration.$Properties|null);
+
+        /** RestartWithBufferPoolPrewarmRequest load_timeout. */
+        load_timeout?: (vttime.Duration.$Properties|null);
+
+        /**
+         * Creates a new RestartWithBufferPoolPrewarmRequest instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns RestartWithBufferPoolPrewarmRequest instance
+         */
+        static create(properties: vtctldata.RestartWithBufferPoolPrewarmRequest.$Shape): vtctldata.RestartWithBufferPoolPrewarmRequest & vtctldata.RestartWithBufferPoolPrewarmRequest.$Shape;
+        static create(properties?: vtctldata.RestartWithBufferPoolPrewarmRequest.$Properties): vtctldata.RestartWithBufferPoolPrewarmRequest;
+
+        /**
+         * Encodes the specified RestartWithBufferPoolPrewarmRequest message. Does not implicitly {@link vtctldata.RestartWithBufferPoolPrewarmRequest.verify|verify} messages.
+         * @param message RestartWithBufferPoolPrewarmRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: vtctldata.RestartWithBufferPoolPrewarmRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified RestartWithBufferPoolPrewarmRequest message, length delimited. Does not implicitly {@link vtctldata.RestartWithBufferPoolPrewarmRequest.verify|verify} messages.
+         * @param message RestartWithBufferPoolPrewarmRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: vtctldata.RestartWithBufferPoolPrewarmRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a RestartWithBufferPoolPrewarmRequest message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {vtctldata.RestartWithBufferPoolPrewarmRequest & vtctldata.RestartWithBufferPoolPrewarmRequest.$Shape} RestartWithBufferPoolPrewarmRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): vtctldata.RestartWithBufferPoolPrewarmRequest & vtctldata.RestartWithBufferPoolPrewarmRequest.$Shape;
+
+        /**
+         * Decodes a RestartWithBufferPoolPrewarmRequest message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {vtctldata.RestartWithBufferPoolPrewarmRequest & vtctldata.RestartWithBufferPoolPrewarmRequest.$Shape} RestartWithBufferPoolPrewarmRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): vtctldata.RestartWithBufferPoolPrewarmRequest & vtctldata.RestartWithBufferPoolPrewarmRequest.$Shape;
+
+        /**
+         * Verifies a RestartWithBufferPoolPrewarmRequest message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a RestartWithBufferPoolPrewarmRequest message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns RestartWithBufferPoolPrewarmRequest
+         */
+        static fromObject(object: { [k: string]: any }): vtctldata.RestartWithBufferPoolPrewarmRequest;
+
+        /**
+         * Creates a plain object from a RestartWithBufferPoolPrewarmRequest message. Also converts values to other types if specified.
+         * @param message RestartWithBufferPoolPrewarmRequest
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: vtctldata.RestartWithBufferPoolPrewarmRequest, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this RestartWithBufferPoolPrewarmRequest to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for RestartWithBufferPoolPrewarmRequest
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace RestartWithBufferPoolPrewarmRequest {
+
+        /** Properties of a RestartWithBufferPoolPrewarmRequest. */
+        interface $Properties {
+
+            /** RestartWithBufferPoolPrewarmRequest tablet_alias */
+            tablet_alias?: (topodata.TabletAlias.$Properties|null);
+
+            /** RestartWithBufferPoolPrewarmRequest mysql_shutdown_timeout */
+            mysql_shutdown_timeout?: (vttime.Duration.$Properties|null);
+
+            /** RestartWithBufferPoolPrewarmRequest load_timeout */
+            load_timeout?: (vttime.Duration.$Properties|null);
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a RestartWithBufferPoolPrewarmRequest. */
+        type $Shape = vtctldata.RestartWithBufferPoolPrewarmRequest.$Properties;
+    }
+
+    /**
+     * Properties of a RestartWithBufferPoolPrewarmResponse.
+     * @deprecated Use vtctldata.RestartWithBufferPoolPrewarmResponse.$Properties instead.
+     */
+    interface IRestartWithBufferPoolPrewarmResponse extends vtctldata.RestartWithBufferPoolPrewarmResponse.$Properties {
+    }
+
+    /** Represents a RestartWithBufferPoolPrewarmResponse. */
+    class RestartWithBufferPoolPrewarmResponse {
+
+        /**
+         * Constructs a new RestartWithBufferPoolPrewarmResponse.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: vtctldata.RestartWithBufferPoolPrewarmResponse.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /**
+         * Creates a new RestartWithBufferPoolPrewarmResponse instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns RestartWithBufferPoolPrewarmResponse instance
+         */
+        static create(properties: vtctldata.RestartWithBufferPoolPrewarmResponse.$Shape): vtctldata.RestartWithBufferPoolPrewarmResponse & vtctldata.RestartWithBufferPoolPrewarmResponse.$Shape;
+        static create(properties?: vtctldata.RestartWithBufferPoolPrewarmResponse.$Properties): vtctldata.RestartWithBufferPoolPrewarmResponse;
+
+        /**
+         * Encodes the specified RestartWithBufferPoolPrewarmResponse message. Does not implicitly {@link vtctldata.RestartWithBufferPoolPrewarmResponse.verify|verify} messages.
+         * @param message RestartWithBufferPoolPrewarmResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: vtctldata.RestartWithBufferPoolPrewarmResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified RestartWithBufferPoolPrewarmResponse message, length delimited. Does not implicitly {@link vtctldata.RestartWithBufferPoolPrewarmResponse.verify|verify} messages.
+         * @param message RestartWithBufferPoolPrewarmResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: vtctldata.RestartWithBufferPoolPrewarmResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a RestartWithBufferPoolPrewarmResponse message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {vtctldata.RestartWithBufferPoolPrewarmResponse & vtctldata.RestartWithBufferPoolPrewarmResponse.$Shape} RestartWithBufferPoolPrewarmResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): vtctldata.RestartWithBufferPoolPrewarmResponse & vtctldata.RestartWithBufferPoolPrewarmResponse.$Shape;
+
+        /**
+         * Decodes a RestartWithBufferPoolPrewarmResponse message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {vtctldata.RestartWithBufferPoolPrewarmResponse & vtctldata.RestartWithBufferPoolPrewarmResponse.$Shape} RestartWithBufferPoolPrewarmResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): vtctldata.RestartWithBufferPoolPrewarmResponse & vtctldata.RestartWithBufferPoolPrewarmResponse.$Shape;
+
+        /**
+         * Verifies a RestartWithBufferPoolPrewarmResponse message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a RestartWithBufferPoolPrewarmResponse message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns RestartWithBufferPoolPrewarmResponse
+         */
+        static fromObject(object: { [k: string]: any }): vtctldata.RestartWithBufferPoolPrewarmResponse;
+
+        /**
+         * Creates a plain object from a RestartWithBufferPoolPrewarmResponse message. Also converts values to other types if specified.
+         * @param message RestartWithBufferPoolPrewarmResponse
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: vtctldata.RestartWithBufferPoolPrewarmResponse, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this RestartWithBufferPoolPrewarmResponse to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for RestartWithBufferPoolPrewarmResponse
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace RestartWithBufferPoolPrewarmResponse {
+
+        /** Properties of a RestartWithBufferPoolPrewarmResponse. */
+        interface $Properties {
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a RestartWithBufferPoolPrewarmResponse. */
+        type $Shape = vtctldata.RestartWithBufferPoolPrewarmResponse.$Properties;
     }
 
     /**

@@ -147,137 +147,140 @@ var Vtctl_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
-	Vtctld_AddCellInfo_FullMethodName                 = "/vtctlservice.Vtctld/AddCellInfo"
-	Vtctld_AddCellsAlias_FullMethodName               = "/vtctlservice.Vtctld/AddCellsAlias"
-	Vtctld_ApplyRoutingRules_FullMethodName           = "/vtctlservice.Vtctld/ApplyRoutingRules"
-	Vtctld_ApplySchema_FullMethodName                 = "/vtctlservice.Vtctld/ApplySchema"
-	Vtctld_ApplyKeyspaceRoutingRules_FullMethodName   = "/vtctlservice.Vtctld/ApplyKeyspaceRoutingRules"
-	Vtctld_ApplyShardRoutingRules_FullMethodName      = "/vtctlservice.Vtctld/ApplyShardRoutingRules"
-	Vtctld_ApplyVSchema_FullMethodName                = "/vtctlservice.Vtctld/ApplyVSchema"
-	Vtctld_Backup_FullMethodName                      = "/vtctlservice.Vtctld/Backup"
-	Vtctld_BackupShard_FullMethodName                 = "/vtctlservice.Vtctld/BackupShard"
-	Vtctld_CancelSchemaMigration_FullMethodName       = "/vtctlservice.Vtctld/CancelSchemaMigration"
-	Vtctld_ChangeTabletTags_FullMethodName            = "/vtctlservice.Vtctld/ChangeTabletTags"
-	Vtctld_ChangeTabletType_FullMethodName            = "/vtctlservice.Vtctld/ChangeTabletType"
-	Vtctld_CheckThrottler_FullMethodName              = "/vtctlservice.Vtctld/CheckThrottler"
-	Vtctld_CleanupSchemaMigration_FullMethodName      = "/vtctlservice.Vtctld/CleanupSchemaMigration"
-	Vtctld_CompleteSchemaMigration_FullMethodName     = "/vtctlservice.Vtctld/CompleteSchemaMigration"
-	Vtctld_ConcludeTransaction_FullMethodName         = "/vtctlservice.Vtctld/ConcludeTransaction"
-	Vtctld_CopySchemaShard_FullMethodName             = "/vtctlservice.Vtctld/CopySchemaShard"
-	Vtctld_CreateKeyspace_FullMethodName              = "/vtctlservice.Vtctld/CreateKeyspace"
-	Vtctld_CreateShard_FullMethodName                 = "/vtctlservice.Vtctld/CreateShard"
-	Vtctld_DeleteCellInfo_FullMethodName              = "/vtctlservice.Vtctld/DeleteCellInfo"
-	Vtctld_DeleteCellsAlias_FullMethodName            = "/vtctlservice.Vtctld/DeleteCellsAlias"
-	Vtctld_DeleteKeyspace_FullMethodName              = "/vtctlservice.Vtctld/DeleteKeyspace"
-	Vtctld_DeleteShards_FullMethodName                = "/vtctlservice.Vtctld/DeleteShards"
-	Vtctld_DeleteSrvVSchema_FullMethodName            = "/vtctlservice.Vtctld/DeleteSrvVSchema"
-	Vtctld_DeleteTablets_FullMethodName               = "/vtctlservice.Vtctld/DeleteTablets"
-	Vtctld_EmergencyReparentShard_FullMethodName      = "/vtctlservice.Vtctld/EmergencyReparentShard"
-	Vtctld_ExecuteFetchAsApp_FullMethodName           = "/vtctlservice.Vtctld/ExecuteFetchAsApp"
-	Vtctld_ExecuteFetchAsDBA_FullMethodName           = "/vtctlservice.Vtctld/ExecuteFetchAsDBA"
-	Vtctld_ExecuteHook_FullMethodName                 = "/vtctlservice.Vtctld/ExecuteHook"
-	Vtctld_ExecuteMultiFetchAsDBA_FullMethodName      = "/vtctlservice.Vtctld/ExecuteMultiFetchAsDBA"
-	Vtctld_FindAllShardsInKeyspace_FullMethodName     = "/vtctlservice.Vtctld/FindAllShardsInKeyspace"
-	Vtctld_ForceCutOverSchemaMigration_FullMethodName = "/vtctlservice.Vtctld/ForceCutOverSchemaMigration"
-	Vtctld_GetBackups_FullMethodName                  = "/vtctlservice.Vtctld/GetBackups"
-	Vtctld_GetCellInfo_FullMethodName                 = "/vtctlservice.Vtctld/GetCellInfo"
-	Vtctld_GetCellInfoNames_FullMethodName            = "/vtctlservice.Vtctld/GetCellInfoNames"
-	Vtctld_GetCellsAliases_FullMethodName             = "/vtctlservice.Vtctld/GetCellsAliases"
-	Vtctld_GetFullStatus_FullMethodName               = "/vtctlservice.Vtctld/GetFullStatus"
-	Vtctld_GetKeyspace_FullMethodName                 = "/vtctlservice.Vtctld/GetKeyspace"
-	Vtctld_GetKeyspaces_FullMethodName                = "/vtctlservice.Vtctld/GetKeyspaces"
-	Vtctld_GetKeyspaceRoutingRules_FullMethodName     = "/vtctlservice.Vtctld/GetKeyspaceRoutingRules"
-	Vtctld_GetPermissions_FullMethodName              = "/vtctlservice.Vtctld/GetPermissions"
-	Vtctld_GetRoutingRules_FullMethodName             = "/vtctlservice.Vtctld/GetRoutingRules"
-	Vtctld_GetSchema_FullMethodName                   = "/vtctlservice.Vtctld/GetSchema"
-	Vtctld_GetSchemaMigrations_FullMethodName         = "/vtctlservice.Vtctld/GetSchemaMigrations"
-	Vtctld_GetShardReplication_FullMethodName         = "/vtctlservice.Vtctld/GetShardReplication"
-	Vtctld_GetShard_FullMethodName                    = "/vtctlservice.Vtctld/GetShard"
-	Vtctld_GetShardRoutingRules_FullMethodName        = "/vtctlservice.Vtctld/GetShardRoutingRules"
-	Vtctld_GetSrvKeyspaceNames_FullMethodName         = "/vtctlservice.Vtctld/GetSrvKeyspaceNames"
-	Vtctld_GetSrvKeyspaces_FullMethodName             = "/vtctlservice.Vtctld/GetSrvKeyspaces"
-	Vtctld_UpdateThrottlerConfig_FullMethodName       = "/vtctlservice.Vtctld/UpdateThrottlerConfig"
-	Vtctld_GetSrvVSchema_FullMethodName               = "/vtctlservice.Vtctld/GetSrvVSchema"
-	Vtctld_GetSrvVSchemas_FullMethodName              = "/vtctlservice.Vtctld/GetSrvVSchemas"
-	Vtctld_GetTablet_FullMethodName                   = "/vtctlservice.Vtctld/GetTablet"
-	Vtctld_GetTablets_FullMethodName                  = "/vtctlservice.Vtctld/GetTablets"
-	Vtctld_GetThrottlerStatus_FullMethodName          = "/vtctlservice.Vtctld/GetThrottlerStatus"
-	Vtctld_GetTopologyPath_FullMethodName             = "/vtctlservice.Vtctld/GetTopologyPath"
-	Vtctld_GetTransactionInfo_FullMethodName          = "/vtctlservice.Vtctld/GetTransactionInfo"
-	Vtctld_GetUnresolvedTransactions_FullMethodName   = "/vtctlservice.Vtctld/GetUnresolvedTransactions"
-	Vtctld_GetVersion_FullMethodName                  = "/vtctlservice.Vtctld/GetVersion"
-	Vtctld_GetVSchema_FullMethodName                  = "/vtctlservice.Vtctld/GetVSchema"
-	Vtctld_GetWorkflows_FullMethodName                = "/vtctlservice.Vtctld/GetWorkflows"
-	Vtctld_InitShardPrimary_FullMethodName            = "/vtctlservice.Vtctld/InitShardPrimary"
-	Vtctld_LaunchSchemaMigration_FullMethodName       = "/vtctlservice.Vtctld/LaunchSchemaMigration"
-	Vtctld_LookupVindexComplete_FullMethodName        = "/vtctlservice.Vtctld/LookupVindexComplete"
-	Vtctld_LookupVindexCreate_FullMethodName          = "/vtctlservice.Vtctld/LookupVindexCreate"
-	Vtctld_LookupVindexExternalize_FullMethodName     = "/vtctlservice.Vtctld/LookupVindexExternalize"
-	Vtctld_LookupVindexInternalize_FullMethodName     = "/vtctlservice.Vtctld/LookupVindexInternalize"
-	Vtctld_MaterializeCreate_FullMethodName           = "/vtctlservice.Vtctld/MaterializeCreate"
-	Vtctld_WorkflowAddTables_FullMethodName           = "/vtctlservice.Vtctld/WorkflowAddTables"
-	Vtctld_MigrateCreate_FullMethodName               = "/vtctlservice.Vtctld/MigrateCreate"
-	Vtctld_MountRegister_FullMethodName               = "/vtctlservice.Vtctld/MountRegister"
-	Vtctld_MountUnregister_FullMethodName             = "/vtctlservice.Vtctld/MountUnregister"
-	Vtctld_MountShow_FullMethodName                   = "/vtctlservice.Vtctld/MountShow"
-	Vtctld_MountList_FullMethodName                   = "/vtctlservice.Vtctld/MountList"
-	Vtctld_MoveTablesCreate_FullMethodName            = "/vtctlservice.Vtctld/MoveTablesCreate"
-	Vtctld_MoveTablesComplete_FullMethodName          = "/vtctlservice.Vtctld/MoveTablesComplete"
-	Vtctld_PingTablet_FullMethodName                  = "/vtctlservice.Vtctld/PingTablet"
-	Vtctld_PlannedReparentShard_FullMethodName        = "/vtctlservice.Vtctld/PlannedReparentShard"
-	Vtctld_RebuildKeyspaceGraph_FullMethodName        = "/vtctlservice.Vtctld/RebuildKeyspaceGraph"
-	Vtctld_RebuildVSchemaGraph_FullMethodName         = "/vtctlservice.Vtctld/RebuildVSchemaGraph"
-	Vtctld_RefreshState_FullMethodName                = "/vtctlservice.Vtctld/RefreshState"
-	Vtctld_RefreshStateByShard_FullMethodName         = "/vtctlservice.Vtctld/RefreshStateByShard"
-	Vtctld_ReloadSchema_FullMethodName                = "/vtctlservice.Vtctld/ReloadSchema"
-	Vtctld_ReloadSchemaKeyspace_FullMethodName        = "/vtctlservice.Vtctld/ReloadSchemaKeyspace"
-	Vtctld_ReloadSchemaShard_FullMethodName           = "/vtctlservice.Vtctld/ReloadSchemaShard"
-	Vtctld_RemoveBackup_FullMethodName                = "/vtctlservice.Vtctld/RemoveBackup"
-	Vtctld_RemoveKeyspaceCell_FullMethodName          = "/vtctlservice.Vtctld/RemoveKeyspaceCell"
-	Vtctld_RemoveShardCell_FullMethodName             = "/vtctlservice.Vtctld/RemoveShardCell"
-	Vtctld_ReparentTablet_FullMethodName              = "/vtctlservice.Vtctld/ReparentTablet"
-	Vtctld_ReshardCreate_FullMethodName               = "/vtctlservice.Vtctld/ReshardCreate"
-	Vtctld_RestoreFromBackup_FullMethodName           = "/vtctlservice.Vtctld/RestoreFromBackup"
-	Vtctld_RetrySchemaMigration_FullMethodName        = "/vtctlservice.Vtctld/RetrySchemaMigration"
-	Vtctld_RunHealthCheck_FullMethodName              = "/vtctlservice.Vtctld/RunHealthCheck"
-	Vtctld_SetKeyspaceDurabilityPolicy_FullMethodName = "/vtctlservice.Vtctld/SetKeyspaceDurabilityPolicy"
-	Vtctld_SetShardIsPrimaryServing_FullMethodName    = "/vtctlservice.Vtctld/SetShardIsPrimaryServing"
-	Vtctld_SetShardTabletControl_FullMethodName       = "/vtctlservice.Vtctld/SetShardTabletControl"
-	Vtctld_SetVtorcEmergencyReparent_FullMethodName   = "/vtctlservice.Vtctld/SetVtorcEmergencyReparent"
-	Vtctld_SetWritable_FullMethodName                 = "/vtctlservice.Vtctld/SetWritable"
-	Vtctld_ShardReplicationAdd_FullMethodName         = "/vtctlservice.Vtctld/ShardReplicationAdd"
-	Vtctld_ShardReplicationFix_FullMethodName         = "/vtctlservice.Vtctld/ShardReplicationFix"
-	Vtctld_ShardReplicationPositions_FullMethodName   = "/vtctlservice.Vtctld/ShardReplicationPositions"
-	Vtctld_ShardReplicationRemove_FullMethodName      = "/vtctlservice.Vtctld/ShardReplicationRemove"
-	Vtctld_SleepTablet_FullMethodName                 = "/vtctlservice.Vtctld/SleepTablet"
-	Vtctld_SourceShardAdd_FullMethodName              = "/vtctlservice.Vtctld/SourceShardAdd"
-	Vtctld_SourceShardDelete_FullMethodName           = "/vtctlservice.Vtctld/SourceShardDelete"
-	Vtctld_StartReplication_FullMethodName            = "/vtctlservice.Vtctld/StartReplication"
-	Vtctld_StopReplication_FullMethodName             = "/vtctlservice.Vtctld/StopReplication"
-	Vtctld_TabletExternallyReparented_FullMethodName  = "/vtctlservice.Vtctld/TabletExternallyReparented"
-	Vtctld_UpdateCellInfo_FullMethodName              = "/vtctlservice.Vtctld/UpdateCellInfo"
-	Vtctld_UpdateCellsAlias_FullMethodName            = "/vtctlservice.Vtctld/UpdateCellsAlias"
-	Vtctld_Validate_FullMethodName                    = "/vtctlservice.Vtctld/Validate"
-	Vtctld_ValidateKeyspace_FullMethodName            = "/vtctlservice.Vtctld/ValidateKeyspace"
-	Vtctld_ValidatePermissionsKeyspace_FullMethodName = "/vtctlservice.Vtctld/ValidatePermissionsKeyspace"
-	Vtctld_ValidateSchemaKeyspace_FullMethodName      = "/vtctlservice.Vtctld/ValidateSchemaKeyspace"
-	Vtctld_ValidateShard_FullMethodName               = "/vtctlservice.Vtctld/ValidateShard"
-	Vtctld_ValidateVersionKeyspace_FullMethodName     = "/vtctlservice.Vtctld/ValidateVersionKeyspace"
-	Vtctld_ValidateVersionShard_FullMethodName        = "/vtctlservice.Vtctld/ValidateVersionShard"
-	Vtctld_ValidateVSchema_FullMethodName             = "/vtctlservice.Vtctld/ValidateVSchema"
-	Vtctld_VDiffCreate_FullMethodName                 = "/vtctlservice.Vtctld/VDiffCreate"
-	Vtctld_VDiffDelete_FullMethodName                 = "/vtctlservice.Vtctld/VDiffDelete"
-	Vtctld_VDiffResume_FullMethodName                 = "/vtctlservice.Vtctld/VDiffResume"
-	Vtctld_VDiffShow_FullMethodName                   = "/vtctlservice.Vtctld/VDiffShow"
-	Vtctld_VDiffStop_FullMethodName                   = "/vtctlservice.Vtctld/VDiffStop"
-	Vtctld_VDiffUpdate_FullMethodName                 = "/vtctlservice.Vtctld/VDiffUpdate"
-	Vtctld_WorkflowDelete_FullMethodName              = "/vtctlservice.Vtctld/WorkflowDelete"
-	Vtctld_WorkflowStatus_FullMethodName              = "/vtctlservice.Vtctld/WorkflowStatus"
-	Vtctld_WorkflowSwitchTraffic_FullMethodName       = "/vtctlservice.Vtctld/WorkflowSwitchTraffic"
-	Vtctld_WorkflowUpdate_FullMethodName              = "/vtctlservice.Vtctld/WorkflowUpdate"
-	Vtctld_GetMirrorRules_FullMethodName              = "/vtctlservice.Vtctld/GetMirrorRules"
-	Vtctld_WorkflowMirrorTraffic_FullMethodName       = "/vtctlservice.Vtctld/WorkflowMirrorTraffic"
-	Vtctld_UpdateQueryThrottlerConfig_FullMethodName  = "/vtctlservice.Vtctld/UpdateQueryThrottlerConfig"
+	Vtctld_AddCellInfo_FullMethodName                    = "/vtctlservice.Vtctld/AddCellInfo"
+	Vtctld_AddCellsAlias_FullMethodName                  = "/vtctlservice.Vtctld/AddCellsAlias"
+	Vtctld_ApplyRoutingRules_FullMethodName              = "/vtctlservice.Vtctld/ApplyRoutingRules"
+	Vtctld_ApplySchema_FullMethodName                    = "/vtctlservice.Vtctld/ApplySchema"
+	Vtctld_ApplyKeyspaceRoutingRules_FullMethodName      = "/vtctlservice.Vtctld/ApplyKeyspaceRoutingRules"
+	Vtctld_ApplyShardRoutingRules_FullMethodName         = "/vtctlservice.Vtctld/ApplyShardRoutingRules"
+	Vtctld_ApplyVSchema_FullMethodName                   = "/vtctlservice.Vtctld/ApplyVSchema"
+	Vtctld_Backup_FullMethodName                         = "/vtctlservice.Vtctld/Backup"
+	Vtctld_BackupShard_FullMethodName                    = "/vtctlservice.Vtctld/BackupShard"
+	Vtctld_CancelSchemaMigration_FullMethodName          = "/vtctlservice.Vtctld/CancelSchemaMigration"
+	Vtctld_ChangeTabletTags_FullMethodName               = "/vtctlservice.Vtctld/ChangeTabletTags"
+	Vtctld_ChangeTabletType_FullMethodName               = "/vtctlservice.Vtctld/ChangeTabletType"
+	Vtctld_CheckThrottler_FullMethodName                 = "/vtctlservice.Vtctld/CheckThrottler"
+	Vtctld_CleanupSchemaMigration_FullMethodName         = "/vtctlservice.Vtctld/CleanupSchemaMigration"
+	Vtctld_CompleteSchemaMigration_FullMethodName        = "/vtctlservice.Vtctld/CompleteSchemaMigration"
+	Vtctld_ConcludeTransaction_FullMethodName            = "/vtctlservice.Vtctld/ConcludeTransaction"
+	Vtctld_CopySchemaShard_FullMethodName                = "/vtctlservice.Vtctld/CopySchemaShard"
+	Vtctld_CreateKeyspace_FullMethodName                 = "/vtctlservice.Vtctld/CreateKeyspace"
+	Vtctld_CreateShard_FullMethodName                    = "/vtctlservice.Vtctld/CreateShard"
+	Vtctld_DeleteCellInfo_FullMethodName                 = "/vtctlservice.Vtctld/DeleteCellInfo"
+	Vtctld_DeleteCellsAlias_FullMethodName               = "/vtctlservice.Vtctld/DeleteCellsAlias"
+	Vtctld_DeleteKeyspace_FullMethodName                 = "/vtctlservice.Vtctld/DeleteKeyspace"
+	Vtctld_DeleteShards_FullMethodName                   = "/vtctlservice.Vtctld/DeleteShards"
+	Vtctld_DeleteSrvVSchema_FullMethodName               = "/vtctlservice.Vtctld/DeleteSrvVSchema"
+	Vtctld_DeleteTablets_FullMethodName                  = "/vtctlservice.Vtctld/DeleteTablets"
+	Vtctld_EmergencyReparentShard_FullMethodName         = "/vtctlservice.Vtctld/EmergencyReparentShard"
+	Vtctld_ExecuteFetchAsApp_FullMethodName              = "/vtctlservice.Vtctld/ExecuteFetchAsApp"
+	Vtctld_ExecuteFetchAsDBA_FullMethodName              = "/vtctlservice.Vtctld/ExecuteFetchAsDBA"
+	Vtctld_ExecuteHook_FullMethodName                    = "/vtctlservice.Vtctld/ExecuteHook"
+	Vtctld_ExecuteMultiFetchAsDBA_FullMethodName         = "/vtctlservice.Vtctld/ExecuteMultiFetchAsDBA"
+	Vtctld_FindAllShardsInKeyspace_FullMethodName        = "/vtctlservice.Vtctld/FindAllShardsInKeyspace"
+	Vtctld_ForceCutOverSchemaMigration_FullMethodName    = "/vtctlservice.Vtctld/ForceCutOverSchemaMigration"
+	Vtctld_GetBackups_FullMethodName                     = "/vtctlservice.Vtctld/GetBackups"
+	Vtctld_GetCellInfo_FullMethodName                    = "/vtctlservice.Vtctld/GetCellInfo"
+	Vtctld_GetCellInfoNames_FullMethodName               = "/vtctlservice.Vtctld/GetCellInfoNames"
+	Vtctld_GetCellsAliases_FullMethodName                = "/vtctlservice.Vtctld/GetCellsAliases"
+	Vtctld_GetBufferPoolPageLoadStatus_FullMethodName    = "/vtctlservice.Vtctld/GetBufferPoolPageLoadStatus"
+	Vtctld_GetFullStatus_FullMethodName                  = "/vtctlservice.Vtctld/GetFullStatus"
+	Vtctld_GetKeyspace_FullMethodName                    = "/vtctlservice.Vtctld/GetKeyspace"
+	Vtctld_GetKeyspaces_FullMethodName                   = "/vtctlservice.Vtctld/GetKeyspaces"
+	Vtctld_GetKeyspaceRoutingRules_FullMethodName        = "/vtctlservice.Vtctld/GetKeyspaceRoutingRules"
+	Vtctld_GetPermissions_FullMethodName                 = "/vtctlservice.Vtctld/GetPermissions"
+	Vtctld_GetRoutingRules_FullMethodName                = "/vtctlservice.Vtctld/GetRoutingRules"
+	Vtctld_GetSchema_FullMethodName                      = "/vtctlservice.Vtctld/GetSchema"
+	Vtctld_GetSchemaMigrations_FullMethodName            = "/vtctlservice.Vtctld/GetSchemaMigrations"
+	Vtctld_GetShardReplication_FullMethodName            = "/vtctlservice.Vtctld/GetShardReplication"
+	Vtctld_GetShard_FullMethodName                       = "/vtctlservice.Vtctld/GetShard"
+	Vtctld_GetShardRoutingRules_FullMethodName           = "/vtctlservice.Vtctld/GetShardRoutingRules"
+	Vtctld_GetSrvKeyspaceNames_FullMethodName            = "/vtctlservice.Vtctld/GetSrvKeyspaceNames"
+	Vtctld_GetSrvKeyspaces_FullMethodName                = "/vtctlservice.Vtctld/GetSrvKeyspaces"
+	Vtctld_UpdateThrottlerConfig_FullMethodName          = "/vtctlservice.Vtctld/UpdateThrottlerConfig"
+	Vtctld_GetSrvVSchema_FullMethodName                  = "/vtctlservice.Vtctld/GetSrvVSchema"
+	Vtctld_GetSrvVSchemas_FullMethodName                 = "/vtctlservice.Vtctld/GetSrvVSchemas"
+	Vtctld_GetTablet_FullMethodName                      = "/vtctlservice.Vtctld/GetTablet"
+	Vtctld_GetTablets_FullMethodName                     = "/vtctlservice.Vtctld/GetTablets"
+	Vtctld_GetThrottlerStatus_FullMethodName             = "/vtctlservice.Vtctld/GetThrottlerStatus"
+	Vtctld_GetTopologyPath_FullMethodName                = "/vtctlservice.Vtctld/GetTopologyPath"
+	Vtctld_GetTransactionInfo_FullMethodName             = "/vtctlservice.Vtctld/GetTransactionInfo"
+	Vtctld_GetUnresolvedTransactions_FullMethodName      = "/vtctlservice.Vtctld/GetUnresolvedTransactions"
+	Vtctld_GetVersion_FullMethodName                     = "/vtctlservice.Vtctld/GetVersion"
+	Vtctld_GetVSchema_FullMethodName                     = "/vtctlservice.Vtctld/GetVSchema"
+	Vtctld_GetWorkflows_FullMethodName                   = "/vtctlservice.Vtctld/GetWorkflows"
+	Vtctld_InitShardPrimary_FullMethodName               = "/vtctlservice.Vtctld/InitShardPrimary"
+	Vtctld_LaunchSchemaMigration_FullMethodName          = "/vtctlservice.Vtctld/LaunchSchemaMigration"
+	Vtctld_LoadBufferPoolPagesFromPrimary_FullMethodName = "/vtctlservice.Vtctld/LoadBufferPoolPagesFromPrimary"
+	Vtctld_RestartWithBufferPoolPrewarm_FullMethodName   = "/vtctlservice.Vtctld/RestartWithBufferPoolPrewarm"
+	Vtctld_LookupVindexComplete_FullMethodName           = "/vtctlservice.Vtctld/LookupVindexComplete"
+	Vtctld_LookupVindexCreate_FullMethodName             = "/vtctlservice.Vtctld/LookupVindexCreate"
+	Vtctld_LookupVindexExternalize_FullMethodName        = "/vtctlservice.Vtctld/LookupVindexExternalize"
+	Vtctld_LookupVindexInternalize_FullMethodName        = "/vtctlservice.Vtctld/LookupVindexInternalize"
+	Vtctld_MaterializeCreate_FullMethodName              = "/vtctlservice.Vtctld/MaterializeCreate"
+	Vtctld_WorkflowAddTables_FullMethodName              = "/vtctlservice.Vtctld/WorkflowAddTables"
+	Vtctld_MigrateCreate_FullMethodName                  = "/vtctlservice.Vtctld/MigrateCreate"
+	Vtctld_MountRegister_FullMethodName                  = "/vtctlservice.Vtctld/MountRegister"
+	Vtctld_MountUnregister_FullMethodName                = "/vtctlservice.Vtctld/MountUnregister"
+	Vtctld_MountShow_FullMethodName                      = "/vtctlservice.Vtctld/MountShow"
+	Vtctld_MountList_FullMethodName                      = "/vtctlservice.Vtctld/MountList"
+	Vtctld_MoveTablesCreate_FullMethodName               = "/vtctlservice.Vtctld/MoveTablesCreate"
+	Vtctld_MoveTablesComplete_FullMethodName             = "/vtctlservice.Vtctld/MoveTablesComplete"
+	Vtctld_PingTablet_FullMethodName                     = "/vtctlservice.Vtctld/PingTablet"
+	Vtctld_PlannedReparentShard_FullMethodName           = "/vtctlservice.Vtctld/PlannedReparentShard"
+	Vtctld_RebuildKeyspaceGraph_FullMethodName           = "/vtctlservice.Vtctld/RebuildKeyspaceGraph"
+	Vtctld_RebuildVSchemaGraph_FullMethodName            = "/vtctlservice.Vtctld/RebuildVSchemaGraph"
+	Vtctld_RefreshState_FullMethodName                   = "/vtctlservice.Vtctld/RefreshState"
+	Vtctld_RefreshStateByShard_FullMethodName            = "/vtctlservice.Vtctld/RefreshStateByShard"
+	Vtctld_ReloadSchema_FullMethodName                   = "/vtctlservice.Vtctld/ReloadSchema"
+	Vtctld_ReloadSchemaKeyspace_FullMethodName           = "/vtctlservice.Vtctld/ReloadSchemaKeyspace"
+	Vtctld_ReloadSchemaShard_FullMethodName              = "/vtctlservice.Vtctld/ReloadSchemaShard"
+	Vtctld_RemoveBackup_FullMethodName                   = "/vtctlservice.Vtctld/RemoveBackup"
+	Vtctld_RemoveKeyspaceCell_FullMethodName             = "/vtctlservice.Vtctld/RemoveKeyspaceCell"
+	Vtctld_RemoveShardCell_FullMethodName                = "/vtctlservice.Vtctld/RemoveShardCell"
+	Vtctld_ReparentTablet_FullMethodName                 = "/vtctlservice.Vtctld/ReparentTablet"
+	Vtctld_ReshardCreate_FullMethodName                  = "/vtctlservice.Vtctld/ReshardCreate"
+	Vtctld_RestoreFromBackup_FullMethodName              = "/vtctlservice.Vtctld/RestoreFromBackup"
+	Vtctld_RetrySchemaMigration_FullMethodName           = "/vtctlservice.Vtctld/RetrySchemaMigration"
+	Vtctld_RunHealthCheck_FullMethodName                 = "/vtctlservice.Vtctld/RunHealthCheck"
+	Vtctld_SetKeyspaceDurabilityPolicy_FullMethodName    = "/vtctlservice.Vtctld/SetKeyspaceDurabilityPolicy"
+	Vtctld_SetShardIsPrimaryServing_FullMethodName       = "/vtctlservice.Vtctld/SetShardIsPrimaryServing"
+	Vtctld_SetShardTabletControl_FullMethodName          = "/vtctlservice.Vtctld/SetShardTabletControl"
+	Vtctld_SetVtorcEmergencyReparent_FullMethodName      = "/vtctlservice.Vtctld/SetVtorcEmergencyReparent"
+	Vtctld_SetWritable_FullMethodName                    = "/vtctlservice.Vtctld/SetWritable"
+	Vtctld_ShardReplicationAdd_FullMethodName            = "/vtctlservice.Vtctld/ShardReplicationAdd"
+	Vtctld_ShardReplicationFix_FullMethodName            = "/vtctlservice.Vtctld/ShardReplicationFix"
+	Vtctld_ShardReplicationPositions_FullMethodName      = "/vtctlservice.Vtctld/ShardReplicationPositions"
+	Vtctld_ShardReplicationRemove_FullMethodName         = "/vtctlservice.Vtctld/ShardReplicationRemove"
+	Vtctld_SleepTablet_FullMethodName                    = "/vtctlservice.Vtctld/SleepTablet"
+	Vtctld_SourceShardAdd_FullMethodName                 = "/vtctlservice.Vtctld/SourceShardAdd"
+	Vtctld_SourceShardDelete_FullMethodName              = "/vtctlservice.Vtctld/SourceShardDelete"
+	Vtctld_StartReplication_FullMethodName               = "/vtctlservice.Vtctld/StartReplication"
+	Vtctld_StopReplication_FullMethodName                = "/vtctlservice.Vtctld/StopReplication"
+	Vtctld_TabletExternallyReparented_FullMethodName     = "/vtctlservice.Vtctld/TabletExternallyReparented"
+	Vtctld_UpdateCellInfo_FullMethodName                 = "/vtctlservice.Vtctld/UpdateCellInfo"
+	Vtctld_UpdateCellsAlias_FullMethodName               = "/vtctlservice.Vtctld/UpdateCellsAlias"
+	Vtctld_Validate_FullMethodName                       = "/vtctlservice.Vtctld/Validate"
+	Vtctld_ValidateKeyspace_FullMethodName               = "/vtctlservice.Vtctld/ValidateKeyspace"
+	Vtctld_ValidatePermissionsKeyspace_FullMethodName    = "/vtctlservice.Vtctld/ValidatePermissionsKeyspace"
+	Vtctld_ValidateSchemaKeyspace_FullMethodName         = "/vtctlservice.Vtctld/ValidateSchemaKeyspace"
+	Vtctld_ValidateShard_FullMethodName                  = "/vtctlservice.Vtctld/ValidateShard"
+	Vtctld_ValidateVersionKeyspace_FullMethodName        = "/vtctlservice.Vtctld/ValidateVersionKeyspace"
+	Vtctld_ValidateVersionShard_FullMethodName           = "/vtctlservice.Vtctld/ValidateVersionShard"
+	Vtctld_ValidateVSchema_FullMethodName                = "/vtctlservice.Vtctld/ValidateVSchema"
+	Vtctld_VDiffCreate_FullMethodName                    = "/vtctlservice.Vtctld/VDiffCreate"
+	Vtctld_VDiffDelete_FullMethodName                    = "/vtctlservice.Vtctld/VDiffDelete"
+	Vtctld_VDiffResume_FullMethodName                    = "/vtctlservice.Vtctld/VDiffResume"
+	Vtctld_VDiffShow_FullMethodName                      = "/vtctlservice.Vtctld/VDiffShow"
+	Vtctld_VDiffStop_FullMethodName                      = "/vtctlservice.Vtctld/VDiffStop"
+	Vtctld_VDiffUpdate_FullMethodName                    = "/vtctlservice.Vtctld/VDiffUpdate"
+	Vtctld_WorkflowDelete_FullMethodName                 = "/vtctlservice.Vtctld/WorkflowDelete"
+	Vtctld_WorkflowStatus_FullMethodName                 = "/vtctlservice.Vtctld/WorkflowStatus"
+	Vtctld_WorkflowSwitchTraffic_FullMethodName          = "/vtctlservice.Vtctld/WorkflowSwitchTraffic"
+	Vtctld_WorkflowUpdate_FullMethodName                 = "/vtctlservice.Vtctld/WorkflowUpdate"
+	Vtctld_GetMirrorRules_FullMethodName                 = "/vtctlservice.Vtctld/GetMirrorRules"
+	Vtctld_WorkflowMirrorTraffic_FullMethodName          = "/vtctlservice.Vtctld/WorkflowMirrorTraffic"
+	Vtctld_UpdateQueryThrottlerConfig_FullMethodName     = "/vtctlservice.Vtctld/UpdateQueryThrottlerConfig"
 )
 
 // VtctldClient is the client API for Vtctld service.
@@ -382,6 +385,8 @@ type VtctldClient interface {
 	// GetCellsAliases returns a mapping of cell alias to cells identified by that
 	// alias.
 	GetCellsAliases(ctx context.Context, in *vtctldata.GetCellsAliasesRequest, opts ...grpc.CallOption) (*vtctldata.GetCellsAliasesResponse, error)
+	// GetBufferPoolPageLoadStatus reports the progress of the buffer pool warm-up on a tablet.
+	GetBufferPoolPageLoadStatus(ctx context.Context, in *vtctldata.GetBufferPoolPageLoadStatusRequest, opts ...grpc.CallOption) (*vtctldata.GetBufferPoolPageLoadStatusResponse, error)
 	// GetFullStatus returns the full status of MySQL including the replication information, semi-sync information, GTID information among others
 	GetFullStatus(ctx context.Context, in *vtctldata.GetFullStatusRequest, opts ...grpc.CallOption) (*vtctldata.GetFullStatusResponse, error)
 	// GetKeyspace reads the given keyspace from the topo and returns it.
@@ -449,6 +454,10 @@ type VtctldClient interface {
 	InitShardPrimary(ctx context.Context, in *vtctldata.InitShardPrimaryRequest, opts ...grpc.CallOption) (*vtctldata.InitShardPrimaryResponse, error)
 	// LaunchSchemaMigration launches one or all migrations executed with --postpone-launch.
 	LaunchSchemaMigration(ctx context.Context, in *vtctldata.LaunchSchemaMigrationRequest, opts ...grpc.CallOption) (*vtctldata.LaunchSchemaMigrationResponse, error)
+	// LoadBufferPoolPagesFromPrimary warms a replica's buffer pool from the primary's page list.
+	LoadBufferPoolPagesFromPrimary(ctx context.Context, in *vtctldata.LoadBufferPoolPagesFromPrimaryRequest, opts ...grpc.CallOption) (*vtctldata.LoadBufferPoolPagesFromPrimaryResponse, error)
+	// RestartWithBufferPoolPrewarm restarts a tablet's mysqld and reloads its buffer pool.
+	RestartWithBufferPoolPrewarm(ctx context.Context, in *vtctldata.RestartWithBufferPoolPrewarmRequest, opts ...grpc.CallOption) (*vtctldata.RestartWithBufferPoolPrewarmResponse, error)
 	LookupVindexComplete(ctx context.Context, in *vtctldata.LookupVindexCompleteRequest, opts ...grpc.CallOption) (*vtctldata.LookupVindexCompleteResponse, error)
 	LookupVindexCreate(ctx context.Context, in *vtctldata.LookupVindexCreateRequest, opts ...grpc.CallOption) (*vtctldata.LookupVindexCreateResponse, error)
 	LookupVindexExternalize(ctx context.Context, in *vtctldata.LookupVindexExternalizeRequest, opts ...grpc.CallOption) (*vtctldata.LookupVindexExternalizeResponse, error)
@@ -1033,6 +1042,16 @@ func (c *vtctldClient) GetCellsAliases(ctx context.Context, in *vtctldata.GetCel
 	return out, nil
 }
 
+func (c *vtctldClient) GetBufferPoolPageLoadStatus(ctx context.Context, in *vtctldata.GetBufferPoolPageLoadStatusRequest, opts ...grpc.CallOption) (*vtctldata.GetBufferPoolPageLoadStatusResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(vtctldata.GetBufferPoolPageLoadStatusResponse)
+	err := c.cc.Invoke(ctx, Vtctld_GetBufferPoolPageLoadStatus_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *vtctldClient) GetFullStatus(ctx context.Context, in *vtctldata.GetFullStatusRequest, opts ...grpc.CallOption) (*vtctldata.GetFullStatusResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(vtctldata.GetFullStatusResponse)
@@ -1297,6 +1316,26 @@ func (c *vtctldClient) LaunchSchemaMigration(ctx context.Context, in *vtctldata.
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(vtctldata.LaunchSchemaMigrationResponse)
 	err := c.cc.Invoke(ctx, Vtctld_LaunchSchemaMigration_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *vtctldClient) LoadBufferPoolPagesFromPrimary(ctx context.Context, in *vtctldata.LoadBufferPoolPagesFromPrimaryRequest, opts ...grpc.CallOption) (*vtctldata.LoadBufferPoolPagesFromPrimaryResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(vtctldata.LoadBufferPoolPagesFromPrimaryResponse)
+	err := c.cc.Invoke(ctx, Vtctld_LoadBufferPoolPagesFromPrimary_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *vtctldClient) RestartWithBufferPoolPrewarm(ctx context.Context, in *vtctldata.RestartWithBufferPoolPrewarmRequest, opts ...grpc.CallOption) (*vtctldata.RestartWithBufferPoolPrewarmResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(vtctldata.RestartWithBufferPoolPrewarmResponse)
+	err := c.cc.Invoke(ctx, Vtctld_RestartWithBufferPoolPrewarm_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -2094,6 +2133,8 @@ type VtctldServer interface {
 	// GetCellsAliases returns a mapping of cell alias to cells identified by that
 	// alias.
 	GetCellsAliases(context.Context, *vtctldata.GetCellsAliasesRequest) (*vtctldata.GetCellsAliasesResponse, error)
+	// GetBufferPoolPageLoadStatus reports the progress of the buffer pool warm-up on a tablet.
+	GetBufferPoolPageLoadStatus(context.Context, *vtctldata.GetBufferPoolPageLoadStatusRequest) (*vtctldata.GetBufferPoolPageLoadStatusResponse, error)
 	// GetFullStatus returns the full status of MySQL including the replication information, semi-sync information, GTID information among others
 	GetFullStatus(context.Context, *vtctldata.GetFullStatusRequest) (*vtctldata.GetFullStatusResponse, error)
 	// GetKeyspace reads the given keyspace from the topo and returns it.
@@ -2161,6 +2202,10 @@ type VtctldServer interface {
 	InitShardPrimary(context.Context, *vtctldata.InitShardPrimaryRequest) (*vtctldata.InitShardPrimaryResponse, error)
 	// LaunchSchemaMigration launches one or all migrations executed with --postpone-launch.
 	LaunchSchemaMigration(context.Context, *vtctldata.LaunchSchemaMigrationRequest) (*vtctldata.LaunchSchemaMigrationResponse, error)
+	// LoadBufferPoolPagesFromPrimary warms a replica's buffer pool from the primary's page list.
+	LoadBufferPoolPagesFromPrimary(context.Context, *vtctldata.LoadBufferPoolPagesFromPrimaryRequest) (*vtctldata.LoadBufferPoolPagesFromPrimaryResponse, error)
+	// RestartWithBufferPoolPrewarm restarts a tablet's mysqld and reloads its buffer pool.
+	RestartWithBufferPoolPrewarm(context.Context, *vtctldata.RestartWithBufferPoolPrewarmRequest) (*vtctldata.RestartWithBufferPoolPrewarmResponse, error)
 	LookupVindexComplete(context.Context, *vtctldata.LookupVindexCompleteRequest) (*vtctldata.LookupVindexCompleteResponse, error)
 	LookupVindexCreate(context.Context, *vtctldata.LookupVindexCreateRequest) (*vtctldata.LookupVindexCreateResponse, error)
 	LookupVindexExternalize(context.Context, *vtctldata.LookupVindexExternalizeRequest) (*vtctldata.LookupVindexExternalizeResponse, error)
@@ -2475,6 +2520,9 @@ func (UnimplementedVtctldServer) GetCellInfoNames(context.Context, *vtctldata.Ge
 func (UnimplementedVtctldServer) GetCellsAliases(context.Context, *vtctldata.GetCellsAliasesRequest) (*vtctldata.GetCellsAliasesResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetCellsAliases not implemented")
 }
+func (UnimplementedVtctldServer) GetBufferPoolPageLoadStatus(context.Context, *vtctldata.GetBufferPoolPageLoadStatusRequest) (*vtctldata.GetBufferPoolPageLoadStatusResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetBufferPoolPageLoadStatus not implemented")
+}
 func (UnimplementedVtctldServer) GetFullStatus(context.Context, *vtctldata.GetFullStatusRequest) (*vtctldata.GetFullStatusResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetFullStatus not implemented")
 }
@@ -2555,6 +2603,12 @@ func (UnimplementedVtctldServer) InitShardPrimary(context.Context, *vtctldata.In
 }
 func (UnimplementedVtctldServer) LaunchSchemaMigration(context.Context, *vtctldata.LaunchSchemaMigrationRequest) (*vtctldata.LaunchSchemaMigrationResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method LaunchSchemaMigration not implemented")
+}
+func (UnimplementedVtctldServer) LoadBufferPoolPagesFromPrimary(context.Context, *vtctldata.LoadBufferPoolPagesFromPrimaryRequest) (*vtctldata.LoadBufferPoolPagesFromPrimaryResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method LoadBufferPoolPagesFromPrimary not implemented")
+}
+func (UnimplementedVtctldServer) RestartWithBufferPoolPrewarm(context.Context, *vtctldata.RestartWithBufferPoolPrewarmRequest) (*vtctldata.RestartWithBufferPoolPrewarmResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RestartWithBufferPoolPrewarm not implemented")
 }
 func (UnimplementedVtctldServer) LookupVindexComplete(context.Context, *vtctldata.LookupVindexCompleteRequest) (*vtctldata.LookupVindexCompleteResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method LookupVindexComplete not implemented")
@@ -3415,6 +3469,24 @@ func _Vtctld_GetCellsAliases_Handler(srv interface{}, ctx context.Context, dec f
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Vtctld_GetBufferPoolPageLoadStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(vtctldata.GetBufferPoolPageLoadStatusRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(VtctldServer).GetBufferPoolPageLoadStatus(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Vtctld_GetBufferPoolPageLoadStatus_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(VtctldServer).GetBufferPoolPageLoadStatus(ctx, req.(*vtctldata.GetBufferPoolPageLoadStatusRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Vtctld_GetFullStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(vtctldata.GetFullStatusRequest)
 	if err := dec(in); err != nil {
@@ -3897,6 +3969,42 @@ func _Vtctld_LaunchSchemaMigration_Handler(srv interface{}, ctx context.Context,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(VtctldServer).LaunchSchemaMigration(ctx, req.(*vtctldata.LaunchSchemaMigrationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Vtctld_LoadBufferPoolPagesFromPrimary_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(vtctldata.LoadBufferPoolPagesFromPrimaryRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(VtctldServer).LoadBufferPoolPagesFromPrimary(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Vtctld_LoadBufferPoolPagesFromPrimary_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(VtctldServer).LoadBufferPoolPagesFromPrimary(ctx, req.(*vtctldata.LoadBufferPoolPagesFromPrimaryRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Vtctld_RestartWithBufferPoolPrewarm_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(vtctldata.RestartWithBufferPoolPrewarmRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(VtctldServer).RestartWithBufferPoolPrewarm(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Vtctld_RestartWithBufferPoolPrewarm_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(VtctldServer).RestartWithBufferPoolPrewarm(ctx, req.(*vtctldata.RestartWithBufferPoolPrewarmRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -5262,6 +5370,10 @@ var Vtctld_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _Vtctld_GetCellsAliases_Handler,
 		},
 		{
+			MethodName: "GetBufferPoolPageLoadStatus",
+			Handler:    _Vtctld_GetBufferPoolPageLoadStatus_Handler,
+		},
+		{
 			MethodName: "GetFullStatus",
 			Handler:    _Vtctld_GetFullStatus_Handler,
 		},
@@ -5368,6 +5480,14 @@ var Vtctld_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "LaunchSchemaMigration",
 			Handler:    _Vtctld_LaunchSchemaMigration_Handler,
+		},
+		{
+			MethodName: "LoadBufferPoolPagesFromPrimary",
+			Handler:    _Vtctld_LoadBufferPoolPagesFromPrimary_Handler,
+		},
+		{
+			MethodName: "RestartWithBufferPoolPrewarm",
+			Handler:    _Vtctld_RestartWithBufferPoolPrewarm_Handler,
 		},
 		{
 			MethodName: "LookupVindexComplete",
