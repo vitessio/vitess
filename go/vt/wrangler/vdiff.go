@@ -442,6 +442,15 @@ func (df *vdiff) diffTable(ctx context.Context, wr *Wrangler, table string, td *
 	if err := df.startQueryStreams(ctx, df.ts.SourceKeyspaceName(), df.sources, td.sourceExpression, filteredReplicationWaitTime); err != nil {
 		return vterrors.Wrap(err, "startQueryStreams(sources)")
 	}
+	// The source positions are written into the targets' stop_pos, so each one
+	// must parse. The targets' positions are never read, so they aren't parsed.
+	for _, source := range df.sources {
+		pos, err := replication.DecodePosition(source.snapshotPosition)
+		if err != nil {
+			return vterrors.Wrapf(err, "invalid snapshot position from tablet %s", topoproto.TabletAliasString(source.tablet.Alias))
+		}
+		source.snapshotPosition = replication.EncodePosition(pos)
+	}
 	// Fast forward the targets to the newly recorded source positions.
 	if err := df.syncTargets(ctx, filteredReplicationWaitTime); err != nil {
 		return vterrors.Wrap(err, "syncTargets")
@@ -1008,7 +1017,7 @@ func (df *vdiff) syncTargets(ctx context.Context, filteredReplicationWaitTime ti
 	err := df.ts.ForAllUIDs(func(target *workflow.MigrationTarget, uid int32) error {
 		bls := target.Sources[uid]
 		pos := df.sources[bls.Shard].snapshotPosition
-		query := fmt.Sprintf("update _vt.vreplication set state='Running', stop_pos='%s', message='synchronizing for vdiff' where id=%d", pos, uid)
+		query := fmt.Sprintf("update _vt.vreplication set state='Running', stop_pos=%s, message='synchronizing for vdiff' where id=%d", encodeString(pos), uid)
 		if _, err := df.ts.TabletManagerClient().VReplicationExec(ctx, target.GetPrimary().Tablet, query); err != nil {
 			return err
 		}

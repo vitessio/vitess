@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -1177,4 +1178,87 @@ func TestGetSourcePKCols_SubsetProjectionPersistReloadResume(t *testing.T) {
 	reloaded, err := wd.getTableLastPK(reloadClient, sourceTable.Name)
 	require.NoError(t, err)
 	require.Nil(t, reloaded, "no lastpk persisted, so resume must restart the whole table for both streams")
+}
+
+// TestInitializeSnapshotPosition verifies that a table diff parses the snapshot
+// position that a source tablet reports before writing it into the target
+// stream's stop_pos, so a position that does not parse fails the diff instead.
+func TestInitializeSnapshotPosition(t *testing.T) {
+	newInitializeDiffer := func(t *testing.T, gtid string) (*testVDiffEnv, *tableDiffer) {
+		tvde := newTestVDiffEnv(t)
+		t.Cleanup(tvde.close)
+		ct := tvde.createController(t, 1)
+		// The controller's run loop finds no runnable vdiff and exits, closing
+		// done, which initialize would take as a stop; wait for it and reopen done.
+		<-ct.done
+		ct.done = make(chan struct{})
+		ct.workflowFilter = fmt.Sprintf("where workflow = %s and db_name = %s", encodeString(tvde.workflow), encodeString(vdiffDBName))
+		ct.options.CoreOptions.TimeoutSeconds = 30
+		ct.options.PickerOptions = &tabletmanagerdatapb.VDiffPickerOptions{
+			SourceCell:  strings.Join(tstenv.Cells, ","),
+			TargetCell:  strings.Join(tstenv.Cells, ","),
+			TabletTypes: "primary",
+		}
+		tvde.dbClient.ExpectRequest(fmt.Sprintf("select id, source, pos from _vt.vreplication where workflow = '%s' and db_name = '%s'", tvde.workflow, vdiffDBName),
+			sqltypes.MakeTestResult(sqltypes.MakeTestFields("id|source|pos", "int64|varbinary|varbinary"),
+				fmt.Sprintf("1|%s|%s", vreplSource, vdiffSourceGtid)), nil)
+
+		vstreamRowsGtid = gtid
+		t.Cleanup(func() { vstreamRowsGtid = "" })
+
+		td := &tableDiffer{
+			wd:    &workflowDiffer{ct: ct, opts: ct.options},
+			table: testSchema.TableDefinitions[tableDefMap["t1"]],
+			tablePlan: &tablePlan{
+				sourceQuery: "select c1, c2 from t1 order by c1 asc",
+				targetQuery: "select c1, c2 from t1 order by c1 asc",
+			},
+		}
+		t.Cleanup(func() {
+			if td.shardStreamsCancel != nil {
+				td.shardStreamsCancel()
+			}
+			td.wgShardStreamers.Wait()
+		})
+		return tvde, td
+	}
+
+	t.Run("a position that does not parse fails before the target streams are synchronized", func(t *testing.T) {
+		tvde, td := newInitializeDiffer(t, "MySQL56/00000000-0000-0000-0000-000000000000:1', state='Stopped' where id=id -- ")
+
+		err := td.initialize(t.Context())
+		require.ErrorContains(t, err, "invalid snapshot position from tablet")
+		for _, query := range tvde.tmc.vreplicationExecQueries() {
+			assert.NotContains(t, query, "synchronizing for vdiff")
+		}
+		tvde.dbClient.Wait()
+	})
+}
+
+// TestSyncTargetStreamsStopPosWithQuote verifies that syncTargetStreams writes
+// the snapshot position into the stop_pos UPDATE as a single escaped string
+// literal. The position is set directly, so the test checks the escaping
+// whatever the position parser accepts.
+func TestSyncTargetStreamsStopPosWithQuote(t *testing.T) {
+	tmc := newFakeTMClient()
+	ct := &controller{
+		vde: &Engine{thisTablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "cell1", Uid: 100}}},
+		tmc: tmc,
+		sources: map[string]*migrationSource{
+			"0": {shardStreamer: &shardStreamer{snapshotPosition: "FilePos/x', state='Stopped' where id=id -- :4"}, vrID: 1},
+		},
+		options: &tabletmanagerdatapb.VDiffOptions{
+			CoreOptions: &tabletmanagerdatapb.VDiffCoreOptions{TimeoutSeconds: 30},
+		},
+		TableDiffPhaseTimings: stats.NewTimings("", "", ""),
+	}
+	td := &tableDiffer{wd: &workflowDiffer{ct: ct}, table: &tabletmanagerdatapb.TableDefinition{Name: "t1"}}
+
+	// The fake has no results for this tablet, so the UPDATE fails and
+	// syncTargetStreams returns before it waits for the position.
+	err := td.syncTargetStreams(t.Context())
+	require.ErrorContains(t, err, "not found for tablet 100")
+	assert.Equal(t, []string{
+		`update _vt.vreplication set state='Running', stop_pos='FilePos/x\', state=\'Stopped\' where id=id -- :4', message='synchronizing for vdiff' where id=1`,
+	}, tmc.vreplicationExecQueries())
 }
