@@ -504,12 +504,12 @@ func (l *Listener) handle(conn net.Conn, connectionID uint32, acceptTime time.Ti
 			return
 		}
 
-		clientAuthResponse, err = c.readEphemeralPacket()
+		// The response outlives this read, so it can't use a pooled buffer.
+		clientAuthResponse, err = c.readPacket()
 		if err != nil {
 			log.Errorf("Error reading auth switch response for %s: %v", c, err)
 			return
 		}
-		c.recycleReadPacket()
 	}
 
 	userData, err := negotiatedAuthMethod.HandleAuthPluginData(c, user, serverAuthPluginData, clientAuthResponse, conn.RemoteAddr())
