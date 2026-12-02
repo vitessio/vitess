@@ -133,15 +133,35 @@ func (tm *TabletManager) LoadBufferPoolPagesFromPrimary(
 	return &tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryResponse{}, nil
 }
 
-// RestartWithBufferPoolPrewarm restarts mysqld and reloads the buffer pool it had.
-// It is a stub that a later change replaces.
+// RestartWithBufferPoolPrewarm checks that this REPLICA or RDONLY can restart,
+// starts the job, and returns. The job restarts mysqld with
+// innodb_buffer_pool_dump_pct at 100 and dump_at_shutdown on, so the shutdown
+// dumps every page and the startup loads them, and the tablet stays DRAINED
+// until the load ends. GetBufferPoolPageLoadStatus reports the job's progress.
 func (tm *TabletManager) RestartWithBufferPoolPrewarm(
 	ctx context.Context,
 	req *tabletmanagerdatapb.RestartWithBufferPoolPrewarmRequest,
 ) (*tabletmanagerdatapb.RestartWithBufferPoolPrewarmResponse, error) {
-	return nil, vterrors.Errorf(
-		vtrpcpb.Code_UNIMPLEMENTED, "RestartWithBufferPoolPrewarm is not implemented",
-	)
+	allowed := []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY}
+	if _, err := tm.bufferPoolJobPreconditions(ctx, allowed...); err != nil {
+		return nil, err
+	}
+	restart := bufferPoolRestart{
+		allowed: allowed,
+		prepare: func(ctx context.Context) (func(context.Context) error, error) {
+			return bufferpool.PrepareFullDumpAtShutdown(ctx, tm.MysqlDaemon)
+		},
+		stopTimeout: shutdownTimeout(logutil.NewConsoleLogger(), req.MysqlShutdownTimeout),
+		loadTimeout: bufferPoolLoadTimeout(req.LoadTimeout),
+	}
+	restarting := tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse_RESTARTING
+	err := tm.startBufferPoolJob(restarting, func(ctx context.Context) error {
+		return tm.restartForBufferPoolLoad(ctx, restart)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &tabletmanagerdatapb.RestartWithBufferPoolPrewarmResponse{}, nil
 }
 
 // bufferPoolJobPreconditions refuses a buffer pool job with FAILED_PRECONDITION
@@ -1055,6 +1075,11 @@ func (tm *TabletManager) SendBufferPoolPages(
 	req *tabletmanagerdatapb.SendBufferPoolPagesRequest,
 	send func(*tabletmanagerdatapb.SendBufferPoolPagesResponse) error,
 ) error {
+	// A dump that straddles a self-restart could read dump_pct as 100 and then
+	// restore 100 onto the restarted mysqld.
+	if err := tm.refuseDuringBufferPoolJob(); err != nil {
+		return err
+	}
 	// One dump at a time: a concurrent second call would read the raised
 	// dump_pct as the original and restore it, and could not tell its own
 	// completion status from the first call's.

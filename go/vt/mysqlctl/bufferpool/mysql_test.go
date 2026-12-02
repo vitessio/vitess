@@ -34,9 +34,11 @@ var _ DBA = mysqlctl.MysqlDaemon(nil)
 // fakeDBA answers the dump_pct and dump status reads from a script, other
 // reads from results, and records every statement it executes.
 type fakeDBA struct {
-	pct      string
-	statuses []string
-	results  map[string]*sqltypes.Result
+	pct string
+	// atShutdown answers the dump_at_shutdown read.
+	atShutdown int64
+	statuses   []string
+	results    map[string]*sqltypes.Result
 
 	statusReads int
 	execs       []string
@@ -78,6 +80,9 @@ func (f *fakeDBA) FetchSuperQuery(_ context.Context, query string) (*sqltypes.Re
 	switch query {
 	case dumpPctQuery:
 		return oneValue(f.pct), nil
+	case dumpAtShutdownQuery:
+		// MySQL returns the variable as an integer.
+		return &sqltypes.Result{Rows: [][]sqltypes.Value{{sqltypes.NewInt64(f.atShutdown)}}}, nil
 	case dumpStatusQuery, loadStatusQuery:
 		if f.statusErr != nil {
 			return nil, f.statusErr
@@ -286,6 +291,140 @@ func TestDumpStatusReadFailsWhilePolling(t *testing.T) {
 	}
 	require.ErrorContains(t, Dump(boundedCtx(t), db, time.Millisecond), "boom")
 	assert.Equal(t, "set global innodb_buffer_pool_dump_pct = 25", db.execs[len(db.execs)-1])
+}
+
+func TestPrepareFullDumpAtShutdown(t *testing.T) {
+	const (
+		setPct100   = "set global innodb_buffer_pool_dump_pct = 100"
+		setAtOn     = "set global innodb_buffer_pool_dump_at_shutdown = on"
+		restorePct  = "set global innodb_buffer_pool_dump_pct = 25"
+		restoreOff  = "set global innodb_buffer_pool_dump_at_shutdown = off"
+		restoreOn   = "set global innodb_buffer_pool_dump_at_shutdown = on"
+		restoreFail = "restoring innodb_buffer_pool_dump_at_shutdown: boom"
+	)
+	errBoom := errors.New("boom")
+	failing := func(match string) func(string) error {
+		return func(query string) error {
+			if query == match {
+				return errBoom
+			}
+			return nil
+		}
+	}
+
+	t.Run("sets both and the undo restores both", func(t *testing.T) {
+		db := newFakeDBA("25")
+		db.atShutdown = 0
+		undo, err := PrepareFullDumpAtShutdown(t.Context(), db)
+		require.NoError(t, err)
+		require.NotNil(t, undo)
+		assert.Equal(t, []string{setPct100, setAtOn}, db.execs)
+		require.NoError(t, undo(t.Context()))
+		assert.Equal(t, []string{setPct100, setAtOn, restorePct, restoreOff}, db.execs)
+	})
+
+	t.Run("the undo restores dump_at_shutdown that was on", func(t *testing.T) {
+		db := newFakeDBA("100")
+		db.atShutdown = 1
+		undo, err := PrepareFullDumpAtShutdown(t.Context(), db)
+		require.NoError(t, err)
+		require.NoError(t, undo(t.Context()))
+		assert.Equal(t, restoreOn, db.execs[len(db.execs)-1])
+	})
+
+	t.Run("the undo tries both and reports both failures", func(t *testing.T) {
+		db := newFakeDBA("25")
+		db.atShutdown = 0
+		undo, err := PrepareFullDumpAtShutdown(t.Context(), db)
+		require.NoError(t, err)
+		db.execErr = func(string) error { return errBoom }
+		err = undo(t.Context())
+		require.ErrorContains(t, err, "restoring innodb_buffer_pool_dump_pct to 25: boom")
+		require.ErrorContains(t, err, restoreFail)
+		assert.Len(t, db.execs, 4)
+	})
+
+	t.Run("the undo reports one failure as it is", func(t *testing.T) {
+		db := newFakeDBA("25")
+		db.atShutdown = 0
+		undo, err := PrepareFullDumpAtShutdown(t.Context(), db)
+		require.NoError(t, err)
+		db.execErr = failing(restoreOff)
+		require.EqualError(t, undo(t.Context()), restoreFail)
+	})
+
+	cases := []struct {
+		name       string
+		pct        string
+		atShutdown int64
+		execErr    func(string) error
+		fetchErr   error
+		// execs are the statements that run, in order.
+		execs   []string
+		errWant string
+	}{
+		{
+			name: "dump_pct unreadable", pct: "25", atShutdown: 0, fetchErr: errBoom,
+			errWant: "boom",
+		},
+		{name: "dump_pct zero", pct: "0", atShutdown: 0, errWant: "VT13001"},
+		{name: "dump_pct above 100", pct: "101", atShutdown: 0, errWant: "VT13001"},
+		{
+			name: "dump_at_shutdown not a boolean", pct: "25", atShutdown: 2,
+			errWant: "parsing innodb_buffer_pool_dump_at_shutdown",
+		},
+		{
+			name: "the dump_pct set fails", pct: "25", atShutdown: 0,
+			execErr: failing(setPct100), execs: []string{setPct100, restorePct},
+			errWant: "setting innodb_buffer_pool_dump_pct to 100: boom",
+		},
+		{
+			name: "the dump_pct set and its restore fail", pct: "25", atShutdown: 0,
+			execErr: func(string) error { return errBoom }, execs: []string{setPct100, restorePct},
+			errWant: "restoring innodb_buffer_pool_dump_pct to 25 also failed: boom",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newFakeDBA(tc.pct)
+			db.atShutdown = tc.atShutdown
+			db.execErr, db.fetchErr = tc.execErr, tc.fetchErr
+			undo, err := PrepareFullDumpAtShutdown(t.Context(), db)
+			require.ErrorContains(t, err, tc.errWant)
+			assert.Nil(t, undo)
+			assert.Equal(t, tc.execs, db.execs)
+		})
+	}
+}
+
+func TestPrepareFullDumpAtShutdownSecondSetFails(t *testing.T) {
+	db := newFakeDBA("25")
+	db.atShutdown = 0
+	db.execErr = func(query string) error {
+		if query == "set global innodb_buffer_pool_dump_at_shutdown = on" {
+			return errors.New("boom")
+		}
+		return nil
+	}
+	undo, err := PrepareFullDumpAtShutdown(t.Context(), db)
+	require.ErrorContains(t, err, "turning on innodb_buffer_pool_dump_at_shutdown: boom")
+	assert.Nil(t, undo)
+	assert.Equal(t, "set global innodb_buffer_pool_dump_pct = 25", db.execs[len(db.execs)-1])
+	// The restore must run even when the caller's context has ended.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	db = newFakeDBA("25")
+	db.atShutdown = 0
+	db.execErr = func(query string) error {
+		if query == "set global innodb_buffer_pool_dump_at_shutdown = on" {
+			cancel()
+			return errors.New("boom")
+		}
+		return nil
+	}
+	_, err = PrepareFullDumpAtShutdown(ctx, db)
+	require.Error(t, err)
+	assert.NoError(t, db.execCtxErrs[len(db.execCtxErrs)-1])
 }
 
 func TestReadPath(t *testing.T) {

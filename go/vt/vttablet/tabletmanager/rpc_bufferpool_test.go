@@ -403,6 +403,22 @@ func TestSendBufferPoolPages(t *testing.T) {
 		assert.Equal(t, 2, calls)
 	})
 
+	t.Run("a buffer pool job refuses the dump before it reads anything", func(t *testing.T) {
+		f := newBufferPoolFake(t, 1, fileContent, bufferPoolDumpScript...)
+		f.tm.mutex.Lock()
+		f.tm._bufferPoolLoad = &bufferPoolLoad{phase: bufferPoolPhaseRestarting}
+		f.tm.mutex.Unlock()
+		err := f.tm.SendBufferPoolPages(t.Context(), req,
+			func(*tabletmanagerdatapb.SendBufferPoolPagesResponse) error {
+				t.Error("send must not be called")
+				return nil
+			})
+		require.ErrorContains(t, err, "a buffer pool job is running")
+		assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+		assert.Zero(t, f.daemon.ExpectedExecuteSuperQueryCurrent)
+		assert.Zero(t, f.reads)
+	})
+
 	t.Run("a wait for the dump slot honors the context", func(t *testing.T) {
 		f := newBufferPoolFake(t, 1, []byte("1,2\n"), bufferPoolDumpNotStarted)
 		// Another call holds the dump slot.
@@ -1995,6 +2011,146 @@ func TestBufferPoolRestartChecksItsArguments(t *testing.T) {
 		err := f.tm.waitForBufferPoolLoad(t.Context(), 0)
 		assert.Equal(t, vtrpcpb.Code_INTERNAL, vterrors.Code(err))
 	})
+}
+
+const (
+	bufferPoolSetDumpPct100 = "set global innodb_buffer_pool_dump_pct = 100"
+	bufferPoolSetDumpPct25  = "set global innodb_buffer_pool_dump_pct = 25"
+	bufferPoolLoadOfTwo     = "Loaded 1/2 pages"
+)
+
+// bufferPoolPrewarmPrepared are the statements of the self-restart's prepare step.
+var bufferPoolPrewarmPrepared = []string{bufferPoolSetDumpPct100, bufferPoolDumpAtShutdownOn}
+
+func TestRestartWithBufferPoolPrewarm(t *testing.T) {
+	setBufferPoolTestWait(t, &bufferPoolLoadPoll, 10*time.Millisecond)
+	for _, tabletType := range []topodatapb.TabletType{
+		topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY,
+	} {
+		t.Run(tabletType.String(), func(t *testing.T) {
+			r := newBufferPoolReplica(t)
+			if tabletType != topodatapb.TabletType_REPLICA {
+				require.NoError(t, r.tm.ChangeType(t.Context(), tabletType, false))
+			}
+			r.daemon.ExpectedExecuteSuperQueryList = append(
+				slices.Clone(bufferPoolPrewarmPrepared), bufferPoolReturnStatements...)
+			r.daemon.ExpectedExecuteSuperQueryList = append(
+				r.daemon.ExpectedExecuteSuperQueryList, bufferPoolReturnStatements...)
+			r.loadStatus = bufferPoolLoadOfTwo
+
+			_, err := r.tm.RestartWithBufferPoolPrewarm(t.Context(),
+				&tabletmanagerdatapb.RestartWithBufferPoolPrewarmRequest{
+					MysqlShutdownTimeout: &vttimepb.Duration{Seconds: 7},
+				})
+			require.NoError(t, err)
+			waitBufferPoolPhase(t, r.tm, bufferPoolPhaseLoading)
+			// The load does not end until the test releases it.
+			require.Eventually(t, func() bool {
+				return r.loadReadsOf(bufferPoolLoadOfTwo) >= 2
+			}, 30*time.Second, time.Millisecond)
+			assert.Equal(t, topodatapb.TabletType_DRAINED, r.tm.Tablet().Type)
+			assert.True(t, r.daemon.Replicating, "replication runs during the load")
+			assertBufferPoolLockFree(t, r.tm)
+			assert.Equal(t, append(slices.Clone(bufferPoolPrewarmPrepared), "Shutdown", "Start"),
+				r.ordered.eventLog())
+
+			r.setLoadStatus(bufferPoolLoadCompleted)
+			st := waitBufferPoolJob(t, r.tm)
+			assert.Equal(t, bufferPoolPhaseComplete, st.Phase)
+			assert.Empty(t, st.Error)
+			require.NoError(t, r.daemon.CheckSuperQueryList())
+			assert.Equal(t, tabletType, r.tm.Tablet().Type)
+			assert.True(t, r.daemon.Running)
+			assert.True(t, r.daemon.Replicating)
+			assert.Zero(t, r.tmc.sendCalls.Load(), "no pages come from the primary")
+			r.ordered.mu.Lock()
+			defer r.ordered.mu.Unlock()
+			assert.Equal(t, 7*time.Second, r.ordered.stopTimeout)
+		})
+	}
+
+	t.Run("the load times out", func(t *testing.T) {
+		r := newBufferPoolReplica(t)
+		r.daemon.ExpectedExecuteSuperQueryList = append(
+			slices.Clone(bufferPoolPrewarmPrepared), bufferPoolRestartStatements[1:]...)
+		r.loadStatus = bufferPoolLoadOfTwo
+		_, err := r.tm.RestartWithBufferPoolPrewarm(t.Context(),
+			&tabletmanagerdatapb.RestartWithBufferPoolPrewarmRequest{
+				LoadTimeout: &vttimepb.Duration{Nanos: int32(100 * time.Millisecond)},
+			})
+		require.NoError(t, err)
+		st := waitBufferPoolJob(t, r.tm)
+		assert.Equal(t, bufferPoolPhaseFailed, st.Phase)
+		assert.Contains(t, st.Error, "the buffer pool load did not complete within 100ms")
+		assert.Equal(t, topodatapb.TabletType_REPLICA, r.tm.Tablet().Type)
+		require.NoError(t, r.daemon.CheckSuperQueryList())
+	})
+}
+
+func TestRestartWithBufferPoolPrewarmRefuses(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, r *bufferPoolReplica)
+		want  string
+	}{{
+		name: "a primary",
+		setup: func(t *testing.T, r *bufferPoolReplica) {
+			require.NoError(t, r.tm.ChangeType(t.Context(), topodatapb.TabletType_PRIMARY, false))
+		},
+		want: "tablet type PRIMARY",
+	}, {
+		name: "an rdonly that is the only acker",
+		setup: func(t *testing.T, r *bufferPoolReplica) {
+			require.NoError(t, r.tm.ChangeType(t.Context(), topodatapb.TabletType_RDONLY, false))
+			reparenttestutil.SetKeyspaceDurability(t.Context(), t, r.tm.TopoServer, "ks",
+				policy.DurabilitySemiSyncWithRdonlyAck)
+			r.daemon.SemiSyncReplicaEnabled = true
+			r.tmc.fullStatus = &replicationdatapb.FullStatus{
+				SemiSyncPrimaryEnabled:      true,
+				SemiSyncPrimaryClients:      1,
+				SemiSyncWaitForReplicaCount: 1,
+			}
+		},
+		want: "waits for 1",
+	}}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := newBufferPoolReplica(t)
+			c.setup(t, r)
+			_, err := r.tm.RestartWithBufferPoolPrewarm(t.Context(),
+				&tabletmanagerdatapb.RestartWithBufferPoolPrewarmRequest{})
+			require.ErrorContains(t, err, c.want)
+			assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+			assert.Empty(t, r.ordered.eventLog())
+			st, err := r.tm.GetBufferPoolPageLoadStatus(t.Context(),
+				&tabletmanagerdatapb.GetBufferPoolPageLoadStatusRequest{})
+			require.NoError(t, err)
+			assert.Equal(t, bufferPoolPhaseNone, st.Phase)
+		})
+	}
+}
+
+func TestRestartWithBufferPoolPrewarmPrepareFails(t *testing.T) {
+	r := newBufferPoolReplica(t)
+	failed := errors.New("injected failure")
+	r.daemon.ExecuteSuperQueryErrorMap = map[string]error{bufferPoolDumpAtShutdownOn: failed}
+	r.daemon.ExpectedExecuteSuperQueryList = append(
+		[]string{bufferPoolSetDumpPct100, bufferPoolSetDumpPct25}, bufferPoolReturnStatements...)
+
+	_, err := r.tm.RestartWithBufferPoolPrewarm(t.Context(),
+		&tabletmanagerdatapb.RestartWithBufferPoolPrewarmRequest{})
+	require.NoError(t, err)
+	st := waitBufferPoolJob(t, r.tm)
+	assert.Equal(t, bufferPoolPhaseFailed, st.Phase)
+	assert.Contains(t, st.Error, failed.Error())
+	require.NoError(t, r.daemon.CheckSuperQueryList())
+	// dump_pct is back at its value, and mysqld was not restarted.
+	assert.Equal(t, []string{
+		bufferPoolSetDumpPct100, bufferPoolDumpAtShutdownOn, bufferPoolSetDumpPct25,
+	}, r.ordered.eventLog())
+	assert.Equal(t, topodatapb.TabletType_REPLICA, r.tm.Tablet().Type)
+	assert.True(t, r.daemon.Running)
+	assertBufferPoolLockFree(t, r.tm)
 }
 
 func TestStartBufferPoolJob(t *testing.T) {

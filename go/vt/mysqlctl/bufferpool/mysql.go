@@ -31,8 +31,9 @@ const (
 		"where variable_name = 'Innodb_buffer_pool_dump_status'"
 	loadStatusQuery = "select variable_value from performance_schema.global_status " +
 		"where variable_name = 'Innodb_buffer_pool_load_status'"
-	dumpPctQuery = "select @@global.innodb_buffer_pool_dump_pct"
-	pathQuery    = "select @@global.innodb_data_home_dir, @@global.datadir, " +
+	dumpPctQuery        = "select @@global.innodb_buffer_pool_dump_pct"
+	dumpAtShutdownQuery = "select @@global.innodb_buffer_pool_dump_at_shutdown"
+	pathQuery           = "select @@global.innodb_data_home_dir, @@global.datadir, " +
 		"@@global.innodb_buffer_pool_filename"
 	tablespacesQuery = "select space, name from information_schema.innodb_tablespaces"
 	poolPagesQuery   = "select @@global.innodb_buffer_pool_size div @@global.innodb_page_size"
@@ -140,6 +141,70 @@ func readDumpPct(ctx context.Context, db DBA) (uint64, error) {
 		return 0, vterrors.VT13001("innodb_buffer_pool_dump_pct is " + row[0].ToString())
 	}
 	return pct, nil
+}
+
+func setDumpAtShutdownQuery(on bool) string {
+	if on {
+		return "set global innodb_buffer_pool_dump_at_shutdown = on"
+	}
+	return "set global innodb_buffer_pool_dump_at_shutdown = off"
+}
+
+// readDumpAtShutdown returns innodb_buffer_pool_dump_at_shutdown.
+func readDumpAtShutdown(ctx context.Context, db DBA) (bool, error) {
+	row, err := fetchRow(ctx, db, dumpAtShutdownQuery, 1)
+	if err != nil {
+		return false, err
+	}
+	on, err := row[0].ToBool()
+	if err != nil {
+		return false, vterrors.Wrapf(err, "parsing innodb_buffer_pool_dump_at_shutdown %q",
+			row[0].ToString())
+	}
+	return on, nil
+}
+
+// PrepareFullDumpAtShutdown makes the next shutdown of MySQL dump every page of
+// the buffer pool: it sets dump_pct to 100 and dump_at_shutdown on. The undo sets
+// both back to the values it read. On an error, the function has put dump_pct
+// back itself, and returns no undo.
+func PrepareFullDumpAtShutdown(
+	ctx context.Context, db DBA,
+) (undo func(ctx context.Context) error, err error) {
+	pct, err := readDumpPct(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	atShutdown, err := readDumpAtShutdown(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	// Restoring is idempotent, so a set that fails after MySQL applied it is
+	// undone too.
+	if err := db.ExecuteSuperQuery(ctx, setDumpPctQuery(100)); err != nil {
+		err = vterrors.Wrap(err, "setting innodb_buffer_pool_dump_pct to 100")
+		restoreDumpPct(ctx, db, pct, &err)
+		return nil, err
+	}
+	if err := db.ExecuteSuperQuery(ctx, setDumpAtShutdownQuery(true)); err != nil {
+		err = vterrors.Wrap(err, "turning on innodb_buffer_pool_dump_at_shutdown")
+		restoreDumpPct(ctx, db, pct, &err)
+		return nil, err
+	}
+	undo = func(ctx context.Context) error {
+		var errs []error
+		err := db.ExecuteSuperQuery(ctx, setDumpPctQuery(pct))
+		if err != nil {
+			errs = append(errs,
+				vterrors.Wrapf(err, "restoring innodb_buffer_pool_dump_pct to %d", pct))
+		}
+		err = db.ExecuteSuperQuery(ctx, setDumpAtShutdownQuery(atShutdown))
+		if err != nil {
+			errs = append(errs, vterrors.Wrap(err, "restoring innodb_buffer_pool_dump_at_shutdown"))
+		}
+		return vterrors.Aggregate(errs)
+	}
+	return undo, nil
 }
 
 // Dump writes every page of the buffer pool to the dump file, whatever
