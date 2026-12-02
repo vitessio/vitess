@@ -19,6 +19,7 @@ package servenv
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/spf13/pflag"
@@ -29,21 +30,26 @@ import (
 
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/utils"
+	"vitess.io/vitess/go/vt/vterrors"
+
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 var (
-	// clientCertSubstrings list of substrings of at least one of the client certificate names to use during authorization
+	// clientCertSubstrings is the raw, colon-separated value of
+	// `--grpc-auth-mtls-allowed-substrings`.
 	clientCertSubstrings string
 	// MtlsAuthPlugin implements AuthPlugin interface
 	_ Authenticator = (*MtlsAuthPlugin)(nil)
 )
 
 func registerGRPCServerAuthMTLSFlags(fs *pflag.FlagSet) {
-	utils.SetFlagStringVar(fs, &clientCertSubstrings, "grpc-auth-mtls-allowed-substrings", clientCertSubstrings, "List of substrings of at least one of the client certificate names (separated by colon).")
+	utils.SetFlagStringVar(fs, &clientCertSubstrings, "grpc-auth-mtls-allowed-substrings", clientCertSubstrings, "Colon-separated list of substrings, at least one of which must appear in the subject of the verified client certificate. Required with --grpc-auth-mode=mtls, where no entry can be empty.")
 }
 
-// MtlsAuthPlugin  implements static username/password authentication for grpc. It contains an array of username/passwords
-// that will be authorized to connect to the grpc server.
+// MtlsAuthPlugin implements client certificate authorization for grpc. It
+// admits a client when the subject of its verified client certificate
+// contains at least one non-empty entry of `--grpc-auth-mtls-allowed-substrings`.
 type MtlsAuthPlugin struct {
 	clientCertSubstrings []string
 }
@@ -59,9 +65,19 @@ func (ma *MtlsAuthPlugin) Authenticate(ctx context.Context, fullMethod string) (
 	if !ok {
 		return nil, status.Errorf(codes.Unauthenticated, "not connected via TLS")
 	}
-	for _, substring := range ma.clientCertSubstrings {
-		for _, cert := range tlsInfo.State.PeerCertificates {
-			if strings.Contains(cert.Subject.String(), substring) {
+	// Only authorize on the leaf certificate of a chain that was verified
+	// against the configured CA. tlsInfo.State.PeerCertificates is the
+	// unverified list the client presented, and may contain arbitrary
+	// self-signed certificates after the leaf.
+	for _, chain := range tlsInfo.State.VerifiedChains {
+		if len(chain) == 0 {
+			continue
+		}
+		subject := chain[0].Subject.String()
+		// The initializer refuses empty entries, but skip them here too: an
+		// empty entry would match every subject.
+		for _, substring := range ma.clientCertSubstrings {
+			if substring != "" && strings.Contains(subject, substring) {
 				return ctx, nil
 			}
 		}
@@ -70,8 +86,18 @@ func (ma *MtlsAuthPlugin) Authenticate(ctx context.Context, fullMethod string) (
 }
 
 func mtlsAuthPluginInitializer() (Authenticator, error) {
+	// An empty entry, from an empty value or a leading, trailing or repeated
+	// colon, used to match every subject, and so admitted every client with a
+	// certificate that --grpc-ca verifies. Refuse it rather than ignore it: a
+	// process that ignored it would start, and the RPCs of the clients that
+	// only the empty entry admitted would fail with nothing logged on the
+	// server.
+	substrings := strings.Split(clientCertSubstrings, ":")
+	if slices.Contains(substrings, "") {
+		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--grpc-auth-mtls-allowed-substrings=%q has an empty entry, from an empty value or a leading, trailing or repeated colon: an empty entry used to match every client certificate subject and is no longer allowed; list only non-empty entries, and check that the subject of each client's certificate contains one of them", clientCertSubstrings)
+	}
 	mtlsAuthPlugin := &MtlsAuthPlugin{
-		clientCertSubstrings: strings.Split(clientCertSubstrings, ":"),
+		clientCertSubstrings: substrings,
 	}
 	log.Info(fmt.Sprintf("mtls auth plugin have initialized successfully with allowed client cert name substrings of %v", clientCertSubstrings))
 	return mtlsAuthPlugin, nil
