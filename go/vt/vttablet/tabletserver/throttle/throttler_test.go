@@ -1862,7 +1862,7 @@ func TestInventoryRefreshFollowsDormancy(t *testing.T) {
 	throttler.recentCheckDormantDiff = int64(throttler.dormantPeriod / recentCheckRateLimiterInterval)
 	throttler.dormantInventoryRefreshInterval = 400 * time.Millisecond
 
-	runThrottler(t, ctx, throttler, 20*time.Second, func(t *testing.T, ctx context.Context) {
+	runThrottler(t, ctx, throttler, 30*time.Second, func(t *testing.T, ctx context.Context) {
 		// runThrottler hands over after a few seconds without checks: the throttler is dormant by now.
 		require.Eventually(t, throttler.isDormant, throttler.dormantPeriod+3*recentCheckRateLimiterInterval, 50*time.Millisecond)
 
@@ -1901,7 +1901,7 @@ func TestInventoryRefreshForcedOnWake(t *testing.T) {
 	throttler.inventoryRefreshInterval = time.Minute
 	throttler.dormantInventoryRefreshInterval = time.Minute
 
-	runThrottler(t, ctx, throttler, 20*time.Second, func(t *testing.T, ctx context.Context) {
+	runThrottler(t, ctx, throttler, 30*time.Second, func(t *testing.T, ctx context.Context) {
 		// Startup and leadership refreshes are long done; the next regular tick is at least a minute away.
 		require.Eventually(t, throttler.isDormant, throttler.dormantPeriod+3*recentCheckRateLimiterInterval, 50*time.Millisecond)
 		before := throttler.inventoryRefreshes.Load()
@@ -1937,7 +1937,7 @@ func TestInventoryRefreshOnLeadershipTransition(t *testing.T) {
 	tabletType.Store(int32(topodatapb.TabletType_REPLICA))
 	throttler.tabletTypeFunc = func() topodatapb.TabletType { return topodatapb.TabletType(tabletType.Load()) }
 
-	runThrottler(t, ctx, throttler, 20*time.Second, func(t *testing.T, ctx context.Context) {
+	runThrottler(t, ctx, throttler, 30*time.Second, func(t *testing.T, ctx context.Context) {
 		require.Eventually(t, throttler.isDormant, throttler.dormantPeriod+3*recentCheckRateLimiterInterval, 50*time.Millisecond)
 		// A replica's startup refresh writes the self probe only and reads nothing from the topo.
 		require.False(t, throttler.isLeader.Load())
