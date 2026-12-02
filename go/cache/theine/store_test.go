@@ -185,6 +185,62 @@ func TestOnRemovalCanCloseStore(t *testing.T) {
 	}
 }
 
+// TestMaintenanceOnRemovalCanCloseStoreWithFullBuffer has the maintenance goroutine's
+// OnRemoval callback close and reopen the store while writers are blocked on a full
+// write buffer. Close used to wait for those writers, which waited for maintenance.
+func TestMaintenanceOnRemovalCanCloseStoreWithFullBuffer(t *testing.T) {
+	store := NewStore[keyint, cachedint](2000, false)
+
+	callbackDone := make(chan struct{})
+	var calls atomic.Int64
+	store.OnRemoval = func(keyint, cachedint, RemoveReason) {
+		if calls.Add(1) != 1 {
+			return
+		}
+		defer close(callbackDone)
+		// With only Sets, evictions come from the maintenance goroutine. Wait for the
+		// writers to fill the buffer it drains, so they block while holding writeMu.
+		buf := store.writebuf
+		for deadline := time.Now().Add(5 * time.Second); len(buf) < cap(buf) && time.Now().Before(deadline); {
+			time.Sleep(time.Millisecond)
+		}
+		store.Close()
+		store.EnsureOpen()
+	}
+
+	var next atomic.Int64
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					k := keyint(next.Add(1))
+					store.Set(k, cachedint(k), 0, 0)
+				}
+			}
+		})
+	}
+
+	returned := assert.Eventually(t, func() bool {
+		select {
+		case <-callbackDone:
+			return true
+		default:
+			return false
+		}
+	}, 30*time.Second, 10*time.Millisecond, "OnRemoval should be able to close the store while writers are blocked")
+	if returned {
+		// Only clean up when the callback returned; otherwise the writers are deadlocked.
+		close(stop)
+		wg.Wait()
+		store.Close()
+	}
+}
+
 func TestDoorKeeperDynamicSize(t *testing.T) {
 	store := NewStore[keyint, cachedint](200000, true)
 	shard := store.shards[0]

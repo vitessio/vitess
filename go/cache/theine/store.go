@@ -180,6 +180,8 @@ type Store[K cachekey, V cacheval] struct {
 	// writeMu is held for reading by Set and Delete, which send on writebuf, and
 	// for writing by Close and EnsureOpen, which close and replace it.
 	writeMu sync.RWMutex
+	// lifecycleMu serializes Close and EnsureOpen.
+	lifecycleMu sync.Mutex
 }
 
 func NewStore[K cachekey, V cacheval](maxsize int64, doorkeeper bool) *Store[K, V] {
@@ -218,13 +220,16 @@ func NewStore[K cachekey, V cacheval](maxsize int64, doorkeeper bool) *Store[K, 
 }
 
 func (s *Store[K, V]) EnsureOpen() {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if s.open.Swap(true) {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.open.Load() {
 		return
 	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.writebuf = make(chan WriteBufItem[K, V], s.writebufsize)
 	go s.maintenance(s.writebuf)
+	s.open.Store(true)
 }
 
 func (s *Store[K, V]) getFromShard(key K, hash uint64, shard *Shard[K, V], epoch uint32) (V, bool) {
@@ -360,6 +365,9 @@ func (s *Store[K, V]) Set(key K, value V, cost int64, epoch uint32) bool {
 }
 
 func (s *Store[K, V]) set(key K, value V, cost int64, epoch uint32) (bool, []dequeKV[K, V]) {
+	if !s.open.Load() {
+		return false, nil
+	}
 	s.writeMu.RLock()
 	defer s.writeMu.RUnlock()
 	if !s.open.Load() {
@@ -434,6 +442,9 @@ func (s *Store[K, V]) processDeque(shard *Shard[K, V], epoch uint32) []dequeKV[K
 }
 
 func (s *Store[K, V]) Delete(key K) {
+	if !s.open.Load() {
+		return
+	}
 	s.writeMu.RLock()
 	defer s.writeMu.RUnlock()
 	if !s.open.Load() {
@@ -612,11 +623,23 @@ func (s *Store[K, V]) Range(epoch uint32, f func(key K, value V) bool) {
 }
 
 func (s *Store[K, V]) Close() {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
 	if !s.open.Swap(false) {
 		panic("theine.Store: double close")
 	}
+	// Writers blocked on a full writebuf hold writeMu for reading, and the
+	// maintenance goroutine that drains it may be the one calling Close, from
+	// OnRemoval. Drain it here until they are done; the store is being cleared,
+	// so the drained items can be dropped.
+	for !s.writeMu.TryLock() {
+		select {
+		case <-s.writebuf:
+		default:
+			runtime.Gosched()
+		}
+	}
+	defer s.writeMu.Unlock()
 
 	for _, s := range s.shards {
 		s.mu.Lock()
