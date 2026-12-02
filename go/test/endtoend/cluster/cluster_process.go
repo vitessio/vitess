@@ -148,6 +148,14 @@ type LocalProcessCluster struct {
 
 	VtctldExtraArgs []string
 
+	// Extra arguments for every vtctldclient command that VtctldClientProcess
+	// runs, including the --server internal bootstrap in StartTopo. Set them
+	// before StartTopo.
+	VtctldClientExtraArgs []string
+
+	// Extra arguments for vtorc
+	VTOrcExtraArgs []string
+
 	// mutex added to handle the parallel teardowns
 	mx                *sync.Mutex
 	teardownCompleted bool
@@ -306,6 +314,7 @@ func (cluster *LocalProcessCluster) StartTopo() (err error) {
 func (cluster *LocalProcessCluster) StartVTOrc(cell, keyspace string) error {
 	// Start vtorc
 	vtorcProcess := cluster.NewVTOrcProcess(VTOrcConfiguration{}, cell)
+	vtorcProcess.ExtraArgs = append(vtorcProcess.ExtraArgs, cluster.VTOrcExtraArgs...)
 	err := vtorcProcess.Setup()
 	if err != nil {
 		log.Error(err.Error())
@@ -1369,6 +1378,7 @@ func (cluster *LocalProcessCluster) NewVtctldClientProcessInstance(hostname stri
 		Server:                   fmt.Sprintf("%s:%d", hostname, grpcPort),
 		TempDirectory:            tmpDirectory,
 		VtctldClientMajorVersion: version,
+		ExtraArgs:                cluster.VtctldClientExtraArgs,
 	}
 	return vtctldclient
 }
