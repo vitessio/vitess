@@ -31,7 +31,8 @@
  * [release-23.0] vtctld: act once on each shard when a request repeats one (#21814) [#21820](https://github.com/vitessio/vitess/pull/21820)
  * [release-23.0] VReplication: fix qualified sequence VSchema registration in MoveTables (#21834) [#21875](https://github.com/vitessio/vitess/pull/21875)
  * [release-23.0] VReplication: match sequence VSchema names as VTGate does when switching traffic (#21891) [#21902](https://github.com/vitessio/vitess/pull/21902)
- * [release-23.0] VReplication: read the workflow state under the lock in WorkflowDelete (#21938) [#21963](https://github.com/vitessio/vitess/pull/21963) 
+ * [release-23.0] VReplication: read the workflow state under the lock in WorkflowDelete (#21938) [#21963](https://github.com/vitessio/vitess/pull/21963)
+ * [release-23.0] vdiff: escape the snapshot position in the stop_pos UPDATE (#22250) [#22252](https://github.com/vitessio/vitess/pull/22252) 
 #### VTAdmin
  * [release-23.0] vtadmin: don't crash on gRPC calls with a cluster header (#21905) [#21989](https://github.com/vitessio/vitess/pull/21989) 
 #### VTGate
