@@ -606,17 +606,19 @@ func (qre *QueryExecutor) checkPermissions() error {
 
 	// Fail closed for a statement whose table set the planner could not
 	// determine (DO, CALL, REPAIR, OPTIMIZE, LOAD DATA, a partially parsed
-	// CREATE TABLE). It is forwarded to MySQL as opaque text and can still
-	// read or modify tables the permissions above do not name, so the
-	// per-table loop alone would let any authenticated caller run it under
-	// strict table ACL. It runs after the loop so that a caller is denied on
-	// a table the planner did derive by name, and a dry run records it. The
-	// planner flags such statements in the one switch that must account for
-	// every statement type (BuildPermissions), so this needs no list of its
-	// own. Two kinds of caller can still run them: one in the exempt ACL
-	// applied above, and one holding every role in a table group that covers
-	// every table ("%"), except for CALL and LOAD DATA, which stay exempt-only
-	// (see checkUndeterminedTableAccess).
+	// CREATE TABLE, ALTER TABLE or CREATE INDEX, and a CREATE or ALTER TABLE
+	// that sets a CONNECTION string). Some or all of it is opaque to the
+	// planner, and it can still read or modify tables the permissions
+	// above do not name, so the per-table loop alone would let any
+	// authenticated caller run it under strict table ACL. It runs after the
+	// loop so that a caller is denied on a table the planner did derive by
+	// name, and a dry run records it. The planner flags such statements in
+	// the one switch that must account for every statement type
+	// (BuildPermissions), so this needs no list of its own. Two kinds of
+	// caller can still run them: one in the exempt ACL applied above, and
+	// one holding every role in a table group that covers every table ("%"),
+	// except for CALL and LOAD DATA, which stay exempt-only (see
+	// checkUndeterminedTableAccess).
 	if qre.plan.TablesUndetermined {
 		return qre.checkUndeterminedTableAccess(callerID)
 	}
