@@ -631,7 +631,9 @@ func bufferPoolRequireReturned(
 		require.NoError(c, bufferPoolReadJSON(ci, status, "GetFullStatus", tablet.Alias))
 		assert.Equal(c, running, status.GetReplicationStatus().GetIoState(), "receiver")
 		assert.Equal(c, running, status.GetReplicationStatus().GetSqlState(), "applier")
-		assert.Equal(c, acks, status.SemiSyncReplicaEnabled, "semi-sync acks")
+		assert.Equal(c, acks, status.SemiSyncReplicaEnabled, "semi-sync is on")
+		// The receiver acks only if semi-sync was on when it last started.
+		assert.Equal(c, acks, status.SemiSyncReplicaStatus, "the receiver acks")
 	}, bufferPoolReturnWait, bufferPoolPoll, "%s does not replicate as before", tablet.Alias)
 
 	// The query service refuses queries for tabletType until the tablet serves as it again.

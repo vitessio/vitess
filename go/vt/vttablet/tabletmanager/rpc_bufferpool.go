@@ -911,6 +911,11 @@ func (tm *TabletManager) returnFromBufferPoolDrainLocked(
 // durability policy gives tabletType as a replica of primary, and restarts
 // the receiver to apply them. A tablet whose type could not be changed back
 // is still DRAINED, so it gets none. The caller holds tm.lock.
+//
+// It does not use fixSemiSyncAndReplication, which restarts the receiver when
+// the type's primary eligibility, rather than the policy, differs from
+// whether the receiver acks: it would leave the receiver of an RDONLY acker
+// under the *_with_rdonly_ack policies running without acks.
 func (tm *TabletManager) restoreBufferPoolAcksLocked(
 	ctx context.Context, primary *topodatapb.Tablet, tabletType topodatapb.TabletType,
 ) error {
@@ -920,8 +925,45 @@ func (tm *TabletManager) restoreBufferPoolAcksLocked(
 	if err != nil {
 		return err
 	}
-	err = tm.fixSemiSyncAndReplication(ctx, tm.Tablet().Type, action)
+	if err := tm.fixSemiSync(ctx, tm.Tablet().Type, action); err != nil {
+		return vterrors.Wrap(err, "turning the tablet's semi-sync acks back on")
+	}
+	if action != SemiSyncActionSet {
+		return nil
+	}
+	err = tm.restartBufferPoolReceiverLocked(ctx)
 	return vterrors.Wrap(err, "turning the tablet's semi-sync acks back on")
+}
+
+// restartBufferPoolReceiverLocked restarts the replication receiver when it
+// runs without acking. A receiver registers with the primary as a semi-sync
+// replica only as it starts, and the return's repoint started it without
+// acks. A stopped receiver registers when it starts. The caller holds tm.lock.
+func (tm *TabletManager) restartBufferPoolReceiverLocked(ctx context.Context) error {
+	status, err := tm.MysqlDaemon.ReplicationStatus(ctx)
+	if err != nil {
+		return vterrors.Wrap(err, "reading the replication status")
+	}
+	if status.IOState == replication.ReplicationStateStopped {
+		return nil
+	}
+	acking, err := tm.MysqlDaemon.SemiSyncReplicationStatus(ctx)
+	if err != nil {
+		return vterrors.Wrap(err, "reading whether the replication receiver acks")
+	}
+	if acking {
+		return nil
+	}
+	log.Info("Restarting the replication receiver so that it acks semi-sync writes")
+	err = tm.MysqlDaemon.RestartReplicationReceiver(ctx, tm.hookExtraEnv())
+	if !errors.Is(err, mysqlctl.ErrReceiverRestartUnsupported) {
+		return vterrors.Wrap(err, "restarting the replication receiver")
+	}
+	// A flavor that cannot restart the receiver on its own restarts replication.
+	if err := tm.MysqlDaemon.StopReplication(ctx, tm.hookExtraEnv()); err != nil {
+		return vterrors.Wrap(err, "stopping replication")
+	}
+	return vterrors.Wrap(tm.startReplicationRecoverable(ctx), "starting replication")
 }
 
 // fetchBufferPoolPages streams the primary's page list into a temporary file

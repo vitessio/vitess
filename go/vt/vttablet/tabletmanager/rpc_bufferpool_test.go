@@ -630,6 +630,14 @@ type bufferPoolOrderedDaemon struct {
 	// staleAck makes the receiver report that it acks, as one does until it
 	// restarts after semi-sync is turned off.
 	staleAck bool
+	// registers makes the receiver ack only if semi-sync was on when it last
+	// started, as MySQL's does: it registers with the primary as a semi-sync
+	// replica as it connects. Set it with modelRegistration. The tests'
+	// repoints keep the source address, so only the starts and stops of
+	// replication, of the receiver and of mysqld change it.
+	registers bool
+	// ackStatusErr, when set, fails the read of whether the receiver acks.
+	ackStatusErr error
 
 	mu     sync.Mutex
 	events []string
@@ -637,6 +645,30 @@ type bufferPoolOrderedDaemon struct {
 	// context deadline.
 	stopTimeout  time.Duration
 	stopDeadline time.Time
+	// registered is whether the receiver acks, when registers is set.
+	registered bool
+}
+
+// modelRegistration makes the receiver ack only if semi-sync was on when it
+// last started. It acks at first if replication runs with semi-sync on. Call
+// it before a job starts.
+func (d *bufferPoolOrderedDaemon) modelRegistration() {
+	d.registers = true
+	d.register(d.Replicating && d.SemiSyncReplicaEnabled)
+}
+
+// register sets whether the receiver acks.
+func (d *bufferPoolOrderedDaemon) register(acks bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.registered = acks
+}
+
+// acking reports whether the receiver acks, when registers is set.
+func (d *bufferPoolOrderedDaemon) acking() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.registered
 }
 
 func (d *bufferPoolOrderedDaemon) record(event string) {
@@ -674,6 +706,7 @@ func (d *bufferPoolOrderedDaemon) Shutdown(
 	// mysqld starts with replication stopped, so only the repoint after the
 	// restart starts it.
 	d.Replicating = false
+	d.register(false)
 	return nil
 }
 
@@ -685,10 +718,46 @@ func (d *bufferPoolOrderedDaemon) Start(
 }
 
 func (d *bufferPoolOrderedDaemon) SemiSyncReplicationStatus(ctx context.Context) (bool, error) {
+	if d.ackStatusErr != nil {
+		return false, d.ackStatusErr
+	}
 	if d.staleAck {
 		return true, nil
 	}
+	if d.registers {
+		return d.acking(), nil
+	}
 	return d.FakeMysqlDaemon.SemiSyncReplicationStatus(ctx)
+}
+
+func (d *bufferPoolOrderedDaemon) StartReplication(
+	ctx context.Context, env map[string]string,
+) error {
+	if err := d.FakeMysqlDaemon.StartReplication(ctx, env); err != nil {
+		return err
+	}
+	d.register(d.SemiSyncReplicaEnabled)
+	return nil
+}
+
+func (d *bufferPoolOrderedDaemon) StopReplication(
+	ctx context.Context, env map[string]string,
+) error {
+	if err := d.FakeMysqlDaemon.StopReplication(ctx, env); err != nil {
+		return err
+	}
+	d.register(false)
+	return nil
+}
+
+func (d *bufferPoolOrderedDaemon) RestartReplicationReceiver(
+	ctx context.Context, env map[string]string,
+) error {
+	if err := d.FakeMysqlDaemon.RestartReplicationReceiver(ctx, env); err != nil {
+		return err
+	}
+	d.register(d.SemiSyncReplicaEnabled)
+	return nil
 }
 
 const bufferPoolLoadCompleted = "Buffer pool(s) load completed at 261201 10:00:02"
@@ -707,6 +776,10 @@ var bufferPoolRestartStatements = []string{
 
 // bufferPoolReturnStatements are the statements of the return's repoint alone.
 var bufferPoolReturnStatements = []string{"STOP REPLICA", "START REPLICA"}
+
+// bufferPoolReceiverRestart are the statements of a restart of the
+// replication receiver.
+var bufferPoolReceiverRestart = []string{"STOP REPLICA IO_THREAD", "START REPLICA IO_THREAD"}
 
 // bufferPoolReplica is a replicating REPLICA tablet manager with a Mycnf that
 // acks semi-sync writes, in a keyspace with the semi_sync durability policy.
@@ -1297,6 +1370,9 @@ func TestLoadBufferPoolPagesFromPrimary(t *testing.T) {
 	t.Run("leaves stopped replication stopped", func(t *testing.T) {
 		r := newBufferPoolReplica(t)
 		r.daemon.Replicating = false
+		// The stopped receiver does not ack, and the acks coming back must
+		// not restart it.
+		r.ordered.modelRegistration()
 		// Neither the repoint after the restart nor the return's starts it.
 		r.daemon.ExpectedExecuteSuperQueryList = bufferPoolRestartStatements[:1]
 		_, err := r.tm.LoadBufferPoolPagesFromPrimary(t.Context(),
@@ -1790,7 +1866,64 @@ func bufferPoolAcksOff(t *testing.T, r *bufferPoolReplica) {
 func TestLoadBufferPoolPagesFromPrimaryFailsAfterRestart(t *testing.T) {
 	failed := errors.New("injected failure")
 	restarted := []string{bufferPoolDumpAtShutdownOff, "Shutdown", "Start"}
+	// atAcksOn makes inject run when the return turns the acks back on, after
+	// the receiver of the acker, which acks only if it registered, restarted
+	// for the drain and the repoints.
+	atAcksOn := func(inject func(r *bufferPoolReplica)) func(*testing.T, *bufferPoolReplica) {
+		return func(_ *testing.T, r *bufferPoolReplica) {
+			r.ordered.modelRegistration()
+			r.daemon.SetSemiSyncEnabledFunc = func(_, acks bool) error {
+				if acks {
+					inject(r)
+				}
+				return nil
+			}
+		}
+	}
+	registered := slices.Concat(bufferPoolReceiverRestart, bufferPoolRestartStatements)
 	runBufferPoolFailures(t, []bufferPoolFailure{{
+		name: "the replication status is unreadable when the acks come back",
+		setup: atAcksOn(func(r *bufferPoolReplica) {
+			r.daemon.ReplicationStatusError = failed
+		}),
+		want:       "reading the replication status: " + failed.Error(),
+		statements: registered,
+		events:     restarted,
+	}, {
+		name: "whether the receiver acks is unreadable",
+		setup: atAcksOn(func(r *bufferPoolReplica) {
+			r.ordered.ackStatusErr = failed
+		}),
+		want:       "reading whether the replication receiver acks: " + failed.Error(),
+		statements: registered,
+		events:     restarted,
+	}, {
+		name: "the receiver does not restart",
+		setup: atAcksOn(func(r *bufferPoolReplica) {
+			r.daemon.RestartReplicationReceiverError = failed
+		}),
+		want:       "restarting the replication receiver: " + failed.Error(),
+		statements: registered,
+		events:     restarted,
+	}, {
+		name: "the flavor cannot restart the receiver, and replication does not stop",
+		setup: atAcksOn(func(r *bufferPoolReplica) {
+			r.daemon.RestartReplicationReceiverError = mysqlctl.ErrReceiverRestartUnsupported
+			r.daemon.StopReplicationError = failed
+		}),
+		want:       "stopping replication: " + failed.Error(),
+		statements: registered,
+		events:     restarted,
+	}, {
+		name: "the flavor cannot restart the receiver, and replication does not start",
+		setup: atAcksOn(func(r *bufferPoolReplica) {
+			r.daemon.RestartReplicationReceiverError = mysqlctl.ErrReceiverRestartUnsupported
+			r.daemon.StartReplicationError = failed
+		}),
+		want:       "starting replication: " + failed.Error(),
+		statements: append(slices.Clone(registered), "STOP REPLICA"),
+		events:     restarted,
+	}, {
 		name: "load_at_startup is unreadable",
 		setup: func(_ *testing.T, r *bufferPoolReplica) {
 			r.queryErrs = map[string]error{"load_at_startup": failed}
@@ -2024,18 +2157,53 @@ var bufferPoolPrewarmPrepared = []string{bufferPoolSetDumpPct100, bufferPoolDump
 
 func TestRestartWithBufferPoolPrewarm(t *testing.T) {
 	setBufferPoolTestWait(t, &bufferPoolLoadPoll, 10*time.Millisecond)
-	for _, tabletType := range []topodatapb.TabletType{
-		topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY,
-	} {
-		t.Run(tabletType.String(), func(t *testing.T) {
+	replica, rdonly := topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY
+	// The receiver acks only if semi-sync was on when it last started.
+	cases := []struct {
+		name       string
+		tabletType topodatapb.TabletType
+		// durability is the keyspace's durability policy, semi_sync when unset.
+		durability string
+		// acks is whether the tablet acks before the job and after it.
+		acks bool
+		// unsupported makes the flavor unable to restart the receiver alone.
+		unsupported bool
+		// restart are the statements that restart the receiver of an acker:
+		// the drain's, so it stops acking, and the return's, so it acks again.
+		restart []string
+	}{{
+		name: "REPLICA", tabletType: replica, acks: true, restart: bufferPoolReceiverRestart,
+	}, {
+		name: "RDONLY", tabletType: rdonly,
+	}, {
+		name: "RDONLY acker", tabletType: rdonly, acks: true, restart: bufferPoolReceiverRestart,
+		durability: policy.DurabilitySemiSyncWithRdonlyAck,
+	}, {
+		name: "REPLICA beside RDONLY ackers", tabletType: replica, acks: true,
+		durability: policy.DurabilitySemiSyncWithRdonlyAck, restart: bufferPoolReceiverRestart,
+	}, {
+		name: "RDONLY acker whose flavor cannot restart the receiver", tabletType: rdonly,
+		durability: policy.DurabilitySemiSyncWithRdonlyAck, acks: true, unsupported: true,
+		restart: bufferPoolReturnStatements,
+	}}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
 			r := newBufferPoolReplica(t)
-			if tabletType != topodatapb.TabletType_REPLICA {
-				require.NoError(t, r.tm.ChangeType(t.Context(), tabletType, false))
+			if c.tabletType != topodatapb.TabletType_REPLICA {
+				require.NoError(t, r.tm.ChangeType(t.Context(), c.tabletType, false))
 			}
-			r.daemon.ExpectedExecuteSuperQueryList = append(
-				slices.Clone(bufferPoolPrewarmPrepared), bufferPoolReturnStatements...)
-			r.daemon.ExpectedExecuteSuperQueryList = append(
-				r.daemon.ExpectedExecuteSuperQueryList, bufferPoolReturnStatements...)
+			if c.durability != "" {
+				reparenttestutil.SetKeyspaceDurability(t.Context(), t, r.tm.TopoServer, "ks",
+					c.durability)
+			}
+			if c.unsupported {
+				r.daemon.RestartReplicationReceiverError = mysqlctl.ErrReceiverRestartUnsupported
+			}
+			r.daemon.SemiSyncReplicaEnabled = c.acks
+			r.ordered.modelRegistration()
+			r.daemon.ExpectedExecuteSuperQueryList = slices.Concat(c.restart,
+				bufferPoolPrewarmPrepared, bufferPoolReturnStatements, bufferPoolReturnStatements,
+				c.restart)
 			r.loadStatus = bufferPoolLoadOfTwo
 
 			_, err := r.tm.RestartWithBufferPoolPrewarm(t.Context(),
@@ -2050,6 +2218,7 @@ func TestRestartWithBufferPoolPrewarm(t *testing.T) {
 			}, 30*time.Second, time.Millisecond)
 			assert.Equal(t, topodatapb.TabletType_DRAINED, r.tm.Tablet().Type)
 			assert.True(t, r.daemon.Replicating, "replication runs during the load")
+			assert.False(t, r.ordered.acking(), "a loading tablet acks")
 			assertBufferPoolLockFree(t, r.tm)
 			assert.Equal(t, append(slices.Clone(bufferPoolPrewarmPrepared), "Shutdown", "Start"),
 				r.ordered.eventLog())
@@ -2059,9 +2228,11 @@ func TestRestartWithBufferPoolPrewarm(t *testing.T) {
 			assert.Equal(t, bufferPoolPhaseComplete, st.Phase)
 			assert.Empty(t, st.Error)
 			require.NoError(t, r.daemon.CheckSuperQueryList())
-			assert.Equal(t, tabletType, r.tm.Tablet().Type)
+			assert.Equal(t, c.tabletType, r.tm.Tablet().Type)
 			assert.True(t, r.daemon.Running)
 			assert.True(t, r.daemon.Replicating)
+			assert.Equal(t, c.acks, r.daemon.SemiSyncReplicaEnabled, "semi-sync is on")
+			assert.Equal(t, c.acks, r.ordered.acking(), "the receiver acks")
 			assert.Zero(t, r.tmc.sendCalls.Load(), "no pages come from the primary")
 			r.ordered.mu.Lock()
 			defer r.ordered.mu.Unlock()
