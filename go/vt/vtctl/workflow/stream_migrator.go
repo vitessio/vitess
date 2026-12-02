@@ -829,8 +829,8 @@ func (sm *StreamMigrator) syncSourceStreams(ctx context.Context) (map[string]rep
 					// that we're preparing to switch traffic to.
 					comment = fmt.Sprintf("/*vt+ %s=1 */ ", vreplication.IncludeNonServingTabletsCommentDirective)
 				}
-				query := fmt.Sprintf("update %s_vt.vreplication set state='Running', stop_pos='%s', message='synchronizing for cutover' where id=%d",
-					comment, replication.EncodePosition(pos), vrs.ID)
+				query := fmt.Sprintf("update %s_vt.vreplication set state='Running', stop_pos=%s, message='synchronizing for cutover' where id=%d",
+					comment, encodeString(replication.EncodePosition(pos)), vrs.ID)
 				if _, err := sm.ts.TabletManagerClient().VReplicationExec(ctx, primary.Tablet, query); err != nil {
 					allErrors.RecordError(err)
 					return
