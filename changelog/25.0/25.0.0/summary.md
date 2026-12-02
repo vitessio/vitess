@@ -72,6 +72,7 @@
         - [ApplySchema session variables](#vttablet-applyschema-session-variables)
         - [Table ACL: statements whose tables cannot be determined are denied under strict table ACL](#vttablet-table-acl-undetermined-table-set)
         - [Table ACL: reads embedded in non-SELECT statements are now checked](#vttablet-table-acl-embedded-reads)
+        - [Table ACL: tables a `CREATE TABLE` or `ALTER TABLE` binds are checked, and partially parsed `ALTER TABLE` is denied](#vttablet-table-acl-bound-tables)
         - [Tablets outside `--throttle-tablet-types` keep their on-demand heartbeats running](#vttablet-throttler-unprobed-heartbeats)
         - [New `DDLCommitWait` type in the `Waits` timings](#vttablet-ddl-commit-wait-timings)
         - [Replication initialization is serialized with reparents](#vttablet-replication-init-shard-lock)
@@ -883,6 +884,26 @@ Connection settings — the SET statements vtgate attaches to a session's querie
 **Compatibility note:** a v24 vtgate still stores a targeted session's `SET` expression as written. Against a vttablet with this change running strict table ACL without dry run, a v24 vtgate session that runs `SET @@var = (<subquery>)` while targeted has that setting rejected on every later query until the client reconnects. Upgrade vtgate before vttablet, or avoid subqueries in targeted `SET` statements during the upgrade. Without strict table ACL nothing changes for such a session.
 
 See [#21139](https://github.com/vitessio/vitess/pull/21139) for details.
+
+#### <a id="vttablet-table-acl-bound-tables"/>Table ACL: tables a `CREATE TABLE` or `ALTER TABLE` binds are checked, and partially parsed `ALTER TABLE` is denied</a>
+
+Under strict table ACL (`--queryserver-config-strict-table-acl`), a `CREATE TABLE` or `ALTER TABLE` now requires grants on the other tables it binds the table to, in addition to `ADMIN` on the table it names:
+
+- A table option that names tables, such as a MERGE table's `UNION=(...)`, requires `READER` and `WRITER` on every table it names. Later reads and writes of the MERGE table reach those tables, while the ACL sees only the MERGE table's name.
+- `CREATE TABLE ... LIKE` requires `READER` and `WRITER` on its source table, whether or not the source is a MERGE table, since the copy takes over a MERGE source's `UNION` list.
+- `ALTER TABLE ... EXCHANGE PARTITION ... WITH TABLE` requires `ADMIN`, `READER` and `WRITER` on both the partitioned table and the table it exchanges with.
+
+vttablet forwards an `ALTER TABLE` or `CREATE INDEX` that its parser cannot fully parse to MySQL as the client's raw text, so the unparsed part can name tables the planner never sees. Such a statement is now treated as a statement whose tables cannot be determined, as a partially parsed `CREATE TABLE` [already is](#vttablet-table-acl-embedded-reads). A `CREATE TABLE` or `ALTER TABLE` that sets a `CONNECTION` option, as a FEDERATED table does, is treated the same way, whatever engine it names. Its connection string binds the table to one the ACL cannot check by name. Both are denied with a `command denied ... for a table set that cannot be determined` error. Two kinds of caller can still run them: a caller in the exempt ACL (`--queryserver-config-acl-exempt-acl`), and a caller that is a reader, a writer and an admin in a table group covering every table (`"table_names_or_prefixes": ["%"]`).
+
+Statements that this newly denies include:
+
+- Partition maintenance that adds more than one partition in a statement, such as `ALTER TABLE t ADD PARTITION (PARTITION p1 ..., PARTITION p2 ...)`, or that uses `ADD PARTITION PARTITIONS n`. The parser accepts one partition definition per `ADD PARTITION`.
+- An `ORDER BY` on its own, and an `AUTOEXTEND_SIZE` with a unit suffix (`4M`).
+- An `ADD COLUMN`, `MODIFY COLUMN` or `CHANGE COLUMN` whose column definition has an inline `CHECK` or uses a type name the parser lacks, such as `DOUBLE PRECISION`. The equivalent `DOUBLE` and a table-level `ADD CONSTRAINT ... CHECK` are fully parsed.
+
+**Upgrade note:** before upgrading vttablet, check jobs that run these statements as a caller outside the exempt ACL. A partition job that fails may only show up later, when inserts fail because their values pass a RANGE table's last bound. Change such a job to add one partition per statement, which the parser fully parses: `ADD PARTITION (PARTITION p2 VALUES LESS THAN (30))`, or `ADD PARTITION (PARTITION p2)` for a HASH or KEY table, where each statement redistributes rows. Or run it as a caller in the exempt ACL. To find affected jobs before you enforce, use dry-run (`--queryserver-config-enable-table-acl-dry-run`). The denials are then recorded under the `undetermined-table-set` label of `TableACLPseudoDenied`, and the statements still run. Nothing changes with strict table ACL off.
+
+See [#22237](https://github.com/vitessio/vitess/pull/22237) for details.
 
 #### <a id="vttablet-throttler-unprobed-heartbeats"/>Tablets outside `--throttle-tablet-types` keep their on-demand heartbeats running</a>
 
