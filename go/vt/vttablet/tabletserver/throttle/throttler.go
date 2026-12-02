@@ -188,8 +188,8 @@ type Throttler struct {
 	heartbeatWriter  heartbeat.HeartbeatWriter
 	overrideTmClient tmclient.TabletManagerClient
 
-	// recentCheckRateLimiter is nil until the first Operate. Enable marks the throttler enabled before Operate
-	// creates it, so a check can run while it is nil.
+	// recentCheckRateLimiter is nil while no Operate runs: before the first one, and after the last one has exited.
+	// Enable marks the throttler enabled before Operate creates it, so a check can run while it is nil.
 	recentCheckRateLimiter atomic.Pointer[timer.RateLimiter]
 	// operateDone is closed once the last Operate started has exited. Disable doesn't wait for Operate to exit, so a
 	// Disable and an Enable in quick succession start an Operate while the previous one still runs. The new one waits
@@ -916,6 +916,9 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 			<-*previousDone
 		}
 		defer func() {
+			// A stopped rate limiter reads as checked just now, forever. Unless a later Operate has replaced it, take it
+			// out of the field first, so that a disabled throttler doesn't report itself recently checked and not dormant.
+			throttler.recentCheckRateLimiter.CompareAndSwap(recentCheckRateLimiter, nil)
 			// Stop this Operate's rate limiter, not the field's, which a later Enable may have replaced.
 			recentCheckRateLimiter.Stop()
 			throttler.aggregatedMetrics.Flush()

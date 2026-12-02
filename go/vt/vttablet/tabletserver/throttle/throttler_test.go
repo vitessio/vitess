@@ -1858,10 +1858,33 @@ func TestOperateStopsItsOwnRateLimiter(t *testing.T) {
 		wg.Wait()
 	})
 	throttler.Operate(ctx, wg)
+	newRateLimiter := throttler.recentCheckRateLimiter.Load()
 
 	cancelOld()
 	oldWG.Wait()
 	assert.False(t, throttler.recentlyChecked(), "nothing checked the throttler")
+	assert.Same(t, newRateLimiter, throttler.recentCheckRateLimiter.Load(), "the old Operate cleared the new one's rate limiter")
+}
+
+// Once the last Operate has exited, the throttler is disabled and nothing checks it. Its stopped rate limiter must not
+// stay behind: a stopped one reads as checked just now, forever, so the status of a disabled throttler would say it
+// was recently checked and is not dormant until the next Enable.
+func TestOperateClearsItsRateLimiterOnExit(t *testing.T) {
+	throttler := newTestThrottler()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	wg := &sync.WaitGroup{}
+	throttler.Operate(ctx, wg)
+	require.NotNil(t, throttler.recentCheckRateLimiter.Load())
+
+	cancel()
+	wg.Wait()
+	assert.Nil(t, throttler.recentCheckRateLimiter.Load())
+	assert.False(t, throttler.recentlyChecked(), "nothing checked the throttler")
+	assert.False(t, throttler.Status().RecentlyChecked, "nothing checked the throttler")
+	// Not dormant either, as before the first Operate: dormancy describes how a running Operate probes. A stopped rate
+	// limiter also reads as not dormant, so this pins the chosen state rather than the fix.
+	assert.False(t, throttler.isDormant())
 }
 
 // Disable doesn't wait for Operate to exit, so a Disable and an Enable in quick succession start an Operate while the
