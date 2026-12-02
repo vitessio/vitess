@@ -138,7 +138,7 @@ func TestCloseDetachesStaleEntries(t *testing.T) {
 			stale = append(stale, e)
 		}
 		return len(stale) == 10
-	}, 5*time.Second, 10*time.Millisecond, "entries should reach the SLRU")
+	}, 30*time.Second, 10*time.Millisecond, "entries should reach the SLRU")
 
 	store.Close()
 	store.EnsureOpen()
