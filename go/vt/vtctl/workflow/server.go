@@ -24,7 +24,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"text/template"
 	"time"
 
 	"golang.org/x/exp/maps"
@@ -3521,10 +3520,11 @@ func (s *Server) CopySchemaShard(ctx context.Context, sourceTabletAlias *topodat
 // Thus it should be used only for changes that can be applied on a live instance without causing issues;
 // it shouldn't be used for anything that will require a pivot.
 // The SQL statement string is expected to have {{.DatabaseName}} in place of the actual db name.
+// That placeholder is substituted literally: the statement is never interpreted as a template.
 func (s *Server) applySQLShard(ctx context.Context, tabletInfo *topo.TabletInfo, change string) error {
-	filledChange, err := fillStringTemplate(change, map[string]string{"DatabaseName": tabletInfo.DbName()})
+	filledChange, err := tmutils.FillDatabaseNamePlaceholder(s.env.Parser(), change, tabletInfo.DbName())
 	if err != nil {
-		return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "fillStringTemplate failed: %v", err)
+		return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "failed to fill in the database name: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, DefaultTimeout)
 	defer cancel()
@@ -3537,16 +3537,6 @@ func (s *Server) applySQLShard(ctx context.Context, tabletInfo *topo.TabletInfo,
 		SQLMode:          vreplication.SQLMode,
 	})
 	return err
-}
-
-// fillStringTemplate returns the string template filled.
-func fillStringTemplate(tmpl string, vars any) (string, error) {
-	myTemplate := template.Must(template.New("").Parse(tmpl))
-	var data strings.Builder
-	if err := myTemplate.Execute(&data, vars); err != nil {
-		return "", err
-	}
-	return data.String(), nil
 }
 
 func (s *Server) MigrateCreate(ctx context.Context, req *vtctldatapb.MigrateCreateRequest) (*vtctldatapb.WorkflowStatusResponse, error) {

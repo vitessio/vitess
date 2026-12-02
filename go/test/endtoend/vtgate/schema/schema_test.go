@@ -40,13 +40,33 @@ var (
 	keyspaceName          = "ks"
 	cell                  = "zone1"
 	schemaChangeDirectory = ""
-	totalTableCount       = 4
+	selectTestTableCount  = 4
+	totalTableCount       = selectTestTableCount + len(literalTables)
 	createTable           = `
 		CREATE TABLE %s (
 		id BIGINT(20) not NULL,
 		msg varchar(64),
 		PRIMARY KEY (id)
 		) ENGINE=InnoDB;`
+	// literalTables have definitions with text that CopySchemaShard must
+	// copy as is: template syntax and a ';' in column, table and partition
+	// comments. SHOW CREATE TABLE returns the partitions inside of a
+	// /*!50100 ... */ versioned comment.
+	literalTables = []string{
+		`CREATE TABLE vt_literal_test_00 (
+		id BIGINT NOT NULL,
+		msg varchar(64) COMMENT '{{ "x" }}; {{.}}',
+		PRIMARY KEY (id)
+		) ENGINE=InnoDB COMMENT='{{ "y" }}; SELECT 1'`,
+		`CREATE TABLE vt_literal_test_01 (
+		id BIGINT NOT NULL,
+		PRIMARY KEY (id)
+		) ENGINE=InnoDB
+		PARTITION BY RANGE (id) (
+		PARTITION p0 VALUES LESS THAN (100) COMMENT = 'p0; {{ "z" }}',
+		PARTITION p1 VALUES LESS THAN MAXVALUE COMMENT = 'p1; SELECT 1'
+		)`,
+	}
 	alterTable = `
 		ALTER TABLE %s
 		ADD COLUMN new_id bigint(20) NOT NULL AUTO_INCREMENT FIRST,
@@ -116,16 +136,20 @@ func TestSchemaChange(t *testing.T) {
 }
 
 func testWithInitialSchema(t *testing.T) {
-	// Create 4 tables
+	// Create 4 tables, and the literalTables
 	var sqlQuery = "" // nolint
-	for i := 0; i < totalTableCount; i++ {
+	for i := 0; i < selectTestTableCount; i++ {
 		sqlQuery = fmt.Sprintf(createTable, fmt.Sprintf("vt_select_test_%02d", i))
 		err := clusterInstance.VtctldClientProcess.ApplySchema(keyspaceName, sqlQuery)
 		require.Nil(t, err)
 
 	}
+	for _, createLiteralTable := range literalTables {
+		err := clusterInstance.VtctldClientProcess.ApplySchema(keyspaceName, createLiteralTable)
+		require.NoError(t, err)
+	}
 
-	// Check if 4 tables are created
+	// Check if all of the tables are created
 	checkTables(t, totalTableCount)
 
 	// Also match the vschema for those tablets

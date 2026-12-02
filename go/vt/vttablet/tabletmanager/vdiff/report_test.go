@@ -132,6 +132,39 @@ func TestGenRowDiff(t *testing.T) {
 			},
 		},
 		{
+			// The table name is copied into the debug query as is, and is
+			// not used as a format.
+			name: "debug query with a % in the table name",
+			schema: &tabletmanagerdatapb.SchemaDefinition{
+				TableDefinitions: []*tabletmanagerdatapb.TableDefinition{
+					{
+						Name:              "t%v",
+						Columns:           []string{"c1", "c2"},
+						PrimaryKeyColumns: []string{"c1"},
+						Fields:            sqltypes.MakeTestFields("c1|c2", "int64|int64"),
+					},
+				},
+			},
+			query: "select c1,c2 from `t%v`",
+			tablePlan: &tablePlan{
+				selectPks: []int{0},
+			},
+			row: []sqltypes.Value{
+				sqltypes.NewInt64(1),
+				sqltypes.NewInt64(2),
+			},
+			reportOptions: &tabletmanagerdatapb.VDiffReportOptions{
+				DebugQuery: true,
+			},
+			want: &RowDiff{
+				Row: map[string]string{
+					"c1": "1",
+					"c2": "2",
+				},
+				Query: "select c1, c2 from `t%v` where c1=1;",
+			},
+		},
+		{
 			name: "column truncation",
 			schema: &tabletmanagerdatapb.SchemaDefinition{
 				TableDefinitions: []*tabletmanagerdatapb.TableDefinition{
