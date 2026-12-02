@@ -35,8 +35,11 @@ const (
 	dumpAtShutdownQuery = "select @@global.innodb_buffer_pool_dump_at_shutdown"
 	pathQuery           = "select @@global.innodb_data_home_dir, @@global.datadir, " +
 		"@@global.innodb_buffer_pool_filename"
-	tablespacesQuery = "select space, name from information_schema.innodb_tablespaces"
-	poolPagesQuery   = "select @@global.innodb_buffer_pool_size div @@global.innodb_page_size"
+	poolPagesQuery = "select @@global.innodb_buffer_pool_size div @@global.innodb_page_size"
+
+	// tablespacesPageRows is the most tablespaces one query reads:
+	// FetchSuperQuery fails a result of more than 10,000 rows.
+	tablespacesPageRows = 5000
 
 	// restoreTimeout bounds the restore of dump_pct, which must run even when
 	// the caller's context has ended.
@@ -44,6 +47,12 @@ const (
 	// sameSecondWait outlasts the one-second resolution of dump timestamps.
 	sameSecondWait = time.Second
 )
+
+// tablespacesPagesMax bounds the pages of tablespaces that ReadTablespaces
+// reads. Each full page starts past the IDs of the one before, and IDs are
+// 32-bit, so a MySQL that orders the pages needs fewer. It is a variable so
+// that tests can lower it.
+var tablespacesPagesMax = 1 << 20
 
 // DBA is the part of mysqlctl.MysqlDaemon that this package needs.
 type DBA interface {
@@ -76,24 +85,49 @@ func ReadPath(ctx context.Context, db DBA) (string, error) {
 	return FilePath(row[0].ToString(), row[1].ToString(), row[2].ToString()), nil
 }
 
-// ReadTablespaces returns the tablespace names by ID of this MySQL.
+// tablespacesQuery reads, in ID order, the page of tablespaces whose IDs are
+// from on.
+func tablespacesQuery(from uint64) string {
+	return "select space, name from information_schema.innodb_tablespaces where space >= " +
+		strconv.FormatUint(from, 10) + " order by space limit " +
+		strconv.Itoa(tablespacesPageRows)
+}
+
+// ReadTablespaces returns the tablespace names by ID of this MySQL. It reads
+// them in pages, since a single result could exceed the rows that
+// FetchSuperQuery allows.
 func ReadTablespaces(ctx context.Context, db DBA) (map[uint32]string, error) {
-	res, err := db.FetchSuperQuery(ctx, tablespacesQuery)
-	if err != nil {
-		return nil, vterrors.Wrapf(err, "running %q", tablespacesQuery)
-	}
-	spaces := make(map[uint32]string, len(res.Rows))
-	for _, row := range res.Rows {
-		if len(row) != 2 {
-			return nil, vterrors.VT13001("unexpected result shape for " + tablespacesQuery)
-		}
-		id, err := strconv.ParseUint(row[0].ToString(), 10, 32)
+	spaces := make(map[uint32]string)
+	// from is the smallest ID that the next page can hold.
+	var from uint64
+	for range tablespacesPagesMax {
+		query := tablespacesQuery(from)
+		res, err := db.FetchSuperQuery(ctx, query)
 		if err != nil {
-			return nil, vterrors.Wrapf(err, "parsing tablespace ID %q", row[0].ToString())
+			return nil, vterrors.Wrapf(err, "running %q", query)
 		}
-		spaces[uint32(id)] = row[1].ToString()
+		for _, row := range res.Rows {
+			if len(row) != 2 {
+				return nil, vterrors.VT13001("unexpected result shape for " + query)
+			}
+			id, err := strconv.ParseUint(row[0].ToString(), 10, 32)
+			if err != nil {
+				return nil, vterrors.Wrapf(err, "parsing tablespace ID %q", row[0].ToString())
+			}
+			// The order makes every page start past the one before.
+			if id < from {
+				return nil, vterrors.VT13001("tablespace ID " + row[0].ToString() +
+					" is out of order in " + query)
+			}
+			spaces[uint32(id)] = row[1].ToString()
+			from = id + 1
+		}
+		if len(res.Rows) < tablespacesPageRows {
+			return spaces, nil
+		}
 	}
-	return spaces, nil
+	return nil, vterrors.VT13001("more than " + strconv.Itoa(tablespacesPagesMax) +
+		" pages of tablespaces")
 }
 
 // ReadPoolPages returns the number of pages the buffer pool holds when full.

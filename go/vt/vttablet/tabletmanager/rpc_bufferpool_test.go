@@ -20,8 +20,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -115,7 +117,7 @@ type bufferPoolFake struct {
 
 // newBufferPoolFake builds a tablet manager whose MySQL reports dump_pct 25,
 // the scripted dump statuses (the last one repeats), and spaces tablespaces
-// with IDs in descending order. Its page file holds content.
+// with IDs from 1. Its page file holds content.
 func newBufferPoolFake(
 	t *testing.T, spaces int, content []byte, statuses ...string,
 ) *bufferPoolFake {
@@ -229,20 +231,40 @@ func (f *bufferPoolFake) fetch(dir, query string) (*sqltypes.Result, error) {
 		if f.tablespacesErr != nil {
 			return nil, f.tablespacesErr
 		}
-		res := &sqltypes.Result{}
-		for id, name := range f.names {
-			res.Rows = append(res.Rows, []sqltypes.Value{
-				sqltypes.NewUint32(id), sqltypes.NewVarChar(name),
-			})
-		}
-		for i := f.spaces; i > 0; i-- {
-			res.Rows = append(res.Rows, []sqltypes.Value{
-				sqltypes.NewUint32(uint32(i)), sqltypes.NewVarChar("ks/t" + strconv.Itoa(i)),
-			})
-		}
-		return res, nil
+		return f.tablespacesPage(query)
 	}
 	return nil, errors.New("unexpected query: " + query)
+}
+
+// tablespacesPage answers a page of the tablespace read: the tablespaces whose
+// IDs are from the query's first one on, in ID order, at most its limit.
+func (f *bufferPoolFake) tablespacesPage(query string) (*sqltypes.Result, error) {
+	_, page, _ := strings.Cut(query, "where space >= ")
+	var from uint64
+	var limit int
+	if _, err := fmt.Sscanf(page, "%d order by space limit %d", &from, &limit); err != nil {
+		return nil, fmt.Errorf("unexpected tablespace query %q: %w", query, err)
+	}
+	spaces := maps.Clone(f.names)
+	if spaces == nil {
+		spaces = make(map[uint32]string, f.spaces)
+	}
+	for i := 1; i <= f.spaces; i++ {
+		spaces[uint32(i)] = "ks/t" + strconv.Itoa(i)
+	}
+	res := &sqltypes.Result{}
+	for _, id := range slices.Sorted(maps.Keys(spaces)) {
+		if len(res.Rows) == limit {
+			break
+		}
+		if uint64(id) < from {
+			continue
+		}
+		res.Rows = append(res.Rows, []sqltypes.Value{
+			sqltypes.NewUint32(id), sqltypes.NewVarChar(spaces[id]),
+		})
+	}
+	return res, nil
 }
 
 func TestSendBufferPoolPages(t *testing.T) {

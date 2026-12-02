@@ -19,6 +19,9 @@ package bufferpool
 import (
 	"context"
 	"errors"
+	"math"
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -91,7 +94,10 @@ func (f *fakeDBA) FetchSuperQuery(_ context.Context, query string) (*sqltypes.Re
 		f.statusReads++
 		return oneValue(f.statuses[i]), nil
 	}
-	return f.results[query], nil
+	if res, ok := f.results[query]; ok {
+		return res, nil
+	}
+	return nil, errors.New("unexpected query: " + query)
 }
 
 // boundedCtx fails a polling test with an error instead of a hang.
@@ -457,29 +463,110 @@ func TestReadPath(t *testing.T) {
 	require.ErrorContains(t, err, "boom")
 }
 
+// bufferPoolTablespaceIDs returns n tablespace IDs from first on.
+func bufferPoolTablespaceIDs(first uint64, n int) []uint64 {
+	ids := make([]uint64, 0, n)
+	for i := range uint64(n) {
+		ids = append(ids, first+i)
+	}
+	return ids
+}
+
+// bufferPoolTablespacePage is a page of the tablespace read with the IDs ids,
+// in order, each named ks/t and its ID.
+func bufferPoolTablespacePage(ids ...uint64) *sqltypes.Result {
+	res := &sqltypes.Result{}
+	for _, id := range ids {
+		name := "ks/t" + strconv.FormatUint(id, 10)
+		res.Rows = append(res.Rows, []sqltypes.Value{
+			sqltypes.NewUint32(uint32(id)), sqltypes.NewVarChar(name),
+		})
+	}
+	return res
+}
+
 func TestReadTablespaces(t *testing.T) {
-	db := newFakeDBA("25")
-	db.results = map[string]*sqltypes.Result{tablespacesQuery: sqltypes.MakeTestResult(
-		sqltypes.MakeTestFields("space|name", "uint32|varchar"),
-		"5|ks/t1", "6|ks/t2",
-	)}
-	spaces, err := ReadTablespaces(t.Context(), db)
-	require.NoError(t, err)
-	assert.Equal(t, map[uint32]string{5: "ks/t1", 6: "ks/t2"}, spaces)
-
-	db.results[tablespacesQuery] = sqltypes.MakeTestResult(
-		sqltypes.MakeTestFields("space|name", "varchar|varchar"), "x|ks/t1")
-	_, err = ReadTablespaces(t.Context(), db)
-	require.ErrorContains(t, err, "parsing tablespace ID")
-
-	db.results[tablespacesQuery] = sqltypes.MakeTestResult(
-		sqltypes.MakeTestFields("space", "uint32"), "5")
-	_, err = ReadTablespaces(t.Context(), db)
-	require.ErrorContains(t, err, "VT13001")
-
-	db.fetchErr = errors.New("boom")
-	_, err = ReadTablespaces(t.Context(), db)
-	require.ErrorContains(t, err, "boom")
+	// The largest ID MySQL uses, that of the mysql tablespace.
+	const maxID = math.MaxUint32 - 1
+	full := bufferPoolTablespaceIDs(1, tablespacesPageRows)
+	last := bufferPoolTablespaceIDs(maxID-tablespacesPageRows+1, tablespacesPageRows)
+	page := bufferPoolTablespacePage
+	cases := []struct {
+		name string
+		// pages are the results of the pages, by the ID each starts from.
+		pages map[uint64]*sqltypes.Result
+		// pagesMax, when set, replaces tablespacesPagesMax.
+		pagesMax int
+		fetchErr error
+		// want are the IDs read, when errWant is unset.
+		want    []uint64
+		errWant string
+	}{{
+		name:  "one page",
+		pages: map[uint64]*sqltypes.Result{0: page(5, 6)},
+		want:  []uint64{5, 6},
+	}, {
+		name:  "two pages",
+		pages: map[uint64]*sqltypes.Result{0: page(full...), 5001: page(5001, maxID)},
+		want:  append(slices.Clone(full), 5001, maxID),
+	}, {
+		name:  "a full page that ends at the largest ID, then an empty one",
+		pages: map[uint64]*sqltypes.Result{0: page(last...), maxID + 1: page()},
+		want:  last,
+	}, {
+		name:  "no tablespaces",
+		pages: map[uint64]*sqltypes.Result{0: page()},
+	}, {
+		name:     "more pages than the bound",
+		pages:    map[uint64]*sqltypes.Result{0: page(full...), 5001: page(full...)},
+		pagesMax: 1,
+		errWant:  "VT13001: [BUG] more than 1 pages of tablespaces",
+	}, {
+		name:    "a page out of order",
+		pages:   map[uint64]*sqltypes.Result{0: page(6, 5)},
+		errWant: "VT13001: [BUG] tablespace ID 5 is out of order",
+	}, {
+		name: "an ID that is not a number",
+		pages: map[uint64]*sqltypes.Result{0: sqltypes.MakeTestResult(
+			sqltypes.MakeTestFields("space|name", "varchar|varchar"), "x|ks/t1")},
+		errWant: "parsing tablespace ID",
+	}, {
+		name: "a row of one column",
+		pages: map[uint64]*sqltypes.Result{0: sqltypes.MakeTestResult(
+			sqltypes.MakeTestFields("space", "uint32"), "5")},
+		errWant: "VT13001: [BUG] unexpected result shape",
+	}, {
+		name:     "the read fails",
+		fetchErr: errors.New("boom"),
+		errWant:  "boom",
+	}}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if c.pagesMax != 0 {
+				old := tablespacesPagesMax
+				tablespacesPagesMax = c.pagesMax
+				t.Cleanup(func() { tablespacesPagesMax = old })
+			}
+			db := newFakeDBA("25")
+			db.fetchErr = c.fetchErr
+			db.results = make(map[string]*sqltypes.Result, len(c.pages))
+			for from, res := range c.pages {
+				db.results[tablespacesQuery(from)] = res
+			}
+			spaces, err := ReadTablespaces(t.Context(), db)
+			if c.errWant != "" {
+				require.ErrorContains(t, err, c.errWant)
+				assert.Nil(t, spaces)
+				return
+			}
+			require.NoError(t, err)
+			want := make(map[uint32]string, len(c.want))
+			for _, id := range c.want {
+				want[uint32(id)] = "ks/t" + strconv.FormatUint(id, 10)
+			}
+			assert.Equal(t, want, spaces)
+		})
+	}
 }
 
 func TestReadPoolPages(t *testing.T) {
