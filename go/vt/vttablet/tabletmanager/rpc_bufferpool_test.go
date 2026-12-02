@@ -1385,6 +1385,33 @@ func TestLoadBufferPoolPagesFromPrimary(t *testing.T) {
 		assert.True(t, r.daemon.SemiSyncReplicaEnabled)
 	})
 
+	t.Run("retries the return's locks after a topo error", func(t *testing.T) {
+		setBufferPoolTestWait(t, &bufferPoolLoadPoll, 10*time.Millisecond)
+		setBufferPoolTestWait(t, &bufferPoolLockRetryDelay, 10*time.Millisecond)
+		r := newBufferPoolReplica(t)
+		r.loadStatus = bufferPoolLoadHalf
+		_, err := r.tm.LoadBufferPoolPagesFromPrimary(t.Context(),
+			&tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryRequest{})
+		require.NoError(t, err)
+		waitBufferPoolPhase(t, r.tm, bufferPoolPhaseLoading)
+
+		locks := func() int64 { return r.factory.GetCallStats().Counts()["Lock"] }
+		before := locks()
+		r.factory.SetError(errors.New("topo is down"))
+		t.Cleanup(func() { r.factory.SetError(nil) })
+		r.setLoadStatus(bufferPoolLoadCompleted)
+		// At least two attempts fail before the topo answers again.
+		require.Eventually(t, func() bool { return locks() >= before+2 },
+			30*time.Second, time.Millisecond)
+		r.factory.SetError(nil)
+
+		st := waitBufferPoolJob(t, r.tm)
+		assert.Equal(t, bufferPoolPhaseComplete, st.Phase, st.Error)
+		require.NoError(t, r.daemon.CheckSuperQueryList())
+		assert.Equal(t, topodatapb.TabletType_REPLICA, r.tm.Tablet().Type)
+		assert.True(t, r.daemon.SemiSyncReplicaEnabled)
+	})
+
 	t.Run("retries a load status that cannot be read", func(t *testing.T) {
 		setBufferPoolTestWait(t, &bufferPoolLoadPoll, 10*time.Millisecond)
 		r := newBufferPoolReplica(t)
@@ -1479,6 +1506,36 @@ func TestBufferPoolRestartHoldsShardLock(t *testing.T) {
 		// The return's type change runs without the lock.
 		assert.Equal(t, []bool{false}, atSchema)
 		assert.False(t, atPrepare, "the shard is locked after the drain")
+	})
+
+	t.Run("not while the return waits for the action lock", func(t *testing.T) {
+		setBufferPoolTestWait(t, &bufferPoolLoadPoll, 10*time.Millisecond)
+		setBufferPoolTestWait(t, &bufferPoolShardLockWait, 50*time.Millisecond)
+		setBufferPoolTestWait(t, &bufferPoolLockRetryDelay, 10*time.Millisecond)
+		r := newBufferPoolReplica(t)
+		r.loadStatus = bufferPoolLoadHalf
+		_, err := r.tm.LoadBufferPoolPagesFromPrimary(t.Context(),
+			&tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryRequest{})
+		require.NoError(t, err)
+		waitBufferPoolPhase(t, r.tm, bufferPoolPhaseLoading)
+
+		require.NoError(t, r.tm.lock(t.Context()))
+		locks := func() int64 { return r.factory.GetCallStats().Counts()["Lock"] }
+		before := locks()
+		r.setLoadStatus(bufferPoolLoadCompleted)
+		// The return tries again after an attempt outlasts its wait for
+		// tm.lock, and lets go of the shard lock in between.
+		require.Eventually(t, func() bool { return locks() >= before+2 },
+			30*time.Second, time.Millisecond)
+		require.Eventually(t, func() bool { return !r.shardLocked(t) },
+			30*time.Second, time.Millisecond, "the return kept the shard lock")
+		r.tm.unlock()
+
+		st := waitBufferPoolJob(t, r.tm)
+		assert.Equal(t, bufferPoolPhaseComplete, st.Phase, st.Error)
+		require.NoError(t, r.daemon.CheckSuperQueryList())
+		assert.Equal(t, topodatapb.TabletType_REPLICA, r.tm.Tablet().Type)
+		assert.True(t, r.daemon.SemiSyncReplicaEnabled)
 	})
 
 	t.Run("a lost shard lock fails the job", func(t *testing.T) {
@@ -1955,6 +2012,20 @@ func TestLoadBufferPoolPagesFromPrimaryFailsAfterRestart(t *testing.T) {
 		statements: bufferPoolRestartStatements[:1],
 		events:     restarted,
 	}, {
+		name: "the shard lock is lost before the return's repoint",
+		setup: func(t *testing.T, r *bufferPoolReplica) {
+			setBufferPoolTestWait(t, &bufferPoolLoadPoll, 10*time.Millisecond)
+			r.loadStatus = bufferPoolLoadHalf
+		},
+		whileLoading: func(_ *testing.T, r *bufferPoolReplica) {
+			r.factory.AddOperationError(memorytopo.CheckLock, "keyspaces/ks/shards/0$", failed)
+			r.setLoadStatus(bufferPoolLoadCompleted)
+		},
+		after:      bufferPoolAcksOff,
+		want:       "returning the tablet: " + failed.Error(),
+		statements: bufferPoolRestartStatements[:3],
+		events:     restarted,
+	}, {
 		name: "the primary's position is unreadable",
 		setup: func(_ *testing.T, r *bufferPoolReplica) {
 			r.tmc.primaryStatusErr = failed
@@ -2090,6 +2161,29 @@ func TestLoadBufferPoolPagesFromPrimaryTypeChangedDuringLoad(t *testing.T) {
 		code:       vtrpcpb.Code_FAILED_PRECONDITION,
 		statements: bufferPoolRestartStatements[:3],
 		events:     restarted,
+	}, {
+		name: "while the return cannot take the locks",
+		setup: func(t *testing.T, r *bufferPoolReplica) {
+			loading(t, r)
+			setBufferPoolTestWait(t, &bufferPoolReturnLockWait, 50*time.Millisecond)
+		},
+		whileLoading: func(t *testing.T, r *bufferPoolReplica) {
+			_, unlock, err := r.tm.TopoServer.LockShard(t.Context(), "ks", "0", "reparent")
+			require.NoError(t, err)
+			defer func() {
+				var unlockErr error
+				unlock(&unlockErr)
+				require.NoError(t, unlockErr)
+			}()
+			require.NoError(t, r.tm.ChangeType(t.Context(), topodatapb.TabletType_RDONLY, false))
+			waitBufferPoolJob(t, r.tm)
+		},
+		after: func(t *testing.T, r *bufferPoolReplica) {
+			assert.NotContains(t, bufferPoolJobErr(t, r.tm).Error(), "DRAINED")
+		},
+		want:       "tablet cell1-0000000001 is RDONLY now, so the job left it: locking shard ks/0",
+		statements: bufferPoolRestartStatements[:3],
+		events:     restarted,
 	}}, topodatapb.TabletType_RDONLY, func(t *testing.T, r *bufferPoolReplica) {
 		assert.True(t, r.daemon.Running)
 		assert.True(t, r.daemon.Replicating)
@@ -2143,6 +2237,14 @@ func TestBufferPoolRestartChecksItsArguments(t *testing.T) {
 		f := newBufferPoolFake(t, 0, nil)
 		err := f.tm.waitForBufferPoolLoad(t.Context(), 0)
 		assert.Equal(t, vtrpcpb.Code_INTERNAL, vterrors.Code(err))
+	})
+
+	t.Run("a lock retry delay that is not positive", func(t *testing.T) {
+		setBufferPoolTestWait(t, &bufferPoolLockRetryDelay, 0)
+		f := newBufferPoolFake(t, 0, nil)
+		_, _, err := f.tm.lockForBufferPoolReturn(t.Context())
+		assert.Equal(t, vtrpcpb.Code_INTERNAL, vterrors.Code(err))
+		assertBufferPoolLockFree(t, f.tm)
 	})
 }
 

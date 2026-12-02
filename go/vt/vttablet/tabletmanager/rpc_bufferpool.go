@@ -79,7 +79,7 @@ const (
 // shorten them.
 var (
 	// bufferPoolShardLockWait bounds the wait for the shard lock, and then for
-	// tm.lock, before the drain.
+	// tm.lock, before the drain and in each attempt of the return.
 	bufferPoolShardLockWait = time.Minute
 	// bufferPoolShutdownMargin is how much longer than its own timeout the
 	// shutdown of mysqld may take.
@@ -91,10 +91,12 @@ var (
 	bufferPoolStartTimeout = 10 * time.Minute
 	// bufferPoolLoadPoll is how often the load status is read.
 	bufferPoolLoadPoll = time.Second
-	// bufferPoolReturnLockWait bounds the wait for the shard lock, and then
-	// for tm.lock, after the load. Others can hold them then, since the job
-	// does not.
+	// bufferPoolReturnLockWait bounds the attempts to take the shard lock and
+	// tm.lock after the load. Others can hold them then, since the job does
+	// not.
 	bufferPoolReturnLockWait = 10 * time.Minute
+	// bufferPoolLockRetryDelay is the pause between two of those attempts.
+	bufferPoolLockRetryDelay = time.Second
 	// bufferPoolReceiverWait bounds the wait for the replication receiver to
 	// run after the restart.
 	bufferPoolReceiverWait = 30 * time.Second
@@ -542,7 +544,7 @@ func (tm *TabletManager) restartForBufferPoolLoad(
 	}
 	if err != nil {
 		// Both locks are still held, as the return needs.
-		returnErr := tm.returnFromBufferPoolDrainLocked(ctx, drain, releaseShard)
+		returnErr := tm.returnFromBufferPoolDrainLocked(ctx, shardCtx, drain, releaseShard)
 		tm.unlock()
 		return joinBufferPoolErrors(err, returnErr)
 	}
@@ -594,6 +596,51 @@ func (tm *TabletManager) lockForBufferPool(
 	return shardCtx, release, nil
 }
 
+// lockForBufferPoolReturn takes the locks as lockForBufferPool does, for the
+// return after the load, retrying for at most bufferPoolReturnLockWait. Each
+// attempt waits at most bufferPoolShardLockWait for each lock, so while
+// tm.lock is busy the job holds the shard lock, which reparents and VTOrc's
+// recoveries wait for, no longer than that. A failed attempt releases what it
+// took, and the next one starts bufferPoolLockRetryDelay later. It returns the
+// last attempt's error. ctx cannot be cancelled: the return runs whatever
+// ended the job.
+func (tm *TabletManager) lockForBufferPoolReturn(
+	ctx context.Context,
+) (context.Context, func() error, error) {
+	if bufferPoolLockRetryDelay <= 0 {
+		return nil, nil, vterrors.VT13001("the buffer pool lock retry delay must be positive")
+	}
+	deadline := time.Now().Add(bufferPoolReturnLockWait)
+	wait := min(bufferPoolShardLockWait, bufferPoolReturnLockWait)
+	// Every attempt but the last is followed by the delay, so the deadline
+	// leaves room for no more attempts than this.
+	attempts := 1 + max(0, int(bufferPoolReturnLockWait/bufferPoolLockRetryDelay))
+	var lastErr error
+	for range attempts {
+		shardCtx, release, err := tm.lockForBufferPool(ctx, "buffer pool return", wait)
+		if err == nil {
+			return shardCtx, release, nil
+		}
+		lastErr = err
+		wait = min(bufferPoolShardLockWait, time.Until(deadline)-bufferPoolLockRetryDelay)
+		if wait <= 0 {
+			break
+		}
+		log.Warn("Taking the locks to return a buffer pool job's tablet failed; retrying",
+			slog.Any("error", err))
+		time.Sleep(bufferPoolLockRetryDelay)
+	}
+	return nil, nil, lastErr
+}
+
+// checkBufferPoolShardLock checks that the shard lock, which shardCtx
+// carries, is still held: its lease can expire while the job holds it.
+func checkBufferPoolShardLock(shardCtx context.Context, tablet *topodatapb.Tablet) error {
+	ctx, cancel := context.WithTimeout(shardCtx, topo.RemoteOperationTimeout)
+	defer cancel()
+	return topo.CheckShardLocked(ctx, tablet.Keyspace, tablet.Shard)
+}
+
 // drainForBufferPoolLoadLocked checks the job again and drains the tablet. It
 // reports whether the drain began: from then on the tablet must return to its
 // type even if the drain fails, which it can after revoking semi-sync acks or
@@ -639,9 +686,7 @@ func (tm *TabletManager) recheckBufferPoolJob(
 		_, err = tm.checkBufferPoolPrimary(ctx, tablet, r.source)
 	}
 	if err == nil {
-		checkCtx, cancel := context.WithTimeout(shardCtx, topo.RemoteOperationTimeout)
-		err = topo.CheckShardLocked(checkCtx, tablet.Keyspace, tablet.Shard)
-		cancel()
+		err = checkBufferPoolShardLock(shardCtx, tablet)
 	}
 	if err != nil && vterrors.Code(err) != vtrpcpb.Code_FAILED_PRECONDITION {
 		err = vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
@@ -835,24 +880,18 @@ func (tm *TabletManager) bufferPoolLoadEnded(ctx context.Context) (bool, string,
 
 // returnAfterBufferPoolDrain returns the tablet to its type after the drain,
 // when the job no longer holds the locks: it takes the shard lock, then
-// tm.lock, as the drain did, waiting at most bufferPoolReturnLockWait for
-// each. Without them the tablet stays DRAINED, and the error says to change
-// its type back by hand. A tablet whose type someone changed is left as it
-// is. It reports cause with any error of its own.
+// tm.lock, as the drain did, with lockForBufferPoolReturn. Without them the
+// tablet stays DRAINED, and the error says to change its type back by hand. A
+// tablet whose type someone changed is left as it is. It reports cause with
+// any error of its own.
 func (tm *TabletManager) returnAfterBufferPoolDrain(
 	ctx context.Context, drain bufferPoolDrain, cause error,
 ) error {
 	// The load may have ended because ctx did: the tablet still returns.
 	ctx = context.WithoutCancel(ctx)
-	_, releaseShard, err := tm.lockForBufferPool(ctx, "buffer pool return",
-		bufferPoolReturnLockWait)
+	shardCtx, releaseShard, err := tm.lockForBufferPoolReturn(ctx)
 	if err != nil {
-		alias := topoproto.TabletAliasString(tm.tabletAlias)
-		err = vterrors.Wrapf(err, "tablet %v is still DRAINED; change its type back to %v by hand",
-			alias, drain.origType)
-		log.Error("A buffer pool job left its tablet DRAINED",
-			slog.String("tablet", alias), slog.Any("error", err))
-		return joinBufferPoolErrors(cause, err)
+		return joinBufferPoolErrors(cause, tm.bufferPoolNotReturned(drain, err))
 	}
 	defer tm.unlock()
 	if tabletType := tm.Tablet().Type; tabletType != topodatapb.TabletType_DRAINED {
@@ -862,31 +901,53 @@ func (tm *TabletManager) returnAfterBufferPoolDrain(
 		}
 		return joinBufferPoolErrors(cause, releaseShard())
 	}
-	err = tm.returnFromBufferPoolDrainLocked(ctx, drain, releaseShard)
+	err = tm.returnFromBufferPoolDrainLocked(ctx, shardCtx, drain, releaseShard)
 	return joinBufferPoolErrors(cause, err, releaseShard())
 }
 
+// bufferPoolNotReturned adds to err, which says why the job could not take
+// the locks to return the tablet, what the tablet's type is now, and what to
+// do about a tablet that is still DRAINED.
+func (tm *TabletManager) bufferPoolNotReturned(drain bufferPoolDrain, err error) error {
+	alias := topoproto.TabletAliasString(tm.tabletAlias)
+	// Read without tm.lock, so someone may change the type after this read.
+	if tabletType := tm.Tablet().Type; tabletType != topodatapb.TabletType_DRAINED {
+		return vterrors.Wrapf(err, "tablet %v is %v now, so the job left it", alias, tabletType)
+	}
+	err = vterrors.Wrapf(err, "tablet %v is still DRAINED; change its type back to %v by hand",
+		alias, drain.origType)
+	log.Error("A buffer pool job left its tablet DRAINED",
+		slog.String("tablet", alias), slog.Any("error", err))
+	return err
+}
+
 // returnFromBufferPoolDrainLocked returns the tablet to its type. The caller
-// holds the shard lock, which releaseShard releases, and tm.lock.
+// holds the shard lock, which shardCtx carries and releaseShard releases, and
+// tm.lock.
 //
 // Under the shard lock it points replication at the shard primary without
 // acks, starting it if it ran before the drain. Without the lock, an ERS
 // could stop this tablet's receiver during the load and replace the primary
 // after the repoint read the old one: this tablet would then ack writes of a
-// partitioned old primary that ERS's choice of the new one did not see. It
-// then releases the shard lock, and under tm.lock alone changes the type back
-// and turns on the acks that the durability policy gives the type, unless the
-// repoint failed. An ERS that starts later stops this tablet only after that,
-// and sees its acks.
+// partitioned old primary that ERS's choice of the new one did not see. So a
+// lock whose lease expired, while the job waited for tm.lock, fails the
+// repoint. It then releases the shard lock, and under tm.lock alone changes
+// the type back and turns on the acks that the durability policy gives the
+// type, unless the repoint failed. An ERS that starts later stops this tablet
+// only after that, and sees its acks.
 //
 // The steps run on contexts that the job's end does not cancel. As in Backup,
 // the type change bounds only its topo writes: a slow read of the denied
 // tables must not let the tablet serve without their rule.
 func (tm *TabletManager) returnFromBufferPoolDrainLocked(
-	ctx context.Context, drain bufferPoolDrain, releaseShard func() error,
+	ctx, shardCtx context.Context, drain bufferPoolDrain, releaseShard func() error,
 ) error {
 	ctx = context.WithoutCancel(ctx)
-	primary, repointErr := tm.repointBufferPoolReplicaLocked(ctx, drain.wasReplicating)
+	repointErr := checkBufferPoolShardLock(context.WithoutCancel(shardCtx), tm.Tablet())
+	var primary *topo.TabletInfo
+	if repointErr == nil {
+		primary, repointErr = tm.repointBufferPoolReplicaLocked(ctx, drain.wasReplicating)
+	}
 	repointErr = vterrors.Wrap(repointErr, "returning the tablet")
 	// The caller reports a failed release with its result.
 	if err := releaseShard(); err != nil {
