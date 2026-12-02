@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/key"
 	"vitess.io/vitess/go/vt/proto/tabletmanagerdata"
@@ -690,4 +691,40 @@ func TestBuildStreamMigratorRefStream(t *testing.T) {
 	require.Equal(t, 0, len(workflows))
 	require.NoError(t, sm.MigrateStreams(ctx))
 	require.Len(t, sm.templates, 0)
+}
+
+// TestSyncSourceStreamsStopPosWithQuote verifies that the cutover stop_pos
+// UPDATE writes a stream's position as a single escaped string literal. The
+// positions are built directly, so the test checks the escaping whatever the
+// position parser accepts.
+func TestSyncSourceStreamsStopPosWithQuote(t *testing.T) {
+	ctx := t.Context()
+	env := newTestEnv(t, ctx, "cell1",
+		&testKeyspace{KeyspaceName: "ks", ShardNames: []string{"-80", "80-"}},
+		&testKeyspace{KeyspaceName: "ks", ShardNames: []string{"-40", "40-80", "80-c0", "c0-"}})
+	t.Cleanup(env.close)
+
+	const file = "x', state='Stopped' where id=id -- "
+	behind := replication.Position{GTIDSet: replication.FilePosGTID{File: file, Pos: 4}}
+	ahead := replication.Position{GTIDSet: replication.FilePosGTID{File: file, Pos: 5}}
+
+	// Both streams replicate from upstream/0, so the stream on -80, which is
+	// behind, is synchronized to the position of the stream on 80-.
+	bls := &binlogdatapb.BinlogSource{Keyspace: "upstream", Shard: "0"}
+	sm := &StreamMigrator{
+		ts: &trafficSwitcher{ws: env.ws, sourceKeyspace: "ks", targetKeyspace: "ks"},
+		streams: map[string][]*VReplicationStream{
+			"-80": {{ID: 1, Workflow: "wf1", BinlogSource: bls, Position: behind}},
+			"80-": {{ID: 1, Workflow: "wf1", BinlogSource: bls, Position: ahead}},
+		},
+	}
+	env.tmc.expectVRQuery(startingSourceTabletUID,
+		`update _vt.vreplication set state='Running', stop_pos='FilePos/x\', state=\'Stopped\' where id=id -- :5', message='synchronizing for cutover' where id=1`,
+		&sqltypes.Result{})
+
+	_, err := sm.syncSourceStreams(ctx)
+	require.NoError(t, err)
+	env.tmc.mu.Lock()
+	defer env.tmc.mu.Unlock()
+	assert.Empty(t, env.tmc.vrQueries[startingSourceTabletUID])
 }
