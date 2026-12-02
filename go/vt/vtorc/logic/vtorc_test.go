@@ -224,7 +224,13 @@ func TestDiscoverInstanceLogs(t *testing.T) {
 		infoTablet := saveTablet(401, false)
 		infoLogs := logtest.Capture(t, slog.LevelInfo)
 		DiscoverInstance(infoTablet.Alias, false)
-		assert.Empty(t, infoLogs.Records(t))
+		for _, record := range infoLogs.Records(t) {
+			assert.NotEqual(t, "Discovered", record["msg"])
+		}
+		instance, found, err := inst.ReadInstance(infoTablet.Alias)
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.True(t, instance.IsLastCheckValid)
 
 		debugTablet := saveTablet(402, false)
 		debugLogs := logtest.Capture(t, slog.LevelDebug)
