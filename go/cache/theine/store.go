@@ -606,6 +606,16 @@ func (s *Store[K, V]) Close() {
 	// Entries left in the policy can no longer be looked up, but they would still
 	// win admission against new entries for the same keys after EnsureOpen.
 	s.mlock.Lock()
+	defer s.mlock.Unlock()
+
+	// A Get, Set or Delete that found an entry before the hashmaps are cleared can
+	// still hand it to the policy after EnsureOpen. Unlink the old entries from the
+	// SLRU and mark them removed, so the new policy ignores them.
+	for _, l := range []*List[K, V]{s.policy.slru.probation, s.policy.slru.protected} {
+		for e := l.Front(); e != nil; e = l.Front() {
+			l.remove(e)
+		}
+	}
 	s.policy.reset()
 	for {
 		if _, ok := s.readbuf.Pop(); !ok {
@@ -614,10 +624,12 @@ func (s *Store[K, V]) Close() {
 	}
 	s.readCounter.Store(0)
 	s.tailUpdate = false
-	s.mlock.Unlock()
 
 	for _, shard := range s.shards {
 		shard.mu.Lock()
+		for _, e := range shard.hashmap {
+			e.removed = true
+		}
 		clear(shard.hashmap)
 		shard.deque.Clear()
 		shard.qlen = 0

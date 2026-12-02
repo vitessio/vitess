@@ -19,7 +19,9 @@ package theine
 
 import (
 	"testing"
+	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -114,6 +116,48 @@ func TestCloseResetsPolicy(t *testing.T) {
 
 	after := warmHits()
 	require.Greater(t, after, hotKeys*8/10, "hot keys should be cached again after Close and EnsureOpen")
+}
+
+// TestCloseDetachesStaleEntries simulates reads and writes that picked up an entry
+// before Close cleared the hashmaps but reached the policy only after EnsureOpen.
+// Those operations must not touch the new policy, or its SLRU lists get corrupted.
+func TestCloseDetachesStaleEntries(t *testing.T) {
+	store := NewStore[keyint, cachedint](2000, false)
+	t.Cleanup(store.Close)
+
+	for k := range keyint(4000) {
+		store.Set(k, cachedint(k), 0, 0)
+	}
+
+	var stale []*Entry[keyint, cachedint]
+	require.Eventually(t, func() bool {
+		store.mlock.Lock()
+		defer store.mlock.Unlock()
+		stale = stale[:0]
+		for e := store.policy.slru.probation.Front(); e != nil && len(stale) < 10; e = e.Next() {
+			stale = append(stale, e)
+		}
+		return len(stale) == 10
+	}, 5*time.Second, 10*time.Millisecond, "entries should reach the SLRU")
+
+	store.Close()
+	store.EnsureOpen()
+
+	for _, e := range stale {
+		h, _ := store.index(e.key)
+		store.readbuf.Push(ReadBufItem[keyint, cachedint]{entry: e, hash: h})
+	}
+	store.drainRead()
+	store.maintenanceItem(WriteBufItem[keyint, cachedint]{entry: stale[0], code: UPDATE, costChange: 5})
+	store.maintenanceItem(WriteBufItem[keyint, cachedint]{entry: stale[1], code: NEW})
+
+	store.mlock.Lock()
+	defer store.mlock.Unlock()
+	slru := store.policy.slru
+	assert.Zero(t, slru.probation.Len())
+	assert.Zero(t, slru.protected.Len())
+	assert.Nil(t, slru.probation.Front())
+	assert.Nil(t, slru.protected.Front())
 }
 
 func TestDoorKeeperDynamicSize(t *testing.T) {
