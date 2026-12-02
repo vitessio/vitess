@@ -39,7 +39,7 @@ jobs:
       - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         id: app-token
         with:
-          app-id: ${{ vars.APP_ID }}
+          client-id: ${{ vars.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           # contents to push the port branches, pull-requests to create the
           # port PRs and request reviews, issues to apply labels and comment,
@@ -68,6 +68,17 @@ jobs:
           git config --global user.email "${APP_USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
           git config --global merge.conflictStyle zdiff3
 
+      # vitess-bot cannot approve the pull requests it opens, so a separate App approves the
+      # ports that cherry-picked cleanly. If this fails, the ports are still opened, unapproved.
+      - name: Generate approver App token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        id: approver-token
+        continue-on-error: true
+        with:
+          client-id: ${{ vars.APPROVER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.APPROVER_PRIVATE_KEY }}
+          permission-pull-requests: write
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -79,6 +90,7 @@ jobs:
         env:
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           APP_USER_ID: ${{ steps.get-user-id.outputs.user-id }}
+          APPROVER_TOKEN: ${{ steps.approver-token.outputs.token }}
           EVENT_NAME: ${{ github.event_name }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           INPUT_DRY_RUN: ${{ inputs.dry_run || 'false' }}
@@ -86,6 +98,28 @@ jobs:
         run: |
           GIT_AUTHOR="${APP_SLUG}[bot] <${APP_USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com>"
           GIT_AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+
+          # Approve a port this job just opened, at the commit this job pushed, as long as the pull
+          # request is still open, not a draft, and at that commit.
+          approve_port() {
+            local pr_number="$1" head_sha="$2" current
+            if [ -z "$APPROVER_TOKEN" ]; then
+              echo "::warning::Not approving #${pr_number}: no approver App token"
+              return 0
+            fi
+            if ! current=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr_number}" --jq '"\(.state) \(.draft) \(.head.sha)"'); then
+              echo "::warning::Not approving #${pr_number}: failed to read the pull request"
+              return 0
+            fi
+            if [ "$current" != "open false ${head_sha}" ]; then
+              echo "::warning::Not approving #${pr_number}: it changed since this job opened it (${current})"
+              return 0
+            fi
+            if ! GH_TOKEN="$APPROVER_TOKEN" gh api --method POST "repos/${GITHUB_REPOSITORY}/pulls/${pr_number}/reviews" \
+              -f commit_id="$head_sha" -f event=APPROVE --silent; then
+              echo "::warning::Failed to approve #${pr_number}"
+            fi
+          }
 
           # Determine PR numbers and dry-run mode based on trigger type.
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
@@ -138,17 +172,25 @@ jobs:
           for PR_NUMBER in "${PR_NUMBERS[@]}"; do
 
           # Fetch PR details from API
-          PR_DATA=$(gh pr view "$PR_NUMBER" --json number,title,author,mergeCommit,state)
+          PR_DATA=$(gh pr view "$PR_NUMBER" --json number,title,author,mergeCommit,state,baseRefName)
 
           # Extract PR details
           PR_TITLE=$(echo "$PR_DATA" | jq -r '.title')
           PR_AUTHOR=$(echo "$PR_DATA" | jq -r '.author.login')
           MERGE_COMMIT_SHA=$(echo "$PR_DATA" | jq -r '.mergeCommit.oid // empty')
           PR_STATE=$(echo "$PR_DATA" | jq -r '.state')
+          PR_BASE=$(echo "$PR_DATA" | jq -r '.baseRefName')
 
           # Validate PR is merged
           if [ "$PR_STATE" != "MERGED" ]; then
             echo "Error: PR #$PR_NUMBER is not merged (state: $PR_STATE). Cannot backport unmerged PRs."
+            exit 1
+          fi
+
+          # Only port pull requests that went through review. These are the branches the
+          # require-pull-request ruleset covers; keep them in sync with it.
+          if [[ ! "$PR_BASE" =~ ^(main|release-([0-9]|[1-9][0-9])\.[0-9])$ ]]; then
+            echo "Error: PR #$PR_NUMBER was merged into $PR_BASE, which the require-pull-request ruleset does not cover. Cannot port it."
             exit 1
           fi
 
@@ -238,6 +280,8 @@ jobs:
               }
             fi
 
+            PORT_SHA=$(git rev-parse HEAD)
+
             # Push the new branch
             if [ "$DRY_RUN" = "true" ]; then
               echo "  [DRY RUN] Would push branch: $NEW_BRANCH"
@@ -289,6 +333,10 @@ jobs:
               NEW_PR_NUMBER=$(gh pr view "$PR_URL" --json number --jq '.number')
 
               echo "Created backport PR #$NEW_PR_NUMBER ($PR_URL)"
+
+              if [ "$CONFLICT" = false ]; then
+                approve_port "$NEW_PR_NUMBER" "$PORT_SHA"
+              fi
             fi
 
             # Build labels JSON array for dry-run display
@@ -434,6 +482,8 @@ jobs:
               }
             fi
 
+            PORT_SHA=$(git rev-parse HEAD)
+
             # Push the new branch
             if [ "$DRY_RUN" = "true" ]; then
               echo "  [DRY RUN] Would push branch: $NEW_BRANCH"
@@ -485,6 +535,10 @@ jobs:
               NEW_PR_NUMBER=$(gh pr view "$PR_URL" --json number --jq '.number')
 
               echo "Created forwardport PR #$NEW_PR_NUMBER ($PR_URL)"
+
+              if [ "$CONFLICT" = false ]; then
+                approve_port "$NEW_PR_NUMBER" "$PORT_SHA"
+              fi
             fi
 
             # Build labels JSON array for dry-run display
