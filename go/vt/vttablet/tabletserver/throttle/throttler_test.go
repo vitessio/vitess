@@ -1978,6 +1978,17 @@ func TestApplyThrottlerConfigLegacyThresholdWithoutRefresh(t *testing.T) {
 	val, ok := throttler.metricThresholds.Get("lag")
 	require.True(t, ok)
 	assert.Equal(t, 7.5, val)
+
+	// A custom query makes the custom metric the default one; its threshold must apply as promptly. Until then the
+	// custom metric carries its registered default.
+	before, ok := throttler.metricThresholds.Get("custom")
+	require.True(t, ok)
+	require.NotEqual(t, float64(20), before)
+	throttler.applyThrottlerConfig(t.Context(), &topodatapb.ThrottlerConfig{Enabled: false, Threshold: 20, CustomQuery: "select 20"})
+	assert.Equal(t, "select 20", throttler.GetCustomMetricsQuery())
+	val, ok = throttler.metricThresholds.Get("custom")
+	require.True(t, ok)
+	assert.Equal(t, float64(20), val)
 }
 
 // Enable marks the throttler enabled before Operate creates the rate limiter that checks mark, and the query
