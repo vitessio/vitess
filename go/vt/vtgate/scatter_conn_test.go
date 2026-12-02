@@ -41,6 +41,7 @@ import (
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/engine"
 	econtext "vitess.io/vitess/go/vt/vtgate/executorcontext"
+	"vitess.io/vitess/go/vt/vttablet/queryservice"
 	"vitess.io/vitess/go/vt/vttablet/sandboxconn"
 )
 
@@ -809,6 +810,45 @@ func TestActionInfoWithTabletAlias(t *testing.T) {
 	})
 }
 
+// preQueryRecordingConn wraps SandboxConn to capture the preQueries slice
+// passed to ReserveStreamExecute and ReserveBeginStreamExecute.
+type preQueryRecordingConn struct {
+	*sandboxconn.SandboxConn
+
+	// preQueries holds the last preQueries slice received by a reserve call.
+	preQueries []string
+}
+
+func (c *preQueryRecordingConn) ReserveStreamExecute(
+	ctx context.Context,
+	session queryservice.Session,
+	target *querypb.Target,
+	preQueries []string,
+	sql string,
+	bindVariables map[string]*querypb.BindVariable,
+	transactionID int64,
+	options *querypb.ExecuteOptions,
+	callback func(*sqltypes.Result) error,
+) (queryservice.ReservedState, error) {
+	c.preQueries = preQueries
+	return c.SandboxConn.ReserveStreamExecute(ctx, session, target, preQueries, sql, bindVariables, transactionID, options, callback)
+}
+
+func (c *preQueryRecordingConn) ReserveBeginStreamExecute(
+	ctx context.Context,
+	session queryservice.Session,
+	target *querypb.Target,
+	preQueries []string,
+	postBeginQueries []string,
+	sql string,
+	bindVariables map[string]*querypb.BindVariable,
+	options *querypb.ExecuteOptions,
+	callback func(*sqltypes.Result) error,
+) (queryservice.ReservedTransactionState, error) {
+	c.preQueries = preQueries
+	return c.SandboxConn.ReserveBeginStreamExecute(ctx, session, target, preQueries, postBeginQueries, sql, bindVariables, options, callback)
+}
+
 // TestStreamExecuteMultiSavepointsAndPreQueries verifies that StreamExecuteMulti
 // forwards hoisted savepoints and pre-queries across mixed shard states and begin retries.
 func TestStreamExecuteMultiSavepointsAndPreQueries(t *testing.T) {
@@ -822,17 +862,19 @@ func TestStreamExecuteMultiSavepointsAndPreQueries(t *testing.T) {
 		shards := []string{"-40", "40-80", "80-c0", "c0-"}
 		rss := make([]*srvtopo.ResolvedShard, len(shards))
 		sbcs := make([]*sandboxconn.SandboxConn, len(shards))
+		conns := make([]*preQueryRecordingConn, len(shards))
 		bindVars := make([]map[string]*querypb.BindVariable, len(shards))
 		for i, shard := range shards {
 			sbc := hc.AddTestTablet("aa", shard, int32(i)+1, ks, shard, topodatapb.TabletType_PRIMARY, true, 1, nil)
 			sbcs[i] = sbc
+			conns[i] = &preQueryRecordingConn{SandboxConn: sbc}
 			rss[i] = &srvtopo.ResolvedShard{
 				Target: &querypb.Target{
 					Keyspace:   ks,
 					Shard:      shard,
 					TabletType: topodatapb.TabletType_PRIMARY,
 				},
-				Gateway: sbc,
+				Gateway: conns[i],
 			}
 		}
 
@@ -857,6 +899,9 @@ func TestStreamExecuteMultiSavepointsAndPreQueries(t *testing.T) {
 		assert.Equal(t, []string{"savepoint sp1", "select 1"}, sbcs[1].StringQueries())
 		assert.Equal(t, []string{"set sql_mode = ''", "select 1"}, sbcs[2].StringQueries())
 		assert.Equal(t, []string{"set sql_mode = ''", "savepoint sp1", "select 1"}, sbcs[3].StringQueries())
+		require.Len(t, conns[2].preQueries, 1)
+		require.Len(t, conns[3].preQueries, 1)
+		assert.Same(t, &conns[2].preQueries[0], &conns[3].preQueries[0])
 	})
 
 	t.Run("begin retry forwards savepoints and prequeries", func(t *testing.T) {
