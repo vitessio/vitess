@@ -176,6 +176,10 @@ type Store[K cachekey, V cacheval] struct {
 	mlock       sync.Mutex
 	readCounter atomic.Uint32
 	open        atomic.Bool
+
+	// writeMu is held for reading by Set and Delete, which send on writebuf, and
+	// for writing by Close and EnsureOpen, which close and replace it.
+	writeMu sync.RWMutex
 }
 
 func NewStore[K cachekey, V cacheval](maxsize int64, doorkeeper bool) *Store[K, V] {
@@ -208,17 +212,19 @@ func NewStore[K cachekey, V cacheval](maxsize int64, doorkeeper bool) *Store[K, 
 		s.shards = append(s.shards, NewShard[K, V](uint(dequeSize), doorkeeper))
 	}
 
-	go s.maintenance()
+	go s.maintenance(s.writebuf)
 	s.open.Store(true)
 	return s
 }
 
 func (s *Store[K, V]) EnsureOpen() {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	if s.open.Swap(true) {
 		return
 	}
 	s.writebuf = make(chan WriteBufItem[K, V], s.writebufsize)
-	go s.maintenance()
+	go s.maintenance(s.writebuf)
 }
 
 func (s *Store[K, V]) getFromShard(key K, hash uint64, shard *Shard[K, V], epoch uint32) (V, bool) {
@@ -343,6 +349,11 @@ func (s *Store[K, V]) setInternal(key K, value V, cost int64, epoch uint32) (*Sh
 }
 
 func (s *Store[K, V]) Set(key K, value V, cost int64, epoch uint32) bool {
+	s.writeMu.RLock()
+	defer s.writeMu.RUnlock()
+	if !s.open.Load() {
+		return false
+	}
 	if cost == 0 {
 		cost = value.CachedSize(true)
 	}
@@ -416,6 +427,11 @@ func (s *Store[K, V]) processDeque(shard *Shard[K, V], epoch uint32) {
 }
 
 func (s *Store[K, V]) Delete(key K) {
+	s.writeMu.RLock()
+	defer s.writeMu.RUnlock()
+	if !s.open.Load() {
+		return
+	}
 	_, index := s.index(key)
 	shard := s.shards[index]
 	shard.mu.Lock()
@@ -552,7 +568,7 @@ func (s *Store[K, V]) maintenanceItem(item WriteBufItem[K, V]) {
 	}
 }
 
-func (s *Store[K, V]) maintenance() {
+func (s *Store[K, V]) maintenance(writebuf <-chan WriteBufItem[K, V]) {
 	tick := time.NewTicker(500 * time.Millisecond)
 	defer tick.Stop()
 
@@ -563,7 +579,7 @@ func (s *Store[K, V]) maintenance() {
 			s.policy.UpdateThreshold()
 			s.mlock.Unlock()
 
-		case item, ok := <-s.writebuf:
+		case item, ok := <-writebuf:
 			if !ok {
 				return
 			}
@@ -589,6 +605,8 @@ func (s *Store[K, V]) Range(epoch uint32, f func(key K, value V) bool) {
 }
 
 func (s *Store[K, V]) Close() {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	if !s.open.Swap(false) {
 		panic("theine.Store: double close")
 	}

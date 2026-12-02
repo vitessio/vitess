@@ -18,8 +18,13 @@ limitations under the License.
 package theine
 
 import (
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -69,6 +74,71 @@ func TestProcessDeque(t *testing.T) {
 		keys = append(keys, e.key)
 	}
 	require.Equal(t, []keyint{3, 4, 123}, keys)
+}
+
+// TestWritesDuringCloseDoNotPanic runs Set and Delete while the store is closed and
+// reopened. Writers used to send on the closed write buffer and panic.
+func TestWritesDuringCloseDoNotPanic(t *testing.T) {
+	store := NewStore[keyint, cachedint](2000, false)
+	t.Cleanup(store.Close)
+
+	var panics atomic.Int64
+	var next atomic.Int64
+	write := func() {
+		defer func() {
+			if r := recover(); r != nil {
+				panics.Add(1)
+			}
+		}()
+		k := keyint(next.Add(1))
+		store.Set(k, cachedint(k), 0, 0)
+		store.Delete(k - 100)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					write()
+				}
+			}
+		})
+	}
+
+	for range 20 {
+		start := next.Load()
+		deadline := time.Now().Add(time.Second)
+		for next.Load() < start+500 && time.Now().Before(deadline) {
+			runtime.Gosched()
+		}
+		store.Close()
+		store.EnsureOpen()
+	}
+	close(stop)
+	wg.Wait()
+
+	assert.Zero(t, panics.Load(), "writers should not panic while the store closes")
+}
+
+// TestSetOnClosedStoreIsIgnored checks that a Set while the store is closed doesn't
+// leave an entry behind that the reopened store's policy never saw.
+func TestSetOnClosedStoreIsIgnored(t *testing.T) {
+	store := NewStore[keyint, cachedint](2000, false)
+	t.Cleanup(store.Close)
+
+	store.Close()
+	assert.False(t, store.Set(1, 1, 0, 0))
+	store.Delete(1)
+	store.EnsureOpen()
+
+	assert.Zero(t, store.Len())
+	_, ok := store.Get(1, 0)
+	assert.False(t, ok)
 }
 
 func TestDoorKeeperDynamicSize(t *testing.T) {
