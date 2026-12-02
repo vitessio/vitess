@@ -821,6 +821,35 @@ func TestBuildPermissions(t *testing.T) {
 			Role:      tableacl.READER,
 		}},
 	}, {
+		// With a column list, the parser keeps the table options alongside
+		// the SELECT, so they are checked as in any other CREATE TABLE.
+		// MySQL 8.0 and 8.4 refuse a UNION option with a SELECT; the check
+		// doesn't rely on that.
+		input: "create table m (id int) union=(secret) select id from other",
+		output: []Permission{{
+			TableName: "m",
+			Role:      tableacl.ADMIN,
+		}, {
+			TableName: "other",
+			Role:      tableacl.READER,
+		}, {
+			TableName: "secret",
+			Role:      tableacl.READER,
+		}, {
+			TableName: "secret",
+			Role:      tableacl.WRITER,
+		}},
+	}, {
+		input: "create table f (id int) connection = 'x' select id from other",
+		output: []Permission{{
+			TableName: "f",
+			Role:      tableacl.ADMIN,
+		}, {
+			TableName: "other",
+			Role:      tableacl.READER,
+		}},
+		undetermined: true,
+	}, {
 		// A CREATE TABLE the parser could not fully parse is forwarded to
 		// MySQL as the client's raw text, so its source tables are unknown:
 		// it must be flagged like any other opaque statement, not derived from
@@ -840,6 +869,13 @@ func TestBuildPermissions(t *testing.T) {
 		output:       []Permission{{TableName: "ct", Role: tableacl.ADMIN}},
 		undetermined: true,
 	}, {
+		// Here the parser also keeps the column list, so the table options
+		// are checked as well, and finding no CONNECTION among them must not
+		// clear the flag.
+		input:        "create table ct (id int) select id from secret except select id from other",
+		output:       []Permission{{TableName: "ct", Role: tableacl.ADMIN}},
+		undetermined: true,
+	}, {
 		// A valid CREATE TABLE in syntax the grammar lacks (MySQL 8.0.21's
 		// START TRANSACTION clause) is the same prefix-only parse, so it is
 		// flagged too: the tablet cannot tell it from a row-copying form. The
@@ -848,11 +884,178 @@ func TestBuildPermissions(t *testing.T) {
 		output:       []Permission{{TableName: "t", Role: tableacl.ADMIN}},
 		undetermined: true,
 	}, {
-		// A partially parsed DDL other than CREATE TABLE stays as it was.
+		// A partially parsed ALTER TABLE is forwarded to MySQL as the
+		// client's raw text, so the planner can't see what its unparsed tail
+		// names, and it is flagged. The parser keeps only `alter table t`
+		// here, so the UNION option derives no permission. MySQL 8.0 and 8.4
+		// refuse this statement; the flag doesn't rely on that.
+		input: "alter table t order by id, union = (secret)",
+		output: []Permission{{
+			TableName: "t",
+			Role:      tableacl.ADMIN,
+		}},
+		undetermined: true,
+	}, {
 		input: "alter table t bogus",
 		output: []Permission{{
 			TableName: "t",
 			Role:      tableacl.ADMIN,
+		}},
+		undetermined: true,
+	}, {
+		// The parser builds an ALTER TABLE for CREATE INDEX, so a partially
+		// parsed CREATE INDEX is forwarded as raw text and flagged the same way.
+		input: "create index i on t (c) bogus",
+		output: []Permission{{
+			TableName: "t",
+			Role:      tableacl.ADMIN,
+		}},
+		undetermined: true,
+	}, {
+		// A MERGE table reads and writes the tables its UNION option names,
+		// as the tablet's MySQL user, whenever it is queried, and the ACL then
+		// sees only the MERGE table's name. So defining it requires READER
+		// and WRITER on each of them.
+		input: "create table m (id int) engine=merge union=(secret, other) insert_method=last",
+		output: []Permission{{
+			TableName: "m",
+			Role:      tableacl.ADMIN,
+		}, {
+			TableName: "secret",
+			Role:      tableacl.READER,
+		}, {
+			TableName: "secret",
+			Role:      tableacl.WRITER,
+		}, {
+			TableName: "other",
+			Role:      tableacl.READER,
+		}, {
+			TableName: "other",
+			Role:      tableacl.WRITER,
+		}},
+	}, {
+		// A repeated UNION option: the parser keeps both and MySQL binds only
+		// the last. Every table named is checked, whichever one MySQL binds.
+		input: "create table m (id int) engine=merge union=(a) union=(secret)",
+		output: []Permission{{
+			TableName: "m",
+			Role:      tableacl.ADMIN,
+		}, {
+			TableName: "a",
+			Role:      tableacl.READER,
+		}, {
+			TableName: "a",
+			Role:      tableacl.WRITER,
+		}, {
+			TableName: "secret",
+			Role:      tableacl.READER,
+		}, {
+			TableName: "secret",
+			Role:      tableacl.WRITER,
+		}},
+	}, {
+		input: "alter table m union=(otherdb.secret)",
+		output: []Permission{{
+			TableName: "m",
+			Role:      tableacl.ADMIN,
+		}, {
+			TableName: "secret",
+			Role:      tableacl.READER,
+		}, {
+			TableName: "secret",
+			Role:      tableacl.WRITER,
+		}},
+	}, {
+		input: "alter table m add column c int, engine=merge, union=(secret)",
+		output: []Permission{{
+			TableName: "m",
+			Role:      tableacl.ADMIN,
+		}, {
+			TableName: "secret",
+			Role:      tableacl.READER,
+		}, {
+			TableName: "secret",
+			Role:      tableacl.WRITER,
+		}},
+	}, {
+		// In an ALTER TABLE, a comma splits a repeated UNION option into two
+		// groups of table options. MySQL binds the last; each group is checked.
+		input: "alter table m union=(a), union=(secret)",
+		output: []Permission{{
+			TableName: "m",
+			Role:      tableacl.ADMIN,
+		}, {
+			TableName: "a",
+			Role:      tableacl.READER,
+		}, {
+			TableName: "a",
+			Role:      tableacl.WRITER,
+		}, {
+			TableName: "secret",
+			Role:      tableacl.READER,
+		}, {
+			TableName: "secret",
+			Role:      tableacl.WRITER,
+		}},
+	}, {
+		// A FEDERATED table sends every read and write to the table that its
+		// CONNECTION string names, which can be on this same server, and the
+		// string can't be checked by name, so it is flagged. The engine the
+		// statement names, if any, doesn't reliably tell which one MySQL
+		// uses, so it is flagged whatever the engine.
+		input:        "create table f (id int) connection = 'x'",
+		output:       []Permission{{TableName: "f", Role: tableacl.ADMIN}},
+		undetermined: true,
+	}, {
+		// A later option in the same list doesn't clear the flag.
+		input:        "create table f (id int) connection = 'x' engine = innodb",
+		output:       []Permission{{TableName: "f", Role: tableacl.ADMIN}},
+		undetermined: true,
+	}, {
+		// An ALTER TABLE can set table options in more than one place; a
+		// later group doesn't clear the flag.
+		input:        "alter table f CONNECTION = 'x', add column c int, engine = innodb",
+		output:       []Permission{{TableName: "f", Role: tableacl.ADMIN}},
+		undetermined: true,
+	}, {
+		// CREATE TABLE ... LIKE copies a MERGE source's UNION list, and the
+		// statement doesn't show whether the source is a MERGE table. So the
+		// source requires READER and WRITER, as a UNION table does.
+		input: "create table t like m",
+		output: []Permission{{
+			TableName: "t",
+			Role:      tableacl.ADMIN,
+		}, {
+			TableName: "m",
+			Role:      tableacl.READER,
+		}, {
+			TableName: "m",
+			Role:      tableacl.WRITER,
+		}},
+	}, {
+		// EXCHANGE PARTITION swaps rows both ways: the named table's rows
+		// move into a partition of the altered table, and that partition's
+		// rows move into the named table. So both tables require ADMIN,
+		// READER and WRITER.
+		input: "alter table p exchange partition p0 with table secret",
+		output: []Permission{{
+			TableName: "p",
+			Role:      tableacl.ADMIN,
+		}, {
+			TableName: "secret",
+			Role:      tableacl.ADMIN,
+		}, {
+			TableName: "secret",
+			Role:      tableacl.READER,
+		}, {
+			TableName: "secret",
+			Role:      tableacl.WRITER,
+		}, {
+			TableName: "p",
+			Role:      tableacl.READER,
+		}, {
+			TableName: "p",
+			Role:      tableacl.WRITER,
 		}},
 	}, {
 		// CREATE VIEW reads nothing at creation time, but the view reads its

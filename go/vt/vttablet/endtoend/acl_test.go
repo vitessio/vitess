@@ -140,6 +140,43 @@ func TestTableACL(t *testing.T) {
 		err:   aclErr,
 	}, {
 		query: "show tables where Tables_in_vttest in (select 'x' from vitess_acl_read_only)",
+	}, {
+		// DDL that binds a table to another one needs READER and WRITER on
+		// that other table: a CREATE TABLE ... LIKE source, which can carry
+		// a MERGE table's UNION list, and a table that UNION names. The
+		// caller has only READER on vitess_acl_read_only, and READER and
+		// WRITER on vitess_acl_read_write. MySQL accepts UNION on an InnoDB
+		// table and ignores it.
+		query: "create table vitess_acl_admin like vitess_acl_read_only",
+		err:   aclErr,
+	}, {
+		query: "create table vitess_acl_admin like vitess_acl_read_write",
+		err:   "already exists",
+	}, {
+		query: "alter table vitess_acl_admin union = (vitess_acl_read_only)",
+		err:   aclErr,
+	}, {
+		query: "alter table vitess_acl_admin union = (vitess_acl_read_write)",
+	}, {
+		// EXCHANGE PARTITION swaps rows between the two tables, so it needs
+		// ADMIN, READER and WRITER on both; the caller has no ADMIN on
+		// vitess_acl_read_write. MySQL refuses the allowed one, as the two
+		// tables' columns differ, so no rows move.
+		query: "alter table vitess_part exchange partition p0 with table vitess_acl_read_write",
+		err:   aclErr,
+	}, {
+		query: "alter table vitess_part exchange partition p0 with table vitess_acl_admin",
+		err:   "Tables have different definitions",
+	}, {
+		// An ALTER TABLE the parser only partially parses, such as an ORDER
+		// BY on its own, is forwarded as raw text, and a CONNECTION string
+		// can bind the table to one the ACL can't name, so both are denied
+		// outright.
+		query: "alter table vitess_acl_admin order by key1",
+		err:   undeterminedErr,
+	}, {
+		query: "alter table vitess_acl_admin connection = 'x'",
+		err:   undeterminedErr,
 	}}
 
 	for _, tcase := range execCases {
