@@ -779,11 +779,33 @@ type shardExecContext struct {
 	action shardActionTransactionFunc
 }
 
+// multiShardExec holds the scatter-wide state shared by pointer across worker
+// goroutines in multiGoTransaction.
+type multiShardExec struct {
+	// exec holds the per-scatter execution parameters passed to execShard.
+	exec shardExecContext
+
+	// rss is the list of resolved shards for the scatter.
+	rss []*srvtopo.ResolvedShard
+
+	// resolved holds the pre-resolved session state for each shard.
+	resolved []resolvedShardAction
+
+	// sessionQueries holds hoisted savepoints and pre-queries for the scatter.
+	sessionQueries shardSessionQueries
+
+	// wg tracks in-flight worker goroutines.
+	wg sync.WaitGroup
+
+	// panicRecord captures the first panic from a worker goroutine.
+	panicRecord atomic.Value
+}
+
 // execShard runs a single shard action, records stats and errors, and updates
 // the session with any new transaction or reserved-connection state.
 func (stc *ScatterConn) execShard(
 	ctx context.Context,
-	exec shardExecContext,
+	exec *shardExecContext,
 	args shardActionArgs,
 	shardSession *vtgatepb.Session_ShardSession,
 	actionErr error,
@@ -838,17 +860,17 @@ func (stc *ScatterConn) multiGoTransaction(
 		return allErrors
 	}
 	txMode := stc.txConn.txMode.TransactionMode()
-	exec := shardExecContext{
-		name:      name,
-		allErrors: allErrors,
-		session:   session,
-		txMode:    txMode,
-		action:    action,
-	}
 
 	if numShards == 1 {
 		// only one shard, do it synchronously.
 		rs := rss[0]
+		exec := shardExecContext{
+			name:      name,
+			allErrors: allErrors,
+			session:   session,
+			txMode:    txMode,
+			action:    action,
+		}
 		info, shardSession, actionErr := actionInfo(ctx, rs.Target, session, autocommit, txMode)
 		var sessionQueries shardSessionQueries
 		if actionErr == nil {
@@ -859,7 +881,7 @@ func (stc *ScatterConn) multiGoTransaction(
 				sessionQueries.preQueries = session.SetPreQueries()
 			}
 		}
-		stc.execShard(ctx, exec, shardActionArgs{
+		stc.execShard(ctx, &exec, shardActionArgs{
 			rs:         rs,
 			i:          0,
 			info:       info,
@@ -868,36 +890,44 @@ func (stc *ScatterConn) multiGoTransaction(
 		}, shardSession, actionErr)
 	} else {
 		resolved, sessionQueries := actionInfos(ctx, rss, session, autocommit, txMode)
-		var panicRecord atomic.Value
-		var wg sync.WaitGroup
+		m := &multiShardExec{
+			exec: shardExecContext{
+				name:      name,
+				allErrors: allErrors,
+				session:   session,
+				txMode:    txMode,
+				action:    action,
+			},
+			rss:            rss,
+			resolved:       resolved,
+			sessionQueries: sessionQueries,
+		}
 		for i, rs := range rss {
-			if resolved[i].err != nil {
-				stc.execShard(ctx, exec, shardActionArgs{rs: rs, i: i}, nil, resolved[i].err)
+			if m.resolved[i].err != nil {
+				stc.execShard(ctx, &m.exec, shardActionArgs{rs: rs, i: i}, nil, m.resolved[i].err)
 				continue
 			}
-			wg.Add(1)
-			go func(rs *srvtopo.ResolvedShard, i int, exec shardExecContext) {
-				defer wg.Done()
+			m.wg.Go(func() {
 				defer func() {
 					if r := recover(); r != nil {
-						panicRecord.Store(&panicData{
+						m.panicRecord.Store(&panicData{
 							p:     r,
 							trace: debug.Stack(),
 						})
 					}
 				}()
-				r := &resolved[i]
-				stc.execShard(ctx, exec, shardActionArgs{
-					rs:         rs,
+				r := &m.resolved[i]
+				stc.execShard(ctx, &m.exec, shardActionArgs{
+					rs:         m.rss[i],
 					i:          i,
 					info:       &r.info,
-					savePoints: sessionQueries.savePoints,
-					preQueries: sessionQueries.preQueries,
+					savePoints: m.sessionQueries.savePoints,
+					preQueries: m.sessionQueries.preQueries,
 				}, r.shardSession, nil)
-			}(rs, i, exec)
+			})
 		}
-		wg.Wait()
-		if pr, ok := panicRecord.Load().(*panicData); ok {
+		m.wg.Wait()
+		if pr, ok := m.panicRecord.Load().(*panicData); ok {
 			log.Error("caught a panic during parallel execution", slog.String("stack", string(pr.trace)))
 			panic(pr.p) // rethrow the captured panic in the main thread
 		}
