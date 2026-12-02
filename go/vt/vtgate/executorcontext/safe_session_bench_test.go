@@ -181,3 +181,67 @@ func BenchmarkSafeSessionFindCold(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkSafeSessionFindSparse compares per-shard and batched lookups when
+// a smaller subset of targets is queried against a 2,048-shard session.
+func BenchmarkSafeSessionFindSparse(b *testing.B) {
+	allRss, infos := makeBenchShards(2048)
+	cases := []struct {
+		name string
+		rss  []*srvtopo.ResolvedShard
+	}{
+		{
+			name: "R=32_S=2048_First",
+			rss:  allRss[:32],
+		},
+		{
+			name: "R=32_S=2048_Spread",
+			rss: func() []*srvtopo.ResolvedShard {
+				out := make([]*srvtopo.ResolvedShard, 32)
+				for i := range 32 {
+					out[i] = allRss[i*64]
+				}
+				return out
+			}(),
+		},
+		{
+			name: "R=64_S=2048_Spread",
+			rss: func() []*srvtopo.ResolvedShard {
+				out := make([]*srvtopo.ResolvedShard, 64)
+				for i := range 64 {
+					out[i] = allRss[i*32]
+				}
+				return out
+			}(),
+		},
+	}
+
+	for _, tc := range cases {
+		b.Run(fmt.Sprintf("PerShard/%s", tc.name), func(b *testing.B) {
+			ss := populateWarmSession(b, allRss, infos)
+			b.ReportAllocs()
+			for b.Loop() {
+				for i := range tc.rss {
+					t := tc.rss[i].Target
+					existing, err := ss.FindAndChangeSessionIfInSingleTxMode(
+						t.Keyspace, t.Shard, t.TabletType, vtgatepb.TransactionMode_MULTI,
+					)
+					if err != nil || existing == nil {
+						b.Fatalf("unexpected err=%v existing=%v", err, existing)
+					}
+				}
+			}
+		})
+
+		b.Run(fmt.Sprintf("Batch/%s", tc.name), func(b *testing.B) {
+			ss := populateWarmSession(b, allRss, infos)
+			b.ReportAllocs()
+			for b.Loop() {
+				found, errs := ss.FindAndChangeSessionsIfInSingleTxMode(tc.rss, vtgatepb.TransactionMode_MULTI)
+				if len(errs) != 0 || len(found) != len(tc.rss) {
+					b.Fatalf("unexpected errs=%v len=%d", errs, len(found))
+				}
+			}
+		})
+	}
+}

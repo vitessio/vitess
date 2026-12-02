@@ -548,7 +548,11 @@ func (session *SafeSession) FindAndChangeSessionsIfInSingleTxMode(rss []*srvtopo
 
 	var index map[shardSessionKey]*vtgatepb.Session_ShardSession
 	if len(rss) >= shardSessionIndexMin && len(sessions) >= shardSessionIndexMin {
-		index = buildShardSessionIndex(sessions)
+		if len(rss) < len(sessions) {
+			index = buildTargetSessionIndex(sessions, rss)
+		} else {
+			index = buildShardSessionIndex(sessions)
+		}
 	}
 
 	var (
@@ -600,6 +604,41 @@ func (session *SafeSession) FindAndChangeSessionsIfInSingleTxMode(rss []*srvtopo
 	}
 
 	return found, errs
+}
+
+// buildTargetSessionIndex indexes only the targets in rss by scanning sessions
+// forward, keeping the first matching session per target and stopping early
+// once all distinct targets are matched.
+func buildTargetSessionIndex(
+	sessions []*vtgatepb.Session_ShardSession,
+	rss []*srvtopo.ResolvedShard,
+) map[shardSessionKey]*vtgatepb.Session_ShardSession {
+	index := make(map[shardSessionKey]*vtgatepb.Session_ShardSession, len(rss))
+	for _, rs := range rss {
+		index[shardSessionKey{
+			keyspace:   rs.Target.Keyspace,
+			shard:      rs.Target.Shard,
+			tabletType: rs.Target.TabletType,
+		}] = nil
+	}
+
+	remaining := len(index)
+	for _, shardSession := range sessions {
+		key := shardSessionKey{
+			keyspace:   shardSession.Target.Keyspace,
+			shard:      shardSession.Target.Shard,
+			tabletType: shardSession.Target.TabletType,
+		}
+		if matched, ok := index[key]; ok && matched == nil {
+			index[key] = shardSession
+			remaining--
+			if remaining == 0 {
+				break
+			}
+		}
+	}
+
+	return index
 }
 
 // buildShardSessionIndex indexes sessions by target key, keeping the first

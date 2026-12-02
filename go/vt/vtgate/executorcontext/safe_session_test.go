@@ -608,3 +608,98 @@ func TestFindAndChangeSessionsIfInSingleTxModeSmallLookupAvoidsMapAlloc(t *testi
 		})
 	}
 }
+
+// TestFindAndChangeSessionsIfInSingleTxModeSparseLookup verifies that sparse
+// multi-shard lookups against a larger session list preserve first-match,
+// duplicate-target, and SINGLE-mode promotion semantics while sizing the map
+// to the target count rather than all sessions.
+func TestFindAndChangeSessionsIfInSingleTxModeSparseLookup(t *testing.T) {
+	t.Run("first match, duplicate targets, and unmatched target", func(t *testing.T) {
+		allRss := makeResolvedShards("ks", 128, topodatapb.TabletType_PRIMARY)
+		sessions := make([]*vtgatepb.Session_ShardSession, 0, len(allRss)+1)
+		for i, rs := range allRss {
+			sessions = append(sessions, &vtgatepb.Session_ShardSession{
+				Target:        rs.Target,
+				TransactionId: int64(100 + i),
+			})
+		}
+		sessions = append(sessions, &vtgatepb.Session_ShardSession{
+			Target:        allRss[0].Target,
+			TransactionId: 999999,
+		})
+
+		session := NewSafeSession(&vtgatepb.Session{
+			InTransaction: true,
+			ShardSessions: sessions,
+		})
+
+		queryRss := make([]*srvtopo.ResolvedShard, 0, 36)
+		for i := range 34 {
+			queryRss = append(queryRss, allRss[i*3])
+		}
+		queryRss = append(queryRss, allRss[0])
+		queryRss = append(queryRss, &srvtopo.ResolvedShard{
+			Target: &querypb.Target{Keyspace: "ks", Shard: "missing", TabletType: topodatapb.TabletType_PRIMARY},
+		})
+
+		found, errs := session.FindAndChangeSessionsIfInSingleTxMode(queryRss, vtgatepb.TransactionMode_MULTI)
+		require.Len(t, found, len(queryRss))
+		assert.Nil(t, errs)
+
+		for i := range 34 {
+			require.NotNil(t, found[i])
+			assert.EqualValues(t, 100+i*3, found[i].TransactionId)
+		}
+		require.NotNil(t, found[34])
+		assert.EqualValues(t, 100, found[34].TransactionId)
+		assert.Nil(t, found[35])
+	})
+
+	t.Run("single mode readonly promotion across sparse targets", func(t *testing.T) {
+		allRss := makeResolvedShards("ks", 128, topodatapb.TabletType_PRIMARY)
+		session := NewSafeSession(&vtgatepb.Session{
+			InTransaction:   true,
+			TransactionMode: vtgatepb.TransactionMode_SINGLE,
+		})
+		session.SetExecReadQuery(true)
+		for i, rs := range allRss {
+			require.NoError(t, session.AppendOrUpdate(rs.Target, info(i+1, i+1), nil, vtgatepb.TransactionMode_SINGLE))
+		}
+		session.SetExecReadQuery(false)
+
+		queryRss := allRss[10:46]
+		found, errs := session.FindAndChangeSessionsIfInSingleTxMode(queryRss, vtgatepb.TransactionMode_SINGLE)
+		require.Len(t, found, len(queryRss))
+		require.Len(t, errs, len(queryRss))
+		assert.True(t, session.MustRollback())
+
+		require.NotNil(t, found[0])
+		assert.False(t, found[0].ReadOnly)
+		require.NoError(t, errs[0])
+		for i := 1; i < len(queryRss); i++ {
+			assert.Nil(t, found[i])
+			require.Error(t, errs[i])
+			assert.Equal(t, vtrpcpb.Code_ABORTED, vterrors.Code(errs[i]))
+		}
+	})
+
+	t.Run("sparse lookup sizes map to targets instead of sessions", func(t *testing.T) {
+		allRss := makeResolvedShards("ks", 2048, topodatapb.TabletType_PRIMARY)
+		session := NewSafeSession(&vtgatepb.Session{
+			InTransaction:   true,
+			TransactionMode: vtgatepb.TransactionMode_MULTI,
+		})
+		for i, rs := range allRss {
+			require.NoError(t, session.AppendOrUpdate(rs.Target, info(i+1, i+1), nil, vtgatepb.TransactionMode_MULTI))
+		}
+
+		queryRss := allRss[:32]
+		allocs := testing.AllocsPerRun(100, func() {
+			found, errs := session.FindAndChangeSessionsIfInSingleTxMode(queryRss, vtgatepb.TransactionMode_MULTI)
+			if len(found) != len(queryRss) || errs != nil {
+				t.Fatalf("unexpected result: len=%d errs=%v", len(found), errs)
+			}
+		})
+		assert.LessOrEqual(t, allocs, 5.0)
+	})
+}
