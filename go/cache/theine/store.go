@@ -159,7 +159,10 @@ type cacheval interface {
 }
 
 type Store[K cachekey, V cacheval] struct {
-	Metrics   Metrics
+	Metrics Metrics
+	// OnRemoval, if set, is called when an entry is evicted or removed. Calls made
+	// by the maintenance goroutine run with the policy lock held, so OnRemoval must
+	// not call Close or EnsureOpen on the same store.
 	OnRemoval func(K, V, RemoveReason)
 
 	entryPool    sync.Pool
@@ -365,18 +368,18 @@ func (s *Store[K, V]) Set(key K, value V, cost int64, epoch uint32) bool {
 }
 
 func (s *Store[K, V]) set(key K, value V, cost int64, epoch uint32) (bool, []dequeKV[K, V]) {
+	if cost == 0 {
+		cost = value.CachedSize(true)
+	}
+	if cost > int64(s.cap) {
+		return false, nil
+	}
 	if !s.open.Load() {
 		return false, nil
 	}
 	s.writeMu.RLock()
 	defer s.writeMu.RUnlock()
 	if !s.open.Load() {
-		return false, nil
-	}
-	if cost == 0 {
-		cost = value.CachedSize(true)
-	}
-	if cost > int64(s.cap) {
 		return false, nil
 	}
 	_, _, ok, evicted := s.setInternal(key, value, cost, epoch)
@@ -628,17 +631,9 @@ func (s *Store[K, V]) Close() {
 	if !s.open.Swap(false) {
 		panic("theine.Store: double close")
 	}
-	// Writers blocked on a full writebuf hold writeMu for reading, and the
-	// maintenance goroutine that drains it may be the one calling Close, from
-	// OnRemoval. Drain it here until they are done; the store is being cleared,
-	// so the drained items can be dropped.
-	for !s.writeMu.TryLock() {
-		select {
-		case <-s.writebuf:
-		default:
-			runtime.Gosched()
-		}
-	}
+	// Writers blocked on a full writebuf hold writeMu for reading. The maintenance
+	// goroutine never takes writeMu, so it keeps draining writebuf until they finish.
+	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
 	for _, s := range s.shards {
