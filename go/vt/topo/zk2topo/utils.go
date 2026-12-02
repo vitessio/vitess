@@ -264,7 +264,7 @@ func DeleteRecursive(ctx context.Context, zconn *ZkConn, zkPath string, version 
 	}
 	// Remove the ability for other nodes to get created while we are trying to delete.
 	// Otherwise, you can enter a race condition, or get starved out from deleting.
-	err = zconn.SetACL(ctx, zkPath, zk.WorldACL(zk.PermAdmin|zk.PermDelete|zk.PermRead), version)
+	err = zconn.SetACL(ctx, zkPath, ACL(zk.PermAdmin|zk.PermDelete|zk.PermRead), version)
 	if err != nil {
 		return err
 	}

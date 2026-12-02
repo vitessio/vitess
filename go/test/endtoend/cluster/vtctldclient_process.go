@@ -42,6 +42,9 @@ type VtctldClientProcess struct {
 	ZoneName                 string
 	VtctldClientMajorVersion int
 	Quiet                    bool
+	// ExtraArgs are added to every command, before the command's own
+	// arguments.
+	ExtraArgs []string
 }
 
 // VtctldClientProcessInstance returns a VtctldClientProcess handle
@@ -88,6 +91,7 @@ func (vtctldclient *VtctldClientProcess) ExecuteCommandWithOutput(args ...string
 		"--topo-global-server-address", vtctldclient.TopoGlobalAddress,
 		"--topo-global-root", vtctldclient.TopoGlobalRoot,
 	}
+	pArgs = append(pArgs, vtctldclient.ExtraArgs...)
 	if !slices.Contains(args, "--server") {
 		// Only add the default server if one was not already specified.
 		pArgs = append(pArgs, "--server", vtctldclient.Server)
