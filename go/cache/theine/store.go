@@ -162,7 +162,8 @@ type Store[K cachekey, V cacheval] struct {
 	Metrics Metrics
 	// OnRemoval, if set, is called when an entry is evicted or removed. Calls made
 	// by the maintenance goroutine run with the policy lock held, so OnRemoval must
-	// not call Close or EnsureOpen on the same store.
+	// not write to the same store, directly or indirectly: no Set, Delete,
+	// GetOrLoad, Close or EnsureOpen.
 	OnRemoval func(K, V, RemoveReason)
 
 	entryPool    sync.Pool
