@@ -811,15 +811,36 @@ func addSourceShardWorkflows(env *streamMigratorEnv, sourceShard string, workflo
 // schemaMigrationsQuery is the status read that the stream migrator makes for
 // the Online DDL migrations with streams on a source shard, in stream order.
 func schemaMigrationsQuery(uuids ...string) string {
-	return fmt.Sprintf("select migration_uuid, migration_status from _vt.schema_migrations where migration_uuid in (%s)", stringListify(uuids))
+	return fmt.Sprintf("select migration_uuid, migration_status, tablet_failure, retries from _vt.schema_migrations where migration_uuid in (%s)", stringListify(uuids))
 }
 
-func schemaMigrationsResult(statuses map[string]schema.OnlineDDLStatus) *sqltypes.Result {
-	rows := make([]string, 0, len(statuses))
-	for uuid, status := range statuses {
-		rows = append(rows, fmt.Sprintf("%s|%s", uuid, status))
+// schemaMigrationRow is a schema_migrations row as the stream migrator reads it.
+type schemaMigrationRow struct {
+	uuid          string
+	status        schema.OnlineDDLStatus
+	tabletFailure bool
+	retries       int
+}
+
+func schemaMigrationsResultRows(rows ...schemaMigrationRow) *sqltypes.Result {
+	values := make([]string, 0, len(rows))
+	for _, row := range rows {
+		tabletFailure := 0
+		if row.tabletFailure {
+			tabletFailure = 1
+		}
+		values = append(values, fmt.Sprintf("%s|%s|%d|%d", row.uuid, row.status, tabletFailure, row.retries))
 	}
-	return sqltypes.MakeTestResult(sqltypes.MakeTestFields("migration_uuid|migration_status", "varchar|varchar"), rows...)
+	return sqltypes.MakeTestResult(sqltypes.MakeTestFields("migration_uuid|migration_status|tablet_failure|retries", "varchar|varchar|int64|int64"), values...)
+}
+
+// schemaMigrationsResult returns rows for migrations that never saw a tablet failure.
+func schemaMigrationsResult(statuses map[string]schema.OnlineDDLStatus) *sqltypes.Result {
+	rows := make([]schemaMigrationRow, 0, len(statuses))
+	for uuid, status := range statuses {
+		rows = append(rows, schemaMigrationRow{uuid: uuid, status: status})
+	}
+	return schemaMigrationsResultRows(rows...)
 }
 
 // The stream of an Online DDL migration that is complete, failed or cancelled is
@@ -832,18 +853,22 @@ func TestStreamMigratorSkipsTerminalOnlineDDLStreams(t *testing.T) {
 	tmc := env.tenv.tmc
 	const sourceTablet = startingSourceTabletUID
 
-	terminal := map[string]schema.OnlineDDLStatus{
-		"11111111-1111-1111-1111-111111111111": schema.OnlineDDLStatusComplete,
-		"22222222-2222-2222-2222-222222222222": schema.OnlineDDLStatusFailed,
-		"33333333-3333-3333-3333-333333333333": schema.OnlineDDLStatusCancelled,
+	// The fourth migration failed on a tablet that then failed, but it has been retried once already: a
+	// failed migration is about to be retried only while retries is still 0.
+	terminal := []schemaMigrationRow{
+		{uuid: "11111111-1111-1111-1111-111111111111", status: schema.OnlineDDLStatusComplete},
+		{uuid: "22222222-2222-2222-2222-222222222222", status: schema.OnlineDDLStatusFailed},
+		{uuid: "33333333-3333-3333-3333-333333333333", status: schema.OnlineDDLStatusCancelled},
+		{uuid: "44444444-4444-4444-4444-444444444444", status: schema.OnlineDDLStatusFailed, tabletFailure: true, retries: 1},
 	}
-	uuids := slices.Sorted(maps.Keys(terminal))
+	uuids := make([]string, 0, len(terminal))
 	workflows := []*tabletmanagerdata.ReadVReplicationWorkflowResponse{materializeStream(env, 100, "0")}
-	for i, uuid := range uuids {
-		workflows = append(workflows, onlineDDLStream(env, int32(101+i), "0", uuid, binlogdatapb.VReplicationWorkflowState_Stopped))
+	for i, row := range terminal {
+		uuids = append(uuids, row.uuid)
+		workflows = append(workflows, onlineDDLStream(env, int32(101+i), "0", row.uuid, binlogdatapb.VReplicationWorkflowState_Stopped))
 	}
 	addSourceShardWorkflows(env, "0", workflows...)
-	tmc.expectVRQuery(sourceTablet, schemaMigrationsQuery(uuids...), schemaMigrationsResult(terminal))
+	tmc.expectVRQuery(sourceTablet, schemaMigrationsQuery(uuids...), schemaMigrationsResultRows(terminal...))
 	// The copy_state check and the stop cover the materialize stream only.
 	tmc.expectVRQuery(sourceTablet, "select distinct vrepl_id from _vt.copy_state where vrepl_id in (100)", &sqltypes.Result{})
 	tmc.expectVRQuery(sourceTablet, "update _vt.vreplication set state='Stopped', message='for cutover' where id in (100)", &sqltypes.Result{})
@@ -891,6 +916,20 @@ func TestStreamMigratorRejectsActiveOnlineDDLStreams(t *testing.T) {
 			})
 		}
 	}
+
+	// A migration that failed because its tablet failed is requeued by the executor on its next tick
+	// (sqlWhereTabletFailure: failed, tablet_failure=1, retries=0), so it is about to run on the shard again.
+	t.Run("failed migration pending a tablet-failure retry", func(t *testing.T) {
+		ctx := t.Context()
+		env := newStreamMigratorEnv(ctx, t, customerUnshardedKeyspace, customerShardedKeyspace)
+		defer env.close()
+		addSourceShardWorkflows(env, "0", materializeStream(env, 100, "0"), onlineDDLStream(env, 101, "0", uuid, binlogdatapb.VReplicationWorkflowState_Stopped))
+		env.tenv.tmc.expectVRQuery(startingSourceTabletUID, schemaMigrationsQuery(uuid),
+			schemaMigrationsResultRows(schemaMigrationRow{uuid: uuid, status: schema.OnlineDDLStatusFailed, tabletFailure: true}))
+
+		_, err := BuildStreamMigrator(ctx, env.ts, false, sqlparser.NewTestParser())
+		require.ErrorContains(t, err, fmt.Sprintf("cannot migrate while Online DDL migration %s is failed on source shard 0 after a tablet failure and about to be retried", uuid))
+	})
 
 	t.Run("no schema_migrations record", func(t *testing.T) {
 		ctx := t.Context()

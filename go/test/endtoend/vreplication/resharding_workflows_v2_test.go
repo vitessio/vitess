@@ -778,8 +778,10 @@ func testPartialSwitches(t *testing.T, onlineDDL *reshardOnlineDDL) {
 		// anything, and goes ahead once the migration is done. A table
 		// rebuild is used so that the source and target shards' schemas
 		// stay the same whatever happens to it.
-		// The keyspace has its 2 source and 4 target shards by now, and the
-		// migration runs on all 6; the source shards' streams are the ones
+		// The keyspace has its 2 source and 4 target shards by now, and a
+		// vtctldclient ApplySchema runs the migration on all 6 (one sent
+		// through VTGate would reach the serving primaries only, the source
+		// shards before the switch); the source shards' streams are the ones
 		// that matter to SwitchWrites.
 		runningUUID := submitOnlineDDL(t, "online --postpone-completion", defaultTargetKs, "alter table loadtest engine=innodb")
 		waitForOnlineDDLStatus(t, defaultTargetKs, runningUUID, vtctldatapb.SchemaMigration_RUNNING, 6)

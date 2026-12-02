@@ -693,7 +693,7 @@ func (sm *StreamMigrator) excludeOnlineDDLStreams(ctx context.Context, source *M
 	}
 
 	shard := source.GetShard().ShardName()
-	statuses, err := sm.readOnlineDDLStatuses(ctx, source.GetPrimary().Tablet, uuids)
+	migrations, err := sm.readOnlineDDLMigrations(ctx, source.GetPrimary().Tablet, uuids)
 	if err != nil {
 		return nil, vterrors.Wrapf(err, "failed to read the status of the Online DDL migrations with vreplication streams on source shard %s", shard)
 	}
@@ -704,44 +704,65 @@ func (sm *StreamMigrator) excludeOnlineDDLStreams(ctx context.Context, source *M
 			kept = append(kept, vrs)
 			continue
 		}
-		status, ok := statuses[vrs.Workflow]
+		migration, ok := migrations[vrs.Workflow]
 		switch {
 		case !ok:
 			return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
 				"cannot migrate: vreplication stream %d on source shard %s belongs to Online DDL migration %s, which has no schema_migrations record",
 				vrs.ID, shard, vrs.Workflow)
-		case onlineDDLMigrationIsTerminal(status):
+		case migration.pendingTabletFailureRetry():
+			return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+				"cannot migrate while Online DDL migration %s is failed on source shard %s after a tablet failure and about to be retried: wait for the retry to start, then for it to complete (or cancel it once it runs), and retry",
+				vrs.Workflow, shard)
+		case migration.isTerminal():
 			sm.logger.Infof("Not migrating vreplication stream %d on source shard %s: it belongs to Online DDL migration %s, which is %s, and it is waiting to be collected",
-				vrs.ID, shard, vrs.Workflow, status)
+				vrs.ID, shard, vrs.Workflow, migration.status)
 		default:
 			return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
 				"cannot migrate while Online DDL migration %s is %s on source shard %s: wait for it to complete, or cancel it, and retry",
-				vrs.Workflow, status, shard)
+				vrs.Workflow, migration.status, shard)
 		}
 	}
 	return kept, nil
 }
 
-// onlineDDLMigrationIsTerminal reports whether a migration in the given status
-// is done, successfully or not. These are the statuses whose artifacts, the
-// vreplication stream among them, the Online DDL executor collects.
-func onlineDDLMigrationIsTerminal(status schema.OnlineDDLStatus) bool {
-	switch status {
+// onlineDDLMigration is what the stream migrator reads about an Online DDL
+// migration from a shard's schema_migrations table.
+type onlineDDLMigration struct {
+	status        schema.OnlineDDLStatus
+	tabletFailure bool
+	retries       int64
+}
+
+// isTerminal reports whether the migration is done, successfully or not. These
+// are the statuses whose artifacts, the vreplication stream among them, the
+// Online DDL executor collects.
+func (m onlineDDLMigration) isTerminal() bool {
+	switch m.status {
 	case schema.OnlineDDLStatusComplete, schema.OnlineDDLStatusFailed, schema.OnlineDDLStatusCancelled:
 		return true
 	}
 	return false
 }
 
-// readOnlineDDLStatuses reads the status of the given Online DDL migrations from
-// the schema_migrations table on the given tablet, keyed by migration UUID. A
+// pendingTabletFailureRetry reports whether the migration failed because its
+// tablet failed and has not been retried yet. The Online DDL executor retries
+// such a migration on its next tick (see retryTabletFailureMigrations and
+// sqlWhereTabletFailure), so it is about to run again on this shard, and its
+// stopped stream must be treated like a running migration's.
+func (m onlineDDLMigration) pendingTabletFailureRetry() bool {
+	return m.status == schema.OnlineDDLStatusFailed && m.tabletFailure && m.retries == 0
+}
+
+// readOnlineDDLMigrations reads the given Online DDL migrations from the
+// schema_migrations table on the given tablet, keyed by migration UUID. A
 // migration with no record is absent from the result.
-func (sm *StreamMigrator) readOnlineDDLStatuses(ctx context.Context, tablet *topodatapb.Tablet, uuids []string) (map[string]schema.OnlineDDLStatus, error) {
+func (sm *StreamMigrator) readOnlineDDLMigrations(ctx context.Context, tablet *topodatapb.Tablet, uuids []string) (map[string]onlineDDLMigration, error) {
 	sidecarDBName, err := sm.ts.TopoServer().GetSidecarDBName(ctx, tablet.Keyspace)
 	if err != nil {
 		return nil, err
 	}
-	query := fmt.Sprintf("select migration_uuid, migration_status from %s.schema_migrations where migration_uuid in (%s)",
+	query := fmt.Sprintf("select migration_uuid, migration_status, tablet_failure, retries from %s.schema_migrations where migration_uuid in (%s)",
 		sqlparser.String(sqlparser.NewIdentifierCS(sidecarDBName)), stringListify(uuids))
 	p3qr, err := sm.ts.TabletManagerClient().ExecuteFetchAsDba(ctx, tablet, true, &tabletmanagerdatapb.ExecuteFetchAsDbaRequest{
 		Query:   []byte(query),
@@ -750,14 +771,19 @@ func (sm *StreamMigrator) readOnlineDDLStatuses(ctx context.Context, tablet *top
 	if err != nil {
 		return nil, err
 	}
-	statuses := make(map[string]schema.OnlineDDLStatus, len(uuids))
-	for _, row := range sqltypes.Proto3ToResult(p3qr).Rows {
-		if len(row) != 2 {
-			return nil, fmt.Errorf("unexpected row in schema_migrations: %v", row)
+	migrations := make(map[string]onlineDDLMigration, len(uuids))
+	for _, row := range sqltypes.Proto3ToResult(p3qr).Named().Rows {
+		uuid := row.AsString("migration_uuid", "")
+		if uuid == "" {
+			return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "unexpected row in schema_migrations: %v", row)
 		}
-		statuses[row[0].ToString()] = schema.OnlineDDLStatus(row[1].ToString())
+		migrations[uuid] = onlineDDLMigration{
+			status:        schema.OnlineDDLStatus(row.AsString("migration_status", "")),
+			tabletFailure: row.AsBool("tablet_failure", false),
+			retries:       row.AsInt64("retries", 0),
+		}
 	}
-	return statuses, nil
+	return migrations, nil
 }
 
 // legacyStopSourceStreams stops the source streams using the legacy VReplicationExec
