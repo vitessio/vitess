@@ -78,6 +78,35 @@ var (
 		  }
 		}
 `
+	// vSchemaTwoTables is vSchema with a second table, for testRepointUnderVTGate.
+	vSchemaTwoTables = `
+		{
+		  "sharded": true,
+		  "vindexes": {
+			"hash_index": {
+			  "type": "hash"
+			}
+		  },
+		  "tables": {
+			"%s": {
+			   "column_vindexes": [
+				{
+				  "column": "id",
+				  "name": "hash_index"
+				}
+			  ]
+			},
+			"%s": {
+			   "column_vindexes": [
+				{
+				  "column": "id",
+				  "name": "hash_index"
+				}
+			  ]
+			}
+		  }
+		}
+`
 	shard1Primary *cluster.Vttablet
 	shard1Replica *cluster.Vttablet
 	shard1Rdonly  *cluster.Vttablet

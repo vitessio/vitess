@@ -28,6 +28,9 @@ import (
 // Create is part of the topo.Conn interface.
 func (s *Server) Create(ctx context.Context, filePath string, contents []byte) (topo.Version, error) {
 	nodePath := path.Join(s.root, filePath)
+	if err := s.checkClosed(nodePath); err != nil {
+		return nil, err
+	}
 
 	// We need to do a Put with version=0 and get the version
 	// back.  KV.CAS does not return that information. However, a
@@ -56,6 +59,9 @@ func (s *Server) Create(ctx context.Context, filePath string, contents []byte) (
 // Update is part of the topo.Conn interface.
 func (s *Server) Update(ctx context.Context, filePath string, contents []byte, version topo.Version) (topo.Version, error) {
 	nodePath := path.Join(s.root, filePath)
+	if err := s.checkClosed(nodePath); err != nil {
+		return nil, err
+	}
 
 	// Again, we need to get the final version back.
 	// So we have to use a transaction, as Put doesn't return the version.
@@ -87,6 +93,9 @@ func (s *Server) Update(ctx context.Context, filePath string, contents []byte, v
 // Get is part of the topo.Conn interface.
 func (s *Server) Get(ctx context.Context, filePath string) ([]byte, topo.Version, error) {
 	nodePath := path.Join(s.root, filePath)
+	if err := s.checkClosed(nodePath); err != nil {
+		return nil, nil, err
+	}
 
 	options := &api.QueryOptions{}
 	pair, _, err := s.kv.Get(nodePath, options.WithContext(ctx))
@@ -108,6 +117,9 @@ func (s *Server) GetVersion(ctx context.Context, filePath string, version int64)
 // List is part of the topo.Conn interface.
 func (s *Server) List(ctx context.Context, filePathPrefix string) ([]topo.KVInfo, error) {
 	nodePathPrefix := path.Join(s.root, filePathPrefix)
+	if err := s.checkClosed(nodePathPrefix); err != nil {
+		return nil, err
+	}
 
 	options := &api.QueryOptions{}
 	pairs, _, err := s.kv.List(nodePathPrefix, options.WithContext(ctx))
@@ -130,6 +142,9 @@ func (s *Server) List(ctx context.Context, filePathPrefix string) ([]topo.KVInfo
 // Delete is part of the topo.Conn interface.
 func (s *Server) Delete(ctx context.Context, filePath string, version topo.Version) error {
 	nodePath := path.Join(s.root, filePath)
+	if err := s.checkClosed(nodePath); err != nil {
+		return err
+	}
 
 	// We need to differentiate if the node existed or not.
 	// So we cannot use a regular Delete, which returns success

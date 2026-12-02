@@ -27,8 +27,8 @@ import (
 
 // Create is part of the topo.Conn interface.
 func (s *Server) Create(ctx context.Context, filePath string, contents []byte) (topo.Version, error) {
-	if err := s.checkClosed(); err != nil {
-		return nil, convertError(err, filePath)
+	if err := s.checkClosed(filePath); err != nil {
+		return nil, err
 	}
 	nodePath := path.Join(s.root, filePath)
 
@@ -49,8 +49,8 @@ func (s *Server) Create(ctx context.Context, filePath string, contents []byte) (
 
 // Update is part of the topo.Conn interface.
 func (s *Server) Update(ctx context.Context, filePath string, contents []byte, version topo.Version) (topo.Version, error) {
-	if err := s.checkClosed(); err != nil {
-		return nil, convertError(err, filePath)
+	if err := s.checkClosed(filePath); err != nil {
+		return nil, err
 	}
 	nodePath := path.Join(s.root, filePath)
 
@@ -80,8 +80,8 @@ func (s *Server) Update(ctx context.Context, filePath string, contents []byte, v
 
 // Get is part of the topo.Conn interface.
 func (s *Server) Get(ctx context.Context, filePath string) ([]byte, topo.Version, error) {
-	if err := s.checkClosed(); err != nil {
-		return nil, nil, convertError(err, filePath)
+	if err := s.checkClosed(filePath); err != nil {
+		return nil, nil, err
 	}
 	nodePath := path.Join(s.root, filePath)
 
@@ -98,8 +98,8 @@ func (s *Server) Get(ctx context.Context, filePath string) ([]byte, topo.Version
 
 // GetVersion is part of the topo.Conn interface.
 func (s *Server) GetVersion(ctx context.Context, filePath string, version int64) ([]byte, error) {
-	if err := s.checkClosed(); err != nil {
-		return nil, convertError(err, filePath)
+	if err := s.checkClosed(filePath); err != nil {
+		return nil, err
 	}
 	nodePath := path.Join(s.root, filePath)
 
@@ -116,8 +116,8 @@ func (s *Server) GetVersion(ctx context.Context, filePath string, version int64)
 
 // List is part of the topo.Conn interface.
 func (s *Server) List(ctx context.Context, filePathPrefix string) ([]topo.KVInfo, error) {
-	if err := s.checkClosed(); err != nil {
-		return []topo.KVInfo{}, convertError(err, filePathPrefix)
+	if err := s.checkClosed(filePathPrefix); err != nil {
+		return []topo.KVInfo{}, err
 	}
 	nodePathPrefix := path.Join(s.root, filePathPrefix)
 
@@ -141,8 +141,8 @@ func (s *Server) List(ctx context.Context, filePathPrefix string) ([]topo.KVInfo
 
 // Delete is part of the topo.Conn interface.
 func (s *Server) Delete(ctx context.Context, filePath string, version topo.Version) error {
-	if err := s.checkClosed(); err != nil {
-		return convertError(err, filePath)
+	if err := s.checkClosed(filePath); err != nil {
+		return err
 	}
 	nodePath := path.Join(s.root, filePath)
 
