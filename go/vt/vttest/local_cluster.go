@@ -362,10 +362,15 @@ func (db *LocalCluster) Setup() error {
 
 	if db.Env == nil {
 		log.Info("No environment in cluster settings. Creating default...")
-		db.Env, err = NewDefaultEnv()
+		// Set db.Env only on success: on error, NewDefaultEnv can return a
+		// nil *LocalTestEnv in a non-nil Environment, which TearDown would
+		// call.
+		var env Environment
+		env, err = NewDefaultEnv()
 		if err != nil {
 			return err
 		}
+		db.Env = env
 	}
 
 	log.Infof("LocalCluster environment: %+v", db.Env)
@@ -452,6 +457,7 @@ func (db *LocalCluster) Setup() error {
 // and cleans up any temporary on-disk data.
 // If an error is returned, some of the running processes may not
 // have been shut down cleanly and may need manual cleanup.
+// It can be called after Setup fails partway.
 func (db *LocalCluster) TearDown() error {
 	var errors []string
 
@@ -461,16 +467,18 @@ func (db *LocalCluster) TearDown() error {
 		}
 	}
 
-	if err := db.mysql.TearDown(); err != nil {
-		errors = append(errors, fmt.Sprintf("mysql: %s", err))
+	if db.mysql != nil {
+		if err := db.mysql.TearDown(); err != nil {
+			errors = append(errors, fmt.Sprintf("mysql: %s", err))
 
-		log.Errorf("failed to shutdown MySQL: %s", err)
-		if err, ok := err.(*exec.ExitError); ok {
-			log.Errorf("stderr: %s", err.Stderr)
+			log.Errorf("failed to shutdown MySQL: %s", err)
+			if err, ok := err.(*exec.ExitError); ok {
+				log.Errorf("stderr: %s", err.Stderr)
+			}
 		}
 	}
 
-	if !db.PersistentMode {
+	if db.Env != nil && !db.PersistentMode {
 		if err := db.Env.TearDown(); err != nil {
 			errors = append(errors, fmt.Sprintf("environment: %s", err))
 		}

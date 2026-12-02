@@ -63,4 +63,8 @@ func init() {
 	log.RegisterFlags(Root.Flags())
 	logutil.RegisterFlags(Root.Flags())
 	acl.RegisterFlags(Root.Flags())
+	// The --topo-zk-* flags, so that the tool can authenticate with
+	// --topo-zk-auth-file and read and write znodes restricted to that
+	// identity. Persistent, so that every subcommand accepts them.
+	zk2topo.RegisterFlags(Root.PersistentFlags())
 }
