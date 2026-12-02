@@ -28,6 +28,7 @@ import (
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/helpers"
+	"vitess.io/vitess/go/vt/topo/zk2topo"
 	"vitess.io/vitess/go/vt/utils"
 )
 
@@ -75,6 +76,9 @@ func init() {
 
 	acl.RegisterFlags(Main.Flags())
 	grpccommon.RegisterFlags(Main.Flags())
+	// topo2topo opens zk2 topos in-process, so it needs the zk2 topo's flags,
+	// --topo-zk-auth-file included, to authenticate.
+	zk2topo.RegisterFlags(Main.Flags())
 }
 
 func run(cmd *cobra.Command, args []string) error {

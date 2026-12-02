@@ -29,6 +29,7 @@ import (
 	"vitess.io/vitess/go/vt/log"
 
 	"vitess.io/vitess/go/mysql/sqlerror"
+	"vitess.io/vitess/go/sqlescape"
 	"vitess.io/vitess/go/sqltypes"
 
 	"vitess.io/vitess/go/mysql/collations"
@@ -62,6 +63,16 @@ func newMergeSorter(participants map[string]*shardStreamer, comparePKs []compare
 
 func encodeString(in string) string {
 	return sqltypes.EncodeStringSQL(in)
+}
+
+// buildAnalyzeTableQuery returns the statement that updates the statistics of
+// dbName.tableName. Both names are escaped before the statement text exists: a
+// table name can hold a back quote, which would otherwise end the identifier and
+// make the rest of the name part of the statement, naming other tables or adding
+// histogram clauses. The statement is built only here, with no package-level
+// template that a caller could fill with names that are not escaped.
+func buildAnalyzeTableQuery(dbName, tableName string) string {
+	return "analyze table " + sqlescape.EscapeID(dbName) + "." + sqlescape.EscapeID(tableName)
 }
 
 func pkColsToGroupByParams(pkCols []int, collationEnv *collations.Environment) []*engine.GroupByParams {
