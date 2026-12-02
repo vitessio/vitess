@@ -19,9 +19,7 @@ package wrangler
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync"
-	"text/template"
 	"time"
 
 	"vitess.io/vitess/go/vt/concurrency"
@@ -287,10 +285,11 @@ func (wr *Wrangler) CopySchemaShard(ctx context.Context, sourceTabletAlias *topo
 // Thus it should be used only for changes that can be applied on a live instance without causing issues;
 // it shouldn't be used for anything that will require a pivot.
 // The SQL statement string is expected to have {{.DatabaseName}} in place of the actual db name.
+// That placeholder is substituted literally: the statement is never interpreted as a template.
 func (wr *Wrangler) applySQLShard(ctx context.Context, tabletInfo *topo.TabletInfo, change string) error {
-	filledChange, err := fillStringTemplate(change, map[string]string{"DatabaseName": tabletInfo.DbName()})
+	filledChange, err := tmutils.FillDatabaseNamePlaceholder(wr.env.Parser(), change, tabletInfo.DbName())
 	if err != nil {
-		return fmt.Errorf("fillStringTemplate failed: %v", err)
+		return fmt.Errorf("failed to fill in the database name: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -302,14 +301,4 @@ func (wr *Wrangler) applySQLShard(ctx context.Context, tabletInfo *topo.TabletIn
 		SQLMode:          vreplication.SQLMode,
 	})
 	return err
-}
-
-// fillStringTemplate returns the string template filled
-func fillStringTemplate(tmpl string, vars any) (string, error) {
-	myTemplate := template.Must(template.New("").Parse(tmpl))
-	var data strings.Builder
-	if err := myTemplate.Execute(&data, vars); err != nil {
-		return "", err
-	}
-	return data.String(), nil
 }

@@ -95,7 +95,8 @@ func (mysqld *Mysqld) GetSchema(ctx context.Context, dbName string, request *tab
 	if len(qr.Rows) == 0 {
 		return nil, fmt.Errorf("empty create database statement for %v", dbName)
 	}
-	sd.DatabaseSchema = strings.Replace(qr.Rows[0][1].ToString(), backtickDBName, "{{.DatabaseName}}", 1)
+	sd.DatabaseSchema = strings.Replace(qr.Rows[0][1].ToString(), backtickDBName,
+		tmutils.DatabaseNamePlaceholder, 1)
 
 	tds, err := mysqld.collectBasicTableData(ctx, dbName, request.Tables, request.ExcludeTables, request.IncludeViews)
 	if err != nil {
@@ -263,7 +264,7 @@ func (mysqld *Mysqld) normalizedSchema(ctx context.Context, dbName, tableName, t
 	if tableType == tmutils.TableView {
 		// Views will have the dbname in there, replace it
 		// with {{.DatabaseName}}
-		norm = strings.ReplaceAll(norm, backtickDBName, "{{.DatabaseName}}")
+		norm = strings.ReplaceAll(norm, backtickDBName, tmutils.DatabaseNamePlaceholder)
 	}
 
 	return norm, nil
@@ -448,7 +449,7 @@ func (mysqld *Mysqld) PreflightSchemaChange(ctx context.Context, dbName string, 
 		if td.Type == tmutils.TableView {
 			// Views will have {{.DatabaseName}} in there, replace
 			// it with _vt_preflight
-			s := strings.ReplaceAll(td.Schema, "{{.DatabaseName}}", "`_vt_preflight`")
+			s := strings.ReplaceAll(td.Schema, tmutils.DatabaseNamePlaceholder, "`_vt_preflight`")
 			initialCopySQLSb444.WriteString(s + ";\n")
 		}
 	}
