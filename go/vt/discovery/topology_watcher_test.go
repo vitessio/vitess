@@ -712,7 +712,7 @@ func TestNoRefreshKnownRetriesTabletWithoutGRPCPort(t *testing.T) {
 
 	// The healthcheck skips the tablet because it has no grpc port.
 	_, err = hc.GetTabletHealthByAlias(tablet.Alias)
-	assert.Error(t, err)
+	require.Error(t, err)
 
 	// Simulate vttablet restarting and re-publishing its tablet record.
 	_, err = ts.UpdateTabletFields(t.Context(), tablet.Alias, func(tb *topodatapb.Tablet) error {
