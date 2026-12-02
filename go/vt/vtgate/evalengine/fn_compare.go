@@ -93,6 +93,8 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result(), Size: ta.size, Scale: ta.scale}
 
 	switch ct.Type {
+	case sqltypes.Date:
+		ct.Size = 0 // DATE has no fractional-second precision; Size represents display width.
 	case sqltypes.Datetime, sqltypes.Timestamp, sqltypes.Time:
 		ct.Size = min(temporalPrec, datetime2.DefaultPrecision)
 	}
@@ -113,8 +115,13 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 						}
 					}
 				case sqltypes.Decimal:
-					if d, ok := arg.(*evalDecimal); ok && d.length < ct.Scale {
-						arg = env.vm.arena.newEvalDecimalWithPrec(d.dec, ct.Scale)
+					switch d := arg.(type) {
+					case *evalDecimal:
+						if d.length < ct.Scale {
+							arg = env.vm.arena.newEvalDecimalWithPrec(d.dec, ct.Scale)
+						}
+					case *evalInt64, *evalUint64:
+						arg = evalToDecimal(d, 0, ct.Scale)
 					}
 				}
 				env.vm.stack[env.vm.sp-args] = arg
