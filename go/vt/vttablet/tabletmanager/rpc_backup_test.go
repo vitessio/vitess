@@ -665,10 +665,11 @@ func TestBackupPrimaryWithoutReplicationConfiguration(t *testing.T) {
 	assert.Len(t, handle.EndBackupCalls, 1)
 }
 
-// TestBackupAndRestoreRefusedDuringBufferPoolJob checks that a backup refuses
-// before its init SQL queries run, and a restore before it changes the tablet,
-// while a buffer pool job runs.
-func TestBackupAndRestoreRefusedDuringBufferPoolJob(t *testing.T) {
+// TestBackupAndRestoreExcludeBufferPoolJob checks that a backup refuses before
+// its init SQL queries run, and a restore before it changes the tablet, while a
+// buffer pool job runs. It also checks that a job cannot start while a backup's
+// init SQL queries run, and that a backup whose init SQL queries fail ends.
+func TestBackupAndRestoreExcludeBufferPoolJob(t *testing.T) {
 	ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
 	tm.mutex.Lock()
 	tm._bufferPoolLoad = &bufferPoolLoad{
@@ -678,23 +679,21 @@ func TestBackupAndRestoreRefusedDuringBufferPoolJob(t *testing.T) {
 	engine := mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine)
 	// The fake counts the init SQL query if it runs.
 	fake.ExpectedExecuteSuperQueryList = []string{"OPTIMIZE TABLE t"}
-
-	err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{
+	req := &tabletmanagerdatapb.BackupRequest{
 		BackupEngine: new(primaryDrainEngine),
 		InitSql: &tabletmanagerdatapb.BackupRequest_InitSQL{
 			Queries:     []string{"OPTIMIZE TABLE t"},
 			TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA},
 			Timeout:     &vttime.Duration{Seconds: 30},
+			FailOnError: true,
 		},
-	})
+	}
+
+	err := tm.Backup(ctx, logutil.NewMemoryLogger(), req)
 	require.ErrorContains(t, err, "a buffer pool job is running on tablet: cell1-0000000001")
 	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
 	assert.Zero(t, fake.ExpectedExecuteSuperQueryCurrent, "the init SQL queries ran")
 	assert.Empty(t, engine.ExecuteBackupCalls)
-	assert.False(t, tm.IsBackupRunning())
-
-	// A job can start between that check and the backup's start.
-	require.ErrorContains(t, tm.beginBackup(backupModeOnline), "a buffer pool job is running")
 	assert.False(t, tm.IsBackupRunning())
 
 	err = tm.RestoreFromBackup(ctx, logutil.NewMemoryLogger(),
@@ -702,4 +701,26 @@ func TestBackupAndRestoreRefusedDuringBufferPoolJob(t *testing.T) {
 	require.ErrorContains(t, err, "a buffer pool job is running")
 	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
 	assert.Equal(t, topodatapb.TabletType_REPLICA, tm.Tablet().Type)
+
+	// Once the job ends, a backup runs its init SQL queries, and a job that
+	// tries to start while they run is refused. They fail, which ends the
+	// backup.
+	tm.mutex.Lock()
+	tm._bufferPoolLoad.phase = tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse_COMPLETE
+	tm.mutex.Unlock()
+	var jobErr error
+	fake.ExecuteSuperQueryListCallback = func() {
+		jobErr = tm.startBufferPoolJob(bufferPoolPhaseRestarting, func(context.Context) error {
+			return nil
+		})
+	}
+	initErr := errors.New("injected init SQL failure")
+	fake.ExecuteSuperQueryErrorMap = map[string]error{"OPTIMIZE TABLE t": initErr}
+
+	err = tm.Backup(ctx, logutil.NewMemoryLogger(), req)
+	require.ErrorContains(t, err, initErr.Error())
+	require.ErrorContains(t, jobErr, "a backup is running on this tablet")
+	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(jobErr))
+	assert.Empty(t, engine.ExecuteBackupCalls)
+	assert.False(t, tm.IsBackupRunning())
 }

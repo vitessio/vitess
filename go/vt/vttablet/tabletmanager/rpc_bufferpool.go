@@ -373,8 +373,8 @@ func (tm *TabletManager) bufferPoolJobActiveLocked() bool {
 }
 
 // refuseDuringBufferPoolJob refuses with FAILED_PRECONDITION while a buffer
-// pool job runs, for a backup, a restore or a SendBufferPoolPages dump, which
-// the job excludes.
+// pool job runs, for a restore or a SendBufferPoolPages dump, which the job
+// excludes.
 func (tm *TabletManager) refuseDuringBufferPoolJob() error {
 	tm.mutex.Lock()
 	defer tm.mutex.Unlock()
@@ -382,7 +382,7 @@ func (tm *TabletManager) refuseDuringBufferPoolJob() error {
 }
 
 // refuseDuringBufferPoolJobLocked is refuseDuringBufferPoolJob for a caller
-// that holds tm.mutex.
+// that holds tm.mutex, such as beginBackup.
 func (tm *TabletManager) refuseDuringBufferPoolJobLocked() error {
 	if !tm.bufferPoolJobActiveLocked() {
 		return nil
