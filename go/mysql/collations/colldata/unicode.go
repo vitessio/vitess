@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"math"
 	"math/bits"
+	"slices"
 
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/collations/charset"
@@ -371,6 +372,9 @@ func (c *Collation_unicode_bin) ToLower(dst, src []byte) []byte {
 // case changed through unicaseInfo_default. Unlike MySQL, which stops changing
 // case at a malformed sequence, it copies the sequence unchanged and goes on.
 func changeCaseUnicode(dst, src []byte, cs charset.Charset, upper bool) []byte {
+	// No mapping in the table encodes longer than its source character, so
+	// reserving len(src) lets the loop append without growing dst again.
+	dst = slices.Grow(dst, len(src))
 	var encoded [4]byte
 	for len(src) > 0 {
 		r, width, ok := cs.DecodeRune(src)

@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/mysql/collations/charset"
+	"vitess.io/vitess/go/race"
 	"vitess.io/vitess/go/vt/vthash"
 )
 
@@ -224,7 +225,8 @@ func TestMalformedInput(t *testing.T) {
 // TestUnicodeBinCaseChange checks the case changes of the _bin collations of
 // the Unicode character sets against MySQL 8.0.46 and 8.4.9. They use MySQL's
 // default case table, which leaves characters outside the BMP, and characters
-// that later Unicode versions gave a case mapping, in their case.
+// that later Unicode versions gave a case mapping, in their case. It also
+// checks that each case change allocates its result only once.
 func TestUnicodeBinCaseChange(t *testing.T) {
 	// a, ÿ, dotless ı, final ς, KELVIN SIGN, ⱥ, capital ẞ, then DESERET 𐐨.
 	const supplementary = "\U00010428"
@@ -256,6 +258,17 @@ func TestUnicodeBinCaseChange(t *testing.T) {
 			got, err = charset.Convert(nil, charset.Charset_utf8mb4{}, csa.ToLower(nil, src), cs)
 			require.NoError(t, err)
 			require.Equal(t, lowerWant, string(got))
+
+			// No mapping encodes longer than its source character, so a case
+			// change reserves its result once, however long the input is. The
+			// other allocation is the buffer that EncodeRune writes to.
+			if !race.Enabled {
+				long := bytes.Repeat(src, 100)
+				upperAllocs := testing.AllocsPerRun(10, func() { csa.ToUpper(nil, long) })
+				assert.LessOrEqual(t, upperAllocs, 2.0)
+				lowerAllocs := testing.AllocsPerRun(10, func() { csa.ToLower(nil, long) })
+				assert.LessOrEqual(t, lowerAllocs, 2.0)
+			}
 		})
 	}
 }
