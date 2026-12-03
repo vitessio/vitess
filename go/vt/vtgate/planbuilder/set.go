@@ -165,11 +165,23 @@ func buildSetOpIgnore(s setting) planFunc {
 
 func buildSetOpCheckAndIgnore(s setting) planFunc {
 	return func(expr *sqlparser.SetExpr, schema plancontext.VSchema, _ *expressionConverter) (engine.SetOp, error) {
+		if _, ok := expr.Expr.(*sqlparser.Default); ok && isConnectionCharsetVariable(s.name) {
+			value := "@@global." + s.name
+			return planSysVarCheckIgnoreValue(expr, schema, value)
+		}
 		return planSysVarCheckIgnore(expr, schema, s.boolean)
 	}
 }
 
 func planSysVarCheckIgnore(expr *sqlparser.SetExpr, schema plancontext.VSchema, boolean bool) (engine.SetOp, error) {
+	value, err := extractValue(expr, boolean)
+	if err != nil {
+		return nil, err
+	}
+	return planSysVarCheckIgnoreValue(expr, schema, value)
+}
+
+func planSysVarCheckIgnoreValue(expr *sqlparser.SetExpr, schema plancontext.VSchema, value string) (engine.SetOp, error) {
 	// The check query prints the name as is. Global variables are not planned from the
 	// sysvars table, so for them nothing else has checked it.
 	name := expr.Var.Name.Lowered()
@@ -177,10 +189,6 @@ func planSysVarCheckIgnore(expr *sqlparser.SetExpr, schema plancontext.VSchema, 
 		return nil, vterrors.VT05006(sqlparser.String(expr))
 	}
 	keyspace, dest, err := resolveDestination(schema)
-	if err != nil {
-		return nil, err
-	}
-	value, err := extractValue(expr, boolean)
 	if err != nil {
 		return nil, err
 	}
@@ -228,18 +236,8 @@ func validateSQLModePlan(inner planFunc) planFunc {
 	}
 }
 
-// validateConnectionCharsetPlan wraps the planFunc of a connection character set
-// variable with a plan-time check of its value, so that VTGate refuses, rather
-// than answers with OK, the values that VTTablet refuses (see
-// validateSetExprsCharset): only a constant naming a character set or collation
-// that Vitess can parse and escape safely (see collations.IsConnectionCharsetName),
-// or MySQL's ID of such a collation, is accepted, plus NULL for
-// character_set_results, which only turns result conversion off.
-// DEFAULT and other non-constant values resolve to a character set that cannot
-// be judged here, and are refused. A user variable is the exception: mysqldump
-// output ends by restoring the character set it saved in one, as in
-// SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT, and refusing that would
-// fail every dump replayed through VTGate.
+// validateConnectionCharsetPlan checks constant values at plan time and defers
+// non-constant values to execution, when their resolved value can be judged.
 func validateConnectionCharsetPlan(inner planFunc) planFunc {
 	return func(expr *sqlparser.SetExpr, vschema plancontext.VSchema, ec *expressionConverter) (engine.SetOp, error) {
 		// A qualified name is never a value for a system variable: MySQL rejects it
@@ -266,30 +264,55 @@ func validateConnectionCharsetPlan(inner planFunc) planFunc {
 		case *sqlparser.NullVal:
 			safe = expr.Var.Name.Lowered() == "character_set_results"
 		case *sqlparser.Argument:
-			// the normalizer has replaced a user variable with this bind variable.
-			// A client can also name a bind variable this way, but VTGate ignores
-			// the assignment, so no character set is applied either way.
-			safe = strings.HasPrefix(value.Name, sqlparser.UserDefinedVariableName)
+			// User variables and other arguments are resolved at execution.
 		}
-		if !safe {
+		if safe {
+			return inner(expr, vschema, ec)
+		}
+
+		switch expr.Expr.(type) {
+		case *sqlparser.Literal, *sqlparser.ColName, *sqlparser.NullVal:
 			return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unsupported connection character set %s for %s: use utf8mb4", sqlparser.String(expr.Expr), expr.Var.Name.Lowered())
 		}
-		return inner(expr, vschema, ec)
+
+		op, err := inner(expr, vschema, ec)
+		if err != nil {
+			return nil, err
+		}
+		switch op := op.(type) {
+		case *engine.SysVarCheckAndIgnore:
+			op.CheckConnectionCharset = true
+			op.CharsetExpr = sqlparser.String(expr.Expr)
+		case *engine.SysVarReservedConn:
+			op.CheckConnectionCharset = true
+			op.CharsetExpr = sqlparser.String(expr.Expr)
+		default:
+			return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "cannot validate connection character set assignment for %s", expr.Var.Name.Lowered())
+		}
+		return op, nil
 	}
 }
 
 func buildSetOpReservedConn(s setting) planFunc {
 	return func(expr *sqlparser.SetExpr, vschema plancontext.VSchema, _ *expressionConverter) (engine.SetOp, error) {
 		if !vschema.SysVarSetEnabled() {
+			if _, isDefault := expr.Expr.(*sqlparser.Default); isDefault && isConnectionCharsetVariable(s.name) {
+				return planSysVarCheckIgnoreValue(expr, vschema, "@@global."+s.name)
+			}
 			return planSysVarCheckIgnore(expr, vschema, s.boolean)
 		}
 		ks, err := vschema.AnyKeyspace()
 		if err != nil {
 			return nil, err
 		}
-		value, err := extractValue(expr, s.boolean)
-		if err != nil {
-			return nil, err
+		var value string
+		if _, isDefault := expr.Expr.(*sqlparser.Default); isDefault && isConnectionCharsetVariable(s.name) {
+			value = "@@global." + s.name
+		} else {
+			value, err = extractValue(expr, s.boolean)
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		value = provideAppliedCase(value, s.storageCase)
@@ -301,6 +324,15 @@ func buildSetOpReservedConn(s setting) planFunc {
 			Expr:              value,
 			SupportSetVar:     s.supportSetVar,
 		}, nil
+	}
+}
+
+func isConnectionCharsetVariable(name string) bool {
+	switch name {
+	case "character_set_client", "character_set_connection", "character_set_results", "collation_connection":
+		return true
+	default:
+		return false
 	}
 }
 
