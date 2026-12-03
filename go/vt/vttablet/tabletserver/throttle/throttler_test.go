@@ -466,9 +466,10 @@ func TestApplyThrottlerConfigEnablesInOrder(t *testing.T) {
 	assert.Never(t, throttler.IsEnabled, time.Second, 10*time.Millisecond)
 }
 
-// TestPendingThrottlerConfig covers the configs that WatchSrvKeyspaceCallback leaves for Operate while the
-// throttler is enabled, and one that arrives while Operate disables the throttler.
-func TestPendingThrottlerConfig(t *testing.T) {
+// TestWatchSrvKeyspaceCallbackWhileEnabled covers the configs that WatchSrvKeyspaceCallback gets while the throttler
+// is enabled. It applies them under initMutex, as it does while the throttler is disabled, rather than handing them to
+// Operate.
+func TestWatchSrvKeyspaceCallbackWhileEnabled(t *testing.T) {
 	newThrottler := func(t *testing.T) *Throttler {
 		throttler := newTestThrottler()
 		throttler.isOpen.Store(true)
@@ -482,7 +483,7 @@ func TestPendingThrottlerConfig(t *testing.T) {
 		return &topodatapb.SrvKeyspace{ThrottlerConfig: &topodatapb.ThrottlerConfig{Enabled: true, Threshold: threshold}}
 	}
 
-	t.Run("Operate ends up with the latest one, and doesn't apply it again", func(t *testing.T) {
+	t.Run("they don't wait for Operate, and the latest one stays", func(t *testing.T) {
 		throttler := newThrottler(t)
 		wg := throttler.Enable()
 		require.NotNil(t, wg)
@@ -493,59 +494,53 @@ func TestPendingThrottlerConfig(t *testing.T) {
 
 		// Two configs arrive while Operate is busy.
 		release := make(chan struct{})
+		releaseOperate := sync.OnceFunc(func() { close(release) })
+		t.Cleanup(releaseOperate)
 		runSerialFunction(t, t.Context(), throttler, func(context.Context) { <-release })
 		throttler.WatchSrvKeyspaceCallback(srvKeyspace(2), nil)
 		throttler.WatchSrvKeyspaceCallback(srvKeyspace(3), nil)
-		close(release)
+		assert.Equal(t, float64(3), throttler.GetMetricsThreshold(), "the configs waited for Operate")
 
-		assert.Eventually(t, func() bool {
-			return throttler.GetMetricsThreshold() == 3
-		}, 30*time.Second, 10*time.Millisecond)
+		releaseOperate()
 		assert.Never(t, func() bool {
 			return throttler.GetMetricsThreshold() != 3
 		}, time.Second, 10*time.Millisecond, "the older config was applied after the newer one")
-
-		// A later signal doesn't apply the config again.
-		throttler.StoreMetricsThreshold(9)
-		throttler.applyPendingThrottlerConfig(t.Context())
-		assert.Equal(t, float64(9), throttler.GetMetricsThreshold())
 	})
-	t.Run("the next Operate doesn't apply one left for the previous Operate", func(t *testing.T) {
+	t.Run("the next Operate doesn't apply an older one", func(t *testing.T) {
 		throttler := newThrottler(t)
 		wg := throttler.Enable()
 		require.NotNil(t, wg)
 		throttler.Disable()
 		wg.Wait()
 
-		// The throttler reads as enabled, as when WatchSrvKeyspaceCallback runs right before the Disable, and the
-		// Operate exited without reading the config.
+		// The throttler reads as enabled, as when WatchSrvKeyspaceCallback runs right before the Disable, after which
+		// Operate exits.
 		throttler.isEnabled.Store(true)
 		throttler.WatchSrvKeyspaceCallback(srvKeyspace(2), nil)
 		throttler.isEnabled.Store(false)
 
-		// The throttler is disabled, so it applies this config directly, and starts the next Operate.
+		// This config enables the throttler again, which starts the next Operate.
 		throttler.WatchSrvKeyspaceCallback(srvKeyspace(3), nil)
+		t.Cleanup(func() {
+			throttler.Disable()
+			if done := throttler.operateDone.Load(); done != nil {
+				assert.Eventually(t, func() bool {
+					select {
+					case <-*done:
+						return true
+					default:
+						return false
+					}
+				}, 30*time.Second, 10*time.Millisecond, "the next Operate didn't exit")
+			}
+		})
 		assert.Equal(t, float64(3), throttler.GetMetricsThreshold())
 		assert.True(t, throttler.IsEnabled())
 		assert.Never(t, func() bool {
 			return throttler.GetMetricsThreshold() != 3
 		}, time.Second, 10*time.Millisecond, "the older config was applied over the newer one")
 	})
-	t.Run("an Operate that was cancelled doesn't apply it", func(t *testing.T) {
-		throttler := newThrottler(t)
-
-		// The throttler reads as enabled, and Close disables it before Operate applies the config.
-		throttler.isEnabled.Store(true)
-		throttler.WatchSrvKeyspaceCallback(srvKeyspace(2), nil)
-		throttler.isEnabled.Store(false)
-		operateCtx, cancel := context.WithCancel(t.Context())
-		cancel()
-
-		throttler.applyPendingThrottlerConfig(operateCtx)
-		assert.False(t, throttler.IsEnabled())
-		assert.Equal(t, 0.75, throttler.GetMetricsThreshold())
-	})
-	t.Run("one that arrives while Operate disables the throttler isn't left for it", func(t *testing.T) {
+	t.Run("one waits for a config that is being applied", func(t *testing.T) {
 		throttler := newThrottler(t)
 		wg := throttler.Enable()
 		require.NotNil(t, wg)
@@ -554,21 +549,48 @@ func TestPendingThrottlerConfig(t *testing.T) {
 			wg.Wait()
 		})
 
-		// Operate applies a config that disables the throttler, and another config arrives meanwhile.
+		// A config that disables the throttler is being applied under initMutex, and another config arrives
+		// meanwhile.
 		throttler.initMutex.Lock()
+		unlock := sync.OnceFunc(throttler.initMutex.Unlock)
+		t.Cleanup(unlock)
 		var returned atomic.Bool
 		go func() {
 			throttler.WatchSrvKeyspaceCallback(&topodatapb.SrvKeyspace{ThrottlerConfig: &topodatapb.ThrottlerConfig{Threshold: 4}}, nil)
 			returned.Store(true)
 		}()
-		assert.Never(t, returned.Load, time.Second, 10*time.Millisecond, "the config didn't wait for the one that Operate applies")
+		assert.Never(t, returned.Load, time.Second, 10*time.Millisecond, "the config didn't wait for initMutex")
 		throttler.applyThrottlerConfig(t.Context(), &topodatapb.ThrottlerConfig{Threshold: 3})
-		throttler.initMutex.Unlock()
+		unlock()
 
 		require.Eventually(t, returned.Load, 30*time.Second, 10*time.Millisecond)
-		assert.Equal(t, 4.0, throttler.GetMetricsThreshold(), "the config was left for the Operate of the disabled throttler")
+		assert.Equal(t, 4.0, throttler.GetMetricsThreshold(), "the configs took effect out of order")
 		assert.False(t, throttler.IsEnabled())
 	})
+}
+
+// TestRefreshInventoryConvergesThresholdsUnderInitMutex checks that refreshInventory sets and converges the metric
+// thresholds under initMutex, as config changes do, so that a config change that converges them at the same time
+// can't leave a threshold stale until the next refresh.
+func TestRefreshInventoryConvergesThresholdsUnderInitMutex(t *testing.T) {
+	throttler := newTestThrottler()
+	thresholdIsSet := func() bool {
+		_, ok := throttler.metricThresholds.Get(base.LagMetricName.String())
+		return ok
+	}
+	require.False(t, thresholdIsSet())
+
+	// A config change holds initMutex.
+	throttler.initMutex.Lock()
+	unlock := sync.OnceFunc(throttler.initMutex.Unlock)
+	t.Cleanup(unlock)
+	go func() {
+		_ = throttler.refreshInventory(t.Context())
+	}()
+	assert.Never(t, thresholdIsSet, time.Second, 10*time.Millisecond, "refreshInventory set the thresholds while a config change held initMutex")
+
+	unlock()
+	assert.Eventually(t, thresholdIsSet, 30*time.Second, 10*time.Millisecond)
 }
 
 // TestApplyThrottlerConfigMetricThresholds applies a specific 'lag' metric threshold,

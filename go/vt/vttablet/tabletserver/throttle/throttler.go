@@ -206,10 +206,9 @@ type Throttler struct {
 
 	throttleTabletTypesMap map[topodatapb.TabletType]bool
 
-	throttleMetricChan  chan *base.ThrottleMetric
-	clusterProbesChan   chan *base.ClusterProbes
-	throttlerConfigChan chan struct{} // Tells Operate to apply pendingThrottlerConfig
-	serialFuncChan      chan func()   // Used by unit tests to inject non-racy behavior
+	throttleMetricChan chan *base.ThrottleMetric
+	clusterProbesChan  chan *base.ClusterProbes
+	serialFuncChan     chan func() // Used by unit tests to inject non-racy behavior
 
 	inventory *base.Inventory
 
@@ -228,12 +227,6 @@ type Throttler struct {
 	cancelOpenContext   context.CancelFunc
 	cancelEnableContext context.CancelFunc
 	throttledAppsMutex  sync.Mutex
-
-	// pendingThrottlerConfig is the latest config that WatchSrvKeyspaceCallback left for Operate to apply while
-	// the throttler is enabled. Enable gives each Operate a throttlerConfigChan of its own, so that an Operate
-	// whose throttler was disabled can't take the signal meant for the next one. Outside tests, initMutex
-	// protects both fields.
-	pendingThrottlerConfig *topodatapb.ThrottlerConfig
 
 	readSelfThrottleMetrics func(context.Context, tmclient.TabletManagerClient) base.ThrottleMetrics // overwritten by unit test
 }
@@ -480,23 +473,13 @@ func (throttler *Throttler) WatchSrvKeyspaceCallback(srvks *topodatapb.SrvKeyspa
 	}
 	throttlerConfig := throttler.normalizeThrottlerConfig(throttler.getConfigLoader().loadConfig(srvks))
 
-	// Outside tests, the throttler is only enabled and disabled while initMutex is held, so it stays as it is
-	// until we're done.
+	// The config is applied here, whether or not the throttler is enabled, rather than handed to Operate:
+	// applyThrottlerConfig touches none of the state that Operate owns. Every config is applied under initMutex,
+	// under which the throttler is enabled and disabled, so configs take effect in the order that they arrive, and
+	// none waits for an Operate that may exit first.
 	throttler.initMutex.Lock()
 	defer throttler.initMutex.Unlock()
-	if throttler.IsEnabled() {
-		// Throttler is enabled and we should apply the config change
-		// through Operate() or else we get into race conditions.
-		throttler.pendingThrottlerConfig = throttlerConfig
-		select {
-		case throttler.throttlerConfigChan <- struct{}{}:
-		default:
-			// Operate has yet to apply the previous config, and will apply this one instead.
-		}
-	} else {
-		// Throttler is not enabled, we should apply directly.
-		throttler.applyThrottlerConfig(context.Background(), throttlerConfig)
-	}
+	throttler.applyThrottlerConfig(context.Background(), throttlerConfig)
 
 	return true
 }
@@ -505,6 +488,9 @@ func (throttler *Throttler) WatchSrvKeyspaceCallback(srvks *topodatapb.SrvKeyspa
 //   - inventory (also includes changes to throttler.MetricsThreshold). This always includes all known metrics
 //     ie lag, threads_running, etc...
 //   - throttler config. This can be a list of zero or more entries. These metrics override the inventory.
+//
+// Callers hold initMutex, so that a config change and an inventory refresh don't converge the thresholds at the
+// same time, which could leave a threshold stale until the next refresh.
 func (throttler *Throttler) convergeMetricThresholds() {
 	for _, metricName := range base.KnownMetricNames {
 		if val, ok := throttler.metricThresholds.Get(throttlerConfigPrefix + metricName.String()); ok {
@@ -589,28 +575,11 @@ func (throttler *Throttler) applyThrottlerConfig(ctx context.Context, throttlerC
 		throttler.convergeMetricThresholds()
 	}
 	// The throttler is enabled or disabled before the next config is applied, so that it ends up as the latest
-	// config says. Neither Enable nor Disable waits for Operate, which calls them when it applies a config.
+	// config says. Neither Enable nor Disable waits for Operate, whose leader check takes initMutex.
 	if throttlerConfig.Enabled {
 		throttler.Enable()
 	} else {
 		throttler.Disable()
-	}
-}
-
-// applyPendingThrottlerConfig applies the config that WatchSrvKeyspaceCallback left for Operate, if any.
-// ctx is the context of the Operate that calls it.
-func (throttler *Throttler) applyPendingThrottlerConfig(ctx context.Context) {
-	throttler.initMutex.Lock()
-	defer throttler.initMutex.Unlock()
-
-	if ctx.Err() != nil {
-		// The throttler was disabled since this Operate started, by Close or by a newer config. If it's
-		// enabled again, the next Operate gets the configs that arrive from then on.
-		return
-	}
-	if throttlerConfig := throttler.pendingThrottlerConfig; throttlerConfig != nil {
-		throttler.pendingThrottlerConfig = nil
-		throttler.applyThrottlerConfig(ctx, throttlerConfig)
 	}
 }
 
@@ -653,7 +622,6 @@ func (throttler *Throttler) Enable() *sync.WaitGroup {
 	wg := &sync.WaitGroup{}
 	var ctx context.Context
 	ctx, throttler.cancelEnableContext = context.WithCancel(context.Background())
-	throttler.throttlerConfigChan = make(chan struct{}, 1)
 	throttler.check.SelfChecks(ctx)
 	throttler.Operate(ctx, wg)
 
@@ -910,9 +878,6 @@ func (throttler *Throttler) recentlyChecked() bool {
 // Operate is the main entry point for the throttler operation and logic. It will
 // run the probes, collect metrics, refresh inventory, etc.
 func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
-	// Enable makes a channel for each Operate. This one keeps to its own, so that once its throttler is disabled,
-	// it can't take a signal meant for the next Operate.
-	throttlerConfigChan := throttler.throttlerConfigChan
 	tickers := [](*timer.SuspendableTicker){}
 	addTicker := func(d time.Duration) *timer.SuspendableTicker {
 		t := timer.NewSuspendableTicker(d, false)
@@ -1070,8 +1035,6 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 				if throttler.IsOpen() {
 					throttler.requestHeartbeats()
 				}
-			case <-throttlerConfigChan:
-				throttler.applyPendingThrottlerConfig(ctx)
 			case f := <-throttler.serialFuncChan:
 				// Used in unit testing to serialize operations and avoid race conditions
 				f()
@@ -1296,17 +1259,23 @@ func (throttler *Throttler) refreshInventory(ctx context.Context) error {
 		}
 	}
 
-	metricNameUsedAsDefault := throttler.metricNameUsedAsDefault()
-	metricsThreshold := throttler.GetMetricsThreshold()
-	for metricName, selfMetric := range base.RegisteredSelfMetrics {
-		threshold := selfMetric.DefaultThreshold()
-		if (metricName == metricNameUsedAsDefault || metricName == base.DefaultMetricName) && metricsThreshold != 0 {
-			// backwards compatibility to v20:
-			threshold = metricsThreshold
+	func() {
+		// Config changes set and converge the thresholds under initMutex too.
+		throttler.initMutex.Lock()
+		defer throttler.initMutex.Unlock()
+
+		metricNameUsedAsDefault := throttler.metricNameUsedAsDefault()
+		metricsThreshold := throttler.GetMetricsThreshold()
+		for metricName, selfMetric := range base.RegisteredSelfMetrics {
+			threshold := selfMetric.DefaultThreshold()
+			if (metricName == metricNameUsedAsDefault || metricName == base.DefaultMetricName) && metricsThreshold != 0 {
+				// backwards compatibility to v20:
+				threshold = metricsThreshold
+			}
+			throttler.metricThresholds.Set(inventoryPrefix+metricName.String(), threshold, cache.DefaultExpiration)
 		}
-		throttler.metricThresholds.Set(inventoryPrefix+metricName.String(), threshold, cache.DefaultExpiration)
-	}
-	throttler.convergeMetricThresholds()
+		throttler.convergeMetricThresholds()
+	}()
 
 	clusterSettingsCopy := throttler.configSettings.MySQLStore
 	// config may dynamically change, but internal structure (config.Settings().MySQLStore.Clusters in our case)
