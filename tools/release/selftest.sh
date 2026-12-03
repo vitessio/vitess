@@ -409,6 +409,9 @@ in_repo git push -q -f "${REMOTE}" "${release_base}:refs/heads/release-24.0"
 git -C "${REMOTE}" tag v24.0.6 "${release_base}"
 assert_fails "an existing tag stops the push" run_push
 git -C "${REMOTE}" tag -d v24.0.6 >/dev/null
+git -C "${REMOTE}" tag v0.24.6 "${release_base}"
+assert_fails "an existing Go module tag stops the push" run_push
+git -C "${REMOTE}" tag -d v0.24.6 >/dev/null
 cat > "${REMOTE}/hooks/pre-receive" <<'EOF'
 #!/bin/sh
 while read -r _ _ ref; do
@@ -420,8 +423,8 @@ assert_fails "a rejected tag stops the push" run_push
 assert_eq "${untouched}" "$(remote_refs)" "the push is atomic: the branch does not move when the tag is rejected"
 rm "${REMOTE}/hooks/pre-receive"
 if run_push GH_STUB_BLOCKERS= >/dev/null 2>&1; then pass; else fail "the push succeeds from a shallow clone"; fi
-assert_eq "$(printf 'refs/heads/release-24.0 %s\nrefs/tags/v24.0.6 %s' "${good_back_to_dev}" "${good_release}")" \
-  "$(remote_refs)" "the push creates the tag on the release commit and moves the branch to the back-to-dev commit"
+assert_eq "$(printf 'refs/heads/release-24.0 %s\nrefs/tags/v0.24.6 %s\nrefs/tags/v24.0.6 %s' "${good_back_to_dev}" "${good_release}" "${good_release}")" \
+  "$(remote_refs)" "the push creates both tags on the release commit and moves the branch to the back-to-dev commit"
 assert_fails "a second push of the same release fails" run_push
 rm -rf "${PUSH_DIR}" "${REPO_DIR}"
 

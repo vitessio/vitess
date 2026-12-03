@@ -117,7 +117,7 @@ release branch's tag-triggered `docker_build_images.yml`, as before, and the Jav
 | `build-image` | Builds `vitess/lite` without pushing it and checks `vtgate --version`. | in place |
 | `build-java` | Runs `mvn verify -P release` without signing. | in place |
 | `verify` | Checks the bundle against `prepare`'s commit hashes and that it changes only versions outside `changelog/`; renders the diff to approve. | in place |
-| `push` | Release run: waits for approval (environment `release`), re-checks release blockers, the branch tip and the tag, pushes the tag and the back-to-dev commit atomically by their hashes. Next: create the next milestone, dispatch `publish.yml`. | in place, partly |
+| `push` | Release run: waits for approval (environment `release`), re-checks release blockers, the branch tip and the tag, pushes both tags (`vX.Y.Z`, `v0.X.Y`) and the back-to-dev commit atomically by their hashes. Next: create the next milestone, dispatch `publish.yml`. | in place, partly |
 
 `publish.yml`, input `tag`:
 
@@ -159,8 +159,8 @@ Needed for the release run and publishing:
 - The release-branch patterns in rulesets of their own, separate from `main`, with the release App as
   bypass actor (pull request, status checks, restrict updates), and the release App as the only bypass
   actor of `protect-release-tags`.
-- A `release` environment restricted to `main`, holding the release App's ID (environment variable
-  `RELEASE_APP_ID`) and key (environment secret `RELEASE_APP_PRIVATE_KEY`), with the release team as
+- A `release` environment restricted to `main`, holding the release App's client ID (environment variable
+  `RELEASE_APP_CLIENT_ID`) and key (environment secret `RELEASE_APP_PRIVATE_KEY`), with the release team as
   required reviewers, "prevent self-review" on and administrator bypass off.
 - Repository variable `RELEASE_BOT` set to the release App's bot account, `<app-slug>[bot]`: the
   release commits are authored by it, and the `push` job refuses to push them with another App.

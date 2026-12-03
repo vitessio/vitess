@@ -14,15 +14,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Pushes a prepared release: the tag vX.Y.Z on the release commit and the
-# release branch to the back-to-dev commit, in one atomic push.
+# Pushes a prepared release: the tags vX.Y.Z and v0.X.Y (the Go module
+# version) on the release commit and the release branch to the back-to-dev
+# commit, in one atomic push.
 #
 # The commits are pushed by the hashes that the prepare job reported and the
 # verify job checked, never by the names in the bundle, so a replaced bundle
 # can only make the push fail. Since approval can come long after the plan,
-# the script checks again that nothing blocks the release and that neither
-# the branch nor the tag has changed; the push itself is a plain fast-forward
-# and tag creation, so the remote rejects it if they change in the meantime.
+# the script checks again that nothing blocks the release, that the branch
+# has not moved and that neither tag exists; the push itself is a plain
+# fast-forward and two tag creations, so the remote rejects it if any of
+# that changes in the meantime.
 #
 # Run in a checkout of the base commit into which the bundle has been
 # fetched (see .github/actions/release-checkout).
@@ -70,13 +72,15 @@ done
 # would not stop the script.
 parsed="$(version_parse "${VERSION}")"
 branch_major="$(release_branch_major "${RELEASE_BRANCH}")"
+read -r major _ patch <<< "${parsed}"
 if [[ "${VERSION}" == *-SNAPSHOT ]]; then
   die "${VERSION} is a development version"
 fi
-if [ "${parsed%% *}" != "${branch_major}" ]; then
+if [ "${major}" != "${branch_major}" ]; then
   die "${VERSION} is not a release of ${RELEASE_BRANCH}"
 fi
 tag="v${VERSION}"
+go_tag="v0.${major}.${patch}"
 
 # Git asks this helper for the credentials of PUSH_URL, so the token never
 # appears on a command line or in the remote URL.
@@ -112,24 +116,28 @@ if [ -n "${blockers}" ]; then
   die "open issues or pull requests carry the 'Release Blocker: ${RELEASE_BRANCH}' label; nothing was pushed"
 fi
 
-log "== checking ${RELEASE_BRANCH} and ${tag} in ${REPO}"
+log "== checking ${RELEASE_BRANCH}, ${tag} and ${go_tag} in ${REPO}"
 tip="$(remote_ref "refs/heads/${RELEASE_BRANCH}")"
 if [ "${tip}" != "${BASE_SHA}" ]; then
   die "${RELEASE_BRANCH} is at '${tip}', not at ${BASE_SHA} as planned; nothing was pushed, dispatch a new release run"
 fi
-existing="$(remote_ref "refs/tags/${tag}")"
-if [ -n "${existing}" ]; then
-  die "${tag} already exists and points to ${existing}; nothing was pushed"
-fi
+for t in "${tag}" "${go_tag}"; do
+  existing="$(remote_ref "refs/tags/${t}")"
+  if [ -n "${existing}" ]; then
+    die "${t} already exists and points to ${existing}; nothing was pushed"
+  fi
+done
 
-log "== pushing ${tag} and ${RELEASE_BRANCH}"
+log "== pushing ${tag}, ${go_tag} and ${RELEASE_BRANCH}"
 remote_git push --atomic --porcelain "${PUSH_URL}" \
   "${RELEASE_SHA}:refs/tags/${tag}" \
+  "${RELEASE_SHA}:refs/tags/${go_tag}" \
   "${BACK_TO_DEV_SHA}:refs/heads/${RELEASE_BRANCH}"
 
 if [ "$(remote_ref "refs/tags/${tag}")" != "${RELEASE_SHA}" ] \
+  || [ "$(remote_ref "refs/tags/${go_tag}")" != "${RELEASE_SHA}" ] \
   || [ "$(remote_ref "refs/heads/${RELEASE_BRANCH}")" != "${BACK_TO_DEV_SHA}" ]; then
-  die "the push succeeded, but ${REPO} does not show ${tag} at ${RELEASE_SHA} and ${RELEASE_BRANCH} at ${BACK_TO_DEV_SHA}"
+  die "the push succeeded, but ${REPO} does not show ${tag} and ${go_tag} at ${RELEASE_SHA} and ${RELEASE_BRANCH} at ${BACK_TO_DEV_SHA}"
 fi
 
 mkdir -p "${OUT_DIR}"
@@ -139,7 +147,8 @@ mkdir -p "${OUT_DIR}"
   echo "| Ref | Commit |"
   echo "|---|---|"
   echo "| \`${tag}\` | \`${RELEASE_SHA}\` |"
+  echo "| \`${go_tag}\` | \`${RELEASE_SHA}\` |"
   echo "| \`${RELEASE_BRANCH}\` | \`${BACK_TO_DEV_SHA}\` |"
 } > "${OUT_DIR}/push.md"
 gh_step_summary "${OUT_DIR}/push.md"
-log "pushed ${tag} at ${RELEASE_SHA} and ${RELEASE_BRANCH} at ${BACK_TO_DEV_SHA}"
+log "pushed ${tag} and ${go_tag} at ${RELEASE_SHA} and ${RELEASE_BRANCH} at ${BACK_TO_DEV_SHA}"

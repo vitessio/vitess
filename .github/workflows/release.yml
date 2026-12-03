@@ -9,7 +9,7 @@
 #
 # A release run (input release=true) is the same dry run plus the push job:
 # once every other job has succeeded it waits for approval in the release
-# environment, then pushes the tag and the back-to-dev commit with the
+# environment, then pushes the tags and the back-to-dev commit with the
 # release App's token. publish.yml, which publishes a release from its tag,
 # lands in a later change.
 #
@@ -478,7 +478,7 @@ jobs:
         id: app-token
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
-          app-id: ${{ vars.RELEASE_APP_ID }}
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
@@ -495,7 +495,7 @@ jobs:
             exit 1
           fi
 
-      - name: Push the tag and the back-to-dev commit
+      - name: Push the tags and the back-to-dev commit
         working-directory: release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -558,7 +558,7 @@ jobs:
             if [ "${EMPTY}" = "true" ]; then
               echo "There is nothing to release on ${RELEASE_BRANCH}."
             elif [ "${RESULT_PUSH}" = "success" ]; then
-              echo "${TAG} and the back-to-dev commit are pushed. Nothing has been published yet."
+              echo "The tags of ${TAG} and the back-to-dev commit are pushed. Nothing has been published yet."
             else
               echo "Nothing has been pushed or published. The plan, the release commits, the release notes and the packages are attached to this run as artifacts; each job's own summary shows the details."
             fi
