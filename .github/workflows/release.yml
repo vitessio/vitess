@@ -7,9 +7,9 @@
 # that release commit. Nothing is pushed or published, no job uses a secret,
 # and every job can be re-run freely.
 #
-# The publishing half (the approval gate, the push of the commits and tags,
-# the GitHub release, Docker Hub and Maven Central) lands in a later change
-# and hangs off the artifacts produced here.
+# The release run (this dry run plus a check of the bundle, the approval gate
+# and the push of the commits and tags) and publish.yml, which publishes a
+# release from its tag, land in later changes.
 #
 # Every Monday the workflow starts one dry run for each branch listed in the
 # RELEASE_BRANCHES repository variable (space separated), so a branch that
@@ -31,14 +31,20 @@ on:
         required: false
         type: string
         default: ""
+      accept_commits:
+        description: "Full hashes of commits without a pull request that may ship anyway, separated by spaces. The plan lists them when it fails."
+        required: false
+        type: string
+        default: ""
   schedule:
     - cron: "0 6 * * 1"
 
 permissions: {}
 
-concurrency:
-  group: release-${{ inputs.release_branch || 'schedule' }}
-  cancel-in-progress: false
+# No concurrency group: a dry run writes nothing outside its own run, so two
+# of them never conflict. A workflow-wide group would also keep only one
+# pending run per key, so a scheduled dry run could cancel a release run
+# waiting for approval; the publishing jobs will take a group per tag instead.
 
 jobs:
   schedule:
@@ -79,6 +85,7 @@ jobs:
       pull-requests: read
     outputs:
       version: ${{ steps.plan.outputs.version }}
+      next_version: ${{ steps.plan.outputs.next_version }}
       tag: ${{ steps.plan.outputs.tag }}
       base_sha: ${{ steps.plan.outputs.base_sha }}
       empty: ${{ steps.plan.outputs.empty }}
@@ -100,9 +107,12 @@ jobs:
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
+          # Pull requests, milestones and release blockers live upstream; a
+          # fork that rehearses the workflow points this variable there.
+          REPO: ${{ vars.RELEASE_UPSTREAM || github.repository }}
           RELEASE_BRANCH: ${{ inputs.release_branch }}
           SHA: ${{ inputs.sha }}
+          ACCEPT_COMMITS: ${{ inputs.accept_commits }}
           OUT_DIR: ${{ runner.temp }}/plan
         run: tools/release/plan.sh
 
@@ -177,7 +187,7 @@ jobs:
         working-directory: release
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
+          REPO: ${{ vars.RELEASE_UPSTREAM || github.repository }}
           PLAN_DIR: ${{ runner.temp }}/plan
           OUT_DIR: ${{ runner.temp }}/prep
           GIT_AUTHOR_NAME: ${{ steps.identity.outputs.name }}
@@ -192,6 +202,53 @@ jobs:
           path: ${{ runner.temp }}/prep
           if-no-files-found: error
           overwrite: true
+
+  # Checks the bundle against the commit hashes that prepare reported, since
+  # any job of the run could replace the artifact, and renders the diff that
+  # the release approver reads. The release run's push job will depend on it.
+  verify:
+    name: Verify the release commits
+    needs: [plan, prepare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        with:
+          egress-policy: audit
+
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the release commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: gh run download "${GITHUB_RUN_ID}" --repo "${REPO}" --name release-prep --dir "${RUNNER_TEMP}/prep"
+
+      - name: Check out the back-to-dev commit
+        uses: $/.github/actions/release-checkout
+        with:
+          base-sha: ${{ needs.plan.outputs.base_sha }}
+          bundle: ${{ runner.temp }}/prep/release.bundle
+          ref: ${{ needs.prepare.outputs.back_to_dev_sha }}
+
+      - name: Verify the release commits
+        working-directory: release
+        env:
+          BASE_SHA: ${{ needs.plan.outputs.base_sha }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+          BACK_TO_DEV_SHA: ${{ needs.prepare.outputs.back_to_dev_sha }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          NEXT_VERSION: ${{ needs.plan.outputs.next_version }}
+          OUT_DIR: ${{ runner.temp }}/verify
+        run: |
+          "${GITHUB_WORKSPACE}/tools/release/verify.sh"
 
   build-packages:
     name: Build the packages
@@ -374,7 +431,7 @@ jobs:
 
   summary:
     name: Summary
-    needs: [plan, prepare, build-packages, build-image, build-java]
+    needs: [plan, prepare, verify, build-packages, build-image, build-java]
     if: always() && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -392,6 +449,7 @@ jobs:
           EMPTY: ${{ needs.plan.outputs.empty }}
           RESULT_PLAN: ${{ needs.plan.result }}
           RESULT_PREPARE: ${{ needs.prepare.result }}
+          RESULT_VERIFY: ${{ needs.verify.result }}
           RESULT_PACKAGES: ${{ needs.build-packages.result }}
           RESULT_IMAGE: ${{ needs.build-image.result }}
           RESULT_JAVA: ${{ needs.build-java.result }}
@@ -403,6 +461,7 @@ jobs:
             echo "|---|---|"
             echo "| plan | ${RESULT_PLAN} |"
             echo "| prepare | ${RESULT_PREPARE} |"
+            echo "| verify | ${RESULT_VERIFY} |"
             echo "| build-packages | ${RESULT_PACKAGES} |"
             echo "| build-image | ${RESULT_IMAGE} |"
             echo "| build-java | ${RESULT_JAVA} |"

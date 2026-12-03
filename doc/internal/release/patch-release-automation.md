@@ -1,8 +1,9 @@
 # Patch Release Automation
 
-Patch releases (`vX.Y.Z` with `Z > 0`) are moving from `vitess-releaser` to the
-[`Release` workflow](../../../.github/workflows/release.yml). The workflow lives on `main` and releases
-any supported release branch. RC and GA releases keep using `vitess-releaser`.
+Patch releases (`vX.Y.Z` with `Z > 0`) are moving from `vitess-releaser` to two workflows on `main`
+that serve every supported release branch: the [`Release` workflow](../../../.github/workflows/release.yml)
+cuts a release from one commit and pushes it after approval, and the `Publish` workflow (not built yet)
+publishes a release from its tag. RC and GA releases keep using `vitess-releaser`.
 
 This document describes the target process and what is in place today.
 
@@ -12,7 +13,8 @@ This document describes the target process and what is in place today.
 |---|---|
 | Dry run: plan, release commits, packages, `vitess/lite` image, Java build | in place |
 | Weekly scheduled dry run of every supported branch | in place, needs the `RELEASE_BRANCHES` repository variable |
-| Approval gate, push of the commits and tags, GitHub release, Docker Hub check, Maven Central, milestones, Slack | not built yet |
+| Release run: a dry run plus the approval gate and the push of the commits and tags | not built yet |
+| `publish.yml`: GitHub release, packages, Docker Hub check, Maven Central, milestones, release notes on `main`, Slack | not built yet |
 
 Until the publishing half lands, patch releases still follow [How to Release](./how-to-release.md).
 
@@ -27,6 +29,7 @@ The run pushes and publishes nothing and uses no secrets. Its summary shows:
 - the version, derived from `go/vt/servenv/version.go` on the branch (`X.Y.Z-SNAPSHOT` releases `X.Y.Z`);
 - the pull requests in the release;
 - open issues and pull requests labelled `Release Blocker: release-X.0`, which fail the run;
+- commits on the branch that did not come from a pull request, which fail the run (see below);
 - the release notes;
 - the release commit and the back-to-dev commit, with their hashes and diffs;
 - the packages and their checksums.
@@ -44,50 +47,87 @@ RELEASE_BRANCH=release-23.0 OUT_DIR=/tmp/plan REMOTE=origin tools/release/plan.s
 ## Rules of the process
 
 **The commits on the branch decide what a release contains.** The changelog lists the pull requests
-behind the commits between the previous tag and the released commit. The milestone is not consulted. A
-pull request with a wrong or missing milestone is still in the release notes, and the run summary lists
-the differences. After a release, the workflow sets the milestone of every released pull request.
+merged as the commits between the previous tag and the released commit. The milestone is not consulted.
+A pull request with a wrong or missing milestone is still in the release notes, and the run summary lists
+the differences. After a release, the workflow sets the milestone of every released pull request. A pull
+request counts for a commit only if the commit is its merge commit: for commits outside the default
+branch, GitHub also lists pull requests that are merely based on the commit, such as an open backport,
+and it misses some merged ones, so the plan also checks the pull request named by the `(#N)` at the
+end of the commit subject.
 
-**A release is cut from one pinned commit.** The workflow records the tip of the release branch when
-it starts. The final push only succeeds if the branch still points at that commit. Patch releases have
-no code freeze: a pull request merged during a run makes the push fail, and the release is started again.
+**Every commit in a release comes from a pull request.** A commit pushed to the release branch without
+one would ship with no changelog entry, so the plan fails and lists it. Check the commit, then dispatch
+again with `-f accept_commits=<full hash>`: the commit ships and the run summary lists it. The one
+exception is the back-to-dev commit of the previous release, which the workflow pushes itself; the
+plan recognises it by its parent (the previous release commit), its subject and a diff that is exactly
+the version bump, and skips it. If GitHub had not yet linked a just-merged pull request to its commit,
+run the plan again instead.
 
-**Everything is built before anything is visible.** The packages, the `vitess/lite` image and the Java
-artifacts are built from the release commit and smoke-tested before the commit is pushed. The packages
-that get published are the ones built in that step.
+**A release is cut from one commit.** A run pins the tip of the release branch when it starts (or
+takes a `sha` input that must be the tip), and its push only succeeds if the branch still points at
+it. Patch releases have no code freeze: a pull request merged while a release run builds or waits for
+approval makes the push fail without pushing anything, and the next release run releases the new tip.
+
+**A release run is a dry run plus a gated push.** `-f release=true` runs the same jobs as a dry run and
+then `verify` and `push`. What gets pushed is exactly what the run built and smoke-tested; nothing is
+carried over from another run. The weekly dry runs are an early warning, not release candidates:
+release branches move most weekdays. Within the run, the commits travel as a git bundle artifact, which
+any job of the run could replace, so `verify` checks the bundle against the commit hashes `prepare`
+reported as job outputs, and checks that outside `changelog/` each commit changes nothing but version
+strings and example image tags (`version.go` and the poms are code). It renders the diff the approver
+reads from that checked bundle.
+
+**One approved push is the point of no return.** The `push` job waits for a release-team member other
+than the person who dispatched the run to approve the `release` environment. The approver sees the
+run's own commits and their diff. If the job is rejected, or not approved within 30 days, it
+fails and nothing is pushed. When approved, it checks again that the branch still points at the
+commit, that no release blocker appeared and that the tags do not exist, then pushes the release
+commit, the back-to-dev commit and the tags `vX.Y.Z` and `v0.X.Z` atomically with the release App, and
+dispatches `publish.yml`. Of two release runs waiting for the same release, only the first one approved
+pushes.
 
 **The release commits are made by the workflow, not through pull requests.** The release commit holds
 the release notes, the changelog, the version in `version.go` and the Java poms, and the image tags in
 the examples. The back-to-dev commit moves the version to the next `-SNAPSHOT`. Each commit may only
-touch an allowlist of paths. Both carry the committer date of the commit they are built on, so the
-same plan always produces the same two commit hashes, and a dry run shows the hashes a release
-would push.
+touch an allowlist of paths. The release tree does not get its own CI run: it differs from the pinned
+commit only in version strings, the changelog and example image tags.
 
-**One push is the point of no return.** The release commit, the back-to-dev commit and the tags
-`vX.Y.Z` and `v0.X.Z` are pushed atomically by the `vitess-bot` App.
+**Publishing works from the tag alone.** `publish.yml` runs on `main` with the tag as its only input.
+Only the release App can create release tags, and nobody can move or delete them, so the tag is the
+authorisation and publishing needs no approval of its own. Every step checks before it acts: a GitHub
+release, an image tag or a Maven version that already exists is verified and never rewritten.
+Dispatching `publish.yml` again is the way to finish or repair a release, also days later; it runs the
+current code of `main`, so a bug in a publish step is fixed there first.
 
-**Publishing steps check before they act.** A tag, a published release, an image tag or a Maven
-version that already exists is verified and never rewritten, so re-running the failed jobs of a run is
-the way to recover.
+**Everything published is built from the tag.** The packages are built and smoke-tested again by
+`publish.yml`, from the same commit the release run built them from. The Docker images come from the
+release branch's tag-triggered `docker_build_images.yml`, as before, and the Java client from
+`mvn deploy` on the tag. Never create the GitHub release by hand as published: that starts
+`create_release.yml`.
 
 ## Jobs
 
+`release.yml`:
+
 | Job | What it does | State |
 |---|---|---|
-| `plan` | Pins the branch tip, derives the version, lists the pull requests since the previous tag, checks release blockers. | in place |
-| `prepare` | Builds the release commit and the back-to-dev commit into a git bundle. | in place |
+| `plan` | Pins the commit, derives the version, lists the pull requests since the previous tag, checks release blockers and commits without a pull request. | in place |
+| `prepare` | Makes the release commit and the back-to-dev commit. | in place |
 | `build-packages` | Builds the tar.gz, deb and rpm packages with `tools/make-release-packages.sh`, checksums them and checks `vtgate --version`. | in place |
 | `build-image` | Builds `vitess/lite` without pushing it and checks `vtgate --version`. | in place |
 | `build-java` | Runs `mvn verify -P release` without signing. | in place |
-| `approve` | Waits for a release-team member to approve the `release` environment. | planned |
-| `publish-git` | Creates the next milestone, then pushes the two commits and the two tags atomically. | planned |
-| `publish-github` | Creates a draft release, uploads the packages, checks the assets, publishes the release. | planned |
-| `publish-images` | Waits for the Docker image build that the tag starts and checks that every expected tag exists. | planned |
-| `publish-java` | Deploys the Java client to Maven Central. Runs for every patch release. | planned |
-| `chores` | Sets and closes milestones, opens or updates the changelog pull request against `main`, posts to Slack. | planned |
+| `verify` | Release run: checks the bundle against `prepare`'s commit hashes and that it changes only versions outside `changelog/`; renders the diff to approve. | planned |
+| `push` | Release run: waits for approval (environment `release`), re-checks, creates the next milestone, pushes the commits and tags atomically, dispatches `publish.yml`. | planned |
 
-The release tree does not get its own CI run. It differs from the pinned commit only in version
-strings, the changelog and example image tags.
+`publish.yml`, input `tag`:
+
+| Job | What it does | State |
+|---|---|---|
+| `verify` | Checks that the tag is a release tag on its release branch and that `version.go` there matches it. | planned |
+| `github` | Builds the packages from the tag, smoke-tests them, creates or finds the draft release, uploads, checks the assets, publishes. Decides whether the release is marked latest. | planned |
+| `images` | Waits for the Docker image build that the tag starts (dispatches one if the tag has none, re-runs a failed one), checks `--version` of `vitess/lite` and `vitess/vttestserver` and that every other image tag exists. | planned |
+| `java` | Builds the Java client from the tag, deploys it to Maven Central and waits until it is published. Runs for every patch release. | planned |
+| `chores` | Sets and closes milestones, rebuilds the rolling changelog pull request against `main`, posts to Slack. One release at a time. | planned |
 
 ## What it replaces
 
@@ -107,13 +147,22 @@ Needed for the dry run:
 
 - Repository variable `RELEASE_BRANCHES`: the supported release branches, space separated, for example
   `release-23.0 release-24.0`. Without it the weekly schedule does nothing.
+- In a fork that rehearses the workflow, repository variable `RELEASE_UPSTREAM` set to
+  `vitessio/vitess`, so the plan looks up pull requests, milestones and release blockers there. The fork
+  needs the release branch and the previous tag.
 
-Needed for publishing:
+Needed for the release run and publishing:
 
-- The `vitess-bot` App as a bypass actor on the release-branch rulesets (pull request, status checks,
-  restrict updates) and for creating tags in `protect-release-tags`.
-- A `release` environment restricted to `main` with the release team as required reviewers.
-- A `maven-central` environment with the Central Portal token and a project GPG key.
+- A release App that only pushes to release branches and creates tags. Rulesets let an App bypass
+  them by identity, not by key, and the key of `vitess-bot` is available to many workflows, including
+  `pull_request_target` ones.
+- The release-branch patterns in rulesets of their own, separate from `main`, with the release App as
+  bypass actor (pull request, status checks, restrict updates), and the release App as the only bypass
+  actor of `protect-release-tags`.
+- A `release` environment restricted to `main`, holding the release App's key, with the release team
+  as required reviewers, "prevent self-review" on and administrator bypass off.
+- A `maven-central` environment restricted to `main`, with the Central Portal token and a project GPG
+  key. The Central publishing plugin runs with `waitUntil=published` and an explicit wait limit.
 
 ## Scripts
 

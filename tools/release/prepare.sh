@@ -104,8 +104,14 @@ rm -f "${OUT_DIR}/release-notes"
 go run ./go/tools/releases/releases.go
 # The notes become the body of the GitHub release, where the changelog link
 # must resolve before the notes reach main; the tag is immutable, main is
-# not, so point the link at the tag.
-sed -i "s#/blob/main/#/blob/${tag}/#g" "${notes_dir}/release_notes.md"
+# not, so point that one link at the tag. Links in the hand-written summary
+# keep pointing at main. Notes without a pull request have no changelog and
+# no link.
+changelog_link="/blob/main/${notes_dir}/changelog.md)"
+if [ "$(grep -cF "${changelog_link}" "${notes_dir}/release_notes.md" || true)" -gt 1 ]; then
+  die "the release notes link to their changelog more than once"
+fi
+sed -i "s#${changelog_link}#/blob/${tag}/${notes_dir}/changelog.md)#" "${notes_dir}/release_notes.md"
 
 expected_prs="$(jq -r '.prs[].number' "${plan}" | sort -n -u)"
 actual_prs="$(changelog_pr_numbers "${notes_dir}/changelog.md")"
@@ -144,9 +150,21 @@ changed="$(git status --porcelain --untracked-files=all | awk '{print $NF}')"
 if ! disallowed="$(check_back_to_dev_paths ${changed})"; then
   die "the back-to-dev commit touches files outside the allowlist: $(tr '\n' ' ' <<< "${disallowed}")"
 fi
-git commit -q -s --no-verify -m "[${release_branch}] Bump to \`v${next_version}-SNAPSHOT\` after the \`${tag}\` release"
+git commit -q -s --no-verify -m "$(back_to_dev_subject "${release_branch}" "${next_version}" "${tag}")"
 back_to_dev_sha="$(git rev-parse HEAD)"
 log "back-to-dev commit ${back_to_dev_sha}"
+
+log "== checking the commits"
+# The verify job checks the bundle again before anything is pushed; failing
+# here instead points at the tooling that made the commits.
+if ! problems="$(check_release_commit "${base_sha}" "${release_sha}" "${version}")"; then
+  log "${problems}"
+  die "the release commit is not a release commit"
+fi
+if ! problems="$(check_back_to_dev_commit "${release_sha}" "${back_to_dev_sha}" "${version}" "${next_version}")"; then
+  log "${problems}"
+  die "the back-to-dev commit is not a version bump"
+fi
 
 log "== bundling"
 git update-ref refs/release/release "${release_sha}"

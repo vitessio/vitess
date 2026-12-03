@@ -203,23 +203,190 @@ check_back_to_dev_paths() {
   return "${bad}"
 }
 
-# Drops the pull requests carrying the "Type: Release" label from a JSON
-# array of pull requests with a labels field: the code freeze, release and
-# back-to-dev PRs of the manual process are release machinery, not content.
-without_release_prs() {
-  jq -c '[.[] | select(any(.labels[]?; .name == "Type: Release") | not)]' <<< "$1"
+# Prints the subject of the back-to-dev commit that prepare.sh writes on
+# BRANCH after releasing TAG, which moves the branch to NEXT_VERSION-SNAPSHOT.
+# plan.sh recognises that commit by it in the next release.
+back_to_dev_subject() {
+  local branch="$1" next_version="$2" tag="$3"
+  # shellcheck disable=SC2016 # the backticks are Markdown, not a command
+  printf '[%s] Bump to `v%s-SNAPSHOT` after the `%s` release\n' "${branch}" "${next_version}" "${tag}"
 }
 
-# Reads the response of GET /repos/{repo}/commits/{sha}/pulls on stdin and
-# prints one JSON object: the commit and the pull requests that were merged
-# into BRANCH with it. The author uses the login format of `gh pr list`,
-# where an App is app/<slug>.
+# Succeeds when COMMIT is the back-to-dev commit of the previous release:
+# its only parent is PREV_SHA, the previous release commit; its subject is
+# SUBJECT; and its diff is exactly the version bump from OLD_VERSION to
+# NEW_VERSION in the version files and nothing else. The workflow pushes
+# that commit directly, so it has no pull request; the poms it touches are
+# code, so a matching subject and file list are not enough.
+is_back_to_dev_commit() {
+  local commit="$1" prev_sha="$2" subject="$3" old_version="$4" new_version="$5" paths
+  [ "$(git rev-list --parents -n 1 "${commit}")" = "${commit} ${prev_sha}" ] || return 1
+  [ "$(git log -1 --format=%s "${commit}")" = "${subject}" ] || return 1
+  paths="$(git diff-tree --no-commit-id --name-only -r "${commit}")"
+  [ -n "${paths}" ] || return 1
+  # shellcheck disable=SC2086 # paths never contain whitespace here
+  check_back_to_dev_paths ${paths} >/dev/null || return 1
+  is_version_bump "${prev_sha}" "${commit}" "${old_version}" "${new_version}"
+}
+
+# Succeeds when every line that changes between FROM and TO is a line of
+# FROM with OLD_VERSION replaced by NEW_VERSION, and the files keep their
+# modes: the diff is a version bump and nothing else.
+is_version_bump() {
+  local from="$1" to="$2" old_version="$3" new_version="$4" i
+  local -a removed=() added=()
+  only_regular_file_changes "${from}" "${to}" || return 1
+  diff_lines removed added "${from}" "${to}"
+  [ "${#removed[@]}" -gt 0 ] && [ "${#removed[@]}" -eq "${#added[@]}" ] || return 1
+  for i in "${!removed[@]}"; do
+    [[ "${removed[i]}" == *"${old_version}"* ]] || return 1
+    [ "${removed[i]//"${old_version}"/"${new_version}"}" = "${added[i]}" ] || return 1
+  done
+}
+
+# Succeeds when the commit range FROM..TO adds, deletes or renames no file,
+# changes no mode and leaves every changed file a regular file, except for
+# the regular files it may create, given as ALLOWED_NEW... paths.
+only_regular_file_changes() {
+  local from="$1" to="$2"
+  shift 2
+  local line path
+  while IFS= read -r line; do
+    # :<old mode> <new mode> <old sha> <new sha> <status>\t<path>
+    path="${line#*$'\t'}"
+    case "${line}" in
+      ":100644 100644 "*" M"$'\t'*) ;;
+      ":000000 100644 "*" A"$'\t'*)
+        [[ " $* " == *" ${path} "* ]] || return 1
+        ;;
+      *) return 1 ;;
+    esac
+  done < <(git diff --raw --no-renames --no-abbrev "${from}" "${to}")
+}
+
+# Reads the removed and added lines of `git diff -U0 FROM TO -- PATHS...`
+# into the arrays named REMOVED and ADDED, in order.
+diff_lines() {
+  local -n removed_lines="$1" added_lines="$2"
+  local from="$3" to="$4" line
+  shift 4
+  removed_lines=()
+  added_lines=()
+  while IFS= read -r line; do
+    case "${line}" in
+      ---*|+++*) ;;
+      -*) removed_lines+=("${line#-}") ;;
+      +*) added_lines+=("${line#+}") ;;
+    esac
+  done < <(git diff -U0 --no-color --no-ext-diff "${from}" "${to}" -- "$@")
+}
+
+# Prints LINE with every vitess/lite and vitess/vtadmin image reference
+# pointing at vVERSION, the way update_examples rewrites it.
+retag_line() {
+  local line="$1" version="$2" tag_chars
+  tag_chars='[^[:space:]"'"'"'`]+'
+  sed -E "s#vitess/(lite|vtadmin):${tag_chars}#vitess/\\1:v${version}#g" <<< "${line}"
+}
+
+# Checks that RELEASE is the release commit of VERSION on top of BASE, as
+# prepare.sh makes it: its only parent is BASE; it creates the changelog and
+# release notes of VERSION and changes the changelog index of its major; and
+# every other changed line is a line of BASE with X.Y.Z-SNAPSHOT replaced by
+# X.Y.Z (version.go, the poms) or with its image tags moved to vX.Y.Z (the
+# examples). Prints what is wrong and fails otherwise. version.go, the poms
+# and the compose example are code, so the paths alone prove nothing.
+check_release_commit() {
+  local base="$1" release="$2" version="$3" major notes_dir path i bad=0
+  local -a removed=() added=()
+  major="${version%%.*}"
+  notes_dir="changelog/${major}.0/${version}"
+  if [ "$(git rev-list --parents -n 1 "${release}")" != "${release} ${base}" ]; then
+    printf 'the release commit %s is not a child of %s\n' "${release}" "${base}"
+    return 1
+  fi
+  if ! only_regular_file_changes "${base}" "${release}" "${notes_dir}/changelog.md" "${notes_dir}/release_notes.md"; then
+    printf 'the release commit deletes or renames a file, changes a mode, or creates a file other than the release notes\n'
+    bad=1
+  fi
+  while IFS= read -r path; do
+    case "${path}" in
+      "${notes_dir}/changelog.md"|"${notes_dir}/release_notes.md"|"changelog/${major}.0/README.md") ;;
+      go/vt/servenv/version.go|java/pom.xml|java/*/pom.xml|examples/operator/*|examples/compose/*) ;;
+      *)
+        printf 'the release commit changes %s\n' "${path}"
+        bad=1
+        ;;
+    esac
+  done < <(git diff --name-only --no-renames "${base}" "${release}")
+  diff_lines removed added "${base}" "${release}" . ':(exclude)changelog'
+  if [ "${#removed[@]}" -ne "${#added[@]}" ]; then
+    printf 'outside changelog/, the release commit adds or removes lines instead of changing them\n'
+    return 1
+  fi
+  for i in "${!removed[@]}"; do
+    if [ "${removed[i]//"${version}-SNAPSHOT"/"${version}"}" = "${added[i]}" ] && [ "${removed[i]}" != "${added[i]}" ]; then
+      continue
+    fi
+    if [ "$(retag_line "${removed[i]}" "${version}")" = "${added[i]}" ] && [ "${removed[i]}" != "${added[i]}" ]; then
+      continue
+    fi
+    printf 'the release commit changes a line beyond the version and image tags: %s\n' "${added[i]}"
+    bad=1
+  done
+  return "${bad}"
+}
+
+# Checks that BACK_TO_DEV is the back-to-dev commit on top of the release
+# commit RELEASE of VERSION: its only parent is RELEASE and it is exactly the
+# bump to NEXT_VERSION-SNAPSHOT in the version files. Prints what is wrong
+# and fails otherwise.
+check_back_to_dev_commit() {
+  local release="$1" back_to_dev="$2" version="$3" next_version="$4" paths
+  if [ "$(git rev-list --parents -n 1 "${back_to_dev}")" != "${back_to_dev} ${release}" ]; then
+    printf 'the back-to-dev commit %s is not a child of the release commit %s\n' "${back_to_dev}" "${release}"
+    return 1
+  fi
+  paths="$(git diff --name-only --no-renames "${release}" "${back_to_dev}")"
+  # shellcheck disable=SC2086 # paths never contain whitespace here
+  if [ -z "${paths}" ] || ! check_back_to_dev_paths ${paths} >/dev/null; then
+    printf 'the back-to-dev commit changes files other than the version files\n'
+    return 1
+  fi
+  if ! is_version_bump "${release}" "${back_to_dev}" "${version}" "${next_version}-SNAPSHOT"; then
+    printf 'the back-to-dev commit is not exactly the bump from %s to %s-SNAPSHOT\n' "${version}" "${next_version}"
+    return 1
+  fi
+}
+
+# Prints its arguments as a compact JSON array of strings.
+json_strings() {
+  jq -cn '$ARGS.positional' --args "$@"
+}
+
+# Prints N when SUBJECT ends with the "(#N)" that a squash merge appends,
+# and nothing otherwise.
+subject_pr_number() {
+  if [[ "$1" =~ \(#([0-9]+)\)$ ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  fi
+}
+
+# Reads a JSON array of pull requests on stdin, as GET
+# /repos/{repo}/commits/{sha}/pulls returns them, and prints one JSON object:
+# the commit and the pull requests that were merged into BRANCH as that
+# commit. Outside the default branch the endpoint also returns pull requests
+# whose head merely contains the commit, such as a backport branched off it,
+# and it can miss the merged one, so plan.sh adds the pull request named in
+# the commit subject; merges are squash merges, so the merge commit must be
+# the commit itself. The author uses the login format of
+# `gh pr list`, where an App is app/<slug>.
 commit_pull_requests() {
   local commit="$1" branch="$2"
   jq -c --arg commit "${commit}" --arg branch "${branch}" '{
     commit: $commit,
     pulls: [
-      .[] | select(.merged_at != null and .base.ref == $branch) | {
+      .[] | select(.merged_at != null and .base.ref == $branch and .merge_commit_sha == $commit) | {
         number,
         title,
         labels: [.labels[] | {name}],

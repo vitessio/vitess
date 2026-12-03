@@ -204,23 +204,166 @@ assert_eq "3" "$(pr_set_diff "${milestone}" "${branch}" | jq -r '.only_on_branch
 assert_eq "v1.0.0" "$(pr_set_diff "${milestone}" "${branch}" | jq -r '.only_on_branch[].milestone')" "the stray PR reports its actual milestone"
 assert_eq "true" "$(pr_set_diff "${milestone}" "${milestone}" | jq -r '.matches')" "identical sets match"
 assert_eq "false" "$(pr_set_diff "${milestone}" "${branch}" | jq -r '.matches')" "different sets do not match"
-release_prs='[{"number":9,"title":"Release of v1","labels":[{"name":"Type: Release"},{"name":"Component: General"}]},{"number":10,"title":"fix","labels":[{"name":"Type: Bug"}]}]'
-assert_eq "10" "$(without_release_prs "${release_prs}" | jq -r '.[].number')" "Type: Release PRs are excluded"
+
+echo "== pull request number in a squash commit subject"
+assert_eq "21651" "$(subject_pr_number "[release-24.0] ci: warm caches (#21614) (#21651)")" "the last (#N) of a backport subject"
+assert_eq "" "$(subject_pr_number "Revert (#21651) and more")" "a (#N) that does not end the subject"
+assert_eq "" "$(subject_pr_number "[release-24.0] Bump to v24.0.6-SNAPSHOT")" "no number"
 
 echo "== pull requests behind a commit"
 api_response='[
   {"number":7,"title":"backport","merged_at":"2026-01-01T00:00:00Z","base":{"ref":"release-23.0"},"user":{"login":"vitess-bot[bot]","type":"Bot"},"labels":[{"name":"Type: Bug","color":"x"}],"milestone":{"title":"v23.0.9"}},
   {"number":8,"title":"by hand","merged_at":"2026-01-01T00:00:00Z","base":{"ref":"release-23.0"},"user":{"login":"alice","type":"User"},"labels":[],"milestone":null},
   {"number":9,"title":"original on main","merged_at":"2026-01-01T00:00:00Z","base":{"ref":"main"},"user":{"login":"alice","type":"User"},"labels":[],"milestone":null},
-  {"number":10,"title":"closed","merged_at":null,"base":{"ref":"release-23.0"},"user":{"login":"alice","type":"User"},"labels":[],"milestone":null}
+  {"number":10,"title":"closed","merged_at":null,"base":{"ref":"release-23.0"},"user":{"login":"alice","type":"User"},"labels":[],"milestone":null},
+  {"number":11,"title":"later backport based on this commit","merged_at":"2026-01-02T00:00:00Z","merge_commit_sha":"def456","base":{"ref":"release-23.0"},"user":{"login":"alice","type":"User"},"labels":[],"milestone":null}
 ]'
+api_response="$(jq -c 'map(if has("merge_commit_sha") then . else .merge_commit_sha = "abc123" end)' <<< "${api_response}")"
 pulls="$(commit_pull_requests abc123 release-23.0 <<< "${api_response}")"
 assert_eq "abc123" "$(jq -r '.commit' <<< "${pulls}")" "the commit is recorded"
-assert_eq "7 8" "$(jq -r '[.pulls[].number] | join(" ")' <<< "${pulls}")" "only pull requests merged into the branch are kept"
+assert_eq "7 8" "$(jq -r '[.pulls[].number] | join(" ")' <<< "${pulls}")" "only pull requests merged into the branch as this commit are kept"
 assert_eq "app/vitess-bot alice" "$(jq -r '[.pulls[].author.login] | join(" ")' <<< "${pulls}")" "a bot author uses the app/<slug> login"
 assert_eq "v23.0.9 none" "$(jq -r '[.pulls[].milestone] | join(" ")' <<< "${pulls}")" "the milestone is recorded"
 assert_eq '[{"name":"Type: Bug"}]' "$(jq -c '.pulls[0].labels' <<< "${pulls}")" "labels are reduced to their name"
 assert_eq "0" "$(commit_pull_requests abc123 release-23.0 <<< '[]' | jq -r '.pulls | length')" "a commit without a pull request yields none"
+
+echo "== back-to-dev commit recognition"
+# shellcheck disable=SC2016 # the backticks are Markdown, not a command
+assert_eq '[release-23.0] Bump to `v23.0.10-SNAPSHOT` after the `v23.0.9` release' \
+  "$(back_to_dev_subject release-23.0 23.0.10 v23.0.9)" "back_to_dev_subject"
+assert_eq '[]' "$(json_strings)" "json_strings without arguments"
+assert_eq '["a","b c"]' "$(json_strings a "b c")" "json_strings keeps each argument whole"
+HISTORY="$(mktemp -d)"
+(
+  cd "${HISTORY}"
+  git init -q
+  git config user.name "selftest"
+  git config user.email "selftest@example.com"
+  mkdir -p go/vt/servenv java/client go/vt/vtgate
+  echo 'const versionName = "23.0.9"' > go/vt/servenv/version.go
+  echo '<version>23.0.9</version>' > java/client/pom.xml
+  echo 'package vtgate' > go/vt/vtgate/vtgate.go
+  git add -A
+  git commit -q -m "[release-23.0] Release of \`v23.0.9\`"
+)
+subject="$(back_to_dev_subject release-23.0 23.0.10 v23.0.9)"
+in_history() {
+  (cd "${HISTORY}" && "$@")
+}
+bump_in_history() {
+  local message="$1" new_version="$2"
+  shift 2
+  (
+    cd "${HISTORY}"
+    sed -i "s/23\.0\.9/${new_version}/" go/vt/servenv/version.go java/client/pom.xml
+    for file in "$@"; do
+      echo "// $RANDOM" >> "${file}"
+    done
+    git add -A
+    git commit -q -s -m "${message}"
+    git rev-parse HEAD
+  )
+}
+is_bump() {
+  in_history is_back_to_dev_commit "$1" "${prev}" "$2" 23.0.9 23.0.10-SNAPSHOT
+}
+prev="$(in_history git rev-parse HEAD)"
+good="$(bump_in_history "${subject}" 23.0.10-SNAPSHOT)"
+if is_bump "${good}" "${subject}"; then pass; else fail "the back-to-dev commit right after the release commit is recognised"; fi
+assert_fails "a back-to-dev commit of another release is not recognised" is_bump "${good}" "$(back_to_dev_subject release-23.0 23.0.9 v23.0.8)"
+later="$(bump_in_history "${subject}" 23.0.10-SNAPSHOT go/vt/servenv/version.go)"
+assert_fails "a commit with the subject but not right after the release commit is not recognised" is_bump "${later}" "${subject}"
+in_history git reset -q --hard "${prev}"
+code="$(bump_in_history "${subject}" 23.0.10-SNAPSHOT go/vt/vtgate/vtgate.go)"
+assert_fails "a commit with the subject that also changes code is not recognised" is_bump "${code}" "${subject}"
+in_history git reset -q --hard "${prev}"
+pom="$(bump_in_history "${subject}" 23.0.10-SNAPSHOT java/client/pom.xml)"
+assert_fails "a bump that also changes a pom otherwise is not recognised" is_bump "${pom}" "${subject}"
+in_history git reset -q --hard "${prev}"
+wrong="$(bump_in_history "${subject}" 23.0.11-SNAPSHOT)"
+assert_fails "a bump to another version is not recognised" is_bump "${wrong}" "${subject}"
+in_history git reset -q --hard "${prev}"
+other="$(bump_in_history "fix the version" 23.0.10-SNAPSHOT)"
+assert_fails "a version bump with another subject is not recognised" is_bump "${other}" "${subject}"
+in_history git reset -q --hard "${prev}"
+empty_commit="$(in_history git commit -q --allow-empty -m "${subject}" && in_history git rev-parse HEAD)"
+assert_fails "an empty commit with the subject is not recognised" is_bump "${empty_commit}" "${subject}"
+in_history git tag -a -m "v23.0.9" v23.0.9 "${prev}"
+assert_eq "${prev}" "$(in_history git rev-parse "$(in_history git rev-parse v23.0.9)^{commit}")" "an annotated tag peels to the release commit"
+rm -rf "${HISTORY}"
+
+echo "== release commit checks"
+REPO_DIR="$(mktemp -d)"
+in_repo() {
+  (cd "${REPO_DIR}" && "$@")
+}
+(
+  cd "${REPO_DIR}"
+  git init -q
+  git config user.name "selftest"
+  git config user.email "selftest@example.com"
+  mkdir -p go/vt/servenv java/client examples/operator changelog/24.0 go/vt/vtgate
+  printf 'package servenv\n\nconst versionName = "24.0.6-SNAPSHOT"\n' > go/vt/servenv/version.go
+  printf '<version>24.0.6-SNAPSHOT</version>\n' > java/client/pom.xml
+  printf '  image: vitess/lite:v24.0.5\n  operator: planetscale/vitess-operator:v2.17.1\n' > examples/operator/101_initial_cluster.yaml
+  printf '# Changelogs\n' > changelog/24.0/README.md
+  printf 'package vtgate\n' > go/vt/vtgate/vtgate.go
+  git add -A
+  git commit -q -m base
+)
+release_base="$(in_repo git rev-parse HEAD)"
+# make_release EDIT...: the release commit prepare.sh makes, plus the extra
+# shell EDITs, as a new commit on the base.
+make_release() {
+  (
+    cd "${REPO_DIR}"
+    git checkout -q --detach "${release_base}"
+    update_version_go . 24.0.6
+    sed -i 's/24.0.6-SNAPSHOT/24.0.6/' java/client/pom.xml
+    update_examples . 24.0.6
+    mkdir -p changelog/24.0/24.0.6
+    echo "# Changelog" > changelog/24.0/24.0.6/changelog.md
+    echo "# Release notes" > changelog/24.0/24.0.6/release_notes.md
+    echo "- [24.0.6](24.0.6)" >> changelog/24.0/README.md
+    for edit in "$@"; do
+      eval "${edit}"
+    done
+    git add -A
+    git commit -q -m release
+    git rev-parse HEAD
+  )
+}
+good_release="$(make_release)"
+if in_repo check_release_commit "${release_base}" "${good_release}" 24.0.6 >/dev/null; then pass; else fail "the release commit prepare.sh makes passes"; fi
+assert_fails "a release commit for another version fails" in_repo check_release_commit "${release_base}" "${good_release}" 24.0.7
+assert_fails "code added to version.go fails" in_repo check_release_commit "${release_base}" \
+  "$(make_release 'echo "func init() {}" >> go/vt/servenv/version.go')" 24.0.6
+assert_fails "a changed line in version.go fails" in_repo check_release_commit "${release_base}" \
+  "$(make_release 'sed -i "s/package servenv/package main/" go/vt/servenv/version.go')" 24.0.6
+assert_fails "another image in the examples fails" in_repo check_release_commit "${release_base}" \
+  "$(make_release 'sed -i "s/v2.17.1/v2.17.2/" examples/operator/101_initial_cluster.yaml')" 24.0.6
+assert_fails "a changed code file fails" in_repo check_release_commit "${release_base}" \
+  "$(make_release 'echo "// x" >> go/vt/vtgate/vtgate.go')" 24.0.6
+assert_fails "an extra file under changelog/ fails" in_repo check_release_commit "${release_base}" \
+  "$(make_release 'echo x > changelog/24.0/24.0.6/extra.md')" 24.0.6
+assert_fails "an executable release notes file fails" in_repo check_release_commit "${release_base}" \
+  "$(make_release 'chmod +x changelog/24.0/24.0.6/release_notes.md')" 24.0.6
+assert_fails "a deleted file fails" in_repo check_release_commit "${release_base}" \
+  "$(make_release 'git rm -q go/vt/vtgate/vtgate.go')" 24.0.6
+assert_fails "a release commit on another parent fails" in_repo check_release_commit "${good_release}" "${good_release}" 24.0.6
+good_back_to_dev="$(
+  cd "${REPO_DIR}"
+  git checkout -q --detach "${good_release}"
+  update_version_go . 24.0.7-SNAPSHOT
+  sed -i 's/24.0.6/24.0.7-SNAPSHOT/' java/client/pom.xml
+  git add -A
+  git commit -q -m back-to-dev
+  git rev-parse HEAD
+)"
+if in_repo check_back_to_dev_commit "${good_release}" "${good_back_to_dev}" 24.0.6 24.0.7 >/dev/null; then pass; else fail "the back-to-dev commit prepare.sh makes passes"; fi
+assert_fails "a back-to-dev commit to another version fails" in_repo check_back_to_dev_commit "${good_release}" "${good_back_to_dev}" 24.0.6 24.0.8
+assert_fails "a back-to-dev commit on another parent fails" in_repo check_back_to_dev_commit "${release_base}" "${good_back_to_dev}" 24.0.6 24.0.7
+rm -rf "${REPO_DIR}"
 
 echo "== changelog pull request numbers"
 changelog="$(mktemp)"

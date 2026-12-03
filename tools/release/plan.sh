@@ -21,11 +21,17 @@
 #
 # The commits on the branch decide what a release contains. The milestone is
 # only compared against them for information; the release corrects it later.
+# Every commit must come from a merged pull request, apart from the
+# back-to-dev commit of the previous release, which the workflow pushes
+# itself. Any other commit fails the plan until it is listed in
+# ACCEPT_COMMITS: it ships, but no changelog entry describes it.
 #
 # Environment:
 #   RELEASE_BRANCH  required, release-X.0
 #   OUT_DIR         required, receives plan.json, plan.md and pull-requests.json
 #   SHA             optional, must be the current tip of RELEASE_BRANCH
+#   ACCEPT_COMMITS  optional, full hashes of commits without a pull request
+#                   that may ship anyway, separated by spaces
 #   REMOTE          git remote of the vitessio/vitess repository (origin)
 #   REPO            GitHub repository (vitessio/vitess)
 #
@@ -42,10 +48,17 @@ source "${SELF_DIR}/lib.sh"
 RELEASE_BRANCH="${RELEASE_BRANCH:?RELEASE_BRANCH is required}"
 OUT_DIR="${OUT_DIR:?OUT_DIR is required}"
 SHA="${SHA:-}"
+ACCEPT_COMMITS="${ACCEPT_COMMITS:-}"
 REMOTE="${REMOTE:-origin}"
 REPO="${REPO:-vitessio/vitess}"
 
 mkdir -p "${OUT_DIR}"
+
+for commit in ${ACCEPT_COMMITS}; do
+  if [[ ! "${commit}" =~ ^[0-9a-f]{40}$ ]]; then
+    die "ACCEPT_COMMITS must hold full 40 character commit hashes, got '${commit}'"
+  fi
+done
 
 major="$(release_branch_major "${RELEASE_BRANCH}")"
 
@@ -104,6 +117,8 @@ fi
 if ! git cat-file -e "${prev_sha}^{commit}" 2>/dev/null; then
   git fetch -q --no-tags "${REMOTE}" "refs/tags/${prev_tag}"
 fi
+# An annotated tag names a tag object; the history checks need its commit.
+prev_sha="$(git rev-parse "${prev_sha}^{commit}")"
 if ! git merge-base --is-ancestor "${prev_sha}" "${base_sha}"; then
   die "${prev_tag} (${prev_sha}) is not an ancestor of ${base_sha}"
 fi
@@ -122,18 +137,48 @@ log "== listing the pull requests merged in ${prev_tag}..${base_sha}"
 commits="$(git rev-list --reverse "${prev_sha}..${base_sha}")"
 commit_prs="$(
   for commit in ${commits}; do
-    gh api "repos/${REPO}/commits/${commit}/pulls" | commit_pull_requests "${commit}" "${RELEASE_BRANCH}"
+    pulls="$(gh api "repos/${REPO}/commits/${commit}/pulls")"
+    number="$(subject_pr_number "$(git log -1 --format=%s "${commit}")")"
+    if [ -n "${number}" ] && [ "$(jq --argjson n "${number}" 'any(.[]; .number == $n)' <<< "${pulls}")" = "false" ]; then
+      pulls="$(jq -c --argjson pull "$(gh api "repos/${REPO}/pulls/${number}")" '. + [$pull]' <<< "${pulls}")"
+    fi
+    commit_pull_requests "${commit}" "${RELEASE_BRANCH}" <<< "${pulls}"
   done | jq -cs '.'
 )"
 branch_prs="$(jq -c '[.[] | .pulls[]] | unique_by(.number) | sort_by(.number)' <<< "${commit_prs}")"
-unlinked_commits="$(jq -c '[.[] | select(.pulls | length == 0) | .commit]' <<< "${commit_prs}")"
-release_prs="$(without_release_prs "${branch_prs}")"
+release_prs="${branch_prs}"
 pr_count="$(jq -r 'length' <<< "${release_prs}")"
+
+# Sort the commits without a pull request: the previous release's own
+# back-to-dev commit is skipped, the accepted ones ship without a changelog
+# entry, and any other one fails the plan below.
+back_to_dev="$(back_to_dev_subject "${RELEASE_BRANCH}" "${version}" "${prev_tag}")"
+skipped=()
+accepted=()
+unexpected=()
+for commit in $(jq -r '.[] | select(.pulls | length == 0) | .commit' <<< "${commit_prs}"); do
+  if is_back_to_dev_commit "${commit}" "${prev_sha}" "${back_to_dev}" "${prev_tag#v}" "${version}-SNAPSHOT"; then
+    skipped+=("${commit}")
+  elif [[ " ${ACCEPT_COMMITS} " == *" ${commit} "* ]]; then
+    accepted+=("${commit}")
+  else
+    unexpected+=("${commit}")
+  fi
+done
+for commit in ${ACCEPT_COMMITS}; do
+  if [[ " ${accepted[*]} " != *" ${commit} "* ]]; then
+    die "ACCEPT_COMMITS lists ${commit}, which is not a commit without a pull request in ${prev_tag}..${base_sha}"
+  fi
+done
+skipped_commits="$(json_strings "${skipped[@]}")"
+accepted_commits="$(json_strings "${accepted[@]}")"
+unexpected_commits="$(json_strings "${unexpected[@]}")"
+
 empty=false
-if [ "${pr_count}" -eq 0 ]; then
+if [ "${pr_count}" -eq 0 ] && [ "${#accepted[@]}" -eq 0 ]; then
   empty=true
 fi
-log "${pr_count} pull requests, $(jq -r 'length' <<< "${unlinked_commits}") commits without a pull request"
+log "${pr_count} pull requests; commits without a pull request: ${#skipped[@]} skipped, ${#accepted[@]} accepted, ${#unexpected[@]} unexpected"
 
 log "== looking for release blockers and pending backports"
 blockers="$(gh api "repos/${REPO}/issues?state=open&labels=$(jq -rn --arg l "Release Blocker: ${RELEASE_BRANCH}" '$l | @uri')&per_page=100" --paginate \
@@ -150,7 +195,7 @@ if [ -n "${milestone_number}" ]; then
     --jq '.[] | select(.pull_request != null and .pull_request.merged_at != null) | {number, title, labels: [.labels[] | {name}]}' \
     | jq -cs 'sort_by(.number)')"
 fi
-diff="$(pr_set_diff "$(without_release_prs "${milestone_prs}")" "${release_prs}")"
+diff="$(pr_set_diff "${milestone_prs}" "${release_prs}")"
 
 {
   echo "## Release plan for ${tag}"
@@ -194,14 +239,28 @@ diff="$(pr_set_diff "$(without_release_prs "${milestone_prs}")" "${release_prs}"
       (.only_on_branch[] | "- [#\(.number)](https://github.com/\($repo)/pull/\(.number)) is on the branch with milestone \(.milestone)")' <<< "${diff}"
     echo
   fi
-  if [ "$(jq -r 'length' <<< "${unlinked_commits}")" -gt 0 ]; then
+  if [ "${#unexpected[@]}" -gt 0 ]; then
     echo "### Commits without a pull request"
+    echo
+    echo "These commits reached \`${RELEASE_BRANCH}\` without a merged pull request, so no changelog entry describes them. The release does not proceed until each one is checked and listed in the \`accept_commits\` input. If GitHub had not yet linked a fresh merge to its pull request, run the plan again instead."
+    echo
+    for commit in "${unexpected[@]}"; do
+      echo "- \`${commit}\` $(git log -1 --format=%s "${commit}")"
+    done
+    echo
+  fi
+  if [ "${#accepted[@]}" -gt 0 ]; then
+    echo "### Accepted commits without a pull request"
     echo
     echo "These commits are part of the release but do not appear in the changelog."
     echo
-    for commit in $(jq -r '.[]' <<< "${unlinked_commits}"); do
+    for commit in "${accepted[@]}"; do
       echo "- \`${commit}\` $(git log -1 --format=%s "${commit}")"
     done
+    echo
+  fi
+  if [ "${#skipped[@]}" -gt 0 ]; then
+    echo "The back-to-dev commit of ${prev_tag} (\`${skipped[0]}\`) is release machinery and is not listed in the changelog."
     echo
   fi
   if [ "$(jq -r 'length' <<< "${pending_backports}")" -gt 0 ]; then
@@ -234,13 +293,16 @@ jq -n \
   --arg milestone_number "${milestone_number}" \
   --arg summary_path "${summary_path}" \
   --argjson prs "${release_prs}" \
-  --argjson unlinked_commits "${unlinked_commits}" \
+  --argjson skipped_commits "${skipped_commits}" \
+  --argjson accepted_commits "${accepted_commits}" \
+  --argjson unexpected_commits "${unexpected_commits}" \
   --argjson blockers "${blockers}" \
   '{
     release_branch: $release_branch, base_sha: $base_sha, version: $version, tag: $tag, go_tag: $go_tag,
     next_version: $next_version, prev_tag: $prev_tag, prev_sha: $prev_sha, latest: $latest, empty: $empty,
     milestone_number: (if $milestone_number == "" then null else ($milestone_number | tonumber) end),
-    summary_path: $summary_path, prs: $prs, unlinked_commits: $unlinked_commits, blockers: $blockers
+    summary_path: $summary_path, prs: $prs, skipped_commits: $skipped_commits,
+    accepted_commits: $accepted_commits, unexpected_commits: $unexpected_commits, blockers: $blockers
   }' > "${OUT_DIR}/plan.json"
 
 gh_output version "${version}"
@@ -253,6 +315,14 @@ gh_output latest "${latest}"
 gh_output summary_path "${summary_path}"
 gh_output empty "${empty}"
 
+problems=()
 if [ "$(jq -r 'length' <<< "${blockers}")" -gt 0 ]; then
-  die "$(jq -r 'length' <<< "${blockers}") open release blockers for ${RELEASE_BRANCH}, see the plan above"
+  problems+=("open release blockers: $(jq -r 'length' <<< "${blockers}")")
+fi
+if [ "${#unexpected[@]}" -gt 0 ]; then
+  problems+=("commits without a pull request: ${#unexpected[@]}")
+fi
+if [ "${#problems[@]}" -gt 0 ]; then
+  reasons="$(printf '%s, ' "${problems[@]}")"
+  die "${RELEASE_BRANCH} cannot be released (${reasons%, }); see the plan above"
 fi
