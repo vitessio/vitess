@@ -68,11 +68,7 @@ type externalConnector struct {
 	connectors map[string]*mysqlConnector
 }
 
-func newExternalConnector(env *vtenv.Environment, dbcfgs map[string]*dbconfigs.DBConfigs) *externalConnector {
-	return newExternalConnectorWithConfig(env, nil, dbcfgs)
-}
-
-func newExternalConnectorWithConfig(env *vtenv.Environment, config *tabletenv.TabletConfig, dbcfgs map[string]*dbconfigs.DBConfigs) *externalConnector {
+func newExternalConnector(env *vtenv.Environment, config *tabletenv.TabletConfig, dbcfgs map[string]*dbconfigs.DBConfigs) *externalConnector {
 	return &externalConnector{
 		env:        env,
 		config:     config,
@@ -127,12 +123,10 @@ func (ec *externalConnector) newConfig(name string) (*tabletenv.TabletConfig, er
 		return nil, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "external mysqlConnector %v not found", name)
 	}
 
-	if ec.config != nil {
-		config.SchemaReloadInterval = ec.config.SchemaReloadInterval
-		config.SchemaChangeReloadTimeout = ec.config.SchemaChangeReloadTimeout
-		config.SignalWhenSchemaChange = ec.config.SignalWhenSchemaChange
-		config.RowStreamer = ec.config.RowStreamer
-	}
+	config.SchemaReloadInterval = ec.config.SchemaReloadInterval
+	config.SchemaChangeReloadTimeout = ec.config.SchemaChangeReloadTimeout
+	config.SignalWhenSchemaChange = ec.config.SignalWhenSchemaChange
+	config.RowStreamer = ec.config.RowStreamer
 
 	return config, nil
 }
@@ -145,11 +139,7 @@ type externalEnv struct {
 }
 
 func (e *externalEnv) Config() *tabletenv.TabletConfig {
-	cfg := e.Env.Config()
-	if e.parent == nil {
-		return cfg
-	}
-	live := *cfg
+	live := *e.Env.Config()
 	live.RowStreamer = e.parent.RowStreamer
 	return &live
 }

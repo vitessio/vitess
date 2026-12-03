@@ -221,28 +221,8 @@ func TestExternalConnectorConfigPropagation(t *testing.T) {
 	assert.Same(t, dbConfig, updatedConfig.DB)
 	assert.Equal(t, int64(789), updatedConfig.RowStreamer.MaxInnoDBTrxHistLen)
 	assert.Equal(t, int64(987), updatedConfig.RowStreamer.MaxMySQLReplLagSecs)
-}
 
-func TestExternalConnectorConfigWithoutParentConfig(t *testing.T) {
-	dbConfig := &dbconfigs.DBConfigs{}
-	ec := newExternalConnector(nil, map[string]*dbconfigs.DBConfigs{
-		"external": dbConfig,
-	})
-
-	// verify that the original constructor still uses default configuration.
-	config, err := ec.newConfig("external")
-	require.NoError(t, err)
-	require.NotNil(t, config)
-
-	defaultConfig := tabletenv.NewDefaultConfig()
-	assert.Same(t, dbConfig, config.DB)
-	assert.Equal(t, defaultConfig.SchemaReloadInterval, config.SchemaReloadInterval)
-	assert.Equal(t, defaultConfig.SchemaChangeReloadTimeout, config.SchemaChangeReloadTimeout)
-	assert.Equal(t, defaultConfig.SignalWhenSchemaChange, config.SignalWhenSchemaChange)
-	assert.Equal(t, defaultConfig.RowStreamer, config.RowStreamer)
-	assert.Equal(t, defaultConfig.TrackSchemaVersions, config.TrackSchemaVersions)
-
-	_, err = ec.Get("missing")
+	_, err = vre.ec.Get("missing")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "external mysqlConnector missing not found")
 }
