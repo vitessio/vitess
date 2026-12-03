@@ -225,6 +225,64 @@ func TestShouldWatchTablet(t *testing.T) {
 	}
 }
 
+// setRingConfig sets the consistent hash ring flags for the duration of a test.
+func setRingConfig(t *testing.T, size, index, watchersPerShard int) {
+	t.Helper()
+	origSize, origIndex, origWatchers := ringSize, ringIndex, ringWatchersPerShard
+	t.Cleanup(func() {
+		ringSize, ringIndex, ringWatchersPerShard = origSize, origIndex, origWatchers
+	})
+	ringSize, ringIndex, ringWatchersPerShard = size, index, watchersPerShard
+}
+
+// TestShouldWatchTablet_Ring tests that the consistent hash ring gates which
+// tablets are watched, and that it composes with `--clusters-to-watch` as an
+// intersection: a tablet is watched only if this instance is one of its shard's
+// ring watchers and the tablet is within the clusters to watch.
+//
+// With a ring of 4 and one watcher per shard, ring index 0 is the only watcher
+// of every `ks` shard and ring index 2 is the only watcher of `other/0`. These
+// owners were computed with an independent xxhash64 implementation.
+func TestShouldWatchTablet_Ring(t *testing.T) {
+	oldClustersToWatch := clustersToWatch
+	t.Cleanup(func() {
+		clustersToWatch = oldClustersToWatch
+		shardsToWatch = nil
+	})
+
+	ksMinus80 := &topodatapb.Tablet{Keyspace: "ks", Shard: "-80", KeyRange: key.NewKeyRange(nil, []byte{0x80})}
+	ks80Plus := &topodatapb.Tablet{Keyspace: "ks", Shard: "80-", KeyRange: key.NewKeyRange([]byte{0x80}, nil)}
+	otherZero := &topodatapb.Tablet{Keyspace: "other", Shard: "0"}
+
+	testCases := []struct {
+		name             string
+		ringSize         int
+		ringIndex        int
+		watchersPerShard int
+		clusters         []string
+		tablet           *topodatapb.Tablet
+		want             bool
+	}{
+		{name: "ring watcher watches the tablet", ringSize: 4, ringIndex: 0, watchersPerShard: 1, tablet: ksMinus80, want: true},
+		{name: "ring non-watcher skips the tablet", ringSize: 4, ringIndex: 1, watchersPerShard: 1, tablet: ksMinus80, want: false},
+		{name: "ring watcher of another keyspace", ringSize: 4, ringIndex: 2, watchersPerShard: 1, tablet: otherZero, want: true},
+		{name: "ring non-watcher of another keyspace", ringSize: 4, ringIndex: 0, watchersPerShard: 1, tablet: otherZero, want: false},
+		{name: "ring size at watchers per shard watches everything", ringSize: 3, ringIndex: 1, watchersPerShard: 3, tablet: otherZero, want: true},
+		{name: "ring watcher and in clusters", ringSize: 4, ringIndex: 0, watchersPerShard: 1, clusters: []string{"ks"}, tablet: ksMinus80, want: true},
+		{name: "ring watcher but outside clusters", ringSize: 4, ringIndex: 0, watchersPerShard: 1, clusters: []string{"ks/-80"}, tablet: ks80Plus, want: false},
+		{name: "in clusters but not a ring watcher", ringSize: 4, ringIndex: 1, watchersPerShard: 1, clusters: []string{"ks/-80"}, tablet: ksMinus80, want: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			setRingConfig(t, tc.ringSize, tc.ringIndex, tc.watchersPerShard)
+			clustersToWatch = tc.clusters
+			require.NoError(t, initializeShardsToWatch())
+			assert.Equal(t, tc.want, shouldWatchTablet(tc.tablet))
+		})
+	}
+}
+
 // TestInitializeShardsToWatch tests that we initialize the shardsToWatch map correctly
 // using the `--clusters_to_watch` flag.
 func TestInitializeShardsToWatch(t *testing.T) {
