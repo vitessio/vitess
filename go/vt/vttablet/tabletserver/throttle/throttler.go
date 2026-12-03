@@ -181,7 +181,7 @@ type Throttler struct {
 
 	throttleMetricChan  chan *base.ThrottleMetric
 	clusterProbesChan   chan *base.ClusterProbes
-	throttlerConfigChan chan *topodatapb.ThrottlerConfig
+	throttlerConfigChan chan throttlerConfigChange
 	serialFuncChan      chan func() // Used by unit tests to inject non-racy behavior
 
 	inventory *base.Inventory
@@ -246,7 +246,7 @@ func NewThrottler(env tabletenv.Env, srvTopoServer srvtopo.Server, ts *topo.Serv
 
 	throttler.throttleMetricChan = make(chan *base.ThrottleMetric)
 	throttler.clusterProbesChan = make(chan *base.ClusterProbes)
-	throttler.throttlerConfigChan = make(chan *topodatapb.ThrottlerConfig)
+	throttler.throttlerConfigChan = make(chan throttlerConfigChange)
 	throttler.serialFuncChan = make(chan func())
 	throttler.inventory = base.NewInventory()
 
@@ -407,9 +407,16 @@ func (throttler *Throttler) normalizeThrottlerConfig(throttlerConfig *topodatapb
 	return throttlerConfig
 }
 
+// throttlerConfigChange is a config change that the SrvKeyspace listener of an enabled throttler passes on to the
+// Operate loop. ctx is the context of the Open that started the listener.
+type throttlerConfigChange struct {
+	ctx    context.Context
+	config *topodatapb.ThrottlerConfig
+}
+
 // WatchSrvKeyspaceCallback applies a SrvKeyspace change. ctx is the context of the Open that started the listener,
-// which Close cancels. Once it is cancelled, the callback returns false without applying the change, and a change
-// that it passed on to the Operate loop, which hasn't received it yet, is dropped.
+// which Close cancels. Once it is cancelled, the callback returns false without applying the change, and the Operate
+// loop doesn't apply a change that the callback passed on to it.
 func (throttler *Throttler) WatchSrvKeyspaceCallback(ctx context.Context, srvks *topodatapb.SrvKeyspace, err error) bool {
 	if ctx.Err() != nil {
 		return false
@@ -427,19 +434,31 @@ func (throttler *Throttler) WatchSrvKeyspaceCallback(ctx context.Context, srvks 
 		// through Operate() or else we get into race conditions.
 		go func() {
 			select {
-			case throttler.throttlerConfigChan <- throttlerConfig:
+			case throttler.throttlerConfigChan <- throttlerConfigChange{ctx: ctx, config: throttlerConfig}:
 			case <-ctx.Done():
-				// The throttler was closed. The Operate of a later Enable mustn't apply the change after the next
-				// Open applied the current config.
+				// The throttler was closed. Only the Operate loop of a later Enable could receive the change, and
+				// it wouldn't apply it.
 			}
 		}()
 	} else {
-		throttler.initMutex.Lock()
-		defer throttler.initMutex.Unlock()
 		// Throttler is not enabled, we should apply directly.
-		throttler.applyThrottlerConfig(context.Background(), throttlerConfig)
+		return throttler.applyListenerThrottlerConfig(ctx, throttlerConfig)
 	}
 
+	return true
+}
+
+// applyListenerThrottlerConfig applies a config change that the SrvKeyspace listener of an Open received, unless
+// Close cancelled ctx, the context of that Open. It returns false if it didn't apply the change. It checks ctx under
+// initMutex, under which Close cancels it, so that a closed throttler doesn't apply the change, and the next Open
+// applies the config after it.
+func (throttler *Throttler) applyListenerThrottlerConfig(ctx context.Context, throttlerConfig *topodatapb.ThrottlerConfig) bool {
+	throttler.initMutex.Lock()
+	defer throttler.initMutex.Unlock()
+	if ctx.Err() != nil {
+		return false
+	}
+	throttler.applyThrottlerConfig(ctx, throttlerConfig)
 	return true
 }
 
@@ -950,8 +969,10 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 				if throttler.IsOpen() {
 					go throttler.expireThrottledApps()
 				}
-			case throttlerConfig := <-throttler.throttlerConfigChan:
-				throttler.applyThrottlerConfig(ctx, throttlerConfig)
+			case change := <-throttler.throttlerConfigChan:
+				// This may be the Operate loop of a later Enable, and the throttler may have been closed and opened
+				// again since the listener passed the change on. Then the change isn't applied.
+				throttler.applyListenerThrottlerConfig(change.ctx, change.config)
 			case f := <-throttler.serialFuncChan:
 				// Used in unit testing to serialize operations and avoid race conditions
 				f()

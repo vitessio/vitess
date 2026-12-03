@@ -299,7 +299,7 @@ func newTestThrottler() *Throttler {
 	throttler.initConfig()
 	throttler.throttleMetricChan = make(chan *base.ThrottleMetric)
 	throttler.clusterProbesChan = make(chan *base.ClusterProbes)
-	throttler.throttlerConfigChan = make(chan *topodatapb.ThrottlerConfig)
+	throttler.throttlerConfigChan = make(chan throttlerConfigChange)
 	throttler.serialFuncChan = make(chan func())
 	throttler.inventory = base.NewInventory()
 
@@ -1448,27 +1448,35 @@ func newMemoryTopoThrottler(t *testing.T) (*Throttler, *topo.Server) {
 	return throttler, ts
 }
 
+// srvKeyspaceListener is a SrvKeyspace listener that an Open started, and the context that it started it with.
+type srvKeyspaceListener struct {
+	ctx      context.Context
+	callback func(*topodatapb.SrvKeyspace, error) bool
+}
+
 // listenerRecorder is an srvtopo.Server that sends each SrvKeyspace listener to listeners before it starts it. With a
 // nil Server, it doesn't start them.
 type listenerRecorder struct {
 	srvtopo.Server
-	listeners chan func(*topodatapb.SrvKeyspace, error) bool
+	listeners chan srvKeyspaceListener
 }
 
 func (s *listenerRecorder) WatchSrvKeyspace(ctx context.Context, cell, keyspace string, callback func(*topodatapb.SrvKeyspace, error) bool) {
-	s.listeners <- callback
+	s.listeners <- srvKeyspaceListener{ctx: ctx, callback: callback}
 	if s.Server != nil {
 		s.Server.WatchSrvKeyspace(ctx, cell, keyspace, callback)
 	}
 }
 
 // TestSrvKeyspaceListenerOfClosedThrottler checks that once the throttler is closed, the SrvKeyspace listener that an
-// Open started doesn't apply a change, and asks srvtopo to drop it, also after the throttler is opened again, and that
-// the next Open applies the config and starts a listener that applies changes. It also checks that Close drops a
-// change that the listener of an enabled throttler passed on to the Operate loop, and that the loop didn't receive.
+// Open started doesn't apply a change, and asks srvtopo to drop it, also when the listener waited for Close, and after
+// the throttler is opened again, and that the next Open applies the config and starts a listener that applies
+// changes. It also checks that the Operate loop doesn't apply a change that the listener of an earlier Open passed
+// on, that Close marks a change that the listener passed on as stale, and that Close drops a change that the Operate
+// loop didn't receive.
 func TestSrvKeyspaceListenerOfClosedThrottler(t *testing.T) {
 	throttler, ts := newMemoryTopoThrottler(t)
-	listeners := make(chan func(*topodatapb.SrvKeyspace, error) bool, 2)
+	listeners := make(chan srvKeyspaceListener, 2)
 	throttler.srvTopoServer = &listenerRecorder{Server: throttler.srvTopoServer, listeners: listeners}
 	srvKeyspace := func(threshold float64) *topodatapb.SrvKeyspace {
 		return &topodatapb.SrvKeyspace{ThrottlerConfig: &topodatapb.ThrottlerConfig{Threshold: threshold}}
@@ -1476,10 +1484,15 @@ func TestSrvKeyspaceListenerOfClosedThrottler(t *testing.T) {
 	updateThreshold := func(threshold float64) {
 		require.NoError(t, ts.UpdateSrvKeyspace(t.Context(), "cell1", "ks", srvKeyspace(threshold)))
 	}
+	enableWithThreshold := func(threshold float64) {
+		srvks := srvKeyspace(threshold)
+		srvks.ThrottlerConfig.Enabled = true
+		require.NoError(t, ts.UpdateSrvKeyspace(t.Context(), "cell1", "ks", srvks))
+	}
 	thresholdIs := func(threshold float64) func() bool {
 		return func() bool { return throttler.GetMetricsThreshold() == threshold }
 	}
-	nextListener := func() (listener func(*topodatapb.SrvKeyspace, error) bool) {
+	nextListener := func() (listener srvKeyspaceListener) {
 		require.Eventually(t, func() bool {
 			select {
 			case listener = <-listeners:
@@ -1493,37 +1506,98 @@ func TestSrvKeyspaceListenerOfClosedThrottler(t *testing.T) {
 
 	updateThreshold(2)
 	require.NoError(t, throttler.Open())
-	listener := nextListener()
+	firstListener := nextListener()
+	listener := firstListener.callback
 	require.Eventually(t, thresholdIs(2), 30*time.Second, 10*time.Millisecond)
 	updateThreshold(3)
 	require.Eventually(t, thresholdIs(3), 30*time.Second, 10*time.Millisecond)
 
-	throttler.Close()
+	// A listener call that waits for initMutex while Close holds it doesn't apply its change. Close holds initMutex
+	// while it waits for enableMutex to disable the throttler.
+	throttler.enableMutex.Lock()
+	unlockEnableMutex := sync.OnceFunc(throttler.enableMutex.Unlock)
+	t.Cleanup(unlockEnableMutex)
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		throttler.Close()
+	}()
+	require.Eventually(t, func() bool { return !throttler.IsOpen() }, 30*time.Second, 10*time.Millisecond)
+	listenerResult := make(chan bool, 1)
+	go func() { listenerResult <- listener(srvKeyspace(9), nil) }()
+	assert.Never(t, func() bool { return len(listenerResult) > 0 }, time.Second, 10*time.Millisecond, "the listener didn't wait for Close")
+	unlockEnableMutex()
+	require.Eventually(t, func() bool {
+		select {
+		case <-closed:
+			return len(listenerResult) > 0
+		default:
+			return false
+		}
+	}, 30*time.Second, 10*time.Millisecond, "Close or the listener didn't return")
+	assert.False(t, <-listenerResult, "the listener that waited for Close didn't ask srvtopo to drop it")
+	assert.Equal(t, 3.0, throttler.GetMetricsThreshold(), "the listener that waited for Close applied the change")
 	// srvtopo can call a listener whose context is cancelled with a nil SrvKeyspace and no error.
 	assert.False(t, listener(nil, nil), "the listener of the closed throttler didn't ask srvtopo to drop it")
 	assert.False(t, listener(srvKeyspace(9), nil), "the listener of the closed throttler didn't ask srvtopo to drop it")
 	assert.Equal(t, 3.0, throttler.GetMetricsThreshold(), "the listener of the closed throttler applied the change")
 
-	updateThreshold(4)
+	// From here on, the config enables the throttler. The test doesn't enable it itself, since a Disable that the
+	// apply of an earlier config started in a goroutine could land after that Enable.
+	enableWithThreshold(4)
+	// srvtopo first calls the listener that the next Open starts with the SrvKeyspace that it has cached. It must have
+	// this one, or the listener would disable the throttler again.
+	require.Eventually(t, func() bool {
+		srvks, err := throttler.srvTopoServer.GetSrvKeyspace(t.Context(), "cell1", "ks")
+		return err == nil && srvks.GetThrottlerConfig().GetEnabled()
+	}, 30*time.Second, 10*time.Millisecond)
 	require.NoError(t, throttler.Open())
-	reopenedListener := nextListener()
+	reopenedListener := nextListener().callback
 	require.Eventually(t, thresholdIs(4), 30*time.Second, 10*time.Millisecond)
 	assert.False(t, listener(srvKeyspace(9), nil), "the listener of the earlier Open didn't ask srvtopo to drop it")
 	assert.Equal(t, 4.0, throttler.GetMetricsThreshold(), "the listener of the earlier Open applied the change")
-	updateThreshold(6)
-	assert.Eventually(t, thresholdIs(6), 30*time.Second, 10*time.Millisecond)
+	enableWithThreshold(6)
+	require.Eventually(t, thresholdIs(6), 30*time.Second, 10*time.Millisecond)
+	require.Eventually(t, throttler.IsEnabled, 30*time.Second, 10*time.Millisecond)
 
-	// The listener of the enabled throttler passes a change on to the Operate loop, which is busy until after Close.
-	// If the change outlived Close, the Operate loop of a later Enable could apply it after the next Open applied the
-	// current config.
-	wg := throttler.Enable()
-	require.NotNil(t, wg)
+	// The Operate loop doesn't apply a change that the listener of the first Open passed on. That happens when the
+	// goroutine that passes the change on reaches its select only after Close, the next Open and the Enable of this
+	// loop, and Go picks the send over the cancelled context.
+	staleChange := throttlerConfigChange{ctx: firstListener.ctx, config: &topodatapb.ThrottlerConfig{Enabled: true, Threshold: 9}}
+	require.Eventually(t, func() bool {
+		select {
+		case throttler.throttlerConfigChan <- staleChange:
+			return true
+		default:
+			return false
+		}
+	}, 30*time.Second, 10*time.Millisecond, "the Operate loop didn't receive the change")
+	// The Operate loop is done with the change once it runs the next serial function.
+	done := runSerialFunction(t, t.Context(), throttler, func(context.Context) {})
+	require.Eventually(t, func() bool { return len(done) > 0 }, 30*time.Second, 10*time.Millisecond)
+	assert.Equal(t, 6.0, throttler.GetMetricsThreshold(), "the Operate loop applied a change that the listener of an earlier Open passed on")
+
+	// The listener passes changes on to the Operate loop, which is busy until after Close.
 	release := make(chan struct{})
 	releaseOperate := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(releaseOperate)
 	runSerialFunction(t, t.Context(), throttler, func(context.Context) { <-release })
+	// The test takes the first change, as the Operate loop would, to check that Close marks it as stale.
+	assert.True(t, reopenedListener(srvKeyspace(9), nil))
+	var passedOn throttlerConfigChange
+	require.Eventually(t, func() bool {
+		select {
+		case passedOn = <-throttler.throttlerConfigChan:
+			return true
+		default:
+			return false
+		}
+	}, 30*time.Second, 10*time.Millisecond, "the listener didn't pass the change on")
+	// The second change is still pending at Close. If it outlived Close, its goroutine would wait for the Operate loop
+	// of a later Enable.
 	assert.True(t, reopenedListener(srvKeyspace(9), nil))
 	throttler.Close()
+	require.Error(t, passedOn.ctx.Err(), "Close didn't mark the change that the listener passed on as stale")
 	assert.Never(t, func() bool {
 		select {
 		case <-throttler.throttlerConfigChan:
@@ -1533,7 +1607,6 @@ func TestSrvKeyspaceListenerOfClosedThrottler(t *testing.T) {
 		}
 	}, time.Second, 10*time.Millisecond, "the change that the listener passed on outlived Close")
 	releaseOperate()
-	wg.Wait()
 }
 
 // readBlockingTopoServer is a topo server whose first GetSrvKeyspace closes reading, and returns srvKeyspace once
@@ -1611,7 +1684,7 @@ func TestCloseWhileOpenReadsThrottlerConfig(t *testing.T) {
 		readTopo := newReadBlockingTopoServer(t, throttler.ts, srvKeyspace)
 		throttler.ts = readTopo
 		// No SrvKeyspace listener starts, so that none applies the current config over a stale one.
-		throttler.srvTopoServer = &listenerRecorder{listeners: make(chan func(*topodatapb.SrvKeyspace, error) bool, 2)}
+		throttler.srvTopoServer = &listenerRecorder{listeners: make(chan srvKeyspaceListener, 2)}
 		// The next Open reads this config, which doesn't enable the throttler.
 		topoSrvKeyspace := &topodatapb.SrvKeyspace{ThrottlerConfig: &topodatapb.ThrottlerConfig{Threshold: 8}}
 		require.NoError(t, ts.UpdateSrvKeyspace(t.Context(), "cell1", "ks", topoSrvKeyspace))
