@@ -727,11 +727,11 @@ The new `--vstream-metrics-include-caller` flag adds a `CallerID` label to `VStr
 
 #### <a id="vtgate-tablet-type-pool"/>Targets can name a pool of `replica` and `rdonly` tablets</a>
 
-A target can now name more than one tablet type, separated by commas: `USE ks@replica,rdonly`, or a session `TargetString` of `ks@rdonly,replica`. VTGate serves each query from the healthy `REPLICA` and `RDONLY` tablets of a shard as one pool, and the configured tablet balancer picks across all of them. Read-only transactions and reserved connections stay on the tablet that served their first query.
+A target can now name more than one tablet type, separated by commas: ``USE `ks@replica,rdonly` ``, or a session `TargetString` of `ks@rdonly,replica`. `USE` needs the target in backquotes, because of the comma. VTGate serves each query from the healthy `REPLICA` and `RDONLY` tablets of a shard as one pool, and the configured tablet balancer picks across all of them. Read-only transactions and reserved connections stay on the tablet that served their first query.
 
 The first tablet type in the list is the one VTGate uses for routing rules, mirror rules, and shard partitions. If `REPLICA` and `RDONLY` traffic have been switched separately, for example in the middle of a `MoveTables` or `Reshard`, queries route as if the target named only the first type.
 
-A few things only see the first tablet type: the tablet type in query logs and in VTGate's query metrics, `max_repl_lag()`, and the tablet type `COM_BINLOG_DUMP_GTID` streams from. SQL `VSTREAM` streams from `PRIMARY`, whatever the target names.
+A few things only see the first tablet type: the tablet type in query logs and in VTGate's query metrics, `max_repl_lag()`, and the tablet type `COM_BINLOG_DUMP_GTID` streams from. SQL `VSTREAM` still needs a `PRIMARY` target, so it fails under a pool, as it does under `@replica`.
 
 Only `replica,rdonly` and `rdonly,replica` are supported. Any other list, or a list combined with a tablet alias, is rejected. Previously VTGate treated a tablet type it could not parse, such as `replica,rdonly`, as `UNKNOWN`.
 
