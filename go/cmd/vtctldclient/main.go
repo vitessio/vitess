@@ -17,7 +17,6 @@ limitations under the License.
 package main
 
 import (
-	"flag"
 	"log/slog"
 
 	"vitess.io/vitess/go/acl"
@@ -26,26 +25,22 @@ import (
 	"vitess.io/vitess/go/vt/grpcclient"
 	"vitess.io/vitess/go/vt/grpccommon"
 	"vitess.io/vitess/go/vt/log"
-	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/servenv"
+	"vitess.io/vitess/go/vt/topo/zk2topo"
 	"vitess.io/vitess/go/vt/vtctl/grpcclientcommon"
 	"vitess.io/vitess/go/vt/vtctl/vtctlclient"
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttablet/grpctmclient"
 	"vitess.io/vitess/go/vt/vttablet/tmclient"
 
-	_flag "vitess.io/vitess/go/internal/flag"
 	flagUtils "vitess.io/vitess/go/vt/utils"
 )
 
 func main() {
 	defer exit.Recover()
 
-	// Grab all those global flags across the codebase and shove 'em on in.
-	// (TODO|andrew) remove this line after the migration to pflag is complete.
-	command.Root.PersistentFlags().AddGoFlagSet(flag.CommandLine)
 	log.RegisterFlags(command.Root.PersistentFlags())
-	logutil.RegisterFlags(command.Root.PersistentFlags())
+	log.RegisterRemovedClientFlags(command.Root.PersistentFlags())
 	grpcclient.RegisterFlags(command.Root.PersistentFlags())
 	grpccommon.RegisterFlags(command.Root.PersistentFlags())
 	grpcclientcommon.RegisterFlags(command.Root.PersistentFlags())
@@ -54,12 +49,11 @@ func main() {
 	servenv.RegisterMySQLServerFlags(command.Root.PersistentFlags())
 	vtctlclient.RegisterFlags(command.Root.PersistentFlags())
 	acl.RegisterFlags(command.Root.PersistentFlags())
-
-	// hack to get rid of an "ERROR: logging before flag.Parse"
-	_flag.TrickGlog()
+	// --server internal opens the topo in-process, so it needs the zk2 topo's
+	// flags, --topo-zk-auth-file included, to authenticate.
+	zk2topo.RegisterFlags(command.Root.PersistentFlags())
 
 	command.Root.SetGlobalNormalizationFunc(flagUtils.NormalizeUnderscoresToDashes)
-	// back to your regularly scheduled cobra programming
 	if err := command.Root.Execute(); err != nil {
 		log.Error("command failed", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		exit.Return(1)

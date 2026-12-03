@@ -1277,6 +1277,200 @@ func TestComStmtCloseClearsPendingLongDataIngressBytes(t *testing.T) {
 	assert.False(t, ok)
 }
 
+// TestRecycleReadPacketClearsPacket verifies that recycleReadPacket zeroes a
+// pooled read packet before it returns the buffer to the shared pool, so that
+// the client's bytes do not stay there. The tests that check that a handler
+// does not read its packet after recycling it rely on this to see zeroes.
+func TestRecycleReadPacketClearsPacket(t *testing.T) {
+	listener, sConn, cConn := createSocketPair(t)
+	t.Cleanup(func() {
+		listener.Close()
+		sConn.Close()
+		cConn.Close()
+	})
+	require.NoError(t, sConn.conn.SetReadDeadline(time.Now().Add(30*time.Second)))
+
+	packet := []byte("select 'a client secret'")
+	cConn.sequence = 0
+	require.NoError(t, cConn.writePacket(append(make([]byte, PacketHeaderSize), packet...)))
+
+	data, err := sConn.readEphemeralPacket()
+	require.NoError(t, err)
+	require.Equal(t, packet, data)
+
+	sConn.recycleReadPacket()
+	assert.Equal(t, make([]byte, len(packet)), data)
+}
+
+// TestRejectedCommandRepliesDoNotEchoPacket verifies that the server answers
+// a rejected COM_SET_OPTION, COM_STMT_RESET, COM_STMT_SEND_LONG_DATA,
+// COM_FIELD_LIST or unknown command with exactly one error that does not echo
+// the packet. The packet's buffer has already gone back to the shared pool by
+// the time the error is written, so an echo could carry another connection's
+// bytes. recycleReadPacket clears the packet, so an error that reads the
+// command byte after recycling reports command 0.
+func TestRejectedCommandRepliesDoNotEchoPacket(t *testing.T) {
+	padding := []byte("padding-that-must-not-be-echoed")
+	tests := []struct {
+		name    string
+		packet  []byte
+		message func(sConn *Conn) string
+	}{{
+		name:    "COM_SET_OPTION with an unknown operation",
+		packet:  append([]byte{ComSetOption, 2, 0}, padding...),
+		message: func(*Conn) string { return "error handling packet: unknown COM_SET_OPTION operation 2" },
+	}, {
+		name:    "malformed COM_SET_OPTION",
+		packet:  []byte{ComSetOption, 2},
+		message: func(*Conn) string { return "error handling packet: malformed COM_SET_OPTION" },
+	}, {
+		name:    "COM_STMT_RESET with an unknown statement id",
+		packet:  append([]byte{ComStmtReset, 9, 0, 0, 0}, padding...),
+		message: func(*Conn) string { return "commands were executed in an improper order: unknown statement id 9" },
+	}, {
+		name:    "malformed COM_STMT_RESET",
+		packet:  []byte{ComStmtReset, 9},
+		message: func(*Conn) string { return "error handling packet: malformed COM_STMT_RESET" },
+	}, {
+		name:   "malformed COM_STMT_SEND_LONG_DATA",
+		packet: []byte{ComStmtSendLongData, 9},
+		message: func(sConn *Conn) string {
+			return fmt.Sprintf("unknown error: error parsing statement send long data from client %v", sConn.ConnectionID)
+		},
+	}, {
+		name:    "COM_FIELD_LIST",
+		packet:  append([]byte{ComFieldList}, padding...),
+		message: func(*Conn) string { return "command handling not implemented yet: 4" },
+	}, {
+		name:    "unknown command",
+		packet:  append([]byte{0x20}, padding...),
+		message: func(*Conn) string { return "command handling not implemented yet: 32" },
+	}}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			listener, sConn, cConn := createSocketPair(t)
+			t.Cleanup(func() {
+				listener.Close()
+				sConn.Close()
+				cConn.Close()
+			})
+			require.NoError(t, cConn.conn.SetReadDeadline(time.Now().Add(30*time.Second)))
+
+			writeCommand := func(packet []byte) {
+				cConn.sequence = 0
+				require.NoError(t, cConn.writePacket(append(make([]byte, PacketHeaderSize), packet...)))
+			}
+
+			writeCommand(tt.packet)
+			require.NotPanics(t, func() {
+				assert.True(t, sConn.handleNextCommand(&testRun{}))
+			})
+
+			data, err := cConn.ReadPacket()
+			require.NoError(t, err)
+			require.NotEmpty(t, data)
+			require.EqualValues(t, ErrPacket, data[0])
+			var sqlErr *sqlerror.SQLError
+			require.ErrorAs(t, ParseErrorPacket(data), &sqlErr)
+			assert.Equal(t, tt.message(sConn), sqlErr.Message)
+
+			// The next command's reply must come straight after the error,
+			// with no second reply to the rejected command in between.
+			writeCommand([]byte{ComSetOption, 0, 0})
+			require.True(t, sConn.handleNextCommand(&testRun{}))
+			data, err = cConn.ReadPacket()
+			require.NoError(t, err)
+			require.NotEmpty(t, data)
+			assert.True(t, sConn.isEOFPacket(data), "expected the COM_SET_OPTION reply, got %v", data)
+		})
+	}
+}
+
+// replicationCommandRecorder records the arguments the server passes to the
+// replication command handlers. It records the GTID set itself rather than its
+// String, so that a nil set from a parse of a recycled packet fails the
+// comparison instead of panicking and aborting the test binary.
+type replicationCommandRecorder struct {
+	testRun
+	args []any
+}
+
+func (r *replicationCommandRecorder) ComRegisterReplica(c *Conn, replicaHost string, replicaPort uint16, replicaUser string, replicaPassword string) error {
+	r.args = []any{replicaHost, replicaPort, replicaUser, replicaPassword}
+	return nil
+}
+
+func (r *replicationCommandRecorder) ComBinlogDump(c *Conn, logFile string, binlogPos uint32) error {
+	r.args = []any{logFile, binlogPos}
+	return nil
+}
+
+func (r *replicationCommandRecorder) ComBinlogDumpGTID(c *Conn, logFile string, logPos uint64, gtidSet replication.GTIDSet, flags uint16) error {
+	r.args = []any{logFile, logPos, gtidSet, flags}
+	return nil
+}
+
+// TestReplicationCommandsParseBeforeRecycle verifies that the server parses
+// COM_REGISTER_SLAVE, COM_BINLOG_DUMP and COM_BINLOG_DUMP_GTID before it
+// recycles the packet. recycleReadPacket clears the packet, so a handler that
+// parses after recycling sees zeroes.
+func TestReplicationCommandsParseBeforeRecycle(t *testing.T) {
+	gtidSet, err := replication.ParseMysql56GTIDSet("16b1039f-22b6-11ed-b765-0a43f95f28a3:1-243")
+	require.NoError(t, err)
+
+	tests := []struct {
+		name  string
+		write func(cConn *Conn) error
+		want  []any
+	}{{
+		name: "COM_REGISTER_SLAVE",
+		write: func(cConn *Conn) error {
+			packet := []byte{ComRegisterReplica, 1, 0, 0, 0}
+			packet = append(packet, 4)
+			packet = append(packet, "host"...)
+			packet = append(packet, 4)
+			packet = append(packet, "user"...)
+			packet = append(packet, 8)
+			packet = append(packet, "password"...)
+			packet = append(packet, 0xea, 0x0c) // port 3306
+			packet = append(packet, 0, 0, 0, 0, 0, 0, 0, 0)
+			return cConn.writePacket(append(make([]byte, PacketHeaderSize), packet...))
+		},
+		want: []any{"host", uint16(3306), "user", "password"},
+	}, {
+		name: "COM_BINLOG_DUMP",
+		write: func(cConn *Conn) error {
+			return cConn.WriteComBinlogDump(1, "binlog.000042", 0x05060708, 0)
+		},
+		want: []any{"binlog.000042", uint32(0x05060708)},
+	}, {
+		name: "COM_BINLOG_DUMP_GTID",
+		write: func(cConn *Conn) error {
+			return cConn.WriteComBinlogDumpGTID(1, "binlog.000042", 0x05060708090a0b0c, BinlogDumpNonBlock, gtidSet.SIDBlock())
+		},
+		want: []any{"binlog.000042", uint64(0x05060708090a0b0c), gtidSet, uint16(BinlogDumpNonBlock)},
+	}}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			listener, sConn, cConn := createSocketPair(t)
+			t.Cleanup(func() {
+				listener.Close()
+				sConn.Close()
+				cConn.Close()
+			})
+			require.NoError(t, cConn.conn.SetReadDeadline(time.Now().Add(30*time.Second)))
+
+			cConn.sequence = 0
+			require.NoError(t, tt.write(cConn))
+			handler := &replicationCommandRecorder{}
+			assert.True(t, sConn.handleNextCommand(handler))
+			assert.Equal(t, tt.want, handler.args)
+		})
+	}
+}
+
 func TestComPrepareBytesNotAttributedToExecute(t *testing.T) {
 	listener, sConn, cConn := createSocketPair(t)
 	defer listener.Close()
@@ -1955,6 +2149,40 @@ func TestParseComBinlogDump_Truncated(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			_, _, err := sConn.parseComBinlogDump(tt.data)
 			assert.Error(t, err, "expected error for truncated packet")
+		})
+	}
+}
+
+func TestParseComRegisterReplica_Truncated(t *testing.T) {
+	sConn := newConn(testConn{}, DefaultFlushDelay, 0)
+
+	// A short packet whose backing array is larger than the packet, like a
+	// buffer from bufPool. The bytes past the packet must not be read.
+	backing := []byte{ComRegisterReplica, 1, 0, 0, 0, 4, 'x', 'x', 'x', 'x'}
+	tests := []struct {
+		name string
+		data []byte
+	}{
+		{"hostname length exceeds packet", backing[:6]},
+		{"hostname length exceeds capacity", []byte{ComRegisterReplica, 1, 0, 0, 0, 200}},
+		{"username length exceeds packet", []byte{ComRegisterReplica, 1, 0, 0, 0, 0, 9}},
+		{"password length exceeds packet", []byte{ComRegisterReplica, 1, 0, 0, 0, 0, 0, 9}},
+		// Without its own check, a failed hostname or username read returns
+		// position 0, and the parse restarts at the start of the packet. These
+		// packets are long enough for that restarted parse to succeed, so only
+		// the check on that field rejects them.
+		{"hostname length exceeds a longer packet", append([]byte{ComRegisterReplica, 1, 0, 0, 0, 0xff}, make([]byte, 19)...)},
+		{"username length exceeds a longer packet", append([]byte{ComRegisterReplica, 1, 0, 0, 0, 0, 0xff}, make([]byte, 17)...)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var host string
+			var err error
+			require.NotPanics(t, func() {
+				host, _, _, _, err = sConn.parseComRegisterReplica(tt.data)
+			})
+			require.ErrorIs(t, err, comRegisterReplicaPacketErr)
+			assert.Empty(t, host)
 		})
 	}
 }

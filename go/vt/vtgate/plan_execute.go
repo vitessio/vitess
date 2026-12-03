@@ -194,7 +194,7 @@ func (e *Executor) newExecute(
 		// Retry if needed.
 		rootCause := vterrors.RootCause(err)
 		if rootCause != nil && strings.Contains(rootCause.Error(), "enforce denied tables") {
-			log.V(2).Info("Retry: will retry query due to error",
+			log.Debug("Retry: will retry query due to error",
 				slog.Int("attempt", try),
 				slog.String("query", sql),
 				slog.Any("error", err),
