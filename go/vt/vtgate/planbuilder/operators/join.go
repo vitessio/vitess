@@ -109,6 +109,15 @@ func createLeftOuterJoin(ctx *plancontext.PlanningContext, join *sqlparser.JoinT
 	}
 	predicate := join.Condition.On
 	sqlparser.RemoveKeyspaceInCol(predicate)
+	if cte := ctx.ActiveCTE(); cte != nil {
+		exprs := sqlparser.SplitAndExpression(nil, predicate)
+		for i, pred := range exprs {
+			if ctx.SemTable.DirectDeps(pred).IsOverlapping(cte.Id) {
+				exprs[i] = addCTEPredicate(ctx, pred, cte)
+			}
+		}
+		predicate = ctx.SemTable.AndExpressions(exprs...)
+	}
 	joinOp.Predicate = predicate
 	op = joinOp
 

@@ -119,11 +119,19 @@ func (u *Union) predicatePerSource(ctx *plancontext.PlanningContext, expr sqlpar
 	for i := range u.Sources {
 		predicate := expr
 
-		if jp, ok := predicate.(*predicates.JoinPredicate); ok {
-			// Create a new JoinPredicate for each source to keep tracking working
-			// We can't use `*JoinPredicate.Clone` here as that would update the tracker and overwrite
-			// the expression for the original predicate
-			predicate = ctx.PredTracker.NewJoinPredicate(jp.Current())
+		inner := predicate
+		for {
+			jp, ok := inner.(*predicates.JoinPredicate)
+			if !ok {
+				break
+			}
+			inner = jp.Current()
+		}
+		if inner != predicate {
+			// Create a new JoinPredicate for each source to keep tracking working.
+			// We can't use `*JoinPredicate.Clone` or keep nested JoinPredicates here,
+			// as CopyOnRewrite would update shared tracker entries in place across sources.
+			predicate = ctx.PredTracker.NewJoinPredicate(inner)
 		}
 
 		predicate = sqlparser.CopyOnRewrite(predicate, nil, func(cursor *sqlparser.CopyOnWriteCursor) {
