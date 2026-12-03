@@ -5239,3 +5239,48 @@ func TestTabletTypePoolReservedConnectionSwitchToSingleType(t *testing.T) {
 		})
 	}
 }
+
+// A tablet can hold a reserved connection made through a pool and one made for
+// a single tablet type. When the pool's connection fails, vtgate replaces that
+// one, and keeps the single type's connection.
+func TestTabletTypePoolReservedConnectionResetKeepsSingleType(t *testing.T) {
+	ks := "TestTabletTypePoolReset"
+	ctx, executor, hc, _, replica, rdonly := setupTabletTypePool(t, ks)
+
+	// Only the replica can serve the pool.
+	rdonlyHealth, err := hc.GetTabletHealthByAlias(rdonly.Tablet().Alias)
+	require.NoError(t, err)
+	rdonlyHealth.Serving = false
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{Autocommit: true, InReservedConn: true})
+	exec := func(sql string) {
+		t.Helper()
+		_, err := executor.Execute(ctx, nil, "TestExecute", session, sql, nil, false)
+		require.NoError(t, err, sql)
+	}
+	exec("use `" + ks + ":-20@replica,rdonly`")
+	exec("select id from t")
+	exec("use `" + ks + ":-20@replica`")
+	exec("select id from t")
+	require.Len(t, session.ShardSessions, 2)
+	require.EqualValues(t, 2, replica.ReserveCount.Load())
+	single := session.ShardSessions[1]
+	require.Empty(t, single.Target.TabletTypes)
+	singleReservedID := single.ReservedId
+
+	// The pool's connection fails, and vtgate reserves a new one.
+	exec("use `" + ks + ":-20@replica,rdonly`")
+	replica.MustFailCodes[vtrpcpb.Code_UNAVAILABLE] = 1
+	exec("select id from t")
+	require.EqualValues(t, 3, replica.ReserveCount.Load())
+
+	require.Len(t, session.ShardSessions, 2)
+	var kept *vtgatepb.Session_ShardSession
+	for _, shardSession := range session.ShardSessions {
+		if len(shardSession.Target.TabletTypes) == 0 {
+			kept = shardSession
+		}
+	}
+	require.NotNil(t, kept)
+	assert.Equal(t, singleReservedID, kept.ReservedId)
+}
