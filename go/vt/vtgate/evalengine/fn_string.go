@@ -655,6 +655,51 @@ func enumSetLabelCollation(col, fallback collations.TypedCollation) collations.T
 	return col
 }
 
+func enumSetLabelType(arg IR, env *ExpressionEnv) (ctype, bool, error) {
+	switch expr := arg.(type) {
+	case *Column:
+		typ, err := expr.typeof(env)
+		if err != nil {
+			return ctype{}, false, err
+		}
+		if typ.Type == sqltypes.Enum || typ.Type == sqltypes.Set {
+			return typ, true, nil
+		}
+	case *builtinCoalesce:
+		var typ ctype
+		hasLabel := false
+		onlyLabels := true
+		for _, inner := range expr.Arguments {
+			if _, ok := inner.(*Literal); ok {
+				litTyp, err := inner.(*Literal).typeof(env)
+				if err != nil {
+					return ctype{}, false, err
+				}
+				if litTyp.Type == sqltypes.Null {
+					continue
+				}
+				onlyLabels = false
+			}
+			innerTyp, innerLabel, err := enumSetLabelType(inner, env)
+			if err != nil {
+				return ctype{}, false, err
+			}
+			if innerLabel {
+				if !hasLabel {
+					typ = innerTyp
+					hasLabel = true
+				}
+				continue
+			}
+			onlyLabels = false
+		}
+		if hasLabel && onlyLabels {
+			return typ, true, nil
+		}
+	}
+	return ctype{}, false, nil
+}
+
 // changeCaseBytes changes the case of src using the case mapping of its
 // collation. With utf8Fallback, a collation without a case mapping of its own
 // uses the mapping of utf8mb4_bin, which is MySQL's default unicase table. That
@@ -695,25 +740,12 @@ func (call *builtinChangeCase) eval(env *ExpressionEnv) (eval, error) {
 		b = newEvalText(e.ToRawBytes(), collationJSON)
 
 	case *evalEnum, *evalSet:
-		// The label bytes are in the character set of the column, which the value does not
-		// carry: take the collation from the column, when it has one.
-		// A column the planner has no type for takes it from the fields of the row, as
-		// Column.typeof does, and has none to take otherwise.
-		column, ok := call.Arguments[0].(*Column)
-		if !ok {
-			// An expression that returns the value as it is, such as COALESCE: the labels
-			// reach VTGate in the connection character set, which is also the collation
-			// the planner types the column with, so the expression has it too.
-			b = newEvalText(e.ToRawBytes(), typedCoercionCollation(sqltypes.VarChar, call.collate))
-			converted = hasUnicaseFallback(b.col.Collation)
-			break
-		}
 		col := typedCoercionCollation(sqltypes.VarChar, call.collate)
-		if column.typed() || column.Offset < len(env.Fields) {
-			typ, err := column.typeof(env)
-			if err != nil {
-				return nil, err
-			}
+		typ, isLabel, err := enumSetLabelType(call.Arguments[0], env)
+		if err != nil {
+			return nil, err
+		}
+		if isLabel {
 			col = enumSetLabelCollation(typ.Col, col)
 		}
 		b = newEvalText(e.ToRawBytes(), col)
@@ -752,7 +784,7 @@ func (call *builtinChangeCase) compile(c *compiler) (ctype, error) {
 	// is no longer a hex or bit literal.
 	res := ctype{Size: str.Size, Col: str.Col, Flag: nullableFlags(str.Flag) | str.Flag&flagExplicitCollation}
 	switch {
-	case str.Type == sqltypes.Enum || str.Type == sqltypes.Set:
+	case str.Type == sqltypes.Enum || str.Type == sqltypes.Set || str.Values != nil:
 		// The labels of an ENUM or SET are in the character set of the column, when
 		// it has a collation: keep it, and change their case with it. Otherwise they
 		// are in the connection collation.

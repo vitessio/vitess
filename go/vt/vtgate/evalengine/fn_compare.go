@@ -67,6 +67,11 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 	)
 
 	f := flagNullable
+	var (
+		labelCol    collations.TypedCollation
+		onlyEnumSet = true
+		hasEnumSet  bool
+	)
 	for _, arg := range b.Arguments {
 		tt, err := arg.compile(c)
 		if err != nil {
@@ -74,6 +79,16 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 		}
 		if !tt.nullable() {
 			f = 0
+		}
+		switch tt.Type {
+		case sqltypes.Enum, sqltypes.Set:
+			hasEnumSet = true
+			if labelCol.Collation == collations.Unknown {
+				labelCol = tt.Col
+			}
+		case sqltypes.Null:
+		default:
+			onlyEnumSet = false
 		}
 		ta.add(tt.Type, tt.Flag, tt.Size, tt.Scale)
 		if err := ca.add(tt.Col, c.env.CollationEnv()); err != nil {
@@ -94,7 +109,13 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 		return 1
 	}, "COALESCE (SP-%d) ... (SP-1)", args)
 
-	return ctype{Type: ta.result(), Flag: f, Col: ca.result()}, nil
+	result := ctype{Type: ta.result(), Flag: f, Col: ca.result()}
+	if onlyEnumSet && hasEnumSet {
+		result.Col = labelCol
+		values := EnumSetValues(nil)
+		result.Values = &values
+	}
+	return result, nil
 }
 
 func (call *builtinMultiComparison) getMultiComparisonFunc(args []eval) multiComparisonFunc {
