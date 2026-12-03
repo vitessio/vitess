@@ -34,7 +34,8 @@ The run pushes and publishes nothing and uses no secrets. Its summary shows:
 - the release commit and the back-to-dev commit, with their hashes and diffs;
 - the packages and their checksums.
 
-The release commits, the release notes and the packages are attached to the run as artifacts.
+The release commits and the release notes are attached to the run as artifacts. The packages are not:
+the published ones are built again from the tag.
 
 Pass `-f sha=<commit>` to require that the branch tip is still the commit you looked at.
 

@@ -314,14 +314,10 @@ jobs:
         run: |
           "${GITHUB_WORKSPACE}/tools/release/build-packages.sh"
 
-      - name: Upload the packages
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-packages
-          path: ${{ runner.temp }}/packages
-          if-no-files-found: error
-          overwrite: true
-          compression-level: 0
+      # The packages are not uploaded: publish.yml builds the published ones
+      # from the tag, so this job only shows that the release commit builds
+      # and that the binaries report the right version. The job summary
+      # lists the packages and their checksums.
 
   build-image:
     name: Build the vitess/lite image
@@ -560,6 +556,6 @@ jobs:
             elif [ "${RESULT_PUSH}" = "success" ]; then
               echo "The tags of ${TAG} and the back-to-dev commit are pushed. Nothing has been published yet."
             else
-              echo "Nothing has been pushed or published. The plan, the release commits, the release notes and the packages are attached to this run as artifacts; each job's own summary shows the details."
+              echo "Nothing has been pushed or published. The plan, the release commits and the release notes are attached to this run as artifacts; each job's own summary shows the details."
             fi
           } >> "${GITHUB_STEP_SUMMARY}"
