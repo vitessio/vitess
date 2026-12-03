@@ -424,13 +424,8 @@ jobs:
           mvn -B -f java/pom.xml -P release -DskipTests -Dgpg.skip verify
           ls -l java/*/target/*"${VERSION}"*.jar
 
-      - name: Upload the Java artifacts
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: java-artifacts
-          path: release/java/*/target/*.jar
-          if-no-files-found: error
-          overwrite: true
+      # The jars are not uploaded: publish.yml deploys the ones it builds from
+      # the tag.
 
   # The only job of a release run that writes anything outside the run. The
   # release environment holds the release App's key, admits only main and
