@@ -30,7 +30,7 @@ import (
 func TestCapture(t *testing.T) {
 	logs := Capture(t, slog.LevelInfo)
 	log.Info("first", slog.String("key", "value"))
-	log.V(2).Info("below the level")
+	log.Debug("below the level")
 	log.Warn("second")
 
 	records := logs.Records(t)

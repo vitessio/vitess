@@ -40,24 +40,23 @@ func TestLazyString(t *testing.T) {
 
 	assert.Equal(t, "expensive", value.LogValue().String())
 	assert.Equal(t, "expensive", value.String())
-	// The glog backend formats attributes with fmt.
 	assert.Equal(t, "value=expensive", fmt.Sprint(slog.Any("value", value)))
 
-	t.Run("V(2) off", func(t *testing.T) {
+	t.Run("debug off", func(t *testing.T) {
 		logs := logtest.Capture(t, slog.LevelInfo)
 		calls = 0
-		log.V(2).Info("lazy value", slog.Any("value", value))
+		log.Debug("lazy value", slog.Any("value", value))
 		assert.Zero(t, calls)
 		assert.Empty(t, logs.Records(t))
 	})
 
-	t.Run("V(2) on", func(t *testing.T) {
+	t.Run("debug on", func(t *testing.T) {
 		logs := logtest.Capture(t, slog.LevelDebug)
 		calls = 0
-		log.V(2).Info("lazy value", slog.Any("value", value))
+		log.Debug("lazy value", slog.Any("value", value))
 		assert.Equal(t, 1, calls)
 		record := logs.Record(t, "lazy value")
-		assert.Equal(t, "INFO", record["level"])
+		assert.Equal(t, "DEBUG", record["level"])
 		assert.Equal(t, "expensive", record["value"])
 	})
 
