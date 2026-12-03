@@ -352,6 +352,47 @@ func (c *Collation_unicode_bin) Wildcard(pat []byte, matchOne rune, matchMany ru
 	return newUnicodeWildcardMatcher(c.charset, equals, c.Collate, pat, matchOne, matchMany, escape)
 }
 
+var _ CaseAwareCollation = (*Collation_unicode_bin)(nil)
+
+// ToUpper appends src to dst in upper case. MySQL's _bin collations of the
+// Unicode character sets change case with its default Unicode case table, which
+// covers only the BMP, so characters outside it keep their case.
+func (c *Collation_unicode_bin) ToUpper(dst, src []byte) []byte {
+	return changeCaseUnicode(dst, src, c.charset, true)
+}
+
+// ToLower appends src to dst in lower case, with the case table that ToUpper
+// uses.
+func (c *Collation_unicode_bin) ToLower(dst, src []byte) []byte {
+	return changeCaseUnicode(dst, src, c.charset, false)
+}
+
+// changeCaseUnicode appends src, encoded in cs, to dst with each character's
+// case changed through unicaseInfo_default. Unlike MySQL, which stops changing
+// case at a malformed sequence, it copies the sequence unchanged and goes on.
+func changeCaseUnicode(dst, src []byte, cs charset.Charset, upper bool) []byte {
+	var encoded [4]byte
+	for len(src) > 0 {
+		r, width, ok := cs.DecodeRune(src)
+		if ok {
+			if changed := unicaseInfo_default.changeCase(r, upper); changed != r {
+				// The table maps BMP characters to BMP characters, which every
+				// Unicode character set encodes in at most 4 bytes.
+				if n := cs.EncodeRune(encoded[:], changed); n > 0 {
+					dst = append(dst, encoded[:n]...)
+					src = src[width:]
+					continue
+				}
+			}
+		}
+		// DecodeRune skips at least one byte of a non-empty input.
+		width = max(width, 1)
+		dst = append(dst, src[:width]...)
+		src = src[width:]
+	}
+	return dst
+}
+
 func collationBinary(left, right []byte, rightPrefix bool) int {
 	minLen := min(len(left), len(right))
 	if diff := bytes.Compare(left[:minLen], right[:minLen]); diff != 0 {

@@ -587,12 +587,16 @@ func (call *builtinInsert) compile(c *compiler) (ctype, error) {
 	return ctype{Type: sqltypes.VarChar, Col: col, Flag: flagNullable}, nil
 }
 
-// JSON text takes utf8mb4_bin, which is not a CaseAwareCollation.
+// jsonCase changes the case of JSON text, which takes utf8mb4_bin.
+var jsonCase = colldata.Lookup(collationJSON.Collation).(colldata.CaseAwareCollation)
+
+// changeCaseJSON returns j's text with its case changed, as MySQL changes the
+// case of utf8mb4_bin text.
 func changeCaseJSON(j *evalJSON, upcase bool) []byte {
 	if upcase {
-		return bytes.ToUpper(j.ToRawBytes())
+		return jsonCase.ToUpper(nil, j.ToRawBytes())
 	}
-	return bytes.ToLower(j.ToRawBytes())
+	return jsonCase.ToLower(nil, j.ToRawBytes())
 }
 
 func (call *builtinChangeCase) eval(env *ExpressionEnv) (eval, error) {
