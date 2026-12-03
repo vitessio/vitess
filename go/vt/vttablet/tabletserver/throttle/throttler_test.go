@@ -1949,7 +1949,7 @@ func TestInventoryRefreshOnLeadershipTransition(t *testing.T) {
 		require.Eventually(t, func() bool { return throttler.inventoryRefreshes.Load() == 1 }, time.Second, 10*time.Millisecond,
 			"promotion must force an inventory refresh")
 		require.Eventually(t, func() bool { return probesCount(ctx, throttler) == 3 }, time.Second, 10*time.Millisecond,
-			"the new leader must probe the shard's tablets (see FakeTopoServer.FindAllTabletAliasesInShard)")
+			"the new leader must probe the shard's tablets (see FakeTopoServer.GetTabletsByShard)")
 		// Still dormant: the forced refresh is the only one.
 		assert.Never(t, func() bool { return throttler.inventoryRefreshes.Load() != 1 }, 300*time.Millisecond, 10*time.Millisecond,
 			"a dormant leader must not refresh beyond the forced refresh")
