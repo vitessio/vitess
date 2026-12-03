@@ -106,6 +106,18 @@ func TestLoadPRsAndAuthorsFromFile(t *testing.T) {
 	require.ErrorContains(t, err, "cannot parse")
 }
 
+func TestDistinctAuthorsSkipsApps(t *testing.T) {
+	// The logins have the format of `gh pr list --json author`.
+	authors := distinctAuthors([]pullRequestInformation{
+		{Number: 1, Author: pullRequestAuthor{Login: "bob"}},
+		{Number: 2, Author: pullRequestAuthor{Login: "app/vitess-bot"}},
+		{Number: 3, Author: pullRequestAuthor{Login: "alice"}},
+		{Number: 4, Author: pullRequestAuthor{Login: "app/dependabot"}},
+		{Number: 5, Author: pullRequestAuthor{Login: "bob"}},
+	})
+	require.Equal(t, []string{"alice", "bob"}, authors)
+}
+
 func TestGenerateReleaseNotes(t *testing.T) {
 	tcs := []struct {
 		name                 string

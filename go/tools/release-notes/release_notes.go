@@ -216,13 +216,14 @@ func loadPRsAndAuthorsFromFile(file string) (pris []pullRequestInformation, auth
 	return pris, distinctAuthors(pris), nil
 }
 
-// distinctAuthors returns the sorted list of distinct authors of the given pull requests.
+// distinctAuthors returns the sorted list of distinct authors of the given
+// pull requests, without the bots: `gh pr list` prints the login of a GitHub
+// App as app/<slug>.
 func distinctAuthors(pris []pullRequestInformation) (authors []string) {
 	authorMap := map[string]bool{}
 	for _, pri := range pris {
 		login := pri.Author.Login
-		if strings.HasPrefix(login, "@app") {
-			// skip the bots
+		if strings.HasPrefix(login, "app/") {
 			continue
 		}
 		if ok := authorMap[login]; !ok {
