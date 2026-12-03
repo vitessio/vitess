@@ -5020,6 +5020,12 @@ func setupTabletTypePool(t *testing.T, ks string) (context.Context, *Executor, *
 	primary := hc.AddTestTablet(cell, "primary", 1, ks, "-20", topodatapb.TabletType_PRIMARY, true, 1, nil)
 	replica := hc.AddTestTablet(cell, "replica", 2, ks, "-20", topodatapb.TabletType_REPLICA, true, 1, nil)
 	rdonly := hc.AddTestTablet(cell, "rdonly", 3, ks, "-20", topodatapb.TabletType_RDONLY, true, 1, nil)
+	// vttablet seeds its transaction and reserved IDs from the clock, so two
+	// tablets don't hand out the same ID. Keep the sandbox tablets apart too.
+	for i, sbc := range []*sandboxconn.SandboxConn{primary, replica, rdonly} {
+		sbc.TransactionID.Store(int64(i) * 1000)
+		sbc.ReserveID.Store(int64(i) * 1000)
+	}
 	executor := createExecutor(ctx, serv, cell, resolver)
 	t.Cleanup(executor.Close)
 	return ctx, executor, hc, primary, replica, rdonly
@@ -5146,6 +5152,13 @@ func TestTabletTypePoolTabletLeavesPool(t *testing.T) {
 	// The promoted tablet saw one more query, the one it rejected.
 	assert.EqualValues(t, 2, replica.ExecCount.Load())
 	assert.EqualValues(t, 5, rdonly.ExecCount.Load())
+
+	// vtgate reserved one new connection, kept it in the session for every
+	// later query, and releases it when the session closes.
+	assert.EqualValues(t, 1, rdonly.ReserveCount.Load())
+	require.Len(t, session.ShardSessions, 1)
+	require.NoError(t, executor.CloseSession(ctx, session))
+	assert.EqualValues(t, 1, rdonly.ReleaseCount.Load())
 }
 
 // TestTabletTypePoolTabletLeavesPoolStreaming is TestTabletTypePoolTabletLeavesPool
@@ -5187,6 +5200,13 @@ func TestTabletTypePoolTabletLeavesPoolStreaming(t *testing.T) {
 	assert.EqualValues(t, 2, replica.ExecCount.Load())
 	assert.EqualValues(t, 5, rdonly.ExecCount.Load())
 	assert.Zero(t, primary.ExecCount.Load())
+
+	// vtgate reserved one new connection, kept it in the session for every
+	// later query, and releases it when the session closes.
+	assert.EqualValues(t, 1, rdonly.ReserveCount.Load())
+	require.Len(t, session.ShardSessions, 1)
+	require.NoError(t, executor.CloseSession(ctx, session))
+	assert.EqualValues(t, 1, rdonly.ReleaseCount.Load())
 }
 
 // A reserved connection made through a pool can't serve a target that names
