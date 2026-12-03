@@ -337,7 +337,6 @@ func buildDropView(vschema plancontext.VSchema, ddlStatement sqlparser.DDLStatem
 	if !vschema.IsViewsEnabled() {
 		return buildDropTable(vschema, ddlStatement)
 	}
-	var destination key.ShardDestination
 	var ks *vindexes.Keyspace
 	viewMap := make(map[string]any)
 	tables := ddlStatement.GetFromTables()
@@ -349,11 +348,15 @@ func buildDropView(vschema plancontext.VSchema, ddlStatement sqlparser.DDLStatem
 		if ksForView == nil {
 			return nil, nil, vterrors.VT09005()
 		}
-		if destination == nil && ks == nil {
-			destination = dest
-			ks = ksForView
+		// VTGate tracks a view per keyspace, not per shard, so dropping it on only some
+		// shards would remove it from VTGate's schema while other shards still have it.
+		if dest != nil {
+			return nil, nil, vterrors.VT12001(
+				"DROP VIEW with a shard, key range or keyspace ID qualifier")
 		}
-		if !destinationsEqual(destination, dest) || ks.Name != ksForView.Name {
+		if ks == nil {
+			ks = ksForView
+		} else if ks.Name != ksForView.Name {
 			return nil, nil, vterrors.VT12001(DifferentDestinations)
 		}
 		if _, exists := viewMap[tbl.Name.String()]; exists {
@@ -362,20 +365,7 @@ func buildDropView(vschema plancontext.VSchema, ddlStatement sqlparser.DDLStatem
 		viewMap[tbl.Name.String()] = nil
 		tables[i].Qualifier = sqlparser.NewIdentifierCS("")
 	}
-	if destination == nil {
-		destination = key.DestinationAllShards{}
-	}
-	return destination, ks, nil
-}
-
-func destinationsEqual(d1, d2 key.ShardDestination) bool {
-	if d1 == nil && d2 == nil {
-		return true
-	}
-	if d1 == nil || d2 == nil {
-		return false
-	}
-	return d1.String() == d2.String()
+	return key.DestinationAllShards{}, ks, nil
 }
 
 func buildDropTable(vschema plancontext.VSchema, ddlStatement sqlparser.DDLStatement) (key.ShardDestination, *vindexes.Keyspace, error) {

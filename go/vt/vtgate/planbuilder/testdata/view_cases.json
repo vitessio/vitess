@@ -99,76 +99,21 @@
   {
     "comment": "Drop view with shard qualifier",
     "query": "drop view `user:-80`.a",
-    "plan": {
-      "Type": "DirectDDL",
-      "QueryType": "DDL",
-      "Original": "drop view `user:-80`.a",
-      "Instructions": {
-        "OperatorType": "DDL",
-        "Keyspace": {
-          "Name": "user",
-          "Sharded": true
-        },
-        "Query": "drop view a"
-      },
-      "TablesUsed": [
-        "user.a"
-      ]
-    }
+    "plan": "VT12001: unsupported: DROP VIEW with a shard, key range or keyspace ID qualifier"
   },
   {
     "comment": "Drop view with key range qualifier",
     "query": "drop view `user[-80]`.a",
-    "plan": {
-      "Type": "DirectDDL",
-      "QueryType": "DDL",
-      "Original": "drop view `user[-80]`.a",
-      "Instructions": {
-        "OperatorType": "DDL",
-        "Keyspace": {
-          "Name": "user",
-          "Sharded": true
-        },
-        "Query": "drop view a"
-      },
-      "TablesUsed": [
-        "user.a"
-      ]
-    }
+    "plan": "VT12001: unsupported: DROP VIEW with a shard, key range or keyspace ID qualifier"
   },
   {
     "comment": "Drop view with keyspace id qualifier",
     "query": "drop view `user[80]`.a",
-    "plan": {
-      "Type": "DirectDDL",
-      "QueryType": "DDL",
-      "Original": "drop view `user[80]`.a",
-      "Instructions": {
-        "OperatorType": "DDL",
-        "Keyspace": {
-          "Name": "user",
-          "Sharded": true
-        },
-        "Query": "drop view a"
-      },
-      "TablesUsed": [
-        "user.a"
-      ]
-    }
+    "plan": "VT12001: unsupported: DROP VIEW with a shard, key range or keyspace ID qualifier"
   },
   {
-    "comment": "Drop view with mixed destinations",
-    "query": "drop view `user:-80`.a, `user:80-`.b",
-    "plan": "VT12001: unsupported: Tables or Views specified in the query do not belong to the same destination"
-  },
-  {
-    "comment": "Drop view mixing unqualified destination with shard destination",
+    "comment": "Drop views where only a later view has a shard qualifier",
     "query": "drop view user.a, `user:-80`.b",
-    "plan": "VT12001: unsupported: Tables or Views specified in the query do not belong to the same destination"
-  },
-  {
-    "comment": "Drop view mixing shard destination with unqualified destination",
-    "query": "drop view `user:-80`.a, user.b",
-    "plan": "VT12001: unsupported: Tables or Views specified in the query do not belong to the same destination"
+    "plan": "VT12001: unsupported: DROP VIEW with a shard, key range or keyspace ID qualifier"
   }
 ]
