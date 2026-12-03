@@ -24,7 +24,6 @@ import (
 	"vitess.io/vitess/go/slice"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vterrors"
-	"vitess.io/vitess/go/vt/vtgate/planbuilder/operators/predicates"
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/plancontext"
 )
 
@@ -119,15 +118,7 @@ func (u *Union) predicatePerSource(ctx *plancontext.PlanningContext, expr sqlpar
 	for i := range u.Sources {
 		predicate := expr
 
-		inner := predicate
-		for {
-			jp, ok := inner.(*predicates.JoinPredicate)
-			if !ok {
-				break
-			}
-			inner = jp.Current()
-		}
-		if inner != predicate {
+		if inner := unwrapJoinPredicate(predicate); inner != predicate {
 			// Create a new JoinPredicate for each source to keep tracking working.
 			// We can't use `*JoinPredicate.Clone` or keep nested JoinPredicates here,
 			// as CopyOnRewrite would update shared tracker entries in place across sources.

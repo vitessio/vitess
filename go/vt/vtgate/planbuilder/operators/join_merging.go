@@ -22,6 +22,7 @@ import (
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vtgate/engine"
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/plancontext"
+	"vitess.io/vitess/go/vt/vtgate/semantics"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
 )
 
@@ -39,6 +40,10 @@ func (jm *joinMerger) mergeJoinInputs(ctx *plancontext.PlanningContext, lhs, rhs
 	// We clone the right hand side and try and push all the join predicates that are solved entirely by that side.
 	// If a dual is on the left side, and it is a left join (all right joins are changed to left joins), then we can only merge if the right side is a single sharded routing.
 	case a == dual:
+		if !jm.joinType.IsInner() && routeHasOnlyUnmergedCTE(ctx, lhsRoute.Source) {
+			debugNoRewrite("apply join merge blocked: outer join with unmerged CTE on LHS")
+			return nil
+		}
 		newRouting := rhsRoute.Routing.Clone()
 
 		rhsID := TableID(rhsRoute)
@@ -56,6 +61,10 @@ func (jm *joinMerger) mergeJoinInputs(ctx *plancontext.PlanningContext, lhs, rhs
 
 	// If a dual is on the right side.
 	case b == dual:
+		if !jm.joinType.IsInner() && routeHasOnlyUnmergedCTE(ctx, rhsRoute.Source) {
+			debugNoRewrite("apply join merge blocked: outer join with unmerged CTE on RHS")
+			return nil
+		}
 		return jm.merge(ctx, lhsRoute, rhsRoute, routingA)
 
 	// As both are reference route. We need to merge the alternates as well.
@@ -274,4 +283,56 @@ func (jm *joinMerger) merge(ctx *plancontext.PlanningContext, op1, op2 *Route, r
 		Routing:       r,
 		Conditions:    conditions,
 	}
+}
+
+// routeHasOnlyUnmergedCTE reports whether op contains at least one unmerged CTE
+// recursion reference and no SQL-emitting table or derived source. When true,
+// buildApplyJoin omits the side from FROM, so merging an outer join would drop
+// the join type and ON predicate.
+func routeHasOnlyUnmergedCTE(ctx *plancontext.PlanningContext, op Operator) bool {
+	if op == nil {
+		return false
+	}
+	var hasCTE, hasSource bool
+	var walk func(Operator)
+	walk = func(cur Operator) {
+		if cur == nil {
+			return
+		}
+		switch n := cur.(type) {
+		case *Table:
+			if n.QTable == nil || ctx.SemTable == nil {
+				hasSource = true
+				return
+			}
+			tbl, err := ctx.SemTable.TableInfoFor(n.QTable.ID)
+			if err == nil {
+				if cteTbl, ok := tbl.(*semantics.CTETable); ok && !cteTbl.Merged {
+					hasCTE = true
+					return
+				}
+			}
+			hasSource = true
+		case *Horizon:
+			if n.TableId != nil || n.Alias != "" {
+				hasSource = true
+				return
+			}
+		case *Projection:
+			if n.DT != nil {
+				hasSource = true
+				return
+			}
+		case *Aggregator:
+			if n.DT != nil {
+				hasSource = true
+				return
+			}
+		}
+		for _, in := range cur.Inputs() {
+			walk(in)
+		}
+	}
+	walk(op)
+	return hasCTE && !hasSource
 }

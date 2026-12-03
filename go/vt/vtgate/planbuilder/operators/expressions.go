@@ -18,9 +18,20 @@ package operators
 
 import (
 	"vitess.io/vitess/go/vt/sqlparser"
+	"vitess.io/vitess/go/vt/vtgate/planbuilder/operators/predicates"
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/plancontext"
 	"vitess.io/vitess/go/vt/vtgate/semantics"
 )
+
+func unwrapJoinPredicate(expr sqlparser.Expr) sqlparser.Expr {
+	for {
+		jp, ok := expr.(*predicates.JoinPredicate)
+		if !ok {
+			return expr
+		}
+		expr = jp.Current()
+	}
+}
 
 // breakExpressionInLHSandRHS takes an expression and
 // extracts the parts that are coming from one of the sides into `ColName`s that are needed

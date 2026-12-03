@@ -21,8 +21,6 @@ import (
 	"slices"
 	"sort"
 
-	"vitess.io/vitess/go/vt/vtgate/planbuilder/operators/predicates"
-
 	"vitess.io/vitess/go/slice"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -127,11 +125,8 @@ func (qb *queryBuilder) addTableExpr(
 }
 
 func (qb *queryBuilder) addPredicate(expr sqlparser.Expr) {
-	if jp, ok := expr.(*predicates.JoinPredicate); ok {
-		// we have to strip out the join predicate containers,
-		// otherwise precedence calculations get messed up
-		expr = jp.Current()
-	}
+	// strip out any join predicate containers, otherwise precedence calculations get messed up
+	expr = unwrapJoinPredicate(expr)
 	if expr == nil {
 		return
 	}
