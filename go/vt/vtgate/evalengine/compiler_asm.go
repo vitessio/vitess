@@ -2012,7 +2012,7 @@ func (asm *assembler) Fn_CONV_hu(offset int, baseOffset int) {
 		}
 
 		arg := env.vm.stack[env.vm.sp-offset].(*evalBytes)
-		if arg.isHexLiteral() && len(arg.bytes) == 0 {
+		if len(arg.bytes) == 0 {
 			env.vm.stack[env.vm.sp-offset] = nil
 			return 1
 		}

@@ -257,7 +257,7 @@ func TestCompilerSingle(t *testing.T) {
 			result:     `VARCHAR("n")`,
 		},
 		{
-			// A zero bit literal decodes to no bytes, but it is 0, not empty.
+			// A zero bit literal is 0, not an empty string.
 			expression: "conv(0b0, 10, 2)",
 			result:     `VARCHAR("0")`,
 		},
@@ -272,6 +272,51 @@ func TestCompilerSingle(t *testing.T) {
 		{
 			expression: "conv(b'00000000', 10, 2)",
 			result:     `VARCHAR("0")`,
+		},
+		{
+			// The zero must survive a function that passes the literal through.
+			expression: "conv(if(1, 0b0, 0b0), 10, 2)",
+			result:     `VARCHAR("0")`,
+		},
+		{
+			expression: "conv(coalesce(0b0), 10, 2)",
+			result:     `VARCHAR("0")`,
+		},
+		{
+			expression: "conv(case when 1 then 0b0 end, 10, 2)",
+			result:     `VARCHAR("0")`,
+		},
+		{
+			expression: "conv(if(1, b'0', 1), 10, 2)",
+			result:     `VARCHAR("0")`,
+		},
+		{
+			expression: "bin(coalesce(b'0'))",
+			result:     `VARCHAR("0")`,
+		},
+		{
+			expression: "oct(if(1, 0b0, 0b0))",
+			result:     `VARCHAR("0")`,
+		},
+		{
+			expression: "conv(concat(0b0), 10, 2)",
+			result:     `VARCHAR("0")`,
+		},
+		{
+			expression: "length(b'0')",
+			result:     "INT64(1)",
+		},
+		{
+			expression: "hex(b'0')",
+			result:     `VARCHAR("00")`,
+		},
+		{
+			expression: "hex(b'000000001')",
+			result:     `VARCHAR("0001")`,
+		},
+		{
+			expression: "length(0b000000000)",
+			result:     "INT64(2)",
 		},
 		{
 			// A NULL string operand must collapse both LOCATE operands before outer
