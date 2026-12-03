@@ -368,3 +368,42 @@ func TestTopologyChanged(t *testing.T) {
 		assert.Equalf(t, "b", th.Tablet.Alias.Cell, "shuffle promoted wrong tablet from cell %s", allTablets[0].Tablet.Alias.Cell)
 	}
 }
+
+// A pool of tablet types keeps its own allocation, so picking for the pool
+// and for its first tablet type in turn reuses both cached allocations.
+func TestTabletTypePoolAllocation(t *testing.T) {
+	replicas := []*discovery.TabletHealth{createTestTablet("a"), createTestTablet("b")}
+	rdonly := createTestTablet("b")
+	rdonly.Target = &querypb.Target{Keyspace: "k", Shard: "s", TabletType: topodatapb.TabletType_RDONLY}
+	pool := append([]*discovery.TabletHealth{rdonly}, replicas...)
+
+	replicaTarget := &querypb.Target{Keyspace: "k", Shard: "s", TabletType: topodatapb.TabletType_REPLICA}
+	poolTarget := &querypb.Target{
+		Keyspace:    "k",
+		Shard:       "s",
+		TabletType:  topodatapb.TabletType_REPLICA,
+		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY},
+	}
+
+	b := newFlowBalancer("b", []string{"a", "b"}).(*flowBalancer)
+	b.Pick(replicaTarget, replicas)
+	b.Pick(poolTarget, pool)
+
+	replicaKey := discovery.KeyFromTarget(replicaTarget)
+	poolKey := discovery.KeyspaceShardTabletType("k.s.replica,rdonly")
+	assert.Equal(t, poolKey, allocationKey(poolTarget))
+	assert.Equal(t, replicaKey, allocationKey(replicaTarget))
+
+	replicaAllocation := b.allocations[replicaKey]
+	poolAllocation := b.allocations[poolKey]
+	assert.NotNil(t, replicaAllocation)
+	assert.NotNil(t, poolAllocation)
+	assert.Equal(t, 3, len(poolAllocation.Allocation)+len(poolAllocation.Unallocated))
+
+	for range 10 {
+		b.Pick(replicaTarget, replicas)
+		b.Pick(poolTarget, pool)
+		assert.Same(t, replicaAllocation, b.allocations[replicaKey])
+		assert.Same(t, poolAllocation, b.allocations[poolKey])
+	}
+}

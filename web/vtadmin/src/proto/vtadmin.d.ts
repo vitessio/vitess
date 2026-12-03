@@ -50720,6 +50720,9 @@ export namespace query {
         /** Target cell. */
         cell: string;
 
+        /** Target tablet_types. */
+        tablet_types: topodata.TabletType[];
+
         /**
          * Creates a new Target instance using the specified properties.
          * @param [properties] Properties to set
@@ -50815,6 +50818,9 @@ export namespace query {
 
             /** Target cell */
             cell?: (string|null);
+
+            /** Target tablet_types */
+            tablet_types?: (topodata.TabletType[]|null);
 
             /** Unknown fields preserved while decoding when enabled */
             $unknowns?: Uint8Array[];

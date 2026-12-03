@@ -983,7 +983,13 @@ type Target struct {
 	TabletType topodata.TabletType    `protobuf:"varint,3,opt,name=tablet_type,json=tabletType,proto3,enum=topodata.TabletType" json:"tablet_type,omitempty"`
 	// cell is used for routing queries between vtgate and vttablets. It
 	// is not used when Target is part of the Session sent by the client.
-	Cell          string `protobuf:"bytes,4,opt,name=cell,proto3" json:"cell,omitempty"`
+	Cell string `protobuf:"bytes,4,opt,name=cell,proto3" json:"cell,omitempty"`
+	// tablet_types, when set, lets vtgate serve this target from the
+	// healthy tablets of any of these types, as one pool. tablet_type holds
+	// the first of them, which vtgate uses for routing rules and shard
+	// partitions. vtgate never sends tablet_types to vttablet: it sets
+	// tablet_type to the chosen tablet's type and clears this field first.
+	TabletTypes   []topodata.TabletType `protobuf:"varint,5,rep,packed,name=tablet_types,json=tabletTypes,proto3,enum=topodata.TabletType" json:"tablet_types,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1044,6 +1050,13 @@ func (x *Target) GetCell() string {
 		return x.Cell
 	}
 	return ""
+}
+
+func (x *Target) GetTabletTypes() []topodata.TabletType {
+	if x != nil {
+		return x.TabletTypes
+	}
+	return nil
 }
 
 // VTGateCallerID is sent by VTGate to VTTablet to describe the
@@ -5859,13 +5872,14 @@ var File_query_proto protoreflect.FileDescriptor
 
 const file_query_proto_rawDesc = "" +
 	"\n" +
-	"\vquery.proto\x12\x05query\x1a\x0etopodata.proto\x1a\vvtrpc.proto\"\x85\x01\n" +
+	"\vquery.proto\x12\x05query\x1a\x0etopodata.proto\x1a\vvtrpc.proto\"\xbe\x01\n" +
 	"\x06Target\x12\x1a\n" +
 	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x14\n" +
 	"\x05shard\x18\x02 \x01(\tR\x05shard\x125\n" +
 	"\vtablet_type\x18\x03 \x01(\x0e2\x14.topodata.TabletTypeR\n" +
 	"tabletType\x12\x12\n" +
-	"\x04cell\x18\x04 \x01(\tR\x04cell\"D\n" +
+	"\x04cell\x18\x04 \x01(\tR\x04cell\x127\n" +
+	"\ftablet_types\x18\x05 \x03(\x0e2\x14.topodata.TabletTypeR\vtabletTypes\"D\n" +
 	"\x0eVTGateCallerID\x12\x1a\n" +
 	"\busername\x18\x01 \x01(\tR\busername\x12\x16\n" +
 	"\x06groups\x18\x02 \x03(\tR\x06groups\"\\\n" +
@@ -6476,156 +6490,157 @@ var file_query_proto_goTypes = []any{
 }
 var file_query_proto_depIdxs = []int32{
 	83,  // 0: query.Target.tablet_type:type_name -> topodata.TabletType
-	2,   // 1: query.Value.type:type_name -> query.Type
-	2,   // 2: query.BindVariable.type:type_name -> query.Type
-	16,  // 3: query.BindVariable.values:type_name -> query.Value
-	80,  // 4: query.BoundQuery.bind_variables:type_name -> query.BoundQuery.BindVariablesEntry
-	6,   // 5: query.ExecuteOptions.included_fields:type_name -> query.ExecuteOptions.IncludedFields
-	7,   // 6: query.ExecuteOptions.workload:type_name -> query.ExecuteOptions.Workload
-	8,   // 7: query.ExecuteOptions.transaction_isolation:type_name -> query.ExecuteOptions.TransactionIsolation
-	9,   // 8: query.ExecuteOptions.planner_version:type_name -> query.ExecuteOptions.PlannerVersion
-	10,  // 9: query.ExecuteOptions.consolidator:type_name -> query.ExecuteOptions.Consolidator
-	11,  // 10: query.ExecuteOptions.transaction_access_mode:type_name -> query.ExecuteOptions.TransactionAccessMode
-	2,   // 11: query.Field.type:type_name -> query.Type
-	20,  // 12: query.QueryResult.fields:type_name -> query.Field
-	21,  // 13: query.QueryResult.rows:type_name -> query.Row
-	81,  // 14: query.StreamEvent.statements:type_name -> query.StreamEvent.Statement
-	15,  // 15: query.StreamEvent.event_token:type_name -> query.EventToken
-	84,  // 16: query.ExecuteRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 17: query.ExecuteRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 18: query.ExecuteRequest.target:type_name -> query.Target
-	18,  // 19: query.ExecuteRequest.query:type_name -> query.BoundQuery
-	19,  // 20: query.ExecuteRequest.options:type_name -> query.ExecuteOptions
-	22,  // 21: query.ExecuteResponse.result:type_name -> query.QueryResult
-	85,  // 22: query.ResultWithError.error:type_name -> vtrpc.RPCError
-	22,  // 23: query.ResultWithError.result:type_name -> query.QueryResult
-	84,  // 24: query.StreamExecuteRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 25: query.StreamExecuteRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 26: query.StreamExecuteRequest.target:type_name -> query.Target
-	18,  // 27: query.StreamExecuteRequest.query:type_name -> query.BoundQuery
-	19,  // 28: query.StreamExecuteRequest.options:type_name -> query.ExecuteOptions
-	22,  // 29: query.StreamExecuteResponse.result:type_name -> query.QueryResult
-	84,  // 30: query.BeginRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 31: query.BeginRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 32: query.BeginRequest.target:type_name -> query.Target
-	19,  // 33: query.BeginRequest.options:type_name -> query.ExecuteOptions
-	86,  // 34: query.BeginResponse.tablet_alias:type_name -> topodata.TabletAlias
-	84,  // 35: query.CommitRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 36: query.CommitRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 37: query.CommitRequest.target:type_name -> query.Target
-	84,  // 38: query.RollbackRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 39: query.RollbackRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 40: query.RollbackRequest.target:type_name -> query.Target
-	84,  // 41: query.PrepareRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 42: query.PrepareRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 43: query.PrepareRequest.target:type_name -> query.Target
-	84,  // 44: query.CommitPreparedRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 45: query.CommitPreparedRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 46: query.CommitPreparedRequest.target:type_name -> query.Target
-	84,  // 47: query.RollbackPreparedRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 48: query.RollbackPreparedRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 49: query.RollbackPreparedRequest.target:type_name -> query.Target
-	84,  // 50: query.CreateTransactionRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 51: query.CreateTransactionRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 52: query.CreateTransactionRequest.target:type_name -> query.Target
-	13,  // 53: query.CreateTransactionRequest.participants:type_name -> query.Target
-	84,  // 54: query.StartCommitRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 55: query.StartCommitRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 56: query.StartCommitRequest.target:type_name -> query.Target
-	3,   // 57: query.StartCommitResponse.state:type_name -> query.StartCommitState
-	84,  // 58: query.SetRollbackRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 59: query.SetRollbackRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 60: query.SetRollbackRequest.target:type_name -> query.Target
-	84,  // 61: query.ConcludeTransactionRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 62: query.ConcludeTransactionRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 63: query.ConcludeTransactionRequest.target:type_name -> query.Target
-	84,  // 64: query.ReadTransactionRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 65: query.ReadTransactionRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 66: query.ReadTransactionRequest.target:type_name -> query.Target
-	76,  // 67: query.ReadTransactionResponse.metadata:type_name -> query.TransactionMetadata
-	84,  // 68: query.UnresolvedTransactionsRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 69: query.UnresolvedTransactionsRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 70: query.UnresolvedTransactionsRequest.target:type_name -> query.Target
-	76,  // 71: query.UnresolvedTransactionsResponse.transactions:type_name -> query.TransactionMetadata
-	84,  // 72: query.BeginExecuteRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 73: query.BeginExecuteRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 74: query.BeginExecuteRequest.target:type_name -> query.Target
-	18,  // 75: query.BeginExecuteRequest.query:type_name -> query.BoundQuery
-	19,  // 76: query.BeginExecuteRequest.options:type_name -> query.ExecuteOptions
-	85,  // 77: query.BeginExecuteResponse.error:type_name -> vtrpc.RPCError
-	22,  // 78: query.BeginExecuteResponse.result:type_name -> query.QueryResult
-	86,  // 79: query.BeginExecuteResponse.tablet_alias:type_name -> topodata.TabletAlias
-	84,  // 80: query.BeginStreamExecuteRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 81: query.BeginStreamExecuteRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 82: query.BeginStreamExecuteRequest.target:type_name -> query.Target
-	18,  // 83: query.BeginStreamExecuteRequest.query:type_name -> query.BoundQuery
-	19,  // 84: query.BeginStreamExecuteRequest.options:type_name -> query.ExecuteOptions
-	85,  // 85: query.BeginStreamExecuteResponse.error:type_name -> vtrpc.RPCError
-	22,  // 86: query.BeginStreamExecuteResponse.result:type_name -> query.QueryResult
-	86,  // 87: query.BeginStreamExecuteResponse.tablet_alias:type_name -> topodata.TabletAlias
-	84,  // 88: query.MessageStreamRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 89: query.MessageStreamRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 90: query.MessageStreamRequest.target:type_name -> query.Target
-	22,  // 91: query.MessageStreamResponse.result:type_name -> query.QueryResult
-	84,  // 92: query.MessageAckRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 93: query.MessageAckRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 94: query.MessageAckRequest.target:type_name -> query.Target
-	16,  // 95: query.MessageAckRequest.ids:type_name -> query.Value
-	22,  // 96: query.MessageAckResponse.result:type_name -> query.QueryResult
-	84,  // 97: query.ReserveExecuteRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 98: query.ReserveExecuteRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 99: query.ReserveExecuteRequest.target:type_name -> query.Target
-	18,  // 100: query.ReserveExecuteRequest.query:type_name -> query.BoundQuery
-	19,  // 101: query.ReserveExecuteRequest.options:type_name -> query.ExecuteOptions
-	85,  // 102: query.ReserveExecuteResponse.error:type_name -> vtrpc.RPCError
-	22,  // 103: query.ReserveExecuteResponse.result:type_name -> query.QueryResult
-	86,  // 104: query.ReserveExecuteResponse.tablet_alias:type_name -> topodata.TabletAlias
-	84,  // 105: query.ReserveStreamExecuteRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 106: query.ReserveStreamExecuteRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 107: query.ReserveStreamExecuteRequest.target:type_name -> query.Target
-	18,  // 108: query.ReserveStreamExecuteRequest.query:type_name -> query.BoundQuery
-	19,  // 109: query.ReserveStreamExecuteRequest.options:type_name -> query.ExecuteOptions
-	85,  // 110: query.ReserveStreamExecuteResponse.error:type_name -> vtrpc.RPCError
-	22,  // 111: query.ReserveStreamExecuteResponse.result:type_name -> query.QueryResult
-	86,  // 112: query.ReserveStreamExecuteResponse.tablet_alias:type_name -> topodata.TabletAlias
-	84,  // 113: query.ReserveBeginExecuteRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 114: query.ReserveBeginExecuteRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 115: query.ReserveBeginExecuteRequest.target:type_name -> query.Target
-	18,  // 116: query.ReserveBeginExecuteRequest.query:type_name -> query.BoundQuery
-	19,  // 117: query.ReserveBeginExecuteRequest.options:type_name -> query.ExecuteOptions
-	85,  // 118: query.ReserveBeginExecuteResponse.error:type_name -> vtrpc.RPCError
-	22,  // 119: query.ReserveBeginExecuteResponse.result:type_name -> query.QueryResult
-	86,  // 120: query.ReserveBeginExecuteResponse.tablet_alias:type_name -> topodata.TabletAlias
-	84,  // 121: query.ReserveBeginStreamExecuteRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 122: query.ReserveBeginStreamExecuteRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 123: query.ReserveBeginStreamExecuteRequest.target:type_name -> query.Target
-	18,  // 124: query.ReserveBeginStreamExecuteRequest.query:type_name -> query.BoundQuery
-	19,  // 125: query.ReserveBeginStreamExecuteRequest.options:type_name -> query.ExecuteOptions
-	85,  // 126: query.ReserveBeginStreamExecuteResponse.error:type_name -> vtrpc.RPCError
-	22,  // 127: query.ReserveBeginStreamExecuteResponse.result:type_name -> query.QueryResult
-	86,  // 128: query.ReserveBeginStreamExecuteResponse.tablet_alias:type_name -> topodata.TabletAlias
-	84,  // 129: query.ReleaseRequest.effective_caller_id:type_name -> vtrpc.CallerID
-	14,  // 130: query.ReleaseRequest.immediate_caller_id:type_name -> query.VTGateCallerID
-	13,  // 131: query.ReleaseRequest.target:type_name -> query.Target
-	13,  // 132: query.StreamHealthResponse.target:type_name -> query.Target
-	73,  // 133: query.StreamHealthResponse.realtime_stats:type_name -> query.RealtimeStats
-	86,  // 134: query.StreamHealthResponse.tablet_alias:type_name -> topodata.TabletAlias
-	4,   // 135: query.TransactionMetadata.state:type_name -> query.TransactionState
-	13,  // 136: query.TransactionMetadata.participants:type_name -> query.Target
-	13,  // 137: query.GetSchemaRequest.target:type_name -> query.Target
-	5,   // 138: query.GetSchemaRequest.table_type:type_name -> query.SchemaTableType
-	2,   // 139: query.UDFInfo.return_type:type_name -> query.Type
-	78,  // 140: query.GetSchemaResponse.udfs:type_name -> query.UDFInfo
-	82,  // 141: query.GetSchemaResponse.table_definition:type_name -> query.GetSchemaResponse.TableDefinitionEntry
-	17,  // 142: query.BoundQuery.BindVariablesEntry.value:type_name -> query.BindVariable
-	12,  // 143: query.StreamEvent.Statement.category:type_name -> query.StreamEvent.Statement.Category
-	20,  // 144: query.StreamEvent.Statement.primary_key_fields:type_name -> query.Field
-	21,  // 145: query.StreamEvent.Statement.primary_key_values:type_name -> query.Row
-	146, // [146:146] is the sub-list for method output_type
-	146, // [146:146] is the sub-list for method input_type
-	146, // [146:146] is the sub-list for extension type_name
-	146, // [146:146] is the sub-list for extension extendee
-	0,   // [0:146] is the sub-list for field type_name
+	83,  // 1: query.Target.tablet_types:type_name -> topodata.TabletType
+	2,   // 2: query.Value.type:type_name -> query.Type
+	2,   // 3: query.BindVariable.type:type_name -> query.Type
+	16,  // 4: query.BindVariable.values:type_name -> query.Value
+	80,  // 5: query.BoundQuery.bind_variables:type_name -> query.BoundQuery.BindVariablesEntry
+	6,   // 6: query.ExecuteOptions.included_fields:type_name -> query.ExecuteOptions.IncludedFields
+	7,   // 7: query.ExecuteOptions.workload:type_name -> query.ExecuteOptions.Workload
+	8,   // 8: query.ExecuteOptions.transaction_isolation:type_name -> query.ExecuteOptions.TransactionIsolation
+	9,   // 9: query.ExecuteOptions.planner_version:type_name -> query.ExecuteOptions.PlannerVersion
+	10,  // 10: query.ExecuteOptions.consolidator:type_name -> query.ExecuteOptions.Consolidator
+	11,  // 11: query.ExecuteOptions.transaction_access_mode:type_name -> query.ExecuteOptions.TransactionAccessMode
+	2,   // 12: query.Field.type:type_name -> query.Type
+	20,  // 13: query.QueryResult.fields:type_name -> query.Field
+	21,  // 14: query.QueryResult.rows:type_name -> query.Row
+	81,  // 15: query.StreamEvent.statements:type_name -> query.StreamEvent.Statement
+	15,  // 16: query.StreamEvent.event_token:type_name -> query.EventToken
+	84,  // 17: query.ExecuteRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 18: query.ExecuteRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 19: query.ExecuteRequest.target:type_name -> query.Target
+	18,  // 20: query.ExecuteRequest.query:type_name -> query.BoundQuery
+	19,  // 21: query.ExecuteRequest.options:type_name -> query.ExecuteOptions
+	22,  // 22: query.ExecuteResponse.result:type_name -> query.QueryResult
+	85,  // 23: query.ResultWithError.error:type_name -> vtrpc.RPCError
+	22,  // 24: query.ResultWithError.result:type_name -> query.QueryResult
+	84,  // 25: query.StreamExecuteRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 26: query.StreamExecuteRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 27: query.StreamExecuteRequest.target:type_name -> query.Target
+	18,  // 28: query.StreamExecuteRequest.query:type_name -> query.BoundQuery
+	19,  // 29: query.StreamExecuteRequest.options:type_name -> query.ExecuteOptions
+	22,  // 30: query.StreamExecuteResponse.result:type_name -> query.QueryResult
+	84,  // 31: query.BeginRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 32: query.BeginRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 33: query.BeginRequest.target:type_name -> query.Target
+	19,  // 34: query.BeginRequest.options:type_name -> query.ExecuteOptions
+	86,  // 35: query.BeginResponse.tablet_alias:type_name -> topodata.TabletAlias
+	84,  // 36: query.CommitRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 37: query.CommitRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 38: query.CommitRequest.target:type_name -> query.Target
+	84,  // 39: query.RollbackRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 40: query.RollbackRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 41: query.RollbackRequest.target:type_name -> query.Target
+	84,  // 42: query.PrepareRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 43: query.PrepareRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 44: query.PrepareRequest.target:type_name -> query.Target
+	84,  // 45: query.CommitPreparedRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 46: query.CommitPreparedRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 47: query.CommitPreparedRequest.target:type_name -> query.Target
+	84,  // 48: query.RollbackPreparedRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 49: query.RollbackPreparedRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 50: query.RollbackPreparedRequest.target:type_name -> query.Target
+	84,  // 51: query.CreateTransactionRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 52: query.CreateTransactionRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 53: query.CreateTransactionRequest.target:type_name -> query.Target
+	13,  // 54: query.CreateTransactionRequest.participants:type_name -> query.Target
+	84,  // 55: query.StartCommitRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 56: query.StartCommitRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 57: query.StartCommitRequest.target:type_name -> query.Target
+	3,   // 58: query.StartCommitResponse.state:type_name -> query.StartCommitState
+	84,  // 59: query.SetRollbackRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 60: query.SetRollbackRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 61: query.SetRollbackRequest.target:type_name -> query.Target
+	84,  // 62: query.ConcludeTransactionRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 63: query.ConcludeTransactionRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 64: query.ConcludeTransactionRequest.target:type_name -> query.Target
+	84,  // 65: query.ReadTransactionRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 66: query.ReadTransactionRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 67: query.ReadTransactionRequest.target:type_name -> query.Target
+	76,  // 68: query.ReadTransactionResponse.metadata:type_name -> query.TransactionMetadata
+	84,  // 69: query.UnresolvedTransactionsRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 70: query.UnresolvedTransactionsRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 71: query.UnresolvedTransactionsRequest.target:type_name -> query.Target
+	76,  // 72: query.UnresolvedTransactionsResponse.transactions:type_name -> query.TransactionMetadata
+	84,  // 73: query.BeginExecuteRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 74: query.BeginExecuteRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 75: query.BeginExecuteRequest.target:type_name -> query.Target
+	18,  // 76: query.BeginExecuteRequest.query:type_name -> query.BoundQuery
+	19,  // 77: query.BeginExecuteRequest.options:type_name -> query.ExecuteOptions
+	85,  // 78: query.BeginExecuteResponse.error:type_name -> vtrpc.RPCError
+	22,  // 79: query.BeginExecuteResponse.result:type_name -> query.QueryResult
+	86,  // 80: query.BeginExecuteResponse.tablet_alias:type_name -> topodata.TabletAlias
+	84,  // 81: query.BeginStreamExecuteRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 82: query.BeginStreamExecuteRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 83: query.BeginStreamExecuteRequest.target:type_name -> query.Target
+	18,  // 84: query.BeginStreamExecuteRequest.query:type_name -> query.BoundQuery
+	19,  // 85: query.BeginStreamExecuteRequest.options:type_name -> query.ExecuteOptions
+	85,  // 86: query.BeginStreamExecuteResponse.error:type_name -> vtrpc.RPCError
+	22,  // 87: query.BeginStreamExecuteResponse.result:type_name -> query.QueryResult
+	86,  // 88: query.BeginStreamExecuteResponse.tablet_alias:type_name -> topodata.TabletAlias
+	84,  // 89: query.MessageStreamRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 90: query.MessageStreamRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 91: query.MessageStreamRequest.target:type_name -> query.Target
+	22,  // 92: query.MessageStreamResponse.result:type_name -> query.QueryResult
+	84,  // 93: query.MessageAckRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 94: query.MessageAckRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 95: query.MessageAckRequest.target:type_name -> query.Target
+	16,  // 96: query.MessageAckRequest.ids:type_name -> query.Value
+	22,  // 97: query.MessageAckResponse.result:type_name -> query.QueryResult
+	84,  // 98: query.ReserveExecuteRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 99: query.ReserveExecuteRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 100: query.ReserveExecuteRequest.target:type_name -> query.Target
+	18,  // 101: query.ReserveExecuteRequest.query:type_name -> query.BoundQuery
+	19,  // 102: query.ReserveExecuteRequest.options:type_name -> query.ExecuteOptions
+	85,  // 103: query.ReserveExecuteResponse.error:type_name -> vtrpc.RPCError
+	22,  // 104: query.ReserveExecuteResponse.result:type_name -> query.QueryResult
+	86,  // 105: query.ReserveExecuteResponse.tablet_alias:type_name -> topodata.TabletAlias
+	84,  // 106: query.ReserveStreamExecuteRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 107: query.ReserveStreamExecuteRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 108: query.ReserveStreamExecuteRequest.target:type_name -> query.Target
+	18,  // 109: query.ReserveStreamExecuteRequest.query:type_name -> query.BoundQuery
+	19,  // 110: query.ReserveStreamExecuteRequest.options:type_name -> query.ExecuteOptions
+	85,  // 111: query.ReserveStreamExecuteResponse.error:type_name -> vtrpc.RPCError
+	22,  // 112: query.ReserveStreamExecuteResponse.result:type_name -> query.QueryResult
+	86,  // 113: query.ReserveStreamExecuteResponse.tablet_alias:type_name -> topodata.TabletAlias
+	84,  // 114: query.ReserveBeginExecuteRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 115: query.ReserveBeginExecuteRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 116: query.ReserveBeginExecuteRequest.target:type_name -> query.Target
+	18,  // 117: query.ReserveBeginExecuteRequest.query:type_name -> query.BoundQuery
+	19,  // 118: query.ReserveBeginExecuteRequest.options:type_name -> query.ExecuteOptions
+	85,  // 119: query.ReserveBeginExecuteResponse.error:type_name -> vtrpc.RPCError
+	22,  // 120: query.ReserveBeginExecuteResponse.result:type_name -> query.QueryResult
+	86,  // 121: query.ReserveBeginExecuteResponse.tablet_alias:type_name -> topodata.TabletAlias
+	84,  // 122: query.ReserveBeginStreamExecuteRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 123: query.ReserveBeginStreamExecuteRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 124: query.ReserveBeginStreamExecuteRequest.target:type_name -> query.Target
+	18,  // 125: query.ReserveBeginStreamExecuteRequest.query:type_name -> query.BoundQuery
+	19,  // 126: query.ReserveBeginStreamExecuteRequest.options:type_name -> query.ExecuteOptions
+	85,  // 127: query.ReserveBeginStreamExecuteResponse.error:type_name -> vtrpc.RPCError
+	22,  // 128: query.ReserveBeginStreamExecuteResponse.result:type_name -> query.QueryResult
+	86,  // 129: query.ReserveBeginStreamExecuteResponse.tablet_alias:type_name -> topodata.TabletAlias
+	84,  // 130: query.ReleaseRequest.effective_caller_id:type_name -> vtrpc.CallerID
+	14,  // 131: query.ReleaseRequest.immediate_caller_id:type_name -> query.VTGateCallerID
+	13,  // 132: query.ReleaseRequest.target:type_name -> query.Target
+	13,  // 133: query.StreamHealthResponse.target:type_name -> query.Target
+	73,  // 134: query.StreamHealthResponse.realtime_stats:type_name -> query.RealtimeStats
+	86,  // 135: query.StreamHealthResponse.tablet_alias:type_name -> topodata.TabletAlias
+	4,   // 136: query.TransactionMetadata.state:type_name -> query.TransactionState
+	13,  // 137: query.TransactionMetadata.participants:type_name -> query.Target
+	13,  // 138: query.GetSchemaRequest.target:type_name -> query.Target
+	5,   // 139: query.GetSchemaRequest.table_type:type_name -> query.SchemaTableType
+	2,   // 140: query.UDFInfo.return_type:type_name -> query.Type
+	78,  // 141: query.GetSchemaResponse.udfs:type_name -> query.UDFInfo
+	82,  // 142: query.GetSchemaResponse.table_definition:type_name -> query.GetSchemaResponse.TableDefinitionEntry
+	17,  // 143: query.BoundQuery.BindVariablesEntry.value:type_name -> query.BindVariable
+	12,  // 144: query.StreamEvent.Statement.category:type_name -> query.StreamEvent.Statement.Category
+	20,  // 145: query.StreamEvent.Statement.primary_key_fields:type_name -> query.Field
+	21,  // 146: query.StreamEvent.Statement.primary_key_values:type_name -> query.Row
+	147, // [147:147] is the sub-list for method output_type
+	147, // [147:147] is the sub-list for method input_type
+	147, // [147:147] is the sub-list for extension type_name
+	147, // [147:147] is the sub-list for extension extendee
+	0,   // [0:147] is the sub-list for field type_name
 }
 
 func init() { file_query_proto_init() }

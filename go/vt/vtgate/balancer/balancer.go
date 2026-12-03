@@ -27,6 +27,8 @@ import (
 	"sync"
 
 	"vitess.io/vitess/go/vt/discovery"
+	"vitess.io/vitess/go/vt/topo/topoproto"
+
 	querypb "vitess.io/vitess/go/vt/proto/query"
 )
 
@@ -401,12 +403,22 @@ func (b *flowBalancer) allocateFlows(allTablets []*discovery.TabletHealth) *targ
 	return &a
 }
 
+// allocationKey returns the key for target's allocation. A target that names
+// a pool of tablet types, such as replica,rdonly, gets its own key, so its
+// allocation does not replace the allocation for its first tablet type.
+func allocationKey(target *querypb.Target) discovery.KeyspaceShardTabletType {
+	if len(target.TabletTypes) == 0 {
+		return discovery.KeyFromTarget(target)
+	}
+	return discovery.KeyspaceShardTabletType(target.Keyspace + "." + target.Shard + "." + topoproto.MakeStringTypeCSV(target.TabletTypes))
+}
+
 // getAllocation builds the allocation map if needed and returns a copy of the map
 func (b *flowBalancer) getAllocation(target *querypb.Target, tablets []*discovery.TabletHealth) (map[uint32]int, int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	allocation, exists := b.allocations[discovery.KeyFromTarget(target)]
+	allocation, exists := b.allocations[allocationKey(target)]
 	if exists && (len(allocation.Allocation)+len(allocation.Unallocated)) == len(tablets) {
 		mismatch := false
 		for _, tablet := range tablets {
@@ -424,7 +436,7 @@ func (b *flowBalancer) getAllocation(target *querypb.Target, tablets []*discover
 	}
 
 	allocation = b.allocateFlows(tablets)
-	b.allocations[discovery.KeyFromTarget(target)] = allocation
+	b.allocations[allocationKey(target)] = allocation
 
 	return allocation.Allocation, allocation.TotalAllocation
 }

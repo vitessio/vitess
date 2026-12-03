@@ -5000,3 +5000,191 @@ func BenchmarkSelectMirror(b *testing.B) {
 		})
 	}
 }
+
+// setupTabletTypePool returns an executor for keyspace ks, whose shard -20
+// has a primary, a replica and an rdonly tablet. Sandbox tablets reject a
+// target that names another tablet type, or a pool, as vttablet would.
+func setupTabletTypePool(t *testing.T, ks string) (context.Context, *Executor, *discovery.FakeHealthCheck, *sandboxconn.SandboxConn, *sandboxconn.SandboxConn, *sandboxconn.SandboxConn) {
+	ctx := utils.LeakCheckContext(t)
+	cell := "pool"
+	hc := discovery.NewFakeHealthCheck(nil)
+	t.Cleanup(func() { _ = hc.Close() })
+	_ = createSandbox(ks)
+	t.Cleanup(func() {
+		sandboxMu.Lock()
+		delete(ksToSandbox, ks)
+		sandboxMu.Unlock()
+	})
+	serv := newSandboxForCells(ctx, []string{cell})
+	resolver := newTestResolver(ctx, hc, serv, cell)
+	primary := hc.AddTestTablet(cell, "primary", 1, ks, "-20", topodatapb.TabletType_PRIMARY, true, 1, nil)
+	replica := hc.AddTestTablet(cell, "replica", 2, ks, "-20", topodatapb.TabletType_REPLICA, true, 1, nil)
+	rdonly := hc.AddTestTablet(cell, "rdonly", 3, ks, "-20", topodatapb.TabletType_RDONLY, true, 1, nil)
+	executor := createExecutor(ctx, serv, cell, resolver)
+	t.Cleanup(executor.Close)
+	return ctx, executor, hc, primary, replica, rdonly
+}
+
+func TestSelectTabletTypePool(t *testing.T) {
+	ks := "TestTabletTypePool"
+	ctx, executor, _, primary, replica, rdonly := setupTabletTypePool(t, ks)
+
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{})
+	for _, target := range []string{ks + ":-20@replica,rdonly", ks + ":-20@rdonly,replica"} {
+		primary.ExecCount.Store(0)
+		replica.ExecCount.Store(0)
+		rdonly.ExecCount.Store(0)
+
+		_, err := executor.Execute(ctx, nil, "TestExecute", session, "use `"+target+"`", nil, false)
+		require.NoError(t, err)
+		for range 100 {
+			_, err = executor.Execute(ctx, nil, "TestExecute", session, "select id from t", nil, false)
+			require.NoError(t, err)
+		}
+
+		assert.Zero(t, primary.ExecCount.Load(), target)
+		assert.Positive(t, replica.ExecCount.Load(), target)
+		assert.Positive(t, rdonly.ExecCount.Load(), target)
+		assert.EqualValues(t, 100, replica.ExecCount.Load()+rdonly.ExecCount.Load(), target)
+	}
+
+	_, err := executor.Execute(ctx, nil, "TestExecute", session, "use `"+ks+":-20@replica,primary`", nil, false)
+	require.ErrorContains(t, err, "unsupported tablet type pool replica,primary: only replica,rdonly is supported")
+}
+
+func TestTabletTypePoolReadOnlyTransaction(t *testing.T) {
+	ks := "TestTabletTypePoolTx"
+	ctx, executor, _, primary, replica, rdonly := setupTabletTypePool(t, ks)
+
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{})
+	_, err := executor.Execute(ctx, nil, "TestExecute", session, "use `"+ks+":-20@replica,rdonly`", nil, false)
+	require.NoError(t, err)
+
+	// Each transaction stays on the tablet that served its first query, and
+	// commits there with that tablet's own type. Rollbacks do the same.
+	for i := range 40 {
+		end := "commit"
+		if i%2 == 1 {
+			end = "rollback"
+		}
+		replicaExecs, rdonlyExecs := replica.ExecCount.Load(), rdonly.ExecCount.Load()
+		for _, sql := range []string{"start transaction read only", "select id from t", "select id from t", "select id from t", end} {
+			_, err := executor.Execute(ctx, nil, "TestExecute", session, sql, nil, false)
+			require.NoError(t, err, sql)
+		}
+		served := []int64{replica.ExecCount.Load() - replicaExecs, rdonly.ExecCount.Load() - rdonlyExecs}
+		assert.ElementsMatch(t, []int64{0, 3}, served)
+	}
+
+	assert.Zero(t, primary.ExecCount.Load())
+	assert.EqualValues(t, 20, replica.CommitCount.Load()+rdonly.CommitCount.Load())
+	assert.EqualValues(t, 20, replica.RollbackCount.Load()+rdonly.RollbackCount.Load())
+	assert.Positive(t, replica.CommitCount.Load()+replica.RollbackCount.Load())
+	assert.Positive(t, rdonly.CommitCount.Load()+rdonly.RollbackCount.Load())
+}
+
+func TestTabletTypePoolReservedConnection(t *testing.T) {
+	ks := "TestTabletTypePoolReserved"
+	ctx, executor, _, primary, replica, rdonly := setupTabletTypePool(t, ks)
+
+	// A reserved connection stays on the tablet that served its first query,
+	// and is released there with that tablet's own type.
+	for range 20 {
+		session := econtext.NewSafeSession(&vtgatepb.Session{Autocommit: true, InReservedConn: true})
+		_, err := executor.Execute(ctx, nil, "TestExecute", session, "use `"+ks+":-20@replica,rdonly`", nil, false)
+		require.NoError(t, err)
+		replicaExecs, rdonlyExecs := replica.ExecCount.Load(), rdonly.ExecCount.Load()
+		for range 3 {
+			_, err = executor.Execute(ctx, nil, "TestExecute", session, "select id from t", nil, false)
+			require.NoError(t, err)
+		}
+		served := []int64{replica.ExecCount.Load() - replicaExecs, rdonly.ExecCount.Load() - rdonlyExecs}
+		assert.ElementsMatch(t, []int64{0, 3}, served)
+		require.NoError(t, executor.CloseSession(ctx, session))
+	}
+
+	assert.Zero(t, primary.ExecCount.Load())
+	assert.EqualValues(t, 20, replica.ReleaseCount.Load()+rdonly.ReleaseCount.Load())
+	assert.Positive(t, replica.ReleaseCount.Load())
+	assert.Positive(t, rdonly.ReleaseCount.Load())
+}
+
+// A reserved connection on a tablet whose type leaves the pool, such as a
+// replica promoted to primary, is not served by that tablet again. The tablet
+// rejects the pool's first type, so vtgate reserves a new connection.
+func TestTabletTypePoolTabletLeavesPool(t *testing.T) {
+	ks := "TestTabletTypePoolLeaves"
+	ctx, executor, hc, primary, replica, rdonly := setupTabletTypePool(t, ks)
+
+	// Only the replica can serve the pool until it is promoted.
+	rdonlyHealth, err := hc.GetTabletHealthByAlias(rdonly.Tablet().Alias)
+	require.NoError(t, err)
+	rdonlyHealth.Serving = false
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{Autocommit: true, InReservedConn: true})
+	_, err = executor.Execute(ctx, nil, "TestExecute", session, "use `"+ks+":-20@replica,rdonly`", nil, false)
+	require.NoError(t, err)
+	_, err = executor.Execute(ctx, nil, "TestExecute", session, "select id from t", nil, false)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, replica.ExecCount.Load())
+
+	// Promote the replica, and make the rdonly tablet serve the pool again.
+	replicaHealth, err := hc.GetTabletHealthByAlias(replica.Tablet().Alias)
+	require.NoError(t, err)
+	replicaHealth.Target.TabletType = topodatapb.TabletType_PRIMARY
+	replica.Tablet().Type = topodatapb.TabletType_PRIMARY
+	primaryHealth, err := hc.GetTabletHealthByAlias(primary.Tablet().Alias)
+	require.NoError(t, err)
+	primaryHealth.Serving = false
+	rdonlyHealth.Serving = true
+
+	for range 5 {
+		_, err = executor.Execute(ctx, nil, "TestExecute", session, "select id from t", nil, false)
+		require.NoError(t, err)
+	}
+
+	// The promoted tablet saw one more query, the one it rejected.
+	assert.EqualValues(t, 2, replica.ExecCount.Load())
+	assert.EqualValues(t, 5, rdonly.ExecCount.Load())
+}
+
+// TestTabletTypePoolTabletLeavesPoolStreaming is TestTabletTypePoolTabletLeavesPool
+// for a reserved OLAP session, whose queries stream.
+func TestTabletTypePoolTabletLeavesPoolStreaming(t *testing.T) {
+	ks := "TestTabletTypePoolLeavesStream"
+	ctx, executor, hc, primary, replica, rdonly := setupTabletTypePool(t, ks)
+
+	// Only the replica can serve the pool until it is promoted.
+	rdonlyHealth, err := hc.GetTabletHealthByAlias(rdonly.Tablet().Alias)
+	require.NoError(t, err)
+	rdonlyHealth.Serving = false
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{Autocommit: true, InReservedConn: true})
+	_, err = executor.Execute(ctx, nil, "TestExecute", session, "use `"+ks+":-20@replica,rdonly`", nil, false)
+	require.NoError(t, err)
+	session.Options = &querypb.ExecuteOptions{Workload: querypb.ExecuteOptions_OLAP}
+	stream := func() error {
+		return executor.StreamExecute(ctx, nil, "TestExecuteStream", session, "select id from t", nil, false, func(*sqltypes.Result) error { return nil })
+	}
+	require.NoError(t, stream())
+	require.EqualValues(t, 1, replica.ExecCount.Load())
+
+	// Promote the replica, and make the rdonly tablet serve the pool again.
+	replicaHealth, err := hc.GetTabletHealthByAlias(replica.Tablet().Alias)
+	require.NoError(t, err)
+	replicaHealth.Target.TabletType = topodatapb.TabletType_PRIMARY
+	replica.Tablet().Type = topodatapb.TabletType_PRIMARY
+	primaryHealth, err := hc.GetTabletHealthByAlias(primary.Tablet().Alias)
+	require.NoError(t, err)
+	primaryHealth.Serving = false
+	rdonlyHealth.Serving = true
+
+	for range 5 {
+		require.NoError(t, stream())
+	}
+
+	// The promoted tablet saw one more query, the one it rejected.
+	assert.EqualValues(t, 2, replica.ExecCount.Load())
+	assert.EqualValues(t, 5, rdonly.ExecCount.Load())
+	assert.Zero(t, primary.ExecCount.Load())
+}
