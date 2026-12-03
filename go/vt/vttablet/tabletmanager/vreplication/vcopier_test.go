@@ -1175,6 +1175,10 @@ func testPlayerCopyTableContinuation(t *testing.T) {
 	defer execStatements(t, []string{
 		"drop table src1",
 		fmt.Sprintf("drop table %s.dst1", vrepldb),
+		"drop table copied",
+		fmt.Sprintf("drop table %s.copied", vrepldb),
+		"drop table not_copied",
+		fmt.Sprintf("drop table %s.not_copied", vrepldb),
 	})
 
 	filter := &binlogdatapb.Filter{
@@ -2032,17 +2036,27 @@ func testCopyInvisibleColumns(t *testing.T) {
 // while the controller retries. Each retry's catch-up and fast-forward save a
 // position before the copy fails again, and neither may clear the kept error:
 // it must stay visible until a retry has copied rows, whether the copy keeps
-// failing or eventually succeeds.
+// failing or eventually succeeds. The atomic cases resume an atomic copy that
+// an earlier run started, as after a restart. The controller fails an atomic
+// copy on any copy error only in the run that started it, the one whose
+// in-memory state is Copying, so it retries the copy errors of a run that
+// resumes one.
 func TestPlayerCopyRetryClearsKeptError(t *testing.T) {
 	t.Run("copy keeps failing", func(t *testing.T) {
-		testPlayerCopyRetryClearsKeptError(t, false)
+		testPlayerCopyRetryClearsKeptError(t, false, false)
 	})
 	t.Run("retry succeeds", func(t *testing.T) {
-		testPlayerCopyRetryClearsKeptError(t, true)
+		testPlayerCopyRetryClearsKeptError(t, true, false)
+	})
+	t.Run("atomic copy keeps failing", func(t *testing.T) {
+		testPlayerCopyRetryClearsKeptError(t, false, true)
+	})
+	t.Run("atomic retry succeeds", func(t *testing.T) {
+		testPlayerCopyRetryClearsKeptError(t, true, true)
 	})
 }
 
-func testPlayerCopyRetryClearsKeptError(t *testing.T, succeed bool) {
+func testPlayerCopyRetryClearsKeptError(t *testing.T, succeed, atomicCopy bool) {
 	defer deleteTablet(addTablet(100))
 
 	// Long enough for the poller to see each error before the next retry.
@@ -2127,9 +2141,33 @@ func testPlayerCopyRetryClearsKeptError(t *testing.T, succeed bool) {
 		}
 	})
 
-	query := binlogplayer.CreateVReplicationState("test", bls, "", binlogdatapb.VReplicationWorkflowState_Init, playerEngine.dbName, 0, 0)
+	state := binlogdatapb.VReplicationWorkflowState_Init
+	subType := binlogdatapb.VReplicationWorkflowSubType_None
+	if atomicCopy {
+		// An atomic copy streams every table in the source database.
+		qr, err := env.Mysqld.FetchSuperQuery(t.Context(), fmt.Sprintf(
+			"select table_name from information_schema.tables"+
+				" where table_schema = '%s' and table_type = 'BASE TABLE'",
+			env.KeyspaceName))
+		require.NoError(t, err)
+		require.Len(t, qr.Rows, 1, "tables in the source database: %v", qr.Rows)
+		// The stream starts once its copy state is in place, below.
+		state = binlogdatapb.VReplicationWorkflowState_Stopped
+		subType = binlogdatapb.VReplicationWorkflowSubType_AtomicCopy
+	}
+	query := binlogplayer.CreateVReplicationState("test", bls, "", state,
+		playerEngine.dbName, 0, subType)
 	qr, err := playerEngine.Exec(query)
 	require.NoError(t, err)
+	if atomicCopy {
+		// An atomic copy deletes a table's copy state by the source table's
+		// name, which MoveTables keeps on the target.
+		execStatements(t, []string{fmt.Sprintf(
+			"insert into _vt.copy_state(vrepl_id, table_name) values (%d, 'src')", qr.InsertID)})
+		_, err := playerEngine.Exec(fmt.Sprintf(
+			"update _vt.vreplication set state='Copying' where id = %d", qr.InsertID))
+		require.NoError(t, err)
+	}
 	mu.Lock()
 	id = int64(qr.InsertID)
 	mu.Unlock()
