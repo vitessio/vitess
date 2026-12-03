@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/mysql/sqlerror"
+	"vitess.io/vitess/go/vt/sqlparser"
 )
 
 // TestErrWithoutQueryEcho confirms that the echoed failing statement (which can
@@ -55,4 +56,52 @@ func TestErrWithoutQueryEcho(t *testing.T) {
 	// Non-SQL errors pass through unchanged.
 	plain := errors.New("plain error")
 	require.Equal(t, plain, errWithoutQueryEcho(plain))
+}
+
+// TestBuildAnalyzeTableQuery guards against a table name changing the statement
+// that --update-table-stats runs. MySQL allows a back quote in a table name, so
+// the name must not be able to end its own quoting and name other tables or add
+// histogram clauses. The database name is escaped the same way.
+func TestBuildAnalyzeTableQuery(t *testing.T) {
+	parser := sqlparser.NewTestParser()
+
+	testcases := []struct {
+		dbName    string
+		tableName string
+		want      string
+	}{
+		{
+			dbName:    "vttest",
+			tableName: "t1",
+			want:      "analyze table `vttest`.`t1`",
+		},
+		{
+			dbName:    "vttest",
+			tableName: "t`, `mysql`.`user",
+			want:      "analyze table `vttest`.`t``, ``mysql``.``user`",
+		},
+		{
+			dbName:    "vttest",
+			tableName: "t` update histogram on `c",
+			want:      "analyze table `vttest`.`t`` update histogram on ``c`",
+		},
+		{
+			dbName:    "vt`db",
+			tableName: "t1",
+			want:      "analyze table `vt``db`.`t1`",
+		},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.dbName+"."+tc.tableName, func(t *testing.T) {
+			query := buildAnalyzeTableQuery(tc.dbName, tc.tableName)
+			require.Equal(t, tc.want, query)
+
+			stmt, err := parser.Parse(query)
+			require.NoError(t, err)
+			analyze, ok := stmt.(*sqlparser.Analyze)
+			require.Truef(t, ok, "got %T", stmt)
+			require.Equal(t, tc.dbName, analyze.Table.Qualifier.String())
+			require.Equal(t, tc.tableName, analyze.Table.Name.String())
+		})
+	}
 }
