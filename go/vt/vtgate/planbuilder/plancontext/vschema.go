@@ -25,9 +25,19 @@ type PlannerVersion = querypb.ExecuteOptions_PlannerVersion
 // info about tables.
 type VSchema interface {
 	FindTable(tablename sqlparser.TableName) (*vindexes.BaseTable, string, topodatapb.TabletType, key.ShardDestination, error)
+<<<<<<< HEAD
 	FindView(name sqlparser.TableName) sqlparser.TableStatement
 	// FindViewTarget finds the target keyspace for the view table provided.
 	FindViewTarget(name sqlparser.TableName) (*vindexes.Keyspace, error)
+||||||| parent of 027b41820e (vtgate: Strip keyspace qualifier from DROP VIEW instead of leaving it attached (#22109))
+	FindView(name sqlparser.TableName) (sqlparser.TableStatement, *sqlparser.TableName)
+	// FindViewTarget finds the target keyspace for the view table provided.
+	FindViewTarget(name sqlparser.TableName) (*vindexes.Keyspace, error)
+=======
+	FindView(name sqlparser.TableName) (sqlparser.TableStatement, *sqlparser.TableName)
+	// FindViewTarget finds the target destination and keyspace for the view table provided.
+	FindViewTarget(name sqlparser.TableName) (key.ShardDestination, *vindexes.Keyspace, error)
+>>>>>>> 027b41820e (vtgate: Strip keyspace qualifier from DROP VIEW instead of leaving it attached (#22109))
 	FindTableOrVindex(tablename sqlparser.TableName) (*vindexes.BaseTable, vindexes.Vindex, string, topodatapb.TabletType, key.ShardDestination, error)
 
 	// SelectedKeyspace returns the current keyspace if set, otherwise returns an error
