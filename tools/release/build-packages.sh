@@ -94,7 +94,7 @@ banner="$("${scratch}/vitess-${VERSION}-${short_sha}/bin/vtgate" --version)"
 rm -rf "${scratch}"
 log "${banner}"
 case "${banner}" in
-  "Version: ${VERSION} "*"Git revision ${RELEASE_SHA} "*) ;;
+  *"Version: ${VERSION} "*"Git revision ${RELEASE_SHA} "*) ;;
   *) die "vtgate --version does not report version ${VERSION} built from ${RELEASE_SHA}" ;;
 esac
 
