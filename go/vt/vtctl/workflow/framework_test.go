@@ -684,7 +684,27 @@ func (tmc *testTMClient) ReadVReplicationWorkflows(ctx context.Context, tablet *
 
 	workflowKey := tmc.GetWorkflowKey(tablet.Keyspace, tablet.Shard)
 	if resp := tmc.getVReplicationWorkflowsResponse(workflowKey); resp != nil {
-		return resp, nil
+		if len(req.IncludeIds) == 0 {
+			return resp, nil
+		}
+		// Honor the id filter like a tablet does: a queued response holds every
+		// stream of the shard, and the caller may only ask for some of them.
+		filtered := &tabletmanagerdatapb.ReadVReplicationWorkflowsResponse{}
+		for _, wf := range resp.Workflows {
+			var streams []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream
+			for _, stream := range wf.Streams {
+				if slices.Contains(req.IncludeIds, stream.Id) {
+					streams = append(streams, stream)
+				}
+			}
+			if len(streams) == 0 {
+				continue
+			}
+			wf = proto.Clone(wf).(*tabletmanagerdatapb.ReadVReplicationWorkflowResponse)
+			wf.Streams = streams
+			filtered.Workflows = append(filtered.Workflows, wf)
+		}
+		return filtered, nil
 	}
 	workflowType := binlogdatapb.VReplicationWorkflowType_MoveTables
 	if len(req.IncludeWorkflows) > 0 {

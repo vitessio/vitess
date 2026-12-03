@@ -937,7 +937,7 @@ func (tme *testShardMigraterEnv) expectCancelStreamMigrations() {
 		dbclient.addQuery("select id from _vt.vreplication where db_name = 'vt_ks' and workflow = 'test'", &sqltypes.Result{}, nil)
 	}
 	for _, dbclient := range tme.dbSourceClients {
-		dbclient.addQuery("select id from _vt.vreplication where db_name = 'vt_ks' and workflow != 'test_reverse'", &sqltypes.Result{}, nil)
+		dbclient.addQuery("select id from _vt.vreplication where db_name = 'vt_ks' and workflow != 'test_reverse' and workflow_type != 5", &sqltypes.Result{}, nil)
 	}
 	tme.expectDeleteReverseVReplication()
 }
