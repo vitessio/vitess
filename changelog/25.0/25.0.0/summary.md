@@ -10,8 +10,10 @@
         - [VTAdmin VExplain modes that can run the statement require the `execute` action](#vtadmin-vexplain-execute-action)
     - **[New Support](#new-support)**
         - [VTOrc failover of an unreachable primary `vttablet` via replica quorum](#vtorc-quorum-unreachable-primary)
+        - [Query throttler `TABLET_THROTTLER` strategy](#vttablet-query-throttler-tablet-throttler)
         - [Back up binary logs with full builtin backups](#backup-include-binlogs)
     - **[Breaking Changes](#breaking-changes)**
+        - [`glog` logging removed](#glog-removed)
         - [`--watch-replication-stream` flag removed](#vttablet-watch-replication-stream-removed)
         - [VRLog feature removed](#vttablet-vrlog-removed)
         - [Snapshot Topology feature removed](#vtorc-snapshot-topology-removed)
@@ -20,6 +22,9 @@
         - [VTOrc: `--cells-to-watch` removed in favor of `--cells-no-recovery`](#vtorc-cells-no-recovery)
         - [Connection character sets restricted](#vttablet-connection-charsets-restricted)
         - [VTGate reports `REPLACE` statements as `REPLACE`](#vtgate-replace-statement-type)
+        - [Qualified stars are no longer coalesced by `JOIN ... USING`](#vtgate-qualified-star-join-using)
+        - [Log messages are becoming constant, with values in attributes](#log-constant-messages)
+        - [gRPC mTLS authorization checks only the verified client certificate and refuses empty entries](#grpc-mtls-verified-leaf)
     - **[Deprecations](#deprecations)**
         - [CLI Flags](#deprecated-cli-flags)
         - [Legacy streaming-path plan types in query rules](#deprecated-selectstream-rule-plan)
@@ -28,10 +33,12 @@
     - **[VReplication](#minor-changes-vreplication)**
         - [Default data protection for `_reverse` workflow cancel/complete](#vreplication-reverse-workflow-data-protection)
         - [`vdiff show --no-samples` strips the per-table row-sample report](#vreplication-vdiff-no-samples)
+        - [`vdiff update` changes tablet picker options on an existing VDiff](#vreplication-vdiff-update)
         - [Preserve Materialize target data on cancel by default](#vreplication-materialize-cancel-data-protection)
         - [Online DDL migrations are no longer failed by recoverable vreplication errors](#onlineddl-vrepl-auto-resume)
         - [VStream: `before_data_columns` bitmap for partial before images](#vstream-before-data-columns)
         - [Copied tables whose statistics aren't recalculated automatically are analyzed](#vreplication-analyze-stats-auto-recalc)
+        - [Bounded memory for VStreamRows streams](#vreplication-vstream-memory-bounds)
     - **[VTGate](#minor-changes-vtgate)**
         - [Ingress bytes in query LogStats](#vtgate-logstats-ingress-bytes)
         - [New controls for cross-keyspace reads](#vtgate-cross-keyspace-reads)
@@ -68,6 +75,8 @@
         - [Table ACL: statements whose tables cannot be determined are denied under strict table ACL](#vttablet-table-acl-undetermined-table-set)
         - [Table ACL: reads embedded in non-SELECT statements are now checked](#vttablet-table-acl-embedded-reads)
         - [Tablets outside `--throttle-tablet-types` keep their on-demand heartbeats running](#vttablet-throttler-unprobed-heartbeats)
+        - [New `DDLCommitWait` type in the `Waits` timings](#vttablet-ddl-commit-wait-timings)
+        - [Replication initialization is serialized with reparents](#vttablet-replication-init-shard-lock)
     - **[VTCtld](#minor-changes-vtctld)**
         - [MySQL version-aware reparent candidate election](#vtctld-version-aware-reparent)
     - **[Backup/Restore](#minor-changes-backup)**
@@ -137,6 +146,53 @@ Note that in this scenario the old primary's MySQL keeps running, and because it
 
 See [#19918](https://github.com/vitessio/vitess/issues/19918).
 
+#### <a id="vttablet-query-throttler-tablet-throttler"/>Query throttler `TABLET_THROTTLER` strategy</a>
+
+VTTablet's incoming query throttler has a new `TABLET_THROTTLER` strategy, which throttles queries based on the tablet throttler's metrics (for example `lag` or `loadavg`). Rules are keyed by tablet type and statement type, and give each metric a list of thresholds with the percentage of matching queries to reject once the metric goes above that threshold. A query's priority (`/*vt+ PRIORITY=N */`, from 0 to 100, default 100) scales that percentage: a query with priority 50 is rejected half as often, and one with priority 0 is never throttled. A throttled query fails with `RESOURCE_EXHAUSTED`, which MySQL clients receive through a v25 `vtgate` as `ER_OUT_OF_RESOURCES` (1041). `dry_run` evaluates the rules and records metrics without rejecting anything: a query that would have been rejected counts in `QueryThrottlerThrottled` with `DryRun` set to `true`, and in `QueryThrottlerTabletStrategyDecisionCount` with the `would_throttle` outcome rather than `throttled`. Rules can target `REPLACE` statements separately from `INSERT`. VTTablet's own plans, query logs and metrics still report a `REPLACE` with the `Insert` plan type.
+
+VTTablet does not throttle some statements, because rejecting them would cost more than running them:
+
+- Statements that run inside a transaction, because VTGate rolls back the whole transaction when one of its statements is rejected. That covers more than explicit `BEGIN` ... `COMMIT` blocks:
+  - Statements in a session with `autocommit=0`, which is common with ORMs, on replicas as well as primaries: from the session's first statement other than a `SELECT` that names no table, `SET`, `USE`, `PREPARE`, `DEALLOCATE PREPARE`, `SHOW CREATE` or a `SHOW` statement that reads only server state, such as `SHOW VARIABLES`, VTGate runs its statements in a transaction that it opens for them.
+  - DML that VTGate runs in a transaction of its own even under autocommit: an `INSERT`, `UPDATE` or `DELETE` that spans several shards, unless it has the `MULTI_SHARD_AUTOCOMMIT` comment directive, and a write to a table with an owned lookup vindex, unless that lookup vindex sets `autocommit=true` (which `multi_shard_autocommit=true` implies).
+- Sequence fetches. VTGate fetches sequence values outside the user's transaction, both for an `INSERT` that needs them and for `SELECT NEXT ... VALUES`.
+- Statements that take or release an advisory lock (`GET_LOCK()`, `RELEASE_LOCK()`, `RELEASE_ALL_LOCKS()`), so that clients can still release their locks while a rule rejects queries.
+- `SELECT` statements that name no table, such as `SELECT SLEEP(1)`. VTGate sends them to check a `SET` and to keep a lock session or a temporary table's connection alive. The exemption depends only on the tables a statement names, so it also covers a `SELECT` that names none but still loads the server, for example one that calls a stored function that reads or writes tables, calls `BENCHMARK()`, or generates rows with a recursive common table expression.
+
+The query throttler does not evaluate these statements at all, so the `dry_run` counts do not include them either.
+
+Statements that VTGate runs outside the user's transaction, or as autocommit statements of their own, can still be throttled:
+
+- A lookup vindex with `autocommit=true` reads and inserts its lookup rows on a session of its own, so a rule in the lookup table's keyspace can reject the reads, and the inserts when they go to a single shard or the vindex also sets `multi_shard_autocommit=true`. A statement inside a transaction then fails with error 1041, for example an `INSERT` whose lookup row a `PRIMARY` rule for `INSERT` in the lookup keyspace rejects, although VTGate keeps the transaction open. Outside a transaction, VTGate commits the lookup rows before it writes the table itself, and a write to a single shard then runs as an autocommit statement, so a rule can reject it and leave the lookup rows behind, as any other error at that point would.
+- An `INSERT`, `UPDATE` or `DELETE` with the `MULTI_SHARD_AUTOCOMMIT` comment directive runs as an autocommit statement on each shard, so a rule can reject it on some shards after others have committed it.
+
+A `lag` rule ties every query it matches to the slowest tablet that the throttler probes. On a primary, `lag` (or `shard/lag`) is the highest of the primary's own heartbeat lag and the lag of the tablets of the `--throttle-tablet-types` types. On a replica, it is the replica's own lag. The throttler leaves a tablet out only when it cannot probe it, cannot read its lag, or the tablet does not run the query throttler itself, for example while it is not serving, and a rule whose metric cannot be read does not throttle. So a single replica that lags, for example one whose replication is stopped for maintenance or is broken, makes the primary reject the share of matching queries that the rule sets, for as long as that replica lags. VTGate does not retry these rejections, so clients receive error 1041. The tablet throttler aggregates `lag` the same way, but there it delays Online DDL and VReplication rather than user traffic. Try a configuration with `dry_run` first, and take a tablet out of the probed types before maintenance, for example by changing its type to `DRAINED`. After a reparent, `lag` also reads high on every tablet of the shard until the new primary writes its first heartbeat: it is the time since the old primary's last heartbeat, which is the duration of the reparent plus up to about 3 seconds with the default `--heartbeat-interval` of 1 second. A rule whose lowest `above` is below that can reject matching queries for up to one `--query-throttler-cache-update-interval` after a reparent.
+
+The configuration is set per keyspace with the new `vtctldclient UpdateQueryThrottlerConfig` command, which validates an enabled configuration and stores it in the `Keyspace` and then in each cell's `SrvKeyspace`; a cell with no `SrvKeyspace` for the keyspace yet gets the configuration when its `SrvKeyspace` is built. If some cells can't be updated, the command fails with `UNAVAILABLE`, while the `Keyspace` and the other cells already have the new configuration, so re-run it to update the rest. Until then, if one of those cells holds a shard's primary and has no enabled configuration, `REPLICA` and `RDONLY` rules on `lag` in the updated cells can reject queries on a healthy shard, as the upgrade note describes. The command replaces the whole configuration, so `{"enabled":false}` also removes every rule. A disabled configuration is stored without validating the rest of it, and tablets ignore it. Rules can name the statement types `SELECT`, `INSERT`, `REPLACE`, `UPDATE`, `DELETE`, `DDL`, `SHOW`, `OTHER`, `ANALYZE`, `EXPLAIN`, `FLUSH` and `CALL_PROC`. Rules for `MIGRATION`, `SET` and `UNLOCK_TABLES` are refused: they would also reject `ALTER VITESS_MIGRATION ... CANCEL`, the statements that set up a session, and the `UNLOCK TABLES` that releases a `FLUSH TABLES ... WITH READ LOCK`. Rules for `SAVEPOINT`, `SAVEPOINT_ROLLBACK` (`ROLLBACK TO`) and `RELEASE` are refused as well, because those statements only run inside a transaction and could never be throttled. A tablet ignores rules for any of these statement types even if a configuration written straight to the topology server holds one. A rule names a metric either bare, such as `lag`, or with a scope, such as `shard/lag` or `self/lag`. `custom` is not supported, and neither are `default`, `self` and `shard` on their own, which name the throttler's default metric rather than `lag`. A metric can appear in any number of rules, but always spelled the same way, so a configuration that names both `lag` and `shard/lag` is refused. The dedicated throttler that the strategy checks keeps one threshold per metric, the lowest `above` among that metric's rules, and that is the threshold its status shows; each rule still applies its own thresholds. Tablets apply a change as soon as their `SrvKeyspace` watch delivers it, without a restart, but their decisions are based on throttler check results that they refresh every `--query-throttler-cache-update-interval` (default `10s`). So throttling starts and stops up to that long after a metric crosses its threshold, plus the time the throttler takes to collect the metric: under a second, or up to 5 seconds with an interval longer than a minute. A change that adds a metric or lowers its lowest threshold likewise takes effect up to that long after a tablet applies it. If refreshing the check keeps failing, for example because it times out, a tablet stops throttling once its last check result is more than six intervals old, rather than keep throttling on an old result. A disabled configuration runs no strategy. The strategy exports its metrics under the `QueryThrottlerTabletStrategy` prefix (for example `QueryThrottlerTabletStrategyDecisionCount` and `QueryThrottlerTabletStrategyCacheHits`), and registers them only once a tablet first runs it, so tablets that never enable it export none of them. The dedicated tablet throttler instance that the strategy checks exports its metrics under the `QueryThrottlerDedicated` prefix (for example `QueryThrottlerDedicatedCheckAnyTotal` and `QueryThrottlerDedicatedProbesTotal`), rather than into the tablet throttler's `Throttler*` metrics, and likewise only once the query throttler is enabled. Its MySQL connection pool keeps the `QueryThrottlerPool` prefix it has had since v23 (for example `QueryThrottlerPoolCapacity`) and, like every connection pool, exports those metrics on every tablet from startup.
+
+While a `TABLET_THROTTLER` configuration is enabled, in `dry_run` too and whatever metrics its rules use, the primary renews its heartbeat lease every 2 seconds. A tablet refreshes its throttler check only once per `--query-throttler-cache-update-interval`, which can be longer than an on-demand lease, and heartbeats that paused when the lease lapsed would read as replication lag on an idle, healthy shard, including right after a `lag` rule is added to a configuration that had none. So with the default heartbeat settings or with `--heartbeat-on-demand-duration`, the primary writes a heartbeat every `--heartbeat-interval` (default `1s`) for as long as the configuration is enabled, as it always does with `--heartbeat-enable`. Each heartbeat is a row write on the primary and a binary log event that every replica applies, which on-demand heartbeats otherwise avoid while nothing checks the throttler.
+
+`vtctldclient CheckThrottler` and `vtctldclient GetThrottlerStatus` have a new `--throttler-type` flag. It defaults to `DEFAULT_LAG_THROTTLER`, the tablet throttler; `DEDICATED_QUERY_THROTTLER` inspects the instance the query throttler checks. The responses have a new `throttler_type` field that names the throttler that answered. `DEDICATED_QUERY_THROTTLER` needs v25 throughout: a v24 `vtctld` drops `throttler_type` from the request and a v24 `vttablet` ignores it, so the tablet throttler answers instead, and `vtctldclient` then fails with `UNIMPLEMENTED` rather than print that answer as the query throttler's. The default works against any version.
+
+Existing query throttler metrics and behavior change as follows:
+
+- The dedicated tablet throttler instance now runs only while the query throttler is enabled. Previously it ran wherever the tablet throttler was enabled and wrote into the tablet throttler's `Throttler*` metrics, so those metrics now describe only the tablet throttler.
+- `QueryThrottlerThrottled` no longer has a `MetricValue` label, which created a new time series for every distinct metric value.
+- The `Workload` label of `QueryThrottlerRequests`, `QueryThrottlerThrottled`, `QueryThrottlerTotalLatencyNs` and `QueryThrottlerEvaluateLatencyNs` is `unknown` unless `--enable-per-workload-table-metrics` is set, to bound the number of time series. With the flag set, a query without a `WORKLOAD_NAME` is now labeled `unknown` rather than `default`.
+- In vtcombo and vtexplain, which run several tablets in one process, those four metrics no longer have a `Tablet` label. The tablets in a process now share one set of series.
+- While a configuration is enabled, `QueryThrottlerRequests`, `QueryThrottlerThrottled`, `QueryThrottlerTotalLatencyNs` and `QueryThrottlerEvaluateLatencyNs` no longer count the statements that the query throttler does not evaluate: the statements that VTTablet does not throttle, listed above, and statements of the types that rules cannot name.
+
+**Upgrade note**: upgrade every `vtctld`, `vttablet` and `vtgate` to v25 before enabling a `TABLET_THROTTLER` configuration. A v24 `vtgate` returns throttled queries to clients as `ER_TOO_MANY_USER_CONNECTIONS` (1203) rather than 1041, and until every other component is upgraded, query throttling can stop without anything reporting it:
+
+- A v24 `vtctld` rebuilds each `SrvKeyspace` with only the tablet throttler configuration, so `RebuildKeyspaceGraph` on it drops `query_throttler_config`.
+- A v24 `vttablet` or `vtgate` that starts in a cell with no `SrvKeyspace` for the keyspace creates one without `query_throttler_config`.
+- A v24 `vttablet` has no `TABLET_THROTTLER` strategy. It runs the NoOp strategy and logs `Unknown strategy ..., using NoOp`. While the configuration is enabled, it still records `QueryThrottlerRequests`, `QueryThrottlerTotalLatencyNs` and `QueryThrottlerEvaluateLatencyNs` for every query, labeled with the client's `WORKLOAD_NAME` and priority, which can create many time series.
+- A v24 `vttablet` answers a v25 primary's probes from its tablet throttler. While that throttler is disabled, the primary leaves the replica out, so its lag does not count.
+
+In the first two cases the tablets fall back to the NoOp strategy. To restore throttling, re-run `UpdateQueryThrottlerConfig` or rebuild the keyspace graph with a v25 `vtctld`.
+
+Until every `vttablet` is upgraded, a `lag` rule can also reject queries on a healthy shard. A replica's `lag` is the age of the last heartbeat it replicated, and with the default heartbeat settings or with `--heartbeat-on-demand-duration`, the primary writes heartbeats only while their lease is renewed, which in v25 the primary's own query throttler does for as long as the configuration is enabled. A v24 primary has no such throttler: its tablet throttler renews the lease for the replicas only while it is enabled, and a replica of a type in `--throttle-tablet-types` (default `replica`) asks it to only about once a minute. So while a v24 `vttablet` is the primary, the heartbeats that the v25 replicas read, and with them their `lag`, can go stale, and while they are stale, a `REPLICA` or `RDONLY` rule on `lag` rejects the queries it matches. The same happens while the primary's cell doesn't have the enabled configuration, for example in the first two cases above, or in a cell that `UpdateQueryThrottlerConfig` couldn't update. Unless the primary's heartbeats always run, with `--heartbeat-enable` and without `--heartbeat-on-demand-duration`, disable the configuration before downgrading a `vttablet` and before a reparent onto a `vttablet` that isn't upgraded yet, and as soon as an emergency reparent promotes one. To keep its rules, pass the whole configuration with `"enabled":false`.
+
 #### <a id="backup-include-binlogs"/>Back up binary logs with full builtin backups</a>
 
 A full backup taken with the `builtin` backup engine can now include the source's binary logs. Pass `--include-binlogs` to `vtbackup`, `vtctldclient Backup` or `vtctldclient BackupShard`. Restores need no flag: when a backup's manifest includes binary logs, a restore puts them in place under the target's own `log-bin` basename, adds them to the binlog index before `mysqld` starts, keeps their original file modification times, and does not reset or purge them. The restored server can therefore serve binlog streams (replicas, VStreams) for transactions from before the backup. Point-in-time recovery from such a backup still works.
@@ -163,6 +219,38 @@ Things to be aware of:
 See [#17667](https://github.com/vitessio/vitess/issues/17667).
 
 ### <a id="breaking-changes"/>Breaking Changes</a>
+
+#### <a id="glog-removed"/>`glog` logging removed</a>
+
+The `glog` backend and its command-line flags have been removed after their deprecation in
+[v24](../../24.0/24.0.0/summary.md#structured-logging). Vitess uses structured logging only.
+
+This release removes the following `glog` flags from each binary that registered them.
+
+- `--logtostderr`, `--alsologtostderr`, `--stderrthreshold`
+- `--log_dir`, `--log_link`, `--log_backtrace_at`
+- `--v`, `--vmodule`, `--logbuflevel`
+
+The following flags did not show a deprecation warning in v24. This release keeps them as no-ops that show a
+deprecation warning. v26 removes them.
+
+- `--log-structured`, `--log-rotate-max-size`, `--keep-logs`, `--keep-logs-by-mtime`, and `--purge-logs-interval` on
+  all binaries that registered them
+- `--logtostderr`, `--alsologtostderr`, `--stderrthreshold`, `--log_dir`, `--log_link`, `--log_backtrace_at`, `--v`,
+  `--vmodule`, and `--logbuflevel` on `vtctl`, `vtctldclient`, `vtctlclient`, `vtclient`, and `vtbench`
+
+A binary fails to start with `--log-structured=false`, because that value asks for `glog` log files.
+
+`vtctldclient` uses `-v` as the shorthand for `--version`, the same as the other binaries. `-v` does not set a log level.
+
+The `/debug/flushlogs` HTTP endpoint is deprecated and is a no-op. It responds with success and logs a deprecation
+warning. v26 removes it.
+
+**Migration**: remove the flags above from startup arguments.
+
+**Impact**: a binary fails to start when it receives a removed flag or `--log-structured=false`.
+
+See [#21310](https://github.com/vitessio/vitess/issues/21310).
 
 #### <a id="vttablet-watch-replication-stream-removed"/>`--watch-replication-stream` flag removed</a>
 
@@ -245,6 +333,47 @@ VTGate used to report a planned `REPLACE` statement with the `INSERT` statement 
 
 **Migration**: match `REPLACE` as well as `INSERT` wherever `REPLACE` statements should be included.
 
+#### <a id="vtgate-qualified-star-join-using"/>Qualified stars are no longer coalesced by `JOIN ... USING`</a>
+
+MySQL coalesces the join columns of a `JOIN ... USING` for an unqualified `*` only: a qualified `tbl.*` returns every column of the named table, join columns included. VTGate previously applied the coalescing to qualified stars too, omitting the join columns from the right-hand table's `tbl.*` and moving them to the front of the left-hand table's. Qualified stars now expand to every column of the named table in table order, matching MySQL, and unqualified `*` is unchanged.
+
+**Impact**: The right-hand table's `tbl.*` returns additional columns. The left-hand table's `tbl.*` keeps its column count and raises no error, so clients that read it by position get different columns, `ORDER BY` positions sort by a different column, and `INSERT ... SELECT tbl.*` writes values into different columns and can route rows to a different shard. Statements written against the old expansion now fail: a derived table selecting both stars has a duplicate column name, and an `INSERT ... SELECT` column list or a `UNION` whose column count matched the old expansion fails as it does on MySQL, although a `UNION` that VTGate deduplicates itself can fail with the existing `VT13001: [BUG] weight_string offsets did not line up for UNION` instead. A derived table or CTE column list sized for the old expansion no longer matches it.
+
+**Migration**: before upgrading, replace a qualified `tbl.*` selected from a `JOIN ... USING` with an explicit column list wherever its columns or their order matter, since an explicit list returns the same columns before and after the upgrade.
+
+See [#20759](https://github.com/vitessio/vitess/pull/20759) for details.
+
+#### <a id="log-constant-messages"/>Log messages are becoming constant, with values in attributes</a>
+
+Log messages across Vitess are being converted to constant messages, with the values they used to contain, such as tablet aliases, keyspaces, tables, positions, queries and errors, in structured attributes ([#21323](https://github.com/vitessio/vitess/issues/21323)). This keeps row data and query text out of the message itself. Some components are converted in this release, and others will follow.
+
+With the default JSON log format, each attribute is a field next to `msg`. With `--log-format=text`, attributes follow the message as `key=value` pairs.
+
+Converted lines follow these conventions:
+
+- The message is a fixed sentence, and every value is in an attribute.
+- Errors are under `error`. Many lines that log a Vitess error also log its code, such as `INVALID_ARGUMENT`, under `error_code`.
+- Lines from a throttled logger carry the logger's name under `logger`, where it used to prefix the message. Their report of skipped lines is `skipped log messages`, with `logger` and `skipped`.
+- With the JSON format, attributes logged as durations are integer nanoseconds. The text format prints durations such as `1.5s`. With `--log-err-stacks` set, errors from `vterrors.New`, `Errorf`, `Wrap` and the like still include their stack traces when logged as attributes, in both formats; with the JSON format, `error` is then the error's text followed by its stack traces.
+
+When a converted line logs a MySQL error under `error`, the record also gets `mysql_errno`, MySQL's error number as an integer, so you can filter and alert on it without parsing `error` ([#21982](https://github.com/vitessio/vitess/pull/21982)). `mysql_errno` holds only the number. MySQL's error text is still logged under `error`, except that with `--queryserver-config-terse-errors`, vttablet's `Request failed` line can have `mysql_errno` and `sql_state` but no `error`. If an error passed between Vitess components as plain text, the number is read back out of that text. A client can influence that text, so the number can sometimes be wrong or missing. Use it for filtering and alerts, not as proof.
+
+Some attributes can contain user data, such as query text, row values, column definitions or error messages. If you send Vitess logs somewhere others can read them, consider dropping or redacting keys like `error`, `query`, `row`, `values`, `alter`, `stderr` and `message`. More examples are listed in the doc comment of `go/tools/logcheck/logcheck.go`. That list isn't complete either, so if you filter logs, keeping only keys you know are safe is safer than trying to block every unsafe one. Lines that aren't converted yet can still carry these values in `msg`. `tablet` and `error_code` don't carry user data. `keyspace` and `shard` don't carry row or query data, but they can contain names a client sent.
+
+**Impact**: alerts, dashboards, log searches, log-based rules and redaction rules that match on a line's old message text, or on a value inside it, stop matching once that line is converted. For example, `Error applying event for table <table> while processing position <position>: <error>` is now `Error applying event`, with `table`, `processing_position` and `error` attributes.
+
+**Migration**: if you search or alert on a log line's text, match on its new constant message and filter on its attributes instead. For example, search for the message `Error applying event` with `table` set to `users`, rather than for the text `Error applying event for table users`. The pull requests linked from [#21323](https://github.com/vitessio/vitess/issues/21323) list, in their Deployment Notes, the changed lines you're most likely to be matching on.
+
+#### <a id="grpc-mtls-verified-leaf"/>gRPC mTLS authorization checks only the verified client certificate and refuses empty entries</a>
+
+With `--grpc-auth-mode=mtls`, `--grpc-auth-mtls-allowed-substrings` is now matched only against the subject of the client's verified leaf certificate, rather than against every certificate the client presents. In that mode, the flag also can no longer have an empty entry, which matched every subject: an unset or empty value (the flag is empty by default), or a leading, trailing or repeated colon, such as the trailing colon in `CN=vtctld:`.
+
+**Impact**: a process started with `--grpc-auth-mode=mtls` fails to start if `--grpc-auth-mtls-allowed-substrings` has an empty entry. An entry that matches only a non-leaf certificate that the client presents, such as an intermediate CA's subject, no longer admits that client, so RPCs between components, such as VTGate, VTOrc or vtctld calling an upgraded VTTablet, can start failing with `client certificate not authorized` (gRPC code `Unauthenticated`). The error is returned to the client, and the server doesn't log it.
+
+**Migration**: before upgrading, set `--grpc-auth-mtls-allowed-substrings` to a list of non-empty entries, and check that each client's certificate subject contains at least one of them. Entries are matched, as before, against the subject as Go formats it, such as `CN=vtctld,OU=Vitess,O=Example,C=US`. A client certificate with an empty subject, such as one that names the client only in its SANs, matches no entry: reissue it with a subject, or use the alternative below.
+
+If a server only needs its clients to hold a certificate issued by the `--grpc-ca` CA, `--grpc-ca` without `--grpc-auth-mode=mtls` already requires one on TLS connections; unlike mtls mode, though, it serves the plain-text connections that `--grpc-enable-optional-tls` accepts, without authenticating them. vttestserver can't use this alternative: it passes `--grpc-cert`, `--grpc-key` and `--grpc-ca` to vtcombo only in mtls mode, so to require client certificates it needs mtls mode, with `--grpc-auth-mtls-allowed-substrings` set.
+
 ### <a id="deprecations"/>Deprecations</a>
 
 #### <a id="deprecated-cli-flags"/>CLI Flags</a>
@@ -262,6 +391,18 @@ The VTTablet flag `--vreplication-enable-http-log` is now deprecated and is a no
 The vtctld and vtcombo flags `--cell`, `--proxy-tablets`, `--action-timeout`, and `--tablet-health-keep-alive` are now deprecated and are no-ops, as the [legacy vtctld HTTP API they configured has been removed](#vtctld-http-api-removed). The flags will be removed entirely in v26. This deprecation is tracked in https://github.com/vitessio/vitess/issues/21170.
 
 **Impact**: Remove any usage of these flags from vtctld and vtcombo startup scripts or configuration.
+
+The VTTablet and vtcombo flag `--query-throttler-config-refresh-interval` is now deprecated. It has had no effect since v24, when the query throttler started applying configuration changes as its `SrvKeyspace` topology watch delivers them, instead of polling on an interval. The flag will be removed entirely in v26.
+
+**Impact**: Remove any usage of the `--query-throttler-config-refresh-interval` flag from VTTablet and vtcombo startup scripts or configuration.
+
+The logging flags `--log-structured`, `--log-rotate-max-size`, `--keep-logs`, `--keep-logs-by-mtime`, and `--purge-logs-interval`, and the `glog` flags on `vtctl`, `vtctldclient`, `vtctlclient`, `vtclient`, and `vtbench`, are now deprecated and are no-ops, as the [`glog` backend has been removed](#glog-removed). The flags will be removed entirely in v26.
+
+**Impact**: Remove any usage of these flags from startup scripts or configuration.
+
+The `/debug/flushlogs` HTTP endpoint is now deprecated and is a no-op, as the [`glog` backend has been removed](#glog-removed). The endpoint will be removed entirely in v26.
+
+**Impact**: Remove any calls to `/debug/flushlogs`.
 
 #### <a id="deprecated-selectstream-rule-plan"/>Legacy streaming-path plan types in query rules</a>
 
@@ -310,6 +451,14 @@ See [#19906](https://github.com/vitessio/vitess/pull/19906) for details.
 
 See [#20870](https://github.com/vitessio/vitess/pull/20870) for details.
 
+#### <a id="vreplication-vdiff-update"/>`vdiff update` changes tablet picker options on an existing VDiff</a>
+
+`vtctldclient vdiff ... update <uuid>` merges tablet types (`PRIMARY`, `REPLICA`, `RDONLY`) and cells into the stored `_vt.vdiff.options` tablet picker options on each target shard primary, without changing lastpk/progress or core/report options. Only stopped or completed VDiffs can be updated: if the VDiff is pending, started, or in the error state on an affected shard, or a live controller exists there, the update is rejected. Stop it with `VDiff stop`, update, then `VDiff resume` so the new options take effect. Resume and retry continue from the stored progress, so the new tablet types and cells only apply to rows that have not been compared yet; rows already compared are not re-checked. To re-compare everything, create a new VDiff. Tablet types other than `PRIMARY`, `REPLICA`, and `RDONLY`, and cells that are not a cell or cell alias in the topology, are rejected before anything is stored. If a shard rejects the update, other shards may already have been updated; rerunning the update after stopping the remaining shards is safe. `--clear-source-cells` resets source cells to all cells in the source cluster (for Mount/Migrate workflows, the external cluster), and `--clear-target-cells` resets target cells to all cells in the local cluster. They are mutually exclusive with `--source-cells` / `--target-cells`. Optional `--target-shards` limits the fan-out. The RPC is `VDiffUpdate` on vtctld; there is no legacy vtctl command.
+
+The target tablets must run v25 or later. During an upgrade, a shard whose primary tablet still runs an older version rejects the update with a `FAILED_PRECONDITION` error, while shards with upgraded primaries may already have been updated. Rerun the update once all target primaries are upgraded.
+
+See [#21853](https://github.com/vitessio/vitess/issues/21853) for details.
+
 #### <a id="vreplication-materialize-cancel-data-protection"/>Preserve Materialize target data on cancel by default</a>
 
 `vtctldclient Materialize cancel` now preserves the materialized target tables and their data. To remove the target tables when canceling the workflow, explicitly pass `--keep-data=false`.
@@ -346,6 +495,14 @@ At the end of each copy cycle of a workflow or Online DDL migration, the target 
 - Tables copied before the upgrade keep their empty statistics until `ANALYZE TABLE` is run on them.
 
 See [#21749](https://github.com/vitessio/vitess/issues/21749) for details.
+
+#### <a id="vreplication-vstream-memory-bounds"/>Bounded memory for VStreamRows streams</a>
+
+The row streams behind VReplication copies and VDiffs (`VStreamRows`, `VStreamTables`) reuse one set of rows across packets on both the source and the receiving tablet. Each reused row only ever grew to the largest value it had held, so a long stream retained the sum of those high-water marks until it ended, and its dynamically sized packets had no upper bound. Both ends now drop the reused rows when they retain more than about four times the live packet, and dynamic packet sizing stops growing at 16 times `--vstream-packet-size`.
+
+This is controlled by the new `vttablet` flag `--vstream-memory-bounds`, on by default. `--vstream-memory-bounds=false` restores the previous behavior. On the source side it can also be set per workflow with `Workflow update --config-overrides vstream-memory-bounds=false`; a workflow that benefited from packets above 16 times the base can instead raise `vstream-packet-size` the same way. A workflow's config overrides are sent to every tablet it streams from and to, and a tablet rejects a key it does not know: a source on an earlier release fails the copy or the replication with an error naming the key (on v24 and earlier that surfaces as an "uncaught panic" error from the nil streamer). So set `vstream-memory-bounds` only once every source and target tablet runs a release that has it. A VDiff does not carry the workflow's overrides: its streams follow the tablets' `--vstream-memory-bounds` and `--vstream-packet-size` alone. The same goes for the copy phase of a VTGate `VStream`, which copies each table through the same row streamer and so also gets the sender's trim and the cap; VTGate sends no config overrides, so only the source tablets' flags apply to it.
+
+See [#20954](https://github.com/vitessio/vitess/issues/20954) for details.
 
 ### <a id="minor-changes-vtgate"/>VTGate</a>
 
@@ -789,6 +946,18 @@ Each tablet decides from its own `--throttle-tablet-types` whether the primary p
 
 See [#20248](https://github.com/vitessio/vitess/issues/20248) for details.
 
+#### <a id="vttablet-ddl-commit-wait-timings"/>New `DDLCommitWait` type in the `Waits` timings</a>
+
+The `Waits` timings have a new `DDLCommitWait` type. Before a VStream reloads the schema at a schema-changing DDL that it has read from the binlog, VTTablet waits up to `--schema-change-reload-timeout` for MySQL to commit the DDL, if the DDL has a MySQL GTID. `DDLCommitWait` times that wait, so a DDL that is slow to commit, such as one held for a semi-sync acknowledgement, shows in `Waits`. VStreams that reach a DDL while it is being waited for share one wait, which is timed once.
+
+See [#21887](https://github.com/vitessio/vitess/pull/21887) for details.
+
+
+#### <a id="vttablet-replication-init-shard-lock"/>Replication initialization is serialized with reparents</a>
+
+A replica now initializes replication at startup, and after a restore, under the shard lock, so a tablet that restarts or finishes a restore while an `EmergencyReparentShard` holds the shard lock no longer reconnects to the old primary. If another operation holds the lock for longer than the new `--init-replication-lock-wait` flag (default `1s`), the replica leaves replication unchanged and stays `NOT_SERVING` until VTOrc, a reparent or an operator starts replication; VTOrc has been required since v16. Replicas that restart together contend for the lock as well. The new `ReplicationInitDeferred` gauge is `1` while a replica waits this way. A longer wait lets replicas that restart together take turns, but a reparent that holds the lock can wait as long for the tablet's RPCs, so keep it well below the reparent's `--wait-replicas-timeout`. A tablet that waits out a reparent also initializes right after the reparent releases the lock, while the shard record can still name the old primary until the new primary publishes itself ([#21670](https://github.com/vitessio/vitess/issues/21670)): it then fails to start if the old primary doesn't answer, or can replicate from it if it does.
+
+See [#21802](https://github.com/vitessio/vitess/pull/21802) for details.
 
 ### <a id="minor-changes-vtctld"/>VTCtld</a>
 
@@ -845,7 +1014,11 @@ The builtin backup engine now supports splitting large files into chunks for par
 Two new flags control chunking behavior:
 
 - `--builtinbackup-file-chunk-threshold` (default `0`, chunking disabled): files larger than this size in bytes are split into chunks during backup.
-- `--builtinbackup-file-chunk-size` (default `1073741824` / 1 GiB): the target size in bytes for each chunk.
+- `--builtinbackup-file-chunk-size` (default `1073741824` / 1 GiB): the target size in bytes for each chunk. It must be a multiple of 1 MiB (`1048576`), so that chunks can be restored with `O_DIRECT`.
+
+A third flag controls how chunks are written to disk during restores:
+
+- `--builtinbackup-restore-write-mode` (default `buffered`): `buffered` writes chunks through the page cache. `direct` writes them with `O_DIRECT`, bypassing the page cache, and preallocates chunked files so that chunks of the same file are written in parallel. Direct mode requires Linux, a filesystem that supports `O_DIRECT` and `fallocate`, and a backup taken with a `--builtinbackup-file-chunk-size` that is a multiple of 1 MiB (`1048576`). If any of these is missing, the restore fails before the existing data is removed, and the backup can be restored with `buffered` instead. Direct mode only applies to files that were chunked when the backup was taken, i.e. backups taken with `--builtinbackup-file-chunk-threshold` greater than `0`, and only to their files above that threshold. All other files are still written buffered, and so are incremental backups, whose binlogs are written to a temporary directory and only read once.
 
 **Compatibility note:** Backups created with chunking enabled are **not restorable by older Vitess versions** that do not understand the `Chunks` field in the backup MANIFEST. Non-chunked backups (the default) remain fully compatible with older versions.
 

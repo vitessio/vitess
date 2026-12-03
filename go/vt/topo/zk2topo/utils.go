@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path"
 	"sort"
 	"strings"
@@ -130,7 +131,7 @@ func ResolveWildcards(ctx context.Context, zconn *ZkConn, zkPaths []string) ([]s
 			if err != nil {
 				mu.Lock()
 				if firstError != nil {
-					log.Info(fmt.Sprintf("Multiple error: %v", err))
+					log.Info("Multiple error", slog.Any("error", err))
 				} else {
 					firstError = err
 				}
@@ -202,7 +203,7 @@ func resolveRecursive(ctx context.Context, zconn *ZkConn, parts []string, toplev
 						if err != nil {
 							mu.Lock()
 							if firstError != nil {
-								log.Info(fmt.Sprintf("Multiple error: %v", err))
+								log.Info("Multiple error", slog.Any("error", err))
 							} else {
 								firstError = err
 							}
@@ -264,7 +265,7 @@ func DeleteRecursive(ctx context.Context, zconn *ZkConn, zkPath string, version 
 	}
 	// Remove the ability for other nodes to get created while we are trying to delete.
 	// Otherwise, you can enter a race condition, or get starved out from deleting.
-	err = zconn.SetACL(ctx, zkPath, zk.WorldACL(zk.PermAdmin|zk.PermDelete|zk.PermRead), version)
+	err = zconn.SetACL(ctx, zkPath, ACL(zk.PermAdmin|zk.PermDelete|zk.PermRead), version)
 	if err != nil {
 		return err
 	}

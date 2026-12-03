@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sort"
 	"strings"
@@ -37,6 +38,7 @@ import (
 	"vitess.io/vitess/go/test/utils"
 	"vitess.io/vitess/go/textutil"
 	"vitess.io/vitess/go/vt/key"
+	"vitess.io/vitess/go/vt/log/logtest"
 	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/mysqlctl/tmutils"
 	"vitess.io/vitess/go/vt/topo"
@@ -1514,6 +1516,75 @@ func TestWorkflowDelete(t *testing.T) {
 	}
 }
 
+// TestWorkflowDeleteAfterConcurrentSwitchTraffic confirms that WorkflowDelete
+// refuses to delete a workflow whose writes were switched while it waited for
+// the workflow lock, which SwitchTraffic holds while it switches traffic.
+func TestWorkflowDeleteAfterConcurrentSwitchTraffic(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	workflowName := "wf1"
+	tables := []string{"t1", "t1_2", "t1_3"}
+	sourceKeyspace := &testKeyspace{
+		KeyspaceName: "sourceks",
+		ShardNames:   []string{"0"},
+	}
+	targetKeyspace := &testKeyspace{
+		KeyspaceName: "targetks",
+		ShardNames:   []string{"-80", "80-"},
+	}
+	env := newTestEnv(t, ctx, defaultCellName, sourceKeyspace, targetKeyspace)
+	t.Cleanup(env.close)
+	env.tmc.schema = make(map[string]*tabletmanagerdatapb.SchemaDefinition, len(tables))
+	for _, table := range tables {
+		env.tmc.schema[table] = &tabletmanagerdatapb.SchemaDefinition{
+			TableDefinitions: []*tabletmanagerdatapb.TableDefinition{{
+				Name:   table,
+				Schema: fmt.Sprintf("CREATE TABLE %s (id BIGINT, name VARCHAR(64), PRIMARY KEY (id))", table),
+			}},
+		}
+	}
+
+	// Hold the workflow lock the way SwitchTraffic does while it switches traffic.
+	lockName := fmt.Sprintf("%s/%s", targetKeyspace.KeyspaceName, workflowName)
+	_, unlock, err := env.ts.LockName(ctx, lockName, "WorkflowSwitchTraffic")
+	require.NoError(t, err)
+	lockNameCalls := env.topoFactory.GetCallStats().Counts()["LockName"]
+
+	type deleteResult struct {
+		resp *vtctldatapb.WorkflowDeleteResponse
+		err  error
+	}
+	results := make(chan deleteResult, 1)
+	go func() {
+		resp, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+			Keyspace: targetKeyspace.KeyspaceName,
+			Workflow: workflowName,
+		})
+		results <- deleteResult{resp: resp, err: err}
+	}()
+
+	// Wait until WorkflowDelete waits for the workflow lock.
+	assert.Eventually(t, func() bool {
+		return env.topoFactory.GetCallStats().Counts()["LockName"] > lockNameCalls
+	}, 30*time.Second, 10*time.Millisecond)
+
+	// Switch writes, then release the lock as SwitchTraffic does when it finishes.
+	env.updateTableRoutingRules(t, ctx, allTabletTypes, tables,
+		sourceKeyspace.KeyspaceName, targetKeyspace.KeyspaceName, targetKeyspace.KeyspaceName)
+	unlock(&err)
+	require.NoError(t, err)
+
+	res := <-results
+	require.ErrorIs(t, res.err, ErrWorkflowDeleteWritesSwitched)
+	require.Nil(t, res.resp)
+
+	// The routing rules that send traffic to the target are still in place.
+	rr, err := env.ts.GetRoutingRules(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, rr.Rules)
+}
+
 func TestMoveTablesTrafficSwitching(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
@@ -1651,6 +1722,9 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 		// wantCanceled means that the failed switch must have been canceled,
 		// leaving writes on the source.
 		wantCanceled bool
+		// wantRefreshWarnings means that the forced partial refreshes of the
+		// failing source and target tablets must be logged.
+		wantRefreshWarnings bool
 	}{
 		{
 			name: "basic forward",
@@ -2043,6 +2117,7 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 				StartState:   "Reads Not Switched. Writes Not Switched",
 				CurrentState: "All Reads Switched. Writes Switched",
 			},
+			wantRefreshWarnings: true,
 		},
 		{
 			name: "forward with an error reading the source positions",
@@ -2175,6 +2250,7 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 				}
 			}
 
+			logs := logtest.Capture(t, slog.LevelInfo)
 			got, err := env.ws.WorkflowSwitchTraffic(ctx, tc.req)
 			if tc.check != nil {
 				defer tc.check(t, env, err)
@@ -2201,6 +2277,26 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, tc.want.String(), got.String(), "Server.WorkflowSwitchTraffic() = %v, want %v", got, tc.want)
+
+			if tc.wantRefreshWarnings {
+				refreshed := make(map[string]bool)
+				for _, record := range logs.Records(t) {
+					msg := record["msg"]
+					if msg != "failed to successfully refresh all tablets in the source shard" &&
+						msg != "failed to successfully refresh all tablets in the target shard" {
+						continue
+					}
+					assert.Equal(t, "WARN", record["level"])
+					assert.Equal(t, workflowName, record["workflow"])
+					assert.Contains(t, record["partial_refresh_details"], "tablet refresh error")
+					// The refresh RPC failed but the topo read didn't, so there
+					// is no error to log.
+					assert.NotContains(t, record, "error")
+					refreshed[fmt.Sprintf("%s %s/%s", msg, record["keyspace"], record["shard"])] = true
+				}
+				assert.True(t, refreshed["failed to successfully refresh all tablets in the source shard "+sourceKeyspaceName+"/0"], refreshed)
+				assert.True(t, refreshed["failed to successfully refresh all tablets in the target shard "+targetKeyspaceName+"/-80"], refreshed)
+			}
 
 			if tc.multiTenant { // Confirm the keyspace routing rules
 				gotKrrs, err := env.ts.GetKeyspaceRoutingRules(ctx)
@@ -3556,53 +3652,109 @@ func TestDeleteShard(t *testing.T) {
 	assert.ErrorContains(t, err, "node doesn't exist")
 }
 
+// TestCopySchemaShard confirms that the source schema is copied to the target
+// shard. Template syntax in the source schema, which anyone able to run DDL can
+// put there (e.g. in a comment, a column name or a default value), is copied
+// literally and is never evaluated, and it cannot crash the process. A table
+// definition that is more than one statement is refused.
 func TestCopySchemaShard(t *testing.T) {
-	ctx := t.Context()
-
-	sourceKeyspace := &testKeyspace{"source_keyspace", []string{"-"}}
-	targetKeyspace := &testKeyspace{"target_keyspace", []string{"-"}}
-
-	te := newTestEnv(t, ctx, defaultCellName, sourceKeyspace, targetKeyspace)
-	defer te.close()
-
-	sqlSchema := `create table t1(id bigint(20) unsigned auto_increment, msg varchar(64), primary key (id)) Engine=InnoDB;`
-	te.tmc.schema[sourceKeyspace.KeyspaceName+".t1"] = &tabletmanagerdatapb.SchemaDefinition{
-		DatabaseSchema: "CREATE DATABASE {{.DatabaseName}}",
-		TableDefinitions: []*tabletmanagerdatapb.TableDefinition{
-			{
-				Name:   "t1",
-				Schema: sqlSchema,
-				Columns: []string{
-					"id",
-					"msg",
-				},
-				Type: tmutils.TableBaseTable,
-			},
+	plainSchema := "create table t1(id bigint(20) unsigned auto_increment, msg varchar(64), " +
+		"primary key (id)) Engine=InnoDB;"
+	testCases := []struct {
+		name        string
+		tableSchema string
+		wantSQL     string
+		wantErr     string
+	}{
+		{
+			name:        "plain",
+			tableSchema: plainSchema,
+			wantSQL:     plainSchema,
+		},
+		{
+			name: "template actions",
+			tableSchema: "CREATE TABLE `t1` (\n" +
+				"  `{{.}}` bigint NOT NULL COMMENT '{{printf \"%c\" 39}}',\n" +
+				"  `msg` varchar(64) DEFAULT NULL,\n" +
+				"  PRIMARY KEY (`{{.}}`)\n" +
+				") ENGINE=InnoDB COMMENT='{{printf \"%c\" 39}}; SELECT 1; -- '",
+			wantSQL: "CREATE TABLE `vt_target_keyspace`.`t1` (\n" +
+				"  `{{.}}` bigint NOT NULL COMMENT '{{printf \"%c\" 39}}',\n" +
+				"  `msg` varchar(64) DEFAULT NULL,\n" +
+				"  PRIMARY KEY (`{{.}}`)\n" +
+				") ENGINE=InnoDB COMMENT='{{printf \"%c\" 39}}; SELECT 1; -- '",
+		},
+		{
+			name: "malformed actions",
+			tableSchema: "CREATE TABLE `t1` (\n" +
+				"  `id` bigint NOT NULL,\n" +
+				"  `msg` varchar(64) DEFAULT '}}{{ end }}',\n" +
+				"  PRIMARY KEY (`id`)\n" +
+				") ENGINE=InnoDB COMMENT='{{'",
+			wantSQL: "CREATE TABLE `vt_target_keyspace`.`t1` (\n" +
+				"  `id` bigint NOT NULL,\n" +
+				"  `msg` varchar(64) DEFAULT '}}{{ end }}',\n" +
+				"  PRIMARY KEY (`id`)\n" +
+				") ENGINE=InnoDB COMMENT='{{'",
+		},
+		{
+			name: "multiple statements",
+			tableSchema: "CREATE TABLE `t1` (\n" +
+				"  `id` bigint NOT NULL,\n" +
+				"  PRIMARY KEY (`id`)\n" +
+				") ENGINE=InnoDB COMMENT=''; SELECT 1; -- '",
+			wantErr: "tables on the destination are not the cause",
 		},
 	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
 
-	// Expect queries on target shards
-	te.tmc.expectApplySchemaRequest(200, &applySchemaRequestResponse{
-		change: &tmutils.SchemaChange{
-			SQL:              "CREATE DATABASE `vt_target_keyspace`",
-			Force:            false,
-			AllowReplication: true,
-			SQLMode:          vreplication.SQLMode,
-		},
-	})
-	te.tmc.expectApplySchemaRequest(200, &applySchemaRequestResponse{
-		change: &tmutils.SchemaChange{
-			SQL:              sqlSchema,
-			Force:            false,
-			AllowReplication: true,
-			SQLMode:          vreplication.SQLMode,
-		},
-	})
+			sourceKeyspace := &testKeyspace{"source_keyspace", []string{"-"}}
+			targetKeyspace := &testKeyspace{"target_keyspace", []string{"-"}}
 
-	sourceTablet := te.tablets[sourceKeyspace.KeyspaceName][100]
-	err := te.ws.CopySchemaShard(ctx, sourceTablet.Alias, []string{"/.*/"}, nil, false, targetKeyspace.KeyspaceName, "-", 1*time.Second, true)
-	require.NoError(t, err)
-	assert.Empty(t, te.tmc.applySchemaRequests[200])
+			te := newTestEnv(t, ctx, defaultCellName, sourceKeyspace, targetKeyspace)
+			t.Cleanup(te.close)
+
+			te.tmc.schema[sourceKeyspace.KeyspaceName+".t1"] = &tabletmanagerdatapb.SchemaDefinition{
+				DatabaseSchema: "CREATE DATABASE {{.DatabaseName}}",
+				TableDefinitions: []*tabletmanagerdatapb.TableDefinition{
+					{
+						Name:    "t1",
+						Schema:  tc.tableSchema,
+						Columns: []string{"id", "msg"},
+						Type:    tmutils.TableBaseTable,
+					},
+				},
+			}
+
+			te.tmc.expectApplySchemaRequest(200, &applySchemaRequestResponse{
+				change: &tmutils.SchemaChange{
+					SQL:              "CREATE DATABASE `vt_target_keyspace`",
+					AllowReplication: true,
+					SQLMode:          vreplication.SQLMode,
+				},
+			})
+			if tc.wantErr == "" {
+				te.tmc.expectApplySchemaRequest(200, &applySchemaRequestResponse{
+					change: &tmutils.SchemaChange{
+						SQL:              tc.wantSQL,
+						AllowReplication: true,
+						SQLMode:          vreplication.SQLMode,
+					},
+				})
+			}
+
+			sourceTablet := te.tablets[sourceKeyspace.KeyspaceName][100]
+			err := te.ws.CopySchemaShard(ctx, sourceTablet.Alias, []string{"/.*/"}, nil, false, targetKeyspace.KeyspaceName, "-", 1*time.Second, true)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Empty(t, te.tmc.applySchemaRequests[200])
+		})
+	}
 }
 
 func TestValidateShardsHaveVReplicationPermissions(t *testing.T) {

@@ -88,6 +88,7 @@ func TestMain(m *testing.M) {
 type testEnv struct {
 	ws                             *Server
 	ts                             *topo.Server
+	topoFactory                    *memorytopo.Factory
 	tmc                            *testTMClient
 	sourceKeyspace, targetKeyspace *testKeyspace
 	// Keyed first by keyspace name, then tablet UID.
@@ -97,8 +98,10 @@ type testEnv struct {
 
 func newTestEnv(t *testing.T, ctx context.Context, cell string, sourceKeyspace, targetKeyspace *testKeyspace) *testEnv {
 	t.Helper()
+	ts, topoFactory := memorytopo.NewServerAndFactory(ctx, cell)
 	env := &testEnv{
-		ts:             memorytopo.NewServer(ctx, cell),
+		ts:             ts,
+		topoFactory:    topoFactory,
 		sourceKeyspace: sourceKeyspace,
 		targetKeyspace: targetKeyspace,
 		tablets:        make(map[string]map[int]*topodatapb.Tablet),
@@ -722,7 +725,27 @@ func (tmc *testTMClient) ReadVReplicationWorkflows(ctx context.Context, tablet *
 
 	workflowKey := tmc.GetWorkflowKey(tablet.Keyspace, tablet.Shard)
 	if resp := tmc.getVReplicationWorkflowsResponse(workflowKey); resp != nil {
-		return resp, nil
+		if len(req.IncludeIds) == 0 {
+			return resp, nil
+		}
+		// Honor the id filter like a tablet does: a queued response holds every
+		// stream of the shard, and the caller may only ask for some of them.
+		filtered := &tabletmanagerdatapb.ReadVReplicationWorkflowsResponse{}
+		for _, wf := range resp.Workflows {
+			var streams []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream
+			for _, stream := range wf.Streams {
+				if slices.Contains(req.IncludeIds, stream.Id) {
+					streams = append(streams, stream)
+				}
+			}
+			if len(streams) == 0 {
+				continue
+			}
+			wf = proto.Clone(wf).(*tabletmanagerdatapb.ReadVReplicationWorkflowResponse)
+			wf.Streams = streams
+			filtered.Workflows = append(filtered.Workflows, wf)
+		}
+		return filtered, nil
 	}
 	workflowType := binlogdatapb.VReplicationWorkflowType_MoveTables
 	if len(req.IncludeWorkflows) > 0 {

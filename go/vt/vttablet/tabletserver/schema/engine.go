@@ -21,13 +21,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	maps0 "maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/exp/maps"
+	"golang.org/x/sync/singleflight"
 
 	"vitess.io/vitess/go/acl"
 	"vitess.io/vitess/go/constants/sidecar"
@@ -60,6 +63,9 @@ import (
 
 type notifier func(full map[string]*Table, created, altered, dropped []*Table, udfsChanged bool)
 
+// slowDDLCommitWait is how long a wait for MySQL to commit a DDL can take before it is logged.
+const slowDDLCommitWait = time.Second
+
 // Engine stores the schema info and performs operations that
 // keep itself up-to-date.
 type Engine struct {
@@ -90,6 +96,9 @@ type Engine struct {
 	ticks           *timer.Timer
 	reloadTimeout   time.Duration
 	throttledLogger *logutil.ThrottledLogger
+	// ddlCommitWaits shares one wait for a DDL to commit among the vstreams that reach it, keyed
+	// by the DDL's GTID.
+	ddlCommitWaits singleflight.Group
 
 	// dbCreationFailed is for preventing log spam.
 	dbCreationFailed bool
@@ -162,7 +171,7 @@ func (se *Engine) InitDBConfig(cp dbconfigs.Connector) {
 func (se *Engine) syncSidecarDB(ctx context.Context, conn *dbconnpool.DBConnection) error {
 	log.Info("In syncSidecarDB")
 	defer func(start time.Time) {
-		log.Info(fmt.Sprintf("syncSidecarDB took %d ms", time.Since(start).Milliseconds()))
+		log.Info("syncSidecarDB finished", slog.Duration("duration", time.Since(start)))
 	}(time.Now())
 
 	var exec sidecardb.Exec = func(ctx context.Context, query string, maxRows int, useDB bool) (*sqltypes.Result, error) {
@@ -175,12 +184,12 @@ func (se *Engine) syncSidecarDB(ctx context.Context, conn *dbconnpool.DBConnecti
 		return conn.ExecuteFetch(query, maxRows, true)
 	}
 	if err := sidecardb.Init(ctx, se.env.Environment(), exec); err != nil {
-		log.Error(fmt.Sprintf("Error in sidecardb.Init: %+v", err))
+		log.Error("Error in sidecardb.Init", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		if se.env.Config().DB.HasGlobalSettings() {
 			log.Warn("Ignoring sidecardb.Init error for unmanaged tablets")
 			return nil
 		}
-		log.Error(fmt.Sprintf("syncSidecarDB error %+v", err))
+		log.Error("syncSidecarDB error", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		return err
 	}
 	log.Info("syncSidecarDB done")
@@ -227,13 +236,13 @@ func (se *Engine) EnsureConnectionAndDB(tabletType topodatapb.TabletType, servin
 	if err != nil {
 		if !se.dbCreationFailed {
 			// This is the first failure.
-			log.Error(fmt.Sprintf("db creation failed for %v: %v, will keep retrying", dbname, err))
+			log.Error("db creation failed, will keep retrying", slog.String("db_name", dbname), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 			se.dbCreationFailed = true
 		}
 		return err
 	}
 
-	log.Info(fmt.Sprintf("db %v created", dbname))
+	log.Info("db created", slog.String("db_name", dbname))
 	se.dbCreationFailed = false
 	// creates sidecar schema, the first time the database is created
 	if err := se.syncSidecarDB(ctx, conn); err != nil {
@@ -280,7 +289,7 @@ func (se *Engine) Open() error {
 	se.ticks.Start(func() {
 		// update stats on periodic reloads
 		if err := se.reloadAndIncludeStats(ctx); err != nil {
-			log.Error(fmt.Sprintf("periodic schema reload failed: %v", err))
+			log.Error("periodic schema reload failed", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		}
 	})
 
@@ -397,13 +406,114 @@ func (se *Engine) ReloadAtEx(ctx context.Context, pos replication.Position, incl
 		return nil
 	}
 	if !pos.IsZero() && se.reloadAtPos.AtLeast(pos) {
-		log.V(2).Info("ReloadAtEx: found cached schema at " + replication.EncodePosition(pos))
+		log.Debug("ReloadAtEx: found cached schema", slog.String("position", replication.EncodePosition(pos)))
 		return nil
 	}
 	if err := se.reload(ctx, includeStats); err != nil {
 		return err
 	}
 	se.reloadAtPos = pos
+	return nil
+}
+
+// ReloadAtDDL reloads the schema at pos, the position of a DDL that the caller has read from the
+// binlog, once MySQL has committed that DDL, whose GTID is ddlGTID. MySQL sends a transaction's
+// binlog events to the binlog dump threads once the binlog is synced, before the transaction
+// commits, and with semi-sync AFTER_SYNC the commit then waits for a replica's acknowledgement. A
+// reload in that window doesn't see the DDL, yet records pos as reloaded, and the schema tracker
+// then saves the schema from before the DDL as the DDL's version.
+//
+// It waits only for a MySQL GTID, which @@gtid_executed includes once its transaction has
+// committed. The file position and MariaDB waits follow a replica's SQL thread, which doesn't
+// advance on a primary, so a DDL with any other kind of GTID is reloaded at right away.
+func (se *Engine) ReloadAtDDL(
+	ctx context.Context, pos replication.Position, ddlGTID replication.GTID,
+) error {
+	if err := se.waitForDDLCommit(ctx, pos, ddlGTID); err != nil {
+		return err
+	}
+	return se.ReloadAt(ctx, pos)
+}
+
+// waitForDDLCommit waits until MySQL has committed the DDL whose GTID is ddlGTID, for up to the
+// reload timeout. It waits only for the DDL's own GTID: the rest of pos can include GTIDs that
+// this server will never execute, such as errant ones in the position a stream started from.
+func (se *Engine) waitForDDLCommit(
+	ctx context.Context, pos replication.Position, ddlGTID replication.GTID,
+) error {
+	mysqlGTID, ok := ddlGTID.(replication.Mysql56GTID)
+	if !ok {
+		return nil
+	}
+	se.mu.Lock()
+	isOpen := se.isOpen
+	reloaded := se.reloadAtPos.AtLeast(pos)
+	se.mu.Unlock()
+	if !isOpen {
+		return nil
+	}
+	if reloaded {
+		// That reload, at a position at least as recent, ran after its own DDL committed. With
+		// binlog_order_commits on, MySQL's default, transactions commit in binlog order, so this
+		// earlier DDL had committed too.
+		return nil
+	}
+
+	// The vstreams that reach a DDL before any reload at it share one wait, so that a DDL that is
+	// slow to commit, such as one held for a semi-sync acknowledgement, costs one MySQL
+	// connection rather than one per vstream. The shared wait doesn't end with any one caller's
+	// context; each caller stops waiting when its own context ends.
+	shared := se.ddlCommitWaits.DoChan(mysqlGTID.String(), func() (any, error) {
+		return nil, se.waitForGTID(context.WithoutCancel(ctx), mysqlGTID)
+	})
+	select {
+	case result := <-shared:
+		return result.Err
+	case <-ctx.Done():
+		return vterrors.Wrapf(ctx.Err(),
+			"stopped waiting for the DDL with GTID %v to commit before reloading the schema",
+			mysqlGTID)
+	}
+}
+
+// waitForGTID waits until MySQL has committed the transaction whose GTID is gtid, for up to the
+// reload timeout. It runs in the goroutine that ddlCommitWaits starts for a DDL's first waiter,
+// which ends when MySQL commits the DDL, the reload timeout passes or the connection fails, even
+// if every waiter has stopped waiting by then.
+func (se *Engine) waitForGTID(ctx context.Context, gtid replication.Mysql56GTID) error {
+	// Each wait is timed from before it connects, whatever its outcome, since its callers are
+	// held from then on. A DDL that is slow to commit, such as one held for a semi-sync
+	// acknowledgement, and a connection that is slow or fails, then show in the metrics. It is
+	// one sample per shared wait, not per vstream: a vstream that joins partway through, or whose
+	// context ends first, is held for less. It goes in the Waits timings with the tablet's other
+	// waits, since the totals of the SchemaReload timings count only reloads.
+	start := time.Now()
+	defer se.env.Stats().WaitTimings.Record("DDLCommitWait", start)
+	ctx, cancel := context.WithTimeout(ctx, se.reloadTimeout)
+	defer cancel()
+	conn, err := se.cp.Connect(ctx)
+	if err != nil {
+		return vterrors.Wrapf(err,
+			"failed to connect to wait for the DDL with GTID %v to commit", gtid)
+	}
+	defer conn.Close()
+	// The wait query doesn't watch its context, so closing the connection is what ends the wait
+	// when the reload timeout passes while MySQL has stopped answering.
+	stop := context.AfterFunc(ctx, conn.Close)
+	defer stop()
+
+	ddlPos := replication.Position{GTIDSet: gtid.GTIDSet()}
+	if err := conn.WaitUntilPosition(ctx, ddlPos); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = ctxErr
+		}
+		return vterrors.Wrapf(err,
+			"failed to wait for the DDL with GTID %v to commit before reloading the schema", gtid)
+	}
+	if waited := time.Since(start); waited > slowDDLCommitWait {
+		log.Warn("Waited for MySQL to commit a DDL before reloading the schema",
+			slog.String("gtid", gtid.String()), slog.Duration("waited", waited))
+	}
 	return nil
 }
 
@@ -490,7 +600,7 @@ func (se *Engine) reload(ctx context.Context, includeStats bool) error {
 		includeStats = false
 
 		if err := se.updateTableIndexMetrics(ctx, conn.Conn); err != nil {
-			log.Error(fmt.Sprintf("Updating index/table statistics failed, error: %v", err))
+			log.Error("Updating index/table statistics failed", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		}
 	}
 	tableData, err := getTableData(ctx, conn.Conn, includeStats)
@@ -522,7 +632,7 @@ func (se *Engine) reload(ctx context.Context, includeStats bool) error {
 
 	udfsChanged, err := getChangedUserDefinedFunctions(ctx, conn.Conn, shouldUseDatabase)
 	if err != nil {
-		se.throttledLogger.Errorf("error in getting changed UDFs: %v", err)
+		se.throttledLogger.Error("error in getting changed UDFs", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 	}
 
 	rec := concurrency.AllErrorRecorder{}
@@ -588,7 +698,7 @@ func (se *Engine) reload(ctx context.Context, includeStats bool) error {
 			continue
 		}
 
-		log.V(2).Info("Reading schema for table: " + tableName)
+		log.Debug("Reading schema for table", slog.String("table", tableName))
 		tableType := row[1].String()
 		table, err := LoadTable(conn, se.cp.DBName(), tableName, tableType, row[3].ToString(), se.env.Environment().CollationEnv(),
 			se.env.Config().TrackSchemaVersions)
@@ -629,7 +739,7 @@ func (se *Engine) reload(ctx context.Context, includeStats bool) error {
 		// So, we do this step in the end when we can receive no more errors that fail the reload operation.
 		err = reloadDataInDB(ctx, conn.Conn, altered, created, dropped, udfsChanged, se.env.Environment().Parser())
 		if err != nil {
-			log.Error(fmt.Sprintf("error in updating schema information in Engine.reload() - %v", err))
+			log.Error("error in updating schema information in Engine.reload()", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		}
 	}
 
@@ -637,7 +747,11 @@ func (se *Engine) reload(ctx context.Context, includeStats bool) error {
 	maps0.Copy(se.tables, changedTables)
 	se.lastChange = curTime
 	if len(created) > 0 || len(altered) > 0 || len(dropped) > 0 {
-		log.Info(fmt.Sprintf("schema engine created %v, altered %v, dropped %v", extractNamesFromTablesList(created), extractNamesFromTablesList(altered), extractNamesFromTablesList(dropped)))
+		log.Info("schema engine created, altered, dropped tables",
+			slog.Any("created_tables", extractNamesFromTablesList(created)),
+			slog.Any("altered_tables", extractNamesFromTablesList(altered)),
+			slog.Any("dropped_tables", extractNamesFromTablesList(dropped)),
+		)
 	}
 	se.broadcast(created, altered, dropped, udfsChanged)
 	return nil
@@ -704,7 +818,7 @@ func (se *Engine) updateInnoDBRowsRead(ctx context.Context, conn *connpool.Conn)
 
 		se.innoDbReadRowsCounter.Set(value)
 	} else {
-		log.Warn(fmt.Sprintf("got strange results from 'show status': %v", readRowsData.Rows))
+		log.Warn("got strange results from 'show status'", slog.String("result", fmt.Sprint(readRowsData.Rows)))
 	}
 	return nil
 }
@@ -901,7 +1015,7 @@ func (se *Engine) RefreshHistorianForStreamStart(ctx context.Context) error {
 func (se *Engine) GetTableForPos(ctx context.Context, tableName sqlparser.IdentifierCS, gtid string) (*binlogdatapb.MinimalTable, error) {
 	mt, err := se.historian.GetTableForPos(tableName, gtid)
 	if err != nil {
-		log.Info("GetTableForPos returned error: " + err.Error())
+		log.Info("GetTableForPos returned error", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		return nil, err
 	}
 	if mt != nil {
@@ -941,7 +1055,7 @@ func (se *Engine) GetTableForPos(ctx context.Context, tableName sqlparser.Identi
 	// It's expected that internal tables are not found within VReplication workflows.
 	// No need to refresh the cache for internal tables.
 	if schema.IsInternalOperationTableName(tableNameStr) {
-		log.Info(fmt.Sprintf("internal table %v found in vttablet schema: skipping for GTID search", tableNameStr))
+		log.Info("internal table found in vttablet schema: skipping for GTID search", slog.String("table", tableNameStr))
 		return nil, nil
 	}
 	// We don't currently have the non-internal table in the cache. This can happen when
@@ -965,7 +1079,14 @@ func (se *Engine) GetTableForPos(ctx context.Context, tableName sqlparser.Identi
 		}
 	}
 
-	log.Info(fmt.Sprintf("table %v not found in vttablet schema, current tables: %v", tableNameStr, se.tables))
+	tables := slices.Sorted(maps0.Keys(se.tables))
+	if tables == nil {
+		tables = []string{}
+	}
+	log.Info("table not found in vttablet schema",
+		slog.String("table", tableNameStr),
+		slog.Any("tables", tables),
+	)
 	return nil, fmt.Errorf("table %v not found in vttablet schema", tableNameStr)
 }
 
@@ -1208,10 +1329,7 @@ func (se *Engine) Environment() *vtenv.Environment {
 }
 
 func extractNamesFromTablesList(tables []*Table) []string {
-	var tableNames []string
-	if len(tables) > 0 {
-		tableNames = make([]string, 0, len(tables))
-	}
+	tableNames := make([]string, 0, len(tables))
 	for _, table := range tables {
 		tableNames = append(tableNames, table.Name.String())
 	}
@@ -1224,7 +1342,14 @@ func (se *Engine) ResetSequences(tables []string) error {
 	for _, tableName := range tables {
 		if table, ok := se.tables[tableName]; ok {
 			if table.SequenceInfo != nil {
-				log.Info(fmt.Sprintf("Resetting sequence info for table %s: %+v", tableName, table.SequenceInfo))
+				table.SequenceInfo.Lock()
+				nextVal, lastVal := table.SequenceInfo.NextVal, table.SequenceInfo.LastVal
+				table.SequenceInfo.Unlock()
+				log.Info("Resetting sequence info for table",
+					slog.String("table", tableName),
+					slog.Int64("next_value", nextVal),
+					slog.Int64("last_value", lastVal),
+				)
 				table.SequenceInfo.Reset()
 			}
 		} else {
