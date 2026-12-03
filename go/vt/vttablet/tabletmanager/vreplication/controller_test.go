@@ -33,6 +33,7 @@ import (
 	vttablet "vitess.io/vitess/go/vt/vttablet/common"
 
 	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/vt/binlog/binlogplayer"
 	"vitess.io/vitess/go/vt/discovery"
 	"vitess.io/vitess/go/vt/mysqlctl"
@@ -850,4 +851,17 @@ func TestControllerErrorLogMessages(t *testing.T) {
 	expectedRetryPrefix := fmt.Sprintf("workflow %s, stream %s: error, will retry after", workflowName, streamID)
 	require.Contains(t, errorLogs, expectedRetryPrefix,
 		"log message should have format 'workflow X, stream Y: error, will retry after ...', got: %s", errorLogs)
+}
+
+// setGlobalThrottledCount gives the tests a ThrottledCount to increment when
+// the engine tests have left globalStats as an empty vrStats, and restores the
+// previous globalStats afterwards. Same helper and name as upstream main's
+// (vitessio#21851), so that later cherry-picks of tests that call it apply cleanly.
+func setGlobalThrottledCount(t *testing.T) {
+	if globalStats.ThrottledCount != nil {
+		return
+	}
+	savedGlobalStats := globalStats
+	globalStats = &vrStats{ThrottledCount: stats.NewCounter("", "")}
+	t.Cleanup(func() { globalStats = savedGlobalStats })
 }
