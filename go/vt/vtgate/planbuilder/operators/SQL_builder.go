@@ -36,6 +36,7 @@ type (
 		stmt        sqlparser.Statement
 		tableNames  []string
 		dmlOperator Operator
+		inJoin      bool
 	}
 )
 
@@ -52,6 +53,13 @@ func ToSQL(ctx *plancontext.PlanningContext, op Operator) (_ sqlparser.Statement
 
 	q := &queryBuilder{ctx: ctx}
 	buildQuery(op, q)
+	if sel, ok := q.stmt.(*sqlparser.Select); ok && len(sel.From) == 0 && (sel.SelectExprs == nil || len(sel.SelectExprs.Exprs) == 0) {
+		sel.SelectExprs = &sqlparser.SelectExprs{
+			Exprs: []sqlparser.SelectExpr{
+				&sqlparser.AliasedExpr{Expr: sqlparser.NewIntLiteral("1")},
+			},
+		}
+	}
 	if ctx.SemTable != nil {
 		q.sortTables()
 	}
@@ -567,6 +575,9 @@ func buildTable(op *Table, qb *queryBuilder) {
 	}
 
 	if !qb.includeTable(op) {
+		if !qb.inJoin && qb.stmt == nil {
+			qb.stmt = &sqlparser.Select{}
+		}
 		return
 	}
 
@@ -622,10 +633,13 @@ func buildApplyJoin(op *ApplyJoin, qb *queryBuilder) {
 	})
 	pred := sqlparser.AndExpressions(preds...)
 
+	prevInJoin := qb.inJoin
+	qb.inJoin = true
 	buildQuery(op.LHS, qb)
 
-	qbR := &queryBuilder{ctx: qb.ctx}
+	qbR := &queryBuilder{ctx: qb.ctx, inJoin: true}
 	buildQuery(op.RHS, qbR)
+	qb.inJoin = prevInJoin
 
 	switch {
 	// if we have a recursive cte, we might be missing a statement from one of the sides
