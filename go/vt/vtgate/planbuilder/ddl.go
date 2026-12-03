@@ -339,24 +339,31 @@ func buildDropView(vschema plancontext.VSchema, ddlStatement sqlparser.DDLStatem
 	}
 	var ks *vindexes.Keyspace
 	viewMap := make(map[string]any)
-	for _, tbl := range ddlStatement.GetFromTables() {
-		ksForView, err := vschema.FindViewTarget(tbl)
+	tables := ddlStatement.GetFromTables()
+	for i, tbl := range tables {
+		dest, ksForView, err := vschema.FindViewTarget(tbl)
 		if err != nil {
 			return nil, nil, err
 		}
 		if ksForView == nil {
 			return nil, nil, vterrors.VT09005()
 		}
+		// VTGate tracks a view per keyspace, not per shard, so dropping it on only some
+		// shards would remove it from VTGate's schema while other shards still have it.
+		if dest != nil {
+			return nil, nil, vterrors.VT12001(
+				"DROP VIEW with a shard, key range or keyspace ID qualifier")
+		}
 		if ks == nil {
 			ks = ksForView
 		} else if ks.Name != ksForView.Name {
-			return nil, nil, vterrors.VT12001("cannot drop views from multiple keyspace in a single statement")
+			return nil, nil, vterrors.VT12001(DifferentDestinations)
 		}
 		if _, exists := viewMap[tbl.Name.String()]; exists {
 			return nil, nil, vterrors.VT03013(tbl.Name.String())
 		}
 		viewMap[tbl.Name.String()] = nil
-		tbl.Qualifier = sqlparser.NewIdentifierCS("")
+		tables[i].Qualifier = sqlparser.NewIdentifierCS("")
 	}
 	return key.DestinationAllShards{}, ks, nil
 }
