@@ -410,6 +410,8 @@ func TestChangeCaseWrappedEnumSet(t *testing.T) {
 	enum := NewTypeEx(sqltypes.Enum, collations.CollationUtf8mb4ID, true, 0, 0, nil)
 	set := NewTypeEx(sqltypes.Set, collations.CollationUtf8mb4ID, true, 0, 0, nil)
 	text := NewTypeEx(sqltypes.VarChar, collations.CollationBinaryID, true, 0, 0, nil)
+	enumLatin1 := NewTypeEx(sqltypes.Enum, collations.ID(8), true, 0, 0, nil)
+	enumUtf8mb4Bin := NewTypeEx(sqltypes.Enum, collations.CollationUtf8mb4BinID, true, 0, 0, nil)
 
 	for _, tc := range []struct {
 		expression string
@@ -426,6 +428,9 @@ func TestChangeCaseWrappedEnumSet(t *testing.T) {
 	}{
 		{`LOWER(COALESCE(column0, column0))`, [2]Type{enum, enum}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("ACTIVE"))}, 255, `VARCHAR("active")`, sqltypes.VarChar, ""},
 		{`UPPER(COALESCE(column0, column0))`, [2]Type{set, set}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Set, []byte("a,b"))}, 255, `VARCHAR("A,B")`, sqltypes.VarChar, ""},
+		{`LOWER(COALESCE(column0, column0))`, [2]Type{enumLatin1, enumLatin1}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("ACTIVE"))}, 255, `VARCHAR("active")`, sqltypes.VarChar, ""},
+		{`UPPER(COALESCE(column0, column0))`, [2]Type{enumUtf8mb4Bin, enumUtf8mb4Bin}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("ƀ"))}, 255, `VARCHAR("ƀ")`, sqltypes.VarChar, ""},
+		{`BIT_COUNT(LOWER(COALESCE(column0, column0)))`, [2]Type{enumUtf8mb4Bin, enumUtf8mb4Bin}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("A"))}, 255, `INT64(0)`, sqltypes.Int64, ""},
 		// the result is text, so the bit functions convert it to a number
 		{`BIT_COUNT(LOWER(COALESCE(column0, column0)))`, [2]Type{enum, enum}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("A"))}, 255, `INT64(0)`, sqltypes.Int64, ""},
 		// a text column in the binary collation stays binary and unchanged
@@ -498,18 +503,20 @@ func TestChangeCaseWrappedEnumSetUntyped(t *testing.T) {
 	for _, tc := range []struct {
 		expression string
 		typ        sqltypes.Type
+		collation  collations.ID
 		in         string
 		want       string
 	}{
-		{`LOWER(COALESCE(column0, column0))`, sqltypes.Enum, "ACTIVE", `VARCHAR("active")`},
-		{`UPPER(COALESCE(column0, column0))`, sqltypes.Enum, "Active", `VARCHAR("ACTIVE")`},
-		{`UPPER(COALESCE(column0, column0))`, sqltypes.Set, "a,b", `VARCHAR("A,B")`},
-		{`LOWER(COALESCE(column0, column0)) = 'active'`, sqltypes.Enum, "ACTIVE", `INT64(1)`},
-		{`UPPER(COALESCE(column0, column0)) = 'ACTIVE'`, sqltypes.Enum, "Active", `INT64(1)`},
-		{`LOWER(COALESCE(column0, column0)) LIKE 'act%'`, sqltypes.Enum, "ACTIVE", `INT64(1)`},
+		{`LOWER(COALESCE(column0, column0))`, sqltypes.Enum, collations.CollationUtf8mb4ID, "ACTIVE", `VARCHAR("active")`},
+		{`UPPER(COALESCE(column0, column0))`, sqltypes.Enum, collations.CollationUtf8mb4ID, "Active", `VARCHAR("ACTIVE")`},
+		{`UPPER(COALESCE(column0, column0))`, sqltypes.Set, collations.CollationUtf8mb4ID, "a,b", `VARCHAR("A,B")`},
+		{`LOWER(COALESCE(column0, column0)) = 'active'`, sqltypes.Enum, collations.CollationUtf8mb4ID, "ACTIVE", `INT64(1)`},
+		{`UPPER(COALESCE(column0, column0)) = 'ACTIVE'`, sqltypes.Enum, collations.CollationUtf8mb4ID, "Active", `INT64(1)`},
+		{`LOWER(COALESCE(column0, column0)) LIKE 'act%'`, sqltypes.Enum, collations.CollationUtf8mb4ID, "ACTIVE", `INT64(1)`},
+		{`UPPER(COALESCE(column0, column0))`, sqltypes.Enum, collations.CollationUtf8mb4BinID, "ƀ", `VARCHAR("ƀ")`},
 	} {
 		t.Run(tc.expression, func(t *testing.T) {
-			fields := FieldResolver{{Name: "column0", Type: tc.typ, Charset: uint32(collations.CollationUtf8mb4ID)}}
+			fields := FieldResolver{{Name: "column0", Type: tc.typ, Charset: uint32(tc.collation)}}
 			expr, err := venv.Parser().ParseExpr(tc.expression)
 			require.NoError(t, err)
 			converted, err := Translate(expr, &Config{

@@ -3608,14 +3608,23 @@ func assertColumnWithDefault(t *testing.T, col Column, expectedName string, expe
 }
 
 // TestColumnToEvalengineTypeEnumSet checks that an ENUM or SET column is typed with the
-// connection collation: the schema gives no collation for these types, and the labels
-// reach VTGate in the connection character set, which a case change of the labels needs.
+// collation that the schema gives it, and with the connection collation when it gives
+// none: the labels reach VTGate in the connection character set, which a case change of
+// the labels needs.
 func TestColumnToEvalengineTypeEnumSet(t *testing.T) {
 	collationEnv := collations.MySQL8()
 	for _, typ := range []sqltypes.Type{sqltypes.Enum, sqltypes.Set} {
 		col := &Column{Name: sqlparser.NewIdentifierCI("c"), Type: typ, Values: []string{"a", "b"}}
 		got := col.ToEvalengineType(collationEnv)
 		assert.Equal(t, collationEnv.DefaultConnectionCharset(), got.Collation(), typ.String())
+
+		col.CollationName = "utf8mb4_bin"
+		got = col.ToEvalengineType(collationEnv)
+		assert.Equal(t, collations.ID(collations.CollationUtf8mb4BinID), got.Collation(), typ.String())
+
+		col.CollationName = "utf8mb3_general_ci"
+		got = col.ToEvalengineType(collationEnv)
+		assert.Equal(t, collations.ID(33), got.Collation(), typ.String())
 	}
 	// other types that are not text keep the binary collation
 	col := &Column{Name: sqlparser.NewIdentifierCI("c"), Type: sqltypes.Int64}

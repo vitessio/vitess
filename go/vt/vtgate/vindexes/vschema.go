@@ -277,9 +277,12 @@ func (col *Column) ToEvalengineType(collationEnv *collations.Environment) evalen
 	case sqltypes.IsText(col.Type):
 		collation, _ = collationEnv.LookupID(col.CollationName)
 	case col.Type == sqltypes.Enum || col.Type == sqltypes.Set:
-		// The schema gives no collation for these types, and the labels reach VTGate in
-		// the connection character set.
-		collation = collationEnv.DefaultConnectionCharset()
+		// The collation that the schema gives, and the labels reach VTGate in the
+		// connection character set when it gives none.
+		collation, _ = collationEnv.LookupID(col.CollationName)
+		if collation == collations.Unknown {
+			collation = collationEnv.DefaultConnectionCharset()
+		}
 	default:
 		collation = collations.CollationForType(col.Type, collationEnv.DefaultConnectionCharset())
 	}
