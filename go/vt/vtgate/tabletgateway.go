@@ -233,7 +233,39 @@ func (gw *TabletGateway) setupBalancer() {
 // QueryServiceByAlias satisfies the Gateway interface
 func (gw *TabletGateway) QueryServiceByAlias(ctx context.Context, alias *topodatapb.TabletAlias, target *querypb.Target) (queryservice.QueryService, error) {
 	qs, err := gw.hc.TabletConnection(ctx, alias, target)
-	return queryservice.Wrap(qs, gw.withShardError), NewShardError(err, target)
+	// Callers pass the target per call, and it may name a pool of tablet
+	// types even when target here is nil, as it is for commits and
+	// rollbacks. So the pool is resolved on every call.
+	return queryservice.Wrap(qs, func(ctx context.Context, target *querypb.Target, conn queryservice.QueryService, name string, opts queryservice.WrapOpts, inner func(context.Context, *querypb.Target, queryservice.QueryService) (bool, error)) error {
+		tabletTarget, err := gw.targetForAlias(alias, target)
+		if err != nil {
+			return NewShardError(err, target)
+		}
+		return gw.withShardError(ctx, tabletTarget, conn, name, opts, inner)
+	}), NewShardError(err, target)
+}
+
+// targetForAlias returns the target to send to the tablet with the given
+// alias. vttablet only accepts its own tablet type, so for a target that names
+// a pool, it returns a copy that names the tablet's current type, if that type
+// is in the pool and allowed. Otherwise, or if the healthcheck no longer knows
+// the tablet, the copy names the pool's first allowed type. A tablet whose type
+// has left the pool, or is not allowed, rejects that, as it would reject a
+// target that names one type it no longer has. Other targets are returned as
+// they are.
+func (gw *TabletGateway) targetForAlias(alias *topodatapb.TabletAlias, target *querypb.Target) (*querypb.Target, error) {
+	if len(target.GetTabletTypes()) == 0 {
+		return target, nil
+	}
+	allowed := allowedTabletTypes(target)
+	if len(allowed) == 0 {
+		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "requested tablet type %v is not part of the allowed tablet types for this vtgate: %+v", topoproto.MakeStringTypeCSV(target.TabletTypes), discovery.AllowedTabletTypes)
+	}
+	tabletType := allowed[0]
+	if th, err := gw.hc.GetTabletHealthByAlias(alias); err == nil && slices.Contains(allowed, th.Target.TabletType) {
+		tabletType = th.Target.TabletType
+	}
+	return targetForTabletType(target, tabletType), nil
 }
 
 // TabletSeemsServing reports whether the healthcheck currently believes the
@@ -355,14 +387,13 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 	var err error
 	invalidTablets := make(map[string]bool)
 
-	if len(discovery.AllowedTabletTypes) > 0 {
-		var match bool
-		if slices.Contains(discovery.AllowedTabletTypes, target.TabletType) {
-			match = true
+	tabletTypes := allowedTabletTypes(target)
+	if len(tabletTypes) == 0 {
+		requested := target.TabletType.String()
+		if len(target.TabletTypes) > 0 {
+			requested = topoproto.MakeStringTypeCSV(target.TabletTypes)
 		}
-		if !match {
-			return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "requested tablet type %v is not part of the allowed tablet types for this vtgate: %+v", target.TabletType.String(), discovery.AllowedTabletTypes)
-		}
+		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "requested tablet type %v is not part of the allowed tablet types for this vtgate: %+v", requested, discovery.AllowedTabletTypes)
 	}
 
 	bufferedOnce := false
@@ -391,7 +422,7 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 			}
 		}
 
-		tablets := gw.hc.GetHealthyTabletStats(target)
+		tablets := gw.healthyTablets(target, tabletTypes)
 		if len(tablets) == 0 {
 			// if we have a keyspace event watcher, check if the reason why our primary is not available is that it's currently being resharded
 			// or if a reparent operation is in progress.
@@ -441,10 +472,11 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 
 		gw.updateDefaultConnCollation(tabletLastUsed)
 
+		tabletTarget := targetForTabletType(target, th.Target.TabletType)
 		startTime := time.Now()
 		var canRetry bool
-		canRetry, err = inner(ctx, target, th.Conn)
-		gw.updateStats(target, startTime, err)
+		canRetry, err = inner(ctx, tabletTarget, th.Conn)
+		gw.updateStats(tabletTarget, startTime, err)
 		if canRetry {
 			invalidTablets[topoproto.TabletAliasString(tabletLastUsed.Alias)] = true
 			continue
@@ -501,6 +533,56 @@ func (gw *TabletGateway) getBalancerTablet(target *querypb.Target, tablets []*di
 	// check above).
 	gw.shuffleTablets(gw.localCell, tablets)
 	return tablets[0]
+}
+
+// allowedTabletTypes returns the tablet types target may be served from: its
+// pool if it names one, and otherwise its tablet type, less any type this
+// vtgate's --allowed-tablet-types excludes.
+func allowedTabletTypes(target *querypb.Target) []topodatapb.TabletType {
+	tabletTypes := []topodatapb.TabletType{target.TabletType}
+	if len(target.TabletTypes) > 0 {
+		tabletTypes = target.TabletTypes
+	}
+	if len(discovery.AllowedTabletTypes) == 0 {
+		return tabletTypes
+	}
+	var allowed []topodatapb.TabletType
+	for _, tabletType := range tabletTypes {
+		if slices.Contains(discovery.AllowedTabletTypes, tabletType) {
+			allowed = append(allowed, tabletType)
+		}
+	}
+	return allowed
+}
+
+// healthyTablets returns the healthy tablets for target's keyspace and shard
+// whose type is in tabletTypes. For a target that names a pool, the tablets
+// of every type form one list, so the balancer picks across all of them.
+func (gw *TabletGateway) healthyTablets(target *querypb.Target, tabletTypes []topodatapb.TabletType) []*discovery.TabletHealth {
+	if len(target.TabletTypes) == 0 {
+		return gw.hc.GetHealthyTabletStats(target)
+	}
+	var tablets []*discovery.TabletHealth
+	for _, tabletType := range tabletTypes {
+		tablets = append(tablets, gw.hc.GetHealthyTabletStats(targetForTabletType(target, tabletType))...)
+	}
+	return tablets
+}
+
+// targetForTabletType returns the target to send to a tablet of type
+// tabletType. vttablet only accepts its own tablet type, so for a target that
+// names a pool, it returns a copy that names tabletType and no pool. Other
+// targets are returned as they are.
+func targetForTabletType(target *querypb.Target, tabletType topodatapb.TabletType) *querypb.Target {
+	if len(target.GetTabletTypes()) == 0 {
+		return target
+	}
+	return &querypb.Target{
+		Keyspace:   target.Keyspace,
+		Shard:      target.Shard,
+		TabletType: tabletType,
+		Cell:       target.Cell,
+	}
 }
 
 // withShardError adds shard information to errors returned from the inner QueryService.

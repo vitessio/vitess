@@ -174,6 +174,11 @@ type (
 		logStats       *logstats.LogStats
 		metrics        Metrics
 
+		// tabletTypes is the pool of tablet types the target names, such as
+		// @replica,rdonly. It is nil when the target names one tablet type.
+		// tabletType is always its first element.
+		tabletTypes []topodatapb.TabletType
+
 		// fkChecksState stores the state of foreign key checks variable.
 		// This state is meant to be the final fk checks state after consulting the
 		// session state, and the given query's comments for `SET_VAR` optimizer hints.
@@ -228,7 +233,7 @@ func NewVCursorImpl(
 	cfg VCursorConfig,
 	metrics Metrics,
 ) (*VCursorImpl, error) {
-	keyspace, tabletType, destination, tabletAlias, err := ParseDestinationTarget(safeSession.TargetString, cfg.DefaultTabletType, vschema)
+	keyspace, tabletTypes, destination, tabletAlias, err := ParseDestinationTargetTabletTypes(safeSession.TargetString, cfg.DefaultTabletType, vschema)
 	if err != nil {
 		return nil, err
 	}
@@ -251,7 +256,8 @@ func NewVCursorImpl(
 		config:         cfg,
 		SafeSession:    safeSession,
 		keyspace:       keyspace,
-		tabletType:     tabletType,
+		tabletType:     tabletTypes[0],
+		tabletTypes:    tabletTypePool(tabletTypes),
 		destination:    destination,
 		marginComments: marginComments,
 		executor:       executor,
@@ -325,6 +331,7 @@ func (vc *VCursorImpl) CloneForMirroring(ctx context.Context) engine.VCursor {
 		SafeSession:    vc.SafeSession.autocommitCopy(),
 		keyspace:       vc.keyspace,
 		tabletType:     vc.tabletType,
+		tabletTypes:    vc.tabletTypes,
 		destination:    vc.destination,
 		marginComments: vc.marginComments,
 		executor:       vc.executor,
@@ -396,6 +403,7 @@ func (vc *VCursorImpl) cloneWithAutocommitSession() *VCursorImpl {
 		SafeSession:    safeSession,
 		keyspace:       vc.keyspace,
 		tabletType:     vc.tabletType,
+		tabletTypes:    vc.tabletTypes,
 		destination:    vc.destination,
 		marginComments: vc.marginComments,
 		executor:       vc.executor,
@@ -609,15 +617,43 @@ func (vc *VCursorImpl) parseDestinationTarget(targetString string) (string, topo
 }
 
 // ParseDestinationTarget parses destination target string and provides a keyspace if possible.
+// For a target that names a pool of tablet types, it returns the first.
 func ParseDestinationTarget(targetString string, tablet topodatapb.TabletType, vschema *vindexes.VSchema) (string, topodatapb.TabletType, key.ShardDestination, *topodatapb.TabletAlias, error) {
-	destKeyspace, destTabletType, dest, tabletAlias, err := topoprotopb.ParseDestination(targetString, tablet)
+	destKeyspace, destTabletTypes, dest, tabletAlias, err := ParseDestinationTargetTabletTypes(targetString, tablet, vschema)
+	return destKeyspace, destTabletTypes[0], dest, tabletAlias, err
+}
+
+// ParseDestinationTargetTabletTypes is like ParseDestinationTarget, but
+// returns every tablet type the target names. The slice is never empty.
+func ParseDestinationTargetTabletTypes(targetString string, tablet topodatapb.TabletType, vschema *vindexes.VSchema) (string, []topodatapb.TabletType, key.ShardDestination, *topodatapb.TabletAlias, error) {
+	destKeyspace, destTabletTypes, dest, tabletAlias, err := topoprotopb.ParseDestinationTabletTypes(targetString, tablet)
 	// If the keyspace is not specified, and there is only one keyspace in the VSchema, use that.
 	if destKeyspace == "" && len(vschema.Keyspaces) == 1 {
 		for k := range vschema.Keyspaces {
 			destKeyspace = k
 		}
 	}
-	return destKeyspace, destTabletType, dest, tabletAlias, err
+	return destKeyspace, destTabletTypes, dest, tabletAlias, err
+}
+
+// tabletTypePool returns tabletTypes if it names more than one tablet type,
+// and nil otherwise.
+func tabletTypePool(tabletTypes []topodatapb.TabletType) []topodatapb.TabletType {
+	if len(tabletTypes) < 2 {
+		return nil
+	}
+	return tabletTypes
+}
+
+// setTabletTypePool lets the gateway serve each resolved shard from the
+// target's pool of tablet types, if it names one.
+func (vc *VCursorImpl) setTabletTypePool(rss []*srvtopo.ResolvedShard) {
+	if vc.tabletTypes == nil {
+		return
+	}
+	for _, rs := range rss {
+		rs.Target.TabletTypes = vc.tabletTypes
+	}
 }
 
 func (vc *VCursorImpl) getActualKeyspace() string {
@@ -1093,6 +1129,7 @@ func (vc *VCursorImpl) ResolveDestinations(ctx context.Context, keyspace string,
 			return nil, nil, err
 		}
 	}
+	vc.setTabletTypePool(rss)
 	return rss, values, err
 }
 
@@ -1107,6 +1144,7 @@ func (vc *VCursorImpl) ResolveDestinationsMultiCol(ctx context.Context, keyspace
 			return nil, nil, err
 		}
 	}
+	vc.setTabletTypePool(rss)
 	return rss, values, err
 }
 
@@ -1115,10 +1153,11 @@ func (vc *VCursorImpl) Session() engine.SessionActions {
 }
 
 func (vc *VCursorImpl) SetTarget(target string) error {
-	keyspace, tabletType, destination, tabletAlias, err := topoprotopb.ParseDestination(target, vc.config.DefaultTabletType)
+	keyspace, tabletTypes, destination, tabletAlias, err := topoprotopb.ParseDestinationTabletTypes(target, vc.config.DefaultTabletType)
 	if err != nil {
 		return err
 	}
+	tabletType := tabletTypes[0]
 
 	// Tablet targeting must be set before starting a transaction, not during.
 	if tabletAlias != nil && vc.SafeSession.InTransaction() {
@@ -1137,6 +1176,7 @@ func (vc *VCursorImpl) SetTarget(target string) error {
 	vc.keyspace = keyspace
 	vc.destination = destination
 	vc.tabletType = tabletType
+	vc.tabletTypes = tabletTypePool(tabletTypes)
 	return nil
 }
 
