@@ -84,6 +84,7 @@
         - [Chunked backup/restore for the builtinbackupengine](#backup-chunked-builtin)
         - [Slow clean mysqld shutdowns no longer fail backups](#backup-mysqld-shutdown-timeout)
         - [Parallel S3 downloads during restore](#vttablet-s3-parallel-downloads)
+        - [S3 requests retry transient errors sooner](#backup-s3-aws-retry-behavior)
         - [lz4 engine: library upgrade and `--compression-level` mapping](#backup-lz4-v4)
         - [`vtbackup` can refuse backups with errant GTIDs](#vtbackup-errant-gtid-checks)
         - [`vtbackup` stops catching up at the primary's committed position](#vtbackup-stop-at-committed-position)
@@ -1146,6 +1147,16 @@ The feature is opt-in and disabled by default: set `--s3-backup-download-concurr
 **CPU note (when parallel downloads are enabled):** The SDK transfer manager's dispatch loop busy-spins while a download window is in flight, consuming meaningful CPU even when the workload is network-bound. With `--restore-concurrency=4` (the default), up to 4 busy-spinning goroutines (one per file) compete with decompression for CPU. This is upstream SDK behaviour.
 
 See [#20225](https://github.com/vitessio/vitess/pull/20225) for details.
+
+#### <a id="backup-s3-aws-retry-behavior"/>S3 requests retry transient errors sooner</a>
+
+Vitess now uses AWS SDK for Go v2 v1.48.0, which makes AWS's Retry Behavior 2.1 the default ([aws/aws-sdk-go-v2#3416](https://github.com/aws/aws-sdk-go-v2/issues/3416)). This changes how S3 backups and restores retry a failed request, and how the STS and IMDS clients retry fetching credentials:
+
+- After a transient error that is not throttling, such as a connection reset or a 500, the first retry waits 25ms on average instead of about 1s. With the default 3 attempts, a request gives up after at most 150ms of backoff instead of 6s.
+- Throttling errors, such as S3's `SlowDown`, keep a longer backoff: their first retry waits 500ms on average instead of about 1s.
+- A retry after an error that is not throttling takes 14 tokens instead of 5 (10 after a timeout) from the 500-token retry bucket that one S3 client shares across a whole backup or restore. A retry after a throttling error still takes 5. Once the bucket is empty, a failed request is not retried.
+
+A backup or restore fails when a single request runs out of attempts, so a network interruption that lasts longer than the backoff can now fail it. To ride out longer interruptions, raise the number of attempts with `--s3-backup-aws-retries`, which also retries closed connections, or with `AWS_MAX_ATTEMPTS` or `max_attempts` in the AWS config. With 8 attempts, a request gets up to about 6s of backoff.
 
 #### <a id="vttls-crl-fail-closed"/>Connections whose certificate revocation cannot be checked against a configured CRL are rejected</a>
 
