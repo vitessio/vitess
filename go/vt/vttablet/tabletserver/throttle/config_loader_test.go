@@ -343,7 +343,7 @@ func TestQueryThrottlerConfigSource(t *testing.T) {
 	t.Run("watch", func(t *testing.T) {
 		throttler := newDedicatedThrottler()
 		// The throttler is not enabled, so the callback applies the config right away.
-		require.True(t, throttler.WatchSrvKeyspaceCallback(srvks, nil))
+		require.True(t, throttler.WatchSrvKeyspaceCallback(t.Context(), srvks, nil))
 		require.False(t, throttler.IsEnabled())
 		metrics, found := throttler.appCheckedMetrics.Get(appName)
 		require.True(t, found, "the query throttler config's metrics must be applied")
