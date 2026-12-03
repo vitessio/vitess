@@ -63,14 +63,16 @@ version_parse() {
 }
 
 next_patch_version() {
-  local major minor patch
-  read -r major minor patch <<< "$(version_parse "$1")"
+  local parsed major minor patch
+  parsed="$(version_parse "$1")"
+  read -r major minor patch <<< "${parsed}"
   printf '%s.%s.%s\n' "${major}" "${minor}" "$((patch + 1))"
 }
 
 previous_patch_version() {
-  local major minor patch
-  read -r major minor patch <<< "$(version_parse "$1")"
+  local parsed major minor patch
+  parsed="$(version_parse "$1")"
+  read -r major minor patch <<< "${parsed}"
   if [ "${patch}" -eq 0 ]; then
     die "version $1 has no previous patch: it is a GA version"
   fi

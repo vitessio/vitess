@@ -87,7 +87,8 @@ if [[ ! "${snapshot}" =~ -SNAPSHOT$ ]]; then
   die "version.go at ${base_sha} reads '${snapshot}', expected an X.Y.Z-SNAPSHOT version: the branch is not in development mode"
 fi
 version="${snapshot%-SNAPSHOT}"
-read -r version_major _ version_patch <<< "$(version_parse "${version}")"
+parsed="$(version_parse "${version}")"
+read -r version_major _ version_patch <<< "${parsed}"
 if [ "${version_major}" != "${major}" ]; then
   die "version.go reads ${snapshot} but the branch is ${RELEASE_BRANCH}"
 fi

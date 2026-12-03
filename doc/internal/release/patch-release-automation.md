@@ -13,7 +13,7 @@ This document describes the target process and what is in place today.
 |---|---|
 | Dry run: plan, release commits, packages, `vitess/lite` image, Java build | in place |
 | Weekly scheduled dry run of every supported branch | in place, needs the `RELEASE_BRANCHES` repository variable |
-| Release run: a dry run plus the approval gate and the push of the commits and tags | not built yet |
+| Release run: a dry run plus the approval gate and the push of the commits and tags | in place, needs the release App and the `release` environment; does not yet create the next milestone or dispatch `publish.yml` |
 | `publish.yml`: GitHub release, packages, Docker Hub check, Maven Central, milestones, release notes on `main`, Slack | not built yet |
 
 Until the publishing half lands, patch releases still follow [How to Release](./how-to-release.md).
@@ -116,8 +116,8 @@ release branch's tag-triggered `docker_build_images.yml`, as before, and the Jav
 | `build-packages` | Builds the tar.gz, deb and rpm packages with `tools/make-release-packages.sh`, checksums them and checks `vtgate --version`. | in place |
 | `build-image` | Builds `vitess/lite` without pushing it and checks `vtgate --version`. | in place |
 | `build-java` | Runs `mvn verify -P release` without signing. | in place |
-| `verify` | Release run: checks the bundle against `prepare`'s commit hashes and that it changes only versions outside `changelog/`; renders the diff to approve. | planned |
-| `push` | Release run: waits for approval (environment `release`), re-checks, creates the next milestone, pushes the commits and tags atomically, dispatches `publish.yml`. | planned |
+| `verify` | Checks the bundle against `prepare`'s commit hashes and that it changes only versions outside `changelog/`; renders the diff to approve. | in place |
+| `push` | Release run: waits for approval (environment `release`), re-checks release blockers, the branch tip and the tag, pushes the tag and the back-to-dev commit atomically by their hashes. Next: create the next milestone, dispatch `publish.yml`. | in place, partly |
 
 `publish.yml`, input `tag`:
 
@@ -159,8 +159,11 @@ Needed for the release run and publishing:
 - The release-branch patterns in rulesets of their own, separate from `main`, with the release App as
   bypass actor (pull request, status checks, restrict updates), and the release App as the only bypass
   actor of `protect-release-tags`.
-- A `release` environment restricted to `main`, holding the release App's key, with the release team
-  as required reviewers, "prevent self-review" on and administrator bypass off.
+- A `release` environment restricted to `main`, holding the release App's ID (environment variable
+  `RELEASE_APP_ID`) and key (environment secret `RELEASE_APP_PRIVATE_KEY`), with the release team as
+  required reviewers, "prevent self-review" on and administrator bypass off.
+- Repository variable `RELEASE_BOT` set to the release App's bot account, `<app-slug>[bot]`: the
+  release commits are authored by it, and the `push` job refuses to push them with another App.
 - A `maven-central` environment restricted to `main`, with the Central Portal token and a project GPG
   key. The Central publishing plugin runs with `waitUntil=published` and an explicit wait limit.
 
@@ -168,7 +171,8 @@ Needed for the release run and publishing:
 
 The workflow is a thin wrapper around the scripts in `tools/release`:
 
-- `plan.sh` and `prepare.sh` do what the jobs of the same name do. `plan.sh` only reads.
+- `plan.sh`, `prepare.sh`, `verify.sh` and `push.sh` do what the jobs of the same name do. Only
+  `push.sh` writes outside the run.
 - `build-packages.sh` wraps `tools/make-release-packages.sh`.
 - `lib.sh` holds the shared helpers, and `selftest.sh` tests them. The static checks run the self-test
   and `shellcheck` when the release tooling changes.

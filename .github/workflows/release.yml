@@ -1,15 +1,17 @@
 # Patch releases, driven from main: see doc/internal/release/patch-release-automation.md.
 #
-# This is the dry-run half of the release. It pins the tip of a release
-# branch, lists the pull requests merged since the previous tag, prepares the
-# release commit and the back-to-dev commit as a git bundle, then builds and
-# smoke-tests the packages, the vitess/lite image and the Java artifacts from
-# that release commit. Nothing is pushed or published, no job uses a secret,
-# and every job can be re-run freely.
+# A dry run pins the tip of a release branch, lists the pull requests merged
+# since the previous tag, prepares the release commit and the back-to-dev
+# commit as a git bundle, checks them, then builds and smoke-tests the
+# packages, the vitess/lite image and the Java artifacts from that release
+# commit. Nothing is pushed or published, no job uses a secret, and every
+# job can be re-run freely.
 #
-# The release run (this dry run plus a check of the bundle, the approval gate
-# and the push of the commits and tags) and publish.yml, which publishes a
-# release from its tag, land in later changes.
+# A release run (input release=true) is the same dry run plus the push job:
+# once every other job has succeeded it waits for approval in the release
+# environment, then pushes the tag and the back-to-dev commit with the
+# release App's token. publish.yml, which publishes a release from its tag,
+# lands in a later change.
 #
 # Every Monday the workflow starts one dry run for each branch listed in the
 # RELEASE_BRANCHES repository variable (space separated), so a branch that
@@ -17,7 +19,7 @@
 
 name: Release
 
-run-name: ${{ inputs.release_branch && format('Release dry run of {0}', inputs.release_branch) || 'Start the weekly release dry runs' }}
+run-name: ${{ inputs.release_branch && format(inputs.release && 'Release of {0}' || 'Release dry run of {0}', inputs.release_branch) || 'Start the weekly release dry runs' }}
 
 on:
   workflow_dispatch:
@@ -36,6 +38,11 @@ on:
         required: false
         type: string
         default: ""
+      release:
+        description: "Release: after the dry run succeeds and the release is approved, push the tag and the back-to-dev commit"
+        required: false
+        type: boolean
+        default: false
   schedule:
     - cron: "0 6 * * 1"
 
@@ -205,7 +212,7 @@ jobs:
 
   # Checks the bundle against the commit hashes that prepare reported, since
   # any job of the run could replace the artifact, and renders the diff that
-  # the release approver reads. The release run's push job will depend on it.
+  # the release approver reads.
   verify:
     name: Verify the release commits
     needs: [plan, prepare]
@@ -429,9 +436,84 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  # The only job of a release run that writes anything outside the run. The
+  # release environment holds the release App's key, admits only main and
+  # requires an approval from someone other than whoever dispatched the run.
+  push:
+    name: Push the release
+    needs: [plan, prepare, verify, build-packages, build-image, build-java]
+    if: inputs.release && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        with:
+          egress-policy: audit
+
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the release commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: gh run download "${GITHUB_RUN_ID}" --repo "${REPO}" --name release-prep --dir "${RUNNER_TEMP}/prep"
+
+      - name: Check out the back-to-dev commit
+        uses: $/.github/actions/release-checkout
+        with:
+          base-sha: ${{ needs.plan.outputs.base_sha }}
+          bundle: ${{ runner.temp }}/prep/release.bundle
+          ref: ${{ needs.prepare.outputs.back_to_dev_sha }}
+
+      - name: Create a token of the release App
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+
+      # prepare.sh authored the commits as RELEASE_BOT; the App that pushes
+      # them must be that account.
+      - name: Check the identity of the release commits
+        env:
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          RELEASE_BOT: ${{ vars.RELEASE_BOT || 'vitess-bot[bot]' }}
+        run: |
+          if [ "${APP_SLUG}[bot]" != "${RELEASE_BOT}" ]; then
+            echo "The release commits are authored by ${RELEASE_BOT}, but the release App is ${APP_SLUG}[bot]" >&2
+            exit 1
+          fi
+
+      - name: Push the tag and the back-to-dev commit
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          UPSTREAM: ${{ vars.RELEASE_UPSTREAM || github.repository }}
+          RELEASE_BRANCH: ${{ inputs.release_branch }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          BASE_SHA: ${{ needs.plan.outputs.base_sha }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+          BACK_TO_DEV_SHA: ${{ needs.prepare.outputs.back_to_dev_sha }}
+          OUT_DIR: ${{ runner.temp }}/push
+        run: |
+          "${GITHUB_WORKSPACE}/tools/release/push.sh"
+
   summary:
     name: Summary
-    needs: [plan, prepare, verify, build-packages, build-image, build-java]
+    needs: [plan, prepare, verify, build-packages, build-image, build-java, push]
     if: always() && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -453,9 +535,15 @@ jobs:
           RESULT_PACKAGES: ${{ needs.build-packages.result }}
           RESULT_IMAGE: ${{ needs.build-image.result }}
           RESULT_JAVA: ${{ needs.build-java.result }}
+          RESULT_PUSH: ${{ needs.push.result }}
+          RELEASE: ${{ inputs.release }}
         run: |
+          kind="Release dry run"
+          if [ "${RELEASE}" = "true" ]; then
+            kind="Release"
+          fi
           {
-            echo "# Release dry run of ${TAG:-?} from ${RELEASE_BRANCH}"
+            echo "# ${kind} of ${TAG:-?} from ${RELEASE_BRANCH}"
             echo
             echo "| Job | Result |"
             echo "|---|---|"
@@ -465,9 +553,12 @@ jobs:
             echo "| build-packages | ${RESULT_PACKAGES} |"
             echo "| build-image | ${RESULT_IMAGE} |"
             echo "| build-java | ${RESULT_JAVA} |"
+            echo "| push | ${RESULT_PUSH} |"
             echo
             if [ "${EMPTY}" = "true" ]; then
               echo "There is nothing to release on ${RELEASE_BRANCH}."
+            elif [ "${RESULT_PUSH}" = "success" ]; then
+              echo "${TAG} and the back-to-dev commit are pushed. Nothing has been published yet."
             else
               echo "Nothing has been pushed or published. The plan, the release commits, the release notes and the packages are attached to this run as artifacts; each job's own summary shows the details."
             fi

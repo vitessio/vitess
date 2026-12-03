@@ -1,0 +1,145 @@
+#!/bin/bash
+
+# Copyright 2026 The Vitess Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Pushes a prepared release: the tag vX.Y.Z on the release commit and the
+# release branch to the back-to-dev commit, in one atomic push.
+#
+# The commits are pushed by the hashes that the prepare job reported and the
+# verify job checked, never by the names in the bundle, so a replaced bundle
+# can only make the push fail. Since approval can come long after the plan,
+# the script checks again that nothing blocks the release and that neither
+# the branch nor the tag has changed; the push itself is a plain fast-forward
+# and tag creation, so the remote rejects it if they change in the meantime.
+#
+# Run in a checkout of the base commit into which the bundle has been
+# fetched (see .github/actions/release-checkout).
+#
+# Environment:
+#   REPO             required, owner/name of the repository to push to
+#   UPSTREAM         repository whose release blockers count; default REPO
+#   RELEASE_BRANCH   required, release-X.0
+#   VERSION          required, X.Y.Z
+#   BASE_SHA         required, the planned base commit, the tip of the branch
+#   RELEASE_SHA      required, the release commit reported by prepare
+#   BACK_TO_DEV_SHA  required, the back-to-dev commit reported by prepare
+#   PUSH_TOKEN       required unless PUSH_URL is set, a token that may push
+#                    the branch and create the tag
+#   PUSH_URL         where to push; default https://github.com/${REPO}.git
+#   OUT_DIR          required, receives push.md
+#
+# Outputs: none; fails when anything is off, and then nothing is pushed.
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=tools/release/lib.sh
+source "${SELF_DIR}/lib.sh"
+
+REPO="${REPO:?REPO is required}"
+UPSTREAM="${UPSTREAM:-${REPO}}"
+RELEASE_BRANCH="${RELEASE_BRANCH:?RELEASE_BRANCH is required}"
+VERSION="${VERSION:?VERSION is required}"
+BASE_SHA="${BASE_SHA:?BASE_SHA is required}"
+RELEASE_SHA="${RELEASE_SHA:?RELEASE_SHA is required}"
+BACK_TO_DEV_SHA="${BACK_TO_DEV_SHA:?BACK_TO_DEV_SHA is required}"
+OUT_DIR="${OUT_DIR:?OUT_DIR is required}"
+if [ -z "${PUSH_URL:-}" ]; then
+  : "${PUSH_TOKEN:?PUSH_TOKEN is required}"
+  PUSH_URL="https://github.com/${REPO}.git"
+fi
+
+for sha in "${BASE_SHA}" "${RELEASE_SHA}" "${BACK_TO_DEV_SHA}"; do
+  if [[ ! "${sha}" =~ ^[0-9a-f]{40}$ ]]; then
+    die "expected a full commit hash, got '${sha}'"
+  fi
+done
+# Assigned first, since a failure inside $(...) in a test or a here-string
+# would not stop the script.
+parsed="$(version_parse "${VERSION}")"
+branch_major="$(release_branch_major "${RELEASE_BRANCH}")"
+if [[ "${VERSION}" == *-SNAPSHOT ]]; then
+  die "${VERSION} is a development version"
+fi
+if [ "${parsed%% *}" != "${branch_major}" ]; then
+  die "${VERSION} is not a release of ${RELEASE_BRANCH}"
+fi
+tag="v${VERSION}"
+
+# Git asks this helper for the credentials of PUSH_URL, so the token never
+# appears on a command line or in the remote URL.
+remote_git() {
+  # shellcheck disable=SC2016 # expanded by the shell that git starts
+  git -c credential.helper= \
+    -c 'credential.helper=!f() { test "$1" = get && printf "username=x-access-token\npassword=%s\n" "${PUSH_TOKEN}"; }; f' \
+    "$@"
+}
+
+# Prints the object a ref of the remote points to, or nothing.
+remote_ref() {
+  remote_git ls-remote "${PUSH_URL}" "$1" | awk -v ref="$1" '$2 == ref { print $1 }'
+}
+
+log "== checking the commits"
+if [ "$(git rev-parse --verify --quiet "${RELEASE_SHA}^{commit}")" != "${RELEASE_SHA}" ] \
+  || [ "$(git rev-parse --verify --quiet "${BACK_TO_DEV_SHA}^{commit}")" != "${BACK_TO_DEV_SHA}" ]; then
+  die "the bundle does not hold the release commit ${RELEASE_SHA} and the back-to-dev commit ${BACK_TO_DEV_SHA}"
+fi
+if [ "$(git rev-parse "${RELEASE_SHA}^")" != "${BASE_SHA}" ]; then
+  die "the release commit ${RELEASE_SHA} does not follow the base commit ${BASE_SHA}"
+fi
+if [ "$(git rev-parse "${BACK_TO_DEV_SHA}^")" != "${RELEASE_SHA}" ]; then
+  die "the back-to-dev commit ${BACK_TO_DEV_SHA} does not follow the release commit ${RELEASE_SHA}"
+fi
+
+log "== checking for release blockers in ${UPSTREAM}"
+blockers="$(gh api "repos/${UPSTREAM}/issues?state=open&labels=$(jq -rn --arg l "Release Blocker: ${RELEASE_BRANCH}" '$l | @uri')&per_page=100" \
+  --paginate --jq '.[] | "#\(.number) \(.title)"')"
+if [ -n "${blockers}" ]; then
+  log "${blockers}"
+  die "open issues or pull requests carry the 'Release Blocker: ${RELEASE_BRANCH}' label; nothing was pushed"
+fi
+
+log "== checking ${RELEASE_BRANCH} and ${tag} in ${REPO}"
+tip="$(remote_ref "refs/heads/${RELEASE_BRANCH}")"
+if [ "${tip}" != "${BASE_SHA}" ]; then
+  die "${RELEASE_BRANCH} is at '${tip}', not at ${BASE_SHA} as planned; nothing was pushed, dispatch a new release run"
+fi
+existing="$(remote_ref "refs/tags/${tag}")"
+if [ -n "${existing}" ]; then
+  die "${tag} already exists and points to ${existing}; nothing was pushed"
+fi
+
+log "== pushing ${tag} and ${RELEASE_BRANCH}"
+remote_git push --atomic --porcelain "${PUSH_URL}" \
+  "${RELEASE_SHA}:refs/tags/${tag}" \
+  "${BACK_TO_DEV_SHA}:refs/heads/${RELEASE_BRANCH}"
+
+if [ "$(remote_ref "refs/tags/${tag}")" != "${RELEASE_SHA}" ] \
+  || [ "$(remote_ref "refs/heads/${RELEASE_BRANCH}")" != "${BACK_TO_DEV_SHA}" ]; then
+  die "the push succeeded, but ${REPO} does not show ${tag} at ${RELEASE_SHA} and ${RELEASE_BRANCH} at ${BACK_TO_DEV_SHA}"
+fi
+
+mkdir -p "${OUT_DIR}"
+{
+  echo "## Pushed ${tag}"
+  echo
+  echo "| Ref | Commit |"
+  echo "|---|---|"
+  echo "| \`${tag}\` | \`${RELEASE_SHA}\` |"
+  echo "| \`${RELEASE_BRANCH}\` | \`${BACK_TO_DEV_SHA}\` |"
+} > "${OUT_DIR}/push.md"
+gh_step_summary "${OUT_DIR}/push.md"
+log "pushed ${tag} at ${RELEASE_SHA} and ${RELEASE_BRANCH} at ${BACK_TO_DEV_SHA}"

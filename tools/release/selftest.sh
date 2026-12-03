@@ -363,7 +363,67 @@ good_back_to_dev="$(
 if in_repo check_back_to_dev_commit "${good_release}" "${good_back_to_dev}" 24.0.6 24.0.7 >/dev/null; then pass; else fail "the back-to-dev commit prepare.sh makes passes"; fi
 assert_fails "a back-to-dev commit to another version fails" in_repo check_back_to_dev_commit "${good_release}" "${good_back_to_dev}" 24.0.6 24.0.8
 assert_fails "a back-to-dev commit on another parent fails" in_repo check_back_to_dev_commit "${release_base}" "${good_back_to_dev}" 24.0.6 24.0.7
-rm -rf "${REPO_DIR}"
+
+echo "== push"
+# The remote holds only the base commit; push.sh runs in a shallow clone of
+# it into which the release commits were fetched, as in the push job.
+PUSH_DIR="$(mktemp -d)"
+REMOTE="${PUSH_DIR}/remote.git"
+CLONE="${PUSH_DIR}/clone"
+git init -q --bare "${REMOTE}"
+in_repo git push -q "${REMOTE}" "${release_base}:refs/heads/release-24.0"
+git clone -q --depth 1 --branch release-24.0 "file://${REMOTE}" "${CLONE}"
+git -C "${CLONE}" fetch -q "${REPO_DIR}" "${good_back_to_dev}"
+mkdir "${PUSH_DIR}/bin"
+cat > "${PUSH_DIR}/bin/gh" <<'EOF'
+#!/bin/bash
+printf '%s' "${GH_STUB_BLOCKERS:-}"
+EOF
+chmod +x "${PUSH_DIR}/bin/gh"
+# run_push KEY=VALUE...: runs push.sh with the good inputs, overridden by
+# the given assignments.
+run_push() {
+  (
+    cd "${CLONE}"
+    env PATH="${PUSH_DIR}/bin:${PATH}" REPO=vitessio/vitess RELEASE_BRANCH=release-24.0 VERSION=24.0.6 \
+      BASE_SHA="${release_base}" RELEASE_SHA="${good_release}" BACK_TO_DEV_SHA="${good_back_to_dev}" \
+      PUSH_URL="file://${REMOTE}" OUT_DIR="${PUSH_DIR}/out" GITHUB_STEP_SUMMARY= "$@" "${SELF_DIR}/push.sh"
+  )
+}
+remote_refs() {
+  git -C "${REMOTE}" for-each-ref --format='%(refname) %(objectname)'
+}
+untouched="refs/heads/release-24.0 ${release_base}"
+assert_fails "an open release blocker stops the push" run_push "GH_STUB_BLOCKERS=#1 blocker"
+assert_fails "a version of another major stops the push" run_push VERSION=23.0.6
+assert_fails "a development version stops the push" run_push VERSION=24.0.6-SNAPSHOT
+assert_fails "a back-to-dev commit that does not follow the release commit stops the push" \
+  run_push BACK_TO_DEV_SHA="${good_release}"
+assert_fails "a commit missing from the clone stops the push" run_push RELEASE_SHA="$(printf '%040d' 0)"
+assert_eq "${untouched}" "$(remote_refs)" "a refused push changes nothing"
+moved="$(in_repo git commit-tree -p "${release_base}" -m moved "${release_base}^{tree}")"
+in_repo git push -q -f "${REMOTE}" "${moved}:refs/heads/release-24.0"
+assert_fails "a moved release branch stops the push" run_push
+assert_eq "refs/heads/release-24.0 ${moved}" "$(remote_refs)" "the moved branch keeps its commit and gets no tag"
+in_repo git push -q -f "${REMOTE}" "${release_base}:refs/heads/release-24.0"
+git -C "${REMOTE}" tag v24.0.6 "${release_base}"
+assert_fails "an existing tag stops the push" run_push
+git -C "${REMOTE}" tag -d v24.0.6 >/dev/null
+cat > "${REMOTE}/hooks/pre-receive" <<'EOF'
+#!/bin/sh
+while read -r _ _ ref; do
+  case "${ref}" in refs/tags/*) exit 1 ;; esac
+done
+EOF
+chmod +x "${REMOTE}/hooks/pre-receive"
+assert_fails "a rejected tag stops the push" run_push
+assert_eq "${untouched}" "$(remote_refs)" "the push is atomic: the branch does not move when the tag is rejected"
+rm "${REMOTE}/hooks/pre-receive"
+if run_push GH_STUB_BLOCKERS= >/dev/null 2>&1; then pass; else fail "the push succeeds from a shallow clone"; fi
+assert_eq "$(printf 'refs/heads/release-24.0 %s\nrefs/tags/v24.0.6 %s' "${good_back_to_dev}" "${good_release}")" \
+  "$(remote_refs)" "the push creates the tag on the release commit and moves the branch to the back-to-dev commit"
+assert_fails "a second push of the same release fails" run_push
+rm -rf "${PUSH_DIR}" "${REPO_DIR}"
 
 echo "== changelog pull request numbers"
 changelog="$(mktemp)"
