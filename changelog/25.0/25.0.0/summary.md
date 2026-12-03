@@ -1167,7 +1167,7 @@ See [#20225](https://github.com/vitessio/vitess/pull/20225) for details.
 
 Vitess now uses AWS SDK for Go v2 v1.48.0, which makes AWS's Retry Behavior 2.1 the default ([aws/aws-sdk-go-v2#3416](https://github.com/aws/aws-sdk-go-v2/issues/3416)). S3 backups and restores keep the SDK's previous backoff and retry cost for their S3 requests, with or without `--s3-backup-aws-retries`, so they ride out a short S3 or network interruption as before. Some of their retries do change:
 
-- The STS and IMDS clients that fetch AWS credentials take Retry Behavior 2.1: after a transient error that is not throttling, such as a connection reset or a 500, their first retry waits 25ms on average instead of about 1s.
+- The clients that fetch AWS credentials from STS, SSO or the container credentials endpoint (ECS, EKS Pod Identity) take Retry Behavior 2.1: after a transient error that is not throttling, such as a connection reset or a 500, their first retry waits 25ms on average instead of about 1s.
 - S3 requests retry an HTTP 429 response as throttling, even when its error code isn't one that the SDK knows as throttling.
 - An S3 request's retry after a timeout takes 5 tokens from the retry bucket instead of 10, like any other retry.
 
