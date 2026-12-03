@@ -497,40 +497,18 @@ func (dbc *Conn) kill(ctx context.Context, reason string, elapsed time.Duration)
 		return context.Cause(ctx)
 	case err := <-ch:
 		if err != nil {
+			var sqlErr *sqlerror.SQLError
+			if errors.As(err, &sqlErr) && sqlErr.Number() == sqlerror.ERNoSuchThread {
+				// Closing our side of the connection above let MySQL reap
+				// the session before the KILL reached it. The connection is
+				// gone, which is all this needed; nothing to report.
+				return nil
+			}
 			log.Errorf("Could not kill connection ID %v %s: %v", dbc.conn.ID(), dbc.CurrentForLogging(), err)
 			return err
 		}
 		return nil
 	}
-<<<<<<< HEAD
-||||||| parent of 3edef4203e (connpool: a KILL that finds no such thread has done its job (#22268))
-	if err != nil {
-		log.Error("Could not kill connection",
-			slog.Int64("connection_id", dbc.conn.ID()),
-			slog.String("query", dbc.CurrentForLogging()),
-			slog.Any("error", err),
-			slog.String("error_code", vterrors.Code(err).String()))
-		return err
-	}
-	return nil
-=======
-	if err != nil {
-		var sqlErr *sqlerror.SQLError
-		if errors.As(err, &sqlErr) && sqlErr.Number() == sqlerror.ERNoSuchThread {
-			// Closing our side of the connection above let MySQL reap
-			// the session before the KILL reached it. The connection is
-			// gone, which is all this needed; nothing to report.
-			return nil
-		}
-		log.Error("Could not kill connection",
-			slog.Int64("connection_id", dbc.conn.ID()),
-			slog.String("query", dbc.CurrentForLogging()),
-			slog.Any("error", err),
-			slog.String("error_code", vterrors.Code(err).String()))
-		return err
-	}
-	return nil
->>>>>>> 3edef4203e (connpool: a KILL that finds no such thread has done its job (#22268))
 }
 
 // killQuery kills the currently executing query both on MySQL side
