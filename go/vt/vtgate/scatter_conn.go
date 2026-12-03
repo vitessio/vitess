@@ -386,7 +386,7 @@ func checkAndResetShardSession(info *shardActionInfo, err error, session *econte
 		}
 	}
 	if retry != none {
-		_ = session.ResetShard(info.alias)
+		_ = session.ResetShard(target, info.alias)
 	}
 	return retry
 }
@@ -408,7 +408,7 @@ func getQueryService(ctx context.Context, rs *srvtopo.ResolvedShard, info *shard
 	if info.reservedID == 0 || info.transactionID != 0 {
 		return nil, err
 	}
-	err = session.ResetShard(info.alias)
+	err = session.ResetShard(rs.Target, info.alias)
 	if err != nil {
 		return nil, err
 	}
