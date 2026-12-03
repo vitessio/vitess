@@ -5188,3 +5188,54 @@ func TestTabletTypePoolTabletLeavesPoolStreaming(t *testing.T) {
 	assert.EqualValues(t, 5, rdonly.ExecCount.Load())
 	assert.Zero(t, primary.ExecCount.Load())
 }
+
+// A reserved connection made through a pool can't serve a target that names
+// one tablet type, even the pool's first type: it may be on a tablet of the
+// other type. vtgate reserves a new connection for that target, and keeps the
+// pool's connection in the session, so closing the session releases both.
+func TestTabletTypePoolReservedConnectionSwitchToSingleType(t *testing.T) {
+	for _, tc := range []struct {
+		pool, single string
+	}{
+		{pool: "replica,rdonly", single: "replica"},
+		{pool: "rdonly,replica", single: "rdonly"},
+	} {
+		t.Run(tc.pool, func(t *testing.T) {
+			ks := "TestTabletTypePoolSwitch" + tc.single
+			ctx, executor, hc, primary, replica, rdonly := setupTabletTypePool(t, ks)
+
+			// The pool's connection goes to the tablet whose type the single
+			// target doesn't name.
+			pooled, other := rdonly, replica
+			if tc.single == "rdonly" {
+				pooled, other = replica, rdonly
+			}
+			otherHealth, err := hc.GetTabletHealthByAlias(other.Tablet().Alias)
+			require.NoError(t, err)
+			otherHealth.Serving = false
+
+			session := econtext.NewSafeSession(&vtgatepb.Session{Autocommit: true, InReservedConn: true})
+			_, err = executor.Execute(ctx, nil, "TestExecute", session, "use `"+ks+":-20@"+tc.pool+"`", nil, false)
+			require.NoError(t, err)
+			_, err = executor.Execute(ctx, nil, "TestExecute", session, "select id from t", nil, false)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, pooled.ExecCount.Load())
+
+			otherHealth.Serving = true
+			_, err = executor.Execute(ctx, nil, "TestExecute", session, "use `"+ks+":-20@"+tc.single+"`", nil, false)
+			require.NoError(t, err)
+			_, err = executor.Execute(ctx, nil, "TestExecute", session, "select id from t", nil, false)
+			require.NoError(t, err)
+
+			// The pooled tablet saw no query for the single target.
+			assert.EqualValues(t, 1, pooled.ExecCount.Load())
+			assert.EqualValues(t, 1, other.ExecCount.Load())
+			assert.Len(t, session.ShardSessions, 2)
+
+			require.NoError(t, executor.CloseSession(ctx, session))
+			assert.EqualValues(t, 1, pooled.ReleaseCount.Load())
+			assert.EqualValues(t, 1, other.ReleaseCount.Load())
+			assert.Zero(t, primary.ExecCount.Load())
+		})
+	}
+}
