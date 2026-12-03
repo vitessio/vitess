@@ -18,7 +18,6 @@ package evalengine
 
 import (
 	"bytes"
-
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/collations/charset"
 	"vitess.io/vitess/go/mysql/collations/colldata"
@@ -46,6 +45,14 @@ var (
 	_ IR = (*builtinBitCount)(nil)
 	_ IR = (*builtinMultiComparison)(nil)
 )
+
+func temporalTypePrecision(tt ctype) int32 {
+	size := tt.Size
+	if size > datetime2.DefaultPrecision {
+		size = tt.Scale
+	}
+	return min(max(size, 0), datetime2.DefaultPrecision)
+}
 
 func (b *builtinCoalesce) eval(env *ExpressionEnv) (eval, error) {
 	args, err := b.args(env)
@@ -79,11 +86,7 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 		ta.add(tt.Type, tt.Flag, tt.Size, tt.Scale)
 		switch tt.Type {
 		case sqltypes.Datetime, sqltypes.Timestamp, sqltypes.Time:
-			size := tt.Size
-			if size > datetime2.DefaultPrecision {
-				size = tt.Scale
-			}
-			temporalPrec = max(temporalPrec, size)
+			temporalPrec = max(temporalPrec, temporalTypePrecision(tt))
 		}
 		if err := ca.add(tt.Col, c.env.CollationEnv()); err != nil {
 			return ctype{}, err
@@ -118,10 +121,11 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 					switch d := arg.(type) {
 					case *evalDecimal:
 						if d.length < ct.Scale {
-							arg = env.vm.arena.newEvalDecimalWithPrec(d.dec, ct.Scale)
+							arg = env.vm.arena.newEvalDecimalWithPrec(d.dec.Round(ct.Scale), ct.Scale)
 						}
 					case *evalInt64, *evalUint64:
-						arg = evalToDecimal(d, 0, ct.Scale)
+						dec := evalToDecimal(d, 0, ct.Scale)
+						arg = env.vm.arena.newEvalDecimalWithPrec(dec.dec.Round(ct.Scale), ct.Scale)
 					}
 				}
 				env.vm.stack[env.vm.sp-args] = arg
@@ -593,19 +597,19 @@ func (call *builtinMultiComparison) compile(c *compiler) (ctype, error) {
 		case sqltypes.Date:
 			temporal++
 			date++
-			prec = max(prec, int(tt.Size))
+			prec = max(prec, int(temporalTypePrecision(tt)))
 		case sqltypes.Datetime:
 			temporal++
 			datetime++
-			prec = max(prec, int(tt.Size))
+			prec = max(prec, int(temporalTypePrecision(tt)))
 		case sqltypes.Timestamp:
 			temporal++
 			timestamp++
-			prec = max(prec, int(tt.Size))
+			prec = max(prec, int(temporalTypePrecision(tt)))
 		case sqltypes.Time:
 			temporal++
 			time++
-			prec = max(prec, int(tt.Size))
+			prec = max(prec, int(temporalTypePrecision(tt)))
 		case sqltypes.Set, sqltypes.Enum:
 			text++
 		case sqltypes.TypeJSON:
@@ -648,7 +652,7 @@ func (call *builtinMultiComparison) compile(c *compiler) (ctype, error) {
 		}
 		c.asm.Fn_MULTICMP_temporal(len(args), call.cmp < 0)
 		c.asm.jumpDestination(jumps...)
-		return ctype{Type: typ, Flag: f, Col: collationBinary}, nil
+		return ctype{Type: typ, Flag: f, Col: collationBinary, Size: int32(prec)}, nil
 	} else if temporal > 0 {
 		var ca collationAggregation
 		for _, arg := range args {

@@ -1217,6 +1217,18 @@ func (asm *assembler) Convert_xT(offset, prec int) {
 	}, "CONV (SP-%d), TIME", offset)
 }
 
+func (asm *assembler) Fn_TIME() {
+	asm.emit(func(env *ExpressionEnv) int {
+		idx := env.vm.sp - 1
+		if t := evalTimeFunction(env.vm.stack[idx]); t != nil {
+			env.vm.stack[idx] = t
+		} else {
+			env.vm.stack[idx] = nil
+		}
+		return 1
+	}, "TIME")
+}
+
 func (asm *assembler) Convert_tp(offset, prec int) {
 	asm.emit(func(env *ExpressionEnv) int {
 		arg := env.vm.stack[env.vm.sp-offset].(*evalTemporal)
@@ -4055,7 +4067,7 @@ func (asm *assembler) Fn_FROM_UNIXTIME_d() {
 		if tz := env.currentTimezone(); tz != nil {
 			t = t.In(tz)
 		}
-		env.vm.stack[env.vm.sp-1] = env.vm.arena.newEvalDateTime(datetime.NewDateTimeFromStd(t), int(arg.length))
+		env.vm.stack[env.vm.sp-1] = env.vm.arena.newEvalDateTime(datetime.NewDateTimeFromStd(t), min(int(arg.length), maxTimePrec))
 		return 1
 	}, "FN FROM_UNIXTIME DECIMAL(SP-1)")
 }
