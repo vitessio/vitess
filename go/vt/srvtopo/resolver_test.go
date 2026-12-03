@@ -326,3 +326,24 @@ func BenchmarkResolveDestinations(b *testing.B) {
 		})
 	}
 }
+
+func TestResolvedShardWithKeyspace(t *testing.T) {
+	rs := &ResolvedShard{
+		Target: &querypb.Target{
+			Keyspace:    "source",
+			Shard:       "-80",
+			TabletType:  topodatapb.TabletType_REPLICA,
+			Cell:        "zone1",
+			TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY},
+		},
+	}
+	got := rs.WithKeyspace("target")
+	assert.Equal(t, &querypb.Target{
+		Keyspace:    "target",
+		Shard:       "-80",
+		TabletType:  topodatapb.TabletType_REPLICA,
+		Cell:        "zone1",
+		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY},
+	}, got.Target)
+	assert.Equal(t, "source", rs.Target.Keyspace)
+}
