@@ -210,6 +210,17 @@ func TestExternalConnectorConfigPropagation(t *testing.T) {
 	// MySQL databases do not necessarily have Vitess schema-version tables
 	defaultConfig := tabletenv.NewDefaultConfig()
 	assert.Equal(t, defaultConfig.TrackSchemaVersions, config.TrackSchemaVersions)
+
+	// Verify that updates to the parent RowStreamer configuration
+	// are visible through an already created external connector
+	// while preserving the external DB configuration.
+	parentConfig.RowStreamer.MaxInnoDBTrxHistLen = 789
+	parentConfig.RowStreamer.MaxMySQLReplLagSecs = 987
+
+	updatedConfig := conn.env.Config()
+	assert.Same(t, dbConfig, updatedConfig.DB)
+	assert.Equal(t, int64(789), updatedConfig.RowStreamer.MaxInnoDBTrxHistLen)
+	assert.Equal(t, int64(987), updatedConfig.RowStreamer.MaxMySQLReplLagSecs)
 }
 
 func TestExternalConnectorConfigWithoutParentConfig(t *testing.T) {

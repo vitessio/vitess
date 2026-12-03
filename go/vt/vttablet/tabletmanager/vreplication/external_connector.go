@@ -68,18 +68,11 @@ type externalConnector struct {
 	connectors map[string]*mysqlConnector
 }
 
-func newExternalConnector(
-	env *vtenv.Environment,
-	dbcfgs map[string]*dbconfigs.DBConfigs,
-) *externalConnector {
+func newExternalConnector(env *vtenv.Environment, dbcfgs map[string]*dbconfigs.DBConfigs) *externalConnector {
 	return newExternalConnectorWithConfig(env, nil, dbcfgs)
 }
 
-func newExternalConnectorWithConfig(
-	env *vtenv.Environment,
-	config *tabletenv.TabletConfig,
-	dbcfgs map[string]*dbconfigs.DBConfigs,
-) *externalConnector {
+func newExternalConnectorWithConfig(env *vtenv.Environment, config *tabletenv.TabletConfig, dbcfgs map[string]*dbconfigs.DBConfigs) *externalConnector {
 	return &externalConnector{
 		env:        env,
 		config:     config,
@@ -107,7 +100,10 @@ func (ec *externalConnector) Get(name string) (*mysqlConnector, error) {
 		return nil, err
 	}
 	c := &mysqlConnector{}
-	c.env = tabletenv.NewEnv(ec.env, config, name)
+	c.env = &externalEnv{
+		Env:    tabletenv.NewEnv(ec.env, config, name),
+		parent: ec.config,
+	}
 	c.se = schema.NewEngine(c.env)
 	c.vstreamer = vstreamer.NewEngine(c.env, nil, c.se, nil, "")
 	c.vstreamer.InitDBConfig("", "")
@@ -142,6 +138,21 @@ func (ec *externalConnector) newConfig(name string) (*tabletenv.TabletConfig, er
 }
 
 // -----------------------------------------------------------
+
+type externalEnv struct {
+	tabletenv.Env
+	parent *tabletenv.TabletConfig
+}
+
+func (e *externalEnv) Config() *tabletenv.TabletConfig {
+	cfg := e.Env.Config()
+	if e.parent == nil {
+		return cfg
+	}
+	live := *cfg
+	live.RowStreamer = e.parent.RowStreamer
+	return &live
+}
 
 type mysqlConnector struct {
 	env       tabletenv.Env
