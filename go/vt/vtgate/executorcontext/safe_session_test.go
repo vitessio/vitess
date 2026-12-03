@@ -135,9 +135,7 @@ func TestSingleDbPreFailOnFind(t *testing.T) {
 
 	// shard session s1 for normal query again - should not fail as already part of the session.
 	ss, err := session.FindAndChangeSessionIfInSingleTxMode(
-		"keyspace",
-		"1",
-		topodatapb.TabletType_UNKNOWN,
+		&querypb.Target{Keyspace: "keyspace", Shard: "1"},
 		vtgatepb.TransactionMode_SINGLE)
 	require.NoError(t, err)
 	require.NotNil(t, ss)
@@ -146,9 +144,7 @@ func TestSingleDbPreFailOnFind(t *testing.T) {
 
 	// shard session s0 for normal query
 	_, err = session.FindAndChangeSessionIfInSingleTxMode(
-		"keyspace",
-		"0",
-		topodatapb.TabletType_UNKNOWN,
+		&querypb.Target{Keyspace: "keyspace", Shard: "0"},
 		vtgatepb.TransactionMode_SINGLE)
 	require.Error(t, err)
 }

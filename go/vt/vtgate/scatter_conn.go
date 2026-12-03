@@ -941,7 +941,7 @@ func actionInfo(ctx context.Context, target *querypb.Target, session *econtext.S
 	// Find and AppendOrUpdate. The higher level functions ensure that no
 	// duplicate (target) tuples can execute
 	// this at the same time.
-	shardSession, err := session.FindAndChangeSessionIfInSingleTxMode(target.Keyspace, target.Shard, target.TabletType, txMode)
+	shardSession, err := session.FindAndChangeSessionIfInSingleTxMode(target, txMode)
 	if err != nil {
 		return nil, nil, err
 	}

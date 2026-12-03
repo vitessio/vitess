@@ -478,30 +478,28 @@ func (session *SafeSession) ShardSessionsForReleaseAll() []*vtgatepb.Session_Sha
 	return slices.Concat(session.PreSessions, session.ShardSessions, session.PostSessions, lockSessions)
 }
 
-// FindAndChangeSessionIfInSingleTxMode retrieves the ShardSession matching the given keyspace, shard, and tablet type.
+// FindAndChangeSessionIfInSingleTxMode retrieves the ShardSession matching the given target.
 // It performs additional checks and may modify the ShardSession in specific cases for single-mode transactions.
 //
 // Key behavior:
 // 1. Retrieves the appropriate list of sessions (PreSessions, PostSessions, or default ShardSessions) based on the commit order.
-// 2. Identifies a matching session by keyspace, shard, and tablet type.
+// 2. Identifies a matching session by keyspace, shard, tablet type, and tablet type pool.
 // 3. If the session meets specific conditions (e.g., dml, single transaction mode), it updates the session state:
 //   - Converts a non-dml session to a standard session if required by the transaction type.
 //   - If a multi-shard transaction is detected in Single mode, marks the session for rollback and returns an error.
 //
 // Parameters:
-// - keyspace: The keyspace of the target shard.
-// - shard: The shard name of the target.
-// - tabletType: The type of the tablet for the shard session.
+// - target: The keyspace, shard, tablet type, and tablet type pool of the shard session.
 // - txMode: The transaction mode (e.g., Single, Multi).
 //
 // Returns:
 // - The matching ShardSession, if found and valid for the operation.
 // - An error if a Single-mode transaction attempts to span multiple shards.
-func (session *SafeSession) FindAndChangeSessionIfInSingleTxMode(keyspace, shard string, tabletType topodatapb.TabletType, txMode vtgatepb.TransactionMode) (*vtgatepb.Session_ShardSession, error) {
+func (session *SafeSession) FindAndChangeSessionIfInSingleTxMode(target *querypb.Target, txMode vtgatepb.TransactionMode) (*vtgatepb.Session_ShardSession, error) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 
-	shardSession := session.findSessionLocked(keyspace, shard, tabletType)
+	shardSession := session.findSessionLocked(target)
 
 	if shardSession == nil || !shardSession.ReadOnly || session.execReadQuery {
 		return shardSession, nil
@@ -516,7 +514,12 @@ func (session *SafeSession) FindAndChangeSessionIfInSingleTxMode(keyspace, shard
 	return shardSession, nil
 }
 
-func (session *SafeSession) findSessionLocked(keyspace, shard string, tabletType topodatapb.TabletType) *vtgatepb.Session_ShardSession {
+// findSessionLocked returns the shard session for target. A target that names
+// a tablet type pool only matches a shard session for the same pool, and a
+// target that names one tablet type only matches one for that type: a shard
+// session reserved on an RDONLY tablet through the pool replica,rdonly can't
+// serve a target of replica.
+func (session *SafeSession) findSessionLocked(target *querypb.Target) *vtgatepb.Session_ShardSession {
 	// Select the appropriate session list based on the commit order.
 	var sessions []*vtgatepb.Session_ShardSession
 	switch session.commitOrder {
@@ -530,9 +533,10 @@ func (session *SafeSession) findSessionLocked(keyspace, shard string, tabletType
 
 	// Find and return the matching shard session.
 	for _, shardSession := range sessions {
-		if shardSession.Target.Keyspace == keyspace &&
-			shardSession.Target.Shard == shard &&
-			shardSession.Target.TabletType == tabletType {
+		if shardSession.Target.Keyspace == target.Keyspace &&
+			shardSession.Target.Shard == target.Shard &&
+			shardSession.Target.TabletType == target.TabletType &&
+			slices.Equal(shardSession.Target.TabletTypes, target.TabletTypes) {
 			return shardSession
 		}
 	}
