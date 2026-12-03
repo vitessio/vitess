@@ -20,12 +20,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
-	"text/template"
 	"time"
 
 	"golang.org/x/exp/maps"
@@ -1618,6 +1618,19 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 		opts = append(opts, IgnoreSourceKeyspace())
 	}
 
+	// Lock the workflow for deletion before reading its state. SwitchTraffic
+	// holds this lock while it switches traffic, so a state read before the
+	// lock can say that writes are not switched when they are by the time we
+	// get the lock, and we would then drop the target tables that take writes.
+	lockName := fmt.Sprintf("%s/%s", req.GetKeyspace(), req.GetWorkflow())
+	ctx, workflowUnlock, lockErr := s.ts.LockName(ctx, lockName, "WorkflowDelete")
+	if lockErr != nil {
+		s.Logger().Errorf("Locking the workflow %s failed: %v", lockName, lockErr)
+		return nil, vterrors.Wrapf(lockErr, "failed to lock the %s workflow", lockName)
+	}
+	var err error
+	defer workflowUnlock(&err)
+
 	ts, state, err := s.getWorkflowState(ctx, req.GetKeyspace(), req.GetWorkflow(), opts...)
 	if err != nil {
 		s.Logger().Errorf("failed to get VReplication workflow state for %s.%s: %v", req.GetKeyspace(), req.GetWorkflow(), err)
@@ -1632,15 +1645,6 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 		// If only reads have been switched, then we can delete the
 		// workflow and its related artifacts.
 	}
-
-	// Lock the workflow for deletion.
-	lockName := fmt.Sprintf("%s/%s", ts.TargetKeyspaceName(), ts.WorkflowName())
-	ctx, workflowUnlock, lockErr := s.ts.LockName(ctx, lockName, "WorkflowDelete")
-	if lockErr != nil {
-		ts.Logger().Errorf("Locking the workflow %s failed: %v", lockName, lockErr)
-		return nil, vterrors.Wrapf(lockErr, "failed to lock the %s workflow", lockName)
-	}
-	defer workflowUnlock(&err)
 
 	if state.WorkflowType == TypeMigrate {
 		_, err := s.finalizeMigrateWorkflow(ctx, ts, "", true, keepData, req.GetKeepRoutingRules(), false)
@@ -3504,11 +3508,15 @@ func (s *Server) canSwitch(ctx context.Context, ts *trafficSwitcher, maxAllowedR
 	defer cancel()
 	refreshTablets := func(si *topo.ShardInfo, stype string) {
 		if partial, partialDetails, err := topotools.RefreshTabletsByShard(rtbsCtx, s.ts, s.tmc, si, nil, ts.Logger()); err != nil || partial {
-			msg := fmt.Sprintf("failed to successfully refresh all tablets in the %s/%s %s shard (%v):\n  %v\n",
-				si.Keyspace(), si.ShardName(), stype, err, partialDetails)
 			if partial && ts.force {
-				log.Warn(msg)
+				if stype == "source" {
+					log.Warn("failed to successfully refresh all tablets in the source shard", ts.partialRefreshAttrs(si, partialDetails, err)...)
+				} else {
+					log.Warn("failed to successfully refresh all tablets in the target shard", ts.partialRefreshAttrs(si, partialDetails, err)...)
+				}
 			} else {
+				msg := fmt.Sprintf("failed to successfully refresh all tablets in the %s/%s %s shard (%v):\n  %v\n",
+					si.Keyspace(), si.ShardName(), stype, err, partialDetails)
 				m.Lock()
 				refreshErrors.WriteString(msg)
 				m.Unlock()
@@ -3615,7 +3623,10 @@ func (s *Server) CopySchemaShard(ctx context.Context, sourceTabletAlias *topodat
 	defer cancel()
 	_, ok := schematools.ReloadShard(reloadCtx, s.ts, s.tmc, s.Logger(), destKeyspace, destShard, destPrimaryPos, nil, true)
 	if !ok {
-		s.Logger().Error(vterrors.Errorf(vtrpcpb.Code_INTERNAL, "CopySchemaShard: failed to reload schema on all replicas"))
+		s.Logger().Error("CopySchemaShard: failed to reload schema on all replicas",
+			slog.String("keyspace", destKeyspace),
+			slog.String("shard", destShard),
+			slog.String("error_code", vtrpcpb.Code_INTERNAL.String()))
 	}
 
 	return err
@@ -3628,10 +3639,11 @@ func (s *Server) CopySchemaShard(ctx context.Context, sourceTabletAlias *topodat
 // Thus it should be used only for changes that can be applied on a live instance without causing issues;
 // it shouldn't be used for anything that will require a pivot.
 // The SQL statement string is expected to have {{.DatabaseName}} in place of the actual db name.
+// That placeholder is substituted literally: the statement is never interpreted as a template.
 func (s *Server) applySQLShard(ctx context.Context, tabletInfo *topo.TabletInfo, change string) error {
-	filledChange, err := fillStringTemplate(change, map[string]string{"DatabaseName": tabletInfo.DbName()})
+	filledChange, err := tmutils.FillDatabaseNamePlaceholder(s.env.Parser(), change, tabletInfo.DbName())
 	if err != nil {
-		return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "fillStringTemplate failed: %v", err)
+		return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "failed to fill in the database name: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, DefaultTimeout)
 	defer cancel()
@@ -3644,16 +3656,6 @@ func (s *Server) applySQLShard(ctx context.Context, tabletInfo *topo.TabletInfo,
 		SQLMode:          vreplication.SQLMode,
 	})
 	return err
-}
-
-// fillStringTemplate returns the string template filled.
-func fillStringTemplate(tmpl string, vars any) (string, error) {
-	myTemplate := template.Must(template.New("").Parse(tmpl))
-	var data strings.Builder
-	if err := myTemplate.Execute(&data, vars); err != nil {
-		return "", err
-	}
-	return data.String(), nil
 }
 
 func (s *Server) MigrateCreate(ctx context.Context, req *vtctldatapb.MigrateCreateRequest) (*vtctldatapb.WorkflowStatusResponse, error) {
@@ -3791,7 +3793,12 @@ func (s *Server) WorkflowMirrorTraffic(ctx context.Context, req *vtctldatapb.Wor
 func (s *Server) mirrorTraffic(ctx context.Context, req *vtctldatapb.WorkflowMirrorTrafficRequest, ts *trafficSwitcher, state *State) (err error) {
 	// Consistently handle errors by logging and returning them.
 	handleError := func(message string, err error) error {
-		ts.Logger().Error(err)
+		ts.Logger().Error("failed to mirror traffic",
+			slog.String("workflow", ts.workflow),
+			slog.String("keyspace", ts.targetKeyspace),
+			slog.String("reason", message),
+			slog.Any("error", err),
+			slog.String("error_code", vterrors.Code(err).String()))
 		return err
 	}
 

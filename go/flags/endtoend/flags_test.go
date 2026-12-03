@@ -28,6 +28,7 @@ import (
 	"testing"
 	"text/template"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -137,6 +138,80 @@ func TestHelpOutput(t *testing.T) {
 			err = cmd.Run()
 			require.NoError(t, err)
 			require.Equal(t, buf.String(), output.String())
+		})
+	}
+}
+
+func TestRemovedClientLogFlags(t *testing.T) {
+	t.Parallel()
+	args := []string{
+		"--logtostderr",
+		"--alsologtostderr",
+		"--stderrthreshold=INFO",
+		"--log_dir=/tmp",
+		"--log_link=/tmp",
+		"--log_backtrace_at=file.go:1",
+		"--v=2",
+		"--vmodule=foo=2",
+		"--logbuflevel=0",
+		"-v",
+	}
+	wantDeprecated := []string{
+		"Flag --logtostderr has been deprecated",
+		"Flag --alsologtostderr has been deprecated",
+		"Flag --stderrthreshold has been deprecated",
+		"Flag --log-dir has been deprecated",
+		"Flag --log-link has been deprecated",
+		"Flag --log-backtrace-at has been deprecated",
+		"Flag --v has been deprecated",
+		"Flag --vmodule has been deprecated",
+		"Flag --logbuflevel has been deprecated",
+	}
+	for _, binary := range []string{"vtctl", "vtctlclient", "vtctldclient", "vtclient", "vtbench"} {
+		t.Run(binary, func(t *testing.T) {
+			t.Parallel()
+			cmd := exec.Command(binary, args...)
+			output, err := cmd.CombinedOutput()
+			require.NoError(t, err, string(output))
+			for _, want := range wantDeprecated {
+				assert.Contains(t, string(output), want)
+			}
+			assert.Contains(t, string(output), "Version:")
+		})
+	}
+}
+
+func TestRejectsLogStructuredFalse(t *testing.T) {
+	t.Parallel()
+	const pos = "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5"
+	cases := []struct {
+		name   string
+		binary string
+		args   []string
+	}{
+		{
+			name:   "mysqlctl",
+			binary: "mysqlctl",
+			args:   []string{"--log-structured=false", "--tablet-uid=1", "position", "equal", pos, pos},
+		},
+		{
+			name:   "rulesctl",
+			binary: "rulesctl",
+			args:   []string{"--log-structured=false", "list"},
+		},
+		{
+			name:   "vtclient",
+			binary: "vtclient",
+			args:   []string{"--log-structured=false", "select 1"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cmd := exec.Command(tc.binary, tc.args...)
+			output, err := cmd.CombinedOutput()
+			require.Error(t, err, string(output))
+			assert.Contains(t, string(output), "log: --log-structured=false is not supported, glog was removed in v25")
 		})
 	}
 }

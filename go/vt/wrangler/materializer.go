@@ -21,12 +21,12 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"log/slog"
 	"math"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
-	"text/template"
 	"time"
 
 	"google.golang.org/protobuf/encoding/prototext"
@@ -142,7 +142,7 @@ func (wr *Wrangler) MoveTables(ctx context.Context, workflow, sourceKeyspace, ta
 			return err
 		}
 		wr.sourceTs = externalTopo
-		log.Info(fmt.Sprintf("Successfully opened external topo: %+v", externalTopo))
+		log.Info("Successfully opened external topo", slog.String("external_cluster", externalCluster))
 	}
 
 	var (
@@ -208,7 +208,7 @@ func (wr *Wrangler) MoveTables(ctx context.Context, workflow, sourceKeyspace, ta
 		if len(tables) == 0 {
 			return errors.New("no tables to move")
 		}
-		log.Info("Found tables to move: " + strings.Join(tables, ","))
+		log.Info("Found tables to move", slog.String("workflow", workflow), slog.Any("tables", tables))
 
 		if !vschema.Sharded {
 			// Save the original in case we need to restore it for a late failure
@@ -289,7 +289,7 @@ func (wr *Wrangler) MoveTables(ctx context.Context, workflow, sourceKeyspace, ta
 	// routing rules in place.
 	if externalTopo == nil {
 		if noRoutingRules {
-			log.Warn(fmt.Sprintf("Found --no-routing-rules flag, not creating routing rules for workflow %s.%s", targetKeyspace, workflow))
+			log.Warn("Found --no-routing-rules flag, not creating routing rules for workflow", slog.String("keyspace", targetKeyspace), slog.String("workflow", workflow))
 		} else {
 			// Save routing rules before vschema. If we save vschema first, and routing rules
 			// fails to save, we may generate duplicate table errors.
@@ -407,7 +407,7 @@ func (wr *Wrangler) getKeyspaceTables(ctx context.Context, ks string, ts *topo.S
 	if err != nil {
 		return nil, err
 	}
-	log.Info(fmt.Sprintf("got table schemas from source primary %v.", primary))
+	log.Info("got table schemas from source primary", slog.String("primary_tablet", topoproto.TabletAliasString(primary)))
 
 	var sourceTables []string
 	for _, td := range schema.TableDefinitions {
@@ -1017,6 +1017,10 @@ func (wr *Wrangler) prepareMaterializerStreams(ctx context.Context, ms *vtctldat
 	}
 	insertMap := make(map[string]string, len(mz.targetShards))
 	for _, targetShard := range mz.targetShards {
+		targetPrimary, err := wr.ts.GetTablet(ctx, targetShard.PrimaryAlias)
+		if err != nil {
+			return nil, vterrors.Wrapf(err, "GetTablet(%v) failed", targetShard.PrimaryAlias)
+		}
 		sourceShards := mz.filterSourceShards(targetShard)
 		// streamKeyRangesEqual allows us to optimize the stream for the cases
 		// where while the target keyspace may be sharded, the target shard has
@@ -1028,7 +1032,8 @@ func (wr *Wrangler) prepareMaterializerStreams(ctx context.Context, ms *vtctldat
 		if len(sourceShards) == 1 && key.KeyRangeEqual(sourceShards[0].KeyRange, targetShard.KeyRange) {
 			streamKeyRangesEqual = true
 		}
-		inserts, err := mz.generateInserts(ctx, sourceShards, streamKeyRangesEqual)
+		inserts, err := mz.generateInserts(ctx, targetShard, targetPrimary.DbName(), sourceShards,
+			streamKeyRangesEqual)
 		if err != nil {
 			return nil, err
 		}
@@ -1176,7 +1181,7 @@ func (mz *materializer) deploySchema(ctx context.Context) error {
 			return err
 		}
 
-		var applyDDLs []string
+		var applyDDLs, applyTables []string
 		for _, ts := range mz.ms.TableSettings {
 			if hasTargetTable[ts.TargetTable] {
 				// Table already exists.
@@ -1196,7 +1201,7 @@ func (mz *materializer) deploySchema(ctx context.Context) error {
 			}
 			mu.Unlock()
 			if err != nil {
-				log.Error("Error getting DDLs of source tables: " + err.Error())
+				log.Error("Error getting DDLs of source tables", slog.String("workflow", mz.ms.Workflow), slog.Any("error", err))
 				return err
 			}
 
@@ -1239,6 +1244,7 @@ func (mz *materializer) deploySchema(ctx context.Context) error {
 			}
 
 			applyDDLs = append(applyDDLs, createDDL)
+			applyTables = append(applyTables, ts.TargetTable)
 		}
 
 		if len(applyDDLs) > 0 {
@@ -1251,12 +1257,15 @@ func (mz *materializer) deploySchema(ctx context.Context) error {
 				// reading the source schema.
 				env := schemadiff.NewEnv(mz.wr.env, mz.wr.env.CollationEnv().DefaultConnectionCharset())
 				schema, err := schemadiff.NewSchemaFromQueries(env, applyDDLs)
-				log.Info(fmt.Sprintf("AtomicCopy schema:\n %v", applyDDLs))
+				log.Info("AtomicCopy schema", slog.String("workflow", mz.ms.Workflow), slog.Any("tables", applyTables))
 				if err != nil {
-					log.Error(fmt.Sprint(vterrors.Wrapf(err, "AtomicCopy: failed to normalize schema via schemadiff")))
+					log.Error("AtomicCopy: failed to normalize schema via schemadiff",
+						slog.String("workflow", mz.ms.Workflow),
+						slog.Any("error", err),
+						slog.String("error_code", vterrors.Code(err).String()))
 				} else {
 					applyDDLs = schema.ToQueries()
-					log.Info(fmt.Sprintf("AtomicCopy used, and schema was normalized via schemadiff. %v queries normalized", len(applyDDLs)))
+					log.Info("AtomicCopy used, and schema was normalized via schemadiff", slog.String("workflow", mz.ms.Workflow), slog.Int("query_count", len(applyDDLs)))
 				}
 			}
 
@@ -1328,8 +1337,15 @@ func stripTableConstraints(ddl string, parser *sqlparser.Parser) (string, error)
 	return newDDL, nil
 }
 
-func (mz *materializer) generateInserts(ctx context.Context, sourceShards []*topo.ShardInfo, keyRangesEqual bool) (string, error) {
-	ig := vreplication.NewInsertGenerator(binlogdatapb.VReplicationWorkflowState_Stopped, "{{.dbname}}")
+// generateInserts returns the statement that creates the streams of
+// targetShard, whose primary's database is dbName. The statement is built
+// with the target's values and is executed as is: the table names and
+// expressions in it can come from the user defined source schema, so it is
+// never interpreted as a template.
+func (mz *materializer) generateInserts(ctx context.Context, targetShard *topo.ShardInfo,
+	dbName string, sourceShards []*topo.ShardInfo, keyRangesEqual bool,
+) (string, error) {
+	ig := vreplication.NewInsertGenerator(binlogdatapb.VReplicationWorkflowState_Stopped, dbName)
 
 	for _, sourceShard := range sourceShards {
 		bls := &binlogdatapb.BinlogSource{
@@ -1394,7 +1410,8 @@ func (mz *materializer) generateInserts(ctx context.Context, sourceShards []*top
 					vindexName = fmt.Sprintf("%s.%s", mz.ms.TargetKeyspace, cv.Name)
 				}
 				subExprs = append(subExprs, sqlparser.NewStrLiteral(vindexName))
-				subExprs = append(subExprs, sqlparser.NewStrLiteral("{{.keyrange}}"))
+				subExprs = append(subExprs,
+					sqlparser.NewStrLiteral(key.KeyRangeString(targetShard.KeyRange)))
 				inKeyRange := sqlparser.NewFuncExpr("in_keyrange", subExprs...)
 				if sel.Where != nil {
 					sel.Where = &sqlparser.Where{
@@ -1504,16 +1521,7 @@ func (mz *materializer) createStreams(ctx context.Context, insertsMap map[string
 		if err != nil {
 			return vterrors.Wrapf(err, "GetTablet(%v) failed", target.PrimaryAlias)
 		}
-		buf := &strings.Builder{}
-		t := template.Must(template.New("").Parse(inserts))
-		input := map[string]string{
-			"keyrange": key.KeyRangeString(target.KeyRange),
-			"dbname":   targetPrimary.DbName(),
-		}
-		if err := t.Execute(buf, input); err != nil {
-			return err
-		}
-		if _, err := mz.wr.TabletManagerClient().VReplicationExec(ctx, targetPrimary.Tablet, buf.String()); err != nil {
+		if _, err := mz.wr.TabletManagerClient().VReplicationExec(ctx, targetPrimary.Tablet, inserts); err != nil {
 			return err
 		}
 		return nil

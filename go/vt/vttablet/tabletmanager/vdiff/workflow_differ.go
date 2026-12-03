@@ -584,12 +584,9 @@ func (wd *workflowDiffer) initVDiffTables(dbClient binlogplayer.DBClient) error 
 	for tableName := range wd.tableDiffers {
 		// Update the table statistics for each table if requested.
 		if wd.opts.CoreOptions.UpdateTableStats {
-			stmt := sqlparser.BuildParsedQuery(sqlAnalyzeTable,
-				wd.ct.vde.dbName,
-				tableName,
-			)
-			log.Info("Updating the table stats", wd.ct.logAttrs(slog.String("db_name", wd.ct.vde.dbName), slog.String("table", tableName), slog.String("query", stmt.Query))...)
-			if _, err := dbClient.ExecuteFetch(stmt.Query, -1); err != nil {
+			stmt := buildAnalyzeTableQuery(wd.ct.vde.dbName, tableName)
+			log.Info("Updating the table stats", wd.ct.logAttrs(slog.String("db_name", wd.ct.vde.dbName), slog.String("table", tableName), slog.String("query", stmt))...)
+			if _, err := dbClient.ExecuteFetch(stmt, -1); err != nil {
 				return err
 			}
 			log.Info("Finished updating the table stats", wd.ct.logAttrs(slog.String("db_name", wd.ct.vde.dbName), slog.String("table", tableName))...)

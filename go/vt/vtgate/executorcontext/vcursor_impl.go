@@ -577,21 +577,22 @@ func (vc *VCursorImpl) FindTableOrVindex(name sqlparser.TableName) (*vindexes.Ba
 	return table, vindex, destKeyspace, destTabletType, dest, nil
 }
 
-// FindViewTarget finds the specified view's target keyspace.
-func (vc *VCursorImpl) FindViewTarget(name sqlparser.TableName) (*vindexes.Keyspace, error) {
-	destKeyspace, _, _, err := vc.parseDestinationTarget(name.Qualifier.String())
+// FindViewTarget finds the specified view's target destination and keyspace.
+func (vc *VCursorImpl) FindViewTarget(name sqlparser.TableName) (key.ShardDestination, *vindexes.Keyspace, error) {
+	destKeyspace, _, dest, err := vc.parseDestinationTarget(name.Qualifier.String())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if destKeyspace != "" {
-		return vc.FindKeyspace(destKeyspace)
+		ks, err := vc.FindKeyspace(destKeyspace)
+		return dest, ks, err
 	}
 
 	tbl, err := vc.vschema.FindRoutedTable("", name.Name.String(), vc.tabletType)
 	if err != nil || tbl == nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return tbl.Keyspace, nil
+	return dest, tbl.Keyspace, nil
 }
 
 func (vc *VCursorImpl) parseDestinationTarget(targetString string) (string, topodatapb.TabletType, key.ShardDestination, error) {
@@ -776,7 +777,7 @@ func (vc *VCursorImpl) ExecutePrimitive(ctx context.Context, primitive engine.Pr
 		}
 		vc.logOpTraffic(primitive, res)
 		if res != nil && res.InsertIDUpdated() {
-			vc.SafeSession.LastInsertId = res.InsertID
+			vc.SetLastInsertID(res.InsertID)
 		}
 		return res, err
 	}
@@ -827,7 +828,7 @@ func (vc *VCursorImpl) wrapCallback(callback func(*sqltypes.Result) error, primi
 	if vc.interOpStats == nil {
 		return func(r *sqltypes.Result) error {
 			if r.InsertIDUpdated() {
-				vc.SafeSession.LastInsertId = r.InsertID
+				vc.SetLastInsertID(r.InsertID)
 			}
 			return callback(r)
 		}
@@ -835,7 +836,7 @@ func (vc *VCursorImpl) wrapCallback(callback func(*sqltypes.Result) error, primi
 
 	return func(r *sqltypes.Result) error {
 		if r.InsertIDUpdated() {
-			vc.SafeSession.LastInsertId = r.InsertID
+			vc.SetLastInsertID(r.InsertID)
 		}
 		vc.logOpTraffic(primitive, r)
 		return callback(r)
@@ -927,7 +928,7 @@ func (vc *VCursorImpl) ExecuteMultiShard(ctx context.Context, primitive engine.P
 	vc.setRollbackOnPartialExecIfRequired(len(errs) != len(rss), rollbackOnError)
 	vc.logShardsQueried(primitive, len(rss))
 	if qr != nil && qr.InsertIDUpdated() {
-		vc.SafeSession.LastInsertId = qr.InsertID
+		vc.SetLastInsertID(qr.InsertID)
 	}
 	return qr, errs
 }
@@ -988,7 +989,7 @@ func (vc *VCursorImpl) ExecuteStandalone(ctx context.Context, primitive engine.P
 	qr, errs := vc.executor.ExecuteMultiShard(ctx, primitive, rss, bqs, NewAutocommitSession(vc.SafeSession.Session), false /* autocommit */, vc.ignoreMaxMemoryRows, vc.observer, fetchLastInsertID)
 	vc.logShardsQueried(primitive, len(rss))
 	if qr.InsertIDUpdated() {
-		vc.SafeSession.LastInsertId = qr.InsertID
+		vc.SetLastInsertID(qr.InsertID)
 	}
 	return qr, vterrors.Aggregate(errs)
 }
