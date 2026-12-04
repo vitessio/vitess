@@ -19,6 +19,7 @@ package wrangler
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -1418,9 +1419,13 @@ func TestCreateReverseVReplicationMultiColumnVindex(t *testing.T) {
 		dbclient.addQuery("delete from _vt.vreplication where id in (3, 4)", &sqltypes.Result{}, nil)
 		dbclient.addQuery("delete from _vt.copy_state where vrepl_id in (3, 4)", &sqltypes.Result{}, nil)
 		dbclient.addQuery("delete from _vt.post_copy_action where vrepl_id in (3, 4)", &sqltypes.Result{}, nil)
+		// The filters are in the binlog source, which is a quoted string.
+		t1Filter := fmt.Sprintf(`filter:"select * from `+"`t1`"+` where in_keyrange(c1, c2, \'ks1.mc\', \'%s\')"`, sourceShard)
+		t2Filter := fmt.Sprintf(`filter:"select * from `+"`t2`"+` where in_keyrange(c1, \'ks1.hash\', \'%s\')"`, sourceShard)
 		for j, targetShard := range tme.targetShards {
-			filters := fmt.Sprintf(`.*t1.*in_keyrange\(c1, c2, .*ks1\.mc.*%s.*t2.*in_keyrange\(c1, .*ks1\.hash.*%s`, sourceShard, sourceShard)
-			dbclient.addQueryRE("insert into _vt.vreplication.*test_reverse.*ks2.*"+targetShard+filters, &sqltypes.Result{InsertID: uint64(j + 1)}, nil)
+			insertRE := fmt.Sprintf("insert into _vt.vreplication.*test_reverse.*%s.*%s.*%s",
+				regexp.QuoteMeta(fmt.Sprintf(`keyspace:"ks2" shard:"%s"`, targetShard)), regexp.QuoteMeta(t1Filter), regexp.QuoteMeta(t2Filter))
+			dbclient.addQueryRE(insertRE, &sqltypes.Result{InsertID: uint64(j + 1)}, nil)
 			dbclient.addQuery(fmt.Sprintf("select * from _vt.vreplication where id = %d", j+1), stoppedResult(j+1), nil)
 		}
 	}
