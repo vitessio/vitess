@@ -473,19 +473,24 @@ func mergeLimitExpressions(l1, l2, off2 sqlparser.Expr) (expr sqlparser.Expr, fa
 		return sqlparser.NewIntLiteral(strconv.FormatUint(v1-min(v1, offset), 10)), false
 
 	default:
-		// Validate both row counts before either can be discarded by the merge.
+		// Validate literal row counts before either can be discarded by the merge.
+		lit1, isLiteral1 := l1.(*sqlparser.Literal)
+		lit2, isLiteral2 := l2.(*sqlparser.Literal)
 		v1, ok1 := limitLiteral(l1)
 		v2, ok2 := limitLiteral(l2)
-		if !ok1 || !ok2 {
+		if isLiteral1 && !ok1 || isLiteral2 && !ok2 {
 			return nil, true
 		}
-		if l1.(*sqlparser.Literal).Val == "1" {
+		if isLiteral1 && lit1.Val == "1" {
 			// If the first limit is "1", it dominates, so return it.
 			return l1, false
 		}
-		if l2.(*sqlparser.Literal).Val == "1" {
+		if isLiteral2 && lit2.Val == "1" {
 			// If the second limit is "1", it dominates, so return it.
 			return l2, false
+		}
+		if !ok1 || !ok2 {
+			return nil, true
 		}
 		var offset uint64
 		if off2 != nil {

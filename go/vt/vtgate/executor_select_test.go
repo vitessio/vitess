@@ -3175,6 +3175,54 @@ func TestSubQueryAndQueryWithLimit(t *testing.T) {
 	assert.Equal(t, sqltypes.Uint64BindVariable(100), sbc2.Queries[1].BindVariables["__upper_limit"])
 }
 
+// TestExistsLimitNormalize keeps the planner's LIMIT 1 directly above the subquery route.
+func TestExistsLimitNormalize(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		query   string
+		wantSQL string
+	}{
+		{
+			name:    "correlated",
+			query:   "select id from user where exists (select 1 from user_extra where user_extra.col = user.col limit 3)",
+			wantSQL: "select 1 from user_extra where user_extra.col = :user_col limit 1",
+		},
+		{
+			name:    "uncorrelated",
+			query:   "select id from user where exists (select 1 from user_extra limit 3)",
+			wantSQL: "select 1 from user_extra limit 1",
+		},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				executor, _, _, _, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
+				var err error
+				if stream {
+					_, err = executorStream(ctx, executor, tc.query)
+				} else {
+					_, err = executorExec(ctx, executor, &vtgatepb.Session{TargetString: "@primary"}, tc.query, nil)
+				}
+				require.NoError(t, err)
+
+				var plan *engine.Plan
+				executor.ForEachPlan(func(p *engine.Plan) bool {
+					plan = p
+					return false
+				})
+				require.NotNil(t, plan)
+				limit := engine.Find(func(p engine.Primitive) bool {
+					_, ok := p.(*engine.Limit)
+					return ok
+				}, plan.Instructions)
+				require.NotNil(t, limit)
+				route, ok := limit.(*engine.Limit).Input.(*engine.Route)
+				require.True(t, ok, "LIMIT 1 should apply directly to the subquery route")
+				assert.Equal(t, tc.wantSQL, route.Query)
+			})
+		}
+	}
+}
+
 func TestSelectUsingMultiEqualOnLookupColumn(t *testing.T) {
 	executor, sbc1, sbc2, sbclookup, _ := createExecutorEnv(t)
 
