@@ -641,7 +641,16 @@ func (s *subqueryRouteMerger) mergeShardedRouting(
 		// if the subquery is not at the root level, we can't use it for routing, only for merging
 		tr.SeenPredicates = r2.SeenPredicates
 	} else {
-		tr.SeenPredicates = slice.Filter(append(r1.SeenPredicates, r2.SeenPredicates...), func(expr sqlparser.Expr) bool {
+		var seenPredicates []sqlparser.Expr
+		if s.subq.canRouteOnInnerPredicates() {
+			seenPredicates = append(r1.SeenPredicates, r2.SeenPredicates...)
+		} else {
+			// The predicates of the subquery (r1) don't limit which outer rows are returned,
+			// so only the outer side (r2) can be used to route the merged query.
+			tr.VindexPreds = slices.Clone(r2.VindexPreds)
+			seenPredicates = r2.SeenPredicates
+		}
+		tr.SeenPredicates = slice.Filter(seenPredicates, func(expr sqlparser.Expr) bool {
 			// There are two cases we can have - we can have predicates in the outer
 			// that are no longer valid, and predicates in the inner that are no longer valid
 			// For the case WHERE exists(select 1 from user where user.id = ue.user_id)
@@ -798,6 +807,10 @@ func mergeSubqueryInputs(ctx *plancontext.PlanningContext, in, out Operator, joi
 		return m.merge(ctx, inRoute, outRoute, outRouting)
 
 	case inner == none && sameKeyspace:
+		if !m.subq.canRouteOnInnerPredicates() {
+			// The subquery returns no rows, but that doesn't mean the outer query returns none.
+			return m.merge(ctx, inRoute, outRoute, outRouting)
+		}
 		return m.merge(ctx, inRoute, outRoute, inRouting)
 
 	// we can merge dual-outer subqueries only if the
