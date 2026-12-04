@@ -544,12 +544,29 @@ func (asm *assembler) Coerce(ct ctype, allowZeroDate bool) {
 		// the code after this op was compiled for ct: a value that is wider
 		// (another numeric type, more temporal precision) is left to the
 		// interpreter
-		if err == nil && e != nil && (e.SQLType() != ct.Type || sqltypes.IsDateOrTime(ct.Type) && e.Size() > ct.Size) {
+		if err == nil && e != nil && wider(e, ct) {
 			err = errDeoptimize
 		}
 		env.vm.stack[env.vm.sp-1], env.vm.err = e, err
 		return 1
 	}, "COERCE (SP-1) %s", ct.Type)
+}
+
+// wider reports whether e, coerced to ct by coerceResult, does not fit the code
+// compiled for ct.
+func wider(e eval, ct ctype) bool {
+	switch {
+	case sqltypes.IsNumber(ct.Type):
+		return e.SQLType() != ct.Type
+	case sqltypes.IsDateOrTime(ct.Type):
+		prec := temporalPrecision(ct)
+		return prec >= 0 && e.Size() > prec
+	case sqltypes.IsTextOrBinary(ct.Type):
+		_, ok := e.(*evalBytes)
+		return !ok
+	default:
+		return e.SQLType() != ct.Type
+	}
 }
 
 func (asm *assembler) CmpNum_dd() {

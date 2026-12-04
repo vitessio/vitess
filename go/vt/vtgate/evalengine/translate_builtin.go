@@ -46,7 +46,6 @@ func (ast *astCompiler) translateFuncArgs(fnargs []sqlparser.Expr) ([]IR, error)
 
 func (ast *astCompiler) translateFuncExpr(fn *sqlparser.FuncExpr) (IR, error) {
 	var args TupleExpr
-	untypedFrom := len(ast.untyped)
 	for _, expr := range fn.Exprs {
 		convertedExpr, err := ast.translateExpr(expr)
 		if err != nil {
@@ -62,16 +61,16 @@ func (ast *astCompiler) translateFuncExpr(fn *sqlparser.FuncExpr) (IR, error) {
 	case "isnull":
 		return builtinIsNullRewrite(args)
 	case "ifnull":
-		return builtinIfNullRewrite(args, ast.branchTyping(untypedFrom))
+		return builtinIfNullRewrite(args)
 	case "nullif":
-		return builtinNullIfRewrite(args, ast.branchTyping(untypedFrom))
+		return builtinNullIfRewrite(args)
 	case "if":
-		return builtinIfRewrite(args, ast.branchTyping(untypedFrom))
+		return builtinIfRewrite(args)
 	case "coalesce":
 		if len(args) == 0 {
 			return nil, argError(method)
 		}
-		return &builtinCoalesce{CallExpr: call, typing: ast.branchTyping(untypedFrom)}, nil
+		return &builtinCoalesce{CallExpr: call}, nil
 	case "greatest":
 		if len(args) == 0 {
 			return nil, argError(method)
@@ -1165,7 +1164,7 @@ func builtinIsNullRewrite(args []IR) (IR, error) {
 	}, nil
 }
 
-func builtinIfNullRewrite(args []IR, typing *branchTyping) (IR, error) {
+func builtinIfNullRewrite(args []IR) (IR, error) {
 	if len(args) != 2 {
 		return nil, argError("IFNULL")
 	}
@@ -1180,12 +1179,11 @@ func builtinIfNullRewrite(args []IR, typing *branchTyping) (IR, error) {
 			},
 			then: args[1],
 		}},
-		Else:   args[0],
-		typing: typing,
+		Else: args[0],
 	}, nil
 }
 
-func builtinNullIfRewrite(args []IR, typing *branchTyping) (IR, error) {
+func builtinNullIfRewrite(args []IR) (IR, error) {
 	if len(args) != 2 {
 		return nil, argError("NULLIF")
 	}
@@ -1198,12 +1196,11 @@ func builtinNullIfRewrite(args []IR, typing *branchTyping) (IR, error) {
 			},
 			then: NullExpr,
 		}},
-		Else:   args[0],
-		typing: typing,
+		Else: args[0],
 	}, nil
 }
 
-func builtinIfRewrite(args []IR, typing *branchTyping) (IR, error) {
+func builtinIfRewrite(args []IR) (IR, error) {
 	if len(args) != 3 {
 		return nil, argError("IF")
 	}
@@ -1218,7 +1215,6 @@ func builtinIfRewrite(args []IR, typing *branchTyping) (IR, error) {
 			},
 			then: args[1],
 		}},
-		Else:   args[2],
-		typing: typing,
+		Else: args[2],
 	}, nil
 }

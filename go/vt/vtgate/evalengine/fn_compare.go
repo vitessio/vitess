@@ -31,9 +31,6 @@ import (
 type (
 	builtinCoalesce struct {
 		CallExpr
-		// typing types the result when the expression is interpreted; nil
-		// if the expression was not built by translation.
-		typing *branchTyping
 	}
 
 	multiComparisonFunc func(env *ExpressionEnv, args []eval, cmp, prec int) (eval, error)
@@ -52,27 +49,12 @@ var (
 
 func (b *builtinCoalesce) eval(env *ExpressionEnv) (eval, error) {
 	// Like MySQL, stop at the first non-NULL argument without evaluating the
-	// rest. The result has the type of all the arguments, as in the compiled
-	// program, so the type comes from the compiler.
-	var ct ctype
-	typed := false
-	if b.typing != nil {
-		var err error
-		ct, err = b.typing.typeof(env, b)
-		typed = err == nil
-	}
+	// rest, so that an error in one of them does not fail the expression.
 	for _, arg := range b.Arguments {
 		e, err := arg.eval(env)
-		if err != nil || e == nil {
-			if err != nil {
-				return nil, err
-			}
-			continue
+		if err != nil || e != nil {
+			return e, err
 		}
-		if !typed {
-			return e, nil
-		}
-		return coerceResult(e, ct, env.now, env.sqlmode.AllowZeroDate())
 	}
 	return nil, nil
 }
