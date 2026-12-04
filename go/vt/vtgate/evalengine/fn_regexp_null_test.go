@@ -51,6 +51,7 @@ func TestRegexpNullArgumentWithBadPattern(t *testing.T) {
 		r      *querypb.BindVariable
 		result string
 		err    vterrors.State
+		msg    string
 	}{
 		{expr: `:s REGEXP :p`, s: null, p: sqltypes.StringBindVariable("["), err: errBracket},
 		{expr: `:s NOT REGEXP :p`, s: null, p: sqltypes.StringBindVariable("["), err: errBracket},
@@ -90,18 +91,19 @@ func TestRegexpNullArgumentWithBadPattern(t *testing.T) {
 		// The return option of REGEXP_INSTR is checked before everything else:
 		// a NULL argument, the match type, the pattern, the position and an
 		// empty subject.
-		{expr: `REGEXP_INSTR(:s, 'a', 1, 1, 5)`, s: null, err: errWrong},
-		{expr: `REGEXP_INSTR('a', :p, 1, 1, 5)`, s: null, p: null, err: errWrong},
-		{expr: `REGEXP_INSTR('a', 'a', 1, :s, 5)`, s: null, err: errWrong},
-		{expr: `REGEXP_INSTR(:s, 'a', 1, 1, :r)`, s: null, r: sqltypes.Int64BindVariable(5), err: errWrong},
-		{expr: `REGEXP_INSTR('a', 'a', 1, 1, :r, NULL)`, s: null, r: sqltypes.Int64BindVariable(5), err: errWrong},
-		{expr: `REGEXP_INSTR('a', 'a', 1, 1, :r, :s)`, s: null, r: sqltypes.Int64BindVariable(5), err: errWrong},
-		{expr: `REGEXP_INSTR(:s, '[', 1, 1, 5, 'i')`, s: null, err: errWrong},
-		{expr: `REGEXP_INSTR('a', :p, 1, 1, 5)`, s: null, p: sqltypes.StringBindVariable("["), err: errWrong},
-		{expr: `REGEXP_INSTR('a', '[', 1, 1, :r)`, s: null, r: sqltypes.Int64BindVariable(5), err: errWrong},
-		{expr: `REGEXP_INSTR(:s, 'a', 1, 1, :r, 'x')`, s: sqltypes.StringBindVariable("a"), r: sqltypes.Int64BindVariable(5), err: errWrong},
-		{expr: `REGEXP_INSTR(:s, 'a', 0, 1, :r)`, s: sqltypes.StringBindVariable("abc"), r: sqltypes.Int64BindVariable(5), err: errWrong},
-		{expr: `REGEXP_INSTR(:s, 'a', 1, 1, :r)`, s: sqltypes.StringBindVariable(""), r: sqltypes.Int64BindVariable(5), err: errWrong},
+		{expr: `REGEXP_INSTR(:s, 'a', 1, 1, 5)`, s: null, err: errWrong, msg: "return_option"},
+		{expr: `REGEXP_INSTR('a', :p, 1, 1, 5)`, s: null, p: null, err: errWrong, msg: "return_option"},
+		{expr: `REGEXP_INSTR('a', 'a', 1, :s, 5)`, s: null, err: errWrong, msg: "return_option"},
+		{expr: `REGEXP_INSTR(:s, 'a', 1, 1, :r)`, s: null, r: sqltypes.Int64BindVariable(5), err: errWrong, msg: "return_option"},
+		{expr: `REGEXP_INSTR('a', 'a', 1, 1, :r, NULL)`, s: null, r: sqltypes.Int64BindVariable(5), err: errWrong, msg: "return_option"},
+		{expr: `REGEXP_INSTR('a', 'a', 1, 1, :r, :s)`, s: null, r: sqltypes.Int64BindVariable(5), err: errWrong, msg: "return_option"},
+		{expr: `REGEXP_INSTR(:s, '[', 1, 1, 5, 'i')`, s: null, err: errWrong, msg: "return_option"},
+		{expr: `REGEXP_INSTR('a', :p, 1, 1, 5)`, s: null, p: sqltypes.StringBindVariable("["), err: errWrong, msg: "return_option"},
+		{expr: `REGEXP_INSTR('a', '[', 1, 1, :r)`, s: null, r: sqltypes.Int64BindVariable(5), err: errWrong, msg: "return_option"},
+		{expr: `REGEXP_INSTR(:s, 'a', 1, 1, :r, 'x')`, s: sqltypes.StringBindVariable("a"), r: sqltypes.Int64BindVariable(5), err: errWrong, msg: "return_option"},
+		{expr: `REGEXP_INSTR(:s, 'a', 1, 1, 5, 'x')`, s: null, err: errWrong, msg: "return_option"},
+		{expr: `REGEXP_INSTR(:s, 'a', 0, 1, :r)`, s: sqltypes.StringBindVariable("abc"), r: sqltypes.Int64BindVariable(5), err: errWrong, msg: "return_option"},
+		{expr: `REGEXP_INSTR(:s, 'a', 1, 1, :r)`, s: sqltypes.StringBindVariable(""), r: sqltypes.Int64BindVariable(5), err: errWrong, msg: "return_option"},
 		{expr: `REGEXP_INSTR('a', '[', 1, 1, :r)`, s: null, r: null, err: errBracket},
 		{expr: `REGEXP_INSTR(:s, 'a', 1, 1, :r, 'i')`, s: sqltypes.StringBindVariable("a"), r: sqltypes.Int64BindVariable(1), result: `INT64(2)`},
 
@@ -135,11 +137,12 @@ func TestRegexpNullArgumentWithBadPattern(t *testing.T) {
 		{expr: `REGEXP_REPLACE(:s, 'DOG', 'bar', 1, 1, 'i')`, s: sqltypes.StringBindVariable("dog cat dog"), result: `TEXT("bar cat dog")`},
 	}
 
-	check := func(t *testing.T, want string, wantErr vterrors.State, res evalengine.EvalResult, err error) {
+	check := func(t *testing.T, want string, wantErr vterrors.State, wantMsg string, res evalengine.EvalResult, err error) {
 		t.Helper()
 		if wantErr != vterrors.Undefined {
 			require.Error(t, err)
 			require.Equal(t, wantErr, vterrors.ErrState(err), err.Error())
+			require.ErrorContains(t, err, wantMsg)
 			return
 		}
 		require.NoError(t, err)
@@ -171,12 +174,12 @@ func TestRegexpNullArgumentWithBadPattern(t *testing.T) {
 			env := evalengine.NewExpressionEnv(t.Context(), bv, evalengine.NewEmptyVCursor(venv, nil))
 
 			interpreted, err := env.EvaluateAST(untyped)
-			check(t, tc.result, tc.err, interpreted, err)
+			check(t, tc.result, tc.err, tc.msg, interpreted, err)
 
 			program, err := untyped.Compile(env)
 			require.NoError(t, err)
 			evaluated, err := env.EvaluateVM(program)
-			check(t, tc.result, tc.err, evaluated, err)
+			check(t, tc.result, tc.err, tc.msg, evaluated, err)
 		})
 	}
 }
