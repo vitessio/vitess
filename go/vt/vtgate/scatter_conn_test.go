@@ -814,11 +814,16 @@ func TestReservedConnTabletLeavesHealthcheck(t *testing.T) {
 		name          string
 		stream        bool
 		inTransaction bool
+		// pinned pins the session to the tablet's alias, so it can't move to
+		// another tablet.
+		pinned bool
 	}{
 		{name: "execute"},
 		{name: "execute and begin", inTransaction: true},
 		{name: "stream", stream: true},
 		{name: "stream and begin", stream: true, inTransaction: true},
+		{name: "execute pinned to the tablet", pinned: true},
+		{name: "stream pinned to the tablet", stream: true, pinned: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := utils.LeakCheckContext(t)
@@ -842,12 +847,21 @@ func TestReservedConnTabletLeavesHealthcheck(t *testing.T) {
 			}
 
 			session := econtext.NewSafeSession(&vtgatepb.Session{InReservedConn: true})
+			if tc.pinned {
+				session.SetTargetTabletAlias(sbc0.Tablet().Alias)
+			}
 			require.NoError(t, run(session))
 			require.Len(t, session.ShardSessions, 1)
 
 			hc.RemoveTablet(sbc0.Tablet())
 			sbc1 := hc.AddTestTablet("aa", "1", 2, keyspace, "0", topodatapb.TabletType_REPLICA, true, 1, nil)
 			session.Session.InTransaction = tc.inTransaction
+			if tc.pinned {
+				require.Error(t, run(session))
+				assert.Zero(t, sbc1.ReserveCount.Load())
+				assert.Zero(t, sbc1.ExecCount.Load())
+				return
+			}
 			require.NoError(t, run(session))
 
 			require.Len(t, session.ShardSessions, 1)

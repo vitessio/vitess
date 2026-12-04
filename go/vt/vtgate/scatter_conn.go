@@ -398,8 +398,9 @@ func getQueryService(ctx context.Context, rs *srvtopo.ResolvedShard, info *shard
 		return qs, err
 	}
 	// If the session info has only reserved connection and no transaction then we will route it through gateway
-	// Otherwise, we will fail.
-	if info.reservedID == 0 || info.transactionID != 0 {
+	// Otherwise, we will fail. A session pinned to a tablet alias can't move
+	// to another tablet either, so it fails until the tablet is back.
+	if info.reservedID == 0 || info.transactionID != 0 || session.GetTargetTabletAlias() != nil {
 		return nil, err
 	}
 	err = session.ResetShard(info.alias)
