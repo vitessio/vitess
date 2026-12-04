@@ -313,38 +313,51 @@ func groupingCoversMultiColumnVindex(ctx *plancontext.PlanningContext, aggregato
 		return false
 	}
 
-	// a column of an outer query is a constant inside a correlated subquery
-	routeTables := TableID(route)
-	// an outer join adds NULL-extended rows of the tables on its inner side to every shard
-	var outerJoinedTables semantics.TableSet
-	_ = Visit(route.Source, func(op Operator) error {
-		if join, ok := op.(JoinOp); ok && !join.IsInner() {
-			outerJoinedTables = outerJoinedTables.Merge(TableID(join.GetRHS()))
-		}
-		return nil
-	})
-
 	groupedColumns := map[semantics.TableSet][]sqlparser.IdentifierCI{}
 	for _, gb := range aggregator.Grouping {
-		table, col := baseTableColumn(ctx, gb.Inner)
-		if col == nil || !table.IsSolvedBy(routeTables) || table.IsOverlapping(outerJoinedTables) {
-			continue
+		if table, col := baseTableColumn(ctx, gb.Inner); col != nil {
+			groupedColumns[table] = append(groupedColumns[table], col.Name)
 		}
-		groupedColumns[table] = append(groupedColumns[table], col.Name)
 	}
 
+	var routeTables, outerJoinedTables semantics.TableSet
+	tablesComputed := false
 	for table, columns := range groupedColumns {
-		tableInfo, err := ctx.SemTable.TableInfoFor(table)
-		if err != nil {
+		if !coversUniqueMultiColumnVindex(ctx, table, columns) {
 			continue
 		}
-		for _, vindex := range tableInfo.GetVindexTable().ColumnVindexes {
-			if _, isMultiColumn := vindex.Vindex.(vindexes.MultiColumn); !isMultiColumn || !vindex.IsUnique() {
-				continue
-			}
-			if containsAllColumns(columns, vindex.Columns) {
-				return true
-			}
+		if !tablesComputed {
+			// a column of an outer query is a constant inside a correlated subquery
+			routeTables = TableID(route)
+			// an outer join adds NULL-extended rows of the tables on its inner side to every shard
+			_ = Visit(route.Source, func(op Operator) error {
+				if join, ok := op.(JoinOp); ok && !join.IsInner() {
+					outerJoinedTables = outerJoinedTables.Merge(TableID(join.GetRHS()))
+				}
+				return nil
+			})
+			tablesComputed = true
+		}
+		if table.IsSolvedBy(routeTables) && !table.IsOverlapping(outerJoinedTables) {
+			return true
+		}
+	}
+	return false
+}
+
+// coversUniqueMultiColumnVindex returns true if columns include every column of a unique
+// multi-column vindex of table.
+func coversUniqueMultiColumnVindex(ctx *plancontext.PlanningContext, table semantics.TableSet, columns []sqlparser.IdentifierCI) bool {
+	tableInfo, err := ctx.SemTable.TableInfoFor(table)
+	if err != nil {
+		return false
+	}
+	for _, vindex := range tableInfo.GetVindexTable().ColumnVindexes {
+		if _, isMultiColumn := vindex.Vindex.(vindexes.MultiColumn); !isMultiColumn || !vindex.IsUnique() {
+			continue
+		}
+		if containsAllColumns(columns, vindex.Columns) {
+			return true
 		}
 	}
 	return false
