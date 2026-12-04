@@ -73,6 +73,10 @@ func (jm *joinMerger) mergeJoinInputs(ctx *plancontext.PlanningContext, lhs, rhs
 	case a == none && sameKeyspace:
 		return jm.merge(ctx, lhsRoute, rhsRoute, routingA)
 	case b == none && sameKeyspace:
+		if !jm.joinType.IsInner() {
+			// An outer join returns the outer rows even when the inner side has no rows.
+			return jm.merge(ctx, lhsRoute, rhsRoute, routingA)
+		}
 		return jm.merge(ctx, lhsRoute, rhsRoute, routingB)
 
 	// infoSchema routing is complex, so we handle it in a separate method
@@ -236,6 +240,12 @@ func newJoinMerge(predicates []sqlparser.Expr, joinType sqlparser.JoinType) *joi
 }
 
 func (jm *joinMerger) mergeShardedRouting(ctx *plancontext.PlanningContext, r1, r2 *ShardedRouting, op1, op2 *Route, conditions ...engine.Condition) *Route {
+	if !jm.joinType.IsInner() {
+		// An outer join returns every row of the outer side (r1), whether or not the
+		// inner side (r2) matches it. The predicates of the inner side only decide which
+		// inner rows are joined, so they must not be used to route the merged query.
+		return jm.merge(ctx, op1, op2, r1.Clone(), conditions...)
+	}
 	return jm.merge(ctx, op1, op2, mergeShardedRouting(r1, r2), conditions...)
 }
 

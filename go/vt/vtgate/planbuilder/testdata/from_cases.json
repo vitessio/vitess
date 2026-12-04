@@ -4842,5 +4842,73 @@
         "Query": "select information_schema.`table`.col from information_schema.`table` order by information_schema.`table`.`name` asc"
       }
     }
+  },
+  {
+    "comment": "left join against a derived table that filters on the vindex column is routed by the outer side",
+    "query": "select u.id from user u left join (select user_id from user_extra where user_id = 5) ue on ue.user_id = u.id",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u left join (select user_id from user_extra where user_id = 5) ue on ue.user_id = u.id",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u left join (select user_id from user_extra where 1 != 1) as ue on ue.user_id = u.id where 1 != 1",
+        "Query": "select u.id from `user` as u left join (select user_id from user_extra where user_id = 5) as ue on ue.user_id = u.id"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "left join against a derived table whose filter matches no rows still returns the outer rows",
+    "query": "select u.id from user u left join (select user_id from user_extra where user_id = null) ue on ue.user_id = u.id",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u left join (select user_id from user_extra where user_id = null) ue on ue.user_id = u.id",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u left join (select user_id from user_extra where 1 != 1) as ue on ue.user_id = u.id where 1 != 1",
+        "Query": "select u.id from `user` as u left join (select user_id from user_extra where user_id = null) as ue on ue.user_id = u.id"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "left join against a derived table that filters on a lookup vindex of a multicol table is routed by the outer side",
+    "query": "select l.cola from multicol_tbl l left join (select colc from multicol_tbl where name = 'x') d on l.colc = d.colc",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select l.cola from multicol_tbl l left join (select colc from multicol_tbl where name = 'x') d on l.colc = d.colc",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select l.cola from multicol_tbl as l left join (select colc from multicol_tbl where 1 != 1) as d on l.colc = d.colc where 1 != 1",
+        "Query": "select l.cola from multicol_tbl as l left join (select colc from multicol_tbl where `name` = 'x') as d on l.colc = d.colc"
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
   }
 ]
