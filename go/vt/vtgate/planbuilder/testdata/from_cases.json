@@ -4933,5 +4933,76 @@
         "user.user_extra"
       ]
     }
+  },
+  {
+    "comment": "comparison with ALL over a subquery keeps the left join",
+    "query": "select u.id from user u left join user_extra x on x.user_id = u.id where x.col > all (select m.col from music m where m.user_id = u.id)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u left join user_extra x on x.user_id = u.id where x.col > all (select m.col from music m where m.user_id = u.id)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u left join user_extra as x on x.user_id = u.id where 1 != 1",
+        "Query": "select u.id from `user` as u left join user_extra as x on x.user_id = u.id where x.col > all (select m.col from music as m where m.user_id = u.id)"
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "EXISTS over an aggregation without GROUP BY keeps the left join",
+    "query": "select u.id from user u left join user_extra x on x.user_id = u.id where exists (select 1 from music m where m.user_id = x.user_id having count(*) >= 0)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u left join user_extra x on x.user_id = u.id where exists (select 1 from music m where m.user_id = x.user_id having count(*) >= 0)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u left join user_extra as x on x.user_id = u.id where 1 != 1",
+        "Query": "select u.id from `user` as u left join user_extra as x on x.user_id = u.id where exists (select 1 from music as m where m.user_id = x.user_id having count(*) >= 0)"
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "row comparison other than = with a column from each side keeps the left join",
+    "query": "select u.id from user u left join user_extra x on x.user_id = u.id where (x.user_id, u.col) <> (1, 2)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u left join user_extra x on x.user_id = u.id where (x.user_id, u.col) <> (1, 2)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u left join user_extra as x on x.user_id = u.id where 1 != 1",
+        "Query": "select u.id from `user` as u left join user_extra as x on x.user_id = u.id where (x.user_id, u.col) != (1, 2)"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
   }
 ]
