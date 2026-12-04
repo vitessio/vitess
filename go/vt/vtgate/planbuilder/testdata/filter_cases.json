@@ -4200,6 +4200,80 @@
     }
   },
   {
+    "comment": "row IN UNION subquery whose first SELECT reads all columns of a multi-column vindex is not merged",
+    "query": "select name from multicol_tbl where (cola, colb) in (select cola, parent_colb from multicol_tbl_child where id = 5 union all select name, name from multicol_tbl)",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select name from multicol_tbl where (cola, colb) in (select cola, parent_colb from multicol_tbl_child where id = 5 union all select name, name from multicol_tbl)",
+      "Instructions": {
+        "OperatorType": "UncorrelatedSubquery",
+        "Variant": "PulloutIn",
+        "PulloutVars": [
+          "__sq_has_values",
+          "__sq1"
+        ],
+        "RowColumns": 2,
+        "Inputs": [
+          {
+            "InputName": "SubQuery",
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select cola, parent_colb from multicol_tbl_child where 1 != 1 union all select `name`, `name` from multicol_tbl where 1 != 1",
+            "Query": "select cola, parent_colb from multicol_tbl_child where id = 5 union all select `name`, `name` from multicol_tbl"
+          },
+          {
+            "InputName": "Outer",
+            "OperatorType": "Route",
+            "Variant": "MultiEqual",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select `name` from multicol_tbl where 1 != 1",
+            "Query": "select `name` from multicol_tbl where :__sq_has_values and (cola, colb) in ::__sq1",
+            "Values": [
+              "__sq1:0",
+              "__sq1:1"
+            ],
+            "Vindex": "multicolIdx"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.multicol_tbl",
+        "user.multicol_tbl_child"
+      ]
+    }
+  },
+  {
+    "comment": "correlated row IN subquery on all columns of a multi-column vindex is merged into a single route",
+    "query": "select name from multicol_tbl as m where (cola, colb) in (select cola, parent_colb from multicol_tbl_child as c where c.id = length(m.name))",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select name from multicol_tbl as m where (cola, colb) in (select cola, parent_colb from multicol_tbl_child as c where c.id = length(m.name))",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select `name` from multicol_tbl as m where 1 != 1",
+        "Query": "select `name` from multicol_tbl as m where (cola, colb) in (select cola, parent_colb from multicol_tbl_child as c where c.id = length(m.`name`))"
+      },
+      "TablesUsed": [
+        "user.multicol_tbl",
+        "user.multicol_tbl_child"
+      ]
+    }
+  },
+  {
     "comment": "row IN subquery that includes a unique single-column vindex column at the same position is merged into a single route",
     "query": "select col from user where (id, col) in (select id, col from user as u2 where u2.col = 5)",
     "plan": {
