@@ -376,7 +376,7 @@
   },
   {
     "comment": "reference table with a sharded source delete with left join merged into a sharded route",
-    "query": "delete r from ref_with_sharded_source r left join (select oid, col from order_event where oid = 1) e on r.col = e.col where e.oid is null",
+    "query": "delete r from ref_with_sharded_source r left join order_event e on r.col = e.col and e.oid = 1 where e.oid is null",
     "plan": "VT12001: unsupported: DML on reference table through a sharded route"
   },
   {

@@ -8181,5 +8181,55 @@
         "user.user_extra"
       ]
     }
+  },
+  {
+    "comment": "comparison with a MAX subquery that filters on the vindex column can be routed by the subquery",
+    "query": "select u.id from user u where u.col = (select max(ue.col) from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where u.col = (select max(ue.col) from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where u.col = (select max(ue.col) from user_extra as ue where ue.user_id = u.id and ue.user_id = 5)",
+        "Values": [
+          "5"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "comparison with a COUNT subquery that filters on the vindex column is routed by the outer query",
+    "query": "select u.id from user u where u.col = (select count(*) from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where u.col = (select count(*) from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where u.col = (select count(*) from user_extra as ue where ue.user_id = u.id and ue.user_id = 5)"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
   }
 ]
