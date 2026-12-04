@@ -255,19 +255,29 @@ echo "== pull requests of a range of commits"
 LOOKUP_DIR="$(mktemp -d)"
 git -C "${LOOKUP_DIR}" init -q
 declare -A lookup_commit=()
-for n in 21 22 23; do
+for n in 21 22 23 24; do
   git -C "${LOOKUP_DIR}" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m "change ${n} (#${n})"
   lookup_commit[${n}]="$(git -C "${LOOKUP_DIR}" rev-parse HEAD)"
 done
 # gh api stub: commits/<sha>/pulls finds nothing, as it does for some
 # release-branch commits, so each pull request comes from its subject;
-# FAIL_LOOKUP names a commit whose lookup fails.
+# #24 is an issue, which the pulls endpoint does not find. FAIL_LOOKUP
+# names a commit whose lookup fails.
 gh() {
   local path="$2" n
   case "${path}" in
     */commits/*/pulls)
       [ "${path}" != "repos/o/r/commits/${FAIL_LOOKUP:-}/pulls" ] || return 1
       echo '[]'
+      ;;
+    */issues/24)
+      echo '{"number": 24}'
+      ;;
+    */issues/*)
+      jq -cn --argjson n "${path##*/}" '{number: $n, pull_request: {}}'
+      ;;
+    */pulls/24)
+      return 1
       ;;
     */pulls/*)
       n="${path##*/}"
@@ -278,9 +288,10 @@ gh() {
   esac
 }
 lookup() {
-  (cd "${LOOKUP_DIR}" && list_commit_pull_requests o/r release-24.0 "${lookup_commit[21]}" "${lookup_commit[22]}" "${lookup_commit[23]}")
+  (cd "${LOOKUP_DIR}" && list_commit_pull_requests o/r release-24.0 "${lookup_commit[21]}" "${lookup_commit[22]}" "${lookup_commit[23]}" "${lookup_commit[24]}")
 }
-assert_eq "21 22 23" "$(lookup | jq -sr 'map(.pulls[0].number) | join(" ")')" "every commit gets the pull request named in its subject"
+assert_eq "21 22 23 none" "$(lookup | jq -sr 'map(.pulls[0].number // "none") | join(" ")')" \
+  "every commit gets the pull request named in its subject, and a subject naming an issue none"
 FAIL_LOOKUP="${lookup_commit[22]}"
 assert_fails "a failed lookup of a middle commit fails the listing" lookup
 unset FAIL_LOOKUP

@@ -491,6 +491,19 @@ commit_pull_requests() {
   }'
 }
 
+# Prints pull request NUMBER of REPO as JSON, or nothing when NUMBER is an
+# issue: a commit pushed without a pull request can name one in its subject,
+# and it must reach the check for such commits. The issues endpoint answers
+# for both; any other failure fails.
+subject_pull_request() {
+  local repo="$1" number="$2" issue
+  issue="$(gh api "repos/${repo}/issues/${number}")" || return 1
+  if [ "$(jq -r 'has("pull_request")' <<< "${issue}")" != "true" ]; then
+    return 0
+  fi
+  gh api "repos/${repo}/pulls/${number}"
+}
+
 # Prints one line per commit of COMMITS..., in order, as commit_pull_requests
 # does: the pull requests of REPO merged into BRANCH as that commit. Fails
 # when any lookup fails, so no commit goes missing from the plan.
@@ -502,8 +515,10 @@ list_commit_pull_requests() {
     subject="$(git log -1 --format=%s "${commit}")" || return 1
     number="$(subject_pr_number "${subject}")"
     if [ -n "${number}" ] && [ "$(jq --argjson n "${number}" 'any(.[]; .number == $n)' <<< "${pulls}")" = "false" ]; then
-      pull="$(gh api "repos/${repo}/pulls/${number}")" || return 1
-      pulls="$(jq -c --argjson pull "${pull}" '. + [$pull]' <<< "${pulls}")" || return 1
+      pull="$(subject_pull_request "${repo}" "${number}")" || return 1
+      if [ -n "${pull}" ]; then
+        pulls="$(jq -c --argjson pull "${pull}" '. + [$pull]' <<< "${pulls}")" || return 1
+      fi
     fi
     commit_pull_requests "${commit}" "${branch}" <<< "${pulls}" || return 1
   done
