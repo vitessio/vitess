@@ -478,6 +478,20 @@ func (session *SafeSession) ShardSessionsForReleaseAll() []*vtgatepb.Session_Sha
 	return slices.Concat(session.PreSessions, session.ShardSessions, session.PostSessions, lockSessions)
 }
 
+const shardSessionIndexMin = 32
+
+// shardSessionKey identifies a shard session by its routing target.
+type shardSessionKey struct {
+	// keyspace is the target keyspace name.
+	keyspace string
+
+	// shard is the target shard name.
+	shard string
+
+	// tabletType is the target tablet type.
+	tabletType topodatapb.TabletType
+}
+
 // FindAndChangeSessionIfInSingleTxMode retrieves the ShardSession matching the given keyspace, shard, and tablet type.
 // It performs additional checks and may modify the ShardSession in specific cases for single-mode transactions.
 //
@@ -516,19 +530,147 @@ func (session *SafeSession) FindAndChangeSessionIfInSingleTxMode(keyspace, shard
 	return shardSession, nil
 }
 
-func (session *SafeSession) findSessionLocked(keyspace, shard string, tabletType topodatapb.TabletType) *vtgatepb.Session_ShardSession {
-	// Select the appropriate session list based on the commit order.
-	var sessions []*vtgatepb.Session_ShardSession
-	switch session.commitOrder {
-	case vtgatepb.CommitOrder_PRE:
-		sessions = session.PreSessions
-	case vtgatepb.CommitOrder_POST:
-		sessions = session.PostSessions
-	default:
-		sessions = session.ShardSessions
+// FindAndChangeSessionsIfInSingleTxMode resolves shard sessions for rss under one lock,
+// applying the same SINGLE-mode ReadOnly promotion and rollback rules as FindAndChangeSessionIfInSingleTxMode.
+// Either returned slice is nil when empty and otherwise has length len(rss).
+func (session *SafeSession) FindAndChangeSessionsIfInSingleTxMode(rss []*srvtopo.ResolvedShard, txMode vtgatepb.TransactionMode) ([]*vtgatepb.Session_ShardSession, []error) {
+	if len(rss) == 0 {
+		return nil, nil
 	}
 
-	// Find and return the matching shard session.
+	session.mu.Lock()
+	defer session.mu.Unlock()
+
+	sessions := session.currentSessionsLocked()
+	if len(sessions) == 0 {
+		return nil, nil
+	}
+
+	var index map[shardSessionKey]*vtgatepb.Session_ShardSession
+	if len(rss) >= shardSessionIndexMin && len(sessions) >= shardSessionIndexMin {
+		if len(rss) < len(sessions) {
+			index = buildTargetSessionIndex(sessions, rss)
+		} else {
+			index = buildShardSessionIndex(sessions)
+		}
+	}
+
+	var (
+		found         []*vtgatepb.Session_ShardSession
+		errs          []error
+		crossShardErr error
+	)
+	for i, rs := range rss {
+		target := rs.Target
+		var shardSession *vtgatepb.Session_ShardSession
+		if index != nil {
+			shardSession = index[shardSessionKey{
+				keyspace:   target.Keyspace,
+				shard:      target.Shard,
+				tabletType: target.TabletType,
+			}]
+		} else {
+			shardSession = findShardSession(sessions, target.Keyspace, target.Shard, target.TabletType)
+		}
+
+		if shardSession == nil {
+			continue
+		}
+
+		if !shardSession.ReadOnly || session.execReadQuery {
+			if found == nil {
+				found = make([]*vtgatepb.Session_ShardSession, len(rss))
+			}
+			found[i] = shardSession
+			continue
+		}
+
+		if crossShardErr == nil {
+			crossShardErr = session.singleModeErrorOnCrossShard(txMode, 0)
+		}
+		if crossShardErr != nil {
+			if errs == nil {
+				errs = make([]error, len(rss))
+			}
+			errs[i] = crossShardErr
+			continue
+		}
+
+		shardSession.ReadOnly = false
+		if found == nil {
+			found = make([]*vtgatepb.Session_ShardSession, len(rss))
+		}
+		found[i] = shardSession
+	}
+
+	return found, errs
+}
+
+// buildTargetSessionIndex indexes only the targets in rss by scanning sessions
+// forward, keeping the first matching session per target and stopping early
+// once all distinct targets are matched.
+func buildTargetSessionIndex(
+	sessions []*vtgatepb.Session_ShardSession,
+	rss []*srvtopo.ResolvedShard,
+) map[shardSessionKey]*vtgatepb.Session_ShardSession {
+	index := make(map[shardSessionKey]*vtgatepb.Session_ShardSession, len(rss))
+	for _, rs := range rss {
+		index[shardSessionKey{
+			keyspace:   rs.Target.Keyspace,
+			shard:      rs.Target.Shard,
+			tabletType: rs.Target.TabletType,
+		}] = nil
+	}
+
+	remaining := len(index)
+	for _, shardSession := range sessions {
+		key := shardSessionKey{
+			keyspace:   shardSession.Target.Keyspace,
+			shard:      shardSession.Target.Shard,
+			tabletType: shardSession.Target.TabletType,
+		}
+		if matched, ok := index[key]; ok && matched == nil {
+			index[key] = shardSession
+			remaining--
+			if remaining == 0 {
+				break
+			}
+		}
+	}
+
+	return index
+}
+
+// buildShardSessionIndex indexes sessions by target key, keeping the first
+// matching entry when duplicate targets exist.
+func buildShardSessionIndex(sessions []*vtgatepb.Session_ShardSession) map[shardSessionKey]*vtgatepb.Session_ShardSession {
+	index := make(map[shardSessionKey]*vtgatepb.Session_ShardSession, len(sessions))
+	for _, shardSession := range slices.Backward(sessions) {
+		index[shardSessionKey{
+			keyspace:   shardSession.Target.Keyspace,
+			shard:      shardSession.Target.Shard,
+			tabletType: shardSession.Target.TabletType,
+		}] = shardSession
+	}
+	return index
+}
+
+// currentSessionsLocked returns the session slice for the current commit order.
+// Caller must hold session.mu.
+func (session *SafeSession) currentSessionsLocked() []*vtgatepb.Session_ShardSession {
+	switch session.commitOrder {
+	case vtgatepb.CommitOrder_PRE:
+		return session.PreSessions
+	case vtgatepb.CommitOrder_POST:
+		return session.PostSessions
+	default:
+		return session.ShardSessions
+	}
+}
+
+// findShardSession returns the first session matching the given keyspace,
+// shard, and tablet type, or nil if none exists.
+func findShardSession(sessions []*vtgatepb.Session_ShardSession, keyspace, shard string, tabletType topodatapb.TabletType) *vtgatepb.Session_ShardSession {
 	for _, shardSession := range sessions {
 		if shardSession.Target.Keyspace == keyspace &&
 			shardSession.Target.Shard == shard &&
@@ -537,6 +679,10 @@ func (session *SafeSession) findSessionLocked(keyspace, shard string, tabletType
 		}
 	}
 	return nil
+}
+
+func (session *SafeSession) findSessionLocked(keyspace, shard string, tabletType topodatapb.TabletType) *vtgatepb.Session_ShardSession {
+	return findShardSession(session.currentSessionsLocked(), keyspace, shard, tabletType)
 }
 
 type ShardActionInfo interface {
@@ -1050,14 +1196,7 @@ func (session *SafeSession) GetSessions() []*vtgatepb.Session_ShardSession {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 
-	switch session.commitOrder {
-	case vtgatepb.CommitOrder_PRE:
-		return session.PreSessions
-	case vtgatepb.CommitOrder_POST:
-		return session.PostSessions
-	default:
-		return session.ShardSessions
-	}
+	return session.currentSessionsLocked()
 }
 
 func (session *SafeSession) RemoveInternalSavepoint() {
