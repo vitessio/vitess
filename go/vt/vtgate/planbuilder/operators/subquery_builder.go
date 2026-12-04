@@ -17,10 +17,13 @@ limitations under the License.
 package operators
 
 import (
+	"slices"
+
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vtgate/engine/opcode"
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/plancontext"
 	"vitess.io/vitess/go/vt/vtgate/semantics"
+	"vitess.io/vitess/go/vt/vtgate/vindexes"
 )
 
 // SubQueryBuilder extracts subqueries from SQL expressions and builds SubQuery operators.
@@ -354,7 +357,7 @@ func createComparisonSubQuery(
 
 	subquery := createSubqueryFromPath(ctx, original, subq, path, outerID, parent, name, filterType, false)
 
-	if pred := tupleInMergePredicate(subquery, outside, subq.Select); pred != nil {
+	if pred := tupleInMergePredicate(ctx, subquery, outside, subq.Select); pred != nil {
 		subquery.OuterPredicate = pred
 		return subquery
 	}
@@ -382,9 +385,18 @@ func createComparisonSubQuery(
 // qualifies: it keeps an outer row exactly when a subquery row equals it in every
 // column, and that row lives on the same shard. NOT IN, and an IN nested in another expression, also
 // depend on whether the subquery returns a row with a NULL column, which can live
-// on any shard. It returns nil if the shape doesn't qualify.
-func tupleInMergePredicate(subquery *SubQuery, outside sqlparser.Expr, stmt sqlparser.TableStatement) sqlparser.Expr {
+// on any shard.
+//
+// A subquery that reads a table that the DELETE or UPDATE modifies isn't merged
+// either. MySQL rejects such a statement, so the subquery must keep running on
+// its own.
+//
+// It returns nil if the shape doesn't qualify.
+func tupleInMergePredicate(ctx *plancontext.PlanningContext, subquery *SubQuery, outside sqlparser.Expr, stmt sqlparser.TableStatement) sqlparser.Expr {
 	if subquery.FilterType != opcode.PulloutIn || !subquery.TopLevel {
+		return nil
+	}
+	if readsDMLTarget(ctx, stmt) {
 		return nil
 	}
 	tuple, ok := outside.(sqlparser.ValTuple)
@@ -413,6 +425,33 @@ func tupleInMergePredicate(subquery *SubQuery, outside sqlparser.Expr, stmt sqlp
 		})
 	}
 	return sqlparser.AndExpressions(predicates...)
+}
+
+// readsDMLTarget returns true if stmt reads, under any alias, a table that the
+// DELETE or UPDATE being planned modifies.
+func readsDMLTarget(ctx *plancontext.PlanningContext, stmt sqlparser.SQLNode) bool {
+	targets := ctx.SemTable.DMLTargets
+	if targets.IsEmpty() {
+		return false
+	}
+	var modified []*vindexes.BaseTable
+	for _, target := range targets.Constituents() {
+		if tableInfo, err := ctx.SemTable.TableInfoFor(target); err == nil {
+			if vtable := tableInfo.GetVindexTable(); vtable != nil {
+				modified = append(modified, vtable)
+			}
+		}
+	}
+	for _, table := range findTablesContained(ctx, stmt).Constituents() {
+		tableInfo, err := ctx.SemTable.TableInfoFor(table)
+		if err != nil {
+			continue
+		}
+		if vtable := tableInfo.GetVindexTable(); vtable != nil && slices.Contains(modified, vtable) {
+			return true
+		}
+	}
+	return false
 }
 
 // pullOutValueSubqueries extracts all subqueries from an expression and replaces them with arguments.

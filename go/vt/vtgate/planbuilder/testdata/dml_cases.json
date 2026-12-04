@@ -2016,6 +2016,83 @@
     "skip_e2e": true
   },
   {
+    "comment": "delete with a row IN subquery on all columns of a multi-column vindex that reads another table is merged into a single route",
+    "query": "delete from multicol_tbl where (cola, colb) in (select cola, parent_colb from multicol_tbl_child where id = 5)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "DELETE",
+      "Original": "delete from multicol_tbl where (cola, colb) in (select cola, parent_colb from multicol_tbl_child where id = 5)",
+      "Instructions": {
+        "OperatorType": "Delete",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "KsidLength": 2,
+        "KsidVindex": "multicolIdx",
+        "OwnedVindexQuery": "select cola, colb, colc, `name` from multicol_tbl where (cola, colb) in (select cola, parent_colb from multicol_tbl_child where id = 5) for update",
+        "Query": "delete from multicol_tbl where (cola, colb) in (select cola, parent_colb from multicol_tbl_child where id = 5)"
+      },
+      "TablesUsed": [
+        "user.multicol_tbl",
+        "user.multicol_tbl_child"
+      ]
+    }
+  },
+  {
+    "comment": "delete with a row IN subquery on all columns of a multi-column vindex that reads the target table is not merged",
+    "query": "delete from multicol_tbl where (cola, colb) in (select cola, colb from multicol_tbl as m2 where m2.cola like 'x%')",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "DELETE",
+      "Original": "delete from multicol_tbl where (cola, colb) in (select cola, colb from multicol_tbl as m2 where m2.cola like 'x%')",
+      "Instructions": {
+        "OperatorType": "UncorrelatedSubquery",
+        "Variant": "PulloutIn",
+        "PulloutVars": [
+          "__sq_has_values",
+          "__sq1"
+        ],
+        "RowColumns": 2,
+        "Inputs": [
+          {
+            "InputName": "SubQuery",
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select cola, colb from multicol_tbl as m2 where 1 != 1",
+            "Query": "select cola, colb from multicol_tbl as m2 where m2.cola like 'x%'"
+          },
+          {
+            "InputName": "Outer",
+            "OperatorType": "Delete",
+            "Variant": "MultiEqual",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "KsidLength": 2,
+            "KsidVindex": "multicolIdx",
+            "OwnedVindexQuery": "select cola, colb, colc, `name` from multicol_tbl where :__sq_has_values and (cola, colb) in ::__sq1 for update",
+            "Query": "delete from multicol_tbl where :__sq_has_values and (cola, colb) in ::__sq1",
+            "Values": [
+              "__sq1:0",
+              "__sq1:1"
+            ],
+            "Vindex": "multicolIdx"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
+  },
+  {
     "comment": "update columns of multi column vindex",
     "query": "update multicolvin set column_b = 1, column_c = 2 where kid = 1",
     "plan": {
