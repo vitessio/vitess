@@ -1100,7 +1100,12 @@ func writeManyInstances(instances []*Instance, instanceWasActuallyFound bool, up
 // WriteInstance stores an instance in the vtorc backend
 func WriteInstance(instance *Instance, instanceWasActuallyFound bool, lastError error) error {
 	if lastError != nil {
-		log.Info("writeInstance: will not update database_instance due to error", slog.Any("error", lastError))
+		var attrs []slog.Attr
+		if instance != nil {
+			attrs = appendAlias(attrs, "tablet", instance.InstanceAlias)
+		}
+		attrs = append(attrs, slog.Any("error", lastError))
+		log.Info("writeInstance: will not update database_instance due to error", attrs...)
 		return nil
 	}
 	return writeManyInstances([]*Instance{instance}, instanceWasActuallyFound, true)

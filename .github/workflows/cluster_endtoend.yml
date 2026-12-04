@@ -110,7 +110,7 @@ jobs:
               - '.github/actions/tune-os/**'
               - '.github/actions/setup-go/action.yml'
               - '.github/actions/tool-downloads/**'
-              - '.github/actions/setup-microceph/action.yml'
+              - '.github/actions/setup-microceph/**'
 
   test:
     needs: generate-matrix
@@ -141,7 +141,7 @@ jobs:
 
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -225,7 +225,10 @@ jobs:
 
       - name: Install MicroCeph
         if: needs.generate-matrix.outputs.end_to_end == 'true' && contains(matrix.needs, 'microceph')
-        timeout-minutes: 10
+        # More time for the action to download the snaps from the Snap Store when
+        # the cache has no entry for them. It retries each download, and this
+        # timeout is what bounds those retries in all.
+        timeout-minutes: 15
         uses: $/.github/actions/setup-microceph
 
       # 'consul' is the only need that triggers `make tools`, which installs both Consul and ZooKeeper.
