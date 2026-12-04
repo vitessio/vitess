@@ -28,8 +28,7 @@
 #   REMOTE  git remote of the repository (origin)
 #
 # Outputs (to $GITHUB_OUTPUT under Actions, echoed otherwise): version,
-# release_branch, sha, go_tag, notes_path and latest, which is true when the
-# release is to be marked as the latest GitHub release.
+# release_branch, sha, go_tag and notes_path.
 
 set -euo pipefail
 
@@ -87,12 +86,9 @@ if ! git cat-file -e "${sha}:${notes_path}" 2>/dev/null; then
   die "${TAG} has no ${notes_path}"
 fi
 
-latest="$(is_latest_release "${version}" "$(awk '{print $2}' <<< "${tags}")")"
-
-log "${TAG} is ${sha} on ${release_branch}; latest: ${latest}"
+log "${TAG} is ${sha} on ${release_branch}"
 gh_output version "${version}"
 gh_output release_branch "${release_branch}"
 gh_output sha "${sha}"
 gh_output go_tag "${go_tag}"
 gh_output notes_path "${notes_path}"
-gh_output latest "${latest}"

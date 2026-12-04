@@ -36,8 +36,6 @@
 #   NOTES_FILE    required, the release notes, from the tag
 #   PACKAGES_DIR  required, the packages and SHA256SUMS that
 #                 build-packages.sh wrote
-#   LATEST        required, true or false: whether the release becomes the
-#                 latest release when it is published
 #   OUT_DIR       required, receives github.md
 #   GH_TOKEN      a token that may write releases
 
@@ -51,13 +49,8 @@ REPO="${REPO:?REPO is required}"
 TAG="${TAG:?TAG is required}"
 NOTES_FILE="${NOTES_FILE:?NOTES_FILE is required}"
 PACKAGES_DIR="${PACKAGES_DIR:?PACKAGES_DIR is required}"
-LATEST="${LATEST:?LATEST is required}"
 OUT_DIR="${OUT_DIR:?OUT_DIR is required}"
 
-case "${LATEST}" in
-  true|false) ;;
-  *) die "LATEST must be true or false, got '${LATEST}'" ;;
-esac
 [ -f "${NOTES_FILE}" ] || die "no release notes at ${NOTES_FILE}"
 [ -f "${PACKAGES_DIR}/SHA256SUMS" ] || die "no SHA256SUMS in ${PACKAGES_DIR}"
 
@@ -137,8 +130,13 @@ if [ "$(jq -r '.draft' <<< "${release}")" = "true" ]; then
   if [ "${draft_tag}" != "${TAG}" ]; then
     die "the draft ${id} is on the tag '${draft_tag}', not ${TAG}; it stays a draft"
   fi
-  log "== publishing ${TAG} (latest: ${LATEST})"
-  gh api -X PATCH "repos/${REPO}/releases/${id}" -f tag_name="${TAG}" -F draft=false -f make_latest="${LATEST}" >/dev/null
+  # Whether the release becomes the latest release is decided from the tags
+  # as they are now, not when the run started: a newer patch may have been
+  # released since, for example before a failed job is re-run.
+  release_tags="$(gh api "repos/${REPO}/git/matching-refs/tags/v" --paginate --jq '.[].ref')"
+  latest="$(is_latest_release "${TAG#v}" "${release_tags}")"
+  log "== publishing ${TAG} (latest: ${latest})"
+  gh api -X PATCH "repos/${REPO}/releases/${id}" -f tag_name="${TAG}" -F draft=false -f make_latest="${latest}" >/dev/null
   state="published by this run"
 else
   log "== ${TAG} is already published; checking its packages"
