@@ -2032,6 +2032,21 @@ func TestBuildRowColValues(t *testing.T) {
 	require.Equal(t, "[INT64(2) INT64(20) INT64(4)]", fmt.Sprintf("%s", out[3]))
 }
 
+// TestBuildRowColValuesSpareCapacity checks that rows built from a left row
+// with spare capacity do not share its backing array.
+func TestBuildRowColValuesSpareCapacity(t *testing.T) {
+	left := make([]sqltypes.Value, 1, 4)
+	left[0] = sqltypes.NewInt64(1)
+	out := buildRowColValues([][]sqltypes.Value{left}, []sqltypes.Value{
+		sqltypes.NewInt64(2),
+		sqltypes.NewInt64(3),
+	})
+
+	require.Len(t, out, 2)
+	assert.Equal(t, "[INT64(1) INT64(2)]", fmt.Sprintf("%s", out[0]))
+	assert.Equal(t, "[INT64(1) INT64(3)]", fmt.Sprintf("%s", out[1]))
+}
+
 func TestBuildMultiColumnVindexValues(t *testing.T) {
 	testcases := []struct {
 		input  [][][]sqltypes.Value
