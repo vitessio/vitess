@@ -1975,6 +1975,48 @@ func TestMultiEqualMultiCol(t *testing.T) {
 	expectResult(t, result, defaultSelectResult)
 }
 
+// TestMultiEqualMultiColMismatchedValues checks that MultiEqual on a multi-column vindex
+// returns an error instead of panicking when the values of the columns are not lists of
+// the same length.
+func TestMultiEqualMultiColMismatchedValues(t *testing.T) {
+	vindex, _ := vindexes.CreateVindex("region_experimental", "", map[string]string{"region_bytes": "1"})
+	tuple := evalengine.NewTupleExpr(evalengine.NewLiteralInt(1), evalengine.NewLiteralInt(3))
+	tcases := []struct {
+		name   string
+		values []evalengine.Expr
+	}{{
+		name:   "scalar first",
+		values: []evalengine.Expr{evalengine.NewLiteralInt(2), tuple},
+	}, {
+		name:   "scalar last",
+		values: []evalengine.Expr{tuple, evalengine.NewLiteralInt(2)},
+	}, {
+		name: "longer list last",
+		values: []evalengine.Expr{tuple, evalengine.NewTupleExpr(
+			evalengine.NewLiteralInt(2),
+			evalengine.NewLiteralInt(4),
+			evalengine.NewLiteralInt(6),
+		)},
+	}}
+	for _, tcase := range tcases {
+		t.Run(tcase.name, func(t *testing.T) {
+			sel := NewRoute(
+				MultiEqual,
+				&vindexes.Keyspace{Name: "ks", Sharded: true},
+				"dummy_select",
+				"dummy_select_field",
+			)
+			sel.Vindex = vindex
+			sel.Values = tcase.values
+
+			vc := &loggingVCursor{shards: []string{"-20", "20-"}}
+			_, err := sel.TryExecute(t.Context(), vc, map[string]*querypb.BindVariable{}, false)
+			require.ErrorContains(t, err, "VT13001")
+			require.Equal(t, vtrpcpb.Code_INTERNAL, vterrors.Code(err))
+		})
+	}
+}
+
 func TestBuildRowColValues(t *testing.T) {
 	out := buildRowColValues([][]sqltypes.Value{
 		{sqltypes.NewInt64(1), sqltypes.NewInt64(10)},

@@ -522,7 +522,11 @@ func (rp *RoutingParameters) multiEqualMultiCol(ctx context.Context, vcursor VCu
 		if err != nil {
 			return nil, nil, err
 		}
-		multiColValues = append(multiColValues, v.TupleValues())
+		colValues := v.TupleValues()
+		if colValues == nil || (len(multiColValues) > 0 && len(colValues) != len(multiColValues[0])) {
+			return nil, nil, vterrors.VT13001("MultiEqual on a multi-column vindex needs a list of the same length for every column")
+		}
+		multiColValues = append(multiColValues, colValues)
 	}
 
 	// transpose from multi col value to vindex keys with one value from each multi column values.
