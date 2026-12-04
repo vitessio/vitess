@@ -1296,12 +1296,15 @@ func (sm *StreamMigrator) templatizeKeyRange(ctx context.Context, rule *binlogda
 			continue
 		}
 
+		// in_keyrange takes either just the key range, or all of the vindex
+		// columns followed by the vindex and the key range, the same forms
+		// that VStreamer accepts. The key range is always the last argument.
 		var krExpr sqlparser.Expr
-		switch len(funcExpr.Exprs) {
-		case 1:
+		switch n := len(funcExpr.Exprs); {
+		case n == 1:
 			krExpr = funcExpr.Exprs[0]
-		case 3:
-			krExpr = funcExpr.Exprs[2]
+		case n >= 3:
+			krExpr = funcExpr.Exprs[n-1]
 		default:
 			return fmt.Errorf("unexpected in_keyrange parameters: %v", sqlparser.String(funcExpr))
 		}
@@ -1317,11 +1320,21 @@ func (sm *StreamMigrator) templatizeKeyRange(ctx context.Context, rule *binlogda
 
 	// There was no in_keyrange expression. Create a new one.
 	vtable := sm.ts.SourceKeyspaceSchema().Tables[rule.Match]
-	inkr := sqlparser.NewFuncExpr("in_keyrange",
-		sqlparser.NewColName(vtable.ColumnVindexes[0].Columns[0].String()),
-		sqlparser.NewStrLiteral(vtable.ColumnVindexes[0].Type),
-		sqlparser.NewStrLiteral(keyRangePlaceholder))
-	sel.AddWhere(inkr)
+	cv := vtable.ColumnVindexes[0]
+	args := make([]sqlparser.Expr, 0, len(cv.Columns)+2)
+	for _, col := range cv.Columns {
+		args = append(args, sqlparser.NewColName(col.String()))
+	}
+	// A single-column vindex is named by its type, which VStreamer can create
+	// without the vschema. A multi-column vindex needs its params, so it is
+	// named by its keyspace qualified name, which VStreamer finds in the
+	// vschema.
+	vindexName := cv.Type
+	if len(cv.Columns) > 1 {
+		vindexName = fmt.Sprintf("%s.%s", vtable.Keyspace.Name, cv.Name)
+	}
+	args = append(args, sqlparser.NewStrLiteral(vindexName), sqlparser.NewStrLiteral(keyRangePlaceholder))
+	sel.AddWhere(sqlparser.NewFuncExpr("in_keyrange", args...))
 	return setTemplatizedFilter(rule, statement)
 }
 

@@ -215,6 +215,32 @@ func TestTemplatize(t *testing.T) {
 		}},
 		out: `[{"ID":0,"Workflow":"","BinlogSource":{"filter":{"rules":[{"match":"t1","filter":"select * from t1 where in_keyrange(col, vdx, '{{.}}')"}]}}}]`,
 	}, {
+		// Select expression with a multi-column vindex keyrange
+		in: []*VReplicationStream{{
+			BinlogSource: &binlogdatapb.BinlogSource{
+				Filter: &binlogdatapb.Filter{
+					Rules: []*binlogdatapb.Rule{{
+						Match:  "t4",
+						Filter: "select * from t4 where in_keyrange(c1, c2, 'ks.tmc', '-80')",
+					}},
+				},
+			},
+		}},
+		out: `[{"ID":0,"Workflow":"","BinlogSource":{"filter":{"rules":[{"match":"t4","filter":"select * from t4 where in_keyrange(c1, c2, 'ks.tmc', '{{.}}')"}]}}}]`,
+	}, {
+		// Select expression with no keyrange value, on a multi-column vindex
+		in: []*VReplicationStream{{
+			BinlogSource: &binlogdatapb.BinlogSource{
+				Filter: &binlogdatapb.Filter{
+					Rules: []*binlogdatapb.Rule{{
+						Match:  "t4",
+						Filter: "select * from t4",
+					}},
+				},
+			},
+		}},
+		out: `[{"ID":0,"Workflow":"","BinlogSource":{"filter":{"rules":[{"match":"t4","filter":"select * from t4 where in_keyrange(c1, c2, 'ks.tmc', '{{.}}')"}]}}}]`,
+	}, {
 		// syntax error
 		in: []*VReplicationStream{{
 			BinlogSource: &binlogdatapb.BinlogSource{
@@ -326,6 +352,10 @@ func TestTemplatize(t *testing.T) {
 			"thash": {
 				Type: "hash",
 			},
+			"tmc": {
+				Type:   "multicol",
+				Params: map[string]string{"column_count": "2"},
+			},
 		},
 		Tables: map[string]*vschemapb.Table{
 			"t1": {
@@ -338,6 +368,12 @@ func TestTemplatize(t *testing.T) {
 				ColumnVindexes: []*vschemapb.ColumnVindex{{
 					Columns: []string{"c1"},
 					Name:    "thash",
+				}},
+			},
+			"t4": {
+				ColumnVindexes: []*vschemapb.ColumnVindex{{
+					Columns: []string{"c1", "c2"},
+					Name:    "tmc",
 				}},
 			},
 			"ref": {
@@ -356,6 +392,8 @@ func TestTemplatize(t *testing.T) {
 		out, err := sm.templatize(t.Context(), tt.in)
 		if tt.err != "" {
 			require.ErrorContains(t, err, tt.err, "templatize(%v)", stringifyVRS(tt.in))
+		} else {
+			require.NoError(t, err, "templatize(%v)", stringifyVRS(tt.in))
 		}
 
 		got := stringifyVRS(out)
