@@ -25,6 +25,7 @@
         - [Qualified stars are no longer coalesced by `JOIN ... USING`](#vtgate-qualified-star-join-using)
         - [Log messages are becoming constant, with values in attributes](#log-constant-messages)
         - [gRPC mTLS authorization checks only the verified client certificate and refuses empty entries](#grpc-mtls-verified-leaf)
+        - [Comment directives apply only to their statement](#vtgate-statement-directive-options)
     - **[Deprecations](#deprecations)**
         - [CLI Flags](#deprecated-cli-flags)
         - [Legacy streaming-path plan types in query rules](#deprecated-selectstream-rule-plan)
@@ -61,6 +62,7 @@
         - [`EmergencyReparentShard` can require a position on the new primary](#ers-required-position)
     - **[VTOrc](#minor-changes-vtorc)**
         - [VTOrc can require the last known primary position in an emergency reparent](#vtorc-emergency-reparent-require-primary-position)
+        - [Routine VTOrc `Discovered` poll logs moved to `DEBUG`](#vtorc-routine-discovered-debug)
     - **[VTTablet](#minor-changes-vttablet)**
         - [VTTablet rejects unsupported `sql_mode` values](#vttablet-reject-unsupported-sql-modes)
         - [Consolidator Reject on Waiter Cap](#vttablet-consolidator-reject-on-cap)
@@ -75,6 +77,7 @@
         - [Table ACL: statements whose tables cannot be determined are denied under strict table ACL](#vttablet-table-acl-undetermined-table-set)
         - [Table ACL: reads embedded in non-SELECT statements are now checked](#vttablet-table-acl-embedded-reads)
         - [Tablets outside `--throttle-tablet-types` keep their on-demand heartbeats running](#vttablet-throttler-unprobed-heartbeats)
+        - [Shard-wide topo reads read each cell's `CellInfo` once](#topo-shard-reads-cell-info-once)
         - [New `DDLCommitWait` type in the `Waits` timings](#vttablet-ddl-commit-wait-timings)
         - [Replication initialization is serialized with reparents](#vttablet-replication-init-shard-lock)
     - **[VTCtld](#minor-changes-vtctld)**
@@ -83,6 +86,7 @@
         - [Chunked backup/restore for the builtinbackupengine](#backup-chunked-builtin)
         - [Slow clean mysqld shutdowns no longer fail backups](#backup-mysqld-shutdown-timeout)
         - [Parallel S3 downloads during restore](#vttablet-s3-parallel-downloads)
+        - [S3 requests retry transient errors sooner](#backup-s3-aws-retry-behavior)
         - [lz4 engine: library upgrade and `--compression-level` mapping](#backup-lz4-v4)
         - [`vtbackup` can refuse backups with errant GTIDs](#vtbackup-errant-gtid-checks)
         - [`vtbackup` stops catching up at the primary's committed position](#vtbackup-stop-at-committed-position)
@@ -373,6 +377,21 @@ With `--grpc-auth-mode=mtls`, `--grpc-auth-mtls-allowed-substrings` is now match
 **Migration**: before upgrading, set `--grpc-auth-mtls-allowed-substrings` to a list of non-empty entries, and check that each client's certificate subject contains at least one of them. Entries are matched, as before, against the subject as Go formats it, such as `CN=vtctld,OU=Vitess,O=Example,C=US`. A client certificate with an empty subject, such as one that names the client only in its SANs, matches no entry: reissue it with a subject, or use the alternative below.
 
 If a server only needs its clients to hold a certificate issued by the `--grpc-ca` CA, `--grpc-ca` without `--grpc-auth-mode=mtls` already requires one on TLS connections; unlike mtls mode, though, it serves the plain-text connections that `--grpc-enable-optional-tls` accepts, without authenticating them. vttestserver can't use this alternative: it passes `--grpc-cert`, `--grpc-key` and `--grpc-ca` to vtcombo only in mtls mode, so to require client certificates it needs mtls mode, with `--grpc-auth-mtls-allowed-substrings` set.
+
+#### <a id="vtgate-statement-directive-options"/>Comment directives apply only to their statement</a>
+
+The execute options that the `WORKLOAD_NAME`, `PRIORITY`, `CONSOLIDATOR` and `QUERY_TIMEOUT_MS` comment directives set now apply only to the statement that carries them, and to the statements that VTGate runs on its behalf, such as lookup vindex queries and savepoints. VTGate used to write them into the session. A `WORKLOAD_NAME` then carried over to every later statement on the same connection, and a statement without directives cleared the `Priority` and `Consolidator` that a gRPC client had set in its session's `Options`.
+
+**Impact**:
+
+- A `WORKLOAD_NAME` directive no longer applies to the later statements of the session.
+- `Priority` and `Consolidator` set in a gRPC session's `Options` are now sent to vttablet with the queries of each statement that doesn't override them with a directive, and an earlier statement's directive no longer replaces the session's `WorkloadName`. VTGate clamps such a `Priority` to the range of the `PRIORITY` directive, and ignores one that it can't parse as an integer.
+- `EXECUTE` of a statement prepared with SQL `PREPARE` runs with all of the prepared text's directives, as a statement prepared over the binary protocol does. It used to get only the text's `WORKLOAD_NAME`.
+- A gRPC session keeps the `WORKLOAD_NAME`, `PRIORITY` and `CONSOLIDATOR` values that an older VTGate wrote into it, and a newer VTGate sends them with each later statement of the session that doesn't override them with a directive. Only an older VTGate clears a `PRIORITY` or `CONSOLIDATOR` value, with the session's next statement that doesn't set it, so once every VTGate runs v25, such a value stays until the client starts a new session. For example, after a single `PRIORITY=0` statement that an older VTGate served, the session's later statements run with priority 0, so the transaction throttler never throttles their transactions.
+
+**Migration**: a client that relied on a `WORKLOAD_NAME` directive carrying over to later statements has to repeat the directive on each statement, or, over gRPC, set `WorkloadName` in its session's `Options`. A gRPC client that uses `WORKLOAD_NAME`, `PRIORITY` or `CONSOLIDATOR` directives should start new sessions, for example by recycling its connection pool, once every VTGate runs v25.
+
+See [#22008](https://github.com/vitessio/vitess/pull/22008) for details.
 
 ### <a id="deprecations"/>Deprecations</a>
 
@@ -769,6 +788,12 @@ VTOrc can only require a position that it had observed on the primary before the
 
 See [#21109](https://github.com/vitessio/vitess/issues/21109).
 
+#### <a id="vtorc-routine-discovered-debug"/>Routine VTOrc `Discovered` poll logs moved to `DEBUG`</a>
+
+Routine `DiscoverInstance` polls (`force_discovery=false`) now log `"Discovered"` at `DEBUG` rather than `INFO`. Forced discoveries during recovery (`force_discovery=true`) remain at `INFO`, discovery failures (`"Failed to discover"`) remain at `ERROR`, and nil-instance warnings (`"DiscoverInstance: instance is nil"`) remain at `WARN`.
+
+Operators who want routine `Discovered` records can pass `--log-level=debug`.
+
 ### <a id="minor-changes-vttablet"/>VTTablet</a>
 
 #### <a id="vttablet-reject-unsupported-sql-modes"/>VTTablet rejects unsupported `sql_mode` values</a>
@@ -945,6 +970,13 @@ While the throttler on such a tablet is being checked, the tablet now asks the p
 Each tablet decides from its own `--throttle-tablet-types` whether the primary probes it, so set the flag to the same value on the primary and on the other tablets of the keyspace. A tablet that lists its own type while the primary does not would ask for heartbeats only once a minute, as before.
 
 See [#20248](https://github.com/vitessio/vitess/issues/20248) for details.
+
+
+#### <a id="topo-shard-reads-cell-info-once"/>Shard-wide topo reads read each cell's `CellInfo` once</a>
+
+`topo.Server.ConnForCell` reads a cell's `CellInfo` from the global topo server on every call, to notice the cell being pointed at another topo server. The reads that span a shard's cells repeated that read for every record: `FindAllTabletAliasesInShard` read it once per cell for the replication graph, and `GetTabletsByShard`, `GetTabletMapForShard`, `GetTabletList` and `GetTabletMap` once more per tablet record, milliseconds apart. They now read each cell's `CellInfo` once per call and connect to the cells from that read: in one `List` of the cells path on topo servers that support it (etcd, Consul), and once per cell on ZooKeeper. `GetTablet` and the other single-record reads are unchanged.
+
+The tablet throttler's inventory refresh, which runs every 10 seconds on every primary while the throttler is enabled, now reads the shard's tablets with one `GetTabletsByShard`. Its global topo reads per refresh go from `2 + cells + tablets` to 2 on etcd and Consul, whatever the number of cells and tablets: a shard of 4 cells and 4 tablets goes from 10 to 2. On ZooKeeper, which has no `List`, they go to `2 + cells`, and each of these reads first makes a `List` call that fails with `NoImplementation`, counted in `TopologyConnErrors` under `List.global`, as `FindAllShardsInKeyspace` already does.
 
 #### <a id="vttablet-ddl-commit-wait-timings"/>New `DDLCommitWait` type in the `Waits` timings</a>
 
@@ -1130,6 +1162,16 @@ The feature is opt-in and disabled by default: set `--s3-backup-download-concurr
 **CPU note (when parallel downloads are enabled):** The SDK transfer manager's dispatch loop busy-spins while a download window is in flight, consuming meaningful CPU even when the workload is network-bound. With `--restore-concurrency=4` (the default), up to 4 busy-spinning goroutines (one per file) compete with decompression for CPU. This is upstream SDK behaviour.
 
 See [#20225](https://github.com/vitessio/vitess/pull/20225) for details.
+
+#### <a id="backup-s3-aws-retry-behavior"/>S3 requests retry transient errors sooner</a>
+
+Vitess now uses AWS SDK for Go v2 v1.48.0, which makes AWS's Retry Behavior 2.1 the default ([aws/aws-sdk-go-v2#3416](https://github.com/aws/aws-sdk-go-v2/issues/3416)). This changes how S3 backups and restores retry a failed request, and how the STS and IMDS clients retry fetching credentials:
+
+- After a transient error that is not throttling, such as a connection reset or a 500, the first retry waits 25ms on average instead of about 1s. With the default 3 attempts, a request gives up after at most 150ms of backoff instead of 6s.
+- Throttling errors, such as S3's `SlowDown`, keep a longer backoff: their first retry waits 500ms on average instead of about 1s.
+- A retry after an error that is not throttling takes 14 tokens instead of 5 (10 after a timeout) from the 500-token retry bucket that one S3 client shares across a whole backup or restore. A retry after a throttling error still takes 5. Once the bucket is empty, a failed request is not retried.
+
+A backup or restore fails when a single request runs out of attempts, so a network interruption that lasts longer than the backoff can now fail it. To ride out longer interruptions, raise the number of attempts with `--s3-backup-aws-retries`, which also retries closed connections, or with `AWS_MAX_ATTEMPTS` or `max_attempts` in the AWS config. With 8 attempts, a request gets up to about 6s of backoff.
 
 #### <a id="vttls-crl-fail-closed"/>Connections whose certificate revocation cannot be checked against a configured CRL are rejected</a>
 
