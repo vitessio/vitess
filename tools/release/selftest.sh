@@ -497,6 +497,85 @@ assert_eq "$(printf 'refs/heads/release-24.0 %s\nrefs/tags/v0.24.6 %s\nrefs/tags
 assert_fails "a second push of the same release fails" run_push
 rm -rf "${PUSH_DIR}" "${REPO_DIR}"
 
+echo "== java publishing"
+# publish-java.sh runs in a copy of the fixture's java/ at version 24.0.6,
+# against stubs: curl answers from a directory of published artifacts, and
+# mvn records its arguments and writes a bundle like the release profile's.
+JAVA_DIR="$(mktemp -d)"
+mkdir -p "${JAVA_DIR}/bin" "${JAVA_DIR}/published"
+cp -r "${FIXTURE}/java" "${JAVA_DIR}/java"
+java_version="$(read_pom_version "${JAVA_DIR}")"
+find "${JAVA_DIR}/java" -name pom.xml -exec sed -i "s/${java_version}/24.0.6/g" {} +
+cat > "${JAVA_DIR}/bin/curl" <<'EOF'
+#!/bin/bash
+url="${*: -1}"
+name="$(sed -E 's/.*[?&]name=([^&]*).*/\1/' <<< "${url}")"
+if [ -e "${JAVA_STUB_DIR}/published/${name}" ]; then echo '{"published":true}'; else echo '{"published":false}'; fi
+EOF
+cat > "${JAVA_DIR}/bin/mvn" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$@" > "${JAVA_STUB_DIR}/mvn-args"
+[ -z "${JAVA_STUB_MVN_FAIL:-}" ] || exit 1
+staging="$(mktemp -d)"
+for artifact in vitess-parent vitess-client vitess-example vitess-grpc-client vitess-jdbc; do
+  [ "${artifact}" = "${JAVA_STUB_MVN_SKIP:-}" ] && continue
+  dir="${staging}/io/vitess/${artifact}/24.0.6"
+  mkdir -p "${dir}"
+  for file in "${artifact}-24.0.6.pom" "${artifact}-24.0.6.jar"; do
+    echo x > "${dir}/${file}"
+    echo x > "${dir}/${file}.md5"
+    [ "${file}" = "${JAVA_STUB_MVN_UNSIGNED:-}" ] || echo x > "${dir}/${file}.asc"
+  done
+done
+mkdir -p java/target/central-publishing
+(cd "${staging}" && zip -qr - io) > java/target/central-publishing/central-bundle.zip
+if ! grep -qx -- -DskipUpload=true "${JAVA_STUB_DIR}/mvn-args"; then
+  for artifact in vitess-parent vitess-client vitess-example vitess-grpc-client vitess-jdbc; do
+    touch "${JAVA_STUB_DIR}/published/${artifact}"
+  done
+fi
+EOF
+chmod +x "${JAVA_DIR}/bin/curl" "${JAVA_DIR}/bin/mvn"
+# run_java KEY=VALUE...: runs publish-java.sh with stub credentials and
+# nothing published, overridden by the given assignments.
+run_java() {
+  (
+    cd "${JAVA_DIR}"
+    env PATH="${JAVA_DIR}/bin:${PATH}" JAVA_STUB_DIR="${JAVA_DIR}" VERSION=24.0.6 DEPLOY=true \
+      OUT_DIR="${JAVA_DIR}/out" CENTRAL_USERNAME=user CENTRAL_PASSWORD=secret GITHUB_REPOSITORY= GITHUB_STEP_SUMMARY= \
+      "$@" "${SELF_DIR}/publish-java.sh"
+  )
+}
+reset_java() {
+  rm -f "${JAVA_DIR}/published/"* "${JAVA_DIR}/mvn-args"
+  rm -rf "${JAVA_DIR}/java/target"
+}
+if run_java >/dev/null 2>&1; then pass; else fail "an unpublished version is published"; fi
+assert_eq "" "$(grep -x -- -DskipUpload=true "${JAVA_DIR}/mvn-args")" "publishing uploads"
+assert_eq "-DwaitUntil=PUBLISHED" "$(grep -x -- -DwaitUntil=PUBLISHED "${JAVA_DIR}/mvn-args")" "publishing waits until Central has published"
+assert_eq "" "$(grep -F secret "${JAVA_DIR}/mvn-args")" "the token is not on Maven's command line"
+rm -f "${JAVA_DIR}/mvn-args"
+if run_java >/dev/null 2>&1; then pass; else fail "a published version is checked"; fi
+assert_eq "false" "$([ -e "${JAVA_DIR}/mvn-args" ] && echo true || echo false)" "a published version is not built again"
+assert_fails "a fork never uploads" run_java GITHUB_REPOSITORY=someone/vitess
+assert_fails "a development version is refused" run_java VERSION=24.0.6-SNAPSHOT
+assert_fails "a POM at another version is refused" run_java VERSION=24.0.7
+reset_java
+touch "${JAVA_DIR}/published/vitess-jdbc"
+assert_fails "a partly published version stops" run_java
+assert_eq "false" "$([ -e "${JAVA_DIR}/mvn-args" ] && echo true || echo false)" "a partly published version is not built"
+reset_java
+if run_java DEPLOY=false >/dev/null 2>&1; then pass; else fail "a dry run builds the bundle"; fi
+assert_eq "-DskipUpload=true" "$(grep -x -- -DskipUpload=true "${JAVA_DIR}/mvn-args")" "a dry run does not upload"
+assert_eq "" "$(ls "${JAVA_DIR}/published")" "a dry run publishes nothing"
+reset_java
+assert_fails "a bundle with an unsigned file is refused" run_java DEPLOY=false JAVA_STUB_MVN_UNSIGNED=vitess-jdbc-24.0.6.jar
+reset_java
+assert_fails "a bundle without an artifact is refused" run_java DEPLOY=false JAVA_STUB_MVN_SKIP=vitess-example
+reset_java
+assert_fails "a failed Maven build fails" run_java JAVA_STUB_MVN_FAIL=1
+rm -rf "${JAVA_DIR}"
+
 echo "== changelog pull request numbers"
 changelog="$(mktemp)"
 cat > "${changelog}" <<'EOF'

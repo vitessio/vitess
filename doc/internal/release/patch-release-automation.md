@@ -2,7 +2,7 @@
 
 Patch releases (`vX.Y.Z` with `Z > 0`) are moving from `vitess-releaser` to two workflows on `main`
 that serve every supported release branch: the [`Release` workflow](../../../.github/workflows/release.yml)
-cuts a release from one commit and pushes it after approval, and the `Publish` workflow (not built yet)
+cuts a release from one commit and pushes it after approval, and the [`Publish` workflow](../../../.github/workflows/publish.yml)
 publishes a release from its tag. RC and GA releases keep using `vitess-releaser`.
 
 This document describes the target process and what is in place today.
@@ -15,7 +15,8 @@ This document describes the target process and what is in place today.
 | Weekly scheduled dry run of every supported branch | in place, needs the `RELEASE_BRANCHES` repository variable |
 | Release run: a dry run plus the approval gate and the push of the commits and tags | in place, needs the release App and the `release` environment |
 | `publish.yml`: GitHub release with the packages | in place |
-| `publish.yml`: Docker Hub check, Maven Central, milestones, release notes on `main`, Slack | not built yet |
+| `publish.yml`: Java client on Maven Central | in place, needs the `maven-central` environment |
+| `publish.yml`: Docker Hub check, milestones, release notes on `main`, Slack | not built yet |
 
 Until the publishing half lands, patch releases still follow [How to Release](./how-to-release.md).
 
@@ -131,7 +132,7 @@ release branch's tag-triggered `docker_build_images.yml`, as before, and the Jav
 | `verify` | Checks that the tag is a patch tag `vX.0.Z` whose Go module tag `v0.X.Z` points to the same commit, on `release-X.0`, with a matching `version.go` and release notes; decides whether the release becomes the latest one. Fails unless dispatched from `main`. | in place |
 | `github` | Builds the packages from the tag, smoke-tests them, creates or finds the draft release, uploads the packages and `SHA256SUMS`, checks the assets' digests, publishes. A published release is only checked, and missing packages uploaded. | in place |
 | `images` | Waits for the Docker image build that the tag starts (dispatches one if the tag has none, re-runs a failed one), checks `--version` of `vitess/lite` and `vitess/vttestserver` and that every other image tag exists. | planned |
-| `java` | Builds the Java client from the tag, deploys it to Maven Central and waits until it is published. Runs for every patch release. | planned |
+| `java` | Asks the Central Portal whether the version is published. If not, builds the Java client from the tag, signs it, uploads it and waits until it is published; if so, only checks; if only partly, stops. Only `vitessio/vitess` uploads: elsewhere the bundle is built and signed, never uploaded. Runs for every patch release. | in place |
 | `chores` | Sets and closes milestones, rebuilds the rolling changelog pull request against `main`, posts to Slack. One release at a time. | planned |
 
 ## What it replaces
@@ -169,8 +170,13 @@ Needed for the release run and publishing:
   required reviewers, "prevent self-review" on and administrator bypass off.
 - Repository variable `RELEASE_BOT` set to the release App's bot account, `<app-slug>[bot]`: the
   release commits are authored by it, and the `push` job refuses to push them with another App.
-- A `maven-central` environment restricted to `main`, with the Central Portal token and a project GPG
-  key. The Central publishing plugin runs with `waitUntil=published` and an explicit wait limit.
+- A `maven-central` environment restricted to `main`, holding the Central Portal user token (secrets
+  `CENTRAL_USERNAME` and `CENTRAL_PASSWORD`) and the project's signing key (secrets `MAVEN_GPG_KEY`,
+  ASCII-armored, and `MAVEN_GPG_PASSPHRASE`). Maven signs with the key from the environment, without
+  `gpg-agent`. The Central publishing plugin waits until the deployment is published, for at most an
+  hour; past that the job fails, and the deployment may still be published: dispatch `publish.yml`
+  again once the [Central Portal](https://central.sonatype.com/publishing/deployments) shows it
+  published or failed, and the job only checks it or uploads it again.
 
 ## Scripts
 
@@ -178,7 +184,8 @@ The workflow is a thin wrapper around the scripts in `tools/release`:
 
 - `plan.sh`, `prepare.sh`, `verify.sh` and `push.sh` do what the `release.yml` jobs of the same name
   do. Only `push.sh` writes outside the run.
-- `check-tag.sh` and `publish-github.sh` do what the `verify` and `github` jobs of `publish.yml` do.
+- `check-tag.sh`, `publish-github.sh` and `publish-java.sh` do what the `verify`, `github` and `java` jobs
+  of `publish.yml` do.
 - `build-packages.sh` wraps `tools/make-release-packages.sh`.
 - `lib.sh` holds the shared helpers, and `selftest.sh` tests them. The static checks run the self-test
   and `shellcheck` when the release tooling changes.

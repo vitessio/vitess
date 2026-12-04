@@ -8,8 +8,8 @@
 # published, so dispatching this workflow again finishes or repairs a
 # release, with the current code of main.
 #
-# Publishing the Docker images, the Java client, milestones, the release
-# notes on main and Slack land in later changes.
+# Checking the Docker images, milestones, the release notes on main and
+# Slack land in later changes.
 
 name: Publish
 
@@ -131,3 +131,48 @@ jobs:
           LATEST: ${{ needs.verify.outputs.latest }}
           OUT_DIR: ${{ runner.temp }}/github
         run: tools/release/publish-github.sh
+
+  java:
+    name: Publish the Java client to Maven Central
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    # Holds the Central Portal token and the signing key, and admits only
+    # main.
+    environment: maven-central
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          path: release
+          persist-credentials: false
+
+      # A published version can never be changed or deleted, so only
+      # vitessio/vitess uploads; anywhere else the bundle is built and signed
+      # but not uploaded. The runner image ships the JDK and Maven.
+      - name: Publish the Java client
+        working-directory: release
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          DEPLOY: ${{ github.repository == 'vitessio/vitess' }}
+          OUT_DIR: ${{ runner.temp }}/java
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
+          MAVEN_GPG_KEY: ${{ secrets.MAVEN_GPG_KEY }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: |
+          export JAVA_HOME="${JAVA_HOME_21_X64:?the runner image has no JDK 21}"
+          "${GITHUB_WORKSPACE}/tools/release/publish-java.sh"
