@@ -359,6 +359,10 @@ jobs:
       - name: Build vitess/lite without pushing
         timeout-minutes: 30
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          # The action would attach a build record to the run as an artifact,
+          # which nothing reads; its job summary stays.
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
         with:
           context: release
           file: release/docker/lite/Dockerfile
