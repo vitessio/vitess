@@ -354,6 +354,11 @@ func createComparisonSubQuery(
 
 	subquery := createSubqueryFromPath(ctx, original, subq, path, outerID, parent, name, filterType, false)
 
+	if pred := tupleInMergePredicate(subquery, outside, subq.Select); pred != nil {
+		subquery.OuterPredicate = pred
+		return subquery
+	}
+
 	// if we are comparing with a column from the inner subquery,
 	// we add this extra predicate to check if the two sides are mergable or not
 	if ae, ok := subq.Select.GetColumns()[0].(*sqlparser.AliasedExpr); ok {
@@ -365,6 +370,49 @@ func createComparisonSubQuery(
 	}
 
 	return subquery
+}
+
+// tupleInMergePredicate returns the predicate to check whether a top-level
+// `(a, b, ...) IN (SELECT x, y, ...)` can be merged with the outer query: the
+// equality of each value of the tuple with the subquery column at the same position.
+// When the equalities cover all the columns of a multi-column vindex, every outer
+// row and the subquery rows it matches live on the same shard.
+//
+// Only an IN that is a whole AND-ed predicate, not nested in another expression,
+// qualifies: it keeps an outer row exactly when a subquery row equals it in every
+// column, and that row lives on the same shard. NOT IN, and an IN nested in another expression, also
+// depend on whether the subquery returns a row with a NULL column, which can live
+// on any shard. It returns nil if the shape doesn't qualify.
+func tupleInMergePredicate(subquery *SubQuery, outside sqlparser.Expr, stmt sqlparser.TableStatement) sqlparser.Expr {
+	if subquery.FilterType != opcode.PulloutIn || !subquery.TopLevel {
+		return nil
+	}
+	tuple, ok := outside.(sqlparser.ValTuple)
+	if !ok {
+		return nil
+	}
+	sel, ok := stmt.(*sqlparser.Select)
+	if !ok {
+		// a UNION returns rows of all its SELECTs, but only the columns of the first are known here
+		return nil
+	}
+	columns := sel.GetColumns()
+	if len(columns) != len(tuple) {
+		return nil
+	}
+	predicates := make([]sqlparser.Expr, 0, len(tuple))
+	for i, column := range columns {
+		ae, ok := column.(*sqlparser.AliasedExpr)
+		if !ok {
+			return nil
+		}
+		predicates = append(predicates, &sqlparser.ComparisonExpr{
+			Operator: sqlparser.EqualOp,
+			Left:     tuple[i],
+			Right:    ae.Expr,
+		})
+	}
+	return sqlparser.AndExpressions(predicates...)
 }
 
 // pullOutValueSubqueries extracts all subqueries from an expression and replaces them with arguments.
