@@ -3399,6 +3399,93 @@
     "skip_e2e": true
   },
   {
+    "comment": "correlated EXISTS in an OR, merged into the right side of a join, keeps the OR",
+    "query": "select u.id from user u join user_extra ue on u.col = ue.col where u.col = 1 or exists (select 1 from user x where x.id = ue.user_id)",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u join user_extra ue on u.col = ue.col where u.col = 1 or exists (select 1 from user x where x.id = ue.user_id)",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "Join",
+        "JoinColumnIndexes": "L:0",
+        "JoinVars": {
+          "u_col": 1
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select u.id, u.col from `user` as u where 1 != 1",
+            "Query": "select u.id, u.col from `user` as u"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select 1 from user_extra as ue where 1 != 1",
+            "Query": "select 1 from user_extra as ue where ue.col = :u_col /* INT16 */ and (:u_col /* INT16 */ = 1 or exists (select 1 from `user` as x where x.id = ue.user_id))"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "correlated EXISTS in an OR that references both sides of a join keeps the OR",
+    "query": "select u.id from user u join user_extra ue on u.col = ue.col where ue.col = 1 or exists (select 1 from user x where x.id = ue.user_id and x.name = u.name)",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u join user_extra ue on u.col = ue.col where ue.col = 1 or exists (select 1 from user x where x.id = ue.user_id and x.name = u.name)",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "Join",
+        "JoinColumnIndexes": "L:0",
+        "JoinVars": {
+          "u_col": 1,
+          "u_name": 2
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select u.id, u.col, u.`name` from `user` as u where 1 != 1",
+            "Query": "select u.id, u.col, u.`name` from `user` as u"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select 1 from user_extra as ue where 1 != 1",
+            "Query": "select 1 from user_extra as ue where ue.col = :u_col /* INT16 */ and (ue.col = 1 or exists (select 1 from `user` as x where x.id = ue.user_id and x.`name` = :u_name))"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
     "comment": "correlated subquery using a column twice",
     "query": "select 1 from user u where exists (select 1 from user_extra ue where ue.col = u.col and u.col = ue.col2)",
     "plan": {

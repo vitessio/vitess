@@ -377,6 +377,11 @@ func tryMergeWithRHS(ctx *plancontext.PlanningContext, inner *SubQuery, outer *A
 	if newOp == nil {
 		return nil, nil
 	}
+	if !inner.TopLevel {
+		// The merger only adds the predicate of a top level subquery. When the subquery is part of a
+		// larger predicate, such as `ue.col = 1 or exists (...)`, the merged route must still evaluate it.
+		newOp.Source = newFilter(newOp.Source, newExpr)
+	}
 
 	outer.RHS = newOp
 	ctx.MergedSubqueries[inner.ArgName] = inner.originalSubquery
