@@ -4388,9 +4388,9 @@ func (asm *assembler) Fn_UNIX_TIMESTAMP0() {
 	}, "FN UNIX_TIMESTAMP")
 }
 
-func (asm *assembler) Fn_UNIX_TIMESTAMP1() {
+func (asm *assembler) Fn_UNIX_TIMESTAMP1(scale int32) {
 	asm.emit(func(env *ExpressionEnv) int {
-		res := dateTimeUnixTimestamp(env, env.vm.stack[env.vm.sp-1])
+		res := dateTimeUnixTimestamp(env, env.vm.stack[env.vm.sp-1], scale)
 		env.vm.stack[env.vm.sp-1] = res
 		return 1
 	}, "FN UNIX_TIMESTAMP (SP-1)")

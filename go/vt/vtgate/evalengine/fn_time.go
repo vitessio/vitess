@@ -745,7 +745,7 @@ func (call *builtinFromUnixtime) compile(c *compiler) (ctype, error) {
 		prec = min(arg.Scale, maxTimePrec)
 		c.asm.Fn_FROM_UNIXTIME_d()
 	case sqltypes.Datetime, sqltypes.Date, sqltypes.Time, sqltypes.Timestamp:
-		prec = arg.Size
+		prec = temporalTypePrecision(arg)
 		if prec == 0 {
 			c.asm.Convert_Ti(1)
 			c.asm.Fn_FROM_UNIXTIME_i()
@@ -1629,7 +1629,7 @@ func (call *builtinTime) compile(c *compiler) (ctype, error) {
 	case sqltypes.Time:
 		prec = temporalTypePrecision(arg)
 	case sqltypes.Datetime, sqltypes.Date, sqltypes.Timestamp:
-		prec = arg.Size
+		prec = temporalTypePrecision(arg)
 		c.asm.Convert_xT(1, -1)
 	case sqltypes.Decimal:
 		prec = min(arg.Scale, int32(maxTimePrec))
@@ -1649,7 +1649,8 @@ func (call *builtinTime) compile(c *compiler) (ctype, error) {
 	return ctype{Type: sqltypes.Time, Col: collationBinary, Flag: arg.Flag | flagNullable, Size: prec}, nil
 }
 
-func dateTimeUnixTimestamp(env *ExpressionEnv, date eval) evalNumeric {
+// A negative scale lets the interpreter infer the result scale from the value.
+func dateTimeUnixTimestamp(env *ExpressionEnv, date eval, scale int32) evalNumeric {
 	var dt *evalTemporal
 	switch e := date.(type) {
 	case *evalTemporal:
@@ -1660,40 +1661,54 @@ func dateTimeUnixTimestamp(env *ExpressionEnv, date eval) evalNumeric {
 			prec = maxTimePrec
 		}
 		dt = evalToDateTime(date, prec, env.now, false)
-		if dt == nil {
-			var prec int32
+	}
+
+	if dt == nil {
+		if scale < 0 {
 			switch d := date.(type) {
 			case *evalInt64, *evalUint64:
-				return newEvalInt64(0)
+				scale = 0
 			case *evalDecimal:
-				prec = min(d.length, maxTimePrec)
-				if prec == 0 {
-					return newEvalInt64(0)
-				}
+				scale = min(d.length, maxTimePrec)
 			case *evalBytes:
+				scale = maxTimePrec
 				if d.isHexOrBitLiteral() {
-					return newEvalInt64(0)
+					scale = 0
 				}
-				prec = maxTimePrec
 			default:
-				prec = maxTimePrec
+				scale = maxTimePrec
 			}
-			return newEvalDecimalWithPrec(decimal.Zero, prec)
 		}
+		return unixTimestampZero(scale)
 	}
 
 	ts := dt.dt.ToStdTime(env.now)
 	if ts.Unix() < 0 || ts.Unix() >= maxUnixtime {
-		return newEvalInt64(0)
+		return unixTimestampZero(scale)
 	}
 
-	if dt.prec == 0 {
+	if scale < 0 {
+		scale = int32(dt.prec)
+	}
+	if scale == 0 {
 		return newEvalInt64(ts.Unix())
 	}
 
 	dec := decimal.New(ts.Unix(), 0)
-	dec = dec.Add(decimal.New(int64(dt.dt.Time.Nanosecond()), -9))
-	return newEvalDecimalWithPrec(dec, int32(dt.prec))
+	if dt.prec > 0 {
+		dec = dec.Add(decimal.New(int64(dt.dt.Time.Nanosecond()), -9))
+		if int32(dt.prec) > scale {
+			dec = dec.Round(scale)
+		}
+	}
+	return newEvalDecimalWithPrec(dec, scale)
+}
+
+func unixTimestampZero(scale int32) evalNumeric {
+	if scale <= 0 {
+		return newEvalInt64(0)
+	}
+	return newEvalDecimalWithPrec(decimal.Zero, scale)
 }
 
 func (b *builtinUnixTimestamp) eval(env *ExpressionEnv) (eval, error) {
@@ -1710,7 +1725,7 @@ func (b *builtinUnixTimestamp) eval(env *ExpressionEnv) (eval, error) {
 		return nil, nil
 	}
 
-	return dateTimeUnixTimestamp(env, date), nil
+	return dateTimeUnixTimestamp(env, date, -1), nil
 }
 
 func (call *builtinUnixTimestamp) constant() bool {
@@ -1732,38 +1747,35 @@ func (call *builtinUnixTimestamp) compile(c *compiler) (ctype, error) {
 	}
 	skip := c.compileNullCheck1(arg)
 
-	c.asm.Fn_UNIX_TIMESTAMP1()
+	scale := call.resultScale(c, arg)
+	c.asm.Fn_UNIX_TIMESTAMP1(scale)
 	c.asm.jumpDestination(skip)
+
+	if scale == 0 {
+		return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: arg.Flag}, nil
+	}
+	return ctype{Type: sqltypes.Decimal, Size: decimalSizeBase + scale, Scale: scale, Col: collationNumeric, Flag: arg.Flag}, nil
+}
+
+func (call *builtinUnixTimestamp) resultScale(c *compiler, arg ctype) int32 {
 	switch arg.Type {
 	case sqltypes.Decimal:
-		scale := min(arg.Scale, maxTimePrec)
-		if scale == 0 {
-			return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: arg.Flag}, nil
-		}
-		return ctype{Type: sqltypes.Decimal, Size: decimalSizeBase + scale, Scale: scale, Col: collationNumeric, Flag: arg.Flag}, nil
+		return min(max(arg.Scale, 0), maxTimePrec)
 	case sqltypes.Datetime, sqltypes.Time, sqltypes.Timestamp:
-		if arg.Size == 0 {
-			return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: arg.Flag}, nil
-		}
-		return ctype{Type: sqltypes.Decimal, Size: decimalSizeBase + arg.Size, Scale: arg.Size, Col: collationNumeric, Flag: arg.Flag}, nil
+		return temporalTypePrecision(arg)
 	case sqltypes.Date, sqltypes.Int64, sqltypes.Uint64:
-		return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: arg.Flag}, nil
+		return 0
 	case sqltypes.VarChar, sqltypes.VarBinary:
 		if arg.isHexOrBitLiteral() {
-			return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: arg.Flag}, nil
+			return 0
 		}
 		if lit, ok := call.Arguments[0].(*Literal); ok {
 			if dt := evalToDateTime(lit.inner, -1, time.Now(), c.sqlmode.AllowZeroDate()); dt != nil {
-				if dt.prec == 0 {
-					return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: arg.Flag}, nil
-				}
-				return ctype{Type: sqltypes.Decimal, Size: decimalSizeBase + int32(dt.prec), Scale: int32(dt.prec), Col: collationNumeric, Flag: arg.Flag}, nil
+				return int32(dt.prec)
 			}
 		}
-		fallthrough
-	default:
-		return ctype{Type: sqltypes.Decimal, Size: decimalSizeBase + maxTimePrec, Scale: maxTimePrec, Col: collationNumeric, Flag: arg.Flag}, nil
 	}
+	return maxTimePrec
 }
 
 func (b *builtinWeek) eval(env *ExpressionEnv) (eval, error) {

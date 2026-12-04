@@ -48,11 +48,14 @@ var (
 )
 
 func temporalTypePrecision(tt ctype) int32 {
-	size := tt.Size
-	if size > datetime2.DefaultPrecision {
-		size = tt.Scale
+	if tt.Type == sqltypes.Date {
+		return 0
 	}
-	return min(max(size, 0), datetime2.DefaultPrecision)
+	prec := tt.Size
+	if prec > datetime2.DefaultPrecision {
+		prec = tt.Scale
+	}
+	return min(max(prec, 0), datetime2.DefaultPrecision)
 }
 
 func (b *builtinCoalesce) eval(env *ExpressionEnv) (eval, error) {
