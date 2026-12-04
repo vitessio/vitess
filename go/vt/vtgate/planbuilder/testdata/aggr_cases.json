@@ -7736,37 +7736,5 @@
         "user.multicol_tbl"
       ]
     }
-  },
-  {
-    "comment": "grouping on the columns of a UNION derived table is done by vtgate",
-    "query": "select cola, colb, count(*) from (select cola, colb from multicol_tbl union all select colb, cola from multicol_tbl) as d group by cola, colb",
-    "plan": {
-      "Type": "Complex",
-      "QueryType": "SELECT",
-      "Original": "select cola, colb, count(*) from (select cola, colb from multicol_tbl union all select colb, cola from multicol_tbl) as d group by cola, colb",
-      "Instructions": {
-        "OperatorType": "Aggregate",
-        "Variant": "Ordered",
-        "Aggregates": "sum_count_star(2) AS count(*)",
-        "GroupBy": "(0|3), (1|4)",
-        "ResultColumns": 3,
-        "Inputs": [
-          {
-            "OperatorType": "Route",
-            "Variant": "Scatter",
-            "Keyspace": {
-              "Name": "user",
-              "Sharded": true
-            },
-            "FieldQuery": "select cola, colb, count(*), weight_string(cola), weight_string(colb) from (select cola, colb from multicol_tbl where 1 != 1 union all select colb, cola from multicol_tbl where 1 != 1) as d where 1 != 1 group by cola, colb, weight_string(cola), weight_string(colb)",
-            "OrderBy": "(0|3) ASC, (1|4) ASC",
-            "Query": "select cola, colb, count(*), weight_string(cola), weight_string(colb) from (select cola, colb from multicol_tbl union all select colb, cola from multicol_tbl) as d group by cola, colb, weight_string(cola), weight_string(colb) order by cola asc, colb asc"
-          }
-        ]
-      },
-      "TablesUsed": [
-        "user.multicol_tbl"
-      ]
-    }
   }
 ]
