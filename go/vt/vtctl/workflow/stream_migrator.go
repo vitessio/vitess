@@ -1217,7 +1217,7 @@ func (sm *StreamMigrator) templatize(ctx context.Context, tabletStreams []*VRepl
 		streamType := StreamTypeUnknown
 
 		for _, rule := range vrs.BinlogSource.Filter.Rules {
-			typ, err := sm.templatizeRule(ctx, rule)
+			typ, err := sm.templatizeRule(ctx, vrs.BinlogSource, rule)
 			if err != nil {
 				return nil, err
 			}
@@ -1246,7 +1246,7 @@ func (sm *StreamMigrator) templatize(ctx context.Context, tabletStreams []*VRepl
 
 // templatizeRule replaces keyrange values with keyRangePlaceholder, which
 // createTargetStreams then substitutes with each target shard's key range.
-func (sm *StreamMigrator) templatizeRule(ctx context.Context, rule *binlogdatapb.Rule) (StreamType, error) {
+func (sm *StreamMigrator) templatizeRule(ctx context.Context, bls *binlogdatapb.BinlogSource, rule *binlogdatapb.Rule) (StreamType, error) {
 	vtable, ok := sm.ts.SourceKeyspaceSchema().Tables[rule.Match]
 	if !ok && !schema.IsInternalOperationTableName(rule.Match) {
 		return StreamTypeUnknown, fmt.Errorf("table %v not found in vschema", rule.Match)
@@ -1265,7 +1265,7 @@ func (sm *StreamMigrator) templatizeRule(ctx context.Context, rule *binlogdatapb
 	case rule.Filter == vreplication.ExcludeStr:
 		return StreamTypeUnknown, fmt.Errorf("unexpected rule in vreplication: %v", rule)
 	default:
-		if err := sm.templatizeKeyRange(ctx, rule); err != nil {
+		if err := sm.templatizeKeyRange(ctx, bls, rule); err != nil {
 			return StreamTypeUnknown, err
 		}
 
@@ -1273,7 +1273,7 @@ func (sm *StreamMigrator) templatizeRule(ctx context.Context, rule *binlogdatapb
 	}
 }
 
-func (sm *StreamMigrator) templatizeKeyRange(ctx context.Context, rule *binlogdatapb.Rule) error {
+func (sm *StreamMigrator) templatizeKeyRange(ctx context.Context, bls *binlogdatapb.BinlogSource, rule *binlogdatapb.Rule) error {
 	statement, err := sm.parser.Parse(rule.Filter)
 	if err != nil {
 		return err
@@ -1331,17 +1331,39 @@ func (sm *StreamMigrator) templatizeKeyRange(ctx context.Context, rule *binlogda
 		}
 		args = append(args, &sqlparser.ColName{Name: colName.Name})
 	}
-	// A single-column vindex is named by its type, which VStreamer can create
-	// without the vschema. A multi-column vindex needs its params, so it is
-	// named by its keyspace qualified name, which VStreamer finds in the
-	// vschema.
-	vindexName := cv.Type
-	if len(cv.Columns) > 1 {
-		vindexName = fmt.Sprintf("%s.%s", vtable.Keyspace.Name, cv.Name)
+	vindexName, err := sm.inKeyrangeVindexName(ctx, bls, vtable, cv)
+	if err != nil {
+		return err
 	}
 	args = append(args, sqlparser.NewStrLiteral(vindexName), sqlparser.NewStrLiteral(keyRangePlaceholder))
 	sel.AddWhere(sqlparser.NewFuncExpr("in_keyrange", args...))
 	return setTemplatizedFilter(rule, statement)
+}
+
+// inKeyrangeVindexName returns the name by which the source VStreamer of the
+// stream with binlog source bls finds the vindex cv of table vtable.
+func (sm *StreamMigrator) inKeyrangeVindexName(ctx context.Context, bls *binlogdatapb.BinlogSource, vtable *vindexes.BaseTable, cv *vindexes.ColumnVindex) (string, error) {
+	// Name the vindex by its keyspace qualified name, as the materializer
+	// does for the forward streams, so that VStreamer builds it with its
+	// params. A vindex built from its type alone has no params.
+	if bls.ExternalCluster == "" {
+		return fmt.Sprintf("%s.%s", vtable.Keyspace.Name, cv.Name), nil
+	}
+	// A stream from an external cluster only sees that cluster's vschema. A
+	// single-column vindex without params is still named by its type, which
+	// VStreamer creates without any vschema, so that the external keyspace
+	// needs no copy of it. Any other vindex is expected in the external
+	// keyspace under the same name, as the materializer expects.
+	if len(cv.Columns) == 1 {
+		vschema, err := sm.ts.TopoServer().GetVSchema(ctx, vtable.Keyspace.Name)
+		if err != nil {
+			return "", vterrors.Wrapf(err, "failed to get the vschema for keyspace %s", vtable.Keyspace.Name)
+		}
+		if len(vschema.GetVindexes()[cv.Name].GetParams()) == 0 {
+			return cv.Type, nil
+		}
+	}
+	return fmt.Sprintf("%s.%s", bls.Keyspace, cv.Name), nil
 }
 
 // setTemplatizedFilter sets rule's filter to statement, into which exactly one
