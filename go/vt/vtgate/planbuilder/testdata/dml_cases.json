@@ -3600,6 +3600,65 @@
     "skip_e2e": true
   },
   {
+    "comment": "update with a multicol vindex using a tuple IN of bind variables sends each shard only its own tuples",
+    "query": "update multicol_tbl set x = 1 where (cola, colb) in ((:a, :b), (:c, :d))",
+    "plan": {
+      "Type": "MultiShard",
+      "QueryType": "UPDATE",
+      "Original": "update multicol_tbl set x = 1 where (cola, colb) in ((:a, :b), (:c, :d))",
+      "Instructions": {
+        "OperatorType": "Update",
+        "Variant": "MultiEqual",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "Query": "update multicol_tbl set x = 1 where (cola, colb) in ::__vals",
+        "TupleArgs": "((:a, :b), (:c, :d))",
+        "Values": [
+          "(:a, :c)",
+          "(:b, :d)"
+        ],
+        "Vindex": "multicolIdx"
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    },
+    "skip_e2e": true
+  },
+  {
+    "comment": "delete with a multicol vindex using a tuple IN of bind variables sends each shard only its own tuples",
+    "query": "delete from multicol_tbl where (cola, colb) in ((:a, :b), (:c, :d))",
+    "plan": {
+      "Type": "MultiShard",
+      "QueryType": "DELETE",
+      "Original": "delete from multicol_tbl where (cola, colb) in ((:a, :b), (:c, :d))",
+      "Instructions": {
+        "OperatorType": "Delete",
+        "Variant": "MultiEqual",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "KsidLength": 2,
+        "KsidVindex": "multicolIdx",
+        "OwnedVindexQuery": "select cola, colb, colc, `name` from multicol_tbl where (cola, colb) in ((:a, :b), (:c, :d)) for update",
+        "Query": "delete from multicol_tbl where (cola, colb) in ::__vals",
+        "TupleArgs": "((:a, :b), (:c, :d))",
+        "Values": [
+          "(:a, :c)",
+          "(:b, :d)"
+        ],
+        "Vindex": "multicolIdx"
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    },
+    "skip_e2e": true
+  },
+  {
     "comment": "update with multicol and an owned vindex which changes",
     "query": "update multicol_tbl set colc = 1 where cola = 1 and colb = 2",
     "plan": {

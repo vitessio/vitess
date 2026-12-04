@@ -4042,8 +4042,15 @@ func TestGen4MultiColMultiEqual(t *testing.T) {
 	require.NoError(t, err)
 	wantQueries := []*querypb.BoundQuery{
 		{
-			Sql: "select * from user_region where (cola, colb) in ((:vtg1 /* INT64 */, :vtg2 /* INT64 */), (:vtg1 /* INT64 */, :vtg3 /* INT64 */))",
+			Sql: "select * from user_region where (cola, colb) in ::__vals",
 			BindVariables: map[string]*querypb.BindVariable{
+				"__vals": {
+					Type: querypb.Type_TUPLE,
+					Values: []*querypb.Value{
+						sqltypes.TupleToProto([]sqltypes.Value{sqltypes.NewInt64(17984), sqltypes.NewInt64(2)}),
+						sqltypes.TupleToProto([]sqltypes.Value{sqltypes.NewInt64(17984), sqltypes.NewInt64(3)}),
+					},
+				},
 				"vtg1": sqltypes.Int64BindVariable(17984),
 				"vtg2": sqltypes.Int64BindVariable(2),
 				"vtg3": sqltypes.Int64BindVariable(3),
@@ -4451,6 +4458,65 @@ func TestMultiColMixedPredicates(t *testing.T) {
 				require.Equal(t, tcase.shards, shards)
 			})
 		}
+	}
+}
+
+// TestMultiColTupleInPerShardValues checks that a tuple IN on all the columns of a multi-column
+// vindex sends each shard only the tuples that map to it, with the values that the client sent.
+func TestMultiColTupleInPerShardValues(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+
+	// Special setup: Don't use createLegacyExecutorEnv.
+	cell := "multicol"
+	ks := "TestMultiCol"
+	hc := discovery.NewFakeHealthCheck(nil)
+	s := createSandbox(ks)
+	s.ShardSpec = "-20-20a0c0-"
+	s.VSchema = multiColVschema
+	serv := newSandboxForCells(ctx, []string{cell})
+	resolver := newTestResolver(ctx, hc, serv, cell)
+	shards := []string{"-20", "20-20a0c0", "20a0c0-"}
+	var conns []*sandboxconn.SandboxConn
+	for _, shard := range shards {
+		sbc := hc.AddTestTablet(cell, shard, 1, ks, shard, topodatapb.TabletType_PRIMARY, true, 1, nil)
+		conns = append(conns, sbc)
+	}
+	executor := createExecutor(ctx, serv, cell, resolver)
+	defer executor.Close()
+	executor.config.Normalize = true
+
+	tuple := func(cola int64, colb string, colc string) *querypb.Value {
+		return sqltypes.TupleToProto([]sqltypes.Value{
+			sqltypes.NewInt64(cola),
+			sqltypes.MakeTrusted(sqltypes.HexVal, []byte(colb)),
+			sqltypes.NewVarChar(colc),
+		})
+	}
+	// cola = 252 maps to -20, cola = 606 maps to 20-20a0c0 with colb = x'1f'
+	// and to 20a0c0- with colb = x'a1'.
+	where := "(cola, colb, colc) in ((252, x'a1', 'x'), (606, x'1f', 'y'), (606, x'a1', 'z'), (252, x'1f', 'w'))"
+	wantVals := [][]*querypb.Value{
+		{tuple(252, "x'A1'", "x"), tuple(252, "x'1F'", "w")},
+		{tuple(606, "x'1F'", "y")},
+		{tuple(606, "x'A1'", "z")},
+	}
+
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{})
+	for _, stmt := range []string{"select * from multicoltbl where ", "update multicoltbl set z = 1 where ", "delete from multicoltbl where "} {
+		sql := stmt + where
+		t.Run(sql, func(t *testing.T) {
+			for _, sbc := range conns {
+				sbc.Queries = nil
+			}
+			_, err := executor.Execute(ctx, nil, "TestMultiColTupleInPerShardValues", session, sql, nil, false)
+			require.NoError(t, err)
+			for i, sbc := range conns {
+				require.Len(t, sbc.Queries, 1, "shard %s", shards[i])
+				query := sbc.Queries[0]
+				assert.Contains(t, query.Sql, "in ::"+engine.ListVarName)
+				assert.Equal(t, &querypb.BindVariable{Type: querypb.Type_TUPLE, Values: wantVals[i]}, query.BindVariables[engine.ListVarName], "shard %s", shards[i])
+			}
+		})
 	}
 }
 

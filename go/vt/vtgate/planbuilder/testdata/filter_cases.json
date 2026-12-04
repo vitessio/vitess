@@ -3956,6 +3956,64 @@
     }
   },
   {
+    "comment": "multi column vindex as tuple of bind variables sends each shard only its own tuples",
+    "query": "select * from multicol_tbl where (cola, colb) in ((:a, :b), (:c, :d))",
+    "plan": {
+      "Type": "MultiShard",
+      "QueryType": "SELECT",
+      "Original": "select * from multicol_tbl where (cola, colb) in ((:a, :b), (:c, :d))",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "MultiEqual",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select * from multicol_tbl where 1 != 1",
+        "Query": "select * from multicol_tbl where (cola, colb) in ::__vals",
+        "TupleArgs": "((:a, :b), (:c, :d))",
+        "Values": [
+          "(:a, :c)",
+          "(:b, :d)"
+        ],
+        "Vindex": "multicolIdx"
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    },
+    "skip_e2e": true
+  },
+  {
+    "comment": "multi column vindex as tuple of bind variables, with the vindex columns in another order and a column that is not part of the vindex",
+    "query": "select * from multicol_tbl where (colb, colx, cola) in ((:b, :x, :a), (:d, :y, :c))",
+    "plan": {
+      "Type": "MultiShard",
+      "QueryType": "SELECT",
+      "Original": "select * from multicol_tbl where (colb, colx, cola) in ((:b, :x, :a), (:d, :y, :c))",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "MultiEqual",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select * from multicol_tbl where 1 != 1",
+        "Query": "select * from multicol_tbl where (colb, colx, cola) in ::__vals",
+        "TupleArgs": "((:b, :x, :a), (:d, :y, :c))",
+        "Values": [
+          "(:a, :c)",
+          "(:b, :d)"
+        ],
+        "Vindex": "multicolIdx"
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    },
+    "skip_e2e": true
+  },
+  {
     "comment": "multi column vindex, partial vindex with SelectEqual",
     "query": "select * from multicol_tbl where cola = 1",
     "plan": {

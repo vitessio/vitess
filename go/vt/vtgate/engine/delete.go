@@ -157,4 +157,7 @@ func addFieldsIfNotEmpty(dml *DML, other map[string]any) {
 		}
 		other["Values"] = s
 	}
+	if dml.TupleArgs != nil {
+		other["TupleArgs"] = tupleArgsString(dml.TupleArgs)
+	}
 }

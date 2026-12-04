@@ -1975,6 +1975,79 @@ func TestMultiEqualMultiCol(t *testing.T) {
 	expectResult(t, result, defaultSelectResult)
 }
 
+// TestMultiEqualMultiColTupleArgs checks that a MultiEqual route on a multi-column vindex with
+// tuple arguments sends each shard only the tuples that map to it, built from the bind
+// variables as the client sent them.
+func TestMultiEqualMultiColTupleArgs(t *testing.T) {
+	vindex, err := vindexes.CreateVindex("region_experimental", "", map[string]string{"region_bytes": "1"})
+	require.NoError(t, err)
+	sel := NewRoute(
+		MultiEqual,
+		&vindexes.Keyspace{Name: "ks", Sharded: true},
+		"select 1 from t where (a, b, c) in ::__vals",
+		"dummy_select_field",
+	)
+	sel.Vindex = vindex
+	sel.Values = []evalengine.Expr{
+		evalengine.NewTupleExpr(
+			evalengine.NewBindVar("a1", evalengine.NewType(sqltypes.Int64, collations.CollationBinaryID)),
+			evalengine.NewBindVar("a2", evalengine.NewType(sqltypes.Int64, collations.CollationBinaryID)),
+			evalengine.NewBindVar("a3", evalengine.NewType(sqltypes.Int64, collations.CollationBinaryID)),
+		),
+		evalengine.NewTupleExpr(
+			evalengine.NewBindVar("b1", evalengine.NewType(sqltypes.Int64, collations.CollationBinaryID)),
+			evalengine.NewBindVar("b2", evalengine.NewType(sqltypes.Int64, collations.CollationBinaryID)),
+			evalengine.NewBindVar("b3", evalengine.NewType(sqltypes.Int64, collations.CollationBinaryID)),
+		),
+	}
+	sel.TupleArgs = [][]string{{"a1", "b1", "c1"}, {"a2", "b2", "c2"}, {"a3", "b3", "c3"}}
+	bindVars := map[string]*querypb.BindVariable{
+		"a1": sqltypes.Int64BindVariable(1),
+		"b1": sqltypes.Int64BindVariable(2),
+		"c1": {Type: querypb.Type_HEXVAL, Value: []byte("x'1F'")},
+		"a2": sqltypes.Int64BindVariable(3),
+		"b2": sqltypes.Int64BindVariable(4),
+		"c2": sqltypes.StringBindVariable("x"),
+		"a3": sqltypes.Int64BindVariable(5),
+		"b3": sqltypes.Int64BindVariable(6),
+		"c3": sqltypes.NullBindVariable,
+	}
+
+	tuple := func(vals ...sqltypes.Value) *querypb.Value {
+		return sqltypes.TupleToProto(vals)
+	}
+	tuple1 := tuple(sqltypes.NewInt64(1), sqltypes.NewInt64(2), sqltypes.MakeTrusted(sqltypes.HexVal, []byte("x'1F'")))
+	tuple2 := tuple(sqltypes.NewInt64(3), sqltypes.NewInt64(4), sqltypes.NewVarChar("x"))
+	tuple3 := tuple(sqltypes.NewInt64(5), sqltypes.NewInt64(6), sqltypes.NULL)
+
+	vc := &loggingVCursor{
+		shards:       []string{"-20", "20-40", "40-"},
+		shardForKsid: []string{"-20", "40-", "-20"},
+	}
+	rss, shardBindVars, err := sel.findRoute(t.Context(), vc, bindVars)
+	require.NoError(t, err)
+	vc.ExpectLog(t, []string{
+		`ResolveDestinations ks [` + tuple1.String() + ` ` + tuple2.String() + ` ` + tuple3.String() + `] Destinations:DestinationKeyspaceID(0106e7ea22ce92708f),DestinationKeyspaceID(03d2fd8867d50d2dfe),DestinationKeyspaceID(05f098480ac4c4be71)`,
+	})
+	require.Len(t, rss, 2)
+	require.Len(t, shardBindVars, 2)
+	assert.Equal(t, "-20", rss[0].Target.Shard)
+	assert.Equal(t, "40-", rss[1].Target.Shard)
+	assert.Equal(t, &querypb.BindVariable{Type: querypb.Type_TUPLE, Values: []*querypb.Value{tuple1, tuple3}}, shardBindVars[0][ListVarName])
+	assert.Equal(t, &querypb.BindVariable{Type: querypb.Type_TUPLE, Values: []*querypb.Value{tuple2}}, shardBindVars[1][ListVarName])
+	for _, bvs := range shardBindVars {
+		// the client's bind variables are still sent
+		assert.Len(t, bvs, len(bindVars)+1)
+	}
+
+	t.Run("missing bind variable", func(t *testing.T) {
+		delete(bindVars, "c2")
+		_, _, err := sel.findRoute(t.Context(), &loggingVCursor{shards: []string{"-20", "20-"}}, bindVars)
+		require.ErrorContains(t, err, "query arguments missing for c2")
+		require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+	})
+}
+
 // TestMultiEqualMultiColMismatchedValues checks that MultiEqual on a multi-column vindex
 // returns an error when the values of the columns are not lists of the same length. Without
 // the check, a scalar on the first column or a longer list on a later column panics, and a

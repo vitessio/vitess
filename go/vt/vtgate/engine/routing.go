@@ -19,10 +19,12 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/sqltypes"
@@ -127,6 +129,12 @@ type RoutingParameters struct {
 
 	// Values specifies the vindex values to use for routing.
 	Values []evalengine.Expr
+
+	// TupleArgs is set when a tuple IN predicate routes a MultiEqual query on a multi-column
+	// vindex, and the planner rewrote that predicate to `in ::__vals`. It holds, for each tuple
+	// of the predicate, the names of the bind variables that make up that tuple. Each shard
+	// gets in __vals only the tuples whose vindex values map to it.
+	TupleArgs [][]string
 }
 
 func (code Opcode) IsSingleShard() bool {
@@ -544,6 +552,10 @@ func (rp *RoutingParameters) multiEqualMultiCol(ctx context.Context, vcursor VCu
 		}
 	}
 
+	if rp.TupleArgs != nil {
+		return rp.multiEqualMultiColTuples(ctx, vcursor, bindVars, rowColValues)
+	}
+
 	rss, _, err := resolveShardsMultiCol(ctx, vcursor, rp.Vindex.(vindexes.MultiColumn), rp.Keyspace, rowColValues, false /* shardIdsNotNeeded */)
 	if err != nil {
 		return nil, nil, err
@@ -553,6 +565,64 @@ func (rp *RoutingParameters) multiEqualMultiCol(ctx context.Context, vcursor VCu
 		multiBindVars[i] = bindVars
 	}
 	return rss, multiBindVars, nil
+}
+
+// multiEqualMultiColTuples routes the tuples of a tuple IN predicate that the planner rewrote to
+// `in ::__vals`. Each shard gets in __vals the tuples whose vindex values map to it. The tuples are
+// built from the bind variables as the client sent them, so the shards compare the same values
+// as the original predicate did.
+func (rp *RoutingParameters) multiEqualMultiColTuples(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, rowColValues [][]sqltypes.Value) ([]*srvtopo.ResolvedShard, []map[string]*querypb.BindVariable, error) {
+	if len(rp.TupleArgs) != len(rowColValues) {
+		return nil, nil, vterrors.VT13001(fmt.Sprintf("MultiEqual on a multi-column vindex has %d tuples but %d vindex values", len(rp.TupleArgs), len(rowColValues)))
+	}
+	tuples := make([]*querypb.Value, 0, len(rp.TupleArgs))
+	for _, args := range rp.TupleArgs {
+		tuple := make([]sqltypes.Value, 0, len(args))
+		for _, arg := range args {
+			bv, ok := bindVars[arg]
+			if !ok {
+				return nil, nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "query arguments missing for %s", arg)
+			}
+			val, err := sqltypes.BindVariableToValue(bv)
+			if err != nil {
+				return nil, nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "query argument '%s' cannot be a tuple", arg)
+			}
+			tuple = append(tuple, val)
+		}
+		tuples = append(tuples, sqltypes.TupleToProto(tuple))
+	}
+
+	destinations, err := rp.Vindex.(vindexes.MultiColumn).Map(ctx, vcursor, rowColValues)
+	if err != nil {
+		return nil, nil, err
+	}
+	rss, values, err := vcursor.ResolveDestinations(ctx, rp.Keyspace.Name, tuples, destinations)
+	if err != nil {
+		return nil, nil, err
+	}
+	return rss, shardVars(bindVars, values), nil
+}
+
+// tupleArgsString formats TupleArgs as the tuple list that it stands for.
+func tupleArgsString(tupleArgs [][]string) string {
+	var sb strings.Builder
+	sb.WriteByte('(')
+	for i, args := range tupleArgs {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteByte('(')
+		for j, arg := range args {
+			if j > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteByte(':')
+			sb.WriteString(arg)
+		}
+		sb.WriteByte(')')
+	}
+	sb.WriteByte(')')
+	return sb.String()
 }
 
 func setReplaceSchemaName(bindVars map[string]*querypb.BindVariable) {
