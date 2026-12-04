@@ -228,6 +228,25 @@ func rewriteMergedSubqueryExpr(ctx *plancontext.PlanningContext, se SubQueryExpr
 	return expr, rewritten
 }
 
+// outsideSubqueryDeps returns the tables that expr reads outside its subqueries. With withSiblings, it also returns
+// the tables of the outer query that those subqueries read.
+func outsideSubqueryDeps(ctx *plancontext.PlanningContext, expr sqlparser.Expr, withSiblings bool) semantics.TableSet {
+	deps := semantics.EmptyTableSet()
+	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+		switch node := node.(type) {
+		case *sqlparser.Subquery:
+			if withSiblings {
+				deps = deps.Merge(ctx.SemTable.RecursiveDeps(node).Remove(findTablesContained(ctx, node.Select)))
+			}
+			return false, nil
+		case *sqlparser.ColName:
+			deps = deps.Merge(ctx.SemTable.RecursiveDeps(node))
+		}
+		return true, nil
+	}, expr)
+	return deps
+}
+
 // tryPushSubQueryInJoin attempts to push down a SubQuery into an ApplyJoin
 /*
 For this query:
@@ -278,7 +297,10 @@ func tryPushSubQueryInJoin(
 	// we want to push the subquery as close to its needs
 	// as possible, so that we can potentially merge them together
 	// TODO: we need to check dependencies and break apart all expressions in the subquery, not just the merge predicates
-	deps := semantics.EmptyTableSet()
+	// The predicate that is restored once the subquery is settled needs every table it mentions outside its
+	// subqueries, or it lands on a route that can't see them. For a filter that includes the tables its sibling
+	// subqueries read from the outer query.
+	deps := outsideSubqueryDeps(ctx, inner.Original, !inner.IsArgument)
 	for _, predicate := range inner.GetMergePredicates() {
 		deps = deps.Merge(ctx.SemTable.RecursiveDeps(predicate))
 	}
