@@ -3817,7 +3817,7 @@ func TestMoveTablesPrimaryVindexParamsDiffer(t *testing.T) {
 
 // TestPrimaryVindexesDiffer tests that primary vindexes of the same type
 // differ when their params differ, since params can change the keyspace id
-// that a vindex maps a row to.
+// that a vindex maps a row to. Vindexes that need a vcursor are the exception.
 func TestPrimaryVindexesDiffer(t *testing.T) {
 	keyspace := func(vindexType string, params map[string]string, columns ...string) *vschemapb.Keyspace {
 		return &vschemapb.Keyspace{
@@ -3863,6 +3863,20 @@ func TestPrimaryVindexesDiffer(t *testing.T) {
 			source: keyspace("numeric_static_map", map[string]string{"json": `{"1": 2}`}, "c1"),
 			target: keyspace("numeric_static_map", map[string]string{"json": `{"1": 3}`}, "c1"),
 			want:   true,
+		},
+		{
+			name:   "multicol with same params",
+			source: keyspace("multicol", map[string]string{"column_count": "2", "column_vindex": "xxhash,xxhash"}, "c1", "c2"),
+			target: keyspace("multicol", map[string]string{"column_count": "2", "column_vindex": "xxhash,xxhash"}, "c1", "c2"),
+			want:   false,
+		},
+		{
+			// VStreamer cannot evaluate an in_keyrange filter on a vindex that
+			// needs a vcursor, so lookup vindexes are compared by type only.
+			name:   "lookup_unique with different params",
+			source: keyspace("lookup_unique", map[string]string{"table": "lkp", "from": "c1", "to": "keyspace_id"}, "c1"),
+			target: keyspace("lookup_unique", map[string]string{"table": "lkp2", "from": "c1", "to": "keyspace_id", "autocommit": "true"}, "c1"),
+			want:   false,
 		},
 		{
 			name:   "multicol with different column vindexes",

@@ -745,8 +745,9 @@ func primaryVindexesDiffer(ms *vtctldatapb.MaterializeSettings, source, target *
 		if len(sColumnVindexes) > 0 && len(tColumnVindexes) == 0 {
 			return true
 		}
-		// If neither source nor target have any vindexes, treat the answer to
-		// the question as trivially false.
+		// If neither source nor target have any vindexes, we cannot tell
+		// whether they would map rows the same way. Assume the primary
+		// vindexes differ.
 		if len(sColumnVindexes) == 0 && len(tColumnVindexes) == 0 {
 			return true
 		}
@@ -801,11 +802,24 @@ func primaryVindexesDiffer(ms *vtctldatapb.MaterializeSettings, source, target *
 		// can map the same row to different keyspace ids when their params
 		// differ, e.g. multicol with a different column_vindex or column_bytes,
 		// or cfc with different offsets.
-		if !maps0.Equal(spv.Params, tpv.Params) {
+		//
+		// Vindexes that need a vcursor, such as an unowned lookup_unique, are
+		// compared by type only. VStreamer cannot evaluate an in_keyrange
+		// filter on them, so treating them as different would make the
+		// workflow fail instead of copying from the intersecting source shards.
+		if !maps0.Equal(spv.Params, tpv.Params) && !vindexNeedsVCursor(tColumnVindexes[0].Name, tpv) {
 			return true
 		}
 	}
 	return false
+}
+
+// vindexNeedsVCursor returns true if the vindex defined by vdx makes calls
+// into the VCursor, e.g. a lookup vindex. It returns false if the vindex
+// cannot be created.
+func vindexNeedsVCursor(name string, vdx *vschemapb.Vindex) bool {
+	vindex, err := vindexes.CreateVindex(vdx.Type, name, vdx.Params)
+	return err == nil && vindex.NeedsVCursor()
 }
 
 func (mz *materializer) IsMultiTenantMigration() bool {
