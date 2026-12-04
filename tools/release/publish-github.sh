@@ -24,8 +24,9 @@
 # - no release yet: a draft is created;
 # - a draft (from an earlier attempt): its name, notes and packages are
 #   replaced by this run's, since nobody has seen it yet;
-# - published: nothing is replaced. Packages that are missing are uploaded,
-#   and the release is otherwise only checked.
+# - published: nothing is changed. The assets are checked against the
+#   release's own SHA256SUMS; this run's packages are never uploaded to it,
+#   since packages built again do not match those checksums byte for byte.
 #
 # Before publishing, the draft must hold exactly the packages and their
 # checksums, with the digests GitHub computed matching this run's files.
@@ -139,14 +140,24 @@ if [ "$(jq -r '.draft' <<< "${release}")" = "true" ]; then
   gh api -X PATCH "repos/${REPO}/releases/${id}" -f tag_name="${TAG}" -F draft=false -f make_latest="${latest}" >/dev/null
   state="published by this run"
 else
-  log "== ${TAG} is already published; checking its packages"
-  present="$(gh api "repos/${REPO}/releases/${id}/assets?per_page=100" --paginate --jq '.[].name')"
-  for name in ${assets}; do
-    if ! grep -qxF "${name}" <<< "${present}"; then
-      log "${name} is missing"
-      upload_asset "${id}" "${PACKAGES_DIR}/${name}"
-    fi
-  done
+  log "== ${TAG} is already published; checking its assets against its SHA256SUMS"
+  actual="$(release_assets "${id}")"
+  sums_id="$(gh api "repos/${REPO}/releases/${id}/assets?per_page=100" --paginate --jq '.[] | select(.name == "SHA256SUMS") | .id')"
+  [ -n "${sums_id}" ] || die "the published release of ${TAG} has no SHA256SUMS; check it by hand, nothing was uploaded"
+  published_sums="$(gh api -H "Accept: application/octet-stream" "repos/${REPO}/releases/assets/${sums_id}")"
+  published_expected="$(
+    awk '{print $2 " sha256:" $1}' <<< "${published_sums}"
+    grep '^SHA256SUMS ' <<< "${actual}"
+  )"
+  published_expected="$(sort <<< "${published_expected}")"
+  if [ "${actual}" != "${published_expected}" ]; then
+    log "the release's SHA256SUMS lists:"$'\n'"${published_expected}"
+    log "found:"$'\n'"${actual}"
+    die "the assets of the published release of ${TAG} do not match its SHA256SUMS; restore them by hand, nothing was uploaded"
+  fi
+  if [ "$(awk '{print $1}' <<< "${actual}")" != "$(awk '{print $1}' <<< "${expected}")" ]; then
+    die "the published release of ${TAG} holds other packages than this run built:"$'\n'"${actual}"
+  fi
   state="already published; checked"
 fi
 
