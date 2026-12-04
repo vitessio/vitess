@@ -1976,10 +1976,12 @@ func TestMultiEqualMultiCol(t *testing.T) {
 }
 
 // TestMultiEqualMultiColMismatchedValues checks that MultiEqual on a multi-column vindex
-// returns an error instead of panicking when the values of the columns are not lists of
-// the same length.
+// returns an error when the values of the columns are not lists of the same length. Without
+// the check, a scalar on the first column or a longer list on a later column panics, and a
+// scalar on a later column is silently dropped from the vindex keys.
 func TestMultiEqualMultiColMismatchedValues(t *testing.T) {
-	vindex, _ := vindexes.CreateVindex("region_experimental", "", map[string]string{"region_bytes": "1"})
+	vindex, err := vindexes.CreateVindex("region_experimental", "", map[string]string{"region_bytes": "1"})
+	require.NoError(t, err)
 	tuple := evalengine.NewTupleExpr(evalengine.NewLiteralInt(1), evalengine.NewLiteralInt(3))
 	tcases := []struct {
 		name   string
