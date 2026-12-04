@@ -804,12 +804,27 @@ func (te *TxEngine) beginNewDbaConnection(ctx context.Context, settingsQuery str
 	return sc, nil
 }
 
-// IsTwoPCAllowed checks if TwoPC is allowed.
-func (te *TxEngine) IsTwoPCAllowed() bool {
-	for _, allowed := range te.twopcAllowed {
-		if !allowed {
-			return false
+// twoPCDisallowedReason returns why new prepared transactions aren't
+// allowed, or "" if they are. When several reasons apply, it returns the
+// first of them in the order of the TwoPCAllowed_* constants.
+func (te *TxEngine) twoPCDisallowedReason() string {
+	for reason, allowed := range te.twopcAllowed {
+		if allowed {
+			continue
+		}
+		switch reason {
+		case TwoPCAllowed_SemiSync:
+			return "two-pc is enabled, but semi-sync is not"
+		case TwoPCAllowed_TabletControls:
+			return "the primary's query service is being disabled"
+		default:
+			return "two-pc is not allowed"
 		}
 	}
-	return true
+	return ""
+}
+
+// IsTwoPCAllowed checks if TwoPC is allowed.
+func (te *TxEngine) IsTwoPCAllowed() bool {
+	return te.twoPCDisallowedReason() == ""
 }
