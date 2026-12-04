@@ -395,7 +395,7 @@ func checkAndResetShardSession(info *shardActionInfo, err error, session *econte
 		}
 	}
 	if retry != none {
-		_ = session.ResetShard(info.alias)
+		_ = session.ResetShard(info.sessionTarget, info.alias)
 	}
 	return retry
 }
@@ -445,7 +445,7 @@ func getQueryService(ctx context.Context, rs *srvtopo.ResolvedShard, info *shard
 	if info.reservedID == 0 || info.transactionID != 0 {
 		return nil, nil, err
 	}
-	err = session.ResetShard(info.alias)
+	err = session.ResetShard(info.sessionTarget, info.alias)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1052,7 +1052,6 @@ func actionInfo(ctx context.Context, target *querypb.Target, session *econtext.S
 	return info, shardSession, nil
 }
 
-// lockInfo looks at the current session, and returns information about what needs to be done for this tablet
 // lockSessionServesTarget reports whether the lock session, made for
 // lockTarget, serves target. A lock session stores the tablet type of the
 // tablet it was made on, so a target that names a pool of tablet types is
@@ -1067,6 +1066,7 @@ func lockSessionServesTarget(lockTarget, target *querypb.Target) bool {
 		slices.Contains(target.GetTabletTypes(), lockTarget.GetTabletType())
 }
 
+// lockInfo looks at the current session, and returns information about what needs to be done for this tablet
 func lockInfo(target *querypb.Target, session *econtext.SafeSession, lockFuncType sqlparser.LockingFuncType, heartbeat bool) (*shardActionInfo, error) {
 	info := &shardActionInfo{actionNeeded: nothing}
 	if session.LockSession != nil {

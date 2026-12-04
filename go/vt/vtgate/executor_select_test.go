@@ -5508,3 +5508,194 @@ func TestTabletTypePoolTabletChangesDuringCall(t *testing.T) {
 		})
 	}
 }
+
+// A tablet can hold two shard sessions with different types, one made before
+// it changed type and one after. When the tablet rejects the older one's type,
+// vtgate replaces that one, and keeps the other: it doesn't reserve again on
+// every query.
+func TestTabletTypePoolResetFailedShardSession(t *testing.T) {
+	ks := "TestTabletTypePoolResetFailed"
+	ctx, executor, hc, _, replica, rdonly := setupTabletTypePool(t, ks)
+
+	// Only the rdonly tablet can serve the pool, or the replica type.
+	replicaHealth, err := hc.GetTabletHealthByAlias(replica.Tablet().Alias)
+	require.NoError(t, err)
+	replicaHealth.Serving = false
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{Autocommit: true, InReservedConn: true})
+	exec := func(sql string) {
+		t.Helper()
+		_, err := executor.Execute(ctx, nil, "TestExecute", session, sql, nil, false)
+		require.NoError(t, err, sql)
+	}
+	exec("use `" + ks + ":-20@replica,rdonly`")
+	exec("select id from t")
+	require.EqualValues(t, 1, rdonly.ReserveCount.Load())
+
+	// The rdonly tablet becomes a replica, and gets a shard session for the
+	// replica type too.
+	rdonlyHealth, err := hc.GetTabletHealthByAlias(rdonly.Tablet().Alias)
+	require.NoError(t, err)
+	rdonlyHealth.Target.TabletType = topodatapb.TabletType_REPLICA
+	rdonly.Tablet().Type = topodatapb.TabletType_REPLICA
+	exec("use `" + ks + ":-20@replica`")
+	exec("select id from t")
+	require.EqualValues(t, 2, rdonly.ReserveCount.Load())
+	require.Len(t, session.ShardSessions, 2)
+
+	// The pool matches the shard session made with the rdonly type first. The
+	// tablet rejects that type once, and vtgate replaces that shard session.
+	exec("use `" + ks + ":-20@replica,rdonly`")
+	for range 5 {
+		exec("select id from t")
+	}
+	assert.EqualValues(t, 3, rdonly.ReserveCount.Load())
+	require.Len(t, session.ShardSessions, 2)
+	for _, shardSession := range session.ShardSessions {
+		assert.Equal(t, topodatapb.TabletType_REPLICA, shardSession.Target.TabletType)
+	}
+
+	require.NoError(t, executor.CloseSession(ctx, session))
+	assert.EqualValues(t, 2, rdonly.ReleaseCount.Load())
+}
+
+// A target that names a pool can match two shard sessions for a shard, one
+// made for each type. In a transaction, it uses the one that holds the
+// transaction, so the transaction stays on one tablet.
+func TestTabletTypePoolTransactionUsesItsShardSession(t *testing.T) {
+	ks := "TestTabletTypePoolTxSession"
+	ctx, executor, hc, _, replica, rdonly := setupTabletTypePool(t, ks)
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{Autocommit: true, InReservedConn: true})
+	exec := func(sql string) {
+		t.Helper()
+		_, err := executor.Execute(ctx, nil, "TestExecute", session, sql, nil, false)
+		require.NoError(t, err, sql)
+	}
+	exec("use `" + ks + ":-20@replica`")
+	exec("select id from t")
+	exec("use `" + ks + ":-20@rdonly`")
+	exec("select id from t")
+	require.Len(t, session.ShardSessions, 2)
+
+	// The replica leaves the healthcheck. The transaction's first query finds
+	// the replica's shard session first, so it reserves again, on the rdonly
+	// tablet, after the rdonly type's shard session.
+	hc.RemoveTablet(replica.Tablet())
+	exec("use `" + ks + ":-20@replica,rdonly`")
+	exec("start transaction read only")
+	exec("select id from t")
+	exec("select id from t")
+
+	var inTransaction int
+	for _, shardSession := range session.ShardSessions {
+		if shardSession.TransactionId != 0 {
+			inTransaction++
+		}
+	}
+	assert.Equal(t, 1, inTransaction)
+	exec("commit")
+	assert.EqualValues(t, 1, rdonly.CommitCount.Load())
+}
+
+// A shard session made through a pool names the type of the tablet that
+// served it, for every action that makes one, streaming or not. Only the
+// rdonly tablet serves the pool, whose first type is the replica type.
+func TestTabletTypePoolShardSessionTypeOfEachAction(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		olap            bool
+		reserved, begin bool
+	}{
+		{name: "begin", begin: true},
+		{name: "reserve", reserved: true},
+		{name: "reserve and begin", reserved: true, begin: true},
+		{name: "streaming begin", olap: true, begin: true},
+		{name: "streaming reserve", olap: true, reserved: true},
+		{name: "streaming reserve and begin", olap: true, reserved: true, begin: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ks := "TestTabletTypePoolAction" + strings.ReplaceAll(tc.name, " ", "")
+			ctx, executor, hc, _, replica, rdonly := setupTabletTypePool(t, ks)
+
+			replicaHealth, err := hc.GetTabletHealthByAlias(replica.Tablet().Alias)
+			require.NoError(t, err)
+			replicaHealth.Serving = false
+
+			session := econtext.NewSafeSession(&vtgatepb.Session{Autocommit: true, InReservedConn: tc.reserved})
+			_, err = executor.Execute(ctx, nil, "TestExecute", session, "use `"+ks+":-20@replica,rdonly`", nil, false)
+			require.NoError(t, err)
+			if tc.begin {
+				_, err = executor.Execute(ctx, nil, "TestExecute", session, "start transaction read only", nil, false)
+				require.NoError(t, err)
+			}
+			if tc.olap {
+				session.Options = &querypb.ExecuteOptions{Workload: querypb.ExecuteOptions_OLAP}
+				err = executor.StreamExecute(ctx, nil, "TestExecuteStream", session, "select id from t", nil, false, func(*sqltypes.Result) error { return nil })
+			} else {
+				_, err = executor.Execute(ctx, nil, "TestExecute", session, "select id from t", nil, false)
+			}
+			require.NoError(t, err)
+
+			require.Len(t, session.ShardSessions, 1)
+			shardSession := session.ShardSessions[0]
+			assert.Equal(t, rdonly.Tablet().Alias.Uid, shardSession.TabletAlias.Uid)
+			assert.Equal(t, topodatapb.TabletType_RDONLY, shardSession.Target.TabletType)
+			assert.Empty(t, shardSession.Target.TabletTypes)
+			assert.Equal(t, tc.begin, shardSession.TransactionId != 0)
+			assert.Equal(t, tc.reserved, shardSession.ReservedId != 0)
+		})
+	}
+}
+
+// A transaction that begins on a lost reserved connection reserves and begins
+// again through the pool. The new shard session names the type of the tablet
+// that served it, which need not be the lost connection's tablet.
+func TestTabletTypePoolBeginOnLostReservedConnection(t *testing.T) {
+	for _, olap := range []bool{false, true} {
+		t.Run(fmt.Sprintf("olap=%t", olap), func(t *testing.T) {
+			ks := fmt.Sprintf("TestTabletTypePoolBeginLost%t", olap)
+			ctx, executor, hc, _, replica, rdonly := setupTabletTypePool(t, ks)
+
+			replicaHealth, err := hc.GetTabletHealthByAlias(replica.Tablet().Alias)
+			require.NoError(t, err)
+			replicaHealth.Serving = false
+
+			session := econtext.NewSafeSession(&vtgatepb.Session{Autocommit: true, InReservedConn: true})
+			_, err = executor.Execute(ctx, nil, "TestExecute", session, "use `"+ks+":-20@replica,rdonly`", nil, false)
+			require.NoError(t, err)
+			if olap {
+				session.Options = &querypb.ExecuteOptions{Workload: querypb.ExecuteOptions_OLAP}
+			}
+			query := func() error {
+				if olap {
+					return executor.StreamExecute(ctx, nil, "TestExecuteStream", session, "select id from t", nil, false, func(*sqltypes.Result) error { return nil })
+				}
+				_, err := executor.Execute(ctx, nil, "TestExecute", session, "select id from t", nil, false)
+				return err
+			}
+			require.NoError(t, query())
+			require.EqualValues(t, 1, rdonly.ReserveCount.Load())
+
+			// The rdonly tablet loses the connection, and only the replica
+			// serves the pool now.
+			_, err = executor.Execute(ctx, nil, "TestExecute", session, "start transaction read only", nil, false)
+			require.NoError(t, err)
+			rdonly.MustFailCodes[vtrpcpb.Code_UNAVAILABLE] = 1
+			rdonlyHealth, err := hc.GetTabletHealthByAlias(rdonly.Tablet().Alias)
+			require.NoError(t, err)
+			rdonlyHealth.Serving = false
+			replicaHealth.Serving = true
+			require.NoError(t, query())
+			assert.EqualValues(t, 1, rdonly.ReserveCount.Load())
+			assert.EqualValues(t, 1, replica.ReserveCount.Load())
+
+			require.Len(t, session.ShardSessions, 1)
+			shardSession := session.ShardSessions[0]
+			assert.NotZero(t, shardSession.TransactionId)
+			assert.Equal(t, replica.Tablet().Alias.Uid, shardSession.TabletAlias.Uid)
+			assert.Equal(t, topodatapb.TabletType_REPLICA, shardSession.Target.TabletType)
+			assert.Empty(t, shardSession.Target.TabletTypes)
+		})
+	}
+}

@@ -356,7 +356,7 @@ func TestRecordSettingsVersion(t *testing.T) {
 	assert.EqualValues(t, 3, ss.SettingsVersion)
 
 	session.SetCommitOrder(vtgatepb.CommitOrder_POST)
-	require.NoError(t, session.ResetShard(alias))
+	require.NoError(t, session.ResetShard(ss.Target, alias))
 	session.RecordSettingsVersion(alias, 5)
 	assert.EqualValues(t, 3, ss.SettingsVersion, "a removed shard session")
 }
