@@ -312,12 +312,22 @@ func createSortedPrTypeSlice(prPerType prsByType) []sortedPRType {
 	return data
 }
 
-func releaseSummary(summaryFile string) (string, error) {
+// releaseSummary reads the summary of the release. A summary.md usually
+// starts with the same "# Release of Vitess vX.Y.Z" heading that the release
+// notes start with, so that heading is dropped from the summary rather than
+// repeated.
+func releaseSummary(summaryFile, version string) (string, error) {
 	contentSummary, err := os.ReadFile(summaryFile)
 	if err != nil {
 		return "", err
 	}
-	return string(contentSummary), nil
+	summary := string(contentSummary)
+	heading := "# Release of Vitess " + version
+	first, rest, _ := strings.Cut(summary, "\n")
+	if strings.TrimRight(first, " \t\r") == heading {
+		summary = strings.TrimLeft(rest, "\r\n")
+	}
+	return summary, nil
 }
 
 func getStringForPullRequestInfos(prPerType prsByType) (string, error) {
@@ -388,7 +398,7 @@ func main() {
 
 	// summary of the release
 	if summaryFile != "" {
-		summary, err := releaseSummary(summaryFile)
+		summary, err := releaseSummary(summaryFile, versionName)
 		if err != nil {
 			log.Fatal(err)
 		}

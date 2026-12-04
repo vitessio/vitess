@@ -64,20 +64,48 @@ func Test_groupPRs(t *testing.T) {
 }
 
 func TestLoadSummaryReadme(t *testing.T) {
-	readmeFile, err := os.CreateTemp("", "*.md")
-	require.NoError(t, err)
+	tests := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{
+			name:    "no heading",
+			content: "- New Gen4 feature\n- Self hosted runners\n- Bunch of features\n",
+			want:    "- New Gen4 feature\n- Self hosted runners\n- Bunch of features\n",
+		},
+		{
+			// The release notes already start with this heading.
+			name:    "the release heading is dropped",
+			content: "# Release of Vitess v24.0.6\n\n## Summary\n\n### A change\n",
+			want:    "## Summary\n\n### A change\n",
+		},
+		{
+			name:    "the release heading with CRLF is dropped",
+			content: "# Release of Vitess v24.0.6\r\n\r\n## Summary\r\n",
+			want:    "## Summary\r\n",
+		},
+		{
+			name:    "the heading of another version stays",
+			content: "# Release of Vitess v24.0.5\n\n## Summary\n",
+			want:    "# Release of Vitess v24.0.5\n\n## Summary\n",
+		},
+		{
+			name:    "a later heading stays",
+			content: "## Summary\n\n# Release of Vitess v24.0.6\n",
+			want:    "## Summary\n\n# Release of Vitess v24.0.6\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			readmeFile := filepath.Join(t.TempDir(), "summary.md")
+			require.NoError(t, os.WriteFile(readmeFile, []byte(tt.content), 0o644))
 
-	readmeContent := `- New Gen4 feature
-- Self hosted runners
-- Bunch of features
-`
-
-	err = os.WriteFile(readmeFile.Name(), []byte(readmeContent), 0o644)
-	require.NoError(t, err)
-
-	str, err := releaseSummary(readmeFile.Name())
-	require.NoError(t, err)
-	require.Equal(t, str, readmeContent)
+			str, err := releaseSummary(readmeFile, "v24.0.6")
+			require.NoError(t, err)
+			require.Equal(t, tt.want, str)
+		})
+	}
 }
 
 func TestLoadPRsAndAuthorsFromFile(t *testing.T) {
