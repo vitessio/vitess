@@ -529,17 +529,27 @@ func (session *SafeSession) findSessionLocked(target *querypb.Target) *vtgatepb.
 		sessions = session.ShardSessions
 	}
 
-	// Find and return the matching shard session.
+	// Find and return the matching shard session. A target that names a pool
+	// of tablet types can match more than one shard session for a shard, such
+	// as one made for each type in the pool. Prefer the one that holds a
+	// transaction, so a transaction stays on one tablet.
+	var found *vtgatepb.Session_ShardSession
 	for _, shardSession := range sessions {
 		if shardSession.Target.Keyspace != target.Keyspace || shardSession.Target.Shard != target.Shard {
 			continue
 		}
-		if shardSession.Target.TabletType == target.TabletType ||
-			slices.Contains(target.TabletTypes, shardSession.Target.TabletType) {
+		if shardSession.Target.TabletType != target.TabletType &&
+			!slices.Contains(target.TabletTypes, shardSession.Target.TabletType) {
+			continue
+		}
+		if shardSession.TransactionId != 0 {
 			return shardSession
 		}
+		if found == nil {
+			found = shardSession
+		}
 	}
-	return nil
+	return found
 }
 
 type ShardActionInfo interface {
@@ -862,27 +872,32 @@ func (session *SafeSession) ResetLock() {
 	session.AdvisoryLock = nil
 }
 
-// ResetShard reset the shard session for the provided tablet alias.
-func (session *SafeSession) ResetShard(tabletAlias *topodatapb.TabletAlias) error {
+// ResetShard removes the shard session on the tablet with the provided alias
+// whose target is target. A tablet can hold more than one shard session, such
+// as one made through a pool of tablet types and one for a single tablet type,
+// or two made with different types after the tablet changed type, so target
+// picks which one. With a nil target, the last shard session on the tablet is
+// removed.
+func (session *SafeSession) ResetShard(target *querypb.Target, tabletAlias *topodatapb.TabletAlias) error {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 
 	// Always append, in order for rollback to succeed.
 	switch session.commitOrder {
 	case vtgatepb.CommitOrder_NORMAL:
-		newSessions, err := removeShard(tabletAlias, session.ShardSessions)
+		newSessions, err := removeShard(target, tabletAlias, session.ShardSessions)
 		if err != nil {
 			return err
 		}
 		session.ShardSessions = newSessions
 	case vtgatepb.CommitOrder_PRE:
-		newSessions, err := removeShard(tabletAlias, session.PreSessions)
+		newSessions, err := removeShard(target, tabletAlias, session.PreSessions)
 		if err != nil {
 			return err
 		}
 		session.PreSessions = newSessions
 	case vtgatepb.CommitOrder_POST:
-		newSessions, err := removeShard(tabletAlias, session.PostSessions)
+		newSessions, err := removeShard(target, tabletAlias, session.PostSessions)
 		if err != nil {
 			return err
 		}
@@ -973,10 +988,10 @@ func (session *SafeSession) SetSessionTrackGtids(enable bool) {
 	session.ReadAfterWrite.SessionTrackGtids = enable
 }
 
-func removeShard(tabletAlias *topodatapb.TabletAlias, sessions []*vtgatepb.Session_ShardSession) ([]*vtgatepb.Session_ShardSession, error) {
+func removeShard(target *querypb.Target, tabletAlias *topodatapb.TabletAlias, sessions []*vtgatepb.Session_ShardSession) ([]*vtgatepb.Session_ShardSession, error) {
 	idx := -1
 	for i, session := range sessions {
-		if proto.Equal(session.TabletAlias, tabletAlias) {
+		if proto.Equal(session.TabletAlias, tabletAlias) && (target == nil || proto.Equal(session.Target, target)) {
 			if session.TransactionId != 0 {
 				return nil, vterrors.VT13001("removing shard session when in transaction")
 			}
