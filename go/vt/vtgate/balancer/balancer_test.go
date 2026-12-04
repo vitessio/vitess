@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/vt/discovery"
 	querypb "vitess.io/vitess/go/vt/proto/query"
@@ -390,14 +391,22 @@ func TestTabletTypePoolAllocation(t *testing.T) {
 	b.Pick(poolTarget, pool)
 
 	replicaKey := discovery.KeyFromTarget(replicaTarget)
-	poolKey := discovery.KeyspaceShardTabletType("k.s.replica,rdonly")
+	poolKey := discovery.KeyspaceShardTabletType("k.s.rdonly,replica")
 	assert.Equal(t, poolKey, allocationKey(poolTarget))
 	assert.Equal(t, replicaKey, allocationKey(replicaTarget))
+	// The same pool named in the other order shares the allocation.
+	reversedPoolTarget := &querypb.Target{
+		Keyspace:    "k",
+		Shard:       "s",
+		TabletType:  topodatapb.TabletType_RDONLY,
+		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_RDONLY, topodatapb.TabletType_REPLICA},
+	}
+	assert.Equal(t, poolKey, allocationKey(reversedPoolTarget))
 
 	replicaAllocation := b.allocations[replicaKey]
 	poolAllocation := b.allocations[poolKey]
-	assert.NotNil(t, replicaAllocation)
-	assert.NotNil(t, poolAllocation)
+	require.NotNil(t, replicaAllocation)
+	require.NotNil(t, poolAllocation)
 	assert.Equal(t, 3, len(poolAllocation.Allocation)+len(poolAllocation.Unallocated))
 
 	for range 10 {

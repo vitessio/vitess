@@ -635,3 +635,70 @@ func TestTabletGatewayTabletTypePool(t *testing.T) {
 		assert.Equal(t, topodatapb.TabletType_RDONLY, reservedTxState.TabletType)
 	})
 }
+
+// changingTypeHealthCheck lists a tablet under a second tablet type, as the
+// healthcheck does when the tablet changes type between two reads.
+type changingTypeHealthCheck struct {
+	*discovery.FakeHealthCheck
+	also map[topodatapb.TabletType]*discovery.TabletHealth
+}
+
+func (hc *changingTypeHealthCheck) GetHealthyTabletStats(target *querypb.Target) []*discovery.TabletHealth {
+	tablets := hc.FakeHealthCheck.GetHealthyTabletStats(target)
+	if th, ok := hc.also[target.TabletType]; ok {
+		tablets = append(tablets, th)
+	}
+	return tablets
+}
+
+// A tablet that changes type while the gateway reads a pool's tablets is
+// listed under both types. The gateway keeps it once.
+func TestTabletGatewayTabletTypePoolTabletChangesType(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+	fhc := discovery.NewFakeHealthCheck(nil)
+	hc := &changingTypeHealthCheck{FakeHealthCheck: fhc}
+	tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
+	defer tg.Close(ctx)
+
+	addTargetRecordingTablet(fhc, 1001, topodatapb.TabletType_REPLICA, true)
+	addTargetRecordingTablet(fhc, 1002, topodatapb.TabletType_RDONLY, true)
+	replicaHealth := fhc.GetHealthyTabletStats(&querypb.Target{Keyspace: "ks", Shard: "0", TabletType: topodatapb.TabletType_REPLICA})
+	require.Len(t, replicaHealth, 1)
+	changed := *replicaHealth[0]
+	changed.Target = &querypb.Target{Keyspace: "ks", Shard: "0", TabletType: topodatapb.TabletType_RDONLY}
+	hc.also = map[topodatapb.TabletType]*discovery.TabletHealth{topodatapb.TabletType_RDONLY: &changed}
+
+	poolTarget := &querypb.Target{
+		Keyspace:    "ks",
+		Shard:       "0",
+		TabletType:  topodatapb.TabletType_REPLICA,
+		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY},
+	}
+	tablets := tg.healthyTablets(poolTarget, poolTarget.TabletTypes)
+	require.Len(t, tablets, 2)
+	assert.NotEqual(t, tablets[0].Tablet.Alias.Uid, tablets[1].Tablet.Alias.Uid)
+}
+
+// An error from a pool names the tablet type of the tablet that failed, or
+// the pool if no tablet was tried.
+func TestTabletGatewayTabletTypePoolErrorTarget(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+	hc := discovery.NewFakeHealthCheck(nil)
+	tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
+	defer tg.Close(ctx)
+
+	poolTarget := &querypb.Target{
+		Keyspace:    "ks",
+		Shard:       "0",
+		TabletType:  topodatapb.TabletType_REPLICA,
+		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY},
+	}
+	_, err := tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
+	require.ErrorContains(t, err, "target: ks.0.replica,rdonly")
+
+	addTargetRecordingTablet(hc, 1001, topodatapb.TabletType_REPLICA, false)
+	rdonly := addTargetRecordingTablet(hc, 1002, topodatapb.TabletType_RDONLY, true)
+	rdonly.MustFailCodes[vtrpcpb.Code_INVALID_ARGUMENT] = 1
+	_, err = tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
+	require.ErrorContains(t, err, "target: ks.0.rdonly")
+}

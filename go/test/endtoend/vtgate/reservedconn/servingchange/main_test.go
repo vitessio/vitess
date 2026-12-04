@@ -237,6 +237,10 @@ func TestTabletTypePool(t *testing.T) {
 		return qr.Rows[0][0].ToString()
 	}
 
+	// VTGate's startup only waits for the primary.
+	waitForServing("replica", 1)
+	waitForServing("rdonly", 1)
+
 	conn := connect()
 	defer conn.Close()
 	servedBy := func() *cluster.Vttablet {
@@ -288,9 +292,15 @@ func TestTabletTypePool(t *testing.T) {
 	if held.Type == "replica" {
 		otherType = "rdonly"
 	}
+	reservedConnID := connectionID(t, conn)
+	require.Equal(t, reservedConnID, connectionID(t, conn))
 	changeType(held, otherType)
 	waitForServing(otherType, 2)
 	assert.Empty(t, sqlMode(conn))
+	// The tablet keeps the reserved connection, settings and all, across the
+	// type change. A new MySQL connection shows the tablet rejected the old
+	// type, and VTGate didn't use that connection again.
+	assert.NotEqual(t, reservedConnID, connectionID(t, conn))
 
 	// One tablet leaves the pool. The session's queries reach the other
 	// tablet, still with its settings.
@@ -314,4 +324,14 @@ func releaseCount(t *testing.T, tablet *cluster.Vttablet) float64 {
 	release, _ := histograms["RELEASE"].(map[string]any)
 	count, _ := release["Count"].(float64)
 	return count
+}
+
+// connectionID returns the ID of the MySQL connection that serves conn's
+// queries on the shard.
+func connectionID(t *testing.T, conn *mysql.Conn) int64 {
+	t.Helper()
+	qr := utils.Exec(t, conn, "select connection_id()")
+	id, err := qr.Rows[0][0].ToInt64()
+	require.NoError(t, err)
+	return id
 }
