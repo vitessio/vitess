@@ -30,11 +30,12 @@ import (
 
 type (
 	queryBuilder struct {
-		ctx         *plancontext.PlanningContext
-		stmt        sqlparser.Statement
-		tableNames  []string
-		dmlOperator Operator
-		inJoin      bool
+		ctx                *plancontext.PlanningContext
+		stmt               sqlparser.Statement
+		tableNames         []string
+		dmlOperator        Operator
+		inJoin             bool
+		syntheticDualCount int
 	}
 )
 
@@ -619,12 +620,39 @@ func buildProjection(op *Projection, qb *queryBuilder) {
 	}
 }
 
+func (qb *queryBuilder) addSyntheticDualTable() {
+	if qb.stmt != nil {
+		return
+	}
+	alias := "_vt_cte"
+	if qb.syntheticDualCount > 0 {
+		alias = fmt.Sprintf("_vt_cte_%d", qb.syntheticDualCount)
+	}
+	qb.syntheticDualCount++
+	qb.stmt = &sqlparser.Select{
+		From: []sqlparser.TableExpr{
+			&sqlparser.AliasedTableExpr{
+				Expr: &sqlparser.DerivedTable{
+					Select: &sqlparser.Select{
+						SelectExprs: &sqlparser.SelectExprs{
+							Exprs: []sqlparser.SelectExpr{
+								&sqlparser.AliasedExpr{Expr: sqlparser.NewIntLiteral("1")},
+							},
+						},
+					},
+				},
+				As: sqlparser.NewIdentifierCS(alias),
+			},
+		},
+	}
+}
+
 func buildApplyJoin(op *ApplyJoin, qb *queryBuilder) {
 	preds := slice.Map(op.JoinPredicates.columns, func(jc applyJoinColumn) sqlparser.Expr {
 		if jc.JoinPredicateID != nil {
 			qb.ctx.PredTracker.Skip(*jc.JoinPredicateID)
 		}
-		return jc.Original
+		return unwrapJoinPredicate(jc.Original)
 	})
 	pred := sqlparser.AndExpressions(preds...)
 
@@ -632,9 +660,24 @@ func buildApplyJoin(op *ApplyJoin, qb *queryBuilder) {
 	qb.inJoin = true
 	buildQuery(op.LHS, qb)
 
-	qbR := &queryBuilder{ctx: qb.ctx, inJoin: true}
+	qbR := &queryBuilder{ctx: qb.ctx, inJoin: true, syntheticDualCount: qb.syntheticDualCount}
 	buildQuery(op.RHS, qbR)
+	qb.syntheticDualCount = qbR.syntheticDualCount
 	qb.inJoin = prevInJoin
+
+	if !op.JoinType.IsInner() {
+		// An unmerged recursive CTE table is omitted when inJoin is true. For
+		// outer joins inside a merged Route, materialize a 1-row derived dual
+		// placeholder so both the ON predicate and null-extension survive.
+		if qb.stmt == nil {
+			qb.addSyntheticDualTable()
+		}
+		if qbR.stmt == nil {
+			qbR.addSyntheticDualTable()
+		}
+		qb.joinWith(qbR, pred, op.JoinType)
+		return
+	}
 
 	switch {
 	// if we have a recursive cte, we might be missing a statement from one of the sides
