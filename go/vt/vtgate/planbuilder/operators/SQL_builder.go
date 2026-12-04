@@ -620,31 +620,79 @@ func buildProjection(op *Projection, qb *queryBuilder) {
 	}
 }
 
-func (qb *queryBuilder) addSyntheticDualTable() {
-	if qb.stmt != nil {
+// addSyntheticDualTable materializes a 1-row dual placeholder for an outer-join
+// side that was omitted from the generated SQL (an unmerged CTE). It is a
+// no-op when the side already has a FROM clause; an existing FROM-less select
+// is reused so that predicates pushed onto the omitted side are preserved.
+func (qb *queryBuilder) addSyntheticDualTable(others ...sqlparser.Statement) {
+	var sel *sqlparser.Select
+	switch stmt := qb.stmt.(type) {
+	case nil:
+		sel = &sqlparser.Select{}
+		qb.stmt = sel
+	case *sqlparser.Select:
+		if len(stmt.From) > 0 {
+			return
+		}
+		sel = stmt
+	default:
 		return
 	}
+	sel.From = append(sel.From, qb.syntheticDualTableExpr(others...))
+}
+
+func (qb *queryBuilder) syntheticDualTableExpr(others ...sqlparser.Statement) sqlparser.TableExpr {
+	alias := qb.syntheticDualAlias(others...)
+	return &sqlparser.AliasedTableExpr{
+		Expr: &sqlparser.DerivedTable{
+			Select: &sqlparser.Select{
+				SelectExprs: &sqlparser.SelectExprs{
+					Exprs: []sqlparser.SelectExpr{
+						&sqlparser.AliasedExpr{Expr: sqlparser.NewIntLiteral("1")},
+					},
+				},
+			},
+		},
+		As: sqlparser.NewIdentifierCS(alias),
+	}
+}
+
+// syntheticDualAlias picks an alias that does not collide with any table name
+// or alias already present in this side or the sibling side of the join.
+func (qb *queryBuilder) syntheticDualAlias(others ...sqlparser.Statement) string {
+	used := make(map[string]struct{})
+	for _, stmt := range append([]sqlparser.Statement{qb.stmt}, others...) {
+		if stmt == nil {
+			continue
+		}
+		_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+			tbl, ok := node.(*sqlparser.AliasedTableExpr)
+			if !ok {
+				return true, nil
+			}
+			if name, isTable := tbl.Expr.(sqlparser.TableName); isTable {
+				used[name.Name.String()] = struct{}{}
+			}
+			if !tbl.As.IsEmpty() {
+				used[tbl.As.String()] = struct{}{}
+			}
+			return true, nil
+		}, stmt)
+	}
+
 	alias := "_vt_cte"
 	if qb.syntheticDualCount > 0 {
 		alias = fmt.Sprintf("_vt_cte_%d", qb.syntheticDualCount)
 	}
-	qb.syntheticDualCount++
-	qb.stmt = &sqlparser.Select{
-		From: []sqlparser.TableExpr{
-			&sqlparser.AliasedTableExpr{
-				Expr: &sqlparser.DerivedTable{
-					Select: &sqlparser.Select{
-						SelectExprs: &sqlparser.SelectExprs{
-							Exprs: []sqlparser.SelectExpr{
-								&sqlparser.AliasedExpr{Expr: sqlparser.NewIntLiteral("1")},
-							},
-						},
-					},
-				},
-				As: sqlparser.NewIdentifierCS(alias),
-			},
-		},
+	for {
+		if _, found := used[alias]; !found {
+			break
+		}
+		qb.syntheticDualCount++
+		alias = fmt.Sprintf("_vt_cte_%d", qb.syntheticDualCount)
 	}
+	qb.syntheticDualCount++
+	return alias
 }
 
 func buildApplyJoin(op *ApplyJoin, qb *queryBuilder) {
@@ -669,12 +717,8 @@ func buildApplyJoin(op *ApplyJoin, qb *queryBuilder) {
 		// An unmerged recursive CTE table is omitted when inJoin is true. For
 		// outer joins inside a merged Route, materialize a 1-row derived dual
 		// placeholder so both the ON predicate and null-extension survive.
-		if qb.stmt == nil {
-			qb.addSyntheticDualTable()
-		}
-		if qbR.stmt == nil {
-			qbR.addSyntheticDualTable()
-		}
+		qb.addSyntheticDualTable(qbR.stmt)
+		qbR.addSyntheticDualTable(qb.stmt)
 		qb.joinWith(qbR, pred, op.JoinType)
 		return
 	}

@@ -126,28 +126,49 @@ func TestRecursiveCTELeftJoinUnmerged(t *testing.T) {
 	require.NoError(t, err)
 
 	tests := []struct {
-		name              string
-		query             string
-		expectedTermQuery string
-		expectedOpcode    engine.Opcode
+		name                     string
+		query                    string
+		expectedTermQuery        string
+		expectedOpcode           engine.Opcode
+		expectedNoRoutesHandling bool
 	}{
 		{
 			name:              "unmerged cte on left of left join preserves ON predicate and null extension",
 			query:             "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT e.id FROM w LEFT JOIN user e ON e.id = w.id) SELECT * FROM w",
 			expectedTermQuery: "select e.id from (select 1 from dual) as _vt_cte left join `user` as e on e.id = :w_id",
 			expectedOpcode:    engine.EqualUnique,
+			// A NULL :w_id resolves to no destination; the preserved dual row
+			// must still be produced by running the query on an arbitrary shard.
+			expectedNoRoutesHandling: true,
 		},
 		{
 			name:              "unmerged cte on right of left join preserves ON predicate and join",
 			query:             "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT e.id FROM user e LEFT JOIN w ON e.id = w.id) SELECT * FROM w",
 			expectedTermQuery: "select e.id from `user` as e left join (select 1 from dual) as _vt_cte on e.id = :w_id",
 			expectedOpcode:    engine.Scatter,
+			// The preserved side is the real table; no destination means no rows.
+			expectedNoRoutesHandling: false,
 		},
 		{
-			name:              "composite inner join then left join unwraps ON predicates",
-			query:             "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT e.id FROM w JOIN user u ON u.id = w.id LEFT JOIN user e ON e.id = u.id AND e.id = w.id) SELECT * FROM w",
-			expectedTermQuery: "select e.id from `user` as u left join `user` as e on e.id = u.id and e.id = :w_id where u.id = :w_id",
-			expectedOpcode:    engine.EqualUnique,
+			name:                     "composite inner join then left join unwraps ON predicates",
+			query:                    "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT e.id FROM w JOIN user u ON u.id = w.id LEFT JOIN user e ON e.id = u.id AND e.id = w.id) SELECT * FROM w",
+			expectedTermQuery:        "select e.id from `user` as u left join `user` as e on e.id = u.id and e.id = :w_id where u.id = :w_id",
+			expectedOpcode:           engine.EqualUnique,
+			expectedNoRoutesHandling: false,
+		},
+		{
+			name:                     "synthetic dual alias avoids user alias collision",
+			query:                    "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT _vt_cte.id FROM w LEFT JOIN user AS _vt_cte ON _vt_cte.id = w.id) SELECT * FROM w",
+			expectedTermQuery:        "select _vt_cte.id from (select 1 from dual) as _vt_cte_1 left join `user` as _vt_cte on _vt_cte.id = :w_id",
+			expectedOpcode:           engine.EqualUnique,
+			expectedNoRoutesHandling: true,
+		},
+		{
+			name:                     "filter on unmerged cte keeps dual placeholder and predicate",
+			query:                    "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT e.id FROM w LEFT JOIN user e ON e.id = w.id WHERE :keep = 1) SELECT * FROM w",
+			expectedTermQuery:        "select e.id from (select 1 from dual) as _vt_cte left join `user` as e on e.id = :w_id where :keep = 1",
+			expectedOpcode:           engine.EqualUnique,
+			expectedNoRoutesHandling: true,
 		},
 	}
 
@@ -176,6 +197,7 @@ func TestRecursiveCTELeftJoinUnmerged(t *testing.T) {
 			require.Len(t, routes, 1)
 			require.Equal(t, tc.expectedOpcode, routes[0].RoutingParameters.Opcode)
 			require.Equal(t, tc.expectedTermQuery, routes[0].Query)
+			require.Equal(t, tc.expectedNoRoutesHandling, routes[0].NoRoutesSpecialHandling)
 			require.NotContains(t, routes[0].Query, "JP(")
 			require.NotContains(t, routes[0].FieldQuery, "JP(")
 		})
