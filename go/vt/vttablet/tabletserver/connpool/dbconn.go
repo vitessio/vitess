@@ -497,6 +497,13 @@ func (dbc *Conn) kill(ctx context.Context, reason string, elapsed time.Duration)
 		return context.Cause(ctx)
 	case err := <-ch:
 		if err != nil {
+			var sqlErr *sqlerror.SQLError
+			if errors.As(err, &sqlErr) && sqlErr.Number() == sqlerror.ERNoSuchThread {
+				// Closing our side of the connection above let MySQL reap
+				// the session before the KILL reached it. The connection is
+				// gone, which is all this needed; nothing to report.
+				return nil
+			}
 			log.Errorf("Could not kill connection ID %v %s: %v", dbc.conn.ID(), dbc.CurrentForLogging(), err)
 			return err
 		}
