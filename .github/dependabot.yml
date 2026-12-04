@@ -140,6 +140,12 @@ updates:
       - dependency-name: "typescript"
         versions:
           - ">= 7"
+      # query-string 10 uses the regex `v` flag, which throws at load time in browsers without it
+      # (Chrome before 112, Firefox before 116, Safari before 17) and leaves VTAdmin a blank page.
+      # The production browserslist in package.json still includes some, such as Chrome 109.
+      - dependency-name: "query-string"
+        versions:
+          - ">= 10"
     groups:
       vtadmin-npm:
         patterns:
