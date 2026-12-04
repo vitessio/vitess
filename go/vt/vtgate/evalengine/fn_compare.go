@@ -18,6 +18,7 @@ package evalengine
 
 import (
 	"bytes"
+
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/collations/charset"
 	"vitess.io/vitess/go/mysql/collations/colldata"
@@ -121,11 +122,10 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 					switch d := arg.(type) {
 					case *evalDecimal:
 						if d.length < ct.Scale {
-							arg = env.vm.arena.newEvalDecimalWithPrec(d.dec.Round(ct.Scale), ct.Scale)
+							arg = env.vm.arena.newEvalDecimalWithPrec(d.dec, ct.Scale)
 						}
 					case *evalInt64, *evalUint64:
-						dec := evalToDecimal(d, 0, ct.Scale)
-						arg = env.vm.arena.newEvalDecimalWithPrec(dec.dec.Round(ct.Scale), ct.Scale)
+						arg = evalToDecimal(d, 0, ct.Scale)
 					}
 				}
 				env.vm.stack[env.vm.sp-args] = arg

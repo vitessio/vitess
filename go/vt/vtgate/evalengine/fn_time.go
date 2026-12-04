@@ -1627,6 +1627,7 @@ func (call *builtinTime) compile(c *compiler) (ctype, error) {
 	var prec int32
 	switch arg.Type {
 	case sqltypes.Time:
+		prec = temporalTypePrecision(arg)
 	case sqltypes.Datetime, sqltypes.Date, sqltypes.Timestamp:
 		prec = arg.Size
 		c.asm.Convert_xT(1, -1)
@@ -1666,6 +1667,9 @@ func dateTimeUnixTimestamp(env *ExpressionEnv, date eval) evalNumeric {
 				return newEvalInt64(0)
 			case *evalDecimal:
 				prec = min(d.length, maxTimePrec)
+				if prec == 0 {
+					return newEvalInt64(0)
+				}
 			case *evalBytes:
 				if d.isHexOrBitLiteral() {
 					return newEvalInt64(0)

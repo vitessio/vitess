@@ -1420,33 +1420,38 @@ func TestCompiledCoalesceDecimalScale(t *testing.T) {
 	assert.Equal(t, "DECIMAL(12.00)", result.String())
 }
 
-// TestCompiledCoalesceRescalesDecimalDivision checks that COALESCE widens both
-// the decimal value and its scale before downstream division.
-func TestCompiledCoalesceRescalesDecimalDivision(t *testing.T) {
+// TestCompiledCoalesceDecimalDivision checks that COALESCE widens the result
+// scale without changing the selected value's exponent for division.
+func TestCompiledCoalesceDecimalDivision(t *testing.T) {
 	venv := vtenv.NewTestEnv()
 	fields := evalengine.FieldResolver{
 		{Name: "d0", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: 11},
 		{Name: "d6", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: 12, Decimals: 6},
+		{Name: "i", Type: sqltypes.Int64, Charset: uint32(collations.CollationBinaryID), ColumnLength: 20},
 	}
-	expr, err := venv.Parser().ParseExpr("coalesce(d0, d6) / 7")
-	require.NoError(t, err)
-	translated, err := evalengine.Translate(expr, &evalengine.Config{
-		ResolveColumn: fields.Column,
-		Collation:     collations.CollationUtf8mb4ID,
-		Environment:   venv,
-	})
-	require.NoError(t, err)
-	untyped, ok := translated.(*evalengine.UntypedExpr)
-	require.True(t, ok)
+	for _, query := range []string{"coalesce(d0, d6) / 7", "coalesce(i, d6) / 7"} {
+		t.Run(query, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(query)
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				ResolveColumn: fields.Column,
+				Collation:     collations.CollationUtf8mb4ID,
+				Environment:   venv,
+			})
+			require.NoError(t, err)
+			untyped, ok := translated.(*evalengine.UntypedExpr)
+			require.True(t, ok)
 
-	env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, nil))
-	env.Fields = fields
-	env.Row = []sqltypes.Value{sqltypes.NewDecimal("1"), sqltypes.NewDecimal("0.123456")}
-	compiled, err := untyped.Compile(env)
-	require.NoError(t, err)
-	result, err := env.EvaluateVM(compiled)
-	require.NoError(t, err)
-	require.Equal(t, "DECIMAL(0.1428571429)", result.String())
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, nil))
+			env.Fields = fields
+			env.Row = []sqltypes.Value{sqltypes.NewDecimal("1"), sqltypes.NewDecimal("0.123456"), sqltypes.NewInt64(1)}
+			compiled, err := untyped.Compile(env)
+			require.NoError(t, err)
+			result, err := env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			require.Equal(t, "DECIMAL(0.1428571420)", result.String())
+		})
+	}
 }
 
 // TestCompiledTimeUsesRuntimeDecimalScale checks that TIME preserves the
@@ -1481,9 +1486,9 @@ func TestCompiledTimeUsesRuntimeDecimalScale(t *testing.T) {
 	require.Equal(t, interpreted.String(), result.String())
 }
 
-// TestCompiledTemporalDecimalScaleInCase checks that temporal functions use field
-// decimal scale, capped at six, rather than display width in CASE expressions.
-func TestCompiledTemporalDecimalScaleInCase(t *testing.T) {
+// TestCompiledTemporalDecimalScale checks the value and metadata of temporal
+// functions on DECIMAL inputs, both directly and inside CASE.
+func TestCompiledTemporalDecimalScale(t *testing.T) {
 	venv := vtenv.NewTestEnv()
 	for _, tc := range []struct {
 		query, value, want string
@@ -1491,20 +1496,24 @@ func TestCompiledTemporalDecimalScaleInCase(t *testing.T) {
 		typ                sqltypes.Type
 		precision          int32
 	}{
-		{"time(coalesce(d, i))", "10.1234559000", `TIME("00:00:10.123456")`, 32, 10, sqltypes.Time, 6},
-		{"from_unixtime(abs(d))", "1", `DATETIME("1970-01-01 00:00:01")`, 11, 0, sqltypes.Datetime, 0},
-		{"from_unixtime(abs(d))", "1.25", `DATETIME("1970-01-01 00:00:01.25")`, 12, 2, sqltypes.Datetime, 2},
-		{"from_unixtime(abs(d))", "1.1234559000", `DATETIME("1970-01-01 00:00:01.123456")`, 32, 10, sqltypes.Datetime, 6},
-		{"unix_timestamp(coalesce(d, d))", "20200102030405", "INT64(1577934245)", 15, 0, sqltypes.Int64, 0},
-		{"unix_timestamp(coalesce(d, d))", "20200102030405.25", "DECIMAL(1577934245.25)", 18, 2, sqltypes.Decimal, 2},
-		{"unix_timestamp(coalesce(d, d))", "20200102030405.1234559000", "DECIMAL(1577934245.123456)", 32, 10, sqltypes.Decimal, 6},
+		{"time(d)", "10.1234559000", `TIME("00:00:10.123456")`, 32, 10, sqltypes.Time, 6},
+		{"unix_timestamp(d)", "1.1234559000", "DECIMAL(0.000000)", 32, 10, sqltypes.Decimal, 6},
+		{"unix_timestamp(d) + 1", "0", "INT64(1)", 11, 0, sqltypes.Int64, 0},
+		{"unix_timestamp(d) + 1", "1", "INT64(1)", 11, 0, sqltypes.Int64, 0},
+		{"case when 1 then time(coalesce(d, i)) end", "10.1234559000", `TIME("00:00:10.123456")`, 32, 10, sqltypes.Time, 6},
+		{"case when 1 then from_unixtime(abs(d)) end", "1", `DATETIME("1970-01-01 00:00:01")`, 11, 0, sqltypes.Datetime, 0},
+		{"case when 1 then from_unixtime(abs(d)) end", "1.25", `DATETIME("1970-01-01 00:00:01.25")`, 12, 2, sqltypes.Datetime, 2},
+		{"case when 1 then from_unixtime(abs(d)) end", "1.1234559000", `DATETIME("1970-01-01 00:00:01.123456")`, 32, 10, sqltypes.Datetime, 6},
+		{"case when 1 then unix_timestamp(coalesce(d, d)) end", "20200102030405", "INT64(1577934245)", 15, 0, sqltypes.Int64, 0},
+		{"case when 1 then unix_timestamp(coalesce(d, d)) end", "20200102030405.25", "DECIMAL(1577934245.25)", 18, 2, sqltypes.Decimal, 2},
+		{"case when 1 then unix_timestamp(coalesce(d, d)) end", "20200102030405.1234559000", "DECIMAL(1577934245.123456)", 32, 10, sqltypes.Decimal, 6},
 	} {
 		t.Run(tc.query+"/"+tc.value, func(t *testing.T) {
 			fields := evalengine.FieldResolver{
 				{Name: "d", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: tc.width, Decimals: tc.scale},
 				{Name: "i", Type: sqltypes.Int64, Charset: uint32(collations.CollationBinaryID), ColumnLength: 20},
 			}
-			expr, err := venv.Parser().ParseExpr("case when 1 then " + tc.query + " end")
+			expr, err := venv.Parser().ParseExpr(tc.query)
 			require.NoError(t, err)
 			translated, err := evalengine.Translate(expr, &evalengine.Config{
 				ResolveColumn: fields.Column,
@@ -1636,6 +1645,7 @@ func TestCompiledCoalesceDatetimePrecision(t *testing.T) {
 		{query: "coalesce(ts6, dt0)", want: `DATETIME("2020-01-02 03:04:05.123456")`, compiledOnly: true},
 		{query: "coalesce(t3, t6)", want: `TIME("10:11:12.123000")`, compiledOnly: true},
 		{query: "time(coalesce(t3, dt6))", want: `TIME("10:11:12.123000")`, compiledOnly: true},
+		{query: "time(coalesce(time(t6), dt0))", want: `TIME("10:11:12.123456")`, compiledOnly: true},
 		{query: "coalesce(least(ts6, ts6), dt0)", want: `DATETIME("2020-01-02 03:04:05.123456")`, compiledOnly: true},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
