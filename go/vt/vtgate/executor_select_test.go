@@ -4360,6 +4360,100 @@ func TestMultiColPartial(t *testing.T) {
 	}
 }
 
+// TestMultiColMixedPredicates checks routing when the columns of a multi-column vindex are
+// constrained by different kinds of predicates: =, IN, and a tuple IN.
+func TestMultiColMixedPredicates(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+
+	// Special setup: Don't use createLegacyExecutorEnv.
+	cell := "multicol"
+	ks := "TestMultiCol"
+	hc := discovery.NewFakeHealthCheck(nil)
+	s := createSandbox(ks)
+	s.ShardSpec = "-20-20a0c0-"
+	s.VSchema = multiColVschema
+	serv := newSandboxForCells(ctx, []string{cell})
+	resolver := newTestResolver(ctx, hc, serv, cell)
+	shards := []string{"-20", "20-20a0c0", "20a0c0-"}
+	var conns []*sandboxconn.SandboxConn
+	for _, shard := range shards {
+		sbc := hc.AddTestTablet(cell, shard, 1, ks, shard, topodatapb.TabletType_PRIMARY, true, 1, nil)
+		conns = append(conns, sbc)
+	}
+	executor := createExecutor(ctx, serv, cell, resolver)
+	defer executor.Close()
+
+	// cola = 252 maps to -20, cola = 606 maps to 20-20a0c0 with colb = x'1f'
+	// and to 20a0c0- with colb = x'a1'.
+	tcases := []struct {
+		where  string
+		shards []string
+	}{{
+		// = and IN on a prefix of the columns
+		where:  "cola = 606 and colb in (x'1f', x'a1')",
+		shards: []string{"20-20a0c0", "20a0c0-"},
+	}, {
+		// IN and = on a prefix of the columns
+		where:  "cola in (252, 606) and colb = x'a1'",
+		shards: []string{"-20", "20a0c0-"},
+	}, {
+		// = and a tuple IN
+		where:  "cola = 606 and (colb, colc) in ((x'1f', 'x'), (x'a1', 'y'))",
+		shards: []string{"20-20a0c0", "20a0c0-"},
+	}, {
+		// = on a column between the columns of a tuple IN
+		where:  "colb = x'a1' and (cola, colc) in ((252, 'x'), (606, 'y'))",
+		shards: []string{"-20", "20-20a0c0", "20a0c0-"},
+	}, {
+		// a tuple IN and = on a column of the same tuple
+		where:  "(cola, colb) in ((606, x'1f'), (252, x'a1')) and cola = 606",
+		shards: []string{"-20", "20-20a0c0"},
+	}, {
+		// a tuple IN and an IN list with as many values as the tuple IN
+		where:  "(cola, colb) in ((606, x'1f'), (252, x'a1')) and colc in ('x', 'y')",
+		shards: []string{"-20", "20-20a0c0"},
+	}, {
+		// a tuple IN and an IN list with more values than the tuple IN
+		where:  "(cola, colb) in ((606, x'1f'), (252, x'a1')) and colc in ('x', 'y', 'z')",
+		shards: []string{"-20", "20-20a0c0"},
+	}, {
+		// two tuple INs
+		where:  "(cola, x) in ((606, 1), (252, 2)) and (colb, y) in ((x'1f', 1), (x'a1', 2))",
+		shards: []string{"-20", "20-20a0c0", "20a0c0-"},
+	}}
+
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{})
+
+	for _, stmt := range []string{"select * from multicoltbl where ", "update multicoltbl set z = 1 where ", "delete from multicoltbl where "} {
+		for _, tcase := range tcases {
+			sql := stmt + tcase.where
+			t.Run(sql, func(t *testing.T) {
+				for _, sbc := range conns {
+					sbc.Queries = nil
+				}
+				_, err := executor.Execute(ctx, nil, "TestMultiColMixedPredicates", session, sql, nil, false)
+				require.NoError(t, err)
+				var shards []string
+				for _, sbc := range conns {
+					if len(sbc.Queries) == 0 {
+						continue
+					}
+					shards = append(shards, sbc.Tablet().Shard)
+					for _, query := range sbc.Queries {
+						for idx := range 3 {
+							name := engine.ListVarName + strconv.Itoa(idx)
+							if strings.Contains(query.Sql, "::"+name) {
+								assert.Contains(t, query.BindVariables, name, "shard %s, query %s", sbc.Tablet().Shard, query.Sql)
+							}
+						}
+					}
+				}
+				require.Equal(t, tcase.shards, shards)
+			})
+		}
+	}
+}
+
 func TestSelectAggregationNoData(t *testing.T) {
 	ctx := utils.LeakCheckContext(t)
 
