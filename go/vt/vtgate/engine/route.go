@@ -399,6 +399,9 @@ func (route *Route) description() PrimitiveDescription {
 		}
 		other["Values"] = formattedValues
 	}
+	if route.TupleArgs != nil {
+		other["TupleArgs"] = tupleArgsString(route.TupleArgs)
+	}
 	if len(route.SysTableTableSchema) != 0 {
 		sysTabSchema := "["
 		var sysTabSchemaSb378 strings.Builder

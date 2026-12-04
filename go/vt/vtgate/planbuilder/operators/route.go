@@ -89,6 +89,12 @@ type (
 
 		// colOpCodes holds, for multi-column vindexes, the opcode that the predicate on each column asks for
 		colOpCodes []engine.Opcode
+
+		// TupleArgs is set for a MultiEqual option on a multi-column vindex when every value of
+		// its tuple IN predicate is a bind variable. It holds the bind variable names of each
+		// tuple, so that the engine can send each shard only the tuples that map to it.
+		// See engine.RoutingParameters.TupleArgs.
+		TupleArgs [][]string
 	}
 
 	// Cost is used to make it easy to compare the Cost of two plans with each other
@@ -244,6 +250,7 @@ func copyOption(orig *VindexOption) *VindexOption {
 		FoundVindex: orig.FoundVindex,
 		Cost:        orig.Cost,
 		colOpCodes:  colOpCodes,
+		TupleArgs:   orig.TupleArgs,
 	}
 	return vo
 }
@@ -301,7 +308,48 @@ func (option *VindexOption) updateWithNewColumn(
 	option.colOpCodes[indexOfCol] = opcode(colVindex)
 	option.OpCode = option.multiColumnOpCode()
 	option.Cost = costFor(colVindex, option.OpCode)
+	option.TupleArgs = nil
+	if option.OpCode == engine.MultiEqual {
+		// canAddColumn only combines the columns of one tuple IN, so any column's predicate will do
+		option.TupleArgs = tupleInArgs(node)
+	}
 	return option.Ready
+}
+
+// tupleInArgs returns the bind variable names of each tuple on the right side of a tuple IN
+// predicate. It returns nil unless every tuple has as many values as the left side and every
+// value is a bind variable. Those are the only tuples that the engine can rebuild exactly as
+// the client sent them.
+func tupleInArgs(node sqlparser.Expr) [][]string {
+	cmp, ok := node.(*sqlparser.ComparisonExpr)
+	if !ok || cmp.Operator != sqlparser.InOp {
+		return nil
+	}
+	left, ok := cmp.Left.(sqlparser.ValTuple)
+	if !ok {
+		return nil
+	}
+	right, ok := cmp.Right.(sqlparser.ValTuple)
+	if !ok {
+		return nil
+	}
+	tupleArgs := make([][]string, 0, len(right))
+	for _, expr := range right {
+		tuple, ok := expr.(sqlparser.ValTuple)
+		if !ok || len(tuple) != len(left) {
+			return nil
+		}
+		args := make([]string, 0, len(tuple))
+		for _, val := range tuple {
+			arg, ok := val.(*sqlparser.Argument)
+			if !ok {
+				return nil
+			}
+			args = append(args, arg.Name)
+		}
+		tupleArgs = append(tupleArgs, args)
+	}
+	return tupleArgs
 }
 
 func (r *Route) IsSingleShard() bool {

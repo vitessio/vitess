@@ -18,6 +18,7 @@ package planbuilder
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -646,12 +647,14 @@ func transformRoutePlan(ctx *plancontext.PlanningContext, op *operators.Route) (
 }
 
 func buildRoutePrimitive(ctx *plancontext.PlanningContext, op *operators.Route, stmt sqlparser.SelectStatement, hints *queryHints) (engine.Primitive, error) {
-	_ = updateSelectedVindexPredicate(op.Routing)
+	newStmt, tupleArgs := updateSelectedVindexPredicate(op.Routing, stmt)
+	stmt = newStmt.(sqlparser.SelectStatement)
 
 	eroute, err := routeToEngineRoute(ctx, op, hints)
 	if err != nil {
 		return nil, err
 	}
+	eroute.TupleArgs = tupleArgs
 
 	for _, order := range op.Ordering {
 		typ, _ := ctx.TypeForExpr(order.AST)
@@ -802,8 +805,9 @@ func buildUpdatePrimitive(
 	if upd.VerifyAll {
 		stmt.SetComments(stmt.GetParsedComments().SetMySQLSetVarValue(sysvars.ForeignKeyChecks, "OFF"))
 	}
-	_ = updateSelectedVindexPredicate(rb.Routing)
-	edml := createDMLPrimitive(ctx, rb, hints, upd.Target.VTable, generateQuery(stmt), vindexes, vQuery)
+	newStmt, tupleArgs := updateSelectedVindexPredicate(rb.Routing, stmt)
+	edml := createDMLPrimitive(ctx, rb, hints, upd.Target.VTable, generateQuery(newStmt), vindexes, vQuery)
+	edml.TupleArgs = tupleArgs
 
 	return &engine.Update{
 		DML:                 edml,
@@ -825,8 +829,9 @@ func buildDeletePrimitive(ctx *plancontext.PlanningContext, rb *operators.Route,
 		vQuery = sqlparser.String(del.OwnedVindexQuery)
 		vindexes = del.Target.VTable.Owned
 	}
-	_ = updateSelectedVindexPredicate(rb.Routing)
-	edml := createDMLPrimitive(ctx, rb, hints, del.Target.VTable, generateQuery(stmt), vindexes, vQuery)
+	newStmt, tupleArgs := updateSelectedVindexPredicate(rb.Routing, stmt)
+	edml := createDMLPrimitive(ctx, rb, hints, del.Target.VTable, generateQuery(newStmt), vindexes, vQuery)
+	edml.TupleArgs = tupleArgs
 
 	return &engine.Delete{DML: edml}, nil
 }
@@ -874,10 +879,20 @@ func createDMLPrimitive(ctx *plancontext.PlanningContext, rb *operators.Route, h
 	return edml
 }
 
-func updateSelectedVindexPredicate(routing operators.Routing) sqlparser.Expr {
+// updateSelectedVindexPredicate rewrites the predicates of the selected vindex so that each shard
+// gets only the values that map to it: `col IN (...)` becomes `col IN ::__vals`. A tuple IN that
+// routes a MultiEqual query on a multi-column vindex becomes `(...) IN ::__vals` when its values
+// are all bind variables and the statement contains it; the returned tuple arguments then tell
+// the engine how to build __vals. It returns the statement to send, which is a copy of stmt when
+// a tuple IN was rewritten.
+func updateSelectedVindexPredicate(routing operators.Routing, stmt sqlparser.Statement) (sqlparser.Statement, [][]string) {
 	tr, ok := routing.(*operators.ShardedRouting)
 	if !ok || tr.Selected == nil {
-		return nil
+		return stmt, nil
+	}
+
+	if tr.RouteOpCode == engine.MultiEqual && tr.Selected.TupleArgs != nil {
+		return rewriteTupleInPredicate(tr.Selected, stmt)
 	}
 
 	_, isMultiColumn := tr.Selected.FoundVindex.(vindexes.MultiColumn)
@@ -902,7 +917,33 @@ func updateSelectedVindexPredicate(routing operators.Routing) sqlparser.Expr {
 
 		cmp.Right = sqlparser.ListArg(argName)
 	}
-	return nil
+	return stmt, nil
+}
+
+// rewriteTupleInPredicate returns a copy of stmt in which the tuple IN predicate of a MultiEqual
+// option on a multi-column vindex is `(...) IN ::__vals`, and the tuple arguments that the engine
+// needs to build __vals. It must not change the predicate itself: parts of the AST, such as the
+// body of a CTE, are shared by the statements of other routes, which don't bind __vals.
+// A tuple IN that only exists for routing, such as one extracted from an OR, is not in the
+// statement; the shards then get the original predicate, and the engine needs no tuple arguments.
+func rewriteTupleInPredicate(option *operators.VindexOption, stmt sqlparser.Statement) (sqlparser.Statement, [][]string) {
+	rewritten := false
+	newStmt := sqlparser.CopyOnRewrite(stmt, nil, func(cursor *sqlparser.CopyOnWriteCursor) {
+		cmp, ok := cursor.Node().(*sqlparser.ComparisonExpr)
+		if !ok || !slices.Contains(option.Predicates, sqlparser.Expr(cmp)) {
+			return
+		}
+		rewritten = true
+		cursor.Replace(&sqlparser.ComparisonExpr{
+			Operator: sqlparser.InOp,
+			Left:     cmp.Left,
+			Right:    sqlparser.ListArg(engine.ListVarName),
+		})
+	}, nil)
+	if !rewritten {
+		return stmt, nil
+	}
+	return newStmt.(sqlparser.Statement), option.TupleArgs
 }
 
 func getAllTableNames(op *operators.Route) ([]string, error) {

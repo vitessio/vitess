@@ -1067,7 +1067,7 @@ func (cached *RoutingParameters) CachedSize(alloc bool) int64 {
 	}
 	size := int64(0)
 	if alloc {
-		size += int64(112)
+		size += int64(128)
 	}
 	// field Keyspace *vitess.io/vitess/go/vt/vtgate/vindexes.Keyspace
 	size += cached.Keyspace.CachedSize(true)
@@ -1104,6 +1104,18 @@ func (cached *RoutingParameters) CachedSize(alloc bool) int64 {
 		for _, elem := range cached.Values {
 			if cc, ok := elem.(cachedObject); ok {
 				size += cc.CachedSize(true)
+			}
+		}
+	}
+	// field TupleArgs [][]string
+	{
+		size += hack.RuntimeAllocSize(int64(cap(cached.TupleArgs)) * int64(24))
+		for _, elem := range cached.TupleArgs {
+			{
+				size += hack.RuntimeAllocSize(int64(cap(elem)) * int64(16))
+				for _, elem := range elem {
+					size += hack.RuntimeAllocSize(int64(len(elem)))
+				}
 			}
 		}
 	}
