@@ -2909,5 +2909,144 @@
       ]
     },
     "skip_e2e": true
+  },
+  {
+    "comment": "union of two multicol vindex routes whose values match in written order but not in column order is not merged",
+    "query": "select x from multicol_tbl where cola = 1 and colb = 2 union select x from multicol_tbl where colb = 1 and cola = 2",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select x from multicol_tbl where cola = 1 and colb = 2 union select x from multicol_tbl where colb = 1 and cola = 2",
+      "Instructions": {
+        "OperatorType": "Distinct",
+        "Collations": [
+          "(0:1)"
+        ],
+        "ResultColumns": 1,
+        "Inputs": [
+          {
+            "OperatorType": "Concatenate",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "EqualUnique",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select dt.c0 as x, weight_string(dt.c0) from (select x from multicol_tbl where 1 != 1) as dt(c0) where 1 != 1",
+                "Query": "select dt.c0 as x, weight_string(dt.c0) from (select distinct x from multicol_tbl where cola = 1 and colb = 2) as dt(c0)",
+                "Values": [
+                  "1",
+                  "2"
+                ],
+                "Vindex": "multicolIdx"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "EqualUnique",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select dt.c0 as x, weight_string(dt.c0) from (select x from multicol_tbl where 1 != 1) as dt(c0) where 1 != 1",
+                "Query": "select dt.c0 as x, weight_string(dt.c0) from (select distinct x from multicol_tbl where colb = 1 and cola = 2) as dt(c0)",
+                "Values": [
+                  "2",
+                  "1"
+                ],
+                "Vindex": "multicolIdx"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
+  },
+  {
+    "comment": "union of two multicol vindex routes with the same key written in different orders is merged",
+    "query": "select x from multicol_tbl where cola = 1 and colb = 2 union select x from multicol_tbl where colb = 2 and cola = 1",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "select x from multicol_tbl where cola = 1 and colb = 2 union select x from multicol_tbl where colb = 2 and cola = 1",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select x from multicol_tbl where 1 != 1 union select x from multicol_tbl where 1 != 1",
+        "Query": "select x from multicol_tbl where cola = 1 and colb = 2 union select x from multicol_tbl where colb = 2 and cola = 1",
+        "Values": [
+          "1",
+          "2"
+        ],
+        "Vindex": "multicolIdx"
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
+  },
+  {
+    "comment": "union of two multicol vindex IN routes whose values match in written order but not in column order is not merged",
+    "query": "select x from multicol_tbl where cola in (1, 2) and colb = 3 union select x from multicol_tbl where colb in (1, 2) and cola = 3",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select x from multicol_tbl where cola in (1, 2) and colb = 3 union select x from multicol_tbl where colb in (1, 2) and cola = 3",
+      "Instructions": {
+        "OperatorType": "Distinct",
+        "Collations": [
+          "(0:1)"
+        ],
+        "ResultColumns": 1,
+        "Inputs": [
+          {
+            "OperatorType": "Concatenate",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "IN",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select dt.c0 as x, weight_string(dt.c0) from (select x from multicol_tbl where 1 != 1) as dt(c0) where 1 != 1",
+                "Query": "select dt.c0 as x, weight_string(dt.c0) from (select distinct x from multicol_tbl where cola in ::__vals0 and colb = 3) as dt(c0)",
+                "Values": [
+                  "(1, 2)",
+                  "3"
+                ],
+                "Vindex": "multicolIdx"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "IN",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select dt.c0 as x, weight_string(dt.c0) from (select x from multicol_tbl where 1 != 1) as dt(c0) where 1 != 1",
+                "Query": "select dt.c0 as x, weight_string(dt.c0) from (select distinct x from multicol_tbl where colb in ::__vals1 and cola = 3) as dt(c0)",
+                "Values": [
+                  "3",
+                  "(1, 2)"
+                ],
+                "Vindex": "multicolIdx"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
   }
 ]

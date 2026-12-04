@@ -3661,6 +3661,86 @@
     }
   },
   {
+    "comment": "exists subquery on a multicol vindex whose values match the outer route in written order but not in column order is not merged",
+    "query": "select m1.x from multicol_tbl m1 where m1.cola = 1 and m1.colb = 2 and exists (select 1 from multicol_tbl m2 where m2.colb = 1 and m2.cola = 2)",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select m1.x from multicol_tbl m1 where m1.cola = 1 and m1.colb = 2 and exists (select 1 from multicol_tbl m2 where m2.colb = 1 and m2.cola = 2)",
+      "Instructions": {
+        "OperatorType": "UncorrelatedSubquery",
+        "Variant": "PulloutExists",
+        "PulloutVars": [
+          "__sq_has_values"
+        ],
+        "Inputs": [
+          {
+            "InputName": "SubQuery",
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select 1 from multicol_tbl as m2 where 1 != 1",
+            "Query": "select 1 from multicol_tbl as m2 where m2.colb = 1 and m2.cola = 2 limit 1",
+            "Values": [
+              "2",
+              "1"
+            ],
+            "Vindex": "multicolIdx"
+          },
+          {
+            "InputName": "Outer",
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select m1.x from multicol_tbl as m1 where 1 != 1",
+            "Query": "select m1.x from multicol_tbl as m1 where m1.cola = 1 and m1.colb = 2 and :__sq_has_values",
+            "Values": [
+              "1",
+              "2"
+            ],
+            "Vindex": "multicolIdx"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
+  },
+  {
+    "comment": "exists subquery on a multicol vindex with the same key as the outer route, written in a different order, is merged",
+    "query": "select m1.x from multicol_tbl m1 where m1.cola = 1 and m1.colb = 2 and exists (select 1 from multicol_tbl m2 where m2.colb = 2 and m2.cola = 1)",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "select m1.x from multicol_tbl m1 where m1.cola = 1 and m1.colb = 2 and exists (select 1 from multicol_tbl m2 where m2.colb = 2 and m2.cola = 1)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select m1.x from multicol_tbl as m1 where 1 != 1",
+        "Query": "select m1.x from multicol_tbl as m1 where m1.cola = 1 and m1.colb = 2 and exists (select 1 from multicol_tbl as m2 where m2.colb = 2 and m2.cola = 1)",
+        "Values": [
+          "1",
+          "2"
+        ],
+        "Vindex": "multicolIdx"
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
+  },
+  {
     "comment": "multi column vindex with different order places the vindex keys in correct order in IN plan",
     "query": "select * from multicol_tbl where colb in (3,4) and cola in (1,2)",
     "plan": {

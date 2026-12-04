@@ -4283,6 +4283,82 @@
     }
   },
   {
+    "comment": "join of two multicol vindex routes whose values match in written order but not in column order is not merged",
+    "query": "select m1.x, m2.x from multicol_tbl m1, multicol_tbl m2 where m1.cola = 1 and m1.colb = 2 and m2.colb = 1 and m2.cola = 2",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "select m1.x, m2.x from multicol_tbl m1, multicol_tbl m2 where m1.cola = 1 and m1.colb = 2 and m2.colb = 1 and m2.cola = 2",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "Join",
+        "JoinColumnIndexes": "L:0,R:0",
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select m1.x from multicol_tbl as m1 where 1 != 1",
+            "Query": "select m1.x from multicol_tbl as m1 where m1.cola = 1 and m1.colb = 2",
+            "Values": [
+              "1",
+              "2"
+            ],
+            "Vindex": "multicolIdx"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select m2.x from multicol_tbl as m2 where 1 != 1",
+            "Query": "select m2.x from multicol_tbl as m2 where m2.colb = 1 and m2.cola = 2",
+            "Values": [
+              "2",
+              "1"
+            ],
+            "Vindex": "multicolIdx"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
+  },
+  {
+    "comment": "join of two multicol vindex routes with the same key written in different orders is merged",
+    "query": "select m1.x, m2.x from multicol_tbl m1, multicol_tbl m2 where m1.cola = 1 and m1.colb = 2 and m2.colb = 2 and m2.cola = 1",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "select m1.x, m2.x from multicol_tbl m1, multicol_tbl m2 where m1.cola = 1 and m1.colb = 2 and m2.colb = 2 and m2.cola = 1",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select m1.x, m2.x from multicol_tbl as m1, multicol_tbl as m2 where 1 != 1",
+        "Query": "select m1.x, m2.x from multicol_tbl as m1, multicol_tbl as m2 where m1.cola = 1 and m1.colb = 2 and m2.colb = 2 and m2.cola = 1",
+        "Values": [
+          "1",
+          "2"
+        ],
+        "Vindex": "multicolIdx"
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
+  },
+  {
     "comment": "select with a target destination",
     "query": "select * from `user[-]`.user_metadata",
     "plan": "VT09017: SELECT with a target destination is not allowed"
