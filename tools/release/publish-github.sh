@@ -82,6 +82,23 @@ find_release() {
   jq -c '.[0] // empty' <<< "${found}"
 }
 
+# Uploads FILE to the release with ID. gh release upload looks the release
+# up by its tag, which does not find drafts, so this posts to the upload
+# endpoint of the release itself. curl streams the file, and reads the token
+# from stdin so that it never appears on a command line.
+upload_asset() {
+  local id="$1" file="$2" name
+  name="$(basename "${file}")"
+  log "uploading ${name}"
+  printf 'Authorization: Bearer %s\n' "${GH_TOKEN:?GH_TOKEN is required}" \
+    | curl --fail-with-body --silent --show-error --retry 3 \
+      -X POST -H @- \
+      -H "Accept: application/vnd.github+json" \
+      -H "Content-Type: application/octet-stream" \
+      -T "${file}" \
+      "https://uploads.github.com/repos/${REPO}/releases/${id}/assets?name=${name}" >/dev/null
+}
+
 # Prints "name digest" of every asset of the release with ID, sorted.
 release_assets() {
   gh api "repos/${REPO}/releases/$1/assets?per_page=100" --paginate --jq '.[] | "\(.name) \(.digest)"' | sort
@@ -105,8 +122,7 @@ if [ "$(jq -r '.draft' <<< "${release}")" = "true" ]; then
     gh api -X DELETE "repos/${REPO}/releases/assets/${asset_id}"
   done <<< "${old_assets}"
   for name in ${assets}; do
-    log "uploading ${name}"
-    gh release upload "${TAG}" "${PACKAGES_DIR}/${name}" --repo "${REPO}"
+    upload_asset "${id}" "${PACKAGES_DIR}/${name}"
   done
   actual="$(release_assets "${id}")"
   if [ "${actual}" != "${expected}" ]; then
@@ -122,8 +138,8 @@ else
   present="$(gh api "repos/${REPO}/releases/${id}/assets?per_page=100" --paginate --jq '.[].name')"
   for name in ${assets}; do
     if ! grep -qxF "${name}" <<< "${present}"; then
-      log "uploading the missing ${name}"
-      gh release upload "${TAG}" "${PACKAGES_DIR}/${name}" --repo "${REPO}"
+      log "${name} is missing"
+      upload_asset "${id}" "${PACKAGES_DIR}/${name}"
     fi
   done
   state="already published; checked"
