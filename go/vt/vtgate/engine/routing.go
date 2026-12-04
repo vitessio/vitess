@@ -600,6 +600,21 @@ func (rp *RoutingParameters) multiEqualMultiColTuples(ctx context.Context, vcurs
 	if err != nil {
 		return nil, nil, err
 	}
+
+	// The vindex maps some values to no shard, such as a decimal on a hash column, even though
+	// MySQL finds them equal to rows that are stored somewhere, like 252.0 and 252. Such a tuple
+	// goes to every shard that the route targets, as the whole list did.
+	var unmapped []*querypb.Value
+	for i, destination := range destinations {
+		if _, ok := destination.(key.DestinationNone); ok {
+			unmapped = append(unmapped, tuples[i])
+		}
+	}
+	if len(unmapped) > 0 {
+		for i := range values {
+			values[i] = append(values[i], unmapped...)
+		}
+	}
 	return rss, shardVars(bindVars, values), nil
 }
 

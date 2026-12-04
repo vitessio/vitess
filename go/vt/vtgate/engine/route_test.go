@@ -2048,6 +2048,61 @@ func TestMultiEqualMultiColTupleArgs(t *testing.T) {
 	})
 }
 
+// TestMultiEqualMultiColTupleArgsUnmapped checks that a tuple that the vindex maps to no shard
+// still goes to every shard that the route targets. MySQL can find it equal to rows there: the
+// hash vindex can't map 252.0, but MySQL compares it equal to 252.
+func TestMultiEqualMultiColTupleArgsUnmapped(t *testing.T) {
+	vindex, err := vindexes.CreateVindex("multicol", "", map[string]string{
+		"column_count":  "2",
+		"column_vindex": "hash,binary",
+	})
+	require.NoError(t, err)
+	sel := NewRoute(
+		MultiEqual,
+		&vindexes.Keyspace{Name: "ks", Sharded: true},
+		"select 1 from t where (a, b) in ::__vals",
+		"dummy_select_field",
+	)
+	sel.Vindex = vindex
+	sel.Values = []evalengine.Expr{
+		evalengine.NewTupleExpr(
+			evalengine.NewBindVar("a1", evalengine.NewType(sqltypes.Decimal, collations.CollationBinaryID)),
+			evalengine.NewBindVar("a2", evalengine.NewType(sqltypes.Int64, collations.CollationBinaryID)),
+			evalengine.NewBindVar("a3", evalengine.NewType(sqltypes.Int64, collations.CollationBinaryID)),
+		),
+		evalengine.NewTupleExpr(
+			evalengine.NewBindVar("b1", evalengine.NewType(sqltypes.VarChar, collations.CollationUtf8mb4ID)),
+			evalengine.NewBindVar("b2", evalengine.NewType(sqltypes.VarChar, collations.CollationUtf8mb4ID)),
+			evalengine.NewBindVar("b3", evalengine.NewType(sqltypes.VarChar, collations.CollationUtf8mb4ID)),
+		),
+	}
+	sel.TupleArgs = [][]string{{"a1", "b1"}, {"a2", "b2"}, {"a3", "b3"}}
+	bindVars := map[string]*querypb.BindVariable{
+		"a1": sqltypes.DecimalBindVariable("252.0"),
+		"b1": sqltypes.StringBindVariable("x"),
+		"a2": sqltypes.Int64BindVariable(252),
+		"b2": sqltypes.StringBindVariable("y"),
+		"a3": sqltypes.Int64BindVariable(606),
+		"b3": sqltypes.StringBindVariable("z"),
+	}
+	unmapped := sqltypes.TupleToProto([]sqltypes.Value{sqltypes.NewDecimal("252.0"), sqltypes.NewVarChar("x")})
+	tuple2 := sqltypes.TupleToProto([]sqltypes.Value{sqltypes.NewInt64(252), sqltypes.NewVarChar("y")})
+	tuple3 := sqltypes.TupleToProto([]sqltypes.Value{sqltypes.NewInt64(606), sqltypes.NewVarChar("z")})
+
+	vc := &loggingVCursor{
+		shards:       []string{"-20", "20-"},
+		shardForKsid: []string{"-20", "20-"},
+	}
+	rss, shardBindVars, err := sel.findRoute(t.Context(), vc, bindVars)
+	require.NoError(t, err)
+	vc.ExpectLog(t, []string{
+		`ResolveDestinations ks [` + unmapped.String() + ` ` + tuple2.String() + ` ` + tuple3.String() + `] Destinations:DestinationNone(),DestinationKeyspaceID(1fdeae3279),DestinationKeyspaceID(207485967a)`,
+	})
+	require.Len(t, rss, 2)
+	assert.True(t, proto.Equal(&querypb.BindVariable{Type: querypb.Type_TUPLE, Values: []*querypb.Value{tuple2, unmapped}}, shardBindVars[0][ListVarName]), "-20 gets %v", shardBindVars[0][ListVarName])
+	assert.True(t, proto.Equal(&querypb.BindVariable{Type: querypb.Type_TUPLE, Values: []*querypb.Value{tuple3, unmapped}}, shardBindVars[1][ListVarName]), "20- gets %v", shardBindVars[1][ListVarName])
+}
+
 // TestMultiEqualMultiColMismatchedValues checks that MultiEqual on a multi-column vindex
 // returns an error when the values of the columns are not lists of the same length. Without
 // the check, a scalar on the first column or a longer list on a later column panics, and a

@@ -4490,6 +4490,7 @@ func createMultiColExecutor(t *testing.T) (*Executor, []*sandboxconn.SandboxConn
 
 // TestMultiColTupleInPerShardValues checks that a tuple IN on all the columns of a multi-column
 // vindex sends each shard only the tuples that map to it, with the values that the client sent.
+// A tuple that the vindex maps to no shard goes to every shard that the route targets.
 func TestMultiColTupleInPerShardValues(t *testing.T) {
 	executor, conns := createMultiColExecutor(t)
 
@@ -4509,6 +4510,14 @@ func TestMultiColTupleInPerShardValues(t *testing.T) {
 			{tuple(sqltypes.NewInt64(252), "x'A1'", "x"), tuple(sqltypes.NewInt64(252), "x'1F'", "w")},
 			{tuple(sqltypes.NewInt64(606), "x'1F'", "y")},
 			{tuple(sqltypes.NewInt64(606), "x'A1'", "z")},
+		},
+	}, {
+		// the hash vindex maps 252.0 to no shard, but MySQL finds it equal to 252
+		where: "(cola, colb, colc) in ((252.0, x'a1', 'x'), (252, x'1f', 'w'))",
+		wantVals: [][]*querypb.Value{
+			{tuple(sqltypes.NewInt64(252), "x'1F'", "w"), tuple(sqltypes.NewDecimal("252.0"), "x'A1'", "x")},
+			nil,
+			nil,
 		},
 	}}
 
