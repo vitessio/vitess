@@ -481,16 +481,16 @@ git -C "${REMOTE}" tag -d v24.0.6 >/dev/null
 git -C "${REMOTE}" tag v0.24.6 "${release_base}"
 assert_fails "an existing Go module tag stops the push" run_push
 git -C "${REMOTE}" tag -d v0.24.6 >/dev/null
-cat > "${REMOTE}/hooks/pre-receive" <<'EOF'
+# The update hook runs for each ref and rejects only the tags, so without an
+# atomic push the branch would still move.
+cat > "${REMOTE}/hooks/update" <<'EOF'
 #!/bin/sh
-while read -r _ _ ref; do
-  case "${ref}" in refs/tags/*) exit 1 ;; esac
-done
+case "$1" in refs/tags/*) exit 1 ;; esac
 EOF
-chmod +x "${REMOTE}/hooks/pre-receive"
+chmod +x "${REMOTE}/hooks/update"
 assert_fails "a rejected tag stops the push" run_push
 assert_eq "${untouched}" "$(remote_refs)" "the push is atomic: the branch does not move when the tag is rejected"
-rm "${REMOTE}/hooks/pre-receive"
+rm "${REMOTE}/hooks/update"
 if run_push GH_STUB_BLOCKERS= >/dev/null 2>&1; then pass; else fail "the push succeeds from a shallow clone"; fi
 assert_eq "$(printf 'refs/heads/release-24.0 %s\nrefs/tags/v0.24.6 %s\nrefs/tags/v24.0.6 %s' "${good_back_to_dev}" "${good_release}" "${good_release}")" \
   "$(remote_refs)" "the push creates both tags on the release commit and moves the branch to the back-to-dev commit"
