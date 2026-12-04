@@ -65,7 +65,22 @@ func (jm *joinMerger) mergeJoinInputs(ctx *plancontext.PlanningContext, lhs, rhs
 
 	// an unsharded/reference route can be merged with anything going to that keyspace
 	case a == anyShard && sameKeyspace:
-		return jm.merge(ctx, lhsRoute, rhsRoute, routingB)
+		if jm.joinType.IsInner() {
+			return jm.merge(ctx, lhsRoute, rhsRoute, routingB)
+		}
+		// Every shard holds all the rows of the outer side, so the merged route
+		// must reach every row of the inner side from a single shard.
+		if b == none {
+			// The inner side has no rows, so any shard will do.
+			return jm.merge(ctx, lhsRoute, rhsRoute, routingA)
+		}
+		if !routingB.OpCode().IsSingleShard() {
+			debugNoRewrite("apply join merge blocked: reference routing with non-inner join type %s and multi-shard routing %s", jm.joinType.ToString(), routingB.OpCode().String())
+			return nil
+		}
+		// tryMergeApplyJoin resets the routing of the merged route and can still give up
+		// on the merge, so the RHS must keep its own routing.
+		return jm.merge(ctx, lhsRoute, rhsRoute, routingB.Clone())
 	case b == anyShard && sameKeyspace:
 		return jm.merge(ctx, lhsRoute, rhsRoute, routingA)
 

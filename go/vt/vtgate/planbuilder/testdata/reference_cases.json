@@ -915,5 +915,75 @@
         "user.ref"
       ]
     }
+  },
+  {
+    "comment": "left join from a reference table to a multi-shard route is not merged, as every shard would return the reference rows",
+    "query": "select r.col from user.ref r left join user u on u.id = r.col",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "select r.col from user.ref r left join user u on u.id = r.col",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "LeftJoin",
+        "JoinColumnIndexes": "L:0",
+        "JoinVars": {
+          "r_col": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Reference",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select r.col from ref as r where 1 != 1",
+            "Query": "select r.col from ref as r"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select 1 from `user` as u where 1 != 1",
+            "Query": "select 1 from `user` as u where u.id = :r_col",
+            "Values": [
+              ":r_col"
+            ],
+            "Vindex": "user_index"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.ref",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "left join from a reference table to a derived table whose filter matches no rows is sent to a single shard",
+    "query": "select r.col from user.ref r left join (select user_id from user_extra where user_id = null) ue on ue.user_id = r.col",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "select r.col from user.ref r left join (select user_id from user_extra where user_id = null) ue on ue.user_id = r.col",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Reference",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select r.col from ref as r left join (select user_id from user_extra where 1 != 1) as ue on ue.user_id = r.col where 1 != 1",
+        "Query": "select r.col from ref as r left join (select user_id from user_extra where user_id = null) as ue on ue.user_id = r.col"
+      },
+      "TablesUsed": [
+        "user.ref",
+        "user.user_extra"
+      ]
+    }
   }
 ]
