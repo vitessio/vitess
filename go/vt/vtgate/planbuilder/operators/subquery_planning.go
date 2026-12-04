@@ -389,6 +389,9 @@ func tryMergeWithRHS(ctx *plancontext.PlanningContext, inner *SubQuery, outer *A
 		return nil, nil
 	}
 
+	// The rewrite adds the columns it feeds from the LHS to ExtraLHSVars. Only a successful merge needs them, so a
+	// failed merge drops them again, or the LHS would select columns that nothing reads.
+	varsBefore := len(outer.ExtraLHSVars)
 	newExpr := rewriteOriginalPushedToRHS(ctx, inner.Original, outer)
 	sqm := &subqueryRouteMerger{
 		outer:    outerRoute,
@@ -397,6 +400,7 @@ func tryMergeWithRHS(ctx *plancontext.PlanningContext, inner *SubQuery, outer *A
 	}
 	newOp := mergeSubqueryInputs(ctx, innerRoute, outerRoute, inner.GetMergePredicates(), sqm)
 	if newOp == nil {
+		outer.ExtraLHSVars = outer.ExtraLHSVars[:varsBefore]
 		return nil, nil
 	}
 	if !inner.TopLevel {
