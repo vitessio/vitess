@@ -126,7 +126,6 @@ func (ec *externalConnector) newConfig(name string) (*tabletenv.TabletConfig, er
 	config.SchemaReloadInterval = ec.config.SchemaReloadInterval
 	config.SchemaChangeReloadTimeout = ec.config.SchemaChangeReloadTimeout
 	config.SignalWhenSchemaChange = ec.config.SignalWhenSchemaChange
-	config.RowStreamer = ec.config.RowStreamer
 
 	return config, nil
 }
