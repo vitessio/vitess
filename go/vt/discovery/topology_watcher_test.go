@@ -138,7 +138,8 @@ func checkWatcher(t *testing.T, refreshKnownTablets bool) {
 		},
 		Hostname: "host1",
 		PortMap: map[string]int32{
-			"vt": 123,
+			"vt":   123,
+			"grpc": 1123,
 		},
 		Keyspace: "keyspace",
 		Shard:    "shard",
@@ -578,7 +579,8 @@ func TestFilterByKeyspaceSkipsIgnoredTablets(t *testing.T) {
 		},
 		Hostname: "host1",
 		PortMap: map[string]int32{
-			"vt": 123,
+			"vt":   123,
+			"grpc": 1123,
 		},
 		Keyspace: "ks1",
 		Shard:    "shard",
@@ -662,6 +664,70 @@ func TestFilterByKeyspaceSkipsIgnoredTablets(t *testing.T) {
 	checkOpCounts(t, counts, map[string]int64{"ListTablets": 1, "GetTablet": 0})
 	checkChecksum(t, tw, 0)
 	assert.Empty(t, fhc.GetAllTablets())
+
+	tw.Stop()
+}
+
+// TestNoRefreshKnownRetriesTabletWithoutGRPCPort covers a tablet that is first seen while
+// vttablet is shutting down: TabletManager.Close() clears the hostname and port map in topo,
+// so HealthCheck.AddTablet skips it. With refreshKnownTablets turned off, the TopologyWatcher
+// must not keep reusing that record, otherwise the tablet is never added to the healthcheck
+// after vttablet restarts and re-publishes its record. It uses a real HealthCheckImpl so that
+// ReplaceTablet removing an old record that was never added is covered too.
+func TestNoRefreshKnownRetriesTabletWithoutGRPCPort(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+
+	ts := memorytopo.NewServer(ctx, "aa")
+	defer ts.Close()
+	// createTestHc watches its own cell ("cell"), so only tw below loads tablets from "aa".
+	hc := createTestHc(ctx, ts)
+	defer hc.Close()
+	tw := NewTopologyWatcher(t.Context(), ts, hc, nil, "aa", 10*time.Minute, false /*refreshKnownTablets*/)
+
+	tablet := &topodatapb.Tablet{
+		Alias: &topodatapb.TabletAlias{
+			Cell: "aa",
+			Uid:  0,
+		},
+		Hostname: "host1",
+		PortMap: map[string]int32{
+			"vt":   123,
+			"grpc": 456,
+		},
+		Keyspace: "ks1",
+		Shard:    "shard",
+	}
+	require.NoError(t, ts.CreateTablet(t.Context(), tablet))
+	createFakeConn(tablet, make(chan *querypb.StreamHealthResponse))
+
+	// Simulate TabletManager.Close() during vttablet shutdown.
+	_, err := ts.UpdateTabletFields(t.Context(), tablet.Alias, func(tb *topodatapb.Tablet) error {
+		tb.Hostname = ""
+		tb.PortMap = nil
+		return nil
+	})
+	require.NoError(t, err)
+
+	tw.loadTablets()
+
+	// The healthcheck skips the tablet because it has no grpc port.
+	_, err = hc.GetTabletHealthByAlias(tablet.Alias)
+	require.Error(t, err)
+
+	// Simulate vttablet restarting and re-publishing its tablet record.
+	_, err = ts.UpdateTabletFields(t.Context(), tablet.Alias, func(tb *topodatapb.Tablet) error {
+		tb.Hostname = tablet.Hostname
+		tb.PortMap = tablet.PortMap
+		return nil
+	})
+	require.NoError(t, err)
+
+	tw.loadTablets()
+
+	th, err := hc.GetTabletHealthByAlias(tablet.Alias)
+	require.NoError(t, err)
+	assert.Equal(t, tablet.Hostname, th.Tablet.Hostname)
+	assert.Equal(t, tablet.PortMap, th.Tablet.PortMap)
 
 	tw.Stop()
 }
