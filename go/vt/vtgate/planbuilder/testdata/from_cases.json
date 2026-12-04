@@ -4283,7 +4283,7 @@
     }
   },
   {
-    "comment": "join of two multicol vindex routes whose values match in written order but not in column order is not merged",
+    "comment": "self-join on different multi column vindex keys is not merged",
     "query": "select m1.x, m2.x from multicol_tbl m1, multicol_tbl m2 where m1.cola = 1 and m1.colb = 2 and m2.colb = 1 and m2.cola = 2",
     "plan": {
       "Type": "Join",
@@ -4332,7 +4332,7 @@
     }
   },
   {
-    "comment": "join of two multicol vindex routes with the same key written in different orders is merged",
+    "comment": "self-join on the same multi column vindex key is merged, regardless of predicate order",
     "query": "select m1.x, m2.x from multicol_tbl m1, multicol_tbl m2 where m1.cola = 1 and m1.colb = 2 and m2.colb = 2 and m2.cola = 1",
     "plan": {
       "Type": "Passthrough",
@@ -4359,7 +4359,7 @@
     }
   },
   {
-    "comment": "join of two tables sharing a multicol vindex whose values match in written order but not in column order is not merged",
+    "comment": "join of two tables on different multi column vindex keys is not merged",
     "query": "select t1.x, t2.x from sharded_fk_allow.multicol_tbl1 t1, sharded_fk_allow.multicol_tbl2 t2 where t1.cola = 1 and t1.colb = 2 and t1.colc = 3 and t2.colb = 1 and t2.cola = 2 and t2.colc = 3",
     "plan": {
       "Type": "Join",

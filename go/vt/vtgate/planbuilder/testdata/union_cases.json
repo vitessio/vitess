@@ -2911,7 +2911,7 @@
     "skip_e2e": true
   },
   {
-    "comment": "union of two multicol vindex routes whose values match in written order but not in column order is not merged",
+    "comment": "UNION on different multi column vindex keys is not merged",
     "query": "select x from multicol_tbl where cola = 1 and colb = 2 union select x from multicol_tbl where colb = 1 and cola = 2",
     "plan": {
       "Type": "Complex",
@@ -2967,7 +2967,7 @@
     }
   },
   {
-    "comment": "union of two multicol vindex routes with the same key written in different orders is merged",
+    "comment": "UNION on the same multi column vindex key is merged, regardless of predicate order",
     "query": "select x from multicol_tbl where cola = 1 and colb = 2 union select x from multicol_tbl where colb = 2 and cola = 1",
     "plan": {
       "Type": "Passthrough",
@@ -2994,7 +2994,7 @@
     }
   },
   {
-    "comment": "union of two multicol vindex IN routes whose values match in written order but not in column order is not merged",
+    "comment": "UNION of IN routes on different multi column vindex keys is not merged",
     "query": "select x from multicol_tbl where cola in (1, 2) and colb = 3 union select x from multicol_tbl where colb in (1, 2) and cola = 3",
     "plan": {
       "Type": "Complex",

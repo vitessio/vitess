@@ -2512,7 +2512,7 @@
     }
   },
   {
-    "comment": "recursive CTE whose seed and term route on a multicol vindex with values that match in written order but not in column order is not merged",
+    "comment": "recursive CTE on different multi column vindex keys is not merged",
     "query": "with recursive c as (select cola, colb from multicol_tbl where cola = 1 and colb = 2 union all select m.cola, m.colb from c join multicol_tbl m on m.colb = 1 and m.cola = 2) select * from c",
     "plan": {
       "Type": "Complex",
@@ -2560,7 +2560,7 @@
     }
   },
   {
-    "comment": "recursive CTE whose seed and term route on a multicol vindex with the same key written in different orders is merged",
+    "comment": "recursive CTE on the same multi column vindex key is merged, regardless of predicate order",
     "query": "with recursive c as (select cola, colb from multicol_tbl where cola = 1 and colb = 2 union all select m.cola, m.colb from c join multicol_tbl m on m.colb = 2 and m.cola = 1) select * from c",
     "plan": {
       "Type": "Passthrough",

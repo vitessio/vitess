@@ -3661,7 +3661,7 @@
     }
   },
   {
-    "comment": "exists subquery on a multicol vindex whose values match the outer route in written order but not in column order is not merged",
+    "comment": "EXISTS subquery on a different multi column vindex key is not merged",
     "query": "select m1.x from multicol_tbl m1 where m1.cola = 1 and m1.colb = 2 and exists (select 1 from multicol_tbl m2 where m2.colb = 1 and m2.cola = 2)",
     "plan": {
       "Type": "Complex",
@@ -3714,7 +3714,7 @@
     }
   },
   {
-    "comment": "exists subquery on a multicol vindex with the same key as the outer route, written in a different order, is merged",
+    "comment": "EXISTS subquery on the same multi column vindex key is merged, regardless of predicate order",
     "query": "select m1.x from multicol_tbl m1 where m1.cola = 1 and m1.colb = 2 and exists (select 1 from multicol_tbl m2 where m2.colb = 2 and m2.cola = 1)",
     "plan": {
       "Type": "Passthrough",
