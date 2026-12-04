@@ -735,7 +735,7 @@ Read-only transactions and reserved connections stay on the tablet that served t
 
 The first tablet type in the list is the one VTGate uses for routing rules, mirror rules, and shard partitions. If `REPLICA` and `RDONLY` traffic have been switched separately, for example in the middle of a `MoveTables` or `Reshard`, queries route as if the target named only the first type.
 
-A few things only see the first tablet type: the tablet type in query logs and in VTGate's query metrics, `max_repl_lag()`, and the tablet type `COM_BINLOG_DUMP_GTID` streams from. SQL `VSTREAM` still needs a `PRIMARY` target, so it fails under a pool, as it does under `@replica`.
+A few things only see the first tablet type: the tablet type in query logs and in VTGate's query metrics, and the tablet type `COM_BINLOG_DUMP_GTID` streams from. SQL `VSTREAM` still needs a `PRIMARY` target, so it fails under a pool, as it does under `@replica`.
 
 Only `replica,rdonly` and `rdonly,replica` are supported. Any other list, or a list combined with a tablet alias, is rejected. Previously VTGate treated a tablet type it could not parse, such as `replica,rdonly`, as `UNKNOWN`, so don't use a pool until every VTGate runs v25.
 

@@ -5511,8 +5511,9 @@ func TestTabletTypePoolTabletChangesDuringCall(t *testing.T) {
 
 // A tablet can hold two shard sessions with different types, one made before
 // it changed type and one after. When the tablet rejects the older one's type,
-// vtgate replaces that one, and keeps the other: it doesn't reserve again on
-// every query.
+// vtgate drops that one and uses the other, which still serves the pool: it
+// neither reserves again on every query nor keeps two shard sessions for one
+// target.
 func TestTabletTypePoolResetFailedShardSession(t *testing.T) {
 	ks := "TestTabletTypePoolResetFailed"
 	ctx, executor, hc, _, replica, rdonly := setupTabletTypePool(t, ks)
@@ -5544,19 +5545,19 @@ func TestTabletTypePoolResetFailedShardSession(t *testing.T) {
 	require.Len(t, session.ShardSessions, 2)
 
 	// The pool matches the shard session made with the rdonly type first. The
-	// tablet rejects that type once, and vtgate replaces that shard session.
+	// tablet rejects that type once, and vtgate drops that shard session.
 	exec("use `" + ks + ":-20@replica,rdonly`")
 	for range 5 {
 		exec("select id from t")
 	}
-	assert.EqualValues(t, 3, rdonly.ReserveCount.Load())
-	require.Len(t, session.ShardSessions, 2)
-	for _, shardSession := range session.ShardSessions {
-		assert.Equal(t, topodatapb.TabletType_REPLICA, shardSession.Target.TabletType)
-	}
+	assert.EqualValues(t, 2, rdonly.ReserveCount.Load())
+	require.Len(t, session.ShardSessions, 1)
+	assert.Equal(t, topodatapb.TabletType_REPLICA, session.ShardSessions[0].Target.TabletType)
 
+	// The dropped shard session's connection isn't released:
+	// https://github.com/vitessio/vitess/issues/22336.
 	require.NoError(t, executor.CloseSession(ctx, session))
-	assert.EqualValues(t, 2, rdonly.ReleaseCount.Load())
+	assert.EqualValues(t, 1, rdonly.ReleaseCount.Load())
 }
 
 // A target that names a pool can match two shard sessions for a shard, one
@@ -5579,23 +5580,80 @@ func TestTabletTypePoolTransactionUsesItsShardSession(t *testing.T) {
 	require.Len(t, session.ShardSessions, 2)
 
 	// The replica leaves the healthcheck. The transaction's first query finds
-	// the replica's shard session first, so it reserves again, on the rdonly
-	// tablet, after the rdonly type's shard session.
+	// the replica's shard session first, drops it, and begins on the rdonly
+	// type's shard session, which still serves the pool.
 	hc.RemoveTablet(replica.Tablet())
 	exec("use `" + ks + ":-20@replica,rdonly`")
 	exec("start transaction read only")
 	exec("select id from t")
 	exec("select id from t")
 
-	var inTransaction int
-	for _, shardSession := range session.ShardSessions {
-		if shardSession.TransactionId != 0 {
-			inTransaction++
-		}
-	}
-	assert.Equal(t, 1, inTransaction)
+	require.Len(t, session.ShardSessions, 1)
+	assert.Equal(t, topodatapb.TabletType_RDONLY, session.ShardSessions[0].Target.TabletType)
+	assert.NotZero(t, session.ShardSessions[0].TransactionId)
+	assert.EqualValues(t, 1, rdonly.ReserveCount.Load())
 	exec("commit")
 	assert.EqualValues(t, 1, rdonly.CommitCount.Load())
+}
+
+// When a pool matches two shard sessions for a shard and the first one's
+// connection is lost, vtgate uses the other one instead of reserving a new
+// connection. Otherwise the session would hold two shard sessions for one
+// target, and a SET would reach only the first.
+func TestTabletTypePoolLostConnectionUsesOtherShardSession(t *testing.T) {
+	ks := "TestTabletTypePoolLostOther"
+	ctx, executor, _, _, replica, rdonly := setupTabletTypePool(t, ks)
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{Autocommit: true, InReservedConn: true})
+	exec := func(sql string) {
+		t.Helper()
+		_, err := executor.Execute(ctx, nil, "TestExecute", session, sql, nil, false)
+		require.NoError(t, err, sql)
+	}
+	exec("use `" + ks + ":-20@replica`")
+	exec("select id from t")
+	exec("use `" + ks + ":-20@rdonly`")
+	exec("select id from t")
+	require.Len(t, session.ShardSessions, 2)
+
+	// The pool matches the replica's shard session first, and its connection
+	// is lost.
+	exec("use `" + ks + ":-20@replica,rdonly`")
+	replica.MustFailCodes[vtrpcpb.Code_UNAVAILABLE] = 1
+	exec("select id from t")
+
+	assert.EqualValues(t, 1, replica.ReserveCount.Load())
+	assert.EqualValues(t, 1, rdonly.ReserveCount.Load())
+	assert.EqualValues(t, 2, rdonly.ExecCount.Load())
+	require.Len(t, session.ShardSessions, 1)
+	assert.Equal(t, topodatapb.TabletType_RDONLY, session.ShardSessions[0].Target.TabletType)
+}
+
+// A session pinned to a tablet alias stays on that tablet. If the tablet
+// leaves the healthcheck, its reserved connection fails instead of moving to
+// another tablet, which the pinned session couldn't use afterwards.
+func TestReservedConnectionPinnedTabletLeavesHealthcheck(t *testing.T) {
+	ks := "TestReservedPinned"
+	ctx, executor, hc, _, replica, _ := setupTabletTypePool(t, ks)
+	otherReplica := hc.AddTestTablet("pool", "otherreplica", 4, ks, "-20", topodatapb.TabletType_REPLICA, true, 1, nil)
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{Autocommit: true, InReservedConn: true})
+	exec := func(sql string) error {
+		_, err := executor.Execute(ctx, nil, "TestExecute", session, sql, nil, false)
+		return err
+	}
+	require.NoError(t, exec("use `"+ks+":-20@replica|"+topoproto.TabletAliasString(replica.Tablet().Alias)+"`"))
+	require.NoError(t, exec("select id from t"))
+	require.EqualValues(t, 1, replica.ReserveCount.Load())
+
+	hc.RemoveTablet(replica.Tablet())
+	for range 2 {
+		require.Error(t, exec("select id from t"))
+	}
+	assert.Zero(t, otherReplica.ExecCount.Load())
+	assert.Zero(t, otherReplica.ReserveCount.Load())
+	require.Len(t, session.ShardSessions, 1)
+	assert.Equal(t, replica.Tablet().Alias.Uid, session.ShardSessions[0].TabletAlias.Uid)
 }
 
 // A shard session made through a pool names the type of the tablet that

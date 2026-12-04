@@ -18,6 +18,7 @@ package vtgate
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"runtime/debug"
@@ -137,7 +138,19 @@ const (
 	none reset = iota
 	shard
 	newQS
+	// otherShardSession means the shard session was reset, and another one
+	// still serves the target, so the action should use that one instead of
+	// reserving a new connection.
+	otherShardSession
 )
+
+// errOtherShardSession is returned by a shard's action when it reset the
+// shard session it used, and another one still serves the target. The action
+// is then run again with that shard session. A target that names a pool of
+// tablet types can match more than one shard session for a shard, and
+// reserving a new connection instead would leave two shard sessions with the
+// same target.
+var errOtherShardSession = vterrors.Errorf(vtrpcpb.Code_INTERNAL, "[BUG] shard session was reset, but another one serves the target")
 
 // ExecuteMultiShard is like Execute,
 // but each shard gets its own Sql Queries and BindVariables.
@@ -279,8 +292,10 @@ func (stc *ScatterConn) executeMultiShard(
 			}
 
 			retryRequest := func(exec func()) {
-				retry := checkAndResetShardSession(info, err, session, target)
+				retry := checkAndResetShardSession(info, err, session, target, rs.Target)
 				switch retry {
+				case otherShardSession:
+					err = errOtherShardSession
 				case newQS:
 					// Current tablet is not available, try querying new tablet using gateway.
 					qs = rs.Gateway
@@ -384,7 +399,11 @@ func (stc *ScatterConn) runLockQuery(ctx context.Context, session *econtext.Safe
 	}
 }
 
-func checkAndResetShardSession(info *shardActionInfo, err error, session *econtext.SafeSession, target *querypb.Target) reset {
+// checkAndResetShardSession resets the shard session of a reserved
+// connection that failed with err on target, and returns how to retry.
+// queryTarget is the query's own target: if another shard session still
+// serves it, the retry should use that one.
+func checkAndResetShardSession(info *shardActionInfo, err error, session *econtext.SafeSession, target, queryTarget *querypb.Target) reset {
 	retry := none
 	if info.reservedID != 0 && info.transactionID == 0 {
 		if wasConnectionClosed(err) {
@@ -395,7 +414,9 @@ func checkAndResetShardSession(info *shardActionInfo, err error, session *econte
 		}
 	}
 	if retry != none {
-		_ = session.ResetShard(info.sessionTarget, info.alias)
+		if session.ResetShard(info.alias, info.reservedID) == nil && session.HasShardSession(queryTarget) {
+			return otherShardSession
+		}
 	}
 	return retry
 }
@@ -442,12 +463,17 @@ func getQueryService(ctx context.Context, rs *srvtopo.ResolvedShard, info *shard
 	}
 	// If the session info has only reserved connection and no transaction then we will route it through gateway
 	// Otherwise, we will fail.
-	if info.reservedID == 0 || info.transactionID != 0 {
+	// A session pinned to a tablet alias can't move to another tablet, so it
+	// fails until the tablet is back.
+	if info.reservedID == 0 || info.transactionID != 0 || session.GetTargetTabletAlias() != nil {
 		return nil, nil, err
 	}
-	err = session.ResetShard(info.sessionTarget, info.alias)
+	err = session.ResetShard(info.alias, info.reservedID)
 	if err != nil {
 		return nil, nil, err
+	}
+	if session.HasShardSession(rs.Target) {
+		return nil, nil, errOtherShardSession
 	}
 	// The reserved connection is gone with its tablet, so reserve a new one
 	// on whichever healthy tablet the gateway picks for the target.
@@ -551,8 +577,10 @@ func (stc *ScatterConn) StreamExecuteMulti(
 			}
 
 			retryRequest := func(exec func()) {
-				retry := checkAndResetShardSession(info, err, session, target)
+				retry := checkAndResetShardSession(info, err, session, target, rs.Target)
 				switch retry {
+				case otherShardSession:
+					err = errOtherShardSession
 				case newQS:
 					// Current tablet is not available, try querying new tablet using gateway.
 					qs = rs.Gateway
@@ -813,11 +841,20 @@ func (stc *ScatterConn) multiGoTransaction(
 		startTime, statsKey := stc.startAction(name, rs.Target)
 		defer stc.endAction(startTime, allErrors, statsKey, &err, session)
 
-		info, shardSession, err := actionInfo(ctx, rs.Target, session, autocommit, stc.txConn.txMode.TransactionMode())
-		if err != nil {
-			return
+		var info *shardActionInfo
+		var shardSession *vtgatepb.Session_ShardSession
+		for {
+			info, shardSession, err = actionInfo(ctx, rs.Target, session, autocommit, stc.txConn.txMode.TransactionMode())
+			if err != nil {
+				return
+			}
+			info, err = action(rs, i, info)
+			// Each errOtherShardSession follows the removal of a shard
+			// session, so this ends.
+			if !errors.Is(err, errOtherShardSession) {
+				break
+			}
 		}
-		info, err = action(rs, i, info)
 		if info == nil {
 			return
 		}

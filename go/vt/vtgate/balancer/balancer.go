@@ -405,20 +405,24 @@ func (b *flowBalancer) allocateFlows(allTablets []*discovery.TabletHealth) *targ
 
 // allocationKey returns the key for target's allocation. A target that names
 // a pool of tablet types, such as replica,rdonly, gets its own key, so its
-// allocation does not replace the allocation for its first tablet type.
+// allocation does not replace the allocation for its first tablet type. The
+// pool's types are sorted, so replica,rdonly and rdonly,replica, which name
+// the same tablets, share one allocation.
 func allocationKey(target *querypb.Target) discovery.KeyspaceShardTabletType {
 	if len(target.TabletTypes) == 0 {
 		return discovery.KeyFromTarget(target)
 	}
-	return discovery.KeyspaceShardTabletType(target.Keyspace + "." + target.Shard + "." + topoproto.MakeStringTypeCSV(target.TabletTypes))
+	return discovery.KeyspaceShardTabletType(target.Keyspace + "." + target.Shard + "." + strings.Join(topoproto.MakeStringTypeList(target.TabletTypes), ","))
 }
 
 // getAllocation builds the allocation map if needed and returns a copy of the map
 func (b *flowBalancer) getAllocation(target *querypb.Target, tablets []*discovery.TabletHealth) (map[uint32]int, int) {
+	key := allocationKey(target)
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	allocation, exists := b.allocations[allocationKey(target)]
+	allocation, exists := b.allocations[key]
 	if exists && (len(allocation.Allocation)+len(allocation.Unallocated)) == len(tablets) {
 		mismatch := false
 		for _, tablet := range tablets {
@@ -436,7 +440,7 @@ func (b *flowBalancer) getAllocation(target *querypb.Target, tablets []*discover
 	}
 
 	allocation = b.allocateFlows(tablets)
-	b.allocations[allocationKey(target)] = allocation
+	b.allocations[key] = allocation
 
 	return allocation.Allocation, allocation.TotalAllocation
 }
