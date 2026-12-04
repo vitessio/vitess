@@ -212,6 +212,12 @@ type TabletManager struct {
 	// first before other mutexes.
 	actionSema *semaphore.Weighted
 
+	// bufferPoolDumpSem serializes the buffer pool dumps that SendBufferPoolPages
+	// runs: a concurrent second call would take the raised dump_pct as the original
+	// and could not tell its dump's completion status from the first one's. A waiter
+	// gives up when its context ends.
+	bufferPoolDumpSem *semaphore.Weighted
+
 	// mutex protects all the following fields (that start with '_'),
 	// only hold the mutex to update the fields, nothing else.
 	mutex sync.Mutex
@@ -247,6 +253,9 @@ type TabletManager struct {
 	_lockTablesTimer      *time.Timer
 	// _isBackupRunning tells us whether there is a backup that is currently running
 	_isBackupRunning bool
+	// _bufferPoolLoad is the latest buffer pool warm-up or self-restart job, or
+	// nil if none has started since vttablet started.
+	_bufferPoolLoad *bufferPoolLoad
 
 	// mysqlVersion caches the MySQL server version string. It has its own lock
 	// (not tm.mutex) so reads never contend with unrelated TabletManager
@@ -470,6 +479,7 @@ func (tm *TabletManager) Start(tablet *topodatapb.Tablet, config *tabletenv.Tabl
 
 	tm.tmState = newTMState(tm, tablet)
 	tm.actionSema = semaphore.NewWeighted(1)
+	tm.bufferPoolDumpSem = semaphore.NewWeighted(1)
 	tm._waitForGrantsComplete = make(chan struct{})
 
 	tm.baseTabletType = tablet.Type

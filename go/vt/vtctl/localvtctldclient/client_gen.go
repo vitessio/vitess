@@ -285,6 +285,11 @@ func (client *localVtctldClient) GetBackups(ctx context.Context, in *vtctldatapb
 	return client.s.GetBackups(ctx, in)
 }
 
+// GetBufferPoolPageLoadStatus is part of the vtctlservicepb.VtctldClient interface.
+func (client *localVtctldClient) GetBufferPoolPageLoadStatus(ctx context.Context, in *vtctldatapb.GetBufferPoolPageLoadStatusRequest, opts ...grpc.CallOption) (*vtctldatapb.GetBufferPoolPageLoadStatusResponse, error) {
+	return client.s.GetBufferPoolPageLoadStatus(ctx, in)
+}
+
 // GetCellInfo is part of the vtctlservicepb.VtctldClient interface.
 func (client *localVtctldClient) GetCellInfo(ctx context.Context, in *vtctldatapb.GetCellInfoRequest, opts ...grpc.CallOption) (*vtctldatapb.GetCellInfoResponse, error) {
 	return client.s.GetCellInfo(ctx, in)
@@ -435,6 +440,11 @@ func (client *localVtctldClient) LaunchSchemaMigration(ctx context.Context, in *
 	return client.s.LaunchSchemaMigration(ctx, in)
 }
 
+// LoadBufferPoolPagesFromPrimary is part of the vtctlservicepb.VtctldClient interface.
+func (client *localVtctldClient) LoadBufferPoolPagesFromPrimary(ctx context.Context, in *vtctldatapb.LoadBufferPoolPagesFromPrimaryRequest, opts ...grpc.CallOption) (*vtctldatapb.LoadBufferPoolPagesFromPrimaryResponse, error) {
+	return client.s.LoadBufferPoolPagesFromPrimary(ctx, in)
+}
+
 // LookupVindexComplete is part of the vtctlservicepb.VtctldClient interface.
 func (client *localVtctldClient) LookupVindexComplete(ctx context.Context, in *vtctldatapb.LookupVindexCompleteRequest, opts ...grpc.CallOption) (*vtctldatapb.LookupVindexCompleteResponse, error) {
 	return client.s.LookupVindexComplete(ctx, in)
@@ -563,6 +573,11 @@ func (client *localVtctldClient) ReparentTablet(ctx context.Context, in *vtctlda
 // ReshardCreate is part of the vtctlservicepb.VtctldClient interface.
 func (client *localVtctldClient) ReshardCreate(ctx context.Context, in *vtctldatapb.ReshardCreateRequest, opts ...grpc.CallOption) (*vtctldatapb.WorkflowStatusResponse, error) {
 	return client.s.ReshardCreate(ctx, in)
+}
+
+// RestartWithBufferPoolPrewarm is part of the vtctlservicepb.VtctldClient interface.
+func (client *localVtctldClient) RestartWithBufferPoolPrewarm(ctx context.Context, in *vtctldatapb.RestartWithBufferPoolPrewarmRequest, opts ...grpc.CallOption) (*vtctldatapb.RestartWithBufferPoolPrewarmResponse, error) {
+	return client.s.RestartWithBufferPoolPrewarm(ctx, in)
 }
 
 type restoreFromBackupStreamAdapter struct {

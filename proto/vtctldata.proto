@@ -933,6 +933,14 @@ message GetCellsAliasesResponse {
   map<string, topodata.CellsAlias> aliases = 1;
 }
 
+message GetBufferPoolPageLoadStatusRequest {
+  topodata.TabletAlias tablet_alias = 1;
+}
+
+message GetBufferPoolPageLoadStatusResponse {
+  tabletmanagerdata.GetBufferPoolPageLoadStatusResponse status = 1;
+}
+
 message GetFullStatusRequest {
   topodata.TabletAlias tablet_alias = 1;
 }
@@ -1295,6 +1303,27 @@ message LaunchSchemaMigrationRequest {
 message LaunchSchemaMigrationResponse {
   map<string, uint64> rows_affected_by_shard = 1;
 }
+
+message LoadBufferPoolPagesFromPrimaryRequest {
+  topodata.TabletAlias tablet_alias = 1;
+  // mysql_shutdown_timeout bounds the replica's mysqld shutdown; unset uses the tablet default.
+  vttime.Duration mysql_shutdown_timeout = 2;
+  // load_timeout bounds the wait for the load while the tablet is drained; unset means 1 hour.
+  vttime.Duration load_timeout = 3;
+}
+
+message LoadBufferPoolPagesFromPrimaryResponse {}
+
+message RestartWithBufferPoolPrewarmRequest {
+  topodata.TabletAlias tablet_alias = 1;
+  // mysql_shutdown_timeout bounds the mysqld shutdown, which writes the full page list because
+  // the job sets innodb_buffer_pool_dump_pct to 100 (MySQL dumps 25% by default).
+  vttime.Duration mysql_shutdown_timeout = 2;
+  // load_timeout bounds the wait for the load while the tablet is drained; unset means 1 hour.
+  vttime.Duration load_timeout = 3;
+}
+
+message RestartWithBufferPoolPrewarmResponse {}
 
 message LookupVindexCompleteRequest {
   // Where the lookup vindex lives.

@@ -62,6 +62,13 @@ func init() {
 	}
 }
 
+// BufferPoolPagesStream is the client side of the SendBufferPoolPages stream. Recv returns
+// io.EOF after the last message. A caller that stops reading early must cancel the context
+// that it passed to SendBufferPoolPages, which releases the stream and its connection.
+type BufferPoolPagesStream interface {
+	Recv() (*tabletmanagerdatapb.SendBufferPoolPagesResponse, error)
+}
+
 // TabletManagerClient defines the interface used to talk to a remote tablet
 type TabletManagerClient interface {
 	//
@@ -292,6 +299,24 @@ type TabletManagerClient interface {
 
 	// RestoreFromBackup deletes local data and restores database from backup
 	RestoreFromBackup(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.RestoreFromBackupRequest) (logutil.EventStream, error)
+
+	//
+	// Buffer pool warm-up related methods
+	//
+
+	// LoadBufferPoolPagesFromPrimary warms the tablet's InnoDB buffer pool from the
+	// primary's page list.
+	LoadBufferPoolPagesFromPrimary(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryRequest) (*tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryResponse, error)
+
+	// RestartWithBufferPoolPrewarm restarts the tablet's mysqld and reloads the
+	// buffer pool that it had.
+	RestartWithBufferPoolPrewarm(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.RestartWithBufferPoolPrewarmRequest) (*tabletmanagerdatapb.RestartWithBufferPoolPrewarmResponse, error)
+
+	// SendBufferPoolPages streams the tablet's buffer pool page list.
+	SendBufferPoolPages(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.SendBufferPoolPagesRequest) (BufferPoolPagesStream, error)
+
+	// GetBufferPoolPageLoadStatus reports the progress of the buffer pool warm-up.
+	GetBufferPoolPageLoadStatus(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.GetBufferPoolPageLoadStatusRequest) (*tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse, error)
 
 	// Throttler
 	CheckThrottler(ctx context.Context, tablet *topodatapb.Tablet, request *tabletmanagerdatapb.CheckThrottlerRequest) (*tabletmanagerdatapb.CheckThrottlerResponse, error)

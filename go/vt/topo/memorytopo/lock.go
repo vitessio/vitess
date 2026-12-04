@@ -100,9 +100,10 @@ func (c *Conn) lock(ctx context.Context, dirPath, contents string, named, wait b
 
 		c.factory.mu.Lock()
 
-		if c.factory.err != nil {
+		// Read under the lock, which SetError takes to change it.
+		if err := c.factory.err; err != nil {
 			c.factory.mu.Unlock()
-			return nil, c.factory.err
+			return nil, err
 		}
 
 		var n *node
