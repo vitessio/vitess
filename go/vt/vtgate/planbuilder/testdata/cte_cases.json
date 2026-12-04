@@ -2585,5 +2585,106 @@
         "user.multicol_tbl"
       ]
     }
+  },
+  {
+    "comment": "CTE with a tuple IN on a multicol vindex, referenced by two UNION ALL routes: the second keeps the filter of the CTE",
+    "query": "with c as (select cola, colb, colx from multicol_tbl where (cola, colb) in ((:a, :b), (:c, :d))) select colx from c union all select colx from c where (cola, colb) in ((:e, :f))",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with c as (select cola, colb, colx from multicol_tbl where (cola, colb) in ((:a, :b), (:c, :d))) select colx from c union all select colx from c where (cola, colb) in ((:e, :f))",
+      "Instructions": {
+        "OperatorType": "Concatenate",
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "MultiEqual",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select colx from (select cola, colb, colx from multicol_tbl where 1 != 1) as c where 1 != 1",
+            "Query": "select colx from (select cola, colb, colx from multicol_tbl where (cola, colb) in ::__vals) as c",
+            "TupleArgs": "((:a, :b), (:c, :d))",
+            "Values": [
+              "(:a, :c)",
+              "(:b, :d)"
+            ],
+            "Vindex": "multicolIdx"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "MultiEqual",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select colx from (select cola, colb, colx from multicol_tbl where 1 != 1) as c where 1 != 1",
+            "Query": "select colx from (select cola, colb, colx from multicol_tbl where (cola, colb) in ((:a, :b), (:c, :d)) and (cola, colb) in ::__vals) as c",
+            "TupleArgs": "((:e, :f))",
+            "Values": [
+              "(:e)",
+              "(:f)"
+            ],
+            "Vindex": "multicolIdx"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    },
+    "skip_e2e": true
+  },
+  {
+    "comment": "CTE with a tuple IN on a multicol vindex, joined to itself on an EqualUnique route that does not bind __vals",
+    "query": "with c as (select cola, colb, colx from multicol_tbl where (cola, colb) in ((:a, :b), (:c, :d))) select c1.colx from c c1 join c c2 where c2.cola = :e and c2.colb = :f",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "with c as (select cola, colb, colx from multicol_tbl where (cola, colb) in ((:a, :b), (:c, :d))) select c1.colx from c c1 join c c2 where c2.cola = :e and c2.colb = :f",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "Join",
+        "JoinColumnIndexes": "L:0",
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "MultiEqual",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select c1.colx from (select cola, colb, colx from multicol_tbl where 1 != 1) as c1 where 1 != 1",
+            "Query": "select c1.colx from (select cola, colb, colx from multicol_tbl where (cola, colb) in ::__vals) as c1",
+            "TupleArgs": "((:a, :b), (:c, :d))",
+            "Values": [
+              "(:a, :c)",
+              "(:b, :d)"
+            ],
+            "Vindex": "multicolIdx"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select 1 from (select cola, colb, colx from multicol_tbl where 1 != 1) as c2 where 1 != 1",
+            "Query": "select 1 from (select cola, colb, colx from multicol_tbl where (cola, colb) in ((:a, :b), (:c, :d)) and cola = :e and colb = :f) as c2",
+            "Values": [
+              ":e",
+              ":f"
+            ],
+            "Vindex": "multicolIdx"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    },
+    "skip_e2e": true
   }
 ]

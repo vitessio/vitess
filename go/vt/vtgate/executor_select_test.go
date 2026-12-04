@@ -31,6 +31,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	_flag "vitess.io/vitess/go/internal/flag"
 	"vitess.io/vitess/go/mysql/collations"
@@ -4461,9 +4462,10 @@ func TestMultiColMixedPredicates(t *testing.T) {
 	}
 }
 
-// TestMultiColTupleInPerShardValues checks that a tuple IN on all the columns of a multi-column
-// vindex sends each shard only the tuples that map to it, with the values that the client sent.
-func TestMultiColTupleInPerShardValues(t *testing.T) {
+// createMultiColExecutor returns a normalizing executor for multiColVschema, with the shards
+// -20, 20-20a0c0 and 20a0c0-. cola = 252 maps to -20, cola = 606 maps to 20-20a0c0 with
+// colb = x'1f' and to 20a0c0- with colb = x'a1'.
+func createMultiColExecutor(t *testing.T) (*Executor, []*sandboxconn.SandboxConn) {
 	ctx := utils.LeakCheckContext(t)
 
 	// Special setup: Don't use createLegacyExecutorEnv.
@@ -4475,47 +4477,102 @@ func TestMultiColTupleInPerShardValues(t *testing.T) {
 	s.VSchema = multiColVschema
 	serv := newSandboxForCells(ctx, []string{cell})
 	resolver := newTestResolver(ctx, hc, serv, cell)
-	shards := []string{"-20", "20-20a0c0", "20a0c0-"}
 	var conns []*sandboxconn.SandboxConn
-	for _, shard := range shards {
+	for _, shard := range []string{"-20", "20-20a0c0", "20a0c0-"} {
 		sbc := hc.AddTestTablet(cell, shard, 1, ks, shard, topodatapb.TabletType_PRIMARY, true, 1, nil)
 		conns = append(conns, sbc)
 	}
 	executor := createExecutor(ctx, serv, cell, resolver)
-	defer executor.Close()
+	t.Cleanup(executor.Close)
 	executor.config.Normalize = true
+	return executor, conns
+}
 
-	tuple := func(cola int64, colb string, colc string) *querypb.Value {
+// TestMultiColTupleInPerShardValues checks that a tuple IN on all the columns of a multi-column
+// vindex sends each shard only the tuples that map to it, with the values that the client sent.
+func TestMultiColTupleInPerShardValues(t *testing.T) {
+	executor, conns := createMultiColExecutor(t)
+
+	tuple := func(cola sqltypes.Value, colb string, colc string) *querypb.Value {
 		return sqltypes.TupleToProto([]sqltypes.Value{
-			sqltypes.NewInt64(cola),
+			cola,
 			sqltypes.MakeTrusted(sqltypes.HexVal, []byte(colb)),
 			sqltypes.NewVarChar(colc),
 		})
 	}
-	// cola = 252 maps to -20, cola = 606 maps to 20-20a0c0 with colb = x'1f'
-	// and to 20a0c0- with colb = x'a1'.
-	where := "(cola, colb, colc) in ((252, x'a1', 'x'), (606, x'1f', 'y'), (606, x'a1', 'z'), (252, x'1f', 'w'))"
-	wantVals := [][]*querypb.Value{
-		{tuple(252, "x'A1'", "x"), tuple(252, "x'1F'", "w")},
-		{tuple(606, "x'1F'", "y")},
-		{tuple(606, "x'A1'", "z")},
-	}
+	tcases := []struct {
+		where    string
+		wantVals [][]*querypb.Value
+	}{{
+		where: "(cola, colb, colc) in ((252, x'a1', 'x'), (606, x'1f', 'y'), (606, x'a1', 'z'), (252, x'1f', 'w'))",
+		wantVals: [][]*querypb.Value{
+			{tuple(sqltypes.NewInt64(252), "x'A1'", "x"), tuple(sqltypes.NewInt64(252), "x'1F'", "w")},
+			{tuple(sqltypes.NewInt64(606), "x'1F'", "y")},
+			{tuple(sqltypes.NewInt64(606), "x'A1'", "z")},
+		},
+	}}
 
 	session := econtext.NewAutocommitSession(&vtgatepb.Session{})
 	for _, stmt := range []string{"select * from multicoltbl where ", "update multicoltbl set z = 1 where ", "delete from multicoltbl where "} {
-		sql := stmt + where
+		for _, tcase := range tcases {
+			sql := stmt + tcase.where
+			t.Run(sql, func(t *testing.T) {
+				for _, sbc := range conns {
+					sbc.Queries = nil
+				}
+				_, err := executor.Execute(t.Context(), nil, "TestMultiColTupleInPerShardValues", session, sql, nil, false)
+				require.NoError(t, err)
+				for i, sbc := range conns {
+					shard := sbc.Tablet().Shard
+					if tcase.wantVals[i] == nil {
+						assert.Empty(t, sbc.Queries, "shard %s", shard)
+						continue
+					}
+					require.Len(t, sbc.Queries, 1, "shard %s", shard)
+					query := sbc.Queries[0]
+					assert.Contains(t, query.Sql, "in ::"+engine.ListVarName)
+					want := &querypb.BindVariable{Type: querypb.Type_TUPLE, Values: tcase.wantVals[i]}
+					assert.True(t, proto.Equal(want, query.BindVariables[engine.ListVarName]), "shard %s gets %v", shard, query.BindVariables[engine.ListVarName])
+				}
+			})
+		}
+	}
+}
+
+// TestMultiColTupleInSharedCTE checks that rewriting a tuple IN to ::__vals for one route does not
+// change the statements of other routes that share the AST, as the references to a CTE do.
+func TestMultiColTupleInSharedCTE(t *testing.T) {
+	executor, conns := createMultiColExecutor(t)
+
+	cte := "with c as (select cola, colb, colc from multicoltbl where (cola, colb, colc) in ((252, x'a1', 'x'), (606, x'1f', 'y'))) "
+	for _, sql := range []string{
+		// the second route still needs the filter of the CTE
+		cte + "select colc from c union all select colc from c where (cola, colb, colc) in ((606, x'a1', 'z'))",
+		// the second route is EqualUnique, and does not bind __vals
+		cte + "select c1.colc from c c1 join c c2 where c2.cola = 252 and c2.colb = x'a1' and c2.colc = 'x'",
+		cte + "select colc from c union all select colc from c where cola = 252 and colb = x'a1' and colc = 'x'",
+	} {
 		t.Run(sql, func(t *testing.T) {
 			for _, sbc := range conns {
 				sbc.Queries = nil
 			}
-			_, err := executor.Execute(ctx, nil, "TestMultiColTupleInPerShardValues", session, sql, nil, false)
+			session := econtext.NewAutocommitSession(&vtgatepb.Session{})
+			_, err := executor.Execute(t.Context(), nil, "TestMultiColTupleInSharedCTE", session, sql, nil, false)
 			require.NoError(t, err)
-			for i, sbc := range conns {
-				require.Len(t, sbc.Queries, 1, "shard %s", shards[i])
-				query := sbc.Queries[0]
-				assert.Contains(t, query.Sql, "in ::"+engine.ListVarName)
-				assert.Equal(t, &querypb.BindVariable{Type: querypb.Type_TUPLE, Values: wantVals[i]}, query.BindVariables[engine.ListVarName], "shard %s", shards[i])
+			var count int
+			for _, sbc := range conns {
+				for _, query := range sbc.Queries {
+					count++
+					switch strings.Count(query.Sql, "::"+engine.ListVarName) {
+					case 0:
+					case 1:
+						assert.Contains(t, query.BindVariables, engine.ListVarName, "query %s", query.Sql)
+					default:
+						assert.Fail(t, "the CTE filter was rewritten for another route", "query %s", query.Sql)
+					}
+				}
 			}
+			require.NotZero(t, count)
 		})
 	}
 }
