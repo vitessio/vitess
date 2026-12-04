@@ -132,7 +132,9 @@ jobs:
 
   java:
     name: Publish the Java client to Maven Central
-    needs: verify
+    # A version on Maven Central is permanent, so it comes only after the
+    # GitHub release of the tag has been published and checked.
+    needs: [verify, github]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     # Holds the Central Portal token and the signing key, and admits only
