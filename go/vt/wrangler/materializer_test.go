@@ -3232,6 +3232,78 @@ func TestMaterializerSourceShardSelection(t *testing.T) {
 	}
 }
 
+// TestPrimaryVindexesDiffer tests that primary vindexes of the same type
+// differ when their params differ, since params can change the keyspace id
+// that a vindex maps a row to.
+func TestPrimaryVindexesDiffer(t *testing.T) {
+	keyspace := func(vindexType string, params map[string]string, columns ...string) *vschemapb.Keyspace {
+		return &vschemapb.Keyspace{
+			Sharded: true,
+			Vindexes: map[string]*vschemapb.Vindex{
+				"vdx": {Type: vindexType, Params: params},
+			},
+			Tables: map[string]*vschemapb.Table{
+				"t1": {
+					ColumnVindexes: []*vschemapb.ColumnVindex{{
+						Columns: columns,
+						Name:    "vdx",
+					}},
+				},
+			},
+		}
+	}
+	testCases := []struct {
+		name           string
+		source, target *vschemapb.Keyspace
+		want           bool
+	}{
+		{
+			name:   "same type, no params",
+			source: keyspace("xxhash", nil, "c1"),
+			target: keyspace("xxhash", map[string]string{}, "c1"),
+			want:   false,
+		},
+		{
+			name:   "same type, same params",
+			source: keyspace("cfc", map[string]string{"hash": "md5", "offsets": "[1,2]"}, "c1"),
+			target: keyspace("cfc", map[string]string{"hash": "md5", "offsets": "[1,2]"}, "c1"),
+			want:   false,
+		},
+		{
+			name:   "cfc with different offsets",
+			source: keyspace("cfc", map[string]string{"hash": "md5", "offsets": "[1,2]"}, "c1"),
+			target: keyspace("cfc", map[string]string{"hash": "md5", "offsets": "[2,4]"}, "c1"),
+			want:   true,
+		},
+		{
+			name:   "numeric_static_map with different maps",
+			source: keyspace("numeric_static_map", map[string]string{"json": `{"1": 2}`}, "c1"),
+			target: keyspace("numeric_static_map", map[string]string{"json": `{"1": 3}`}, "c1"),
+			want:   true,
+		},
+		{
+			name:   "multicol with different column vindexes",
+			source: keyspace("multicol", map[string]string{"column_count": "2"}, "c1", "c2"),
+			target: keyspace("multicol", map[string]string{"column_count": "2", "column_vindex": "xxhash,xxhash"}, "c1", "c2"),
+			want:   true,
+		},
+		{
+			name:   "multicol with different column bytes",
+			source: keyspace("multicol", map[string]string{"column_count": "2", "column_bytes": "1,7"}, "c1", "c2"),
+			target: keyspace("multicol", map[string]string{"column_count": "2", "column_bytes": "4,4"}, "c1", "c2"),
+			want:   true,
+		},
+	}
+	ms := &vtctldatapb.MaterializeSettings{
+		TableSettings: []*vtctldatapb.TableMaterializeSettings{{TargetTable: "t1"}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, primaryVindexesDiffer(ms, tc.source, tc.target))
+		})
+	}
+}
+
 // TestMoveTablesDDLFlag tests that we save the on-ddl flag value in the workflow.
 // Note:
 //   - TestPlayerDDL tests that the vplayer correctly implements the ddl behavior

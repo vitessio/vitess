@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -1696,6 +1697,13 @@ func primaryVindexesDiffer(ms *vtctldatapb.MaterializeSettings, source, target *
 		}
 		// Compare source and target vindex type.
 		if !strings.EqualFold(spv.Type, tpv.Type) {
+			return true
+		}
+		// Compare source and target vindex params. Vindexes of the same type
+		// can map the same row to different keyspace ids when their params
+		// differ, e.g. multicol with a different column_vindex or column_bytes,
+		// or cfc with different offsets.
+		if !maps.Equal(spv.Params, tpv.Params) {
 			return true
 		}
 	}
