@@ -155,6 +155,7 @@ func (vc *vcopier) copyAll(ctx context.Context, settings binlogplayer.VRSettings
 			return io.EOF
 		default:
 		}
+		vc.vr.clearPreservedMessageOnCopyProgress()
 		if tableName != state.currentTableName {
 			if copyWorkQueue != nil {
 				copyWorkQueue.close()
