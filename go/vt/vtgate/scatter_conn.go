@@ -406,7 +406,9 @@ func getQueryService(ctx context.Context, rs *srvtopo.ResolvedShard, info *shard
 	if err != nil {
 		return nil, err
 	}
-	// Returning rs.Gateway will make the gateway to choose new healthy tablet for the targeted tablet type.
+	// The reserved connection is gone with its tablet, so reserve a new one
+	// on whichever healthy tablet the gateway picks for the target.
+	info.reserveAgain()
 	return rs.Gateway, nil
 }
 
@@ -524,6 +526,7 @@ func (stc *ScatterConn) StreamExecuteMulti(
 					retryRequest(func() {
 						// we seem to have lost our connection. it was a reserved connection, let's try to recreate it
 						info.actionNeeded = reserve
+						info.ignoreOldSession = true
 						var state queryservice.ReservedState
 						state, err = qs.ReserveStreamExecute(ctx, session, rs.Target, session.SetPreQueries(), query, bindVars[i], 0 /*transactionId*/, opts, observedCallback)
 						reservedID = state.ReservedID
@@ -539,6 +542,7 @@ func (stc *ScatterConn) StreamExecuteMulti(
 					retryRequest(func() {
 						// we seem to have lost our connection. it was a reserved connection, let's try to recreate it
 						info.actionNeeded = reserveBegin
+						info.ignoreOldSession = true
 						var state queryservice.ReservedTransactionState
 						state, err = qs.ReserveBeginStreamExecute(ctx, session, rs.Target, session.SetPreQueries(), session.SavePoints(), query, bindVars[i], opts, observedCallback)
 						transactionID = state.TransactionID
@@ -1012,6 +1016,20 @@ type shardActionInfo struct {
 	// The old reference should be ignored and new shard session should be added to the session.
 	ignoreOldSession bool
 	rowsAffected     bool
+}
+
+// reserveAgain makes the action reserve a new connection in place of the
+// lost one, and record it as a new shard session.
+func (sai *shardActionInfo) reserveAgain() {
+	switch sai.actionNeeded {
+	case nothing:
+		sai.actionNeeded = reserve
+	case begin:
+		sai.actionNeeded = reserveBegin
+	}
+	sai.reservedID = 0
+	sai.alias = nil
+	sai.ignoreOldSession = true
 }
 
 func (sai *shardActionInfo) TransactionID() int64 {

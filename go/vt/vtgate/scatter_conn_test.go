@@ -804,3 +804,116 @@ func TestActionInfoWithTabletAlias(t *testing.T) {
 		assert.Nil(t, info.alias)
 	})
 }
+
+// TestReservedConnStreamRetry checks that when a streaming query finds its
+// reserved connection lost, the connection vtgate reserves in its place, and
+// for a transaction the one it begins, is kept in the session.
+func TestReservedConnStreamRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		inTransaction bool
+	}{
+		{name: "reserve", inTransaction: false},
+		{name: "reserveBegin", inTransaction: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := utils.LeakCheckContext(t)
+
+			keyspace := "TestReservedConnStreamRetry"
+			createSandbox(keyspace)
+			hc := discovery.NewFakeHealthCheck(nil)
+			sc := newTestScatterConn(ctx, hc, newSandboxForCells(ctx, []string{"aa"}), "aa")
+			sbc := hc.AddTestTablet("aa", "0", 1, keyspace, "0", topodatapb.TabletType_REPLICA, true, 1, nil)
+			res := srvtopo.NewResolver(newSandboxForCells(ctx, []string{"aa"}), sc.gateway, "aa")
+			rss, _, err := res.ResolveDestinations(ctx, keyspace, topodatapb.TabletType_REPLICA, nil, []key.ShardDestination{key.DestinationShard("0")})
+			require.NoError(t, err)
+			bindVars := []map[string]*querypb.BindVariable{{}}
+			stream := func(session *econtext.SafeSession) error {
+				return vterrors.Aggregate(sc.StreamExecuteMulti(ctx, nil, "query", rss, bindVars, session, false /* autocommit */, func(*sqltypes.Result) error {
+					return nil
+				}, nullResultsObserver{}, false))
+			}
+
+			session := econtext.NewSafeSession(&vtgatepb.Session{InReservedConn: true})
+			require.NoError(t, stream(session))
+			require.Len(t, session.ShardSessions, 1)
+			oldReservedID := session.ShardSessions[0].ReservedId
+
+			// With a transaction, the next query begins one on the reserved
+			// connection. Otherwise it runs on the reserved connection.
+			session.Session.InTransaction = tc.inTransaction
+			sbc.EphemeralShardErr = sqlerror.NewSQLError(sqlerror.CRServerGone, sqlerror.SSUnknownSQLState, "lost connection")
+			require.NoError(t, stream(session))
+			require.Len(t, session.ShardSessions, 1)
+			shardSession := session.ShardSessions[0]
+			assert.NotEqual(t, oldReservedID, shardSession.ReservedId)
+			if tc.inTransaction {
+				assert.NotZero(t, shardSession.TransactionId)
+			}
+
+			// The next query uses that connection, and reserves no other.
+			reserves := sbc.ReserveCount.Load()
+			require.NoError(t, stream(session))
+			assert.Equal(t, reserves, sbc.ReserveCount.Load())
+			require.Len(t, session.ShardSessions, 1)
+			assert.Equal(t, shardSession.ReservedId, session.ShardSessions[0].ReservedId)
+		})
+	}
+}
+
+// TestReservedConnTabletLeavesHealthcheck checks that a reserved connection on
+// a replica that leaves the healthcheck is reserved again on another replica,
+// for queries that stream and queries that don't, and with a transaction to
+// begin.
+func TestReservedConnTabletLeavesHealthcheck(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		stream        bool
+		inTransaction bool
+	}{
+		{name: "execute"},
+		{name: "execute and begin", inTransaction: true},
+		{name: "stream", stream: true},
+		{name: "stream and begin", stream: true, inTransaction: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := utils.LeakCheckContext(t)
+
+			keyspace := "TestReservedConnTabletLeavesHealthcheck"
+			createSandbox(keyspace)
+			hc := discovery.NewFakeHealthCheck(nil)
+			sc := newTestScatterConn(ctx, hc, newSandboxForCells(ctx, []string{"aa"}), "aa")
+			sbc0 := hc.AddTestTablet("aa", "0", 1, keyspace, "0", topodatapb.TabletType_REPLICA, true, 1, nil)
+			res := srvtopo.NewResolver(newSandboxForCells(ctx, []string{"aa"}), sc.gateway, "aa")
+			rss, _, err := res.ResolveDestinations(ctx, keyspace, topodatapb.TabletType_REPLICA, nil, []key.ShardDestination{key.DestinationShard("0")})
+			require.NoError(t, err)
+			run := func(session *econtext.SafeSession) error {
+				if tc.stream {
+					return vterrors.Aggregate(sc.StreamExecuteMulti(ctx, nil, "query", rss, []map[string]*querypb.BindVariable{{}}, session, false /* autocommit */, func(*sqltypes.Result) error {
+						return nil
+					}, nullResultsObserver{}, false))
+				}
+				_, errs := sc.ExecuteMultiShard(ctx, nil, rss, []*querypb.BoundQuery{{Sql: "query"}}, session, false /* autocommit */, false, nullResultsObserver{}, false)
+				return vterrors.Aggregate(errs)
+			}
+
+			session := econtext.NewSafeSession(&vtgatepb.Session{InReservedConn: true})
+			require.NoError(t, run(session))
+			require.Len(t, session.ShardSessions, 1)
+
+			hc.RemoveTablet(sbc0.Tablet())
+			sbc1 := hc.AddTestTablet("aa", "1", 2, keyspace, "0", topodatapb.TabletType_REPLICA, true, 1, nil)
+			session.Session.InTransaction = tc.inTransaction
+			require.NoError(t, run(session))
+
+			require.Len(t, session.ShardSessions, 1)
+			shardSession := session.ShardSessions[0]
+			assert.Equal(t, sbc1.Tablet().Alias.Uid, shardSession.TabletAlias.Uid)
+			assert.NotZero(t, shardSession.ReservedId)
+			if tc.inTransaction {
+				assert.NotZero(t, shardSession.TransactionId)
+			}
+			assert.EqualValues(t, 1, sbc1.ReserveCount.Load())
+		})
+	}
+}
