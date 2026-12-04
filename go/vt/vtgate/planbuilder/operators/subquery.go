@@ -260,7 +260,9 @@ func isNullOnNoRowsAggregation(expr sqlparser.SelectExpr) bool {
 		return false
 	}
 	switch ae.Expr.(type) {
-	case *sqlparser.Max, *sqlparser.Min, *sqlparser.Sum, *sqlparser.Avg, *sqlparser.GroupConcatExpr, *sqlparser.AnyValue:
+	case *sqlparser.Max, *sqlparser.Min, *sqlparser.Sum, *sqlparser.Avg, *sqlparser.GroupConcatExpr, *sqlparser.AnyValue,
+		*sqlparser.Std, *sqlparser.StdDev, *sqlparser.StdPop, *sqlparser.StdSamp,
+		*sqlparser.Variance, *sqlparser.VarPop, *sqlparser.VarSamp:
 		return true
 	}
 	return false
