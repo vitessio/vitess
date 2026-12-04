@@ -21,8 +21,6 @@ import (
 	"slices"
 	"sort"
 
-	"vitess.io/vitess/go/vt/vtgate/planbuilder/operators/predicates"
-
 	"vitess.io/vitess/go/slice"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -32,10 +30,12 @@ import (
 
 type (
 	queryBuilder struct {
-		ctx         *plancontext.PlanningContext
-		stmt        sqlparser.Statement
-		tableNames  []string
-		dmlOperator Operator
+		ctx                *plancontext.PlanningContext
+		stmt               sqlparser.Statement
+		tableNames         []string
+		dmlOperator        Operator
+		inJoin             bool
+		syntheticDualCount int
 	}
 )
 
@@ -52,6 +52,13 @@ func ToSQL(ctx *plancontext.PlanningContext, op Operator) (_ sqlparser.Statement
 
 	q := &queryBuilder{ctx: ctx}
 	buildQuery(op, q)
+	if sel, ok := q.stmt.(*sqlparser.Select); ok && len(sel.From) == 0 && (sel.SelectExprs == nil || len(sel.SelectExprs.Exprs) == 0) {
+		sel.SelectExprs = &sqlparser.SelectExprs{
+			Exprs: []sqlparser.SelectExpr{
+				&sqlparser.AliasedExpr{Expr: sqlparser.NewIntLiteral("1")},
+			},
+		}
+	}
 	if ctx.SemTable != nil {
 		q.sortTables()
 	}
@@ -119,11 +126,8 @@ func (qb *queryBuilder) addTableExpr(
 }
 
 func (qb *queryBuilder) addPredicate(expr sqlparser.Expr) {
-	if jp, ok := expr.(*predicates.JoinPredicate); ok {
-		// we have to strip out the join predicate containers,
-		// otherwise precedence calculations get messed up
-		expr = jp.Current()
-	}
+	// strip out any join predicate containers, otherwise precedence calculations get messed up
+	expr = unwrapJoinPredicate(expr)
 	if expr == nil {
 		return
 	}
@@ -567,6 +571,9 @@ func buildTable(op *Table, qb *queryBuilder) {
 	}
 
 	if !qb.includeTable(op) {
+		if !qb.inJoin && qb.stmt == nil {
+			qb.stmt = &sqlparser.Select{}
+		}
 		return
 	}
 
@@ -613,19 +620,108 @@ func buildProjection(op *Projection, qb *queryBuilder) {
 	}
 }
 
+// addSyntheticDualTable materializes a 1-row dual placeholder for an outer-join
+// side that was omitted from the generated SQL (an unmerged CTE). It is a
+// no-op when the side already has a FROM clause; an existing FROM-less select
+// is reused so that predicates pushed onto the omitted side are preserved.
+func (qb *queryBuilder) addSyntheticDualTable(others ...sqlparser.Statement) {
+	var sel *sqlparser.Select
+	switch stmt := qb.stmt.(type) {
+	case nil:
+		sel = &sqlparser.Select{}
+		qb.stmt = sel
+	case *sqlparser.Select:
+		if len(stmt.From) > 0 {
+			return
+		}
+		sel = stmt
+	default:
+		return
+	}
+	sel.From = append(sel.From, qb.syntheticDualTableExpr(others...))
+}
+
+func (qb *queryBuilder) syntheticDualTableExpr(others ...sqlparser.Statement) sqlparser.TableExpr {
+	alias := qb.syntheticDualAlias(others...)
+	return &sqlparser.AliasedTableExpr{
+		Expr: &sqlparser.DerivedTable{
+			Select: &sqlparser.Select{
+				SelectExprs: &sqlparser.SelectExprs{
+					Exprs: []sqlparser.SelectExpr{
+						&sqlparser.AliasedExpr{Expr: sqlparser.NewIntLiteral("1")},
+					},
+				},
+			},
+		},
+		As: sqlparser.NewIdentifierCS(alias),
+	}
+}
+
+// syntheticDualAlias picks an alias that does not collide with any table name
+// or alias already present in this side or the sibling side of the join.
+func (qb *queryBuilder) syntheticDualAlias(others ...sqlparser.Statement) string {
+	used := make(map[string]struct{})
+	for _, stmt := range append([]sqlparser.Statement{qb.stmt}, others...) {
+		if stmt == nil {
+			continue
+		}
+		_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+			tbl, ok := node.(*sqlparser.AliasedTableExpr)
+			if !ok {
+				return true, nil
+			}
+			if name, isTable := tbl.Expr.(sqlparser.TableName); isTable {
+				used[name.Name.String()] = struct{}{}
+			}
+			if !tbl.As.IsEmpty() {
+				used[tbl.As.String()] = struct{}{}
+			}
+			return true, nil
+		}, stmt)
+	}
+
+	alias := "_vt_cte"
+	if qb.syntheticDualCount > 0 {
+		alias = fmt.Sprintf("_vt_cte_%d", qb.syntheticDualCount)
+	}
+	for {
+		if _, found := used[alias]; !found {
+			break
+		}
+		qb.syntheticDualCount++
+		alias = fmt.Sprintf("_vt_cte_%d", qb.syntheticDualCount)
+	}
+	qb.syntheticDualCount++
+	return alias
+}
+
 func buildApplyJoin(op *ApplyJoin, qb *queryBuilder) {
 	preds := slice.Map(op.JoinPredicates.columns, func(jc applyJoinColumn) sqlparser.Expr {
 		if jc.JoinPredicateID != nil {
 			qb.ctx.PredTracker.Skip(*jc.JoinPredicateID)
 		}
-		return jc.Original
+		return unwrapJoinPredicate(jc.Original)
 	})
 	pred := sqlparser.AndExpressions(preds...)
 
+	prevInJoin := qb.inJoin
+	qb.inJoin = true
 	buildQuery(op.LHS, qb)
 
-	qbR := &queryBuilder{ctx: qb.ctx}
+	qbR := &queryBuilder{ctx: qb.ctx, inJoin: true, syntheticDualCount: qb.syntheticDualCount}
 	buildQuery(op.RHS, qbR)
+	qb.syntheticDualCount = qbR.syntheticDualCount
+	qb.inJoin = prevInJoin
+
+	if !op.JoinType.IsInner() {
+		// An unmerged recursive CTE table is omitted when inJoin is true. For
+		// outer joins inside a merged Route, materialize a 1-row derived dual
+		// placeholder so both the ON predicate and null-extension survive.
+		qb.addSyntheticDualTable(qbR.stmt)
+		qbR.addSyntheticDualTable(qb.stmt)
+		qb.joinWith(qbR, pred, op.JoinType)
+		return
+	}
 
 	switch {
 	// if we have a recursive cte, we might be missing a statement from one of the sides
