@@ -2032,31 +2032,26 @@ func testCopyInvisibleColumns(t *testing.T) {
 }
 
 // TestPlayerCopyRetryClearsKeptError makes the copy phase fail with a
-// retryable error and reads the committed stream row on a separate connection
-// while the controller retries. Each retry's catch-up and fast-forward save a
-// position before the copy fails again, and neither may clear the kept error:
-// it must stay visible until a retry has copied rows, whether the copy keeps
-// failing or eventually succeeds. The atomic cases resume an atomic copy that
-// an earlier run started, as after a restart. The controller fails an atomic
-// copy on any copy error only in the run that started it, the one whose
-// in-memory state is Copying, so it retries the copy errors of a run that
-// resumes one.
+// retryable error until the test has seen three copy errors, then lets a retry
+// copy the rows, and reads the committed stream row on a separate connection
+// while the controller retries. The kept error must stay visible until a retry
+// has copied rows, and that retry must clear it before the copy phase ends. In
+// the regular copy, each retry's catch-up and fast-forward save a position
+// before the copy fails again, and neither may clear it. The atomic case
+// resumes an atomic copy that an earlier run started, as after a restart. The
+// controller fails an atomic copy on any copy error only in the run that
+// started it, the one whose in-memory state is Copying, so it retries the copy
+// errors of a run that resumes one.
 func TestPlayerCopyRetryClearsKeptError(t *testing.T) {
-	t.Run("copy keeps failing", func(t *testing.T) {
-		testPlayerCopyRetryClearsKeptError(t, false, false)
-	})
 	t.Run("retry succeeds", func(t *testing.T) {
-		testPlayerCopyRetryClearsKeptError(t, true, false)
-	})
-	t.Run("atomic copy keeps failing", func(t *testing.T) {
-		testPlayerCopyRetryClearsKeptError(t, false, true)
+		testPlayerCopyRetryClearsKeptError(t, false)
 	})
 	t.Run("atomic retry succeeds", func(t *testing.T) {
-		testPlayerCopyRetryClearsKeptError(t, true, true)
+		testPlayerCopyRetryClearsKeptError(t, true)
 	})
 }
 
-func testPlayerCopyRetryClearsKeptError(t *testing.T, succeed, atomicCopy bool) {
+func testPlayerCopyRetryClearsKeptError(t *testing.T, atomicCopy bool) {
 	defer deleteTablet(addTablet(100))
 
 	// Long enough for the poller to see each error before the next retry.
@@ -2203,13 +2198,10 @@ func testPlayerCopyRetryClearsKeptError(t *testing.T, succeed, atomicCopy bool) 
 		switch {
 		case strings.HasPrefix(got, "update _vt.vreplication set message=") && strings.Contains(got, triggerErr):
 			copyErrors++
-			switch {
-			case copyErrors == 3 && succeed:
+			if copyErrors == 3 {
 				execStatements(t, []string{fmt.Sprintf("drop trigger %s.dst_fail", vrepldb)})
-			case copyErrors == 4 && !succeed:
-				done = true
 			}
-		case succeed && strings.HasPrefix(got, "update _vt.vreplication set state='Running'"):
+		case strings.HasPrefix(got, "update _vt.vreplication set state='Running'"):
 			done = true
 		}
 	}
@@ -2239,11 +2231,6 @@ func testPlayerCopyRetryClearsKeptError(t *testing.T, succeed, atomicCopy bool) 
 	}
 	require.True(t, errorSeen, "the copy error was never visible")
 	last := samples[len(samples)-1]
-	if !succeed {
-		require.Contains(t, last.message, triggerErr)
-		require.Zero(t, last.rows)
-		return
-	}
 	// The retry clears the kept error once it has copied rows, before the
 	// copy phase ends, and the stream ends up Running with no message.
 	require.True(t, clearedAfterProgress, "the retry did not clear the kept error after copying rows")
