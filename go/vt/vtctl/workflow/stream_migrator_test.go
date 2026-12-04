@@ -241,6 +241,34 @@ func TestTemplatize(t *testing.T) {
 		}},
 		out: `[{"ID":0,"Workflow":"","BinlogSource":{"filter":{"rules":[{"match":"t4","filter":"select * from t4 where in_keyrange(c1, c2, 'ks.tmc', '{{.}}')"}]}}}]`,
 	}, {
+		// Select expression with no keyrange value, whose vindex columns
+		// have other names in the source table
+		in: []*VReplicationStream{{
+			BinlogSource: &binlogdatapb.BinlogSource{
+				Filter: &binlogdatapb.Filter{
+					Rules: []*binlogdatapb.Rule{{
+						Match:  "t4",
+						Filter: "select a as c1, src.b as c2 from src",
+					}},
+				},
+			},
+		}},
+		out: `[{"ID":0,"Workflow":"","BinlogSource":{"filter":{"rules":[{"match":"t4","filter":"select a as c1, src.b as c2 from src where in_keyrange(a, b, 'ks.tmc', '{{.}}')"}]}}}]`,
+	}, {
+		// Select expression with no keyrange value, whose vindex column is
+		// computed
+		in: []*VReplicationStream{{
+			BinlogSource: &binlogdatapb.BinlogSource{
+				Filter: &binlogdatapb.Filter{
+					Rules: []*binlogdatapb.Rule{{
+						Match:  "t1",
+						Filter: "select a + 1 as c1 from src",
+					}},
+				},
+			},
+		}},
+		err: "vindex column cannot be a complex expression: a + 1 as c1",
+	}, {
 		// syntax error
 		in: []*VReplicationStream{{
 			BinlogSource: &binlogdatapb.BinlogSource{
@@ -326,12 +354,12 @@ func TestTemplatize(t *testing.T) {
 				Filter: &binlogdatapb.Filter{
 					Rules: []*binlogdatapb.Rule{{
 						Match:  "t1",
-						Filter: "select `{{.}}` from t1",
+						Filter: "select c1, `{{.}}` from t1",
 					}},
 				},
 			},
 		}},
-		err: "cannot migrate queries that contain '{{' in their string: select `{{.}}` from t1",
+		err: "cannot migrate queries that contain '{{' in their string: select c1, `{{.}}` from t1",
 	}, {
 		// '{{' that only appears once the query is formatted.
 		in: []*VReplicationStream{{

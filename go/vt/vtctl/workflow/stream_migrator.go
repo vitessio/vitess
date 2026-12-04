@@ -1323,7 +1323,13 @@ func (sm *StreamMigrator) templatizeKeyRange(ctx context.Context, rule *binlogda
 	cv := vtable.ColumnVindexes[0]
 	args := make([]sqlparser.Expr, 0, len(cv.Columns)+2)
 	for _, col := range cv.Columns {
-		args = append(args, sqlparser.NewColName(col.String()))
+		// The filter runs against the source table, whose column can have
+		// a different name than the target table's vindex column.
+		colName, err := matchColInSelect(col, sel)
+		if err != nil {
+			return err
+		}
+		args = append(args, &sqlparser.ColName{Name: colName.Name})
 	}
 	// A single-column vindex is named by its type, which VStreamer can create
 	// without the vschema. A multi-column vindex needs its params, so it is
