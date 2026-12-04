@@ -1349,11 +1349,15 @@ func (sm *StreamMigrator) inKeyrangeVindexName(ctx context.Context, bls *binlogd
 	if bls.ExternalCluster == "" {
 		return fmt.Sprintf("%s.%s", vtable.Keyspace.Name, cv.Name), nil
 	}
-	// A stream from an external cluster only sees that cluster's vschema. A
-	// single-column vindex without params is still named by its type, which
-	// VStreamer creates without any vschema, so that the external keyspace
-	// needs no copy of it. Any other vindex is expected in the external
-	// keyspace under the same name, as the materializer expects.
+	// A stream from an external cluster only sees that cluster's vschema,
+	// where this keyspace's qualified name may not resolve. A single-column
+	// vindex without params keeps the type name used before, for
+	// compatibility. VStreamer first looks that name up as a vindex name in
+	// the external vschema, so it can be ambiguous or resolve to another
+	// vindex there, and only creates the vindex from its type if no vindex
+	// has that name. Any other vindex cannot be created from its type, so it
+	// is expected in the external keyspace under the same name, as the
+	// materializer expects.
 	if len(cv.Columns) == 1 {
 		vschema, err := sm.ts.TopoServer().GetVSchema(ctx, vtable.Keyspace.Name)
 		if err != nil {
