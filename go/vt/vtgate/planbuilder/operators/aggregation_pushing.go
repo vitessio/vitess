@@ -546,6 +546,11 @@ func splitAggrColumnsToLeftAndRight(
 	}
 
 	canPushDistinctAggr, distinctExprs := checkIfWeCanPush(ctx, aggregator)
+	if aj, ok := join.(*ApplyJoin); ok && len(aj.ExtraLHSVars) > 0 && len(distinctExprs) > 0 {
+		// The LHS groups by the columns it feeds to a subquery merged into the RHS. A value can then be in more
+		// than one group, and summing the distinct counts or sums of the groups would count it more than once.
+		canPushDistinctAggr = false
+	}
 
 	// Distinctable aggregation cannot be pushed down in the join.
 	// We keep node of the distinct aggregation expression to be used later for ordering.
