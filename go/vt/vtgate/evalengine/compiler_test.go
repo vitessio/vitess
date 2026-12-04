@@ -375,6 +375,15 @@ func TestCompilerSingle(t *testing.T) {
 			collation: collations.CollationUtf8mb4BinID,
 		},
 		{
+			// KELVIN SIGN lowers to k, but capital ẞ and DESERET 𐐀 keep their case.
+			expression: "LOWER(column0)",
+			values: []sqltypes.Value{
+				sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte("[\"Ÿ\u212aẞ\U00010400\"]")),
+			},
+			result:    `VARCHAR("[\"ÿkẞ𐐀\"]")`,
+			collation: collations.CollationUtf8mb4BinID,
+		},
+		{
 			expression: "1.0e0 < column0",
 			values:     []sqltypes.Value{sqltypes.NewFloat64(2)},
 			result:     "INT64(1)",
