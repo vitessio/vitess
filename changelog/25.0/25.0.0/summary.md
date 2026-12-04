@@ -78,6 +78,7 @@
         - [Table ACL: reads embedded in non-SELECT statements are now checked](#vttablet-table-acl-embedded-reads)
         - [Tablets outside `--throttle-tablet-types` keep their on-demand heartbeats running](#vttablet-throttler-unprobed-heartbeats)
         - [Shard-wide topo reads read each cell's `CellInfo` once](#topo-shard-reads-cell-info-once)
+        - [A dormant tablet throttler refreshes its tablet inventory once a minute](#vttablet-throttler-dormant-inventory-refresh)
         - [New `DDLCommitWait` type in the `Waits` timings](#vttablet-ddl-commit-wait-timings)
         - [Replication initialization is serialized with reparents](#vttablet-replication-init-shard-lock)
     - **[VTCtld](#minor-changes-vtctld)**
@@ -976,7 +977,21 @@ See [#20248](https://github.com/vitessio/vitess/issues/20248) for details.
 
 `topo.Server.ConnForCell` reads a cell's `CellInfo` from the global topo server on every call, to notice the cell being pointed at another topo server. The reads that span a shard's cells repeated that read for every record: `FindAllTabletAliasesInShard` read it once per cell for the replication graph, and `GetTabletsByShard`, `GetTabletMapForShard`, `GetTabletList` and `GetTabletMap` once more per tablet record, milliseconds apart. They now read each cell's `CellInfo` once per call and connect to the cells from that read: in one `List` of the cells path on topo servers that support it (etcd, Consul), and once per cell on ZooKeeper. `GetTablet` and the other single-record reads are unchanged.
 
-The tablet throttler's inventory refresh, which runs every 10 seconds on every primary while the throttler is enabled, now reads the shard's tablets with one `GetTabletsByShard`. Its global topo reads per refresh go from `2 + cells + tablets` to 2 on etcd and Consul, whatever the number of cells and tablets: a shard of 4 cells and 4 tablets goes from 10 to 2. On ZooKeeper, which has no `List`, they go to `2 + cells`, and each of these reads first makes a `List` call that fails with `NoImplementation`, counted in `TopologyConnErrors` under `List.global`, as `FindAllShardsInKeyspace` already does.
+The tablet throttler's inventory refresh, which runs every 10 seconds on every primary while the throttler is checked and once a minute while it is dormant (see [A dormant tablet throttler refreshes its tablet inventory once a minute](#vttablet-throttler-dormant-inventory-refresh)), now reads the shard's tablets with one `GetTabletsByShard`. Its global topo reads per refresh go from `2 + cells + tablets` to 2 on etcd and Consul, whatever the number of cells and tablets: a shard of 4 cells and 4 tablets goes from 10 to 2. On ZooKeeper, which has no `List`, they go to `2 + cells`, and each of these reads first makes a `List` call that fails with `NoImplementation`, counted in `TopologyConnErrors` under `List.global`, as `FindAllShardsInKeyspace` already does.
+
+#### <a id="vttablet-throttler-dormant-inventory-refresh"/>A dormant tablet throttler refreshes its tablet inventory once a minute</a>
+
+The tablet throttler on a primary reads the shard's tablets from the topology server to know which tablets to probe, with one `GetTabletsByShard` (see [Shard-wide topo reads read each cell's `CellInfo` once](#topo-shard-reads-cell-info-once)): the shard record and the cells' `CellInfo` from the global topology, two reads on etcd and Consul and `2 + cells` on ZooKeeper, then each cell's shard replication record and each tablet's record from the cell-local servers. It did so every 10 seconds for as long as the throttler was enabled, whether or not anything checked it. A fleet of enabled but idle throttlers was a steady load on the topology servers, and on the cell-local servers in particular, whose reads grow with the number of cells and tablets.
+
+The primary now refreshes the inventory every 10 seconds only while the throttler is being checked. Once no check that requests heartbeats has arrived for a minute, the throttler is dormant, as it already is for its metric collection, and it refreshes the inventory once a minute instead. The first check that requests heartbeats after a quiet period, and a promotion or demotion of the tablet, refresh the inventory at once; a demoted primary therefore stops probing its former replicas right away. Online DDL and VReplication checks request heartbeats. The first such check after a quiet period still sees the dormant inventory, up to a minute old, because the refresh it forces lands a fraction of a second later, on the next active collection tick; from then on the migration or workflow runs against an inventory at most 10 seconds old, as before.
+
+Checks that do not request heartbeats do not end dormancy: `vtctldclient CheckThrottler` without `--request-heartbeats`, the `/throttler/check?s=true` endpoint, and the throttler's own `vitess` app. Such a check of a dormant primary's shard scope reports the tablets as the primary last read them, which may be up to a minute old rather than up to 10 seconds. A refresh that fails, for example with a partial result while a cell is unreachable, keeps the previous inventory, as before; a dormant primary retries it at the dormant pace. A replica that was added, removed or changed to another type, for example to `BACKUP` while it takes a backup, can thus still appear in, or be missing from, the shard's metrics for up to a minute after the change, as long as nothing wakes the throttler.
+
+A change to the throttler configuration's legacy threshold or custom query now takes effect when the tablet applies it rather than at the next inventory refresh, which a dormant throttler would delay by up to a minute.
+
+The new counter `ThrottlerInventoryRefreshes` (`QueryThrottlerDedicatedInventoryRefreshes` for the dedicated query throttler of the query throttler's `TABLET_THROTTLER` strategy) counts the inventory refreshes that read the topology server, so it increases only on primaries: a replica's refresh reads nothing.
+
+See [#21536](https://github.com/vitessio/vitess/issues/21536) for details.
 
 #### <a id="vttablet-ddl-commit-wait-timings"/>New `DDLCommitWait` type in the `Waits` timings</a>
 
