@@ -8085,5 +8085,51 @@
         "user.user_extra"
       ]
     }
+  },
+  {
+    "comment": "comparison with ALL over a subquery that filters on the vindex column is routed by the outer query",
+    "query": "select u.id from user u where u.id <> all (select ue.user_id from user_extra ue where ue.user_id = 5)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where u.id <> all (select ue.user_id from user_extra ue where ue.user_id = 5)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where u.id != all (select ue.user_id from user_extra as ue where ue.user_id = 5)"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "comparison with ALL over a correlated subquery that filters on the vindex column is routed by the outer query",
+    "query": "select u.id from user u where u.col > all (select ue.col from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where u.col > all (select ue.col from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where u.col > all (select ue.col from user_extra as ue where ue.user_id = u.id and ue.user_id = 5)"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
   }
 ]

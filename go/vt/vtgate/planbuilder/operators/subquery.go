@@ -211,8 +211,9 @@ func (sq *SubQuery) GetMergePredicates() []sqlparser.Expr {
 // route the query it is merged into. That is only safe when the subquery is a whole predicate
 // of the outer query that can't be true for an outer row unless the subquery returns a row
 // for it: IN, EXISTS, or a comparison with the value of the subquery, which is NULL when it
-// returns no rows. NOT IN, NOT EXISTS, a NULL-safe comparison, and a subquery used as a value
-// (in the select list, for instance) can be true when the subquery returns no rows.
+// returns no rows. NOT IN, NOT EXISTS, a NULL-safe comparison, a comparison with ALL, and a
+// subquery used as a value (in the select list, for instance) can be true when the subquery
+// returns no rows.
 func (sq *SubQuery) canRouteOnInnerPredicates() bool {
 	if !sq.TopLevel || sq.IsArgument {
 		return false
@@ -221,7 +222,7 @@ func (sq *SubQuery) canRouteOnInnerPredicates() bool {
 	case opcode.PulloutIn, opcode.PulloutExists:
 	case opcode.PulloutValue:
 		cmp, ok := sq.Original.(*sqlparser.ComparisonExpr)
-		if !ok || cmp.Operator == sqlparser.NullSafeEqualOp {
+		if !ok || cmp.Operator == sqlparser.NullSafeEqualOp || cmp.Modifier == sqlparser.All {
 			return false
 		}
 	default:
