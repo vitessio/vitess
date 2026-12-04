@@ -17,14 +17,15 @@
 # Publishes the Java client of a release to Maven Central, from a clean
 # checkout of the release tag. Run from that checkout.
 #
-# The release profile of java/pom.xml signs the artifacts, bundles them and
-# uploads the bundle to the Central Portal, which validates it and then
-# publishes it. A published version can never be changed or deleted, so this
-# asks the Central Portal first, and running it again is safe:
+# The release profile of java/pom.xml builds and signs the artifacts and
+# bundles them; Maven never uploads. This checks the bundle, uploads that
+# exact bundle to the Central Portal, which validates it and then publishes
+# it, and waits until it has. A published version can never be changed or
+# deleted, so this asks the Central Portal first, and running it again is
+# safe:
 #
 # - every artifact published: nothing is built or uploaded, only checked;
-# - none published: the artifacts are built, signed and uploaded, and this
-#   waits until the Central Portal has published them;
+# - none published: the bundle is built, checked, uploaded and waited for;
 # - some published: it stops, since only a person can tell what happened.
 #
 # With DEPLOY=false (anywhere but vitessio/vitess), the bundle is built and
@@ -41,6 +42,8 @@
 #                         DEPLOY=true, the ASCII-armored signing key
 #   MAVEN_GPG_PASSPHRASE  the signing key's passphrase
 #   CENTRAL_URL           the Central Portal (https://central.sonatype.com)
+#   CENTRAL_WAIT_SECONDS  how long to wait for publishing (3600)
+#   CENTRAL_POLL_SECONDS  how often to ask meanwhile (30)
 #   MVN                   the Maven command (mvn)
 
 set -euo pipefail
@@ -55,6 +58,8 @@ OUT_DIR="${OUT_DIR:?OUT_DIR is required}"
 CENTRAL_USERNAME="${CENTRAL_USERNAME:?CENTRAL_USERNAME is required}"
 CENTRAL_PASSWORD="${CENTRAL_PASSWORD:?CENTRAL_PASSWORD is required}"
 CENTRAL_URL="${CENTRAL_URL:-https://central.sonatype.com}"
+CENTRAL_WAIT_SECONDS="${CENTRAL_WAIT_SECONDS:-3600}"
+CENTRAL_POLL_SECONDS="${CENTRAL_POLL_SECONDS:-30}"
 MVN="${MVN:-mvn}"
 
 case "${DEPLOY}" in
@@ -89,13 +94,17 @@ for module in root.findall("m:modules/m:module", namespaces=ns):
 EOF
 }
 
+# Prints the header that authorizes requests to the Central Portal. It goes
+# to curl on stdin (-H @-), never on a command line.
+central_auth_header() {
+  printf 'Authorization: Bearer %s\n' "$(printf '%s:%s' "${CENTRAL_USERNAME}" "${CENTRAL_PASSWORD}" | base64 -w0)"
+}
+
 # Prints true or false: whether the Central Portal has published
-# GROUP:ARTIFACT:VERSION. The token goes to curl on stdin, never on a
-# command line.
+# GROUP:ARTIFACT:VERSION.
 central_published() {
-  local group="$1" artifact="$2" version="$3" token response
-  token="$(printf '%s:%s' "${CENTRAL_USERNAME}" "${CENTRAL_PASSWORD}" | base64 -w0)"
-  response="$(printf 'Authorization: Bearer %s\n' "${token}" \
+  local group="$1" artifact="$2" version="$3" response
+  response="$(central_auth_header \
     | curl --fail-with-body --silent --show-error --retry 3 -H @- \
       "${CENTRAL_URL}/api/v1/publisher/published?namespace=${group}&name=${artifact}&version=${version}")" \
     || die "could not ask the Central Portal about ${group}:${artifact}:${version}: ${response:-no response}"
@@ -104,49 +113,33 @@ central_published() {
 }
 
 # Prints the artifacts that the Central Portal has published, one per line.
+# A failed lookup fails, rather than count as not published: the answer
+# decides whether to upload.
 published_artifacts() {
-  local group artifact version
+  local group artifact version published
   while read -r group artifact version; do
-    if [ "$(central_published "${group}" "${artifact}" "${version}")" = "true" ]; then
+    published="$(central_published "${group}" "${artifact}" "${version}")"
+    if [ "${published}" = "true" ]; then
       echo "${group}:${artifact}:${version}"
     fi
   done <<< "${artifacts}"
 }
 
-# Builds, signs and bundles the artifacts with the release profile, and
-# uploads the bundle unless DEPLOY=false.
-run_release_profile() {
-  local settings="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/central-settings.xml" args
-  # The token stays in the environment; Maven reads it from there.
-  cat > "${settings}" <<'EOF'
-<settings>
-  <servers>
-    <server>
-      <id>central</id>
-      <username>${env.CENTRAL_USERNAME}</username>
-      <password>${env.CENTRAL_PASSWORD}</password>
-    </server>
-  </servers>
-</settings>
-EOF
-  args=(-B -f java/pom.xml -s "${settings}" -P release -DskipTests
-    # Signs with the key in MAVEN_GPG_KEY, without gpg or gpg-agent.
-    -Dgpg.signer=bc
-    "-DdeploymentName=Vitess v${VERSION}")
-  if [ "${DEPLOY}" = "true" ]; then
-    # Publishing usually takes minutes; past the limit the job fails, and
-    # the deployment may still be published (see the step summary).
-    args+=(-DwaitUntil=PUBLISHED -DwaitMaxTime=3600)
-  else
-    args+=(-DskipUpload=true)
-  fi
-  "${MVN}" "${args[@]}" clean deploy
+# Builds, signs and bundles the artifacts with the release profile. Maven
+# gets no credentials: it never uploads.
+build_bundle() {
+  local settings="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/maven-settings.xml"
+  echo '<settings/>' > "${settings}"
+  # -Dgpg.signer=bc signs with the key in MAVEN_GPG_KEY, without gpg or
+  # gpg-agent.
+  "${MVN}" -B -f java/pom.xml -s "${settings}" -P release -DskipTests -Dgpg.signer=bc -DskipUpload=true clean deploy
 }
 
 # Checks that the bundle holds every artifact's POM and that every file in
-# it is signed, all by one key, and sets signer to that key.
+# it is signed, all by one key. Sets bundle to its path and signer to that
+# key.
 check_bundle() {
-  local bundle listing group artifact version path file
+  local listing group artifact version path file
   bundle="$(find java/target -name '*.zip' -path '*central-publishing*' | head -n 1)"
   [ -n "${bundle}" ] || die "the release profile wrote no bundle"
   listing="$(unzip -Z1 "${bundle}")"
@@ -191,6 +184,47 @@ bundle_signer() {
   echo "${issuers}"
 }
 
+# Uploads the checked bundle to the Central Portal, which publishes it once
+# it has validated it, and waits until it has. Sets deployment to the
+# deployment's ID. The upload is not retried: a retry could make a second
+# deployment of the version.
+upload_bundle() {
+  local name response state purls group artifact version deadline
+  name="$(jq -rn --arg n "Vitess v${VERSION}" '$n | @uri')"
+  deployment="$(central_auth_header \
+    | curl --fail-with-body --silent --show-error -H @- \
+      --form "bundle=@${bundle};type=application/octet-stream" \
+      "${CENTRAL_URL}/api/v1/publisher/upload?name=${name}&publishingType=AUTOMATIC")" \
+    || die "the Central Portal refused the bundle: ${deployment:-no response}"
+  [[ "${deployment}" =~ ^[0-9A-Za-z-]+$ ]] || die "unexpected answer from the Central Portal to the upload: ${deployment}"
+  log "== deployment ${deployment} uploaded; waiting until the Central Portal has published it"
+  deadline=$((SECONDS + CENTRAL_WAIT_SECONDS))
+  while :; do
+    response="$(central_auth_header \
+      | curl --fail-with-body --silent --show-error --retry 3 -X POST -H @- \
+        "${CENTRAL_URL}/api/v1/publisher/status?id=${deployment}")" \
+      || die "could not ask the Central Portal about deployment ${deployment}: ${response:-no response}"
+    state="$(jq -r '.deploymentState // empty' <<< "${response}")" \
+      || die "unexpected answer from the Central Portal about deployment ${deployment}: ${response}"
+    log "deployment ${deployment}: ${state}"
+    case "${state}" in
+      PUBLISHED) break ;;
+      FAILED) die "the Central Portal did not publish deployment ${deployment}: $(jq -c '.errors' <<< "${response}")"$'\n'"nothing was published; once the cause is fixed, dispatch publish.yml again" ;;
+      PENDING|VALIDATING|VALIDATED|PUBLISHING) ;;
+      *) die "unexpected state of deployment ${deployment}: ${response}" ;;
+    esac
+    if [ "${SECONDS}" -ge "${deadline}" ]; then
+      die "deployment ${deployment} is still ${state} after ${CENTRAL_WAIT_SECONDS}s; once the Central Portal shows it published or failed, dispatch publish.yml again"
+    fi
+    sleep "${CENTRAL_POLL_SECONDS}"
+  done
+  purls="$(jq -r '.purls[]?' <<< "${response}")"
+  while read -r group artifact version; do
+    grep -qxF "pkg:maven/${group}/${artifact}@${version}" <<< "${purls}" \
+      || die "the Central Portal published deployment ${deployment} without ${group}:${artifact}:${version}"
+  done <<< "${artifacts}"
+}
+
 artifacts="$(java_artifacts)"
 [ -n "${artifacts}" ] || die "found no Java artifacts"
 while read -r _ artifact version; do
@@ -214,17 +248,15 @@ fi
 if [ "${DEPLOY}" = "true" ] && [ "${count}" -eq "${total}" ]; then
   state="already published; checked"
 elif [ "${DEPLOY}" = "true" ]; then
-  log "== building, signing and uploading ${VERSION}"
-  run_release_profile
+  log "== building and signing ${VERSION}"
+  build_bundle
   check_bundle
-  published="$(published_artifacts)"
-  if [ "$(grep -c . <<< "${published}")" -ne "${total}" ]; then
-    die "the Central Portal reported the deployment published, but not every artifact is"
-  fi
-  state="published by this run"
+  log "== uploading ${bundle}"
+  upload_bundle
+  state="published by this run, deployment ${deployment}"
 else
   log "== building and signing ${VERSION}, without uploading"
-  run_release_profile
+  build_bundle
   check_bundle
   if [ "${count}" -eq "${total}" ]; then
     state="already published; this run built and signed the bundle but uploads only from vitessio/vitess"

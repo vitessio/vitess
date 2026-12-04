@@ -537,8 +537,9 @@ rm -rf "${PUSH_DIR}" "${REPO_DIR}"
 
 echo "== java publishing"
 # publish-java.sh runs in a copy of the fixture's java/ at version 24.0.6,
-# against stubs: curl answers from a directory of published artifacts, and
-# mvn records its arguments and writes a bundle like the release profile's.
+# against stubs: mvn records its arguments and writes a signed bundle like
+# the release profile's, and curl plays the Central Portal, answering from
+# a directory of published artifacts and publishing what is uploaded.
 JAVA_DIR="$(mktemp -d)"
 mkdir -p "${JAVA_DIR}/bin" "${JAVA_DIR}/published"
 # Two throwaway signing keys: the stub signs with the first, or with the
@@ -554,9 +555,33 @@ java_version="$(read_pom_version "${JAVA_DIR}")"
 find "${JAVA_DIR}/java" -name pom.xml -exec sed -i "s/${java_version}/24.0.6/g" {} +
 cat > "${JAVA_DIR}/bin/curl" <<'EOF'
 #!/bin/bash
+printf '%s\n' "$@" >> "${JAVA_STUB_DIR}/curl-args"
+cat >> "${JAVA_STUB_DIR}/curl-stdin"
 url="${*: -1}"
-name="$(sed -E 's/.*[?&]name=([^&]*).*/\1/' <<< "${url}")"
-if [ -e "${JAVA_STUB_DIR}/published/${name}" ]; then echo '{"published":true}'; else echo '{"published":false}'; fi
+case "${url}" in
+  */api/v1/publisher/published\?*)
+    name="$(sed -E 's/.*[?&]name=([^&]*).*/\1/' <<< "${url}")"
+    [ "${name}" != "${JAVA_STUB_CURL_FAIL:-}" ] || exit 22
+    if [ -e "${JAVA_STUB_DIR}/published/${name}" ]; then echo '{"published":true}'; else echo '{"published":false}'; fi
+    ;;
+  */api/v1/publisher/upload\?*)
+    for arg in "$@"; do
+      case "${arg}" in bundle=@*) file="${arg#bundle=@}"; cp "${file%%;*}" "${JAVA_STUB_DIR}/uploaded.zip" ;; esac
+    done
+    echo "28570f16-da32-4c14-bd2e-c1acc0782365"
+    ;;
+  */api/v1/publisher/status\?id=28570f16-da32-4c14-bd2e-c1acc0782365)
+    state="${JAVA_STUB_CENTRAL_STATE:-PUBLISHED}"
+    if [ "${state}" != "PUBLISHED" ]; then
+      jq -cn --arg s "${state}" '{deploymentState: $s, errors: {"pkg:maven/io.vitess/vitess-client@24.0.6": ["invalid"]}}'
+      exit 0
+    fi
+    purls="$(unzip -Z1 "${JAVA_STUB_DIR}/uploaded.zip" | sed -nE 's#^io/vitess/([^/]+)/([^/]+)/[^/]+\.pom$#pkg:maven/io.vitess/\1@\2#p')"
+    for artifact in $(sed -E 's#.*/([^@]+)@.*#\1#' <<< "${purls}"); do touch "${JAVA_STUB_DIR}/published/${artifact}"; done
+    jq -cn --arg p "${purls}" '{deploymentState: "PUBLISHED", purls: ($p | split("\n"))}'
+    ;;
+  *) exit 22 ;;
+esac
 EOF
 cat > "${JAVA_DIR}/bin/mvn" <<'EOF'
 #!/bin/bash
@@ -581,11 +606,6 @@ for artifact in vitess-parent vitess-client vitess-example vitess-grpc-client vi
 done
 mkdir -p java/target/central-publishing
 (cd "${staging}" && zip -qr - io) > java/target/central-publishing/central-bundle.zip
-if ! grep -qx -- -DskipUpload=true "${JAVA_STUB_DIR}/mvn-args"; then
-  for artifact in vitess-parent vitess-client vitess-example vitess-grpc-client vitess-jdbc; do
-    touch "${JAVA_STUB_DIR}/published/${artifact}"
-  done
-fi
 EOF
 chmod +x "${JAVA_DIR}/bin/curl" "${JAVA_DIR}/bin/mvn"
 # run_java KEY=VALUE...: runs publish-java.sh with stub credentials and
@@ -594,22 +614,29 @@ run_java() {
   (
     cd "${JAVA_DIR}"
     env PATH="${JAVA_DIR}/bin:${PATH}" JAVA_STUB_DIR="${JAVA_DIR}" VERSION=24.0.6 DEPLOY=true \
-      JAVA_STUB_KEY="${java_key}" JAVA_STUB_OTHER_KEY="$(sed -n 2p <<< "${java_keys}")" \
+      JAVA_STUB_KEY="${java_key}" JAVA_STUB_OTHER_KEY="$(sed -n 2p <<< "${java_keys}")" CENTRAL_POLL_SECONDS=0 \
       OUT_DIR="${JAVA_DIR}/out" CENTRAL_USERNAME=user CENTRAL_PASSWORD=secret GITHUB_REPOSITORY= GITHUB_STEP_SUMMARY= \
       "$@" "${SELF_DIR}/publish-java.sh"
   )
 }
 reset_java() {
-  rm -f "${JAVA_DIR}/published/"* "${JAVA_DIR}/mvn-args"
+  rm -f "${JAVA_DIR}/published/"* "${JAVA_DIR}/mvn-args" "${JAVA_DIR}/uploaded.zip" "${JAVA_DIR}/curl-args" "${JAVA_DIR}/curl-stdin"
   rm -rf "${JAVA_DIR}/java/target"
 }
+uploaded() {
+  [ -e "${JAVA_DIR}/uploaded.zip" ] && echo true || echo false
+}
 if run_java >/dev/null 2>&1; then pass; else fail "an unpublished version is published"; fi
-assert_eq "" "$(grep -x -- -DskipUpload=true "${JAVA_DIR}/mvn-args")" "publishing uploads"
-assert_eq "-DwaitUntil=PUBLISHED" "$(grep -x -- -DwaitUntil=PUBLISHED "${JAVA_DIR}/mvn-args")" "publishing waits until Central has published"
-assert_eq "" "$(grep -F secret "${JAVA_DIR}/mvn-args")" "the token is not on Maven's command line"
-rm -f "${JAVA_DIR}/mvn-args"
+assert_eq "-DskipUpload=true" "$(grep -x -- -DskipUpload=true "${JAVA_DIR}/mvn-args")" "Maven never uploads"
+if cmp -s "${JAVA_DIR}/java/target/central-publishing/central-bundle.zip" "${JAVA_DIR}/uploaded.zip"; then pass; else fail "the checked bundle is the one uploaded"; fi
+assert_eq "5" "$(find "${JAVA_DIR}/published" -type f | wc -l)" "the uploaded bundle is published"
+assert_eq "" "$(grep -F secret "${JAVA_DIR}/mvn-args")" "Maven gets no token"
+assert_eq "" "$(grep -F -e secret -e "$(printf 'user:secret' | base64 -w0)" "${JAVA_DIR}/curl-args")" "the token is not on curl's command line"
+assert_eq "published by this run, deployment 28570f16-da32-4c14-bd2e-c1acc0782365." "$(sed -n 3p "${JAVA_DIR}/out/java.md")" "the summary names the deployment"
+rm -f "${JAVA_DIR}/mvn-args" "${JAVA_DIR}/uploaded.zip"
 if run_java >/dev/null 2>&1; then pass; else fail "a published version is checked"; fi
 assert_eq "false" "$([ -e "${JAVA_DIR}/mvn-args" ] && echo true || echo false)" "a published version is not built again"
+assert_eq "false" "$(uploaded)" "a published version is not uploaded again"
 assert_fails "a fork never uploads" run_java GITHUB_REPOSITORY=someone/vitess
 assert_fails "a development version is refused" run_java VERSION=24.0.6-SNAPSHOT
 assert_fails "a POM at another version is refused" run_java VERSION=24.0.7
@@ -618,8 +645,18 @@ touch "${JAVA_DIR}/published/vitess-jdbc"
 assert_fails "a partly published version stops" run_java
 assert_eq "false" "$([ -e "${JAVA_DIR}/mvn-args" ] && echo true || echo false)" "a partly published version is not built"
 reset_java
+assert_fails "a failed Central Portal lookup stops" run_java JAVA_STUB_CURL_FAIL=vitess-client
+assert_eq "false" "$([ -e "${JAVA_DIR}/mvn-args" ] && echo true || echo false)" "a failed Central Portal lookup builds nothing"
+reset_java
+assert_fails "a bundle that fails the checks stops" run_java JAVA_STUB_MVN_UNSIGNED=vitess-jdbc-24.0.6.jar
+assert_eq "false" "$(uploaded)" "a bundle that fails the checks is not uploaded"
+reset_java
+assert_fails "a deployment the Central Portal fails fails" run_java JAVA_STUB_CENTRAL_STATE=FAILED
+reset_java
+assert_fails "a deployment not published in time fails" run_java JAVA_STUB_CENTRAL_STATE=PUBLISHING CENTRAL_WAIT_SECONDS=0
+reset_java
 if run_java DEPLOY=false >/dev/null 2>&1; then pass; else fail "a dry run builds the bundle"; fi
-assert_eq "-DskipUpload=true" "$(grep -x -- -DskipUpload=true "${JAVA_DIR}/mvn-args")" "a dry run does not upload"
+assert_eq "false" "$(uploaded)" "a dry run does not upload"
 assert_eq "" "$(ls "${JAVA_DIR}/published")" "a dry run publishes nothing"
 assert_eq "Signed by the key \`${java_key}\`." "$(grep '^Signed by' "${JAVA_DIR}/out/java.md")" "the summary names the signing key"
 reset_java
