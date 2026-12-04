@@ -242,6 +242,11 @@ func tryMergeUnionShardedRouting(
 	case tblA.RouteOpCode == engine.Equal && tblB.RouteOpCode == engine.Equal:
 		fallthrough
 	case tblA.RouteOpCode == engine.IN && tblB.RouteOpCode == engine.IN:
+		fallthrough
+	case tblA.RouteOpCode == engine.SubShard && tblB.RouteOpCode == engine.SubShard:
+		// two prefix routes on the same multi-column vindex with the same values for the same
+		// prefix columns target the same set of shards. A different prefix length gives a
+		// different number of values, which gen4ValuesEqual never treats as equal.
 		aVdx := tblA.SelectedVindex()
 		bVdx := tblB.SelectedVindex()
 		aExpr := tblA.VindexExpressions()

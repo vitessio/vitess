@@ -3048,5 +3048,169 @@
         "user.multicol_tbl"
       ]
     }
+  },
+  {
+    "comment": "union of two multicol vindex prefix routes with the same prefix value is merged",
+    "query": "select x from multicol_tbl where cola = 1 union select x from multicol_tbl where cola = 1",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select x from multicol_tbl where cola = 1 union select x from multicol_tbl where cola = 1",
+      "Instructions": {
+        "OperatorType": "Distinct",
+        "Collations": [
+          "(0:1)"
+        ],
+        "ResultColumns": 1,
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "SubShard",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select x, weight_string(x) from multicol_tbl where 1 != 1 union select x, weight_string(x) from multicol_tbl where 1 != 1",
+            "Query": "select x, weight_string(x) from multicol_tbl where cola = 1 union select x, weight_string(x) from multicol_tbl where cola = 1",
+            "Values": [
+              "1"
+            ],
+            "Vindex": "multicolIdx"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
+  },
+  {
+    "comment": "union all of two tables sharing a multicol vindex with the same prefix values is merged",
+    "query": "select a from sharded_fk_allow.multicol_tbl1 where cola = 1 and colb = 2 union all select a from sharded_fk_allow.multicol_tbl2 where colb = 2 and cola = 1",
+    "plan": {
+      "Type": "MultiShard",
+      "QueryType": "SELECT",
+      "Original": "select a from sharded_fk_allow.multicol_tbl1 where cola = 1 and colb = 2 union all select a from sharded_fk_allow.multicol_tbl2 where colb = 2 and cola = 1",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "SubShard",
+        "Keyspace": {
+          "Name": "sharded_fk_allow",
+          "Sharded": true
+        },
+        "FieldQuery": "select a from multicol_tbl1 where 1 != 1 union all select a from multicol_tbl2 where 1 != 1",
+        "Query": "select a from multicol_tbl1 where cola = 1 and colb = 2 union all select a from multicol_tbl2 where colb = 2 and cola = 1",
+        "Values": [
+          "1",
+          "2"
+        ],
+        "Vindex": "multicolIdx"
+      },
+      "TablesUsed": [
+        "sharded_fk_allow.multicol_tbl1",
+        "sharded_fk_allow.multicol_tbl2"
+      ]
+    }
+  },
+  {
+    "comment": "union of two multicol vindex prefix routes with different prefix values is not merged",
+    "query": "select x from multicol_tbl where cola = 1 union select x from multicol_tbl where cola = 2",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select x from multicol_tbl where cola = 1 union select x from multicol_tbl where cola = 2",
+      "Instructions": {
+        "OperatorType": "Distinct",
+        "Collations": [
+          "(0:1)"
+        ],
+        "ResultColumns": 1,
+        "Inputs": [
+          {
+            "OperatorType": "Concatenate",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "SubShard",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select dt.c0 as x, weight_string(dt.c0) from (select x from multicol_tbl where 1 != 1) as dt(c0) where 1 != 1",
+                "Query": "select dt.c0 as x, weight_string(dt.c0) from (select distinct x from multicol_tbl where cola = 1) as dt(c0)",
+                "Values": [
+                  "1"
+                ],
+                "Vindex": "multicolIdx"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "SubShard",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select dt.c0 as x, weight_string(dt.c0) from (select x from multicol_tbl where 1 != 1) as dt(c0) where 1 != 1",
+                "Query": "select dt.c0 as x, weight_string(dt.c0) from (select distinct x from multicol_tbl where cola = 2) as dt(c0)",
+                "Values": [
+                  "2"
+                ],
+                "Vindex": "multicolIdx"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
+  },
+  {
+    "comment": "union all of two multicol vindex prefix routes with different prefix lengths is not merged",
+    "query": "select a from sharded_fk_allow.multicol_tbl1 where cola = 1 union all select a from sharded_fk_allow.multicol_tbl2 where cola = 1 and colb = 2",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select a from sharded_fk_allow.multicol_tbl1 where cola = 1 union all select a from sharded_fk_allow.multicol_tbl2 where cola = 1 and colb = 2",
+      "Instructions": {
+        "OperatorType": "Concatenate",
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "SubShard",
+            "Keyspace": {
+              "Name": "sharded_fk_allow",
+              "Sharded": true
+            },
+            "FieldQuery": "select a from multicol_tbl1 where 1 != 1",
+            "Query": "select a from multicol_tbl1 where cola = 1",
+            "Values": [
+              "1"
+            ],
+            "Vindex": "multicolIdx"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "SubShard",
+            "Keyspace": {
+              "Name": "sharded_fk_allow",
+              "Sharded": true
+            },
+            "FieldQuery": "select a from multicol_tbl2 where 1 != 1",
+            "Query": "select a from multicol_tbl2 where cola = 1 and colb = 2",
+            "Values": [
+              "1",
+              "2"
+            ],
+            "Vindex": "multicolIdx"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "sharded_fk_allow.multicol_tbl1",
+        "sharded_fk_allow.multicol_tbl2"
+      ]
+    }
   }
 ]
