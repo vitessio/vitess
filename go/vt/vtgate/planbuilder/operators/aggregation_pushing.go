@@ -25,6 +25,8 @@ import (
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/engine/opcode"
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/plancontext"
+	"vitess.io/vitess/go/vt/vtgate/semantics"
+	"vitess.io/vitess/go/vt/vtgate/vindexes"
 )
 
 func errDistinctAggrWithMultiExpr(f sqlparser.AggrFunc) {
@@ -40,7 +42,7 @@ func tryPushAggregator(ctx *plancontext.PlanningContext, aggregator *Aggregator)
 	}
 
 	// this rewrite is always valid, and we should do it whenever possible
-	if route, ok := aggregator.Source.(*Route); ok && (route.IsSingleShard() || overlappingUniqueVindex(ctx, aggregator.Grouping)) {
+	if route, ok := aggregator.Source.(*Route); ok && (route.IsSingleShard() || overlappingUniqueVindex(ctx, aggregator.Grouping) || groupingCoversMultiColumnVindex(ctx, aggregator, route)) {
 		return Swap(aggregator, route, "push down aggregation under route - remove original")
 	}
 
@@ -300,6 +302,88 @@ func overlappingUniqueVindex(ctx *plancontext.PlanningContext, groupByExprs []Gr
 		}
 	}
 	return false
+}
+
+// groupingCoversMultiColumnVindex returns true if the grouping columns include every column of
+// a unique multi-column vindex of one table in the route. Equal values in all the vindex columns
+// map to the same keyspace id, so all the rows of a group live on one shard.
+func groupingCoversMultiColumnVindex(ctx *plancontext.PlanningContext, aggregator *Aggregator, route *Route) bool {
+	if aggregator.WithRollup {
+		// the super-aggregate rows of WITH ROLLUP combine groups from all shards
+		return false
+	}
+
+	// a column of an outer query is a constant inside a correlated subquery
+	routeTables := TableID(route)
+	// an outer join adds NULL-extended rows of the tables on its inner side to every shard
+	var outerJoinedTables semantics.TableSet
+	_ = Visit(route.Source, func(op Operator) error {
+		if join, ok := op.(JoinOp); ok && !join.IsInner() {
+			outerJoinedTables = outerJoinedTables.Merge(TableID(join.GetRHS()))
+		}
+		return nil
+	})
+
+	groupedColumns := map[semantics.TableSet][]sqlparser.IdentifierCI{}
+	for _, gb := range aggregator.Grouping {
+		table, col := baseTableColumn(ctx, gb.Inner)
+		if col == nil || !table.IsSolvedBy(routeTables) || table.IsOverlapping(outerJoinedTables) {
+			continue
+		}
+		groupedColumns[table] = append(groupedColumns[table], col.Name)
+	}
+
+	for table, columns := range groupedColumns {
+		tableInfo, err := ctx.SemTable.TableInfoFor(table)
+		if err != nil {
+			continue
+		}
+		for _, vindex := range tableInfo.GetVindexTable().ColumnVindexes {
+			if _, isMultiColumn := vindex.Vindex.(vindexes.MultiColumn); !isMultiColumn || !vindex.IsUnique() {
+				continue
+			}
+			if containsAllColumns(columns, vindex.Columns) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func containsAllColumns(columns, required []sqlparser.IdentifierCI) bool {
+	for _, column := range required {
+		if !slices.ContainsFunc(columns, column.Equal) {
+			return false
+		}
+	}
+	return true
+}
+
+// baseTableColumn follows a column through derived tables to the column of a vschema table it
+// reads. It returns a nil column if expr is not a plain column of such a table.
+func baseTableColumn(ctx *plancontext.PlanningContext, expr sqlparser.Expr) (semantics.TableSet, *sqlparser.ColName) {
+	for {
+		col, ok := expr.(*sqlparser.ColName)
+		if !ok {
+			return semantics.EmptyTableSet(), nil
+		}
+		table := ctx.SemTable.DirectDeps(col)
+		tableInfo, err := ctx.SemTable.TableInfoFor(table)
+		if err != nil {
+			return semantics.EmptyTableSet(), nil
+		}
+		switch tableInfo := tableInfo.(type) {
+		case *semantics.RealTable:
+			if tableInfo.GetVindexTable() == nil {
+				return semantics.EmptyTableSet(), nil
+			}
+			return table, col
+		case *semantics.DerivedTable:
+			expr = semantics.RewriteDerivedTableExpression(col, tableInfo)
+		default:
+			return semantics.EmptyTableSet(), nil
+		}
+	}
 }
 
 func exprHasUniqueVindex(ctx *plancontext.PlanningContext, expr sqlparser.Expr) bool {
