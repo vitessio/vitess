@@ -238,17 +238,32 @@ func (sq *SubQuery) canRouteOnInnerPredicates() bool {
 	}
 	// An aggregation without GROUP BY returns a row even when no row matches the predicates.
 	// That row still can't match an outer row if one of its values is NULL then.
-	return sq.FilterType != opcode.PulloutExists && slices.ContainsFunc(sel.GetColumns(), func(expr sqlparser.SelectExpr) bool {
-		ae, ok := expr.(*sqlparser.AliasedExpr)
-		if !ok {
-			return false
-		}
-		switch ae.Expr.(type) {
-		case *sqlparser.Max, *sqlparser.Min, *sqlparser.Sum, *sqlparser.Avg, *sqlparser.GroupConcatExpr, *sqlparser.AnyValue:
-			return true
-		}
+	if sq.FilterType == opcode.PulloutExists {
 		return false
-	})
+	}
+	columns := sel.GetColumns()
+	if cmp, ok := sq.Original.(*sqlparser.ComparisonExpr); ok && sq.FilterType == opcode.PulloutValue && cmp.Operator != sqlparser.EqualOp {
+		// A row comparison other than = can be true when only some of its values are NULL:
+		// (a, b) <> (0, NULL) is true when a <> 0. So all values must be NULL.
+		return !slices.ContainsFunc(columns, func(expr sqlparser.SelectExpr) bool {
+			return !isNullOnNoRowsAggregation(expr)
+		})
+	}
+	return slices.ContainsFunc(columns, isNullOnNoRowsAggregation)
+}
+
+// isNullOnNoRowsAggregation returns true if the select expression is an aggregation that is
+// NULL when it aggregates no rows.
+func isNullOnNoRowsAggregation(expr sqlparser.SelectExpr) bool {
+	ae, ok := expr.(*sqlparser.AliasedExpr)
+	if !ok {
+		return false
+	}
+	switch ae.Expr.(type) {
+	case *sqlparser.Max, *sqlparser.Min, *sqlparser.Sum, *sqlparser.Avg, *sqlparser.GroupConcatExpr, *sqlparser.AnyValue:
+		return true
+	}
+	return false
 }
 
 // isScalarAggregation returns true if the SELECT aggregates without a GROUP BY, so it
