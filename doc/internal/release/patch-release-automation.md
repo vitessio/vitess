@@ -132,7 +132,7 @@ release branch's tag-triggered `docker_build_images.yml`, as before, and the Jav
 | `verify` | Checks that the tag is a patch tag `vX.0.Z` whose Go module tag `v0.X.Z` points to the same commit, on `release-X.0`, with a matching `version.go` and release notes; decides whether the release becomes the latest one. Fails unless dispatched from `main`. | in place |
 | `github` | Builds the packages from the tag, smoke-tests them, creates or finds the draft release, uploads the packages and `SHA256SUMS`, checks the assets' digests, publishes. A published release is only checked, and missing packages uploaded. | in place |
 | `images` | Waits for the Docker image build that the tag starts (dispatches one if the tag has none, re-runs a failed one), checks `--version` of `vitess/lite` and `vitess/vttestserver` and that every other image tag exists. | planned |
-| `java` | Asks the Central Portal whether the version is published. If not, builds the Java client from the tag, signs it, uploads it and waits until it is published; if so, only checks; if only partly, stops. Only `vitessio/vitess` uploads: elsewhere the bundle is built and signed, never uploaded. Runs for every patch release. | in place |
+| `java` | Asks the Central Portal whether the version is published. If not, builds the Java client from the tag, signs it, uploads it and waits until it is published; if so, only checks; if only partly, stops. Checks that the bundle holds every artifact, signed by one key, and names that key in the summary. Only `vitessio/vitess` uploads: elsewhere the bundle is built and signed, never uploaded. Runs for every patch release. | in place |
 | `chores` | Sets and closes milestones, rebuilds the rolling changelog pull request against `main`, posts to Slack. One release at a time. | planned |
 
 ## What it replaces
@@ -173,7 +173,14 @@ Needed for the release run and publishing:
 - A `maven-central` environment restricted to `main`, holding the Central Portal user token (secrets
   `CENTRAL_USERNAME` and `CENTRAL_PASSWORD`) and the project's signing key (secrets `MAVEN_GPG_KEY`,
   ASCII-armored, and `MAVEN_GPG_PASSPHRASE`). Maven signs with the key from the environment, without
-  `gpg-agent`. The Central publishing plugin waits until the deployment is published, for at most an
+  `gpg-agent`. The key is `Vitess Release <cncf-vitess-maintainers@lists.cncf.io>`, fingerprint
+  `68C5 5A94 EF6A 8FE5 1730  13BA 1C51 B26E 1699 368B`, an RSA 4096 key that only certifies; the
+  environment holds only its RSA 4096 signing subkey (`gpg --export-secret-subkeys SUBKEY!`), so a leaked
+  secret is fixed by revoking the subkey and adding another, under the same fingerprint. The master key,
+  its passphrase and its revocation certificate are kept offline by the maintainers. The key is RSA rather
+  than Ed25519 because no post-quantum OpenPGP signature is usable yet with GnuPG, Maven and Central, and
+  RSA 4096 should hold out longest against a quantum computer; replace it with an RFC 9980 key once they
+  support one. The Central publishing plugin waits until the deployment is published, for at most an
   hour; past that the job fails, and the deployment may still be published: dispatch `publish.yml`
   again once the [Central Portal](https://central.sonatype.com/publishing/deployments) shows it
   published or failed, and the job only checks it or uploads it again.

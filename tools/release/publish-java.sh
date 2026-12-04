@@ -144,7 +144,7 @@ EOF
 }
 
 # Checks that the bundle holds every artifact's POM and that every file in
-# it is signed.
+# it is signed, all by one key, and sets signer to that key.
 check_bundle() {
   local bundle listing group artifact version path file
   bundle="$(find java/target -name '*.zip' -path '*central-publishing*' | head -n 1)"
@@ -160,7 +160,35 @@ check_bundle() {
     esac
     grep -qxF "${file}.asc" <<< "${listing}" || die "the bundle has no signature for ${file}"
   done <<< "${listing}"
-  log "the bundle ${bundle} holds every artifact, signed"
+  signer="$(bundle_signer "${bundle}" "${listing}")"
+  log "the bundle ${bundle} holds every artifact, signed by ${signer}"
+}
+
+# Prints the fingerprint of the key that made every signature in BUNDLE, or
+# its key ID if the signatures name no fingerprint. All signatures must come
+# from one key: the release's signing subkey.
+bundle_signer() {
+  local bundle="$1" listing="$2" home file packets issuer issuers=""
+  home="$(mktemp -d)"
+  while IFS= read -r file; do
+    case "${file}" in
+      *.asc) ;;
+      *) continue ;;
+    esac
+    packets="$(unzip -p "${bundle}" "${file}" | gpg --homedir "${home}" --batch --list-packets 2>/dev/null)" || true
+    issuer="$(grep -oE 'issuer fpr v[0-9]+ [0-9A-F]+' <<< "${packets}" | head -n 1 | awk '{print $NF}')" || true
+    if [ -z "${issuer}" ]; then
+      issuer="$(grep -oE '^:signature packet: .*keyid [0-9A-F]+' <<< "${packets}" | head -n 1 | awk '{print $NF}')" || true
+    fi
+    [ -n "${issuer}" ] || { rm -rf "${home:?}"; die "${file} in the bundle is not a signature"; }
+    issuers+="${issuer}"$'\n'
+  done <<< "${listing}"
+  rm -rf "${home:?}"
+  issuers="$(sort -u <<< "${issuers%$'\n'}")"
+  if [ "$(wc -l <<< "${issuers}")" -ne 1 ]; then
+    die "the bundle is signed by more than one key:"$'\n'"${issuers}"
+  fi
+  echo "${issuers}"
 }
 
 artifacts="$(java_artifacts)"
@@ -210,6 +238,10 @@ mkdir -p "${OUT_DIR}"
   echo "## Maven Central ${VERSION}"
   echo
   echo "${state}."
+  if [ -n "${signer:-}" ]; then
+    echo
+    echo "Signed by the key \`${signer}\`."
+  fi
   echo
   echo "| Artifact | Version |"
   echo "|---|---|"

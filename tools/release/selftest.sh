@@ -503,6 +503,14 @@ echo "== java publishing"
 # mvn records its arguments and writes a bundle like the release profile's.
 JAVA_DIR="$(mktemp -d)"
 mkdir -p "${JAVA_DIR}/bin" "${JAVA_DIR}/published"
+# Two throwaway signing keys: the stub signs with the first, or with the
+# second for one file.
+mkdir -m 700 "${JAVA_DIR}/gnupg"
+for n in 1 2; do
+  gpg --homedir "${JAVA_DIR}/gnupg" --batch --passphrase '' --quick-gen-key "Selftest ${n} <selftest${n}@example.invalid>" ed25519 sign never 2>/dev/null
+done
+java_keys="$(gpg --homedir "${JAVA_DIR}/gnupg" --with-colons --list-keys 2>/dev/null | awk -F: '$1=="fpr"{print $10}')"
+java_key="$(sed -n 1p <<< "${java_keys}")"
 cp -r "${FIXTURE}/java" "${JAVA_DIR}/java"
 java_version="$(read_pom_version "${JAVA_DIR}")"
 find "${JAVA_DIR}/java" -name pom.xml -exec sed -i "s/${java_version}/24.0.6/g" {} +
@@ -524,7 +532,13 @@ for artifact in vitess-parent vitess-client vitess-example vitess-grpc-client vi
   for file in "${artifact}-24.0.6.pom" "${artifact}-24.0.6.jar"; do
     echo x > "${dir}/${file}"
     echo x > "${dir}/${file}.md5"
-    [ "${file}" = "${JAVA_STUB_MVN_UNSIGNED:-}" ] || echo x > "${dir}/${file}.asc"
+    key="${JAVA_STUB_KEY}"
+    [ "${file}" = "${JAVA_STUB_MVN_OTHER_KEY:-}" ] && key="${JAVA_STUB_OTHER_KEY}"
+    if [ "${file}" = "${JAVA_STUB_MVN_NOT_SIGNATURE:-}" ]; then
+      echo x > "${dir}/${file}.asc"
+    elif [ "${file}" != "${JAVA_STUB_MVN_UNSIGNED:-}" ]; then
+      gpg --homedir "${JAVA_STUB_DIR}/gnupg" --batch --local-user "${key}!" --armor --detach-sign -o "${dir}/${file}.asc" "${dir}/${file}"
+    fi
   done
 done
 mkdir -p java/target/central-publishing
@@ -542,6 +556,7 @@ run_java() {
   (
     cd "${JAVA_DIR}"
     env PATH="${JAVA_DIR}/bin:${PATH}" JAVA_STUB_DIR="${JAVA_DIR}" VERSION=24.0.6 DEPLOY=true \
+      JAVA_STUB_KEY="${java_key}" JAVA_STUB_OTHER_KEY="$(sed -n 2p <<< "${java_keys}")" \
       OUT_DIR="${JAVA_DIR}/out" CENTRAL_USERNAME=user CENTRAL_PASSWORD=secret GITHUB_REPOSITORY= GITHUB_STEP_SUMMARY= \
       "$@" "${SELF_DIR}/publish-java.sh"
   )
@@ -568,13 +583,19 @@ reset_java
 if run_java DEPLOY=false >/dev/null 2>&1; then pass; else fail "a dry run builds the bundle"; fi
 assert_eq "-DskipUpload=true" "$(grep -x -- -DskipUpload=true "${JAVA_DIR}/mvn-args")" "a dry run does not upload"
 assert_eq "" "$(ls "${JAVA_DIR}/published")" "a dry run publishes nothing"
+assert_eq "Signed by the key \`${java_key}\`." "$(grep '^Signed by' "${JAVA_DIR}/out/java.md")" "the summary names the signing key"
+reset_java
+assert_fails "a bundle signed by two keys is refused" run_java DEPLOY=false JAVA_STUB_MVN_OTHER_KEY=vitess-jdbc-24.0.6.jar
+reset_java
+assert_fails "a signature file that is not a signature is refused" run_java DEPLOY=false JAVA_STUB_MVN_NOT_SIGNATURE=vitess-client-24.0.6.pom
 reset_java
 assert_fails "a bundle with an unsigned file is refused" run_java DEPLOY=false JAVA_STUB_MVN_UNSIGNED=vitess-jdbc-24.0.6.jar
 reset_java
 assert_fails "a bundle without an artifact is refused" run_java DEPLOY=false JAVA_STUB_MVN_SKIP=vitess-example
 reset_java
 assert_fails "a failed Maven build fails" run_java JAVA_STUB_MVN_FAIL=1
-rm -rf "${JAVA_DIR}"
+gpgconf --homedir "${JAVA_DIR}/gnupg" --kill gpg-agent 2>/dev/null || true
+rm -rf "${JAVA_DIR:?}"
 
 echo "== changelog pull request numbers"
 changelog="$(mktemp)"
