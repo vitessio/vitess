@@ -114,7 +114,10 @@ id="$(jq -r '.id' <<< "${release}")"
 
 if [ "$(jq -r '.draft' <<< "${release}")" = "true" ]; then
   log "== filling draft ${id}"
-  gh api -X PATCH "repos/${REPO}/releases/${id}" -f name="Vitess ${TAG}" -F body=@"${NOTES_FILE}" >/dev/null
+  # Every update of a draft names its tag again: an update without
+  # tag_name moves the draft to a generated untagged-* tag, and publishing
+  # it then creates that tag on the default branch.
+  gh api -X PATCH "repos/${REPO}/releases/${id}" -f tag_name="${TAG}" -f name="Vitess ${TAG}" -F body=@"${NOTES_FILE}" >/dev/null
   old_assets="$(gh api "repos/${REPO}/releases/${id}/assets?per_page=100" --paginate --jq '.[] | "\(.id) \(.name)"')"
   while read -r asset_id name; do
     [ -n "${asset_id}" ] || continue
@@ -130,8 +133,12 @@ if [ "$(jq -r '.draft' <<< "${release}")" = "true" ]; then
     log "found:"$'\n'"${actual}"
     die "the draft of ${TAG} does not hold exactly this run's packages; it stays a draft"
   fi
+  draft_tag="$(gh api "repos/${REPO}/releases/${id}" --jq '.tag_name')"
+  if [ "${draft_tag}" != "${TAG}" ]; then
+    die "the draft ${id} is on the tag '${draft_tag}', not ${TAG}; it stays a draft"
+  fi
   log "== publishing ${TAG} (latest: ${LATEST})"
-  gh api -X PATCH "repos/${REPO}/releases/${id}" -F draft=false -f make_latest="${LATEST}" >/dev/null
+  gh api -X PATCH "repos/${REPO}/releases/${id}" -f tag_name="${TAG}" -F draft=false -f make_latest="${LATEST}" >/dev/null
   state="published by this run"
 else
   log "== ${TAG} is already published; checking its packages"
