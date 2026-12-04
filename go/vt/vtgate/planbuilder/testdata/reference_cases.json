@@ -1266,5 +1266,56 @@
         "user.user"
       ]
     }
+  },
+  {
+    "comment": "row IN subquery after another WHERE predicate on a reference table left join still turns it into an inner join",
+    "query": "select r.col from ref r left join user u on u.name = r.col where r.col in (u.name, 'b') and (u.id, u.col) in (select id, col from user_extra)",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select r.col from ref r left join user u on u.name = r.col where r.col in (u.name, 'b') and (u.id, u.col) in (select id, col from user_extra)",
+      "Instructions": {
+        "OperatorType": "UncorrelatedSubquery",
+        "Variant": "PulloutIn",
+        "PulloutVars": [
+          "__sq_has_values",
+          "__sq1"
+        ],
+        "RowColumns": 2,
+        "Inputs": [
+          {
+            "InputName": "SubQuery",
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select id, col from user_extra where 1 != 1",
+            "Query": "select id, col from user_extra"
+          },
+          {
+            "InputName": "Outer",
+            "OperatorType": "Route",
+            "Variant": "MultiEqual",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select r.col from ref as r, `user` as u where 1 != 1",
+            "Query": "select r.col from ref as r, `user` as u where u.`name` = r.col and r.col in (u.`name`, 'b') and :__sq_has_values and (u.id, u.col) in ::__sq1",
+            "Values": [
+              "__sq1:0"
+            ],
+            "Vindex": "user_index"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.ref",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
   }
 ]

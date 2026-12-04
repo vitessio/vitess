@@ -166,6 +166,12 @@ func isRowFromRHS(expr sqlparser.Expr, oneIsEnough bool, isColNameFromRHS func(s
 // WHERE predicate can't be true for the NULL-extended rows of their inner side. It is used
 // for predicates with subqueries, which are not pushed down through AddPredicate.
 func convertOuterJoinsToInner(ctx *plancontext.PlanningContext, op Operator, expr sqlparser.Expr) {
+	if filter, ok := op.(*Filter); ok {
+		// an earlier WHERE predicate can sit on top of the join; this one applies to the
+		// joined rows all the same
+		convertOuterJoinsToInner(ctx, filter.Source, expr)
+		return
+	}
 	join, ok := op.(*Join)
 	if !ok {
 		return
