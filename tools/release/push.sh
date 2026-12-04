@@ -146,9 +146,19 @@ remote_git push --atomic --porcelain \
   "${BACK_TO_DEV_SHA}:refs/heads/${RELEASE_BRANCH}"
 
 if [ "$(remote_ref "refs/tags/${tag}")" != "${RELEASE_SHA}" ] \
-  || [ "$(remote_ref "refs/tags/${go_tag}")" != "${RELEASE_SHA}" ] \
-  || [ "$(remote_ref "refs/heads/${RELEASE_BRANCH}")" != "${BACK_TO_DEV_SHA}" ]; then
-  die "the push succeeded, but ${REPO} does not show ${tag} and ${go_tag} at ${RELEASE_SHA} and ${RELEASE_BRANCH} at ${BACK_TO_DEV_SHA}"
+  || [ "$(remote_ref "refs/tags/${go_tag}")" != "${RELEASE_SHA}" ]; then
+  die "the push succeeded, but ${REPO} does not show ${tag} and ${go_tag} at ${RELEASE_SHA}"
+fi
+# A pull request merged right after the push moves the branch on, since
+# patch releases have no code freeze: the branch must hold the back-to-dev
+# commit, not stay at it.
+branch_tip="$(remote_ref "refs/heads/${RELEASE_BRANCH}")"
+if [ "${branch_tip}" != "${BACK_TO_DEV_SHA}" ]; then
+  remote_git fetch --quiet --no-tags "${PUSH_URL}" "+refs/heads/${RELEASE_BRANCH}:refs/push-check/${RELEASE_BRANCH}"
+  if ! git merge-base --is-ancestor "${BACK_TO_DEV_SHA}" "refs/push-check/${RELEASE_BRANCH}"; then
+    die "the push succeeded, but ${RELEASE_BRANCH} in ${REPO} is at ${branch_tip}, which does not hold the back-to-dev commit ${BACK_TO_DEV_SHA}"
+  fi
+  log "${RELEASE_BRANCH} has moved on to ${branch_tip} since the push, past the back-to-dev commit"
 fi
 
 mkdir -p "${OUT_DIR}"
