@@ -1932,6 +1932,47 @@ func TestINMixedMultiColumnComparision(t *testing.T) {
 	expectResult(t, result, defaultSelectResult)
 }
 
+// TestINMultiColumnVindexFourthColumn checks that every value of an IN list on
+// the fourth column of a multicol vindex reaches the vindex and the bind
+// variables. Each row of the cross product needs its own slice: rows that
+// share a backing array overwrite each other's last column.
+func TestINMultiColumnVindexFourthColumn(t *testing.T) {
+	vindex, err := vindexes.CreateVindex("multicol", "", map[string]string{"column_count": "4"})
+	require.NoError(t, err)
+	sel := NewRoute(
+		IN,
+		&vindexes.Keyspace{
+			Name:    "ks",
+			Sharded: true,
+		},
+		"dummy_select",
+		"dummy_select_field",
+	)
+	sel.Vindex = vindex
+	sel.Values = []evalengine.Expr{
+		evalengine.NewLiteralInt(1),
+		evalengine.NewLiteralInt(2),
+		evalengine.NewLiteralInt(3),
+		evalengine.NewTupleExpr(
+			evalengine.NewLiteralInt(4),
+			evalengine.NewLiteralInt(5),
+			evalengine.NewLiteralInt(6),
+		),
+	}
+
+	vc := &loggingVCursor{
+		shards:       []string{"-20", "20-"},
+		shardForKsid: []string{"-20", "20-", "20-"},
+		results:      []*sqltypes.Result{defaultSelectResult},
+	}
+	_, err = sel.TryExecute(t.Context(), vc, map[string]*querypb.BindVariable{}, false)
+	require.NoError(t, err)
+	vc.ExpectLog(t, []string{
+		`ResolveDestinationsMultiCol ks [[INT64(1) INT64(2) INT64(3) INT64(4)] [INT64(1) INT64(2) INT64(3) INT64(5)] [INT64(1) INT64(2) INT64(3) INT64(6)]] Destinations:DestinationKeyspaceID(166b06e74eb1d2fd),DestinationKeyspaceID(166b06e74eb170bb),DestinationKeyspaceID(166b06e74eb1f098)`,
+		fmt.Sprintf(`ExecuteMultiShard ks.-20: dummy_select {__vals3: %v} ks.20-: dummy_select {__vals3: %v} false false`, &querypb.BindVariable{Type: querypb.Type_TUPLE, Values: []*querypb.Value{{Type: sqltypes.Int64, Value: []byte("4")}}}, &querypb.BindVariable{Type: querypb.Type_TUPLE, Values: []*querypb.Value{{Type: sqltypes.Int64, Value: []byte("5")}, {Type: sqltypes.Int64, Value: []byte("6")}}}),
+	})
+}
+
 func TestMultiEqualMultiCol(t *testing.T) {
 	vindex, _ := vindexes.CreateVindex("region_experimental", "", map[string]string{"region_bytes": "1"})
 	sel := NewRoute(
@@ -1989,6 +2030,21 @@ func TestBuildRowColValues(t *testing.T) {
 	require.Equal(t, "[INT64(1) INT64(10) INT64(4)]", fmt.Sprintf("%s", out[1]))
 	require.Equal(t, "[INT64(2) INT64(20) INT64(3)]", fmt.Sprintf("%s", out[2]))
 	require.Equal(t, "[INT64(2) INT64(20) INT64(4)]", fmt.Sprintf("%s", out[3]))
+}
+
+// TestBuildRowColValuesSpareCapacity checks that rows built from a left row
+// with spare capacity do not share its backing array.
+func TestBuildRowColValuesSpareCapacity(t *testing.T) {
+	left := make([]sqltypes.Value, 1, 4)
+	left[0] = sqltypes.NewInt64(1)
+	out := buildRowColValues([][]sqltypes.Value{left}, []sqltypes.Value{
+		sqltypes.NewInt64(2),
+		sqltypes.NewInt64(3),
+	})
+
+	require.Len(t, out, 2)
+	assert.Equal(t, "[INT64(1) INT64(2)]", fmt.Sprintf("%s", out[0]))
+	assert.Equal(t, "[INT64(1) INT64(3)]", fmt.Sprintf("%s", out[1]))
 }
 
 func TestBuildMultiColumnVindexValues(t *testing.T) {
