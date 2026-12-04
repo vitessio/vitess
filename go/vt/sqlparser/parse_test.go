@@ -6438,6 +6438,59 @@ func TestInvalid(t *testing.T) {
 			input: "select v.-1 from v",
 			err:   "syntax error",
 		},
+		// https://github.com/dolthub/dolt/issues/12684
+		{
+			input: "select abs(*)",
+			err:   "syntax error",
+		},
+		{
+			input: "select left(*, 1)",
+			err:   "syntax error",
+		},
+		{
+			input: "select coalesce(*)",
+			err:   "syntax error",
+		},
+		{
+			input: "select st_geohash(*, 0, 0)",
+			err:   "syntax error",
+		},
+		{
+			input: "select abs(t.*) from t",
+			err:   "syntax error",
+		},
+		{
+			input: "select abs(db.t.*) from t",
+			err:   "syntax error",
+		},
+		{
+			input: "select sum(*) from t",
+			err:   "syntax error",
+		},
+		{
+			input: "select group_concat(*) from t",
+			err:   "syntax error",
+		},
+		{
+			input: "select count(distinct *) from t",
+			err:   "syntax error",
+		},
+		{
+			input: "select count(t.*) from t",
+			err:   "syntax error",
+		},
+		{
+			input: "select count(distinct *) over () from t",
+			err:   "syntax error",
+		},
+		{
+			input: "select count(t.*) over () from t",
+			err:   "syntax error",
+		},
+		{
+			input: "select max(*) over () from t",
+			err:   "syntax error",
+		},
 	}
 
 	for _, tcase := range invalidSQL {

@@ -8109,23 +8109,14 @@ select_expression_list:
     $$ = append($$.(SelectExprs), $4.(SelectExpr))
   }
 
-// argument_expression is identical to select_expression except aliases are not allowed
+// argument_expression matches a single function argument expression. It
+// excludes '*' and qualified table wildcards so invalid wildcard arguments
+// fail as syntax errors during parsing, leaving unqualified COUNT(*) to its
+// own rule.
 argument_expression:
-  '*'
-  {
-    $$ = &StarExpr{}
-  }
-| expression
+  expression
   {
     $$ = &AliasedExpr{Expr: tryCastExpr($1)}
-  }
-| table_id '.' '*'
-  {
-    $$ = &StarExpr{TableName: TableName{Name: $1.(TableIdent)}}
-  }
-| table_id '.' reserved_table_id '.' '*'
-  {
-    $$ = &StarExpr{TableName: TableName{DbQualifier: $1.(TableIdent), Name: $3.(TableIdent)}}
   }
 
 select_expression:
@@ -9383,6 +9374,10 @@ function_call_aggregate_with_window:
 | BIT_XOR openb argument_expression_list closeb over_opt
   {
     $$ = &FuncExpr{Name: NewColIdent(string($1)), Exprs: $3.(SelectExprs), Over: $5.(*Over)}
+  }
+| COUNT openb '*' closeb over_opt
+  {
+    $$ = &FuncExpr{Name: NewColIdent(string($1)), Exprs: SelectExprs{&StarExpr{}}, Over: $5.(*Over)}
   }
 | COUNT openb distinct_opt argument_expression_list closeb over_opt
   {
