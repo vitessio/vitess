@@ -132,6 +132,8 @@ summary_path=""
 if git cat-file -e "${base_sha}:changelog/${major}.0/${version}/summary.md" 2>/dev/null; then
   summary_path="changelog/${major}.0/${version}/summary.md"
   log "release summary: ${summary_path}"
+else
+  log "release summary: none"
 fi
 
 log "== listing the pull requests merged in ${prev_tag}..${base_sha}"
@@ -206,6 +208,10 @@ diff="$(pr_set_diff "${milestone_prs}" "${release_prs}")"
   echo "| Release summary | ${summary_path:-none} |"
   echo "| Pull requests | ${pr_count} |"
   echo
+  if [ -z "${summary_path}" ] && [ "${empty}" != "true" ]; then
+    echo "**This release has no summary:** \`changelog/${major}.0/${version}/summary.md\` is not on \`${RELEASE_BRANCH}\` at \`${base_sha}\`, so the release notes start with the generated part. If the release needs one, for example for a security advisory, merge it to \`${RELEASE_BRANCH}\` and dispatch again."
+    echo
+  fi
   if [ "${empty}" = "true" ]; then
     echo "**No pull request was merged on \`${RELEASE_BRANCH}\` since \`${prev_tag}\`: there is nothing to release.**"
     echo

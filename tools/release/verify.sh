@@ -117,6 +117,12 @@ mkdir -p "${OUT_DIR}"
   echo
   echo "### Release notes"
   echo
+  if git cat-file -e "${RELEASE_SHA}:${notes_dir}/summary.md" 2>/dev/null; then
+    echo "_The summary comes from \`${notes_dir}/summary.md\`._"
+  else
+    echo "**This release has no summary:** \`${notes_dir}/summary.md\` does not exist."
+  fi
+  echo
   git show "${RELEASE_SHA}:${notes_dir}/release_notes.md"
   echo
   echo "<details><summary>Changelog</summary>"

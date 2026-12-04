@@ -96,6 +96,7 @@ jobs:
       tag: ${{ steps.plan.outputs.tag }}
       base_sha: ${{ steps.plan.outputs.base_sha }}
       empty: ${{ steps.plan.outputs.empty }}
+      summary_path: ${{ steps.plan.outputs.summary_path }}
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
@@ -531,6 +532,7 @@ jobs:
           RELEASE_BRANCH: ${{ inputs.release_branch }}
           TAG: ${{ needs.plan.outputs.tag }}
           EMPTY: ${{ needs.plan.outputs.empty }}
+          SUMMARY_PATH: ${{ needs.plan.outputs.summary_path }}
           RESULT_PLAN: ${{ needs.plan.result }}
           RESULT_PREPARE: ${{ needs.prepare.result }}
           RESULT_VERIFY: ${{ needs.verify.result }}
@@ -557,6 +559,14 @@ jobs:
             echo "| build-java | ${RESULT_JAVA} |"
             echo "| push | ${RESULT_PUSH} |"
             echo
+            if [ "${EMPTY}" != "true" ] && [ "${RESULT_PLAN}" = "success" ]; then
+              if [ -n "${SUMMARY_PATH}" ]; then
+                echo "Release summary: \`${SUMMARY_PATH}\`."
+              else
+                echo "**This release has no summary.** If it needs one, merge \`summary.md\` to ${RELEASE_BRANCH} and dispatch again."
+              fi
+              echo
+            fi
             if [ "${EMPTY}" = "true" ]; then
               echo "There is nothing to release on ${RELEASE_BRANCH}."
             elif [ "${RESULT_PUSH}" = "success" ]; then
