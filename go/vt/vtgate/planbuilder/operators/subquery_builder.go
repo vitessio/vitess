@@ -17,10 +17,13 @@ limitations under the License.
 package operators
 
 import (
+	"slices"
+
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vtgate/engine/opcode"
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/plancontext"
 	"vitess.io/vitess/go/vt/vtgate/semantics"
+	"vitess.io/vitess/go/vt/vtgate/vindexes"
 )
 
 // SubQueryBuilder extracts subqueries from SQL expressions and builds SubQuery operators.
@@ -352,7 +355,17 @@ func createComparisonSubQuery(
 		filterType = opcode.PulloutNotIn
 	}
 
+	// createSubqueryFromPath pulls the nested subqueries out of subq, so the tables
+	// they read must be checked before.
+	_, isTuple := outside.(sqlparser.ValTuple)
+	readsTarget := isTuple && filterType == opcode.PulloutIn && readsDMLTarget(ctx, subq.Select)
+
 	subquery := createSubqueryFromPath(ctx, original, subq, path, outerID, parent, name, filterType, false)
+
+	if pred := tupleInMergePredicate(subquery, outside, subq.Select, readsTarget); pred != nil {
+		subquery.OuterPredicate = pred
+		return subquery
+	}
 
 	// if we are comparing with a column from the inner subquery,
 	// we add this extra predicate to check if the two sides are mergable or not
@@ -365,6 +378,85 @@ func createComparisonSubQuery(
 	}
 
 	return subquery
+}
+
+// tupleInMergePredicate returns the predicate to check whether a top-level
+// `(a, b, ...) IN (SELECT x, y, ...)` can be merged with the outer query: the
+// equality of each value of the tuple with the subquery column at the same position.
+// When the equalities cover all the columns of a multi-column vindex, every outer
+// row and the subquery rows it matches live on the same shard.
+//
+// Only an IN that is a whole AND-ed predicate, not nested in another expression,
+// qualifies: it keeps an outer row exactly when a subquery row equals it in every
+// column, and that row lives on the same shard. NOT IN, and an IN nested in
+// another expression, also depend on whether the subquery returns a row with a
+// NULL column, which can live on any shard.
+//
+// A subquery that reads a table that the DELETE or UPDATE modifies (readsTarget)
+// isn't merged either. MySQL rejects such a statement, so the subquery must keep
+// running on its own.
+//
+// It returns nil if the shape doesn't qualify.
+func tupleInMergePredicate(subquery *SubQuery, outside sqlparser.Expr, stmt sqlparser.TableStatement, readsTarget bool) sqlparser.Expr {
+	if subquery.FilterType != opcode.PulloutIn || !subquery.TopLevel {
+		return nil
+	}
+	tuple, ok := outside.(sqlparser.ValTuple)
+	if !ok {
+		return nil
+	}
+	sel, ok := stmt.(*sqlparser.Select)
+	if !ok {
+		// a UNION returns rows of all its SELECTs, but only the columns of the first are known here
+		return nil
+	}
+	if readsTarget {
+		return nil
+	}
+	columns := sel.GetColumns()
+	if len(columns) != len(tuple) {
+		return nil
+	}
+	predicates := make([]sqlparser.Expr, 0, len(tuple))
+	for i, column := range columns {
+		ae, ok := column.(*sqlparser.AliasedExpr)
+		if !ok {
+			return nil
+		}
+		predicates = append(predicates, &sqlparser.ComparisonExpr{
+			Operator: sqlparser.EqualOp,
+			Left:     tuple[i],
+			Right:    ae.Expr,
+		})
+	}
+	return sqlparser.AndExpressions(predicates...)
+}
+
+// readsDMLTarget returns true if stmt reads, under any alias and including nested
+// subqueries, a table that the DELETE or UPDATE being planned modifies.
+func readsDMLTarget(ctx *plancontext.PlanningContext, stmt sqlparser.SQLNode) bool {
+	targets := ctx.SemTable.DMLTargets
+	if targets.IsEmpty() {
+		return false
+	}
+	var modified []*vindexes.BaseTable
+	for _, target := range targets.Constituents() {
+		if tableInfo, err := ctx.SemTable.TableInfoFor(target); err == nil {
+			if vtable := tableInfo.GetVindexTable(); vtable != nil {
+				modified = append(modified, vtable)
+			}
+		}
+	}
+	for _, table := range findTablesContained(ctx, stmt).Constituents() {
+		tableInfo, err := ctx.SemTable.TableInfoFor(table)
+		if err != nil {
+			continue
+		}
+		if vtable := tableInfo.GetVindexTable(); vtable != nil && slices.Contains(modified, vtable) {
+			return true
+		}
+	}
+	return false
 }
 
 // pullOutValueSubqueries extracts all subqueries from an expression and replaces them with arguments.
