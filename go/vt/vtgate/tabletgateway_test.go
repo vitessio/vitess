@@ -605,18 +605,33 @@ func TestTabletGatewayTabletTypePool(t *testing.T) {
 		assert.False(t, ok)
 	})
 
-	t.Run("reports a tablet's type by alias", func(t *testing.T) {
+	t.Run("reports the tablet type a call was sent with", func(t *testing.T) {
 		hc := discovery.NewFakeHealthCheck(nil)
 		tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
 		defer tg.Close(ctx)
 
-		rdonly := addTargetRecordingTablet(hc, 1002, topodatapb.TabletType_RDONLY, true)
+		addTargetRecordingTablet(hc, 1002, topodatapb.TabletType_RDONLY, true)
+		callback := func(*sqltypes.Result) error { return nil }
 
-		tabletType, ok := tg.TabletTypeByAlias(rdonly.Tablet().Alias)
-		assert.True(t, ok)
-		assert.Equal(t, topodatapb.TabletType_RDONLY, tabletType)
+		txState, _, err := tg.BeginExecute(ctx, nil, poolTarget, nil, "query", nil, 0, nil)
+		require.NoError(t, err)
+		assert.Equal(t, topodatapb.TabletType_RDONLY, txState.TabletType)
+		txState, err = tg.BeginStreamExecute(ctx, nil, poolTarget, nil, "query", nil, 0, nil, callback)
+		require.NoError(t, err)
+		assert.Equal(t, topodatapb.TabletType_RDONLY, txState.TabletType)
 
-		_, ok = tg.TabletTypeByAlias(&topodatapb.TabletAlias{Cell: "cell", Uid: 9999})
-		assert.False(t, ok)
+		reservedState, _, err := tg.ReserveExecute(ctx, nil, poolTarget, nil, "query", nil, 0, nil)
+		require.NoError(t, err)
+		assert.Equal(t, topodatapb.TabletType_RDONLY, reservedState.TabletType)
+		reservedState, err = tg.ReserveStreamExecute(ctx, nil, poolTarget, nil, "query", nil, 0, nil, callback)
+		require.NoError(t, err)
+		assert.Equal(t, topodatapb.TabletType_RDONLY, reservedState.TabletType)
+
+		reservedTxState, _, err := tg.ReserveBeginExecute(ctx, nil, poolTarget, nil, nil, "query", nil, nil)
+		require.NoError(t, err)
+		assert.Equal(t, topodatapb.TabletType_RDONLY, reservedTxState.TabletType)
+		reservedTxState, err = tg.ReserveBeginStreamExecute(ctx, nil, poolTarget, nil, nil, "query", nil, nil, callback)
+		require.NoError(t, err)
+		assert.Equal(t, topodatapb.TabletType_RDONLY, reservedTxState.TabletType)
 	})
 }

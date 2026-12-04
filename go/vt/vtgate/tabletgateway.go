@@ -236,17 +236,6 @@ func (gw *TabletGateway) QueryServiceByAlias(ctx context.Context, alias *topodat
 	return queryservice.Wrap(qs, gw.withShardError), NewShardError(err, target)
 }
 
-// TabletTypeByAlias returns the tablet type the healthcheck last saw for the
-// tablet with the given alias, and false if the healthcheck doesn't know the
-// tablet.
-func (gw *TabletGateway) TabletTypeByAlias(alias *topodatapb.TabletAlias) (topodatapb.TabletType, bool) {
-	th, err := gw.hc.GetTabletHealthByAlias(alias)
-	if err != nil || th.Target == nil {
-		return topodatapb.TabletType_UNKNOWN, false
-	}
-	return th.Target.TabletType, true
-}
-
 // TabletSeemsServing reports whether the healthcheck currently believes the
 // tablet with the given alias is serving. It is a hint, not a guarantee: the
 // healthcheck can lag reality in both directions. Callers use it to bias

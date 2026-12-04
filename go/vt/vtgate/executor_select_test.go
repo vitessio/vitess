@@ -49,6 +49,7 @@ import (
 	econtext "vitess.io/vitess/go/vt/vtgate/executorcontext"
 	"vitess.io/vitess/go/vt/vtgate/logstats"
 	_ "vitess.io/vitess/go/vt/vtgate/vindexes"
+	"vitess.io/vitess/go/vt/vttablet/queryservice"
 	"vitess.io/vitess/go/vt/vttablet/sandboxconn"
 )
 
@@ -5426,4 +5427,84 @@ func TestTabletTypePoolLockSession(t *testing.T) {
 	assert.EqualValues(t, 1, rdonly.ReserveCount.Load())
 	assert.Zero(t, replica.ExecCount.Load())
 	assert.EqualValues(t, 4, rdonly.ExecCount.Load())
+}
+
+// typeChangingConn runs during while a begin or a reservation is in flight on
+// the tablet, after the tablet accepted it.
+type typeChangingConn struct {
+	*sandboxconn.SandboxConn
+	during func()
+}
+
+func (c *typeChangingConn) BeginExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, query string, bindVars map[string]*querypb.BindVariable, reservedID int64, options *querypb.ExecuteOptions) (queryservice.TransactionState, *sqltypes.Result, error) {
+	state, qr, err := c.SandboxConn.BeginExecute(ctx, session, target, preQueries, query, bindVars, reservedID, options)
+	c.during()
+	return state, qr, err
+}
+
+func (c *typeChangingConn) ReserveExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, query string, bindVars map[string]*querypb.BindVariable, transactionID int64, options *querypb.ExecuteOptions) (queryservice.ReservedState, *sqltypes.Result, error) {
+	state, qr, err := c.SandboxConn.ReserveExecute(ctx, session, target, preQueries, query, bindVars, transactionID, options)
+	c.during()
+	return state, qr, err
+}
+
+// A shard session made through a pool names the type its tablet accepted the
+// call with, even if the healthcheck sees the tablet change type before vtgate
+// records the shard session.
+func TestTabletTypePoolTabletChangesDuringCall(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		begin bool
+		// changedTo is the type the healthcheck sees the tablet change to.
+		changedTo topodatapb.TabletType
+	}{
+		{name: "transaction, tablet promoted", begin: true, changedTo: topodatapb.TabletType_PRIMARY},
+		{name: "reserved connection, tablet changes to the pool's other type", changedTo: topodatapb.TabletType_REPLICA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ks := "TestTabletTypePoolDuringCall"
+			ctx, executor, hc, _, replica, rdonly := setupTabletTypePool(t, ks)
+
+			// Only the changing rdonly tablet can serve the pool.
+			for _, sbc := range []*sandboxconn.SandboxConn{replica, rdonly} {
+				th, err := hc.GetTabletHealthByAlias(sbc.Tablet().Alias)
+				require.NoError(t, err)
+				th.Serving = false
+			}
+			var conn *typeChangingConn
+			hc.AddFakeTablet("pool", "changing", 4, ks, "-20", topodatapb.TabletType_RDONLY, true, 1, nil, func(tablet *topodatapb.Tablet) queryservice.QueryService {
+				conn = &typeChangingConn{SandboxConn: sandboxconn.NewSandboxConn(tablet)}
+				return conn
+			})
+			conn.TransactionID.Store(4000)
+			conn.ReserveID.Store(4000)
+			changed := false
+			conn.during = func() {
+				if !changed {
+					changed = true
+					th, err := hc.GetTabletHealthByAlias(conn.Tablet().Alias)
+					require.NoError(t, err)
+					th.Target.TabletType = tc.changedTo
+				}
+			}
+
+			session := econtext.NewSafeSession(&vtgatepb.Session{Autocommit: true, InReservedConn: !tc.begin})
+			exec := func(sql string) {
+				t.Helper()
+				_, err := executor.Execute(ctx, nil, "TestExecute", session, sql, nil, false)
+				require.NoError(t, err, sql)
+			}
+			exec("use `" + ks + ":-20@replica,rdonly`")
+			if tc.begin {
+				exec("start transaction read only")
+			}
+			exec("select id from t")
+
+			require.True(t, changed)
+			require.Len(t, session.ShardSessions, 1)
+			assert.Equal(t, conn.Tablet().Alias.Uid, session.ShardSessions[0].TabletAlias.Uid)
+			assert.Equal(t, topodatapb.TabletType_RDONLY, session.ShardSessions[0].Target.TabletType)
+			assert.Empty(t, session.ShardSessions[0].Target.TabletTypes)
+		})
+	}
 }
