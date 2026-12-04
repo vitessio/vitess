@@ -52,6 +52,9 @@ func (jm *joinMerger) mergeJoinInputs(ctx *plancontext.PlanningContext, lhs, rhs
 			debugNoRewrite("apply join merge blocked: dual routing with non-inner join type %s and multi-shard routing %s", jm.joinType.ToString(), newRouting.OpCode().String())
 			return nil
 		}
+		if !jm.joinType.IsInner() {
+			markRowsOnEveryShard(newRouting)
+		}
 		return jm.merge(ctx, lhsRoute, rhsRoute, newRouting)
 
 	// If a dual is on the right side.
@@ -80,7 +83,9 @@ func (jm *joinMerger) mergeJoinInputs(ctx *plancontext.PlanningContext, lhs, rhs
 		}
 		// tryMergeApplyJoin resets the routing of the merged route and can still give up
 		// on the merge, so the RHS must keep its own routing.
-		return jm.merge(ctx, lhsRoute, rhsRoute, routingB.Clone())
+		newRouting := routingB.Clone()
+		markRowsOnEveryShard(newRouting)
+		return jm.merge(ctx, lhsRoute, rhsRoute, newRouting)
 	case b == anyShard && sameKeyspace:
 		return jm.merge(ctx, lhsRoute, rhsRoute, routingA)
 
@@ -264,12 +269,21 @@ func (jm *joinMerger) mergeShardedRouting(ctx *plancontext.PlanningContext, r1, 
 	return jm.merge(ctx, op1, op2, mergeShardedRouting(r1, r2), conditions...)
 }
 
+// markRowsOnEveryShard records that the given routing of a merged outer join, whose outer
+// side is a reference or dual table, doesn't bound where the rows of the route live.
+func markRowsOnEveryShard(r Routing) {
+	if sr, ok := r.(*ShardedRouting); ok {
+		sr.rowsOnEveryShard = true
+	}
+}
+
 func mergeShardedRouting(r1 *ShardedRouting, r2 *ShardedRouting) *ShardedRouting {
 	tr := &ShardedRouting{
-		VindexPreds:    append(r1.VindexPreds, r2.VindexPreds...),
-		keyspace:       r1.keyspace,
-		RouteOpCode:    r1.RouteOpCode,
-		SeenPredicates: append(r1.SeenPredicates, r2.SeenPredicates...),
+		VindexPreds:      append(r1.VindexPreds, r2.VindexPreds...),
+		keyspace:         r1.keyspace,
+		RouteOpCode:      r1.RouteOpCode,
+		SeenPredicates:   append(r1.SeenPredicates, r2.SeenPredicates...),
+		rowsOnEveryShard: r1.rowsOnEveryShard || r2.rowsOnEveryShard,
 	}
 	if r1.SelectedVindex() == r2.SelectedVindex() {
 		tr.Selected = r1.Selected

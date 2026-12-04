@@ -50,6 +50,12 @@ type ShardedRouting struct {
 	// SeenPredicates contains all the predicates that have had a chance to influence routing.
 	// If we need to replan routing, we'll use this list
 	SeenPredicates []sqlparser.Expr
+
+	// rowsOnEveryShard is set when the route returns the rows of a reference or dual table
+	// on the outer side of an outer join. Every shard holds those rows, so the routing only
+	// picks the one shard to run on. It doesn't tell where the rows of the route live, so it
+	// must not be used to route a query that this route is merged into as a subquery.
+	rowsOnEveryShard bool
 }
 
 var _ Routing = (*ShardedRouting)(nil)
@@ -184,10 +190,11 @@ func (tr *ShardedRouting) Clone() Routing {
 			p := *from
 			return &p
 		}),
-		Selected:       selected,
-		keyspace:       tr.keyspace,
-		RouteOpCode:    tr.RouteOpCode,
-		SeenPredicates: slices.Clone(tr.SeenPredicates),
+		Selected:         selected,
+		keyspace:         tr.keyspace,
+		RouteOpCode:      tr.RouteOpCode,
+		SeenPredicates:   slices.Clone(tr.SeenPredicates),
+		rowsOnEveryShard: tr.rowsOnEveryShard,
 	}
 }
 

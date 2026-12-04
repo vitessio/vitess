@@ -632,9 +632,10 @@ func (s *subqueryRouteMerger) mergeShardedRouting(
 	conditions ...engine.Condition,
 ) *Route {
 	tr := &ShardedRouting{
-		VindexPreds: append(r1.VindexPreds, r2.VindexPreds...),
-		keyspace:    r1.keyspace,
-		RouteOpCode: r1.RouteOpCode,
+		VindexPreds:      append(r1.VindexPreds, r2.VindexPreds...),
+		keyspace:         r1.keyspace,
+		RouteOpCode:      r1.RouteOpCode,
+		rowsOnEveryShard: r2.rowsOnEveryShard,
 	}
 
 	if !s.subq.TopLevel {
@@ -642,11 +643,16 @@ func (s *subqueryRouteMerger) mergeShardedRouting(
 		tr.SeenPredicates = r2.SeenPredicates
 	} else {
 		var seenPredicates []sqlparser.Expr
-		if s.subq.canRouteOnInnerPredicates() {
+		// An inner route with rows on every shard can't route either: its routing doesn't
+		// bound where its rows live.
+		if s.subq.canRouteOnInnerPredicates() && !r1.rowsOnEveryShard {
 			seenPredicates = append(r1.SeenPredicates, r2.SeenPredicates...)
 		} else {
 			// The predicates of the subquery (r1) don't limit which outer rows are returned,
-			// so only the outer side (r2) can be used to route the merged query.
+			// so only the outer side (r2) can be used to route the merged query. Unlike the
+			// !TopLevel branch above, whose routing merge() discards for outer.Routing, this
+			// routing is used, so r1's vindex options must not be left in it for a later
+			// PickBestAvailableVindex to pick.
 			tr.VindexPreds = slices.Clone(r2.VindexPreds)
 			seenPredicates = r2.SeenPredicates
 		}
