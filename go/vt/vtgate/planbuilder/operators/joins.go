@@ -119,8 +119,13 @@ func canConvertToInner(ctx *plancontext.PlanningContext, expr sqlparser.Expr, rh
 			return false
 		}
 
+		// A row compared with = (or a row on the left of IN) is NULL or false if one of its
+		// columns is NULL. Any other row comparison, or a list on the right of IN, can still
+		// be true then, unless all of its columns are NULL.
+		anyLeft := expr.Operator == sqlparser.EqualOp || expr.Operator == sqlparser.InOp
+		anyRight := expr.Operator == sqlparser.EqualOp
 		return isColNameFromRHS(expr.Left) || isColNameFromRHS(expr.Right) ||
-			isRowFromRHS(expr.Left, expr.Operator, isColNameFromRHS) || isRowFromRHS(expr.Right, expr.Operator, isColNameFromRHS)
+			isRowFromRHS(expr.Left, anyLeft, isColNameFromRHS) || isRowFromRHS(expr.Right, anyRight, isColNameFromRHS)
 
 	case *sqlparser.IsExpr:
 		if expr.Right != sqlparser.IsNotNullOp {
@@ -144,15 +149,14 @@ func canConvertToInner(ctx *plancontext.PlanningContext, expr sqlparser.Expr, rh
 	}
 }
 
-// isRowFromRHS returns true if the expression is a row whose comparison is NULL when the
-// columns from the RHS are NULL: for = and IN, one column from the RHS is enough, for the
-// other comparisons all columns must come from the RHS.
-func isRowFromRHS(expr sqlparser.Expr, op sqlparser.ComparisonExprOperator, isColNameFromRHS func(sqlparser.Expr) bool) bool {
+// isRowFromRHS returns true if the expression is a row with one column from the RHS (oneIsEnough)
+// or with only columns from the RHS (!oneIsEnough).
+func isRowFromRHS(expr sqlparser.Expr, oneIsEnough bool, isColNameFromRHS func(sqlparser.Expr) bool) bool {
 	row, ok := expr.(sqlparser.ValTuple)
 	if !ok || len(row) == 0 {
 		return false
 	}
-	if op == sqlparser.EqualOp || op == sqlparser.InOp {
+	if oneIsEnough {
 		return slices.ContainsFunc(row, isColNameFromRHS)
 	}
 	return !slices.ContainsFunc(row, func(e sqlparser.Expr) bool { return !isColNameFromRHS(e) })
