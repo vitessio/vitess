@@ -8231,5 +8231,55 @@
         "user.user_extra"
       ]
     }
+  },
+  {
+    "comment": "EXISTS subquery with a reference table left joined to a single shard, then to another table, is routed by the outer query",
+    "query": "select u.id from user u where exists (select 1 from ref r left join user_extra ue on ue.user_id = u.id and ue.user_id = 5 left join music m on m.user_id = ue.user_id)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where exists (select 1 from ref r left join user_extra ue on ue.user_id = u.id and ue.user_id = 5 left join music m on m.user_id = ue.user_id)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where exists (select 1 from ref as r left join user_extra as ue on ue.user_id = u.id and ue.user_id = 5 left join music as m on m.user_id = ue.user_id)"
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.ref",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "EXISTS subquery with a reference table left joined to a single shard and a NOT EXISTS of its own is routed by the outer query",
+    "query": "select u.id from user u where exists (select 1 from ref r left join user_extra ue on ue.user_id = u.id and ue.user_id = 5 where not exists (select 1 from music m where m.user_id = ue.user_id))",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where exists (select 1 from ref r left join user_extra ue on ue.user_id = u.id and ue.user_id = 5 where not exists (select 1 from music m where m.user_id = ue.user_id))",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where exists (select 1 from ref as r left join user_extra as ue on ue.user_id = u.id and ue.user_id = 5 where not exists (select 1 from music as m where m.user_id = ue.user_id))"
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.ref",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
   }
 ]

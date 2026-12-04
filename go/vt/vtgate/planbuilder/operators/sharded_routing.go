@@ -55,6 +55,11 @@ type ShardedRouting struct {
 	// on the outer side of an outer join. Every shard holds those rows, so the routing only
 	// picks the one shard to run on. It doesn't tell where the rows of the route live, so it
 	// must not be used to route a query that this route is merged into as a subquery.
+	// Known unflagged case: mergeSubqueryInputs merging a single-shard subquery into a dual or
+	// reference outer query for a non-semi-join subquery. For example,
+	// `select r.col from ref r where not exists (select 1 from user_extra where user_id = 5)`
+	// is EqualUnique 5 with rows on every shard. The subquery merger can't reach such a route
+	// as its inner side today, so it isn't flagged.
 	rowsOnEveryShard bool
 }
 

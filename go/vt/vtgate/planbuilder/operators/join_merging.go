@@ -279,10 +279,12 @@ func markRowsOnEveryShard(r Routing) {
 
 func mergeShardedRouting(r1 *ShardedRouting, r2 *ShardedRouting) *ShardedRouting {
 	tr := &ShardedRouting{
-		VindexPreds:      append(r1.VindexPreds, r2.VindexPreds...),
-		keyspace:         r1.keyspace,
-		RouteOpCode:      r1.RouteOpCode,
-		SeenPredicates:   append(r1.SeenPredicates, r2.SeenPredicates...),
+		VindexPreds:    append(r1.VindexPreds, r2.VindexPreds...),
+		keyspace:       r1.keyspace,
+		RouteOpCode:    r1.RouteOpCode,
+		SeenPredicates: append(r1.SeenPredicates, r2.SeenPredicates...),
+		// Deliberately cautious: an inner join that rejects the NULL-extended rows of a flagged
+		// side would allow &&, but proving that per predicate isn't worth it here.
 		rowsOnEveryShard: r1.rowsOnEveryShard || r2.rowsOnEveryShard,
 	}
 	if r1.SelectedVindex() == r2.SelectedVindex() {
