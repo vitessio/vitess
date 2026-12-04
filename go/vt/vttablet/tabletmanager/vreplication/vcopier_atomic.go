@@ -368,7 +368,12 @@ func (vc *vcopier) copyAll(ctx context.Context, settings binlogplayer.VRSettings
 // source added past lastpk since, and analyzes the table. An atomic copy can't
 // resume, as any error fails the workflow, so it finishes the table without the
 // ANALYZE TABLE, as every row has been copied.
+//
+// It first clears the error kept from a failed run if this run has copied
+// rows. The copiers check for that as each packet of rows arrives, which misses
+// the rows that commit after the last check: here, they all have.
 func (vc *vcopier) runPostCopyActionsAndDeleteCopyState(ctx, stopCtx context.Context, tableName string, resumable bool, logDone func()) error {
+	vc.vr.clearPreservedMessageOnCopyProgress()
 	if err := vc.vr.execPostCopyActions(ctx, stopCtx, tableName); err != nil {
 		return vterrors.Wrapf(err, "failed to execute post copy actions for table %q", tableName)
 	}

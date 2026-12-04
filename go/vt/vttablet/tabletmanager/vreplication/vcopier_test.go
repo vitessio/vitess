@@ -2041,17 +2041,25 @@ func testCopyInvisibleColumns(t *testing.T) {
 // resumes an atomic copy that an earlier run started, as after a restart. The
 // controller fails an atomic copy on any copy error only in the run that
 // started it, the one whose in-memory state is Copying, so it retries the copy
-// errors of a run that resumes one.
+// errors of a run that resumes one. In the "one packet" cases, every row
+// arrives in the table's last packet, so the retry commits them only after its
+// last packet arrives.
 func TestPlayerCopyRetryClearsKeptError(t *testing.T) {
 	t.Run("retry succeeds", func(t *testing.T) {
-		testPlayerCopyRetryClearsKeptError(t, false)
+		testPlayerCopyRetryClearsKeptError(t, false, false)
+	})
+	t.Run("retry succeeds in one packet", func(t *testing.T) {
+		testPlayerCopyRetryClearsKeptError(t, false, true)
 	})
 	t.Run("atomic retry succeeds", func(t *testing.T) {
-		testPlayerCopyRetryClearsKeptError(t, true)
+		testPlayerCopyRetryClearsKeptError(t, true, false)
+	})
+	t.Run("atomic retry succeeds in one packet", func(t *testing.T) {
+		testPlayerCopyRetryClearsKeptError(t, true, true)
 	})
 }
 
-func testPlayerCopyRetryClearsKeptError(t *testing.T, atomicCopy bool) {
+func testPlayerCopyRetryClearsKeptError(t *testing.T, atomicCopy, onePacket bool) {
 	defer deleteTablet(addTablet(100))
 
 	// Long enough for the poller to see each error before the next retry.
@@ -2063,11 +2071,20 @@ func testPlayerCopyRetryClearsKeptError(t *testing.T, atomicCopy bool) {
 	defer func() { waitRetryTime = savedWaitRetryTime }()
 	waitRetryTime = 10 * time.Millisecond
 
+	// One insert worker commits each packet's rows before the next packet
+	// arrives, which the check for a clear in the middle of the copy relies on.
+	savedWorkers := vttablet.DefaultVReplicationConfig.ParallelInsertWorkers
+	defer func() { vttablet.DefaultVReplicationConfig.ParallelInsertWorkers = savedWorkers }()
+	vttablet.DefaultVReplicationConfig.ParallelInsertWorkers = 1
+
 	const triggerErr = "retryable copy failure"
 	// Each row is larger than the vstreamer packet size, so each one is sent
 	// in its own packet and the copy has more rows to stream after the first
-	// ones are copied.
+	// ones are copied. Small rows all fit in one packet.
 	rowSize := 2 * vttablet.VStreamerDefaultPacketSize
+	if onePacket {
+		rowSize = 10
+	}
 	execStatements(t, []string{
 		"create table src(id int, val longblob, primary key(id))",
 		fmt.Sprintf("insert into src values(1, repeat('a', %d)), (2, repeat('b', %d)), (3, repeat('c', %d))", rowSize, rowSize, rowSize),
@@ -2184,10 +2201,13 @@ func testPlayerCopyRetryClearsKeptError(t *testing.T, atomicCopy bool) {
 		}
 	}()
 
-	// Drain the query log, which the stream would otherwise block on, and
-	// count the copy errors the stream writes.
+	// Drain the query log, which the stream would otherwise block on, count
+	// the copy errors the stream writes, and see whether it clears the kept
+	// error before the copy phase ends, when the stream switches to Running.
+	clearQuery := fmt.Sprintf("update _vt.vreplication set message='' where id=%d", qr.InsertID)
 	timeout := time.After(30 * time.Second)
 	copyErrors := 0
+	clearedBeforeRunning := false
 	for done := false; !done; {
 		var got string
 		select {
@@ -2201,6 +2221,8 @@ func testPlayerCopyRetryClearsKeptError(t *testing.T, atomicCopy bool) {
 			if copyErrors == 3 {
 				execStatements(t, []string{fmt.Sprintf("drop trigger %s.dst_fail", vrepldb)})
 			}
+		case got == clearQuery:
+			clearedBeforeRunning = true
 		case strings.HasPrefix(got, "update _vt.vreplication set state='Running'"):
 			done = true
 		}
@@ -2212,7 +2234,7 @@ func testPlayerCopyRetryClearsKeptError(t *testing.T, atomicCopy bool) {
 	mu.Lock()
 	defer mu.Unlock()
 	slices.SortStableFunc(samples, func(a, b sample) int { return strings.Compare(a.at, b.at) })
-	errorSeen, clearedAfterProgress := false, false
+	errorSeen, clearedMidCopy := false, false
 	for i, s := range samples {
 		if strings.Contains(s.message, triggerErr) {
 			errorSeen = true
@@ -2225,15 +2247,22 @@ func testPlayerCopyRetryClearsKeptError(t *testing.T, atomicCopy bool) {
 			require.FailNow(t, "the kept error was cleared before the retry copied rows",
 				"sample %d: state=%q message=%q rows=%d", i, s.state, s.message, s.rows)
 		}
-		if s.state == binlogdatapb.VReplicationWorkflowState_Copying.String() && s.message == "" {
-			clearedAfterProgress = true
+		if s.state == binlogdatapb.VReplicationWorkflowState_Copying.String() &&
+			s.message == "" && s.rows < 3 {
+			clearedMidCopy = true
 		}
 	}
 	require.True(t, errorSeen, "the copy error was never visible")
 	last := samples[len(samples)-1]
-	// The retry clears the kept error once it has copied rows, before the
-	// copy phase ends, and the stream ends up Running with no message.
-	require.True(t, clearedAfterProgress, "the retry did not clear the kept error after copying rows")
+	// The retry clears the kept error once it has copied rows: with a packet
+	// per row, before it has copied them all, as the sample taken before the
+	// last packet shows. Either way, it clears it before the copy phase ends,
+	// and the stream ends up Running with no message.
+	if !onePacket {
+		require.True(t, clearedMidCopy, "the retry did not clear the kept error while copying rows")
+	}
+	require.True(t, clearedBeforeRunning,
+		"the retry did not clear the kept error before the copy phase ended")
 	require.Equal(t, binlogdatapb.VReplicationWorkflowState_Running.String(), last.state)
 	require.Empty(t, last.message)
 	require.EqualValues(t, 3, last.rows)
