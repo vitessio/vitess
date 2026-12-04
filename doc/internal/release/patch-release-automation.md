@@ -34,6 +34,9 @@ The run pushes and publishes nothing and uses no secrets. Its summary shows:
 - the release commit and the back-to-dev commit, with their hashes and diffs;
 - the packages and their checksums.
 
+The release notes start with `changelog/X.0/X.Y.Z/summary.md` when the branch has one at the planned
+commit, so merge that file through a pull request before dispatching the release run.
+
 The release commits and the release notes are attached to the run as artifacts. The packages are not:
 the published ones are built again from the tag.
 
@@ -83,9 +86,9 @@ than the person who dispatched the run to approve the `release` environment. The
 run's own commits and their diff. If the job is rejected, or not approved within 30 days, it
 fails and nothing is pushed. When approved, it checks again that the branch still points at the
 commit, that no release blocker appeared and that the tags do not exist, then pushes the release
-commit, the back-to-dev commit and the tags `vX.Y.Z` and `v0.X.Z` atomically with the release App, and
-dispatches `publish.yml`. Of two release runs waiting for the same release, only the first one approved
-pushes.
+commit, the back-to-dev commit and the tags `vX.Y.Z` and `v0.X.Z` atomically with the release App
+(dispatching `publish.yml` from there is not built yet). Of two release runs waiting for the same
+release, only the first one approved pushes.
 
 **The release commits are made by the workflow, not through pull requests.** The release commit holds
 the release notes, the changelog, the version in `version.go` and the Java poms, and the image tags in
@@ -118,7 +121,7 @@ release branch's tag-triggered `docker_build_images.yml`, as before, and the Jav
 | `build-image` | Builds `vitess/lite` without pushing it and checks `vtgate --version`. | in place |
 | `build-java` | Runs `mvn verify -P release` without signing. | in place |
 | `verify` | Checks the bundle against `prepare`'s commit hashes and that it changes only versions outside `changelog/`; renders the diff to approve. | in place |
-| `push` | Release run: waits for approval (environment `release`), re-checks release blockers, the branch tip and the tag, pushes both tags (`vX.Y.Z`, `v0.X.Y`) and the back-to-dev commit atomically by their hashes. Next: create the next milestone, dispatch `publish.yml`. | in place, partly |
+| `push` | Release run: waits for approval (environment `release`), re-checks release blockers, the branch tip and the tag, pushes both tags (`vX.Y.Z`, `v0.X.Z`) and the back-to-dev commit atomically by their hashes. Next: create the next milestone, dispatch `publish.yml`. | in place, partly |
 
 `publish.yml`, input `tag`:
 

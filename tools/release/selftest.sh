@@ -74,6 +74,9 @@ make_fixture() {
     mkdir -p "${dir}/go/vt/servenv" "${dir}/examples/compose/vtcompose"
     cp go/vt/servenv/version.go "${dir}/go/vt/servenv/version.go"
     cp -r examples/operator "${dir}/examples/operator"
+    # main's examples use latest until a release branch is cut; release
+    # branches carry release tags, the only ones the release commit retags.
+    sed -i -E 's#vitess/(lite|vtadmin):latest#vitess/\1:v23.0.5#g' "${dir}"/examples/operator/*.yaml
     find java -name pom.xml | while IFS= read -r pom; do
       mkdir -p "${dir}/$(dirname "${pom}")"
       cp "${pom}" "${dir}/${pom}"
@@ -84,9 +87,9 @@ services:
   vtctld:
     image: vitess/lite:v23.0.5
   vtgate:
-    image: vitess/lite:${VITESS_TAG:-latest}
+    image: "vitess/lite:v23.0.5"
   vtadmin:
-    image: vitess/vtadmin:latest
+    image: vitess/vtadmin:v23.0.5 # and vitess/lite:v23.0.5
 EOF
   cat > "${dir}/examples/compose/vtcompose/vtcompose.go" <<'EOF'
 package main
@@ -133,6 +136,10 @@ assert_fails "previous_patch_version rejects a GA version" previous_patch_versio
 assert_eq "23" "$(release_branch_major release-23.0)" "release_branch_major"
 assert_fails "release_branch_major rejects main" release_branch_major main
 assert_fails "release_branch_major rejects a minor branch" release_branch_major release-23.1
+# A failure inside $(...) must stop the caller, not hand it partial output.
+# shellcheck disable=SC2016 # expanded by the inner shell
+assert_fails "next_patch_version of garbage fails inside a command substitution" \
+  bash -c 'source "$1"; v="$(next_patch_version garbage)"; echo "${v}"' _ "${SELF_DIR}/lib.sh"
 
 echo "== latest computation"
 tags=$'refs/tags/v22.0.0\nrefs/tags/v23.0.0\nrefs/tags/v24.0.0\nrefs/tags/v24.0.3\nrefs/tags/v25.0.0-rc1\nrefs/tags/v9.0.0'
@@ -166,6 +173,18 @@ changed="$(git -C "${FIXTURE}" diff --name-only | sort)"
 expected_changed="$( (cd "${FIXTURE}" && for f in examples/operator/*.yaml; do [ "${f}" != examples/operator/operator.yaml ] && echo "${f}"; done; echo examples/compose/docker-compose.yml; echo examples/compose/vtcompose/vtcompose.go) | sort)"
 assert_eq "${expected_changed}" "${changed}" "update_examples touches exactly the example files carrying image tags"
 git -C "${FIXTURE}" checkout -q -- .
+
+# shellcheck disable=SC2016 # a literal compose variable
+for tag in 'latest' '${VITESS_TAG:-latest}' 'v23.0.5-mysql80' 'mysql80'; do
+  printf '    image: vitess/lite:%s\n' "${tag}" >> "${FIXTURE}/examples/compose/docker-compose.yml"
+  assert_fails "an example image tagged ${tag} fails the release" update_examples "${FIXTURE}" 23.0.7
+  assert_eq "" "$(git -C "${FIXTURE}" diff --name-only -- examples/operator)" "a refused retag of ${tag} changes no example"
+  git -C "${FIXTURE}" checkout -q -- .
+done
+assert_eq "  image: vitess/lite:v23.0.7 # vitess/vtadmin:v23.0.7\"" \
+  "$(retag_line '  image: vitess/lite:v23.0.5 # vitess/vtadmin:v23.0.5"' 23.0.7)" "retag_line moves every release tag on a line"
+assert_eq "image: vitess/lite:latest" "$(retag_line 'image: vitess/lite:latest' 23.0.7)" "retag_line leaves other tags alone"
+assert_eq "image: vitess/lite:v23.0.5-mysql80" "$(retag_line 'image: vitess/lite:v23.0.5-mysql80' 23.0.7)" "retag_line leaves a suffixed tag alone"
 
 echo "== examples without a compose tree"
 rm -r "${FIXTURE}/examples/compose"
@@ -226,6 +245,42 @@ assert_eq "app/vitess-bot alice" "$(jq -r '[.pulls[].author.login] | join(" ")' 
 assert_eq "v23.0.9 none" "$(jq -r '[.pulls[].milestone] | join(" ")' <<< "${pulls}")" "the milestone is recorded"
 assert_eq '[{"name":"Type: Bug"}]' "$(jq -c '.pulls[0].labels' <<< "${pulls}")" "labels are reduced to their name"
 assert_eq "0" "$(commit_pull_requests abc123 release-23.0 <<< '[]' | jq -r '.pulls | length')" "a commit without a pull request yields none"
+
+echo "== pull requests of a range of commits"
+LOOKUP_DIR="$(mktemp -d)"
+git -C "${LOOKUP_DIR}" init -q
+declare -A lookup_commit=()
+for n in 21 22 23; do
+  git -C "${LOOKUP_DIR}" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m "change ${n} (#${n})"
+  lookup_commit[${n}]="$(git -C "${LOOKUP_DIR}" rev-parse HEAD)"
+done
+# gh api stub: commits/<sha>/pulls finds nothing, as it does for some
+# release-branch commits, so each pull request comes from its subject;
+# FAIL_LOOKUP names a commit whose lookup fails.
+gh() {
+  local path="$2" n
+  case "${path}" in
+    */commits/*/pulls)
+      [ "${path}" != "repos/o/r/commits/${FAIL_LOOKUP:-}/pulls" ] || return 1
+      echo '[]'
+      ;;
+    */pulls/*)
+      n="${path##*/}"
+      jq -cn --argjson n "${n}" --arg sha "${lookup_commit[${n}]}" \
+        '{number: $n, title: "t", merged_at: "x", merge_commit_sha: $sha, base: {ref: "release-24.0"}, labels: [], user: {login: "a", type: "User"}, milestone: null}'
+      ;;
+    *) return 1 ;;
+  esac
+}
+lookup() {
+  (cd "${LOOKUP_DIR}" && list_commit_pull_requests o/r release-24.0 "${lookup_commit[21]}" "${lookup_commit[22]}" "${lookup_commit[23]}")
+}
+assert_eq "21 22 23" "$(lookup | jq -sr 'map(.pulls[0].number) | join(" ")')" "every commit gets the pull request named in its subject"
+FAIL_LOOKUP="${lookup_commit[22]}"
+assert_fails "a failed lookup of a middle commit fails the listing" lookup
+unset FAIL_LOOKUP
+unset -f gh
+rm -rf "${LOOKUP_DIR}"
 
 echo "== back-to-dev commit recognition"
 # shellcheck disable=SC2016 # the backticks are Markdown, not a command
@@ -305,7 +360,7 @@ in_repo() {
   mkdir -p go/vt/servenv java/client examples/operator changelog/24.0 go/vt/vtgate
   printf 'package servenv\n\nconst versionName = "24.0.6-SNAPSHOT"\n' > go/vt/servenv/version.go
   printf '<version>24.0.6-SNAPSHOT</version>\n' > java/client/pom.xml
-  printf '  image: vitess/lite:v24.0.5\n  operator: planetscale/vitess-operator:v2.17.1\n' > examples/operator/101_initial_cluster.yaml
+  printf -- '---\n  image: vitess/lite:v24.0.5\n  operator: planetscale/vitess-operator:v2.17.1\n' > examples/operator/101_initial_cluster.yaml
   printf '# Changelogs\n' > changelog/24.0/README.md
   printf 'package vtgate\n' > go/vt/vtgate/vtgate.go
   git add -A
@@ -351,6 +406,14 @@ assert_fails "an executable release notes file fails" in_repo check_release_comm
 assert_fails "a deleted file fails" in_repo check_release_commit "${release_base}" \
   "$(make_release 'git rm -q go/vt/vtgate/vtgate.go')" 24.0.6
 assert_fails "a release commit on another parent fails" in_repo check_release_commit "${good_release}" "${good_release}" 24.0.6
+assert_fails "a deleted --- line fails" in_repo check_release_commit "${release_base}" \
+  "$(make_release 'sed -i "/^---$/d" examples/operator/101_initial_cluster.yaml')" 24.0.6
+assert_fails "an added ++ line fails" in_repo check_release_commit "${release_base}" \
+  "$(make_release 'echo "++x" >> go/vt/servenv/version.go')" 24.0.6
+assert_fails "a version line moved to another file fails" in_repo check_release_commit "${release_base}" \
+  "$(make_release 'sed -i "/<version>/d" java/client/pom.xml' 'echo "<version>24.0.6</version>" >> go/vt/servenv/version.go')" 24.0.6
+assert_fails "a binary change in an example fails" in_repo check_release_commit "${release_base}" \
+  "$(make_release 'printf "\\0\\1" >> examples/operator/101_initial_cluster.yaml')" 24.0.6
 good_back_to_dev="$(
   cd "${REPO_DIR}"
   git checkout -q --detach "${good_release}"
@@ -387,7 +450,7 @@ run_push() {
     cd "${CLONE}"
     env PATH="${PUSH_DIR}/bin:${PATH}" REPO=vitessio/vitess RELEASE_BRANCH=release-24.0 VERSION=24.0.6 \
       BASE_SHA="${release_base}" RELEASE_SHA="${good_release}" BACK_TO_DEV_SHA="${good_back_to_dev}" \
-      PUSH_URL="file://${REMOTE}" OUT_DIR="${PUSH_DIR}/out" GITHUB_STEP_SUMMARY= "$@" "${SELF_DIR}/push.sh"
+      AUTHOR=selftest PUSH_URL="file://${REMOTE}" OUT_DIR="${PUSH_DIR}/out" GITHUB_STEP_SUMMARY= "$@" "${SELF_DIR}/push.sh"
   )
 }
 remote_refs() {
@@ -400,6 +463,7 @@ assert_fails "a development version stops the push" run_push VERSION=24.0.6-SNAP
 assert_fails "a back-to-dev commit that does not follow the release commit stops the push" \
   run_push BACK_TO_DEV_SHA="${good_release}"
 assert_fails "a commit missing from the clone stops the push" run_push RELEASE_SHA="$(printf '%040d' 0)"
+assert_fails "commits authored by another account stop the push" run_push AUTHOR=someone-else
 assert_eq "${untouched}" "$(remote_refs)" "a refused push changes nothing"
 moved="$(in_repo git commit-tree -p "${release_base}" -m moved "${release_base}^{tree}")"
 in_repo git push -q -f "${REMOTE}" "${moved}:refs/heads/release-24.0"

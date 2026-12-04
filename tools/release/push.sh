@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Pushes a prepared release: the tags vX.Y.Z and v0.X.Y (the Go module
+# Pushes a prepared release: the tags vX.Y.Z and v0.X.Z (the Go module
 # version) on the release commit and the release branch to the back-to-dev
 # commit, in one atomic push.
 #
@@ -22,9 +22,9 @@
 # verify job checked, never by the names in the bundle, so a replaced bundle
 # can only make the push fail. Since approval can come long after the plan,
 # the script checks again that nothing blocks the release, that the branch
-# has not moved and that neither tag exists; the push itself is a plain
-# fast-forward and two tag creations, so the remote rejects it if any of
-# that changes in the meantime.
+# has not moved and that neither tag exists. The push itself only moves the
+# branch if it is still at the base commit (a lease) and only creates the
+# tags, so the remote rejects it if any of that changes in the meantime.
 #
 # Run in a checkout of the base commit into which the bundle has been
 # fetched (see .github/actions/release-checkout).
@@ -37,6 +37,8 @@
 #   BASE_SHA         required, the planned base commit, the tip of the branch
 #   RELEASE_SHA      required, the release commit reported by prepare
 #   BACK_TO_DEV_SHA  required, the back-to-dev commit reported by prepare
+#   AUTHOR           required, the account that pushes, which must have
+#                    authored and committed both commits
 #   PUSH_TOKEN       required unless PUSH_URL is set, a token that may push
 #                    the branch and create the tag
 #   PUSH_URL         where to push; default https://github.com/${REPO}.git
@@ -57,6 +59,7 @@ VERSION="${VERSION:?VERSION is required}"
 BASE_SHA="${BASE_SHA:?BASE_SHA is required}"
 RELEASE_SHA="${RELEASE_SHA:?RELEASE_SHA is required}"
 BACK_TO_DEV_SHA="${BACK_TO_DEV_SHA:?BACK_TO_DEV_SHA is required}"
+AUTHOR="${AUTHOR:?AUTHOR is required}"
 OUT_DIR="${OUT_DIR:?OUT_DIR is required}"
 if [ -z "${PUSH_URL:-}" ]; then
   : "${PUSH_TOKEN:?PUSH_TOKEN is required}"
@@ -107,6 +110,12 @@ fi
 if [ "$(git rev-parse "${BACK_TO_DEV_SHA}^")" != "${RELEASE_SHA}" ]; then
   die "the back-to-dev commit ${BACK_TO_DEV_SHA} does not follow the release commit ${RELEASE_SHA}"
 fi
+for sha in "${RELEASE_SHA}" "${BACK_TO_DEV_SHA}"; do
+  identity="$(git log -1 --format='%an|%cn' "${sha}")"
+  if [ "${identity}" != "${AUTHOR}|${AUTHOR}" ]; then
+    die "commit ${sha} is authored and committed by '${identity/|/' and '}', but ${AUTHOR} pushes it"
+  fi
+done
 
 log "== checking for release blockers in ${UPSTREAM}"
 blockers="$(gh api "repos/${UPSTREAM}/issues?state=open&labels=$(jq -rn --arg l "Release Blocker: ${RELEASE_BRANCH}" '$l | @uri')&per_page=100" \
@@ -129,7 +138,9 @@ for t in "${tag}" "${go_tag}"; do
 done
 
 log "== pushing ${tag}, ${go_tag} and ${RELEASE_BRANCH}"
-remote_git push --atomic --porcelain "${PUSH_URL}" \
+remote_git push --atomic --porcelain \
+  --force-with-lease="refs/heads/${RELEASE_BRANCH}:${BASE_SHA}" \
+  "${PUSH_URL}" \
   "${RELEASE_SHA}:refs/tags/${tag}" \
   "${RELEASE_SHA}:refs/tags/${go_tag}" \
   "${BACK_TO_DEV_SHA}:refs/heads/${RELEASE_BRANCH}"

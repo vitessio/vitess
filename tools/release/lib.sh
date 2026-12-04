@@ -20,6 +20,10 @@
 # to GitHub or pushes anything. tools/release/selftest.sh covers it.
 
 set -euo pipefail
+# Without this, a command that fails inside $(...) does not stop the script
+# unless it is the last one, so a loop or a nested substitution would
+# silently produce partial output.
+shopt -s inherit_errexit
 
 # Pinned so that `mvn versions:set` resolves the same plugin on every run
 # instead of whatever the latest release happens to be that day.
@@ -161,16 +165,43 @@ example_files() {
   fi
 }
 
+# An image reference of vitess/lite or vitess/vtadmin. Its tag ends at
+# whitespace, a quote or a backtick.
+IMAGE_REF_PATTERN='vitess/(lite|vtadmin):[^[:space:]"'"'"'`]*'
+# The reference with a release tag vX.Y.Z, followed by its end; the only form
+# that the release commit retags.
+RELEASE_IMAGE_REF_PATTERN='vitess/(lite|vtadmin):v[0-9]+\.[0-9]+\.[0-9]+(["'"'"'`[:space:]]|$)'
+
+# Prints every vitess/lite and vitess/vtadmin image reference in FILE whose
+# tag is not a release tag vX.Y.Z, one per line.
+non_release_image_refs() {
+  local file="$1" refs
+  refs="$(grep -oE "${IMAGE_REF_PATTERN}" "${file}" || [ "$?" -eq 1 ])"
+  [ -n "${refs}" ] || return 0
+  grep -vxE 'vitess/(lite|vtadmin):v[0-9]+\.[0-9]+\.[0-9]+' <<< "${refs}" || [ "$?" -eq 1 ]
+}
+
 # Points every vitess/lite and vitess/vtadmin image reference in the
-# examples at vVERSION. A tag ends at whitespace or a quote, so the
-# rewrite never eats the rest of a line.
+# examples at vVERSION. Only release tags are rewritten, and any other tag in
+# those files, such as latest or a variable, fails the release instead of
+# being replaced by a fixed version.
 update_examples() {
-  local dir="$1" version="$2" tag_chars
+  local dir="$1" version="$2" file files others bad=0
   version_parse "${version}" >/dev/null
-  tag_chars='[^[:space:]"'"'"'`]+'
-  example_files "${dir}" | while IFS= read -r file; do
-    sed -i -E "s#vitess/(lite|vtadmin):${tag_chars}#vitess/\\1:v${version}#g" "${file}"
-  done
+  files="$(example_files "${dir}")"
+  while IFS= read -r file; do
+    [ -n "${file}" ] || continue
+    others="$(non_release_image_refs "${file}")"
+    if [ -n "${others}" ]; then
+      log "${file#"${dir}"/} refers to images without a release tag: $(tr '\n' ' ' <<< "${others}")"
+      bad=1
+    fi
+  done <<< "${files}"
+  [ "${bad}" -eq 0 ] || die "the examples may only refer to vitess/lite and vitess/vtadmin by a release tag vX.Y.Z"
+  while IFS= read -r file; do
+    [ -n "${file}" ] || continue
+    sed -i -E "s#${RELEASE_IMAGE_REF_PATTERN}#vitess/\\1:v${version}\\2#g" "${file}"
+  done <<< "${files}"
 }
 
 # Prints every path that the release commit must not touch and fails if
@@ -238,8 +269,8 @@ is_version_bump() {
   local from="$1" to="$2" old_version="$3" new_version="$4" i
   local -a removed=() added=()
   only_regular_file_changes "${from}" "${to}" || return 1
-  diff_lines removed added "${from}" "${to}"
-  [ "${#removed[@]}" -gt 0 ] && [ "${#removed[@]}" -eq "${#added[@]}" ] || return 1
+  diff_lines removed added "${from}" "${to}" || return 1
+  [ "${#removed[@]}" -gt 0 ] || return 1
   for i in "${!removed[@]}"; do
     [[ "${removed[i]}" == *"${old_version}"* ]] || return 1
     [ "${removed[i]//"${old_version}"/"${new_version}"}" = "${added[i]}" ] || return 1
@@ -252,8 +283,10 @@ is_version_bump() {
 only_regular_file_changes() {
   local from="$1" to="$2"
   shift 2
-  local line path
+  local raw line path
+  raw="$(git diff --raw --no-renames --no-abbrev "${from}" "${to}")" || return 1
   while IFS= read -r line; do
+    [ -n "${line}" ] || continue
     # :<old mode> <new mode> <old sha> <new sha> <status>\t<path>
     path="${line#*$'\t'}"
     case "${line}" in
@@ -263,32 +296,63 @@ only_regular_file_changes() {
         ;;
       *) return 1 ;;
     esac
-  done < <(git diff --raw --no-renames --no-abbrev "${from}" "${to}")
+  done <<< "${raw}"
 }
 
 # Reads the removed and added lines of `git diff -U0 FROM TO -- PATHS...`
-# into the arrays named REMOVED and ADDED, in order.
+# into the arrays named REMOVED and ADDED, in order, so that REMOVED[i] is
+# the line that ADDED[i] replaces. Fails, leaving the arrays incomplete,
+# when the diff cannot be computed or a hunk removes and adds different
+# numbers of lines, because then lines are not replaced in place.
+#
+# File headers are only read up to the first hunk of each file, so a
+# changed line that starts with -- or ++ is still compared. Binary files
+# are compared as text.
 diff_lines() {
   local -n removed_lines="$1" added_lines="$2"
-  local from="$3" to="$4" line
+  local from="$3" to="$4" diff line in_header=1 hunk_removed=0 hunk_added=0
   shift 4
   removed_lines=()
   added_lines=()
+  diff="$(git diff -U0 --text --no-color --no-ext-diff --no-renames "${from}" "${to}" -- "$@")" || return 1
   while IFS= read -r line; do
+    if [[ "${line}" == "diff --git "* ]]; then
+      [ "${hunk_removed}" -eq "${hunk_added}" ] || return 1
+      in_header=1
+      continue
+    fi
+    if [[ "${line}" == "@@ "* ]]; then
+      [ "${hunk_removed}" -eq "${hunk_added}" ] || return 1
+      in_header=0
+      hunk_removed=0
+      hunk_added=0
+      continue
+    fi
+    [ "${in_header}" -eq 0 ] || continue
     case "${line}" in
-      ---*|+++*) ;;
-      -*) removed_lines+=("${line#-}") ;;
-      +*) added_lines+=("${line#+}") ;;
+      -*)
+        removed_lines+=("${line#-}")
+        hunk_removed=$((hunk_removed + 1))
+        ;;
+      +*)
+        added_lines+=("${line#+}")
+        hunk_added=$((hunk_added + 1))
+        ;;
+      # "\ No newline at end of file" belongs to the line before it; a
+      # change of only the final newline leaves that line equal to itself,
+      # which the callers reject.
+      \\*) ;;
+      *) return 1 ;;
     esac
-  done < <(git diff -U0 --no-color --no-ext-diff "${from}" "${to}" -- "$@")
+  done <<< "${diff}"
+  [ "${hunk_removed}" -eq "${hunk_added}" ]
 }
 
-# Prints LINE with every vitess/lite and vitess/vtadmin image reference
-# pointing at vVERSION, the way update_examples rewrites it.
+# Prints LINE with every vitess/lite and vitess/vtadmin release tag pointing
+# at vVERSION, the way update_examples rewrites it.
 retag_line() {
-  local line="$1" version="$2" tag_chars
-  tag_chars='[^[:space:]"'"'"'`]+'
-  sed -E "s#vitess/(lite|vtadmin):${tag_chars}#vitess/\\1:v${version}#g" <<< "${line}"
+  local line="$1" version="$2"
+  sed -E "s#${RELEASE_IMAGE_REF_PATTERN}#vitess/\\1:v${version}\\2#g" <<< "${line}"
 }
 
 # Checks that RELEASE is the release commit of VERSION on top of BASE, as
@@ -299,7 +363,7 @@ retag_line() {
 # examples). Prints what is wrong and fails otherwise. version.go, the poms
 # and the compose example are code, so the paths alone prove nothing.
 check_release_commit() {
-  local base="$1" release="$2" version="$3" major notes_dir path i bad=0
+  local base="$1" release="$2" version="$3" major notes_dir paths path i bad=0
   local -a removed=() added=()
   major="${version%%.*}"
   notes_dir="changelog/${major}.0/${version}"
@@ -311,7 +375,12 @@ check_release_commit() {
     printf 'the release commit deletes or renames a file, changes a mode, or creates a file other than the release notes\n'
     bad=1
   fi
+  if ! paths="$(git diff --name-only --no-renames "${base}" "${release}")"; then
+    printf 'cannot list the files that the release commit changes\n'
+    return 1
+  fi
   while IFS= read -r path; do
+    [ -n "${path}" ] || continue
     case "${path}" in
       "${notes_dir}/changelog.md"|"${notes_dir}/release_notes.md"|"changelog/${major}.0/README.md") ;;
       go/vt/servenv/version.go|java/pom.xml|java/*/pom.xml|examples/operator/*|examples/compose/*) ;;
@@ -320,10 +389,9 @@ check_release_commit() {
         bad=1
         ;;
     esac
-  done < <(git diff --name-only --no-renames "${base}" "${release}")
-  diff_lines removed added "${base}" "${release}" . ':(exclude)changelog'
-  if [ "${#removed[@]}" -ne "${#added[@]}" ]; then
-    printf 'outside changelog/, the release commit adds or removes lines instead of changing them\n'
+  done <<< "${paths}"
+  if ! diff_lines removed added "${base}" "${release}" . ':(exclude)changelog'; then
+    printf 'outside changelog/, the release commit adds, removes or moves lines instead of changing them in place\n'
     return 1
   fi
   for i in "${!removed[@]}"; do
@@ -349,7 +417,10 @@ check_back_to_dev_commit() {
     printf 'the back-to-dev commit %s is not a child of the release commit %s\n' "${back_to_dev}" "${release}"
     return 1
   fi
-  paths="$(git diff --name-only --no-renames "${release}" "${back_to_dev}")"
+  if ! paths="$(git diff --name-only --no-renames "${release}" "${back_to_dev}")"; then
+    printf 'cannot list the files that the back-to-dev commit changes\n'
+    return 1
+  fi
   # shellcheck disable=SC2086 # paths never contain whitespace here
   if [ -z "${paths}" ] || ! check_back_to_dev_paths ${paths} >/dev/null; then
     printf 'the back-to-dev commit changes files other than the version files\n'
@@ -397,6 +468,24 @@ commit_pull_requests() {
       }
     ]
   }'
+}
+
+# Prints one line per commit of COMMITS..., in order, as commit_pull_requests
+# does: the pull requests of REPO merged into BRANCH as that commit. Fails
+# when any lookup fails, so no commit goes missing from the plan.
+list_commit_pull_requests() {
+  local repo="$1" branch="$2" commit pulls subject number pull
+  shift 2
+  for commit in "$@"; do
+    pulls="$(gh api "repos/${repo}/commits/${commit}/pulls")" || return 1
+    subject="$(git log -1 --format=%s "${commit}")" || return 1
+    number="$(subject_pr_number "${subject}")"
+    if [ -n "${number}" ] && [ "$(jq --argjson n "${number}" 'any(.[]; .number == $n)' <<< "${pulls}")" = "false" ]; then
+      pull="$(gh api "repos/${repo}/pulls/${number}")" || return 1
+      pulls="$(jq -c --argjson pull "${pull}" '. + [$pull]' <<< "${pulls}")" || return 1
+    fi
+    commit_pull_requests "${commit}" "${branch}" <<< "${pulls}" || return 1
+  done
 }
 
 # Compares the pull requests recorded in the milestone with the ones found

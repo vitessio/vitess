@@ -136,16 +136,12 @@ fi
 
 log "== listing the pull requests merged in ${prev_tag}..${base_sha}"
 commits="$(git rev-list --reverse "${prev_sha}..${base_sha}")"
-commit_prs="$(
-  for commit in ${commits}; do
-    pulls="$(gh api "repos/${REPO}/commits/${commit}/pulls")"
-    number="$(subject_pr_number "$(git log -1 --format=%s "${commit}")")"
-    if [ -n "${number}" ] && [ "$(jq --argjson n "${number}" 'any(.[]; .number == $n)' <<< "${pulls}")" = "false" ]; then
-      pulls="$(jq -c --argjson pull "$(gh api "repos/${REPO}/pulls/${number}")" '. + [$pull]' <<< "${pulls}")"
-    fi
-    commit_pull_requests "${commit}" "${RELEASE_BRANCH}" <<< "${pulls}"
-  done | jq -cs '.'
-)"
+read -r -d '' -a commit_list <<< "${commits}" || true
+commit_prs="$(list_commit_pull_requests "${REPO}" "${RELEASE_BRANCH}" "${commit_list[@]}")"
+commit_prs="$(jq -cs '.' <<< "${commit_prs}")"
+if [ "$(jq -r 'length' <<< "${commit_prs}")" -ne "${#commit_list[@]}" ]; then
+  die "looked up the pull requests of $(jq -r 'length' <<< "${commit_prs}") commits, expected ${#commit_list[@]}"
+fi
 branch_prs="$(jq -c '[.[] | .pulls[]] | unique_by(.number) | sort_by(.number)' <<< "${commit_prs}")"
 release_prs="${branch_prs}"
 pr_count="$(jq -r 'length' <<< "${release_prs}")"

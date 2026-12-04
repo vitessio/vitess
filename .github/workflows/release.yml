@@ -131,6 +131,8 @@ jobs:
           path: ${{ runner.temp }}/plan
           if-no-files-found: ignore
           overwrite: true
+          # Longer than a release run can wait for approval (30 days).
+          retention-days: 35
 
   prepare:
     name: Prepare the release commits
@@ -209,6 +211,9 @@ jobs:
           path: ${{ runner.temp }}/prep
           if-no-files-found: error
           overwrite: true
+          # The push job downloads it once the release is approved, which can
+          # take up to 30 days.
+          retention-days: 35
 
   # Checks the bundle against the commit hashes that prepare reported, since
   # any job of the run could replace the artifact, and renders the diff that
@@ -474,18 +479,6 @@ jobs:
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
 
-      # prepare.sh authored the commits as RELEASE_BOT; the App that pushes
-      # them must be that account.
-      - name: Check the identity of the release commits
-        env:
-          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
-          RELEASE_BOT: ${{ vars.RELEASE_BOT || 'vitess-bot[bot]' }}
-        run: |
-          if [ "${APP_SLUG}[bot]" != "${RELEASE_BOT}" ]; then
-            echo "The release commits are authored by ${RELEASE_BOT}, but the release App is ${APP_SLUG}[bot]" >&2
-            exit 1
-          fi
-
       - name: Push the tags and the back-to-dev commit
         working-directory: release
         env:
@@ -498,6 +491,9 @@ jobs:
           BASE_SHA: ${{ needs.plan.outputs.base_sha }}
           RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
           BACK_TO_DEV_SHA: ${{ needs.prepare.outputs.back_to_dev_sha }}
+          # The commits must be authored and committed by the App that
+          # pushes them, which prepare.sh took from RELEASE_BOT.
+          AUTHOR: ${{ steps.app-token.outputs.app-slug }}[bot]
           OUT_DIR: ${{ runner.temp }}/push
         run: |
           "${GITHUB_WORKSPACE}/tools/release/push.sh"
@@ -549,7 +545,9 @@ jobs:
             if [ "${EMPTY}" = "true" ]; then
               echo "There is nothing to release on ${RELEASE_BRANCH}."
             elif [ "${RESULT_PUSH}" = "success" ]; then
-              echo "The tags of ${TAG} and the back-to-dev commit are pushed. Nothing has been published yet."
+              echo "The tags of ${TAG} and the back-to-dev commit are pushed. The tag starts the Docker image build, which publishes the images; nothing else has been published yet."
+            elif [ "${RESULT_PUSH}" = "failure" ] || [ "${RESULT_PUSH}" = "cancelled" ]; then
+              echo "The push job did not finish. The push is atomic, so either nothing or everything was pushed: check ${RELEASE_BRANCH} and the tags of ${TAG} before dispatching again."
             else
               echo "Nothing has been pushed or published. The plan, the release commits and the release notes are attached to this run as artifacts; each job's own summary shows the details."
             fi

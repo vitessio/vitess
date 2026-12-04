@@ -20,8 +20,9 @@
 # bundle under OUT_DIR; nothing is pushed.
 #
 # Run from a clean checkout of the planned base commit. Both commits carry
-# the committer date of that base commit, so the same plan always yields the
-# same commit hashes, whichever run prepares it. Commits bypass local git
+# the committer date of that base commit, so the same plan yields the same
+# commit hashes, whichever run prepares it, as long as what the release notes
+# read from GitHub at that time (the open known issues) has not changed. Commits bypass local git
 # hooks: the content is validated here, and the workflow runs without any
 # hooks.
 #
