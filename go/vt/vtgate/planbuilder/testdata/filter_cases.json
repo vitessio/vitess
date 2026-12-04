@@ -4009,6 +4009,142 @@
     }
   },
   {
+    "comment": "multi column vindex, = and IN on a prefix of the columns use IN",
+    "query": "select * from sharded_fk_allow.multicol_tbl1 where cola = 1 and colb in (2, 3)",
+    "plan": {
+      "Type": "MultiShard",
+      "QueryType": "SELECT",
+      "Original": "select * from sharded_fk_allow.multicol_tbl1 where cola = 1 and colb in (2, 3)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "IN",
+        "Keyspace": {
+          "Name": "sharded_fk_allow",
+          "Sharded": true
+        },
+        "FieldQuery": "select * from multicol_tbl1 where 1 != 1",
+        "Query": "select * from multicol_tbl1 where cola = 1 and colb in ::__vals1",
+        "Values": [
+          "1",
+          "(2, 3)"
+        ],
+        "Vindex": "multicolIdx"
+      },
+      "TablesUsed": [
+        "sharded_fk_allow.multicol_tbl1"
+      ]
+    },
+    "skip_e2e": true
+  },
+  {
+    "comment": "multi column vindex, = and tuple IN are not combined",
+    "query": "select * from multicol_tbl where cola = 1 and (colb, colx) in ((2, 3), (4, 5))",
+    "plan": {
+      "Type": "MultiShard",
+      "QueryType": "SELECT",
+      "Original": "select * from multicol_tbl where cola = 1 and (colb, colx) in ((2, 3), (4, 5))",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "SubShard",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select * from multicol_tbl where 1 != 1",
+        "Query": "select * from multicol_tbl where cola = 1 and (colb, colx) in ((2, 3), (4, 5))",
+        "Values": [
+          "1"
+        ],
+        "Vindex": "multicolIdx"
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    },
+    "skip_e2e": true
+  },
+  {
+    "comment": "multi column vindex, tuple IN and IN are not combined",
+    "query": "select * from multicol_tbl where (cola, colx) in ((1, 2), (3, 4)) and colb in (5, 6)",
+    "plan": {
+      "Type": "MultiShard",
+      "QueryType": "SELECT",
+      "Original": "select * from multicol_tbl where (cola, colx) in ((1, 2), (3, 4)) and colb in (5, 6)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "MultiEqual",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select * from multicol_tbl where 1 != 1",
+        "Query": "select * from multicol_tbl where (cola, colx) in ((1, 2), (3, 4)) and colb in (5, 6)",
+        "Values": [
+          "(1, 3)"
+        ],
+        "Vindex": "multicolIdx"
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    },
+    "skip_e2e": true
+  },
+  {
+    "comment": "multi column vindex, columns of two different tuple INs are not combined",
+    "query": "select * from multicol_tbl where (cola, colx) in ((1, 2), (3, 4)) and (colb, coly) in ((5, 6), (7, 8))",
+    "plan": {
+      "Type": "MultiShard",
+      "QueryType": "SELECT",
+      "Original": "select * from multicol_tbl where (cola, colx) in ((1, 2), (3, 4)) and (colb, coly) in ((5, 6), (7, 8))",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "MultiEqual",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select * from multicol_tbl where 1 != 1",
+        "Query": "select * from multicol_tbl where (cola, colx) in ((1, 2), (3, 4)) and (colb, coly) in ((5, 6), (7, 8))",
+        "Values": [
+          "(1, 3)"
+        ],
+        "Vindex": "multicolIdx"
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    },
+    "skip_e2e": true
+  },
+  {
+    "comment": "multi column vindex, tuple IN and = on a column of the same tuple",
+    "query": "select * from multicol_tbl where (cola, colb) in ((1, 2), (3, 4)) and cola = 1",
+    "plan": {
+      "Type": "MultiShard",
+      "QueryType": "SELECT",
+      "Original": "select * from multicol_tbl where (cola, colb) in ((1, 2), (3, 4)) and cola = 1",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "MultiEqual",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select * from multicol_tbl where 1 != 1",
+        "Query": "select * from multicol_tbl where (cola, colb) in ((1, 2), (3, 4)) and cola = 1",
+        "Values": [
+          "(1, 3)",
+          "(2, 4)"
+        ],
+        "Vindex": "multicolIdx"
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
+  },
+  {
     "comment": "left join with where clause",
     "query": "select 0 from unsharded_a left join unsharded_b on unsharded_a.col = unsharded_b.col where coalesce(unsharded_b.col, 4) = 5",
     "plan": {
