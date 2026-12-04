@@ -1847,6 +1847,65 @@
     }
   },
   {
+    "comment": "aggregation pushed through a join groups the left side by the columns fed to a subquery merged into the right side",
+    "query": "select count(*) from user u join user_extra ue on u.col = ue.col where u.foo = 1 or exists (select 1 from user x where x.id = ue.user_id)",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select count(*) from user u join user_extra ue on u.col = ue.col where u.foo = 1 or exists (select 1 from user x where x.id = ue.user_id)",
+      "Instructions": {
+        "OperatorType": "Aggregate",
+        "Variant": "Scalar",
+        "Aggregates": "sum_count_star(0) AS count(*)",
+        "Inputs": [
+          {
+            "OperatorType": "Projection",
+            "Expressions": [
+              "count(*) * count(*) as count(*)"
+            ],
+            "Inputs": [
+              {
+                "OperatorType": "Join",
+                "Variant": "Join",
+                "JoinColumnIndexes": "L:0,R:0",
+                "JoinVars": {
+                  "u_col": 1,
+                  "u_foo": 2
+                },
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select count(*), u.col, u.foo from `user` as u where 1 != 1 group by u.col, u.foo",
+                    "Query": "select count(*), u.col, u.foo from `user` as u group by u.col, u.foo"
+                  },
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select count(*) from user_extra as ue where 1 != 1 group by .0",
+                    "Query": "select count(*) from user_extra as ue where ue.col = :u_col /* INT16 */ and (:u_foo = 1 or exists (select 1 from `user` as x where x.id = ue.user_id)) group by .0"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
     "comment": "correlated subquery in exists clause with an ordering",
     "query": "select col, id from user where exists(select user_id from user_extra where user_id = 3 and user_id < user.id) order by id",
     "plan": {
