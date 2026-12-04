@@ -13,8 +13,9 @@ This document describes the target process and what is in place today.
 |---|---|
 | Dry run: plan, release commits, packages, `vitess/lite` image, Java build | in place |
 | Weekly scheduled dry run of every supported branch | in place, needs the `RELEASE_BRANCHES` repository variable |
-| Release run: a dry run plus the approval gate and the push of the commits and tags | in place, needs the release App and the `release` environment; does not yet create the next milestone or dispatch `publish.yml` |
-| `publish.yml`: GitHub release, packages, Docker Hub check, Maven Central, milestones, release notes on `main`, Slack | not built yet |
+| Release run: a dry run plus the approval gate and the push of the commits and tags | in place, needs the release App and the `release` environment |
+| `publish.yml`: GitHub release with the packages | in place |
+| `publish.yml`: Docker Hub check, Maven Central, milestones, release notes on `main`, Slack | not built yet |
 
 Until the publishing half lands, patch releases still follow [How to Release](./how-to-release.md).
 
@@ -86,9 +87,9 @@ than the person who dispatched the run to approve the `release` environment. The
 run's own commits and their diff. If the job is rejected, or not approved within 30 days, it
 fails and nothing is pushed. When approved, it checks again that the branch still points at the
 commit, that no release blocker appeared and that the tags do not exist, then pushes the release
-commit, the back-to-dev commit and the tags `vX.Y.Z` and `v0.X.Z` atomically with the release App
-(dispatching `publish.yml` from there is not built yet). Of two release runs waiting for the same
-release, only the first one approved pushes.
+commit, the back-to-dev commit and the tags `vX.Y.Z` and `v0.X.Z` atomically with the release App,
+and dispatches `publish.yml`. Of two release runs waiting for the same release, only the first one
+approved pushes.
 
 **The release commits are made by the workflow, not through pull requests.** The release commit holds
 the release notes, the changelog, the version in `version.go` and the Java poms, and the image tags in
@@ -121,14 +122,14 @@ release branch's tag-triggered `docker_build_images.yml`, as before, and the Jav
 | `build-image` | Builds `vitess/lite` without pushing it and checks `vtgate --version`. | in place |
 | `build-java` | Runs `mvn verify -P release` without signing. | in place |
 | `verify` | Checks the bundle against `prepare`'s commit hashes and that it changes only versions outside `changelog/`; renders the diff to approve. | in place |
-| `push` | Release run: waits for approval (environment `release`), re-checks release blockers, the branch tip and the tag, pushes both tags (`vX.Y.Z`, `v0.X.Z`) and the back-to-dev commit atomically by their hashes. Next: create the next milestone, dispatch `publish.yml`. | in place, partly |
+| `push` | Release run: waits for approval (environment `release`), re-checks release blockers, the branch tip and the tag, pushes both tags (`vX.Y.Z`, `v0.X.Z`) and the back-to-dev commit atomically by their hashes, dispatches `publish.yml`. Next: create the next milestone. | in place, partly |
 
 `publish.yml`, input `tag`:
 
 | Job | What it does | State |
 |---|---|---|
-| `verify` | Checks that the tag is a release tag on its release branch and that `version.go` there matches it. | planned |
-| `github` | Builds the packages from the tag, smoke-tests them, creates or finds the draft release, uploads, checks the assets, publishes. Decides whether the release is marked latest. | planned |
+| `verify` | Checks that the tag is a patch tag `vX.0.Z` whose Go module tag `v0.X.Z` points to the same commit, on `release-X.0`, with a matching `version.go` and release notes; decides whether the release becomes the latest one. Fails unless dispatched from `main`. | in place |
+| `github` | Builds the packages from the tag, smoke-tests them, creates or finds the draft release, uploads the packages and `SHA256SUMS`, checks the assets' digests, publishes. A published release is only checked, and missing packages uploaded. | in place |
 | `images` | Waits for the Docker image build that the tag starts (dispatches one if the tag has none, re-runs a failed one), checks `--version` of `vitess/lite` and `vitess/vttestserver` and that every other image tag exists. | planned |
 | `java` | Builds the Java client from the tag, deploys it to Maven Central and waits until it is published. Runs for every patch release. | planned |
 | `chores` | Sets and closes milestones, rebuilds the rolling changelog pull request against `main`, posts to Slack. One release at a time. | planned |
@@ -175,8 +176,9 @@ Needed for the release run and publishing:
 
 The workflow is a thin wrapper around the scripts in `tools/release`:
 
-- `plan.sh`, `prepare.sh`, `verify.sh` and `push.sh` do what the jobs of the same name do. Only
-  `push.sh` writes outside the run.
+- `plan.sh`, `prepare.sh`, `verify.sh` and `push.sh` do what the `release.yml` jobs of the same name
+  do. Only `push.sh` writes outside the run.
+- `check-tag.sh` and `publish-github.sh` do what the `verify` and `github` jobs of `publish.yml` do.
 - `build-packages.sh` wraps `tools/make-release-packages.sh`.
 - `lib.sh` holds the shared helpers, and `selftest.sh` tests them. The static checks run the self-test
   and `shellcheck` when the release tooling changes.

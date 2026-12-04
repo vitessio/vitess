@@ -83,6 +83,27 @@ previous_patch_version() {
   printf '%s.%s.%s\n' "${major}" "${minor}" "$((patch - 1))"
 }
 
+# Prints true when vVERSION is to be marked as the latest GitHub release,
+# given the remote tags as for is_highest_ga_major: its major is the highest
+# with a GA, and no later patch of that major exists, as when an older
+# release is published again.
+is_latest_release() {
+  local version="$1" tags="$2" parsed major patch highest later
+  parsed="$(version_parse "${version}")"
+  read -r major _ patch <<< "${parsed}"
+  highest="$(is_highest_ga_major "${major}" "${tags}")"
+  if [ "${highest}" != "true" ]; then
+    printf 'false\n'
+    return
+  fi
+  later="$(printf '%s\n' "${tags}" | sed -nE "s#^refs/tags/v${major}\.0\.([0-9]+)\$#\\1#p" | awk -v p="${patch}" '$1 > p' | head -1)"
+  if [ -n "${later}" ]; then
+    printf 'false\n'
+  else
+    printf 'true\n'
+  fi
+}
+
 # Prints the major version of a release-X.0 branch name.
 release_branch_major() {
   local branch="$1"

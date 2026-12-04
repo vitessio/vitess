@@ -10,8 +10,8 @@
 # A release run (input release=true) is the same dry run plus the push job:
 # once every other job has succeeded it waits for approval in the release
 # environment, then pushes the tags and the back-to-dev commit with the
-# release App's token. publish.yml, which publishes a release from its tag,
-# lands in a later change.
+# release App's token and dispatches publish.yml, which publishes the
+# release from its tag.
 #
 # Every Monday the workflow starts one dry run for each branch listed in the
 # RELEASE_BRANCHES repository variable (space separated), so a branch that
@@ -443,7 +443,7 @@ jobs:
     timeout-minutes: 10
     environment: release
     permissions:
-      actions: read
+      actions: write # downloads the release commits, dispatches publish.yml
       contents: read
       issues: read
     steps:
@@ -498,6 +498,17 @@ jobs:
         run: |
           "${GITHUB_WORKSPACE}/tools/release/push.sh"
 
+      # From here on the tag drives everything; publish.yml can be
+      # dispatched again by hand to finish or repair the release.
+      - name: Start publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          gh workflow run publish.yml --repo "${REPO}" --ref "${GITHUB_REF_NAME}" -f "tag=${TAG}"
+          echo "Started publish.yml for ${TAG}: https://github.com/${REPO}/actions/workflows/publish.yml" >> "${GITHUB_STEP_SUMMARY}"
+
   summary:
     name: Summary
     needs: [plan, prepare, verify, build-packages, build-image, build-java, push]
@@ -545,7 +556,7 @@ jobs:
             if [ "${EMPTY}" = "true" ]; then
               echo "There is nothing to release on ${RELEASE_BRANCH}."
             elif [ "${RESULT_PUSH}" = "success" ]; then
-              echo "The tags of ${TAG} and the back-to-dev commit are pushed. The tag starts the Docker image build, which publishes the images; nothing else has been published yet."
+              echo "The tags of ${TAG} and the back-to-dev commit are pushed, and publish.yml publishes the release from the tag."
             elif [ "${RESULT_PUSH}" = "failure" ] || [ "${RESULT_PUSH}" = "cancelled" ]; then
               echo "The push job did not finish. The push is atomic, so either nothing or everything was pushed: check ${RELEASE_BRANCH} and the tags of ${TAG} before dispatching again."
             else

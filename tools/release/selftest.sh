@@ -147,6 +147,11 @@ assert_eq "true" "$(is_highest_ga_major 24 "${tags}")" "24 is the highest GA whi
 assert_eq "false" "$(is_highest_ga_major 25 "${tags}")" "25 is not latest before its GA"
 assert_eq "false" "$(is_highest_ga_major 23 "${tags}")" "23 is not the highest"
 assert_eq "false" "$(is_highest_ga_major 9 "${tags}")" "9 is not the highest (numeric, not lexical)"
+patch_tags="$(printf 'refs/tags/%s\n' v23.0.0 v23.0.9 v24.0.0 v24.0.6 'v24.0.6^{}' v24.0.7 v25.0.0-rc1)"
+assert_eq "true" "$(is_latest_release 24.0.7 "${patch_tags}")" "the newest patch of the highest GA major is latest"
+assert_eq "true" "$(is_latest_release 24.0.8 "${patch_tags}")" "a new patch of the highest GA major is latest"
+assert_eq "false" "$(is_latest_release 24.0.6 "${patch_tags}")" "an older patch published again is not latest"
+assert_eq "false" "$(is_latest_release 23.0.10 "${patch_tags}")" "a patch of an older major is not latest"
 tags+=$'\nrefs/tags/v25.0.0'
 assert_eq "false" "$(is_highest_ga_major 24 "${tags}")" "24 is no longer latest once 25.0.0 ships"
 assert_eq "true" "$(is_highest_ga_major 25 "${tags}")" "25 is latest once 25.0.0 ships"
