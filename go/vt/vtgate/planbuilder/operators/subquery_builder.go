@@ -355,9 +355,14 @@ func createComparisonSubQuery(
 		filterType = opcode.PulloutNotIn
 	}
 
+	// createSubqueryFromPath pulls the nested subqueries out of subq, so the tables
+	// they read must be checked before.
+	_, isTuple := outside.(sqlparser.ValTuple)
+	readsTarget := isTuple && filterType == opcode.PulloutIn && readsDMLTarget(ctx, subq.Select)
+
 	subquery := createSubqueryFromPath(ctx, original, subq, path, outerID, parent, name, filterType, false)
 
-	if pred := tupleInMergePredicate(ctx, subquery, outside, subq.Select); pred != nil {
+	if pred := tupleInMergePredicate(subquery, outside, subq.Select, readsTarget); pred != nil {
 		subquery.OuterPredicate = pred
 		return subquery
 	}
@@ -383,20 +388,17 @@ func createComparisonSubQuery(
 //
 // Only an IN that is a whole AND-ed predicate, not nested in another expression,
 // qualifies: it keeps an outer row exactly when a subquery row equals it in every
-// column, and that row lives on the same shard. NOT IN, and an IN nested in another expression, also
-// depend on whether the subquery returns a row with a NULL column, which can live
-// on any shard.
+// column, and that row lives on the same shard. NOT IN, and an IN nested in
+// another expression, also depend on whether the subquery returns a row with a
+// NULL column, which can live on any shard.
 //
-// A subquery that reads a table that the DELETE or UPDATE modifies isn't merged
-// either. MySQL rejects such a statement, so the subquery must keep running on
-// its own.
+// A subquery that reads a table that the DELETE or UPDATE modifies (readsTarget)
+// isn't merged either. MySQL rejects such a statement, so the subquery must keep
+// running on its own.
 //
 // It returns nil if the shape doesn't qualify.
-func tupleInMergePredicate(ctx *plancontext.PlanningContext, subquery *SubQuery, outside sqlparser.Expr, stmt sqlparser.TableStatement) sqlparser.Expr {
+func tupleInMergePredicate(subquery *SubQuery, outside sqlparser.Expr, stmt sqlparser.TableStatement, readsTarget bool) sqlparser.Expr {
 	if subquery.FilterType != opcode.PulloutIn || !subquery.TopLevel {
-		return nil
-	}
-	if readsDMLTarget(ctx, stmt) {
 		return nil
 	}
 	tuple, ok := outside.(sqlparser.ValTuple)
@@ -406,6 +408,9 @@ func tupleInMergePredicate(ctx *plancontext.PlanningContext, subquery *SubQuery,
 	sel, ok := stmt.(*sqlparser.Select)
 	if !ok {
 		// a UNION returns rows of all its SELECTs, but only the columns of the first are known here
+		return nil
+	}
+	if readsTarget {
 		return nil
 	}
 	columns := sel.GetColumns()
@@ -427,8 +432,8 @@ func tupleInMergePredicate(ctx *plancontext.PlanningContext, subquery *SubQuery,
 	return sqlparser.AndExpressions(predicates...)
 }
 
-// readsDMLTarget returns true if stmt reads, under any alias, a table that the
-// DELETE or UPDATE being planned modifies.
+// readsDMLTarget returns true if stmt reads, under any alias and including nested
+// subqueries, a table that the DELETE or UPDATE being planned modifies.
 func readsDMLTarget(ctx *plancontext.PlanningContext, stmt sqlparser.SQLNode) bool {
 	targets := ctx.SemTable.DMLTargets
 	if targets.IsEmpty() {

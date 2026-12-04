@@ -2093,6 +2093,59 @@
     }
   },
   {
+    "comment": "delete with a row IN subquery on all columns of a multi-column vindex that reads the target table in a nested subquery is not merged",
+    "query": "delete from multicol_tbl where (cola, colb) in (select cola, parent_colb from multicol_tbl_child as c where exists (select 1 from multicol_tbl as m2 where m2.cola = c.cola and m2.colb = c.parent_colb))",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "DELETE",
+      "Original": "delete from multicol_tbl where (cola, colb) in (select cola, parent_colb from multicol_tbl_child as c where exists (select 1 from multicol_tbl as m2 where m2.cola = c.cola and m2.colb = c.parent_colb))",
+      "Instructions": {
+        "OperatorType": "UncorrelatedSubquery",
+        "Variant": "PulloutIn",
+        "PulloutVars": [
+          "__sq_has_values",
+          "__sq1"
+        ],
+        "RowColumns": 2,
+        "Inputs": [
+          {
+            "InputName": "SubQuery",
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select cola, parent_colb from multicol_tbl_child as c where 1 != 1",
+            "Query": "select cola, parent_colb from multicol_tbl_child as c where exists (select 1 from multicol_tbl as m2 where m2.cola = c.cola and m2.colb = c.parent_colb)"
+          },
+          {
+            "InputName": "Outer",
+            "OperatorType": "Delete",
+            "Variant": "MultiEqual",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "KsidLength": 2,
+            "KsidVindex": "multicolIdx",
+            "OwnedVindexQuery": "select cola, colb, colc, `name` from multicol_tbl where :__sq_has_values and (cola, colb) in ::__sq1 for update",
+            "Query": "delete from multicol_tbl where :__sq_has_values and (cola, colb) in ::__sq1",
+            "Values": [
+              "__sq1:0",
+              "__sq1:1"
+            ],
+            "Vindex": "multicolIdx"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.multicol_tbl",
+        "user.multicol_tbl_child"
+      ]
+    }
+  },
+  {
     "comment": "update columns of multi column vindex",
     "query": "update multicolvin set column_b = 1, column_c = 2 where kid = 1",
     "plan": {
