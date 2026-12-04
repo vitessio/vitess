@@ -4359,6 +4359,58 @@
     }
   },
   {
+    "comment": "join of two tables sharing a multicol vindex whose values match in written order but not in column order is not merged",
+    "query": "select t1.x, t2.x from sharded_fk_allow.multicol_tbl1 t1, sharded_fk_allow.multicol_tbl2 t2 where t1.cola = 1 and t1.colb = 2 and t1.colc = 3 and t2.colb = 1 and t2.cola = 2 and t2.colc = 3",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "select t1.x, t2.x from sharded_fk_allow.multicol_tbl1 t1, sharded_fk_allow.multicol_tbl2 t2 where t1.cola = 1 and t1.colb = 2 and t1.colc = 3 and t2.colb = 1 and t2.cola = 2 and t2.colc = 3",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "Join",
+        "JoinColumnIndexes": "L:0,R:0",
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "sharded_fk_allow",
+              "Sharded": true
+            },
+            "FieldQuery": "select t1.x from multicol_tbl1 as t1 where 1 != 1",
+            "Query": "select t1.x from multicol_tbl1 as t1 where t1.cola = 1 and t1.colb = 2 and t1.colc = 3",
+            "Values": [
+              "1",
+              "2",
+              "3"
+            ],
+            "Vindex": "multicolIdx"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "sharded_fk_allow",
+              "Sharded": true
+            },
+            "FieldQuery": "select t2.x from multicol_tbl2 as t2 where 1 != 1",
+            "Query": "select t2.x from multicol_tbl2 as t2 where t2.colb = 1 and t2.cola = 2 and t2.colc = 3",
+            "Values": [
+              "2",
+              "1",
+              "3"
+            ],
+            "Vindex": "multicolIdx"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "sharded_fk_allow.multicol_tbl1",
+        "sharded_fk_allow.multicol_tbl2"
+      ]
+    }
+  },
+  {
     "comment": "select with a target destination",
     "query": "select * from `user[-]`.user_metadata",
     "plan": "VT09017: SELECT with a target destination is not allowed"

@@ -2512,55 +2512,6 @@
     }
   },
   {
-    "comment": "CTE and table on a multicol vindex whose values match in written order but not in column order are not merged",
-    "query": "with c as (select x from multicol_tbl where cola = 1 and colb = 2) select c.x, m.x from c, multicol_tbl m where m.colb = 1 and m.cola = 2",
-    "plan": {
-      "Type": "Join",
-      "QueryType": "SELECT",
-      "Original": "with c as (select x from multicol_tbl where cola = 1 and colb = 2) select c.x, m.x from c, multicol_tbl m where m.colb = 1 and m.cola = 2",
-      "Instructions": {
-        "OperatorType": "Join",
-        "Variant": "Join",
-        "JoinColumnIndexes": "L:0,R:0",
-        "Inputs": [
-          {
-            "OperatorType": "Route",
-            "Variant": "EqualUnique",
-            "Keyspace": {
-              "Name": "user",
-              "Sharded": true
-            },
-            "FieldQuery": "select c.x from (select x from multicol_tbl where 1 != 1) as c where 1 != 1",
-            "Query": "select c.x from (select x from multicol_tbl where cola = 1 and colb = 2) as c",
-            "Values": [
-              "1",
-              "2"
-            ],
-            "Vindex": "multicolIdx"
-          },
-          {
-            "OperatorType": "Route",
-            "Variant": "EqualUnique",
-            "Keyspace": {
-              "Name": "user",
-              "Sharded": true
-            },
-            "FieldQuery": "select m.x from multicol_tbl as m where 1 != 1",
-            "Query": "select m.x from multicol_tbl as m where m.colb = 1 and m.cola = 2",
-            "Values": [
-              "2",
-              "1"
-            ],
-            "Vindex": "multicolIdx"
-          }
-        ]
-      },
-      "TablesUsed": [
-        "user.multicol_tbl"
-      ]
-    }
-  },
-  {
     "comment": "recursive CTE whose seed and term route on a multicol vindex with values that match in written order but not in column order is not merged",
     "query": "with recursive c as (select cola, colb from multicol_tbl where cola = 1 and colb = 2 union all select m.cola, m.colb from c join multicol_tbl m on m.colb = 1 and m.cola = 2) select * from c",
     "plan": {
