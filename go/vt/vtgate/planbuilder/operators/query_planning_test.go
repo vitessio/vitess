@@ -213,10 +213,29 @@ func TestMergeLimitExpressions(t *testing.T) {
 			expectedFailed: true,
 		},
 		{
+			name:           "first limit exceeds uint64 and second limit is one without offset",
+			limit1:         sqlparser.NewIntLiteral("18446744073709551616"),
+			limit2:         sqlparser.NewIntLiteral("1"),
+			expectedFailed: true,
+		},
+		{
 			name:           "first limit is one and second limit exceeds uint64",
 			limit1:         sqlparser.NewIntLiteral("1"),
 			limit2:         sqlparser.NewIntLiteral("18446744073709551616"),
 			expectedFailed: true,
+		},
+		{
+			name:         "first limit is zero and second limit is one",
+			limit1:       sqlparser.NewIntLiteral("0"),
+			limit2:       sqlparser.NewIntLiteral("1"),
+			expectedExpr: sqlparser.NewIntLiteral("0"),
+		},
+		{
+			name:         "first limit is one with non-zero offset2",
+			limit1:       sqlparser.NewIntLiteral("1"),
+			limit2:       sqlparser.NewIntLiteral("10"),
+			offset2:      sqlparser.NewIntLiteral("3"),
+			expectedExpr: sqlparser.NewIntLiteral("0"),
 		},
 		{
 			name:         "unsigned limits remain exact after offset",
@@ -248,6 +267,20 @@ func TestMergeLimitExpressions(t *testing.T) {
 			limit1:       sqlparser.NewArgument("limit1"),
 			limit2:       sqlparser.NewIntLiteral("1"),
 			expectedExpr: sqlparser.NewIntLiteral("1"),
+		},
+		{
+			name:           "first limit is one and second limit is argument with offset2",
+			limit1:         sqlparser.NewIntLiteral("1"),
+			limit2:         sqlparser.NewArgument("limit2"),
+			offset2:        sqlparser.NewIntLiteral("5"),
+			expectedFailed: true,
+		},
+		{
+			name:           "first limit is argument and second limit is one with offset2",
+			limit1:         sqlparser.NewArgument("limit1"),
+			limit2:         sqlparser.NewIntLiteral("1"),
+			offset2:        sqlparser.NewIntLiteral("5"),
+			expectedFailed: true,
 		},
 		{
 			name:           "first limit is argument",

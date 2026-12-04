@@ -350,7 +350,7 @@ func tryPushLimit(ctx *plancontext.PlanningContext, in *Limit) (Operator, *Apply
 
 		return src, Rewrote(fmt.Sprintf("push limit to %s of apply join", side))
 	case *Limit:
-		combinedLimit := mergeLimits(in.AST, src.AST)
+		combinedLimit := mergeLimits(src.AST, in.AST)
 		if combinedLimit == nil {
 			debugNoRewrite("limit push blocked: cannot merge limits")
 			break
@@ -474,35 +474,35 @@ func mergeLimitExpressions(l1, l2, off2 sqlparser.Expr) (expr sqlparser.Expr, fa
 
 	default:
 		// Validate literal row counts before either can be discarded by the merge.
-		lit1, isLiteral1 := l1.(*sqlparser.Literal)
-		lit2, isLiteral2 := l2.(*sqlparser.Literal)
 		v1, ok1 := limitLiteral(l1)
 		v2, ok2 := limitLiteral(l2)
-		if isLiteral1 && !ok1 || isLiteral2 && !ok2 {
-			return nil, true
+		if ok1 && ok2 {
+			var offset uint64
+			if off2 != nil {
+				var ok bool
+				offset, ok = limitLiteral(off2)
+				if !ok {
+					return nil, true
+				}
+			}
+			lim := min(v2, v1-min(v1, offset))
+			return sqlparser.NewIntLiteral(strconv.FormatUint(lim, 10)), false
 		}
-		if isLiteral1 && lit1.Val == "1" {
-			// If the first limit is "1", it dominates, so return it.
-			return l1, false
-		}
-		if isLiteral2 && lit2.Val == "1" {
-			// If the second limit is "1", it dominates, so return it.
-			return l2, false
-		}
-		if !ok1 || !ok2 {
-			return nil, true
-		}
-		var offset uint64
-		if off2 != nil {
-			var ok bool
-			offset, ok = limitLiteral(off2)
-			if !ok {
-				return nil, true
+		if off2 == nil {
+			if ok1 && v1 == 1 {
+				if _, isArg := l2.(*sqlparser.Argument); isArg {
+					// If the first limit is "1" and the other is a bind variable, it dominates.
+					return l1, false
+				}
+			}
+			if ok2 && v2 == 1 {
+				if _, isArg := l1.(*sqlparser.Argument); isArg {
+					// If the second limit is "1" and the other is a bind variable, it dominates.
+					return l2, false
+				}
 			}
 		}
-
-		lim := min(v2, v1-min(v1, offset))
-		return sqlparser.NewIntLiteral(strconv.FormatUint(lim, 10)), false
+		return nil, true
 	}
 }
 

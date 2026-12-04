@@ -1404,6 +1404,96 @@
     }
   },
   {
+    "comment": "merged derived limit and offset apply inner limit before outer",
+    "query": "select col from (select col from user_extra limit 10 offset 5) t limit 7 offset 3",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select col from (select col from user_extra limit 10 offset 5) t limit 7 offset 3",
+      "Instructions": {
+        "OperatorType": "Limit",
+        "Count": "7",
+        "Offset": "8",
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select col from (select col from user_extra where 1 != 1) as t where 1 != 1",
+            "Query": "select col from (select col from user_extra) as t limit 15"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "pushed outer left join limit merges over inner derived limit",
+    "query": "select e.col from (select col from user_extra limit 20 offset 3) e left join user u on u.id = e.col limit 10 offset 5",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "select e.col from (select col from user_extra limit 20 offset 3) e left join user u on u.id = e.col limit 10 offset 5",
+      "Instructions": {
+        "OperatorType": "Limit",
+        "Count": "10",
+        "Offset": "5",
+        "Inputs": [
+          {
+            "OperatorType": "Join",
+            "Variant": "LeftJoin",
+            "JoinColumnIndexes": "L:0",
+            "JoinVars": {
+              "e_col": 0
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Limit",
+                "Count": "15",
+                "Offset": "3",
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select e.col from (select col from user_extra where 1 != 1) as e where 1 != 1",
+                    "Query": "select e.col from (select col from user_extra) as e limit 18"
+                  }
+                ]
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "EqualUnique",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select 1 from `user` as u where 1 != 1",
+                "Query": "select 1 from `user` as u where u.id = :e_col /* INT16 */ limit 15",
+                "Values": [
+                  ":e_col"
+                ],
+                "Vindex": "user_index"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
     "comment": "sharded limit offset with arguments",
     "query": "select user_id from music order by user_id limit :limit, :offset",
     "plan": {
