@@ -3486,6 +3486,71 @@
     }
   },
   {
+    "comment": "correlated EXISTS in an OR, merged into the right side of a join, gets the columns of a multi-table left side as join variables",
+    "query": "select u.id from user u straight_join music m on u.col = m.col straight_join user_extra ue on m.foo = ue.col where u.foo = 1 or exists (select 1 from user x where x.id = ue.user_id)",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u straight_join music m on u.col = m.col straight_join user_extra ue on m.foo = ue.col where u.foo = 1 or exists (select 1 from user x where x.id = ue.user_id)",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "Join",
+        "JoinColumnIndexes": "L:0",
+        "JoinVars": {
+          "m_foo": 1,
+          "u_foo": 2
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Join",
+            "Variant": "Join",
+            "JoinColumnIndexes": "L:0,R:0,L:1",
+            "JoinVars": {
+              "u_col": 2
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select u.id, u.foo, u.col from `user` as u where 1 != 1",
+                "Query": "select u.id, u.foo, u.col from `user` as u"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select m.foo from music as m where 1 != 1",
+                "Query": "select m.foo from music as m where m.col = :u_col /* INT16 */"
+              }
+            ]
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select 1 from user_extra as ue where 1 != 1",
+            "Query": "select 1 from user_extra as ue where ue.col = :m_foo and (:u_foo = 1 or exists (select 1 from `user` as x where x.id = ue.user_id))"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
     "comment": "correlated subquery using a column twice",
     "query": "select 1 from user u where exists (select 1 from user_extra ue where ue.col = u.col and u.col = ue.col2)",
     "plan": {
