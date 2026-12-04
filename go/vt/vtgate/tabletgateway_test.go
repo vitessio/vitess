@@ -556,87 +556,67 @@ func TestTabletGatewayTabletTypePool(t *testing.T) {
 		require.ErrorContains(t, err, "requested tablet type replica,rdonly is not part of the allowed tablet types for this vtgate")
 	})
 
-	t.Run("resolves the pool on each call when reached by alias without a target", func(t *testing.T) {
+	t.Run("filters replication lag across the whole pool", func(t *testing.T) {
+		hc := discovery.NewFakeHealthCheck(nil)
+		tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
+		defer tg.Close(ctx)
+
+		// Two replicas a second behind, and two rdonly tablets half an hour
+		// behind. The healthcheck keeps --min-number-serving-vttablets
+		// tablets of each type, so on its own each type's list keeps both of
+		// its tablets.
+		var replicas, rdonlys []*targetRecordingConn
+		for i := range int32(2) {
+			replicas = append(replicas, addTargetRecordingTablet(hc, 1001+i, topodatapb.TabletType_REPLICA, true))
+			rdonlys = append(rdonlys, addTargetRecordingTablet(hc, 2001+i, topodatapb.TabletType_RDONLY, true))
+		}
+		setLag := func(conn *targetRecordingConn, lag uint32) {
+			th, err := hc.GetTabletHealthByAlias(conn.Tablet().Alias)
+			require.NoError(t, err)
+			th.Stats.ReplicationLagSeconds = lag
+		}
+		for i := range 2 {
+			setLag(replicas[i], 1)
+			setLag(rdonlys[i], 30*60)
+		}
+
+		for range 100 {
+			_, err := tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
+			require.NoError(t, err)
+		}
+
+		assert.EqualValues(t, 100, replicas[0].ExecCount.Load()+replicas[1].ExecCount.Load())
+		assert.Zero(t, rdonlys[0].ExecCount.Load()+rdonlys[1].ExecCount.Load())
+	})
+
+	t.Run("records query stats under the serving tablet's own type", func(t *testing.T) {
+		hc := discovery.NewFakeHealthCheck(nil)
+		tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
+		defer tg.Close(ctx)
+
+		addTargetRecordingTablet(hc, 1002, topodatapb.TabletType_RDONLY, true)
+
+		_, err := tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
+		require.NoError(t, err)
+
+		_, ok := tg.statusAggregators.Load(statsAggregatorKey{keyspace: "ks", shard: "0", tabletType: topodatapb.TabletType_RDONLY})
+		assert.True(t, ok)
+		_, ok = tg.statusAggregators.Load(statsAggregatorKey{keyspace: "ks", shard: "0", tabletType: topodatapb.TabletType_REPLICA})
+		assert.False(t, ok)
+	})
+
+	t.Run("reports a tablet's type by alias", func(t *testing.T) {
 		hc := discovery.NewFakeHealthCheck(nil)
 		tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
 		defer tg.Close(ctx)
 
 		rdonly := addTargetRecordingTablet(hc, 1002, topodatapb.TabletType_RDONLY, true)
 
-		// TxConn reaches tablets this way for commits and rollbacks.
-		qs, err := tg.QueryServiceByAlias(ctx, rdonly.Tablet().Alias, nil)
-		require.NoError(t, err)
-		_, err = qs.Commit(ctx, poolTarget, 1)
-		require.NoError(t, err)
-		_, err = qs.Rollback(ctx, poolTarget, 1)
-		require.NoError(t, err)
-		require.NoError(t, qs.Release(ctx, poolTarget, 0, 1))
+		tabletType, ok := tg.TabletTypeByAlias(rdonly.Tablet().Alias)
+		assert.True(t, ok)
+		assert.Equal(t, topodatapb.TabletType_RDONLY, tabletType)
 
-		assert.EqualValues(t, 1, rdonly.CommitCount.Load())
-		assert.EqualValues(t, 1, rdonly.RollbackCount.Load())
-		assert.EqualValues(t, 1, rdonly.ReleaseCount.Load())
-	})
-
-	t.Run("sends the first type to a tablet whose type left the pool", func(t *testing.T) {
-		hc := discovery.NewFakeHealthCheck(nil)
-		tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
-		defer tg.Close(ctx)
-
-		replica := addTargetRecordingTablet(hc, 1001, topodatapb.TabletType_REPLICA, true)
-
-		// A PlannedReparentShard promotes the replica.
-		th, err := hc.GetTabletHealthByAlias(replica.Tablet().Alias)
-		require.NoError(t, err)
-		th.Target.TabletType = topodatapb.TabletType_PRIMARY
-		replica.Tablet().Type = topodatapb.TabletType_PRIMARY
-
-		qs, err := tg.QueryServiceByAlias(ctx, replica.Tablet().Alias, poolTarget)
-		require.NoError(t, err)
-
-		_, err = qs.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
-		require.ErrorContains(t, err, vterrors.WrongTablet)
-		_, err = qs.Commit(ctx, poolTarget, 1)
-		require.ErrorContains(t, err, vterrors.WrongTablet)
-		assert.Equal(t, []*querypb.Target{{Keyspace: "ks", Shard: "0", TabletType: topodatapb.TabletType_REPLICA}}, replica.recordedTargets())
-	})
-
-	t.Run("sends the first allowed type to a tablet whose type is not allowed", func(t *testing.T) {
-		hc := discovery.NewFakeHealthCheck(nil)
-		tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
-		defer tg.Close(ctx)
-
-		discovery.AllowedTabletTypes = []topodatapb.TabletType{topodatapb.TabletType_RDONLY}
-		defer func() { discovery.AllowedTabletTypes = nil }()
-
-		rdonly := addTargetRecordingTablet(hc, 1002, topodatapb.TabletType_RDONLY, true)
-
-		// The rdonly tablet becomes a replica, which this vtgate may not use.
-		th, err := hc.GetTabletHealthByAlias(rdonly.Tablet().Alias)
-		require.NoError(t, err)
-		th.Target.TabletType = topodatapb.TabletType_REPLICA
-		rdonly.Tablet().Type = topodatapb.TabletType_REPLICA
-
-		qs, err := tg.QueryServiceByAlias(ctx, rdonly.Tablet().Alias, poolTarget)
-		require.NoError(t, err)
-
-		_, err = qs.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
-		require.ErrorContains(t, err, vterrors.WrongTablet)
-		assert.Equal(t, []*querypb.Target{{Keyspace: "ks", Shard: "0", TabletType: topodatapb.TabletType_RDONLY}}, rdonly.recordedTargets())
-	})
-
-	t.Run("sends a tablet reached by alias its own tablet type", func(t *testing.T) {
-		hc := discovery.NewFakeHealthCheck(nil)
-		tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
-		defer tg.Close(ctx)
-
-		rdonly := addTargetRecordingTablet(hc, 1002, topodatapb.TabletType_RDONLY, true)
-
-		qs, err := tg.QueryServiceByAlias(ctx, rdonly.Tablet().Alias, poolTarget)
-		require.NoError(t, err)
-		_, err = qs.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
-		require.NoError(t, err)
-
-		assert.EqualValues(t, 1, rdonly.ExecCount.Load())
-		assertTargets(t, rdonly, topodatapb.TabletType_RDONLY)
+		_, ok = tg.TabletTypeByAlias(&topodatapb.TabletAlias{Cell: "cell", Uid: 9999})
+		assert.False(t, ok)
 	})
 }
