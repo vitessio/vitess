@@ -233,39 +233,18 @@ func (gw *TabletGateway) setupBalancer() {
 // QueryServiceByAlias satisfies the Gateway interface
 func (gw *TabletGateway) QueryServiceByAlias(ctx context.Context, alias *topodatapb.TabletAlias, target *querypb.Target) (queryservice.QueryService, error) {
 	qs, err := gw.hc.TabletConnection(ctx, alias, target)
-	// Callers pass the target per call, and it may name a pool of tablet
-	// types even when target here is nil, as it is for commits and
-	// rollbacks. So the pool is resolved on every call.
-	return queryservice.Wrap(qs, func(ctx context.Context, target *querypb.Target, conn queryservice.QueryService, name string, opts queryservice.WrapOpts, inner func(context.Context, *querypb.Target, queryservice.QueryService) (bool, error)) error {
-		tabletTarget, err := gw.targetForAlias(alias, target)
-		if err != nil {
-			return NewShardError(err, target)
-		}
-		return gw.withShardError(ctx, tabletTarget, conn, name, opts, inner)
-	}), NewShardError(err, target)
+	return queryservice.Wrap(qs, gw.withShardError), NewShardError(err, target)
 }
 
-// targetForAlias returns the target to send to the tablet with the given
-// alias. vttablet only accepts its own tablet type, so for a target that names
-// a pool, it returns a copy that names the tablet's current type, if that type
-// is in the pool and allowed. Otherwise, or if the healthcheck no longer knows
-// the tablet, the copy names the pool's first allowed type. A tablet whose type
-// has left the pool, or is not allowed, rejects that, as it would reject a
-// target that names one type it no longer has. Other targets are returned as
-// they are.
-func (gw *TabletGateway) targetForAlias(alias *topodatapb.TabletAlias, target *querypb.Target) (*querypb.Target, error) {
-	if len(target.GetTabletTypes()) == 0 {
-		return target, nil
+// TabletTypeByAlias returns the tablet type the healthcheck last saw for the
+// tablet with the given alias, and false if the healthcheck doesn't know the
+// tablet.
+func (gw *TabletGateway) TabletTypeByAlias(alias *topodatapb.TabletAlias) (topodatapb.TabletType, bool) {
+	th, err := gw.hc.GetTabletHealthByAlias(alias)
+	if err != nil || th.Target == nil {
+		return topodatapb.TabletType_UNKNOWN, false
 	}
-	allowed := allowedTabletTypes(target)
-	if len(allowed) == 0 {
-		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "requested tablet type %v is not part of the allowed tablet types for this vtgate: %+v", topoproto.MakeStringTypeCSV(target.TabletTypes), discovery.AllowedTabletTypes)
-	}
-	tabletType := allowed[0]
-	if th, err := gw.hc.GetTabletHealthByAlias(alias); err == nil && slices.Contains(allowed, th.Target.TabletType) {
-		tabletType = th.Target.TabletType
-	}
-	return targetForTabletType(target, tabletType), nil
+	return th.Target.TabletType, true
 }
 
 // TabletSeemsServing reports whether the healthcheck currently believes the
@@ -558,6 +537,13 @@ func allowedTabletTypes(target *querypb.Target) []topodatapb.TabletType {
 // healthyTablets returns the healthy tablets for target's keyspace and shard
 // whose type is in tabletTypes. For a target that names a pool, the tablets
 // of every type form one list, so the balancer picks across all of them.
+//
+// The healthcheck filters each tablet type by replication lag on its own, and
+// keeps the --min-number-serving-vttablets least lagged tablets of a type even
+// past --discovery-low-replication-lag. So the merged list is filtered again
+// as a whole: otherwise lagging tablets of one type would serve the pool
+// alongside fresh tablets of the other. Each type's list already holds every
+// tablet the filter over the merged list keeps.
 func (gw *TabletGateway) healthyTablets(target *querypb.Target, tabletTypes []topodatapb.TabletType) []*discovery.TabletHealth {
 	if len(target.TabletTypes) == 0 {
 		return gw.hc.GetHealthyTabletStats(target)
@@ -566,7 +552,7 @@ func (gw *TabletGateway) healthyTablets(target *querypb.Target, tabletTypes []to
 	for _, tabletType := range tabletTypes {
 		tablets = append(tablets, gw.hc.GetHealthyTabletStats(targetForTabletType(target, tabletType))...)
 	}
-	return tablets
+	return discovery.FilterStatsByReplicationLag(tablets)
 }
 
 // targetForTabletType returns the target to send to a tablet of type

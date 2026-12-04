@@ -947,3 +947,21 @@ func TestExecuteMultiShardLastInsertIDConcurrent(t *testing.T) {
 	// not which id lands last
 	require.NotZero(t, vc.SafeSession.GetLastInsertId())
 }
+
+// TestClonesKeepTabletTypePool checks that the vcursors VTGate clones for a
+// statement's mirrored queries and standalone primitives serve the same pool
+// of tablet types, and that replica warming reads only go to replicas.
+func TestClonesKeepTabletTypePool(t *testing.T) {
+	pool := []topodatapb.TabletType{topodatapb.TabletType_RDONLY, topodatapb.TabletType_REPLICA}
+	vc := &VCursorImpl{
+		SafeSession: NewSafeSession(&vtgatepb.Session{}),
+		tabletType:  topodatapb.TabletType_RDONLY,
+		tabletTypes: pool,
+	}
+
+	require.Equal(t, pool, vc.CloneForMirroring(t.Context()).(*VCursorImpl).tabletTypes)
+	require.Equal(t, pool, vc.cloneWithAutocommitSession().tabletTypes)
+	warming := vc.CloneForReplicaWarming(t.Context()).(*VCursorImpl)
+	require.Equal(t, topodatapb.TabletType_REPLICA, warming.tabletType)
+	require.Nil(t, warming.tabletTypes)
+}
