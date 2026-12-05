@@ -596,11 +596,13 @@ func TestReservedConnFail(t *testing.T) {
 	oldRId = session.Session.ShardSessions[0].ReservedId
 
 	sbc0.Queries = nil
+	sbc0.ReleaseCount.Store(0)
 	sbc0.EphemeralShardErr = vterrors.New(vtrpcpb.Code_FAILED_PRECONDITION, "invalid tablet type: REPLICA, want: PRIMARY")
 	_ = executeOnShardsReturnsErr(t, ctx, res, keyspace, sc, session, destinations)
 	assert.Len(t, sbc0.Queries, 2, "one for the failed attempt, and one for the retry")
 	require.Len(t, session.ShardSessions, 1)
 	assert.NotEqual(t, oldRId, session.Session.ShardSessions[0].ReservedId, "should have recreated a reserved connection since the last connection was lost")
+	assert.EqualValues(t, 1, sbc0.ReleaseCount.Load(), "dropped reserved connection should be released once on the old tablet")
 	oldRId = session.Session.ShardSessions[0].ReservedId
 	oldAlias := session.Session.ShardSessions[0].TabletAlias
 
