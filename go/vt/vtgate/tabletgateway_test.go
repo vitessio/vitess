@@ -19,6 +19,8 @@ package vtgate
 import (
 	"context"
 	"errors"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -429,4 +431,336 @@ func TestGetStatsAggregatorDoesNotBlockOnGatewayLock(t *testing.T) {
 	require.True(t, returned)
 	assert.Same(t, aggr, got)
 	assert.Equal(t, "ks/-80/REPLICA", got.Name)
+}
+
+// targetRecordingConn records the target of every Execute it serves.
+type targetRecordingConn struct {
+	*sandboxconn.SandboxConn
+
+	mu      sync.Mutex
+	targets []*querypb.Target
+}
+
+func (c *targetRecordingConn) Execute(ctx context.Context, session queryservice.Session, target *querypb.Target, query string, bindVars map[string]*querypb.BindVariable, transactionID, reservedID int64, options *querypb.ExecuteOptions) (*sqltypes.Result, error) {
+	c.mu.Lock()
+	c.targets = append(c.targets, target.CloneVT())
+	c.mu.Unlock()
+	return c.SandboxConn.Execute(ctx, session, target, query, bindVars, transactionID, reservedID, options)
+}
+
+func (c *targetRecordingConn) recordedTargets() []*querypb.Target {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.targets)
+}
+
+func addTargetRecordingTablet(hc *discovery.FakeHealthCheck, port int32, tabletType topodatapb.TabletType, serving bool) *targetRecordingConn {
+	var conn *targetRecordingConn
+	hc.AddFakeTablet("cell", "1.1.1.1", port, "ks", "0", tabletType, serving, 10, nil, func(tablet *topodatapb.Tablet) queryservice.QueryService {
+		conn = &targetRecordingConn{SandboxConn: sandboxconn.NewSandboxConn(tablet)}
+		return conn
+	})
+	return conn
+}
+
+func TestTabletGatewayTabletTypePool(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+
+	poolTarget := &querypb.Target{
+		Keyspace:    "ks",
+		Shard:       "0",
+		TabletType:  topodatapb.TabletType_REPLICA,
+		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY},
+	}
+
+	// assertTargets checks that conn was only ever sent its own tablet type,
+	// and never a pool.
+	assertTargets := func(t *testing.T, conn *targetRecordingConn, tabletType topodatapb.TabletType) {
+		t.Helper()
+		for _, target := range conn.recordedTargets() {
+			assert.Equal(t, tabletType, target.TabletType)
+			assert.Empty(t, target.TabletTypes)
+		}
+	}
+
+	t.Run("serves the pool from every tablet type in it", func(t *testing.T) {
+		hc := discovery.NewFakeHealthCheck(nil)
+		tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
+		defer tg.Close(ctx)
+
+		replica := addTargetRecordingTablet(hc, 1001, topodatapb.TabletType_REPLICA, true)
+		rdonly := addTargetRecordingTablet(hc, 1002, topodatapb.TabletType_RDONLY, true)
+		primary := addTargetRecordingTablet(hc, 1003, topodatapb.TabletType_PRIMARY, true)
+
+		for range 100 {
+			_, err := tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
+			require.NoError(t, err)
+		}
+
+		assert.Positive(t, replica.ExecCount.Load())
+		assert.Positive(t, rdonly.ExecCount.Load())
+		assert.Zero(t, primary.ExecCount.Load())
+		assertTargets(t, replica, topodatapb.TabletType_REPLICA)
+		assertTargets(t, rdonly, topodatapb.TabletType_RDONLY)
+	})
+
+	t.Run("serves the pool when only one tablet type is healthy", func(t *testing.T) {
+		hc := discovery.NewFakeHealthCheck(nil)
+		tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
+		defer tg.Close(ctx)
+
+		replica := addTargetRecordingTablet(hc, 1001, topodatapb.TabletType_REPLICA, false)
+		rdonly := addTargetRecordingTablet(hc, 1002, topodatapb.TabletType_RDONLY, true)
+
+		for range 10 {
+			_, err := tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
+			require.NoError(t, err)
+		}
+
+		assert.Zero(t, replica.ExecCount.Load())
+		assert.EqualValues(t, 10, rdonly.ExecCount.Load())
+		assertTargets(t, rdonly, topodatapb.TabletType_RDONLY)
+	})
+
+	t.Run("limits the pool to the allowed tablet types", func(t *testing.T) {
+		hc := discovery.NewFakeHealthCheck(nil)
+		tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
+		defer tg.Close(ctx)
+
+		replica := addTargetRecordingTablet(hc, 1001, topodatapb.TabletType_REPLICA, true)
+		rdonly := addTargetRecordingTablet(hc, 1002, topodatapb.TabletType_RDONLY, true)
+
+		discovery.AllowedTabletTypes = []topodatapb.TabletType{topodatapb.TabletType_RDONLY}
+		defer func() { discovery.AllowedTabletTypes = nil }()
+
+		for range 10 {
+			_, err := tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
+			require.NoError(t, err)
+		}
+
+		assert.Zero(t, replica.ExecCount.Load())
+		assert.EqualValues(t, 10, rdonly.ExecCount.Load())
+	})
+
+	t.Run("fails when no tablet type in the pool is allowed", func(t *testing.T) {
+		hc := discovery.NewFakeHealthCheck(nil)
+		tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
+		defer tg.Close(ctx)
+
+		addTargetRecordingTablet(hc, 1001, topodatapb.TabletType_REPLICA, true)
+
+		discovery.AllowedTabletTypes = []topodatapb.TabletType{topodatapb.TabletType_PRIMARY}
+		defer func() { discovery.AllowedTabletTypes = nil }()
+
+		_, err := tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
+		require.ErrorContains(t, err, "requested tablet type replica,rdonly is not part of the allowed tablet types for this vtgate")
+	})
+
+	t.Run("filters replication lag across the whole pool", func(t *testing.T) {
+		hc := discovery.NewFakeHealthCheck(nil)
+		tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
+		defer tg.Close(ctx)
+
+		// Two replicas a second behind, and two rdonly tablets half an hour
+		// behind. The healthcheck keeps --min-number-serving-vttablets
+		// tablets of each type, so on its own each type's list keeps both of
+		// its tablets.
+		var replicas, rdonlys []*targetRecordingConn
+		for i := range int32(2) {
+			replicas = append(replicas, addTargetRecordingTablet(hc, 1001+i, topodatapb.TabletType_REPLICA, true))
+			rdonlys = append(rdonlys, addTargetRecordingTablet(hc, 2001+i, topodatapb.TabletType_RDONLY, true))
+		}
+		setLag := func(conn *targetRecordingConn, lag uint32) {
+			th, err := hc.GetTabletHealthByAlias(conn.Tablet().Alias)
+			require.NoError(t, err)
+			th.Stats.ReplicationLagSeconds = lag
+		}
+		for i := range 2 {
+			setLag(replicas[i], 1)
+			setLag(rdonlys[i], 30*60)
+		}
+
+		for range 100 {
+			_, err := tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
+			require.NoError(t, err)
+		}
+
+		assert.EqualValues(t, 100, replicas[0].ExecCount.Load()+replicas[1].ExecCount.Load())
+		assert.Zero(t, rdonlys[0].ExecCount.Load()+rdonlys[1].ExecCount.Load())
+	})
+
+	t.Run("records query stats under the serving tablet's own type", func(t *testing.T) {
+		hc := discovery.NewFakeHealthCheck(nil)
+		tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
+		defer tg.Close(ctx)
+
+		addTargetRecordingTablet(hc, 1002, topodatapb.TabletType_RDONLY, true)
+
+		_, err := tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
+		require.NoError(t, err)
+
+		_, ok := tg.statusAggregators.Load(statsAggregatorKey{keyspace: "ks", shard: "0", tabletType: topodatapb.TabletType_RDONLY})
+		assert.True(t, ok)
+		_, ok = tg.statusAggregators.Load(statsAggregatorKey{keyspace: "ks", shard: "0", tabletType: topodatapb.TabletType_REPLICA})
+		assert.False(t, ok)
+	})
+
+	t.Run("reports the tablet type a call was sent with", func(t *testing.T) {
+		hc := discovery.NewFakeHealthCheck(nil)
+		tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
+		defer tg.Close(ctx)
+
+		addTargetRecordingTablet(hc, 1002, topodatapb.TabletType_RDONLY, true)
+		callback := func(*sqltypes.Result) error { return nil }
+
+		txState, _, err := tg.BeginExecute(ctx, nil, poolTarget, nil, "query", nil, 0, nil)
+		require.NoError(t, err)
+		assert.Equal(t, topodatapb.TabletType_RDONLY, txState.TabletType)
+		txState, err = tg.BeginStreamExecute(ctx, nil, poolTarget, nil, "query", nil, 0, nil, callback)
+		require.NoError(t, err)
+		assert.Equal(t, topodatapb.TabletType_RDONLY, txState.TabletType)
+
+		reservedState, _, err := tg.ReserveExecute(ctx, nil, poolTarget, nil, "query", nil, 0, nil)
+		require.NoError(t, err)
+		assert.Equal(t, topodatapb.TabletType_RDONLY, reservedState.TabletType)
+		reservedState, err = tg.ReserveStreamExecute(ctx, nil, poolTarget, nil, "query", nil, 0, nil, callback)
+		require.NoError(t, err)
+		assert.Equal(t, topodatapb.TabletType_RDONLY, reservedState.TabletType)
+
+		reservedTxState, _, err := tg.ReserveBeginExecute(ctx, nil, poolTarget, nil, nil, "query", nil, nil)
+		require.NoError(t, err)
+		assert.Equal(t, topodatapb.TabletType_RDONLY, reservedTxState.TabletType)
+		reservedTxState, err = tg.ReserveBeginStreamExecute(ctx, nil, poolTarget, nil, nil, "query", nil, nil, callback)
+		require.NoError(t, err)
+		assert.Equal(t, topodatapb.TabletType_RDONLY, reservedTxState.TabletType)
+	})
+}
+
+// changingTypeHealthCheck lists a tablet under a second tablet type, as the
+// healthcheck does when the tablet changes type between two reads.
+type changingTypeHealthCheck struct {
+	*discovery.FakeHealthCheck
+	also map[topodatapb.TabletType]*discovery.TabletHealth
+}
+
+func (hc *changingTypeHealthCheck) GetHealthyTabletStats(target *querypb.Target) []*discovery.TabletHealth {
+	tablets := hc.FakeHealthCheck.GetHealthyTabletStats(target)
+	if th, ok := hc.also[target.TabletType]; ok {
+		tablets = append(tablets, th)
+	}
+	return tablets
+}
+
+// A tablet that changes type while the gateway reads a pool's tablets is
+// listed under both types. The gateway keeps it once, with the type from the
+// later read, which is the tablet's current type.
+func TestTabletGatewayTabletTypePoolTabletChangesType(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+	fhc := discovery.NewFakeHealthCheck(nil)
+	hc := &changingTypeHealthCheck{FakeHealthCheck: fhc}
+	tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
+	defer tg.Close(ctx)
+
+	// The replica becomes an rdonly tablet after the gateway reads the
+	// replicas, and before it reads the rdonly tablets.
+	changing := addTargetRecordingTablet(fhc, 1001, topodatapb.TabletType_REPLICA, true)
+	replicaHealth := fhc.GetHealthyTabletStats(&querypb.Target{Keyspace: "ks", Shard: "0", TabletType: topodatapb.TabletType_REPLICA})
+	require.Len(t, replicaHealth, 1)
+	changed := *replicaHealth[0]
+	changed.Target = &querypb.Target{Keyspace: "ks", Shard: "0", TabletType: topodatapb.TabletType_RDONLY}
+	hc.also = map[topodatapb.TabletType]*discovery.TabletHealth{topodatapb.TabletType_RDONLY: &changed}
+	changing.Tablet().Type = topodatapb.TabletType_RDONLY
+	rdonly := addTargetRecordingTablet(fhc, 1002, topodatapb.TabletType_RDONLY, true)
+
+	poolTarget := &querypb.Target{
+		Keyspace:    "ks",
+		Shard:       "0",
+		TabletType:  topodatapb.TabletType_REPLICA,
+		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY},
+	}
+	tablets := tg.healthyTablets(poolTarget, poolTarget.TabletTypes)
+	require.Len(t, tablets, 2)
+	for _, th := range tablets {
+		assert.Equal(t, topodatapb.TabletType_RDONLY, th.Target.TabletType)
+	}
+
+	// Every query succeeds on the tablet that changed type, which accepts
+	// only its current type.
+	rdonlyHealth, err := fhc.GetTabletHealthByAlias(rdonly.Tablet().Alias)
+	require.NoError(t, err)
+	rdonlyHealth.Serving = false
+	for range 10 {
+		_, err := tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
+		require.NoError(t, err)
+	}
+	assert.EqualValues(t, 10, changing.ExecCount.Load())
+}
+
+// An error from a pool names the tablet type of the tablet that failed, or
+// the pool if no tablet was tried.
+func TestTabletGatewayTabletTypePoolErrorTarget(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+	hc := discovery.NewFakeHealthCheck(nil)
+	tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
+	defer tg.Close(ctx)
+
+	poolTarget := &querypb.Target{
+		Keyspace:    "ks",
+		Shard:       "0",
+		TabletType:  topodatapb.TabletType_REPLICA,
+		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY},
+	}
+	_, err := tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
+	require.ErrorContains(t, err, "target: ks.0.replica,rdonly")
+
+	addTargetRecordingTablet(hc, 1001, topodatapb.TabletType_REPLICA, false)
+	rdonly := addTargetRecordingTablet(hc, 1002, topodatapb.TabletType_RDONLY, true)
+	rdonly.MustFailCodes[vtrpcpb.Code_INVALID_ARGUMENT] = 1
+	_, err = tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
+	require.ErrorContains(t, err, "target: ks.0.rdonly")
+}
+
+// missingTabletHealthCheck returns no tablets for the first misses reads, as
+// the healthcheck does for a tablet that changes type between a pool's reads.
+type missingTabletHealthCheck struct {
+	*discovery.FakeHealthCheck
+	misses int
+}
+
+func (hc *missingTabletHealthCheck) GetHealthyTabletStats(target *querypb.Target) []*discovery.TabletHealth {
+	if hc.misses > 0 {
+		hc.misses--
+		return nil
+	}
+	return hc.FakeHealthCheck.GetHealthyTabletStats(target)
+}
+
+// A pool whose tablet is in neither type's list for one read, because it
+// changed type between the reads, finds it when the gateway reads again.
+func TestTabletGatewayTabletTypePoolTabletMissedDuringTypeChange(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+	fhc := discovery.NewFakeHealthCheck(nil)
+	hc := &missingTabletHealthCheck{FakeHealthCheck: fhc}
+	tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
+	defer tg.Close(ctx)
+	rdonly := addTargetRecordingTablet(fhc, 1001, topodatapb.TabletType_RDONLY, true)
+
+	poolTarget := &querypb.Target{
+		Keyspace:    "ks",
+		Shard:       "0",
+		TabletType:  topodatapb.TabletType_REPLICA,
+		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY},
+	}
+	// Both reads of the first attempt miss the tablet.
+	hc.misses = 2
+	_, err := tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, rdonly.ExecCount.Load())
+
+	// A pool with no tablet still fails.
+	rdonlyHealth, err := fhc.GetTabletHealthByAlias(rdonly.Tablet().Alias)
+	require.NoError(t, err)
+	rdonlyHealth.Serving = false
+	_, err = tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
+	require.ErrorContains(t, err, "no healthy tablet available")
 }

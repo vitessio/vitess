@@ -87,10 +87,11 @@ type ResolvedShard struct {
 func (rs *ResolvedShard) WithKeyspace(newKeyspace string) *ResolvedShard {
 	return &ResolvedShard{
 		Target: &querypb.Target{
-			Keyspace:   newKeyspace,
-			Shard:      rs.Target.Shard,
-			TabletType: rs.Target.TabletType,
-			Cell:       rs.Target.Cell,
+			Keyspace:    newKeyspace,
+			Shard:       rs.Target.Shard,
+			TabletType:  rs.Target.TabletType,
+			Cell:        rs.Target.Cell,
+			TabletTypes: rs.Target.TabletTypes,
 		},
 		Gateway: rs.Gateway,
 	}

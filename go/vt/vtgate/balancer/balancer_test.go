@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/vt/discovery"
 	querypb "vitess.io/vitess/go/vt/proto/query"
@@ -366,5 +367,52 @@ func TestTopologyChanged(t *testing.T) {
 		assert.Equalf(t, ALLOCATION/2, totalAllocation, "totalAllocation mismatch %s", b.print())
 		assert.Equalf(t, ALLOCATION/4, allocation[th.Tablet.Alias.Uid], "allocation mismatch %s, cell %s", b.print(), allTablets[0].Tablet.Alias.Cell)
 		assert.Equalf(t, "b", th.Tablet.Alias.Cell, "shuffle promoted wrong tablet from cell %s", allTablets[0].Tablet.Alias.Cell)
+	}
+}
+
+// A pool of tablet types keeps its own allocation, so picking for the pool
+// and for its first tablet type in turn reuses both cached allocations.
+func TestTabletTypePoolAllocation(t *testing.T) {
+	replicas := []*discovery.TabletHealth{createTestTablet("a"), createTestTablet("b")}
+	rdonly := createTestTablet("b")
+	rdonly.Target = &querypb.Target{Keyspace: "k", Shard: "s", TabletType: topodatapb.TabletType_RDONLY}
+	pool := append([]*discovery.TabletHealth{rdonly}, replicas...)
+
+	replicaTarget := &querypb.Target{Keyspace: "k", Shard: "s", TabletType: topodatapb.TabletType_REPLICA}
+	poolTarget := &querypb.Target{
+		Keyspace:    "k",
+		Shard:       "s",
+		TabletType:  topodatapb.TabletType_REPLICA,
+		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY},
+	}
+
+	b := newFlowBalancer("b", []string{"a", "b"}).(*flowBalancer)
+	b.Pick(replicaTarget, replicas)
+	b.Pick(poolTarget, pool)
+
+	replicaKey := discovery.KeyFromTarget(replicaTarget)
+	poolKey := discovery.KeyspaceShardTabletType("k.s.rdonly,replica")
+	assert.Equal(t, poolKey, allocationKey(poolTarget))
+	assert.Equal(t, replicaKey, allocationKey(replicaTarget))
+	// The same pool named in the other order shares the allocation.
+	reversedPoolTarget := &querypb.Target{
+		Keyspace:    "k",
+		Shard:       "s",
+		TabletType:  topodatapb.TabletType_RDONLY,
+		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_RDONLY, topodatapb.TabletType_REPLICA},
+	}
+	assert.Equal(t, poolKey, allocationKey(reversedPoolTarget))
+
+	replicaAllocation := b.allocations[replicaKey]
+	poolAllocation := b.allocations[poolKey]
+	require.NotNil(t, replicaAllocation)
+	require.NotNil(t, poolAllocation)
+	assert.Equal(t, 3, len(poolAllocation.Allocation)+len(poolAllocation.Unallocated))
+
+	for range 10 {
+		b.Pick(replicaTarget, replicas)
+		b.Pick(poolTarget, pool)
+		assert.Same(t, replicaAllocation, b.allocations[replicaKey])
+		assert.Same(t, poolAllocation, b.allocations[poolKey])
 	}
 }

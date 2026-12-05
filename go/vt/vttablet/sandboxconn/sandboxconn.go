@@ -365,8 +365,8 @@ func (sbc *SandboxConn) Execute(ctx context.Context, session queryservice.Sessio
 	if sbc.NotServing {
 		return nil, vterrors.New(vtrpcpb.Code_CLUSTER_EVENT, vterrors.NotServing)
 	}
-	if sbc.tablet.Type != target.TabletType {
-		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "%s: %v, want: %v", vterrors.WrongTablet, target.TabletType, sbc.tablet.Type)
+	if err := sbc.verifyTarget(target); err != nil {
+		return nil, err
 	}
 	bv := make(map[string]*querypb.BindVariable)
 	maps.Copy(bv, bindVars)
@@ -424,6 +424,10 @@ func (sbc *SandboxConn) StreamExecute(ctx context.Context, session queryservice.
 	sbc.panicIfNeeded()
 	sbc.sExecMu.Lock()
 	sbc.ExecCount.Add(1)
+	if err := sbc.verifyTarget(target); err != nil {
+		sbc.sExecMu.Unlock()
+		return err
+	}
 	bv := make(map[string]*querypb.BindVariable)
 	maps.Copy(bv, bindVars)
 	sbc.appendToQueries(&querypb.BoundQuery{
@@ -488,10 +492,26 @@ func (sbc *SandboxConn) begin(ctx context.Context, session queryservice.Session,
 	return queryservice.TransactionState{TransactionID: transactionID, TabletAlias: sbc.tablet.Alias}, nil
 }
 
+// verifyTarget rejects a target that vttablet would reject: one that names
+// another tablet type. It also rejects a target that names a pool of tablet
+// types, which vtgate must resolve to one type before calling a tablet.
+func (sbc *SandboxConn) verifyTarget(target *querypb.Target) error {
+	if len(target.GetTabletTypes()) > 0 {
+		return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "target names a pool of tablet types: %v", target.GetTabletTypes())
+	}
+	if sbc.tablet.Type != target.GetTabletType() {
+		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "%s: %v, want: %v", vterrors.WrongTablet, target.GetTabletType(), sbc.tablet.Type)
+	}
+	return nil
+}
+
 // Commit is part of the QueryService interface.
 func (sbc *SandboxConn) Commit(ctx context.Context, target *querypb.Target, transactionID int64) (int64, error) {
 	sbc.panicIfNeeded()
 	sbc.CommitCount.Add(1)
+	if err := sbc.verifyTarget(target); err != nil {
+		return 0, err
+	}
 	reservedID := sbc.getTxReservedID(transactionID)
 	if reservedID != 0 {
 		reservedID = sbc.ReserveID.Add(1)
@@ -502,6 +522,9 @@ func (sbc *SandboxConn) Commit(ctx context.Context, target *querypb.Target, tran
 // Rollback is part of the QueryService interface.
 func (sbc *SandboxConn) Rollback(ctx context.Context, target *querypb.Target, transactionID int64) (int64, error) {
 	sbc.RollbackCount.Add(1)
+	if err := sbc.verifyTarget(target); err != nil {
+		return 0, err
+	}
 	reservedID := sbc.getTxReservedID(transactionID)
 	if reservedID != 0 {
 		reservedID = sbc.ReserveID.Add(1)
@@ -896,6 +919,9 @@ func (sbc *SandboxConn) reserve(ctx context.Context, session queryservice.Sessio
 // Release implements the QueryService interface
 func (sbc *SandboxConn) Release(ctx context.Context, target *querypb.Target, transactionID, reservedID int64) error {
 	sbc.ReleaseCount.Add(1)
+	if err := sbc.verifyTarget(target); err != nil {
+		return err
+	}
 	return sbc.getError()
 }
 
