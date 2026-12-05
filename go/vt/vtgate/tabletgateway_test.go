@@ -719,3 +719,48 @@ func TestTabletGatewayTabletTypePoolErrorTarget(t *testing.T) {
 	_, err = tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
 	require.ErrorContains(t, err, "target: ks.0.rdonly")
 }
+
+// missingTabletHealthCheck returns no tablets for the first misses reads, as
+// the healthcheck does for a tablet that changes type between a pool's reads.
+type missingTabletHealthCheck struct {
+	*discovery.FakeHealthCheck
+	misses int
+}
+
+func (hc *missingTabletHealthCheck) GetHealthyTabletStats(target *querypb.Target) []*discovery.TabletHealth {
+	if hc.misses > 0 {
+		hc.misses--
+		return nil
+	}
+	return hc.FakeHealthCheck.GetHealthyTabletStats(target)
+}
+
+// A pool whose tablet is in neither type's list for one read, because it
+// changed type between the reads, finds it when the gateway reads again.
+func TestTabletGatewayTabletTypePoolTabletMissedDuringTypeChange(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+	fhc := discovery.NewFakeHealthCheck(nil)
+	hc := &missingTabletHealthCheck{FakeHealthCheck: fhc}
+	tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
+	defer tg.Close(ctx)
+	rdonly := addTargetRecordingTablet(fhc, 1001, topodatapb.TabletType_RDONLY, true)
+
+	poolTarget := &querypb.Target{
+		Keyspace:    "ks",
+		Shard:       "0",
+		TabletType:  topodatapb.TabletType_REPLICA,
+		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY},
+	}
+	// Both reads of the first attempt miss the tablet.
+	hc.misses = 2
+	_, err := tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, rdonly.ExecCount.Load())
+
+	// A pool with no tablet still fails.
+	rdonlyHealth, err := fhc.GetTabletHealthByAlias(rdonly.Tablet().Alias)
+	require.NoError(t, err)
+	rdonlyHealth.Serving = false
+	_, err = tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
+	require.ErrorContains(t, err, "no healthy tablet available")
+}
