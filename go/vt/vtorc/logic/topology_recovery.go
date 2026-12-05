@@ -124,7 +124,7 @@ var (
 	// detectedProblems is used to track the number of detected problems.
 	//
 	// When an issue is active it will be set to 1, when it is no longer active
-	// it will be reset back to 0.
+	// its series is deleted so it is no longer exported.
 	detectedProblems = stats.NewGaugesWithMultiLabels("DetectedProblems", "Count of the different detected problems", []string{
 		"Analysis",
 		"TabletAlias",
@@ -1446,7 +1446,7 @@ func CheckAndRecover() {
 
 	// Regardless of if the problem is solved or not we want to monitor active
 	// issues, we use a map of labels and set a counter to `1` for each problem
-	// then we reset any counter that is not present in the current analysis.
+	// then we delete any series that is not present in the current analysis.
 	active := make(map[string]struct{})
 	for _, shardAnalyses := range analysisByShard {
 		for _, e := range shardAnalyses {
