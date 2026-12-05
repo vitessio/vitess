@@ -128,7 +128,7 @@ VTAdmin's VExplain API was authorized with the `get` action, but `VEXPLAIN QUERI
 
 #### <a id="tls13-required"/>TLS 1.3 required</a>
 
-Every TLS connection that Vitess configures now requires TLS 1.3. Go, which Vitess is built with, offers hybrid post-quantum key exchange (`X25519MLKEM768`) by default, but only in TLS 1.3, so a connection that negotiated TLS 1.2 or older could be recorded today and decrypted by a future quantum computer. This covers:
+Every TLS connection that Vitess configures now requires TLS 1.3. In December 2026, after AI labs disclosed new cryptographic discoveries made with AI, the NSA [advised](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/) owners, operators and vendors of U.S. national security systems to adopt post-quantum cryptography immediately and to move TLS services to TLS 1.3. Go, which Vitess is built with, offers hybrid post-quantum key exchange (`X25519MLKEM768`) by default, but only in TLS 1.3. The hybrid combines classical X25519 with ML-KEM, so its session keys stay secret unless both are broken. TLS 1.2 has only classical key exchange, so it can't follow that advice. This covers:
 
 - gRPC between Vitess components, and gRPC clients such as `vtctldclient`
 - VTGate's MySQL protocol listener
