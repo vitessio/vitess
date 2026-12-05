@@ -226,8 +226,11 @@ type Session struct {
 	// MigrationContext
 	MigrationContext   string `protobuf:"bytes,27,opt,name=migration_context,json=migrationContext,proto3" json:"migration_context,omitempty"`
 	ErrorUntilRollback bool   `protobuf:"varint,28,opt,name=error_until_rollback,json=errorUntilRollback,proto3" json:"error_until_rollback,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// settings_version counts the changes to the MySQL variables in
+	// system_variables.
+	SettingsVersion uint64 `protobuf:"varint,29,opt,name=settings_version,json=settingsVersion,proto3" json:"settings_version,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *Session) Reset() {
@@ -447,6 +450,13 @@ func (x *Session) GetErrorUntilRollback() bool {
 		return x.ErrorUntilRollback
 	}
 	return false
+}
+
+func (x *Session) GetSettingsVersion() uint64 {
+	if x != nil {
+		return x.SettingsVersion
+	}
+	return 0
 }
 
 // PrepareData keeps the prepared statement and other information related for execution of it.
@@ -2031,9 +2041,14 @@ type Session_ShardSession struct {
 	// read_only is true if the session has only executed read queries.
 	ReadOnly bool `protobuf:"varint,5,opt,name=read_only,json=readOnly,proto3" json:"read_only,omitempty"`
 	// rows_affected tracks if any query has modified the rows.
-	RowsAffected  bool `protobuf:"varint,6,opt,name=rows_affected,json=rowsAffected,proto3" json:"rows_affected,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	RowsAffected bool `protobuf:"varint,6,opt,name=rows_affected,json=rowsAffected,proto3" json:"rows_affected,omitempty"`
+	// settings_version is the Session.settings_version whose system
+	// variables the reserved connection last received in full. vtgate runs
+	// the session's settings on a reserved connection whose value differs
+	// before running a query on it.
+	SettingsVersion uint64 `protobuf:"varint,7,opt,name=settings_version,json=settingsVersion,proto3" json:"settings_version,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *Session_ShardSession) Reset() {
@@ -2108,11 +2123,18 @@ func (x *Session_ShardSession) GetRowsAffected() bool {
 	return false
 }
 
+func (x *Session_ShardSession) GetSettingsVersion() uint64 {
+	if x != nil {
+		return x.SettingsVersion
+	}
+	return 0
+}
+
 var File_vtgate_proto protoreflect.FileDescriptor
 
 const file_vtgate_proto_rawDesc = "" +
 	"\n" +
-	"\fvtgate.proto\x12\x06vtgate\x1a\x10binlogdata.proto\x1a\vquery.proto\x1a\x0etopodata.proto\x1a\vvtrpc.proto\"\xce\x0f\n" +
+	"\fvtgate.proto\x12\x06vtgate\x1a\x10binlogdata.proto\x1a\vquery.proto\x1a\x0etopodata.proto\x1a\vvtrpc.proto\"\xa4\x10\n" +
 	"\aSession\x12%\n" +
 	"\x0ein_transaction\x18\x01 \x01(\bR\rinTransaction\x12C\n" +
 	"\x0eshard_sessions\x18\x02 \x03(\v2\x1c.vtgate.Session.ShardSessionR\rshardSessions\x12\x1e\n" +
@@ -2146,7 +2168,8 @@ const file_vtgate_proto_rawDesc = "" +
 	"\rquery_timeout\x18\x19 \x01(\x03R\fqueryTimeout\x12R\n" +
 	"\x11prepare_statement\x18\x1a \x03(\v2%.vtgate.Session.PrepareStatementEntryR\x10prepareStatement\x12+\n" +
 	"\x11migration_context\x18\x1b \x01(\tR\x10migrationContext\x120\n" +
-	"\x14error_until_rollback\x18\x1c \x01(\bR\x12errorUntilRollback\x1a\xf9\x01\n" +
+	"\x14error_until_rollback\x18\x1c \x01(\bR\x12errorUntilRollback\x12)\n" +
+	"\x10settings_version\x18\x1d \x01(\x04R\x0fsettingsVersion\x1a\xa4\x02\n" +
 	"\fShardSession\x12%\n" +
 	"\x06target\x18\x01 \x01(\v2\r.query.TargetR\x06target\x12%\n" +
 	"\x0etransaction_id\x18\x02 \x01(\x03R\rtransactionId\x128\n" +
@@ -2154,7 +2177,8 @@ const file_vtgate_proto_rawDesc = "" +
 	"\vreserved_id\x18\x04 \x01(\x03R\n" +
 	"reservedId\x12\x1b\n" +
 	"\tread_only\x18\x05 \x01(\bR\breadOnly\x12#\n" +
-	"\rrows_affected\x18\x06 \x01(\bR\frowsAffected\x1a\\\n" +
+	"\rrows_affected\x18\x06 \x01(\bR\frowsAffected\x12)\n" +
+	"\x10settings_version\x18\a \x01(\x04R\x0fsettingsVersion\x1a\\\n" +
 	"\x19UserDefinedVariablesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12)\n" +
 	"\x05value\x18\x02 \x01(\v2\x13.query.BindVariableR\x05value:\x028\x01\x1aB\n" +
