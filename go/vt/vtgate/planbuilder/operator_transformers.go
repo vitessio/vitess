@@ -17,6 +17,7 @@ limitations under the License.
 package planbuilder
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -931,11 +932,114 @@ func getAllTableNames(op *operators.Route) ([]string, error) {
 	return tableNames, nil
 }
 
+// errUnresolvedStar stops hasUnresolvedStar's walk as soon as it finds a `*`
+// that the planner could not expand.
+var errUnresolvedStar = errors.New("unresolved star")
+
+// hasUnresolvedStar reports whether any union input still selects with a `*`
+// that the planner could not expand. Without schema tracking there is no
+// authoritative column list to expand it against, so such an arm cannot report
+// the width the trim needs. A merged route keeps one Horizon per SELECT under
+// its Union, so visiting the whole operator tree reaches the `*` in a later
+// SELECT even when the route's first Horizon only exposes the first one's
+// columns.
+func hasUnresolvedStar(sources []operators.Operator) bool {
+	for _, src := range sources {
+		err := operators.Visit(src, func(op operators.Operator) error {
+			switch op := op.(type) {
+			case *operators.Horizon:
+				for _, sel := range sqlparser.GetAllSelects(op.Query) {
+					selectStmt, ok := sel.(*sqlparser.Select)
+					if !ok {
+						continue
+					}
+					for _, se := range selectStmt.SelectExprs.Exprs {
+						if _, ok := se.(*sqlparser.StarExpr); ok {
+							return errUnresolvedStar
+						}
+					}
+				}
+			case *operators.Projection:
+				// Defensive: an unresolved star is normally caught on the
+				// Horizon above the projection, but StarProjections cannot
+				// report a width either.
+				if _, ok := op.Columns.(operators.StarProjections); ok {
+					return errUnresolvedStar
+				}
+			}
+			return nil
+		})
+		if errors.Is(err, errUnresolvedStar) {
+			return true
+		}
+	}
+	return false
+}
+
 func transformUnionPlan(ctx *plancontext.PlanningContext, op *operators.Union) (engine.Primitive, error) {
+	// All inputs of a Concatenate must return the same number of columns. Inputs can
+	// legitimately be wider than the union's own columns: a distinct arm carries the
+	// weight_string columns its dedup needs, and a recursive CTE arm keeps the columns
+	// the recursion joins on. Instead of padding the narrower arms, we trim the wider
+	// ones: any arm that is wider than the trim width is wrapped in a SimpleProjection
+	// that keeps only the first N columns.
+	//
+	// Every column that operators above the union reference is added through
+	// Union.AddColumn or Union.AddWSColumn, which add it to all sources at the same
+	// offset, so those columns always sit below Union.VisibleColumnCount(). The columns
+	// above that count are only used inside their own arm, by its Distinct or
+	// RecurseCTE, and the trim sits above them. This ordering also means we never call
+	// AddColumn on a source here, after offset planning has already happened. That is
+	// important, because AddColumn does not reliably grow GetColumns by one for all arm
+	// shapes once offsets have been planned - a Route over a projection reuses existing
+	// constants, an ApplyJoin only appends to its join columns, and a RecurseCTE panics
+	// if the seed lacks the column - so a loop padding the narrower arms here would
+	// never terminate.
+	//
+	// The trim width is the union's own visible width, not just the narrowest arm:
+	// every arm can be wider than the select list when each carries internal columns
+	// (the distinct arm's weight_string, the ordered/limited arm's sort columns). If we
+	// only trimmed to the narrowest arm, those extra columns would stay addressable.
+	// Union.GetColumns pads the union's own columns with constant columns up to the
+	// widest arm, and a projection above the union can resolve a select expression to
+	// one of those padding columns. With the trim to the visible width, that projection
+	// reads past the end of the trimmed rows; SimpleProjection detects the out-of-range
+	// column and the query fails cleanly with 1222 at execution time instead of
+	// silently returning wrong data or panicking.
+	//
+	// An input that still selects with an unresolved `*` cannot report its own width:
+	// without schema tracking there is no authoritative column list to expand the star
+	// against, and Projection.GetColumns panics for StarProjections. Leave such unions
+	// untrimmed, as they were before the trim existed, and let each route resolve its
+	// own output columns.
+	trimCols := -1
+	if !hasUnresolvedStar(op.Sources) {
+		minCols := -1
+		for _, src := range op.Sources {
+			if cols := len(src.GetColumns(ctx)); minCols == -1 || cols < minCols {
+				minCols = cols
+			}
+		}
+		trimCols = minCols
+		if visible := op.VisibleColumnCount(); visible < trimCols {
+			trimCols = visible
+		}
+	}
+
 	sources, err := slice.MapWithError(op.Sources, func(src operators.Operator) (engine.Primitive, error) {
 		primitive, err := transformToPrimitive(ctx, src)
 		if err != nil {
 			return nil, err
+		}
+		if trimCols >= 0 && len(src.GetColumns(ctx)) > trimCols {
+			// This arm is wider than the union's own output. The extra columns are only
+			// used inside the arm, below the trim, so we can simply drop them here.
+			cols := make([]int, trimCols)
+			colNames := make([]string, trimCols)
+			for i := range cols {
+				cols[i] = i
+			}
+			primitive = newSimpleProjection(cols, colNames, primitive)
 		}
 		return primitive, nil
 	})
