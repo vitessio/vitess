@@ -3050,7 +3050,7 @@
     }
   },
   {
-    "comment": "union of two IN routes on a prefix of a three column multicol vindex whose values match in written order but not in column order is not merged",
+    "comment": "UNION of IN routes on different multi column vindex prefixes is not merged",
     "query": "select cola, colb from sharded_fk_allow.multicol_tbl1 where cola = 252 and colb in (252, 606) union select cola, colb from sharded_fk_allow.multicol_tbl1 where colb = 252 and cola in (252, 606)",
     "plan": {
       "Type": "Complex",
