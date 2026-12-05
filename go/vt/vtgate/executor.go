@@ -240,16 +240,16 @@ func NewExecutor(
 		stats.NewGaugeFunc("QueryPlanCacheCapacity", "Query plan cache estimated byte budget", func() int64 {
 			return int64(e.plans.MaxCapacity())
 		})
-		stats.NewGaugeFunc("QueryPlanCacheMainSize", "Query plan main-cache policy-accounted estimated bytes (may include deleted entries)", func() int64 {
+		stats.NewGaugeFunc("QueryPlanCacheMainSizeBytes", "Query plan main-cache policy-accounted estimated bytes (may include deleted entries)", func() int64 {
 			return int64(e.plans.MainSize())
 		})
-		stats.NewGaugeFunc("QueryPlanCacheMainCapacity", "Query plan main-cache estimated byte budget", func() int64 {
+		stats.NewGaugeFunc("QueryPlanCacheMainCapacityBytes", "Query plan main-cache estimated byte budget", func() int64 {
 			return int64(e.plans.MainCapacity())
 		})
-		stats.NewGaugeFunc("QueryPlanCacheDequeSize", "Query plan deque policy-accounted estimated bytes (may include deleted entries)", func() int64 {
+		stats.NewGaugeFunc("QueryPlanCacheDequeSizeBytes", "Query plan deque policy-accounted estimated bytes (may include deleted entries)", func() int64 {
 			return int64(e.plans.DequeSize())
 		})
-		stats.NewGaugeFunc("QueryPlanCacheDequeCapacity", "Query plan deque estimated byte budget", func() int64 {
+		stats.NewGaugeFunc("QueryPlanCacheDequeCapacityBytes", "Query plan deque estimated byte budget", func() int64 {
 			return int64(e.plans.DequeCapacity())
 		})
 		stats.NewCounterFunc("QueryPlanCacheEvictions", "Query plan cache evictions", func() int64 {

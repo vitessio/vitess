@@ -1228,6 +1228,6 @@ User-visible consequences:
 
 VTGate's `QueryPlanCacheSize` and VTTablet's `QueryEnginePlanCacheSize` used to count only the cache's admission deques, whose combined budget is about 1% of the cache's total budget, so `Size / Capacity` could read near 1% even when the cache was full. They now report the estimated bytes of every plan the cache retains, including plans awaiting admission and plans from an older schema that have not been evicted yet.
 
-New gauges expose the two regions of the cache: `QueryPlanCacheMainSize`, `QueryPlanCacheMainCapacity`, `QueryPlanCacheDequeSize` and `QueryPlanCacheDequeCapacity` in VTGate, and the same four with the `QueryEnginePlanCache` prefix in VTTablet. Region sizes follow the eviction policy's own accounting, which lags deletions and keeps counting plans dropped when VTTablet closes its query engine until they are evicted, so they need not sum to `Size`.
+New gauges expose the two regions of the cache: `QueryPlanCacheMainSizeBytes`, `QueryPlanCacheMainCapacityBytes`, `QueryPlanCacheDequeSizeBytes` and `QueryPlanCacheDequeCapacityBytes` in VTGate, and the same four with the `QueryEnginePlanCache` prefix in VTTablet. Region sizes follow the eviction policy's own accounting, which lags deletions and keeps counting plans dropped when VTTablet closes its query engine until they are evicted, so they need not sum to `Size`.
 
 **Impact**: dashboards and alerts on `Size / Capacity` now measure the whole cache's occupancy, and read much higher than before for the same workload. Cache admission and eviction are unchanged.

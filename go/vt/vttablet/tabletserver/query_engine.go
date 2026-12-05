@@ -319,16 +319,16 @@ func NewQueryEngine(env tabletenv.Env, se *schema.Engine) *QueryEngine {
 		return int64(qe.plans.MaxCapacity())
 	})
 
-	env.Exporter().NewGaugeFunc("QueryEnginePlanCacheMainSize", "Query engine main-cache policy-accounted estimated bytes (may include deleted entries and entries dropped by a query engine close, until evicted)", func() int64 {
+	env.Exporter().NewGaugeFunc("QueryEnginePlanCacheMainSizeBytes", "Query engine main-cache policy-accounted estimated bytes (may include deleted entries and entries dropped by a query engine close, until evicted)", func() int64 {
 		return int64(qe.plans.MainSize())
 	})
-	env.Exporter().NewGaugeFunc("QueryEnginePlanCacheMainCapacity", "Query engine main-cache estimated byte budget", func() int64 {
+	env.Exporter().NewGaugeFunc("QueryEnginePlanCacheMainCapacityBytes", "Query engine main-cache estimated byte budget", func() int64 {
 		return int64(qe.plans.MainCapacity())
 	})
-	env.Exporter().NewGaugeFunc("QueryEnginePlanCacheDequeSize", "Query engine deque policy-accounted estimated bytes (may include deleted entries and entries dropped by a query engine close, until evicted)", func() int64 {
+	env.Exporter().NewGaugeFunc("QueryEnginePlanCacheDequeSizeBytes", "Query engine deque policy-accounted estimated bytes (may include deleted entries and entries dropped by a query engine close, until evicted)", func() int64 {
 		return int64(qe.plans.DequeSize())
 	})
-	env.Exporter().NewGaugeFunc("QueryEnginePlanCacheDequeCapacity", "Query engine deque estimated byte budget", func() int64 {
+	env.Exporter().NewGaugeFunc("QueryEnginePlanCacheDequeCapacityBytes", "Query engine deque estimated byte budget", func() int64 {
 		return int64(qe.plans.DequeCapacity())
 	})
 
