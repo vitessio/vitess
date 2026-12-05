@@ -381,14 +381,20 @@ func checkAndResetShardSession(ctx context.Context, info *shardActionInfo, err e
 	}
 	if retry != none {
 		// The shard session is about to be dropped and the query retried on
-		// another tablet. Release the reserved connection on the old tablet
-		// first, otherwise it lingers there until the transaction killer
-		// reclaims it at the transaction timeout.
-		if relErr := qs.Release(ctx, target, info.transactionID, info.reservedID); relErr != nil {
-			log.Error("failed to release reserved connection for dropped shard session (it will be reclaimed by the transaction killer)",
-				slog.Int64("reservedID", info.reservedID),
-				slog.Any("tablet", info.alias),
-				slog.Any("error", relErr))
+		// another tablet. If the failure was connection-level, the stored
+		// target is still valid, so release the reserved connection on the
+		// old tablet, otherwise it lingers there until the transaction killer
+		// reclaims it at the transaction timeout. If the tablet rejected the
+		// target itself (e.g. because its type changed), it will reject the
+		// release for the same reason, so we skip the release and let the
+		// transaction killer reclaim the connection instead.
+		if wasConnectionClosed(err) {
+			if relErr := qs.Release(ctx, target, info.transactionID, info.reservedID); relErr != nil {
+				log.Error("failed to release reserved connection for dropped shard session (it will be reclaimed by the transaction killer)",
+					slog.Int64("reservedID", info.reservedID),
+					slog.Any("tablet", info.alias),
+					slog.Any("error", relErr))
+			}
 		}
 		_ = session.ResetShard(info.alias)
 	}

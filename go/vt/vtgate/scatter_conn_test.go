@@ -561,6 +561,7 @@ func TestReservedConnFail(t *testing.T) {
 	assert.Len(t, sbc0.Queries, 3, "1 for the successful run, one for the failed attempt, and one for the retry")
 	require.Len(t, session.ShardSessions, 1)
 	assert.NotEqual(t, oldRId, session.Session.ShardSessions[0].ReservedId, "should have recreated a reserved connection since the last connection was lost")
+	assert.EqualValues(t, 1, sbc0.ReleaseCount.Load(), "connection-level failure: the stored target is still valid, so the reserved connection should be released once on the old tablet")
 	oldRId = session.Session.ShardSessions[0].ReservedId
 
 	sbc0.Queries = nil
@@ -602,7 +603,7 @@ func TestReservedConnFail(t *testing.T) {
 	assert.Len(t, sbc0.Queries, 2, "one for the failed attempt, and one for the retry")
 	require.Len(t, session.ShardSessions, 1)
 	assert.NotEqual(t, oldRId, session.Session.ShardSessions[0].ReservedId, "should have recreated a reserved connection since the last connection was lost")
-	assert.EqualValues(t, 1, sbc0.ReleaseCount.Load(), "dropped reserved connection should be released once on the old tablet")
+	assert.EqualValues(t, 0, sbc0.ReleaseCount.Load(), "the tablet rejected the stale target, so it would reject the release for the same reason: no release is sent and the transaction killer reclaims the connection")
 	oldRId = session.Session.ShardSessions[0].ReservedId
 	oldAlias := session.Session.ShardSessions[0].TabletAlias
 
