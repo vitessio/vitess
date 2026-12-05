@@ -163,3 +163,91 @@ func TestParseDestination(t *testing.T) {
 	_, _, _, _, err = ParseDestination("ks@", topodatapb.TabletType_PRIMARY)
 	require.EqualError(t, err, "empty tablet type after @")
 }
+
+func TestParseDestinationTabletTypes(t *testing.T) {
+	replica := topodatapb.TabletType_REPLICA
+	rdonly := topodatapb.TabletType_RDONLY
+
+	testcases := []struct {
+		targetString string
+		keyspace     string
+		dest         key.ShardDestination
+		tabletTypes  []topodatapb.TabletType
+	}{{
+		targetString: "ks@replica",
+		keyspace:     "ks",
+		tabletTypes:  []topodatapb.TabletType{replica},
+	}, {
+		targetString: "ks",
+		keyspace:     "ks",
+		tabletTypes:  []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
+	}, {
+		targetString: "ks@replica,rdonly",
+		keyspace:     "ks",
+		tabletTypes:  []topodatapb.TabletType{replica, rdonly},
+	}, {
+		targetString: "ks@rdonly,replica",
+		keyspace:     "ks",
+		tabletTypes:  []topodatapb.TabletType{rdonly, replica},
+	}, {
+		targetString: "ks:-80@REPLICA,RDONLY",
+		keyspace:     "ks",
+		dest:         key.DestinationShard("-80"),
+		tabletTypes:  []topodatapb.TabletType{replica, rdonly},
+	}, {
+		targetString: "@replica,rdonly",
+		tabletTypes:  []topodatapb.TabletType{replica, rdonly},
+	}}
+
+	for _, tc := range testcases {
+		t.Run(tc.targetString, func(t *testing.T) {
+			keyspace, tabletTypes, dest, tabletAlias, err := ParseDestinationTabletTypes(tc.targetString, topodatapb.TabletType_PRIMARY)
+			require.NoError(t, err)
+			assert.Equal(t, tc.keyspace, keyspace)
+			assert.Equal(t, tc.tabletTypes, tabletTypes)
+			assert.Equal(t, tc.dest, dest)
+			assert.Nil(t, tabletAlias)
+
+			// ParseDestination returns the first tablet type of a pool.
+			_, tabletType, _, _, err := ParseDestination(tc.targetString, topodatapb.TabletType_PRIMARY)
+			require.NoError(t, err)
+			assert.Equal(t, tc.tabletTypes[0], tabletType)
+		})
+	}
+}
+
+func TestParseDestinationTabletTypesErrors(t *testing.T) {
+	testcases := []struct {
+		targetString string
+		err          string
+	}{{
+		targetString: "ks@replica,primary",
+		err:          "unsupported tablet type pool replica,primary: only replica,rdonly is supported",
+	}, {
+		targetString: "ks@primary,rdonly",
+		err:          "unsupported tablet type pool primary,rdonly: only replica,rdonly is supported",
+	}, {
+		targetString: "ks@replica,replica",
+		err:          "unsupported tablet type pool replica,replica: only replica,rdonly is supported",
+	}, {
+		targetString: "ks@replica,rdonly,replica",
+		err:          "unsupported tablet type pool replica,rdonly,replica: only replica,rdonly is supported",
+	}, {
+		targetString: "ks@replica,",
+		err:          "invalid tablet type pool replica,",
+	}, {
+		targetString: "ks@replica,bogus",
+		err:          "invalid tablet type pool replica,bogus",
+	}, {
+		targetString: "ks:-80@replica,rdonly|zone1-0000000100",
+		err:          "a tablet type pool cannot be used with a tablet alias: replica,rdonly|zone1-0000000100",
+	}}
+
+	for _, tc := range testcases {
+		t.Run(tc.targetString, func(t *testing.T) {
+			_, tabletTypes, _, _, err := ParseDestinationTabletTypes(tc.targetString, topodatapb.TabletType_PRIMARY)
+			require.ErrorContains(t, err, tc.err)
+			assert.Equal(t, []topodatapb.TabletType{topodatapb.TabletType_PRIMARY}, tabletTypes)
+		})
+	}
+}

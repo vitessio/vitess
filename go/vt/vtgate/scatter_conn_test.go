@@ -804,3 +804,29 @@ func TestActionInfoWithTabletAlias(t *testing.T) {
 		assert.Nil(t, info.alias)
 	})
 }
+
+func TestLockSessionServesTarget(t *testing.T) {
+	pool := []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY}
+	target := func(shard, cell string, tabletType topodatapb.TabletType, tabletTypes ...topodatapb.TabletType) *querypb.Target {
+		return &querypb.Target{Keyspace: "ks", Shard: shard, Cell: cell, TabletType: tabletType, TabletTypes: tabletTypes}
+	}
+	rdonlyLock := target("-80", "zone1", topodatapb.TabletType_RDONLY)
+	for _, tc := range []struct {
+		name   string
+		lock   *querypb.Target
+		target *querypb.Target
+		serves bool
+	}{
+		{name: "same single type", lock: rdonlyLock, target: target("-80", "zone1", topodatapb.TabletType_RDONLY), serves: true},
+		{name: "other single type in the pool", lock: rdonlyLock, target: target("-80", "zone1", topodatapb.TabletType_REPLICA)},
+		{name: "pool with the lock's type", lock: rdonlyLock, target: target("-80", "zone1", topodatapb.TabletType_REPLICA, pool...), serves: true},
+		{name: "pool without the lock's type", lock: target("-80", "zone1", topodatapb.TabletType_PRIMARY), target: target("-80", "zone1", topodatapb.TabletType_REPLICA, pool...)},
+		{name: "pool on another shard", lock: rdonlyLock, target: target("80-", "zone1", topodatapb.TabletType_REPLICA, pool...)},
+		{name: "pool in another cell", lock: rdonlyLock, target: target("-80", "zone2", topodatapb.TabletType_REPLICA, pool...)},
+		{name: "pool in another keyspace", lock: rdonlyLock, target: &querypb.Target{Keyspace: "other", Shard: "-80", Cell: "zone1", TabletType: topodatapb.TabletType_REPLICA, TabletTypes: pool}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.serves, lockSessionServesTarget(tc.lock, tc.target))
+		})
+	}
+}

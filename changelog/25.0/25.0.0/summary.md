@@ -55,6 +55,7 @@
         - [MySQL-faithful validation and rejection of unsupported `sql_mode` values](#vtgate-sql-mode-rejection)
         - [New `VEXPLAIN MYSQLPLAN` statement](#vtgate-vexplain-mysqlplan)
         - [VStream metrics report live streams and can include the caller](#vtgate-vstream-metrics)
+        - [Targets can name a pool of `replica` and `rdonly` tablets](#vtgate-tablet-type-pool)
     - **[Reparent](#minor-changes-reparent)**
         - [`EmergencyReparentShard` no longer waits on replicas that cannot win the election](#ers-lagging-relay-log-wait)
         - [`EmergencyReparentShard` can explicitly recover from split brain](#ers-allow-split-brain-promotion)
@@ -723,6 +724,20 @@ Like a plain `EXPLAIN`, the per-shard `EXPLAIN FORMAT=JSON` queries `VEXPLAIN MY
 `VStreamsCount` now also drops streams that end without an error, such as a shard stream ended by a resharding journal event. Previously those streams were counted as active forever.
 
 The new `--vstream-metrics-include-caller` flag adds a `CallerID` label to `VStreamsCreated`, `VStreamsCount`, `VStreamsEventsStreamed`, `VStreamsEndedWithErrors`, `VStreamsLag`, and `VStreamsTransactionsChunked`, so each streaming application can be monitored separately. The label is set to the principal of the effective caller ID in the `VStreamRequest`, or to the MySQL user for SQL `VSTREAM`; streams without one get an empty `CallerID`. The `VStreamRequest` principal is set by the client and is not authenticated by VTGate. Each distinct principal adds a series per keyspace, shard, and tablet type, and the counters keep their series until VTGate restarts, so the number of series grows with the distinct principals seen over the process lifetime, not only those of open streams. For example, if each client instance sets its own principal, the number of series grows with every instance that has connected, so consider the cardinality before enabling the flag. The flag is off by default, and the metrics keep their existing labels when it is off.
+
+#### <a id="vtgate-tablet-type-pool"/>Targets can name a pool of `replica` and `rdonly` tablets</a>
+
+A target can now name more than one tablet type, separated by commas: ``USE `ks@replica,rdonly` ``, or a session `TargetString` of `ks@rdonly,replica`. `USE` needs the target in backquotes, because of the comma. VTGate serves each query from the healthy `REPLICA` and `RDONLY` tablets of a shard as one pool, and the configured tablet balancer picks across all of them.
+
+VTGate filters the pool by replication lag as a whole. `--min-number-serving-vttablets` keeps that many of the least lagged tablets in the pool, not that many of each type, so `RDONLY` tablets that lag behind fresh `REPLICA` tablets don't serve the pool, or the other way around.
+
+Read-only transactions and reserved connections stay on the tablet that served their first query, under that tablet's own type. If the tablet changes type, even to the pool's other type, a transaction on it fails and a reserved connection is made again, as for a target that names one tablet type.
+
+The first tablet type in the list is the one VTGate uses for routing rules, mirror rules, and shard partitions. If `REPLICA` and `RDONLY` traffic have been switched separately, for example in the middle of a `MoveTables` or `Reshard`, queries route as if the target named only the first type.
+
+A few things only see the first tablet type: the tablet type in query logs and in VTGate's query metrics, and the tablet type `COM_BINLOG_DUMP_GTID` streams from. SQL `VSTREAM` still needs a `PRIMARY` target, so it fails under a pool, as it does under `@replica`.
+
+Only `replica,rdonly` and `rdonly,replica` are supported. Any other list, or a list combined with a tablet alias, is rejected. Previously VTGate treated a tablet type it could not parse, such as `replica,rdonly`, as `UNKNOWN`, so don't use a pool until every VTGate runs v25.
 
 ### <a id="minor-changes-reparent"/>Reparent</a>
 
