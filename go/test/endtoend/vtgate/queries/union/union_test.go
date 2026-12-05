@@ -198,6 +198,11 @@ func TestUnionArmsOfDifferentWidths(t *testing.T) {
 	mcmp.AssertMatchesNoOrder(`select name, 0 from u1 union select name, 0 from u2 union all (select name, 1 from u1 order by id limit 10)`,
 		`[[VARCHAR("root") INT64(0)] [VARCHAR("alice") INT64(0)] [VARCHAR("bob") INT64(0)] [VARCHAR("carol") INT64(0)] [VARCHAR("dave") INT64(0)] [VARCHAR("root") INT64(1)] [VARCHAR("alice") INT64(1)] [VARCHAR("bob") INT64(1)] [VARCHAR("carol") INT64(1)]]`)
 
+	// An outer LIMIT sits above the union; it must not bypass the trim, which still
+	// narrows each arm below the Limit before concatenation (issue #22059).
+	mcmp.AssertMatchesNoOrder(`select name from u1 union select name from u2 union all select name from u1 limit 100`,
+		`[[VARCHAR("root")] [VARCHAR("alice")] [VARCHAR("bob")] [VARCHAR("carol")] [VARCHAR("dave")] [VARCHAR("root")] [VARCHAR("alice")] [VARCHAR("bob")] [VARCHAR("carol")]]`)
+
 	// A distinct union over a recursive CTE whose seed carries an extra constant
 	// column: the padding slot that Union.GetColumns appends must not become a
 	// DISTINCT comparison, or the checks reference a column the trim removes.

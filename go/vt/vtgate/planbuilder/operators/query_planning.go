@@ -1011,16 +1011,35 @@ func addTruncationOrProjectionToReturnOutput(ctx *plancontext.PlanningContext, s
 		return output
 	}
 
-	if u, isUnion := output.(*Union); isUnion && len(selExprs) == u.OutputColumnCount() {
+	if u := unionBelow(output); u != nil && len(selExprs) == u.OutputColumnCount() {
 		// A union defines its output columns by position: the first SELECT names
 		// them, and each input supplies its own value at the same offset. Resolve
 		// the select expressions to those offsets directly instead of through
 		// FindCol/AddColumn, which can land on one of the constant padding slots
-		// that Union.GetColumns appends up to the widest input.
-		return createSimpleProjectionAtOffsets(selExprs, u)
+		// that Union.GetColumns appends up to the widest input, or resolve two
+		// repeated names to the same offset.
+		return createSimpleProjectionAtOffsets(selExprs, output)
 	}
 
 	return createSimpleProjection(ctx, selExprs, output)
+}
+
+// unionBelow returns the union that op still exposes column for column, when
+// the operators between op and the union only limit rows without changing the
+// column layout. It returns nil when an operator in between changes the
+// columns, so callers can fall back to resolving the select expressions against
+// that operator.
+func unionBelow(op Operator) *Union {
+	for {
+		switch o := op.(type) {
+		case *Union:
+			return o
+		case *Limit:
+			op = o.Source
+		default:
+			return nil
+		}
+	}
 }
 
 func colNamesAlign(expected, actual []sqlparser.SelectExpr) bool {
