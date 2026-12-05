@@ -123,7 +123,7 @@ func (s *Server) List(ctx context.Context, filePathPrefix string) ([]topo.KVInfo
 
 	resp, err := s.cli.Get(ctx, nodePathPrefix, clientv3.WithPrefix())
 	if err != nil {
-		return []topo.KVInfo{}, err
+		return []topo.KVInfo{}, convertError(err, nodePathPrefix)
 	}
 	pairs := resp.Kvs
 	if len(pairs) == 0 {
