@@ -779,6 +779,7 @@ func TestForgetInstanceAndInstanceIsForgotten(t *testing.T) {
 	// Clear the database after the test. The easiest way to do that is to run all the initialization commands again.
 	defer func() {
 		forgetAliases = oldCache
+		currentErrantGTIDCount.ResetAll()
 		db.ClearVTOrcDatabase()
 	}()
 	forgetAliases = cache.New(time.Minute, time.Minute)
@@ -790,6 +791,12 @@ func TestForgetInstanceAndInstanceIsForgotten(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			var alias string
+			if tt.tabletAlias != nil {
+				alias = topoproto.TabletAliasString(tt.tabletAlias)
+				// Seed the gauge so we can tell a delete apart from never having been set.
+				currentErrantGTIDCount.Set(alias, 1)
+			}
 			err := ForgetInstance(tt.tabletAlias)
 			if tt.errExpected != "" {
 				require.EqualError(t, err, tt.errExpected)
@@ -798,6 +805,11 @@ func TestForgetInstanceAndInstanceIsForgotten(t *testing.T) {
 			}
 			isForgotten := InstanceIsForgotten(tt.tabletAlias)
 			require.Equal(t, tt.instanceForgotten, isForgotten)
+
+			if tt.tabletAlias != nil {
+				_, ok := currentErrantGTIDCount.Counts()[alias]
+				require.False(t, ok, "forgetting a tablet should delete its errant GTID series")
+			}
 
 			instances, err := readInstancesByCondition("1=1", nil, "")
 			require.NoError(t, err)
@@ -1208,13 +1220,13 @@ func TestReadTopologyInstanceRecordsObserverTypeFromFullStatus(t *testing.T) {
 	assert.True(t, r.Down, "a fresh REPLICA observer reporting the primary down yields a quorum-down verdict")
 }
 
-// TestErrantGTIDCountGaugeIsResetWhenResolved verifies that the per-tablet
+// TestErrantGTIDCountGaugeIsDeletedWhenResolved verifies that the per-tablet
 // CurrentErrantGTIDCount gauge series is deleted when errant GTIDs are
 // reconciled on a subsequent poll. Previously, the gauge was reset to 0
 // (and only ever written when errant GTIDs were detected before that), so
 // the series stuck around exported at 0 forever
 // (https://github.com/vitessio/vitess/issues/22338).
-func TestErrantGTIDCountGaugeIsResetWhenResolved(t *testing.T) {
+func TestErrantGTIDCountGaugeIsDeletedWhenResolved(t *testing.T) {
 	defer func() {
 		db.ClearVTOrcDatabase()
 		currentErrantGTIDCount.ResetAll()
@@ -1267,6 +1279,20 @@ func TestErrantGTIDCountGaugeIsResetWhenResolved(t *testing.T) {
 		"GtidErrant should be cleared on the no-errant path so callers reusing the Instance don't see stale state")
 	_, ok := currentErrantGTIDCount.Counts()[replicaAlias]
 	require.False(t, ok, "gauge series should be deleted (no longer exported) after errant GTIDs are resolved")
+
+	// Third poll: this tablet is now the shard primary. Any series left over
+	// from before it was promoted must be deleted instead of exported at 0.
+	primaryAlias := topoproto.TabletAliasString(primaryTablet.Alias)
+	currentErrantGTIDCount.Set(primaryAlias, 1)
+	primaryInstance := &Instance{
+		InstanceAlias:   primaryTablet.Alias,
+		ServerUUID:      primaryUUID,
+		ExecutedGtidSet: primaryUUID + ":1-100",
+	}
+	require.NoError(t, detectErrantGTIDs(primaryInstance, primaryTablet))
+	require.Empty(t, primaryInstance.GtidErrant)
+	_, ok = currentErrantGTIDCount.Counts()[primaryAlias]
+	require.False(t, ok, "a promoted primary should not export a stale errant GTID series")
 }
 
 var logTestRuns atomic.Uint32

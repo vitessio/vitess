@@ -341,6 +341,10 @@ func (g *GaugesWithSingleLabel) Set(name string, value int64) {
 
 // Delete removes the gauge series for the given label value entirely, so it
 // is no longer exported, instead of being exported at 0.
+//
+// Pull-based backends (Prometheus, /debug/vars) drop the series. Push-based
+// backends (statsd, opentsdb) only stop sending updates, so a statsd server
+// can keep reporting the gauge's last value.
 func (g *GaugesWithSingleLabel) Delete(name string) {
 	if g.labelCombined {
 		name = StatsAllStr
@@ -420,6 +424,10 @@ func (mg *GaugesWithMultiLabels) ResetKey(key string) {
 // Delete removes the gauge series for the given label values entirely, so it
 // is no longer exported, instead of being exported at 0.
 // len(names) must be equal to len(Labels).
+//
+// Pull-based backends (Prometheus, /debug/vars) drop the series. Push-based
+// backends (statsd, opentsdb) only stop sending updates, so a statsd server
+// can keep reporting the gauge's last value.
 func (mg *GaugesWithMultiLabels) Delete(names []string) {
 	if len(names) != len(mg.labels) {
 		panic("GaugesWithMultiLabels: wrong number of values in Delete")
