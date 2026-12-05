@@ -1778,8 +1778,11 @@ func FnRepeat(yield Query) {
 	}
 }
 
+// largeLengths are lengths and positions above MaxInt64 as unsigned, hex and bit literals.
+var largeLengths = []string{"18446744073709551615", "9223372036854775808", "0xffffffffffffffff", "0b" + strings.Repeat("1", 64)}
+
 func FnLeft(yield Query) {
-	counts := []string{"-1", "1.9", "3", "10", "'1.9'"}
+	counts := append([]string{"-1", "1.9", "3", "10", "'1.9'"}, largeLengths...)
 	for _, str := range inputStrings {
 		for _, cnt := range counts {
 			yield(fmt.Sprintf("LEFT(%s, %s)", str, cnt), nil, false)
@@ -1799,7 +1802,7 @@ func FnLpad(yield Query) {
 }
 
 func FnRight(yield Query) {
-	counts := []string{"-1", "1.9", "3", "10", "'1.9'"}
+	counts := append([]string{"-1", "1.9", "3", "10", "'1.9'"}, largeLengths...)
 	for _, str := range inputStrings {
 		for _, cnt := range counts {
 			yield(fmt.Sprintf("RIGHT(%s, %s)", str, cnt), nil, false)
@@ -1881,6 +1884,10 @@ func FnSubstr(yield Query) {
 			for _, j := range radianInputs {
 				yield(fmt.Sprintf("SUBSTRING(%s, %s, %s)", str, i, j), nil, false)
 			}
+		}
+		for _, n := range largeLengths {
+			yield(fmt.Sprintf("SUBSTRING(%s, %s)", str, n), nil, false)
+			yield(fmt.Sprintf("SUBSTRING(%s, 2, %s)", str, n), nil, false)
 		}
 	}
 }
