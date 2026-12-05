@@ -1465,10 +1465,11 @@ func CheckAndRecover() {
 		}
 	}
 
-	// Reset any non-active problems.
+	// Delete any non-active problems so their series are no longer exported
+	// instead of lingering at 0 forever.
 	for key := range detectedProblems.Counts() {
 		if _, ok := active[key]; !ok {
-			detectedProblems.ResetKey(key)
+			detectedProblems.DeleteKey(key)
 		}
 	}
 
