@@ -3048,5 +3048,63 @@
         "user.multicol_tbl"
       ]
     }
+  },
+  {
+    "comment": "UNION of IN routes on different multi column vindex prefixes is not merged",
+    "query": "select cola, colb from sharded_fk_allow.multicol_tbl1 where cola = 252 and colb in (252, 606) union select cola, colb from sharded_fk_allow.multicol_tbl1 where colb = 252 and cola in (252, 606)",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select cola, colb from sharded_fk_allow.multicol_tbl1 where cola = 252 and colb in (252, 606) union select cola, colb from sharded_fk_allow.multicol_tbl1 where colb = 252 and cola in (252, 606)",
+      "Instructions": {
+        "OperatorType": "Distinct",
+        "Collations": [
+          "(0:2)",
+          "(1:3)"
+        ],
+        "ResultColumns": 2,
+        "Inputs": [
+          {
+            "OperatorType": "Concatenate",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "IN",
+                "Keyspace": {
+                  "Name": "sharded_fk_allow",
+                  "Sharded": true
+                },
+                "FieldQuery": "select dt.c0 as cola, dt.c1 as colb, weight_string(dt.c0), weight_string(dt.c1) from (select cola, colb from multicol_tbl1 where 1 != 1) as dt(c0, c1) where 1 != 1",
+                "Query": "select dt.c0 as cola, dt.c1 as colb, weight_string(dt.c0), weight_string(dt.c1) from (select distinct cola, colb from multicol_tbl1 where cola = 252 and colb in ::__vals1) as dt(c0, c1)",
+                "Values": [
+                  "252",
+                  "(252, 606)"
+                ],
+                "Vindex": "multicolIdx"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "IN",
+                "Keyspace": {
+                  "Name": "sharded_fk_allow",
+                  "Sharded": true
+                },
+                "FieldQuery": "select dt.c0 as cola, dt.c1 as colb, weight_string(dt.c0), weight_string(dt.c1) from (select cola, colb from multicol_tbl1 where 1 != 1) as dt(c0, c1) where 1 != 1",
+                "Query": "select dt.c0 as cola, dt.c1 as colb, weight_string(dt.c0), weight_string(dt.c1) from (select distinct cola, colb from multicol_tbl1 where colb = 252 and cola in ::__vals0) as dt(c0, c1)",
+                "Values": [
+                  "(252, 606)",
+                  "252"
+                ],
+                "Vindex": "multicolIdx"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "sharded_fk_allow.multicol_tbl1"
+      ]
+    },
+    "skip_e2e": true
   }
 ]

@@ -492,7 +492,7 @@ func (tr *ShardedRouting) processMultiColumnVindex(
 			continue
 		}
 		_, isPresent := op.ColsSeen[colLoweredName]
-		if isPresent {
+		if isPresent || !op.canAddColumn(node, routeOpcode) {
 			continue
 		}
 		option := copyOption(op)

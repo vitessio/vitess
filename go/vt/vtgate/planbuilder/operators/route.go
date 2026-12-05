@@ -86,6 +86,9 @@ type (
 		OpCode      engine.Opcode
 		FoundVindex vindexes.Vindex
 		Cost        Cost
+
+		// colOpCodes holds, for multi-column vindexes, the opcode that the predicate on each column asks for
+		colOpCodes []engine.Opcode
 	}
 
 	// Cost is used to make it easy to compare the Cost of two plans with each other
@@ -216,6 +219,7 @@ func createOption(
 		Predicates:  predicates,
 		ColsSeen:    map[string]any{},
 		FoundVindex: vindex,
+		colOpCodes:  make([]engine.Opcode, len(colVindex.Columns)),
 	}
 }
 
@@ -224,10 +228,12 @@ func copyOption(orig *VindexOption) *VindexOption {
 	valueExprs := make([]sqlparser.Expr, len(orig.ValueExprs))
 	values := make([]evalengine.Expr, len(orig.Values))
 	predicates := make([]sqlparser.Expr, len(orig.Predicates))
+	colOpCodes := make([]engine.Opcode, len(orig.colOpCodes))
 
 	copy(values, orig.Values)
 	copy(valueExprs, orig.ValueExprs)
 	copy(predicates, orig.Predicates)
+	copy(colOpCodes, orig.colOpCodes)
 	maps.Copy(colsSeen, orig.ColsSeen)
 	vo := &VindexOption{
 		Values:      values,
@@ -237,8 +243,45 @@ func copyOption(orig *VindexOption) *VindexOption {
 		OpCode:      orig.OpCode,
 		FoundVindex: orig.FoundVindex,
 		Cost:        orig.Cost,
+		colOpCodes:  colOpCodes,
 	}
 	return vo
+}
+
+// canAddColumn reports whether a predicate with the given opcode can be combined with the
+// columns that this multi-column vindex option already has. The engine zips the values of
+// MultiEqual columns position by position, but crosses IN lists and scalars. The columns of a
+// tuple IN can therefore only be combined with each other, and only when they all come from
+// the same tuple IN.
+func (option *VindexOption) canAddColumn(node sqlparser.Expr, routeOpcode engine.Opcode) bool {
+	for idx, pred := range option.Predicates {
+		if pred == nil {
+			continue
+		}
+		isTupleIn := option.colOpCodes[idx] == engine.MultiEqual
+		if isTupleIn != (routeOpcode == engine.MultiEqual) {
+			return false
+		}
+		if isTupleIn && !sqlparser.Equals.Expr(pred, node) {
+			return false
+		}
+	}
+	return true
+}
+
+// multiColumnOpCode returns the opcode that routes the values of this multi-column vindex option.
+// An IN list on any column needs the IN opcode, which crosses the lists with the scalars of the
+// other columns, also for a partial vindex. Otherwise, all columns have the same kind of
+// predicate (see canAddColumn), and the highest opcode wins.
+func (option *VindexOption) multiColumnOpCode() engine.Opcode {
+	var result engine.Opcode
+	for _, opcode := range option.colOpCodes {
+		if opcode == engine.IN {
+			return engine.IN
+		}
+		result = max(result, opcode)
+	}
+	return result
 }
 
 func (option *VindexOption) updateWithNewColumn(
@@ -255,11 +298,9 @@ func (option *VindexOption) updateWithNewColumn(
 	option.Values[indexOfCol] = value
 	option.Predicates[indexOfCol] = node
 	option.Ready = len(option.ColsSeen) == len(colVindex.Columns)
-	routeOpcode := opcode(colVindex)
-	if option.OpCode < routeOpcode {
-		option.OpCode = routeOpcode
-		option.Cost = costFor(colVindex, routeOpcode)
-	}
+	option.colOpCodes[indexOfCol] = opcode(colVindex)
+	option.OpCode = option.multiColumnOpCode()
+	option.Cost = costFor(colVindex, option.OpCode)
 	return option.Ready
 }
 
