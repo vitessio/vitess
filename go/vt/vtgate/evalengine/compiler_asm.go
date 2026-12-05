@@ -4876,6 +4876,54 @@ func (asm *assembler) Fn_DATEADD_s(unit datetime.IntervalType, sub bool, col col
 	}, "FN DATEADD TEMPORAL(SP-2), INTERVAL(SP-1)")
 }
 
+// Fn_REGEXP_NULLCHECK returns NULL when an argument of a regexp function is
+// NULL. MySQL checks the return option (argument ret, or -1), then the match
+// type (argument mt) and then the pattern before it looks at the other
+// arguments, so a bad return option or match type is an error, not NULL, and
+// so is a bad pattern when the pattern was not compiled ahead of time. A NULL
+// match type gives NULL before the pattern is checked.
+func (asm *assembler) Fn_REGEXP_NULLCHECK(j *jump, compile bool, col collations.ID, flags icuregex.RegexpFlag, mt, ret int, offset int, f string) {
+	asm.emit(func(env *ExpressionEnv) int {
+		args := env.vm.stack[env.vm.sp-offset-1 : env.vm.sp]
+		hasNull := false
+		for _, arg := range args {
+			if arg == nil {
+				hasNull = true
+				break
+			}
+		}
+		if !hasNull {
+			return 1
+		}
+		if ret >= 0 && ret < len(args) && args[ret] != nil {
+			if _, env.vm.err = returnOption(args[ret].(*evalInt64), f); env.vm.err != nil {
+				env.vm.sp -= offset
+				return 1
+			}
+		}
+		if compile && (mt >= len(args) || args[mt] != nil) {
+			flags := flags
+			if mt < len(args) {
+				flags, env.vm.err = regexpFlags(args[mt], flags, f)
+			}
+			if env.vm.err == nil && args[1] != nil {
+				var pat *evalBytes
+				pat, env.vm.err = evalToVarchar(args[1], col, true)
+				if env.vm.err == nil {
+					_, env.vm.err = compileRegex(pat, colldata.Lookup(col).Charset(), flags)
+				}
+			}
+			if env.vm.err != nil {
+				env.vm.sp -= offset
+				return 1
+			}
+		}
+		args[0] = nil
+		env.vm.sp -= offset
+		return j.offset()
+	}, "FN REGEXP_NULLCHECK (SP-%d)...(SP-1)", offset+1)
+}
+
 func (asm *assembler) Fn_REGEXP_LIKE(m *icuregex.Matcher, negate bool, c charset.Charset, offset int) {
 	asm.adjustStack(-offset)
 	asm.emit(func(env *ExpressionEnv) int {
@@ -4943,6 +4991,16 @@ func (asm *assembler) Fn_REGEXP_INSTR(m *icuregex.Matcher, c charset.Charset, of
 	asm.adjustStack(-offset)
 	asm.emit(func(env *ExpressionEnv) int {
 		input := env.vm.stack[env.vm.sp-offset-1].(*evalBytes)
+		// MySQL checks the return option before anything else.
+		returnOpt := int64(0)
+		if offset > 3 {
+			returnOpt, env.vm.err = returnOption(env.vm.stack[env.vm.sp-offset+3].(*evalInt64), "regexp_instr")
+			if env.vm.err != nil {
+				env.vm.sp -= offset
+				return 1
+			}
+		}
+
 		runes := charset.Expand(nil, input.bytes, c)
 
 		if len(runes) == 0 {
@@ -4963,15 +5021,6 @@ func (asm *assembler) Fn_REGEXP_INSTR(m *icuregex.Matcher, c charset.Charset, of
 		occ := int64(1)
 		if offset > 2 {
 			occ = occurrence(env.vm.stack[env.vm.sp-offset+2].(*evalInt64), occ)
-		}
-
-		returnOpt := int64(0)
-		if offset > 3 {
-			returnOpt, env.vm.err = returnOption(env.vm.stack[env.vm.sp-offset+3].(*evalInt64), "regexp_instr")
-			if env.vm.err != nil {
-				env.vm.sp -= offset
-				return 1
-			}
 		}
 
 		m.Reset(runes[pos-1:])
@@ -5004,6 +5053,16 @@ func (asm *assembler) Fn_REGEXP_INSTR_slow(c colldata.Charset, flags icuregex.Re
 	asm.emit(func(env *ExpressionEnv) int {
 		input := env.vm.stack[env.vm.sp-offset-1].(*evalBytes)
 		pattern := env.vm.stack[env.vm.sp-offset].(*evalBytes)
+
+		// MySQL checks the return option before anything else.
+		returnOpt := int64(0)
+		if offset > 3 {
+			returnOpt, env.vm.err = returnOption(env.vm.stack[env.vm.sp-offset+3].(*evalInt64), "regexp_instr")
+			if env.vm.err != nil {
+				env.vm.sp -= offset
+				return 1
+			}
+		}
 
 		if offset > 4 {
 			fe := env.vm.stack[env.vm.sp-offset+4]
@@ -5040,15 +5099,6 @@ func (asm *assembler) Fn_REGEXP_INSTR_slow(c colldata.Charset, flags icuregex.Re
 		occ := int64(1)
 		if offset > 2 {
 			occ = occurrence(env.vm.stack[env.vm.sp-offset+2].(*evalInt64), occ)
-		}
-
-		returnOpt := int64(0)
-		if offset > 3 {
-			returnOpt, env.vm.err = returnOption(env.vm.stack[env.vm.sp-offset+3].(*evalInt64), "regexp_instr")
-			if env.vm.err != nil {
-				env.vm.sp -= offset
-				return 1
-			}
 		}
 
 		m := icuregex.NewMatcher(p)
