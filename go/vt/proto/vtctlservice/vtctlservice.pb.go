@@ -45,7 +45,7 @@ const file_vtctlservice_proto_rawDesc = "" +
 	"\n" +
 	"\x12vtctlservice.proto\x12\fvtctlservice\x1a\x0fvtctldata.proto2q\n" +
 	"\x05Vtctl\x12h\n" +
-	"\x13ExecuteVtctlCommand\x12%.vtctldata.ExecuteVtctlCommandRequest\x1a&.vtctldata.ExecuteVtctlCommandResponse\"\x000\x012\xe9a\n" +
+	"\x13ExecuteVtctlCommand\x12%.vtctldata.ExecuteVtctlCommandRequest\x1a&.vtctldata.ExecuteVtctlCommandResponse\"\x000\x012\xf7d\n" +
 	"\x06Vtctld\x12N\n" +
 	"\vAddCellInfo\x12\x1d.vtctldata.AddCellInfoRequest\x1a\x1e.vtctldata.AddCellInfoResponse\"\x00\x12T\n" +
 	"\rAddCellsAlias\x12\x1f.vtctldata.AddCellsAliasRequest\x1a .vtctldata.AddCellsAliasResponse\"\x00\x12`\n" +
@@ -83,7 +83,8 @@ const file_vtctlservice_proto_rawDesc = "" +
 	"GetBackups\x12\x1c.vtctldata.GetBackupsRequest\x1a\x1d.vtctldata.GetBackupsResponse\"\x00\x12N\n" +
 	"\vGetCellInfo\x12\x1d.vtctldata.GetCellInfoRequest\x1a\x1e.vtctldata.GetCellInfoResponse\"\x00\x12]\n" +
 	"\x10GetCellInfoNames\x12\".vtctldata.GetCellInfoNamesRequest\x1a#.vtctldata.GetCellInfoNamesResponse\"\x00\x12Z\n" +
-	"\x0fGetCellsAliases\x12!.vtctldata.GetCellsAliasesRequest\x1a\".vtctldata.GetCellsAliasesResponse\"\x00\x12T\n" +
+	"\x0fGetCellsAliases\x12!.vtctldata.GetCellsAliasesRequest\x1a\".vtctldata.GetCellsAliasesResponse\"\x00\x12~\n" +
+	"\x1bGetBufferPoolPageLoadStatus\x12-.vtctldata.GetBufferPoolPageLoadStatusRequest\x1a..vtctldata.GetBufferPoolPageLoadStatusResponse\"\x00\x12T\n" +
 	"\rGetFullStatus\x12\x1f.vtctldata.GetFullStatusRequest\x1a .vtctldata.GetFullStatusResponse\"\x00\x12N\n" +
 	"\vGetKeyspace\x12\x1d.vtctldata.GetKeyspaceRequest\x1a\x1e.vtctldata.GetKeyspaceResponse\"\x00\x12Q\n" +
 	"\fGetKeyspaces\x12\x1e.vtctldata.GetKeyspacesRequest\x1a\x1f.vtctldata.GetKeyspacesResponse\"\x00\x12r\n" +
@@ -113,7 +114,9 @@ const file_vtctlservice_proto_rawDesc = "" +
 	"GetVSchema\x12\x1c.vtctldata.GetVSchemaRequest\x1a\x1d.vtctldata.GetVSchemaResponse\"\x00\x12Q\n" +
 	"\fGetWorkflows\x12\x1e.vtctldata.GetWorkflowsRequest\x1a\x1f.vtctldata.GetWorkflowsResponse\"\x00\x12]\n" +
 	"\x10InitShardPrimary\x12\".vtctldata.InitShardPrimaryRequest\x1a#.vtctldata.InitShardPrimaryResponse\"\x00\x12l\n" +
-	"\x15LaunchSchemaMigration\x12'.vtctldata.LaunchSchemaMigrationRequest\x1a(.vtctldata.LaunchSchemaMigrationResponse\"\x00\x12i\n" +
+	"\x15LaunchSchemaMigration\x12'.vtctldata.LaunchSchemaMigrationRequest\x1a(.vtctldata.LaunchSchemaMigrationResponse\"\x00\x12\x87\x01\n" +
+	"\x1eLoadBufferPoolPagesFromPrimary\x120.vtctldata.LoadBufferPoolPagesFromPrimaryRequest\x1a1.vtctldata.LoadBufferPoolPagesFromPrimaryResponse\"\x00\x12\x81\x01\n" +
+	"\x1cRestartWithBufferPoolPrewarm\x12..vtctldata.RestartWithBufferPoolPrewarmRequest\x1a/.vtctldata.RestartWithBufferPoolPrewarmResponse\"\x00\x12i\n" +
 	"\x14LookupVindexComplete\x12&.vtctldata.LookupVindexCompleteRequest\x1a'.vtctldata.LookupVindexCompleteResponse\"\x00\x12c\n" +
 	"\x12LookupVindexCreate\x12$.vtctldata.LookupVindexCreateRequest\x1a%.vtctldata.LookupVindexCreateResponse\"\x00\x12r\n" +
 	"\x17LookupVindexExternalize\x12).vtctldata.LookupVindexExternalizeRequest\x1a*.vtctldata.LookupVindexExternalizeResponse\"\x00\x12r\n" +
@@ -185,266 +188,272 @@ const file_vtctlservice_proto_rawDesc = "" +
 	"\x1aUpdateQueryThrottlerConfig\x12,.vtctldata.UpdateQueryThrottlerConfigRequest\x1a-.vtctldata.UpdateQueryThrottlerConfigResponse\"\x00B+Z)vitess.io/vitess/go/vt/proto/vtctlserviceb\x06proto3"
 
 var file_vtctlservice_proto_goTypes = []any{
-	(*vtctldata.ExecuteVtctlCommandRequest)(nil),          // 0: vtctldata.ExecuteVtctlCommandRequest
-	(*vtctldata.AddCellInfoRequest)(nil),                  // 1: vtctldata.AddCellInfoRequest
-	(*vtctldata.AddCellsAliasRequest)(nil),                // 2: vtctldata.AddCellsAliasRequest
-	(*vtctldata.ApplyRoutingRulesRequest)(nil),            // 3: vtctldata.ApplyRoutingRulesRequest
-	(*vtctldata.ApplySchemaRequest)(nil),                  // 4: vtctldata.ApplySchemaRequest
-	(*vtctldata.ApplyKeyspaceRoutingRulesRequest)(nil),    // 5: vtctldata.ApplyKeyspaceRoutingRulesRequest
-	(*vtctldata.ApplyShardRoutingRulesRequest)(nil),       // 6: vtctldata.ApplyShardRoutingRulesRequest
-	(*vtctldata.ApplyVSchemaRequest)(nil),                 // 7: vtctldata.ApplyVSchemaRequest
-	(*vtctldata.BackupRequest)(nil),                       // 8: vtctldata.BackupRequest
-	(*vtctldata.BackupShardRequest)(nil),                  // 9: vtctldata.BackupShardRequest
-	(*vtctldata.CancelSchemaMigrationRequest)(nil),        // 10: vtctldata.CancelSchemaMigrationRequest
-	(*vtctldata.ChangeTabletTagsRequest)(nil),             // 11: vtctldata.ChangeTabletTagsRequest
-	(*vtctldata.ChangeTabletTypeRequest)(nil),             // 12: vtctldata.ChangeTabletTypeRequest
-	(*vtctldata.CheckThrottlerRequest)(nil),               // 13: vtctldata.CheckThrottlerRequest
-	(*vtctldata.CleanupSchemaMigrationRequest)(nil),       // 14: vtctldata.CleanupSchemaMigrationRequest
-	(*vtctldata.CompleteSchemaMigrationRequest)(nil),      // 15: vtctldata.CompleteSchemaMigrationRequest
-	(*vtctldata.ConcludeTransactionRequest)(nil),          // 16: vtctldata.ConcludeTransactionRequest
-	(*vtctldata.CopySchemaShardRequest)(nil),              // 17: vtctldata.CopySchemaShardRequest
-	(*vtctldata.CreateKeyspaceRequest)(nil),               // 18: vtctldata.CreateKeyspaceRequest
-	(*vtctldata.CreateShardRequest)(nil),                  // 19: vtctldata.CreateShardRequest
-	(*vtctldata.DeleteCellInfoRequest)(nil),               // 20: vtctldata.DeleteCellInfoRequest
-	(*vtctldata.DeleteCellsAliasRequest)(nil),             // 21: vtctldata.DeleteCellsAliasRequest
-	(*vtctldata.DeleteKeyspaceRequest)(nil),               // 22: vtctldata.DeleteKeyspaceRequest
-	(*vtctldata.DeleteShardsRequest)(nil),                 // 23: vtctldata.DeleteShardsRequest
-	(*vtctldata.DeleteSrvVSchemaRequest)(nil),             // 24: vtctldata.DeleteSrvVSchemaRequest
-	(*vtctldata.DeleteTabletsRequest)(nil),                // 25: vtctldata.DeleteTabletsRequest
-	(*vtctldata.EmergencyReparentShardRequest)(nil),       // 26: vtctldata.EmergencyReparentShardRequest
-	(*vtctldata.ExecuteFetchAsAppRequest)(nil),            // 27: vtctldata.ExecuteFetchAsAppRequest
-	(*vtctldata.ExecuteFetchAsDBARequest)(nil),            // 28: vtctldata.ExecuteFetchAsDBARequest
-	(*vtctldata.ExecuteHookRequest)(nil),                  // 29: vtctldata.ExecuteHookRequest
-	(*vtctldata.ExecuteMultiFetchAsDBARequest)(nil),       // 30: vtctldata.ExecuteMultiFetchAsDBARequest
-	(*vtctldata.FindAllShardsInKeyspaceRequest)(nil),      // 31: vtctldata.FindAllShardsInKeyspaceRequest
-	(*vtctldata.ForceCutOverSchemaMigrationRequest)(nil),  // 32: vtctldata.ForceCutOverSchemaMigrationRequest
-	(*vtctldata.GetBackupsRequest)(nil),                   // 33: vtctldata.GetBackupsRequest
-	(*vtctldata.GetCellInfoRequest)(nil),                  // 34: vtctldata.GetCellInfoRequest
-	(*vtctldata.GetCellInfoNamesRequest)(nil),             // 35: vtctldata.GetCellInfoNamesRequest
-	(*vtctldata.GetCellsAliasesRequest)(nil),              // 36: vtctldata.GetCellsAliasesRequest
-	(*vtctldata.GetFullStatusRequest)(nil),                // 37: vtctldata.GetFullStatusRequest
-	(*vtctldata.GetKeyspaceRequest)(nil),                  // 38: vtctldata.GetKeyspaceRequest
-	(*vtctldata.GetKeyspacesRequest)(nil),                 // 39: vtctldata.GetKeyspacesRequest
-	(*vtctldata.GetKeyspaceRoutingRulesRequest)(nil),      // 40: vtctldata.GetKeyspaceRoutingRulesRequest
-	(*vtctldata.GetPermissionsRequest)(nil),               // 41: vtctldata.GetPermissionsRequest
-	(*vtctldata.GetRoutingRulesRequest)(nil),              // 42: vtctldata.GetRoutingRulesRequest
-	(*vtctldata.GetSchemaRequest)(nil),                    // 43: vtctldata.GetSchemaRequest
-	(*vtctldata.GetSchemaMigrationsRequest)(nil),          // 44: vtctldata.GetSchemaMigrationsRequest
-	(*vtctldata.GetShardReplicationRequest)(nil),          // 45: vtctldata.GetShardReplicationRequest
-	(*vtctldata.GetShardRequest)(nil),                     // 46: vtctldata.GetShardRequest
-	(*vtctldata.GetShardRoutingRulesRequest)(nil),         // 47: vtctldata.GetShardRoutingRulesRequest
-	(*vtctldata.GetSrvKeyspaceNamesRequest)(nil),          // 48: vtctldata.GetSrvKeyspaceNamesRequest
-	(*vtctldata.GetSrvKeyspacesRequest)(nil),              // 49: vtctldata.GetSrvKeyspacesRequest
-	(*vtctldata.UpdateThrottlerConfigRequest)(nil),        // 50: vtctldata.UpdateThrottlerConfigRequest
-	(*vtctldata.GetSrvVSchemaRequest)(nil),                // 51: vtctldata.GetSrvVSchemaRequest
-	(*vtctldata.GetSrvVSchemasRequest)(nil),               // 52: vtctldata.GetSrvVSchemasRequest
-	(*vtctldata.GetTabletRequest)(nil),                    // 53: vtctldata.GetTabletRequest
-	(*vtctldata.GetTabletsRequest)(nil),                   // 54: vtctldata.GetTabletsRequest
-	(*vtctldata.GetThrottlerStatusRequest)(nil),           // 55: vtctldata.GetThrottlerStatusRequest
-	(*vtctldata.GetTopologyPathRequest)(nil),              // 56: vtctldata.GetTopologyPathRequest
-	(*vtctldata.GetTransactionInfoRequest)(nil),           // 57: vtctldata.GetTransactionInfoRequest
-	(*vtctldata.GetUnresolvedTransactionsRequest)(nil),    // 58: vtctldata.GetUnresolvedTransactionsRequest
-	(*vtctldata.GetVersionRequest)(nil),                   // 59: vtctldata.GetVersionRequest
-	(*vtctldata.GetVSchemaRequest)(nil),                   // 60: vtctldata.GetVSchemaRequest
-	(*vtctldata.GetWorkflowsRequest)(nil),                 // 61: vtctldata.GetWorkflowsRequest
-	(*vtctldata.InitShardPrimaryRequest)(nil),             // 62: vtctldata.InitShardPrimaryRequest
-	(*vtctldata.LaunchSchemaMigrationRequest)(nil),        // 63: vtctldata.LaunchSchemaMigrationRequest
-	(*vtctldata.LookupVindexCompleteRequest)(nil),         // 64: vtctldata.LookupVindexCompleteRequest
-	(*vtctldata.LookupVindexCreateRequest)(nil),           // 65: vtctldata.LookupVindexCreateRequest
-	(*vtctldata.LookupVindexExternalizeRequest)(nil),      // 66: vtctldata.LookupVindexExternalizeRequest
-	(*vtctldata.LookupVindexInternalizeRequest)(nil),      // 67: vtctldata.LookupVindexInternalizeRequest
-	(*vtctldata.MaterializeCreateRequest)(nil),            // 68: vtctldata.MaterializeCreateRequest
-	(*vtctldata.WorkflowAddTablesRequest)(nil),            // 69: vtctldata.WorkflowAddTablesRequest
-	(*vtctldata.MigrateCreateRequest)(nil),                // 70: vtctldata.MigrateCreateRequest
-	(*vtctldata.MountRegisterRequest)(nil),                // 71: vtctldata.MountRegisterRequest
-	(*vtctldata.MountUnregisterRequest)(nil),              // 72: vtctldata.MountUnregisterRequest
-	(*vtctldata.MountShowRequest)(nil),                    // 73: vtctldata.MountShowRequest
-	(*vtctldata.MountListRequest)(nil),                    // 74: vtctldata.MountListRequest
-	(*vtctldata.MoveTablesCreateRequest)(nil),             // 75: vtctldata.MoveTablesCreateRequest
-	(*vtctldata.MoveTablesCompleteRequest)(nil),           // 76: vtctldata.MoveTablesCompleteRequest
-	(*vtctldata.PingTabletRequest)(nil),                   // 77: vtctldata.PingTabletRequest
-	(*vtctldata.PlannedReparentShardRequest)(nil),         // 78: vtctldata.PlannedReparentShardRequest
-	(*vtctldata.RebuildKeyspaceGraphRequest)(nil),         // 79: vtctldata.RebuildKeyspaceGraphRequest
-	(*vtctldata.RebuildVSchemaGraphRequest)(nil),          // 80: vtctldata.RebuildVSchemaGraphRequest
-	(*vtctldata.RefreshStateRequest)(nil),                 // 81: vtctldata.RefreshStateRequest
-	(*vtctldata.RefreshStateByShardRequest)(nil),          // 82: vtctldata.RefreshStateByShardRequest
-	(*vtctldata.ReloadSchemaRequest)(nil),                 // 83: vtctldata.ReloadSchemaRequest
-	(*vtctldata.ReloadSchemaKeyspaceRequest)(nil),         // 84: vtctldata.ReloadSchemaKeyspaceRequest
-	(*vtctldata.ReloadSchemaShardRequest)(nil),            // 85: vtctldata.ReloadSchemaShardRequest
-	(*vtctldata.RemoveBackupRequest)(nil),                 // 86: vtctldata.RemoveBackupRequest
-	(*vtctldata.RemoveKeyspaceCellRequest)(nil),           // 87: vtctldata.RemoveKeyspaceCellRequest
-	(*vtctldata.RemoveShardCellRequest)(nil),              // 88: vtctldata.RemoveShardCellRequest
-	(*vtctldata.ReparentTabletRequest)(nil),               // 89: vtctldata.ReparentTabletRequest
-	(*vtctldata.ReshardCreateRequest)(nil),                // 90: vtctldata.ReshardCreateRequest
-	(*vtctldata.RestoreFromBackupRequest)(nil),            // 91: vtctldata.RestoreFromBackupRequest
-	(*vtctldata.RetrySchemaMigrationRequest)(nil),         // 92: vtctldata.RetrySchemaMigrationRequest
-	(*vtctldata.RunHealthCheckRequest)(nil),               // 93: vtctldata.RunHealthCheckRequest
-	(*vtctldata.SetKeyspaceDurabilityPolicyRequest)(nil),  // 94: vtctldata.SetKeyspaceDurabilityPolicyRequest
-	(*vtctldata.SetShardIsPrimaryServingRequest)(nil),     // 95: vtctldata.SetShardIsPrimaryServingRequest
-	(*vtctldata.SetShardTabletControlRequest)(nil),        // 96: vtctldata.SetShardTabletControlRequest
-	(*vtctldata.SetVtorcEmergencyReparentRequest)(nil),    // 97: vtctldata.SetVtorcEmergencyReparentRequest
-	(*vtctldata.SetWritableRequest)(nil),                  // 98: vtctldata.SetWritableRequest
-	(*vtctldata.ShardReplicationAddRequest)(nil),          // 99: vtctldata.ShardReplicationAddRequest
-	(*vtctldata.ShardReplicationFixRequest)(nil),          // 100: vtctldata.ShardReplicationFixRequest
-	(*vtctldata.ShardReplicationPositionsRequest)(nil),    // 101: vtctldata.ShardReplicationPositionsRequest
-	(*vtctldata.ShardReplicationRemoveRequest)(nil),       // 102: vtctldata.ShardReplicationRemoveRequest
-	(*vtctldata.SleepTabletRequest)(nil),                  // 103: vtctldata.SleepTabletRequest
-	(*vtctldata.SourceShardAddRequest)(nil),               // 104: vtctldata.SourceShardAddRequest
-	(*vtctldata.SourceShardDeleteRequest)(nil),            // 105: vtctldata.SourceShardDeleteRequest
-	(*vtctldata.StartReplicationRequest)(nil),             // 106: vtctldata.StartReplicationRequest
-	(*vtctldata.StopReplicationRequest)(nil),              // 107: vtctldata.StopReplicationRequest
-	(*vtctldata.TabletExternallyReparentedRequest)(nil),   // 108: vtctldata.TabletExternallyReparentedRequest
-	(*vtctldata.UpdateCellInfoRequest)(nil),               // 109: vtctldata.UpdateCellInfoRequest
-	(*vtctldata.UpdateCellsAliasRequest)(nil),             // 110: vtctldata.UpdateCellsAliasRequest
-	(*vtctldata.ValidateRequest)(nil),                     // 111: vtctldata.ValidateRequest
-	(*vtctldata.ValidateKeyspaceRequest)(nil),             // 112: vtctldata.ValidateKeyspaceRequest
-	(*vtctldata.ValidatePermissionsKeyspaceRequest)(nil),  // 113: vtctldata.ValidatePermissionsKeyspaceRequest
-	(*vtctldata.ValidateSchemaKeyspaceRequest)(nil),       // 114: vtctldata.ValidateSchemaKeyspaceRequest
-	(*vtctldata.ValidateShardRequest)(nil),                // 115: vtctldata.ValidateShardRequest
-	(*vtctldata.ValidateVersionKeyspaceRequest)(nil),      // 116: vtctldata.ValidateVersionKeyspaceRequest
-	(*vtctldata.ValidateVersionShardRequest)(nil),         // 117: vtctldata.ValidateVersionShardRequest
-	(*vtctldata.ValidateVSchemaRequest)(nil),              // 118: vtctldata.ValidateVSchemaRequest
-	(*vtctldata.VDiffCreateRequest)(nil),                  // 119: vtctldata.VDiffCreateRequest
-	(*vtctldata.VDiffDeleteRequest)(nil),                  // 120: vtctldata.VDiffDeleteRequest
-	(*vtctldata.VDiffResumeRequest)(nil),                  // 121: vtctldata.VDiffResumeRequest
-	(*vtctldata.VDiffShowRequest)(nil),                    // 122: vtctldata.VDiffShowRequest
-	(*vtctldata.VDiffStopRequest)(nil),                    // 123: vtctldata.VDiffStopRequest
-	(*vtctldata.VDiffUpdateRequest)(nil),                  // 124: vtctldata.VDiffUpdateRequest
-	(*vtctldata.WorkflowDeleteRequest)(nil),               // 125: vtctldata.WorkflowDeleteRequest
-	(*vtctldata.WorkflowStatusRequest)(nil),               // 126: vtctldata.WorkflowStatusRequest
-	(*vtctldata.WorkflowSwitchTrafficRequest)(nil),        // 127: vtctldata.WorkflowSwitchTrafficRequest
-	(*vtctldata.WorkflowUpdateRequest)(nil),               // 128: vtctldata.WorkflowUpdateRequest
-	(*vtctldata.GetMirrorRulesRequest)(nil),               // 129: vtctldata.GetMirrorRulesRequest
-	(*vtctldata.WorkflowMirrorTrafficRequest)(nil),        // 130: vtctldata.WorkflowMirrorTrafficRequest
-	(*vtctldata.UpdateQueryThrottlerConfigRequest)(nil),   // 131: vtctldata.UpdateQueryThrottlerConfigRequest
-	(*vtctldata.ExecuteVtctlCommandResponse)(nil),         // 132: vtctldata.ExecuteVtctlCommandResponse
-	(*vtctldata.AddCellInfoResponse)(nil),                 // 133: vtctldata.AddCellInfoResponse
-	(*vtctldata.AddCellsAliasResponse)(nil),               // 134: vtctldata.AddCellsAliasResponse
-	(*vtctldata.ApplyRoutingRulesResponse)(nil),           // 135: vtctldata.ApplyRoutingRulesResponse
-	(*vtctldata.ApplySchemaResponse)(nil),                 // 136: vtctldata.ApplySchemaResponse
-	(*vtctldata.ApplyKeyspaceRoutingRulesResponse)(nil),   // 137: vtctldata.ApplyKeyspaceRoutingRulesResponse
-	(*vtctldata.ApplyShardRoutingRulesResponse)(nil),      // 138: vtctldata.ApplyShardRoutingRulesResponse
-	(*vtctldata.ApplyVSchemaResponse)(nil),                // 139: vtctldata.ApplyVSchemaResponse
-	(*vtctldata.BackupResponse)(nil),                      // 140: vtctldata.BackupResponse
-	(*vtctldata.CancelSchemaMigrationResponse)(nil),       // 141: vtctldata.CancelSchemaMigrationResponse
-	(*vtctldata.ChangeTabletTagsResponse)(nil),            // 142: vtctldata.ChangeTabletTagsResponse
-	(*vtctldata.ChangeTabletTypeResponse)(nil),            // 143: vtctldata.ChangeTabletTypeResponse
-	(*vtctldata.CheckThrottlerResponse)(nil),              // 144: vtctldata.CheckThrottlerResponse
-	(*vtctldata.CleanupSchemaMigrationResponse)(nil),      // 145: vtctldata.CleanupSchemaMigrationResponse
-	(*vtctldata.CompleteSchemaMigrationResponse)(nil),     // 146: vtctldata.CompleteSchemaMigrationResponse
-	(*vtctldata.ConcludeTransactionResponse)(nil),         // 147: vtctldata.ConcludeTransactionResponse
-	(*vtctldata.CopySchemaShardResponse)(nil),             // 148: vtctldata.CopySchemaShardResponse
-	(*vtctldata.CreateKeyspaceResponse)(nil),              // 149: vtctldata.CreateKeyspaceResponse
-	(*vtctldata.CreateShardResponse)(nil),                 // 150: vtctldata.CreateShardResponse
-	(*vtctldata.DeleteCellInfoResponse)(nil),              // 151: vtctldata.DeleteCellInfoResponse
-	(*vtctldata.DeleteCellsAliasResponse)(nil),            // 152: vtctldata.DeleteCellsAliasResponse
-	(*vtctldata.DeleteKeyspaceResponse)(nil),              // 153: vtctldata.DeleteKeyspaceResponse
-	(*vtctldata.DeleteShardsResponse)(nil),                // 154: vtctldata.DeleteShardsResponse
-	(*vtctldata.DeleteSrvVSchemaResponse)(nil),            // 155: vtctldata.DeleteSrvVSchemaResponse
-	(*vtctldata.DeleteTabletsResponse)(nil),               // 156: vtctldata.DeleteTabletsResponse
-	(*vtctldata.EmergencyReparentShardResponse)(nil),      // 157: vtctldata.EmergencyReparentShardResponse
-	(*vtctldata.ExecuteFetchAsAppResponse)(nil),           // 158: vtctldata.ExecuteFetchAsAppResponse
-	(*vtctldata.ExecuteFetchAsDBAResponse)(nil),           // 159: vtctldata.ExecuteFetchAsDBAResponse
-	(*vtctldata.ExecuteHookResponse)(nil),                 // 160: vtctldata.ExecuteHookResponse
-	(*vtctldata.ExecuteMultiFetchAsDBAResponse)(nil),      // 161: vtctldata.ExecuteMultiFetchAsDBAResponse
-	(*vtctldata.FindAllShardsInKeyspaceResponse)(nil),     // 162: vtctldata.FindAllShardsInKeyspaceResponse
-	(*vtctldata.ForceCutOverSchemaMigrationResponse)(nil), // 163: vtctldata.ForceCutOverSchemaMigrationResponse
-	(*vtctldata.GetBackupsResponse)(nil),                  // 164: vtctldata.GetBackupsResponse
-	(*vtctldata.GetCellInfoResponse)(nil),                 // 165: vtctldata.GetCellInfoResponse
-	(*vtctldata.GetCellInfoNamesResponse)(nil),            // 166: vtctldata.GetCellInfoNamesResponse
-	(*vtctldata.GetCellsAliasesResponse)(nil),             // 167: vtctldata.GetCellsAliasesResponse
-	(*vtctldata.GetFullStatusResponse)(nil),               // 168: vtctldata.GetFullStatusResponse
-	(*vtctldata.GetKeyspaceResponse)(nil),                 // 169: vtctldata.GetKeyspaceResponse
-	(*vtctldata.GetKeyspacesResponse)(nil),                // 170: vtctldata.GetKeyspacesResponse
-	(*vtctldata.GetKeyspaceRoutingRulesResponse)(nil),     // 171: vtctldata.GetKeyspaceRoutingRulesResponse
-	(*vtctldata.GetPermissionsResponse)(nil),              // 172: vtctldata.GetPermissionsResponse
-	(*vtctldata.GetRoutingRulesResponse)(nil),             // 173: vtctldata.GetRoutingRulesResponse
-	(*vtctldata.GetSchemaResponse)(nil),                   // 174: vtctldata.GetSchemaResponse
-	(*vtctldata.GetSchemaMigrationsResponse)(nil),         // 175: vtctldata.GetSchemaMigrationsResponse
-	(*vtctldata.GetShardReplicationResponse)(nil),         // 176: vtctldata.GetShardReplicationResponse
-	(*vtctldata.GetShardResponse)(nil),                    // 177: vtctldata.GetShardResponse
-	(*vtctldata.GetShardRoutingRulesResponse)(nil),        // 178: vtctldata.GetShardRoutingRulesResponse
-	(*vtctldata.GetSrvKeyspaceNamesResponse)(nil),         // 179: vtctldata.GetSrvKeyspaceNamesResponse
-	(*vtctldata.GetSrvKeyspacesResponse)(nil),             // 180: vtctldata.GetSrvKeyspacesResponse
-	(*vtctldata.UpdateThrottlerConfigResponse)(nil),       // 181: vtctldata.UpdateThrottlerConfigResponse
-	(*vtctldata.GetSrvVSchemaResponse)(nil),               // 182: vtctldata.GetSrvVSchemaResponse
-	(*vtctldata.GetSrvVSchemasResponse)(nil),              // 183: vtctldata.GetSrvVSchemasResponse
-	(*vtctldata.GetTabletResponse)(nil),                   // 184: vtctldata.GetTabletResponse
-	(*vtctldata.GetTabletsResponse)(nil),                  // 185: vtctldata.GetTabletsResponse
-	(*vtctldata.GetThrottlerStatusResponse)(nil),          // 186: vtctldata.GetThrottlerStatusResponse
-	(*vtctldata.GetTopologyPathResponse)(nil),             // 187: vtctldata.GetTopologyPathResponse
-	(*vtctldata.GetTransactionInfoResponse)(nil),          // 188: vtctldata.GetTransactionInfoResponse
-	(*vtctldata.GetUnresolvedTransactionsResponse)(nil),   // 189: vtctldata.GetUnresolvedTransactionsResponse
-	(*vtctldata.GetVersionResponse)(nil),                  // 190: vtctldata.GetVersionResponse
-	(*vtctldata.GetVSchemaResponse)(nil),                  // 191: vtctldata.GetVSchemaResponse
-	(*vtctldata.GetWorkflowsResponse)(nil),                // 192: vtctldata.GetWorkflowsResponse
-	(*vtctldata.InitShardPrimaryResponse)(nil),            // 193: vtctldata.InitShardPrimaryResponse
-	(*vtctldata.LaunchSchemaMigrationResponse)(nil),       // 194: vtctldata.LaunchSchemaMigrationResponse
-	(*vtctldata.LookupVindexCompleteResponse)(nil),        // 195: vtctldata.LookupVindexCompleteResponse
-	(*vtctldata.LookupVindexCreateResponse)(nil),          // 196: vtctldata.LookupVindexCreateResponse
-	(*vtctldata.LookupVindexExternalizeResponse)(nil),     // 197: vtctldata.LookupVindexExternalizeResponse
-	(*vtctldata.LookupVindexInternalizeResponse)(nil),     // 198: vtctldata.LookupVindexInternalizeResponse
-	(*vtctldata.MaterializeCreateResponse)(nil),           // 199: vtctldata.MaterializeCreateResponse
-	(*vtctldata.WorkflowAddTablesResponse)(nil),           // 200: vtctldata.WorkflowAddTablesResponse
-	(*vtctldata.WorkflowStatusResponse)(nil),              // 201: vtctldata.WorkflowStatusResponse
-	(*vtctldata.MountRegisterResponse)(nil),               // 202: vtctldata.MountRegisterResponse
-	(*vtctldata.MountUnregisterResponse)(nil),             // 203: vtctldata.MountUnregisterResponse
-	(*vtctldata.MountShowResponse)(nil),                   // 204: vtctldata.MountShowResponse
-	(*vtctldata.MountListResponse)(nil),                   // 205: vtctldata.MountListResponse
-	(*vtctldata.MoveTablesCompleteResponse)(nil),          // 206: vtctldata.MoveTablesCompleteResponse
-	(*vtctldata.PingTabletResponse)(nil),                  // 207: vtctldata.PingTabletResponse
-	(*vtctldata.PlannedReparentShardResponse)(nil),        // 208: vtctldata.PlannedReparentShardResponse
-	(*vtctldata.RebuildKeyspaceGraphResponse)(nil),        // 209: vtctldata.RebuildKeyspaceGraphResponse
-	(*vtctldata.RebuildVSchemaGraphResponse)(nil),         // 210: vtctldata.RebuildVSchemaGraphResponse
-	(*vtctldata.RefreshStateResponse)(nil),                // 211: vtctldata.RefreshStateResponse
-	(*vtctldata.RefreshStateByShardResponse)(nil),         // 212: vtctldata.RefreshStateByShardResponse
-	(*vtctldata.ReloadSchemaResponse)(nil),                // 213: vtctldata.ReloadSchemaResponse
-	(*vtctldata.ReloadSchemaKeyspaceResponse)(nil),        // 214: vtctldata.ReloadSchemaKeyspaceResponse
-	(*vtctldata.ReloadSchemaShardResponse)(nil),           // 215: vtctldata.ReloadSchemaShardResponse
-	(*vtctldata.RemoveBackupResponse)(nil),                // 216: vtctldata.RemoveBackupResponse
-	(*vtctldata.RemoveKeyspaceCellResponse)(nil),          // 217: vtctldata.RemoveKeyspaceCellResponse
-	(*vtctldata.RemoveShardCellResponse)(nil),             // 218: vtctldata.RemoveShardCellResponse
-	(*vtctldata.ReparentTabletResponse)(nil),              // 219: vtctldata.ReparentTabletResponse
-	(*vtctldata.RestoreFromBackupResponse)(nil),           // 220: vtctldata.RestoreFromBackupResponse
-	(*vtctldata.RetrySchemaMigrationResponse)(nil),        // 221: vtctldata.RetrySchemaMigrationResponse
-	(*vtctldata.RunHealthCheckResponse)(nil),              // 222: vtctldata.RunHealthCheckResponse
-	(*vtctldata.SetKeyspaceDurabilityPolicyResponse)(nil), // 223: vtctldata.SetKeyspaceDurabilityPolicyResponse
-	(*vtctldata.SetShardIsPrimaryServingResponse)(nil),    // 224: vtctldata.SetShardIsPrimaryServingResponse
-	(*vtctldata.SetShardTabletControlResponse)(nil),       // 225: vtctldata.SetShardTabletControlResponse
-	(*vtctldata.SetVtorcEmergencyReparentResponse)(nil),   // 226: vtctldata.SetVtorcEmergencyReparentResponse
-	(*vtctldata.SetWritableResponse)(nil),                 // 227: vtctldata.SetWritableResponse
-	(*vtctldata.ShardReplicationAddResponse)(nil),         // 228: vtctldata.ShardReplicationAddResponse
-	(*vtctldata.ShardReplicationFixResponse)(nil),         // 229: vtctldata.ShardReplicationFixResponse
-	(*vtctldata.ShardReplicationPositionsResponse)(nil),   // 230: vtctldata.ShardReplicationPositionsResponse
-	(*vtctldata.ShardReplicationRemoveResponse)(nil),      // 231: vtctldata.ShardReplicationRemoveResponse
-	(*vtctldata.SleepTabletResponse)(nil),                 // 232: vtctldata.SleepTabletResponse
-	(*vtctldata.SourceShardAddResponse)(nil),              // 233: vtctldata.SourceShardAddResponse
-	(*vtctldata.SourceShardDeleteResponse)(nil),           // 234: vtctldata.SourceShardDeleteResponse
-	(*vtctldata.StartReplicationResponse)(nil),            // 235: vtctldata.StartReplicationResponse
-	(*vtctldata.StopReplicationResponse)(nil),             // 236: vtctldata.StopReplicationResponse
-	(*vtctldata.TabletExternallyReparentedResponse)(nil),  // 237: vtctldata.TabletExternallyReparentedResponse
-	(*vtctldata.UpdateCellInfoResponse)(nil),              // 238: vtctldata.UpdateCellInfoResponse
-	(*vtctldata.UpdateCellsAliasResponse)(nil),            // 239: vtctldata.UpdateCellsAliasResponse
-	(*vtctldata.ValidateResponse)(nil),                    // 240: vtctldata.ValidateResponse
-	(*vtctldata.ValidateKeyspaceResponse)(nil),            // 241: vtctldata.ValidateKeyspaceResponse
-	(*vtctldata.ValidatePermissionsKeyspaceResponse)(nil), // 242: vtctldata.ValidatePermissionsKeyspaceResponse
-	(*vtctldata.ValidateSchemaKeyspaceResponse)(nil),      // 243: vtctldata.ValidateSchemaKeyspaceResponse
-	(*vtctldata.ValidateShardResponse)(nil),               // 244: vtctldata.ValidateShardResponse
-	(*vtctldata.ValidateVersionKeyspaceResponse)(nil),     // 245: vtctldata.ValidateVersionKeyspaceResponse
-	(*vtctldata.ValidateVersionShardResponse)(nil),        // 246: vtctldata.ValidateVersionShardResponse
-	(*vtctldata.ValidateVSchemaResponse)(nil),             // 247: vtctldata.ValidateVSchemaResponse
-	(*vtctldata.VDiffCreateResponse)(nil),                 // 248: vtctldata.VDiffCreateResponse
-	(*vtctldata.VDiffDeleteResponse)(nil),                 // 249: vtctldata.VDiffDeleteResponse
-	(*vtctldata.VDiffResumeResponse)(nil),                 // 250: vtctldata.VDiffResumeResponse
-	(*vtctldata.VDiffShowResponse)(nil),                   // 251: vtctldata.VDiffShowResponse
-	(*vtctldata.VDiffStopResponse)(nil),                   // 252: vtctldata.VDiffStopResponse
-	(*vtctldata.VDiffUpdateResponse)(nil),                 // 253: vtctldata.VDiffUpdateResponse
-	(*vtctldata.WorkflowDeleteResponse)(nil),              // 254: vtctldata.WorkflowDeleteResponse
-	(*vtctldata.WorkflowSwitchTrafficResponse)(nil),       // 255: vtctldata.WorkflowSwitchTrafficResponse
-	(*vtctldata.WorkflowUpdateResponse)(nil),              // 256: vtctldata.WorkflowUpdateResponse
-	(*vtctldata.GetMirrorRulesResponse)(nil),              // 257: vtctldata.GetMirrorRulesResponse
-	(*vtctldata.WorkflowMirrorTrafficResponse)(nil),       // 258: vtctldata.WorkflowMirrorTrafficResponse
-	(*vtctldata.UpdateQueryThrottlerConfigResponse)(nil),  // 259: vtctldata.UpdateQueryThrottlerConfigResponse
+	(*vtctldata.ExecuteVtctlCommandRequest)(nil),             // 0: vtctldata.ExecuteVtctlCommandRequest
+	(*vtctldata.AddCellInfoRequest)(nil),                     // 1: vtctldata.AddCellInfoRequest
+	(*vtctldata.AddCellsAliasRequest)(nil),                   // 2: vtctldata.AddCellsAliasRequest
+	(*vtctldata.ApplyRoutingRulesRequest)(nil),               // 3: vtctldata.ApplyRoutingRulesRequest
+	(*vtctldata.ApplySchemaRequest)(nil),                     // 4: vtctldata.ApplySchemaRequest
+	(*vtctldata.ApplyKeyspaceRoutingRulesRequest)(nil),       // 5: vtctldata.ApplyKeyspaceRoutingRulesRequest
+	(*vtctldata.ApplyShardRoutingRulesRequest)(nil),          // 6: vtctldata.ApplyShardRoutingRulesRequest
+	(*vtctldata.ApplyVSchemaRequest)(nil),                    // 7: vtctldata.ApplyVSchemaRequest
+	(*vtctldata.BackupRequest)(nil),                          // 8: vtctldata.BackupRequest
+	(*vtctldata.BackupShardRequest)(nil),                     // 9: vtctldata.BackupShardRequest
+	(*vtctldata.CancelSchemaMigrationRequest)(nil),           // 10: vtctldata.CancelSchemaMigrationRequest
+	(*vtctldata.ChangeTabletTagsRequest)(nil),                // 11: vtctldata.ChangeTabletTagsRequest
+	(*vtctldata.ChangeTabletTypeRequest)(nil),                // 12: vtctldata.ChangeTabletTypeRequest
+	(*vtctldata.CheckThrottlerRequest)(nil),                  // 13: vtctldata.CheckThrottlerRequest
+	(*vtctldata.CleanupSchemaMigrationRequest)(nil),          // 14: vtctldata.CleanupSchemaMigrationRequest
+	(*vtctldata.CompleteSchemaMigrationRequest)(nil),         // 15: vtctldata.CompleteSchemaMigrationRequest
+	(*vtctldata.ConcludeTransactionRequest)(nil),             // 16: vtctldata.ConcludeTransactionRequest
+	(*vtctldata.CopySchemaShardRequest)(nil),                 // 17: vtctldata.CopySchemaShardRequest
+	(*vtctldata.CreateKeyspaceRequest)(nil),                  // 18: vtctldata.CreateKeyspaceRequest
+	(*vtctldata.CreateShardRequest)(nil),                     // 19: vtctldata.CreateShardRequest
+	(*vtctldata.DeleteCellInfoRequest)(nil),                  // 20: vtctldata.DeleteCellInfoRequest
+	(*vtctldata.DeleteCellsAliasRequest)(nil),                // 21: vtctldata.DeleteCellsAliasRequest
+	(*vtctldata.DeleteKeyspaceRequest)(nil),                  // 22: vtctldata.DeleteKeyspaceRequest
+	(*vtctldata.DeleteShardsRequest)(nil),                    // 23: vtctldata.DeleteShardsRequest
+	(*vtctldata.DeleteSrvVSchemaRequest)(nil),                // 24: vtctldata.DeleteSrvVSchemaRequest
+	(*vtctldata.DeleteTabletsRequest)(nil),                   // 25: vtctldata.DeleteTabletsRequest
+	(*vtctldata.EmergencyReparentShardRequest)(nil),          // 26: vtctldata.EmergencyReparentShardRequest
+	(*vtctldata.ExecuteFetchAsAppRequest)(nil),               // 27: vtctldata.ExecuteFetchAsAppRequest
+	(*vtctldata.ExecuteFetchAsDBARequest)(nil),               // 28: vtctldata.ExecuteFetchAsDBARequest
+	(*vtctldata.ExecuteHookRequest)(nil),                     // 29: vtctldata.ExecuteHookRequest
+	(*vtctldata.ExecuteMultiFetchAsDBARequest)(nil),          // 30: vtctldata.ExecuteMultiFetchAsDBARequest
+	(*vtctldata.FindAllShardsInKeyspaceRequest)(nil),         // 31: vtctldata.FindAllShardsInKeyspaceRequest
+	(*vtctldata.ForceCutOverSchemaMigrationRequest)(nil),     // 32: vtctldata.ForceCutOverSchemaMigrationRequest
+	(*vtctldata.GetBackupsRequest)(nil),                      // 33: vtctldata.GetBackupsRequest
+	(*vtctldata.GetCellInfoRequest)(nil),                     // 34: vtctldata.GetCellInfoRequest
+	(*vtctldata.GetCellInfoNamesRequest)(nil),                // 35: vtctldata.GetCellInfoNamesRequest
+	(*vtctldata.GetCellsAliasesRequest)(nil),                 // 36: vtctldata.GetCellsAliasesRequest
+	(*vtctldata.GetBufferPoolPageLoadStatusRequest)(nil),     // 37: vtctldata.GetBufferPoolPageLoadStatusRequest
+	(*vtctldata.GetFullStatusRequest)(nil),                   // 38: vtctldata.GetFullStatusRequest
+	(*vtctldata.GetKeyspaceRequest)(nil),                     // 39: vtctldata.GetKeyspaceRequest
+	(*vtctldata.GetKeyspacesRequest)(nil),                    // 40: vtctldata.GetKeyspacesRequest
+	(*vtctldata.GetKeyspaceRoutingRulesRequest)(nil),         // 41: vtctldata.GetKeyspaceRoutingRulesRequest
+	(*vtctldata.GetPermissionsRequest)(nil),                  // 42: vtctldata.GetPermissionsRequest
+	(*vtctldata.GetRoutingRulesRequest)(nil),                 // 43: vtctldata.GetRoutingRulesRequest
+	(*vtctldata.GetSchemaRequest)(nil),                       // 44: vtctldata.GetSchemaRequest
+	(*vtctldata.GetSchemaMigrationsRequest)(nil),             // 45: vtctldata.GetSchemaMigrationsRequest
+	(*vtctldata.GetShardReplicationRequest)(nil),             // 46: vtctldata.GetShardReplicationRequest
+	(*vtctldata.GetShardRequest)(nil),                        // 47: vtctldata.GetShardRequest
+	(*vtctldata.GetShardRoutingRulesRequest)(nil),            // 48: vtctldata.GetShardRoutingRulesRequest
+	(*vtctldata.GetSrvKeyspaceNamesRequest)(nil),             // 49: vtctldata.GetSrvKeyspaceNamesRequest
+	(*vtctldata.GetSrvKeyspacesRequest)(nil),                 // 50: vtctldata.GetSrvKeyspacesRequest
+	(*vtctldata.UpdateThrottlerConfigRequest)(nil),           // 51: vtctldata.UpdateThrottlerConfigRequest
+	(*vtctldata.GetSrvVSchemaRequest)(nil),                   // 52: vtctldata.GetSrvVSchemaRequest
+	(*vtctldata.GetSrvVSchemasRequest)(nil),                  // 53: vtctldata.GetSrvVSchemasRequest
+	(*vtctldata.GetTabletRequest)(nil),                       // 54: vtctldata.GetTabletRequest
+	(*vtctldata.GetTabletsRequest)(nil),                      // 55: vtctldata.GetTabletsRequest
+	(*vtctldata.GetThrottlerStatusRequest)(nil),              // 56: vtctldata.GetThrottlerStatusRequest
+	(*vtctldata.GetTopologyPathRequest)(nil),                 // 57: vtctldata.GetTopologyPathRequest
+	(*vtctldata.GetTransactionInfoRequest)(nil),              // 58: vtctldata.GetTransactionInfoRequest
+	(*vtctldata.GetUnresolvedTransactionsRequest)(nil),       // 59: vtctldata.GetUnresolvedTransactionsRequest
+	(*vtctldata.GetVersionRequest)(nil),                      // 60: vtctldata.GetVersionRequest
+	(*vtctldata.GetVSchemaRequest)(nil),                      // 61: vtctldata.GetVSchemaRequest
+	(*vtctldata.GetWorkflowsRequest)(nil),                    // 62: vtctldata.GetWorkflowsRequest
+	(*vtctldata.InitShardPrimaryRequest)(nil),                // 63: vtctldata.InitShardPrimaryRequest
+	(*vtctldata.LaunchSchemaMigrationRequest)(nil),           // 64: vtctldata.LaunchSchemaMigrationRequest
+	(*vtctldata.LoadBufferPoolPagesFromPrimaryRequest)(nil),  // 65: vtctldata.LoadBufferPoolPagesFromPrimaryRequest
+	(*vtctldata.RestartWithBufferPoolPrewarmRequest)(nil),    // 66: vtctldata.RestartWithBufferPoolPrewarmRequest
+	(*vtctldata.LookupVindexCompleteRequest)(nil),            // 67: vtctldata.LookupVindexCompleteRequest
+	(*vtctldata.LookupVindexCreateRequest)(nil),              // 68: vtctldata.LookupVindexCreateRequest
+	(*vtctldata.LookupVindexExternalizeRequest)(nil),         // 69: vtctldata.LookupVindexExternalizeRequest
+	(*vtctldata.LookupVindexInternalizeRequest)(nil),         // 70: vtctldata.LookupVindexInternalizeRequest
+	(*vtctldata.MaterializeCreateRequest)(nil),               // 71: vtctldata.MaterializeCreateRequest
+	(*vtctldata.WorkflowAddTablesRequest)(nil),               // 72: vtctldata.WorkflowAddTablesRequest
+	(*vtctldata.MigrateCreateRequest)(nil),                   // 73: vtctldata.MigrateCreateRequest
+	(*vtctldata.MountRegisterRequest)(nil),                   // 74: vtctldata.MountRegisterRequest
+	(*vtctldata.MountUnregisterRequest)(nil),                 // 75: vtctldata.MountUnregisterRequest
+	(*vtctldata.MountShowRequest)(nil),                       // 76: vtctldata.MountShowRequest
+	(*vtctldata.MountListRequest)(nil),                       // 77: vtctldata.MountListRequest
+	(*vtctldata.MoveTablesCreateRequest)(nil),                // 78: vtctldata.MoveTablesCreateRequest
+	(*vtctldata.MoveTablesCompleteRequest)(nil),              // 79: vtctldata.MoveTablesCompleteRequest
+	(*vtctldata.PingTabletRequest)(nil),                      // 80: vtctldata.PingTabletRequest
+	(*vtctldata.PlannedReparentShardRequest)(nil),            // 81: vtctldata.PlannedReparentShardRequest
+	(*vtctldata.RebuildKeyspaceGraphRequest)(nil),            // 82: vtctldata.RebuildKeyspaceGraphRequest
+	(*vtctldata.RebuildVSchemaGraphRequest)(nil),             // 83: vtctldata.RebuildVSchemaGraphRequest
+	(*vtctldata.RefreshStateRequest)(nil),                    // 84: vtctldata.RefreshStateRequest
+	(*vtctldata.RefreshStateByShardRequest)(nil),             // 85: vtctldata.RefreshStateByShardRequest
+	(*vtctldata.ReloadSchemaRequest)(nil),                    // 86: vtctldata.ReloadSchemaRequest
+	(*vtctldata.ReloadSchemaKeyspaceRequest)(nil),            // 87: vtctldata.ReloadSchemaKeyspaceRequest
+	(*vtctldata.ReloadSchemaShardRequest)(nil),               // 88: vtctldata.ReloadSchemaShardRequest
+	(*vtctldata.RemoveBackupRequest)(nil),                    // 89: vtctldata.RemoveBackupRequest
+	(*vtctldata.RemoveKeyspaceCellRequest)(nil),              // 90: vtctldata.RemoveKeyspaceCellRequest
+	(*vtctldata.RemoveShardCellRequest)(nil),                 // 91: vtctldata.RemoveShardCellRequest
+	(*vtctldata.ReparentTabletRequest)(nil),                  // 92: vtctldata.ReparentTabletRequest
+	(*vtctldata.ReshardCreateRequest)(nil),                   // 93: vtctldata.ReshardCreateRequest
+	(*vtctldata.RestoreFromBackupRequest)(nil),               // 94: vtctldata.RestoreFromBackupRequest
+	(*vtctldata.RetrySchemaMigrationRequest)(nil),            // 95: vtctldata.RetrySchemaMigrationRequest
+	(*vtctldata.RunHealthCheckRequest)(nil),                  // 96: vtctldata.RunHealthCheckRequest
+	(*vtctldata.SetKeyspaceDurabilityPolicyRequest)(nil),     // 97: vtctldata.SetKeyspaceDurabilityPolicyRequest
+	(*vtctldata.SetShardIsPrimaryServingRequest)(nil),        // 98: vtctldata.SetShardIsPrimaryServingRequest
+	(*vtctldata.SetShardTabletControlRequest)(nil),           // 99: vtctldata.SetShardTabletControlRequest
+	(*vtctldata.SetVtorcEmergencyReparentRequest)(nil),       // 100: vtctldata.SetVtorcEmergencyReparentRequest
+	(*vtctldata.SetWritableRequest)(nil),                     // 101: vtctldata.SetWritableRequest
+	(*vtctldata.ShardReplicationAddRequest)(nil),             // 102: vtctldata.ShardReplicationAddRequest
+	(*vtctldata.ShardReplicationFixRequest)(nil),             // 103: vtctldata.ShardReplicationFixRequest
+	(*vtctldata.ShardReplicationPositionsRequest)(nil),       // 104: vtctldata.ShardReplicationPositionsRequest
+	(*vtctldata.ShardReplicationRemoveRequest)(nil),          // 105: vtctldata.ShardReplicationRemoveRequest
+	(*vtctldata.SleepTabletRequest)(nil),                     // 106: vtctldata.SleepTabletRequest
+	(*vtctldata.SourceShardAddRequest)(nil),                  // 107: vtctldata.SourceShardAddRequest
+	(*vtctldata.SourceShardDeleteRequest)(nil),               // 108: vtctldata.SourceShardDeleteRequest
+	(*vtctldata.StartReplicationRequest)(nil),                // 109: vtctldata.StartReplicationRequest
+	(*vtctldata.StopReplicationRequest)(nil),                 // 110: vtctldata.StopReplicationRequest
+	(*vtctldata.TabletExternallyReparentedRequest)(nil),      // 111: vtctldata.TabletExternallyReparentedRequest
+	(*vtctldata.UpdateCellInfoRequest)(nil),                  // 112: vtctldata.UpdateCellInfoRequest
+	(*vtctldata.UpdateCellsAliasRequest)(nil),                // 113: vtctldata.UpdateCellsAliasRequest
+	(*vtctldata.ValidateRequest)(nil),                        // 114: vtctldata.ValidateRequest
+	(*vtctldata.ValidateKeyspaceRequest)(nil),                // 115: vtctldata.ValidateKeyspaceRequest
+	(*vtctldata.ValidatePermissionsKeyspaceRequest)(nil),     // 116: vtctldata.ValidatePermissionsKeyspaceRequest
+	(*vtctldata.ValidateSchemaKeyspaceRequest)(nil),          // 117: vtctldata.ValidateSchemaKeyspaceRequest
+	(*vtctldata.ValidateShardRequest)(nil),                   // 118: vtctldata.ValidateShardRequest
+	(*vtctldata.ValidateVersionKeyspaceRequest)(nil),         // 119: vtctldata.ValidateVersionKeyspaceRequest
+	(*vtctldata.ValidateVersionShardRequest)(nil),            // 120: vtctldata.ValidateVersionShardRequest
+	(*vtctldata.ValidateVSchemaRequest)(nil),                 // 121: vtctldata.ValidateVSchemaRequest
+	(*vtctldata.VDiffCreateRequest)(nil),                     // 122: vtctldata.VDiffCreateRequest
+	(*vtctldata.VDiffDeleteRequest)(nil),                     // 123: vtctldata.VDiffDeleteRequest
+	(*vtctldata.VDiffResumeRequest)(nil),                     // 124: vtctldata.VDiffResumeRequest
+	(*vtctldata.VDiffShowRequest)(nil),                       // 125: vtctldata.VDiffShowRequest
+	(*vtctldata.VDiffStopRequest)(nil),                       // 126: vtctldata.VDiffStopRequest
+	(*vtctldata.VDiffUpdateRequest)(nil),                     // 127: vtctldata.VDiffUpdateRequest
+	(*vtctldata.WorkflowDeleteRequest)(nil),                  // 128: vtctldata.WorkflowDeleteRequest
+	(*vtctldata.WorkflowStatusRequest)(nil),                  // 129: vtctldata.WorkflowStatusRequest
+	(*vtctldata.WorkflowSwitchTrafficRequest)(nil),           // 130: vtctldata.WorkflowSwitchTrafficRequest
+	(*vtctldata.WorkflowUpdateRequest)(nil),                  // 131: vtctldata.WorkflowUpdateRequest
+	(*vtctldata.GetMirrorRulesRequest)(nil),                  // 132: vtctldata.GetMirrorRulesRequest
+	(*vtctldata.WorkflowMirrorTrafficRequest)(nil),           // 133: vtctldata.WorkflowMirrorTrafficRequest
+	(*vtctldata.UpdateQueryThrottlerConfigRequest)(nil),      // 134: vtctldata.UpdateQueryThrottlerConfigRequest
+	(*vtctldata.ExecuteVtctlCommandResponse)(nil),            // 135: vtctldata.ExecuteVtctlCommandResponse
+	(*vtctldata.AddCellInfoResponse)(nil),                    // 136: vtctldata.AddCellInfoResponse
+	(*vtctldata.AddCellsAliasResponse)(nil),                  // 137: vtctldata.AddCellsAliasResponse
+	(*vtctldata.ApplyRoutingRulesResponse)(nil),              // 138: vtctldata.ApplyRoutingRulesResponse
+	(*vtctldata.ApplySchemaResponse)(nil),                    // 139: vtctldata.ApplySchemaResponse
+	(*vtctldata.ApplyKeyspaceRoutingRulesResponse)(nil),      // 140: vtctldata.ApplyKeyspaceRoutingRulesResponse
+	(*vtctldata.ApplyShardRoutingRulesResponse)(nil),         // 141: vtctldata.ApplyShardRoutingRulesResponse
+	(*vtctldata.ApplyVSchemaResponse)(nil),                   // 142: vtctldata.ApplyVSchemaResponse
+	(*vtctldata.BackupResponse)(nil),                         // 143: vtctldata.BackupResponse
+	(*vtctldata.CancelSchemaMigrationResponse)(nil),          // 144: vtctldata.CancelSchemaMigrationResponse
+	(*vtctldata.ChangeTabletTagsResponse)(nil),               // 145: vtctldata.ChangeTabletTagsResponse
+	(*vtctldata.ChangeTabletTypeResponse)(nil),               // 146: vtctldata.ChangeTabletTypeResponse
+	(*vtctldata.CheckThrottlerResponse)(nil),                 // 147: vtctldata.CheckThrottlerResponse
+	(*vtctldata.CleanupSchemaMigrationResponse)(nil),         // 148: vtctldata.CleanupSchemaMigrationResponse
+	(*vtctldata.CompleteSchemaMigrationResponse)(nil),        // 149: vtctldata.CompleteSchemaMigrationResponse
+	(*vtctldata.ConcludeTransactionResponse)(nil),            // 150: vtctldata.ConcludeTransactionResponse
+	(*vtctldata.CopySchemaShardResponse)(nil),                // 151: vtctldata.CopySchemaShardResponse
+	(*vtctldata.CreateKeyspaceResponse)(nil),                 // 152: vtctldata.CreateKeyspaceResponse
+	(*vtctldata.CreateShardResponse)(nil),                    // 153: vtctldata.CreateShardResponse
+	(*vtctldata.DeleteCellInfoResponse)(nil),                 // 154: vtctldata.DeleteCellInfoResponse
+	(*vtctldata.DeleteCellsAliasResponse)(nil),               // 155: vtctldata.DeleteCellsAliasResponse
+	(*vtctldata.DeleteKeyspaceResponse)(nil),                 // 156: vtctldata.DeleteKeyspaceResponse
+	(*vtctldata.DeleteShardsResponse)(nil),                   // 157: vtctldata.DeleteShardsResponse
+	(*vtctldata.DeleteSrvVSchemaResponse)(nil),               // 158: vtctldata.DeleteSrvVSchemaResponse
+	(*vtctldata.DeleteTabletsResponse)(nil),                  // 159: vtctldata.DeleteTabletsResponse
+	(*vtctldata.EmergencyReparentShardResponse)(nil),         // 160: vtctldata.EmergencyReparentShardResponse
+	(*vtctldata.ExecuteFetchAsAppResponse)(nil),              // 161: vtctldata.ExecuteFetchAsAppResponse
+	(*vtctldata.ExecuteFetchAsDBAResponse)(nil),              // 162: vtctldata.ExecuteFetchAsDBAResponse
+	(*vtctldata.ExecuteHookResponse)(nil),                    // 163: vtctldata.ExecuteHookResponse
+	(*vtctldata.ExecuteMultiFetchAsDBAResponse)(nil),         // 164: vtctldata.ExecuteMultiFetchAsDBAResponse
+	(*vtctldata.FindAllShardsInKeyspaceResponse)(nil),        // 165: vtctldata.FindAllShardsInKeyspaceResponse
+	(*vtctldata.ForceCutOverSchemaMigrationResponse)(nil),    // 166: vtctldata.ForceCutOverSchemaMigrationResponse
+	(*vtctldata.GetBackupsResponse)(nil),                     // 167: vtctldata.GetBackupsResponse
+	(*vtctldata.GetCellInfoResponse)(nil),                    // 168: vtctldata.GetCellInfoResponse
+	(*vtctldata.GetCellInfoNamesResponse)(nil),               // 169: vtctldata.GetCellInfoNamesResponse
+	(*vtctldata.GetCellsAliasesResponse)(nil),                // 170: vtctldata.GetCellsAliasesResponse
+	(*vtctldata.GetBufferPoolPageLoadStatusResponse)(nil),    // 171: vtctldata.GetBufferPoolPageLoadStatusResponse
+	(*vtctldata.GetFullStatusResponse)(nil),                  // 172: vtctldata.GetFullStatusResponse
+	(*vtctldata.GetKeyspaceResponse)(nil),                    // 173: vtctldata.GetKeyspaceResponse
+	(*vtctldata.GetKeyspacesResponse)(nil),                   // 174: vtctldata.GetKeyspacesResponse
+	(*vtctldata.GetKeyspaceRoutingRulesResponse)(nil),        // 175: vtctldata.GetKeyspaceRoutingRulesResponse
+	(*vtctldata.GetPermissionsResponse)(nil),                 // 176: vtctldata.GetPermissionsResponse
+	(*vtctldata.GetRoutingRulesResponse)(nil),                // 177: vtctldata.GetRoutingRulesResponse
+	(*vtctldata.GetSchemaResponse)(nil),                      // 178: vtctldata.GetSchemaResponse
+	(*vtctldata.GetSchemaMigrationsResponse)(nil),            // 179: vtctldata.GetSchemaMigrationsResponse
+	(*vtctldata.GetShardReplicationResponse)(nil),            // 180: vtctldata.GetShardReplicationResponse
+	(*vtctldata.GetShardResponse)(nil),                       // 181: vtctldata.GetShardResponse
+	(*vtctldata.GetShardRoutingRulesResponse)(nil),           // 182: vtctldata.GetShardRoutingRulesResponse
+	(*vtctldata.GetSrvKeyspaceNamesResponse)(nil),            // 183: vtctldata.GetSrvKeyspaceNamesResponse
+	(*vtctldata.GetSrvKeyspacesResponse)(nil),                // 184: vtctldata.GetSrvKeyspacesResponse
+	(*vtctldata.UpdateThrottlerConfigResponse)(nil),          // 185: vtctldata.UpdateThrottlerConfigResponse
+	(*vtctldata.GetSrvVSchemaResponse)(nil),                  // 186: vtctldata.GetSrvVSchemaResponse
+	(*vtctldata.GetSrvVSchemasResponse)(nil),                 // 187: vtctldata.GetSrvVSchemasResponse
+	(*vtctldata.GetTabletResponse)(nil),                      // 188: vtctldata.GetTabletResponse
+	(*vtctldata.GetTabletsResponse)(nil),                     // 189: vtctldata.GetTabletsResponse
+	(*vtctldata.GetThrottlerStatusResponse)(nil),             // 190: vtctldata.GetThrottlerStatusResponse
+	(*vtctldata.GetTopologyPathResponse)(nil),                // 191: vtctldata.GetTopologyPathResponse
+	(*vtctldata.GetTransactionInfoResponse)(nil),             // 192: vtctldata.GetTransactionInfoResponse
+	(*vtctldata.GetUnresolvedTransactionsResponse)(nil),      // 193: vtctldata.GetUnresolvedTransactionsResponse
+	(*vtctldata.GetVersionResponse)(nil),                     // 194: vtctldata.GetVersionResponse
+	(*vtctldata.GetVSchemaResponse)(nil),                     // 195: vtctldata.GetVSchemaResponse
+	(*vtctldata.GetWorkflowsResponse)(nil),                   // 196: vtctldata.GetWorkflowsResponse
+	(*vtctldata.InitShardPrimaryResponse)(nil),               // 197: vtctldata.InitShardPrimaryResponse
+	(*vtctldata.LaunchSchemaMigrationResponse)(nil),          // 198: vtctldata.LaunchSchemaMigrationResponse
+	(*vtctldata.LoadBufferPoolPagesFromPrimaryResponse)(nil), // 199: vtctldata.LoadBufferPoolPagesFromPrimaryResponse
+	(*vtctldata.RestartWithBufferPoolPrewarmResponse)(nil),   // 200: vtctldata.RestartWithBufferPoolPrewarmResponse
+	(*vtctldata.LookupVindexCompleteResponse)(nil),           // 201: vtctldata.LookupVindexCompleteResponse
+	(*vtctldata.LookupVindexCreateResponse)(nil),             // 202: vtctldata.LookupVindexCreateResponse
+	(*vtctldata.LookupVindexExternalizeResponse)(nil),        // 203: vtctldata.LookupVindexExternalizeResponse
+	(*vtctldata.LookupVindexInternalizeResponse)(nil),        // 204: vtctldata.LookupVindexInternalizeResponse
+	(*vtctldata.MaterializeCreateResponse)(nil),              // 205: vtctldata.MaterializeCreateResponse
+	(*vtctldata.WorkflowAddTablesResponse)(nil),              // 206: vtctldata.WorkflowAddTablesResponse
+	(*vtctldata.WorkflowStatusResponse)(nil),                 // 207: vtctldata.WorkflowStatusResponse
+	(*vtctldata.MountRegisterResponse)(nil),                  // 208: vtctldata.MountRegisterResponse
+	(*vtctldata.MountUnregisterResponse)(nil),                // 209: vtctldata.MountUnregisterResponse
+	(*vtctldata.MountShowResponse)(nil),                      // 210: vtctldata.MountShowResponse
+	(*vtctldata.MountListResponse)(nil),                      // 211: vtctldata.MountListResponse
+	(*vtctldata.MoveTablesCompleteResponse)(nil),             // 212: vtctldata.MoveTablesCompleteResponse
+	(*vtctldata.PingTabletResponse)(nil),                     // 213: vtctldata.PingTabletResponse
+	(*vtctldata.PlannedReparentShardResponse)(nil),           // 214: vtctldata.PlannedReparentShardResponse
+	(*vtctldata.RebuildKeyspaceGraphResponse)(nil),           // 215: vtctldata.RebuildKeyspaceGraphResponse
+	(*vtctldata.RebuildVSchemaGraphResponse)(nil),            // 216: vtctldata.RebuildVSchemaGraphResponse
+	(*vtctldata.RefreshStateResponse)(nil),                   // 217: vtctldata.RefreshStateResponse
+	(*vtctldata.RefreshStateByShardResponse)(nil),            // 218: vtctldata.RefreshStateByShardResponse
+	(*vtctldata.ReloadSchemaResponse)(nil),                   // 219: vtctldata.ReloadSchemaResponse
+	(*vtctldata.ReloadSchemaKeyspaceResponse)(nil),           // 220: vtctldata.ReloadSchemaKeyspaceResponse
+	(*vtctldata.ReloadSchemaShardResponse)(nil),              // 221: vtctldata.ReloadSchemaShardResponse
+	(*vtctldata.RemoveBackupResponse)(nil),                   // 222: vtctldata.RemoveBackupResponse
+	(*vtctldata.RemoveKeyspaceCellResponse)(nil),             // 223: vtctldata.RemoveKeyspaceCellResponse
+	(*vtctldata.RemoveShardCellResponse)(nil),                // 224: vtctldata.RemoveShardCellResponse
+	(*vtctldata.ReparentTabletResponse)(nil),                 // 225: vtctldata.ReparentTabletResponse
+	(*vtctldata.RestoreFromBackupResponse)(nil),              // 226: vtctldata.RestoreFromBackupResponse
+	(*vtctldata.RetrySchemaMigrationResponse)(nil),           // 227: vtctldata.RetrySchemaMigrationResponse
+	(*vtctldata.RunHealthCheckResponse)(nil),                 // 228: vtctldata.RunHealthCheckResponse
+	(*vtctldata.SetKeyspaceDurabilityPolicyResponse)(nil),    // 229: vtctldata.SetKeyspaceDurabilityPolicyResponse
+	(*vtctldata.SetShardIsPrimaryServingResponse)(nil),       // 230: vtctldata.SetShardIsPrimaryServingResponse
+	(*vtctldata.SetShardTabletControlResponse)(nil),          // 231: vtctldata.SetShardTabletControlResponse
+	(*vtctldata.SetVtorcEmergencyReparentResponse)(nil),      // 232: vtctldata.SetVtorcEmergencyReparentResponse
+	(*vtctldata.SetWritableResponse)(nil),                    // 233: vtctldata.SetWritableResponse
+	(*vtctldata.ShardReplicationAddResponse)(nil),            // 234: vtctldata.ShardReplicationAddResponse
+	(*vtctldata.ShardReplicationFixResponse)(nil),            // 235: vtctldata.ShardReplicationFixResponse
+	(*vtctldata.ShardReplicationPositionsResponse)(nil),      // 236: vtctldata.ShardReplicationPositionsResponse
+	(*vtctldata.ShardReplicationRemoveResponse)(nil),         // 237: vtctldata.ShardReplicationRemoveResponse
+	(*vtctldata.SleepTabletResponse)(nil),                    // 238: vtctldata.SleepTabletResponse
+	(*vtctldata.SourceShardAddResponse)(nil),                 // 239: vtctldata.SourceShardAddResponse
+	(*vtctldata.SourceShardDeleteResponse)(nil),              // 240: vtctldata.SourceShardDeleteResponse
+	(*vtctldata.StartReplicationResponse)(nil),               // 241: vtctldata.StartReplicationResponse
+	(*vtctldata.StopReplicationResponse)(nil),                // 242: vtctldata.StopReplicationResponse
+	(*vtctldata.TabletExternallyReparentedResponse)(nil),     // 243: vtctldata.TabletExternallyReparentedResponse
+	(*vtctldata.UpdateCellInfoResponse)(nil),                 // 244: vtctldata.UpdateCellInfoResponse
+	(*vtctldata.UpdateCellsAliasResponse)(nil),               // 245: vtctldata.UpdateCellsAliasResponse
+	(*vtctldata.ValidateResponse)(nil),                       // 246: vtctldata.ValidateResponse
+	(*vtctldata.ValidateKeyspaceResponse)(nil),               // 247: vtctldata.ValidateKeyspaceResponse
+	(*vtctldata.ValidatePermissionsKeyspaceResponse)(nil),    // 248: vtctldata.ValidatePermissionsKeyspaceResponse
+	(*vtctldata.ValidateSchemaKeyspaceResponse)(nil),         // 249: vtctldata.ValidateSchemaKeyspaceResponse
+	(*vtctldata.ValidateShardResponse)(nil),                  // 250: vtctldata.ValidateShardResponse
+	(*vtctldata.ValidateVersionKeyspaceResponse)(nil),        // 251: vtctldata.ValidateVersionKeyspaceResponse
+	(*vtctldata.ValidateVersionShardResponse)(nil),           // 252: vtctldata.ValidateVersionShardResponse
+	(*vtctldata.ValidateVSchemaResponse)(nil),                // 253: vtctldata.ValidateVSchemaResponse
+	(*vtctldata.VDiffCreateResponse)(nil),                    // 254: vtctldata.VDiffCreateResponse
+	(*vtctldata.VDiffDeleteResponse)(nil),                    // 255: vtctldata.VDiffDeleteResponse
+	(*vtctldata.VDiffResumeResponse)(nil),                    // 256: vtctldata.VDiffResumeResponse
+	(*vtctldata.VDiffShowResponse)(nil),                      // 257: vtctldata.VDiffShowResponse
+	(*vtctldata.VDiffStopResponse)(nil),                      // 258: vtctldata.VDiffStopResponse
+	(*vtctldata.VDiffUpdateResponse)(nil),                    // 259: vtctldata.VDiffUpdateResponse
+	(*vtctldata.WorkflowDeleteResponse)(nil),                 // 260: vtctldata.WorkflowDeleteResponse
+	(*vtctldata.WorkflowSwitchTrafficResponse)(nil),          // 261: vtctldata.WorkflowSwitchTrafficResponse
+	(*vtctldata.WorkflowUpdateResponse)(nil),                 // 262: vtctldata.WorkflowUpdateResponse
+	(*vtctldata.GetMirrorRulesResponse)(nil),                 // 263: vtctldata.GetMirrorRulesResponse
+	(*vtctldata.WorkflowMirrorTrafficResponse)(nil),          // 264: vtctldata.WorkflowMirrorTrafficResponse
+	(*vtctldata.UpdateQueryThrottlerConfigResponse)(nil),     // 265: vtctldata.UpdateQueryThrottlerConfigResponse
 }
 var file_vtctlservice_proto_depIdxs = []int32{
 	0,   // 0: vtctlservice.Vtctl.ExecuteVtctlCommand:input_type -> vtctldata.ExecuteVtctlCommandRequest
@@ -484,235 +493,241 @@ var file_vtctlservice_proto_depIdxs = []int32{
 	34,  // 34: vtctlservice.Vtctld.GetCellInfo:input_type -> vtctldata.GetCellInfoRequest
 	35,  // 35: vtctlservice.Vtctld.GetCellInfoNames:input_type -> vtctldata.GetCellInfoNamesRequest
 	36,  // 36: vtctlservice.Vtctld.GetCellsAliases:input_type -> vtctldata.GetCellsAliasesRequest
-	37,  // 37: vtctlservice.Vtctld.GetFullStatus:input_type -> vtctldata.GetFullStatusRequest
-	38,  // 38: vtctlservice.Vtctld.GetKeyspace:input_type -> vtctldata.GetKeyspaceRequest
-	39,  // 39: vtctlservice.Vtctld.GetKeyspaces:input_type -> vtctldata.GetKeyspacesRequest
-	40,  // 40: vtctlservice.Vtctld.GetKeyspaceRoutingRules:input_type -> vtctldata.GetKeyspaceRoutingRulesRequest
-	41,  // 41: vtctlservice.Vtctld.GetPermissions:input_type -> vtctldata.GetPermissionsRequest
-	42,  // 42: vtctlservice.Vtctld.GetRoutingRules:input_type -> vtctldata.GetRoutingRulesRequest
-	43,  // 43: vtctlservice.Vtctld.GetSchema:input_type -> vtctldata.GetSchemaRequest
-	44,  // 44: vtctlservice.Vtctld.GetSchemaMigrations:input_type -> vtctldata.GetSchemaMigrationsRequest
-	45,  // 45: vtctlservice.Vtctld.GetShardReplication:input_type -> vtctldata.GetShardReplicationRequest
-	46,  // 46: vtctlservice.Vtctld.GetShard:input_type -> vtctldata.GetShardRequest
-	47,  // 47: vtctlservice.Vtctld.GetShardRoutingRules:input_type -> vtctldata.GetShardRoutingRulesRequest
-	48,  // 48: vtctlservice.Vtctld.GetSrvKeyspaceNames:input_type -> vtctldata.GetSrvKeyspaceNamesRequest
-	49,  // 49: vtctlservice.Vtctld.GetSrvKeyspaces:input_type -> vtctldata.GetSrvKeyspacesRequest
-	50,  // 50: vtctlservice.Vtctld.UpdateThrottlerConfig:input_type -> vtctldata.UpdateThrottlerConfigRequest
-	51,  // 51: vtctlservice.Vtctld.GetSrvVSchema:input_type -> vtctldata.GetSrvVSchemaRequest
-	52,  // 52: vtctlservice.Vtctld.GetSrvVSchemas:input_type -> vtctldata.GetSrvVSchemasRequest
-	53,  // 53: vtctlservice.Vtctld.GetTablet:input_type -> vtctldata.GetTabletRequest
-	54,  // 54: vtctlservice.Vtctld.GetTablets:input_type -> vtctldata.GetTabletsRequest
-	55,  // 55: vtctlservice.Vtctld.GetThrottlerStatus:input_type -> vtctldata.GetThrottlerStatusRequest
-	56,  // 56: vtctlservice.Vtctld.GetTopologyPath:input_type -> vtctldata.GetTopologyPathRequest
-	57,  // 57: vtctlservice.Vtctld.GetTransactionInfo:input_type -> vtctldata.GetTransactionInfoRequest
-	58,  // 58: vtctlservice.Vtctld.GetUnresolvedTransactions:input_type -> vtctldata.GetUnresolvedTransactionsRequest
-	59,  // 59: vtctlservice.Vtctld.GetVersion:input_type -> vtctldata.GetVersionRequest
-	60,  // 60: vtctlservice.Vtctld.GetVSchema:input_type -> vtctldata.GetVSchemaRequest
-	61,  // 61: vtctlservice.Vtctld.GetWorkflows:input_type -> vtctldata.GetWorkflowsRequest
-	62,  // 62: vtctlservice.Vtctld.InitShardPrimary:input_type -> vtctldata.InitShardPrimaryRequest
-	63,  // 63: vtctlservice.Vtctld.LaunchSchemaMigration:input_type -> vtctldata.LaunchSchemaMigrationRequest
-	64,  // 64: vtctlservice.Vtctld.LookupVindexComplete:input_type -> vtctldata.LookupVindexCompleteRequest
-	65,  // 65: vtctlservice.Vtctld.LookupVindexCreate:input_type -> vtctldata.LookupVindexCreateRequest
-	66,  // 66: vtctlservice.Vtctld.LookupVindexExternalize:input_type -> vtctldata.LookupVindexExternalizeRequest
-	67,  // 67: vtctlservice.Vtctld.LookupVindexInternalize:input_type -> vtctldata.LookupVindexInternalizeRequest
-	68,  // 68: vtctlservice.Vtctld.MaterializeCreate:input_type -> vtctldata.MaterializeCreateRequest
-	69,  // 69: vtctlservice.Vtctld.WorkflowAddTables:input_type -> vtctldata.WorkflowAddTablesRequest
-	70,  // 70: vtctlservice.Vtctld.MigrateCreate:input_type -> vtctldata.MigrateCreateRequest
-	71,  // 71: vtctlservice.Vtctld.MountRegister:input_type -> vtctldata.MountRegisterRequest
-	72,  // 72: vtctlservice.Vtctld.MountUnregister:input_type -> vtctldata.MountUnregisterRequest
-	73,  // 73: vtctlservice.Vtctld.MountShow:input_type -> vtctldata.MountShowRequest
-	74,  // 74: vtctlservice.Vtctld.MountList:input_type -> vtctldata.MountListRequest
-	75,  // 75: vtctlservice.Vtctld.MoveTablesCreate:input_type -> vtctldata.MoveTablesCreateRequest
-	76,  // 76: vtctlservice.Vtctld.MoveTablesComplete:input_type -> vtctldata.MoveTablesCompleteRequest
-	77,  // 77: vtctlservice.Vtctld.PingTablet:input_type -> vtctldata.PingTabletRequest
-	78,  // 78: vtctlservice.Vtctld.PlannedReparentShard:input_type -> vtctldata.PlannedReparentShardRequest
-	79,  // 79: vtctlservice.Vtctld.RebuildKeyspaceGraph:input_type -> vtctldata.RebuildKeyspaceGraphRequest
-	80,  // 80: vtctlservice.Vtctld.RebuildVSchemaGraph:input_type -> vtctldata.RebuildVSchemaGraphRequest
-	81,  // 81: vtctlservice.Vtctld.RefreshState:input_type -> vtctldata.RefreshStateRequest
-	82,  // 82: vtctlservice.Vtctld.RefreshStateByShard:input_type -> vtctldata.RefreshStateByShardRequest
-	83,  // 83: vtctlservice.Vtctld.ReloadSchema:input_type -> vtctldata.ReloadSchemaRequest
-	84,  // 84: vtctlservice.Vtctld.ReloadSchemaKeyspace:input_type -> vtctldata.ReloadSchemaKeyspaceRequest
-	85,  // 85: vtctlservice.Vtctld.ReloadSchemaShard:input_type -> vtctldata.ReloadSchemaShardRequest
-	86,  // 86: vtctlservice.Vtctld.RemoveBackup:input_type -> vtctldata.RemoveBackupRequest
-	87,  // 87: vtctlservice.Vtctld.RemoveKeyspaceCell:input_type -> vtctldata.RemoveKeyspaceCellRequest
-	88,  // 88: vtctlservice.Vtctld.RemoveShardCell:input_type -> vtctldata.RemoveShardCellRequest
-	89,  // 89: vtctlservice.Vtctld.ReparentTablet:input_type -> vtctldata.ReparentTabletRequest
-	90,  // 90: vtctlservice.Vtctld.ReshardCreate:input_type -> vtctldata.ReshardCreateRequest
-	91,  // 91: vtctlservice.Vtctld.RestoreFromBackup:input_type -> vtctldata.RestoreFromBackupRequest
-	92,  // 92: vtctlservice.Vtctld.RetrySchemaMigration:input_type -> vtctldata.RetrySchemaMigrationRequest
-	93,  // 93: vtctlservice.Vtctld.RunHealthCheck:input_type -> vtctldata.RunHealthCheckRequest
-	94,  // 94: vtctlservice.Vtctld.SetKeyspaceDurabilityPolicy:input_type -> vtctldata.SetKeyspaceDurabilityPolicyRequest
-	95,  // 95: vtctlservice.Vtctld.SetShardIsPrimaryServing:input_type -> vtctldata.SetShardIsPrimaryServingRequest
-	96,  // 96: vtctlservice.Vtctld.SetShardTabletControl:input_type -> vtctldata.SetShardTabletControlRequest
-	97,  // 97: vtctlservice.Vtctld.SetVtorcEmergencyReparent:input_type -> vtctldata.SetVtorcEmergencyReparentRequest
-	98,  // 98: vtctlservice.Vtctld.SetWritable:input_type -> vtctldata.SetWritableRequest
-	99,  // 99: vtctlservice.Vtctld.ShardReplicationAdd:input_type -> vtctldata.ShardReplicationAddRequest
-	100, // 100: vtctlservice.Vtctld.ShardReplicationFix:input_type -> vtctldata.ShardReplicationFixRequest
-	101, // 101: vtctlservice.Vtctld.ShardReplicationPositions:input_type -> vtctldata.ShardReplicationPositionsRequest
-	102, // 102: vtctlservice.Vtctld.ShardReplicationRemove:input_type -> vtctldata.ShardReplicationRemoveRequest
-	103, // 103: vtctlservice.Vtctld.SleepTablet:input_type -> vtctldata.SleepTabletRequest
-	104, // 104: vtctlservice.Vtctld.SourceShardAdd:input_type -> vtctldata.SourceShardAddRequest
-	105, // 105: vtctlservice.Vtctld.SourceShardDelete:input_type -> vtctldata.SourceShardDeleteRequest
-	106, // 106: vtctlservice.Vtctld.StartReplication:input_type -> vtctldata.StartReplicationRequest
-	107, // 107: vtctlservice.Vtctld.StopReplication:input_type -> vtctldata.StopReplicationRequest
-	108, // 108: vtctlservice.Vtctld.TabletExternallyReparented:input_type -> vtctldata.TabletExternallyReparentedRequest
-	109, // 109: vtctlservice.Vtctld.UpdateCellInfo:input_type -> vtctldata.UpdateCellInfoRequest
-	110, // 110: vtctlservice.Vtctld.UpdateCellsAlias:input_type -> vtctldata.UpdateCellsAliasRequest
-	111, // 111: vtctlservice.Vtctld.Validate:input_type -> vtctldata.ValidateRequest
-	112, // 112: vtctlservice.Vtctld.ValidateKeyspace:input_type -> vtctldata.ValidateKeyspaceRequest
-	113, // 113: vtctlservice.Vtctld.ValidatePermissionsKeyspace:input_type -> vtctldata.ValidatePermissionsKeyspaceRequest
-	114, // 114: vtctlservice.Vtctld.ValidateSchemaKeyspace:input_type -> vtctldata.ValidateSchemaKeyspaceRequest
-	115, // 115: vtctlservice.Vtctld.ValidateShard:input_type -> vtctldata.ValidateShardRequest
-	116, // 116: vtctlservice.Vtctld.ValidateVersionKeyspace:input_type -> vtctldata.ValidateVersionKeyspaceRequest
-	117, // 117: vtctlservice.Vtctld.ValidateVersionShard:input_type -> vtctldata.ValidateVersionShardRequest
-	118, // 118: vtctlservice.Vtctld.ValidateVSchema:input_type -> vtctldata.ValidateVSchemaRequest
-	119, // 119: vtctlservice.Vtctld.VDiffCreate:input_type -> vtctldata.VDiffCreateRequest
-	120, // 120: vtctlservice.Vtctld.VDiffDelete:input_type -> vtctldata.VDiffDeleteRequest
-	121, // 121: vtctlservice.Vtctld.VDiffResume:input_type -> vtctldata.VDiffResumeRequest
-	122, // 122: vtctlservice.Vtctld.VDiffShow:input_type -> vtctldata.VDiffShowRequest
-	123, // 123: vtctlservice.Vtctld.VDiffStop:input_type -> vtctldata.VDiffStopRequest
-	124, // 124: vtctlservice.Vtctld.VDiffUpdate:input_type -> vtctldata.VDiffUpdateRequest
-	125, // 125: vtctlservice.Vtctld.WorkflowDelete:input_type -> vtctldata.WorkflowDeleteRequest
-	126, // 126: vtctlservice.Vtctld.WorkflowStatus:input_type -> vtctldata.WorkflowStatusRequest
-	127, // 127: vtctlservice.Vtctld.WorkflowSwitchTraffic:input_type -> vtctldata.WorkflowSwitchTrafficRequest
-	128, // 128: vtctlservice.Vtctld.WorkflowUpdate:input_type -> vtctldata.WorkflowUpdateRequest
-	129, // 129: vtctlservice.Vtctld.GetMirrorRules:input_type -> vtctldata.GetMirrorRulesRequest
-	130, // 130: vtctlservice.Vtctld.WorkflowMirrorTraffic:input_type -> vtctldata.WorkflowMirrorTrafficRequest
-	131, // 131: vtctlservice.Vtctld.UpdateQueryThrottlerConfig:input_type -> vtctldata.UpdateQueryThrottlerConfigRequest
-	132, // 132: vtctlservice.Vtctl.ExecuteVtctlCommand:output_type -> vtctldata.ExecuteVtctlCommandResponse
-	133, // 133: vtctlservice.Vtctld.AddCellInfo:output_type -> vtctldata.AddCellInfoResponse
-	134, // 134: vtctlservice.Vtctld.AddCellsAlias:output_type -> vtctldata.AddCellsAliasResponse
-	135, // 135: vtctlservice.Vtctld.ApplyRoutingRules:output_type -> vtctldata.ApplyRoutingRulesResponse
-	136, // 136: vtctlservice.Vtctld.ApplySchema:output_type -> vtctldata.ApplySchemaResponse
-	137, // 137: vtctlservice.Vtctld.ApplyKeyspaceRoutingRules:output_type -> vtctldata.ApplyKeyspaceRoutingRulesResponse
-	138, // 138: vtctlservice.Vtctld.ApplyShardRoutingRules:output_type -> vtctldata.ApplyShardRoutingRulesResponse
-	139, // 139: vtctlservice.Vtctld.ApplyVSchema:output_type -> vtctldata.ApplyVSchemaResponse
-	140, // 140: vtctlservice.Vtctld.Backup:output_type -> vtctldata.BackupResponse
-	140, // 141: vtctlservice.Vtctld.BackupShard:output_type -> vtctldata.BackupResponse
-	141, // 142: vtctlservice.Vtctld.CancelSchemaMigration:output_type -> vtctldata.CancelSchemaMigrationResponse
-	142, // 143: vtctlservice.Vtctld.ChangeTabletTags:output_type -> vtctldata.ChangeTabletTagsResponse
-	143, // 144: vtctlservice.Vtctld.ChangeTabletType:output_type -> vtctldata.ChangeTabletTypeResponse
-	144, // 145: vtctlservice.Vtctld.CheckThrottler:output_type -> vtctldata.CheckThrottlerResponse
-	145, // 146: vtctlservice.Vtctld.CleanupSchemaMigration:output_type -> vtctldata.CleanupSchemaMigrationResponse
-	146, // 147: vtctlservice.Vtctld.CompleteSchemaMigration:output_type -> vtctldata.CompleteSchemaMigrationResponse
-	147, // 148: vtctlservice.Vtctld.ConcludeTransaction:output_type -> vtctldata.ConcludeTransactionResponse
-	148, // 149: vtctlservice.Vtctld.CopySchemaShard:output_type -> vtctldata.CopySchemaShardResponse
-	149, // 150: vtctlservice.Vtctld.CreateKeyspace:output_type -> vtctldata.CreateKeyspaceResponse
-	150, // 151: vtctlservice.Vtctld.CreateShard:output_type -> vtctldata.CreateShardResponse
-	151, // 152: vtctlservice.Vtctld.DeleteCellInfo:output_type -> vtctldata.DeleteCellInfoResponse
-	152, // 153: vtctlservice.Vtctld.DeleteCellsAlias:output_type -> vtctldata.DeleteCellsAliasResponse
-	153, // 154: vtctlservice.Vtctld.DeleteKeyspace:output_type -> vtctldata.DeleteKeyspaceResponse
-	154, // 155: vtctlservice.Vtctld.DeleteShards:output_type -> vtctldata.DeleteShardsResponse
-	155, // 156: vtctlservice.Vtctld.DeleteSrvVSchema:output_type -> vtctldata.DeleteSrvVSchemaResponse
-	156, // 157: vtctlservice.Vtctld.DeleteTablets:output_type -> vtctldata.DeleteTabletsResponse
-	157, // 158: vtctlservice.Vtctld.EmergencyReparentShard:output_type -> vtctldata.EmergencyReparentShardResponse
-	158, // 159: vtctlservice.Vtctld.ExecuteFetchAsApp:output_type -> vtctldata.ExecuteFetchAsAppResponse
-	159, // 160: vtctlservice.Vtctld.ExecuteFetchAsDBA:output_type -> vtctldata.ExecuteFetchAsDBAResponse
-	160, // 161: vtctlservice.Vtctld.ExecuteHook:output_type -> vtctldata.ExecuteHookResponse
-	161, // 162: vtctlservice.Vtctld.ExecuteMultiFetchAsDBA:output_type -> vtctldata.ExecuteMultiFetchAsDBAResponse
-	162, // 163: vtctlservice.Vtctld.FindAllShardsInKeyspace:output_type -> vtctldata.FindAllShardsInKeyspaceResponse
-	163, // 164: vtctlservice.Vtctld.ForceCutOverSchemaMigration:output_type -> vtctldata.ForceCutOverSchemaMigrationResponse
-	164, // 165: vtctlservice.Vtctld.GetBackups:output_type -> vtctldata.GetBackupsResponse
-	165, // 166: vtctlservice.Vtctld.GetCellInfo:output_type -> vtctldata.GetCellInfoResponse
-	166, // 167: vtctlservice.Vtctld.GetCellInfoNames:output_type -> vtctldata.GetCellInfoNamesResponse
-	167, // 168: vtctlservice.Vtctld.GetCellsAliases:output_type -> vtctldata.GetCellsAliasesResponse
-	168, // 169: vtctlservice.Vtctld.GetFullStatus:output_type -> vtctldata.GetFullStatusResponse
-	169, // 170: vtctlservice.Vtctld.GetKeyspace:output_type -> vtctldata.GetKeyspaceResponse
-	170, // 171: vtctlservice.Vtctld.GetKeyspaces:output_type -> vtctldata.GetKeyspacesResponse
-	171, // 172: vtctlservice.Vtctld.GetKeyspaceRoutingRules:output_type -> vtctldata.GetKeyspaceRoutingRulesResponse
-	172, // 173: vtctlservice.Vtctld.GetPermissions:output_type -> vtctldata.GetPermissionsResponse
-	173, // 174: vtctlservice.Vtctld.GetRoutingRules:output_type -> vtctldata.GetRoutingRulesResponse
-	174, // 175: vtctlservice.Vtctld.GetSchema:output_type -> vtctldata.GetSchemaResponse
-	175, // 176: vtctlservice.Vtctld.GetSchemaMigrations:output_type -> vtctldata.GetSchemaMigrationsResponse
-	176, // 177: vtctlservice.Vtctld.GetShardReplication:output_type -> vtctldata.GetShardReplicationResponse
-	177, // 178: vtctlservice.Vtctld.GetShard:output_type -> vtctldata.GetShardResponse
-	178, // 179: vtctlservice.Vtctld.GetShardRoutingRules:output_type -> vtctldata.GetShardRoutingRulesResponse
-	179, // 180: vtctlservice.Vtctld.GetSrvKeyspaceNames:output_type -> vtctldata.GetSrvKeyspaceNamesResponse
-	180, // 181: vtctlservice.Vtctld.GetSrvKeyspaces:output_type -> vtctldata.GetSrvKeyspacesResponse
-	181, // 182: vtctlservice.Vtctld.UpdateThrottlerConfig:output_type -> vtctldata.UpdateThrottlerConfigResponse
-	182, // 183: vtctlservice.Vtctld.GetSrvVSchema:output_type -> vtctldata.GetSrvVSchemaResponse
-	183, // 184: vtctlservice.Vtctld.GetSrvVSchemas:output_type -> vtctldata.GetSrvVSchemasResponse
-	184, // 185: vtctlservice.Vtctld.GetTablet:output_type -> vtctldata.GetTabletResponse
-	185, // 186: vtctlservice.Vtctld.GetTablets:output_type -> vtctldata.GetTabletsResponse
-	186, // 187: vtctlservice.Vtctld.GetThrottlerStatus:output_type -> vtctldata.GetThrottlerStatusResponse
-	187, // 188: vtctlservice.Vtctld.GetTopologyPath:output_type -> vtctldata.GetTopologyPathResponse
-	188, // 189: vtctlservice.Vtctld.GetTransactionInfo:output_type -> vtctldata.GetTransactionInfoResponse
-	189, // 190: vtctlservice.Vtctld.GetUnresolvedTransactions:output_type -> vtctldata.GetUnresolvedTransactionsResponse
-	190, // 191: vtctlservice.Vtctld.GetVersion:output_type -> vtctldata.GetVersionResponse
-	191, // 192: vtctlservice.Vtctld.GetVSchema:output_type -> vtctldata.GetVSchemaResponse
-	192, // 193: vtctlservice.Vtctld.GetWorkflows:output_type -> vtctldata.GetWorkflowsResponse
-	193, // 194: vtctlservice.Vtctld.InitShardPrimary:output_type -> vtctldata.InitShardPrimaryResponse
-	194, // 195: vtctlservice.Vtctld.LaunchSchemaMigration:output_type -> vtctldata.LaunchSchemaMigrationResponse
-	195, // 196: vtctlservice.Vtctld.LookupVindexComplete:output_type -> vtctldata.LookupVindexCompleteResponse
-	196, // 197: vtctlservice.Vtctld.LookupVindexCreate:output_type -> vtctldata.LookupVindexCreateResponse
-	197, // 198: vtctlservice.Vtctld.LookupVindexExternalize:output_type -> vtctldata.LookupVindexExternalizeResponse
-	198, // 199: vtctlservice.Vtctld.LookupVindexInternalize:output_type -> vtctldata.LookupVindexInternalizeResponse
-	199, // 200: vtctlservice.Vtctld.MaterializeCreate:output_type -> vtctldata.MaterializeCreateResponse
-	200, // 201: vtctlservice.Vtctld.WorkflowAddTables:output_type -> vtctldata.WorkflowAddTablesResponse
-	201, // 202: vtctlservice.Vtctld.MigrateCreate:output_type -> vtctldata.WorkflowStatusResponse
-	202, // 203: vtctlservice.Vtctld.MountRegister:output_type -> vtctldata.MountRegisterResponse
-	203, // 204: vtctlservice.Vtctld.MountUnregister:output_type -> vtctldata.MountUnregisterResponse
-	204, // 205: vtctlservice.Vtctld.MountShow:output_type -> vtctldata.MountShowResponse
-	205, // 206: vtctlservice.Vtctld.MountList:output_type -> vtctldata.MountListResponse
-	201, // 207: vtctlservice.Vtctld.MoveTablesCreate:output_type -> vtctldata.WorkflowStatusResponse
-	206, // 208: vtctlservice.Vtctld.MoveTablesComplete:output_type -> vtctldata.MoveTablesCompleteResponse
-	207, // 209: vtctlservice.Vtctld.PingTablet:output_type -> vtctldata.PingTabletResponse
-	208, // 210: vtctlservice.Vtctld.PlannedReparentShard:output_type -> vtctldata.PlannedReparentShardResponse
-	209, // 211: vtctlservice.Vtctld.RebuildKeyspaceGraph:output_type -> vtctldata.RebuildKeyspaceGraphResponse
-	210, // 212: vtctlservice.Vtctld.RebuildVSchemaGraph:output_type -> vtctldata.RebuildVSchemaGraphResponse
-	211, // 213: vtctlservice.Vtctld.RefreshState:output_type -> vtctldata.RefreshStateResponse
-	212, // 214: vtctlservice.Vtctld.RefreshStateByShard:output_type -> vtctldata.RefreshStateByShardResponse
-	213, // 215: vtctlservice.Vtctld.ReloadSchema:output_type -> vtctldata.ReloadSchemaResponse
-	214, // 216: vtctlservice.Vtctld.ReloadSchemaKeyspace:output_type -> vtctldata.ReloadSchemaKeyspaceResponse
-	215, // 217: vtctlservice.Vtctld.ReloadSchemaShard:output_type -> vtctldata.ReloadSchemaShardResponse
-	216, // 218: vtctlservice.Vtctld.RemoveBackup:output_type -> vtctldata.RemoveBackupResponse
-	217, // 219: vtctlservice.Vtctld.RemoveKeyspaceCell:output_type -> vtctldata.RemoveKeyspaceCellResponse
-	218, // 220: vtctlservice.Vtctld.RemoveShardCell:output_type -> vtctldata.RemoveShardCellResponse
-	219, // 221: vtctlservice.Vtctld.ReparentTablet:output_type -> vtctldata.ReparentTabletResponse
-	201, // 222: vtctlservice.Vtctld.ReshardCreate:output_type -> vtctldata.WorkflowStatusResponse
-	220, // 223: vtctlservice.Vtctld.RestoreFromBackup:output_type -> vtctldata.RestoreFromBackupResponse
-	221, // 224: vtctlservice.Vtctld.RetrySchemaMigration:output_type -> vtctldata.RetrySchemaMigrationResponse
-	222, // 225: vtctlservice.Vtctld.RunHealthCheck:output_type -> vtctldata.RunHealthCheckResponse
-	223, // 226: vtctlservice.Vtctld.SetKeyspaceDurabilityPolicy:output_type -> vtctldata.SetKeyspaceDurabilityPolicyResponse
-	224, // 227: vtctlservice.Vtctld.SetShardIsPrimaryServing:output_type -> vtctldata.SetShardIsPrimaryServingResponse
-	225, // 228: vtctlservice.Vtctld.SetShardTabletControl:output_type -> vtctldata.SetShardTabletControlResponse
-	226, // 229: vtctlservice.Vtctld.SetVtorcEmergencyReparent:output_type -> vtctldata.SetVtorcEmergencyReparentResponse
-	227, // 230: vtctlservice.Vtctld.SetWritable:output_type -> vtctldata.SetWritableResponse
-	228, // 231: vtctlservice.Vtctld.ShardReplicationAdd:output_type -> vtctldata.ShardReplicationAddResponse
-	229, // 232: vtctlservice.Vtctld.ShardReplicationFix:output_type -> vtctldata.ShardReplicationFixResponse
-	230, // 233: vtctlservice.Vtctld.ShardReplicationPositions:output_type -> vtctldata.ShardReplicationPositionsResponse
-	231, // 234: vtctlservice.Vtctld.ShardReplicationRemove:output_type -> vtctldata.ShardReplicationRemoveResponse
-	232, // 235: vtctlservice.Vtctld.SleepTablet:output_type -> vtctldata.SleepTabletResponse
-	233, // 236: vtctlservice.Vtctld.SourceShardAdd:output_type -> vtctldata.SourceShardAddResponse
-	234, // 237: vtctlservice.Vtctld.SourceShardDelete:output_type -> vtctldata.SourceShardDeleteResponse
-	235, // 238: vtctlservice.Vtctld.StartReplication:output_type -> vtctldata.StartReplicationResponse
-	236, // 239: vtctlservice.Vtctld.StopReplication:output_type -> vtctldata.StopReplicationResponse
-	237, // 240: vtctlservice.Vtctld.TabletExternallyReparented:output_type -> vtctldata.TabletExternallyReparentedResponse
-	238, // 241: vtctlservice.Vtctld.UpdateCellInfo:output_type -> vtctldata.UpdateCellInfoResponse
-	239, // 242: vtctlservice.Vtctld.UpdateCellsAlias:output_type -> vtctldata.UpdateCellsAliasResponse
-	240, // 243: vtctlservice.Vtctld.Validate:output_type -> vtctldata.ValidateResponse
-	241, // 244: vtctlservice.Vtctld.ValidateKeyspace:output_type -> vtctldata.ValidateKeyspaceResponse
-	242, // 245: vtctlservice.Vtctld.ValidatePermissionsKeyspace:output_type -> vtctldata.ValidatePermissionsKeyspaceResponse
-	243, // 246: vtctlservice.Vtctld.ValidateSchemaKeyspace:output_type -> vtctldata.ValidateSchemaKeyspaceResponse
-	244, // 247: vtctlservice.Vtctld.ValidateShard:output_type -> vtctldata.ValidateShardResponse
-	245, // 248: vtctlservice.Vtctld.ValidateVersionKeyspace:output_type -> vtctldata.ValidateVersionKeyspaceResponse
-	246, // 249: vtctlservice.Vtctld.ValidateVersionShard:output_type -> vtctldata.ValidateVersionShardResponse
-	247, // 250: vtctlservice.Vtctld.ValidateVSchema:output_type -> vtctldata.ValidateVSchemaResponse
-	248, // 251: vtctlservice.Vtctld.VDiffCreate:output_type -> vtctldata.VDiffCreateResponse
-	249, // 252: vtctlservice.Vtctld.VDiffDelete:output_type -> vtctldata.VDiffDeleteResponse
-	250, // 253: vtctlservice.Vtctld.VDiffResume:output_type -> vtctldata.VDiffResumeResponse
-	251, // 254: vtctlservice.Vtctld.VDiffShow:output_type -> vtctldata.VDiffShowResponse
-	252, // 255: vtctlservice.Vtctld.VDiffStop:output_type -> vtctldata.VDiffStopResponse
-	253, // 256: vtctlservice.Vtctld.VDiffUpdate:output_type -> vtctldata.VDiffUpdateResponse
-	254, // 257: vtctlservice.Vtctld.WorkflowDelete:output_type -> vtctldata.WorkflowDeleteResponse
-	201, // 258: vtctlservice.Vtctld.WorkflowStatus:output_type -> vtctldata.WorkflowStatusResponse
-	255, // 259: vtctlservice.Vtctld.WorkflowSwitchTraffic:output_type -> vtctldata.WorkflowSwitchTrafficResponse
-	256, // 260: vtctlservice.Vtctld.WorkflowUpdate:output_type -> vtctldata.WorkflowUpdateResponse
-	257, // 261: vtctlservice.Vtctld.GetMirrorRules:output_type -> vtctldata.GetMirrorRulesResponse
-	258, // 262: vtctlservice.Vtctld.WorkflowMirrorTraffic:output_type -> vtctldata.WorkflowMirrorTrafficResponse
-	259, // 263: vtctlservice.Vtctld.UpdateQueryThrottlerConfig:output_type -> vtctldata.UpdateQueryThrottlerConfigResponse
-	132, // [132:264] is the sub-list for method output_type
-	0,   // [0:132] is the sub-list for method input_type
+	37,  // 37: vtctlservice.Vtctld.GetBufferPoolPageLoadStatus:input_type -> vtctldata.GetBufferPoolPageLoadStatusRequest
+	38,  // 38: vtctlservice.Vtctld.GetFullStatus:input_type -> vtctldata.GetFullStatusRequest
+	39,  // 39: vtctlservice.Vtctld.GetKeyspace:input_type -> vtctldata.GetKeyspaceRequest
+	40,  // 40: vtctlservice.Vtctld.GetKeyspaces:input_type -> vtctldata.GetKeyspacesRequest
+	41,  // 41: vtctlservice.Vtctld.GetKeyspaceRoutingRules:input_type -> vtctldata.GetKeyspaceRoutingRulesRequest
+	42,  // 42: vtctlservice.Vtctld.GetPermissions:input_type -> vtctldata.GetPermissionsRequest
+	43,  // 43: vtctlservice.Vtctld.GetRoutingRules:input_type -> vtctldata.GetRoutingRulesRequest
+	44,  // 44: vtctlservice.Vtctld.GetSchema:input_type -> vtctldata.GetSchemaRequest
+	45,  // 45: vtctlservice.Vtctld.GetSchemaMigrations:input_type -> vtctldata.GetSchemaMigrationsRequest
+	46,  // 46: vtctlservice.Vtctld.GetShardReplication:input_type -> vtctldata.GetShardReplicationRequest
+	47,  // 47: vtctlservice.Vtctld.GetShard:input_type -> vtctldata.GetShardRequest
+	48,  // 48: vtctlservice.Vtctld.GetShardRoutingRules:input_type -> vtctldata.GetShardRoutingRulesRequest
+	49,  // 49: vtctlservice.Vtctld.GetSrvKeyspaceNames:input_type -> vtctldata.GetSrvKeyspaceNamesRequest
+	50,  // 50: vtctlservice.Vtctld.GetSrvKeyspaces:input_type -> vtctldata.GetSrvKeyspacesRequest
+	51,  // 51: vtctlservice.Vtctld.UpdateThrottlerConfig:input_type -> vtctldata.UpdateThrottlerConfigRequest
+	52,  // 52: vtctlservice.Vtctld.GetSrvVSchema:input_type -> vtctldata.GetSrvVSchemaRequest
+	53,  // 53: vtctlservice.Vtctld.GetSrvVSchemas:input_type -> vtctldata.GetSrvVSchemasRequest
+	54,  // 54: vtctlservice.Vtctld.GetTablet:input_type -> vtctldata.GetTabletRequest
+	55,  // 55: vtctlservice.Vtctld.GetTablets:input_type -> vtctldata.GetTabletsRequest
+	56,  // 56: vtctlservice.Vtctld.GetThrottlerStatus:input_type -> vtctldata.GetThrottlerStatusRequest
+	57,  // 57: vtctlservice.Vtctld.GetTopologyPath:input_type -> vtctldata.GetTopologyPathRequest
+	58,  // 58: vtctlservice.Vtctld.GetTransactionInfo:input_type -> vtctldata.GetTransactionInfoRequest
+	59,  // 59: vtctlservice.Vtctld.GetUnresolvedTransactions:input_type -> vtctldata.GetUnresolvedTransactionsRequest
+	60,  // 60: vtctlservice.Vtctld.GetVersion:input_type -> vtctldata.GetVersionRequest
+	61,  // 61: vtctlservice.Vtctld.GetVSchema:input_type -> vtctldata.GetVSchemaRequest
+	62,  // 62: vtctlservice.Vtctld.GetWorkflows:input_type -> vtctldata.GetWorkflowsRequest
+	63,  // 63: vtctlservice.Vtctld.InitShardPrimary:input_type -> vtctldata.InitShardPrimaryRequest
+	64,  // 64: vtctlservice.Vtctld.LaunchSchemaMigration:input_type -> vtctldata.LaunchSchemaMigrationRequest
+	65,  // 65: vtctlservice.Vtctld.LoadBufferPoolPagesFromPrimary:input_type -> vtctldata.LoadBufferPoolPagesFromPrimaryRequest
+	66,  // 66: vtctlservice.Vtctld.RestartWithBufferPoolPrewarm:input_type -> vtctldata.RestartWithBufferPoolPrewarmRequest
+	67,  // 67: vtctlservice.Vtctld.LookupVindexComplete:input_type -> vtctldata.LookupVindexCompleteRequest
+	68,  // 68: vtctlservice.Vtctld.LookupVindexCreate:input_type -> vtctldata.LookupVindexCreateRequest
+	69,  // 69: vtctlservice.Vtctld.LookupVindexExternalize:input_type -> vtctldata.LookupVindexExternalizeRequest
+	70,  // 70: vtctlservice.Vtctld.LookupVindexInternalize:input_type -> vtctldata.LookupVindexInternalizeRequest
+	71,  // 71: vtctlservice.Vtctld.MaterializeCreate:input_type -> vtctldata.MaterializeCreateRequest
+	72,  // 72: vtctlservice.Vtctld.WorkflowAddTables:input_type -> vtctldata.WorkflowAddTablesRequest
+	73,  // 73: vtctlservice.Vtctld.MigrateCreate:input_type -> vtctldata.MigrateCreateRequest
+	74,  // 74: vtctlservice.Vtctld.MountRegister:input_type -> vtctldata.MountRegisterRequest
+	75,  // 75: vtctlservice.Vtctld.MountUnregister:input_type -> vtctldata.MountUnregisterRequest
+	76,  // 76: vtctlservice.Vtctld.MountShow:input_type -> vtctldata.MountShowRequest
+	77,  // 77: vtctlservice.Vtctld.MountList:input_type -> vtctldata.MountListRequest
+	78,  // 78: vtctlservice.Vtctld.MoveTablesCreate:input_type -> vtctldata.MoveTablesCreateRequest
+	79,  // 79: vtctlservice.Vtctld.MoveTablesComplete:input_type -> vtctldata.MoveTablesCompleteRequest
+	80,  // 80: vtctlservice.Vtctld.PingTablet:input_type -> vtctldata.PingTabletRequest
+	81,  // 81: vtctlservice.Vtctld.PlannedReparentShard:input_type -> vtctldata.PlannedReparentShardRequest
+	82,  // 82: vtctlservice.Vtctld.RebuildKeyspaceGraph:input_type -> vtctldata.RebuildKeyspaceGraphRequest
+	83,  // 83: vtctlservice.Vtctld.RebuildVSchemaGraph:input_type -> vtctldata.RebuildVSchemaGraphRequest
+	84,  // 84: vtctlservice.Vtctld.RefreshState:input_type -> vtctldata.RefreshStateRequest
+	85,  // 85: vtctlservice.Vtctld.RefreshStateByShard:input_type -> vtctldata.RefreshStateByShardRequest
+	86,  // 86: vtctlservice.Vtctld.ReloadSchema:input_type -> vtctldata.ReloadSchemaRequest
+	87,  // 87: vtctlservice.Vtctld.ReloadSchemaKeyspace:input_type -> vtctldata.ReloadSchemaKeyspaceRequest
+	88,  // 88: vtctlservice.Vtctld.ReloadSchemaShard:input_type -> vtctldata.ReloadSchemaShardRequest
+	89,  // 89: vtctlservice.Vtctld.RemoveBackup:input_type -> vtctldata.RemoveBackupRequest
+	90,  // 90: vtctlservice.Vtctld.RemoveKeyspaceCell:input_type -> vtctldata.RemoveKeyspaceCellRequest
+	91,  // 91: vtctlservice.Vtctld.RemoveShardCell:input_type -> vtctldata.RemoveShardCellRequest
+	92,  // 92: vtctlservice.Vtctld.ReparentTablet:input_type -> vtctldata.ReparentTabletRequest
+	93,  // 93: vtctlservice.Vtctld.ReshardCreate:input_type -> vtctldata.ReshardCreateRequest
+	94,  // 94: vtctlservice.Vtctld.RestoreFromBackup:input_type -> vtctldata.RestoreFromBackupRequest
+	95,  // 95: vtctlservice.Vtctld.RetrySchemaMigration:input_type -> vtctldata.RetrySchemaMigrationRequest
+	96,  // 96: vtctlservice.Vtctld.RunHealthCheck:input_type -> vtctldata.RunHealthCheckRequest
+	97,  // 97: vtctlservice.Vtctld.SetKeyspaceDurabilityPolicy:input_type -> vtctldata.SetKeyspaceDurabilityPolicyRequest
+	98,  // 98: vtctlservice.Vtctld.SetShardIsPrimaryServing:input_type -> vtctldata.SetShardIsPrimaryServingRequest
+	99,  // 99: vtctlservice.Vtctld.SetShardTabletControl:input_type -> vtctldata.SetShardTabletControlRequest
+	100, // 100: vtctlservice.Vtctld.SetVtorcEmergencyReparent:input_type -> vtctldata.SetVtorcEmergencyReparentRequest
+	101, // 101: vtctlservice.Vtctld.SetWritable:input_type -> vtctldata.SetWritableRequest
+	102, // 102: vtctlservice.Vtctld.ShardReplicationAdd:input_type -> vtctldata.ShardReplicationAddRequest
+	103, // 103: vtctlservice.Vtctld.ShardReplicationFix:input_type -> vtctldata.ShardReplicationFixRequest
+	104, // 104: vtctlservice.Vtctld.ShardReplicationPositions:input_type -> vtctldata.ShardReplicationPositionsRequest
+	105, // 105: vtctlservice.Vtctld.ShardReplicationRemove:input_type -> vtctldata.ShardReplicationRemoveRequest
+	106, // 106: vtctlservice.Vtctld.SleepTablet:input_type -> vtctldata.SleepTabletRequest
+	107, // 107: vtctlservice.Vtctld.SourceShardAdd:input_type -> vtctldata.SourceShardAddRequest
+	108, // 108: vtctlservice.Vtctld.SourceShardDelete:input_type -> vtctldata.SourceShardDeleteRequest
+	109, // 109: vtctlservice.Vtctld.StartReplication:input_type -> vtctldata.StartReplicationRequest
+	110, // 110: vtctlservice.Vtctld.StopReplication:input_type -> vtctldata.StopReplicationRequest
+	111, // 111: vtctlservice.Vtctld.TabletExternallyReparented:input_type -> vtctldata.TabletExternallyReparentedRequest
+	112, // 112: vtctlservice.Vtctld.UpdateCellInfo:input_type -> vtctldata.UpdateCellInfoRequest
+	113, // 113: vtctlservice.Vtctld.UpdateCellsAlias:input_type -> vtctldata.UpdateCellsAliasRequest
+	114, // 114: vtctlservice.Vtctld.Validate:input_type -> vtctldata.ValidateRequest
+	115, // 115: vtctlservice.Vtctld.ValidateKeyspace:input_type -> vtctldata.ValidateKeyspaceRequest
+	116, // 116: vtctlservice.Vtctld.ValidatePermissionsKeyspace:input_type -> vtctldata.ValidatePermissionsKeyspaceRequest
+	117, // 117: vtctlservice.Vtctld.ValidateSchemaKeyspace:input_type -> vtctldata.ValidateSchemaKeyspaceRequest
+	118, // 118: vtctlservice.Vtctld.ValidateShard:input_type -> vtctldata.ValidateShardRequest
+	119, // 119: vtctlservice.Vtctld.ValidateVersionKeyspace:input_type -> vtctldata.ValidateVersionKeyspaceRequest
+	120, // 120: vtctlservice.Vtctld.ValidateVersionShard:input_type -> vtctldata.ValidateVersionShardRequest
+	121, // 121: vtctlservice.Vtctld.ValidateVSchema:input_type -> vtctldata.ValidateVSchemaRequest
+	122, // 122: vtctlservice.Vtctld.VDiffCreate:input_type -> vtctldata.VDiffCreateRequest
+	123, // 123: vtctlservice.Vtctld.VDiffDelete:input_type -> vtctldata.VDiffDeleteRequest
+	124, // 124: vtctlservice.Vtctld.VDiffResume:input_type -> vtctldata.VDiffResumeRequest
+	125, // 125: vtctlservice.Vtctld.VDiffShow:input_type -> vtctldata.VDiffShowRequest
+	126, // 126: vtctlservice.Vtctld.VDiffStop:input_type -> vtctldata.VDiffStopRequest
+	127, // 127: vtctlservice.Vtctld.VDiffUpdate:input_type -> vtctldata.VDiffUpdateRequest
+	128, // 128: vtctlservice.Vtctld.WorkflowDelete:input_type -> vtctldata.WorkflowDeleteRequest
+	129, // 129: vtctlservice.Vtctld.WorkflowStatus:input_type -> vtctldata.WorkflowStatusRequest
+	130, // 130: vtctlservice.Vtctld.WorkflowSwitchTraffic:input_type -> vtctldata.WorkflowSwitchTrafficRequest
+	131, // 131: vtctlservice.Vtctld.WorkflowUpdate:input_type -> vtctldata.WorkflowUpdateRequest
+	132, // 132: vtctlservice.Vtctld.GetMirrorRules:input_type -> vtctldata.GetMirrorRulesRequest
+	133, // 133: vtctlservice.Vtctld.WorkflowMirrorTraffic:input_type -> vtctldata.WorkflowMirrorTrafficRequest
+	134, // 134: vtctlservice.Vtctld.UpdateQueryThrottlerConfig:input_type -> vtctldata.UpdateQueryThrottlerConfigRequest
+	135, // 135: vtctlservice.Vtctl.ExecuteVtctlCommand:output_type -> vtctldata.ExecuteVtctlCommandResponse
+	136, // 136: vtctlservice.Vtctld.AddCellInfo:output_type -> vtctldata.AddCellInfoResponse
+	137, // 137: vtctlservice.Vtctld.AddCellsAlias:output_type -> vtctldata.AddCellsAliasResponse
+	138, // 138: vtctlservice.Vtctld.ApplyRoutingRules:output_type -> vtctldata.ApplyRoutingRulesResponse
+	139, // 139: vtctlservice.Vtctld.ApplySchema:output_type -> vtctldata.ApplySchemaResponse
+	140, // 140: vtctlservice.Vtctld.ApplyKeyspaceRoutingRules:output_type -> vtctldata.ApplyKeyspaceRoutingRulesResponse
+	141, // 141: vtctlservice.Vtctld.ApplyShardRoutingRules:output_type -> vtctldata.ApplyShardRoutingRulesResponse
+	142, // 142: vtctlservice.Vtctld.ApplyVSchema:output_type -> vtctldata.ApplyVSchemaResponse
+	143, // 143: vtctlservice.Vtctld.Backup:output_type -> vtctldata.BackupResponse
+	143, // 144: vtctlservice.Vtctld.BackupShard:output_type -> vtctldata.BackupResponse
+	144, // 145: vtctlservice.Vtctld.CancelSchemaMigration:output_type -> vtctldata.CancelSchemaMigrationResponse
+	145, // 146: vtctlservice.Vtctld.ChangeTabletTags:output_type -> vtctldata.ChangeTabletTagsResponse
+	146, // 147: vtctlservice.Vtctld.ChangeTabletType:output_type -> vtctldata.ChangeTabletTypeResponse
+	147, // 148: vtctlservice.Vtctld.CheckThrottler:output_type -> vtctldata.CheckThrottlerResponse
+	148, // 149: vtctlservice.Vtctld.CleanupSchemaMigration:output_type -> vtctldata.CleanupSchemaMigrationResponse
+	149, // 150: vtctlservice.Vtctld.CompleteSchemaMigration:output_type -> vtctldata.CompleteSchemaMigrationResponse
+	150, // 151: vtctlservice.Vtctld.ConcludeTransaction:output_type -> vtctldata.ConcludeTransactionResponse
+	151, // 152: vtctlservice.Vtctld.CopySchemaShard:output_type -> vtctldata.CopySchemaShardResponse
+	152, // 153: vtctlservice.Vtctld.CreateKeyspace:output_type -> vtctldata.CreateKeyspaceResponse
+	153, // 154: vtctlservice.Vtctld.CreateShard:output_type -> vtctldata.CreateShardResponse
+	154, // 155: vtctlservice.Vtctld.DeleteCellInfo:output_type -> vtctldata.DeleteCellInfoResponse
+	155, // 156: vtctlservice.Vtctld.DeleteCellsAlias:output_type -> vtctldata.DeleteCellsAliasResponse
+	156, // 157: vtctlservice.Vtctld.DeleteKeyspace:output_type -> vtctldata.DeleteKeyspaceResponse
+	157, // 158: vtctlservice.Vtctld.DeleteShards:output_type -> vtctldata.DeleteShardsResponse
+	158, // 159: vtctlservice.Vtctld.DeleteSrvVSchema:output_type -> vtctldata.DeleteSrvVSchemaResponse
+	159, // 160: vtctlservice.Vtctld.DeleteTablets:output_type -> vtctldata.DeleteTabletsResponse
+	160, // 161: vtctlservice.Vtctld.EmergencyReparentShard:output_type -> vtctldata.EmergencyReparentShardResponse
+	161, // 162: vtctlservice.Vtctld.ExecuteFetchAsApp:output_type -> vtctldata.ExecuteFetchAsAppResponse
+	162, // 163: vtctlservice.Vtctld.ExecuteFetchAsDBA:output_type -> vtctldata.ExecuteFetchAsDBAResponse
+	163, // 164: vtctlservice.Vtctld.ExecuteHook:output_type -> vtctldata.ExecuteHookResponse
+	164, // 165: vtctlservice.Vtctld.ExecuteMultiFetchAsDBA:output_type -> vtctldata.ExecuteMultiFetchAsDBAResponse
+	165, // 166: vtctlservice.Vtctld.FindAllShardsInKeyspace:output_type -> vtctldata.FindAllShardsInKeyspaceResponse
+	166, // 167: vtctlservice.Vtctld.ForceCutOverSchemaMigration:output_type -> vtctldata.ForceCutOverSchemaMigrationResponse
+	167, // 168: vtctlservice.Vtctld.GetBackups:output_type -> vtctldata.GetBackupsResponse
+	168, // 169: vtctlservice.Vtctld.GetCellInfo:output_type -> vtctldata.GetCellInfoResponse
+	169, // 170: vtctlservice.Vtctld.GetCellInfoNames:output_type -> vtctldata.GetCellInfoNamesResponse
+	170, // 171: vtctlservice.Vtctld.GetCellsAliases:output_type -> vtctldata.GetCellsAliasesResponse
+	171, // 172: vtctlservice.Vtctld.GetBufferPoolPageLoadStatus:output_type -> vtctldata.GetBufferPoolPageLoadStatusResponse
+	172, // 173: vtctlservice.Vtctld.GetFullStatus:output_type -> vtctldata.GetFullStatusResponse
+	173, // 174: vtctlservice.Vtctld.GetKeyspace:output_type -> vtctldata.GetKeyspaceResponse
+	174, // 175: vtctlservice.Vtctld.GetKeyspaces:output_type -> vtctldata.GetKeyspacesResponse
+	175, // 176: vtctlservice.Vtctld.GetKeyspaceRoutingRules:output_type -> vtctldata.GetKeyspaceRoutingRulesResponse
+	176, // 177: vtctlservice.Vtctld.GetPermissions:output_type -> vtctldata.GetPermissionsResponse
+	177, // 178: vtctlservice.Vtctld.GetRoutingRules:output_type -> vtctldata.GetRoutingRulesResponse
+	178, // 179: vtctlservice.Vtctld.GetSchema:output_type -> vtctldata.GetSchemaResponse
+	179, // 180: vtctlservice.Vtctld.GetSchemaMigrations:output_type -> vtctldata.GetSchemaMigrationsResponse
+	180, // 181: vtctlservice.Vtctld.GetShardReplication:output_type -> vtctldata.GetShardReplicationResponse
+	181, // 182: vtctlservice.Vtctld.GetShard:output_type -> vtctldata.GetShardResponse
+	182, // 183: vtctlservice.Vtctld.GetShardRoutingRules:output_type -> vtctldata.GetShardRoutingRulesResponse
+	183, // 184: vtctlservice.Vtctld.GetSrvKeyspaceNames:output_type -> vtctldata.GetSrvKeyspaceNamesResponse
+	184, // 185: vtctlservice.Vtctld.GetSrvKeyspaces:output_type -> vtctldata.GetSrvKeyspacesResponse
+	185, // 186: vtctlservice.Vtctld.UpdateThrottlerConfig:output_type -> vtctldata.UpdateThrottlerConfigResponse
+	186, // 187: vtctlservice.Vtctld.GetSrvVSchema:output_type -> vtctldata.GetSrvVSchemaResponse
+	187, // 188: vtctlservice.Vtctld.GetSrvVSchemas:output_type -> vtctldata.GetSrvVSchemasResponse
+	188, // 189: vtctlservice.Vtctld.GetTablet:output_type -> vtctldata.GetTabletResponse
+	189, // 190: vtctlservice.Vtctld.GetTablets:output_type -> vtctldata.GetTabletsResponse
+	190, // 191: vtctlservice.Vtctld.GetThrottlerStatus:output_type -> vtctldata.GetThrottlerStatusResponse
+	191, // 192: vtctlservice.Vtctld.GetTopologyPath:output_type -> vtctldata.GetTopologyPathResponse
+	192, // 193: vtctlservice.Vtctld.GetTransactionInfo:output_type -> vtctldata.GetTransactionInfoResponse
+	193, // 194: vtctlservice.Vtctld.GetUnresolvedTransactions:output_type -> vtctldata.GetUnresolvedTransactionsResponse
+	194, // 195: vtctlservice.Vtctld.GetVersion:output_type -> vtctldata.GetVersionResponse
+	195, // 196: vtctlservice.Vtctld.GetVSchema:output_type -> vtctldata.GetVSchemaResponse
+	196, // 197: vtctlservice.Vtctld.GetWorkflows:output_type -> vtctldata.GetWorkflowsResponse
+	197, // 198: vtctlservice.Vtctld.InitShardPrimary:output_type -> vtctldata.InitShardPrimaryResponse
+	198, // 199: vtctlservice.Vtctld.LaunchSchemaMigration:output_type -> vtctldata.LaunchSchemaMigrationResponse
+	199, // 200: vtctlservice.Vtctld.LoadBufferPoolPagesFromPrimary:output_type -> vtctldata.LoadBufferPoolPagesFromPrimaryResponse
+	200, // 201: vtctlservice.Vtctld.RestartWithBufferPoolPrewarm:output_type -> vtctldata.RestartWithBufferPoolPrewarmResponse
+	201, // 202: vtctlservice.Vtctld.LookupVindexComplete:output_type -> vtctldata.LookupVindexCompleteResponse
+	202, // 203: vtctlservice.Vtctld.LookupVindexCreate:output_type -> vtctldata.LookupVindexCreateResponse
+	203, // 204: vtctlservice.Vtctld.LookupVindexExternalize:output_type -> vtctldata.LookupVindexExternalizeResponse
+	204, // 205: vtctlservice.Vtctld.LookupVindexInternalize:output_type -> vtctldata.LookupVindexInternalizeResponse
+	205, // 206: vtctlservice.Vtctld.MaterializeCreate:output_type -> vtctldata.MaterializeCreateResponse
+	206, // 207: vtctlservice.Vtctld.WorkflowAddTables:output_type -> vtctldata.WorkflowAddTablesResponse
+	207, // 208: vtctlservice.Vtctld.MigrateCreate:output_type -> vtctldata.WorkflowStatusResponse
+	208, // 209: vtctlservice.Vtctld.MountRegister:output_type -> vtctldata.MountRegisterResponse
+	209, // 210: vtctlservice.Vtctld.MountUnregister:output_type -> vtctldata.MountUnregisterResponse
+	210, // 211: vtctlservice.Vtctld.MountShow:output_type -> vtctldata.MountShowResponse
+	211, // 212: vtctlservice.Vtctld.MountList:output_type -> vtctldata.MountListResponse
+	207, // 213: vtctlservice.Vtctld.MoveTablesCreate:output_type -> vtctldata.WorkflowStatusResponse
+	212, // 214: vtctlservice.Vtctld.MoveTablesComplete:output_type -> vtctldata.MoveTablesCompleteResponse
+	213, // 215: vtctlservice.Vtctld.PingTablet:output_type -> vtctldata.PingTabletResponse
+	214, // 216: vtctlservice.Vtctld.PlannedReparentShard:output_type -> vtctldata.PlannedReparentShardResponse
+	215, // 217: vtctlservice.Vtctld.RebuildKeyspaceGraph:output_type -> vtctldata.RebuildKeyspaceGraphResponse
+	216, // 218: vtctlservice.Vtctld.RebuildVSchemaGraph:output_type -> vtctldata.RebuildVSchemaGraphResponse
+	217, // 219: vtctlservice.Vtctld.RefreshState:output_type -> vtctldata.RefreshStateResponse
+	218, // 220: vtctlservice.Vtctld.RefreshStateByShard:output_type -> vtctldata.RefreshStateByShardResponse
+	219, // 221: vtctlservice.Vtctld.ReloadSchema:output_type -> vtctldata.ReloadSchemaResponse
+	220, // 222: vtctlservice.Vtctld.ReloadSchemaKeyspace:output_type -> vtctldata.ReloadSchemaKeyspaceResponse
+	221, // 223: vtctlservice.Vtctld.ReloadSchemaShard:output_type -> vtctldata.ReloadSchemaShardResponse
+	222, // 224: vtctlservice.Vtctld.RemoveBackup:output_type -> vtctldata.RemoveBackupResponse
+	223, // 225: vtctlservice.Vtctld.RemoveKeyspaceCell:output_type -> vtctldata.RemoveKeyspaceCellResponse
+	224, // 226: vtctlservice.Vtctld.RemoveShardCell:output_type -> vtctldata.RemoveShardCellResponse
+	225, // 227: vtctlservice.Vtctld.ReparentTablet:output_type -> vtctldata.ReparentTabletResponse
+	207, // 228: vtctlservice.Vtctld.ReshardCreate:output_type -> vtctldata.WorkflowStatusResponse
+	226, // 229: vtctlservice.Vtctld.RestoreFromBackup:output_type -> vtctldata.RestoreFromBackupResponse
+	227, // 230: vtctlservice.Vtctld.RetrySchemaMigration:output_type -> vtctldata.RetrySchemaMigrationResponse
+	228, // 231: vtctlservice.Vtctld.RunHealthCheck:output_type -> vtctldata.RunHealthCheckResponse
+	229, // 232: vtctlservice.Vtctld.SetKeyspaceDurabilityPolicy:output_type -> vtctldata.SetKeyspaceDurabilityPolicyResponse
+	230, // 233: vtctlservice.Vtctld.SetShardIsPrimaryServing:output_type -> vtctldata.SetShardIsPrimaryServingResponse
+	231, // 234: vtctlservice.Vtctld.SetShardTabletControl:output_type -> vtctldata.SetShardTabletControlResponse
+	232, // 235: vtctlservice.Vtctld.SetVtorcEmergencyReparent:output_type -> vtctldata.SetVtorcEmergencyReparentResponse
+	233, // 236: vtctlservice.Vtctld.SetWritable:output_type -> vtctldata.SetWritableResponse
+	234, // 237: vtctlservice.Vtctld.ShardReplicationAdd:output_type -> vtctldata.ShardReplicationAddResponse
+	235, // 238: vtctlservice.Vtctld.ShardReplicationFix:output_type -> vtctldata.ShardReplicationFixResponse
+	236, // 239: vtctlservice.Vtctld.ShardReplicationPositions:output_type -> vtctldata.ShardReplicationPositionsResponse
+	237, // 240: vtctlservice.Vtctld.ShardReplicationRemove:output_type -> vtctldata.ShardReplicationRemoveResponse
+	238, // 241: vtctlservice.Vtctld.SleepTablet:output_type -> vtctldata.SleepTabletResponse
+	239, // 242: vtctlservice.Vtctld.SourceShardAdd:output_type -> vtctldata.SourceShardAddResponse
+	240, // 243: vtctlservice.Vtctld.SourceShardDelete:output_type -> vtctldata.SourceShardDeleteResponse
+	241, // 244: vtctlservice.Vtctld.StartReplication:output_type -> vtctldata.StartReplicationResponse
+	242, // 245: vtctlservice.Vtctld.StopReplication:output_type -> vtctldata.StopReplicationResponse
+	243, // 246: vtctlservice.Vtctld.TabletExternallyReparented:output_type -> vtctldata.TabletExternallyReparentedResponse
+	244, // 247: vtctlservice.Vtctld.UpdateCellInfo:output_type -> vtctldata.UpdateCellInfoResponse
+	245, // 248: vtctlservice.Vtctld.UpdateCellsAlias:output_type -> vtctldata.UpdateCellsAliasResponse
+	246, // 249: vtctlservice.Vtctld.Validate:output_type -> vtctldata.ValidateResponse
+	247, // 250: vtctlservice.Vtctld.ValidateKeyspace:output_type -> vtctldata.ValidateKeyspaceResponse
+	248, // 251: vtctlservice.Vtctld.ValidatePermissionsKeyspace:output_type -> vtctldata.ValidatePermissionsKeyspaceResponse
+	249, // 252: vtctlservice.Vtctld.ValidateSchemaKeyspace:output_type -> vtctldata.ValidateSchemaKeyspaceResponse
+	250, // 253: vtctlservice.Vtctld.ValidateShard:output_type -> vtctldata.ValidateShardResponse
+	251, // 254: vtctlservice.Vtctld.ValidateVersionKeyspace:output_type -> vtctldata.ValidateVersionKeyspaceResponse
+	252, // 255: vtctlservice.Vtctld.ValidateVersionShard:output_type -> vtctldata.ValidateVersionShardResponse
+	253, // 256: vtctlservice.Vtctld.ValidateVSchema:output_type -> vtctldata.ValidateVSchemaResponse
+	254, // 257: vtctlservice.Vtctld.VDiffCreate:output_type -> vtctldata.VDiffCreateResponse
+	255, // 258: vtctlservice.Vtctld.VDiffDelete:output_type -> vtctldata.VDiffDeleteResponse
+	256, // 259: vtctlservice.Vtctld.VDiffResume:output_type -> vtctldata.VDiffResumeResponse
+	257, // 260: vtctlservice.Vtctld.VDiffShow:output_type -> vtctldata.VDiffShowResponse
+	258, // 261: vtctlservice.Vtctld.VDiffStop:output_type -> vtctldata.VDiffStopResponse
+	259, // 262: vtctlservice.Vtctld.VDiffUpdate:output_type -> vtctldata.VDiffUpdateResponse
+	260, // 263: vtctlservice.Vtctld.WorkflowDelete:output_type -> vtctldata.WorkflowDeleteResponse
+	207, // 264: vtctlservice.Vtctld.WorkflowStatus:output_type -> vtctldata.WorkflowStatusResponse
+	261, // 265: vtctlservice.Vtctld.WorkflowSwitchTraffic:output_type -> vtctldata.WorkflowSwitchTrafficResponse
+	262, // 266: vtctlservice.Vtctld.WorkflowUpdate:output_type -> vtctldata.WorkflowUpdateResponse
+	263, // 267: vtctlservice.Vtctld.GetMirrorRules:output_type -> vtctldata.GetMirrorRulesResponse
+	264, // 268: vtctlservice.Vtctld.WorkflowMirrorTraffic:output_type -> vtctldata.WorkflowMirrorTrafficResponse
+	265, // 269: vtctlservice.Vtctld.UpdateQueryThrottlerConfig:output_type -> vtctldata.UpdateQueryThrottlerConfigResponse
+	135, // [135:270] is the sub-list for method output_type
+	0,   // [0:135] is the sub-list for method input_type
 	0,   // [0:0] is the sub-list for extension type_name
 	0,   // [0:0] is the sub-list for extension extendee
 	0,   // [0:0] is the sub-list for field type_name

@@ -105,6 +105,10 @@ const (
 	TabletManager_StopReplicationAndGetStatus_FullMethodName     = "/tabletmanagerservice.TabletManager/StopReplicationAndGetStatus"
 	TabletManager_PromoteReplica_FullMethodName                  = "/tabletmanagerservice.TabletManager/PromoteReplica"
 	TabletManager_Backup_FullMethodName                          = "/tabletmanagerservice.TabletManager/Backup"
+	TabletManager_LoadBufferPoolPagesFromPrimary_FullMethodName  = "/tabletmanagerservice.TabletManager/LoadBufferPoolPagesFromPrimary"
+	TabletManager_RestartWithBufferPoolPrewarm_FullMethodName    = "/tabletmanagerservice.TabletManager/RestartWithBufferPoolPrewarm"
+	TabletManager_SendBufferPoolPages_FullMethodName             = "/tabletmanagerservice.TabletManager/SendBufferPoolPages"
+	TabletManager_GetBufferPoolPageLoadStatus_FullMethodName     = "/tabletmanagerservice.TabletManager/GetBufferPoolPageLoadStatus"
 	TabletManager_RestoreFromBackup_FullMethodName               = "/tabletmanagerservice.TabletManager/RestoreFromBackup"
 	TabletManager_CheckThrottler_FullMethodName                  = "/tabletmanagerservice.TabletManager/CheckThrottler"
 	TabletManager_GetThrottlerStatus_FullMethodName              = "/tabletmanagerservice.TabletManager/GetThrottlerStatus"
@@ -222,6 +226,14 @@ type TabletManagerClient interface {
 	// PromoteReplica makes the replica the new primary
 	PromoteReplica(ctx context.Context, in *tabletmanagerdata.PromoteReplicaRequest, opts ...grpc.CallOption) (*tabletmanagerdata.PromoteReplicaResponse, error)
 	Backup(ctx context.Context, in *tabletmanagerdata.BackupRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[tabletmanagerdata.BackupResponse], error)
+	// LoadBufferPoolPagesFromPrimary warms the InnoDB buffer pool from the primary's page list.
+	LoadBufferPoolPagesFromPrimary(ctx context.Context, in *tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest, opts ...grpc.CallOption) (*tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse, error)
+	// RestartWithBufferPoolPrewarm restarts mysqld and reloads the buffer pool it had.
+	RestartWithBufferPoolPrewarm(ctx context.Context, in *tabletmanagerdata.RestartWithBufferPoolPrewarmRequest, opts ...grpc.CallOption) (*tabletmanagerdata.RestartWithBufferPoolPrewarmResponse, error)
+	// SendBufferPoolPages streams the tablet's buffer pool page list.
+	SendBufferPoolPages(ctx context.Context, in *tabletmanagerdata.SendBufferPoolPagesRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[tabletmanagerdata.SendBufferPoolPagesResponse], error)
+	// GetBufferPoolPageLoadStatus reports the progress of the buffer pool warm-up.
+	GetBufferPoolPageLoadStatus(ctx context.Context, in *tabletmanagerdata.GetBufferPoolPageLoadStatusRequest, opts ...grpc.CallOption) (*tabletmanagerdata.GetBufferPoolPageLoadStatusResponse, error)
 	// RestoreFromBackup deletes all local data and restores it from the latest backup.
 	RestoreFromBackup(ctx context.Context, in *tabletmanagerdata.RestoreFromBackupRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[tabletmanagerdata.RestoreFromBackupResponse], error)
 	// CheckThrottler issues a 'check' on a tablet's throttler
@@ -917,9 +929,58 @@ func (c *tabletManagerClient) Backup(ctx context.Context, in *tabletmanagerdata.
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type TabletManager_BackupClient = grpc.ServerStreamingClient[tabletmanagerdata.BackupResponse]
 
+func (c *tabletManagerClient) LoadBufferPoolPagesFromPrimary(ctx context.Context, in *tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest, opts ...grpc.CallOption) (*tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse)
+	err := c.cc.Invoke(ctx, TabletManager_LoadBufferPoolPagesFromPrimary_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *tabletManagerClient) RestartWithBufferPoolPrewarm(ctx context.Context, in *tabletmanagerdata.RestartWithBufferPoolPrewarmRequest, opts ...grpc.CallOption) (*tabletmanagerdata.RestartWithBufferPoolPrewarmResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(tabletmanagerdata.RestartWithBufferPoolPrewarmResponse)
+	err := c.cc.Invoke(ctx, TabletManager_RestartWithBufferPoolPrewarm_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *tabletManagerClient) SendBufferPoolPages(ctx context.Context, in *tabletmanagerdata.SendBufferPoolPagesRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[tabletmanagerdata.SendBufferPoolPagesResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &TabletManager_ServiceDesc.Streams[1], TabletManager_SendBufferPoolPages_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[tabletmanagerdata.SendBufferPoolPagesRequest, tabletmanagerdata.SendBufferPoolPagesResponse]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type TabletManager_SendBufferPoolPagesClient = grpc.ServerStreamingClient[tabletmanagerdata.SendBufferPoolPagesResponse]
+
+func (c *tabletManagerClient) GetBufferPoolPageLoadStatus(ctx context.Context, in *tabletmanagerdata.GetBufferPoolPageLoadStatusRequest, opts ...grpc.CallOption) (*tabletmanagerdata.GetBufferPoolPageLoadStatusResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(tabletmanagerdata.GetBufferPoolPageLoadStatusResponse)
+	err := c.cc.Invoke(ctx, TabletManager_GetBufferPoolPageLoadStatus_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *tabletManagerClient) RestoreFromBackup(ctx context.Context, in *tabletmanagerdata.RestoreFromBackupRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[tabletmanagerdata.RestoreFromBackupResponse], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &TabletManager_ServiceDesc.Streams[1], TabletManager_RestoreFromBackup_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &TabletManager_ServiceDesc.Streams[2], TabletManager_RestoreFromBackup_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1068,6 +1129,14 @@ type TabletManagerServer interface {
 	// PromoteReplica makes the replica the new primary
 	PromoteReplica(context.Context, *tabletmanagerdata.PromoteReplicaRequest) (*tabletmanagerdata.PromoteReplicaResponse, error)
 	Backup(*tabletmanagerdata.BackupRequest, grpc.ServerStreamingServer[tabletmanagerdata.BackupResponse]) error
+	// LoadBufferPoolPagesFromPrimary warms the InnoDB buffer pool from the primary's page list.
+	LoadBufferPoolPagesFromPrimary(context.Context, *tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest) (*tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse, error)
+	// RestartWithBufferPoolPrewarm restarts mysqld and reloads the buffer pool it had.
+	RestartWithBufferPoolPrewarm(context.Context, *tabletmanagerdata.RestartWithBufferPoolPrewarmRequest) (*tabletmanagerdata.RestartWithBufferPoolPrewarmResponse, error)
+	// SendBufferPoolPages streams the tablet's buffer pool page list.
+	SendBufferPoolPages(*tabletmanagerdata.SendBufferPoolPagesRequest, grpc.ServerStreamingServer[tabletmanagerdata.SendBufferPoolPagesResponse]) error
+	// GetBufferPoolPageLoadStatus reports the progress of the buffer pool warm-up.
+	GetBufferPoolPageLoadStatus(context.Context, *tabletmanagerdata.GetBufferPoolPageLoadStatusRequest) (*tabletmanagerdata.GetBufferPoolPageLoadStatusResponse, error)
 	// RestoreFromBackup deletes all local data and restores it from the latest backup.
 	RestoreFromBackup(*tabletmanagerdata.RestoreFromBackupRequest, grpc.ServerStreamingServer[tabletmanagerdata.RestoreFromBackupResponse]) error
 	// CheckThrottler issues a 'check' on a tablet's throttler
@@ -1284,6 +1353,18 @@ func (UnimplementedTabletManagerServer) PromoteReplica(context.Context, *tabletm
 }
 func (UnimplementedTabletManagerServer) Backup(*tabletmanagerdata.BackupRequest, grpc.ServerStreamingServer[tabletmanagerdata.BackupResponse]) error {
 	return status.Error(codes.Unimplemented, "method Backup not implemented")
+}
+func (UnimplementedTabletManagerServer) LoadBufferPoolPagesFromPrimary(context.Context, *tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest) (*tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method LoadBufferPoolPagesFromPrimary not implemented")
+}
+func (UnimplementedTabletManagerServer) RestartWithBufferPoolPrewarm(context.Context, *tabletmanagerdata.RestartWithBufferPoolPrewarmRequest) (*tabletmanagerdata.RestartWithBufferPoolPrewarmResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RestartWithBufferPoolPrewarm not implemented")
+}
+func (UnimplementedTabletManagerServer) SendBufferPoolPages(*tabletmanagerdata.SendBufferPoolPagesRequest, grpc.ServerStreamingServer[tabletmanagerdata.SendBufferPoolPagesResponse]) error {
+	return status.Error(codes.Unimplemented, "method SendBufferPoolPages not implemented")
+}
+func (UnimplementedTabletManagerServer) GetBufferPoolPageLoadStatus(context.Context, *tabletmanagerdata.GetBufferPoolPageLoadStatusRequest) (*tabletmanagerdata.GetBufferPoolPageLoadStatusResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetBufferPoolPageLoadStatus not implemented")
 }
 func (UnimplementedTabletManagerServer) RestoreFromBackup(*tabletmanagerdata.RestoreFromBackupRequest, grpc.ServerStreamingServer[tabletmanagerdata.RestoreFromBackupResponse]) error {
 	return status.Error(codes.Unimplemented, "method RestoreFromBackup not implemented")
@@ -2514,6 +2595,71 @@ func _TabletManager_Backup_Handler(srv interface{}, stream grpc.ServerStream) er
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type TabletManager_BackupServer = grpc.ServerStreamingServer[tabletmanagerdata.BackupResponse]
 
+func _TabletManager_LoadBufferPoolPagesFromPrimary_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TabletManagerServer).LoadBufferPoolPagesFromPrimary(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TabletManager_LoadBufferPoolPagesFromPrimary_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TabletManagerServer).LoadBufferPoolPagesFromPrimary(ctx, req.(*tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _TabletManager_RestartWithBufferPoolPrewarm_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(tabletmanagerdata.RestartWithBufferPoolPrewarmRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TabletManagerServer).RestartWithBufferPoolPrewarm(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TabletManager_RestartWithBufferPoolPrewarm_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TabletManagerServer).RestartWithBufferPoolPrewarm(ctx, req.(*tabletmanagerdata.RestartWithBufferPoolPrewarmRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _TabletManager_SendBufferPoolPages_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(tabletmanagerdata.SendBufferPoolPagesRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(TabletManagerServer).SendBufferPoolPages(m, &grpc.GenericServerStream[tabletmanagerdata.SendBufferPoolPagesRequest, tabletmanagerdata.SendBufferPoolPagesResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type TabletManager_SendBufferPoolPagesServer = grpc.ServerStreamingServer[tabletmanagerdata.SendBufferPoolPagesResponse]
+
+func _TabletManager_GetBufferPoolPageLoadStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(tabletmanagerdata.GetBufferPoolPageLoadStatusRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TabletManagerServer).GetBufferPoolPageLoadStatus(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TabletManager_GetBufferPoolPageLoadStatus_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TabletManagerServer).GetBufferPoolPageLoadStatus(ctx, req.(*tabletmanagerdata.GetBufferPoolPageLoadStatusRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _TabletManager_RestoreFromBackup_Handler(srv interface{}, stream grpc.ServerStream) error {
 	m := new(tabletmanagerdata.RestoreFromBackupRequest)
 	if err := stream.RecvMsg(m); err != nil {
@@ -2833,6 +2979,18 @@ var TabletManager_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _TabletManager_PromoteReplica_Handler,
 		},
 		{
+			MethodName: "LoadBufferPoolPagesFromPrimary",
+			Handler:    _TabletManager_LoadBufferPoolPagesFromPrimary_Handler,
+		},
+		{
+			MethodName: "RestartWithBufferPoolPrewarm",
+			Handler:    _TabletManager_RestartWithBufferPoolPrewarm_Handler,
+		},
+		{
+			MethodName: "GetBufferPoolPageLoadStatus",
+			Handler:    _TabletManager_GetBufferPoolPageLoadStatus_Handler,
+		},
+		{
 			MethodName: "CheckThrottler",
 			Handler:    _TabletManager_CheckThrottler_Handler,
 		},
@@ -2845,6 +3003,11 @@ var TabletManager_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "Backup",
 			Handler:       _TabletManager_Backup_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "SendBufferPoolPages",
+			Handler:       _TabletManager_SendBufferPoolPages_Handler,
 			ServerStreams: true,
 		},
 		{

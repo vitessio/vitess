@@ -127,6 +127,8 @@ service Vtctld {
   // GetCellsAliases returns a mapping of cell alias to cells identified by that
   // alias.
   rpc GetCellsAliases(vtctldata.GetCellsAliasesRequest) returns (vtctldata.GetCellsAliasesResponse) {};
+  // GetBufferPoolPageLoadStatus reports the progress of the buffer pool warm-up on a tablet.
+  rpc GetBufferPoolPageLoadStatus(vtctldata.GetBufferPoolPageLoadStatusRequest) returns (vtctldata.GetBufferPoolPageLoadStatusResponse) {};
   // GetFullStatus returns the full status of MySQL including the replication information, semi-sync information, GTID information among others
   rpc GetFullStatus(vtctldata.GetFullStatusRequest) returns (vtctldata.GetFullStatusResponse) {};
   // GetKeyspace reads the given keyspace from the topo and returns it.
@@ -194,6 +196,10 @@ service Vtctld {
   rpc InitShardPrimary(vtctldata.InitShardPrimaryRequest) returns (vtctldata.InitShardPrimaryResponse) {};
   // LaunchSchemaMigration launches one or all migrations executed with --postpone-launch.
   rpc LaunchSchemaMigration(vtctldata.LaunchSchemaMigrationRequest) returns (vtctldata.LaunchSchemaMigrationResponse) {};
+  // LoadBufferPoolPagesFromPrimary warms a replica's buffer pool from the primary's page list.
+  rpc LoadBufferPoolPagesFromPrimary(vtctldata.LoadBufferPoolPagesFromPrimaryRequest) returns (vtctldata.LoadBufferPoolPagesFromPrimaryResponse) {};
+  // RestartWithBufferPoolPrewarm restarts a tablet's mysqld and reloads its buffer pool.
+  rpc RestartWithBufferPoolPrewarm(vtctldata.RestartWithBufferPoolPrewarmRequest) returns (vtctldata.RestartWithBufferPoolPrewarmResponse) {};
 
   rpc LookupVindexComplete(vtctldata.LookupVindexCompleteRequest) returns (vtctldata.LookupVindexCompleteResponse) {};
   rpc LookupVindexCreate(vtctldata.LookupVindexCreateRequest) returns (vtctldata.LookupVindexCreateResponse) {};

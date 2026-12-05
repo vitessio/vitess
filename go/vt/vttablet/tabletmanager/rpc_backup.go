@@ -106,13 +106,9 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 	if err := mysqlctl.ValidateIncludeBinlogs(backupParams); err != nil {
 		return err
 	}
-
-	// Perform any requested pre backup initialization queries.
-	if err := mysqlctl.ExecuteBackupInitSQL(ctx, &backupParams); err != nil {
-		return vterrors.Wrap(err, "failed to execute backup init SQL queries")
-	}
-
-	// Prevent concurrent backups, and record stats
+	// Prevent concurrent backups, and record stats. The backup begins before
+	// its init SQL queries run, so that a buffer pool job, which restarts
+	// mysqld, cannot start while they run.
 	backupMode := backupModeOnline
 	if engine.ShouldDrainForBackup(req) {
 		backupMode = backupModeOffline
@@ -121,6 +117,11 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 		return err
 	}
 	defer tm.endBackup(backupMode)
+
+	// Perform any requested pre backup initialization queries.
+	if err := mysqlctl.ExecuteBackupInitSQL(ctx, &backupParams); err != nil {
+		return vterrors.Wrap(err, "failed to execute backup init SQL queries")
+	}
 
 	var originalType topodatapb.TabletType
 	if engine.ShouldDrainForBackup(req) {
@@ -311,6 +312,11 @@ func (tm *TabletManager) RestoreFromBackup(ctx context.Context, logger logutil.L
 		return err
 	}
 	defer tm.unlock()
+	// A buffer pool job restarts mysqld, and loads its buffer pool without
+	// tm.lock.
+	if err := tm.refuseDuringBufferPoolJob(); err != nil {
+		return err
+	}
 
 	tablet, err := tm.TopoServer.GetTablet(ctx, tm.tabletAlias)
 	if err != nil {
@@ -339,6 +345,9 @@ func (tm *TabletManager) beginBackup(backupMode string) error {
 	defer tm.mutex.Unlock()
 	if tm._isBackupRunning {
 		return fmt.Errorf("a backup is already running on tablet: %v", tm.tabletAlias)
+	}
+	if err := tm.refuseDuringBufferPoolJobLocked(); err != nil {
+		return err
 	}
 	// When mode is online we don't take the action lock, so we continue to serve,
 	// but let's set _isBackupRunning to true.

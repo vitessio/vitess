@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,6 +37,7 @@ import (
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	tabletmanagerservicepb "vitess.io/vitess/go/vt/proto/tabletmanagerservice"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	"vitess.io/vitess/go/vt/vttablet/tmclient"
 )
 
 type executeMultiFetchClient struct {
@@ -489,4 +491,101 @@ func TestDialDedicatedPoolEvictsFailedEntry(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, cli)
 	assert.NotNil(t, invalidator)
+}
+
+type bufferPoolStreamClient struct {
+	tabletmanagerservicepb.TabletManagerClient
+	stream *bufferPoolStream
+}
+
+func (c *bufferPoolStreamClient) SendBufferPoolPages(
+	ctx context.Context,
+	req *tabletmanagerdatapb.SendBufferPoolPagesRequest,
+	opts ...grpc.CallOption,
+) (tabletmanagerservicepb.TabletManager_SendBufferPoolPagesClient, error) {
+	return c.stream, nil
+}
+
+// bufferPoolStream returns one message, then fails with err.
+type bufferPoolStream struct {
+	grpc.ClientStream
+	sent bool
+	err  error
+}
+
+func (s *bufferPoolStream) Recv() (*tabletmanagerdatapb.SendBufferPoolPagesResponse, error) {
+	if s.sent {
+		return nil, s.err
+	}
+	s.sent = true
+	return &tabletmanagerdatapb.SendBufferPoolPagesResponse{Pages: []byte("5,1\n")}, nil
+}
+
+type countingCloser struct{ closed atomic.Int32 }
+
+func (c *countingCloser) Close() error {
+	c.closed.Add(1)
+	return nil
+}
+
+type bufferPoolDialer struct {
+	client tabletmanagerservicepb.TabletManagerClient
+	closer io.Closer
+}
+
+func (d *bufferPoolDialer) dial(
+	ctx context.Context,
+	tablet *topodatapb.Tablet,
+) (tabletmanagerservicepb.TabletManagerClient, io.Closer, error) {
+	return d.client, d.closer, nil
+}
+
+func (d *bufferPoolDialer) Close() {}
+
+// TestSendBufferPoolPagesReleasesConnection tests that the connection is closed exactly once,
+// both when the caller abandons the stream by cancelling its context and when Recv fails.
+func TestSendBufferPoolPagesReleasesConnection(t *testing.T) {
+	send := func(ctx context.Context, streamErr error) (tmclient.BufferPoolPagesStream, *countingCloser) {
+		closer := &countingCloser{}
+		stream := &bufferPoolStream{err: streamErr}
+		client := &Client{dialer: &bufferPoolDialer{
+			client: &bufferPoolStreamClient{stream: stream},
+			closer: closer,
+		}}
+		got, err := client.SendBufferPoolPages(
+			ctx, &topodatapb.Tablet{}, &tabletmanagerdatapb.SendBufferPoolPagesRequest{},
+		)
+		require.NoError(t, err)
+		return got, closer
+	}
+
+	t.Run("context cancelled after the first message", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		stream, closer := send(ctx, io.EOF)
+		_, err := stream.Recv()
+		require.NoError(t, err)
+		require.Zero(t, closer.closed.Load())
+
+		cancel()
+		assert.Eventually(t, func() bool { return closer.closed.Load() == 1 },
+			30*time.Second, time.Millisecond)
+		assert.Equal(t, int32(1), closer.closed.Load())
+	})
+
+	t.Run("Recv after an error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		stream, closer := send(ctx, io.EOF)
+		_, err := stream.Recv()
+		require.NoError(t, err)
+		_, err = stream.Recv()
+		require.ErrorIs(t, err, io.EOF)
+		_, err = stream.Recv()
+		require.ErrorIs(t, err, io.EOF)
+		assert.Equal(t, int32(1), closer.closed.Load())
+
+		// The context watcher must not close again.
+		cancel()
+		assert.Never(t, func() bool { return closer.closed.Load() != 1 },
+			50*time.Millisecond, time.Millisecond)
+	})
 }

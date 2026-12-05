@@ -1,0 +1,10 @@
+# A buffer pool of 4,096 16KB pages, twice test-suite.cnf's 32M, so that one table can stay hot
+# while a larger one cycles through the pool. The page cleaner keeps innodb_lru_scan_depth pages
+# free: the default of 1024 would hold a quarter of this pool empty, so a full page list would
+# not fit.
+innodb_buffer_pool_size = 64M
+innodb_lru_scan_depth = 128
+# A page that is read again moves to the young end of the LRU list at once, so a scan of the big
+# table evicts the hot one. With the default of 1000 (ms), a scan's pages stay in the old
+# sublist, three eighths of the pool, and the hot table survives the scan.
+innodb_old_blocks_time = 0

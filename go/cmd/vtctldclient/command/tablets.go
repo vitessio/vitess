@@ -31,6 +31,7 @@ import (
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtctldatapb "vitess.io/vitess/go/vt/proto/vtctldata"
+	vttimepb "vitess.io/vitess/go/vt/proto/vttime"
 )
 
 var (
@@ -84,6 +85,14 @@ Note: hook names may not contain slash (/) characters.
 		Args:                  cobra.MinimumNArgs(2),
 		RunE:                  commandExecuteHook,
 	}
+	// GetBufferPoolPageLoadStatus makes a GetBufferPoolPageLoadStatus gRPC call to a vtctld.
+	GetBufferPoolPageLoadStatus = &cobra.Command{
+		Use:                   "GetBufferPoolPageLoadStatus <alias>",
+		Short:                 "Outputs a JSON structure that contains the progress of the buffer pool warm-up on the tablet.",
+		DisableFlagsInUseLine: true,
+		Args:                  cobra.ExactArgs(1),
+		RunE:                  commandGetBufferPoolPageLoadStatus,
+	}
 	// GetFullStatus makes a FullStatus gRPC call to a vttablet.
 	GetFullStatus = &cobra.Command{
 		Use:                   "GetFullStatus <alias>",
@@ -135,6 +144,27 @@ Valid output formats are "awk" and "json".`, strings.Join(topoproto.MakeUniqueSt
 		Args:                  cobra.ExactArgs(1),
 		RunE:                  commandGetTabletVersion,
 	}
+	// LoadBufferPoolPagesFromPrimary makes a LoadBufferPoolPagesFromPrimary gRPC call to a vtctld.
+	LoadBufferPoolPagesFromPrimary = &cobra.Command{
+		Use:   "LoadBufferPoolPagesFromPrimary [--mysql-shutdown-timeout <duration>] [--load-timeout <duration>] <alias>",
+		Short: "Restarts the replica's mysqld and warms its InnoDB buffer pool from the primary's page list.",
+		Long: `Restarts the replica's mysqld and warms its InnoDB buffer pool from the primary's page list.
+
+The tablet is DRAINED for the restart and the load.
+
+If the job fails after mysqld shuts down (mysqld won't start or stops answering, or the
+locks can't be retaken), the tablet stays DRAINED. If mysqld is down, start it first, then
+change the tablet's type back with ChangeTabletType.
+If vttablet dies after the shutdown, nothing restarts mysqld: start it by hand. A restarted
+vttablet returns to its --init-tablet-type; DRAINED survives only with
+--init-tablet-type-lookup.
+
+A timeout of 0 or less uses the tablet's default: its mysqld shutdown timeout, and 1 hour
+for the load.`,
+		DisableFlagsInUseLine: true,
+		Args:                  cobra.ExactArgs(1),
+		RunE:                  commandLoadBufferPoolPagesFromPrimary,
+	}
 	// PingTablet makes a PingTablet gRPC call to a vtctld.
 	PingTablet = &cobra.Command{
 		Use:                   "PingTablet <alias>",
@@ -158,6 +188,30 @@ Valid output formats are "awk" and "json".`, strings.Join(topoproto.MakeUniqueSt
 		DisableFlagsInUseLine: true,
 		Args:                  cobra.ExactArgs(1),
 		RunE:                  commandRefreshStateByShard,
+	}
+	// RestartWithBufferPoolPrewarm makes a RestartWithBufferPoolPrewarm gRPC call to a vtctld.
+	RestartWithBufferPoolPrewarm = &cobra.Command{
+		Use:   "RestartWithBufferPoolPrewarm [--mysql-shutdown-timeout <duration>] [--load-timeout <duration>] <alias>",
+		Short: "Restarts the tablet's mysqld and reloads its InnoDB buffer pool from the page list that the shutdown wrote.",
+		Long: `Restarts the tablet's mysqld and reloads its InnoDB buffer pool from the page list that the shutdown wrote.
+
+The job sets innodb_buffer_pool_dump_pct to 100 first, so that the shutdown writes the full page
+list (MySQL dumps 25% by default).
+
+The tablet is DRAINED for the restart and the load.
+
+If the job fails after mysqld shuts down (mysqld won't start or stops answering, or the
+locks can't be retaken), the tablet stays DRAINED. If mysqld is down, start it first, then
+change the tablet's type back with ChangeTabletType.
+If vttablet dies after the shutdown, nothing restarts mysqld: start it by hand. A restarted
+vttablet returns to its --init-tablet-type; DRAINED survives only with
+--init-tablet-type-lookup.
+
+A timeout of 0 or less uses the tablet's default: its mysqld shutdown timeout, and 1 hour
+for the load.`,
+		DisableFlagsInUseLine: true,
+		Args:                  cobra.ExactArgs(1),
+		RunE:                  commandRestartWithBufferPoolPrewarm,
 	}
 	// RunHealthCheck makes a RunHealthCheck gRPC call to a vtctld.
 	RunHealthCheck = &cobra.Command{
@@ -344,6 +398,86 @@ func commandExecuteHook(cmd *cobra.Command, args []string) error {
 	}
 
 	fmt.Printf("%s\n", data)
+	return nil
+}
+
+// bufferPoolJobOptions holds the flags that the two buffer pool start commands share.
+type bufferPoolJobOptions struct {
+	MysqlShutdownTimeout time.Duration
+	LoadTimeout          time.Duration
+}
+
+var (
+	loadBufferPoolPagesFromPrimaryOptions bufferPoolJobOptions
+	restartWithBufferPoolPrewarmOptions   bufferPoolJobOptions
+)
+
+// timeoutToProto converts a timeout flag to its request field, where 0 or less means that the
+// tablet uses its default, which is an unset field.
+func timeoutToProto(d time.Duration) *vttimepb.Duration {
+	if d <= 0 {
+		return nil
+	}
+	return protoutil.DurationToProto(d)
+}
+
+func commandLoadBufferPoolPagesFromPrimary(cmd *cobra.Command, args []string) error {
+	alias, err := topoproto.ParseTabletAlias(cmd.Flags().Arg(0))
+	if err != nil {
+		return err
+	}
+
+	cli.FinishedParsing(cmd)
+
+	opts := loadBufferPoolPagesFromPrimaryOptions
+	req := &vtctldatapb.LoadBufferPoolPagesFromPrimaryRequest{
+		TabletAlias:          alias,
+		MysqlShutdownTimeout: timeoutToProto(opts.MysqlShutdownTimeout),
+		LoadTimeout:          timeoutToProto(opts.LoadTimeout),
+	}
+	_, err = client.LoadBufferPoolPagesFromPrimary(commandCtx, req)
+	return err
+}
+
+func commandRestartWithBufferPoolPrewarm(cmd *cobra.Command, args []string) error {
+	alias, err := topoproto.ParseTabletAlias(cmd.Flags().Arg(0))
+	if err != nil {
+		return err
+	}
+
+	cli.FinishedParsing(cmd)
+
+	opts := restartWithBufferPoolPrewarmOptions
+	req := &vtctldatapb.RestartWithBufferPoolPrewarmRequest{
+		TabletAlias:          alias,
+		MysqlShutdownTimeout: timeoutToProto(opts.MysqlShutdownTimeout),
+		LoadTimeout:          timeoutToProto(opts.LoadTimeout),
+	}
+	_, err = client.RestartWithBufferPoolPrewarm(commandCtx, req)
+	return err
+}
+
+func commandGetBufferPoolPageLoadStatus(cmd *cobra.Command, args []string) error {
+	alias, err := topoproto.ParseTabletAlias(cmd.Flags().Arg(0))
+	if err != nil {
+		return err
+	}
+
+	cli.FinishedParsing(cmd)
+
+	req := &vtctldatapb.GetBufferPoolPageLoadStatusRequest{TabletAlias: alias}
+	resp, err := client.GetBufferPoolPageLoadStatus(commandCtx, req)
+	if err != nil {
+		return err
+	}
+
+	data, err := cli.MarshalJSON(resp.Status)
+	if err != nil {
+		return err
+	}
+
+	fmt.Printf("%s\n", data)
+
 	return nil
 }
 
@@ -652,6 +786,7 @@ func init() {
 	Root.AddCommand(DeleteTablets)
 
 	Root.AddCommand(ExecuteHook)
+	Root.AddCommand(GetBufferPoolPageLoadStatus)
 	Root.AddCommand(GetFullStatus)
 	Root.AddCommand(GetTablet)
 
@@ -665,11 +800,20 @@ func init() {
 	Root.AddCommand(GetTablets)
 
 	Root.AddCommand(GetTabletVersion)
+
+	LoadBufferPoolPagesFromPrimary.Flags().DurationVar(&loadBufferPoolPagesFromPrimaryOptions.MysqlShutdownTimeout, "mysql-shutdown-timeout", 0, "Timeout for the mysqld shutdown; 0 or less uses the tablet's default.")
+	LoadBufferPoolPagesFromPrimary.Flags().DurationVar(&loadBufferPoolPagesFromPrimaryOptions.LoadTimeout, "load-timeout", 0, "Timeout for the buffer pool load while the tablet is DRAINED; 0 or less uses 1 hour.")
+	Root.AddCommand(LoadBufferPoolPagesFromPrimary)
+
 	Root.AddCommand(PingTablet)
 	Root.AddCommand(RefreshState)
 
 	RefreshStateByShard.Flags().StringSliceVarP(&refreshStateByShardOptions.Cells, "cells", "c", nil, "If specified, only call RefreshState on tablets in the specified cells. If empty, all cells are considered.")
 	Root.AddCommand(RefreshStateByShard)
+
+	RestartWithBufferPoolPrewarm.Flags().DurationVar(&restartWithBufferPoolPrewarmOptions.MysqlShutdownTimeout, "mysql-shutdown-timeout", 0, "Timeout for the mysqld shutdown; 0 or less uses the tablet's default.")
+	RestartWithBufferPoolPrewarm.Flags().DurationVar(&restartWithBufferPoolPrewarmOptions.LoadTimeout, "load-timeout", 0, "Timeout for the buffer pool load while the tablet is DRAINED; 0 or less uses 1 hour.")
+	Root.AddCommand(RestartWithBufferPoolPrewarm)
 
 	Root.AddCommand(RunHealthCheck)
 	Root.AddCommand(SetWritable)

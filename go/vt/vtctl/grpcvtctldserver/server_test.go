@@ -6925,6 +6925,193 @@ func TestGetFullStatus(t *testing.T) {
 	}
 }
 
+// bufferPoolTestTablet adds one replica, zone1-100, and returns a vtctld that talks to tmc.
+func bufferPoolTestTablet(t *testing.T, tmc *testutil.TabletManagerClient) vtctlservicepb.VtctldServer {
+	t.Helper()
+
+	ctx := t.Context()
+	ts := memorytopo.NewServer(ctx, "zone1")
+	tmc.TopoServer = ts
+	vtctld := testutil.NewVtctldServerWithTabletManagerClient(t, ts, tmc,
+		func(ts *topo.Server) vtctlservicepb.VtctldServer {
+			return NewVtctldServer(vtenv.NewTestEnv(), ts)
+		})
+	testutil.AddTablets(ctx, t, ts, nil, &topodatapb.Tablet{
+		Alias:    &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
+		Keyspace: "ks",
+		Shard:    "0",
+		Type:     topodatapb.TabletType_REPLICA,
+	})
+	return vtctld
+}
+
+func TestLoadBufferPoolPagesFromPrimary(t *testing.T) {
+	t.Parallel()
+
+	known := &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}
+	tests := []struct {
+		name      string
+		alias     *topodatapb.TabletAlias
+		tabletErr error
+		wantErr   error
+	}{
+		{name: "success", alias: known},
+		{
+			name: "tablet error is returned unchanged", alias: known, tabletErr: assert.AnError,
+			wantErr: assert.AnError,
+		},
+		{name: "unknown alias", alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 200}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			tmc := &testutil.TabletManagerClient{
+				LoadBufferPoolPagesFromPrimaryResults: map[string]error{
+					"zone1-0000000100": tt.tabletErr,
+				},
+			}
+			vtctld := bufferPoolTestTablet(t, tmc)
+
+			_, err := vtctld.LoadBufferPoolPagesFromPrimary(t.Context(),
+				&vtctldatapb.LoadBufferPoolPagesFromPrimaryRequest{
+					TabletAlias:          tt.alias,
+					MysqlShutdownTimeout: protoutil.DurationToProto(3 * time.Second),
+					LoadTimeout:          protoutil.DurationToProto(5 * time.Minute),
+				})
+			if tt.alias != known {
+				require.Error(t, err)
+				assert.Empty(t, tmc.LoadBufferPoolPagesFromPrimaryRequests)
+				return
+			}
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+
+			got := tmc.LoadBufferPoolPagesFromPrimaryRequests["zone1-0000000100"]
+			require.NotNil(t, got)
+			utils.MustMatch(t, protoutil.DurationToProto(3*time.Second), got.MysqlShutdownTimeout)
+			utils.MustMatch(t, protoutil.DurationToProto(5*time.Minute), got.LoadTimeout)
+		})
+	}
+}
+
+func TestRestartWithBufferPoolPrewarm(t *testing.T) {
+	t.Parallel()
+
+	known := &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}
+	tests := []struct {
+		name      string
+		alias     *topodatapb.TabletAlias
+		tabletErr error
+		wantErr   error
+	}{
+		{name: "success", alias: known},
+		{
+			name: "tablet error is returned unchanged", alias: known, tabletErr: assert.AnError,
+			wantErr: assert.AnError,
+		},
+		{name: "unknown alias", alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 200}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			tmc := &testutil.TabletManagerClient{
+				RestartWithBufferPoolPrewarmResults: map[string]error{
+					"zone1-0000000100": tt.tabletErr,
+				},
+			}
+			vtctld := bufferPoolTestTablet(t, tmc)
+
+			_, err := vtctld.RestartWithBufferPoolPrewarm(t.Context(),
+				&vtctldatapb.RestartWithBufferPoolPrewarmRequest{
+					TabletAlias:          tt.alias,
+					MysqlShutdownTimeout: protoutil.DurationToProto(3 * time.Second),
+					LoadTimeout:          protoutil.DurationToProto(5 * time.Minute),
+				})
+			if tt.alias != known {
+				require.Error(t, err)
+				assert.Empty(t, tmc.RestartWithBufferPoolPrewarmRequests)
+				return
+			}
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+
+			got := tmc.RestartWithBufferPoolPrewarmRequests["zone1-0000000100"]
+			require.NotNil(t, got)
+			utils.MustMatch(t, protoutil.DurationToProto(3*time.Second), got.MysqlShutdownTimeout)
+			utils.MustMatch(t, protoutil.DurationToProto(5*time.Minute), got.LoadTimeout)
+		})
+	}
+}
+
+func TestGetBufferPoolPageLoadStatus(t *testing.T) {
+	t.Parallel()
+
+	status := &tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse{
+		Phase:           tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse_LOADING,
+		PagesLoaded:     10,
+		PagesTotal:      20,
+		MysqlLoadStatus: "Buffer pool(s) load incomplete",
+	}
+
+	t.Run("success", func(t *testing.T) {
+		t.Parallel()
+
+		tmc := &testutil.TabletManagerClient{
+			GetBufferPoolPageLoadStatusResults: map[string]*tabletmanagerdatapb.
+				GetBufferPoolPageLoadStatusResponse{"zone1-0000000100": status},
+		}
+		vtctld := bufferPoolTestTablet(t, tmc)
+
+		resp, err := vtctld.GetBufferPoolPageLoadStatus(t.Context(),
+			&vtctldatapb.GetBufferPoolPageLoadStatusRequest{
+				TabletAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
+			})
+		require.NoError(t, err)
+		utils.MustMatch(t, status, resp.Status)
+		require.NotNil(t, tmc.GetBufferPoolPageLoadStatusRequests["zone1-0000000100"])
+	})
+
+	t.Run("tablet error is returned unchanged", func(t *testing.T) {
+		t.Parallel()
+
+		// The fake returns an error for a tablet that has no result set.
+		tmc := &testutil.TabletManagerClient{}
+		vtctld := bufferPoolTestTablet(t, tmc)
+
+		resp, err := vtctld.GetBufferPoolPageLoadStatus(t.Context(),
+			&vtctldatapb.GetBufferPoolPageLoadStatusRequest{
+				TabletAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
+			})
+		require.EqualError(t, err,
+			"no GetBufferPoolPageLoadStatus fake result set for zone1-0000000100")
+		assert.Nil(t, resp)
+	})
+
+	t.Run("unknown alias", func(t *testing.T) {
+		t.Parallel()
+
+		tmc := &testutil.TabletManagerClient{}
+		vtctld := bufferPoolTestTablet(t, tmc)
+
+		_, err := vtctld.GetBufferPoolPageLoadStatus(t.Context(),
+			&vtctldatapb.GetBufferPoolPageLoadStatusRequest{
+				TabletAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 200},
+			})
+		require.Error(t, err)
+		assert.Empty(t, tmc.GetBufferPoolPageLoadStatusRequests)
+	})
+}
+
 func TestGetKeyspaces(t *testing.T) {
 	t.Parallel()
 
