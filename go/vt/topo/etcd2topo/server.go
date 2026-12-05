@@ -136,7 +136,7 @@ func newTLSConfig(certPath, keyPath, caPath string) (*tls.Config, error) {
 		}
 
 		tlscfg = &tls.Config{
-			MinVersion:         tls.VersionTLS12,
+			MinVersion:         tls.VersionTLS13,
 			RootCAs:            cp,
 			InsecureSkipVerify: false,
 		}
