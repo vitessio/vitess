@@ -444,6 +444,12 @@ func shardSessionTarget(target *querypb.Target, tabletType topodatapb.TabletType
 	}
 }
 
+// tabletTypeAllowed reports whether this vtgate's --allowed-tablet-types
+// allows tabletType.
+func tabletTypeAllowed(tabletType topodatapb.TabletType) bool {
+	return len(discovery.AllowedTabletTypes) == 0 || slices.Contains(discovery.AllowedTabletTypes, tabletType)
+}
+
 // getQueryService returns the query service for the shard, and the target to
 // send it. A shard session's tablet is reached by alias with the shard
 // session's own target. Otherwise the gateway picks a tablet for rs.Target.
@@ -454,6 +460,13 @@ func getQueryService(ctx context.Context, rs *srvtopo.ResolvedShard, info *shard
 	target := info.sessionTarget
 	if target == nil {
 		target = rs.Target
+	}
+	// The gateway checks --allowed-tablet-types when it picks a tablet, but a
+	// call by alias doesn't go through that. A session can hold a shard
+	// session of a type this vtgate doesn't allow, such as one carried from
+	// another vtgate, so check it here.
+	if !tabletTypeAllowed(target.GetTabletType()) {
+		return nil, nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "tablet type %v of the session's tablet is not part of the allowed tablet types for this vtgate: %+v", target.GetTabletType(), discovery.AllowedTabletTypes)
 	}
 	qs, err := rs.Gateway.QueryServiceByAlias(ctx, info.alias, target)
 	if err != nil && info.transactionID != 0 {
