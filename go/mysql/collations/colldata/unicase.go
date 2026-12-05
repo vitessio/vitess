@@ -44,6 +44,23 @@ func (info *UnicaseInfo) unicodeSort(codepoint rune) rune {
 	return codepoint
 }
 
+// changeCase returns codepoint in upper case, or in lower case if upper is
+// false. A codepoint with no mapping in the table, including any past MaxChar,
+// is returned unchanged.
+func (info *UnicaseInfo) changeCase(codepoint rune, upper bool) rune {
+	if codepoint > info.MaxChar {
+		return codepoint
+	}
+	page := info.Page[int(codepoint)>>8]
+	if page == nil {
+		return codepoint
+	}
+	if upper {
+		return (*page)[int(codepoint)&0xFF].ToUpper
+	}
+	return (*page)[int(codepoint)&0xFF].ToLower
+}
+
 var plane00 = []UnicaseChar{
 	{0x0000, 0x0000, 0x0000},
 	{0x0001, 0x0001, 0x0001},
