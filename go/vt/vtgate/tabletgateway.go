@@ -557,17 +557,19 @@ func (gw *TabletGateway) healthyTablets(target *querypb.Target, tabletTypes []to
 	}
 	// A tablet that changes type between the calls above is listed under
 	// both types. Keep it once, so the lag filter and the balancer don't
-	// count it twice.
-	seen := make(map[tabletUID]bool, len(tablets))
-	tablets = slices.DeleteFunc(tablets, func(th *discovery.TabletHealth) bool {
-		uid := tabletUID{cell: th.Tablet.Alias.Cell, uid: th.Tablet.Alias.Uid}
-		if seen[uid] {
-			return true
+	// count it twice, with the entry from the later call, which has its
+	// current type: the tablet rejects the other.
+	last := make(map[tabletUID]int, len(tablets))
+	for i, th := range tablets {
+		last[tabletUID{cell: th.Tablet.Alias.Cell, uid: th.Tablet.Alias.Uid}] = i
+	}
+	deduped := tablets[:0]
+	for i, th := range tablets {
+		if last[tabletUID{cell: th.Tablet.Alias.Cell, uid: th.Tablet.Alias.Uid}] == i {
+			deduped = append(deduped, th)
 		}
-		seen[uid] = true
-		return false
-	})
-	return discovery.FilterStatsByReplicationLag(tablets)
+	}
+	return discovery.FilterStatsByReplicationLag(deduped)
 }
 
 // tabletUID identifies a tablet by its alias.

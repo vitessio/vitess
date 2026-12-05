@@ -652,7 +652,8 @@ func (hc *changingTypeHealthCheck) GetHealthyTabletStats(target *querypb.Target)
 }
 
 // A tablet that changes type while the gateway reads a pool's tablets is
-// listed under both types. The gateway keeps it once.
+// listed under both types. The gateway keeps it once, with the type from the
+// later read, which is the tablet's current type.
 func TestTabletGatewayTabletTypePoolTabletChangesType(t *testing.T) {
 	ctx := utils.LeakCheckContext(t)
 	fhc := discovery.NewFakeHealthCheck(nil)
@@ -660,13 +661,16 @@ func TestTabletGatewayTabletTypePoolTabletChangesType(t *testing.T) {
 	tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
 	defer tg.Close(ctx)
 
-	addTargetRecordingTablet(fhc, 1001, topodatapb.TabletType_REPLICA, true)
-	addTargetRecordingTablet(fhc, 1002, topodatapb.TabletType_RDONLY, true)
+	// The replica becomes an rdonly tablet after the gateway reads the
+	// replicas, and before it reads the rdonly tablets.
+	changing := addTargetRecordingTablet(fhc, 1001, topodatapb.TabletType_REPLICA, true)
 	replicaHealth := fhc.GetHealthyTabletStats(&querypb.Target{Keyspace: "ks", Shard: "0", TabletType: topodatapb.TabletType_REPLICA})
 	require.Len(t, replicaHealth, 1)
 	changed := *replicaHealth[0]
 	changed.Target = &querypb.Target{Keyspace: "ks", Shard: "0", TabletType: topodatapb.TabletType_RDONLY}
 	hc.also = map[topodatapb.TabletType]*discovery.TabletHealth{topodatapb.TabletType_RDONLY: &changed}
+	changing.Tablet().Type = topodatapb.TabletType_RDONLY
+	rdonly := addTargetRecordingTablet(fhc, 1002, topodatapb.TabletType_RDONLY, true)
 
 	poolTarget := &querypb.Target{
 		Keyspace:    "ks",
@@ -676,7 +680,20 @@ func TestTabletGatewayTabletTypePoolTabletChangesType(t *testing.T) {
 	}
 	tablets := tg.healthyTablets(poolTarget, poolTarget.TabletTypes)
 	require.Len(t, tablets, 2)
-	assert.NotEqual(t, tablets[0].Tablet.Alias.Uid, tablets[1].Tablet.Alias.Uid)
+	for _, th := range tablets {
+		assert.Equal(t, topodatapb.TabletType_RDONLY, th.Target.TabletType)
+	}
+
+	// Every query succeeds on the tablet that changed type, which accepts
+	// only its current type.
+	rdonlyHealth, err := fhc.GetTabletHealthByAlias(rdonly.Tablet().Alias)
+	require.NoError(t, err)
+	rdonlyHealth.Serving = false
+	for range 10 {
+		_, err := tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
+		require.NoError(t, err)
+	}
+	assert.EqualValues(t, 10, changing.ExecCount.Load())
 }
 
 // An error from a pool names the tablet type of the tablet that failed, or
