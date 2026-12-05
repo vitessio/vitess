@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/vt/sqlparser"
 )
@@ -335,6 +336,119 @@ func TestMergeLimitExpressions(t *testing.T) {
 			assert.Equal(t, tt.expectedFailed, failed, "failed")
 		})
 	}
+}
+
+func TestTryPushLimitFoldedRowcount(t *testing.T) {
+	t.Run("folded inner limit 1 does not absorb outer bind variable", func(t *testing.T) {
+		inner := newLimit(&fakeOp{}, &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("2")}, true)
+		mid := newLimit(inner, &sqlparser.Limit{
+			Rowcount: sqlparser.NewIntLiteral("2"),
+			Offset:   sqlparser.NewIntLiteral("1"),
+		}, true)
+		foldedOp, res := tryPushLimit(nil, mid)
+		require.NotEqual(t, NoRewrite, res)
+		folded, ok := foldedOp.(*Limit)
+		require.True(t, ok)
+		assert.Equal(t, sqlparser.NewIntLiteral("1"), folded.AST.Rowcount)
+		assert.Equal(t, sqlparser.NewIntLiteral("1"), folded.AST.Offset)
+
+		outer := newLimit(folded, &sqlparser.Limit{Rowcount: sqlparser.NewArgument("n")}, true)
+		got, res := tryPushLimit(nil, outer)
+		assert.Equal(t, NoRewrite, res)
+		outerLim, ok := got.(*Limit)
+		require.True(t, ok)
+		assert.Equal(t, sqlparser.NewArgument("n"), outerLim.AST.Rowcount)
+		assert.Same(t, folded, outerLim.Source)
+	})
+
+	t.Run("folded outer limit 1 does not absorb inner bind variable", func(t *testing.T) {
+		mid := newLimit(&fakeOp{}, &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("2")}, true)
+		outer := newLimit(mid, &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("01")}, true)
+		foldedOp, res := tryPushLimit(nil, outer)
+		require.NotEqual(t, NoRewrite, res)
+		folded, ok := foldedOp.(*Limit)
+		require.True(t, ok)
+		assert.Equal(t, sqlparser.NewIntLiteral("1"), folded.AST.Rowcount)
+
+		inner := newLimit(&fakeOp{}, &sqlparser.Limit{Rowcount: sqlparser.NewArgument("n")}, true)
+		folded.Source = inner
+		got, res := tryPushLimit(nil, folded)
+		assert.Equal(t, NoRewrite, res)
+		lim, ok := got.(*Limit)
+		require.True(t, ok)
+		assert.Same(t, inner, lim.Source)
+	})
+
+	t.Run("pushed literal upper limit 1 does not absorb inner bind variable", func(t *testing.T) {
+		inner := newLimit(&fakeOp{}, &sqlparser.Limit{Rowcount: sqlparser.NewArgument("n")}, true)
+		orig := newLimit(&fakeOp{}, &sqlparser.Limit{
+			Rowcount: sqlparser.NewIntLiteral("1"),
+			Offset:   sqlparser.NewIntLiteral("0"),
+		}, true)
+		pushed, ok := createPushedLimit(nil, inner, orig).(*Limit)
+		require.True(t, ok)
+		assert.Equal(t, sqlparser.NewIntLiteral("1"), pushed.AST.Rowcount)
+
+		got, res := tryPushLimit(nil, pushed)
+		assert.Equal(t, NoRewrite, res)
+		lim, ok := got.(*Limit)
+		require.True(t, ok)
+		assert.Same(t, inner, lim.Source)
+	})
+
+	t.Run("pushed folded limit 1 preserves folded state across createPushedLimit", func(t *testing.T) {
+		mid := newLimit(&fakeOp{}, &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("2")}, true)
+		outer := newLimit(mid, &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("01")}, true)
+		foldedOp, res := tryPushLimit(nil, outer)
+		require.NotEqual(t, NoRewrite, res)
+		folded := foldedOp.(*Limit)
+
+		inner := newLimit(&fakeOp{}, &sqlparser.Limit{Rowcount: sqlparser.NewArgument("n")}, true)
+		pushed, ok := createPushedLimit(nil, inner, folded).(*Limit)
+		require.True(t, ok)
+		got, res := tryPushLimit(nil, pushed)
+		assert.Equal(t, NoRewrite, res)
+		assert.Same(t, inner, got.(*Limit).Source)
+	})
+
+	t.Run("nil rowcount offset fold marks rowcount folded and preserves folded state", func(t *testing.T) {
+		inner := newLimit(&fakeOp{}, &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("2")}, true)
+		offOnly := newLimit(inner, &sqlparser.Limit{Offset: sqlparser.NewIntLiteral("1")}, true)
+		foldedOp, res := tryPushLimit(nil, offOnly)
+		require.NotEqual(t, NoRewrite, res)
+		folded := foldedOp.(*Limit)
+		assert.Equal(t, sqlparser.NewIntLiteral("1"), folded.AST.Rowcount)
+
+		// Merge nil-rowcount inner with folded outer -> keeps folded state.
+		nilInner := newLimit(&fakeOp{}, &sqlparser.Limit{}, true)
+		folded.Source = nilInner
+		keptOp, res := tryPushLimit(nil, folded)
+		require.NotEqual(t, NoRewrite, res)
+		kept := keptOp.(*Limit)
+
+		outer := newLimit(kept, &sqlparser.Limit{Rowcount: sqlparser.NewArgument("n")}, true)
+		got, res := tryPushLimit(nil, outer)
+		assert.Equal(t, NoRewrite, res)
+		assert.Same(t, kept, got.(*Limit).Source)
+	})
+
+	t.Run("unfolded literal 1 keeps merging across chained bind variables", func(t *testing.T) {
+		inner1 := newLimit(&fakeOp{}, &sqlparser.Limit{Rowcount: sqlparser.NewArgument("vtg1")}, true)
+		inner2 := newLimit(inner1, &sqlparser.Limit{Rowcount: sqlparser.NewArgument("vtg2")}, true)
+		existsLim := newLimit(inner2, &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("1")}, true)
+
+		step1Op, res := tryPushLimit(nil, existsLim)
+		require.NotEqual(t, NoRewrite, res)
+		step1 := step1Op.(*Limit)
+		assert.Equal(t, sqlparser.NewIntLiteral("1"), step1.AST.Rowcount)
+		assert.Same(t, inner1, step1.Source)
+
+		step2Op, res := tryPushLimit(nil, step1)
+		require.NotEqual(t, NoRewrite, res)
+		step2 := step2Op.(*Limit)
+		assert.Equal(t, sqlparser.NewIntLiteral("1"), step2.AST.Rowcount)
+		assert.IsType(t, &fakeOp{}, step2.Source)
+	})
 }
 
 func TestTryPushDistinctWithWindow(t *testing.T) {

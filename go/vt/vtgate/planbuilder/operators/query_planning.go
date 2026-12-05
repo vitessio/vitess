@@ -350,20 +350,21 @@ func tryPushLimit(ctx *plancontext.PlanningContext, in *Limit) (Operator, *Apply
 
 		return src, Rewrote(fmt.Sprintf("push limit to %s of apply join", side))
 	case *Limit:
-		combinedLimit := mergeLimits(src.AST, in.AST)
+		combinedLimit, folded := mergeLimits(src, in)
 		if combinedLimit == nil {
 			debugNoRewrite("limit push blocked: cannot merge limits")
 			break
 		}
 		// we can remove the other LIMIT
 		in.AST = combinedLimit
+		in.foldedRowcount = folded
 		in.Source = src.Source
 		return in, Rewrote("merged two limits")
 	}
 	return setUpperLimit(in)
 }
 
-func mergeLimits(l1, l2 *sqlparser.Limit) *sqlparser.Limit {
+func mergeLimits(l1, l2 *Limit) (*sqlparser.Limit, bool) {
 	// To merge two relational LIMIT operators with LIMIT and OFFSET, we need to combine their
 	// LIMIT and OFFSET values appropriately.
 	// Let's denote the first LIMIT operator as LIMIT_1 with LIMIT_1 and OFFSET_1,
@@ -401,19 +402,35 @@ func mergeLimits(l1, l2 *sqlparser.Limit) *sqlparser.Limit {
 	// LIMIT 7 OFFSET 8
 
 	// This method ensures that the final combined LIMIT and OFFSET correctly reflect the sequential application of the two original operators.
-	combinedLimit, failed := mergeLimitExpressions(l1.Rowcount, l2.Rowcount, l2.Offset)
-	if failed {
-		return nil
+	if (l1.foldedRowcount && l1.AST.Rowcount != nil && isArgument(l2.AST.Rowcount)) ||
+		(l2.foldedRowcount && l2.AST.Rowcount != nil && isArgument(l1.AST.Rowcount)) {
+		return nil, false
 	}
-	combinedOffset, failed := mergeOffsetExpressions(l1.Offset, l2.Offset)
+	combinedLimit, failed := mergeLimitExpressions(l1.AST.Rowcount, l2.AST.Rowcount, l2.AST.Offset)
 	if failed {
-		return nil
+		return nil, false
+	}
+	combinedOffset, failed := mergeOffsetExpressions(l1.AST.Offset, l2.AST.Offset)
+	if failed {
+		return nil, false
+	}
+
+	var folded bool
+	switch {
+	case l1.AST.Rowcount == nil:
+		folded = l2.foldedRowcount
+	case l2.AST.Rowcount == nil:
+		folded = l1.foldedRowcount || l2.AST.Offset != nil
+	case isArgument(l1.AST.Rowcount), isArgument(l2.AST.Rowcount):
+		folded = false
+	default:
+		folded = true
 	}
 
 	return &sqlparser.Limit{
 		Offset:   combinedOffset,
 		Rowcount: combinedLimit,
-	}
+	}, folded
 }
 
 func mergeOffsetExpressions(e1, e2 sqlparser.Expr) (expr sqlparser.Expr, failed bool) {
@@ -489,31 +506,34 @@ func mergeLimitExpressions(l1, l2, off2 sqlparser.Expr) (expr sqlparser.Expr, fa
 			return sqlparser.NewIntLiteral(strconv.FormatUint(lim, 10)), false
 		}
 		if off2 == nil {
-			if ok1 && l1.(*sqlparser.Literal).Val == "1" {
-				if _, isArg := l2.(*sqlparser.Argument); isArg {
-					// If the first limit is "1" and the other is a bind variable, it dominates.
-					return l1, false
-				}
+			if ok1 && l1.(*sqlparser.Literal).Val == "1" && isArgument(l2) {
+				// If the first limit is "1" and the other is a bind variable, it dominates.
+				return l1, false
 			}
-			if ok2 && l2.(*sqlparser.Literal).Val == "1" {
-				if _, isArg := l1.(*sqlparser.Argument); isArg {
-					// If the second limit is "1" and the other is a bind variable, it dominates.
-					return l2, false
-				}
+			if ok2 && l2.(*sqlparser.Literal).Val == "1" && isArgument(l1) {
+				// If the second limit is "1" and the other is a bind variable, it dominates.
+				return l2, false
 			}
 		}
 		return nil, true
 	}
 }
 
+func isArgument(expr sqlparser.Expr) bool {
+	_, ok := expr.(*sqlparser.Argument)
+	return ok
+}
+
 func createPushedLimit(ctx *plancontext.PlanningContext, src Operator, orig *Limit) Operator {
 	pushedLimit := sqlparser.Clone(orig.AST)
+	folded := orig.foldedRowcount
 	if pushedLimit.Offset != nil {
 		// we can't push down an offset, so we need to convert it to a rowcount
 		// by adding it to the already existing rowcount, and then let the LIMIT running on the vtgate do the rest
 		// this way we can still limit the number of rows that are returned
 		if upper, ok := literalUpperLimit(pushedLimit.Rowcount, pushedLimit.Offset); ok {
 			pushedLimit.Rowcount = upper
+			folded = true
 		} else {
 			plus := &sqlparser.BinaryExpr{
 				Operator: sqlparser.PlusOp,
@@ -521,10 +541,13 @@ func createPushedLimit(ctx *plancontext.PlanningContext, src Operator, orig *Lim
 				Right:    pushedLimit.Offset,
 			}
 			pushedLimit.Rowcount = getLimitExpression(ctx, plus)
+			folded = false
 		}
 		pushedLimit.Offset = nil
 	}
-	return newLimit(src, pushedLimit, false)
+	lim := newLimit(src, pushedLimit, false)
+	lim.foldedRowcount = folded
+	return lim
 }
 
 // literalUpperLimit adds integer rowcount and offset literals, saturating at

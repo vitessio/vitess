@@ -3236,6 +3236,18 @@ func TestSubQueryLimitZeroBind(t *testing.T) {
 			name:  "inner_bind_outer_01",
 			query: "select id from (select id from user limit :n) t limit 01",
 		},
+		{
+			name:  "folded_inner_1_outer_bind",
+			query: "select id from (select id from (select id from user limit 2) t limit 2 offset 1) u limit :n",
+		},
+		{
+			name:  "inner_bind_folded_outer_1",
+			query: "select id from (select id from (select id from user limit :n) t limit 2) u limit 01",
+		},
+		{
+			name:  "left_join_pushed_folded_1_over_bind",
+			query: "select e.col from (select col from user_extra limit :n) e left join user u on u.id = e.col limit 1 offset 0",
+		},
 	} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
