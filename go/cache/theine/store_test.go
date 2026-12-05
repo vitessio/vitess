@@ -77,10 +77,6 @@ func TestProcessDeque(t *testing.T) {
 func TestDoorKeeperDynamicSize(t *testing.T) {
 	store := NewStore[keyint, cachedint](200000, true)
 	t.Cleanup(store.Close)
-	require.False(t, store.Set(-1, 1, 100, 0))
-	assert.Zero(t, store.UsedCapacity())
-	require.True(t, store.Set(-1, 1, 100, 0))
-	assert.Equal(t, 100, store.UsedCapacity())
 	shard := store.shards[0]
 	require.Equal(t, 512, shard.doorkeeper.Capacity)
 	for i := range keyint(5000) {
@@ -160,6 +156,16 @@ func TestUsedCapacityDequeRemoval(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestUsedCapacityDoorkeeperRejection(t *testing.T) {
+	store := NewStore[keyint, cachedint](200000, true)
+	t.Cleanup(store.Close)
+	cost := int64(store.shards[0].qsize) + 1
+	require.False(t, store.Set(-1, 1, cost, 0))
+	assert.Zero(t, store.UsedCapacity())
+	require.True(t, store.Set(-1, 1, cost, 0))
+	assert.Equal(t, int(cost), store.UsedCapacity())
 }
 
 func TestShardDeleteCost(t *testing.T) {

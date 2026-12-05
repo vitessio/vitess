@@ -100,6 +100,7 @@
         - [ORCA metrics now report QPS and EPS](#grpc-orca-qps)
         - [Statements are trimmed of MySQL's space characters only](#sqlparser-mysql-space-set)
         - [Charset and collation names are quoted when regenerated](#sqlparser-charset-name-quoting)
+        - [Plan-cache `Size` gauges report all retained entries](#plan-cache-size-retained)
 
 ## <a id="major-changes"/>Major Changes</a>
 
@@ -1222,3 +1223,11 @@ User-visible consequences:
 - **`COLLATE binary` in an expression is quoted.** `expr COLLATE binary` regenerates as ``expr COLLATE `binary` ``, because MySQL's expression `COLLATE` only accepts `binary` quoted. Column, table and database `COLLATE binary` and `CHARACTER SET binary` stay bare.
 - **An empty charset, collation, engine or partition tablespace name is rejected.** `CHARACTER SET ''` and `COLLATE ''` on a column, a table, `ALTER TABLE ... CONVERT TO`, `CAST`/`CONVERT`, `CONVERT ... USING`, `CHAR ... USING`, `SELECT ... INTO OUTFILE` and an expression, `ENGINE ''` on a table or a partition, and a partition's `TABLESPACE ''` no longer parse. An empty name in these positions is indistinguishable from the clause being absent, so it would previously have been dropped or mangled and a statement MySQL rejects could have become a valid, different one. Non-DDL statements get the error directly; DDL falls back to a partial parse, so the client's own text is forwarded and MySQL rejects it. `SET NAMES ... COLLATE ''` and `SET CHARACTER SET ... COLLATE ''`, which used to parse and discard the collation, are now parse errors too; MySQL rejects both. `CREATE`/`ALTER DATABASE ... CHARACTER SET ''` and `COLLATE ''` are unchanged: they still parse and are written back as `''`.
 - **`ENCRYPTION` requires a quoted value.** `CREATE`/`ALTER DATABASE ... ENCRYPTION N` no longer fully parses, matching MySQL, which only accepts `'Y'` or `'N'` as a quoted string. Such a statement now falls back to a partial parse rather than being regenerated into a spelling MySQL would refuse.
+
+#### <a id="plan-cache-size-retained"/>Plan-cache `Size` gauges report all retained entries</a>
+
+VTGate's `QueryPlanCacheSize` and VTTablet's `QueryEnginePlanCacheSize` used to count only the cache's admission deques, whose combined budget is about 1% of the cache's total budget, so `Size / Capacity` could read near 1% even when the cache was full. They now report the estimated bytes of every plan the cache retains, including plans awaiting admission and plans from an older schema that have not been evicted yet.
+
+New gauges expose the two regions of the cache: `QueryPlanCacheMainSize`, `QueryPlanCacheMainCapacity`, `QueryPlanCacheDequeSize` and `QueryPlanCacheDequeCapacity` in VTGate, and the same four with the `QueryEnginePlanCache` prefix in VTTablet. Region sizes follow the eviction policy's own accounting, which lags deletions and keeps counting plans dropped when VTTablet closes its query engine until they are evicted, so they need not sum to `Size`.
+
+**Impact**: dashboards and alerts on `Size / Capacity` now measure the whole cache's occupancy, and read much higher than before for the same workload. Cache admission and eviction are unchanged.
