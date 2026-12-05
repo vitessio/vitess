@@ -875,3 +875,39 @@ func TestReservedConnTabletLeavesHealthcheck(t *testing.T) {
 		})
 	}
 }
+
+// A session pinned to a tablet alias stays on that tablet when the tablet
+// rejects its reserved connection's type, rather than reserving again on
+// another tablet that the pinned session couldn't use afterwards.
+func TestReservedConnPinnedTabletChangesType(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+
+	keyspace := "TestReservedConnPinnedTabletChangesType"
+	createSandbox(keyspace)
+	hc := discovery.NewFakeHealthCheck(nil)
+	sc := newTestScatterConn(ctx, hc, newSandboxForCells(ctx, []string{"aa"}), "aa")
+	sbc0 := hc.AddTestTablet("aa", "0", 1, keyspace, "0", topodatapb.TabletType_REPLICA, true, 1, nil)
+	sbc1 := hc.AddTestTablet("aa", "1", 2, keyspace, "0", topodatapb.TabletType_REPLICA, true, 1, nil)
+	res := srvtopo.NewResolver(newSandboxForCells(ctx, []string{"aa"}), sc.gateway, "aa")
+	rss, _, err := res.ResolveDestinations(ctx, keyspace, topodatapb.TabletType_REPLICA, nil, []key.ShardDestination{key.DestinationShard("0")})
+	require.NoError(t, err)
+	run := func(session *econtext.SafeSession) error {
+		_, errs := sc.ExecuteMultiShard(ctx, nil, rss, []*querypb.BoundQuery{{Sql: "query"}}, session, false /* autocommit */, false, nullResultsObserver{}, false)
+		return vterrors.Aggregate(errs)
+	}
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{InReservedConn: true})
+	session.SetTargetTabletAlias(sbc0.Tablet().Alias)
+	require.NoError(t, run(session))
+	require.Len(t, session.ShardSessions, 1)
+
+	// The pinned tablet becomes an rdonly tablet.
+	sbc0.Tablet().Type = topodatapb.TabletType_RDONLY
+	for range 2 {
+		require.ErrorContains(t, run(session), vterrors.WrongTablet)
+	}
+	assert.Zero(t, sbc1.ReserveCount.Load())
+	assert.Zero(t, sbc1.ExecCount.Load())
+	require.Len(t, session.ShardSessions, 1)
+	assert.Equal(t, sbc0.Tablet().Alias.Uid, session.ShardSessions[0].TabletAlias.Uid)
+}
