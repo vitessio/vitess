@@ -326,12 +326,11 @@ func releaseCount(t *testing.T, tablet *cluster.Vttablet) float64 {
 	return count
 }
 
-// connectionID returns the ID of the MySQL connection that serves conn's
-// queries on the shard.
-func connectionID(t *testing.T, conn *mysql.Conn) int64 {
+// connectionID identifies the MySQL connection that serves conn's queries on
+// the shard, by its mysqld's port and its connection ID, which is unique only
+// within one mysqld. Both come from one query, so they name one connection.
+func connectionID(t *testing.T, conn *mysql.Conn) string {
 	t.Helper()
-	qr := utils.Exec(t, conn, "select connection_id()")
-	id, err := qr.Rows[0][0].ToInt64()
-	require.NoError(t, err)
-	return id
+	qr := utils.Exec(t, conn, "select @@port, connection_id()")
+	return qr.Rows[0][0].ToString() + "/" + qr.Rows[0][1].ToString()
 }
