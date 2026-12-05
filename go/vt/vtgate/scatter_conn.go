@@ -403,7 +403,9 @@ func checkAndResetShardSession(info *shardActionInfo, err error, session *econte
 		if wasConnectionClosed(err) {
 			retry = shard
 		}
-		if requireNewQS(err, target) {
+		// A session pinned to a tablet alias can't move to another tablet,
+		// so it fails until the tablet is back.
+		if requireNewQS(err, target) && session.GetTargetTabletAlias() == nil {
 			retry = newQS
 		}
 	}

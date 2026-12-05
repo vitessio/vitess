@@ -5796,3 +5796,35 @@ func TestTabletTypePoolTargetedSetReachesEveryShardSession(t *testing.T) {
 	assert.True(t, sentSet(rdonly), "rdonly")
 	assert.Len(t, session.ShardSessions, 2)
 }
+
+// A session pinned to a tablet alias stays on that tablet when the tablet
+// rejects its reserved connection's type, rather than reserving again on
+// another tablet that the pinned session couldn't use afterwards.
+func TestReservedConnectionPinnedTabletChangesType(t *testing.T) {
+	ks := "TestReservedPinnedType"
+	ctx, executor, hc, _, replica, _ := setupTabletTypePool(t, ks)
+	otherReplica := hc.AddTestTablet("pool", "otherreplica", 4, ks, "-20", topodatapb.TabletType_REPLICA, true, 1, nil)
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{Autocommit: true, InReservedConn: true})
+	exec := func(sql string) error {
+		_, err := executor.Execute(ctx, nil, "TestExecute", session, sql, nil, false)
+		return err
+	}
+	require.NoError(t, exec("use `"+ks+":-20@replica|"+topoproto.TabletAliasString(replica.Tablet().Alias)+"`"))
+	require.NoError(t, exec("select id from t"))
+	require.EqualValues(t, 1, replica.ReserveCount.Load())
+
+	// The pinned tablet becomes an rdonly tablet.
+	replicaHealth, err := hc.GetTabletHealthByAlias(replica.Tablet().Alias)
+	require.NoError(t, err)
+	replicaHealth.Target.TabletType = topodatapb.TabletType_RDONLY
+	replica.Tablet().Type = topodatapb.TabletType_RDONLY
+
+	for range 2 {
+		require.ErrorContains(t, exec("select id from t"), "wrong tablet type")
+	}
+	assert.Zero(t, otherReplica.ReserveCount.Load())
+	assert.Zero(t, otherReplica.ExecCount.Load())
+	require.Len(t, session.ShardSessions, 1)
+	assert.Equal(t, replica.Tablet().Alias.Uid, session.ShardSessions[0].TabletAlias.Uid)
+}
