@@ -150,7 +150,7 @@ func registerBaseFlags(fs *pflag.FlagSet) {
 	utils.SetFlagStringVar(fs, &GlobalDBConfigs.SslCaPath, "db-ssl-ca-path", "", "connection ssl ca path")
 	utils.SetFlagStringVar(fs, &GlobalDBConfigs.SslCert, "db-ssl-cert", "", "connection ssl certificate")
 	utils.SetFlagStringVar(fs, &GlobalDBConfigs.SslKey, "db-ssl-key", "", "connection ssl key")
-	utils.SetFlagStringVar(fs, &GlobalDBConfigs.TLSMinVersion, "db-tls-min-version", "", "Configures the minimal TLS version negotiated when SSL is enabled. Defaults to TLSv1.2. Options: TLSv1.0, TLSv1.1, TLSv1.2, TLSv1.3.")
+	utils.SetFlagStringVar(fs, &GlobalDBConfigs.TLSMinVersion, "db-tls-min-version", "", "Configures the minimal TLS version negotiated when SSL is enabled. Defaults to TLSv1.3, the only option.")
 	utils.SetFlagStringVar(fs, &GlobalDBConfigs.ServerName, "db-server-name", "", "server name of the DB we are connecting to.")
 	utils.SetFlagIntVar(fs, &GlobalDBConfigs.ConnectTimeoutMilliseconds, "db-connect-timeout-ms", 0, "connection timeout to mysqld in milliseconds (0 for no timeout)")
 	utils.SetFlagBoolVar(fs, &GlobalDBConfigs.EnableQueryInfo, "db-conn-query-info", false, "enable parsing and processing of QUERY_OK info fields")

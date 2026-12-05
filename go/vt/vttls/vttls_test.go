@@ -47,7 +47,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/vt/log"
+	"vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/tlstest"
+	"vitess.io/vitess/go/vt/vterrors"
 )
 
 type (
@@ -116,8 +118,9 @@ func handshake(t *testing.T, serverConfig, clientConfig *tls.Config) handshakeRe
 }
 
 // tlsVersions are the protocol versions the handshakes that depend on
-// the version's mechanics, such as session resumption, are run with.
-var tlsVersions = []uint16{tls.VersionTLS12, tls.VersionTLS13}
+// the version's mechanics, such as session resumption, are run with:
+// the ones that ClientConfig and ServerConfig allow.
+var tlsVersions = []uint16{tls.VersionTLS13}
 
 // recordResumption wraps config's VerifyConnection so that the test
 // can tell whether the handshake that the callback rejected was a
@@ -144,22 +147,22 @@ func TestClientConfigCRL(t *testing.T) {
 
 	// The servers present the intermediate CA that signed both their
 	// certificates and the CRL, as a real server chain does.
-	revokedServer, err := ServerConfig(certs.RevokedServerCert, certs.RevokedServerKey, "", "", certs.ServerCA, tls.VersionTLS12)
+	revokedServer, err := ServerConfig(certs.RevokedServerCert, certs.RevokedServerKey, "", "", certs.ServerCA)
 	require.NoError(t, err)
-	validServer, err := ServerConfig(certs.ServerCert, certs.ServerKey, "", "", certs.ServerCA, tls.VersionTLS12)
+	validServer, err := ServerConfig(certs.ServerCert, certs.ServerKey, "", "", certs.ServerCA)
 	require.NoError(t, err)
 
 	for _, mode := range []SslMode{Preferred, Required, VerifyCA, VerifyIdentity} {
 		t.Run(string(mode), func(t *testing.T) {
 			t.Run("a revoked server certificate is rejected", func(t *testing.T) {
-				clientConfig, err := ClientConfig(mode, "", "", certs.ServerCA, certs.ServerCRL, certs.RevokedServerName, tls.VersionTLS12)
+				clientConfig, err := ClientConfig(mode, "", "", certs.ServerCA, certs.ServerCRL, certs.RevokedServerName)
 				require.NoError(t, err)
 
 				res := handshake(t, revokedServer, clientConfig)
 				require.ErrorContains(t, res.clientErr, "Certificate revoked: CommonName="+certs.RevokedServerName)
 			})
 			t.Run("a server certificate that is not revoked is accepted", func(t *testing.T) {
-				clientConfig, err := ClientConfig(mode, "", "", certs.ServerCA, certs.ServerCRL, certs.ServerName, tls.VersionTLS12)
+				clientConfig, err := ClientConfig(mode, "", "", certs.ServerCA, certs.ServerCRL, certs.ServerName)
 				require.NoError(t, err)
 
 				res := handshake(t, validServer, clientConfig)
@@ -174,14 +177,14 @@ func TestClientConfigCRL(t *testing.T) {
 	// roots without one, which the test CA is not among.
 	for _, mode := range []SslMode{Preferred, Required} {
 		t.Run(fmt.Sprintf("in %s mode, a server whose chain cannot be built to a trusted CA is rejected when a CRL is configured", mode), func(t *testing.T) {
-			clientConfig, err := ClientConfig(mode, "", "", "", certs.ServerCRL, certs.ServerName, tls.VersionTLS12)
+			clientConfig, err := ClientConfig(mode, "", "", "", certs.ServerCRL, certs.ServerName)
 			require.NoError(t, err)
 
 			res := handshake(t, validServer, clientConfig)
 			require.ErrorContains(t, res.clientErr, "cannot check the revocation of the peer's certificates against the configured CRL, since no chain to a trusted CA could be built")
 		})
 		t.Run(fmt.Sprintf("in %s mode, a server whose chain cannot be built to a trusted CA is accepted when no CRL is configured", mode), func(t *testing.T) {
-			clientConfig, err := ClientConfig(mode, "", "", "", "", certs.ServerName, tls.VersionTLS12)
+			clientConfig, err := ClientConfig(mode, "", "", "", "", certs.ServerName)
 			require.NoError(t, err)
 
 			res := handshake(t, validServer, clientConfig)
@@ -192,19 +195,19 @@ func TestClientConfigCRL(t *testing.T) {
 
 	// These servers present their certificate alone, without the
 	// intermediate CA that issued it.
-	leafOnlyRevokedServer, err := ServerConfig(certs.RevokedServerCert, certs.RevokedServerKey, "", "", "", tls.VersionTLS12)
+	leafOnlyRevokedServer, err := ServerConfig(certs.RevokedServerCert, certs.RevokedServerKey, "", "", "")
 	require.NoError(t, err)
-	leafOnlyValidServer, err := ServerConfig(certs.ServerCert, certs.ServerKey, "", "", "", tls.VersionTLS12)
+	leafOnlyValidServer, err := ServerConfig(certs.ServerCert, certs.ServerKey, "", "", "")
 	require.NoError(t, err)
 	rootCA := path.Join(root, "ca-cert.pem")
 
 	t.Run("a server that presents only its certificate is checked against the chain built to the configured CA", func(t *testing.T) {
-		clientConfig, err := ClientConfig(Required, "", "", certs.ServerCA, certs.ServerCRL, certs.RevokedServerName, tls.VersionTLS12)
+		clientConfig, err := ClientConfig(Required, "", "", certs.ServerCA, certs.ServerCRL, certs.RevokedServerName)
 		require.NoError(t, err)
 		res := handshake(t, leafOnlyRevokedServer, clientConfig)
 		require.ErrorContains(t, res.clientErr, "Certificate revoked: CommonName="+certs.RevokedServerName)
 
-		clientConfig, err = ClientConfig(Required, "", "", certs.ServerCA, certs.ServerCRL, certs.ServerName, tls.VersionTLS12)
+		clientConfig, err = ClientConfig(Required, "", "", certs.ServerCA, certs.ServerCRL, certs.ServerName)
 		require.NoError(t, err)
 		res = handshake(t, leafOnlyValidServer, clientConfig)
 		require.NoError(t, res.clientErr)
@@ -214,7 +217,7 @@ func TestClientConfigCRL(t *testing.T) {
 	t.Run("a server that presents only its certificate is rejected when the configured CA is not its issuer", func(t *testing.T) {
 		// The client trusts the root, and the server leaves out the
 		// intermediate that would connect its certificate to it.
-		clientConfig, err := ClientConfig(Required, "", "", rootCA, certs.ServerCRL, certs.ServerName, tls.VersionTLS12)
+		clientConfig, err := ClientConfig(Required, "", "", rootCA, certs.ServerCRL, certs.ServerName)
 		require.NoError(t, err)
 
 		res := handshake(t, leafOnlyValidServer, clientConfig)
@@ -224,7 +227,7 @@ func TestClientConfigCRL(t *testing.T) {
 	t.Run("a server certificate is accepted when no CRL is configured for its issuer", func(t *testing.T) {
 		// The only CRL configured comes from the clients' CA, which
 		// has nothing to say about the server's certificate.
-		clientConfig, err := ClientConfig(Required, "", "", certs.ServerCA, certs.ClientCRL, certs.ServerName, tls.VersionTLS12)
+		clientConfig, err := ClientConfig(Required, "", "", certs.ServerCA, certs.ClientCRL, certs.ServerName)
 		require.NoError(t, err)
 
 		res := handshake(t, leafOnlyValidServer, clientConfig)
@@ -242,11 +245,11 @@ func TestClientConfigCRL(t *testing.T) {
 				server := revokedServer.Clone()
 				server.MaxVersion = version
 				sessionCache := tls.NewLRUClientSessionCache(1)
-				beforeRevocation, err := ClientConfig(mode, "", "", certs.ServerCA, "", certs.RevokedServerName, tls.VersionTLS12)
+				beforeRevocation, err := ClientConfig(mode, "", "", certs.ServerCA, "", certs.RevokedServerName)
 				require.NoError(t, err)
 				beforeRevocation.MaxVersion = version
 				beforeRevocation.ClientSessionCache = sessionCache
-				afterRevocation, err := ClientConfig(mode, "", "", certs.ServerCA, certs.ServerCRL, certs.RevokedServerName, tls.VersionTLS12)
+				afterRevocation, err := ClientConfig(mode, "", "", certs.ServerCA, certs.ServerCRL, certs.RevokedServerName)
 				require.NoError(t, err)
 				afterRevocation.MaxVersion = version
 				afterRevocation.ClientSessionCache = sessionCache
@@ -279,14 +282,14 @@ func TestClientConfigCRL(t *testing.T) {
 		for _, cert := range chain {
 			certificate.Certificate = append(certificate.Certificate, cert.Raw)
 		}
-		return &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12}
+		return &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS13}
 	}
 
 	t.Run("verify_ca hands the chain it builds to the check, so certificates beyond it are not inspected", func(t *testing.T) {
 		// The server presents, after its own chain, a certificate
 		// that the client's CRLs revoke along with that certificate's
 		// issuer. Neither takes part in verifying the server.
-		clientConfig, err := ClientConfig(VerifyCA, "", "", certs.ServerCA, certs.CombinedCRL, certs.ServerName, tls.VersionTLS12)
+		clientConfig, err := ClientConfig(VerifyCA, "", "", certs.ServerCA, certs.CombinedCRL, certs.ServerName)
 		require.NoError(t, err)
 
 		res := handshake(t, serverPresenting(leaf, intermediate, loadOneCert(t, certs.RevokedClientCert), loadOneCert(t, certs.ClientCA)), clientConfig)
@@ -302,7 +305,7 @@ func TestClientConfigCRL(t *testing.T) {
 
 	for _, mode := range []SslMode{Required, VerifyCA, VerifyIdentity} {
 		t.Run(fmt.Sprintf("in %s mode, a revoked intermediate in the chain to the configured root is rejected", mode), func(t *testing.T) {
-			clientConfig, err := ClientConfig(mode, "", "", rootCA, rootCRL, certs.ServerName, tls.VersionTLS12)
+			clientConfig, err := ClientConfig(mode, "", "", rootCA, rootCRL, certs.ServerName)
 			require.NoError(t, err)
 
 			res := handshake(t, validServer, clientConfig)
@@ -323,7 +326,7 @@ func TestClientConfigCRL(t *testing.T) {
 		require.NoError(t, err)
 		bundle := path.Join(t.TempDir(), "bundle.pem")
 		require.NoError(t, os.WriteFile(bundle, append(intermediatePEM, rootPEM...), 0o600))
-		clientConfig, err := ClientConfig(VerifyCA, "", "", bundle, rootCRL, certs.ServerName, tls.VersionTLS12)
+		clientConfig, err := ClientConfig(VerifyCA, "", "", bundle, rootCRL, certs.ServerName)
 		require.NoError(t, err)
 
 		for name, server := range map[string]*tls.Config{"presenting the intermediate": validServer, "presenting its certificate alone": leafOnlyValidServer} {
@@ -333,7 +336,7 @@ func TestClientConfigCRL(t *testing.T) {
 	})
 
 	t.Run("an intermediate configured without the root that revokes it is a trust anchor that is not checked", func(t *testing.T) {
-		clientConfig, err := ClientConfig(VerifyCA, "", "", certs.ServerCA, rootCRL, certs.ServerName, tls.VersionTLS12)
+		clientConfig, err := ClientConfig(VerifyCA, "", "", certs.ServerCA, rootCRL, certs.ServerName)
 		require.NoError(t, err)
 
 		res := handshake(t, validServer, clientConfig)
@@ -400,6 +403,25 @@ func TestServerTLSEnabled(t *testing.T) {
 	})
 }
 
+// TestValidateTLSMinVersion checks that only TLS 1.3, or no value, is
+// accepted as a minimal TLS version, and that an older version is
+// refused rather than silently raised.
+func TestValidateTLSMinVersion(t *testing.T) {
+	for _, version := range []string{"", "TLSv1.3", "tlsv1.3"} {
+		require.NoError(t, ValidateTLSMinVersion(version), "version %q", version)
+	}
+	for _, version := range []string{"TLSv1.0", "TLSv1.1", "TLSv1.2", "tlsv1.2"} {
+		err := ValidateTLSMinVersion(version)
+		require.ErrorContains(t, err, "TLSv1.3 is the minimum", "version %q", version)
+		require.Equal(t, vtrpc.Code_INVALID_ARGUMENT, vterrors.Code(err), "version %q", version)
+	}
+	for _, version := range []string{"TLSv1.4", "1.3", "bogus"} {
+		err := ValidateTLSMinVersion(version)
+		require.ErrorContains(t, err, "Invalid TLS version specified", "version %q", version)
+		require.Equal(t, vtrpc.Code_INVALID_ARGUMENT, vterrors.Code(err), "version %q", version)
+	}
+}
+
 // TestServerConfigCRL checks the revocation of client certificates by
 // a server configured with a CRL, through real TLS handshakes: on
 // full and resumed handshakes, and with certificates presented beyond
@@ -410,19 +432,19 @@ func TestServerConfigCRL(t *testing.T) {
 
 	newServerConfig := func(t *testing.T, crl string) *tls.Config {
 		t.Helper()
-		serverConfig, err := ServerConfig(certs.ServerCert, certs.ServerKey, certs.ClientCA, crl, certs.ServerCA, tls.VersionTLS12)
+		serverConfig, err := ServerConfig(certs.ServerCert, certs.ServerKey, certs.ClientCA, crl, certs.ServerCA)
 		require.NoError(t, err)
 		return serverConfig
 	}
 	newClientConfig := func(t *testing.T, cert, key string) *tls.Config {
 		t.Helper()
-		clientConfig, err := ClientConfig(VerifyIdentity, cert, key, certs.ServerCA, "", certs.ServerName, tls.VersionTLS12)
+		clientConfig, err := ClientConfig(VerifyIdentity, cert, key, certs.ServerCA, "", certs.ServerName)
 		require.NoError(t, err)
 		return clientConfig
 	}
 
 	t.Run("a CRL without a CA is refused, since no client certificate would be requested", func(t *testing.T) {
-		_, err := ServerConfig(certs.ServerCert, certs.ServerKey, "", certs.ClientCRL, certs.ServerCA, tls.VersionTLS12)
+		_, err := ServerConfig(certs.ServerCert, certs.ServerKey, "", certs.ClientCRL, certs.ServerCA)
 		require.ErrorContains(t, err, "a CRL is configured without a CA")
 	})
 
@@ -491,7 +513,7 @@ func TestServerConfigCRL(t *testing.T) {
 	}
 
 	t.Run("a revoked intermediate in the chain to the configured root is rejected", func(t *testing.T) {
-		serverConfig, err := ServerConfig(certs.ServerCert, certs.ServerKey, rootCA, rootCRL, certs.ServerCA, tls.VersionTLS12)
+		serverConfig, err := ServerConfig(certs.ServerCert, certs.ServerKey, rootCA, rootCRL, certs.ServerCA)
 		require.NoError(t, err)
 
 		res := handshake(t, serverConfig, clientPresentingItsCA(t))
@@ -509,7 +531,7 @@ func TestServerConfigCRL(t *testing.T) {
 		require.NoError(t, err)
 		bundle := path.Join(t.TempDir(), "bundle.pem")
 		require.NoError(t, os.WriteFile(bundle, append(clientCAPEM, rootPEM...), 0o600))
-		serverConfig, err := ServerConfig(certs.ServerCert, certs.ServerKey, bundle, rootCRL, certs.ServerCA, tls.VersionTLS12)
+		serverConfig, err := ServerConfig(certs.ServerCert, certs.ServerKey, bundle, rootCRL, certs.ServerCA)
 		require.NoError(t, err)
 
 		for name, client := range map[string]*tls.Config{"presenting the CA": clientPresentingItsCA(t), "presenting its certificate alone": newClientConfig(t, certs.ClientCert, certs.ClientKey)} {
@@ -540,7 +562,7 @@ func TestServerConfigCRL(t *testing.T) {
 		// that the server's CRLs revoke along with that certificate's
 		// issuer. Neither takes part in verifying the client, so
 		// neither is inspected.
-		serverConfig, err := ServerConfig(certs.ServerCert, certs.ServerKey, certs.ClientCA, certs.CombinedCRL, certs.ServerCA, tls.VersionTLS12)
+		serverConfig, err := ServerConfig(certs.ServerCert, certs.ServerKey, certs.ClientCA, certs.CombinedCRL, certs.ServerCA)
 		require.NoError(t, err)
 		clientConfig := newClientConfig(t, certs.ClientCert, certs.ClientKey)
 		clientConfig.Certificates = []tls.Certificate{{

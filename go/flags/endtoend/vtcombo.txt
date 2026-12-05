@@ -103,7 +103,7 @@ Flags:
       --db-ssl-cert string                                                            connection ssl certificate
       --db-ssl-key string                                                             connection ssl key
       --db-ssl-mode SslMode                                                           SSL mode to connect with. One of disabled, preferred, required, verify_ca & verify_identity.
-      --db-tls-min-version string                                                     Configures the minimal TLS version negotiated when SSL is enabled. Defaults to TLSv1.2. Options: TLSv1.0, TLSv1.1, TLSv1.2, TLSv1.3.
+      --db-tls-min-version string                                                     Configures the minimal TLS version negotiated when SSL is enabled. Defaults to TLSv1.3, the only option.
       --dba-idle-timeout duration                                                     Idle timeout for dba connections (default 1m0s)
       --dba-pool-size int                                                             Size of the connection pool for dba connections (default 20)
       --dbddl-plugin string                                                           controls how to handle CREATE/DROP DATABASE. use it if you are using your own database provisioning service (default "fail")
@@ -245,7 +245,7 @@ Flags:
       --mysql-server-ssl-crl string                                                   Path to ssl CRL for mysql server plugin SSL
       --mysql-server-ssl-key string                                                   Path to ssl key for mysql server plugin SSL
       --mysql-server-ssl-server-ca string                                             path to server CA in PEM format, which will be combine with server cert, return full certificate chain to clients
-      --mysql-server-tls-min-version string                                           Configures the minimal TLS version negotiated when SSL is enabled. Defaults to TLSv1.2. Options: TLSv1.0, TLSv1.1, TLSv1.2, TLSv1.3.
+      --mysql-server-tls-min-version string                                           Configures the minimal TLS version negotiated when SSL is enabled. Defaults to TLSv1.3, the only option.
       --mysql-server-version string                                                   MySQL server version to advertise. (default "8.4.6-Vitess")
       --mysql-server-write-timeout duration                                           connection write timeout
       --mysql-shell-backup-location string                                            location where the backup will be stored

@@ -19,7 +19,6 @@ package vtgate
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -403,7 +402,7 @@ func testInitTLSConfig(t *testing.T, serverCA bool) {
 		}
 
 		srv := &mysqlServer{tcpListener: &mysql.Listener{}}
-		if err := initTLSConfig(ctx, srv, path.Join(root, "server-cert.pem"), path.Join(root, "server-key.pem"), path.Join(root, "ca-cert.pem"), path.Join(root, "ca-crl.pem"), serverCACert, true, tls.VersionTLS12); err != nil {
+		if err := initTLSConfig(ctx, srv, path.Join(root, "server-cert.pem"), path.Join(root, "server-key.pem"), path.Join(root, "ca-cert.pem"), path.Join(root, "ca-crl.pem"), serverCACert, true); err != nil {
 			require.NoError(t, err)
 		}
 
