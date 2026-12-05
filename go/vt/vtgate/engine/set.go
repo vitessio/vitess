@@ -311,7 +311,7 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		var buf strings.Builder
 		value.EncodeSQL(&buf)
 		storedValue := buf.String()
-		if err := svs.execSetStatement(ctx, vcursor, rss, env, storedValue); err != nil {
+		if err := svs.execSetStatement(ctx, vcursor, withShardSessions(rss, vcursor.Session().ShardSession()), env, storedValue); err != nil {
 			// the statement failed, so the session must not store its value
 			return err
 		}
@@ -361,6 +361,29 @@ func (svs *SysVarReservedConn) evaluateOnShard(ctx context.Context, vcursor VCur
 		return sqltypes.Value{}, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "unexpected result evaluating %s: %d rows", svs.Name, len(qr.Rows))
 	}
 	return qr.Rows[0][0], nil
+}
+
+// withShardSessions returns the shards a targeted SET applies to: for each
+// shard in rss, every shard session the session holds on that shard, each
+// with its own target, or the shard itself if the session holds none. A
+// session can hold more than one shard session on a shard, such as one made
+// for each tablet type of a pool, and each must get the setting: the session
+// can use any of them later, under the pool or under one type.
+func withShardSessions(rss, shardSessions []*srvtopo.ResolvedShard) []*srvtopo.ResolvedShard {
+	var out []*srvtopo.ResolvedShard
+	for _, rs := range rss {
+		found := false
+		for _, shardSession := range shardSessions {
+			if shardSession.Target.GetKeyspace() == rs.Target.GetKeyspace() && shardSession.Target.GetShard() == rs.Target.GetShard() {
+				out = append(out, shardSession)
+				found = true
+			}
+		}
+		if !found {
+			out = append(out, rs)
+		}
+	}
+	return out
 }
 
 func (svs *SysVarReservedConn) execSetStatement(ctx context.Context, vcursor VCursor, rss []*srvtopo.ResolvedShard, env *evalengine.ExpressionEnv, value string) error {

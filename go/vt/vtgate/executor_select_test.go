@@ -5757,3 +5757,42 @@ func TestTabletTypePoolBeginOnLostReservedConnection(t *testing.T) {
 		})
 	}
 }
+
+// A targeted SET reaches every reserved connection the session holds on the
+// shard, such as one made for each tablet type of a pool. Otherwise the
+// session could later use one with the old setting, under the pool or under
+// one type.
+func TestTabletTypePoolTargetedSetReachesEveryShardSession(t *testing.T) {
+	ks := "TestTabletTypePoolSet"
+	ctx, executor, _, _, replica, rdonly := setupTabletTypePool(t, ks)
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{Autocommit: true, InReservedConn: true, EnableSystemSettings: true})
+	exec := func(sql string) {
+		t.Helper()
+		_, err := executor.Execute(ctx, nil, "TestExecute", session, sql, nil, false)
+		require.NoError(t, err, sql)
+	}
+	exec("use `" + ks + ":-20@replica`")
+	exec("select id from t")
+	exec("use `" + ks + ":-20@rdonly`")
+	exec("select id from t")
+	require.Len(t, session.ShardSessions, 2)
+
+	exec("use `" + ks + ":-20@replica,rdonly`")
+	for _, sbc := range []*sandboxconn.SandboxConn{replica, rdonly} {
+		sbc.SetResults([]*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("time_zone", "varchar"), "+01:00")})
+	}
+	exec("set time_zone = '+01:00'")
+
+	sentSet := func(sbc *sandboxconn.SandboxConn) bool {
+		for _, query := range sbc.Queries {
+			if strings.HasPrefix(query.Sql, "set time_zone") {
+				return true
+			}
+		}
+		return false
+	}
+	assert.True(t, sentSet(replica), "replica")
+	assert.True(t, sentSet(rdonly), "rdonly")
+	assert.Len(t, session.ShardSessions, 2)
+}
