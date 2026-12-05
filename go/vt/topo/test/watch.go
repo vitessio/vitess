@@ -441,3 +441,60 @@ func checkWatchRecursive(t *testing.T, ctx context.Context, ts *topo.Server) {
 	// And calling cancel() again should just work.
 	secondCancel()
 }
+
+// checkWatchEndsOnClose checks that closing the topo server, and so its cell connections, ends a watch with a final
+// error that is not topo.Interrupted, and then closes its channel. Interrupted means the caller stopped the watch, and
+// a watcher such as srvtopo starts a new watch on any other error, which is how it follows a cell whose connection
+// was replaced.
+func checkWatchEndsOnClose(t *testing.T, ctx context.Context, ts *topo.Server) {
+	conn, err := ts.ConnForCell(ctx, LocalCellName)
+	if err != nil {
+		t.Fatalf("ConnForCell(test) failed: %v", err)
+	}
+	keyRange, err := key.ParseShardingSpec("-")
+	if err != nil || len(keyRange) != 1 {
+		t.Fatalf("ParseShardingSpec failed. Expected non error and only one element. Got err: %v, len(%v)", err, len(keyRange))
+	}
+	srvKeyspace := &topodatapb.SrvKeyspace{
+		Partitions: []*topodatapb.SrvKeyspace_KeyspacePartition{{
+			ServedType:      topodatapb.TabletType_PRIMARY,
+			ShardReferences: []*topodatapb.ShardReference{{Name: "name", KeyRange: keyRange[0]}},
+		}},
+	}
+	if err := ts.UpdateSrvKeyspace(ctx, LocalCellName, "test_keyspace", srvKeyspace); err != nil {
+		t.Fatalf("UpdateSrvKeyspace: %v", err)
+	}
+	changes, cancel := waitForInitialValue(t, conn, srvKeyspace)
+	defer cancel()
+
+	// Close the server, which closes the cell connection the watch runs on. The suite closes the server again
+	// afterwards, which does nothing more.
+	ts.Close()
+
+	timeout := time.After(30 * time.Second)
+	for {
+		select {
+		case wd, ok := <-changes:
+			if !ok {
+				t.Fatalf("watch channel closed without a final error after Close")
+			}
+			if wd.Err == nil {
+				continue
+			}
+			if topo.IsErrType(wd.Err, topo.Interrupted) {
+				t.Fatalf("watch ended with topo.Interrupted after Close, which a watcher reads as its own cancellation: %v", wd.Err)
+			}
+			select {
+			case _, ok := <-changes:
+				if ok {
+					t.Fatalf("watch channel not closed after the final error")
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatalf("watch channel not closed within 30s of the final error")
+			}
+			return
+		case <-timeout:
+			t.Fatalf("watch did not end within 30s of Close")
+		}
+	}
+}
