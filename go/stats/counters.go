@@ -80,6 +80,12 @@ func (c *counters) set(name string, value int64) {
 	c.getOrCreate(name).Store(value)
 }
 
+func (c *counters) delete(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.counts, key)
+}
+
 func (c *counters) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -333,6 +339,15 @@ func (g *GaugesWithSingleLabel) Set(name string, value int64) {
 	g.set(name, value)
 }
 
+// Delete removes the gauge series for the given label value entirely, so it
+// is no longer exported, instead of being exported at 0.
+func (g *GaugesWithSingleLabel) Delete(name string) {
+	if g.labelCombined {
+		name = StatsAllStr
+	}
+	g.delete(name)
+}
+
 // SyncGaugesWithSingleLabel is a GaugesWithSingleLabel that proactively pushes
 // stats to push-based backends when Set is called.
 type SyncGaugesWithSingleLabel struct {
@@ -400,6 +415,28 @@ func (mg *GaugesWithMultiLabels) Set(names []string, value int64) {
 // specific keys.
 func (mg *GaugesWithMultiLabels) ResetKey(key string) {
 	mg.set(key, 0)
+}
+
+// Delete removes the gauge series for the given label values entirely, so it
+// is no longer exported, instead of being exported at 0.
+// len(names) must be equal to len(Labels).
+func (mg *GaugesWithMultiLabels) Delete(names []string) {
+	if len(names) != len(mg.labels) {
+		panic("GaugesWithMultiLabels: wrong number of values in Delete")
+	}
+	mg.delete(safeJoinLabels(names, mg.combinedLabels))
+}
+
+// DeleteKey deletes a specific key from the gauges, so the series is no
+// longer exported.
+//
+// It is the equivalent of `Delete(names)` except that it expects the key to
+// be obtained from the internal counters map.
+//
+// This is useful when you range over all internal counts and you want to
+// delete specific keys.
+func (mg *GaugesWithMultiLabels) DeleteKey(key string) {
+	mg.delete(key)
 }
 
 // GaugesFuncWithMultiLabels is a wrapper around CountersFuncWithMultiLabels
