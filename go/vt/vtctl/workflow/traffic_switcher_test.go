@@ -518,6 +518,72 @@ func TestCreateReverseVReplicationBuildError(t *testing.T) {
 	require.ErrorContains(t, err, "table t1 not found in vschema")
 }
 
+// TestBuildReverseBinlogSourceInKeyrange checks that the reverse stream of a
+// MoveTables from a sharded keyspace filters rows with every column of the
+// source table's primary vindex, which a multi-column vindex needs to map a
+// row to a keyspace id.
+func TestBuildReverseBinlogSourceInKeyrange(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	sourceKeyspace := &testKeyspace{
+		KeyspaceName: "sourceks",
+		ShardNames:   []string{"-80", "80-"},
+	}
+	targetKeyspace := &testKeyspace{
+		KeyspaceName: "targetks",
+		ShardNames:   []string{"0"},
+	}
+	env := newTestEnv(t, ctx, defaultCellName, sourceKeyspace, targetKeyspace)
+	defer env.close()
+	env.tmc.schema = map[string]*tabletmanagerdatapb.SchemaDefinition{
+		"t1": {
+			TableDefinitions: []*tabletmanagerdatapb.TableDefinition{
+				{Name: "t1", Schema: "CREATE TABLE t1 (id BIGINT, PRIMARY KEY (id))"},
+			},
+		},
+		"t2": {
+			TableDefinitions: []*tabletmanagerdatapb.TableDefinition{
+				{Name: "t2", Schema: "CREATE TABLE t2 (tenant BIGINT, id BIGINT, PRIMARY KEY (tenant, id))"},
+			},
+		},
+	}
+	require.NoError(t, env.ts.SaveVSchema(ctx, &topo.KeyspaceVSchemaInfo{
+		Name: sourceKeyspace.KeyspaceName,
+		Keyspace: &vschema.Keyspace{
+			Sharded: true,
+			Vindexes: map[string]*vschema.Vindex{
+				"hash": {Type: "hash"},
+				"mc":   {Type: "multicol", Params: map[string]string{"column_count": "2"}},
+			},
+			Tables: map[string]*vschema.Table{
+				"t1": {ColumnVindexes: []*vschema.ColumnVindex{{Column: "id", Name: "hash"}}},
+				"t2": {ColumnVindexes: []*vschema.ColumnVindex{{Columns: []string{"tenant", "id"}, Name: "mc"}}},
+			},
+		},
+	}))
+
+	ts, _, err := env.ws.getWorkflowState(ctx, targetKeyspace.KeyspaceName, "wf1")
+	require.NoError(t, err)
+
+	got := make(map[string]string)
+	for _, target := range ts.Targets() {
+		for uid, bls := range target.Sources {
+			reverseBls, err := ts.buildReverseBinlogSource(ctx, target, uid)
+			require.NoError(t, err)
+			for _, rule := range reverseBls.Filter.Rules {
+				got[bls.Shard+"/"+rule.Match] = rule.Filter
+			}
+		}
+	}
+	assert.Equal(t, map[string]string{
+		"-80/t1": "select * from `t1` where in_keyrange(id, 'sourceks.hash', '-80')",
+		"80-/t1": "select * from `t1` where in_keyrange(id, 'sourceks.hash', '80-')",
+		"-80/t2": "select * from `t2` where in_keyrange(tenant, id, 'sourceks.mc', '-80')",
+		"80-/t2": "select * from `t2` where in_keyrange(tenant, id, 'sourceks.mc', '80-')",
+	}, got)
+}
+
 func TestCancelMigration_SHARDS(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
