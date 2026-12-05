@@ -5828,3 +5828,30 @@ func TestReservedConnectionPinnedTabletChangesType(t *testing.T) {
 	require.Len(t, session.ShardSessions, 1)
 	assert.Equal(t, replica.Tablet().Alias.Uid, session.ShardSessions[0].TabletAlias.Uid)
 }
+
+// A shard session of a tablet type this vtgate doesn't allow, such as one
+// carried from another vtgate, is refused, under a pool or its own type,
+// rather than reached by alias past --allowed-tablet-types.
+func TestTabletTypePoolDisallowedShardSession(t *testing.T) {
+	ks := "TestTabletTypePoolDisallowed"
+	ctx, executor, _, _, replica, rdonly := setupTabletTypePool(t, ks)
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{Autocommit: true, InReservedConn: true})
+	exec := func(sql string) error {
+		_, err := executor.Execute(ctx, nil, "TestExecute", session, sql, nil, false)
+		return err
+	}
+	require.NoError(t, exec("use `"+ks+":-20@rdonly`"))
+	require.NoError(t, exec("select id from t"))
+	require.EqualValues(t, 1, rdonly.ExecCount.Load())
+
+	discovery.AllowedTabletTypes = []topodatapb.TabletType{topodatapb.TabletType_PRIMARY, topodatapb.TabletType_REPLICA}
+	defer func() { discovery.AllowedTabletTypes = nil }()
+
+	for _, target := range []string{"replica,rdonly", "rdonly"} {
+		require.NoError(t, exec("use `"+ks+":-20@"+target+"`"))
+		require.ErrorContains(t, exec("select id from t"), "not part of the allowed tablet types", target)
+	}
+	assert.EqualValues(t, 1, rdonly.ExecCount.Load())
+	assert.Zero(t, replica.ExecCount.Load())
+}
