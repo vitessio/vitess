@@ -43,6 +43,43 @@ func TestCounters(t *testing.T) {
 	assert.Equalf(t, int64(2), counts["c2"], "counts[c2]")
 }
 
+func TestGaugesWithSingleLabelDelete(t *testing.T) {
+	clearStats()
+	c := NewGaugesWithSingleLabel("gauges_single_label_delete", "help", "label")
+	c.Set("c1", 5)
+	assert.Equal(t, int64(5), c.Counts()["c1"])
+
+	// Delete removes the series entirely instead of exporting it at 0.
+	c.Delete("c1")
+	_, ok := c.Counts()["c1"]
+	assert.False(t, ok, "series should be gone after Delete")
+
+	// The label value can be re-created afterwards.
+	c.Set("c1", 7)
+	assert.Equal(t, int64(7), c.Counts()["c1"])
+}
+
+func TestGaugesWithMultiLabelsDelete(t *testing.T) {
+	clearStats()
+	c := NewGaugesWithMultiLabels("gauges_multi_labels_delete", "help", []string{"a", "b"})
+	c.Set([]string{"c1", "c2"}, 5)
+	c.Set([]string{"c3", "c4"}, 6)
+
+	// Delete removes the series for the given label values.
+	c.Delete([]string{"c1", "c2"})
+	_, ok := c.Counts()["c1.c2"]
+	assert.False(t, ok, "series should be gone after Delete")
+	assert.Equal(t, int64(6), c.Counts()["c3.c4"])
+
+	// DeleteKey removes a series by its joined key.
+	c.DeleteKey("c3.c4")
+	assert.Empty(t, c.Counts())
+
+	// The label combination can be re-created afterwards.
+	c.Set([]string{"c1", "c2"}, 7)
+	assert.Equal(t, int64(7), c.Counts()["c1.c2"])
+}
+
 func TestCountersTags(t *testing.T) {
 	clearStats()
 	c := NewCountersWithSingleLabel("counterTag1", "help", "label")

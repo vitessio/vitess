@@ -1209,10 +1209,11 @@ func TestReadTopologyInstanceRecordsObserverTypeFromFullStatus(t *testing.T) {
 }
 
 // TestErrantGTIDCountGaugeIsResetWhenResolved verifies that the per-tablet
-// CurrentErrantGTIDCount gauge is reset to 0 when errant GTIDs are reconciled
-// on a subsequent poll. Previously, the gauge was only ever written when
-// errant GTIDs were detected, so it stuck at the last positive value forever
-// (https://github.com/vitessio/vitess/issues/20258).
+// CurrentErrantGTIDCount gauge series is deleted when errant GTIDs are
+// reconciled on a subsequent poll. Previously, the gauge was reset to 0
+// (and only ever written when errant GTIDs were detected before that), so
+// the series stuck around exported at 0 forever
+// (https://github.com/vitessio/vitess/issues/22338).
 func TestErrantGTIDCountGaugeIsResetWhenResolved(t *testing.T) {
 	defer func() {
 		db.ClearVTOrcDatabase()
@@ -1264,8 +1265,8 @@ func TestErrantGTIDCountGaugeIsResetWhenResolved(t *testing.T) {
 	require.NoError(t, detectErrantGTIDs(replicaInstance, replicaTablet))
 	require.Empty(t, replicaInstance.GtidErrant,
 		"GtidErrant should be cleared on the no-errant path so callers reusing the Instance don't see stale state")
-	require.EqualValues(t, 0, currentErrantGTIDCount.Counts()[replicaAlias],
-		"gauge should be reset to 0 after errant GTIDs are resolved")
+	_, ok := currentErrantGTIDCount.Counts()[replicaAlias]
+	require.False(t, ok, "gauge series should be deleted (no longer exported) after errant GTIDs are resolved")
 }
 
 var logTestRuns atomic.Uint32

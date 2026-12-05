@@ -438,10 +438,10 @@ func detectErrantGTIDs(instance *Instance, tablet *topodatapb.Tablet) (err error
 	// Check if the current tablet is the primary. If it is, then we don't need to
 	// run errant GTID detection on it.
 	if topoproto.TabletAliasEqual(primaryAlias, instance.InstanceAlias) {
-		// A primary cannot have errant GTIDs relative to itself; clear any
-		// value left over from before this tablet was promoted.
+		// A primary cannot have errant GTIDs relative to itself; remove any
+		// series left over from before this tablet was promoted.
 		instance.GtidErrant = ""
-		currentErrantGTIDCount.Reset(tabletAliasString)
+		currentErrantGTIDCount.Delete(tabletAliasString)
 		return nil
 	}
 
@@ -500,13 +500,16 @@ func detectErrantGTIDs(instance *Instance, tablet *topodatapb.Tablet) (err error
 			}
 		}
 	}
-	// Always publish the result. Writing 0 / "" here is what allows the
-	// gauge and GtidErrant field to recover after errant GTIDs are
-	// reconciled or a transient race clears.
+	// Always publish the result. Writing "" here is what allows the
+	// GtidErrant field to recover after errant GTIDs are reconciled or a
+	// transient race clears. A zero count deletes the gauge series so it is
+	// no longer exported instead of lingering at 0 forever.
 	if errantGtidCount == 0 {
 		instance.GtidErrant = ""
+		currentErrantGTIDCount.Delete(tabletAliasString)
+	} else {
+		currentErrantGTIDCount.Set(tabletAliasString, errantGtidCount)
 	}
-	currentErrantGTIDCount.Set(tabletAliasString, errantGtidCount)
 	return err
 }
 
@@ -1182,8 +1185,9 @@ func ForgetInstance(tabletAlias *topodatapb.TabletAlias) error {
 	forgetAliases.Set(tabletAliasString, true, cache.DefaultExpiration)
 	log.Info("Forgetting", slog.String("tablet", tabletAliasString))
 
-	// Remove this tablet from errant GTID count metric.
-	currentErrantGTIDCount.Reset(tabletAliasString)
+	// Remove this tablet from errant GTID count metric, deleting the series
+	// so it is no longer exported instead of lingering at 0 forever.
+	currentErrantGTIDCount.Delete(tabletAliasString)
 
 	// Drop any shard-peer health reports from this tablet so a deleted observer
 	// stops counting toward the quorum denominator immediately.
