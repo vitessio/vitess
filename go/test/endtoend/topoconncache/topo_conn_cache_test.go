@@ -31,6 +31,8 @@ import (
 	"vitess.io/vitess/go/test/endtoend/cluster"
 	"vitess.io/vitess/go/test/endtoend/throttler"
 	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle/throttlerapp"
 )
 
 /*
@@ -51,7 +53,8 @@ func TestVtctldListAllTablets(t *testing.T) {
 
 // testThrottlerInventoryReads enables the tablet throttler and counts each
 // primary's topo operations on the global cell over three of its inventory
-// refreshes, which run every 10s. A refresh reads the shard's tablets with
+// refreshes. It checks each primary first, so that the throttler is active and
+// refreshes every 10s rather than at the dormant pace. A refresh reads the shard's tablets with
 // one List of the cells and one Get of the shard record, whatever the
 // number of cells and tablets in the shard (here two cells and three
 // tablets): it reads each cell's CellInfo once, from the List, rather than
@@ -66,6 +69,14 @@ func testThrottlerInventoryReads(t *testing.T) {
 		ops, ok := globalTopoOps(primary)
 		require.True(t, ok, "reading %s's vars", primary.Alias)
 		start[primary.Alias] = ops
+	}
+	// An enabled throttler that nobody checks is dormant and refreshes its
+	// inventory once a minute. Empty CheckFlags request heartbeats, which ends
+	// dormancy: the throttler refreshes at once and then every 10 seconds, for a
+	// minute after the check, which is ample for the three refreshes counted below.
+	for _, primary := range primaries {
+		_, err := throttler.CheckThrottler(&clusterInstance.VtctldClientProcess, primary, throttlerapp.TestingName, &throttle.CheckFlags{})
+		require.NoError(t, err, "checking %s's throttler", primary.Alias)
 	}
 	require.Eventually(t, func() bool {
 		for _, primary := range primaries {
