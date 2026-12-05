@@ -18,6 +18,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -63,20 +64,86 @@ func Test_groupPRs(t *testing.T) {
 }
 
 func TestLoadSummaryReadme(t *testing.T) {
-	readmeFile, err := os.CreateTemp("", "*.md")
-	require.NoError(t, err)
+	tests := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{
+			name:    "no heading",
+			content: "- New Gen4 feature\n- Self hosted runners\n- Bunch of features\n",
+			want:    "- New Gen4 feature\n- Self hosted runners\n- Bunch of features\n",
+		},
+		{
+			// The release notes already start with this heading.
+			name:    "the release heading is dropped",
+			content: "# Release of Vitess v24.0.6\n\n## Summary\n\n### A change\n",
+			want:    "## Summary\n\n### A change\n",
+		},
+		{
+			name:    "the release heading with CRLF is dropped",
+			content: "# Release of Vitess v24.0.6\r\n\r\n## Summary\r\n",
+			want:    "## Summary\r\n",
+		},
+		{
+			name:    "the heading of another version stays",
+			content: "# Release of Vitess v24.0.5\n\n## Summary\n",
+			want:    "# Release of Vitess v24.0.5\n\n## Summary\n",
+		},
+		{
+			name:    "a later heading stays",
+			content: "## Summary\n\n# Release of Vitess v24.0.6\n",
+			want:    "## Summary\n\n# Release of Vitess v24.0.6\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			readmeFile := filepath.Join(t.TempDir(), "summary.md")
+			require.NoError(t, os.WriteFile(readmeFile, []byte(tt.content), 0o644))
 
-	readmeContent := `- New Gen4 feature
-- Self hosted runners
-- Bunch of features
-`
+			str, err := releaseSummary(readmeFile, "v24.0.6")
+			require.NoError(t, err)
+			require.Equal(t, tt.want, str)
+		})
+	}
+}
 
-	err = os.WriteFile(readmeFile.Name(), []byte(readmeContent), 0o644)
-	require.NoError(t, err)
+func TestLoadPRsAndAuthorsFromFile(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "prs.json")
+	content := `[
+		{"number": 2, "title": "pr 2", "labels": [{"name": "Type: Bug"}, {"name": "Component: VTGate"}], "author": {"login": "bob"}},
+		{"number": 1, "title": "pr 1", "labels": [], "author": {"login": "alice"}},
+		{"number": 3, "title": "pr 3", "labels": [], "author": {"login": "bob"}}
+	]`
+	require.NoError(t, os.WriteFile(file, []byte(content), 0o644))
 
-	str, err := releaseSummary(readmeFile.Name())
+	prs, authors, err := loadPRsAndAuthorsFromFile(file)
 	require.NoError(t, err)
-	require.Equal(t, str, readmeContent)
+	require.Equal(t, []pullRequestInformation{
+		{Number: 2, Title: "pr 2", Labels: labels{{Name: "Type: Bug"}, {Name: "Component: VTGate"}}, Author: pullRequestAuthor{Login: "bob"}},
+		{Number: 1, Title: "pr 1", Labels: labels{}, Author: pullRequestAuthor{Login: "alice"}},
+		{Number: 3, Title: "pr 3", Labels: labels{}, Author: pullRequestAuthor{Login: "bob"}},
+	}, prs)
+	require.Equal(t, []string{"alice", "bob"}, authors)
+
+	_, _, err = loadPRsAndAuthorsFromFile(filepath.Join(t.TempDir(), "missing.json"))
+	require.Error(t, err)
+
+	require.NoError(t, os.WriteFile(file, []byte("not json"), 0o644))
+	_, _, err = loadPRsAndAuthorsFromFile(file)
+	require.ErrorContains(t, err, "cannot parse")
+}
+
+func TestDistinctAuthorsSkipsApps(t *testing.T) {
+	// The logins have the format of `gh pr list --json author`.
+	authors := distinctAuthors([]pullRequestInformation{
+		{Number: 1, Author: pullRequestAuthor{Login: "bob"}},
+		{Number: 2, Author: pullRequestAuthor{Login: "app/vitess-bot"}},
+		{Number: 3, Author: pullRequestAuthor{Login: "alice"}},
+		{Number: 4, Author: pullRequestAuthor{Login: "app/dependabot"}},
+		{Number: 5, Author: pullRequestAuthor{Login: "bob"}},
+	})
+	require.Equal(t, []string{"alice", "bob"}, authors)
 }
 
 func TestGenerateReleaseNotes(t *testing.T) {
