@@ -360,3 +360,41 @@ func TestRecordSettingsVersion(t *testing.T) {
 	session.RecordSettingsVersion(alias, 5)
 	assert.EqualValues(t, 3, ss.SettingsVersion, "a removed shard session")
 }
+
+// A target that names a pool of tablet types can match more than one shard
+// session for a shard. The one that holds a transaction is preferred, wherever
+// it is in the list, so a transaction stays on one tablet.
+func TestFindSessionPrefersTransactionForPool(t *testing.T) {
+	shardSession := func(tabletType topodatapb.TabletType, transactionID int64) *vtgatepb.Session_ShardSession {
+		return &vtgatepb.Session_ShardSession{
+			Target:        &querypb.Target{Keyspace: "ks", Shard: "-80", TabletType: tabletType},
+			TransactionId: transactionID,
+			ReservedId:    int64(tabletType),
+		}
+	}
+	pool := &querypb.Target{
+		Keyspace:    "ks",
+		Shard:       "-80",
+		TabletType:  topodatapb.TabletType_REPLICA,
+		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY},
+	}
+
+	inTransaction := shardSession(topodatapb.TabletType_RDONLY, 7)
+	session := NewSafeSession(&vtgatepb.Session{ShardSessions: []*vtgatepb.Session_ShardSession{
+		shardSession(topodatapb.TabletType_REPLICA, 0),
+		inTransaction,
+	}})
+	found, err := session.FindAndChangeSessionIfInSingleTxMode(pool, vtgatepb.TransactionMode_MULTI)
+	require.NoError(t, err)
+	assert.Same(t, inTransaction, found.ShardSession)
+
+	// Without a transaction, the first match is used.
+	first := shardSession(topodatapb.TabletType_REPLICA, 0)
+	session = NewSafeSession(&vtgatepb.Session{ShardSessions: []*vtgatepb.Session_ShardSession{
+		first,
+		shardSession(topodatapb.TabletType_RDONLY, 0),
+	}})
+	found, err = session.FindAndChangeSessionIfInSingleTxMode(pool, vtgatepb.TransactionMode_MULTI)
+	require.NoError(t, err)
+	assert.Same(t, first, found.ShardSession)
+}
