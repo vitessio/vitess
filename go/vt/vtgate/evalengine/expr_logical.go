@@ -17,6 +17,9 @@ limitations under the License.
 package evalengine
 
 import (
+	"time"
+
+	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/sqlparser"
 )
@@ -590,43 +593,49 @@ func (c *CaseExpr) eval(env *ExpressionEnv) (eval, error) {
 	var result eval
 	matched := false
 
-	// From what we can tell, MySQL actually evaluates all the branches
-	// of a CASE expression, even after a truthy match. I.e. the CASE
-	// operator does _not_ short-circuit.
-
+	// The type of the result depends on every branch, so every branch is
+	// evaluated. MySQL evaluates the WHEN conditions only up to the first
+	// true one, and only the branch it returns, so an error fails the whole
+	// expression only if it comes from one of those. A branch that fails
+	// without being chosen does not count for the type.
 	for _, whenThen := range c.cases {
 		when, err := whenThen.when.eval(env)
-		if err != nil {
+		if err != nil && !matched {
 			return nil, err
 		}
-		truthy := evalIsTruthy(when) == boolTrue
+		chosen := err == nil && !matched && evalIsTruthy(when) == boolTrue
 
 		then, err := whenThen.then.eval(env)
 		if err != nil {
-			return nil, err
+			if chosen {
+				return nil, err
+			}
+			continue
 		}
 		ta.addEval(then)
 		if err := ca.add(evalCollation(then), env.collationEnv); err != nil {
 			return nil, err
 		}
 
-		if !matched && truthy {
+		if chosen {
 			result = then
 			matched = true
 		}
 	}
 	if c.Else != nil {
 		e, err := c.Else.eval(env)
-		if err != nil {
+		switch {
+		case err != nil && !matched:
 			return nil, err
-		}
-		ta.addEval(e)
-		if err := ca.add(evalCollation(e), env.collationEnv); err != nil {
-			return nil, err
-		}
-		if !matched {
-			result = e
-			matched = true
+		case err == nil:
+			ta.addEval(e)
+			if err := ca.add(evalCollation(e), env.collationEnv); err != nil {
+				return nil, err
+			}
+			if !matched {
+				result = e
+				matched = true
+			}
 		}
 	}
 
@@ -634,6 +643,81 @@ func (c *CaseExpr) eval(env *ExpressionEnv) (eval, error) {
 		return nil, nil
 	}
 	return evalCoerce(result, ta.result(), ta.size, ta.scale, ca.result().Collation, env.now, env.sqlmode.AllowZeroDate())
+}
+
+// coerceResult converts e, the argument that a compiled CASE or COALESCE
+// returns, to the type ct of the whole expression. It never fails where the
+// interpreter returns the value: a value that has no conversion to ct is kept
+// as is. The static type can also be narrower than the value: the compiler
+// types some expressions optimistically and widens them when they run (e.g.
+// -:x for x = -9223372036854775808 is a DECIMAL), and a bind variable has no
+// temporal precision. The value keeps what converting to ct would lose.
+func coerceResult(e eval, ct ctype, now time.Time, allowZeroDate bool) (eval, error) {
+	if e == nil {
+		return nil, nil
+	}
+	ct = widenType(ct, e)
+	switch {
+	case sqltypes.IsNumber(ct.Type):
+		if e.SQLType() == ct.Type {
+			return e, nil
+		}
+	case sqltypes.IsDateOrTime(ct.Type):
+		ct.Size = temporalPrecision(ct)
+		if e.SQLType() == ct.Type {
+			ct.Size = max(ct.Size, e.Size())
+		}
+	case sqltypes.IsTextOrBinary(ct.Type):
+		switch col := ct.Col; {
+		case col.Collation == collations.Unknown:
+			return e, nil
+		case ct.Type == sqltypes.VarBinary || ct.Type == sqltypes.Binary:
+			return evalToBinary(e), nil
+		default:
+			// a VARCHAR, or a TEXT or BLOB, which evalCoerce has no
+			// conversion to. Text in another character set is converted,
+			// not just relabeled; binary bytes are relabeled, as in MySQL.
+			if b, ok := e.(*evalBytes); ok && b.col.Collation != collations.CollationBinaryID {
+				if v, err := evalToVarchar(e, col.Collation, true); err == nil {
+					return v, nil
+				}
+			}
+			return evalToVarchar(e, col.Collation, false)
+		}
+	default:
+		// no conversion to this type (e.g. JSON, VECTOR, ENUM): keep the value
+		return e, nil
+	}
+	if ct.Col.Collation == collations.Unknown {
+		ct.Col.Collation = collations.CollationBinaryID
+	}
+	return evalCoerce(e, ct.Type, ct.Size, ct.Scale, ct.Col.Collation, now, allowZeroDate)
+}
+
+// temporalPrecision returns the fractional second precision of the temporal
+// type ct, or -1 if it is unknown: a column typed from its field has the
+// display width (e.g. 26 for DATETIME(6)) as its size.
+func temporalPrecision(ct ctype) int32 {
+	if ct.Size > maxTimePrec {
+		return -1
+	}
+	return ct.Size
+}
+
+// widenType aggregates a numeric ct with the type of the numeric value e, so
+// that a value that is wider than its static type (a larger number or more
+// fractional digits) is not narrowed to it. Other types are kept: the static
+// type of a string or temporal result already decides its collation and
+// precision.
+func widenType(ct ctype, e eval) ctype {
+	if e == nil || !sqltypes.IsNumber(ct.Type) || !sqltypes.IsNumber(e.SQLType()) {
+		return ct
+	}
+	var ta typeAggregation
+	ta.add(ct.Type, ct.Flag, ct.Size, ct.Scale)
+	ta.addEval(e)
+	ct.Type, ct.Size, ct.Scale = ta.result(), ta.size, ta.scale
+	return ct
 }
 
 func (c *CaseExpr) constant() bool {
@@ -655,28 +739,25 @@ func (c *CaseExpr) constant() bool {
 }
 
 func (c *CaseExpr) simplify(env *ExpressionEnv) error {
-	var err error
 	for i := range c.cases {
 		whenThen := &c.cases[i]
-		whenThen.when, err = simplifyExpr(env, whenThen.when)
-		if err != nil {
-			return err
-		}
-		whenThen.then, err = simplifyExpr(env, whenThen.then)
-		if err != nil {
-			return err
-		}
+		whenThen.when = simplifyBranch(env, whenThen.when)
+		whenThen.then = simplifyBranch(env, whenThen.then)
 	}
 	if c.Else != nil {
-		c.Else, err = simplifyExpr(env, c.Else)
+		c.Else = simplifyBranch(env, c.Else)
 	}
-	return err
+	return nil
 }
 
 func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 	var ca collationAggregation
 	var ta typeAggregation
+	var done []*jump
 
+	// Only the chosen branch runs: a false or NULL WHEN jumps over its THEN,
+	// and every THEN jumps to the end, where the result is coerced to the
+	// type of the whole expression.
 	for _, wt := range cs.cases {
 		when, err := wt.when.compile(c)
 		if err != nil {
@@ -686,16 +767,26 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 		if err := c.compileCheckTrue(when, 1); err != nil {
 			return ctype{}, err
 		}
+		next := c.asm.jumpFrom()
+		c.asm.JumpFalse(next)
 
 		then, err := wt.then.compile(c)
 		if err != nil {
 			return ctype{}, err
 		}
+		then = c.constantBranchType(wt.then, then)
 
 		ta.add(then.Type, then.Flag, then.Size, then.Scale)
 		if err := ca.add(then.Col, c.env.CollationEnv()); err != nil {
 			return ctype{}, err
 		}
+
+		j := c.asm.jumpFrom()
+		c.asm.Jump(j)
+		done = append(done, j)
+		// the next WHEN starts without this THEN's result on the stack
+		c.asm.adjustStack(-1)
+		c.asm.jumpDestination(next)
 	}
 
 	if cs.Else != nil {
@@ -703,20 +794,51 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 		if err != nil {
 			return ctype{}, err
 		}
+		els = c.constantBranchType(cs.Else, els)
 
 		ta.add(els.Type, els.Flag, els.Size, els.Scale)
 		if err := ca.add(els.Col, c.env.CollationEnv()); err != nil {
 			return ctype{}, err
 		}
+	} else {
+		c.asm.PushNull()
 	}
+	c.asm.jumpDestination(done...)
 
 	var f typeFlag
-	if ta.nullable {
+	// without an ELSE, no matching WHEN returns NULL
+	if ta.nullable || cs.Else == nil {
 		f |= flagNullable
 	}
 	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result(), Scale: ta.scale, Size: ta.size}
-	c.asm.CmpCase(len(cs.cases), cs.Else != nil, ct.Type, ct.Size, ct.Scale, ct.Col, c.sqlmode.AllowZeroDate())
+	c.asm.Coerce(ct, c.sqlmode.AllowZeroDate())
 	return ct, nil
+}
+
+// constantBranchType widens the type of a constant branch with its value. The
+// compiler types some constants optimistically and widens them at run time
+// (e.g. -9223372036854775809 is compiled as a BIGINT negation that deoptimizes
+// into a DECIMAL), which never happens for a branch that is not taken. A branch
+// that fails to evaluate keeps its compiled type.
+func (c *compiler) constantBranchType(expr IR, ct ctype) ctype {
+	if !expr.constant() {
+		return ct
+	}
+	v, err := expr.eval(EmptyExpressionEnv(c.env))
+	if err != nil {
+		return ct
+	}
+	return widenType(ct, v)
+}
+
+// simplifyBranch folds a branch that is only evaluated when it is chosen. A
+// branch that fails to fold is kept as is, so that it fails only if chosen.
+func simplifyBranch(env *ExpressionEnv, e IR) IR {
+	simplified, err := simplifyExpr(env, e)
+	if err != nil {
+		return e
+	}
+	return simplified
 }
 
 var _ IR = (*CaseExpr)(nil)
