@@ -269,6 +269,18 @@ func TestMergeLimitExpressions(t *testing.T) {
 			expectedExpr: sqlparser.NewIntLiteral("1"),
 		},
 		{
+			name:           "first limit is non-canonical one and second limit is argument",
+			limit1:         sqlparser.NewIntLiteral("01"),
+			limit2:         sqlparser.NewArgument("limit2"),
+			expectedFailed: true,
+		},
+		{
+			name:           "first limit is argument and second limit is non-canonical one",
+			limit1:         sqlparser.NewArgument("limit1"),
+			limit2:         sqlparser.NewIntLiteral("01"),
+			expectedFailed: true,
+		},
+		{
 			name:           "first limit is one and second limit is argument with offset2",
 			limit1:         sqlparser.NewIntLiteral("1"),
 			limit2:         sqlparser.NewArgument("limit2"),

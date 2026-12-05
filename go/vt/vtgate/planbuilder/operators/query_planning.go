@@ -489,13 +489,13 @@ func mergeLimitExpressions(l1, l2, off2 sqlparser.Expr) (expr sqlparser.Expr, fa
 			return sqlparser.NewIntLiteral(strconv.FormatUint(lim, 10)), false
 		}
 		if off2 == nil {
-			if ok1 && v1 == 1 {
+			if ok1 && l1.(*sqlparser.Literal).Val == "1" {
 				if _, isArg := l2.(*sqlparser.Argument); isArg {
 					// If the first limit is "1" and the other is a bind variable, it dominates.
 					return l1, false
 				}
 			}
-			if ok2 && v2 == 1 {
+			if ok2 && l2.(*sqlparser.Literal).Val == "1" {
 				if _, isArg := l1.(*sqlparser.Argument); isArg {
 					// If the second limit is "1" and the other is a bind variable, it dominates.
 					return l2, false

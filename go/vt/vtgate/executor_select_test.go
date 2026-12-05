@@ -3223,6 +3223,56 @@ func TestExistsLimitNormalize(t *testing.T) {
 	}
 }
 
+func TestSubQueryLimitZeroBind(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		query string
+	}{
+		{
+			name:  "inner_01_outer_bind",
+			query: "select id from (select id from user limit 01) t limit :n",
+		},
+		{
+			name:  "inner_bind_outer_01",
+			query: "select id from (select id from user limit :n) t limit 01",
+		},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				executor, _, _, _, ctx := createExecutorEnv(t)
+				run := func(bindVars map[string]*querypb.BindVariable) (*sqltypes.Result, error) {
+					if !stream {
+						return executorExec(ctx, executor, &vtgatepb.Session{TargetString: "@primary"}, tc.query, bindVars)
+					}
+					var qr *sqltypes.Result
+					err := executor.StreamExecute(ctx, nil, "TestSubQueryLimitZeroBind", econtext.NewSafeSession(nil), tc.query, bindVars, false, func(r *sqltypes.Result) error {
+						if qr == nil {
+							qr = &sqltypes.Result{Fields: r.Fields}
+						}
+						qr.Rows = append(qr.Rows, r.Rows...)
+						return nil
+					})
+					if err != nil {
+						return nil, err
+					}
+					return qr, nil
+				}
+
+				_, err := run(map[string]*querypb.BindVariable{"n": sqltypes.Int64BindVariable(-1)})
+				require.Error(t, err)
+
+				qr, err := run(map[string]*querypb.BindVariable{"n": sqltypes.Int64BindVariable(0)})
+				require.NoError(t, err)
+				assert.Empty(t, qr.Rows)
+
+				qr, err = run(map[string]*querypb.BindVariable{"n": sqltypes.Int64BindVariable(2)})
+				require.NoError(t, err)
+				assert.Len(t, qr.Rows, 1)
+			})
+		}
+	}
+}
+
 func TestSelectUsingMultiEqualOnLookupColumn(t *testing.T) {
 	executor, sbc1, sbc2, sbclookup, _ := createExecutorEnv(t)
 

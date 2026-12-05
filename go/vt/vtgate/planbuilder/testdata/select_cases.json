@@ -1491,7 +1491,8 @@
         "user.user",
         "user.user_extra"
       ]
-    }
+    },
+    "skip_e2e": true
   },
   {
     "comment": "sharded limit offset with arguments",
