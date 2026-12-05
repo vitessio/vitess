@@ -176,12 +176,16 @@ func parseBitNum(val []byte) ([]byte, error) {
 	if len(val) < 2 || val[0] != '0' || val[1] != 'b' {
 		return nil, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "malformed Bit literal: %q (missing 0b prefix)", echoLiteral(val))
 	}
+	digits := hack.String(val)[2:]
 	var i big.Int
-	_, ok := i.SetString(hack.String(val)[2:], 2)
+	_, ok := i.SetString(digits, 2)
 	if !ok {
 		return nil, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "malformed Bit literal: %q (not base 2)", echoLiteral(val))
 	}
-	return i.Bytes(), nil
+	// MySQL gives a bit literal one byte per 8 digits, leading zeros included:
+	// LENGTH(b'0') is 1 and HEX(b'000000001') is '0001'. big.Int.Bytes() drops
+	// leading zero bytes, and returns no bytes at all for zero.
+	return i.FillBytes(make([]byte, (len(digits)+7)/8)), nil
 }
 
 func NewLiteralBinary(val []byte) *Literal {
