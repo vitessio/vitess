@@ -52,6 +52,9 @@ func (jm *joinMerger) mergeJoinInputs(ctx *plancontext.PlanningContext, lhs, rhs
 			debugNoRewrite("apply join merge blocked: dual routing with non-inner join type %s and multi-shard routing %s", jm.joinType.ToString(), newRouting.OpCode().String())
 			return nil
 		}
+		if !jm.joinType.IsInner() {
+			markRowsOnEveryShard(newRouting)
+		}
 		return jm.merge(ctx, lhsRoute, rhsRoute, newRouting)
 
 	// If a dual is on the right side.
@@ -65,7 +68,24 @@ func (jm *joinMerger) mergeJoinInputs(ctx *plancontext.PlanningContext, lhs, rhs
 
 	// an unsharded/reference route can be merged with anything going to that keyspace
 	case a == anyShard && sameKeyspace:
-		return jm.merge(ctx, lhsRoute, rhsRoute, routingB)
+		if jm.joinType.IsInner() {
+			return jm.merge(ctx, lhsRoute, rhsRoute, routingB)
+		}
+		// Every shard holds all the rows of the outer side, so the merged route
+		// must reach every row of the inner side from a single shard.
+		if b == none {
+			// The inner side has no rows, so any shard will do.
+			return jm.merge(ctx, lhsRoute, rhsRoute, routingA)
+		}
+		if !routingB.OpCode().IsSingleShard() {
+			debugNoRewrite("apply join merge blocked: reference routing with non-inner join type %s and multi-shard routing %s", jm.joinType.ToString(), routingB.OpCode().String())
+			return nil
+		}
+		// tryMergeApplyJoin resets the routing of the merged route and can still give up
+		// on the merge, so the RHS must keep its own routing.
+		newRouting := routingB.Clone()
+		markRowsOnEveryShard(newRouting)
+		return jm.merge(ctx, lhsRoute, rhsRoute, newRouting)
 	case b == anyShard && sameKeyspace:
 		return jm.merge(ctx, lhsRoute, rhsRoute, routingA)
 
@@ -73,6 +93,10 @@ func (jm *joinMerger) mergeJoinInputs(ctx *plancontext.PlanningContext, lhs, rhs
 	case a == none && sameKeyspace:
 		return jm.merge(ctx, lhsRoute, rhsRoute, routingA)
 	case b == none && sameKeyspace:
+		if !jm.joinType.IsInner() {
+			// An outer join returns the outer rows even when the inner side has no rows.
+			return jm.merge(ctx, lhsRoute, rhsRoute, routingA)
+		}
 		return jm.merge(ctx, lhsRoute, rhsRoute, routingB)
 
 	// infoSchema routing is complex, so we handle it in a separate method
@@ -236,7 +260,21 @@ func newJoinMerge(predicates []sqlparser.Expr, joinType sqlparser.JoinType) *joi
 }
 
 func (jm *joinMerger) mergeShardedRouting(ctx *plancontext.PlanningContext, r1, r2 *ShardedRouting, op1, op2 *Route, conditions ...engine.Condition) *Route {
+	if !jm.joinType.IsInner() {
+		// An outer join returns every row of the outer side (r1), whether or not the
+		// inner side (r2) matches it. The predicates of the inner side only decide which
+		// inner rows are joined, so they must not be used to route the merged query.
+		return jm.merge(ctx, op1, op2, r1.Clone(), conditions...)
+	}
 	return jm.merge(ctx, op1, op2, mergeShardedRouting(r1, r2), conditions...)
+}
+
+// markRowsOnEveryShard records that the given routing of a merged outer join, whose outer
+// side is a reference or dual table, doesn't bound where the rows of the route live.
+func markRowsOnEveryShard(r Routing) {
+	if sr, ok := r.(*ShardedRouting); ok {
+		sr.rowsOnEveryShard = true
+	}
 }
 
 func mergeShardedRouting(r1 *ShardedRouting, r2 *ShardedRouting) *ShardedRouting {
@@ -245,6 +283,9 @@ func mergeShardedRouting(r1 *ShardedRouting, r2 *ShardedRouting) *ShardedRouting
 		keyspace:       r1.keyspace,
 		RouteOpCode:    r1.RouteOpCode,
 		SeenPredicates: append(r1.SeenPredicates, r2.SeenPredicates...),
+		// Deliberately cautious: an inner join that rejects the NULL-extended rows of a flagged
+		// side would allow &&, but proving that per predicate isn't worth it here.
+		rowsOnEveryShard: r1.rowsOnEveryShard || r2.rowsOnEveryShard,
 	}
 	if r1.SelectedVindex() == r2.SelectedVindex() {
 		tr.Selected = r1.Selected
