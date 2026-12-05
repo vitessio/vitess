@@ -276,7 +276,7 @@ func (stc *ScatterConn) executeMultiShard(
 			}
 
 			retryRequest := func(exec func()) {
-				retry := checkAndResetShardSession(info, err, session, rs.Target)
+				retry := checkAndResetShardSession(ctx, info, err, session, rs.Target, qs)
 				switch retry {
 				case newQS:
 					// Current tablet is not available, try querying new tablet using gateway.
@@ -369,7 +369,7 @@ func (stc *ScatterConn) runLockQuery(ctx context.Context, session *econtext.Safe
 	}
 }
 
-func checkAndResetShardSession(info *shardActionInfo, err error, session *econtext.SafeSession, target *querypb.Target) reset {
+func checkAndResetShardSession(ctx context.Context, info *shardActionInfo, err error, session *econtext.SafeSession, target *querypb.Target, qs queryservice.QueryService) reset {
 	retry := none
 	if info.reservedID != 0 && info.transactionID == 0 {
 		if wasConnectionClosed(err) {
@@ -380,6 +380,16 @@ func checkAndResetShardSession(info *shardActionInfo, err error, session *econte
 		}
 	}
 	if retry != none {
+		// The shard session is about to be dropped and the query retried on
+		// another tablet. Release the reserved connection on the old tablet
+		// first, otherwise it lingers there until the transaction killer
+		// reclaims it at the transaction timeout.
+		if relErr := qs.Release(ctx, target, info.transactionID, info.reservedID); relErr != nil {
+			log.Error("failed to release reserved connection for dropped shard session (it will be reclaimed by the transaction killer)",
+				slog.Int64("reservedID", info.reservedID),
+				slog.Any("tablet", info.alias),
+				slog.Any("error", relErr))
+		}
 		_ = session.ResetShard(info.alias)
 	}
 	return retry
@@ -504,7 +514,7 @@ func (stc *ScatterConn) StreamExecuteMulti(
 			}
 
 			retryRequest := func(exec func()) {
-				retry := checkAndResetShardSession(info, err, session, rs.Target)
+				retry := checkAndResetShardSession(ctx, info, err, session, rs.Target, qs)
 				switch retry {
 				case newQS:
 					// Current tablet is not available, try querying new tablet using gateway.
