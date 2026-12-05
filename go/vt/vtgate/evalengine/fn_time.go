@@ -454,17 +454,22 @@ func (call *builtinConvertTz) compile(c *compiler) (ctype, error) {
 	var prec int32
 	switch n.Type {
 	case sqltypes.Datetime, sqltypes.Date, sqltypes.Timestamp:
-		prec = n.Size
+		prec = temporalTypePrecision(n)
 	case sqltypes.Decimal:
-		prec = n.Scale
+		prec = cappedTemporalPrecision(n.Scale)
 		c.asm.Convert_xDT(3, -1, false)
 	case sqltypes.Time:
-		prec = n.Size
+		prec = temporalTypePrecision(n)
 		c.asm.Convert_xDT(3, -1, false)
-	case sqltypes.VarChar, sqltypes.VarBinary:
-		if lit, ok := call.Arguments[0].(*Literal); ok && !n.isHexOrBitLiteral() {
-			if dt := evalToDateTime(lit.inner, -1, time.Now(), c.sqlmode.AllowZeroDate()); dt != nil {
-				prec = int32(dt.prec)
+	case sqltypes.Int64, sqltypes.Uint64:
+		c.asm.Convert_xDT(3, -1, false)
+	case sqltypes.Char, sqltypes.VarChar, sqltypes.Text, sqltypes.VarBinary, sqltypes.Blob:
+		if !n.isHexOrBitLiteral() {
+			prec = maxTimePrec
+			if lit, ok := call.Arguments[0].(*Literal); ok {
+				if dt := evalToDateTime(lit.inner, -1, time.Now(), c.sqlmode.AllowZeroDate()); dt != nil {
+					prec = int32(dt.prec)
+				}
 			}
 		}
 		c.asm.Convert_xDT(3, -1, false)
@@ -742,7 +747,7 @@ func (call *builtinFromUnixtime) compile(c *compiler) (ctype, error) {
 		prec = maxTimePrec
 		c.asm.Fn_FROM_UNIXTIME_f()
 	case sqltypes.Decimal:
-		prec = min(arg.Scale, maxTimePrec)
+		prec = cappedTemporalPrecision(arg.Scale)
 		c.asm.Fn_FROM_UNIXTIME_d()
 	case sqltypes.Datetime, sqltypes.Date, sqltypes.Time, sqltypes.Timestamp:
 		prec = temporalTypePrecision(arg)
@@ -1051,7 +1056,7 @@ func (b *builtinMaketime) eval(env *ExpressionEnv) (eval, error) {
 		if !ok {
 			return nil, nil
 		}
-		t, l, ok = datetime.ParseTimeDecimal(v, s.length, -1)
+		t, l, ok = datetime.ParseTimeDecimal(v, s.length, int(cappedTemporalPrecision(s.length)))
 	case *evalFloat:
 		var v float64
 		v, ok = makeTime_f(h, m, s.f)
@@ -1135,7 +1140,24 @@ func (call *builtinMaketime) compile(c *compiler) (ctype, error) {
 	}
 
 	c.asm.jumpDestination(skip1, skip2, skip3)
-	return ctype{Type: sqltypes.Time, Col: collationBinary, Flag: hour.Flag | min.Flag | sec.Flag | flagNullable}, nil
+	return ctype{Type: sqltypes.Time, Col: collationBinary, Flag: hour.Flag | min.Flag | sec.Flag | flagNullable, Size: secondsArgumentPrecision(sec)}, nil
+}
+
+func cappedTemporalPrecision(scale int32) int32 {
+	return min(max(scale, 0), maxTimePrec)
+}
+
+func secondsArgumentPrecision(arg ctype) int32 {
+	switch {
+	case sqltypes.IsIntegral(arg.Type), arg.isHexOrBitLiteral():
+		return 0
+	case sqltypes.IsDecimal(arg.Type):
+		return cappedTemporalPrecision(arg.Scale)
+	case sqltypes.IsDateOrTime(arg.Type):
+		return temporalTypePrecision(arg)
+	default:
+		return maxTimePrec
+	}
 }
 
 func (b *builtinMicrosecond) eval(env *ExpressionEnv) (eval, error) {
@@ -1425,7 +1447,7 @@ func (b *builtinSecToTime) eval(env *ExpressionEnv) (eval, error) {
 	}
 
 	prec = min(int(evalDecimalPrecision(e)), prec)
-	return newEvalTime(datetime.NewTimeFromSeconds(e.dec), prec), nil
+	return newEvalTime(datetime.NewTimeFromSeconds(e.dec).Round(prec), prec), nil
 }
 
 func (call *builtinSecToTime) compile(c *compiler) (ctype, error) {
@@ -1453,7 +1475,7 @@ func (call *builtinSecToTime) compile(c *compiler) (ctype, error) {
 	}
 
 	c.asm.jumpDestination(skip)
-	return ctype{Type: sqltypes.Time, Flag: arg.Flag}, nil
+	return ctype{Type: sqltypes.Time, Flag: arg.Flag, Size: secondsArgumentPrecision(arg)}, nil
 }
 
 func (b *builtinTimeToSec) eval(env *ExpressionEnv) (eval, error) {
@@ -1632,7 +1654,7 @@ func (call *builtinTime) compile(c *compiler) (ctype, error) {
 		prec = temporalTypePrecision(arg)
 		c.asm.Convert_xT(1, -1)
 	case sqltypes.Decimal:
-		prec = min(arg.Scale, int32(maxTimePrec))
+		prec = cappedTemporalPrecision(arg.Scale)
 		c.asm.Fn_TIME()
 	case sqltypes.VarChar, sqltypes.VarBinary:
 		if lit, ok := call.Arguments[0].(*Literal); ok && !arg.isHexOrBitLiteral() {
@@ -2158,8 +2180,7 @@ func (call *builtinDateMath) compile(c *compiler) (ctype, error) {
 		return ctype{}, err
 	}
 
-	// TODO: constant propagation
-	_, err = call.Arguments[1].compile(c)
+	interval, err := call.Arguments[1].compile(c)
 	if err != nil {
 		return ctype{}, err
 	}
@@ -2174,9 +2195,11 @@ func (call *builtinDateMath) compile(c *compiler) (ctype, error) {
 		c.asm.Fn_DATEADD_D(call.unit, call.sub)
 	case date.Type == sqltypes.Time && !call.unit.HasDateParts():
 		ret.Type = sqltypes.Time
+		ret.Size = max(temporalTypePrecision(date), intervalPrecision(call.unit, interval))
 		c.asm.Fn_DATEADD_D(call.unit, call.sub)
 	case date.Type == sqltypes.Datetime || date.Type == sqltypes.Timestamp || (date.Type == sqltypes.Date && call.unit.HasTimeParts()) || (date.Type == sqltypes.Time && call.unit.HasDateParts()):
 		ret.Type = sqltypes.Datetime
+		ret.Size = max(temporalTypePrecision(date), intervalPrecision(call.unit, interval))
 		c.asm.Fn_DATEADD_D(call.unit, call.sub)
 	default:
 		ret.Type = sqltypes.Char
@@ -2184,4 +2207,16 @@ func (call *builtinDateMath) compile(c *compiler) (ctype, error) {
 		c.asm.Fn_DATEADD_s(call.unit, call.sub, ret.Col.Collation)
 	}
 	return ret, nil
+}
+
+func intervalPrecision(unit datetime.IntervalType, arg ctype) int32 {
+	switch {
+	case unit.NeedsPrecision():
+		return maxTimePrec
+	case unit == datetime.IntervalSecond && sqltypes.IsDecimal(arg.Type):
+		return cappedTemporalPrecision(arg.Scale)
+	case unit == datetime.IntervalSecond && (sqltypes.IsFloat(arg.Type) || sqltypes.IsTextOrBinary(arg.Type)):
+		return maxTimePrec
+	}
+	return 0
 }

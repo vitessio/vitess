@@ -213,6 +213,7 @@ func newEvalDateTime(dt datetime.DateTime, l int, allowZero bool) *evalTemporal 
 	if !allowZero && dt.IsZero() {
 		return nil
 	}
+	l = clampTemporalPrecision(l)
 	return &evalTemporal{t: sqltypes.Datetime, dt: dt.Round(l), prec: uint8(l)}
 }
 
@@ -220,6 +221,7 @@ func newEvalTimestamp(dt datetime.DateTime, l int, allowZero bool) *evalTemporal
 	if !allowZero && dt.IsZero() {
 		return nil
 	}
+	l = clampTemporalPrecision(l)
 	return &evalTemporal{t: sqltypes.Timestamp, dt: dt.Round(l), prec: uint8(l)}
 }
 
@@ -231,7 +233,12 @@ func newEvalDate(d datetime.Date, allowZero bool) *evalTemporal {
 }
 
 func newEvalTime(time datetime.Time, l int) *evalTemporal {
+	l = clampTemporalPrecision(l)
 	return &evalTemporal{t: sqltypes.Time, dt: datetime.DateTime{Time: time.Round(l)}, prec: uint8(l)}
+}
+
+func clampTemporalPrecision(precision int) int {
+	return min(max(precision, 0), maxTimePrec)
 }
 
 func errIncorrectTemporal(date string, in []byte) error {
@@ -346,6 +353,9 @@ func evalToTemporal(e eval, allowZero bool) *evalTemporal {
 }
 
 func evalToTime(e eval, l int) *evalTemporal {
+	if l >= 0 {
+		l = clampTemporalPrecision(l)
+	}
 	switch e := e.(type) {
 	case *evalTemporal:
 		return e.toTime(precision(l, int(e.prec)))
@@ -393,6 +403,9 @@ func evalToTime(e eval, l int) *evalTemporal {
 }
 
 func evalToDateTime(e eval, l int, now time.Time, allowZero bool) *evalTemporal {
+	if l >= 0 {
+		l = clampTemporalPrecision(l)
+	}
 	switch e := e.(type) {
 	case *evalTemporal:
 		return e.toDateTime(precision(l, int(e.prec)), now)
@@ -440,6 +453,9 @@ func evalToDateTime(e eval, l int, now time.Time, allowZero bool) *evalTemporal 
 }
 
 func evalToTimestamp(e eval, l int, now time.Time, allowZero bool) *evalTemporal {
+	if l >= 0 {
+		l = clampTemporalPrecision(l)
+	}
 	switch e := e.(type) {
 	case *evalTemporal:
 		return e.toTimestamp(precision(l, int(e.prec)), now)

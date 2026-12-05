@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/mysql/decimal"
 )
@@ -336,4 +337,139 @@ func TestInRange(t *testing.T) {
 
 		assert.Equal(t, tc.wantInRange, got)
 	}
+}
+
+// TestParseIntervalDecimalSecondDiscardsSubMicrosecond verifies SECOND intervals
+// discard decimal digits beyond MySQL's maximum fractional-second precision.
+func TestParseIntervalDecimalSecondDiscardsSubMicrosecond(t *testing.T) {
+	input, err := decimal.NewFromString("12.1234559000")
+	require.NoError(t, err)
+	got := ParseIntervalDecimal(input, 10, IntervalSecond, false)
+	want := &Interval{
+		sec:  12,
+		nsec: 123455000,
+		prec: 6,
+		unit: IntervalSecond,
+	}
+	assert.Equal(t, want, got)
+}
+
+// TestParseIntervalDecimalSecondNegative verifies that negative decimal
+// SECOND intervals and explicit negation produce the correct signed values.
+func TestParseIntervalDecimalSecondNegative(t *testing.T) {
+	testCases := []struct {
+		name   string
+		input  string
+		negate bool
+		want   *Interval
+	}{
+		{
+			name:  "negative decimal",
+			input: "-12.1234559000",
+			want: &Interval{
+				sec:  -12,
+				nsec: -123455000,
+				prec: 6,
+				unit: IntervalSecond,
+			},
+		},
+		{
+			name:   "negate positive decimal",
+			input:  "12.1234559000",
+			negate: true,
+			want: &Interval{
+				sec:  -12,
+				nsec: -123455000,
+				prec: 6,
+				unit: IntervalSecond,
+			},
+		},
+		{
+			name:   "negate negative decimal",
+			input:  "-12.1234559000",
+			negate: true,
+			want: &Interval{
+				sec:  12,
+				nsec: 123455000,
+				prec: 6,
+				unit: IntervalSecond,
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			input, err := decimal.NewFromString(tc.input)
+			require.NoError(t, err)
+
+			got := ParseIntervalDecimal(input, 10, IntervalSecond, tc.negate)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestParseIntervalDecimalSecondPrecision verifies that decimal SECOND
+// intervals respect the requested fractional precision, including zero precision.
+func TestParseIntervalDecimalSecondPrecision(t *testing.T) {
+	testCases := []struct {
+		name      string
+		input     string
+		precision int32
+		want      *Interval
+	}{
+		{
+			name:      "precision three",
+			input:     "12.1234567",
+			precision: 3,
+			want: &Interval{
+				sec:  12,
+				nsec: 123000000,
+				prec: 3,
+				unit: IntervalSecond,
+			},
+		},
+		{
+			name:      "zero precision rounds seconds",
+			input:     "12.7",
+			precision: 0,
+			want: &Interval{
+				sec:  13,
+				nsec: 0,
+				prec: 0,
+				unit: IntervalSecond,
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			input, err := decimal.NewFromString(tc.input)
+			require.NoError(t, err)
+
+			got := ParseIntervalDecimal(input, tc.precision, IntervalSecond, false)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestParseIntervalDecimalSecondRange verifies that decimal SECOND intervals
+// respect the maximum supported interval range.
+func TestParseIntervalDecimalSecondRange(t *testing.T) {
+	// The final second of the maximum permitted day, including a fraction,
+	// should be accepted.
+	maxSecond := int64(maxDay)*86400 + 86399
+	lastAllowed := decimal.New(maxSecond*10+9, -1)
+
+	got := ParseIntervalDecimal(lastAllowed, 1, IntervalSecond, false)
+	require.NotNil(t, got)
+
+	assert.Equal(t, int(maxSecond), got.sec)
+	assert.Equal(t, 900000000, got.nsec)
+	assert.True(t, got.inRange())
+
+	// The first second of the following day should be rejected.
+	firstDisallowed := decimal.New((int64(maxDay)+1)*86400, 0)
+
+	got = ParseIntervalDecimal(firstDisallowed, 0, IntervalSecond, false)
+	assert.Nil(t, got)
 }

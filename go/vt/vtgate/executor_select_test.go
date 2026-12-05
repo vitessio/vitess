@@ -1487,6 +1487,50 @@ func TestSelectDual(t *testing.T) {
 	utils.MustMatch(t, wantQueries, sbc1.Queries)
 }
 
+// TestSelectNormalizedRoundingPrecision verifies normalization preserves literal
+// ROUND and TRUNCATE digit arguments instead of treating them as dynamic.
+func TestSelectNormalizedRoundingPrecision(t *testing.T) {
+	executor, _, _, _, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
+	session := &vtgatepb.Session{
+		TargetString:    "@primary",
+		SystemVariables: map[string]string{"time_zone": "'+00:00'"},
+	}
+	_, err := executorExec(ctx, executor, session, "set @digits = 2", nil)
+	require.NoError(t, err)
+
+	const input = "cast(20200102030405.123456 as decimal(21,6))"
+	for _, tc := range []struct {
+		expr  string
+		typ   sqltypes.Type
+		scale uint32
+		value string
+	}{
+		{"round(" + input + ", 2)", sqltypes.Decimal, 2, "20200102030405.12"},
+		{"truncate(" + input + ", 0)", sqltypes.Decimal, 0, "20200102030405"},
+		{"truncate(" + input + ", 2)", sqltypes.Decimal, 2, "20200102030405.12"},
+		{"unix_timestamp(round(" + input + ", 2))", sqltypes.Decimal, 2, "1577934245.12"},
+		{"unix_timestamp(truncate(" + input + ", 0))", sqltypes.Int64, 0, "1577934245"},
+		{"unix_timestamp(truncate(" + input + ", 2))", sqltypes.Decimal, 2, "1577934245.12"},
+		{"round(" + input + ", @digits)", sqltypes.Decimal, 6, "20200102030405.120000"},
+		{"truncate(" + input + ", @digits)", sqltypes.Decimal, 6, "20200102030405.120000"},
+		{"unix_timestamp(round(" + input + ", @digits))", sqltypes.Decimal, 6, "1577934245.120000"},
+		{"unix_timestamp(truncate(" + input + ", @digits))", sqltypes.Decimal, 6, "1577934245.120000"},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			result, err := executorExec(ctx, executor, session, "select "+tc.expr+" as result", nil)
+			require.NoError(t, err)
+			require.Len(t, result.Fields, 1)
+			assert.Equal(t, tc.typ, result.Fields[0].Type)
+			assert.Equal(t, tc.scale, result.Fields[0].Decimals)
+			if tc.value != "" {
+				require.Len(t, result.Rows, 1)
+				require.Len(t, result.Rows[0], 1)
+				assert.Equal(t, tc.value, result.Rows[0][0].ToString())
+			}
+		})
+	}
+}
+
 func TestSelectComments(t *testing.T) {
 	executor, sbc1, sbc2, _, ctx := createExecutorEnv(t)
 

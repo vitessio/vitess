@@ -1890,34 +1890,28 @@ func (asm *assembler) Fn_ROUND2_f() {
 	}, "FN ROUND FLOAT64(SP-2) INT64(SP-1)")
 }
 
-func (asm *assembler) Fn_ROUND2_d() {
+func (asm *assembler) Fn_ROUND2_d(resultScale int32) {
 	asm.adjustStack(-1)
 	asm.emit(func(env *ExpressionEnv) int {
 		d := env.vm.stack[env.vm.sp-2].(*evalDecimal)
 		r := env.vm.stack[env.vm.sp-1].(*evalInt64)
 
 		if d.dec.IsZero() {
+			env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalDecimalWithPrec(decimal.Zero, resultScale)
 			env.vm.sp--
 			return 1
 		}
 
 		if r.i == 0 {
-			d.dec = d.dec.Round(0)
-			d.length = 0
+			rounded := d.dec.Round(0)
+			env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalDecimalWithPrec(rounded, resultScale)
 			env.vm.sp--
 			return 1
 		}
 
 		r.i = clampRounding(r.i)
-		digit := min(max(int32(r.i), 0), d.length)
 		rounded := d.dec.Round(int32(r.i))
-		if rounded.IsZero() {
-			d.dec = decimal.Zero
-			d.length = 0
-			env.vm.sp--
-			return 1
-		}
-		env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalDecimalWithPrec(rounded, digit)
+		env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalDecimalWithPrec(rounded, resultScale)
 		env.vm.sp--
 		return 1
 	}, "FN ROUND DECIMAL(SP-2) INT64(SP-1)")
@@ -1971,34 +1965,28 @@ func (asm *assembler) Fn_TRUNCATE_f() {
 	}, "FN TRUNCATE FLOAT64(SP-2) INT64(SP-1)")
 }
 
-func (asm *assembler) Fn_TRUNCATE_d() {
+func (asm *assembler) Fn_TRUNCATE_d(resultScale int32) {
 	asm.adjustStack(-1)
 	asm.emit(func(env *ExpressionEnv) int {
 		d := env.vm.stack[env.vm.sp-2].(*evalDecimal)
 		r := env.vm.stack[env.vm.sp-1].(*evalInt64)
 
 		if d.dec.IsZero() {
+			env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalDecimalWithPrec(decimal.Zero, resultScale)
 			env.vm.sp--
 			return 1
 		}
 
 		if r.i == 0 {
-			d.dec = d.dec.Truncate(0)
-			d.length = 0
+			truncated := d.dec.Truncate(0)
+			env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalDecimalWithPrec(truncated, resultScale)
 			env.vm.sp--
 			return 1
 		}
 
 		r.i = clampRounding(r.i)
-		digit := min(max(int32(r.i), 0), d.length)
 		rounded := d.dec.Truncate(int32(r.i))
-		if rounded.IsZero() {
-			d.dec = decimal.Zero
-			d.length = 0
-			env.vm.sp--
-			return 1
-		}
-		env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalDecimalWithPrec(rounded, digit)
+		env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalDecimalWithPrec(rounded, resultScale)
 		env.vm.sp--
 		return 1
 	}, "FN TRUNCATE DECIMAL(SP-2) INT64(SP-1)")
@@ -4067,7 +4055,8 @@ func (asm *assembler) Fn_FROM_UNIXTIME_d() {
 		if tz := env.currentTimezone(); tz != nil {
 			t = t.In(tz)
 		}
-		env.vm.stack[env.vm.sp-1] = env.vm.arena.newEvalDateTime(datetime.NewDateTimeFromStd(t), min(int(arg.length), maxTimePrec))
+		prec := min(max(int(arg.length), 0), maxTimePrec)
+		env.vm.stack[env.vm.sp-1] = env.vm.arena.newEvalDateTime(datetime.NewDateTimeFromStd(t).Round(prec), prec)
 		return 1
 	}, "FN FROM_UNIXTIME DECIMAL(SP-1)")
 }
@@ -4084,7 +4073,7 @@ func (asm *assembler) Fn_FROM_UNIXTIME_f() {
 		if tz := env.currentTimezone(); tz != nil {
 			t = t.In(tz)
 		}
-		env.vm.stack[env.vm.sp-1] = env.vm.arena.newEvalDateTime(datetime.NewDateTimeFromStd(t), 6)
+		env.vm.stack[env.vm.sp-1] = env.vm.arena.newEvalDateTime(datetime.NewDateTimeFromStd(t).Round(maxTimePrec), maxTimePrec)
 		return 1
 	}, "FN FROM_UNIXTIME FLOAT(SP-1)")
 }
@@ -4184,7 +4173,7 @@ func (asm *assembler) Fn_MAKETIME_d() {
 			env.vm.sp -= 2
 			return 1
 		}
-		t, l, ok := datetime.ParseTimeDecimal(d, s.length, -1)
+		t, l, ok := datetime.ParseTimeDecimal(d, s.length, int(cappedTemporalPrecision(s.length)))
 		if !ok {
 			env.vm.stack[env.vm.sp-3] = nil
 			env.vm.sp -= 2
@@ -4315,10 +4304,10 @@ func (asm *assembler) Fn_FROM_DAYS() {
 func (asm *assembler) Fn_SEC_TO_TIME_D() {
 	asm.emit(func(env *ExpressionEnv) int {
 		e := env.vm.stack[env.vm.sp-1].(*evalTemporal)
-		prec := int(e.prec)
+		prec := min(max(int(e.prec), 0), maxTimePrec)
 
 		sec := newEvalDecimalWithPrec(e.toDecimal(), int32(prec))
-		env.vm.stack[env.vm.sp-1] = env.vm.arena.newEvalTime(datetime.NewTimeFromSeconds(sec.dec), prec)
+		env.vm.stack[env.vm.sp-1] = env.vm.arena.newEvalTime(datetime.NewTimeFromSeconds(sec.dec).Round(prec), prec)
 		return 1
 	}, "FN SEC_TO_TIME TEMPORAL(SP-1)")
 }
@@ -4326,7 +4315,7 @@ func (asm *assembler) Fn_SEC_TO_TIME_D() {
 func (asm *assembler) Fn_SEC_TO_TIME_d() {
 	asm.emit(func(env *ExpressionEnv) int {
 		e := env.vm.stack[env.vm.sp-1].(*evalDecimal)
-		prec := min(evalDecimalPrecision(e), datetime.DefaultPrecision)
+		prec := min(max(evalDecimalPrecision(e), 0), datetime.DefaultPrecision)
 
 		env.vm.stack[env.vm.sp-1] = env.vm.arena.newEvalTime(datetime.NewTimeFromSeconds(e.dec), int(prec))
 		return 1

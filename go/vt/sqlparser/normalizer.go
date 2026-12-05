@@ -63,6 +63,7 @@ type (
 
 		onLeave      map[*AliasedExpr]func(*AliasedExpr)
 		parameterize bool
+		redact       bool
 		useASTQuery  bool
 	}
 	// RewriteASTResult holds the result of rewriting the AST, including bind variable needs.
@@ -116,6 +117,10 @@ func Normalize(
 	views VSchemaViews,
 ) (*RewriteASTResult, error) {
 	nz := newNormalizer(reservedVars, bindVars, keyspace, selectLimit, setVarComment, sysVars, fkChecksState, views, parameterize)
+	return nz.normalize(in)
+}
+
+func (nz *normalizer) normalize(in Statement) (*RewriteASTResult, error) {
 	nz.shouldRewriteDatabaseFunc = shouldRewriteDatabaseFunc(in)
 	nz.determineQueryRewriteStrategy(in)
 
@@ -295,6 +300,17 @@ func (nz *normalizer) walkUp(cursor *Cursor) bool {
 func (nz *normalizer) visitLiteral(cursor *Cursor, node *Literal) {
 	if !nz.shouldParameterize() {
 		return
+	}
+	// ROUND and TRUNCATE infer the result scale from literal digit counts.
+	// Replacing those literals with bind variables makes the scale dynamic.
+	if !nz.redact {
+		if fn, ok := cursor.Parent().(*FuncExpr); ok && fn.Qualifier.IsEmpty() && len(fn.Exprs) == 2 && fn.Exprs[1] == node {
+			switch fn.Name.Lowered() {
+			case "round", "truncate":
+				nz.err = validateLiteral(node)
+				return
+			}
+		}
 	}
 	if nz.inSelect == 0 {
 		nz.convertLiteral(node, cursor)
