@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/mysql/collations/charset"
+	"vitess.io/vitess/go/race"
 	"vitess.io/vitess/go/vt/vthash"
 )
 
@@ -214,6 +215,62 @@ func TestMalformedInput(t *testing.T) {
 
 	require.Equal(t, 3, charset.Length(ascii, []byte{0x41, 0x80, 0x42}))
 	require.Equal(t, []byte{0x41, 0x80}, charset.Slice(ascii, []byte{0x41, 0x80, 0x42}, 0, 2))
+
+	// A case change copies a malformed sequence unchanged.
+	utf8mb4Bin := testcollation(t, "utf8mb4_bin").(CaseAwareCollation)
+	require.Equal(t, []byte{0x41, 0xFF, 0x42}, utf8mb4Bin.ToUpper(nil, []byte{0x61, 0xFF, 0x62}))
+	require.Equal(t, []byte{0x61, 0xFF, 0x62}, utf8mb4Bin.ToLower(nil, []byte{0x41, 0xFF, 0x42}))
+}
+
+// TestUnicodeBinCaseChange checks the case changes of the _bin collations of
+// the Unicode character sets against MySQL 8.0.46 and 8.4.9. They use MySQL's
+// default case table, which leaves characters outside the BMP, and characters
+// that later Unicode versions gave a case mapping, in their case. It also
+// checks that each case change allocates its result only once.
+func TestUnicodeBinCaseChange(t *testing.T) {
+	// a, ÿ, dotless ı, final ς, KELVIN SIGN, ⱥ, capital ẞ, then DESERET 𐐨.
+	const supplementary = "\U00010428"
+	const input = "a\u00ff\u0131\u03c2\u212a\u2c65\u1e9e" + supplementary
+	const upper = "A\u0178I\u03a3\u212a\u2c65\u1e9e" + supplementary
+	const lower = "a\u00ff\u0131\u03c2k\u2c65\u1e9e" + supplementary
+	names := []string{
+		"utf8mb4_bin", "utf8mb3_bin", "utf16_bin", "utf16le_bin", "utf32_bin", "ucs2_bin",
+	}
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			coll := testcollation(t, name)
+			csa, ok := coll.(CaseAwareCollation)
+			require.True(t, ok)
+			cs := coll.Charset()
+			in, upperWant, lowerWant := input, upper, lower
+			if !cs.SupportsSupplementaryChars() {
+				in = strings.TrimSuffix(in, supplementary)
+				upperWant = strings.TrimSuffix(upperWant, supplementary)
+				lowerWant = strings.TrimSuffix(lowerWant, supplementary)
+			}
+			src, err := charset.ConvertFromUTF8(nil, cs, []byte(in))
+			require.NoError(t, err)
+
+			got, err := charset.Convert(nil, charset.Charset_utf8mb4{}, csa.ToUpper(nil, src), cs)
+			require.NoError(t, err)
+			require.Equal(t, upperWant, string(got))
+
+			got, err = charset.Convert(nil, charset.Charset_utf8mb4{}, csa.ToLower(nil, src), cs)
+			require.NoError(t, err)
+			require.Equal(t, lowerWant, string(got))
+
+			// No mapping encodes longer than its source character, so a case
+			// change reserves its result once, however long the input is. The
+			// other allocation is the buffer that EncodeRune writes to.
+			if !race.Enabled {
+				long := bytes.Repeat(src, 100)
+				upperAllocs := testing.AllocsPerRun(10, func() { csa.ToUpper(nil, long) })
+				assert.LessOrEqual(t, upperAllocs, 2.0)
+				lowerAllocs := testing.AllocsPerRun(10, func() { csa.ToLower(nil, long) })
+				assert.LessOrEqual(t, lowerAllocs, 2.0)
+			}
+		})
+	}
 }
 
 func TestWildcardSupplementaryChars(t *testing.T) {
