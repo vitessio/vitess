@@ -419,8 +419,14 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 				}
 			}
 
-			// fail fast if there is no tablet
 			err = vterrors.Errorf(vtrpcpb.Code_UNAVAILABLE, "no healthy tablet available for '%s'", target.String())
+			// A pool's tablet types are read one at a time, so a tablet that
+			// changes type between the reads can be in neither list. Read
+			// them again while the retries last.
+			if len(target.TabletTypes) > 0 {
+				continue
+			}
+			// fail fast if there is no tablet
 			break
 		}
 
