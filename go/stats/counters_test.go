@@ -80,6 +80,54 @@ func TestGaugesWithMultiLabelsDelete(t *testing.T) {
 	assert.Equal(t, int64(7), c.Counts()["c1.c2"])
 }
 
+// TestGaugesDeleteConcurrentWithCounts verifies that Delete/DeleteKey are safe
+// to call concurrently with Counts(), which the Prometheus backend does on
+// every scrape.
+func TestGaugesDeleteConcurrentWithCounts(t *testing.T) {
+	clearStats()
+
+	const goroutines = 8
+	const iterations = 1000
+	const numKeys = 16
+
+	gs := NewGaugesWithSingleLabel("gauges_single_label_delete_race", "help", "label")
+	gm := NewGaugesWithMultiLabels("gauges_multi_labels_delete_race", "help", []string{"a"})
+	for i := range numKeys {
+		key := fmt.Sprintf("k%d", i)
+		gs.Set(key, 1)
+		gm.Set([]string{key}, 1)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for g := range goroutines {
+		go func(id int) {
+			defer wg.Done()
+			for i := range iterations {
+				key := fmt.Sprintf("k%d", (id+i)%numKeys)
+				gs.Delete(key)
+				gs.Set(key, int64(i))
+				gm.Delete([]string{key})
+				gm.Set([]string{key}, int64(i))
+				if id%4 == 0 {
+					gm.DeleteKey(key)
+					gm.Set([]string{key}, int64(i))
+				}
+
+				// Counts() returns a snapshot under the lock: its length
+				// can vary between 0 and numKeys, but must never exceed
+				// the number of distinct keys.
+				assert.LessOrEqual(t, len(gs.Counts()), numKeys)
+				assert.LessOrEqual(t, len(gm.Counts()), numKeys)
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	assert.Len(t, gs.Counts(), numKeys)
+	assert.Len(t, gm.Counts(), numKeys)
+}
+
 func TestCountersTags(t *testing.T) {
 	clearStats()
 	c := NewCountersWithSingleLabel("counterTag1", "help", "label")
