@@ -3908,5 +3908,611 @@
         "user.user"
       ]
     }
+  },
+  {
+    "comment": "repeated column names in the select list - positional resolution resolves each select expression to its own offset instead of resolving both names to the same input column",
+    "query": "select u.id, m.id from user u join music m on u.id = m.user_id union all (select id, user_id from music order by id limit 5)",
+    "plan":     {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select u.id, m.id from user u join music m on u.id = m.user_id union all (select id, user_id from music order by id limit 5)",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:id",
+          "1:id"
+        ],
+        "Columns": "0,1",
+        "Inputs": [
+          {
+            "OperatorType": "Concatenate",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select u.id, m.id from `user` as u, music as m where 1 != 1",
+                "Query": "select u.id, m.id from `user` as u, music as m where u.id = m.user_id"
+              },
+              {
+                "OperatorType": "SimpleProjection",
+                "Columns": "0,1",
+                "Inputs": [
+                  {
+                    "OperatorType": "Limit",
+                    "Count": "5",
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select id, user_id, weight_string(id) from music where 1 != 1",
+                        "OrderBy": "(0|2) ASC",
+                        "Query": "select id, user_id, weight_string(id) from music order by music.id asc limit 5"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "repeated column names in the select list with an outer limit - positional resolution reaches through the Limit, so both columns are read by offset",
+    "query": "select u.id, m.id from user u join music m on u.id = m.user_id union all (select id, user_id from music order by id limit 5) limit 3",
+    "plan":     {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select u.id, m.id from user u join music m on u.id = m.user_id union all (select id, user_id from music order by id limit 5) limit 3",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:id",
+          "1:id"
+        ],
+        "Columns": "0,1",
+        "Inputs": [
+          {
+            "OperatorType": "Limit",
+            "Count": "3",
+            "Inputs": [
+              {
+                "OperatorType": "Concatenate",
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select u.id, m.id from `user` as u, music as m where 1 != 1",
+                    "Query": "select u.id, m.id from `user` as u, music as m where u.id = m.user_id limit :__upper_limit"
+                  },
+                  {
+                    "OperatorType": "SimpleProjection",
+                    "Columns": "0,1",
+                    "Inputs": [
+                      {
+                        "OperatorType": "Limit",
+                        "Count": "5",
+                        "Inputs": [
+                          {
+                            "OperatorType": "Route",
+                            "Variant": "Scatter",
+                            "Keyspace": {
+                              "Name": "user",
+                              "Sharded": true
+                            },
+                            "FieldQuery": "select id, user_id, weight_string(id) from music where 1 != 1",
+                            "OrderBy": "(0|2) ASC",
+                            "Query": "select id, user_id, weight_string(id) from music order by music.id asc limit :__upper_limit"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "distinct union over a recursive CTE with an order by on top - the DISTINCT checks are planned against the union's visible columns, so the weight_string column added for the sort is checked",
+    "query": "with recursive cte as (select id, 0 as extra from user where manager_id is null union all select e.id, 0 from user e inner join cte on e.manager_id = cte.id) select id from cte union select id from cte order by id",
+    "plan":     {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select id, 0 as extra from user where manager_id is null union all select e.id, 0 from user e inner join cte on e.manager_id = cte.id) select id from cte union select id from cte order by id",
+      "Instructions": {
+        "OperatorType": "Sort",
+        "Variant": "Memory",
+        "OrderBy": "(0|1) ASC",
+        "ResultColumns": 1,
+        "Inputs": [
+          {
+            "OperatorType": "Distinct",
+            "Collations": [
+              "(0:1)",
+              "1"
+            ],
+            "Inputs": [
+              {
+                "OperatorType": "Concatenate",
+                "Inputs": [
+                  {
+                    "OperatorType": "SimpleProjection",
+                    "Columns": "0,2",
+                    "Inputs": [
+                      {
+                        "OperatorType": "RecurseCTE",
+                        "JoinVars": {
+                          "cte_id": 0
+                        },
+                        "Inputs": [
+                          {
+                            "OperatorType": "Route",
+                            "Variant": "Scatter",
+                            "Keyspace": {
+                              "Name": "user",
+                              "Sharded": true
+                            },
+                            "FieldQuery": "select dt.c0 as id, dt.c1 as extra, weight_string(dt.c0) from (select id, 0 as extra from `user` where 1 != 1) as dt(c0, c1) where 1 != 1",
+                            "Query": "select dt.c0 as id, dt.c1 as extra, weight_string(dt.c0) from (select id, 0 as extra from `user` where manager_id is null) as dt(c0, c1)"
+                          },
+                          {
+                            "OperatorType": "Route",
+                            "Variant": "Scatter",
+                            "Keyspace": {
+                              "Name": "user",
+                              "Sharded": true
+                            },
+                            "FieldQuery": "select e.id, 0, weight_string(e.id) from `user` as e where 1 != 1",
+                            "Query": "select e.id, 0, weight_string(e.id) from `user` as e where e.manager_id = :cte_id"
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "OperatorType": "SimpleProjection",
+                    "Columns": "0,2",
+                    "Inputs": [
+                      {
+                        "OperatorType": "RecurseCTE",
+                        "JoinVars": {
+                          "cte_id": 0
+                        },
+                        "Inputs": [
+                          {
+                            "OperatorType": "Route",
+                            "Variant": "Scatter",
+                            "Keyspace": {
+                              "Name": "user",
+                              "Sharded": true
+                            },
+                            "FieldQuery": "select dt.c0 as id, dt.c1 as extra, weight_string(dt.c0) from (select id, 0 as extra from `user` where 1 != 1) as dt(c0, c1) where 1 != 1",
+                            "Query": "select dt.c0 as id, dt.c1 as extra, weight_string(dt.c0) from (select id, 0 as extra from `user` where manager_id is null) as dt(c0, c1)"
+                          },
+                          {
+                            "OperatorType": "Route",
+                            "Variant": "Scatter",
+                            "Keyspace": {
+                              "Name": "user",
+                              "Sharded": true
+                            },
+                            "FieldQuery": "select e.id, 0, weight_string(e.id) from `user` as e where 1 != 1",
+                            "Query": "select e.id, 0, weight_string(e.id) from `user` as e where e.manager_id = :cte_id"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "select * from unsharded union all select * from music",
+    "query": "select * from unsharded union all select * from music",
+    "plan":     {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select * from unsharded union all select * from music",
+      "Instructions": {
+        "OperatorType": "Concatenate",
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Unsharded",
+            "Keyspace": {
+              "Name": "main",
+              "Sharded": false
+            },
+            "FieldQuery": "select * from unsharded where 1 != 1",
+            "Query": "select * from unsharded"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select * from music where 1 != 1",
+            "Query": "select * from music"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "main.unsharded",
+        "user.music"
+      ]
+    }
+  },
+  {
+    "comment": "select * from unsharded union all select * from music limit 3",
+    "query": "select * from unsharded union all select * from music limit 3",
+    "plan":     {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select * from unsharded union all select * from music limit 3",
+      "Instructions": {
+        "OperatorType": "Limit",
+        "Count": "3",
+        "Inputs": [
+          {
+            "OperatorType": "Concatenate",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Unsharded",
+                "Keyspace": {
+                  "Name": "main",
+                  "Sharded": false
+                },
+                "FieldQuery": "select * from unsharded where 1 != 1",
+                "Query": "select * from unsharded limit :__upper_limit"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select * from music where 1 != 1",
+                "Query": "select * from music limit :__upper_limit"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "main.unsharded",
+        "user.music"
+      ]
+    }
+  },
+  {
+    "comment": "select * from unsharded union all select id from music limit 3",
+    "query": "select * from unsharded union all select id from music limit 3",
+    "plan":     {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select * from unsharded union all select id from music limit 3",
+      "Instructions": {
+        "OperatorType": "Limit",
+        "Count": "3",
+        "Inputs": [
+          {
+            "OperatorType": "Concatenate",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Unsharded",
+                "Keyspace": {
+                  "Name": "main",
+                  "Sharded": false
+                },
+                "FieldQuery": "select * from unsharded where 1 != 1",
+                "Query": "select * from unsharded limit :__upper_limit"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select id from music where 1 != 1",
+                "Query": "select id from music limit :__upper_limit"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "main.unsharded",
+        "user.music"
+      ]
+    }
+  },
+  {
+    "comment": "select id from music union all select id from unsharded union all select * from unsharded_a",
+    "query": "select id from music union all select id from unsharded union all select * from unsharded_a",
+    "plan":     {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select id from music union all select id from unsharded union all select * from unsharded_a",
+      "Instructions": {
+        "OperatorType": "Concatenate",
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select id from music where 1 != 1",
+            "Query": "select id from music"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Unsharded",
+            "Keyspace": {
+              "Name": "main",
+              "Sharded": false
+            },
+            "FieldQuery": "select id from unsharded where 1 != 1 union all select * from unsharded_a where 1 != 1",
+            "Query": "select id from unsharded union all select * from unsharded_a"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "main.unsharded",
+        "main.unsharded_a",
+        "user.music"
+      ]
+    }
+  },
+  {
+    "comment": "select id from unsharded union all select * from unsharded_a union all select id from music",
+    "query": "select id from unsharded union all select * from unsharded_a union all select id from music",
+    "plan":     {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select id from unsharded union all select * from unsharded_a union all select id from music",
+      "Instructions": {
+        "OperatorType": "Concatenate",
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Unsharded",
+            "Keyspace": {
+              "Name": "main",
+              "Sharded": false
+            },
+            "FieldQuery": "select id from unsharded where 1 != 1 union all select * from unsharded_a where 1 != 1",
+            "Query": "select id from unsharded union all select * from unsharded_a"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select id from music where 1 != 1",
+            "Query": "select id from music"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "main.unsharded",
+        "main.unsharded_a",
+        "user.music"
+      ]
+    }
+  },
+  {
+    "comment": "select name from user union select predef1 from main.unsharded order by name",
+    "query": "select name from user union select predef1 from main.unsharded order by name",
+    "plan":     {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select name from user union select predef1 from main.unsharded order by name",
+      "Instructions": {
+        "OperatorType": "Sort",
+        "Variant": "Memory",
+        "OrderBy": "(0|1) ASC",
+        "ResultColumns": 1,
+        "Inputs": [
+          {
+            "OperatorType": "Distinct",
+            "Collations": [
+              "(0:1)",
+              "1"
+            ],
+            "Inputs": [
+              {
+                "OperatorType": "Concatenate",
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select dt.c0 as `name`, weight_string(dt.c0) from (select `name` from `user` where 1 != 1) as dt(c0) where 1 != 1",
+                    "Query": "select dt.c0 as `name`, weight_string(dt.c0) from (select distinct `name` from `user`) as dt(c0)"
+                  },
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Unsharded",
+                    "Keyspace": {
+                      "Name": "main",
+                      "Sharded": false
+                    },
+                    "FieldQuery": "select dt.c0 as predef1, weight_string(dt.c0) from (select predef1 from unsharded where 1 != 1) as dt(c0) where 1 != 1",
+                    "Query": "select dt.c0 as predef1, weight_string(dt.c0) from (select distinct predef1 from unsharded) as dt(c0)"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "main.unsharded",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "select max(predef1) as name from user union all select predef1 from main.unsharded order by name",
+    "query": "select max(predef1) as name from user union all select predef1 from main.unsharded order by name",
+    "plan":     {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select max(predef1) as name from user union all select predef1 from main.unsharded order by name",
+      "Instructions": {
+        "OperatorType": "Sort",
+        "Variant": "Memory",
+        "OrderBy": "(0|1) ASC",
+        "ResultColumns": 1,
+        "Inputs": [
+          {
+            "OperatorType": "Concatenate",
+            "Inputs": [
+              {
+                "OperatorType": "Aggregate",
+                "Variant": "Scalar",
+                "Aggregates": "max(0|1) AS name",
+                "ResultColumns": 1,
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select max(predef1) as `name`, weight_string(max(predef1)) from `user` where 1 != 1",
+                    "Query": "select max(predef1) as `name`, weight_string(max(predef1)) from `user`"
+                  }
+                ]
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Unsharded",
+                "Keyspace": {
+                  "Name": "main",
+                  "Sharded": false
+                },
+                "FieldQuery": "select dt.c0 as predef1, weight_string(dt.c0) from (select predef1 from unsharded where 1 != 1) as dt(c0) where 1 != 1",
+                "Query": "select dt.c0 as predef1, weight_string(dt.c0) from (select predef1 from unsharded) as dt(c0)"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "main.unsharded",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "select max(predef1) as name from user union select predef1 from main.unsharded order by name",
+    "query": "select max(predef1) as name from user union select predef1 from main.unsharded order by name",
+    "plan":     {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select max(predef1) as name from user union select predef1 from main.unsharded order by name",
+      "Instructions": {
+        "OperatorType": "Sort",
+        "Variant": "Memory",
+        "OrderBy": "(0|1) ASC",
+        "ResultColumns": 1,
+        "Inputs": [
+          {
+            "OperatorType": "Distinct",
+            "Collations": [
+              "(0:1)",
+              "1"
+            ],
+            "Inputs": [
+              {
+                "OperatorType": "Concatenate",
+                "Inputs": [
+                  {
+                    "OperatorType": "Aggregate",
+                    "Variant": "Scalar",
+                    "Aggregates": "max(0|1) AS name",
+                    "ResultColumns": 1,
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select max(predef1) as `name`, weight_string(max(predef1)) from `user` where 1 != 1",
+                        "Query": "select max(predef1) as `name`, weight_string(max(predef1)) from `user`"
+                      }
+                    ]
+                  },
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Unsharded",
+                    "Keyspace": {
+                      "Name": "main",
+                      "Sharded": false
+                    },
+                    "FieldQuery": "select dt.c0 as predef1, weight_string(dt.c0) from (select predef1 from unsharded where 1 != 1) as dt(c0) where 1 != 1",
+                    "Query": "select dt.c0 as predef1, weight_string(dt.c0) from (select distinct predef1 from unsharded) as dt(c0)"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "main.unsharded",
+        "user.user"
+      ]
+    }
   }
 ]

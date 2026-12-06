@@ -17,6 +17,7 @@ limitations under the License.
 package planbuilder
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -912,6 +913,50 @@ func getAllTableNames(op *operators.Route) ([]string, error) {
 	return tableNames, nil
 }
 
+// errUnresolvedStar stops hasUnresolvedStar's walk as soon as it finds a `*`
+// that the planner could not expand.
+var errUnresolvedStar = errors.New("unresolved star")
+
+// hasUnresolvedStar reports whether any union input still selects with a `*`
+// that the planner could not expand. Without schema tracking there is no
+// authoritative column list to expand it against, so such an arm cannot report
+// the width the trim needs. A merged route keeps one Horizon per SELECT under
+// its Union, so visiting the whole operator tree reaches the `*` in a later
+// SELECT even when the route's first Horizon only exposes the first one's
+// columns.
+func hasUnresolvedStar(sources []operators.Operator) bool {
+	for _, src := range sources {
+		err := operators.Visit(src, func(op operators.Operator) error {
+			switch op := op.(type) {
+			case *operators.Horizon:
+				for _, sel := range sqlparser.GetAllSelects(op.Query) {
+					selectStmt, ok := sel.(*sqlparser.Select)
+					if !ok {
+						continue
+					}
+					for _, se := range selectStmt.SelectExprs.Exprs {
+						if _, ok := se.(*sqlparser.StarExpr); ok {
+							return errUnresolvedStar
+						}
+					}
+				}
+			case *operators.Projection:
+				// Defensive: an unresolved star is normally caught on the
+				// Horizon above the projection, but StarProjections cannot
+				// report a width either.
+				if _, ok := op.Columns.(operators.StarProjections); ok {
+					return errUnresolvedStar
+				}
+			}
+			return nil
+		})
+		if errors.Is(err, errUnresolvedStar) {
+			return true
+		}
+	}
+	return false
+}
+
 func transformUnionPlan(ctx *plancontext.PlanningContext, op *operators.Union) (engine.Primitive, error) {
 	// All inputs of a Concatenate must return the same number of columns. Inputs can
 	// legitimately be wider than the union's own columns: a distinct arm carries the
@@ -942,15 +987,30 @@ func transformUnionPlan(ctx *plancontext.PlanningContext, op *operators.Union) (
 	// reads past the end of the trimmed rows; SimpleProjection detects the out-of-range
 	// column and the query fails cleanly with 1222 at execution time instead of
 	// silently returning wrong data or panicking.
-	minCols := -1
-	for _, src := range op.Sources {
-		if cols := len(src.GetColumns(ctx)); minCols == -1 || cols < minCols {
-			minCols = cols
+	//
+	// An input that still selects with an unresolved `*` cannot report its own width:
+	// without schema tracking there is no authoritative column list to expand the star
+	// against, and Projection.GetColumns panics for StarProjections. Leave such unions
+	// untrimmed, as they were before the trim existed, and let each route resolve its
+	// own output columns.
+	//
+	// Only trim when every arm is at least as wide as the union's visible width. An
+	// aggregation arm can be narrower: when the sort asks for a weight_string that the
+	// Aggregator already produces, the arm keeps returning only its aggregate columns
+	// while the union's visible width still counts the sort column. Trimming then drops
+	// a column the union promises, so leave the union untrimmed and let execution report
+	// 1222 as it did before the trim.
+	trimCols := -1
+	if !hasUnresolvedStar(op.Sources) {
+		minCols := -1
+		for _, src := range op.Sources {
+			if cols := len(src.GetColumns(ctx)); minCols == -1 || cols < minCols {
+				minCols = cols
+			}
 		}
-	}
-	trimCols := minCols
-	if visible := op.VisibleColumnCount(); visible < trimCols {
-		trimCols = visible
+		if visible := op.VisibleColumnCount(); visible <= minCols {
+			trimCols = visible
+		}
 	}
 
 	sources, err := slice.MapWithError(op.Sources, func(src operators.Operator) (engine.Primitive, error) {
@@ -958,7 +1018,7 @@ func transformUnionPlan(ctx *plancontext.PlanningContext, op *operators.Union) (
 		if err != nil {
 			return nil, err
 		}
-		if len(src.GetColumns(ctx)) > trimCols {
+		if trimCols >= 0 && len(src.GetColumns(ctx)) > trimCols {
 			// This arm is wider than the union's own output. The extra columns are only
 			// used inside the arm, below the trim, so we can simply drop them here.
 			cols := make([]int, trimCols)
