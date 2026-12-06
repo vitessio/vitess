@@ -90,3 +90,22 @@ func (tp *timeparts) isZero() bool {
 func (tp *timeparts) toDuration() time.Duration {
 	return time.Duration(tp.day)*durationPerDay + time.Duration(tp.hour)*time.Hour + time.Duration(tp.min)*time.Minute + time.Duration(tp.sec)*time.Second + time.Duration(tp.nsec)*time.Nanosecond
 }
+
+// splitDuration keeps calendar-sized intervals out of nanosecond duration.
+func (tp timeparts) splitDuration() (days int, remainder time.Duration) {
+	const (
+		hoursPerDay   = 24
+		minutesPerDay = hoursPerDay * 60
+		secondsPerDay = minutesPerDay * 60
+		nanosPerDay   = int64(durationPerDay)
+	)
+
+	days = tp.day + tp.hour/hoursPerDay + tp.min/minutesPerDay + tp.sec/secondsPerDay + int(int64(tp.nsec)/nanosPerDay)
+	tp.day = 0
+	tp.hour %= hoursPerDay
+	tp.min %= minutesPerDay
+	tp.sec %= secondsPerDay
+	tp.nsec = int(int64(tp.nsec) % nanosPerDay)
+	remainder = tp.toDuration()
+	return days + int(remainder/durationPerDay), remainder % durationPerDay
+}

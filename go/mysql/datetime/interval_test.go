@@ -261,6 +261,55 @@ func TestParseIntervalFloat(t *testing.T) {
 	assert.Equal(t, want, res)
 }
 
+// TestParseIntervalDecimalSecondRange checks that oversized intervals are
+// rejected for either sign, while ordinary negative fractions keep their sign.
+func TestParseIntervalDecimalSecondRange(t *testing.T) {
+	for _, input := range []string{"-315569520000.0", "315569520000.0", "-2305843009213693952.0"} {
+		t.Run(input, func(t *testing.T) {
+			dec, err := decimal.NewFromString(input)
+			require.NoError(t, err)
+			require.Nil(t, ParseIntervalDecimal(dec, 1, IntervalSecond, false))
+			require.Nil(t, ParseIntervalDecimal(dec, 1, IntervalSecond, true))
+		})
+	}
+	dec, err := decimal.NewFromString("-12.5")
+	require.NoError(t, err)
+
+	maxSecond := int64(maxDay)*86400 + 86399
+
+	for _, tc := range []struct {
+		name     string
+		value    int64
+		wantSec  int
+		wantNsec int
+	}{
+		{
+			name:     "maximum positive",
+			value:    maxSecond*10 + 9,
+			wantSec:  int(maxSecond),
+			wantNsec: 900000000,
+		},
+		{
+			name:     "maximum negative",
+			value:    -(maxSecond*10 + 9),
+			wantSec:  -int(maxSecond),
+			wantNsec: -900000000,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := decimal.New(tc.value, -1)
+			got := ParseIntervalDecimal(dec, 1, IntervalSecond, false)
+
+			require.NotNil(t, got)
+			assert.Equal(t, tc.wantSec, got.sec)
+			assert.Equal(t, tc.wantNsec, got.nsec)
+			assert.Equal(t, uint8(1), got.prec)
+		})
+	}
+	require.Equal(t, &Interval{timeparts{sec: -12, nsec: -500000000, prec: 1}, IntervalSecond}, ParseIntervalDecimal(dec, 1, IntervalSecond, false))
+	require.Equal(t, &Interval{timeparts{sec: 12, nsec: 500000000, prec: 1}, IntervalSecond}, ParseIntervalDecimal(dec, 1, IntervalSecond, true))
+}
+
 func TestInRange(t *testing.T) {
 	testCases := []struct {
 		in          Interval
@@ -450,26 +499,4 @@ func TestParseIntervalDecimalSecondPrecision(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
-}
-
-// TestParseIntervalDecimalSecondRange verifies that decimal SECOND intervals
-// respect the maximum supported interval range.
-func TestParseIntervalDecimalSecondRange(t *testing.T) {
-	// The final second of the maximum permitted day, including a fraction,
-	// should be accepted.
-	maxSecond := int64(maxDay)*86400 + 86399
-	lastAllowed := decimal.New(maxSecond*10+9, -1)
-
-	got := ParseIntervalDecimal(lastAllowed, 1, IntervalSecond, false)
-	require.NotNil(t, got)
-
-	assert.Equal(t, int(maxSecond), got.sec)
-	assert.Equal(t, 900000000, got.nsec)
-	assert.True(t, got.inRange())
-
-	// The first second of the following day should be rejected.
-	firstDisallowed := decimal.New((int64(maxDay)+1)*86400, 0)
-
-	got = ParseIntervalDecimal(firstDisallowed, 0, IntervalSecond, false)
-	assert.Nil(t, got)
 }

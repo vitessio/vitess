@@ -1652,6 +1652,8 @@ func TestCompiledPrecisionProducers(t *testing.T) {
 		{Name: "dts10", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: 22, Decimals: 10},
 		{Name: "uts10", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: 22, Decimals: 10},
 		{Name: "dt_text", Type: sqltypes.VarChar, Charset: uint32(collations.CollationUtf8mb4ID), ColumnLength: 26},
+		{Name: "t3", Type: sqltypes.Time, Charset: uint32(collations.CollationBinaryID), ColumnLength: 14, Decimals: 3},
+		{Name: "i", Type: sqltypes.Int64, Charset: uint32(collations.CollationBinaryID), ColumnLength: 20},
 	}
 	cfg := &evalengine.Config{
 		ResolveColumn: fields.Column,
@@ -1683,6 +1685,13 @@ func TestCompiledPrecisionProducers(t *testing.T) {
 		{"coalesce(date_sub(dt0, interval d2 second), dt0)", `DATETIME("2020-01-02 03:03:52.45")`, sqltypes.Datetime, 2},
 		{"unix_timestamp(date_add(dt3, interval 1 day))", "DECIMAL(1578020645.123)", sqltypes.Decimal, 3},
 		{"unix_timestamp(date_add(dt3, interval 1 microsecond))", "DECIMAL(1577934245.123001)", sqltypes.Decimal, 6},
+		{"date_add(t3, interval 1 second)", `TIME("10:11:13.123")`, sqltypes.Time, 3},
+		{"date_add(t3, interval 1 minute)", `TIME("10:12:12.123")`, sqltypes.Time, 3},
+		{"date_add(t3, interval i second)", `TIME("10:11:24.123")`, sqltypes.Time, 3},
+		{"date_add(t3, interval 1 second) + 0", `DECIMAL(101113.123)`, sqltypes.Decimal, 3},
+		{"date_sub(t3, interval 1 second) + 0", `DECIMAL(101111.123)`, sqltypes.Decimal, 3},
+		{"date_add(t3, interval 1 microsecond)", `TIME("10:11:12.123001")`, sqltypes.Time, 6},
+		{"date_add(t3, interval '1 02:03:04' day_second)", `DATETIME("2020-01-03 12:14:16.123")`, sqltypes.Datetime, 3},
 		{"unix_timestamp(convert_tz(dt3, '+00:00', '+00:00'))", "DECIMAL(1577934245.123)", sqltypes.Decimal, 3},
 		{"coalesce(convert_tz(dt3, '+00:00', '+00:00'), dt0)", `DATETIME("2020-01-02 03:04:05.123")`, sqltypes.Datetime, 3},
 		{"unix_timestamp(convert_tz(dts10, '+00:00', '+00:00'))", "DECIMAL(1577934245.123457)", sqltypes.Decimal, 6},
@@ -1729,6 +1738,8 @@ func TestCompiledPrecisionProducers(t *testing.T) {
 				sqltypes.NewDecimal("20200102030405.1234567890"),
 				sqltypes.NewDecimal("1577934245.1234559000"),
 				sqltypes.NewVarChar("2020-01-02 03:04:05.123"),
+				sqltypes.NewTime("10:11:12.123"),
+				sqltypes.NewInt64(12),
 			}
 
 			compiled, err := untyped.Compile(env)

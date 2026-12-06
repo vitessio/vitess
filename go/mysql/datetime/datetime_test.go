@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/mysql/decimal"
 	"vitess.io/vitess/go/vt/vthash"
@@ -661,6 +662,175 @@ func TestDateCompare(t *testing.T) {
 	for _, tc := range testCases {
 		got := tc.d1.Compare(tc.d2)
 		assert.Equal(t, tc.want, got)
+	}
+}
+
+// Large decimal SECOND intervals can fit the MySQL calendar but not a Go duration.
+func TestDateTimeAddLargeSecondInterval(t *testing.T) {
+	base, _, ok := ParseDateTime("2020-01-02 03:04:05", 0)
+	require.True(t, ok)
+	for _, tc := range []struct {
+		name, seconds, want string
+		subtract            bool
+	}{
+		{name: "positive", seconds: "10000000000.1", want: "2336-11-21 20:50:45.1"},
+		{name: "negative", seconds: "-10000000000.1", want: "1703-02-12 09:17:24.9"},
+		{name: "subtract positive", seconds: "10000000000.1", subtract: true, want: "1703-02-12 09:17:24.9"},
+		{name: "subtract negative", seconds: "-10000000000.1", subtract: true, want: "2336-11-21 20:50:45.1"},
+		{name: "past end of calendar", seconds: "300000000000.1"},
+		{name: "before start of calendar", seconds: "-300000000000.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seconds, err := decimal.NewFromMySQL([]byte(tc.seconds))
+			require.NoError(t, err)
+			itv := ParseIntervalDecimal(seconds, 1, IntervalSecond, tc.subtract)
+			require.NotNil(t, itv)
+			got, prec, ok := base.AddInterval(itv, 0, false)
+			require.Equal(t, tc.want != "", ok)
+			if ok {
+				assert.Equal(t, uint8(1), prec)
+				assert.Equal(t, tc.want, string(got.Format(prec)))
+			}
+		})
+	}
+
+	// A zero date is not a valid base for SECOND arithmetic, even in permissive SQL mode.
+	seconds, err := decimal.NewFromMySQL([]byte("-10000000000.1"))
+	require.NoError(t, err)
+	itv := ParseIntervalDecimal(seconds, 1, IntervalSecond, false)
+	require.NotNil(t, itv)
+	_, _, ok = (DateTime{}).AddInterval(itv, 0, false)
+	assert.False(t, ok)
+}
+
+// Signed decimal SECOND intervals must preserve the sign across zero and
+// reject results outside the MySQL TIME range rather than wrap or clamp.
+func TestTimeAddSignedSecondInterval(t *testing.T) {
+	for _, tc := range []struct{ base, seconds, want string }{
+		{"00:00:00.123", "-0.5", "-00:00:00.377"},
+		{"-00:00:00.123", "0.5", "00:00:00.377"},
+		{"00:00:00.123", "-10000000000.1", ""},
+		{"00:00:00.123", "10000000000.1", ""},
+		{"838:59:58.900", "0.1", "838:59:59.000"},
+		{"838:59:59.000", "0.1", ""},
+	} {
+		t.Run(tc.base+"/"+tc.seconds, func(t *testing.T) {
+			base, _, state := ParseTime(tc.base, 3)
+			require.Equal(t, TimeOK, state)
+			seconds, err := decimal.NewFromMySQL([]byte(tc.seconds))
+			require.NoError(t, err)
+			itv := ParseIntervalDecimal(seconds, 1, IntervalSecond, false)
+			require.NotNil(t, itv)
+			got, _, ok := base.AddInterval(itv, false)
+			require.Equal(t, tc.want != "", ok)
+			if ok {
+				assert.Equal(t, tc.want, string(got.Format(3)))
+			}
+		})
+	}
+}
+
+// TestTimeAddCompoundInterval checks that compound time-only intervals use
+// signed arithmetic and reject values whose duration would otherwise wrap.
+func TestTimeAddCompoundInterval(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		unit  IntervalType
+		want  string
+	}{
+		{"18446744074.1", IntervalSecondMicrosecond, ""},
+		{"-0.5", IntervalSecondMicrosecond, "-00:00:00.377000"},
+		{"307445734:34", IntervalMinuteSecond, ""},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			base, _, state := ParseTime("00:00:00.123", 3)
+			require.Equal(t, TimeOK, state)
+			itv := ParseInterval(tc.input, tc.unit, false)
+			require.NotNil(t, itv)
+			got, prec, ok := base.AddInterval(itv, false)
+			require.Equal(t, tc.want != "", ok)
+			if ok {
+				assert.Equal(t, tc.want, string(got.Format(prec)))
+			}
+		})
+	}
+}
+
+// TestTimeAddCompoundIntervalBoundary checks both TIME limits at one-microsecond
+// precision, including the exact limit and the first value beyond it.
+func TestTimeAddCompoundIntervalBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		base string
+		neg  bool
+		want string
+	}{
+		{"838:59:58.999999", false, "838:59:59.000000"},
+		{"-838:59:58.999999", true, "-838:59:59.000000"},
+		{"838:59:59", false, ""},
+		{"-838:59:59", true, ""},
+	} {
+		t.Run(tc.base, func(t *testing.T) {
+			base, _, state := ParseTime(tc.base, 6)
+			require.Equal(t, TimeOK, state)
+			// Construct the interval directly to test the arithmetic at exactly one microsecond.
+			itv := Interval{
+				timeparts{nsec: 1000, prec: 6},
+				IntervalSecondMicrosecond,
+			}
+			if tc.neg {
+				itv.negate()
+			}
+			got, prec, ok := base.AddInterval(&itv, false)
+			require.Equal(t, tc.want != "", ok)
+			if ok {
+				assert.Equal(t, tc.want, string(got.Format(prec)))
+			}
+		})
+	}
+}
+
+// TestZeroDateTimeAddCompoundInterval verifies that time-bearing intervals
+// are rejected for a zero-date DATETIME, even when small or compound.
+func TestZeroDateTimeAddCompoundInterval(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		unit  IntervalType
+		prec  uint8
+	}{
+		{"0.1", IntervalSecondMicrosecond, 6},
+		{"18446744074.1", IntervalSecondMicrosecond, 6},
+		{"1 00:00:00", IntervalDaySecond, 3},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			itv := ParseInterval(tc.input, tc.unit, false)
+			require.NotNil(t, itv)
+			_, prec, ok := (DateTime{}).AddInterval(itv, 3, false)
+			assert.False(t, ok)
+			assert.Equal(t, tc.prec, prec)
+		})
+	}
+}
+
+// TestDateTimeAddNegativeFractionalDays checks negative fractional intervals
+// across midnight and verifies that subtracting a negative interval adds time.
+func TestDateTimeAddNegativeFractionalDays(t *testing.T) {
+	base, _, ok := ParseDateTime("2020-01-02 00:00:00", 0)
+	require.True(t, ok)
+	for _, tc := range []struct {
+		seconds, want string
+		subtract      bool
+	}{
+		{"-86400.1", "2019-12-31 23:59:59.9", false},
+		{"-86401.1", "2019-12-31 23:59:58.9", false},
+		{"-86401.1", "2020-01-03 00:00:01.1", true},
+	} {
+		seconds, err := decimal.NewFromMySQL([]byte(tc.seconds))
+		require.NoError(t, err)
+		itv := ParseIntervalDecimal(seconds, 1, IntervalSecond, tc.subtract)
+		require.NotNil(t, itv)
+		got, prec, ok := base.AddInterval(itv, 0, false)
+		require.True(t, ok)
+		assert.Equal(t, tc.want, string(got.Format(prec)))
 	}
 }
 

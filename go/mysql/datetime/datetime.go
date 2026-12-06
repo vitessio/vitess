@@ -448,9 +448,37 @@ func (t Time) ToStdTime(now time.Time) (out time.Time) {
 }
 
 func (t Time) AddInterval(itv *Interval, stradd bool) (Time, uint8, bool) {
+	prec := itv.precision(stradd)
+	if itv.unit.HasTimeParts() && !itv.unit.HasDateParts() {
+		return t.addTimeInterval(itv, prec)
+	}
 	dt := DateTime{Time: t}
 	ok := dt.addInterval(itv)
-	return dt.Time, itv.precision(stradd), ok
+	return dt.Time, prec, ok
+}
+
+func (t Time) addTimeInterval(itv *Interval, prec uint8) (Time, uint8, bool) {
+	const maxTime = MaxHours*time.Hour + 59*time.Minute + 59*time.Second
+	days, remainder := itv.splitDuration()
+	const maxShiftDays = int(2*maxTime/durationPerDay) + 1
+	if days < -maxShiftDays || days > maxShiftDays {
+		return t, prec, false
+	}
+	dur := t.ToDuration() + time.Duration(days)*durationPerDay + remainder
+	if dur < -maxTime || dur > maxTime {
+		return t, prec, false
+	}
+	var sign uint16
+	if dur < 0 {
+		sign = negMask
+		dur = -dur
+	}
+	return Time{
+		hour:       uint16(dur/time.Hour) | sign,
+		minute:     uint8(dur % time.Hour / time.Minute),
+		second:     uint8(dur % time.Minute / time.Second),
+		nanosecond: uint32(dur % time.Second),
+	}, prec, true
 }
 
 func (t Time) toDuration() time.Duration {
@@ -564,8 +592,12 @@ func (dt DateTime) Compare(dt2 DateTime) int {
 }
 
 func (dt DateTime) AddInterval(itv *Interval, prec uint8, stradd bool) (DateTime, uint8, bool) {
+	prec = max(prec, itv.precision(stradd))
+	if itv.unit.HasTimeParts() && dt.Date.IsZero() {
+		return dt, prec, false
+	}
 	ok := dt.addInterval(itv)
-	return dt, max(prec, itv.precision(stradd)), ok
+	return dt, prec, ok
 }
 
 func (dt DateTime) Round(p int) (r DateTime) {
@@ -594,14 +626,6 @@ func (dt DateTime) Round(p int) (r DateTime) {
 	return r
 }
 
-func (dt DateTime) toDuration() time.Duration {
-	dur := dt.Time.toDuration()
-	if !dt.Date.IsZero() {
-		dur += time.Duration(dt.Date.Day()-1) * durationPerDay
-	}
-	return dur
-}
-
 func (dt DateTime) ToSeconds() int64 {
 	numDays := MysqlDayNumber(dt.Date.Year(), dt.Date.Month(), dt.Date.Day())
 	return int64(numDays*24*3600) + dt.Time.ToSeconds()
@@ -614,28 +638,29 @@ func (dt *DateTime) addInterval(itv *Interval) bool {
 			return false
 		}
 
-		dur := dt.toDuration()
-		dur += itv.toDuration()
-		days := time.Duration(0)
+		dur := dt.Time.toDuration()
+		days := 0
 		if !dt.Date.IsZero() {
-			days = dur / durationPerDay
-			dur -= days * durationPerDay
-
+			wholeDays, remainder := itv.splitDuration()
+			dur += remainder
+			days = dt.Date.Day() - 1 + wholeDays + int(dur/durationPerDay)
+			dur %= durationPerDay
 			if dur < 0 {
 				dur += durationPerDay
 				days--
 			}
+		} else {
+			dur += itv.toDuration()
 		}
 
+		daynum := MysqlDayNumber(dt.Date.Year(), dt.Date.Month(), 1) + days
+		if daynum < 0 || daynum > maxDay {
+			return false
+		}
 		dt.Time.nanosecond = uint32((dur % time.Second) / time.Nanosecond)
 		dt.Time.second = uint8((dur % time.Minute) / time.Second)
 		dt.Time.minute = uint8((dur % time.Hour) / time.Minute)
 		dt.Time.hour = uint16(dur / time.Hour)
-
-		daynum := MysqlDayNumber(dt.Date.Year(), dt.Date.Month(), 1) + int(days)
-		if daynum < 0 || daynum > maxDay {
-			return false
-		}
 
 		dt.Date.year, dt.Date.month, dt.Date.day = mysqlDateFromDayNumber(daynum)
 		return true

@@ -415,7 +415,7 @@ func ParseIntervalDecimal(dec decimal.Decimal, mysqlPrec int32, unit IntervalTyp
 		}
 		whole, fraction := dec.QuoRem(decimal.New(1, 0), 0)
 		sec, ok := whole.Int64()
-		if !ok || sec/86400 > maxDay {
+		if !ok || sec/86400 > maxDay || sec/86400 < -maxDay {
 			return nil
 		}
 		microseconds, _ := fraction.Truncate(prec).Mul(decimal.New(1, DefaultPrecision)).Int64()
