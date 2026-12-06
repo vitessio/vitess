@@ -262,7 +262,8 @@ func buildKeyspaceRouteTargetsProto(routes map[string]topo.KeyspaceRoute) *vsche
 }
 
 // UpdateKeyspaceRouteTargets atomically updates structured keyspace routing
-// rules (including ToExternalCluster) under the topology RoutingRulesLock.
+// rules (including ToExternalCluster) under the topology RoutingRulesLock using
+// versioned compare-and-swap so an expired lock holder cannot clobber newer rules.
 func UpdateKeyspaceRouteTargets(ctx context.Context, ts *topo.Server, reason string,
 	update func(ctx context.Context, rules *map[string]topo.KeyspaceRoute) error,
 ) (err error) {
@@ -278,17 +279,21 @@ func UpdateKeyspaceRouteTargets(ctx context.Context, ts *topo.Server, reason str
 		return ts.CreateKeyspaceRoutingRules(ctx, buildKeyspaceRouteTargetsProto(rules))
 	}
 	defer unlock(&err)
-	rules, err := GetKeyspaceRouteTargets(lockCtx, ts)
+	krr, version, err := ts.GetKeyspaceRoutingRulesWithVersion(lockCtx)
 	if err != nil {
 		return err
 	}
+	rules := GetKeyspaceRouteTargetsMap(krr)
 	if err := update(lockCtx, &rules); err != nil {
 		return err
 	}
 	if err := topo.CheckRoutingRulesLocked(lockCtx); err != nil {
 		return err
 	}
-	return ts.SaveKeyspaceRoutingRules(lockCtx, buildKeyspaceRouteTargetsProto(rules))
+	if version == nil {
+		return ts.CreateKeyspaceRoutingRules(lockCtx, buildKeyspaceRouteTargetsProto(rules))
+	}
+	return ts.SaveKeyspaceRoutingRulesWithVersion(lockCtx, buildKeyspaceRouteTargetsProto(rules), version)
 }
 
 // endregion

@@ -254,6 +254,13 @@ func (ts *Server) CreateKeyspaceRoutingRules(ctx context.Context, value *vschema
 // we may come up with a better model and apply it to the keyspace routing rules
 // as well.
 func (ts *Server) SaveKeyspaceRoutingRules(ctx context.Context, rules *vschemapb.KeyspaceRoutingRules) error {
+	return ts.SaveKeyspaceRoutingRulesWithVersion(ctx, rules, nil)
+}
+
+// SaveKeyspaceRoutingRulesWithVersion updates keyspace routing rules using
+// optimistic compare-and-swap when version is non-nil so a stale writer whose
+// lock lease expired fails with BadVersion instead of clobbering newer rules.
+func (ts *Server) SaveKeyspaceRoutingRulesWithVersion(ctx context.Context, rules *vschemapb.KeyspaceRoutingRules, version Version) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -262,28 +269,35 @@ func (ts *Server) SaveKeyspaceRoutingRules(ctx context.Context, rules *vschemapb
 	if err != nil {
 		return err
 	}
-	_, err = ts.globalCell.Update(ctx, ts.GetKeyspaceRoutingRulesPath(), data, nil)
+	_, err = ts.globalCell.Update(ctx, ts.GetKeyspaceRoutingRulesPath(), data, version)
 	return err
 }
 
 func (ts *Server) GetKeyspaceRoutingRules(ctx context.Context) (*vschemapb.KeyspaceRoutingRules, error) {
+	rules, _, err := ts.GetKeyspaceRoutingRulesWithVersion(ctx)
+	return rules, err
+}
+
+// GetKeyspaceRoutingRulesWithVersion fetches keyspace routing rules along with
+// their current topo version for compare-and-swap updates.
+func (ts *Server) GetKeyspaceRoutingRulesWithVersion(ctx context.Context) (*vschemapb.KeyspaceRoutingRules, Version, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	rules := &vschemapb.KeyspaceRoutingRules{}
-	data, _, err := ts.globalCell.Get(ctx, ts.GetKeyspaceRoutingRulesPath())
+	data, version, err := ts.globalCell.Get(ctx, ts.GetKeyspaceRoutingRulesPath())
 	if err != nil {
 		if IsErrType(err, NoNode) {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	err = rules.UnmarshalVT(data)
 	if err != nil {
-		return nil, vterrors.Wrapf(err, "bad keyspace routing rules data: %q", data)
+		return nil, nil, vterrors.Wrapf(err, "bad keyspace routing rules data: %q", data)
 	}
-	return rules, nil
+	return rules, version, nil
 }
 
 // GetMirrorRules fetches the mirror rules from the topo.

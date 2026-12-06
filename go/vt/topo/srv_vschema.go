@@ -144,7 +144,9 @@ func (ts *Server) DeleteSrvVSchema(ctx context.Context, cell string) error {
 }
 
 // RebuildSrvVSchema rebuilds the SrvVSchema for the provided cell list
-// (or all cells if cell list is empty).
+// (or all cells if cell list is empty). It uses per-cell compare-and-swap so
+// a slow or stale rebuild never overwrites a newer SrvVSchema with outdated
+// routing rules or keyspace VSchemas.
 func (ts *Server) RebuildSrvVSchema(ctx context.Context, cells []string) error {
 	// get the actual list of cells
 	if len(cells) == 0 {
@@ -155,16 +157,70 @@ func (ts *Server) RebuildSrvVSchema(ctx context.Context, cells []string) error {
 		}
 	}
 
+	const maxCASRetries = 5
+	for attempt := range maxCASRetries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err, conflict := ts.rebuildSrvVSchemaOnce(ctx, cells)
+		if err == nil {
+			return nil
+		}
+		if !conflict || attempt == maxCASRetries-1 {
+			return err
+		}
+	}
+	return nil
+}
+
+func (ts *Server) rebuildSrvVSchemaOnce(ctx context.Context, cells []string) (error, bool) {
+	// Snapshot each cell's current SrvVSchema version BEFORE reading global
+	// VSchema and routing rules so any concurrent update that commits while
+	// we build is detected by CAS (BadVersion / NodeExists) instead of being
+	// silently clobbered.
+	cellVersions := make(map[string]Version, len(cells))
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		finalErr error
+	)
+	for _, cell := range cells {
+		wg.Add(1)
+		go func(cell string) {
+			defer wg.Done()
+			conn, err := ts.ConnForCell(ctx, cell)
+			if err != nil {
+				mu.Lock()
+				finalErr = err
+				mu.Unlock()
+				return
+			}
+			_, ver, err := conn.Get(ctx, SrvVSchemaFile)
+			if err != nil && !IsErrType(err, NoNode) {
+				mu.Lock()
+				finalErr = err
+				mu.Unlock()
+				return
+			}
+			mu.Lock()
+			if err == nil {
+				cellVersions[cell] = ver
+			}
+			mu.Unlock()
+		}(cell)
+	}
+	wg.Wait()
+	if finalErr != nil {
+		return finalErr, false
+	}
+
 	// get the keyspaces
 	keyspaces, err := ts.GetKeyspaces(ctx)
 	if err != nil {
-		return fmt.Errorf("GetKeyspaces failed: %v", err)
+		return fmt.Errorf("GetKeyspaces failed: %v", err), false
 	}
 
 	// build the SrvVSchema in parallel, protected by mu
-	wg := sync.WaitGroup{}
-	mu := sync.Mutex{}
-	var finalErr error
 	srvVSchema := &vschemapb.SrvVSchema{
 		Keyspaces: map[string]*vschemapb.Keyspace{},
 	}
@@ -194,43 +250,73 @@ func (ts *Server) RebuildSrvVSchema(ctx context.Context, cells []string) error {
 	}
 	wg.Wait()
 	if finalErr != nil {
-		return finalErr
+		return finalErr, false
 	}
 
 	rr, err := ts.GetRoutingRules(ctx)
 	if err != nil {
-		return fmt.Errorf("GetRoutingRules failed: %v", err)
+		return fmt.Errorf("GetRoutingRules failed: %v", err), false
 	}
 	srvVSchema.RoutingRules = rr
 
 	srr, err := ts.GetShardRoutingRules(ctx)
 	if err != nil {
-		return fmt.Errorf("GetShardRoutingRules failed: %v", err)
+		return fmt.Errorf("GetShardRoutingRules failed: %v", err), false
 	}
 	srvVSchema.ShardRoutingRules = srr
 
 	krr, err := ts.GetKeyspaceRoutingRules(ctx)
 	if err != nil {
-		return fmt.Errorf("GetKeyspaceRoutingRules failed: %v", err)
+		return fmt.Errorf("GetKeyspaceRoutingRules failed: %v", err), false
 	}
 	srvVSchema.KeyspaceRoutingRules = krr
 
 	mr, err := ts.GetMirrorRules(ctx)
 	if err != nil {
-		return fmt.Errorf("GetMirrorRules failed: %v", err)
+		return fmt.Errorf("GetMirrorRules failed: %v", err), false
 	}
 	srvVSchema.MirrorRules = mr
 
 	if err := ts.populateExternalClustersSrvVSchema(ctx, srvVSchema); err != nil {
-		return fmt.Errorf("populateExternalClustersSrvVSchema failed: %v", err)
+		return fmt.Errorf("populateExternalClustersSrvVSchema failed: %v", err), false
 	}
 
-	// now save the SrvVSchema in all cells in parallel
+	data, err := srvVSchema.MarshalVT()
+	if err != nil {
+		return err, false
+	}
+
+	// Save the SrvVSchema in all cells in parallel using CAS against the
+	// pre-read cell version so stale snapshots never clobber newer builds.
+	var hasConflict bool
 	for _, cell := range cells {
 		wg.Add(1)
 		go func(cell string) {
 			defer wg.Done()
-			if err := ts.UpdateSrvVSchema(ctx, cell, srvVSchema); err != nil {
+			conn, err := ts.ConnForCell(ctx, cell)
+			if err != nil {
+				log.Error("UpdateSrvVSchema failed", slog.String("cell", cell), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
+				mu.Lock()
+				finalErr = err
+				mu.Unlock()
+				return
+			}
+			ver := cellVersions[cell]
+			if ver == nil {
+				_, err = conn.Create(ctx, SrvVSchemaFile, data)
+			} else {
+				_, err = conn.Update(ctx, SrvVSchemaFile, data, ver)
+			}
+			if err != nil {
+				if IsErrType(err, BadVersion) || IsErrType(err, NodeExists) {
+					mu.Lock()
+					hasConflict = true
+					if finalErr == nil {
+						finalErr = err
+					}
+					mu.Unlock()
+					return
+				}
 				log.Error("UpdateSrvVSchema failed", slog.String("cell", cell), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 				mu.Lock()
 				finalErr = err
@@ -240,7 +326,7 @@ func (ts *Server) RebuildSrvVSchema(ctx context.Context, cells []string) error {
 	}
 	wg.Wait()
 
-	return finalErr
+	return finalErr, hasConflict
 }
 
 func referencedExternalClusters(krr *vschemapb.KeyspaceRoutingRules) map[string]bool {

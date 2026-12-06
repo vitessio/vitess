@@ -83,6 +83,62 @@ func (ts *Server) GetMetadata(ctx context.Context, keyFilter string) (map[string
 	return result, nil
 }
 
+// GetMetadataWithVersion fetches a single metadata key and its current topo
+// version for optimistic compare-and-swap updates. Returns ("", nil, NoNode)
+// if the key does not exist.
+func (ts *Server) GetMetadataWithVersion(ctx context.Context, key string) (string, Version, error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	keyPath := path.Join(MetadataPath, key)
+	contents, ver, err := ts.globalCell.Get(ctx, keyPath)
+	if err != nil {
+		return "", nil, err
+	}
+	return string(contents), ver, nil
+}
+
+// SaveMetadataWithVersion creates key when version is nil (failing with
+// NodeExists if another writer created it first) or updates key using
+// compare-and-swap against version (failing with BadVersion on conflict).
+func (ts *Server) SaveMetadataWithVersion(ctx context.Context, key, val string, version Version) (Version, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	keyPath := path.Join(MetadataPath, key)
+	var (
+		newVer Version
+		err    error
+		status string
+	)
+	if version == nil {
+		newVer, err = ts.globalCell.Create(ctx, keyPath, []byte(val))
+		status = "created"
+	} else {
+		newVer, err = ts.globalCell.Update(ctx, keyPath, []byte(val), version)
+		status = "updated"
+	}
+	if err != nil {
+		return nil, err
+	}
+	dispatchEvent(keyPath, status)
+	return newVer, nil
+}
+
+// DeleteMetadataWithVersion deletes key only if its current topo version
+// matches version (or unconditionally if version is nil).
+func (ts *Server) DeleteMetadataWithVersion(ctx context.Context, key string, version Version) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	keyPath := path.Join(MetadataPath, key)
+	if err := ts.globalCell.Delete(ctx, keyPath, version); err != nil {
+		return err
+	}
+	dispatchEvent(keyPath, "deleted")
+	return nil
+}
+
 // DeleteMetadata deletes the key in the metadata
 func (ts *Server) DeleteMetadata(ctx context.Context, key string) error {
 	if err := ctx.Err(); err != nil {
