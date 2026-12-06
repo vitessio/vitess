@@ -133,7 +133,7 @@ func startEtcdWithTLS(t *testing.T) (string, *tlstest.ClientServerKeyPairs) {
 	err := cmd.Start()
 	require.NoError(t, err)
 
-	tlsConfig, err := newTLSConfig(certs.ClientCert, certs.ClientKey, certs.ServerCA)
+	tlsConfig, err := newTLSConfig(clientAddr, certs.ClientCert, certs.ClientKey, certs.ServerCA)
 	require.NoError(t, err)
 	require.Equal(t, uint16(tls.VersionTLS13), tlsConfig.MinVersion)
 
@@ -241,6 +241,24 @@ func TestEtcd2TLS(t *testing.T) {
 
 	testIndex := 0
 	testRoot := fmt.Sprintf("/test-%v", testIndex)
+
+	// Without a client certificate, an endpoint whose scheme makes the etcd
+	// client use TLS still gets the TLS 1.3 minimum, and a bare or http://
+	// endpoint gets no TLS config.
+	tlsEndpoints := []string{
+		"https://localhost:2379", "HTTPS://localhost:2379", "unixs:///tmp/etcd.sock",
+	}
+	for _, endpoint := range tlsEndpoints {
+		tlsConfig, err := newTLSConfig(endpoint, "", "", "")
+		require.NoError(t, err)
+		require.NotNil(t, tlsConfig, endpoint)
+		require.Equal(t, uint16(tls.VersionTLS13), tlsConfig.MinVersion, endpoint)
+	}
+	for _, endpoint := range []string{"localhost:2379", "http://localhost:2379"} {
+		tlsConfig, err := newTLSConfig(endpoint, "", "", "")
+		require.NoError(t, err)
+		require.Nil(t, tlsConfig, endpoint)
+	}
 
 	// Create the server on the new root.
 	server, err := NewServerWithOpts(clientAddr, testRoot, certs.ClientCert, certs.ClientKey, certs.ServerCA)
