@@ -29,6 +29,7 @@ import (
 
 	"vitess.io/vitess/go/test/endtoend/cluster"
 	"vitess.io/vitess/go/test/endtoend/vtorc/utils"
+	"vitess.io/vitess/go/vt/vtorc/inst"
 )
 
 // TestAPIEndpoints tests the various API endpoints that VTOrc offers.
@@ -124,7 +125,6 @@ func TestAPIEndpoints(t *testing.T) {
 		// Metrics registered in prometheus
 		utils.CheckMetricExists(t, vtorc, "vtorc_analysis_change_write")
 		utils.CheckMetricExists(t, vtorc, "vtorc_audit_write")
-		utils.CheckMetricExists(t, vtorc, "vtorc_detected_problems")
 		utils.CheckMetricExists(t, vtorc, "vtorc_discoveries_attempt")
 		utils.CheckMetricExists(t, vtorc, "vtorc_discoveries_fail")
 		utils.CheckMetricExists(t, vtorc, "vtorc_discoveries_instance_poll_seconds_exceeded")
@@ -167,6 +167,11 @@ func TestAPIEndpoints(t *testing.T) {
 		assert.Equal(t, 200, status, resp)
 		assert.Contains(t, resp, fmt.Sprintf(`"AnalyzedInstanceAlias": "%s"`, replica.Alias))
 		assert.Contains(t, resp, `"Analysis": "ReplicationStopped"`)
+
+		// The DetectedProblems gauge only exports a series while a problem is active, so check the
+		// Prometheus metric here, while replication is still stopped, not earlier when it was empty.
+		utils.WaitForDetectedProblems(t, vtorc, string(inst.ReplicationStopped), replica.Alias, keyspace.Name, shard0.Name, 1)
+		utils.CheckMetricExists(t, vtorc, "vtorc_detected_problems")
 
 		// Verify that filtering also works in the API as intended
 		status, resp, err = utils.MakeAPICall(t, vtorc, "/api/detection-analysis?keyspace=ks&shard=0")

@@ -779,6 +779,7 @@ func TestForgetInstanceAndInstanceIsForgotten(t *testing.T) {
 	// Clear the database after the test. The easiest way to do that is to run all the initialization commands again.
 	defer func() {
 		forgetAliases = oldCache
+		currentErrantGTIDCount.ResetAll()
 		db.ClearVTOrcDatabase()
 	}()
 	forgetAliases = cache.New(time.Minute, time.Minute)
@@ -790,6 +791,12 @@ func TestForgetInstanceAndInstanceIsForgotten(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			var alias string
+			if tt.tabletAlias != nil {
+				alias = topoproto.TabletAliasString(tt.tabletAlias)
+				// Seed the gauge so we can tell a delete apart from never having been set.
+				currentErrantGTIDCount.Set(alias, 1)
+			}
 			err := ForgetInstance(tt.tabletAlias)
 			if tt.errExpected != "" {
 				require.EqualError(t, err, tt.errExpected)
@@ -798,6 +805,11 @@ func TestForgetInstanceAndInstanceIsForgotten(t *testing.T) {
 			}
 			isForgotten := InstanceIsForgotten(tt.tabletAlias)
 			require.Equal(t, tt.instanceForgotten, isForgotten)
+
+			if tt.tabletAlias != nil {
+				_, ok := currentErrantGTIDCount.Counts()[alias]
+				require.False(t, ok, "forgetting a tablet should delete its errant GTID series")
+			}
 
 			instances, err := readInstancesByCondition("1=1", nil, "")
 			require.NoError(t, err)
@@ -1210,8 +1222,8 @@ func TestReadTopologyInstanceRecordsObserverTypeFromFullStatus(t *testing.T) {
 
 // TestErrantGTIDCountGaugeIsResetWhenResolved verifies that the per-tablet
 // CurrentErrantGTIDCount gauge is reset to 0 when errant GTIDs are reconciled
-// on a subsequent poll. Previously, the gauge was only ever written when
-// errant GTIDs were detected, so it stuck at the last positive value forever
+// on a subsequent poll. Live polled tablets keep reporting 0 so `== 0`
+// alerts keep working; only forgotten tablets lose their series
 // (https://github.com/vitessio/vitess/issues/20258).
 func TestErrantGTIDCountGaugeIsResetWhenResolved(t *testing.T) {
 	defer func() {
@@ -1264,8 +1276,86 @@ func TestErrantGTIDCountGaugeIsResetWhenResolved(t *testing.T) {
 	require.NoError(t, detectErrantGTIDs(replicaInstance, replicaTablet))
 	require.Empty(t, replicaInstance.GtidErrant,
 		"GtidErrant should be cleared on the no-errant path so callers reusing the Instance don't see stale state")
-	require.EqualValues(t, 0, currentErrantGTIDCount.Counts()[replicaAlias],
+	replicaCount, ok := currentErrantGTIDCount.Counts()[replicaAlias]
+	require.True(t, ok, "gauge series must still exist for a live tablet after errant GTIDs are resolved; it must be kept at 0, not deleted")
+	require.EqualValues(t, 0, replicaCount,
 		"gauge should be reset to 0 after errant GTIDs are resolved")
+
+	// Third poll: this tablet is now the shard primary. Any value left over
+	// from before it was promoted must be reset to 0.
+	primaryAlias := topoproto.TabletAliasString(primaryTablet.Alias)
+	currentErrantGTIDCount.Set(primaryAlias, 1)
+	primaryInstance := &Instance{
+		InstanceAlias:   primaryTablet.Alias,
+		ServerUUID:      primaryUUID,
+		ExecutedGtidSet: primaryUUID + ":1-100",
+	}
+	require.NoError(t, detectErrantGTIDs(primaryInstance, primaryTablet))
+	require.Empty(t, primaryInstance.GtidErrant)
+	primaryCount, ok := currentErrantGTIDCount.Counts()[primaryAlias]
+	require.True(t, ok, "gauge series must still exist for a live tablet after it is promoted to primary; it must be kept at 0, not deleted")
+	require.EqualValues(t, 0, primaryCount,
+		"a promoted primary should report an errant GTID count of 0")
+}
+
+// TestErrantGTIDCountGaugeNotRecreatedByInFlightPoll covers the ordering where a
+// poll has already read a tablet when that tablet is forgotten: ForgetInstance
+// deletes the gauge series and the poll then publishes its result. Publishing
+// must not recreate the deleted series.
+func TestErrantGTIDCountGaugeNotRecreatedByInFlightPoll(t *testing.T) {
+	InitializeForgetAliasesCache()
+
+	replicaTablet := &topodatapb.Tablet{
+		Alias:    &topodatapb.TabletAlias{Cell: "zone1", Uid: 112},
+		Keyspace: "ks",
+		Shard:    "0",
+	}
+	primaryTablet := &topodatapb.Tablet{
+		Alias:    &topodatapb.TabletAlias{Cell: "zone1", Uid: 101},
+		Keyspace: "ks",
+		Shard:    "0",
+	}
+	replicaAlias := topoproto.TabletAliasString(replicaTablet.Alias)
+	primaryAlias := topoproto.TabletAliasString(primaryTablet.Alias)
+
+	defer func() {
+		forgetAliases.Delete(replicaAlias)
+		forgetAliases.Delete(primaryAlias)
+		currentErrantGTIDCount.ResetAll()
+		db.ClearVTOrcDatabase()
+	}()
+	db.ClearVTOrcDatabase()
+	currentErrantGTIDCount.ResetAll()
+	for _, query := range initialSQL {
+		_, err := db.ExecVTOrc(query)
+		require.NoError(t, err)
+	}
+
+	primaryUUID := "230ea8ea-81e3-11e4-972a-e25ec4bd140a"
+	replicaUUID := "316d193c-70e5-11e5-adb2-ecf4bb2262ff"
+	replicaInstance := &Instance{
+		InstanceAlias:          replicaTablet.Alias,
+		ServerUUID:             replicaUUID,
+		SourceUUID:             primaryUUID,
+		AncestryUUID:           replicaUUID + "," + primaryUUID,
+		ExecutedGtidSet:        primaryUUID + ":1-100," + replicaUUID + ":1",
+		primaryExecutedGtidSet: primaryUUID + ":1-100",
+	}
+
+	// The tablet is deleted from the topo and forgotten while the poll is in flight.
+	require.NoError(t, ForgetInstance(replicaTablet.Alias))
+	// The poll now publishes the count it computed.
+	require.NoError(t, detectErrantGTIDs(replicaInstance, replicaTablet))
+	_, ok := currentErrantGTIDCount.Counts()[replicaAlias]
+	require.False(t, ok, "a poll that finishes after ForgetInstance must not recreate the replica's gauge series")
+
+	// Same ordering for a tablet that is (or becomes) the shard primary, which
+	// takes the early-reset path and publishes 0 rather than a detected count.
+	primaryInstance := &Instance{InstanceAlias: primaryTablet.Alias}
+	require.NoError(t, ForgetInstance(primaryTablet.Alias))
+	require.NoError(t, detectErrantGTIDs(primaryInstance, primaryTablet))
+	_, ok = currentErrantGTIDCount.Counts()[primaryAlias]
+	require.False(t, ok, "a poll that finishes after ForgetInstance must not recreate the primary's gauge series")
 }
 
 var logTestRuns atomic.Uint32
