@@ -438,10 +438,10 @@ func detectErrantGTIDs(instance *Instance, tablet *topodatapb.Tablet) (err error
 	// Check if the current tablet is the primary. If it is, then we don't need to
 	// run errant GTID detection on it.
 	if topoproto.TabletAliasEqual(primaryAlias, instance.InstanceAlias) {
-		// A primary cannot have errant GTIDs relative to itself; remove any
-		// series left over from before this tablet was promoted.
+		// A primary cannot have errant GTIDs relative to itself; clear any
+		// value left over from before this tablet was promoted.
 		instance.GtidErrant = ""
-		currentErrantGTIDCount.Delete(tabletAliasString)
+		currentErrantGTIDCount.Set(tabletAliasString, 0)
 		return nil
 	}
 
@@ -500,16 +500,15 @@ func detectErrantGTIDs(instance *Instance, tablet *topodatapb.Tablet) (err error
 			}
 		}
 	}
-	// Always publish the result. Writing "" here is what allows the
-	// GtidErrant field to recover after errant GTIDs are reconciled or a
-	// transient race clears. A zero count deletes the gauge series so it is
-	// no longer exported instead of lingering at 0 forever.
+	// Always publish the result. Writing 0 / "" here is what allows the
+	// gauge and GtidErrant field to recover after errant GTIDs are
+	// reconciled or a transient race clears. Live polled tablets keep
+	// reporting 0 so `== 0` alerts keep working; forgotten tablets lose
+	// their series entirely via ForgetInstance.
 	if errantGtidCount == 0 {
 		instance.GtidErrant = ""
-		currentErrantGTIDCount.Delete(tabletAliasString)
-	} else {
-		currentErrantGTIDCount.Set(tabletAliasString, errantGtidCount)
 	}
+	currentErrantGTIDCount.Set(tabletAliasString, errantGtidCount)
 	return err
 }
 
