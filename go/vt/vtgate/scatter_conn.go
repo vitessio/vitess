@@ -533,6 +533,7 @@ func (stc *ScatterConn) StreamExecuteMulti(
 					retryRequest(func() {
 						// we seem to have lost our connection. it was a reserved connection, let's try to recreate it
 						info.actionNeeded = reserve
+						info.ignoreOldSession = true
 						var state queryservice.ReservedState
 						state, err = qs.ReserveStreamExecute(ctx, session, rs.Target, session.SetPreQueries(), query, bindVars[i], 0 /*transactionId*/, opts, observedCallback)
 						reservedID = state.ReservedID
@@ -551,6 +552,7 @@ func (stc *ScatterConn) StreamExecuteMulti(
 					retryRequest(func() {
 						// we seem to have lost our connection. it was a reserved connection, let's try to recreate it
 						info.actionNeeded = reserveBegin
+						info.ignoreOldSession = true
 						var state queryservice.ReservedTransactionState
 						state, err = qs.ReserveBeginStreamExecute(ctx, session, rs.Target, session.SetPreQueries(), session.SavePoints(), query, bindVars[i], opts, observedCallback)
 						transactionID = state.TransactionID

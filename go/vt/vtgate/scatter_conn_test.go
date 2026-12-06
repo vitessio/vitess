@@ -1571,3 +1571,55 @@ func BenchmarkActionInfoReservedShardSession(b *testing.B) {
 		}
 	}
 }
+
+// TestCatchUpStreamingLostConnection: a streaming query whose catch-up loses
+// the connection reserves again, and the session keeps the replacement and
+// its version, so the next query reuses it.
+func TestCatchUpStreamingLostConnection(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, oldID := behindReplica(t, env)
+	reserves := env.replica.ReserveCount.Load()
+
+	env.replica.EphemeralShardErr = sqlerror.NewSQLError(sqlerror.CRServerGone, sqlerror.SSUnknownSQLState, "lost connection")
+	env.streamExec(t, session, "select 1 from user")
+	assert.Equal(t, reserves+1, env.replica.ReserveCount.Load())
+	ss := shardSessionFor(t, session, "-20", topodatapb.TabletType_REPLICA)
+	assert.NotEqual(t, oldID, ss.ReservedId)
+	assert.NotZero(t, ss.ReservedId)
+	assert.Equal(t, session.SettingsVersion, ss.SettingsVersion)
+	assert.Len(t, session.ShardSessions, 2)
+	sent(env.replica)
+
+	env.streamExec(t, session, "select 1 from user")
+	assert.Equal(t, reserves+1, env.replica.ReserveCount.Load(), "the replacement is reused")
+	assert.Equal(t, []string{"select 1 from `user`"}, sqls(sent(env.replica)))
+}
+
+// TestCatchUpStreamingLostConnectionBegin: a streaming query that begins a
+// transaction on a behind connection and loses it during the catch-up
+// reserves and begins again, and the session keeps the replacement, so the
+// commit reaches its transaction.
+func TestCatchUpStreamingLostConnectionBegin(t *testing.T) {
+	env := newSettingsEnv(t)
+	session := reservedSession(KsTestSharded + ":-20")
+	first := env.primaries["-20"]
+	env.exec(t, session, "select 1 from user")
+	oldID := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY).ReservedId
+	setTimeZoneOn20to40(t, env, session, "+01:00")
+	env.exec(t, session, "use `"+KsTestSharded+":-20`")
+	reserves := first.ReserveCount.Load()
+
+	env.exec(t, session, "begin")
+	first.EphemeralShardErr = sqlerror.NewSQLError(sqlerror.CRServerGone, sqlerror.SSUnknownSQLState, "lost connection")
+	env.streamExec(t, session, "select 1 from user")
+	assert.Equal(t, reserves+1, first.ReserveCount.Load())
+	ss := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY)
+	assert.NotEqual(t, oldID, ss.ReservedId)
+	assert.NotZero(t, ss.TransactionId)
+	assert.Equal(t, session.SettingsVersion, ss.SettingsVersion)
+
+	env.streamExec(t, session, "select 1 from user")
+	assert.Equal(t, reserves+1, first.ReserveCount.Load(), "the replacement is reused")
+	env.exec(t, session, "commit")
+	assert.EqualValues(t, 1, first.CommitCount.Load())
+}
