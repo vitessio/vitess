@@ -416,7 +416,11 @@ func tempTableRouteKey(t tempTableHeartbeatTarget) string {
 	if t.route != "" {
 		return t.route
 	}
-	return topoproto.TabletAliasString(t.alias) + "/" + t.target.GetKeyspace() + "/" + t.target.GetShard() + "/" + t.target.GetTabletType().String()
+	base := topoproto.TabletAliasString(t.alias) + "/" + t.target.GetKeyspace() + "/" + t.target.GetShard() + "/" + t.target.GetTabletType().String()
+	if cluster := t.target.GetExternalCluster(); cluster != "" {
+		return cluster + ":" + base
+	}
+	return base
 }
 
 // forEachTempTableBeatItem walks every beat item in the registry under each

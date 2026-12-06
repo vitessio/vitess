@@ -51,6 +51,8 @@ type PeerVSchemaCallback func(cluster string, vs *vschemapb.SrvVSchema)
 // and live SrvVSchema.
 type ExternalClusterServer interface {
 	SyncExternalClusters(ctx context.Context, clusters map[string]*topodatapb.ExternalVitessCluster, onVSchema PeerVSchemaCallback)
+	UpsertExternalClusters(ctx context.Context, clusters map[string]*topodatapb.ExternalVitessCluster, onVSchema PeerVSchemaCallback)
+	PruneExternalClusters(ctx context.Context, clusters map[string]*topodatapb.ExternalVitessCluster, onVSchema PeerVSchemaCallback)
 	GetSrvKeyspaceInCluster(ctx context.Context, cluster, cell, keyspace string) (*topodatapb.SrvKeyspace, error)
 }
 
@@ -141,6 +143,46 @@ func selectPeerCell(preferredCell string, peerCells []string) string {
 // sync reconciles peer topology managers asynchronously against desired.
 // It never performs network I/O under m.mu or inside the caller's goroutine.
 func (m *peerTopoManager) sync(desired map[string]*topodatapb.ExternalVitessCluster, onVSchema PeerVSchemaCallback) {
+	m.upsert(desired, onVSchema)
+	m.prune(desired, onVSchema)
+}
+
+// upsert starts or hot-swaps peer connections for desired without pruning
+// removed peers yet (call prune AFTER publishing the updated VSchema).
+func (m *peerTopoManager) upsert(desired map[string]*topodatapb.ExternalVitessCluster, onVSchema PeerVSchemaCallback) {
+	if m == nil {
+		return
+	}
+
+	m.mu.Lock()
+	for name, vc := range desired {
+		if vc == nil || vc.TopoConfig == nil {
+			continue
+		}
+		var replacing *peerTopo
+		if existing, exists := m.peers[name]; exists {
+			if proto.Equal(existing.config, vc.TopoConfig) {
+				continue
+			}
+			// Keep existing serving while the replacement connects.
+			replacing = existing
+		}
+		peerCtx, cancel := context.WithCancel(m.ctx)
+		peer := &peerTopo{
+			name:   name,
+			config: vc.TopoConfig.CloneVT(),
+			cancel: cancel,
+		}
+		if replacing == nil {
+			m.peers[name] = peer
+		}
+		go m.connectLoop(peerCtx, peer, replacing, onVSchema)
+	}
+	m.mu.Unlock()
+}
+
+// prune shuts down peer topology managers no longer present in desired.
+func (m *peerTopoManager) prune(desired map[string]*topodatapb.ExternalVitessCluster, onVSchema PeerVSchemaCallback) {
 	if m == nil {
 		return
 	}
@@ -151,30 +193,11 @@ func (m *peerTopoManager) sync(desired map[string]*topodatapb.ExternalVitessClus
 	m.mu.Lock()
 	for name, existing := range m.peers {
 		vc, keep := desired[name]
-		if !keep || vc == nil || vc.TopoConfig == nil || !proto.Equal(existing.config, vc.TopoConfig) {
+		if !keep || vc == nil || vc.TopoConfig == nil {
 			delete(m.peers, name)
 			toShutdown = append(toShutdown, existing)
-			if !keep || vc == nil || vc.TopoConfig == nil {
-				removed = append(removed, name)
-			}
+			removed = append(removed, name)
 		}
-	}
-
-	for name, vc := range desired {
-		if vc == nil || vc.TopoConfig == nil {
-			continue
-		}
-		if _, exists := m.peers[name]; exists {
-			continue
-		}
-		peerCtx, cancel := context.WithCancel(m.ctx)
-		peer := &peerTopo{
-			name:   name,
-			config: vc.TopoConfig.CloneVT(),
-			cancel: cancel,
-		}
-		m.peers[name] = peer
-		go m.connectLoop(peerCtx, peer, onVSchema)
 	}
 	m.mu.Unlock()
 
@@ -188,7 +211,14 @@ func (m *peerTopoManager) sync(desired map[string]*topodatapb.ExternalVitessClus
 	}
 }
 
-func (m *peerTopoManager) connectLoop(ctx context.Context, peer *peerTopo, onVSchema PeerVSchemaCallback) {
+func (m *peerTopoManager) isCurrentPeer(peer *peerTopo) bool {
+	m.mu.RLock()
+	cur := m.peers[peer.name]
+	m.mu.RUnlock()
+	return cur == peer
+}
+
+func (m *peerTopoManager) connectLoop(ctx context.Context, peer *peerTopo, replacing *peerTopo, onVSchema PeerVSchemaCallback) {
 	backoff := peerTopoRetryMin
 	for {
 		if ctx.Err() != nil {
@@ -224,6 +254,25 @@ func (m *peerTopoManager) connectLoop(ctx context.Context, peer *peerTopo, onVSc
 		peer.cells = cells
 		peer.mu.Unlock()
 
+		if replacing != nil {
+			var toShutdown *peerTopo
+			m.mu.Lock()
+			if m.peers[peer.name] == replacing {
+				m.peers[peer.name] = peer
+				toShutdown = replacing
+			} else {
+				toShutdown = peer
+			}
+			m.mu.Unlock()
+			if toShutdown != nil {
+				toShutdown.shutdown()
+			}
+			if toShutdown == peer {
+				peerTS.Close()
+				return
+			}
+		}
+
 		peerTopoLog.Info("connected to external cluster",
 			slog.String("cluster", peer.name),
 			slog.Any("cells", cells),
@@ -232,11 +281,13 @@ func (m *peerTopoManager) connectLoop(ctx context.Context, peer *peerTopo, onVSc
 		if onVSchema != nil && len(cells) > 0 {
 			watchCell := cells[0]
 			peerSrv.WatchSrvVSchema(ctx, watchCell, func(v *vschemapb.SrvVSchema, wErr error) bool {
-				if ctx.Err() != nil {
+				if ctx.Err() != nil || !m.isCurrentPeer(peer) {
 					return false
 				}
 				if wErr == nil && v != nil {
 					onVSchema(peer.name, v)
+				} else if topo.IsErrType(wErr, topo.NoNode) {
+					onVSchema(peer.name, nil)
 				}
 				return true
 			})

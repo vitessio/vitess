@@ -1184,8 +1184,17 @@ func buildKeyspaceRoutingRule(source *vschemapb.SrvVSchema, vschema *VSchema) {
 	}
 }
 
+// SetCreated overrides the creation timestamp of vschema so non-routing updates
+// (such as PeerVSchemaUpdate or schema-tracker Rebuild) do not advance the local
+// SrvVSchema timestamp observed by waitForNewerVSchema during cutover retries.
+func (vschema *VSchema) SetCreated(t time.Time) {
+	vschema.created = t
+}
+
 // SetExternalKeyspaceSchemas builds and attaches live KeyspaceSchemas from
 // connected peer clusters without polluting local Keyspaces or globalTables.
+// It uses BuildVSchema per peer cluster so AutoIncrement sequences and reference
+// tables are resolved properly on the peer side.
 func (vschema *VSchema) SetExternalKeyspaceSchemas(peerSrvVSchemas map[string]*vschemapb.SrvVSchema, parser *sqlparser.Parser) {
 	if len(peerSrvVSchemas) == 0 {
 		vschema.ExternalKeyspaces = nil
@@ -1196,15 +1205,10 @@ func (vschema *VSchema) SetExternalKeyspaceSchemas(peerSrvVSchemas map[string]*v
 		if peerSrv == nil || len(peerSrv.Keyspaces) == 0 {
 			continue
 		}
-		ksMap := make(map[string]*KeyspaceSchema, len(peerSrv.Keyspaces))
-		for ksName, ksProto := range peerSrv.Keyspaces {
-			kss, err := BuildKeyspaceSchema(ksProto, ksName, parser)
-			if err != nil {
-				kss = &KeyspaceSchema{
-					Keyspace: &Keyspace{Name: ksName, Sharded: ksProto.GetSharded(), ExternalCluster: cluster},
-					Error:    err,
-				}
-			} else if kss != nil && kss.Keyspace != nil {
+		peerVS := BuildVSchema(peerSrv, parser)
+		ksMap := make(map[string]*KeyspaceSchema, len(peerVS.Keyspaces))
+		for ksName, kss := range peerVS.Keyspaces {
+			if kss != nil && kss.Keyspace != nil {
 				kss.Keyspace.ExternalCluster = cluster
 			}
 			ksMap[ksName] = kss
@@ -1576,14 +1580,31 @@ func (vschema *VSchema) ResolveClusterForKeyspace(keyspace string, tabletType to
 	}
 	// If keyspace is already the renamed target keyspace of an active external
 	// route (sourceKs != targetKs), resolve to that peer cluster when no local
-	// keyspace with that name exists.
+	// keyspace with that name exists. Match tabletType strictly so @replica or
+	// @rdonly rules never hijack PRIMARY writes, and iterate keys in sorted order
+	// for deterministic routing.
 	if _, isLocal := vschema.Keyspaces[keyspace]; !isLocal && len(vschema.ExternalKeyspaceRoutes) > 0 {
 		tabletTypeSuffix := TabletTypeSuffix[tabletType]
 		if tabletTypeSuffix == "@primary" {
 			tabletTypeSuffix = ""
 		}
-		for from, ext := range vschema.ExternalKeyspaceRoutes {
-			if ext.Keyspace == keyspace && (tabletTypeSuffix == "" || strings.HasSuffix(from, tabletTypeSuffix) || !strings.Contains(from, "@")) {
+		keys := make([]string, 0, len(vschema.ExternalKeyspaceRoutes))
+		for from := range vschema.ExternalKeyspaceRoutes {
+			keys = append(keys, from)
+		}
+		sort.Strings(keys)
+
+		if tabletTypeSuffix != "" {
+			for _, from := range keys {
+				ext := vschema.ExternalKeyspaceRoutes[from]
+				if ext.Keyspace == keyspace && strings.HasSuffix(from, tabletTypeSuffix) {
+					return ext.ExternalCluster, ext.Keyspace
+				}
+			}
+		}
+		for _, from := range keys {
+			ext := vschema.ExternalKeyspaceRoutes[from]
+			if ext.Keyspace == keyspace && !strings.Contains(from, "@") {
 				return ext.ExternalCluster, ext.Keyspace
 			}
 		}
@@ -1592,23 +1613,24 @@ func (vschema *VSchema) ResolveClusterForKeyspace(keyspace string, tabletType to
 }
 
 // FindExternalKeyspaceSchema returns the live KeyspaceSchema for a keyspace on
-// a mounted peer cluster, or synthesizes an unsharded placeholder if the peer
-// VSchema has not arrived yet.
+// a mounted peer cluster, or nil if the peer VSchema has not been loaded yet.
+// Returning nil prevents planning a sharded peer keyspace as a fake unsharded
+// placeholder during vtgate startup or peer reconnection.
 func (vschema *VSchema) FindExternalKeyspaceSchema(cluster, keyspace string) *KeyspaceSchema {
 	if clusterMap, ok := vschema.ExternalKeyspaces[cluster]; ok {
 		if ks, ok := clusterMap[keyspace]; ok {
 			return ks
 		}
 	}
-	return &KeyspaceSchema{
-		Keyspace: &Keyspace{Name: keyspace, Sharded: false, ExternalCluster: cluster},
-		Tables:   make(map[string]*BaseTable),
-		Vindexes: make(map[string]Vindex),
-	}
+	return nil
 }
 
 func (vschema *VSchema) findExternalTable(cluster, keyspace, tablename string) (*BaseTable, error) {
 	kss := vschema.FindExternalKeyspaceSchema(cluster, keyspace)
+	if kss == nil {
+		return nil, vterrors.Errorf(vtrpcpb.Code_UNAVAILABLE,
+			"external cluster %q VSchema for keyspace %q is not loaded yet", cluster, keyspace)
+	}
 	if kss.Error != nil {
 		return nil, kss.Error
 	}
@@ -1621,7 +1643,7 @@ func (vschema *VSchema) findExternalTable(cluster, keyspace, tablename string) (
 			Keyspace: kss.Keyspace,
 		}, nil
 	}
-	return nil, NotFoundError{TableName: tablename}
+	return nil, nil
 }
 
 // FindRoutedKeyspace returns the effective local keyspace for keyspace and
@@ -1785,6 +1807,14 @@ func (vschema *VSchema) FindVindex(keyspace, name string) (Vindex, error) {
 			)
 		}
 		return vindex, nil
+	}
+	if route := vschema.FindKeyspaceRoute(keyspace, topodatapb.TabletType_PRIMARY); route.IsExternal() {
+		kss := vschema.FindExternalKeyspaceSchema(route.ExternalCluster, route.Keyspace)
+		if kss == nil {
+			return nil, vterrors.Errorf(vtrpcpb.Code_UNAVAILABLE,
+				"external cluster %q VSchema for keyspace %q is not loaded yet", route.ExternalCluster, route.Keyspace)
+		}
+		return kss.Vindexes[name], nil
 	}
 	ks, ok := vschema.Keyspaces[keyspace]
 	if !ok {

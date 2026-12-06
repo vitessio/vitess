@@ -268,6 +268,14 @@ func (txc *TxConn) commit2PC(ctx context.Context, session *econtext.SafeSession)
 		return txc.commitNormal(ctx, session)
 	}
 
+	for _, s := range session.ShardSessions {
+		if s.Target.GetExternalCluster() != "" {
+			return TXReadWrite, vterrors.Errorf(vtrpcpb.Code_UNIMPLEMENTED,
+				"2PC transactions with external cluster %q participants are not supported",
+				s.Target.GetExternalCluster())
+		}
+	}
+
 	mmShard := session.ShardSessions[0]
 	rmShards := session.ShardSessions[1:]
 	dtid := dtids.New(mmShard)

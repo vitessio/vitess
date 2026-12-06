@@ -498,10 +498,25 @@ func (session *SafeSession) ShardSessionsForReleaseAll() []*vtgatepb.Session_Sha
 // - The matching ShardSession, if found and valid for the operation.
 // - An error if a Single-mode transaction attempts to span multiple shards.
 func (session *SafeSession) FindAndChangeSessionIfInSingleTxMode(keyspace, shard string, tabletType topodatapb.TabletType, txMode vtgatepb.TransactionMode) (*vtgatepb.Session_ShardSession, error) {
+	return session.FindAndChangeSessionForTarget(&querypb.Target{
+		Keyspace:   keyspace,
+		Shard:      shard,
+		TabletType: tabletType,
+	}, txMode)
+}
+
+// FindAndChangeSessionForTarget retrieves the ShardSession matching target
+// (including ExternalCluster) and rejects transactions that attempt to span
+// multiple Vitess clusters across a ClusterMigrate cutover.
+func (session *SafeSession) FindAndChangeSessionForTarget(target *querypb.Target, txMode vtgatepb.TransactionMode) (*vtgatepb.Session_ShardSession, error) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 
-	shardSession := session.findSessionLocked(keyspace, shard, tabletType)
+	if err := session.crossClusterTxErrorLocked(target.GetExternalCluster()); err != nil {
+		return nil, err
+	}
+
+	shardSession := session.findSessionLocked(target.GetExternalCluster(), target.GetKeyspace(), target.GetShard(), target.GetTabletType())
 
 	if shardSession == nil || !shardSession.ReadOnly || session.execReadQuery {
 		return shardSession, nil
@@ -516,7 +531,25 @@ func (session *SafeSession) FindAndChangeSessionIfInSingleTxMode(keyspace, shard
 	return shardSession, nil
 }
 
-func (session *SafeSession) findSessionLocked(keyspace, shard string, tabletType topodatapb.TabletType) *vtgatepb.Session_ShardSession {
+func (session *SafeSession) crossClusterTxErrorLocked(targetCluster string) error {
+	if !session.Session.InTransaction || session.commitOrder != vtgatepb.CommitOrder_NORMAL {
+		return nil
+	}
+	for _, ss := range session.ShardSessions {
+		if ss.TransactionId == 0 {
+			continue
+		}
+		if existingCluster := ss.Target.GetExternalCluster(); existingCluster != targetCluster {
+			session.mustRollback = true
+			return vterrors.Errorf(vtrpcpb.Code_ABORTED,
+				"cross-cluster transaction aborted: transaction already active on cluster %q cannot execute on cluster %q",
+				existingCluster, targetCluster)
+		}
+	}
+	return nil
+}
+
+func (session *SafeSession) findSessionLocked(externalCluster, keyspace, shard string, tabletType topodatapb.TabletType) *vtgatepb.Session_ShardSession {
 	// Select the appropriate session list based on the commit order.
 	var sessions []*vtgatepb.Session_ShardSession
 	switch session.commitOrder {
@@ -528,9 +561,11 @@ func (session *SafeSession) findSessionLocked(keyspace, shard string, tabletType
 		sessions = session.ShardSessions
 	}
 
-	// Find and return the matching shard session.
+	// Find and return the matching shard session, scoped by ExternalCluster so
+	// sessions across ClusterMigrate clusters never alias each other.
 	for _, shardSession := range sessions {
-		if shardSession.Target.Keyspace == keyspace &&
+		if shardSession.Target.GetExternalCluster() == externalCluster &&
+			shardSession.Target.Keyspace == keyspace &&
 			shardSession.Target.Shard == shard &&
 			shardSession.Target.TabletType == tabletType {
 			return shardSession
@@ -590,6 +625,12 @@ func (session *SafeSession) AppendOrUpdate(target *querypb.Target, info ShardAct
 	// Always append, in order for rollback to succeed.
 	switch session.commitOrder {
 	case vtgatepb.CommitOrder_NORMAL:
+		if info.TransactionID() != 0 {
+			if err := session.crossClusterTxErrorLocked(target.GetExternalCluster()); err != nil {
+				session.ShardSessions = append(session.ShardSessions, newSession)
+				return err
+			}
+		}
 		session.ShardSessions = append(session.ShardSessions, newSession)
 		if err := session.singleModeErrorOnCrossShard(txMode, 1); err != nil {
 			return err

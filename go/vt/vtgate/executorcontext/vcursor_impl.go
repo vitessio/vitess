@@ -622,6 +622,15 @@ func (vc *VCursorImpl) getActualKeyspace() string {
 	return ks.Name
 }
 
+func (vc *VCursorImpl) externalKeyspace(cluster, keyspace string) (*vindexes.Keyspace, error) {
+	kss := vc.vschema.FindExternalKeyspaceSchema(cluster, keyspace)
+	if kss == nil {
+		return nil, vterrors.Errorf(vtrpcpb.Code_UNAVAILABLE,
+			"external cluster %q VSchema for keyspace %q is not loaded yet", cluster, keyspace)
+	}
+	return kss.Keyspace, nil
+}
+
 // SelectedKeyspace returns the selected keyspace of the current request
 // if there is one. If the keyspace specified in the target cannot be
 // identified, it returns an error.
@@ -631,7 +640,7 @@ func (vc *VCursorImpl) SelectedKeyspace() (*vindexes.Keyspace, error) {
 	}
 	route := vc.vschema.FindKeyspaceRoute(vc.keyspace, vc.tabletType)
 	if route.IsExternal() {
-		return vc.vschema.FindExternalKeyspaceSchema(route.ExternalCluster, route.Keyspace).Keyspace, nil
+		return vc.externalKeyspace(route.ExternalCluster, route.Keyspace)
 	}
 	ks, ok := vc.vschema.Keyspaces[route.Keyspace]
 	if !ok {
@@ -659,12 +668,21 @@ func (vc *VCursorImpl) AnyKeyspace() (*vindexes.Keyspace, error) {
 
 	// Look for any sharded keyspace if present, otherwise take the first keyspace,
 	// sorted alphabetically
+	chosen := keyspaces[0]
 	for _, ks := range keyspaces {
 		if ks.Sharded {
-			return ks, nil
+			chosen = ks
+			break
 		}
 	}
-	return keyspaces[0], nil
+	route := vc.vschema.FindKeyspaceRoute(chosen.Name, vc.tabletType)
+	if route.IsExternal() {
+		return vc.externalKeyspace(route.ExternalCluster, route.Keyspace)
+	}
+	if routedKS, ok := vc.vschema.Keyspaces[route.Keyspace]; ok {
+		return routedKS.Keyspace, nil
+	}
+	return chosen, nil
 }
 
 // getSortedServingKeyspaces gets the sorted serving keyspaces
@@ -700,7 +718,7 @@ func (vc *VCursorImpl) FirstSortedKeyspace() (*vindexes.Keyspace, error) {
 	ks := keyspaces[0]
 	route := vc.vschema.FindKeyspaceRoute(ks.Name, vc.tabletType)
 	if route.IsExternal() {
-		return vc.vschema.FindExternalKeyspaceSchema(route.ExternalCluster, route.Keyspace).Keyspace, nil
+		return vc.externalKeyspace(route.ExternalCluster, route.Keyspace)
 	}
 	if routedKS, ok := vc.vschema.Keyspaces[route.Keyspace]; ok {
 		return routedKS.Keyspace, nil
@@ -729,7 +747,11 @@ func (vc *VCursorImpl) HasDeniedSystemVariables() bool {
 
 // KeyspaceExists provides whether the keyspace exists or not.
 func (vc *VCursorImpl) KeyspaceExists(ks string) bool {
-	return vc.vschema.Keyspaces[ks] != nil
+	if vc.vschema.Keyspaces[ks] != nil {
+		return true
+	}
+	route := vc.vschema.FindKeyspaceRoute(ks, vc.tabletType)
+	return route.IsExternal()
 }
 
 // AllKeyspace implements the ContextVSchema interface
@@ -746,12 +768,12 @@ func (vc *VCursorImpl) AllKeyspace() ([]*vindexes.Keyspace, error) {
 
 // FindKeyspace implements the VSchema interface
 func (vc *VCursorImpl) FindKeyspace(keyspace string) (*vindexes.Keyspace, error) {
-	if len(vc.vschema.Keyspaces) == 0 {
+	if len(vc.vschema.Keyspaces) == 0 && len(vc.vschema.ExternalKeyspaceRoutes) == 0 {
 		return nil, errNoDbAvailable
 	}
 	route := vc.vschema.FindKeyspaceRoute(keyspace, vc.tabletType)
 	if route.IsExternal() {
-		return vc.vschema.FindExternalKeyspaceSchema(route.ExternalCluster, route.Keyspace).Keyspace, nil
+		return vc.externalKeyspace(route.ExternalCluster, route.Keyspace)
 	}
 	if ks, ok := vc.vschema.Keyspaces[route.Keyspace]; ok {
 		return ks.Keyspace, nil
@@ -1153,7 +1175,7 @@ func (vc *VCursorImpl) SetTarget(target string) error {
 			"cannot set tablet target while in a transaction")
 	}
 
-	if _, ok := vc.vschema.Keyspaces[keyspace]; !ignoreKeyspace(keyspace) && !ok {
+	if !ignoreKeyspace(keyspace) && !vc.KeyspaceExists(keyspace) {
 		return vterrors.VT05003(keyspace)
 	}
 
@@ -1273,7 +1295,11 @@ func (vc *VCursorImpl) TargetDestination(qualifier string) (key.ShardDestination
 	}
 	route := vc.vschema.FindKeyspaceRoute(keyspaceName, vc.tabletType)
 	if route.IsExternal() {
-		return vc.destination, vc.vschema.FindExternalKeyspaceSchema(route.ExternalCluster, route.Keyspace).Keyspace, vc.tabletType, nil
+		ks, err := vc.externalKeyspace(route.ExternalCluster, route.Keyspace)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		return vc.destination, ks, vc.tabletType, nil
 	}
 	keyspace := vc.vschema.Keyspaces[route.Keyspace]
 	if keyspace == nil {

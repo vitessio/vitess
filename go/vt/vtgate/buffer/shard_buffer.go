@@ -554,6 +554,7 @@ func (sb *shardBuffer) recordKeyspaceEvent(alias *topodatapb.TabletAlias, stillS
 		slog.Bool("serving", stillServing),
 		slog.String("move_tables_state", fmt.Sprintf("%#v", keyspaceEvent.MoveTablesState)))
 
+	reparented := sb.currentPrimary != nil && !topoproto.TabletAliasEqual(alias, sb.currentPrimary)
 	if !topoproto.TabletAliasEqual(alias, sb.currentPrimary) {
 		if sb.currentPrimary != nil {
 			sb.lastReparent = sb.timeNow()
@@ -566,9 +567,10 @@ func (sb *shardBuffer) recordKeyspaceEvent(alias *topodatapb.TabletAlias, stillS
 	// heuristically determine the reason why vtgate is currently buffering
 	moveTablesSwitched := keyspaceEvent.MoveTablesState.State == discovery.MoveTablesSwitched
 
-	// Ignore periodic Serving=true healthcheck updates from the write-denied
-	// primary while buffering for a MoveTables/ClusterMigrate traffic switch.
-	if sb.bufferingForMoveTables && !moveTablesSwitched && stillServing {
+	// Ignore periodic Serving=true healthcheck updates from the same write-denied
+	// primary while buffering for a MoveTables/ClusterMigrate traffic switch,
+	// unless a primary reparent just completed.
+	if sb.bufferingForMoveTables && !moveTablesSwitched && stillServing && !reparented {
 		return
 	}
 

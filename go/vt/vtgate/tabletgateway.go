@@ -90,9 +90,10 @@ func init() {
 }
 
 type statsAggregatorKey struct {
-	keyspace   string
-	shard      string
-	tabletType topodatapb.TabletType
+	externalCluster string
+	keyspace        string
+	shard           string
+	tabletType      topodatapb.TabletType
 }
 
 // TabletGateway implements the Gateway interface.
@@ -566,7 +567,12 @@ func (gw *TabletGateway) updateStats(target *querypb.Target, startTime time.Time
 }
 
 func (gw *TabletGateway) getStatsAggregator(target *querypb.Target) *TabletStatusAggregator {
-	key := statsAggregatorKey{keyspace: target.Keyspace, shard: target.Shard, tabletType: target.TabletType}
+	key := statsAggregatorKey{
+		externalCluster: target.GetExternalCluster(),
+		keyspace:        target.Keyspace,
+		shard:           target.Shard,
+		tabletType:      target.TabletType,
+	}
 	if aggr, ok := gw.statusAggregators.Load(key); ok {
 		return aggr.(*TabletStatusAggregator)
 	}
@@ -577,6 +583,9 @@ func (gw *TabletGateway) getStatsAggregator(target *querypb.Target) *TabletStatu
 		return aggr.(*TabletStatusAggregator)
 	}
 	name := target.Keyspace + "/" + target.Shard + "/" + target.TabletType.String()
+	if target.GetExternalCluster() != "" {
+		name = target.GetExternalCluster() + ":" + name
+	}
 	aggr := NewTabletStatusAggregator(target.Keyspace, target.Shard, target.TabletType, name)
 	gw.statusAggregators.Store(key, aggr)
 	return aggr

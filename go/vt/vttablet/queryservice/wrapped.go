@@ -312,7 +312,12 @@ func (ws *wrappedService) MessageAck(ctx context.Context, target *querypb.Target
 func (ws *wrappedService) VStream(ctx context.Context, request *binlogdatapb.VStreamRequest, send func([]*binlogdatapb.VEvent) error) error {
 	opts := WrapOpts{InTransaction: false}
 	return ws.wrapper(ctx, request.Target, ws.impl, "VStream", opts, func(ctx context.Context, target *querypb.Target, conn QueryService) (bool, error) {
-		innerErr := conn.VStream(ctx, request, send)
+		req := request
+		if target != nil && request.Target != nil && request.Target.ExternalCluster != target.ExternalCluster {
+			req = request.CloneVT()
+			req.Target = target
+		}
+		innerErr := conn.VStream(ctx, req, send)
 		return false, innerErr
 	})
 }
@@ -320,7 +325,12 @@ func (ws *wrappedService) VStream(ctx context.Context, request *binlogdatapb.VSt
 func (ws *wrappedService) VStreamRows(ctx context.Context, request *binlogdatapb.VStreamRowsRequest, send func(*binlogdatapb.VStreamRowsResponse) error) error {
 	opts := WrapOpts{InTransaction: false}
 	return ws.wrapper(ctx, request.Target, ws.impl, "VStreamRows", opts, func(ctx context.Context, target *querypb.Target, conn QueryService) (bool, error) {
-		innerErr := conn.VStreamRows(ctx, request, send)
+		req := request
+		if target != nil && request.Target != nil && request.Target.ExternalCluster != target.ExternalCluster {
+			req = request.CloneVT()
+			req.Target = target
+		}
+		innerErr := conn.VStreamRows(ctx, req, send)
 		return false, innerErr
 	})
 }
@@ -328,7 +338,12 @@ func (ws *wrappedService) VStreamRows(ctx context.Context, request *binlogdatapb
 func (ws *wrappedService) VStreamTables(ctx context.Context, request *binlogdatapb.VStreamTablesRequest, send func(response *binlogdatapb.VStreamTablesResponse) error) error {
 	opts := WrapOpts{InTransaction: false}
 	return ws.wrapper(ctx, request.Target, ws.impl, "VStreamTables", opts, func(ctx context.Context, target *querypb.Target, conn QueryService) (bool, error) {
-		innerErr := conn.VStreamTables(ctx, request, send)
+		req := request
+		if target != nil && request.Target != nil && request.Target.ExternalCluster != target.ExternalCluster {
+			req = request.CloneVT()
+			req.Target = target
+		}
+		innerErr := conn.VStreamTables(ctx, req, send)
 		return false, innerErr
 	})
 }
@@ -344,7 +359,12 @@ func (ws *wrappedService) VStreamResults(ctx context.Context, target *querypb.Ta
 func (ws *wrappedService) BinlogDumpGTID(ctx context.Context, request *binlogdatapb.BinlogDumpGTIDRequest, send func(*binlogdatapb.BinlogDumpResponse) error) error {
 	opts := WrapOpts{InTransaction: false}
 	return ws.wrapper(ctx, request.Target, ws.impl, "BinlogDumpGTID", opts, func(ctx context.Context, target *querypb.Target, conn QueryService) (bool, error) {
-		innerErr := conn.BinlogDumpGTID(ctx, request, send)
+		req := request
+		if target != nil && request.Target != nil && request.Target.ExternalCluster != target.ExternalCluster {
+			req = request.CloneVT()
+			req.Target = target
+		}
+		innerErr := conn.BinlogDumpGTID(ctx, req, send)
 		return false, innerErr
 	})
 }

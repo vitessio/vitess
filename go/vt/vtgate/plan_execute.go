@@ -187,7 +187,7 @@ func (e *Executor) newExecute(
 			err = execPlan(ctx, plan, vcursor, bindVars, execStart)
 		}
 
-		if err == nil || safeSession.InTransaction() {
+		if err == nil || safeSession.IsTxOpen() {
 			return err
 		}
 

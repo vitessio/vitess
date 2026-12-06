@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	"vitess.io/vitess/go/vt/graph"
 	"vitess.io/vitess/go/vt/log"
@@ -43,15 +44,16 @@ var ErrStaleVSchema = errors.New("failed to update vschema as the session's vers
 // VSchemaManager is used to watch for updates to the vschema and to implement
 // the DDL commands to add / remove vindexes
 type VSchemaManager struct {
-	mu                sync.Mutex
-	currentSrvVschema *vschemapb.SrvVSchema
-	currentVschema    *vindexes.VSchema
-	peerSrvVSchemas   map[string]*vschemapb.SrvVSchema
-	serv              srvtopo.Server
-	cell              string
-	subscriber        func(vschema *vindexes.VSchema, stats *VSchemaStats)
-	schema            SchemaInfo
-	parser            *sqlparser.Parser
+	mu                      sync.Mutex
+	currentSrvVschema       *vschemapb.SrvVSchema
+	currentVschema          *vindexes.VSchema
+	lastLocalSrvVSchemaTime time.Time
+	peerSrvVSchemas         map[string]*vschemapb.SrvVSchema
+	serv                    srvtopo.Server
+	cell                    string
+	subscriber              func(vschema *vindexes.VSchema, stats *VSchemaStats)
+	schema                  SchemaInfo
+	parser                  *sqlparser.Parser
 
 	// onUpsertExternalClusters starts or updates peer connections before
 	// publishing a new VSchema that may route to them.
@@ -171,12 +173,15 @@ func (vm *VSchemaManager) VSchemaUpdate(v *vschemapb.SrvVSchema, err error) bool
 		vschema := vm.currentVschema
 
 		if v == nil {
-			if vm.currentVschema == nil {
+			if vm.currentVschema == nil || topo.IsErrType(err, topo.NoNode) {
 				vschema = vindexes.BuildVSchema(&vschemapb.SrvVSchema{}, vm.parser)
+				vm.currentVschema = vschema
+				vm.lastLocalSrvVSchemaTime = vschema.GetCreated()
 			}
 		} else {
 			vschema = vm.buildAndEnhanceVSchemaLocked(v)
 			vm.currentVschema = vschema
+			vm.lastLocalSrvVSchemaTime = vschema.GetCreated()
 		}
 
 		if vm.subscriber != nil {
@@ -187,7 +192,7 @@ func (vm *VSchemaManager) VSchemaUpdate(v *vschemapb.SrvVSchema, err error) bool
 	if !transientErr && vm.onPruneExternalClusters != nil {
 		if v != nil {
 			vm.onPruneExternalClusters(v.GetExternalClusters())
-		} else {
+		} else if topo.IsErrType(err, topo.NoNode) {
 			vm.onPruneExternalClusters(nil)
 		}
 	}
@@ -201,7 +206,8 @@ func (vm *VSchemaManager) VSchemaUpdate(v *vschemapb.SrvVSchema, err error) bool
 }
 
 // PeerVSchemaUpdate applies a live SrvVSchema update received from a mounted
-// peer cluster and republishes the enhanced VSchema.
+// peer cluster and republishes the enhanced VSchema without advancing the local
+// SrvVSchema timestamp observed by waitForNewerVSchema.
 func (vm *VSchemaManager) PeerVSchemaUpdate(cluster string, peerSrv *vschemapb.SrvVSchema) {
 	vm.mu.Lock()
 	defer vm.mu.Unlock()
@@ -219,6 +225,9 @@ func (vm *VSchemaManager) PeerVSchemaUpdate(cluster string, peerSrv *vschemapb.S
 		return
 	}
 	vschema := vm.buildAndEnhanceVSchemaLocked(vm.currentSrvVschema)
+	if !vm.lastLocalSrvVSchemaTime.IsZero() {
+		vschema.SetCreated(vm.lastLocalSrvVSchemaTime)
+	}
 	vm.currentVschema = vschema
 	if vm.subscriber != nil {
 		vm.subscriber(vschema, vSchemaStats(nil, vschema))
@@ -306,22 +315,26 @@ func vSchemaStats(err error, vschema *vindexes.VSchema) *VSchemaStats {
 
 // Rebuild will rebuild and publish the new vschema.
 // This method should be called when the underlying schema has changed.
+// Holding vm.mu across subscriber publication prevents an older Rebuild from
+// overwriting a newer VSchemaUpdate (for example across a ClusterMigrate flip).
 func (vm *VSchemaManager) Rebuild() {
 	vm.mu.Lock()
+	defer vm.mu.Unlock()
+
 	v := vm.currentSrvVschema
 	if v == nil {
-		vm.mu.Unlock()
 		log.Info("No vschema to enhance")
 		return
 	}
 	vschema := vm.buildAndEnhanceVSchemaLocked(v)
+	if !vm.lastLocalSrvVSchemaTime.IsZero() {
+		vschema.SetCreated(vm.lastLocalSrvVSchemaTime)
+	}
 	vm.currentVschema = vschema
-	subscriber := vm.subscriber
-	vm.mu.Unlock()
 
 	log.Info("Received schema update")
-	if subscriber != nil {
-		subscriber(vschema, vSchemaStats(nil, vschema))
+	if vm.subscriber != nil {
+		vm.subscriber(vschema, vSchemaStats(nil, vschema))
 		log.Info("Sent vschema to subscriber")
 	}
 }
@@ -385,11 +398,9 @@ func (vm *VSchemaManager) updateTableInfo(vschema *vindexes.VSchema, ks *vindexe
 			continue
 		}
 
-		// Skip adding foreign key relationships if table is routed elsewhere.
-		// The table name check is only applicable when routing rules are added by hand;
-		// otherwise, even in routing rules, table names are expected to be the same.
-		// Ideally they should be in different keyspaces.
-		if rTbl.Keyspace.Name != ksName || rTbl.Name.String() != tblName {
+		// Skip adding local schema-tracker foreign keys or indexes if the table
+		// is routed to a different keyspace or an external Vitess cluster.
+		if rTbl.Keyspace.ExternalCluster != "" || rTbl.Keyspace.Name != ksName || rTbl.Name.String() != tblName {
 			log.Warn("table routed to another table", slog.String("table", tblName), slog.String("keyspace", ksName), slog.String("routed_to", rTbl.String()))
 			continue
 		}

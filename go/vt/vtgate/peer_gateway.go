@@ -145,8 +145,6 @@ func (gw *TabletGateway) UpsertExternalClusters(clusters map[string]*topodatapb.
 		parentCtx = context.Background()
 	}
 
-	var replaced []*peerGateway
-
 	gw.peersMu.Lock()
 	if gw.peers == nil {
 		gw.peers = make(map[string]*peerGateway)
@@ -158,13 +156,16 @@ func (gw *TabletGateway) UpsertExternalClusters(clusters map[string]*topodatapb.
 		ks := slices.Clone(watchedKeyspaces[name])
 		slices.Sort(ks)
 
-		if existing, exists := gw.peers[name]; exists {
-			sameConfig := proto.Equal(existing.config, vc.TopoConfig)
-			coversKeyspaces := len(existing.keyspaces) == 0 || subsetOf(ks, existing.keyspaces)
+		var existing *peerGateway
+		if cur, exists := gw.peers[name]; exists {
+			sameConfig := proto.Equal(cur.config, vc.TopoConfig)
+			coversKeyspaces := len(cur.keyspaces) == 0 || subsetOf(ks, cur.keyspaces)
 			if sameConfig && coversKeyspaces {
 				continue
 			}
-			replaced = append(replaced, existing)
+			// Keep existing serving while the replacement connects so live
+			// traffic on already-watched keyspaces does not fail mid-expansion.
+			existing = cur
 		}
 
 		peerCtx, cancel := context.WithCancel(parentCtx)
@@ -174,14 +175,12 @@ func (gw *TabletGateway) UpsertExternalClusters(clusters map[string]*topodatapb.
 			keyspaces: ks,
 			cancel:    cancel,
 		}
-		gw.peers[name] = peer
-		go gw.connectPeerLoop(peerCtx, peer)
+		if existing == nil {
+			gw.peers[name] = peer
+		}
+		go gw.connectPeerLoop(peerCtx, peer, existing)
 	}
 	gw.peersMu.Unlock()
-
-	for _, old := range replaced {
-		old.shutdown()
-	}
 }
 
 // PruneExternalClusters shuts down peer gateways that are no longer referenced
@@ -212,7 +211,7 @@ func (gw *TabletGateway) PruneExternalClusters(desired map[string]*topodatapb.Ex
 	}
 }
 
-func (gw *TabletGateway) connectPeerLoop(ctx context.Context, peer *peerGateway) {
+func (gw *TabletGateway) connectPeerLoop(ctx context.Context, peer *peerGateway, replacing *peerGateway) {
 	backoff := peerGatewayRetryMin
 	for {
 		if ctx.Err() != nil {
@@ -296,7 +295,8 @@ func (gw *TabletGateway) connectPeerLoop(ctx context.Context, peer *peerGateway)
 			peerSrv := srvtopo.NewResilientServer(ctx, peerTS, peerCounts)
 			kev = discovery.NewKeyspaceEventWatcher(ctx, peerSrv, hc, peerCell)
 			ksChan := kev.Subscribe()
-			go func(peerName string, ch chan *discovery.KeyspaceEvent) {
+			go func(peerName string, k *discovery.KeyspaceEventWatcher, ch chan *discovery.KeyspaceEvent) {
+				defer k.Unsubscribe(ch)
 				for {
 					select {
 					case <-ctx.Done():
@@ -308,7 +308,7 @@ func (gw *TabletGateway) connectPeerLoop(ctx context.Context, peer *peerGateway)
 						gw.buffer.HandleKeyspaceEventInCluster(peerName, ev)
 					}
 				}
-			}(peer.name, ksChan)
+			}(peer.name, kev, ksChan)
 		}
 
 		peer.mu.Lock()
@@ -323,6 +323,25 @@ func (gw *TabletGateway) connectPeerLoop(ctx context.Context, peer *peerGateway)
 		peer.kev = kev
 		peer.localCell = peerCell
 		peer.mu.Unlock()
+
+		if replacing != nil {
+			var toShutdown *peerGateway
+			gw.peersMu.Lock()
+			if gw.peers[peer.name] == replacing {
+				gw.peers[peer.name] = peer
+				toShutdown = replacing
+			} else {
+				// Peer was pruned or superseded while we were connecting.
+				toShutdown = peer
+			}
+			gw.peersMu.Unlock()
+			if toShutdown != nil {
+				toShutdown.shutdown()
+			}
+			if toShutdown == peer {
+				return
+			}
+		}
 
 		peerGatewayLog.Info("connected external cluster gateway",
 			slog.String("cluster", peer.name),

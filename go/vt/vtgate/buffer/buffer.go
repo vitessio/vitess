@@ -72,7 +72,7 @@ type RetryDoneFunc context.CancelFunc
 const (
 	ClusterEventReshardingInProgress = "current keyspace is being resharded"
 	ClusterEventReparentInProgress   = "primary is not serving, there may be a reparent operation in progress"
-	ClusterEventMoveTables           = "disallowed due to rule"
+	ClusterEventMoveTables           = "enforce denied tables"
 )
 
 var ClusterEvents []string

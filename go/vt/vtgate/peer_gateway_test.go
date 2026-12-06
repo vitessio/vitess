@@ -33,11 +33,14 @@ import (
 	vschemapb "vitess.io/vitess/go/vt/proto/vschema"
 	vtgatepb "vitess.io/vitess/go/vt/proto/vtgate"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
+	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/srvtopo"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/buffer"
+	econtext "vitess.io/vitess/go/vt/vtgate/executorcontext"
+	"vitess.io/vitess/go/vt/vtgate/vindexes"
 	"vitess.io/vitess/go/vt/vttablet/queryservice"
 	"vitess.io/vitess/go/vt/vttablet/sandboxconn"
 )
@@ -245,4 +248,137 @@ func TestBufferPeerClusterWithRealKeyspaceEventWatcher(t *testing.T) {
 			return false
 		}
 	}, 5*time.Second, 20*time.Millisecond)
+}
+
+func TestSafeSessionCrossClusterIsolationAndSplitAbort(t *testing.T) {
+	// DP-1: Reserved connections with colliding keyspace/shard/alias across
+	// clusters must not alias each other or poison ResetShardForTarget.
+	reservedSess := econtext.NewSafeSession(&vtgatepb.Session{
+		InReservedConn: true,
+		ShardSessions: []*vtgatepb.Session_ShardSession{{
+			Target: &querypb.Target{
+				Keyspace:   "commerce",
+				Shard:      "0",
+				TabletType: topodatapb.TabletType_PRIMARY,
+			},
+			TabletAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
+			ReservedId:  500,
+		}},
+	})
+	peerTarget := &querypb.Target{
+		Keyspace:        "commerce",
+		Shard:           "0",
+		TabletType:      topodatapb.TabletType_PRIMARY,
+		ExternalCluster: "cluster_b",
+	}
+	found, err := reservedSess.FindAndChangeSessionForTarget(peerTarget, vtgatepb.TransactionMode_MULTI)
+	require.NoError(t, err)
+	assert.Nil(t, found, "peer target must not match local cluster ShardSession")
+
+	// DP-2: An active multi-statement transaction on Cluster A must abort cleanly
+	// if a subsequent statement resolves to Cluster B after SwitchTraffic.
+	txSess := econtext.NewSafeSession(&vtgatepb.Session{
+		InTransaction: true,
+		ShardSessions: []*vtgatepb.Session_ShardSession{{
+			Target: &querypb.Target{
+				Keyspace:   "commerce",
+				Shard:      "0",
+				TabletType: topodatapb.TabletType_PRIMARY,
+			},
+			TabletAlias:   &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
+			TransactionId: 1001,
+		}},
+	})
+	_, err = txSess.FindAndChangeSessionForTarget(peerTarget, vtgatepb.TransactionMode_MULTI)
+	require.Error(t, err)
+	assert.Equal(t, vtrpcpb.Code_ABORTED, vterrors.Code(err))
+	assert.True(t, txSess.MustRollback())
+}
+
+func TestExternalKeyspaceVSchemaSafety(t *testing.T) {
+	parser := sqlparser.NewTestParser()
+
+	// DP-3 & DP-4: Missing peer VSchema must return UNAVAILABLE rather than a
+	// fake unsharded placeholder, and @replica-only routes must not hijack PRIMARY.
+	srv := &vschemapb.SrvVSchema{
+		Keyspaces: map[string]*vschemapb.Keyspace{
+			"commerce_a": {Sharded: true},
+		},
+		KeyspaceRoutingRules: &vschemapb.KeyspaceRoutingRules{
+			Rules: []*vschemapb.KeyspaceRoutingRule{
+				{FromKeyspace: "commerce_a@replica", ToKeyspace: "commerce_b", ToExternalCluster: "cluster_b"},
+			},
+		},
+	}
+	vs := vindexes.BuildVSchema(srv, parser)
+
+	cluster, targetKs := vs.ResolveClusterForKeyspace("commerce_b", topodatapb.TabletType_PRIMARY)
+	assert.Empty(t, cluster, "@replica external route must not match PRIMARY target resolution")
+	assert.Equal(t, "commerce_b", targetKs)
+
+	cluster, targetKs = vs.ResolveClusterForKeyspace("commerce_b", topodatapb.TabletType_REPLICA)
+	assert.Equal(t, "cluster_b", cluster)
+	assert.Equal(t, "commerce_b", targetKs)
+
+	_, err := vs.FindRoutedTable("commerce_a", "orders", topodatapb.TabletType_REPLICA)
+	require.Error(t, err)
+	assert.Equal(t, vtrpcpb.Code_UNAVAILABLE, vterrors.Code(err))
+
+	// DP-11: SetExternalKeyspaceSchemas resolves AutoIncrement sequences on peer.
+	peerSrv := &vschemapb.SrvVSchema{
+		Keyspaces: map[string]*vschemapb.Keyspace{
+			"seq_ks": {
+				Sharded: false,
+				Tables: map[string]*vschemapb.Table{
+					"order_seq": {Type: vindexes.TypeSequence},
+				},
+			},
+			"commerce_b": {
+				Sharded: true,
+				Vindexes: map[string]*vschemapb.Vindex{
+					"hash": {Type: "hash"},
+				},
+				Tables: map[string]*vschemapb.Table{
+					"orders": {
+						ColumnVindexes: []*vschemapb.ColumnVindex{{Column: "id", Name: "hash"}},
+						AutoIncrement:  &vschemapb.AutoIncrement{Column: "id", Sequence: "seq_ks.order_seq"},
+					},
+				},
+			},
+		},
+	}
+	vs.SetExternalKeyspaceSchemas(map[string]*vschemapb.SrvVSchema{"cluster_b": peerSrv}, parser)
+	tbl, err := vs.FindRoutedTable("commerce_a", "orders", topodatapb.TabletType_REPLICA)
+	require.NoError(t, err)
+	require.NotNil(t, tbl)
+	assert.Equal(t, "cluster_b", tbl.Keyspace.ExternalCluster)
+	assert.True(t, tbl.Keyspace.Sharded)
+	require.NotNil(t, tbl.AutoIncrement)
+	assert.Equal(t, "order_seq", tbl.AutoIncrement.Sequence.Name.String())
+}
+
+func TestPeerVSchemaUpdatePreservesLocalTimestampAndBufferErrorMatch(t *testing.T) {
+	// DP-7: Only "enforce denied tables" triggers MoveTables buffering, not arbitrary rules.
+	assert.True(t, buffer.CausedByFailover(vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "query disallowed due to rule: enforce denied tables")))
+	assert.False(t, buffer.CausedByFailover(vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "query disallowed due to rule: custom_rate_limit")))
+
+	// DP-8: PeerVSchemaUpdate must NOT advance VSchema.GetCreated() past local VSchemaUpdate.
+	vm := &VSchemaManager{parser: sqlparser.NewTestParser()}
+	var published []*vindexes.VSchema
+	vm.subscriber = func(vs *vindexes.VSchema, _ *VSchemaStats) {
+		published = append(published, vs)
+	}
+	localSrv := &vschemapb.SrvVSchema{
+		Keyspaces: map[string]*vschemapb.Keyspace{"commerce": {}},
+	}
+	vm.VSchemaUpdate(localSrv, nil)
+	require.Len(t, published, 1)
+	localTS := published[0].GetCreated()
+
+	time.Sleep(2 * time.Millisecond)
+	vm.PeerVSchemaUpdate("cluster_b", &vschemapb.SrvVSchema{
+		Keyspaces: map[string]*vschemapb.Keyspace{"commerce": {}},
+	})
+	require.Len(t, published, 2)
+	assert.Equal(t, localTS, published[1].GetCreated(), "PeerVSchemaUpdate must not advance local VSchema created timestamp")
 }

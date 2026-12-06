@@ -104,6 +104,18 @@ func (server *ResilientServer) SyncExternalClusters(_ context.Context, clusters 
 	server.peers.sync(clusters, onVSchema)
 }
 
+// UpsertExternalClusters starts or updates peer ResilientServer connections
+// without tearing down removed peers until PruneExternalClusters is called.
+func (server *ResilientServer) UpsertExternalClusters(_ context.Context, clusters map[string]*topodatapb.ExternalVitessCluster, onVSchema PeerVSchemaCallback) {
+	server.peers.upsert(clusters, onVSchema)
+}
+
+// PruneExternalClusters shuts down peer ResilientServer connections no longer
+// referenced by clusters.
+func (server *ResilientServer) PruneExternalClusters(_ context.Context, clusters map[string]*topodatapb.ExternalVitessCluster, onVSchema PeerVSchemaCallback) {
+	server.peers.prune(clusters, onVSchema)
+}
+
 // GetSrvKeyspaceInCluster fetches SrvKeyspace for keyspace from either the
 // local cluster (cluster == "") or a mounted peer ResilientServer.
 func (server *ResilientServer) GetSrvKeyspaceInCluster(ctx context.Context, cluster, cell, keyspace string) (*topodatapb.SrvKeyspace, error) {

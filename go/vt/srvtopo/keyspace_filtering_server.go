@@ -130,17 +130,53 @@ func (ksf keyspaceFilteringServer) WatchSrvVSchema(
 	ksf.server.WatchSrvVSchema(ctx, cell, filteringCallback)
 }
 
-// SyncExternalClusters forwards external cluster synchronization to the
-// underlying server when supported.
-func (ksf keyspaceFilteringServer) SyncExternalClusters(ctx context.Context, clusters map[string]*topodatapb.ExternalVitessCluster, onVSchema PeerVSchemaCallback) {
-	if ext, ok := ksf.server.(ExternalClusterServer); ok {
-		ext.SyncExternalClusters(ctx, clusters, onVSchema)
+func (ksf keyspaceFilteringServer) filterPeerVSchemaCallback(onVSchema PeerVSchemaCallback) PeerVSchemaCallback {
+	if onVSchema == nil {
+		return nil
+	}
+	return func(cluster string, vs *vschemapb.SrvVSchema) {
+		if vs != nil && len(vs.Keyspaces) > 0 {
+			filtered := vs.CloneVT()
+			for ks := range filtered.Keyspaces {
+				if !ksf.selectKeyspaces[ks] {
+					delete(filtered.Keyspaces, ks)
+				}
+			}
+			onVSchema(cluster, filtered)
+			return
+		}
+		onVSchema(cluster, vs)
 	}
 }
 
-// GetSrvKeyspaceInCluster forwards cluster-scoped SrvKeyspace lookups to the
-// underlying server when supported.
+// SyncExternalClusters forwards external cluster synchronization to the
+// underlying server while filtering peer VSchemas to allowlisted keyspaces.
+func (ksf keyspaceFilteringServer) SyncExternalClusters(ctx context.Context, clusters map[string]*topodatapb.ExternalVitessCluster, onVSchema PeerVSchemaCallback) {
+	if ext, ok := ksf.server.(ExternalClusterServer); ok {
+		ext.SyncExternalClusters(ctx, clusters, ksf.filterPeerVSchemaCallback(onVSchema))
+	}
+}
+
+// UpsertExternalClusters forwards peer upserts while filtering peer VSchemas.
+func (ksf keyspaceFilteringServer) UpsertExternalClusters(ctx context.Context, clusters map[string]*topodatapb.ExternalVitessCluster, onVSchema PeerVSchemaCallback) {
+	if ext, ok := ksf.server.(ExternalClusterServer); ok {
+		ext.UpsertExternalClusters(ctx, clusters, ksf.filterPeerVSchemaCallback(onVSchema))
+	}
+}
+
+// PruneExternalClusters forwards peer pruning to the underlying server.
+func (ksf keyspaceFilteringServer) PruneExternalClusters(ctx context.Context, clusters map[string]*topodatapb.ExternalVitessCluster, onVSchema PeerVSchemaCallback) {
+	if ext, ok := ksf.server.(ExternalClusterServer); ok {
+		ext.PruneExternalClusters(ctx, clusters, ksf.filterPeerVSchemaCallback(onVSchema))
+	}
+}
+
+// GetSrvKeyspaceInCluster forwards cluster-scoped SrvKeyspace lookups only for
+// allowlisted keyspaces.
 func (ksf keyspaceFilteringServer) GetSrvKeyspaceInCluster(ctx context.Context, cluster, cell, keyspace string) (*topodatapb.SrvKeyspace, error) {
+	if !ksf.selectKeyspaces[keyspace] {
+		return nil, topo.NewError(topo.NoNode, keyspace)
+	}
 	if cluster != "" {
 		if ext, ok := ksf.server.(ExternalClusterServer); ok {
 			return ext.GetSrvKeyspaceInCluster(ctx, cluster, cell, keyspace)

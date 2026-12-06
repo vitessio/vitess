@@ -101,6 +101,20 @@ func (ros readOnlyServer) SyncExternalClusters(ctx context.Context, clusters map
 	}
 }
 
+// UpsertExternalClusters forwards peer upserts to the underlying server.
+func (ros readOnlyServer) UpsertExternalClusters(ctx context.Context, clusters map[string]*topodatapb.ExternalVitessCluster, onVSchema PeerVSchemaCallback) {
+	if ext, ok := ros.underlying.(ExternalClusterServer); ok {
+		ext.UpsertExternalClusters(ctx, clusters, onVSchema)
+	}
+}
+
+// PruneExternalClusters forwards peer pruning to the underlying server.
+func (ros readOnlyServer) PruneExternalClusters(ctx context.Context, clusters map[string]*topodatapb.ExternalVitessCluster, onVSchema PeerVSchemaCallback) {
+	if ext, ok := ros.underlying.(ExternalClusterServer); ok {
+		ext.PruneExternalClusters(ctx, clusters, onVSchema)
+	}
+}
+
 // GetSrvKeyspaceInCluster delegates cluster-scoped SrvKeyspace lookups to the
 // underlying server when supported.
 func (ros readOnlyServer) GetSrvKeyspaceInCluster(ctx context.Context, cluster, cell, keyspace string) (*topodatapb.SrvKeyspace, error) {

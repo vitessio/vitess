@@ -230,7 +230,7 @@ func NewExecutor(
 	}
 	e.vm.onUpsertExternalClusters = func(clusters map[string]*topodatapb.ExternalVitessCluster, watchedKeyspaces map[string][]string) {
 		if ext, ok := serv.(srvtopo.ExternalClusterServer); ok {
-			ext.SyncExternalClusters(ctx, clusters, e.vm.PeerVSchemaUpdate)
+			ext.UpsertExternalClusters(ctx, clusters, e.vm.PeerVSchemaUpdate)
 		}
 		if e.resolver != nil && e.resolver.scatterConn != nil && e.resolver.scatterConn.gateway != nil {
 			e.resolver.scatterConn.gateway.UpsertExternalClusters(clusters, watchedKeyspaces)
@@ -239,6 +239,9 @@ func NewExecutor(
 	e.vm.onPruneExternalClusters = func(clusters map[string]*topodatapb.ExternalVitessCluster) {
 		if e.resolver != nil && e.resolver.scatterConn != nil && e.resolver.scatterConn.gateway != nil {
 			e.resolver.scatterConn.gateway.PruneExternalClusters(clusters)
+		}
+		if ext, ok := serv.(srvtopo.ExternalClusterServer); ok {
+			ext.PruneExternalClusters(ctx, clusters, e.vm.PeerVSchemaUpdate)
 		}
 	}
 	e.vm.onKeyspaceRouteChanged = func(oldTarget topo.KeyspaceRoute) {
