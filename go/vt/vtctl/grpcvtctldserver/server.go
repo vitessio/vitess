@@ -3224,6 +3224,72 @@ func (s *VtctldServer) MigrateCreate(ctx context.Context, req *vtctldatapb.Migra
 	return resp, err
 }
 
+// ClusterMigrateCreate is part of the vtctlservicepb.VtctldServer interface.
+func (s *VtctldServer) ClusterMigrateCreate(ctx context.Context, req *vtctldatapb.ClusterMigrateCreateRequest) (resp *vtctldatapb.WorkflowStatusResponse, err error) {
+	span, ctx := trace.NewSpan(ctx, "VtctldServer.ClusterMigrateCreate")
+	defer span.Finish()
+	defer panicHandler(&err)
+
+	span.Annotate("target_keyspace", req.TargetKeyspace)
+	span.Annotate("workflow", req.Workflow)
+	return s.ws.ClusterMigrateCreate(ctx, req)
+}
+
+// ClusterMigrateSwitchTraffic is part of the vtctlservicepb.VtctldServer interface.
+func (s *VtctldServer) ClusterMigrateSwitchTraffic(ctx context.Context, req *vtctldatapb.ClusterMigrateSwitchTrafficRequest) (resp *vtctldatapb.ClusterMigrateSwitchTrafficResponse, err error) {
+	span, ctx := trace.NewSpan(ctx, "VtctldServer.ClusterMigrateSwitchTraffic")
+	defer span.Finish()
+	defer panicHandler(&err)
+
+	span.Annotate("target_keyspace", req.TargetKeyspace)
+	span.Annotate("workflow", req.Workflow)
+	return s.ws.ClusterMigrateSwitchTraffic(ctx, req)
+}
+
+// ClusterMigrateReverseTraffic is part of the vtctlservicepb.VtctldServer interface.
+func (s *VtctldServer) ClusterMigrateReverseTraffic(ctx context.Context, req *vtctldatapb.ClusterMigrateSwitchTrafficRequest) (resp *vtctldatapb.ClusterMigrateSwitchTrafficResponse, err error) {
+	span, ctx := trace.NewSpan(ctx, "VtctldServer.ClusterMigrateReverseTraffic")
+	defer span.Finish()
+	defer panicHandler(&err)
+
+	span.Annotate("target_keyspace", req.TargetKeyspace)
+	span.Annotate("workflow", req.Workflow)
+	return s.ws.ClusterMigrateReverseTraffic(ctx, req)
+}
+
+// ClusterMigrateComplete is part of the vtctlservicepb.VtctldServer interface.
+func (s *VtctldServer) ClusterMigrateComplete(ctx context.Context, req *vtctldatapb.ClusterMigrateCompleteRequest) (resp *vtctldatapb.ClusterMigrateCompleteResponse, err error) {
+	span, ctx := trace.NewSpan(ctx, "VtctldServer.ClusterMigrateComplete")
+	defer span.Finish()
+	defer panicHandler(&err)
+
+	span.Annotate("target_keyspace", req.TargetKeyspace)
+	span.Annotate("workflow", req.Workflow)
+	return s.ws.ClusterMigrateComplete(ctx, req)
+}
+
+// ClusterMigrateCancel is part of the vtctlservicepb.VtctldServer interface.
+func (s *VtctldServer) ClusterMigrateCancel(ctx context.Context, req *vtctldatapb.ClusterMigrateCancelRequest) (resp *vtctldatapb.ClusterMigrateCancelResponse, err error) {
+	span, ctx := trace.NewSpan(ctx, "VtctldServer.ClusterMigrateCancel")
+	defer span.Finish()
+	defer panicHandler(&err)
+
+	span.Annotate("target_keyspace", req.TargetKeyspace)
+	span.Annotate("workflow", req.Workflow)
+	return s.ws.ClusterMigrateCancel(ctx, req)
+}
+
+// ClusterMigrateStatus is part of the vtctlservicepb.VtctldServer interface.
+func (s *VtctldServer) ClusterMigrateStatus(ctx context.Context, req *vtctldatapb.ClusterMigrateStatusRequest) (resp *vtctldatapb.ClusterMigrateStatusResponse, err error) {
+	span, ctx := trace.NewSpan(ctx, "VtctldServer.ClusterMigrateStatus")
+	defer span.Finish()
+	defer panicHandler(&err)
+
+	span.Annotate("target_keyspace", req.TargetKeyspace)
+	span.Annotate("workflow", req.Workflow)
+	return s.ws.ClusterMigrateStatus(ctx, req)
+}
+
 // MountRegister is part of the vtctlservicepb.VtctldServer interface.
 func (s *VtctldServer) MountRegister(ctx context.Context, req *vtctldatapb.MountRegisterRequest) (resp *vtctldatapb.MountRegisterResponse, err error) {
 	span, ctx := trace.NewSpan(ctx, "VtctldServer.MountRegister")

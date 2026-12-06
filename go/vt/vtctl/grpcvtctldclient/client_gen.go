@@ -154,6 +154,60 @@ func (client *gRPCVtctldClient) CleanupSchemaMigration(ctx context.Context, in *
 	return client.c.CleanupSchemaMigration(ctx, in, opts...)
 }
 
+// ClusterMigrateCancel is part of the vtctlservicepb.VtctldClient interface.
+func (client *gRPCVtctldClient) ClusterMigrateCancel(ctx context.Context, in *vtctldatapb.ClusterMigrateCancelRequest, opts ...grpc.CallOption) (*vtctldatapb.ClusterMigrateCancelResponse, error) {
+	if client.c == nil {
+		return nil, status.Error(codes.Unavailable, connClosedMsg)
+	}
+
+	return client.c.ClusterMigrateCancel(ctx, in, opts...)
+}
+
+// ClusterMigrateComplete is part of the vtctlservicepb.VtctldClient interface.
+func (client *gRPCVtctldClient) ClusterMigrateComplete(ctx context.Context, in *vtctldatapb.ClusterMigrateCompleteRequest, opts ...grpc.CallOption) (*vtctldatapb.ClusterMigrateCompleteResponse, error) {
+	if client.c == nil {
+		return nil, status.Error(codes.Unavailable, connClosedMsg)
+	}
+
+	return client.c.ClusterMigrateComplete(ctx, in, opts...)
+}
+
+// ClusterMigrateCreate is part of the vtctlservicepb.VtctldClient interface.
+func (client *gRPCVtctldClient) ClusterMigrateCreate(ctx context.Context, in *vtctldatapb.ClusterMigrateCreateRequest, opts ...grpc.CallOption) (*vtctldatapb.WorkflowStatusResponse, error) {
+	if client.c == nil {
+		return nil, status.Error(codes.Unavailable, connClosedMsg)
+	}
+
+	return client.c.ClusterMigrateCreate(ctx, in, opts...)
+}
+
+// ClusterMigrateReverseTraffic is part of the vtctlservicepb.VtctldClient interface.
+func (client *gRPCVtctldClient) ClusterMigrateReverseTraffic(ctx context.Context, in *vtctldatapb.ClusterMigrateSwitchTrafficRequest, opts ...grpc.CallOption) (*vtctldatapb.ClusterMigrateSwitchTrafficResponse, error) {
+	if client.c == nil {
+		return nil, status.Error(codes.Unavailable, connClosedMsg)
+	}
+
+	return client.c.ClusterMigrateReverseTraffic(ctx, in, opts...)
+}
+
+// ClusterMigrateStatus is part of the vtctlservicepb.VtctldClient interface.
+func (client *gRPCVtctldClient) ClusterMigrateStatus(ctx context.Context, in *vtctldatapb.ClusterMigrateStatusRequest, opts ...grpc.CallOption) (*vtctldatapb.ClusterMigrateStatusResponse, error) {
+	if client.c == nil {
+		return nil, status.Error(codes.Unavailable, connClosedMsg)
+	}
+
+	return client.c.ClusterMigrateStatus(ctx, in, opts...)
+}
+
+// ClusterMigrateSwitchTraffic is part of the vtctlservicepb.VtctldClient interface.
+func (client *gRPCVtctldClient) ClusterMigrateSwitchTraffic(ctx context.Context, in *vtctldatapb.ClusterMigrateSwitchTrafficRequest, opts ...grpc.CallOption) (*vtctldatapb.ClusterMigrateSwitchTrafficResponse, error) {
+	if client.c == nil {
+		return nil, status.Error(codes.Unavailable, connClosedMsg)
+	}
+
+	return client.c.ClusterMigrateSwitchTraffic(ctx, in, opts...)
+}
+
 // CompleteSchemaMigration is part of the vtctlservicepb.VtctldClient interface.
 func (client *gRPCVtctldClient) CompleteSchemaMigration(ctx context.Context, in *vtctldatapb.CompleteSchemaMigrationRequest, opts ...grpc.CallOption) (*vtctldatapb.CompleteSchemaMigrationResponse, error) {
 	if client.c == nil {

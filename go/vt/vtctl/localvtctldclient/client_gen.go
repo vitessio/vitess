@@ -190,6 +190,36 @@ func (client *localVtctldClient) CleanupSchemaMigration(ctx context.Context, in 
 	return client.s.CleanupSchemaMigration(ctx, in)
 }
 
+// ClusterMigrateCancel is part of the vtctlservicepb.VtctldClient interface.
+func (client *localVtctldClient) ClusterMigrateCancel(ctx context.Context, in *vtctldatapb.ClusterMigrateCancelRequest, opts ...grpc.CallOption) (*vtctldatapb.ClusterMigrateCancelResponse, error) {
+	return client.s.ClusterMigrateCancel(ctx, in)
+}
+
+// ClusterMigrateComplete is part of the vtctlservicepb.VtctldClient interface.
+func (client *localVtctldClient) ClusterMigrateComplete(ctx context.Context, in *vtctldatapb.ClusterMigrateCompleteRequest, opts ...grpc.CallOption) (*vtctldatapb.ClusterMigrateCompleteResponse, error) {
+	return client.s.ClusterMigrateComplete(ctx, in)
+}
+
+// ClusterMigrateCreate is part of the vtctlservicepb.VtctldClient interface.
+func (client *localVtctldClient) ClusterMigrateCreate(ctx context.Context, in *vtctldatapb.ClusterMigrateCreateRequest, opts ...grpc.CallOption) (*vtctldatapb.WorkflowStatusResponse, error) {
+	return client.s.ClusterMigrateCreate(ctx, in)
+}
+
+// ClusterMigrateReverseTraffic is part of the vtctlservicepb.VtctldClient interface.
+func (client *localVtctldClient) ClusterMigrateReverseTraffic(ctx context.Context, in *vtctldatapb.ClusterMigrateSwitchTrafficRequest, opts ...grpc.CallOption) (*vtctldatapb.ClusterMigrateSwitchTrafficResponse, error) {
+	return client.s.ClusterMigrateReverseTraffic(ctx, in)
+}
+
+// ClusterMigrateStatus is part of the vtctlservicepb.VtctldClient interface.
+func (client *localVtctldClient) ClusterMigrateStatus(ctx context.Context, in *vtctldatapb.ClusterMigrateStatusRequest, opts ...grpc.CallOption) (*vtctldatapb.ClusterMigrateStatusResponse, error) {
+	return client.s.ClusterMigrateStatus(ctx, in)
+}
+
+// ClusterMigrateSwitchTraffic is part of the vtctlservicepb.VtctldClient interface.
+func (client *localVtctldClient) ClusterMigrateSwitchTraffic(ctx context.Context, in *vtctldatapb.ClusterMigrateSwitchTrafficRequest, opts ...grpc.CallOption) (*vtctldatapb.ClusterMigrateSwitchTrafficResponse, error) {
+	return client.s.ClusterMigrateSwitchTraffic(ctx, in)
+}
+
 // CompleteSchemaMigration is part of the vtctlservicepb.VtctldClient interface.
 func (client *localVtctldClient) CompleteSchemaMigration(ctx context.Context, in *vtctldatapb.CompleteSchemaMigrationRequest, opts ...grpc.CallOption) (*vtctldatapb.CompleteSchemaMigrationResponse, error) {
 	return client.s.CompleteSchemaMigration(ctx, in)

@@ -17,13 +17,34 @@ limitations under the License.
 package workflow
 
 import (
+	"context"
+	"time"
+
 	"vitess.io/vitess/go/vt/logutil"
+	"vitess.io/vitess/go/vt/vtctl/workflow/clustermigrate"
 )
+
+// Clock abstracts wall-clock reads and sleeps so deterministic simulation tests
+// can control virtual time without real sleeps.
+type Clock interface {
+	Now() time.Time
+	Sleep(ctx context.Context, d time.Duration) error
+}
 
 // serverOptions configure a Workflow Server. serverOptions are set by
 // the ServerOption values passed to the server functions.
 type serverOptions struct {
 	logger logutil.Logger
+
+	// clock overrides wall-clock time and sleeps when non-nil.
+	clock Clock
+
+	// maxShardConcurrency bounds parallel shard fanout when > 0 (1 = deterministic serial).
+	maxShardConcurrency int
+
+	// clusterMigrateOpts forwards extra clustermigrate.Option values (such as
+	// BuggifyConfig for DST mutation self-tests).
+	clusterMigrateOpts []clustermigrate.Option
 }
 
 // ServerOption configures how we perform the certain operations.
@@ -52,6 +73,27 @@ func newFuncServerOption(f func(*serverOptions)) *funcServerOption {
 func WithLogger(l logutil.Logger) ServerOption {
 	return newFuncServerOption(func(o *serverOptions) {
 		o.logger = l
+	})
+}
+
+// WithClock overrides wall-clock time and sleep operations on the Server.
+func WithClock(c Clock) ServerOption {
+	return newFuncServerOption(func(o *serverOptions) {
+		o.clock = c
+	})
+}
+
+// WithClusterMigrateOptions passes extra options to the isolated clustermigrate.Service.
+func WithClusterMigrateOptions(opts ...clustermigrate.Option) ServerOption {
+	return newFuncServerOption(func(o *serverOptions) {
+		o.clusterMigrateOpts = append(o.clusterMigrateOpts, opts...)
+	})
+}
+
+// WithMaxShardConcurrency limits parallel per-shard fanout (0 = unbounded, 1 = deterministic).
+func WithMaxShardConcurrency(limit int) ServerOption {
+	return newFuncServerOption(func(o *serverOptions) {
+		o.maxShardConcurrency = limit
 	})
 }
 
