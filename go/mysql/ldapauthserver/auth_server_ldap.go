@@ -81,6 +81,10 @@ func Init(ldapAuthConfigFile, ldapAuthConfigString, ldapAuthMethod string) {
 		log.Error("Error parsing AuthServerLdap config", slog.Any("error", err))
 		os.Exit(1)
 	}
+	if err := vttls.ValidateTLSMinVersion(ldapAuthServer.LdapTLSMinVersion); err != nil {
+		log.Error("Invalid LdapTLSMinVersion in AuthServerLdap config", slog.Any("error", err))
+		os.Exit(1)
+	}
 
 	var authMethod mysql.AuthMethod
 	switch mysql.AuthMethodDescription(ldapAuthMethod) {
@@ -234,6 +238,11 @@ type ClientImpl struct {
 // Connect calls ldap.Dial and then upgrades the connection to TLS
 // This must be called before any other methods
 func (lci *ClientImpl) Connect(network string, config *ServerConfig) error {
+	// Check the configuration before dialing, so that a refusal leaves no
+	// connection behind.
+	if err := vttls.ValidateTLSMinVersion(config.LdapTLSMinVersion); err != nil {
+		return err
+	}
 	conn, err := ldap.Dial(network, config.LdapServer)
 	if err != nil {
 		return err
@@ -245,12 +254,7 @@ func (lci *ClientImpl) Connect(network string, config *ServerConfig) error {
 		return err
 	}
 
-	tlsVersion, err := vttls.TLSVersionToNumber(config.LdapTLSMinVersion)
-	if err != nil {
-		return err
-	}
-
-	tlsConfig, err := vttls.ClientConfig(vttls.VerifyIdentity, config.LdapCert, config.LdapKey, config.LdapCA, config.LdapCRL, serverName, tlsVersion)
+	tlsConfig, err := vttls.ClientConfig(vttls.VerifyIdentity, config.LdapCert, config.LdapKey, config.LdapCA, config.LdapCRL, serverName)
 	if err != nil {
 		return err
 	}

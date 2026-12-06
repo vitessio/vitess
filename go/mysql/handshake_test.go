@@ -18,7 +18,6 @@ package mysql
 
 import (
 	"context"
-	"crypto/tls"
 	"net"
 	"path"
 	"testing"
@@ -114,8 +113,7 @@ func TestSSLConnection(t *testing.T) {
 		path.Join(root, "server-key.pem"),
 		path.Join(root, "ca-cert.pem"),
 		"",
-		"",
-		tls.VersionTLS12)
+		"")
 	require.NoError(t, err, "TLSServerConfig failed: %v", err)
 	// Setup the right parameters.
 	params := &ConnParams{

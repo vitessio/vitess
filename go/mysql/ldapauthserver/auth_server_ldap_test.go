@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -111,4 +112,20 @@ func TestFailedRefreshDoesNotFreezeFutureUpdates(t *testing.T) {
 	// The failed refresh must not leave updating latched: the next refresh has to run and succeed.
 	lud.update()
 	require.Equal(t, []string{"refreshedgroup"}, lud.groups, "a refresh after an earlier failure must succeed; the updating latch was left set")
+}
+
+// TestClientImplConnectRejectsOldTLSVersion checks that a TLS version
+// older than 1.3 is refused before the client dials the LDAP server, so
+// that the refusal leaks no connection. Nothing listens on the address,
+// so a dial would fail first, with a different error.
+func TestClientImplConnectRejectsOldTLSVersion(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+
+	client := &ClientImpl{}
+	err = client.Connect("tcp", &ServerConfig{LdapServer: addr, LdapTLSMinVersion: "TLSv1.2"})
+	require.ErrorContains(t, err, "TLSv1.3 is the minimum")
+	require.Nil(t, client.Conn)
 }

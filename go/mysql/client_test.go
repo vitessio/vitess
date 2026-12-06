@@ -18,7 +18,6 @@ package mysql
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"net"
 	"os"
@@ -167,8 +166,7 @@ func TestTLSClientDisabled(t *testing.T) {
 		path.Join(root, "server-key.pem"),
 		"",
 		"",
-		"",
-		tls.VersionTLS12)
+		"")
 	require.NoError(t, err)
 	l.TLSConfig.Store(serverConfig)
 
@@ -239,8 +237,7 @@ func TestTLSClientPreferredDefault(t *testing.T) {
 		path.Join(root, "server-key.pem"),
 		"",
 		"",
-		"",
-		tls.VersionTLS12)
+		"")
 	require.NoError(t, err)
 	l.TLSConfig.Store(serverConfig)
 
@@ -359,8 +356,7 @@ func TestTLSClientVerifyCA(t *testing.T) {
 		path.Join(root, "server-key.pem"),
 		"",
 		"",
-		"",
-		tls.VersionTLS12)
+		"")
 	require.NoError(t, err)
 	l.TLSConfig.Store(serverConfig)
 
@@ -406,6 +402,12 @@ func TestTLSClientVerifyCA(t *testing.T) {
 	if conn != nil {
 		conn.Close()
 	}
+
+	// A minimal TLS version older than TLS 1.3 fails the connection
+	// rather than being raised to TLS 1.3.
+	params.TLSMinVersion = "TLSv1.2"
+	_, err = Connect(t.Context(), params)
+	require.ErrorContains(t, err, "TLSv1.3 is the minimum")
 }
 
 // TestTLSClientVerifyIdentity creates a Server with TLS support, then connects
@@ -442,8 +444,7 @@ func TestTLSClientVerifyIdentity(t *testing.T) {
 		path.Join(root, "server-key.pem"),
 		"",
 		"",
-		"",
-		tls.VersionTLS12)
+		"")
 	require.NoError(t, err)
 	l.TLSConfig.Store(serverConfig)
 

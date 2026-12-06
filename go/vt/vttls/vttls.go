@@ -83,30 +83,30 @@ func (mode *SslMode) Set(value string) error {
 	return vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "Invalid SSL mode specified: %s. Allowed options are disabled, preferred, required, verify_ca, verify_identity", value)
 }
 
-// TLSVersionToNumber converts a text description of the TLS protocol
-// to the internal Go number representation.
-func TLSVersionToNumber(tlsVersion string) (uint16, error) {
-	switch strings.ToLower(tlsVersion) {
-	case "tlsv1.3":
-		return tls.VersionTLS13, nil
-	case "", "tlsv1.2":
-		return tls.VersionTLS12, nil
-	case "tlsv1.1":
-		return tls.VersionTLS11, nil
-	case "tlsv1.0":
-		return tls.VersionTLS10, nil
+// ValidateTLSMinVersion checks a configured minimal TLS version. TLS 1.3
+// is the only version that ClientConfig and ServerConfig allow: the
+// post-quantum key exchange that Go offers by default exists only in
+// TLS 1.3. An empty value means the default, TLS 1.3.
+func ValidateTLSMinVersion(version string) error {
+	switch strings.ToLower(version) {
+	case "", "tlsv1.3":
+		return nil
+	case "tlsv1.0", "tlsv1.1", "tlsv1.2":
+		return vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT,
+			"TLS version %s is no longer supported: TLSv1.3 is the minimum", version)
 	default:
-		return tls.VersionTLS12, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "Invalid TLS version specified: %s. Allowed options are TLSv1.0, TLSv1.1, TLSv1.2 & TLSv1.3", tlsVersion)
+		return vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT,
+			"Invalid TLS version specified: %s. The only allowed option is TLSv1.3", version)
 	}
 }
 
 var onceByKeys = sync.Map{}
 
 // ClientConfig returns the TLS config to use for a client to
-// connect to a server with the provided parameters.
-func ClientConfig(mode SslMode, cert, key, ca, crl, name string, minTLSVersion uint16) (*tls.Config, error) {
+// connect to a server with the provided parameters. It requires TLS 1.3.
+func ClientConfig(mode SslMode, cert, key, ca, crl, name string) (*tls.Config, error) {
 	config := &tls.Config{
-		MinVersion: minTLSVersion,
+		MinVersion: tls.VersionTLS13,
 	}
 
 	// Load the client-side cert & key if any.
@@ -239,10 +239,10 @@ func ServerTLSEnabled(cert, key, crl string) (bool, error) {
 }
 
 // ServerConfig returns the TLS config to use for a server to
-// accept client connections.
-func ServerConfig(cert, key, ca, crl, serverCA string, minTLSVersion uint16) (*tls.Config, error) {
+// accept client connections. It requires TLS 1.3.
+func ServerConfig(cert, key, ca, crl, serverCA string) (*tls.Config, error) {
 	config := &tls.Config{
-		MinVersion: minTLSVersion,
+		MinVersion: tls.VersionTLS13,
 	}
 
 	var certificates *[]tls.Certificate

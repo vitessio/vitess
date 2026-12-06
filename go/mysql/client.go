@@ -270,13 +270,13 @@ func (c *Conn) clientHandshake(params *ConnParams, attributes ConnectionAttribut
 			}
 		}
 
-		tlsVersion, err := vttls.TLSVersionToNumber(params.TLSMinVersion)
-		if err != nil {
-			return sqlerror.NewSQLErrorf(sqlerror.CRSSLConnectionError, sqlerror.SSUnknownSQLState, "error parsing minimal TLS version: %v", err)
+		if err := vttls.ValidateTLSMinVersion(params.TLSMinVersion); err != nil {
+			return sqlerror.NewSQLErrorf(sqlerror.CRSSLConnectionError,
+				sqlerror.SSUnknownSQLState, "invalid minimal TLS version: %v", err)
 		}
 
 		// Build the TLS config.
-		clientConfig, err := vttls.ClientConfig(params.EffectiveSslMode(), params.SslCert, params.SslKey, params.SslCa, params.SslCrl, serverName, tlsVersion)
+		clientConfig, err := vttls.ClientConfig(params.EffectiveSslMode(), params.SslCert, params.SslKey, params.SslCa, params.SslCrl, serverName)
 		if err != nil {
 			return sqlerror.NewSQLErrorf(sqlerror.CRSSLConnectionError, sqlerror.SSUnknownSQLState, "error loading client cert and ca: %v", err)
 		}

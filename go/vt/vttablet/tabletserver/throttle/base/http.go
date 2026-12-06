@@ -56,7 +56,7 @@ func SetupHTTPClient(httpTimeout time.Duration) *http.Client {
 		httpTimeout = defaultTimeout
 	}
 	httpTransport := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: false},
+		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: false},
 		DialContext: (&net.Dialer{
 			Timeout:   httpTimeout,
 			KeepAlive: httpTimeout,
