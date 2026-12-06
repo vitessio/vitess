@@ -165,9 +165,15 @@ func (h *HistoryChecker) VerifyRead(
 		}
 	}
 
-	if out.TabletType == topodatapb.TabletType_PRIMARY && routedWritable {
+	// Because ReadRow enforces demoted and tabletDenied on PRIMARY tablets,
+	// ANY successful PRIMARY read MUST be strictly serializable and monotonic.
+	if out.TabletType == topodatapb.TabletType_PRIMARY {
+		if !routedWritable {
+			return fmt.Errorf("INVARIANT NoStalePrimaryRead VIOLATED: PRIMARY read via %s/%s succeeded on non-writable %s/%s/%s row=%d",
+				gate.Cluster, gate.Cell, out.RoutedCluster, shard, table, out.RowID)
+		}
 		if out.Found != wantExists || (out.Found && out.Value != wantVal) {
-			return fmt.Errorf("INVARIANT StrictSerializability VIOLATED: PRIMARY read via %s/%s on writable %s/%s/%s row=%d got (found=%v val=%q), want (found=%v val=%q)",
+			return fmt.Errorf("INVARIANT StrictSerializability VIOLATED: PRIMARY read via %s/%s on %s/%s/%s row=%d got (found=%v val=%q), want (found=%v val=%q)",
 				gate.Cluster, gate.Cell, out.RoutedCluster, shard, table, out.RowID, out.Found, out.Value, wantExists, wantVal)
 		}
 		if rh != nil && out.Found {

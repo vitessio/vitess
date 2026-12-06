@@ -138,5 +138,12 @@ func formatReproCommand(cfg SeedConfig) string {
 	if cfg.LeaseExpiryRate > 0 {
 		parts = append(parts, fmt.Sprintf("--lease-expiry-rate=%.2f", cfg.LeaseExpiryRate))
 	}
+	if len(cfg.BranchSplits) > 0 {
+		splits := make([]string, 0, len(cfg.BranchSplits))
+		for _, bs := range cfg.BranchSplits {
+			splits = append(splits, fmt.Sprintf("%d:%d", bs.Tick, bs.Seed))
+		}
+		parts = append(parts, "--branch-splits="+strings.Join(splits, ","))
+	}
 	return strings.Join(parts, " ")
 }

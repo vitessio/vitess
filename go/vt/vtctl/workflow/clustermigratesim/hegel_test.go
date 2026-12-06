@@ -309,6 +309,7 @@ func TestClusterMigrateExhaustiveCrashPoints(t *testing.T) {
 		require.NoError(t, sim.SwitchTraffic(ctx, []topodatapb.TabletType{
 			topodatapb.TabletType_PRIMARY,
 			topodatapb.TabletType_REPLICA,
+			topodatapb.TabletType_RDONLY,
 		}, false))
 		require.NoError(t, sim.Complete(ctx, true, false))
 		require.NoError(t, sim.CheckInvariants(ctx))

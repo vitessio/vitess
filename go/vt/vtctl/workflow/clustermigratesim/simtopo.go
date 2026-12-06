@@ -103,6 +103,28 @@ func (m *simLockManager) expireLeases(now time.Time) {
 	}
 }
 
+func (m *simLockManager) expireAll() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	expired := 0
+	for dir, entry := range m.locks {
+		entry.expired = true
+		delete(m.locks, dir)
+		m.leaseExpiries++
+		expired++
+	}
+	if expired > 0 {
+		m.broadcastLocked()
+	}
+	return expired
+}
+
+func (m *simLockManager) activeLockCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.locks)
+}
+
 func (m *simLockManager) leaseExpiryCount() int64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()

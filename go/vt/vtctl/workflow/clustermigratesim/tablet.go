@@ -141,6 +141,9 @@ type SimStream struct {
 	// TimeUpdated is the virtual Unix timestamp of the last heartbeat/event.
 	TimeUpdated int64
 
+	// TimeHeartbeat is the virtual Unix timestamp of the last idle-at-tip heartbeat.
+	TimeHeartbeat int64
+
 	// TransactionTimestamp is the virtual Unix timestamp of the last replicated tx.
 	TransactionTimestamp int64
 
@@ -319,9 +322,21 @@ func (t *SimTablet) checkNotDemoted() error {
 }
 
 // ReadRow reads the current committed value for rowID in table.
-func (t *SimTablet) ReadRow(table string, rowID int64) (val string, exists bool, err error) {
+// When enforcePrimary is true, it rejects reads against demoted or DeniedTables
+// primaries just like a real Vitess vttablet.
+func (t *SimTablet) ReadRow(table string, rowID int64, enforcePrimary bool) (val string, exists bool, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if enforcePrimary {
+		if t.demoted {
+			return "", false, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+				"sim: tablet %s on %s/%s is demoted (not primary)", t.Tablet.Hostname, t.Cluster, t.Shard)
+		}
+		if t.tabletDenied[table] {
+			return "", false, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+				"disallowed due to rule: enforce denied tables (table=%s)", table)
+		}
+	}
 	tbl, ok := t.tables[table]
 	if !ok {
 		return "", false, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "table %s does not exist on %s/%s", table, t.Cluster, t.Shard)
@@ -443,8 +458,10 @@ func (t *SimTablet) commitLocked(op RowOp, table string, writeID int64, payload 
 	case RowOpInsert:
 		if _, exists := tbl.Rows[writeID]; exists {
 			if fromVRepl {
-				// VReplication replay is idempotent on PK.
-				return nil
+				// Model real MySQL Error 1062 on duplicate PK replay so
+				// wrong-GTID reverse/forward stream bugs are never masked.
+				return vterrors.Errorf(vtrpcpb.Code_ALREADY_EXISTS,
+					"Duplicate entry '%d' for key '%s.PRIMARY' during VReplication replay", writeID, table)
 			}
 			tbl.DuplicateCount++
 		}
@@ -630,8 +647,9 @@ func (c *SimTMClient) StepStream(dst *SimTablet, streamID int32, maxEvents int) 
 	}
 
 	src.mu.Lock()
+	sourceTip := int64(len(src.gtidLog))
 	var entries []gtidEntry
-	if startPos < int64(len(src.gtidLog)) {
+	if startPos < sourceTip {
 		avail := src.gtidLog[startPos:]
 		if maxEvents > 0 && len(avail) > maxEvents {
 			avail = avail[:maxEvents]
@@ -647,11 +665,20 @@ func (c *SimTMClient) StepStream(dst *SimTablet, streamID int32, maxEvents int) 
 	if st == nil || st.State != "Running" {
 		return 0, nil
 	}
+	if startPos > sourceTip {
+		st.State = "Error"
+		st.Message = fmt.Sprintf("error: stream pos %d ahead of source tip %d", startPos, sourceTip)
+		st.TimeUpdated = now
+		return 0, nil
+	}
 	applied := 0
 	for _, entry := range entries {
 		if filterMatchesTable(filter, entry.Table) {
 			if err := dst.commitLocked(entry.Op, entry.Table, entry.WriteID, entry.Payload, true); err != nil {
-				return applied, err
+				st.State = "Error"
+				st.Message = fmt.Sprintf("error: %v", err)
+				st.TimeUpdated = now
+				return applied, nil
 			}
 		}
 		st.Pos = entry.Pos
@@ -659,6 +686,9 @@ func (c *SimTMClient) StepStream(dst *SimTablet, streamID int32, maxEvents int) 
 		applied++
 	}
 	st.TimeUpdated = now
+	if st.Pos >= sourceTip {
+		st.TimeHeartbeat = now
+	}
 	if len(st.CopyingTables) > 0 {
 		st.CopyingTables = nil
 	}
@@ -850,6 +880,7 @@ func (c *SimTMClient) CreateVReplicationWorkflow(ctx context.Context, tablet *to
 			Cells:                strings.Join(req.Cells, ","),
 			TabletTypes:          strings.Join(tabletTypesStrings(req.TabletTypes), ","),
 			TimeUpdated:          now,
+			TimeHeartbeat:        now,
 			TransactionTimestamp: now,
 		}
 	}
@@ -929,6 +960,7 @@ func (c *SimTMClient) ReadVReplicationWorkflow(ctx context.Context, tablet *topo
 			State:                parseVReplState(st.State),
 			Message:              st.Message,
 			TimeUpdated:          &vttimepb.Time{Seconds: st.TimeUpdated},
+			TimeHeartbeat:        &vttimepb.Time{Seconds: st.TimeHeartbeat},
 			TransactionTimestamp: &vttimepb.Time{Seconds: st.TransactionTimestamp},
 		})
 	}
@@ -972,6 +1004,7 @@ func (c *SimTMClient) ReadVReplicationWorkflows(ctx context.Context, tablet *top
 			State:                parseVReplState(st.State),
 			Message:              st.Message,
 			TimeUpdated:          &vttimepb.Time{Seconds: st.TimeUpdated},
+			TimeHeartbeat:        &vttimepb.Time{Seconds: st.TimeHeartbeat},
 			TransactionTimestamp: &vttimepb.Time{Seconds: st.TransactionTimestamp},
 		})
 	}
@@ -1006,12 +1039,25 @@ func (c *SimTMClient) VReplicationWaitForPos(ctx context.Context, tablet *topoda
 	if err != nil {
 		return err
 	}
-	// Advance the stream deterministically to catch up to targetSeq.
-	if _, err := c.StepStream(t, id, 0); err != nil {
-		return err
-	}
 	t.mu.Lock()
 	st := t.streams[id]
+	if st == nil {
+		t.mu.Unlock()
+		return vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "sim: stream %d missing", id)
+	}
+	curPos := st.Pos
+	t.mu.Unlock()
+
+	// Advance the stream ONLY up to targetSeq (matching real Vitess
+	// VReplicationWaitForPos, which returns the instant Pos >= targetSeq and
+	// never drains events past targetSeq).
+	if curPos < targetSeq {
+		if _, err := c.StepStream(t, id, int(targetSeq-curPos)); err != nil {
+			return err
+		}
+	}
+	t.mu.Lock()
+	st = t.streams[id]
 	if st == nil {
 		t.mu.Unlock()
 		return vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "sim: stream %d missing", id)
@@ -1055,7 +1101,7 @@ func (c *SimTMClient) VReplicationExec(ctx context.Context, tablet *topodatapb.T
 var (
 	reUpdateByID       = regexp.MustCompile(`(?i)update\s+_vt\.vreplication\s+set\s+state\s*=\s*'([^']+)'(?:,\s*message\s*=\s*'([^']*)')?\s+where\s+id\s*=\s*(\d+)`)
 	reUpdateByWorkflow = regexp.MustCompile(`(?i)update\s+_vt\.vreplication\s+set\s+state\s*=\s*'([^']+)'(?:,\s*message\s*=\s*'([^']*)')?\s+where\s+(?:db_name\s*=\s*'[^']*'\s+and\s+)?workflow\s*=\s*'([^']+)'`)
-	reUpdateCell       = regexp.MustCompile(`(?i)update\s+_vt\.vreplication\s+set\s+cell\s*=\s*'([^']*)'\s+where\s+workflow\s*=\s*'([^']+)'`)
+	reUpdateCell       = regexp.MustCompile(`(?i)update\s+_vt\.vreplication\s+set\s+cell\s*=\s*'([^']*)'(?:,\s*tablet_types\s*=\s*'([^']*)')?\s+where\s+workflow\s*=\s*'([^']+)'(?:\s+and\s+db_name\s*=\s*'[^']*')?`)
 	reDeleteWorkflow   = regexp.MustCompile(`(?i)delete\s+from\s+_vt\.vreplication\s+where\s+(?:db_name\s*=\s*'[^']*'\s+and\s+)?workflow\s*=\s*'([^']+)'`)
 	reCreateTable      = regexp.MustCompile("(?i)create\\s+table\\s+(?:if\\s+not\\s+exists\\s+)?(?:`?[^`\\s.]+`?\\.)?`?([a-zA-Z0-9_]+)`?")
 	reDropTable        = regexp.MustCompile("(?i)drop\\s+table\\s+(?:if\\s+exists\\s+)?(?:`?[^`\\s.]+`?\\.)?`?([a-zA-Z0-9_]+)`?")
@@ -1069,13 +1115,15 @@ func (c *SimTMClient) execVReplSQL(t *SimTablet, query string) (*querypb.QueryRe
 	if m := reUpdateByID.FindStringSubmatch(q); m != nil {
 		id64, _ := strconv.ParseInt(m[3], 10, 32)
 		t.mu.Lock()
+		var affected uint64
 		if st := t.streams[int32(id64)]; st != nil {
 			st.State = m[1]
 			st.Message = m[2]
 			st.TimeUpdated = now
+			affected = 1
 		}
 		t.mu.Unlock()
-		return &querypb.QueryResult{RowsAffected: 1}, nil
+		return &querypb.QueryResult{RowsAffected: affected}, nil
 	}
 
 	if m := reUpdateByWorkflow.FindStringSubmatch(q); m != nil {
@@ -1097,8 +1145,9 @@ func (c *SimTMClient) execVReplSQL(t *SimTablet, query string) (*querypb.QueryRe
 		t.mu.Lock()
 		var affected uint64
 		for _, st := range t.streams {
-			if st.Workflow == m[2] {
+			if st.Workflow == m[3] {
 				st.Cells = m[1]
+				st.TabletTypes = m[2]
 				affected++
 			}
 		}
@@ -1127,7 +1176,7 @@ func (c *SimTMClient) execVReplSQL(t *SimTablet, query string) (*querypb.QueryRe
 		return &querypb.QueryResult{}, nil
 	}
 
-	return &querypb.QueryResult{}, nil
+	return nil, fmt.Errorf("sim: unrecognized VReplicationExec SQL: %q", query)
 }
 
 func (c *SimTMClient) execInsertVRepl(t *SimTablet, query string, now int64) (*querypb.QueryResult, error) {
@@ -1253,9 +1302,9 @@ func (c *SimTMClient) ExecuteFetchAsDba(ctx context.Context, tablet *topodatapb.
 	}
 
 	if strings.HasPrefix(lower, "lock tables") {
-		if err := t.checkNotDemoted(); err != nil {
-			return nil, err
-		}
+		// Real Vitess ExecuteFetchAsDba does NOT enforce PRIMARY role; omit
+		// checkNotDemoted here so fresh-primary verification in clustermigrate
+		// is genuinely tested against mid-switch reparents.
 		qr, err := c.drainOpenTxsOnLockTables(t)
 		if err != nil {
 			return nil, err
@@ -1278,6 +1327,41 @@ func (c *SimTMClient) ExecuteFetchAsDba(ctx context.Context, tablet *topodatapb.
 	}
 
 	return &querypb.QueryResult{}, nil
+}
+
+// ExecuteMultiFetchAsDba executes multi-statement DBA batches (such as
+// SET SESSION lock_wait_timeout = N; LOCK TABLES ... READ; UNLOCK TABLES).
+func (c *SimTMClient) ExecuteMultiFetchAsDba(ctx context.Context, tablet *topodatapb.Tablet, usePool bool, req *tabletmanagerdatapb.ExecuteMultiFetchAsDbaRequest) ([]*querypb.QueryResult, error) {
+	t, err := c.resolveTablet(tablet)
+	if err != nil {
+		return nil, err
+	}
+	rawSQL := strings.TrimSpace(string(req.GetSql()))
+	lower := strings.ToLower(rawSQL)
+	op := "ExecuteMultiFetchAsDba"
+	if strings.Contains(lower, "lock tables") {
+		op = "LockTables"
+	}
+	if err := c.faults.Check("tmc", t.Cluster, op, t.Shard, true); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.Contains(lower, "lock tables") {
+		// Intentionally do NOT call checkNotDemoted: real vttablet executes
+		// LOCK TABLES READ on a demoted replica without error, so CP-1
+		// protection must come from clustermigrate's topo primary verification.
+		qr, err := c.drainOpenTxsOnLockTables(t)
+		if err != nil {
+			return nil, err
+		}
+		if aErr := c.faults.CheckAfter("tmc", t.Cluster, "LockTables", t.Shard); aErr != nil {
+			return nil, aErr
+		}
+		return []*querypb.QueryResult{qr}, nil
+	}
+	return []*querypb.QueryResult{{}}, nil
 }
 
 func (c *SimTMClient) drainOpenTxsOnLockTables(t *SimTablet) (*querypb.QueryResult, error) {

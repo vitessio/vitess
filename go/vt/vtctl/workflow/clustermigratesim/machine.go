@@ -555,7 +555,7 @@ func (m *ClusterMigrateMachine) RuleDestroySourceAndComplete(tc hegel.TestCase) 
 			return
 		}
 	}
-	_ = m.env.SwitchTraffic(m.ctx, []topodatapb.TabletType{topodatapb.TabletType_REPLICA}, false)
+	_ = m.env.SwitchTraffic(m.ctx, []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY}, false)
 	m.env.DestroySourceCluster()
 
 	if err := m.env.Complete(m.ctx, true, false); err == nil {

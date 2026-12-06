@@ -234,9 +234,10 @@ func RunMultiverse(ctx context.Context, cfg MultiverseConfig) (*MultiverseResult
 						if job.depth >= cfg.MaxDepth || tick < minSplitTick || tick >= cfg.TicksPerTimeline-6 {
 							return
 						}
-						if len(candidates) < 4 {
-							candidates = append(candidates, candidate{tick: tick, fp: fp})
-						}
+						// Collect novel/interesting candidates across the ENTIRE
+						// timeline (early, mid, and late ticks) instead of only the
+						// first 4 ticks so deep PoNR/finalization states get forked.
+						candidates = append(candidates, candidate{tick: tick, fp: fp})
 					},
 				})
 				if err != nil {
@@ -290,15 +291,58 @@ func RunMultiverse(ctx context.Context, cfg MultiverseConfig) (*MultiverseResult
 					}
 				}
 
-				// Enqueue child branches from novel or rare deep fingerprints.
+				// Enqueue child branches from novel or rare deep fingerprints across
+				// the entire timeline (preferring unseen interesting states first,
+				// capped per parent so every root gets balanced deep exploration).
 				if !stopFlag.Load() && job.depth < cfg.MaxDepth {
+					const maxSplitPointsPerParent = 4
+					var chosen []candidate
 					for _, cand := range candidates {
 						seenCount := seenFP[cand.fp]
 						seenFP[cand.fp] = seenCount + 1
-						shouldFork := seenCount == 0 || (cand.fp.IsInteresting() && seenCount < 3)
-						if !shouldFork {
-							continue
+						if seenCount == 0 && cand.fp.IsInteresting() && len(chosen) < maxSplitPointsPerParent {
+							chosen = append(chosen, cand)
 						}
+					}
+					if len(chosen) < maxSplitPointsPerParent {
+						for _, cand := range candidates {
+							if len(chosen) >= maxSplitPointsPerParent {
+								break
+							}
+							if seenFP[cand.fp] == 1 {
+								already := false
+								for _, c := range chosen {
+									if c.tick == cand.tick {
+										already = true
+										break
+									}
+								}
+								if !already {
+									chosen = append(chosen, cand)
+								}
+							}
+						}
+					}
+					if len(chosen) < maxSplitPointsPerParent {
+						for _, cand := range candidates {
+							if len(chosen) >= maxSplitPointsPerParent {
+								break
+							}
+							if cand.fp.IsInteresting() && seenFP[cand.fp] <= 3 {
+								already := false
+								for _, c := range chosen {
+									if c.tick == cand.tick {
+										already = true
+										break
+									}
+								}
+								if !already {
+									chosen = append(chosen, cand)
+								}
+							}
+						}
+					}
+					for _, cand := range chosen {
 						for range cfg.BranchFactor {
 							if timelinesQueued >= cfg.MaxTimelines {
 								break

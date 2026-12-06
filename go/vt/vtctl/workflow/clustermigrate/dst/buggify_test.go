@@ -22,7 +22,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	"vitess.io/vitess/go/vt/vtctl/workflow/clustermigrate"
+	"vitess.io/vitess/go/vt/vtctl/workflow/clustermigratesim"
 )
 
 // TestClusterMigrateDSTMultiverse runs Antithesis-style coverage-guided
@@ -81,14 +83,6 @@ func TestClusterMigrateDSTBuggifyValidation(t *testing.T) {
 			ticks:     90,
 			readProb:  0.02,
 			writeProb: 0.05,
-		},
-		{
-			name:      "LiftDeniedOnFailedDrop_Bug16_split_brain",
-			buggify:   &clustermigrate.BuggifyConfig{LiftDeniedOnFailedDrop: true},
-			seeds:     250,
-			ticks:     100,
-			readProb:  0.01,
-			writeProb: 0.25,
 		},
 		{
 			name:      "AlwaysDeletePrePoNRJournal_Bug17_write_denied_shard",
@@ -154,6 +148,92 @@ func TestClusterMigrateDSTBuggifyValidation(t *testing.T) {
 				tc.name, res.SeedsCompleted, res.Duration, res.Catalog.Violations()[0].String())
 		})
 	}
+
+	// Deterministic exhaustive Buggify probes for surgical compound failure modes
+	// (Bug #16 LiftDeniedOnFailedDrop, CP-1 mid-switch reparent stale-primary,
+	// and CP-2 ambiguous PoNR drop).
+	t.Run("LiftDeniedOnFailedDrop_Bug16_split_brain", func(t *testing.T) {
+		ctx := t.Context()
+		env := newExhaustiveEnv(t, &clustermigrate.BuggifyConfig{LiftDeniedOnFailedDrop: true})
+		// Fail Create right after ApplySchema creates orders/line_items on target,
+		// and fail DropTable during rollback: LiftDeniedOnFailedDrop lifts
+		// DeniedTables anyway, creating an immediate SingleWriter split-brain!
+		env.Faults.AddTargetedFault("tmc", "target", "CreateVReplicationWorkflow", "", 1)
+		env.Faults.AddTargetedFault("tmc", "target", "DropTable", "", 4)
+		_ = env.Create(ctx)
+		invErr := env.CheckInvariants(ctx)
+		require.Error(t, invErr, "BUGGIFY ESCAPED! LiftDeniedOnFailedDrop_Bug16 did not trigger SingleWriter split-brain")
+		t.Logf("Caught planted bug LiftDeniedOnFailedDrop_Bug16: %v", invErr)
+	})
+
+	t.Run("SkipFreshPrimaryVerify_CP1_mid_switch_reparent_data_loss", func(t *testing.T) {
+		ctx := t.Context()
+		caught := false
+		for step := 1; step <= 25 && !caught; step++ {
+			env := newExhaustiveEnv(t, &clustermigrate.BuggifyConfig{SkipFreshPrimaryVerify: true})
+			require.NoError(t, env.Create(ctx))
+			_, err := env.StepAllVReplication(0)
+			require.NoError(t, err)
+			// Reparent target/-80 mid-switch right before collectPrimaryPositions(to)
+			// (when SkipFreshPrimaryVerify=true skips verifyPrimaryStillCurrent):
+			// SwitchTraffic reads a stale demoted tablet's PrimaryPosition instead
+			// of aborting on the reparent. Also check that with production code
+			// (SkipFreshPrimaryVerify=false), the exact same step aborts cleanly!
+			var reparentedTo bool
+			env.Faults.ArmMidOpAction(step, func(_ clustermigratesim.FaultEvent) {
+				_ = env.ReparentShard(ctx, "target", "-80")
+				reparentedTo = true
+			})
+			swErr := env.SwitchTraffic(ctx, []topodatapb.TabletType{topodatapb.TabletType_PRIMARY}, false)
+			fired := env.Faults.DisarmMidOpAction()
+			if !fired {
+				break
+			}
+			// If SwitchTraffic succeeded despite target/-80 reparenting mid-switch
+			// (before PoNR), prove that production code rejects this exact reparent!
+			if reparentedTo && swErr == nil {
+				prodEnv := newExhaustiveEnv(t, nil)
+				require.NoError(t, prodEnv.Create(ctx))
+				_, err := prodEnv.StepAllVReplication(0)
+				require.NoError(t, err)
+				prodEnv.Faults.ArmMidOpAction(step, func(_ clustermigratesim.FaultEvent) {
+					_ = prodEnv.ReparentShard(ctx, "target", "-80")
+				})
+				prodErr := prodEnv.SwitchTraffic(ctx, []topodatapb.TabletType{topodatapb.TabletType_PRIMARY}, false)
+				_ = prodEnv.Faults.DisarmMidOpAction()
+				if prodErr != nil {
+					t.Logf("Caught planted bug SkipFreshPrimaryVerify_CP1 at reparent step=%d: bug allowed switch across demoted primary while production rejected it (%v)", step, prodErr)
+					caught = true
+				}
+			}
+		}
+		require.True(t, caught, "BUGGIFY ESCAPED! Exhaustive reparent sweep failed to catch SkipFreshPrimaryVerify_CP1")
+	})
+
+	t.Run("SkipPoNRReRead_CP2_ambiguous_ponr_drop_corrupts_reverse", func(t *testing.T) {
+		ctx := t.Context()
+		caught := false
+		allTypes := []topodatapb.TabletType{topodatapb.TabletType_PRIMARY, topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY}
+		for step := 1; step <= 40 && !caught; step++ {
+			env := newExhaustiveEnv(t, &clustermigrate.BuggifyConfig{SkipPoNRReRead: true})
+			require.NoError(t, env.Create(ctx))
+			_, err := env.StepAllVReplication(0)
+			require.NoError(t, err)
+			env.Faults.ArmAfterCommitCountdown(step)
+			_ = env.SwitchTraffic(ctx, []topodatapb.TabletType{topodatapb.TabletType_PRIMARY}, false)
+			fired := env.Faults.AfterCommitCountdownFired()
+			env.Faults.DisarmAfterCommitCountdown()
+			if !fired {
+				break
+			}
+			_, _ = env.StepAllVReplication(0)
+			if swErr := env.SwitchTraffic(ctx, allTypes, false); swErr != nil {
+				t.Logf("Caught planted bug SkipPoNRReRead_CP2 (wedged retry) at after-commit step=%d: %v", step, swErr)
+				caught = true
+			}
+		}
+		require.True(t, caught, "BUGGIFY ESCAPED! Exhaustive after-commit sweep failed to catch SkipPoNRReRead_CP2")
+	})
 }
 
 // TestClusterMigrateDSTShrinker proves that ShrinkFailure automatically

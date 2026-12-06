@@ -695,7 +695,7 @@ func (e *SimEnv) SwitchAndCompleteSecondaryWorkflow(ctx context.Context) error {
 	if _, err := e.Server.ClusterMigrateSwitchTraffic(ctx, &vtctldatapb.ClusterMigrateSwitchTrafficRequest{
 		Workflow:       "bill_wf",
 		TargetKeyspace: "billing",
-		TabletTypes:    []topodatapb.TabletType{topodatapb.TabletType_PRIMARY, topodatapb.TabletType_REPLICA},
+		TabletTypes:    []topodatapb.TabletType{topodatapb.TabletType_PRIMARY, topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY},
 	}); err != nil {
 		return err
 	}
@@ -942,7 +942,7 @@ func (e *SimEnv) ClientRead(gate *SimVTGate, tabletType topodatapb.TabletType, s
 	if tablet == nil {
 		return ReadOutcome{RowID: rowID, TabletType: tabletType, RoutedCluster: targetCluster, Err: fmt.Errorf("unknown shard %s", shard)}
 	}
-	val, found, err := tablet.ReadRow(table, rowID)
+	val, found, err := tablet.ReadRow(table, rowID, tabletType == topodatapb.TabletType_PRIMARY)
 	return ReadOutcome{
 		RowID:         rowID,
 		TabletType:    tabletType,
@@ -1239,12 +1239,82 @@ func (e *SimEnv) CreateRequest() *vtctldatapb.ClusterMigrateCreateRequest {
 // Create executes the real ClusterMigrateCreate RPC.
 func (e *SimEnv) Create(ctx context.Context) error {
 	_, err := e.Server.ClusterMigrateCreate(ctx, e.CreateRequest())
-	if err == nil {
+	if err == nil || e.HasWorkflowMeta(ctx) {
 		e.mu.Lock()
 		e.Lifecycle = LifecycleActive
 		e.mu.Unlock()
 	}
 	return err
+}
+
+// ExpireSourceLock immediately revokes active topo lock leases on the source
+// cluster only (modeling asymmetric single-cluster etcd lease expiry without
+// advancing VReplication stream lag).
+func (e *SimEnv) ExpireSourceLock() int {
+	if e.Source == nil || e.Source.Locks == nil {
+		return 0
+	}
+	return e.Source.Locks.expireAll()
+}
+
+// ExpireTargetLock immediately revokes active topo lock leases on the target
+// cluster only (modeling asymmetric single-cluster etcd lease expiry without
+// advancing VReplication stream lag).
+func (e *SimEnv) ExpireTargetLock() int {
+	if e.Target == nil || e.Target.Locks == nil {
+		return 0
+	}
+	return e.Target.Locks.expireAll()
+}
+
+// ActiveTopoLocks returns the total number of currently held topo locks across
+// source and target clusters (must be 0 when idle/quiescent).
+func (e *SimEnv) ActiveTopoLocks() int {
+	total := 0
+	if e.Source != nil && e.Source.Locks != nil {
+		total += e.Source.Locks.activeLockCount()
+	}
+	if e.Target != nil && e.Target.Locks != nil {
+		total += e.Target.Locks.activeLockCount()
+	}
+	return total
+}
+
+// ReparentShardWithWrites simulates an unplanned failover where VTOrc promotes
+// a new primary tablet (which may not have applied in-memory DeniedTables yet
+// until RefreshState runs) AND new client writes immediately commit on the
+// promoted primary while the old demoted primary stays frozen at its old GTID.
+func (e *SimEnv) ReparentShardWithWrites(ctx context.Context, clusterName, shard string, extraWrites int) error {
+	if err := e.ReparentShard(ctx, clusterName, shard); err != nil {
+		return err
+	}
+	if extraWrites <= 0 {
+		return nil
+	}
+	cluster := e.Source
+	if clusterName == "target" {
+		cluster = e.Target
+	}
+	tbl := e.Cfg.Tables[0]
+	// Only commit writes on the promoted primary when this cluster is the
+	// current active writer (not already fenced by DeniedTables in topo).
+	if cluster.Tablets[shard].IsDenied(tbl) {
+		return nil
+	}
+	for range extraWrites {
+		e.mu.Lock()
+		e.nextWriteID++
+		id := e.nextWriteID
+		e.mu.Unlock()
+		payload := fmt.Sprintf("reparent-w-%d", id)
+		if err := cluster.Tablets[shard].Mutate(RowOpInsert, tbl, id, payload); err != nil {
+			continue
+		}
+		e.mu.Lock()
+		e.expectedRows[shard][tbl][id] = payload
+		e.mu.Unlock()
+	}
+	return nil
 }
 
 // SwitchTraffic executes the real ClusterMigrateSwitchTraffic RPC.
@@ -1269,6 +1339,15 @@ func (e *SimEnv) ReverseTraffic(ctx context.Context, types []topodatapb.TabletTy
 	return err
 }
 
+func (e *SimEnv) targetPrimaryWritable() bool {
+	if len(e.Cfg.Shards) == 0 || len(e.Cfg.Tables) == 0 {
+		return false
+	}
+	t := e.Target.Tablets[e.Cfg.Shards[0]]
+	tbl := e.Cfg.Tables[0]
+	return t != nil && t.HasTable(tbl) && !t.IsDenied(tbl)
+}
+
 // Complete executes the real ClusterMigrateComplete RPC.
 func (e *SimEnv) Complete(ctx context.Context, cleanupSource, ignoreSource bool) error {
 	wasActive := e.HasWorkflowMeta(ctx)
@@ -1278,12 +1357,15 @@ func (e *SimEnv) Complete(ctx context.Context, cleanupSource, ignoreSource bool)
 		CleanupSource:        cleanupSource,
 		IgnoreSourceKeyspace: ignoreSource,
 	})
-	// Recognize ambiguous after-commit reply drop (ErrInjectedFault ONLY — never
-	// confuse Code_NOT_FOUND from a racing Cancel with a committed Complete!).
-	if err == nil || (wasActive && errors.Is(err, ErrInjectedFault) && !e.HasWorkflowMeta(ctx)) {
+	// Recognize ambiguous after-commit reply drop ONLY when Complete actually
+	// committed (target is live/writable and meta is gone) — never confuse a
+	// failed Complete racing against a succeeding Cancel.
+	if err == nil || (wasActive && errors.Is(err, ErrInjectedFault) && !e.HasWorkflowMeta(ctx) && e.targetPrimaryWritable()) {
 		e.mu.Lock()
-		e.Lifecycle = LifecycleCompleted
-		e.CleanupSourceCompleted = cleanupSource
+		if !e.HasWorkflowMeta(ctx) {
+			e.Lifecycle = LifecycleCompleted
+			e.CleanupSourceCompleted = cleanupSource
+		}
 		e.mu.Unlock()
 	}
 	return err
@@ -1303,10 +1385,12 @@ func (e *SimEnv) CancelWithIgnoreSource(ctx context.Context, keepData, ignoreSou
 		KeepData:             keepData,
 		IgnoreSourceKeyspace: ignoreSource,
 	})
-	if err == nil || (wasActive && errors.Is(err, ErrInjectedFault) && !e.HasWorkflowMeta(ctx)) {
+	if err == nil || (wasActive && errors.Is(err, ErrInjectedFault) && !e.HasWorkflowMeta(ctx) && !e.targetPrimaryWritable()) {
 		e.mu.Lock()
-		e.Lifecycle = LifecycleCancelled
-		e.CancelKeepData = keepData
+		if !e.HasWorkflowMeta(ctx) {
+			e.Lifecycle = LifecycleCancelled
+			e.CancelKeepData = keepData
+		}
 		e.mu.Unlock()
 	}
 	return err
@@ -1351,29 +1435,43 @@ func (e *SimEnv) InspectJournal(ctx context.Context) JournalSnapshot {
 	defer e.Faults.SetPaused(false)
 	key := fmt.Sprintf("cluster_migrate_journal:%s:%s", e.Cfg.TargetKeyspace, DefaultWorkflowName)
 	entries, err := e.Target.Topo.GetMetadata(ctx, key)
-	if err != nil {
-		return JournalSnapshot{}
+	if err == nil {
+		if raw, ok := entries[key]; ok {
+			var parsed struct {
+				Phase       string `json:"phase"`
+				Direction   string `json:"direction"`
+				ReadReplica bool   `json:"read_replica"`
+				ReadRdonly  bool   `json:"read_rdonly"`
+			}
+			if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+				return JournalSnapshot{Exists: true}
+			}
+			return JournalSnapshot{
+				Exists:      true,
+				Phase:       parsed.Phase,
+				Direction:   parsed.Direction,
+				ReadReplica: parsed.ReadReplica,
+				ReadRdonly:  parsed.ReadRdonly,
+			}
+		}
 	}
-	raw, ok := entries[key]
-	if !ok {
-		return JournalSnapshot{}
+	// An uncommitted Create stores Creating=true atomically inside workflow metadata.
+	metaKey := fmt.Sprintf("cluster_migrate:%s:%s", e.Cfg.TargetKeyspace, DefaultWorkflowName)
+	if mEntries, mErr := e.Target.Topo.GetMetadata(ctx, metaKey); mErr == nil {
+		if mRaw, ok := mEntries[metaKey]; ok {
+			var m struct {
+				Creating bool `json:"creating"`
+			}
+			if json.Unmarshal([]byte(mRaw), &m) == nil && m.Creating {
+				return JournalSnapshot{
+					Exists:    true,
+					Phase:     "cancelling",
+					Direction: "cancel",
+				}
+			}
+		}
 	}
-	var parsed struct {
-		Phase       string `json:"phase"`
-		Direction   string `json:"direction"`
-		ReadReplica bool   `json:"read_replica"`
-		ReadRdonly  bool   `json:"read_rdonly"`
-	}
-	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
-		return JournalSnapshot{Exists: true}
-	}
-	return JournalSnapshot{
-		Exists:      true,
-		Phase:       parsed.Phase,
-		Direction:   parsed.Direction,
-		ReadReplica: parsed.ReadReplica,
-		ReadRdonly:  parsed.ReadRdonly,
-	}
+	return JournalSnapshot{}
 }
 
 // HasActiveJournal reports whether a durable switch journal currently exists in target topo.
@@ -1529,8 +1627,9 @@ func (e *SimEnv) checkRoutingAndLifecyclePostconditions(ctx context.Context) err
 		}
 	}
 
-	// Complete MUST remove external cluster registration (unless a secondary workflow
-	// still references the same peer!) and routing rules on target.
+	// Complete MUST remove forward streams, reverse streams (when source alive),
+	// external cluster registration (unless a secondary workflow still references
+	// the same peer), routing rules on target, and workflow metadata.
 	if e.Lifecycle == LifecycleCompleted {
 		vc, err := e.Target.Topo.GetExternalVitessCluster(ctx, DefaultSourceClusterName)
 		if !e.SecondaryActive && err == nil && vc != nil {
@@ -1541,6 +1640,39 @@ func (e *SimEnv) checkRoutingAndLifecyclePostconditions(ctx context.Context) err
 			for _, r := range rules.GetRules() {
 				if r.FromKeyspace == e.Cfg.TargetKeyspace || strings.HasPrefix(r.FromKeyspace, e.Cfg.TargetKeyspace+"@") {
 					return fmt.Errorf("INVARIANT CompleteCleanTarget VIOLATED: stale routing rule %v on target", r)
+				}
+			}
+		}
+		for _, shard := range e.Cfg.Shards {
+			for _, st := range e.Target.Tablets[shard].StreamsSnapshot() {
+				if st.Workflow == DefaultWorkflowName {
+					return fmt.Errorf("INVARIANT NoOrphanedResources VIOLATED: forward stream %d survived Complete on target/%s", st.ID, shard)
+				}
+			}
+		}
+	}
+
+	// Cancel(KeepData=false) MUST drop created tables, clear DeniedTables, remove
+	// forward streams, and remove target routing rules (when no newer workflow
+	// has been created and no journal is pending).
+	if e.Lifecycle == LifecycleCancelled && !e.CancelKeepData && !e.HasWorkflowMeta(ctx) && !e.HasActiveJournal(ctx) {
+		for _, shard := range e.Cfg.Shards {
+			for _, st := range e.Target.Tablets[shard].StreamsSnapshot() {
+				if st.Workflow == DefaultWorkflowName {
+					return fmt.Errorf("INVARIANT NoOrphanedResources VIOLATED: forward stream %d survived Cancel on target/%s", st.ID, shard)
+				}
+			}
+			for _, tbl := range e.Cfg.Tables {
+				if e.Target.Tablets[shard].HasTable(tbl) {
+					return fmt.Errorf("INVARIANT NoOrphanedResources VIOLATED: table %s survived Cancel(keepData=false) on target/%s", tbl, shard)
+				}
+			}
+		}
+		rules, err := e.Target.Topo.GetKeyspaceRoutingRules(ctx)
+		if err == nil {
+			for _, r := range rules.GetRules() {
+				if r.FromKeyspace == e.Cfg.TargetKeyspace || strings.HasPrefix(r.FromKeyspace, e.Cfg.TargetKeyspace+"@") {
+					return fmt.Errorf("INVARIANT NoOrphanedResources VIOLATED: stale routing rule %v survived Cancel on target", r)
 				}
 			}
 		}
@@ -1559,10 +1691,10 @@ func (e *SimEnv) checkRoutingAndLifecyclePostconditions(ctx context.Context) err
 		}
 	}
 
-	// When active and no crash journal is pending, EVERY cell on both clusters'
-	// SrvVSchemas MUST agree on primary, @replica, and @rdonly ownership, and the
-	// routed primary owner MUST NOT be write-denied.
-	if e.Lifecycle == LifecycleActive && !e.HasActiveJournal(ctx) && !e.SourceDestroyed {
+	// When a workflow exists in topo and no crash journal is pending, EVERY cell
+	// on both clusters' SrvVSchemas MUST agree on primary, @replica, and @rdonly
+	// ownership, and the routed primary owner MUST NOT be write-denied.
+	if e.Lifecycle == LifecycleActive && e.HasWorkflowMeta(ctx) && !e.HasActiveJournal(ctx) && !e.SourceDestroyed {
 		parser := sqlparser.NewTestParser()
 		var firstOwner *SimCluster
 		var firstRepTarget, firstRdTarget bool

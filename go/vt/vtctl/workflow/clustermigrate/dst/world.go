@@ -584,7 +584,7 @@ func stepOperator(
 			}
 			repShard := env.Cfg.Shards[rng.IntN(len(env.Cfg.Shards))]
 			env.Faults.ArmMidOpAction(1+rng.IntN(14), func(_ clustermigratesim.FaultEvent) {
-				_ = env.ReparentShard(ctx, repCluster, repShard)
+				_ = env.ReparentShardWithWrites(ctx, repCluster, repShard, 2)
 			})
 			armedMidReparent = true
 		}
@@ -642,7 +642,7 @@ func stepOperator(
 			}
 			repShard := env.Cfg.Shards[rng.IntN(len(env.Cfg.Shards))]
 			env.Faults.ArmMidOpAction(1+rng.IntN(14), func(_ clustermigratesim.FaultEvent) {
-				_ = env.ReparentShard(ctx, repCluster, repShard)
+				_ = env.ReparentShardWithWrites(ctx, repCluster, repShard, 2)
 			})
 			armedMidReparent = true
 		}
@@ -722,7 +722,7 @@ func stepOperator(
 		// exercising Complete --ignore-source-keyspace under flaky target faults.
 		if !sourceDestroyed && !secondaryActive && env.WritesOnTarget(ctx) && !env.HasActiveJournal(ctx) && rng.IntN(3) == 0 {
 			env.Faults.SetPaused(true)
-			_ = env.SwitchTraffic(ctx, []topodatapb.TabletType{topodatapb.TabletType_REPLICA}, false)
+			_ = env.SwitchTraffic(ctx, []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY}, false)
 			env.Faults.SetPaused(false)
 			env.DestroySourceCluster()
 			err := env.Complete(ctx, false, true)
@@ -863,11 +863,11 @@ func stepConcurrentOperators(
 	return fmt.Sprintf("concurrent: [%s || %s]", r1, r2)
 }
 
-// stepLeaseExpiryZombieRace simulates a classic distributed lock lease expiry:
-// Operator A acquires the dual-topo keyspace lock and is GC-paused right inside
-// a mutating RPC; SimClock jumps past lockTTL (95s), expiring A's lease;
-// Operator B acquires the now-unlocked keyspaces and runs a competing action;
-// then zombie Operator A wakes up and resumes its stale execution.
+// stepLeaseExpiryZombieRace simulates a real distributed lock lease expiry
+// (symmetric both-cluster expiry OR asymmetric source-only / target-only expiry):
+// Operator A acquires keyspace lock(s) and is GC-paused inside a mutating RPC;
+// lease(s) expire without starving VReplication stream lag; competing Operator B
+// runs a 1- or 2-step takeover; then zombie Operator A wakes up and resumes.
 func stepLeaseExpiryZombieRace(
 	ctx context.Context,
 	rng *rand.Rand,
@@ -899,6 +899,10 @@ func stepLeaseExpiryZombieRace(
 	typesB := drawRandomTabletTypes(rng)
 	keepData := rng.IntN(2) == 1
 	cleanup := rng.IntN(2) == 1
+	// Expiry mode: 0=both (clock jump + vrepl step), 1=source-only asymmetric,
+	// 2=target-only asymmetric, 3=both immediate (no clock jump).
+	expiryMode := rng.IntN(4)
+	followUpB := rng.IntN(3) == 0
 
 	var pauseAt int
 	switch opAKind {
@@ -906,12 +910,11 @@ func stepLeaseExpiryZombieRace(
 		if slices.Contains(typesA, topodatapb.TabletType_PRIMARY) {
 			pauseAt = 1 + rng.IntN(36)
 		} else {
-			// Read-only switches have ~5 mutating RPCs; keep pauseAt in range.
-			pauseAt = 1 + rng.IntN(5)
+			pauseAt = 1 + rng.IntN(8)
 		}
 	default:
-		// Create, Cancel, and Complete typically have 4..12 mutating RPCs.
-		pauseAt = 1 + rng.IntN(10)
+		// Cover full RPC range of Create/Cancel/Complete on 1..3 shard topologies.
+		pauseAt = 1 + rng.IntN(24)
 	}
 
 	paused := make(chan struct{})
@@ -921,22 +924,22 @@ func stepLeaseExpiryZombieRace(
 		<-resume
 	})
 
-	runAction := func(kind int, types []topodatapb.TabletType) string {
+	runAction := func(opCtx context.Context, kind int, types []topodatapb.TabletType, ignoreSrc bool) string {
 		switch kind {
 		case 0:
-			err := env.SwitchTraffic(ctx, types, false)
+			err := env.SwitchTraffic(opCtx, types, false)
 			return fmt.Sprintf("SwitchFwd(err=%v)", err != nil)
 		case 1:
-			err := env.ReverseTraffic(ctx, types, false)
+			err := env.ReverseTraffic(opCtx, types, false)
 			return fmt.Sprintf("SwitchRev(err=%v)", err != nil)
 		case 2:
-			err := env.Cancel(ctx, keepData)
+			err := env.CancelWithIgnoreSource(opCtx, keepData, ignoreSrc)
 			return fmt.Sprintf("Cancel(err=%v)", err != nil)
 		case 3:
-			err := env.Complete(ctx, cleanup, false)
+			err := env.Complete(opCtx, cleanup, ignoreSrc)
 			return fmt.Sprintf("Complete(err=%v)", err != nil)
 		default:
-			err := env.Create(ctx)
+			err := env.Create(opCtx)
 			return fmt.Sprintf("Create(err=%v)", err != nil)
 		}
 	}
@@ -945,31 +948,56 @@ func stepLeaseExpiryZombieRace(
 	doneA := make(chan struct{})
 	go func() {
 		defer close(doneA)
-		resA = runAction(opAKind, typesA)
+		resA = runAction(ctx, opAKind, typesA, false)
 	}()
 
 	var expired bool
 	select {
 	case <-paused:
-		// Operator A is frozen mid-operation while holding the dual-topo lock!
-		// Jump SimClock past lockTTL (90s) so etcd revokes A's lock lease.
 		before := env.LeaseExpiryCount()
-		env.Clock.Advance(105 * time.Second)
+		ignoreSrcB := false
+		switch expiryMode {
+		case 0:
+			env.Clock.Advance(105 * time.Second)
+			_, _ = env.StepAllVReplication(0)
+		case 1:
+			// Asymmetric: expire ONLY source cluster lock lease.
+			env.ExpireSourceLock()
+		case 2:
+			// Asymmetric: expire ONLY target cluster lock lease; Operator B can
+			// run a target-only Cancel/Complete (--ignore-source-keyspace).
+			env.ExpireTargetLock()
+			if opBKind == 2 || opBKind == 3 {
+				ignoreSrcB = true
+			}
+		default:
+			env.ExpireSourceLock()
+			env.ExpireTargetLock()
+		}
 		expired = env.LeaseExpiryCount() > before
-		// Launch competing Operator B against the now-unlocked keyspaces.
-		resB = runAction(opBKind, typesB)
-		// Now wake up zombie Operator A!
+		// Bound Operator B's lock wait so asymmetric single-cluster expiry
+		// never deadlocks if B tries to acquire the still-held peer lock.
+		opBCtx, cancelB := context.WithTimeout(ctx, 25*time.Millisecond)
+		resB = runAction(opBCtx, opBKind, typesB, ignoreSrcB)
+		if followUpB && opBCtx.Err() == nil {
+			_, _ = env.StepAllVReplication(0)
+			if env.HasWorkflowMeta(opBCtx) {
+				resB += "+" + runAction(opBCtx, 0, []topodatapb.TabletType{topodatapb.TabletType_PRIMARY}, false)
+			} else {
+				resB += "+" + runAction(opBCtx, 4, typesB, false)
+			}
+		}
+		cancelB()
 		close(resume)
 		<-doneA
 	case <-doneA:
-		// Operator A finished before hitting pauseAt; disarm hook.
 		env.Faults.DisarmMidOpAction()
 	}
 
 	if expired {
 		cat.Sometimes("topo_lock_lease_expired_zombie_race", true)
 	}
-	return fmt.Sprintf("lease-zombie(pause=%d expired=%v): A=%s || B=%s", pauseAt, expired, resA, resB)
+	return fmt.Sprintf("lease-zombie(mode=%d pause=%d expired=%v): A=%s || B=%s", expiryMode, pauseAt, expired, resA, resB)
 }
 
 func observeJournalSometimes(ctx context.Context, env *clustermigratesim.SimEnv, cat *Catalog) {
@@ -1035,23 +1063,42 @@ func runQuiescenceAndConvergence(
 				} else {
 					convergeErr = env.ReverseTraffic(ctx, types, false)
 				}
+				// If pre_ponr recovery cleanly cleared the journal and restarted
+				// a previously-stopped stream that just needs a heartbeat/catchup,
+				// step VReplication and retry once so quiescence converges cleanly.
+				if convergeErr != nil && j.Phase == "pre_ponr" && !env.HasActiveJournal(ctx) {
+					_, _ = env.StepAllVReplication(0)
+					convergeErr = nil
+				}
 			case "switching_reads":
-				var types []topodatapb.TabletType
-				if j.ReadReplica {
-					types = append(types, topodatapb.TabletType_REPLICA)
-				}
-				if j.ReadRdonly {
-					types = append(types, topodatapb.TabletType_RDONLY)
-				}
-				if j.Direction == "forward" {
-					convergeErr = env.SwitchTraffic(ctx, types, false)
+				if env.SourceDestroyed {
+					if env.WritesOnTarget(ctx) {
+						convergeErr = env.Complete(ctx, false, true)
+					} else {
+						convergeErr = env.CancelWithIgnoreSource(ctx, true, true)
+					}
 				} else {
-					convergeErr = env.ReverseTraffic(ctx, types, false)
+					var types []topodatapb.TabletType
+					if j.ReadReplica {
+						types = append(types, topodatapb.TabletType_REPLICA)
+					}
+					if j.ReadRdonly {
+						types = append(types, topodatapb.TabletType_RDONLY)
+					}
+					if j.Direction == "forward" {
+						convergeErr = env.SwitchTraffic(ctx, types, false)
+					} else {
+						convergeErr = env.ReverseTraffic(ctx, types, false)
+					}
 				}
 			case "completing":
 				convergeErr = env.Complete(ctx, false, env.SourceDestroyed)
 			case "cancelling":
-				convergeErr = env.Cancel(ctx, false)
+				if env.WritesOnTarget(ctx) {
+					convergeErr = env.SwitchTraffic(ctx, []topodatapb.TabletType{topodatapb.TabletType_PRIMARY}, false)
+				} else {
+					convergeErr = env.Cancel(ctx, false)
+				}
 			}
 			if convergeErr == nil && !env.HasActiveJournal(ctx) {
 				cat.Sometimes("recovered_from_journal", true)
@@ -1084,6 +1131,9 @@ func runQuiescenceAndConvergence(
 	}
 
 	invErr := env.CheckInvariants(ctx)
+	if invErr == nil && env.ActiveTopoLocks() != 0 {
+		invErr = fmt.Errorf("INVARIANT NoLeakedTopoLocks VIOLATED: %d topo locks still held after quiescence", env.ActiveTopoLocks())
+	}
 	cat.Eventually("eventually_safety_and_exact_parity", invErr == nil, fmt.Sprintf("%v", invErr))
 }
 

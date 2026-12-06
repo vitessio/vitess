@@ -69,6 +69,13 @@ type FaultController struct {
 	// matching write/RPC operations.
 	failAtCountdown int
 
+	// afterCommitCountdown, when > 0, decrements on CheckAfter calls and forces
+	// a deterministic ambiguous after-commit reply drop when it reaches 0.
+	afterCommitCountdown int
+
+	// afterCommitCountdownFired records whether afterCommitCountdown fired.
+	afterCommitCountdownFired bool
+
 	// countdownMutatingOnly restricts countdown faults to mutating/switch-critical
 	// operations when true so read-only probes don't skew step numbers.
 	countdownMutatingOnly bool
@@ -529,13 +536,48 @@ func (fc *FaultController) Check(layer, cluster, op, target string, mutating boo
 	return failErr
 }
 
+// ArmAfterCommitCountdown injects a one-shot ambiguous after-commit reply drop
+// on the step-th CheckAfter call (1-indexed) for exhaustive 1..N boundary testing.
+func (fc *FaultController) ArmAfterCommitCountdown(step int) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	fc.afterCommitCountdown = step
+	fc.afterCommitCountdownFired = false
+}
+
+// AfterCommitCountdownFired reports whether ArmAfterCommitCountdown fired.
+func (fc *FaultController) AfterCommitCountdownFired() bool {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	return fc.afterCommitCountdownFired
+}
+
+// DisarmAfterCommitCountdown clears any pending after-commit countdown.
+func (fc *FaultController) DisarmAfterCommitCountdown() {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	fc.afterCommitCountdown = 0
+}
+
 // CheckAfter simulates an ambiguous network failure AFTER a mutating topo or
 // tablet RPC has already committed on the server: the caller receives an error
 // even though the server state was mutated.
 func (fc *FaultController) CheckAfter(layer, cluster, op, target string) error {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
-	if fc.pauseDepth > 0 || !fc.randEnabled || fc.randAfterProb <= 0 {
+	if fc.pauseDepth > 0 {
+		return nil
+	}
+	if fc.afterCommitCountdown > 0 {
+		fc.afterCommitCountdown--
+		if fc.afterCommitCountdown == 0 {
+			fc.afterCommitCountdownFired = true
+			fc.randAfterFaults++
+			return fmt.Errorf("%w: countdown after-commit reply drop at seq=%d on %s:%s:%s(%s)",
+				ErrInjectedFault, fc.seq, layer, cluster, op, target)
+		}
+	}
+	if !fc.randEnabled || fc.randAfterProb <= 0 {
 		return nil
 	}
 	key := "after:" + layer + ":" + cluster + ":" + op + ":" + target

@@ -29,6 +29,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strconv"
+	"strings"
 
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/vtctl/workflow/clustermigrate/dst"
@@ -51,6 +53,7 @@ func main() {
 		branchFactor    = flag.Int("branch-factor", 3, "Child timelines forked per interesting state in --multiverse mode")
 		maxDepth        = flag.Int("max-depth", 3, "Max nested branch depth in --multiverse mode")
 		maxTimelines    = flag.Int("max-timelines", 500, "Max total timelines in --multiverse mode")
+		branchSplitsRaw = flag.String("branch-splits", "", "Comma-separated tick:seed branch splits for replaying a multiverse timeline")
 		verbose         = flag.Bool("verbose", false, "Print full event trace for single-seed replay")
 		requireAll      = flag.Bool("require-sometimes", true, "Fail campaign if any declared Sometimes assertion is never reached")
 	)
@@ -64,6 +67,23 @@ func main() {
 	ctx := context.Background()
 
 	if *singleSeed != 0 {
+		var splits []dst.BranchSplit
+		if *branchSplitsRaw != "" {
+			for pair := range strings.SplitSeq(*branchSplitsRaw, ",") {
+				tStr, sStr, ok := strings.Cut(strings.TrimSpace(pair), ":")
+				if !ok {
+					fmt.Fprintf(os.Stderr, "invalid --branch-splits entry %q (want tick:seed)\n", pair)
+					os.Exit(2)
+				}
+				tVal, err1 := strconv.Atoi(tStr)
+				sVal, err2 := strconv.ParseUint(sStr, 10, 64)
+				if err1 != nil || err2 != nil {
+					fmt.Fprintf(os.Stderr, "invalid --branch-splits entry %q\n", pair)
+					os.Exit(2)
+				}
+				splits = append(splits, dst.BranchSplit{Tick: tVal, Seed: sVal})
+			}
+		}
 		seedCfg := dst.SeedConfig{
 			Seed:            *singleSeed,
 			Ticks:           *ticks,
@@ -72,6 +92,7 @@ func main() {
 			AfterCommitProb: *flakyAfter,
 			ConcurrentRate:  *concurrentRate,
 			LeaseExpiryRate: *leaseExpiryRate,
+			BranchSplits:    splits,
 			RecordTrace:     true,
 		}
 		res, err := dst.RunSeed(ctx, seedCfg)
