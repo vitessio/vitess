@@ -25,6 +25,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vschemapb "vitess.io/vitess/go/vt/proto/vschema"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topotools"
@@ -171,9 +172,35 @@ func (s *Service) cleanupPeerIfUnreferenced(ctx context.Context, ts *topo.Server
 	return ts.DeleteExternalVitessCluster(ctx, peerName)
 }
 
-func updateKeyspaceRouteTargets(ctx context.Context, ts *topo.Server, reason string, updates map[string]topo.KeyspaceRoute) error {
+func (s *Service) updateKeyspaceRouteTargets(ctx context.Context, ts *topo.Server, reason string, updates map[string]topo.KeyspaceRoute, checkLocks func() error) error {
+	if s.buggify != nil && s.buggify.SkipLeaseFencingCheck {
+		// Buggify Bug #21: blind read-modify-write without CAS version or lease check.
+		rules, err := topotools.GetKeyspaceRouteTargets(ctx, ts)
+		if err != nil {
+			return err
+		}
+		maps.Copy(rules, updates)
+		krr := &vschemapb.KeyspaceRoutingRules{}
+		for from, target := range rules {
+			krr.Rules = append(krr.Rules, &vschemapb.KeyspaceRoutingRule{
+				FromKeyspace:      from,
+				ToKeyspace:        target.Keyspace,
+				ToExternalCluster: target.ExternalCluster,
+			})
+		}
+		return ts.SaveKeyspaceRoutingRules(ctx, krr)
+	}
+	return updateKeyspaceRouteTargets(ctx, ts, reason, updates, checkLocks)
+}
+
+func updateKeyspaceRouteTargets(ctx context.Context, ts *topo.Server, reason string, updates map[string]topo.KeyspaceRoute, checkLocks func() error) error {
 	run := func() error {
 		return topotools.UpdateKeyspaceRouteTargets(ctx, ts, reason, func(ctx context.Context, rules *map[string]topo.KeyspaceRoute) error {
+			if checkLocks != nil {
+				if err := checkLocks(); err != nil {
+					return err
+				}
+			}
 			maps.Copy((*rules), updates)
 			return nil
 		})
@@ -185,8 +212,13 @@ func updateKeyspaceRouteTargets(ctx context.Context, ts *topo.Server, reason str
 	return run()
 }
 
-func deleteKeyspaceRouteTargets(ctx context.Context, ts *topo.Server, reason, keyspace string) error {
+func deleteKeyspaceRouteTargets(ctx context.Context, ts *topo.Server, reason, keyspace string, checkLocks func() error) error {
 	return topotools.UpdateKeyspaceRouteTargets(ctx, ts, reason, func(ctx context.Context, rules *map[string]topo.KeyspaceRoute) error {
+		if checkLocks != nil {
+			if err := checkLocks(); err != nil {
+				return err
+			}
+		}
 		delete(*rules, keyspace)
 		delete(*rules, keyspace+replicaTabletSuffix)
 		delete(*rules, keyspace+rdonlyTabletSuffix)

@@ -91,6 +91,7 @@ type Clock interface {
 type StreamCreator func(
 	ctx context.Context,
 	sourceTs *topo.Server,
+	tmc tmclient.TabletManagerClient,
 	ms *vtctldatapb.MaterializeSettings,
 	req *tabletmanagerdatapb.CreateVReplicationWorkflowRequest,
 ) error
@@ -127,6 +128,10 @@ type BuggifyConfig struct {
 	// SkipCreateSourceDeniedGuard skips checking source DeniedTables in Create
 	// (re-introducing Bug #20).
 	SkipCreateSourceDeniedGuard bool
+
+	// SkipLeaseFencingCheck disables active keyspace lock lease verification
+	// before mutations (re-introducing Bug #21 zombie operator races).
+	SkipLeaseFencingCheck bool
 }
 
 // Option configures a Service.

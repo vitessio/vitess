@@ -176,36 +176,47 @@ func (s *Service) loadMeta(ctx context.Context, targetKeyspace, workflow string)
 	return &meta, nil
 }
 
-func (s *Service) saveJournal(ctx context.Context, targetKeyspace, workflow string, journal *clusterMigrateJournal) error {
+func (s *Service) saveJournalCAS(ctx context.Context, targetKeyspace, workflow string, journal *clusterMigrateJournal, version topo.Version) (topo.Version, error) {
 	raw, err := json.Marshal(journal)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return s.ts.UpsertMetadata(ctx, journalKey(targetKeyspace, workflow), string(raw))
+	if s.buggify != nil && s.buggify.SkipLeaseFencingCheck {
+		return nil, s.ts.UpsertMetadata(ctx, journalKey(targetKeyspace, workflow), string(raw))
+	}
+	return s.ts.SaveMetadataWithVersion(ctx, journalKey(targetKeyspace, workflow), string(raw), version)
 }
 
 func (s *Service) loadJournal(ctx context.Context, targetKeyspace, workflow string) (*clusterMigrateJournal, error) {
+	j, _, err := s.loadJournalWithVersion(ctx, targetKeyspace, workflow)
+	return j, err
+}
+
+func (s *Service) loadJournalWithVersion(ctx context.Context, targetKeyspace, workflow string) (*clusterMigrateJournal, topo.Version, error) {
 	key := journalKey(targetKeyspace, workflow)
-	entries, err := s.ts.GetMetadata(ctx, key)
+	raw, ver, err := s.ts.GetMetadataWithVersion(ctx, key)
 	if err != nil {
 		if topo.IsErrType(err, topo.NoNode) {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, err
-	}
-	raw, ok := entries[key]
-	if !ok {
-		return nil, nil
+		return nil, nil, err
 	}
 	var journal clusterMigrateJournal
 	if err := json.Unmarshal([]byte(raw), &journal); err != nil {
-		return nil, vterrors.Wrapf(err, "failed to decode ClusterMigrate journal for %s.%s", targetKeyspace, workflow)
+		return nil, nil, vterrors.Wrapf(err, "failed to decode ClusterMigrate journal for %s.%s", targetKeyspace, workflow)
 	}
-	return &journal, nil
+	return &journal, ver, nil
 }
 
 func (s *Service) deleteJournal(ctx context.Context, targetKeyspace, workflow string) error {
-	err := s.ts.DeleteMetadata(ctx, journalKey(targetKeyspace, workflow))
+	return s.deleteJournalCAS(ctx, targetKeyspace, workflow, nil)
+}
+
+func (s *Service) deleteJournalCAS(ctx context.Context, targetKeyspace, workflow string, version topo.Version) error {
+	if s.buggify != nil && s.buggify.SkipLeaseFencingCheck {
+		version = nil
+	}
+	err := s.ts.DeleteMetadataWithVersion(ctx, journalKey(targetKeyspace, workflow), version)
 	if topo.IsErrType(err, topo.NoNode) {
 		return nil
 	}

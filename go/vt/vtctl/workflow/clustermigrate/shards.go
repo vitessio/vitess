@@ -127,6 +127,31 @@ func loadServingShardPrimaries(ctx context.Context, ts *topo.Server, keyspace st
 	return result, nil
 }
 
+// checkClusterLocks verifies that the caller still holds valid, non-expired
+// topo lock leases on the keyspace(s) locked for this migration operation.
+func (s *Service) checkClusterLocks(sourceLockCtx context.Context, sourceKs string, targetLockCtx context.Context, targetKs string) error {
+	if s.buggify != nil && s.buggify.SkipLeaseFencingCheck {
+		return nil
+	}
+	if targetLockCtx != nil {
+		if err := topo.CheckKeyspaceLocked(targetLockCtx, targetKs); err != nil {
+			return vterrors.Wrapf(err, "target keyspace %s lock lease lost", targetKs)
+		}
+	}
+	if sourceLockCtx != nil {
+		if err := topo.CheckKeyspaceLocked(sourceLockCtx, sourceKs); err != nil {
+			return vterrors.Wrapf(err, "source keyspace %s lock lease lost", sourceKs)
+		}
+	}
+	return nil
+}
+
+func (s *Service) newLockChecker(sourceLockCtx context.Context, sourceKs string, targetLockCtx context.Context, targetKs string) func() error {
+	return func() error {
+		return s.checkClusterLocks(sourceLockCtx, sourceKs, targetLockCtx, targetKs)
+	}
+}
+
 func lockBothClusterKeyspaces(
 	ctx context.Context,
 	sourceTs *topo.Server,

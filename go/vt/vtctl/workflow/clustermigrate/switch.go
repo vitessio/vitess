@@ -97,6 +97,8 @@ func (s *Service) switchTraffic(ctx context.Context, req *vtctldatapb.ClusterMig
 		return nil, err
 	}
 	defer unlock(&err)
+	checkLocks := s.newLockChecker(sourceLockCtx, meta.SourceKeyspace, targetLockCtx, meta.TargetKeyspace)
+	s = s.withFencedTMC(checkLocks)
 
 	// Re-load metadata UNDER the dual-topo lock to prevent a TOCTOU race with a
 	// concurrent Complete or Cancel that finished while we were waiting on locks.
@@ -118,13 +120,13 @@ func (s *Service) switchTraffic(ctx context.Context, req *vtctldatapb.ClusterMig
 	// When both writes and reads are requested, switch writes FIRST so a write
 	// rollback never leaks unpublished read routing rules into topo.
 	if switchPrimary {
-		if err := s.switchWrites(ctx, sourceLockCtx, targetLockCtx, meta, sourceTs, direction, timeout, maxLagSecs, req.Force); err != nil {
+		if err := s.switchWrites(ctx, sourceLockCtx, targetLockCtx, checkLocks, meta, sourceTs, direction, timeout, maxLagSecs, req.Force); err != nil {
 			return nil, err
 		}
 	}
 
 	if switchReplica || switchRdonly {
-		if err := s.switchReads(ctx, meta, sourceTs, switchReplica, switchRdonly, direction, maxLagSecs); err != nil {
+		if err := s.switchReads(ctx, checkLocks, meta, sourceTs, switchReplica, switchRdonly, direction, maxLagSecs); err != nil {
 			return nil, err
 		}
 	}
@@ -147,6 +149,7 @@ func (s *Service) switchTraffic(ctx context.Context, req *vtctldatapb.ClusterMig
 
 func (s *Service) switchReads(
 	ctx context.Context,
+	checkLocks func() error,
 	meta *clusterMigrateMeta,
 	sourceTs *topo.Server,
 	switchReplica bool,
@@ -154,9 +157,11 @@ func (s *Service) switchReads(
 	direction Direction,
 	maxLagSecs int64,
 ) error {
-	if j, jErr := s.loadJournal(ctx, meta.TargetKeyspace, meta.Workflow); jErr != nil {
+	j, journalVer, jErr := s.loadJournalWithVersion(ctx, meta.TargetKeyspace, meta.Workflow)
+	if jErr != nil {
 		return jErr
-	} else if j != nil {
+	}
+	if j != nil {
 		if j.Phase != journalPhaseSwitchingReads {
 			return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
 				"cannot switch reads while an incomplete %s switch (phase=%s) is pending; retry that operation first",
@@ -192,32 +197,46 @@ func (s *Service) switchReads(
 		}
 	}
 
-	// Persist switching_reads journal before mutating read routing rules so
-	// a crash between target and source SrvVSchema rebuilds is durably tracked.
-	if err := s.saveJournal(ctx, meta.TargetKeyspace, meta.Workflow, &clusterMigrateJournal{
+	// Persist switching_reads journal using CAS (Create when absent, versioned
+	// Update when retrying) so a delayed zombie switch can never overwrite a
+	// completing/cancelling journal written by another operator.
+	if err := checkLocks(); err != nil {
+		return err
+	}
+	journalVer, err = s.saveJournalCAS(ctx, meta.TargetKeyspace, meta.Workflow, &clusterMigrateJournal{
 		Direction:   directionString(direction),
 		Phase:       journalPhaseSwitchingReads,
 		AttemptID:   s.now().UnixNano(),
 		ReadReplica: switchReplica,
 		ReadRdonly:  switchRdonly,
-	}); err != nil {
+	}, journalVer)
+	if err != nil {
 		return vterrors.Wrapf(err, "failed to persist read-switch journal")
 	}
 
 	sourceRoutes, targetRoutes := buildReadRoutes(meta, switchReplica, switchRdonly, direction)
-	if err := updateKeyspaceRouteTargets(ctx, s.ts, "ClusterMigrateSwitchReads", targetRoutes); err != nil {
+	if err := s.updateKeyspaceRouteTargets(ctx, s.ts, "ClusterMigrateSwitchReads", targetRoutes, checkLocks); err != nil {
 		return vterrors.Wrapf(err, "failed to update target read routing rules")
 	}
-	if err := updateKeyspaceRouteTargets(ctx, sourceTs, "ClusterMigrateSwitchReads", sourceRoutes); err != nil {
+	if err := s.updateKeyspaceRouteTargets(ctx, sourceTs, "ClusterMigrateSwitchReads", sourceRoutes, checkLocks); err != nil {
 		return vterrors.Wrapf(err, "failed to update source read routing rules")
+	}
+	if err := checkLocks(); err != nil {
+		return err
 	}
 	if err := s.ts.RebuildSrvVSchema(ctx, nil); err != nil {
 		return vterrors.Wrapf(err, "failed to rebuild target SrvVSchema")
 	}
+	if err := checkLocks(); err != nil {
+		return err
+	}
 	if err := sourceTs.RebuildSrvVSchema(ctx, nil); err != nil {
 		return vterrors.Wrapf(err, "failed to rebuild source SrvVSchema")
 	}
-	if err := s.deleteJournal(ctx, meta.TargetKeyspace, meta.Workflow); err != nil {
+	if err := checkLocks(); err != nil {
+		return err
+	}
+	if err := s.deleteJournalCAS(ctx, meta.TargetKeyspace, meta.Workflow, journalVer); err != nil {
 		return vterrors.Wrapf(err, "failed to clear read-switch journal")
 	}
 	return nil
@@ -287,6 +306,7 @@ func (s *Service) switchWrites(
 	ctx context.Context,
 	sourceLockCtx context.Context,
 	targetLockCtx context.Context,
+	checkLocks func() error,
 	meta *clusterMigrateMeta,
 	sourceTs *topo.Server,
 	direction Direction,
@@ -326,7 +346,7 @@ func (s *Service) switchWrites(
 		return err
 	}
 
-	journal, err := s.loadJournal(ctx, meta.TargetKeyspace, meta.Workflow)
+	journal, journalVer, err := s.loadJournalWithVersion(ctx, meta.TargetKeyspace, meta.Workflow)
 	if err != nil {
 		return err
 	}
@@ -409,17 +429,29 @@ func (s *Service) switchWrites(
 			return vterrors.Wrapf(err, "pre-flight refresh failed on %s.%s", to.peerName, to.keyspace)
 		}
 
+		if err := checkLocks(); err != nil {
+			return err
+		}
 		journal = &clusterMigrateJournal{
 			AttemptID: s.now().UnixNano(),
 			Direction: directionString(direction),
 			Phase:     journalPhasePrePoNR,
 		}
-		if err := s.saveJournal(ctx, meta.TargetKeyspace, meta.Workflow, journal); err != nil {
+		journalVer, err = s.saveJournalCAS(ctx, meta.TargetKeyspace, meta.Workflow, journal, journalVer)
+		if err != nil {
 			return vterrors.Wrapf(err, "failed to persist pre-PoNR switch journal")
 		}
 
 		reverseSetupAttempted := false
 		rollbackPrePoNR := func() {
+			if lockErr := checkLocks(); lockErr != nil {
+				s.logger.Warn("aborting pre-PoNR rollback because keyspace lock lease was lost",
+					slog.String("target_keyspace", meta.TargetKeyspace),
+					slog.String("workflow", meta.Workflow),
+					slog.Any("error", lockErr),
+				)
+				return
+			}
 			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(fromLockCtx), 30*time.Second)
 			defer cancel()
 			rollbackOK := true
@@ -432,6 +464,9 @@ func (s *Service) switchWrites(
 					)
 				}
 			}
+			if lockErr := checkLocks(); lockErr != nil {
+				return
+			}
 			if err := s.setDeniedTables(rbCtx, from.ts, from.keyspace, fromPrimaries, meta.Tables, true, force); err != nil {
 				rollbackOK = false
 				s.logger.Error("rollback failed to clear DeniedTables",
@@ -439,6 +474,9 @@ func (s *Service) switchWrites(
 					slog.String("keyspace", from.keyspace),
 					slog.Any("error", err),
 				)
+			}
+			if lockErr := checkLocks(); lockErr != nil {
+				return
 			}
 			if err := s.startWorkflow(rbCtx, toPrimaries, to.workflow); err != nil {
 				rollbackOK = false
@@ -453,7 +491,10 @@ func (s *Service) switchWrites(
 			// Keeping the journal alive on partial rollback failure blocks Complete
 			// and opposite-direction switches until retry heals DeniedTables/streams.
 			if rollbackOK || (s.buggify != nil && s.buggify.AlwaysDeletePrePoNRJournal) {
-				if err := s.deleteJournal(rbCtx, meta.TargetKeyspace, meta.Workflow); err != nil {
+				if lockErr := checkLocks(); lockErr != nil {
+					return
+				}
+				if err := s.deleteJournalCAS(rbCtx, meta.TargetKeyspace, meta.Workflow, journalVer); err != nil {
 					s.logger.Error("rollback failed to delete pre-PoNR journal",
 						slog.String("target_keyspace", meta.TargetKeyspace),
 						slog.String("workflow", meta.Workflow),
@@ -470,12 +511,20 @@ func (s *Service) switchWrites(
 		}
 
 		// Step 1a: Freeze writes on from primaries.
+		if err := checkLocks(); err != nil {
+			rollbackPrePoNR()
+			return err
+		}
 		if err := s.setDeniedTables(fromLockCtx, from.ts, from.keyspace, fromPrimaries, meta.Tables, false, force); err != nil {
 			rollbackPrePoNR()
 			return vterrors.Wrapf(err, "failed to stop writes on %s.%s", from.peerName, from.keyspace)
 		}
 
 		// Step 1b: 2-cycle LOCK TABLES READ drain with bounded timeout.
+		if err := checkLocks(); err != nil {
+			rollbackPrePoNR()
+			return err
+		}
 		if s.buggify == nil || !s.buggify.SkipDrainInFlightTx {
 			if err := s.drainInFlightTransactions(ctx, fromPrimaries, meta.Tables); err != nil {
 				rollbackPrePoNR()
@@ -490,6 +539,10 @@ func (s *Service) switchWrites(
 		}
 
 		// Step 2: Wait for exact GTID catch-up on to, then freeze to streams.
+		if err := checkLocks(); err != nil {
+			rollbackPrePoNR()
+			return err
+		}
 		if err := s.waitForCatchupAndFreeze(ctx, toPrimaries, to.workflow, fromPositions, timeout); err != nil {
 			rollbackPrePoNR()
 			return vterrors.Wrapf(err, "failed waiting for catchup on %s.%s", to.peerName, to.keyspace)
@@ -502,17 +555,26 @@ func (s *Service) switchWrites(
 		}
 
 		// Step 3: Create stopped reverse VReplication streams on from reading from to.
+		if err := checkLocks(); err != nil {
+			rollbackPrePoNR()
+			return err
+		}
 		reverseSetupAttempted = true
 		if err := s.setupReverseVReplication(ctx, meta, from, to, fromPrimaries, toPrimaries, toPositions); err != nil {
 			rollbackPrePoNR()
 			return vterrors.Wrapf(err, "failed to create reverse VReplication on %s.%s", from.peerName, from.keyspace)
 		}
 
-		// Durable Point of No Return: persist journal BEFORE clearing DeniedTables on to.
+		// Durable Point of No Return: verify leases and persist journal BEFORE clearing DeniedTables on to.
+		if err := checkLocks(); err != nil {
+			rollbackPrePoNR()
+			return err
+		}
 		journal.Phase = journalPhasePoNR
 		journal.FromPositions = fromPositions
 		journal.ToPositions = toPositions
-		if err := s.saveJournal(ctx, meta.TargetKeyspace, meta.Workflow, journal); err != nil {
+		journalVer, err = s.saveJournalCAS(ctx, meta.TargetKeyspace, meta.Workflow, journal, journalVer)
+		if err != nil {
 			rollbackPrePoNR()
 			return vterrors.Wrapf(err, "failed to persist PoNR switch journal")
 		}
@@ -530,36 +592,51 @@ func (s *Service) switchWrites(
 	defer postCancel()
 	postToLockCtx := context.WithoutCancel(toLockCtx)
 
-	// Step 4 (Post-PoNR): Allow writes on to primaries.
+	// Step 4 (Post-PoNR): Allow writes on to primaries (only while lock leases remain valid).
+	if err := checkLocks(); err != nil {
+		return err
+	}
 	if err := s.setDeniedTables(postToLockCtx, to.ts, to.keyspace, toPrimaries, meta.Tables, true, force); err != nil {
 		return vterrors.Wrapf(err, "failed to allow writes on %s.%s", to.peerName, to.keyspace)
 	}
 
 	// Step 5 (Post-PoNR): Flip primary routing rules (to first, then from) and rebuild SrvVSchema.
-	if err := updateKeyspaceRouteTargets(postCtx, to.ts, "ClusterMigrateSwitchWrites", map[string]topo.KeyspaceRoute{
+	if err := s.updateKeyspaceRouteTargets(postCtx, to.ts, "ClusterMigrateSwitchWrites", map[string]topo.KeyspaceRoute{
 		to.keyspace: desiredToRoute,
-	}); err != nil {
+	}, checkLocks); err != nil {
 		return vterrors.Wrapf(err, "failed to update primary routing on %s", to.peerName)
+	}
+	if err := checkLocks(); err != nil {
+		return err
 	}
 	if err := to.ts.RebuildSrvVSchema(postCtx, nil); err != nil {
 		return vterrors.Wrapf(err, "failed to rebuild SrvVSchema on %s", to.peerName)
 	}
 
-	if err := updateKeyspaceRouteTargets(postCtx, from.ts, "ClusterMigrateSwitchWrites", map[string]topo.KeyspaceRoute{
+	if err := s.updateKeyspaceRouteTargets(postCtx, from.ts, "ClusterMigrateSwitchWrites", map[string]topo.KeyspaceRoute{
 		from.keyspace: desiredFromRoute,
-	}); err != nil {
+	}, checkLocks); err != nil {
 		return vterrors.Wrapf(err, "failed to update primary routing on %s", from.peerName)
+	}
+	if err := checkLocks(); err != nil {
+		return err
 	}
 	if err := from.ts.RebuildSrvVSchema(postCtx, nil); err != nil {
 		return vterrors.Wrapf(err, "failed to rebuild SrvVSchema on %s", from.peerName)
 	}
 
 	// Step 6 (Post-PoNR): Start reverse VReplication on from.
+	if err := checkLocks(); err != nil {
+		return err
+	}
 	if err := s.startWorkflow(postCtx, fromPrimaries, from.workflow); err != nil {
 		return vterrors.Wrapf(err, "failed to start reverse VReplication on %s.%s", from.peerName, from.keyspace)
 	}
 
-	if err := s.deleteJournal(postCtx, meta.TargetKeyspace, meta.Workflow); err != nil {
+	if err := checkLocks(); err != nil {
+		return err
+	}
+	if err := s.deleteJournalCAS(postCtx, meta.TargetKeyspace, meta.Workflow, journalVer); err != nil {
 		return vterrors.Wrapf(err, "failed to clear switch journal")
 	}
 

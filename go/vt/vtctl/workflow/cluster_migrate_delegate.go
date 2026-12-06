@@ -24,6 +24,7 @@ import (
 	vtctldatapb "vitess.io/vitess/go/vt/proto/vtctldata"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/vtctl/workflow/clustermigrate"
+	"vitess.io/vitess/go/vt/vttablet/tmclient"
 )
 
 func (s *Server) clusterMigrateService() *clustermigrate.Service {
@@ -32,14 +33,18 @@ func (s *Server) clusterMigrateService() *clustermigrate.Service {
 		clustermigrate.WithStreamCreator(func(
 			ctx context.Context,
 			sourceTs *topo.Server,
+			tmc tmclient.TabletManagerClient,
 			ms *vtctldatapb.MaterializeSettings,
 			req *tabletmanagerdatapb.CreateVReplicationWorkflowRequest,
 		) error {
+			if tmc == nil {
+				tmc = s.tmc
+			}
 			mz := &materializer{
 				ctx:          ctx,
 				ts:           s.ts,
 				sourceTs:     sourceTs,
-				tmc:          s.tmc,
+				tmc:          tmc,
 				ms:           ms,
 				env:          s.env,
 				workflowType: binlogdatapb.VReplicationWorkflowType_Migrate,
