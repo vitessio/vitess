@@ -37,7 +37,10 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/spf13/pflag"
@@ -59,6 +62,10 @@ var (
 
 // Factory is the etcd2 topo.Factory implementation.
 type Factory struct {
+	// customProfile indicates this factory was built from an explicit peer
+	// credential profile and must not fall back to process-wide local TLS flags.
+	customProfile bool
+
 	// username overrides etcd basic auth username when non-empty.
 	username string
 
@@ -79,11 +86,12 @@ type Factory struct {
 // credentials and optional mTLS paths for an external etcd cluster.
 func (f Factory) WithCredentialProfile(profile topo.TopoCredentialProfile) topo.Factory {
 	return Factory{
-		username: profile.Username,
-		password: profile.Password,
-		certPath: profile.CertPath,
-		keyPath:  profile.KeyPath,
-		caPath:   profile.CaPath,
+		customProfile: true,
+		username:      profile.Username,
+		password:      profile.Password,
+		certPath:      profile.CertPath,
+		keyPath:       profile.KeyPath,
+		caPath:        profile.CaPath,
 	}
 }
 
@@ -94,6 +102,9 @@ func (f Factory) HasGlobalReadOnlyCell(serverAddr, root string) bool {
 
 // Create is part of the topo.Factory interface.
 func (f Factory) Create(cell, serverAddr, root string) (topo.Conn, error) {
+	if f.customProfile {
+		return newServerWithAuthOpts(serverAddr, root, f.certPath, f.keyPath, f.caPath, f.username, f.password)
+	}
 	if f.username == "" && f.password == "" && f.certPath == "" && f.keyPath == "" && f.caPath == "" {
 		return NewServer(serverAddr, root)
 	}
@@ -121,6 +132,12 @@ type Server struct {
 	root string
 
 	running chan struct{}
+
+	// closeOnce ensures Close is idempotent and goroutine-safe.
+	closeOnce sync.Once
+
+	// closed marks the server closed without nilling cli under concurrent RPCs.
+	closed atomic.Bool
 }
 
 func init() {
@@ -140,51 +157,58 @@ func registerEtcd2TopoFlags(fs *pflag.FlagSet) {
 // This mimics the pattern used for context cancellation which gets converted
 // to topo.Interrupted by convertError().
 func (s *Server) checkClosed() error {
-	if s.cli == nil {
+	if s.closed.Load() || s.cli == nil {
 		return context.Canceled
 	}
 	return nil
 }
 
 // Close implements topo.Server.Close.
-// It will nil out the global and cells fields, so any attempt to
-// re-use this server will panic.
+// It marks the server closed and closes the etcd client without nilling s.cli
+// so concurrent in-flight RPCs fail cleanly instead of racing on a nil pointer.
 func (s *Server) Close() {
-	close(s.running)
-	s.cli.Close()
-	s.cli = nil
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		close(s.running)
+		if s.cli != nil {
+			s.cli.Close()
+		}
+	})
 }
 
 func newTLSConfig(certPath, keyPath, caPath string) (*tls.Config, error) {
-	var tlscfg *tls.Config
-	// If TLS is enabled, attach TLS config info.
-	if certPath != "" && keyPath != "" {
-		var (
-			cert *tls.Certificate
-			cp   *x509.CertPool
-			err  error
-		)
+	if (certPath != "") != (keyPath != "") {
+		return nil, errors.New("both client TLS cert and key paths must be set together")
+	}
+	if certPath == "" && keyPath == "" && caPath == "" {
+		return nil, nil
+	}
 
+	var (
+		cert *tls.Certificate
+		cp   *x509.CertPool
+		err  error
+	)
+	if certPath != "" && keyPath != "" {
 		cert, err = tlsutil.NewCert(certPath, keyPath, nil)
 		if err != nil {
 			return nil, err
 		}
+	}
+	if caPath != "" {
+		cp, err = tlsutil.NewCertPool([]string{caPath})
+		if err != nil {
+			return nil, err
+		}
+	}
 
-		if caPath != "" {
-			cp, err = tlsutil.NewCertPool([]string{caPath})
-			if err != nil {
-				return nil, err
-			}
-		}
-
-		tlscfg = &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			RootCAs:            cp,
-			InsecureSkipVerify: false,
-		}
-		if cert != nil {
-			tlscfg.Certificates = []tls.Certificate{*cert}
-		}
+	tlscfg := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		RootCAs:            cp,
+		InsecureSkipVerify: false,
+	}
+	if cert != nil {
+		tlscfg.Certificates = []tls.Certificate{*cert}
 	}
 	return tlscfg, nil
 }

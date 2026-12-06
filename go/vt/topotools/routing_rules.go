@@ -185,7 +185,8 @@ func saveKeyspaceRoutingRulesLocked(ctx context.Context, ts *topo.Server, rules 
 // are racing to create the initial keyspace routing rules then the first writer will win
 // and the other callers can immediately retry when getting the resulting topo.NodeExists
 // error. When the routing rules already exist, it will acquire a RoutingRulesLock and
-// then modify the keyspace routing rules in-place.
+// then modify the keyspace routing rules in-place using compare-and-swap while preserving
+// any ToExternalCluster annotations on untouched cross-cluster routes.
 func UpdateKeyspaceRoutingRules(ctx context.Context, ts *topo.Server, reason string,
 	update func(ctx context.Context, rules *map[string]string) error,
 ) (err error) {
@@ -208,17 +209,31 @@ func UpdateKeyspaceRoutingRules(ctx context.Context, ts *topo.Server, reason str
 		return nil
 	}
 	defer unlock(&err)
-	rules, err := GetKeyspaceRoutingRules(lockCtx, ts)
+	krr, version, err := ts.GetKeyspaceRoutingRulesWithVersion(lockCtx)
 	if err != nil {
 		return err
 	}
+	existingTargets := GetKeyspaceRouteTargetsMap(krr)
+	rules := GetKeyspaceRoutingRulesMap(krr)
 	if err := update(lockCtx, &rules); err != nil {
 		return err
 	}
-	if err := saveKeyspaceRoutingRulesLocked(lockCtx, ts, rules); err != nil {
+	if err := topo.CheckRoutingRulesLocked(lockCtx); err != nil {
 		return err
 	}
-	return nil
+	merged := make(map[string]topo.KeyspaceRoute, len(rules))
+	for from, to := range rules {
+		route := topo.KeyspaceRoute{Keyspace: to}
+		if prev, ok := existingTargets[from]; ok && prev.ExternalCluster != "" && prev.Keyspace == to {
+			route.ExternalCluster = prev.ExternalCluster
+		}
+		merged[from] = route
+	}
+	protoRules := buildKeyspaceRouteTargetsProto(merged)
+	if version == nil {
+		return ts.CreateKeyspaceRoutingRules(lockCtx, protoRules)
+	}
+	return ts.SaveKeyspaceRoutingRulesWithVersion(lockCtx, protoRules, version)
 }
 
 // GetKeyspaceRouteTargetsMap converts a KeyspaceRoutingRules proto into a map

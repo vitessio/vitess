@@ -75,6 +75,9 @@ func (ts *Server) GetMetadata(ctx context.Context, keyFilter string) (map[string
 
 		val, err := ts.getMetadata(ctx, k.Name)
 		if err != nil {
+			if IsErrType(err, NoNode) {
+				continue
+			}
 			return nil, err
 		}
 		result[k.Name] = val

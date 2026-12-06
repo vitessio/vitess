@@ -173,3 +173,30 @@ func TestSaveKeyspaceRoutingRulesLocked(t *testing.T) {
 		require.Errorf(t, err, "routing_rules is not locked (no locksInfo)")
 	})
 }
+
+// TestUpdateKeyspaceRoutingRulesPreservesExternalClusters verifies CP-5: a
+// normal MoveTables UpdateKeyspaceRoutingRules call on an unrelated keyspace
+// must never strip ToExternalCluster from active ClusterMigrate routes.
+func TestUpdateKeyspaceRoutingRulesPreservesExternalClusters(t *testing.T) {
+	ctx := t.Context()
+	ts := memorytopo.NewServer(ctx, "zone1")
+	defer ts.Close()
+
+	require.NoError(t, UpdateKeyspaceRouteTargets(ctx, ts, "ClusterMigrateCreate", func(_ context.Context, rules *map[string]topo.KeyspaceRoute) error {
+		(*rules)["commerce"] = topo.KeyspaceRoute{ExternalCluster: "cluster_b", Keyspace: "commerce"}
+		(*rules)["commerce@replica"] = topo.KeyspaceRoute{ExternalCluster: "cluster_b", Keyspace: "commerce"}
+		return nil
+	}))
+
+	// Simulate an unrelated MoveTables calling UpdateKeyspaceRoutingRules.
+	require.NoError(t, UpdateKeyspaceRoutingRules(ctx, ts, "MoveTables", func(_ context.Context, rules *map[string]string) error {
+		(*rules)["billing"] = "billing_new"
+		return nil
+	}))
+
+	targets, err := GetKeyspaceRouteTargets(ctx, ts)
+	require.NoError(t, err)
+	assert.Equal(t, topo.KeyspaceRoute{ExternalCluster: "cluster_b", Keyspace: "commerce"}, targets["commerce"])
+	assert.Equal(t, topo.KeyspaceRoute{ExternalCluster: "cluster_b", Keyspace: "commerce"}, targets["commerce@replica"])
+	assert.Equal(t, topo.KeyspaceRoute{Keyspace: "billing_new"}, targets["billing"])
+}

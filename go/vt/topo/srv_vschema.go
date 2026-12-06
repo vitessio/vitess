@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 
 	"vitess.io/vitess/go/vt/log"
@@ -288,7 +289,10 @@ func (ts *Server) rebuildSrvVSchemaOnce(ctx context.Context, cells []string) (er
 
 	// Save the SrvVSchema in all cells in parallel using CAS against the
 	// pre-read cell version so stale snapshots never clobber newer builds.
-	var hasConflict bool
+	var (
+		conflictErr    error
+		nonConflictErr error
+	)
 	for _, cell := range cells {
 		wg.Add(1)
 		go func(cell string) {
@@ -297,7 +301,9 @@ func (ts *Server) rebuildSrvVSchemaOnce(ctx context.Context, cells []string) (er
 			if err != nil {
 				log.Error("UpdateSrvVSchema failed", slog.String("cell", cell), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 				mu.Lock()
-				finalErr = err
+				if nonConflictErr == nil {
+					nonConflictErr = err
+				}
 				mu.Unlock()
 				return
 			}
@@ -310,23 +316,30 @@ func (ts *Server) rebuildSrvVSchemaOnce(ctx context.Context, cells []string) (er
 			if err != nil {
 				if IsErrType(err, BadVersion) || IsErrType(err, NodeExists) {
 					mu.Lock()
-					hasConflict = true
-					if finalErr == nil {
-						finalErr = err
+					if conflictErr == nil {
+						conflictErr = err
 					}
 					mu.Unlock()
 					return
 				}
 				log.Error("UpdateSrvVSchema failed", slog.String("cell", cell), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 				mu.Lock()
-				finalErr = err
+				if nonConflictErr == nil {
+					nonConflictErr = err
+				}
 				mu.Unlock()
 			}
 		}(cell)
 	}
 	wg.Wait()
 
-	return finalErr, hasConflict
+	if nonConflictErr != nil {
+		return nonConflictErr, false
+	}
+	if conflictErr != nil {
+		return conflictErr, true
+	}
+	return nil, false
 }
 
 func referencedExternalClusters(krr *vschemapb.KeyspaceRoutingRules) map[string]bool {
@@ -351,15 +364,27 @@ func (ts *Server) populateExternalClustersSrvVSchema(ctx context.Context, srvVSc
 	// Also include external clusters registered for active ClusterMigrate
 	// workflows so source-side vtgates pre-warm peer gateways before the first
 	// routing rule flips to the target cluster.
-	if names, err := ts.GetExternalVitessClusters(ctx); err == nil {
+	names, err := ts.GetExternalVitessClusters(ctx)
+	if err != nil && !IsErrType(err, NoNode) {
+		return fmt.Errorf("GetExternalVitessClusters failed: %w", err)
+	}
+	if len(names) > 0 {
+		// Fetch peer pre-warm markers once and match exact prefix in Go to
+		// avoid SQL LIKE wildcard collisions on underscores and O(N) scans.
+		meta, mErr := ts.GetMetadata(ctx, "cluster_migrate_peer:%")
+		if mErr != nil && !IsErrType(mErr, NoNode) {
+			return fmt.Errorf("GetMetadata(cluster_migrate_peer) failed: %w", mErr)
+		}
 		for _, name := range names {
 			if referenced[name] {
 				continue
 			}
-			// Check whether this cluster is referenced by any ClusterMigrate
-			// pre-warm marker in topo metadata (only when metadata exists).
-			if meta, mErr := ts.GetMetadata(ctx, "cluster_migrate_peer:"+name+":%"); mErr == nil && len(meta) > 0 {
-				referenced[name] = true
+			prefix := "cluster_migrate_peer:" + name + ":"
+			for key := range meta {
+				if strings.HasPrefix(key, prefix) {
+					referenced[name] = true
+					break
+				}
 			}
 		}
 	}
