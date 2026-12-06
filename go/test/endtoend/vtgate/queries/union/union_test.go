@@ -32,7 +32,7 @@ func start(t *testing.T) (utils.MySQLCompare, func()) {
 	deleteAll := func() {
 		_, _ = utils.ExecAllowError(t, mcmp.VtConn, "set workload = oltp")
 
-		tables := []string{"t1", "t1_id2_idx", "t2", "t2_id4_idx"}
+		tables := []string{"t1", "t1_id2_idx", "t2", "t2_id4_idx", "u1", "u2"}
 		for _, table := range tables {
 			_, _ = mcmp.ExecAndIgnore("delete from " + table)
 		}
@@ -153,4 +153,59 @@ func TestUnion(t *testing.T) {
 	mcmp.AssertMatches(`(SELECT 1,'a') ORDER BY 1`, `[[INT64(1) VARCHAR("a")]]`)
 	mcmp.AssertMatches(`(SELECT 1,'a' order by 1) union (SELECT 1,'a' ORDER BY 1)`, `[[INT64(1) VARCHAR("a")]]`)
 	mcmp.AssertMatches(`(SELECT id2,'a' from t1 where id1 = 1) union (SELECT 'a',id2 from t1 where id1 = 2)`, `[[VARCHAR("1") VARCHAR("a")] [VARCHAR("a") VARCHAR("2")]]`)
+}
+
+// TestUnionArmsOfDifferentWidths covers union queries whose inputs are planned
+// wider than the union's own columns: a distinct arm carries the weight_string
+// columns its dedup needs, a recursive CTE arm keeps the columns the recursion
+// joins on, and an ApplyJoin arm carries its join columns. The planner trims the
+// wider arms to the union's own visible width (its select list plus the columns
+// pushed above it), so the Concatenate sees equal widths. The projection above
+// the union resolves its select expressions by position, so a literal in the
+// select list reads the value each arm supplies instead of one of the constant
+// padding slots that Union.GetColumns appends up to the widest input. The
+// results therefore match MySQL.
+func TestUnionArmsOfDifferentWidths(t *testing.T) {
+	mcmp, closer := start(t)
+	defer closer()
+
+	mcmp.Exec("insert into u1(id, name, manager_id) values(1, 'root', null), (2, 'alice', 1), (3, 'bob', 1), (4, 'carol', 2)")
+	mcmp.Exec("insert into u2(id, name) values(10, 'alice'), (11, 'dave')")
+
+	// a recursive CTE arm keeps the id column the recursion joins on; the wider CTE
+	// arm is trimmed to the union's own columns (issue #21960)
+	mcmp.AssertMatchesNoOrder(`with recursive cte as (select name, id from u1 where manager_id is null union all select e.name, e.id from u1 e inner join cte on e.manager_id = cte.id) select name from cte union all select name from u2`,
+		`[[VARCHAR("root")] [VARCHAR("alice")] [VARCHAR("bob")] [VARCHAR("carol")] [VARCHAR("alice")] [VARCHAR("dave")]]`)
+
+	// the distinct arm carries the weight_string column its dedup needs (issue #21995)
+	mcmp.AssertMatchesNoOrder(`select name from u1 union select name from u2 union all select name from u1`,
+		`[[VARCHAR("root")] [VARCHAR("alice")] [VARCHAR("bob")] [VARCHAR("carol")] [VARCHAR("dave")] [VARCHAR("root")] [VARCHAR("alice")] [VARCHAR("bob")] [VARCHAR("carol")]]`)
+
+	// an ApplyJoin arm next to a distinct arm that carries extra columns
+	mcmp.AssertMatchesNoOrder(`select name from u1 union select name from u2 union all select a.name from u1 a join u2 b on a.name = b.name`,
+		`[[VARCHAR("root")] [VARCHAR("alice")] [VARCHAR("bob")] [VARCHAR("carol")] [VARCHAR("dave")] [VARCHAR("alice")]]`)
+
+	// MySQL returns the distinct names of u1 and u2 followed by u2's rows with the
+	// literal 1. Every arm keeps its own literal column, so the projection above
+	// the union reads per-arm literals and vitess returns the same rows as MySQL.
+	mcmp.AssertMatchesNoOrder(`select name, 0 from u1 union select name, 0 from u2 union all select name, 1 from u2`,
+		`[[VARCHAR("root") INT64(0)] [VARCHAR("alice") INT64(0)] [VARCHAR("bob") INT64(0)] [VARCHAR("carol") INT64(0)] [VARCHAR("dave") INT64(0)] [VARCHAR("alice") INT64(1)] [VARCHAR("dave") INT64(1)]]`)
+
+	// A limited, ordered arm adds its own sort columns, so every arm is wider than
+	// the union's select list. The projection above the union resolves its columns
+	// by position, so it reads the literal each arm supplies instead of the sort
+	// column, and the query returns the same rows as MySQL.
+	mcmp.AssertMatchesNoOrder(`select name, 0 from u1 union select name, 0 from u2 union all (select name, 1 from u1 order by id limit 10)`,
+		`[[VARCHAR("root") INT64(0)] [VARCHAR("alice") INT64(0)] [VARCHAR("bob") INT64(0)] [VARCHAR("carol") INT64(0)] [VARCHAR("dave") INT64(0)] [VARCHAR("root") INT64(1)] [VARCHAR("alice") INT64(1)] [VARCHAR("bob") INT64(1)] [VARCHAR("carol") INT64(1)]]`)
+
+	// An outer LIMIT sits above the union; it must not bypass the trim, which still
+	// narrows each arm below the Limit before concatenation (issue #22059).
+	mcmp.AssertMatchesNoOrder(`select name from u1 union select name from u2 union all select name from u1 limit 100`,
+		`[[VARCHAR("root")] [VARCHAR("alice")] [VARCHAR("bob")] [VARCHAR("carol")] [VARCHAR("dave")] [VARCHAR("root")] [VARCHAR("alice")] [VARCHAR("bob")] [VARCHAR("carol")]]`)
+
+	// A distinct union over a recursive CTE whose seed carries an extra constant
+	// column: the padding slot that Union.GetColumns appends must not become a
+	// DISTINCT comparison, or the checks reference a column the trim removes.
+	mcmp.AssertMatchesNoOrder(`with recursive cte as (select id, 0 as extra from u1 where manager_id is null union all select e.id, 0 from u1 e inner join cte on e.manager_id = cte.id) select id from cte union select id from cte`,
+		`[[INT64(1)] [INT64(2)] [INT64(3)] [INT64(4)]]`)
 }
