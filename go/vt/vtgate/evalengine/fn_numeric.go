@@ -992,14 +992,26 @@ func (call *builtinRound) eval(env *ExpressionEnv) (eval, error) {
 
 func decimalRoundingScale(scale int32, digits IR) int32 {
 	scale = max(scale, 0)
-	lit, ok := digits.(*Literal)
+	digit, ok := constantRoundingDigits(digits)
 	if !ok {
 		return scale
 	}
-	if lit.inner == nil {
-		return 0
+	return int32(min(int64(scale), max(0, digit)))
+}
+
+// constantROundingDigits resolves a literal digits argument, including a
+// negated literal such as the -1 in ROUND(x, -1), which is translated as a
+// NegateExpr until constant folding has run.
+func constantRoundingDigits(digits IR) (int64, bool) {
+	switch d := digits.(type) {
+	case *Literal:
+		return decimalRoundingDigits(d), true
+	case *NegateExpr:
+		if lit, ok := d.Inner.(*Literal); ok && lit.inner != nil {
+			return -decimalRoundingDigits(lit), true
+		}
 	}
-	return int32(min(int64(scale), max(0, decimalRoundingDigits(lit))))
+	return 0, false
 }
 
 func decimalRoundingDigits(lit *Literal) int64 {
@@ -1022,8 +1034,7 @@ func decimalRoundingSize(size, scale, resultScale int32, digits IR, implicitDigi
 	if round {
 		increasePrecision := implicitDigits
 		if !implicitDigits {
-			if lit, ok := digits.(*Literal); ok {
-				digit := decimalRoundingDigits(lit)
+			if digit, ok := constantRoundingDigits(digits); ok {
 				increasePrecision = digit <= 0 || digit < int64(scale)
 			} else {
 				increasePrecision = scale == 0

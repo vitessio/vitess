@@ -192,7 +192,7 @@ func (ast *astCompiler) translateIsExpr(left sqlparser.Expr, op sqlparser.IsExpr
 }
 
 func (ast *astCompiler) translateBindVar(arg *sqlparser.Argument) (IR, error) {
-	bvar := NewBindVar(arg.Name, NewType(arg.Type, ast.cfg.Collation))
+	bvar := NewBindVar(arg.Name, NewTypeEx(arg.Type, ast.cfg.Collation, true, arg.Size, arg.Scale, nil))
 
 	if !bvar.typed() {
 		bvar.dynamicTypeOffset = len(ast.untyped)

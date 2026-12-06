@@ -1637,6 +1637,114 @@ func TestCompiledUnixTimestampDeclaredScale(t *testing.T) {
 	}
 }
 
+// TestCompiledUntypedBindVariablePrecision checks that untyped bind variables
+// carry the scale or fractional precision of their value, so the compiled
+// program agrees with the interpreter and MySQL.
+func TestCompiledUntypedBindVariablePrecision(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	for _, tc := range []struct {
+		query string
+		bv    *querypb.BindVariable
+		want  string
+	}{
+		{"round(:v, 1)", sqltypes.DecimalBindVariable("12.55"), "DECIMAL(12.6)"},
+		{"truncate(:v, 1)", sqltypes.DecimalBindVariable("12.55"), "DECIMAL(12.5)"},
+		{"round(:v, 1)", sqltypes.DecimalBindVariable("0.05"), "DECIMAL(0.1)"},
+		{"unix_timestamp(:v)", sqltypes.ValueBindVariable(sqltypes.MakeTrusted(sqltypes.Datetime, []byte("2020-01-02 03:04:05.123"))), "DECIMAL(1577934245.123)"},
+		{"date_add(:v, interval 1 second) + 0", sqltypes.ValueBindVariable(sqltypes.MakeTrusted(sqltypes.Time, []byte("10:11:12.123"))), "DECIMAL(101113.123)"},
+	} {
+		t.Run(tc.query+"/"+string(tc.bv.Value), func(t *testing.T) {
+			env := evalengine.NewExpressionEnv(t.Context(), map[string]*querypb.BindVariable{"v": tc.bv}, evalengine.NewEmptyVCursor(venv, time.UTC))
+			expr, err := venv.Parser().ParseExpr(tc.query)
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				Collation:   collations.CollationUtf8mb4ID,
+				Environment: venv,
+			})
+			require.NoError(t, err)
+			untyped, ok := translated.(*evalengine.UntypedExpr)
+			require.True(t, ok)
+			compiled, err := untyped.Compile(env)
+			require.NoError(t, err)
+			vm, err := env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			ast, err := env.EvaluateAST(compiled)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, vm.String())
+			require.Equal(t, tc.want, ast.String())
+		})
+	}
+}
+
+// TestCompiledTypedBindVariablePrecision checks that the size and scale
+// declared by a normalized literal Argument reach the compiled expression.
+func TestCompiledTypedBindVariablePrecision(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	for _, tc := range []struct {
+		query string
+		arg   *sqlparser.Argument
+		bv    *querypb.BindVariable
+		want  string
+	}{
+		{"round(:v, 1)", &sqlparser.Argument{Name: "v", Type: sqltypes.Decimal, Size: 4, Scale: 2}, sqltypes.DecimalBindVariable("12.55"), "DECIMAL(12.6)"},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			env := evalengine.NewExpressionEnv(t.Context(), map[string]*querypb.BindVariable{"v": tc.bv}, evalengine.NewEmptyVCursor(venv, time.UTC))
+			expr, err := venv.Parser().ParseExpr(tc.query)
+			require.NoError(t, err)
+			expr = sqlparser.CopyOnRewrite(expr, nil, func(cursor *sqlparser.CopyOnWriteCursor) {
+				if arg, ok := cursor.Node().(*sqlparser.Argument); ok && arg.Name == tc.arg.Name {
+					cursor.Replace(tc.arg)
+				}
+			}, nil).(sqlparser.Expr)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				Collation:   collations.CollationUtf8mb4ID,
+				Environment: venv,
+			})
+			require.NoError(t, err)
+			untyped, ok := translated.(*evalengine.UntypedExpr)
+			if ok {
+				compiled, err := untyped.Compile(env)
+				require.NoError(t, err)
+				result, err := env.EvaluateVM(compiled)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, result.String())
+				return
+			}
+			result, err := env.Evaluate(translated)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, result.String())
+		})
+	}
+}
+
+// TestConstantNegativeRoundingDigits checks that constant folding of
+// ROUND/TRUNCATE with a negative literal digits argument yields scale 0.
+func TestConstantNegativeRoundingDigits(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	for _, tc := range []struct{ query, want string }{
+		{"round(12.55, -1)", "DECIMAL(10)"},
+		{"truncate(12.55, -1)", "DECIMAL(10)"},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.query)
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				Collation:   collations.CollationUtf8mb4ID,
+				Environment: venv,
+			})
+			require.NoError(t, err)
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, time.UTC))
+			result, err := env.Evaluate(translated)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, result.String())
+			typ, err := env.TypeOf(translated)
+			require.NoError(t, err)
+			require.EqualValues(t, 0, typ.Scale())
+		})
+	}
+}
+
 // TestCompiledPrecisionProducers checks that consumers retain the precision
 // declared by their numeric and temporal arguments.
 func TestCompiledPrecisionProducers(t *testing.T) {

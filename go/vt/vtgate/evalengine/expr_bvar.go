@@ -18,6 +18,8 @@ package evalengine
 
 import (
 	"vitess.io/vitess/go/mysql/collations"
+	"vitess.io/vitess/go/mysql/datetime"
+	"vitess.io/vitess/go/mysql/decimal"
 	"vitess.io/vitess/go/sqltypes"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
@@ -29,6 +31,9 @@ type (
 		Key       string
 		Type      sqltypes.Type
 		Collation collations.ID
+		// Size and Scale carry the declared precision of the bind variable
+		// e.g. DECIMAL scale or temporal fractional digits.
+		Size, Scale int32
 
 		// dynamicTypeOffset is set when the type of this bind variable cannot be calculated
 		// at translation time. Since expressions with dynamic types cannot be compiled ahead of time,
@@ -92,6 +97,7 @@ func (bv *BindVariable) eval(env *ExpressionEnv) (eval, error) {
 // typeof implements the expression interface
 func (bv *BindVariable) typeof(env *ExpressionEnv) (ctype, error) {
 	var tt sqltypes.Type
+	size, scale := bv.Size, bv.Scale
 	if bv.typed() {
 		tt = bv.Type
 	} else {
@@ -100,6 +106,7 @@ func (bv *BindVariable) typeof(env *ExpressionEnv) (ctype, error) {
 			return ctype{}, err
 		}
 		tt = bvar.Type
+		size, scale = bindVarSizeScale(bvar)
 	}
 	switch tt {
 	case sqltypes.Null:
@@ -109,8 +116,24 @@ func (bv *BindVariable) typeof(env *ExpressionEnv) (ctype, error) {
 	case sqltypes.BitNum:
 		return ctype{Type: sqltypes.VarBinary, Flag: flagBit | flagNullable, Col: collationNumeric}, nil
 	default:
-		return ctype{Type: tt, Flag: flagNullable, Col: typedCoercionCollation(tt, collations.CollationForType(tt, bv.Collation))}, nil
+		return ctype{Type: tt, Flag: flagNullable, Size: size, Scale: scale, Col: typedCoercionCollation(tt, collations.CollationForType(tt, bv.Collation))}, nil
 	}
+}
+
+// bindVarSizeScale derieves the declared size and scale of an untypes bind
+// variable from its value.
+func bindVarSizeScale(bvar *querypb.BindVariable) (int32, int32) {
+	if len(bvar.Value) == 0 {
+		return 0, 0
+	}
+	switch tt := bvar.Type; {
+	case sqltypes.IsDecimal(tt):
+		return decimal.SizeAndScaleFromString(string(bvar.Value))
+	case tt == sqltypes.Datetime || tt == sqltypes.Timestamp || tt == sqltypes.Time:
+		prec := min(datetime.SizeFromString(string(bvar.Value)), datetime.DefaultPrecision)
+		return prec, prec
+	}
+	return 0, 0
 }
 
 func (bvar *BindVariable) compile(c *compiler) (ctype, error) {
@@ -119,6 +142,8 @@ func (bvar *BindVariable) compile(c *compiler) (ctype, error) {
 	if bvar.typed() {
 		typ.Type = bvar.Type
 		typ.Col = typedCoercionCollation(bvar.Type, collations.CollationForType(bvar.Type, bvar.Collation))
+		typ.Size = bvar.Size
+		typ.Scale = bvar.Scale
 	} else if c.dynamicTypes != nil {
 		typ = c.dynamicTypes[bvar.dynamicTypeOffset]
 	} else {

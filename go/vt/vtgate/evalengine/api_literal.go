@@ -218,6 +218,8 @@ func NewBindVar(key string, typ Type) *BindVariable {
 		Key:               key,
 		Type:              typ.Type(),
 		Collation:         typ.Collation(),
+		Size:              typ.size,
+		Scale:             typ.scale,
 		dynamicTypeOffset: -1,
 	}
 }
