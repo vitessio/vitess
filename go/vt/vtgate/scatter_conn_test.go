@@ -17,6 +17,7 @@ limitations under the License.
 package vtgate
 
 import (
+	"context"
 	"log/slog"
 	"sync"
 	"testing"
@@ -38,6 +39,8 @@ import (
 	"vitess.io/vitess/go/vt/srvtopo"
 	"vitess.io/vitess/go/vt/vterrors"
 	econtext "vitess.io/vitess/go/vt/vtgate/executorcontext"
+	"vitess.io/vitess/go/vt/vttablet/queryservice"
+	"vitess.io/vitess/go/vt/vttablet/sandboxconn"
 )
 
 // This file uses the sandbox_test framework.
@@ -561,6 +564,7 @@ func TestReservedConnFail(t *testing.T) {
 	assert.Len(t, sbc0.Queries, 3, "1 for the successful run, one for the failed attempt, and one for the retry")
 	require.Len(t, session.ShardSessions, 1)
 	assert.NotEqual(t, oldRId, session.Session.ShardSessions[0].ReservedId, "should have recreated a reserved connection since the last connection was lost")
+	assert.EqualValues(t, 1, sbc0.ReleaseCount.Load(), "connection-level failure: the stored target is still valid, so the reserved connection should be released once on the old tablet")
 	oldRId = session.Session.ShardSessions[0].ReservedId
 
 	sbc0.Queries = nil
@@ -596,11 +600,13 @@ func TestReservedConnFail(t *testing.T) {
 	oldRId = session.Session.ShardSessions[0].ReservedId
 
 	sbc0.Queries = nil
+	sbc0.ReleaseCount.Store(0)
 	sbc0.EphemeralShardErr = vterrors.New(vtrpcpb.Code_FAILED_PRECONDITION, "invalid tablet type: REPLICA, want: PRIMARY")
 	_ = executeOnShardsReturnsErr(t, ctx, res, keyspace, sc, session, destinations)
 	assert.Len(t, sbc0.Queries, 2, "one for the failed attempt, and one for the retry")
 	require.Len(t, session.ShardSessions, 1)
 	assert.NotEqual(t, oldRId, session.Session.ShardSessions[0].ReservedId, "should have recreated a reserved connection since the last connection was lost")
+	assert.EqualValues(t, 0, sbc0.ReleaseCount.Load(), "the tablet rejected the stale target, so it would reject the release for the same reason: no release is sent and the transaction killer reclaims the connection")
 	oldRId = session.Session.ShardSessions[0].ReservedId
 	oldAlias := session.Session.ShardSessions[0].TabletAlias
 
@@ -655,6 +661,124 @@ func TestReservedConnFail(t *testing.T) {
 	require.Len(t, session.ShardSessions, 1)
 	assert.NotEqual(t, oldRId, session.Session.ShardSessions[0].ReservedId, "should have recreated a reserved connection since the last connection was lost")
 	assert.NotEqual(t, oldAlias, session.Session.ShardSessions[0].TabletAlias, "tablet alias should have changed as this is a different tablet")
+}
+
+// releaseRecorder wraps a QueryService to record the arguments of Release
+// calls (sandboxconn only counts them) and to inject a Release failure.
+type releaseRecorder struct {
+	queryservice.QueryService
+	calls         int
+	target        *querypb.Target
+	transactionID int64
+	reservedID    int64
+	err           error
+}
+
+func (r *releaseRecorder) Release(_ context.Context, target *querypb.Target, transactionID, reservedID int64) error {
+	r.calls++
+	r.target = target
+	r.transactionID = transactionID
+	r.reservedID = reservedID
+	return r.err
+}
+
+// reservedConnTest is one reserved connection pinned to one tablet, with the
+// tablet's QueryService wrapped so Release calls can be inspected.
+type reservedConnTest struct {
+	sc           *ScatterConn
+	res          *srvtopo.Resolver
+	session      *econtext.SafeSession
+	destinations []key.ShardDestination
+	sbc          *sandboxconn.SandboxConn
+	release      *releaseRecorder
+	reservedID   int64
+}
+
+func newReservedConnTest(t *testing.T, ctx context.Context) *reservedConnTest {
+	t.Helper()
+	keyspace := "keyspace"
+	createSandbox(keyspace)
+	hc := discovery.NewFakeHealthCheck(nil)
+	sc := newTestScatterConn(ctx, hc, newSandboxForCells(ctx, []string{"aa"}), "aa")
+	sbc := hc.AddTestTablet("aa", "0", 1, keyspace, "0", topodatapb.TabletType_REPLICA, true, 1, nil)
+	res := srvtopo.NewResolver(newSandboxForCells(ctx, []string{"aa"}), sc.gateway, "aa")
+
+	rec := &releaseRecorder{QueryService: sbc}
+	ths := hc.GetHealthyTabletStats(&querypb.Target{Keyspace: keyspace, Shard: "0", TabletType: topodatapb.TabletType_REPLICA})
+	require.Len(t, ths, 1)
+	ths[0].Conn = rec
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{InTransaction: false, InReservedConn: true})
+	destinations := []key.ShardDestination{key.DestinationShard("0")}
+	executeOnShards(t, ctx, res, keyspace, sc, session, destinations)
+	require.Len(t, session.ShardSessions, 1)
+
+	return &reservedConnTest{
+		sc:           sc,
+		res:          res,
+		session:      session,
+		destinations: destinations,
+		sbc:          sbc,
+		release:      rec,
+		reservedID:   session.Session.ShardSessions[0].ReservedId,
+	}
+}
+
+// TestReservedConnReleasedOnConnectionLoss covers the connection-level branch of
+// checkAndResetShardSession on its own: the release is sent exactly once, to the
+// tablet the session is pinned to, for the reserved connection being dropped.
+func TestReservedConnReleasedOnConnectionLoss(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+	tt := newReservedConnTest(t, ctx)
+
+	tt.sbc.EphemeralShardErr = sqlerror.NewSQLError(sqlerror.CRServerGone, sqlerror.SSUnknownSQLState, "lost connection")
+	require.NoError(t, executeOnShardsReturnsErr(t, ctx, tt.res, "keyspace", tt.sc, tt.session, tt.destinations),
+		"the query must be retried on a fresh reserved connection")
+
+	assert.Equal(t, 1, tt.release.calls, "the dropped reserved connection is released once")
+	require.NotNil(t, tt.release.target)
+	assert.Equal(t, "keyspace", tt.release.target.Keyspace)
+	assert.Equal(t, "0", tt.release.target.Shard)
+	assert.Equal(t, topodatapb.TabletType_REPLICA, tt.release.target.TabletType, "the stored target is still valid, so it is used for the release")
+	assert.EqualValues(t, 0, tt.release.transactionID)
+	assert.EqualValues(t, tt.reservedID, tt.release.reservedID, "the release names the reserved connection being dropped")
+	require.Len(t, tt.session.ShardSessions, 1)
+	assert.NotEqual(t, tt.reservedID, tt.session.Session.ShardSessions[0].ReservedId)
+}
+
+// TestReservedConnNotReleasedOnStaleTarget covers the other branch: the tablet
+// rejected the stored target itself, so releasing with that target would fail
+// the same way. No release is sent and the transaction killer reclaims the
+// connection.
+func TestReservedConnNotReleasedOnStaleTarget(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+	tt := newReservedConnTest(t, ctx)
+
+	tt.sbc.EphemeralShardErr = vterrors.New(vtrpcpb.Code_FAILED_PRECONDITION, "invalid tablet type: REPLICA, want: PRIMARY")
+	require.NoError(t, executeOnShardsReturnsErr(t, ctx, tt.res, "keyspace", tt.sc, tt.session, tt.destinations),
+		"the query must still be retried on a fresh reserved connection")
+
+	assert.Zero(t, tt.release.calls, "no release is sent with the stale target")
+	require.Len(t, tt.session.ShardSessions, 1)
+	assert.NotEqual(t, tt.reservedID, tt.session.Session.ShardSessions[0].ReservedId)
+}
+
+// TestReservedConnReleaseFailureStillRetries pins the best-effort cleanup
+// contract: when the release itself fails, the error is only logged and the
+// query is still retried on a new reserved connection.
+func TestReservedConnReleaseFailureStillRetries(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+	tt := newReservedConnTest(t, ctx)
+
+	tt.release.err = vterrors.New(vtrpcpb.Code_INTERNAL, "release failed")
+	tt.sbc.EphemeralShardErr = sqlerror.NewSQLError(sqlerror.CRServerGone, sqlerror.SSUnknownSQLState, "lost connection")
+	require.NoError(t, executeOnShardsReturnsErr(t, ctx, tt.res, "keyspace", tt.sc, tt.session, tt.destinations),
+		"a failed release must not abort the retry")
+
+	assert.Equal(t, 1, tt.release.calls, "the release is still attempted")
+	require.Len(t, tt.session.ShardSessions, 1)
+	assert.NotEqual(t, tt.reservedID, tt.session.Session.ShardSessions[0].ReservedId,
+		"the shard session is replaced even when the release fails")
 }
 
 // TestEndActionRollbackMarking pins which shard-error codes mark the
