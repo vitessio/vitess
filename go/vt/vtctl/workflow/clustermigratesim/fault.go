@@ -81,15 +81,25 @@ type FaultController struct {
 	// shard fail.
 	partitionedShards map[string]bool
 
-	// partitionedReplicas maps "cluster/shard" -> true when REPLICA tablet RPCs
+	// partitionedReplicas maps "cluster/shard" -> true when REPLICA/RDONLY tablet RPCs
 	// (such as RefreshState) fail while the shard's PRIMARY remains healthy.
 	partitionedReplicas map[string]bool
+
+	// partitionedCells maps "cluster/cell" -> true when topo RPCs targeting that
+	// cell (e.g. RebuildSrvVSchema in zone2) fail while other cells stay healthy.
+	partitionedCells map[string]bool
 
 	// cancelCountdown, when > 0, decrements on mutating RPCs and invokes
 	// cancelFn when it reaches 0 to simulate a caller disconnecting mid-RPC.
 	cancelCountdown int
 	cancelFn        context.CancelFunc
 	cancelFired     bool
+
+	// midOpCountdown, when > 0, decrements on mutating RPCs and invokes
+	// midOpFn (e.g., mid-op primary reparent or zombie lock-lease pause).
+	midOpCountdown int
+	midOpFn        func(ev FaultEvent)
+	midOpFired     bool
 
 	// targetedRules maps "layer:cluster:op:targetPrefix" -> remaining fault count
 	// (-1 means permanent until cleared).
@@ -140,6 +150,7 @@ func NewFaultController() *FaultController {
 		partitionedClusters: make(map[string]bool),
 		partitionedShards:   make(map[string]bool),
 		partitionedReplicas: make(map[string]bool),
+		partitionedCells:    make(map[string]bool),
 		targetedRules:       make(map[string]int),
 		randCallCounts:      make(map[string]uint64),
 	}
@@ -230,6 +241,53 @@ func (fc *FaultController) CheckReplica(cluster, shard, op string) error {
 	return nil
 }
 
+// SetCellPartition isolates or heals a single cell's topo operations on cluster
+// (testing partial multi-cell SrvVSchema rebuilds and cell skew).
+func (fc *FaultController) SetCellPartition(cluster, cell string, partitioned bool) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	key := cluster + "/" + cell
+	if partitioned {
+		fc.partitionedCells[key] = true
+	} else {
+		delete(fc.partitionedCells, key)
+	}
+}
+
+// CheckCell returns an injected fault if (cluster, cell) is currently partitioned.
+func (fc *FaultController) CheckCell(cluster, cell, op string) error {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	if fc.pauseDepth > 0 || cell == "" {
+		return nil
+	}
+	if fc.partitionedCells[cluster+"/"+cell] {
+		return fmt.Errorf("%w: cell %s/%s partitioned during %s", ErrInjectedFault, cluster, cell, op)
+	}
+	return nil
+}
+
+// ArmMidOpAction arms a one-shot callback invoked right before the Nth mutating
+// RPC (used for mid-operation primary reparents and zombie lease-expiry pauses).
+func (fc *FaultController) ArmMidOpAction(n int, fn func(ev FaultEvent)) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	fc.midOpCountdown = n
+	fc.midOpFn = fn
+	fc.midOpFired = false
+}
+
+// DisarmMidOpAction clears any pending mid-op action and reports whether it fired.
+func (fc *FaultController) DisarmMidOpAction() bool {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	fired := fc.midOpFired
+	fc.midOpCountdown = 0
+	fc.midOpFn = nil
+	fc.midOpFired = false
+	return fired
+}
+
 // ArmContextCancel arms a one-shot caller disconnect that calls cancel right
 // before the Nth mutating RPC (1 = very next mutating RPC).
 func (fc *FaultController) ArmContextCancel(n int, cancel context.CancelFunc) {
@@ -315,6 +373,9 @@ func (fc *FaultController) ClearAll() {
 	fc.cancelCountdown = 0
 	fc.cancelFn = nil
 	fc.cancelFired = false
+	fc.midOpCountdown = 0
+	fc.midOpFn = nil
+	fc.midOpFired = false
 	fc.randEnabled = false
 	fc.randReadProb = 0
 	fc.randWriteProb = 0
@@ -322,6 +383,7 @@ func (fc *FaultController) ClearAll() {
 	clear(fc.partitionedClusters)
 	clear(fc.partitionedShards)
 	clear(fc.partitionedReplicas)
+	clear(fc.partitionedCells)
 	clear(fc.targetedRules)
 }
 
@@ -385,10 +447,20 @@ func (fc *FaultController) Check(layer, cluster, op, target string, mutating boo
 	}
 
 	var fireCancel context.CancelFunc
+	var fireMidOp func(FaultEvent)
 	fc.mu.Lock()
 	if fc.pauseDepth > 0 {
 		fc.mu.Unlock()
 		return nil
+	}
+	if mutating && fc.midOpCountdown > 0 && !fc.inHook {
+		fc.midOpCountdown--
+		if fc.midOpCountdown == 0 && fc.midOpFn != nil {
+			fireMidOp = fc.midOpFn
+			fc.midOpFn = nil
+			fc.midOpFired = true
+			fc.inHook = true
+		}
 	}
 	if mutating && fc.cancelCountdown > 0 {
 		fc.cancelCountdown--
@@ -399,6 +471,13 @@ func (fc *FaultController) Check(layer, cluster, op, target string, mutating boo
 		}
 	}
 	fc.mu.Unlock()
+
+	if fireMidOp != nil {
+		fireMidOp(ev)
+		fc.mu.Lock()
+		fc.inHook = false
+		fc.mu.Unlock()
+	}
 
 	if fireCancel != nil {
 		fireCancel()

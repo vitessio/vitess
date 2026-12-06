@@ -48,9 +48,16 @@ type NemesisState struct {
 	// PartitionedShard records "cluster/shard" if a single shard is isolated.
 	PartitionedShard string
 
-	// PartitionedReplica records "cluster/shard" if only a REPLICA tablet is
+	// PartitionedReplica records "cluster/shard" if only a REPLICA/RDONLY tablet is
 	// isolated while its PRIMARY remains healthy (testing partial refresh & --force).
 	PartitionedReplica string
+
+	// PartitionedCell records "cluster/cell" if a secondary cell (e.g. zone2) is
+	// isolated while zone1 stays healthy (testing partial multi-cell SrvVSchema rebuilds).
+	PartitionedCell string
+
+	// StreamErrorActive tracks whether at least one VReplication stream is forced to Error.
+	StreamErrorActive bool
 
 	// RogueTableAdded tracks whether an untracked table exists on source.
 	RogueTableAdded bool
@@ -100,7 +107,7 @@ func (n *Nemesis) State() NemesisState {
 // replica-only partition, heal, primary reparent, clock jump, copy stall, rogue
 // table, or overlapping secondary workflow).
 func (n *Nemesis) Step(ctx context.Context, env *clustermigratesim.SimEnv, cat *Catalog) string {
-	switch n.rng.IntN(11) {
+	switch n.rng.IntN(13) {
 	case 0, 1:
 		// Cycle across three fault profiles so the campaign genuinely explores
 		// read flakiness, deep post-PoNR write crashes, and heavy rollback storms:
@@ -134,7 +141,7 @@ func (n *Nemesis) Step(ctx context.Context, env *clustermigratesim.SimEnv, cat *
 					cat.Sometimes("nemesis_flaky_storm_active", true)
 					return fmt.Sprintf("nemesis: arm targeted fault topo:Update(%s)", targetPrefix)
 				}
-				k := 16 + n.rng.IntN(32)
+				k := 12 + n.rng.IntN(28)
 				env.Faults.ArmCountdown(k, true)
 				cat.Sometimes("nemesis_flaky_storm_active", true)
 				return fmt.Sprintf("nemesis: arm late-phase crash countdown=%d", k)
@@ -307,6 +314,47 @@ func (n *Nemesis) Step(ctx context.Context, env *clustermigratesim.SimEnv, cat *
 		cat.Sometimes("nemesis_replica_partition", true)
 		return "nemesis: partition replica " + n.state.PartitionedReplica
 
+	case 10:
+		// Multi-cell partial partition or heal: isolate secondary cell (zone2)
+		// while keeping zone1 healthy so RebuildSrvVSchema fails partially!
+		if len(env.Cfg.Cells) < 2 {
+			return "nemesis: skip cell partition (single-cell topology)"
+		}
+		if n.state.PartitionedCell != "" {
+			prev := n.state.PartitionedCell
+			n.state.PartitionedCell = ""
+			env.Faults.ClearAll()
+			n.reapplyActiveConditions(env)
+			return "nemesis: heal cell partition " + prev
+		}
+		cluster := "source"
+		if n.rng.IntN(2) == 1 || env.SourceDestroyed {
+			cluster = "target"
+		}
+		cell := env.Cfg.Cells[1]
+		env.Faults.SetCellPartition(cluster, cell, true)
+		n.state.PartitionedCell = cluster + "/" + cell
+		cat.Sometimes("multi_cell_partial_rebuild_failed", true)
+		return "nemesis: partition cell " + n.state.PartitionedCell
+
+	case 11:
+		// Inject or heal transient VReplication State=Error on one shard.
+		if n.state.StreamErrorActive {
+			env.ClearStreamErrors()
+			n.state.StreamErrorActive = false
+			return "nemesis: heal VReplication stream errors"
+		}
+		cluster := "target"
+		if n.rng.IntN(2) == 1 && !env.SourceDestroyed {
+			cluster = "source"
+		}
+		shard := env.Cfg.Shards[n.rng.IntN(len(env.Cfg.Shards))]
+		if env.SetStreamError(cluster, shard, "sim: transient vstreamer disconnect") {
+			n.state.StreamErrorActive = true
+			return fmt.Sprintf("nemesis: inject stream error on %s/%s", cluster, shard)
+		}
+		return "nemesis: stream error skipped (no running stream)"
+
 	default:
 		// Calm wave: heal transient partitions and flaky faults so operations can make forward progress.
 		n.HealTransient(env)
@@ -344,6 +392,16 @@ func (n *Nemesis) reapplyActiveConditions(env *clustermigratesim.SimEnv) {
 			}
 		}
 	}
+	if n.state.PartitionedCell != "" {
+		for _, cell := range env.Cfg.Cells {
+			switch n.state.PartitionedCell {
+			case "source/" + cell:
+				env.Faults.SetCellPartition("source", cell, true)
+			case "target/" + cell:
+				env.Faults.SetCellPartition("target", cell, true)
+			}
+		}
+	}
 	if n.state.FlakyActive {
 		env.Faults.EnableRandomFaults(n.faultSeed, n.state.ReadFaultProb, n.state.WriteFaultProb)
 		env.Faults.EnableAfterCommitFaults(n.state.AfterCommitProb)
@@ -362,6 +420,11 @@ func (n *Nemesis) HealTransient(env *clustermigratesim.SimEnv) {
 	n.state.TargetPartitioned = false
 	n.state.PartitionedShard = ""
 	n.state.PartitionedReplica = ""
+	n.state.PartitionedCell = ""
+	if n.state.StreamErrorActive {
+		env.ClearStreamErrors()
+		n.state.StreamErrorActive = false
+	}
 
 	if env.SourceDestroyed {
 		env.Faults.SetClusterPartition("source", true)

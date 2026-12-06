@@ -64,6 +64,9 @@ type MultiverseConfig struct {
 	// ConcurrentRate optionally enables dual-actor concurrent chaos ticks.
 	ConcurrentRate float64
 
+	// LeaseExpiryRate optionally enables SimClock topo lock lease expiry zombie races.
+	LeaseExpiryRate float64
+
 	// Buggify optionally enables planted regressions for mutation self-tests.
 	Buggify *clustermigrate.BuggifyConfig
 
@@ -224,6 +227,7 @@ func RunMultiverse(ctx context.Context, cfg MultiverseConfig) (*MultiverseResult
 					WriteFaultProb:  cfg.WriteFaultProb,
 					AfterCommitProb: cfg.AfterCommitProb,
 					ConcurrentRate:  cfg.ConcurrentRate,
+					LeaseExpiryRate: cfg.LeaseExpiryRate,
 					BranchSplits:    job.splits,
 					Buggify:         cfg.Buggify,
 					OnTickFingerprint: func(tick int, fp StateFingerprint) {
@@ -255,6 +259,7 @@ func RunMultiverse(ctx context.Context, cfg MultiverseConfig) (*MultiverseResult
 						WriteFaultProb:  cfg.WriteFaultProb,
 						AfterCommitProb: cfg.AfterCommitProb,
 						ConcurrentRate:  cfg.ConcurrentRate,
+						LeaseExpiryRate: cfg.LeaseExpiryRate,
 						BranchSplits:    job.splits,
 						Buggify:         cfg.Buggify,
 						RecordTrace:     true,

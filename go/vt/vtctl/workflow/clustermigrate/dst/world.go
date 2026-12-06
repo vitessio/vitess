@@ -21,7 +21,9 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
+	"time"
 
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtctldatapb "vitess.io/vitess/go/vt/proto/vtctldata"
@@ -51,9 +53,13 @@ type StateFingerprint struct {
 	TargetPartitioned  bool
 	ShardPartitioned   bool
 	ReplicaPartitioned bool
+	CellPartitioned    bool
+	StreamErrorActive  bool
+	MultiCell          bool
 	SecondaryActive    bool
 	SourceDestroyed    bool
 	HadAfterCommitDrop bool
+	HadLeaseExpiry     bool
 }
 
 // IsInteresting reports whether fp represents a deep or rare fault/recovery
@@ -62,7 +68,10 @@ func (fp StateFingerprint) IsInteresting() bool {
 	return fp.JournalPhase != "" ||
 		fp.SourceDestroyed ||
 		fp.ReplicaPartitioned ||
+		fp.CellPartitioned ||
+		fp.StreamErrorActive ||
 		fp.HadAfterCommitDrop ||
+		fp.HadLeaseExpiry ||
 		(fp.SecondaryActive && (fp.FlakyActive || fp.ShardPartitioned || fp.SourcePartitioned || fp.TargetPartitioned))
 }
 
@@ -88,6 +97,10 @@ type SeedConfig struct {
 	// operator goroutines racing against each other under active flaky faults.
 	// Leave 0 for strictly single-goroutine bit-for-bit deterministic replay.
 	ConcurrentRate float64
+
+	// LeaseExpiryRate is the per-tick probability [0..1] of triggering a real
+	// SimClock topo lock lease expiration + zombie operator race.
+	LeaseExpiryRate float64
 
 	// ForceProb optionally raises the probability of passing --force on switches.
 	ForceProb float64
@@ -169,8 +182,17 @@ var DeclaredSometimes = []string{
 	"cancel_succeeded",
 	"recreate_after_cancel_succeeded",
 	"destroyed_source_complete_succeeded",
+	"cancel_ignore_source_succeeded",
 	"update_or_delete_accepted",
 	"in_flight_tx_committed",
+	"multi_cell_partial_rebuild_failed",
+	"mid_op_primary_reparent_fired",
+	"vreplication_stream_error_blocked_switch",
+	"uneven_shard_lag_exercised",
+	"pinned_tx_lock_tables_timeout_rolled_back",
+	"primary_read_verified_strict_serializable",
+	"replica_and_rdonly_reads_verified",
+	"rdonly_switch_succeeded",
 }
 
 // RunSeed executes one fully deterministic Antithesis-style simulation run from
@@ -207,6 +229,7 @@ func RunSeed(ctx context.Context, cfg SeedConfig) (*SeedResult, error) {
 	// Enable per-RPC mid-operation write interleaving and safety checks between
 	// every single mutating topo and tablet RPC.
 	env.EnableMidOpInterleaving(true)
+	history := NewHistoryChecker(env)
 
 	res := &SeedResult{
 		Seed:         cfg.Seed,
@@ -218,8 +241,8 @@ func RunSeed(ctx context.Context, cfg SeedConfig) (*SeedResult, error) {
 			res.Trace = append(res.Trace, msg)
 		}
 	}
-	record(fmt.Sprintf("init: shards=%v srcKS=%s dstKS=%s tables=%v preExisting=%v",
-		simCfg.Shards, simCfg.SourceKeyspace, simCfg.TargetKeyspace, simCfg.Tables, simCfg.PreExistingTargetTables))
+	record(fmt.Sprintf("init: shards=%v cells=%v srcKS=%s dstKS=%s tables=%v preExisting=%v",
+		simCfg.Shards, simCfg.Cells, simCfg.SourceKeyspace, simCfg.TargetKeyspace, simCfg.Tables, simCfg.PreExistingTargetTables))
 
 	// Half the seeds start from NotCreated (exercising flaky Create + rollback),
 	// half boot directly into an active replicated workflow for deeper switch/finalize chaos.
@@ -254,29 +277,48 @@ func RunSeed(ctx context.Context, cfg SeedConfig) (*SeedResult, error) {
 			record(fmt.Sprintf("t=%d %s", tick, ev))
 		}
 
-		// 2. Client traffic actor (INSERT / UPDATE / DELETE + open/commit in-flight txs).
-		actMsg := stepClientTraffic(workRNG, env, &openTxIDs, cat, res)
+		// 2. Client traffic actor (INSERT / UPDATE / DELETE + PRIMARY/REPLICA/RDONLY
+		// reads verified against strict serializability + open/commit in-flight txs).
+		actMsg, readErr := stepClientTraffic(workRNG, env, history, &openTxIDs, cat, res)
 		record(fmt.Sprintf("t=%d %s", tick, actMsg))
+		if !cat.Always(tick, "strict_serializable_reads", readErr == nil, fmt.Sprintf("%v", readErr)) {
+			record(fmt.Sprintf("t=%d READ VIOLATION: %v", tick, readErr))
+			break
+		}
 
-		// 3. VReplication & vtgate cache refresh actor.
+		// 3. VReplication (including uneven per-shard lag) & multi-cell vtgate cache refresh actor.
 		if workRNG.IntN(100) < 60 {
-			if applied, sErr := env.StepAllVReplication(1 + workRNG.IntN(4)); sErr == nil && applied > 0 {
+			if len(env.Cfg.Shards) > 1 && workRNG.IntN(3) == 0 {
+				// Step only one shard by 1 event to create uneven per-shard catch-up lag.
+				cluster := "target"
+				if workRNG.IntN(2) == 1 {
+					cluster = "source"
+				}
+				shard := env.Cfg.Shards[workRNG.IntN(len(env.Cfg.Shards))]
+				if applied, sErr := env.StepSingleShardVReplication(cluster, shard, 1); sErr == nil && applied > 0 {
+					cat.Sometimes("uneven_shard_lag_exercised", true)
+					record(fmt.Sprintf("t=%d vrepl: single-shard %s/%s stepped=%d", tick, cluster, shard, applied))
+				}
+			} else if applied, sErr := env.StepAllVReplication(1 + workRNG.IntN(4)); sErr == nil && applied > 0 {
 				record(fmt.Sprintf("t=%d vrepl: stepped=%d", tick, applied))
 			}
 		}
-		if workRNG.IntN(100) < 40 {
+		if workRNG.IntN(100) < 45 {
 			cluster := "source"
 			if workRNG.IntN(2) == 1 {
 				cluster = "target"
 			}
+			cell := env.Cfg.Cells[workRNG.IntN(len(env.Cfg.Cells))]
 			env.Faults.SetPaused(true)
-			_ = env.RefreshVTGate(ctx, cluster)
+			_ = env.RefreshVTGateCell(ctx, cluster, cell)
 			env.Faults.SetPaused(false)
 		}
 
-		// 4. Operator lifecycle actor (sequential or 2-goroutine concurrent race).
+		// 4. Operator lifecycle actor (sequential, 2-goroutine race, or lease-expiry zombie race).
 		var opMsg string
-		if cfg.ConcurrentRate > 0 && workRNG.Float64() < cfg.ConcurrentRate {
+		if cfg.LeaseExpiryRate > 0 && workRNG.Float64() < cfg.LeaseExpiryRate {
+			opMsg = stepLeaseExpiryZombieRace(ctx, workRNG, env, nemesis, cat)
+		} else if cfg.ConcurrentRate > 0 && workRNG.Float64() < cfg.ConcurrentRate {
 			opMsg = stepConcurrentOperators(ctx, workRNG, env, nemesis, cat)
 		} else {
 			opMsg = stepOperator(ctx, workRNG, env, nemesis, cat, cfg.ForceProb)
@@ -312,9 +354,13 @@ func RunSeed(ctx context.Context, cfg SeedConfig) (*SeedResult, error) {
 				TargetPartitioned:  ns.TargetPartitioned,
 				ShardPartitioned:   ns.PartitionedShard != "",
 				ReplicaPartitioned: ns.PartitionedReplica != "",
+				CellPartitioned:    ns.PartitionedCell != "",
+				StreamErrorActive:  ns.StreamErrorActive,
+				MultiCell:          len(env.Cfg.Cells) > 1,
 				SecondaryActive:    secAct,
 				SourceDestroyed:    srcDest,
 				HadAfterCommitDrop: afterCount > 0,
+				HadLeaseExpiry:     env.LeaseExpiryCount() > 0,
 			})
 		}
 	}
@@ -356,8 +402,16 @@ func drawTopology(rng *rand.Rand) clustermigratesim.SimConfig {
 		preExisting = []string{"audit_log"}
 	}
 
+	cells := []string{clustermigratesim.DefaultSimCell}
+	if rng.IntN(5) < 3 {
+		// 60% of seeds use a 2-cell topology to exercise partial cell SrvVSchema
+		// rebuild failures and cross-cell vtgate cache skew.
+		cells = []string{"zone1", "zone2"}
+	}
+
 	return clustermigratesim.SimConfig{
 		Shards:                  shards,
+		Cells:                   cells,
 		SourceKeyspace:          "commerce",
 		TargetKeyspace:          targetKS,
 		Tables:                  tables,
@@ -369,28 +423,30 @@ func drawTopology(rng *rand.Rand) clustermigratesim.SimConfig {
 func stepClientTraffic(
 	rng *rand.Rand,
 	env *clustermigratesim.SimEnv,
+	history *HistoryChecker,
 	openTxIDs *[]int64,
 	cat *Catalog,
 	res *SeedResult,
-) string {
-	gate := env.VTGateA
+) (string, error) {
+	cell := env.Cfg.Cells[rng.IntN(len(env.Cfg.Cells))]
+	gate := env.VTGatesA[cell]
 	if rng.IntN(2) == 1 {
-		gate = env.VTGateB
+		gate = env.VTGatesB[cell]
 	}
 	shard := env.Cfg.Shards[rng.IntN(len(env.Cfg.Shards))]
 	tbl := env.Cfg.Tables[rng.IntN(len(env.Cfg.Tables))]
 
-	switch rng.IntN(10) {
+	switch rng.IntN(12) {
 	case 0:
 		if len(*openTxIDs) < 4 {
-			pinned := rng.IntN(4) == 0
+			pinned := rng.IntN(3) == 0
 			tx, err := env.BeginInFlightTx(gate, shard, tbl, pinned)
 			if err == nil && tx != nil {
 				*openTxIDs = append(*openTxIDs, tx.ID)
-				return fmt.Sprintf("client: begin tx=%d pinned=%v on %s/%s", tx.ID, pinned, gate.Cluster, shard)
+				return fmt.Sprintf("client: begin tx=%d pinned=%v on %s/%s/%s", tx.ID, pinned, gate.Cluster, cell, shard), nil
 			}
 		}
-		return "client: begin tx skipped"
+		return "client: begin tx skipped", nil
 
 	case 1:
 		if len(*openTxIDs) > 0 {
@@ -400,10 +456,38 @@ func stepClientTraffic(
 			committed, err := env.CommitInFlightTx(txID)
 			if err == nil && committed {
 				cat.Sometimes("in_flight_tx_committed", true)
-				return fmt.Sprintf("client: commit tx=%d", txID)
+				return fmt.Sprintf("client: commit tx=%d", txID), nil
 			}
 		}
-		return "client: commit tx noop"
+		return "client: commit tx noop", nil
+
+	case 2, 3:
+		// Execute PRIMARY, REPLICA, or RDONLY read through a possibly stale
+		// multi-cell vtgate and verify strict serializability & no-phantom reads.
+		tt := topodatapb.TabletType_PRIMARY
+		switch rng.IntN(3) {
+		case 1:
+			tt = topodatapb.TabletType_REPLICA
+		case 2:
+			tt = topodatapb.TabletType_RDONLY
+		}
+		rowID, ok := env.SampleExistingRowID(shard, tbl)
+		if !ok {
+			rowID = 1
+		}
+		out := env.ClientRead(gate, tt, shard, tbl, rowID)
+		if err := history.VerifyRead(env, gate, shard, tbl, out); err != nil {
+			return fmt.Sprintf("client: %s read gate=%s/%s shard=%s tbl=%s row=%d VIOLATION", tt, gate.Cluster, cell, shard, tbl, rowID), err
+		}
+		if out.Err == nil {
+			if tt == topodatapb.TabletType_PRIMARY {
+				cat.Sometimes("primary_read_verified_strict_serializable", true)
+			} else {
+				cat.Sometimes("replica_and_rdonly_reads_verified", true)
+			}
+		}
+		return fmt.Sprintf("client: %s read gate=%s/%s shard=%s tbl=%s row=%d found=%v err=%v",
+			tt, gate.Cluster, cell, shard, tbl, rowID, out.Found, out.Err != nil), nil
 
 	default:
 		op := clustermigratesim.RowOpInsert
@@ -416,6 +500,7 @@ func stepClientTraffic(
 		out := env.ClientMutate(gate, shard, tbl, op)
 		if out.Accepted {
 			res.WritesAccepted++
+			history.RecordWrite(shard, tbl, out.WriteID, out.Op, out.Payload)
 			if op != clustermigratesim.RowOpInsert {
 				cat.Sometimes("update_or_delete_accepted", true)
 			}
@@ -423,8 +508,8 @@ func stepClientTraffic(
 		if out.DeniedByRule {
 			cat.Sometimes("stale_vtgate_write_denied", true)
 		}
-		return fmt.Sprintf("client: %s gate=%s shard=%s tbl=%s accepted=%v denied=%v",
-			op, gate.Cluster, shard, tbl, out.Accepted, out.DeniedByRule)
+		return fmt.Sprintf("client: %s gate=%s/%s shard=%s tbl=%s accepted=%v denied=%v",
+			op, gate.Cluster, cell, shard, tbl, out.Accepted, out.DeniedByRule), nil
 	}
 }
 
@@ -485,26 +570,50 @@ func stepOperator(
 		force := (replicaPart && rng.IntN(2) == 0) || (shardPart && rng.IntN(3) == 0) || (flakyOn && rng.IntN(4) == 0) || (forceProb > 0 && rng.Float64() < forceProb)
 		opCtx, cancel := context.WithCancel(ctx)
 		armedDisconnect := false
+		armedMidReparent := false
 		if !nemesis.State().FlakyActive && slices.Contains(types, topodatapb.TabletType_PRIMARY) && rng.IntN(4) == 0 {
 			// Inject caller disconnect across both pre-PoNR (2..12) and post-PoNR (14..38) windows.
 			k := 2 + rng.IntN(36)
 			env.Faults.ArmContextCancel(k, cancel)
 			armedDisconnect = true
+		} else if !sourceDestroyed && slices.Contains(types, topodatapb.TabletType_PRIMARY) && rng.IntN(6) == 0 {
+			// Inject a real mid-operation primary reparent between intermediate RPCs!
+			repCluster := "source"
+			if rng.IntN(2) == 1 {
+				repCluster = "target"
+			}
+			repShard := env.Cfg.Shards[rng.IntN(len(env.Cfg.Shards))]
+			env.Faults.ArmMidOpAction(1+rng.IntN(14), func(_ clustermigratesim.FaultEvent) {
+				_ = env.ReparentShard(ctx, repCluster, repShard)
+			})
+			armedMidReparent = true
 		}
 		err := env.SwitchTraffic(opCtx, types, force)
 		fired := false
 		if armedDisconnect {
 			fired = env.Faults.DisarmContextCancel()
 		}
+		if armedMidReparent && env.Faults.DisarmMidOpAction() {
+			cat.Sometimes("mid_op_primary_reparent_fired", true)
+		}
 		cancel()
 		if err != nil {
 			cat.Sometimes("flaky_switch_forward_failed", true)
+			if strings.Contains(err.Error(), "LOCK TABLES READ timed out") {
+				cat.Sometimes("pinned_tx_lock_tables_timeout_rolled_back", true)
+			}
+			if strings.Contains(err.Error(), "is Error") {
+				cat.Sometimes("vreplication_stream_error_blocked_switch", true)
+			}
 			if fired {
 				cat.Sometimes("caller_disconnect_pre_ponr", true)
 			}
 			return fmt.Sprintf("op: SwitchForward(%v force=%v disconnect=%v) err=%v", types, force, fired, err)
 		}
 		cat.Sometimes("switch_forward_succeeded", true)
+		if slices.Contains(types, topodatapb.TabletType_RDONLY) {
+			cat.Sometimes("rdonly_switch_succeeded", true)
+		}
 		if force && replicaPart {
 			cat.Sometimes("force_switch_under_replica_partition", true)
 		}
@@ -521,25 +630,48 @@ func stepOperator(
 		force := (replicaPart && rng.IntN(2) == 0) || (shardPart && rng.IntN(3) == 0) || (flakyOn && rng.IntN(4) == 0) || (forceProb > 0 && rng.Float64() < forceProb)
 		opCtx, cancel := context.WithCancel(ctx)
 		armedDisconnect := false
+		armedMidReparent := false
 		if !nemesis.State().FlakyActive && slices.Contains(types, topodatapb.TabletType_PRIMARY) && rng.IntN(4) == 0 {
 			k := 2 + rng.IntN(36)
 			env.Faults.ArmContextCancel(k, cancel)
 			armedDisconnect = true
+		} else if !sourceDestroyed && slices.Contains(types, topodatapb.TabletType_PRIMARY) && rng.IntN(6) == 0 {
+			repCluster := "source"
+			if rng.IntN(2) == 1 {
+				repCluster = "target"
+			}
+			repShard := env.Cfg.Shards[rng.IntN(len(env.Cfg.Shards))]
+			env.Faults.ArmMidOpAction(1+rng.IntN(14), func(_ clustermigratesim.FaultEvent) {
+				_ = env.ReparentShard(ctx, repCluster, repShard)
+			})
+			armedMidReparent = true
 		}
 		err := env.ReverseTraffic(opCtx, types, force)
 		fired := false
 		if armedDisconnect {
 			fired = env.Faults.DisarmContextCancel()
 		}
+		if armedMidReparent && env.Faults.DisarmMidOpAction() {
+			cat.Sometimes("mid_op_primary_reparent_fired", true)
+		}
 		cancel()
 		if err != nil {
 			cat.Sometimes("flaky_switch_reverse_failed", true)
+			if strings.Contains(err.Error(), "LOCK TABLES READ timed out") {
+				cat.Sometimes("pinned_tx_lock_tables_timeout_rolled_back", true)
+			}
+			if strings.Contains(err.Error(), "is Error") {
+				cat.Sometimes("vreplication_stream_error_blocked_switch", true)
+			}
 			if fired {
 				cat.Sometimes("caller_disconnect_pre_ponr", true)
 			}
 			return fmt.Sprintf("op: SwitchReverse(%v force=%v disconnect=%v) err=%v", types, force, fired, err)
 		}
 		cat.Sometimes("switch_reverse_succeeded", true)
+		if slices.Contains(types, topodatapb.TabletType_RDONLY) {
+			cat.Sometimes("rdonly_switch_succeeded", true)
+		}
 		if force && replicaPart {
 			cat.Sometimes("force_switch_under_replica_partition", true)
 		}
@@ -553,16 +685,20 @@ func stepOperator(
 
 	case 10, 11:
 		keepData := rng.IntN(2) == 1
-		err := env.Cancel(ctx, keepData)
+		ignoreSource := sourceDestroyed || rng.IntN(5) == 0
+		err := env.CancelWithIgnoreSource(ctx, keepData, ignoreSource)
 		if err != nil {
 			cat.Sometimes("flaky_cancel_failed", true)
-			return fmt.Sprintf("op: Cancel(keepData=%v) err=%v", keepData, err)
+			return fmt.Sprintf("op: Cancel(keepData=%v ignore=%v) err=%v", keepData, ignoreSource, err)
 		}
 		cat.Sometimes("cancel_succeeded", true)
+		if ignoreSource {
+			cat.Sometimes("cancel_ignore_source_succeeded", true)
+		}
 		if hadJournal {
 			cat.Sometimes("recovered_from_journal", true)
 		}
-		return fmt.Sprintf("op: Cancel(keepData=%v) OK", keepData)
+		return fmt.Sprintf("op: Cancel(keepData=%v ignore=%v) OK", keepData, ignoreSource)
 
 	case 12, 13:
 		cleanup := rng.IntN(2) == 1
@@ -727,6 +863,115 @@ func stepConcurrentOperators(
 	return fmt.Sprintf("concurrent: [%s || %s]", r1, r2)
 }
 
+// stepLeaseExpiryZombieRace simulates a classic distributed lock lease expiry:
+// Operator A acquires the dual-topo keyspace lock and is GC-paused right inside
+// a mutating RPC; SimClock jumps past lockTTL (95s), expiring A's lease;
+// Operator B acquires the now-unlocked keyspaces and runs a competing action;
+// then zombie Operator A wakes up and resumes its stale execution.
+func stepLeaseExpiryZombieRace(
+	ctx context.Context,
+	rng *rand.Rand,
+	env *clustermigratesim.SimEnv,
+	nemesis *Nemesis,
+	cat *Catalog,
+) string {
+	lc, cancelKeepData, sourceDestroyed, _ := env.LifecycleState()
+	if sourceDestroyed || lc == clustermigratesim.LifecycleCompleted || (lc == clustermigratesim.LifecycleCancelled && cancelKeepData) {
+		return "lease-zombie: skipped (finalized)"
+	}
+
+	var opAKind, opBKind int
+	if lc == clustermigratesim.LifecycleNotCreated || lc == clustermigratesim.LifecycleCancelled {
+		// Race Create against Create or SwitchFwd across a lock lease expiry!
+		opAKind = 4
+		opBKind = 4
+		if rng.IntN(3) == 0 {
+			opBKind = 0
+		}
+	} else {
+		opAKind = rng.IntN(4) // 0=SwitchFwd, 1=SwitchRev, 2=Cancel, 3=Complete
+		opBKind = rng.IntN(4)
+	}
+	typesA := drawRandomTabletTypes(rng)
+	if rng.IntN(2) == 0 && !slices.Contains(typesA, topodatapb.TabletType_PRIMARY) {
+		typesA = append(typesA, topodatapb.TabletType_PRIMARY)
+	}
+	typesB := drawRandomTabletTypes(rng)
+	keepData := rng.IntN(2) == 1
+	cleanup := rng.IntN(2) == 1
+
+	var pauseAt int
+	switch opAKind {
+	case 0, 1:
+		if slices.Contains(typesA, topodatapb.TabletType_PRIMARY) {
+			pauseAt = 1 + rng.IntN(36)
+		} else {
+			// Read-only switches have ~5 mutating RPCs; keep pauseAt in range.
+			pauseAt = 1 + rng.IntN(5)
+		}
+	default:
+		// Create, Cancel, and Complete typically have 4..12 mutating RPCs.
+		pauseAt = 1 + rng.IntN(10)
+	}
+
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	env.Faults.ArmMidOpAction(pauseAt, func(_ clustermigratesim.FaultEvent) {
+		close(paused)
+		<-resume
+	})
+
+	runAction := func(kind int, types []topodatapb.TabletType) string {
+		switch kind {
+		case 0:
+			err := env.SwitchTraffic(ctx, types, false)
+			return fmt.Sprintf("SwitchFwd(err=%v)", err != nil)
+		case 1:
+			err := env.ReverseTraffic(ctx, types, false)
+			return fmt.Sprintf("SwitchRev(err=%v)", err != nil)
+		case 2:
+			err := env.Cancel(ctx, keepData)
+			return fmt.Sprintf("Cancel(err=%v)", err != nil)
+		case 3:
+			err := env.Complete(ctx, cleanup, false)
+			return fmt.Sprintf("Complete(err=%v)", err != nil)
+		default:
+			err := env.Create(ctx)
+			return fmt.Sprintf("Create(err=%v)", err != nil)
+		}
+	}
+
+	var resA, resB string
+	doneA := make(chan struct{})
+	go func() {
+		defer close(doneA)
+		resA = runAction(opAKind, typesA)
+	}()
+
+	var expired bool
+	select {
+	case <-paused:
+		// Operator A is frozen mid-operation while holding the dual-topo lock!
+		// Jump SimClock past lockTTL (90s) so etcd revokes A's lock lease.
+		before := env.LeaseExpiryCount()
+		env.Clock.Advance(105 * time.Second)
+		expired = env.LeaseExpiryCount() > before
+		// Launch competing Operator B against the now-unlocked keyspaces.
+		resB = runAction(opBKind, typesB)
+		// Now wake up zombie Operator A!
+		close(resume)
+		<-doneA
+	case <-doneA:
+		// Operator A finished before hitting pauseAt; disarm hook.
+		env.Faults.DisarmMidOpAction()
+	}
+
+	if expired {
+		cat.Sometimes("topo_lock_lease_expired_zombie_race", true)
+	}
+	return fmt.Sprintf("lease-zombie(pause=%d expired=%v): A=%s || B=%s", pauseAt, expired, resA, resB)
+}
+
 func observeJournalSometimes(ctx context.Context, env *clustermigratesim.SimEnv, cat *Catalog) {
 	j := env.InspectJournal(ctx)
 	if !j.Exists {
@@ -766,12 +1011,14 @@ func runQuiescenceAndConvergence(
 	}
 	*openTxIDs = nil
 
-	// Catch up all running VReplication streams so lag is 0.
+	// Catch up all running VReplication streams so lag is 0 and refresh every cell's vtgate.
 	_, _ = env.StepAllVReplication(0)
-	if !env.SourceDestroyed {
-		_ = env.RefreshVTGate(ctx, "source")
+	for _, cell := range env.Cfg.Cells {
+		if !env.SourceDestroyed {
+			_ = env.RefreshVTGateCell(ctx, "source", cell)
+		}
+		_ = env.RefreshVTGateCell(ctx, "target", cell)
 	}
-	_ = env.RefreshVTGate(ctx, "target")
 
 	// Recover any interrupted durable journal left behind by random flaky faults.
 	var convergeErr error

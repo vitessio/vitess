@@ -185,6 +185,11 @@ type SimTablet struct {
 
 	// streams maps stream ID -> SimStream.
 	streams map[int32]*SimStream
+
+	// demoted is true once a newer PRIMARY has been promoted for this shard,
+	// causing subsequent writes and VReplication mutations on this stale primary
+	// to fail with FAILED_PRECONDITION.
+	demoted bool
 }
 
 func newSimTablet(cluster, keyspace, shard string, tablet *topodatapb.Tablet, ts *topo.Server) *SimTablet {
@@ -288,10 +293,82 @@ func (t *SimTablet) Write(table string, writeID int64, payload string) error {
 	return t.Mutate(RowOpInsert, table, writeID, payload)
 }
 
+// MarkDemoted marks this tablet as a demoted former primary so subsequent
+// mutating RPCs and direct writes fail like a real read-only demoted tablet.
+func (t *SimTablet) MarkDemoted() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.demoted = true
+}
+
+// IsDemoted reports whether this tablet has been demoted by a reparent.
+func (t *SimTablet) IsDemoted() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.demoted
+}
+
+func (t *SimTablet) checkNotDemoted() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.demoted {
+		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"sim: tablet %s on %s/%s is demoted (not primary)", t.Tablet.Hostname, t.Cluster, t.Shard)
+	}
+	return nil
+}
+
+// ReadRow reads the current committed value for rowID in table.
+func (t *SimTablet) ReadRow(table string, rowID int64) (val string, exists bool, err error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	tbl, ok := t.tables[table]
+	if !ok {
+		return "", false, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "table %s does not exist on %s/%s", table, t.Cluster, t.Shard)
+	}
+	v, present := tbl.Rows[rowID]
+	return v, present, nil
+}
+
+// SetStreamError forces matching workflow streams into State="Error" to model
+// transient VReplication failures (e.g., network reset or source reparent).
+func (t *SimTablet) SetStreamError(workflow, msg string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	changed := false
+	for _, st := range t.streams {
+		if st.Workflow == workflow && st.State == "Running" {
+			st.State = "Error"
+			st.Message = msg
+			changed = true
+		}
+	}
+	return changed
+}
+
+// ClearStreamError recovers any Error streams back to Running.
+func (t *SimTablet) ClearStreamError(workflow string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	changed := false
+	for _, st := range t.streams {
+		if (workflow == "" || st.Workflow == workflow) && st.State == "Error" {
+			st.State = "Running"
+			st.Message = ""
+			changed = true
+		}
+	}
+	return changed
+}
+
 // Mutate attempts a direct client INSERT, UPDATE, or DELETE on table.
 func (t *SimTablet) Mutate(op RowOp, table string, rowID int64, payload string) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.demoted {
+		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"sim: tablet %s on %s/%s is demoted (not primary)", t.Tablet.Hostname, t.Cluster, t.Shard)
+	}
 	if t.tabletDenied[table] {
 		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
 			"disallowed due to rule: enforce denied tables (table=%s)", table)
@@ -305,6 +382,10 @@ func (t *SimTablet) Mutate(op RowOp, table string, rowID int64, payload string) 
 func (t *SimTablet) BeginOpenTx(txID int64, table string, writeID int64, pinned bool) (*SimOpenTx, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.demoted {
+		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"sim: tablet %s on %s/%s is demoted (not primary)", t.Tablet.Hostname, t.Cluster, t.Shard)
+	}
 	if t.tabletDenied[table] {
 		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
 			"disallowed due to rule: enforce denied tables (table=%s)", table)
@@ -602,7 +683,7 @@ func (c *SimTMClient) RefreshState(ctx context.Context, tablet *topodatapb.Table
 	if err != nil {
 		return err
 	}
-	if t.Tablet.Type == topodatapb.TabletType_REPLICA {
+	if t.Tablet.Type == topodatapb.TabletType_REPLICA || t.Tablet.Type == topodatapb.TabletType_RDONLY {
 		if err := c.faults.CheckReplica(t.Cluster, t.Shard, "RefreshState"); err != nil {
 			return err
 		}
@@ -701,6 +782,9 @@ func (c *SimTMClient) ApplySchema(ctx context.Context, tablet *topodatapb.Tablet
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := t.checkNotDemoted(); err != nil {
+		return nil, err
+	}
 	for stmt := range strings.SplitSeq(change.SQL, ";") {
 		sqlStr := strings.TrimSpace(stmt)
 		if sqlStr == "" {
@@ -711,6 +795,9 @@ func (c *SimTMClient) ApplySchema(ctx context.Context, tablet *topodatapb.Tablet
 		} else if name := extractDropTableName(sqlStr); name != "" {
 			t.DropTable(name)
 		}
+	}
+	if aErr := c.faults.CheckAfter("tmc", t.Cluster, "ApplySchema", t.Shard); aErr != nil {
+		return nil, aErr
 	}
 	return &tabletmanagerdatapb.SchemaChangeResult{}, nil
 }
@@ -742,13 +829,15 @@ func (c *SimTMClient) CreateVReplicationWorkflow(ctx context.Context, tablet *to
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := t.checkNotDemoted(); err != nil {
+		return nil, err
+	}
 	now := c.clock.Now().Unix()
 	state := "Stopped"
 	if req.AutoStart {
 		state = "Running"
 	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	for _, bls := range req.BinlogSource {
 		t.nextStreamID++
 		id := t.nextStreamID
@@ -763,6 +852,10 @@ func (c *SimTMClient) CreateVReplicationWorkflow(ctx context.Context, tablet *to
 			TimeUpdated:          now,
 			TransactionTimestamp: now,
 		}
+	}
+	t.mu.Unlock()
+	if aErr := c.faults.CheckAfter("tmc", t.Cluster, "CreateVReplicationWorkflow", t.Shard); aErr != nil {
+		return nil, aErr
 	}
 	return &tabletmanagerdatapb.CreateVReplicationWorkflowResponse{}, nil
 }
@@ -779,9 +872,11 @@ func (c *SimTMClient) UpdateVReplicationWorkflow(ctx context.Context, tablet *to
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := t.checkNotDemoted(); err != nil {
+		return nil, err
+	}
 	now := c.clock.Now().Unix()
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	for _, st := range t.streams {
 		if st.Workflow != req.Workflow {
 			continue
@@ -793,6 +888,10 @@ func (c *SimTMClient) UpdateVReplicationWorkflow(ctx context.Context, tablet *to
 			st.Message = *req.Message
 		}
 		st.TimeUpdated = now
+	}
+	t.mu.Unlock()
+	if aErr := c.faults.CheckAfter("tmc", t.Cluster, "UpdateVReplicationWorkflow", t.Shard); aErr != nil {
+		return nil, aErr
 	}
 	return &tabletmanagerdatapb.UpdateVReplicationWorkflowResponse{}, nil
 }
@@ -900,6 +999,9 @@ func (c *SimTMClient) VReplicationWaitForPos(ctx context.Context, tablet *topoda
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := t.checkNotDemoted(); err != nil {
+		return err
+	}
 	targetSeq, err := parseSimGTID(pos)
 	if err != nil {
 		return err
@@ -909,16 +1011,20 @@ func (c *SimTMClient) VReplicationWaitForPos(ctx context.Context, tablet *topoda
 		return err
 	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	st := t.streams[id]
 	if st == nil {
+		t.mu.Unlock()
 		return vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "sim: stream %d missing", id)
 	}
 	if st.Pos < targetSeq {
+		stPos := st.Pos
+		stState := st.State
+		t.mu.Unlock()
 		return vterrors.Errorf(vtrpcpb.Code_DEADLINE_EXCEEDED,
-			"sim: stream %d on %s/%s at pos %d < target %d (state=%s)", id, t.Cluster, t.Shard, st.Pos, targetSeq, st.State)
+			"sim: stream %d on %s/%s at pos %d < target %d (state=%s)", id, t.Cluster, t.Shard, stPos, targetSeq, stState)
 	}
-	return nil
+	t.mu.Unlock()
+	return c.faults.CheckAfter("tmc", t.Cluster, "VReplicationWaitForPos", t.Shard)
 }
 
 // VReplicationExec executes _vt.vreplication INSERT/UPDATE/DELETE statements.
@@ -931,6 +1037,9 @@ func (c *SimTMClient) VReplicationExec(ctx context.Context, tablet *topodatapb.T
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := t.checkNotDemoted(); err != nil {
 		return nil, err
 	}
 	qr, err := c.execVReplSQL(t, query)
@@ -1144,6 +1253,9 @@ func (c *SimTMClient) ExecuteFetchAsDba(ctx context.Context, tablet *topodatapb.
 	}
 
 	if strings.HasPrefix(lower, "lock tables") {
+		if err := t.checkNotDemoted(); err != nil {
+			return nil, err
+		}
 		qr, err := c.drainOpenTxsOnLockTables(t)
 		if err != nil {
 			return nil, err
@@ -1155,6 +1267,9 @@ func (c *SimTMClient) ExecuteFetchAsDba(ctx context.Context, tablet *topodatapb.
 	}
 
 	if name := extractDropTableName(q); name != "" {
+		if err := t.checkNotDemoted(); err != nil {
+			return nil, err
+		}
 		t.DropTable(name)
 		if aErr := c.faults.CheckAfter("tmc", t.Cluster, "DropTable", t.Shard); aErr != nil {
 			return nil, aErr
@@ -1207,11 +1322,18 @@ func (c *SimTMClient) drainOpenTxsOnLockTables(t *SimTablet) (*querypb.QueryResu
 
 // ExecuteFetchAsAllPrivs handles table creation or auxiliary queries from materializer.
 func (c *SimTMClient) ExecuteFetchAsAllPrivs(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ExecuteFetchAsAllPrivsRequest) (*querypb.QueryResult, error) {
+	lower := strings.ToLower(strings.TrimSpace(string(req.GetQuery())))
+	if strings.HasPrefix(lower, "optimize table _vt.copy_state") || strings.Contains(lower, "alter table _vt.copy_state") {
+		// Background optimizeCopyStateTable runs in an untracked goroutine; keep it
+		// out of FaultController so simulation traces stay 100% deterministic.
+		return &querypb.QueryResult{}, nil
+	}
 	t, err := c.resolveTablet(tablet)
 	if err != nil {
 		return nil, err
 	}
-	if err := c.faults.Check("tmc", t.Cluster, "ExecuteFetchAsAllPrivs", t.Shard, true); err != nil {
+	mutating := !strings.HasPrefix(lower, "select ")
+	if err := c.faults.Check("tmc", t.Cluster, "ExecuteFetchAsAllPrivs", t.Shard, mutating); err != nil {
 		return nil, err
 	}
 	return &querypb.QueryResult{}, nil

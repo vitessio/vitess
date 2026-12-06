@@ -137,3 +137,36 @@ func TestClusterMigrateDSTConcurrentFlakyChaos(t *testing.T) {
 	}
 	assert.True(t, sawConcurrent, "expected concurrent operator races to execute")
 }
+
+// TestClusterMigrateDSTLeaseExpiryZombieChaos injects real SimClock topo lock
+// lease expirations mid-operation, runs a competing operator while Operator A is
+// GC-paused, and wakes up zombie Operator A to verify CAS and lease fencing.
+func TestClusterMigrateDSTLeaseExpiryZombieChaos(t *testing.T) {
+	ctx := t.Context()
+	res, err := RunCampaign(ctx, CampaignConfig{
+		BaseSeed:            90000,
+		Seeds:               60,
+		TicksPerSeed:        90,
+		Workers:             4,
+		ReadFaultProb:       0.06,
+		WriteFaultProb:      0.16,
+		AfterCommitProb:     0.08,
+		ConcurrentRate:      0.10,
+		LeaseExpiryRate:     0.20,
+		RequireAllSometimes: false,
+		StopOnFirstFailure:  true,
+	})
+	require.NoError(t, err)
+
+	t.Logf("Lease-expiry zombie chaos (seeds=%d ticks=%d dur=%s):\n%s",
+		res.SeedsCompleted, res.TotalTicks, res.Duration, res.Catalog.FormatSummary())
+
+	require.False(t, res.Failed(false), "%s", res.FormatFailure())
+	var sawLeaseExpiry bool
+	for _, st := range res.Catalog.Snapshot() {
+		if st.Name == "topo_lock_lease_expired_zombie_race" && st.Passed > 0 {
+			sawLeaseExpiry = true
+		}
+	}
+	assert.True(t, sawLeaseExpiry, "expected real topo lock lease expiry zombie races to execute")
+}

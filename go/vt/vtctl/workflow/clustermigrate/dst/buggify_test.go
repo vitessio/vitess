@@ -63,14 +63,16 @@ func TestClusterMigrateDSTMultiverse(t *testing.T) {
 // a time and asserts that our DST engine catches EVERY SINGLE planted bug.
 func TestClusterMigrateDSTBuggifyValidation(t *testing.T) {
 	cases := []struct {
-		name           string
-		buggify        *clustermigrate.BuggifyConfig
-		seeds          int
-		ticks          int
-		readProb       float64
-		writeProb      float64
-		concurrentRate float64
-		forceProb      float64
+		name            string
+		buggify         *clustermigrate.BuggifyConfig
+		seeds           int
+		ticks           int
+		readProb        float64
+		writeProb       float64
+		afterProb       float64
+		concurrentRate  float64
+		leaseExpiryRate float64
+		forceProb       float64
 	}{
 		{
 			name:      "SkipDrainInFlightTx_loses_in_flight_writes",
@@ -114,6 +116,16 @@ func TestClusterMigrateDSTBuggifyValidation(t *testing.T) {
 			writeProb:      0.08,
 			concurrentRate: 0.15,
 		},
+		{
+			name:            "SkipLeaseFencingCheck_Bug21_zombie_operator_corruption",
+			buggify:         &clustermigrate.BuggifyConfig{SkipLeaseFencingCheck: true},
+			seeds:           250,
+			ticks:           90,
+			readProb:        0.02,
+			writeProb:       0.14,
+			afterProb:       0.12,
+			leaseExpiryRate: 0.35,
+		},
 	}
 
 	for _, tc := range cases {
@@ -126,8 +138,9 @@ func TestClusterMigrateDSTBuggifyValidation(t *testing.T) {
 				Workers:             4,
 				ReadFaultProb:       tc.readProb,
 				WriteFaultProb:      tc.writeProb,
-				AfterCommitProb:     0,
+				AfterCommitProb:     tc.afterProb,
 				ConcurrentRate:      tc.concurrentRate,
+				LeaseExpiryRate:     tc.leaseExpiryRate,
 				ForceProb:           tc.forceProb,
 				Buggify:             tc.buggify,
 				RequireAllSometimes: false,
@@ -141,4 +154,49 @@ func TestClusterMigrateDSTBuggifyValidation(t *testing.T) {
 				tc.name, res.SeedsCompleted, res.Duration, res.Catalog.Violations()[0].String())
 		})
 	}
+}
+
+// TestClusterMigrateDSTShrinker proves that ShrinkFailure automatically
+// delta-debugs a failing seed down to its minimal reproducing tick prefix.
+func TestClusterMigrateDSTShrinker(t *testing.T) {
+	ctx := t.Context()
+	// Run a known planted bug on a generous tick budget and verify ShrinkFailure
+	// shrinks it to a minimal deterministic counterexample.
+	cfg := SeedConfig{
+		Seed:           70007,
+		Ticks:          90,
+		ReadFaultProb:  0.02,
+		WriteFaultProb: 0.05,
+		Buggify:        &clustermigrate.BuggifyConfig{SkipDrainInFlightTx: true},
+		RecordTrace:    true,
+	}
+	failed, err := RunSeed(ctx, cfg)
+	require.NoError(t, err)
+	if len(failed.Catalog.Violations()) == 0 {
+		// Fall back to campaign search if seed shifted.
+		camp, cErr := RunCampaign(ctx, CampaignConfig{
+			BaseSeed:           70000,
+			Seeds:              60,
+			TicksPerSeed:       90,
+			Workers:            4,
+			ReadFaultProb:      0.02,
+			WriteFaultProb:     0.05,
+			Buggify:            cfg.Buggify,
+			StopOnFirstFailure: true,
+		})
+		require.NoError(t, cErr)
+		require.NotNil(t, camp.FirstFailedSeed)
+		cfg.Seed = camp.FirstFailedSeed.Seed
+		failed = camp.FirstFailedSeed
+	}
+
+	shrunk, err := ShrinkFailure(ctx, cfg, failed)
+	require.NoError(t, err)
+	require.NotNil(t, shrunk)
+	assert.Positive(t, shrunk.MinimalTicks)
+	assert.LessOrEqual(t, shrunk.MinimalTicks, shrunk.OriginalTicks)
+	assert.NotEmpty(t, shrunk.ReproCommand)
+	assert.NotEmpty(t, shrunk.Trace)
+	t.Logf("Shrank seed=%d from %d ticks to %d ticks: %s (%s)",
+		shrunk.Seed, shrunk.OriginalTicks, shrunk.MinimalTicks, shrunk.FirstViolation.String(), shrunk.ReproCommand)
 }

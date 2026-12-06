@@ -42,9 +42,156 @@ type simTopoBackend struct {
 	cluster string
 	factory *memorytopo.Factory
 	faults  *FaultController
+	locks   *simLockManager
 }
 
 type simTopoFactory struct{}
+
+// simLockEntry holds one active SimClock-driven topo lock lease.
+type simLockEntry struct {
+	id        uint64
+	contents  string
+	expiresAt time.Time
+	expired   bool
+}
+
+// simLockManager implements deterministic etcd-like lease-TTL locking driven by
+// SimClock so clock jumps or stalled operators can actually lose their lock
+// lease and allow a competing operator to enter.
+type simLockManager struct {
+	mu            sync.Mutex
+	clock         *SimClock
+	nextID        uint64
+	locks         map[string]*simLockEntry
+	wake          chan struct{}
+	leaseExpiries int64
+}
+
+func newSimLockManager(clock *SimClock) *simLockManager {
+	m := &simLockManager{
+		clock: clock,
+		locks: make(map[string]*simLockEntry),
+		wake:  make(chan struct{}),
+	}
+	if clock != nil {
+		clock.OnAdvance(func(now time.Time) {
+			m.expireLeases(now)
+		})
+	}
+	return m
+}
+
+func (m *simLockManager) broadcastLocked() {
+	close(m.wake)
+	m.wake = make(chan struct{})
+}
+
+func (m *simLockManager) expireLeases(now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	changed := false
+	for dir, entry := range m.locks {
+		if !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
+			entry.expired = true
+			delete(m.locks, dir)
+			m.leaseExpiries++
+			changed = true
+		}
+	}
+	if changed {
+		m.broadcastLocked()
+	}
+}
+
+func (m *simLockManager) leaseExpiryCount() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.leaseExpiries
+}
+
+func (m *simLockManager) lock(ctx context.Context, dirPath, contents string, ttl time.Duration, tryOnly bool) (topo.LockDescriptor, error) {
+	if ttl <= 0 {
+		ttl = 45 * time.Second
+	}
+	for {
+		m.mu.Lock()
+		now := time.Now()
+		if m.clock != nil {
+			now = m.clock.Now()
+		}
+		if cur, ok := m.locks[dirPath]; ok {
+			if !cur.expiresAt.IsZero() && !now.Before(cur.expiresAt) {
+				cur.expired = true
+				delete(m.locks, dirPath)
+				m.leaseExpiries++
+				m.broadcastLocked()
+			} else {
+				if tryOnly {
+					m.mu.Unlock()
+					return nil, topo.NewError(topo.NodeExists, dirPath)
+				}
+				w := m.wake
+				m.mu.Unlock()
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-w:
+					continue
+				}
+			}
+		}
+		m.nextID++
+		entry := &simLockEntry{
+			id:        m.nextID,
+			contents:  contents,
+			expiresAt: now.Add(ttl),
+		}
+		m.locks[dirPath] = entry
+		m.mu.Unlock()
+		return &simLockDescriptor{
+			mgr:     m,
+			dirPath: dirPath,
+			entry:   entry,
+		}, nil
+	}
+}
+
+type simLockDescriptor struct {
+	mgr     *simLockManager
+	dirPath string
+	entry   *simLockEntry
+}
+
+func (d *simLockDescriptor) Check(ctx context.Context) error {
+	d.mgr.mu.Lock()
+	defer d.mgr.mu.Unlock()
+	if d.entry.expired {
+		return topo.NewError(topo.Interrupted, "sim: topo lock lease expired for "+d.dirPath)
+	}
+	if d.mgr.clock != nil && !d.entry.expiresAt.IsZero() && !d.mgr.clock.Now().Before(d.entry.expiresAt) {
+		d.entry.expired = true
+		if cur := d.mgr.locks[d.dirPath]; cur == d.entry {
+			delete(d.mgr.locks, d.dirPath)
+			d.mgr.leaseExpiries++
+			d.mgr.broadcastLocked()
+		}
+		return topo.NewError(topo.Interrupted, "sim: topo lock lease expired for "+d.dirPath)
+	}
+	if cur := d.mgr.locks[d.dirPath]; cur != d.entry {
+		return topo.NewError(topo.Interrupted, "sim: topo lock lost for "+d.dirPath)
+	}
+	return nil
+}
+
+func (d *simLockDescriptor) Unlock(ctx context.Context) error {
+	d.mgr.mu.Lock()
+	defer d.mgr.mu.Unlock()
+	if cur := d.mgr.locks[d.dirPath]; cur == d.entry {
+		delete(d.mgr.locks, d.dirPath)
+		d.mgr.broadcastLocked()
+	}
+	return nil
+}
 
 func ensureSimTopoRegistered() {
 	simTopoRegisterOnce.Do(func() {
@@ -52,7 +199,7 @@ func ensureSimTopoRegistered() {
 	})
 }
 
-func registerSimTopoBackend(ctx context.Context, cluster string, cells []string, faults *FaultController) (string, *topo.Server, func()) {
+func registerSimTopoBackend(ctx context.Context, cluster string, cells []string, faults *FaultController, clock *SimClock) (string, *topo.Server, *simLockManager, func()) {
 	ensureSimTopoRegistered()
 	id := simTopoNextID.Add(1)
 	addr := fmt.Sprintf("sim-%d-%s", id, cluster)
@@ -67,11 +214,13 @@ func registerSimTopoBackend(ctx context.Context, cluster string, cells []string,
 		}
 	}
 
+	locks := newSimLockManager(clock)
 	simTopoMu.Lock()
 	simTopoRegistry[addr] = &simTopoBackend{
 		cluster: cluster,
 		factory: memFactory,
 		faults:  faults,
+		locks:   locks,
 	}
 	simTopoMu.Unlock()
 
@@ -87,7 +236,7 @@ func registerSimTopoBackend(ctx context.Context, cluster string, cells []string,
 		delete(simTopoRegistry, addr)
 		simTopoMu.Unlock()
 	}
-	return addr, ts, cleanup
+	return addr, ts, locks, cleanup
 }
 
 func (f *simTopoFactory) HasGlobalReadOnlyCell(serverAddr, root string) bool {
@@ -101,6 +250,9 @@ func (f *simTopoFactory) Create(cell, serverAddr, root string) (topo.Conn, error
 	if backend == nil {
 		return nil, fmt.Errorf("simtopo: unknown backend %q", serverAddr)
 	}
+	if err := backend.faults.CheckCell(backend.cluster, cell, "Open"); err != nil {
+		return nil, err
+	}
 	if err := backend.faults.Check("topo", backend.cluster, "Open", cell, false); err != nil {
 		return nil, err
 	}
@@ -111,19 +263,33 @@ func (f *simTopoFactory) Create(cell, serverAddr, root string) (topo.Conn, error
 	return &faultTopoConn{
 		inner:   inner,
 		cluster: backend.cluster,
+		cell:    cell,
 		faults:  backend.faults,
+		locks:   backend.locks,
 	}, nil
 }
 
 // faultTopoConn wraps a memorytopo topo.Conn to route every operation through
-// FaultController while executing real Vitess topo semantics.
+// FaultController while executing real Vitess topo semantics and SimClock leases.
 type faultTopoConn struct {
 	inner   topo.Conn
 	cluster string
+	cell    string
 	faults  *FaultController
+	locks   *simLockManager
+}
+
+func (c *faultTopoConn) checkCell(op string) error {
+	if c.cell == "" || c.cell == topo.GlobalCell || c.cell == topo.GlobalReadOnlyCell {
+		return nil
+	}
+	return c.faults.CheckCell(c.cluster, c.cell, op)
 }
 
 func (c *faultTopoConn) ListDir(ctx context.Context, dirPath string, full bool) ([]topo.DirEntry, error) {
+	if err := c.checkCell("ListDir"); err != nil {
+		return nil, err
+	}
 	if err := c.faults.Check("topo", c.cluster, "ListDir", dirPath, false); err != nil {
 		return nil, err
 	}
@@ -134,6 +300,9 @@ func (c *faultTopoConn) ListDir(ctx context.Context, dirPath string, full bool) 
 }
 
 func (c *faultTopoConn) Create(ctx context.Context, filePath string, contents []byte) (topo.Version, error) {
+	if err := c.checkCell("Create"); err != nil {
+		return nil, err
+	}
 	if err := c.faults.Check("topo", c.cluster, "Create", filePath, true); err != nil {
 		return nil, err
 	}
@@ -151,6 +320,9 @@ func (c *faultTopoConn) Create(ctx context.Context, filePath string, contents []
 }
 
 func (c *faultTopoConn) Update(ctx context.Context, filePath string, contents []byte, version topo.Version) (topo.Version, error) {
+	if err := c.checkCell("Update"); err != nil {
+		return nil, err
+	}
 	if err := c.faults.Check("topo", c.cluster, "Update", filePath, true); err != nil {
 		return nil, err
 	}
@@ -168,6 +340,9 @@ func (c *faultTopoConn) Update(ctx context.Context, filePath string, contents []
 }
 
 func (c *faultTopoConn) Get(ctx context.Context, filePath string) ([]byte, topo.Version, error) {
+	if err := c.checkCell("Get"); err != nil {
+		return nil, nil, err
+	}
 	if err := c.faults.Check("topo", c.cluster, "Get", filePath, false); err != nil {
 		return nil, nil, err
 	}
@@ -217,7 +392,7 @@ func (c *faultTopoConn) Lock(ctx context.Context, dirPath, contents string) (top
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return c.inner.Lock(ctx, dirPath, contents)
+	return c.locks.lock(ctx, dirPath, contents, 0, false)
 }
 
 func (c *faultTopoConn) LockWithTTL(ctx context.Context, dirPath, contents string, ttl time.Duration) (topo.LockDescriptor, error) {
@@ -227,21 +402,21 @@ func (c *faultTopoConn) LockWithTTL(ctx context.Context, dirPath, contents strin
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return c.inner.LockWithTTL(ctx, dirPath, contents, ttl)
+	return c.locks.lock(ctx, dirPath, contents, ttl, false)
 }
 
 func (c *faultTopoConn) LockName(ctx context.Context, dirPath, contents string) (topo.LockDescriptor, error) {
 	if err := c.faults.Check("topo", c.cluster, "LockName", dirPath, false); err != nil {
 		return nil, err
 	}
-	return c.inner.LockName(ctx, dirPath, contents)
+	return c.locks.lock(ctx, dirPath, contents, 0, false)
 }
 
 func (c *faultTopoConn) TryLock(ctx context.Context, dirPath, contents string) (topo.LockDescriptor, error) {
 	if err := c.faults.Check("topo", c.cluster, "TryLock", dirPath, false); err != nil {
 		return nil, err
 	}
-	return c.inner.TryLock(ctx, dirPath, contents)
+	return c.locks.lock(ctx, dirPath, contents, 0, true)
 }
 
 func (c *faultTopoConn) Watch(ctx context.Context, filePath string) (*topo.WatchData, <-chan *topo.WatchData, error) {

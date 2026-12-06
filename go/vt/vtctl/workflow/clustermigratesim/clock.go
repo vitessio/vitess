@@ -21,6 +21,7 @@ package clustermigratesim
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 )
@@ -28,8 +29,9 @@ import (
 // SimClock is a deterministic virtual clock implementing workflow.Clock.
 // Sleep advances virtual time immediately without blocking on real wall time.
 type SimClock struct {
-	mu  sync.Mutex
-	now time.Time
+	mu        sync.Mutex
+	now       time.Time
+	listeners []func(time.Time)
 }
 
 // NewSimClock constructs a SimClock anchored at a fixed deterministic epoch.
@@ -37,6 +39,13 @@ func NewSimClock() *SimClock {
 	return &SimClock{
 		now: time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC),
 	}
+}
+
+// OnAdvance registers a callback invoked whenever Advance moves virtual time forward.
+func (c *SimClock) OnAdvance(fn func(time.Time)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.listeners = append(c.listeners, fn)
 }
 
 // Now returns the current virtual timestamp.
@@ -49,8 +58,13 @@ func (c *SimClock) Now() time.Time {
 // Advance moves the virtual clock forward by d.
 func (c *SimClock) Advance(d time.Duration) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.now = c.now.Add(d)
+	now := c.now
+	listeners := slices.Clone(c.listeners)
+	c.mu.Unlock()
+	for _, fn := range listeners {
+		fn(now)
+	}
 }
 
 // Sleep checks ctx cancellation and advances the virtual clock by d immediately.

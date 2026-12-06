@@ -36,21 +36,23 @@ import (
 
 func main() {
 	var (
-		singleSeed     = flag.Uint64("seed", 0, "Replay one exact seed (overrides --seeds and --base-seed)")
-		baseSeed       = flag.Uint64("base-seed", 1, "First seed for a multi-seed campaign")
-		seeds          = flag.Int("seeds", 200, "Number of seeds to simulate in a campaign")
-		ticks          = flag.Int("ticks", 150, "Number of discrete simulation ticks per seed")
-		workers        = flag.Int("workers", 0, "Number of parallel worker goroutines (0 = GOMAXPROCS)")
-		flakyRead      = flag.Float64("flaky-read", 0.08, "Base random flaky failure probability on read RPCs")
-		flakyWrite     = flag.Float64("flaky-write", 0.16, "Base random flaky failure probability on mutating RPCs")
-		flakyAfter     = flag.Float64("flaky-after", 0.06, "Base probability of ambiguous after-commit reply drops")
-		concurrentRate = flag.Float64("concurrent-rate", 0, "Per-tick probability [0..1] of racing 2 concurrent operator goroutines")
-		multiverse     = flag.Bool("multiverse", false, "Run Antithesis-style coverage-guided multiverse tree branching")
-		branchFactor   = flag.Int("branch-factor", 3, "Child timelines forked per interesting state in --multiverse mode")
-		maxDepth       = flag.Int("max-depth", 3, "Max nested branch depth in --multiverse mode")
-		maxTimelines   = flag.Int("max-timelines", 500, "Max total timelines in --multiverse mode")
-		verbose        = flag.Bool("verbose", false, "Print full event trace for single-seed replay")
-		requireAll     = flag.Bool("require-sometimes", true, "Fail campaign if any declared Sometimes assertion is never reached")
+		singleSeed      = flag.Uint64("seed", 0, "Replay one exact seed (overrides --seeds and --base-seed)")
+		baseSeed        = flag.Uint64("base-seed", 1, "First seed for a multi-seed campaign")
+		seeds           = flag.Int("seeds", 200, "Number of seeds to simulate in a campaign")
+		ticks           = flag.Int("ticks", 150, "Number of discrete simulation ticks per seed")
+		workers         = flag.Int("workers", 0, "Number of parallel worker goroutines (0 = GOMAXPROCS)")
+		flakyRead       = flag.Float64("flaky-read", 0.08, "Base random flaky failure probability on read RPCs")
+		flakyWrite      = flag.Float64("flaky-write", 0.16, "Base random flaky failure probability on mutating RPCs")
+		flakyAfter      = flag.Float64("flaky-after", 0.06, "Base probability of ambiguous after-commit reply drops")
+		concurrentRate  = flag.Float64("concurrent-rate", 0, "Per-tick probability [0..1] of racing 2 concurrent operator goroutines")
+		leaseExpiryRate = flag.Float64("lease-expiry-rate", 0, "Per-tick probability [0..1] of triggering topo lock lease expiry + zombie operator races")
+		shrinkOnFail    = flag.Bool("shrink", true, "Automatically shrink any failing seed to minimal ticks and branch splits")
+		multiverse      = flag.Bool("multiverse", false, "Run Antithesis-style coverage-guided multiverse tree branching")
+		branchFactor    = flag.Int("branch-factor", 3, "Child timelines forked per interesting state in --multiverse mode")
+		maxDepth        = flag.Int("max-depth", 3, "Max nested branch depth in --multiverse mode")
+		maxTimelines    = flag.Int("max-timelines", 500, "Max total timelines in --multiverse mode")
+		verbose         = flag.Bool("verbose", false, "Print full event trace for single-seed replay")
+		requireAll      = flag.Bool("require-sometimes", true, "Fail campaign if any declared Sometimes assertion is never reached")
 	)
 	flag.Parse()
 
@@ -62,15 +64,17 @@ func main() {
 	ctx := context.Background()
 
 	if *singleSeed != 0 {
-		res, err := dst.RunSeed(ctx, dst.SeedConfig{
+		seedCfg := dst.SeedConfig{
 			Seed:            *singleSeed,
 			Ticks:           *ticks,
 			ReadFaultProb:   *flakyRead,
 			WriteFaultProb:  *flakyWrite,
 			AfterCommitProb: *flakyAfter,
 			ConcurrentRate:  *concurrentRate,
+			LeaseExpiryRate: *leaseExpiryRate,
 			RecordTrace:     true,
-		})
+		}
+		res, err := dst.RunSeed(ctx, seedCfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "DST error: %v\n", err)
 			os.Exit(1)
@@ -86,6 +90,12 @@ func main() {
 		if len(res.Catalog.Violations()) > 0 {
 			for _, v := range res.Catalog.Violations() {
 				fmt.Fprintln(os.Stderr, v.String())
+			}
+			if *shrinkOnFail {
+				if shrunk, sErr := dst.ShrinkFailure(ctx, seedCfg, res); sErr == nil && shrunk != nil {
+					fmt.Fprintf(os.Stderr, "\nMINIMIZED COUNTEREXAMPLE: ticks %d -> %d\n  %s\n  Repro: %s\n",
+						shrunk.OriginalTicks, shrunk.MinimalTicks, shrunk.FirstViolation.String(), shrunk.ReproCommand)
+				}
 			}
 			os.Exit(1)
 		}
@@ -105,6 +115,7 @@ func main() {
 			WriteFaultProb:     *flakyWrite,
 			AfterCommitProb:    *flakyAfter,
 			ConcurrentRate:     *concurrentRate,
+			LeaseExpiryRate:    *leaseExpiryRate,
 			StopOnFirstFailure: true,
 		})
 		if err != nil {
@@ -117,6 +128,21 @@ func main() {
 			res.TotalAfterCommitFaults, res.Duration, res.Catalog.FormatSummary())
 		if len(res.Catalog.Violations()) > 0 {
 			fmt.Fprint(os.Stderr, res.FormatFailure())
+			if *shrinkOnFail && res.FirstFailure != nil {
+				if shrunk, sErr := dst.ShrinkFailure(ctx, dst.SeedConfig{
+					Seed:            res.FirstFailure.Seed,
+					Ticks:           *ticks,
+					ReadFaultProb:   *flakyRead,
+					WriteFaultProb:  *flakyWrite,
+					AfterCommitProb: *flakyAfter,
+					ConcurrentRate:  *concurrentRate,
+					LeaseExpiryRate: *leaseExpiryRate,
+					BranchSplits:    res.FirstFailure.BranchSplits,
+				}, res.FirstFailure); sErr == nil && shrunk != nil {
+					fmt.Fprintf(os.Stderr, "\nMINIMIZED MULTIVERSE COUNTEREXAMPLE: ticks %d -> %d splits=%+v\n  %s\n  Repro: %s\n",
+						shrunk.OriginalTicks, shrunk.MinimalTicks, shrunk.MinimalBranchSplits, shrunk.FirstViolation.String(), shrunk.ReproCommand)
+				}
+			}
 			os.Exit(1)
 		}
 		fmt.Println("MULTIVERSE DST PASSED")
@@ -132,6 +158,7 @@ func main() {
 		WriteFaultProb:      *flakyWrite,
 		AfterCommitProb:     *flakyAfter,
 		ConcurrentRate:      *concurrentRate,
+		LeaseExpiryRate:     *leaseExpiryRate,
 		RequireAllSometimes: *requireAll,
 		StopOnFirstFailure:  true,
 	})
@@ -146,6 +173,20 @@ func main() {
 
 	if res.Failed(*requireAll) {
 		fmt.Fprint(os.Stderr, res.FormatFailure())
+		if *shrinkOnFail && res.FirstFailedSeed != nil {
+			if shrunk, sErr := dst.ShrinkFailure(ctx, dst.SeedConfig{
+				Seed:            res.FirstFailedSeed.Seed,
+				Ticks:           *ticks,
+				ReadFaultProb:   *flakyRead,
+				WriteFaultProb:  *flakyWrite,
+				AfterCommitProb: *flakyAfter,
+				ConcurrentRate:  *concurrentRate,
+				LeaseExpiryRate: *leaseExpiryRate,
+			}, res.FirstFailedSeed); sErr == nil && shrunk != nil {
+				fmt.Fprintf(os.Stderr, "\nMINIMIZED COUNTEREXAMPLE: ticks %d -> %d\n  %s\n  Repro: %s\n",
+					shrunk.OriginalTicks, shrunk.MinimalTicks, shrunk.FirstViolation.String(), shrunk.ReproCommand)
+			}
+		}
 		os.Exit(1)
 	}
 	fmt.Println("DST CAMPAIGN PASSED")

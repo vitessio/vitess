@@ -59,6 +59,10 @@ type CampaignConfig struct {
 	// operator actors racing against each other under random flaky faults.
 	ConcurrentRate float64
 
+	// LeaseExpiryRate is the per-tick probability of triggering a SimClock
+	// topo lock lease expiration + zombie operator race.
+	LeaseExpiryRate float64
+
 	// ForceProb optionally raises the probability of passing --force on switches.
 	ForceProb float64
 
@@ -175,6 +179,7 @@ func RunCampaign(ctx context.Context, cfg CampaignConfig) (*CampaignResult, erro
 					WriteFaultProb:  cfg.WriteFaultProb,
 					AfterCommitProb: cfg.AfterCommitProb,
 					ConcurrentRate:  cfg.ConcurrentRate,
+					LeaseExpiryRate: cfg.LeaseExpiryRate,
 					ForceProb:       cfg.ForceProb,
 					Buggify:         cfg.Buggify,
 					RecordTrace:     false,
@@ -200,6 +205,7 @@ func RunCampaign(ctx context.Context, cfg CampaignConfig) (*CampaignResult, erro
 						WriteFaultProb:  cfg.WriteFaultProb,
 						AfterCommitProb: cfg.AfterCommitProb,
 						ConcurrentRate:  cfg.ConcurrentRate,
+						LeaseExpiryRate: cfg.LeaseExpiryRate,
 						ForceProb:       cfg.ForceProb,
 						Buggify:         cfg.Buggify,
 						RecordTrace:     true,

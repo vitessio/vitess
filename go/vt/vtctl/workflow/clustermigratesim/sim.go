@@ -58,6 +58,10 @@ type SimConfig struct {
 	// Shards lists shard names (e.g. ["0"] or ["-80", "80-"]).
 	Shards []string
 
+	// Cells lists topology cells on both clusters (defaults to ["zone1"];
+	// multi-cell configs like ["zone1", "zone2"] test partial SrvVSchema rebuilds).
+	Cells []string
+
 	// SourceKeyspace is the keyspace name on Cluster A.
 	SourceKeyspace string
 
@@ -93,8 +97,11 @@ type SimCluster struct {
 	// Role is "source" or "target".
 	Role string
 
-	// Cell is the cell name.
+	// Cell is the primary cell name (Cells[0]).
 	Cell string
+
+	// Cells lists all cells configured in this cluster.
+	Cells []string
 
 	// Keyspace is the keyspace name in this cluster.
 	Keyspace string
@@ -104,6 +111,9 @@ type SimCluster struct {
 
 	// Topo is the real Vitess topo.Server backed by faultTopoConn + memorytopo.
 	Topo *topo.Server
+
+	// Locks manages SimClock-driven lease-TTL locks on this cluster's topo.
+	Locks *simLockManager
 
 	// Tablets maps shard name -> simulated primary tablet.
 	Tablets map[string]*SimTablet
@@ -115,11 +125,14 @@ type SimCluster struct {
 	cleanup func()
 }
 
-// SimVTGate models a vtgate attached to one cluster with its own cached SrvVSchema
-// (which can intentionally lag behind topo to test stale-routing windows).
+// SimVTGate models a vtgate attached to one cluster and cell with its own cached
+// SrvVSchema (which can intentionally lag behind topo to test stale-routing windows).
 type SimVTGate struct {
 	// Cluster is "source" or "target".
 	Cluster string
+
+	// Cell is the cell this vtgate watches SrvVSchema in.
+	Cell string
 
 	// LocalKeyspace is the local keyspace name queried by clients on this vtgate.
 	LocalKeyspace string
@@ -139,6 +152,12 @@ type WriteOutcome struct {
 	// WriteID is the unique ID attempted.
 	WriteID int64
 
+	// Op is the actual RowOp executed (INSERT, UPDATE, or DELETE).
+	Op RowOp
+
+	// Payload is the written payload (empty on DELETE).
+	Payload string
+
 	// RoutedCluster is the cluster ("source" or "target") the vtgate resolved to.
 	RoutedCluster string
 
@@ -149,6 +168,27 @@ type WriteOutcome struct {
 	DeniedByRule bool
 
 	// Err is any error returned by routing or the tablet.
+	Err error
+}
+
+// ReadOutcome records the result of a simulated client read through a SimVTGate.
+type ReadOutcome struct {
+	// RowID is the primary key read.
+	RowID int64
+
+	// TabletType is PRIMARY, REPLICA, or RDONLY.
+	TabletType topodatapb.TabletType
+
+	// RoutedCluster is the cluster ("source" or "target") the vtgate resolved to.
+	RoutedCluster string
+
+	// Found is true if the row existed on the routed tablet.
+	Found bool
+
+	// Value is the row payload when Found is true.
+	Value string
+
+	// Err is any routing or tablet error (such as missing table).
 	Err error
 }
 
@@ -186,11 +226,17 @@ type SimEnv struct {
 	// Server is the real production workflow.Server running against Target.Topo.
 	Server *workflow.Server
 
-	// VTGateA is connected to Source (Cluster A).
+	// VTGateA is connected to Source (Cluster A) in primary cell.
 	VTGateA *SimVTGate
 
-	// VTGateB is connected to Target (Cluster B).
+	// VTGateB is connected to Target (Cluster B) in primary cell.
 	VTGateB *SimVTGate
+
+	// VTGatesA maps cell -> SimVTGate on Cluster A (for multi-cell skew testing).
+	VTGatesA map[string]*SimVTGate
+
+	// VTGatesB maps cell -> SimVTGate on Cluster B (for multi-cell skew testing).
+	VTGatesB map[string]*SimVTGate
 
 	// Lifecycle records whether Create/Complete/Cancel has succeeded.
 	Lifecycle MigrationLifecycle
@@ -243,6 +289,9 @@ func NewSimEnv(ctx context.Context, cfg SimConfig) (*SimEnv, error) {
 	if len(cfg.Shards) == 0 {
 		cfg.Shards = []string{"0"}
 	}
+	if len(cfg.Cells) == 0 {
+		cfg.Cells = []string{DefaultSimCell}
+	}
 	if cfg.SourceKeyspace == "" {
 		cfg.SourceKeyspace = "commerce"
 	}
@@ -257,11 +306,11 @@ func NewSimEnv(ctx context.Context, cfg SimConfig) (*SimEnv, error) {
 	faults := NewFaultController()
 	tmc := newSimTMClient(faults, clock)
 
-	srcCluster, err := buildSimCluster(ctx, "source", DefaultSimCell, cfg.SourceKeyspace, cfg.Shards, faults, tmc)
+	srcCluster, err := buildSimCluster(ctx, "source", cfg.Cells, cfg.SourceKeyspace, cfg.Shards, faults, clock, tmc)
 	if err != nil {
 		return nil, err
 	}
-	dstCluster, err := buildSimCluster(ctx, "target", DefaultSimCell, cfg.TargetKeyspace, cfg.Shards, faults, tmc)
+	dstCluster, err := buildSimCluster(ctx, "target", cfg.Cells, cfg.TargetKeyspace, cfg.Shards, faults, clock, tmc)
 	if err != nil {
 		srcCluster.cleanup()
 		return nil, err
@@ -329,6 +378,13 @@ func NewSimEnv(ctx context.Context, cfg SimConfig) (*SimEnv, error) {
 	}
 	srv := workflow.NewServer(vtEnv, dstCluster.Topo, tmc, srvOpts...)
 
+	vtgatesA := make(map[string]*SimVTGate, len(cfg.Cells))
+	vtgatesB := make(map[string]*SimVTGate, len(cfg.Cells))
+	for _, cell := range cfg.Cells {
+		vtgatesA[cell] = &SimVTGate{Cluster: "source", Cell: cell, LocalKeyspace: cfg.SourceKeyspace, PeerClusterName: DefaultTargetClusterName}
+		vtgatesB[cell] = &SimVTGate{Cluster: "target", Cell: cell, LocalKeyspace: cfg.TargetKeyspace, PeerClusterName: DefaultSourceClusterName}
+	}
+
 	sim := &SimEnv{
 		Cfg:          cfg,
 		Clock:        clock,
@@ -337,8 +393,10 @@ func NewSimEnv(ctx context.Context, cfg SimConfig) (*SimEnv, error) {
 		Target:       dstCluster,
 		TMC:          tmc,
 		Server:       srv,
-		VTGateA:      &SimVTGate{Cluster: "source", LocalKeyspace: cfg.SourceKeyspace, PeerClusterName: DefaultTargetClusterName},
-		VTGateB:      &SimVTGate{Cluster: "target", LocalKeyspace: cfg.TargetKeyspace, PeerClusterName: DefaultSourceClusterName},
+		VTGateA:      vtgatesA[cfg.Cells[0]],
+		VTGateB:      vtgatesB[cfg.Cells[0]],
+		VTGatesA:     vtgatesA,
+		VTGatesB:     vtgatesB,
 		expectedRows: make(map[string]map[string]map[int64]string),
 		openTxs:      make(map[int64]*SimOpenTx),
 	}
@@ -360,13 +418,15 @@ func NewSimEnv(ctx context.Context, cfg SimConfig) (*SimEnv, error) {
 		sim.recordMutationLocked(RowOpInsert, tx.Shard, tx.Table, tx.WriteID, fmt.Sprintf("tx-%d", tx.WriteID))
 	}
 
-	if err := sim.RefreshVTGate(ctx, "source"); err != nil {
-		sim.Close()
-		return nil, err
-	}
-	if err := sim.RefreshVTGate(ctx, "target"); err != nil {
-		sim.Close()
-		return nil, err
+	for _, cell := range cfg.Cells {
+		if err := sim.RefreshVTGateCell(ctx, "source", cell); err != nil {
+			sim.Close()
+			return nil, err
+		}
+		if err := sim.RefreshVTGateCell(ctx, "target", cell); err != nil {
+			sim.Close()
+			return nil, err
+		}
 	}
 
 	// Seed deterministic initial rows on Cluster A.
@@ -428,12 +488,73 @@ func (e *SimEnv) ReparentShard(ctx context.Context, clusterName, shard string) e
 	}
 
 	// Clone committed MySQL tables, GTID log, open txs, and VReplication streams
-	// onto the new primary (modeling semi-sync planned reparent), then reload
-	// DeniedTables from current topo (as vttablet does on promotion).
+	// onto the new primary (modeling semi-sync planned reparent), demote the old
+	// primary so stale tablet handles fail, then reload DeniedTables from topo.
+	e.mu.Lock()
+	oldT.MarkDemoted()
 	newT := oldT.cloneForReparent(newTabletProto)
 	cl.Tablets[shard] = newT
+	e.mu.Unlock()
 	e.TMC.registerTablet(newT)
 	return e.TMC.RefreshState(ctx, newTabletProto)
+}
+
+// LeaseExpiryCount returns the total number of SimClock-driven topo lock lease
+// expirations observed across both clusters.
+func (e *SimEnv) LeaseExpiryCount() int64 {
+	var total int64
+	if e.Source != nil && e.Source.Locks != nil {
+		total += e.Source.Locks.leaseExpiryCount()
+	}
+	if e.Target != nil && e.Target.Locks != nil {
+		total += e.Target.Locks.leaseExpiryCount()
+	}
+	return total
+}
+
+// SetStreamError forces a shard's active migration VReplication stream into Error.
+func (e *SimEnv) SetStreamError(cluster, shard, msg string) bool {
+	t := e.tabletFor(cluster, shard)
+	if t == nil {
+		return false
+	}
+	wf := DefaultWorkflowName
+	if cluster == "source" {
+		wf = clustermigrate.ReverseWorkflowName(DefaultWorkflowName)
+	}
+	return t.SetStreamError(wf, msg)
+}
+
+// ClearStreamErrors recovers any streams placed in State="Error" across both clusters.
+func (e *SimEnv) ClearStreamErrors() {
+	for _, cl := range []*SimCluster{e.Source, e.Target} {
+		for _, shard := range e.Cfg.Shards {
+			if t := cl.Tablets[shard]; t != nil {
+				t.ClearStreamError("")
+			}
+		}
+	}
+}
+
+// StepSingleShardVReplication advances Running VReplication streams on a single
+// (cluster, shard) by up to maxEvents to model uneven per-shard catch-up lag.
+func (e *SimEnv) StepSingleShardVReplication(cluster, shard string, maxEvents int) (int, error) {
+	t := e.tabletFor(cluster, shard)
+	if t == nil {
+		return 0, nil
+	}
+	total := 0
+	for _, st := range t.StreamsSnapshot() {
+		if st.State != "Running" {
+			continue
+		}
+		n, err := e.TMC.StepStream(t, st.ID, maxEvents)
+		if err != nil {
+			return total, err
+		}
+		total += n
+	}
+	return total, nil
 }
 
 // StartSecondaryWorkflow creates a second ClusterMigrate workflow ("billing" /
@@ -602,17 +723,21 @@ func (e *SimEnv) Close() {
 
 func buildSimCluster(
 	ctx context.Context,
-	role, cell, keyspace string,
+	role string,
+	cells []string,
+	keyspace string,
 	shards []string,
 	faults *FaultController,
+	clock *SimClock,
 	tmc *SimTMClient,
 ) (*SimCluster, error) {
-	addr, ts, cleanup := registerSimTopoBackend(ctx, role, []string{cell}, faults)
+	addr, ts, locks, cleanup := registerSimTopoBackend(ctx, role, cells, faults, clock)
 	if err := ts.CreateKeyspace(ctx, keyspace, &topodatapb.Keyspace{}); err != nil {
 		cleanup()
 		return nil, err
 	}
 
+	primaryCell := cells[0]
 	tablets := make(map[string]*SimTablet, len(shards))
 	for i, shard := range shards {
 		if err := ts.CreateShard(ctx, keyspace, shard); err != nil {
@@ -621,7 +746,7 @@ func buildSimCluster(
 		}
 		// Deliberately use COLLIDING tablet UIDs (101, 102, ...) across both clusters!
 		alias := &topodatapb.TabletAlias{
-			Cell: cell,
+			Cell: primaryCell,
 			Uid:  uint32(101 + i),
 		}
 		tablet := &topodatapb.Tablet{
@@ -658,37 +783,62 @@ func buildSimCluster(
 		tablets[shard] = st
 		tmc.registerTablet(st)
 
-		// Also create a COLLIDING REPLICA tablet (uid = 151+i) on every shard so
-		// RefreshTabletsByShard exercises multi-tablet refreshes and @replica reads.
-		repAlias := &topodatapb.TabletAlias{
-			Cell: cell,
-			Uid:  uint32(151 + i),
+		// Create COLLIDING REPLICA and RDONLY tablets in every cell so
+		// RefreshTabletsByShard exercises multi-cell/multi-type refreshes and
+		// @replica/@rdonly reads.
+		for cellIdx, cell := range cells {
+			repAlias := &topodatapb.TabletAlias{
+				Cell: cell,
+				Uid:  uint32(151 + cellIdx*20 + i),
+			}
+			repTablet := &topodatapb.Tablet{
+				Alias:          repAlias,
+				Hostname:       fmt.Sprintf("%s-replica-%s-%s", role, cell, shard),
+				Keyspace:       keyspace,
+				Shard:          shard,
+				Type:           topodatapb.TabletType_REPLICA,
+				DbNameOverride: "vt_" + keyspace,
+				KeyRange:       tablet.KeyRange,
+				PortMap:        map[string]int32{"vt": 15100, "grpc": 16100},
+			}
+			if err := ts.CreateTablet(ctx, repTablet); err != nil {
+				cleanup()
+				return nil, err
+			}
+			tmc.registerTablet(newSimTablet(role, keyspace, shard, repTablet, ts))
+
+			rdAlias := &topodatapb.TabletAlias{
+				Cell: cell,
+				Uid:  uint32(171 + cellIdx*20 + i),
+			}
+			rdTablet := &topodatapb.Tablet{
+				Alias:          rdAlias,
+				Hostname:       fmt.Sprintf("%s-rdonly-%s-%s", role, cell, shard),
+				Keyspace:       keyspace,
+				Shard:          shard,
+				Type:           topodatapb.TabletType_RDONLY,
+				DbNameOverride: "vt_" + keyspace,
+				KeyRange:       tablet.KeyRange,
+				PortMap:        map[string]int32{"vt": 15100, "grpc": 16100},
+			}
+			if err := ts.CreateTablet(ctx, rdTablet); err != nil {
+				cleanup()
+				return nil, err
+			}
+			tmc.registerTablet(newSimTablet(role, keyspace, shard, rdTablet, ts))
 		}
-		repTablet := &topodatapb.Tablet{
-			Alias:          repAlias,
-			Hostname:       fmt.Sprintf("%s-replica-%s", role, shard),
-			Keyspace:       keyspace,
-			Shard:          shard,
-			Type:           topodatapb.TabletType_REPLICA,
-			DbNameOverride: "vt_" + keyspace,
-			KeyRange:       tablet.KeyRange,
-			PortMap:        map[string]int32{"vt": 15100, "grpc": 16100},
-		}
-		if err := ts.CreateTablet(ctx, repTablet); err != nil {
-			cleanup()
-			return nil, err
-		}
-		tmc.registerTablet(newSimTablet(role, keyspace, shard, repTablet, ts))
 	}
 
 	return &SimCluster{
 		Role:     role,
-		Cell:     cell,
+		Cell:     primaryCell,
+		Cells:    append([]string(nil), cells...),
 		Keyspace: keyspace,
 		TopoAddr: addr,
 		Topo:     ts,
+		Locks:    locks,
 		Tablets:  tablets,
-		nextUID:  uint32(200 + len(shards)),
+		nextUID:  uint32(250 + len(shards)),
 		cleanup:  cleanup,
 	}, nil
 }
@@ -716,18 +866,26 @@ func buildInitialVSchema(sharded bool, tables []string) *vschemapb.Keyspace {
 }
 
 // RefreshVTGate updates the cached SrvVSchema and compiled real vindexes.VSchema
-// on the specified vtgate ("source" or "target").
+// on the primary-cell vtgate for the specified cluster ("source" or "target").
 func (e *SimEnv) RefreshVTGate(ctx context.Context, cluster string) error {
+	return e.RefreshVTGateCell(ctx, cluster, e.Cfg.Cells[0])
+}
+
+// RefreshVTGateCell updates the cached SrvVSchema on the specified (cluster, cell) vtgate.
+func (e *SimEnv) RefreshVTGateCell(ctx context.Context, cluster, cell string) error {
 	var gate *SimVTGate
 	var ts *topo.Server
 	if cluster == "source" {
-		gate = e.VTGateA
+		gate = e.VTGatesA[cell]
 		ts = e.Source.Topo
 	} else {
-		gate = e.VTGateB
+		gate = e.VTGatesB[cell]
 		ts = e.Target.Topo
 	}
-	svs, err := ts.GetSrvVSchema(ctx, DefaultSimCell)
+	if gate == nil {
+		return fmt.Errorf("sim: unknown vtgate %s/%s", cluster, cell)
+	}
+	svs, err := ts.GetSrvVSchema(ctx, cell)
 	if err != nil {
 		return err
 	}
@@ -739,15 +897,21 @@ func (e *SimEnv) RefreshVTGate(ctx context.Context, cluster string) error {
 	return nil
 }
 
-// resolvePrimaryCluster uses the vtgate's compiled real vindexes.VSchema (with
-// structured KeyspaceRoutingRule.ToExternalCluster!) to decide which cluster
-// receives a PRIMARY write from this vtgate.
-func (e *SimEnv) resolvePrimaryCluster(gate *SimVTGate) string {
+// resolveClusterForType uses the vtgate's compiled real vindexes.VSchema to
+// resolve which cluster handles queries of tabletType (PRIMARY, REPLICA, RDONLY).
+func (e *SimEnv) resolveClusterForType(gate *SimVTGate, tabletType topodatapb.TabletType) string {
 	e.mu.Lock()
 	vs := gate.VSchema
 	e.mu.Unlock()
 	if vs != nil {
-		if route, ok := vs.ExternalKeyspaceRoutes[gate.LocalKeyspace]; ok && route.ExternalCluster != "" {
+		key := gate.LocalKeyspace
+		switch tabletType {
+		case topodatapb.TabletType_REPLICA:
+			key += "@replica"
+		case topodatapb.TabletType_RDONLY:
+			key += "@rdonly"
+		}
+		if route, ok := vs.ExternalKeyspaceRoutes[key]; ok && route.ExternalCluster != "" {
 			if gate.Cluster == "source" {
 				return "target"
 			}
@@ -755,6 +919,61 @@ func (e *SimEnv) resolvePrimaryCluster(gate *SimVTGate) string {
 		}
 	}
 	return gate.Cluster
+}
+
+// resolvePrimaryCluster uses the vtgate's compiled real vindexes.VSchema (with
+// structured KeyspaceRoutingRule.ToExternalCluster!) to decide which cluster
+// receives a PRIMARY write from this vtgate.
+func (e *SimEnv) resolvePrimaryCluster(gate *SimVTGate) string {
+	return e.resolveClusterForType(gate, topodatapb.TabletType_PRIMARY)
+}
+
+// ClientRead executes a client SELECT for rowID through gate for tabletType
+// (PRIMARY, REPLICA, or RDONLY) using gate's possibly stale cached VSchema.
+func (e *SimEnv) ClientRead(gate *SimVTGate, tabletType topodatapb.TabletType, shard, table string, rowID int64) ReadOutcome {
+	targetCluster := e.resolveClusterForType(gate, tabletType)
+	e.mu.Lock()
+	destroyed := targetCluster == "source" && e.SourceDestroyed
+	e.mu.Unlock()
+	if destroyed {
+		return ReadOutcome{RowID: rowID, TabletType: tabletType, RoutedCluster: targetCluster, Err: ErrInjectedFault}
+	}
+	tablet := e.tabletFor(targetCluster, shard)
+	if tablet == nil {
+		return ReadOutcome{RowID: rowID, TabletType: tabletType, RoutedCluster: targetCluster, Err: fmt.Errorf("unknown shard %s", shard)}
+	}
+	val, found, err := tablet.ReadRow(table, rowID)
+	return ReadOutcome{
+		RowID:         rowID,
+		TabletType:    tabletType,
+		RoutedCluster: targetCluster,
+		Found:         found,
+		Value:         val,
+		Err:           err,
+	}
+}
+
+// ExpectedRowSnapshot returns the oracle's current expected value for (shard, table, rowID).
+func (e *SimEnv) ExpectedRowSnapshot(shard, table string, rowID int64) (val string, exists bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	v, ok := e.expectedRows[shard][table][rowID]
+	return v, ok
+}
+
+// SampleExistingRowID returns a deterministic existing rowID on (shard, table) if any.
+func (e *SimEnv) SampleExistingRowID(shard, table string) (int64, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var picked int64
+	found := false
+	for id := range e.expectedRows[shard][table] {
+		if !found || id > picked {
+			picked = id
+			found = true
+		}
+	}
+	return picked, found
 }
 
 func (e *SimEnv) tabletFor(cluster, shard string) *SimTablet {
@@ -774,17 +993,21 @@ func (e *SimEnv) EnableMidOpInterleaving(on bool) {
 		e.Faults.SetStepHook(nil)
 		return
 	}
+	var stepIdx int
 	e.Faults.SetStepHook(func(ev FaultEvent) {
 		e.mu.Lock()
 		destroyed := e.SourceDestroyed
 		alreadyFailed := e.midOpViolation != nil
+		idx := stepIdx
+		stepIdx++
 		e.mu.Unlock()
 		if alreadyFailed {
 			return
 		}
-		// Pick shard & table deterministically from ev.Seq.
-		shard := e.Cfg.Shards[ev.Seq%len(e.Cfg.Shards)]
-		tbl := e.Cfg.Tables[ev.Seq%len(e.Cfg.Tables)]
+		// Pick shard & table deterministically from sequential mutating hook count
+		// (independent of concurrent read fan-out in RefreshTabletsByShard).
+		shard := e.Cfg.Shards[idx%len(e.Cfg.Shards)]
+		tbl := e.Cfg.Tables[idx%len(e.Cfg.Tables)]
 		if !destroyed {
 			_ = e.ClientWrite(e.VTGateA, shard, tbl)
 		}
@@ -882,6 +1105,8 @@ func (e *SimEnv) ClientMutate(gate *SimVTGate, shard, table string, op RowOp) Wr
 	e.mu.Unlock()
 	return WriteOutcome{
 		WriteID:       rowID,
+		Op:            op,
+		Payload:       payload,
 		RoutedCluster: targetCluster,
 		Accepted:      true,
 	}
@@ -996,16 +1221,16 @@ func (e *SimEnv) CreateRequest() *vtctldatapb.ClusterMigrateCreateRequest {
 			TopoType: simTopoType,
 			Server:   e.Source.TopoAddr,
 			Root:     "/vitess",
-			Cells:    []string{DefaultSimCell},
+			Cells:    append([]string(nil), e.Cfg.Cells...),
 		},
 		TargetTopo: &topodatapb.TopoConfig{
 			TopoType: simTopoType,
 			Server:   e.Target.TopoAddr,
 			Root:     "/vitess",
-			Cells:    []string{DefaultSimCell},
+			Cells:    append([]string(nil), e.Cfg.Cells...),
 		},
-		Cells:       []string{DefaultSimCell},
-		TargetCells: []string{DefaultSimCell},
+		Cells:       append([]string(nil), e.Cfg.Cells...),
+		TargetCells: append([]string(nil), e.Cfg.Cells...),
 		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
 		AutoStart:   true,
 	}
@@ -1066,11 +1291,17 @@ func (e *SimEnv) Complete(ctx context.Context, cleanupSource, ignoreSource bool)
 
 // Cancel executes the real ClusterMigrateCancel RPC.
 func (e *SimEnv) Cancel(ctx context.Context, keepData bool) error {
+	return e.CancelWithIgnoreSource(ctx, keepData, false)
+}
+
+// CancelWithIgnoreSource executes ClusterMigrateCancel with optional ignore_source_keyspace.
+func (e *SimEnv) CancelWithIgnoreSource(ctx context.Context, keepData, ignoreSource bool) error {
 	wasActive := e.HasWorkflowMeta(ctx)
 	_, err := e.Server.ClusterMigrateCancel(ctx, &vtctldatapb.ClusterMigrateCancelRequest{
-		Workflow:       DefaultWorkflowName,
-		TargetKeyspace: e.Cfg.TargetKeyspace,
-		KeepData:       keepData,
+		Workflow:             DefaultWorkflowName,
+		TargetKeyspace:       e.Cfg.TargetKeyspace,
+		KeepData:             keepData,
+		IgnoreSourceKeyspace: ignoreSource,
 	})
 	if err == nil || (wasActive && errors.Is(err, ErrInjectedFault) && !e.HasWorkflowMeta(ctx)) {
 		e.mu.Lock()
@@ -1328,54 +1559,93 @@ func (e *SimEnv) checkRoutingAndLifecyclePostconditions(ctx context.Context) err
 		}
 	}
 
-	// When active and no crash journal is pending, both clusters' SrvVSchemas
-	// MUST agree on primary ownership and that owner MUST NOT be write-denied.
+	// When active and no crash journal is pending, EVERY cell on both clusters'
+	// SrvVSchemas MUST agree on primary, @replica, and @rdonly ownership, and the
+	// routed primary owner MUST NOT be write-denied.
 	if e.Lifecycle == LifecycleActive && !e.HasActiveJournal(ctx) && !e.SourceDestroyed {
-		srcSVS, err1 := e.Source.Topo.GetSrvVSchema(ctx, DefaultSimCell)
-		dstSVS, err2 := e.Target.Topo.GetSrvVSchema(ctx, DefaultSimCell)
-		if err1 != nil || err2 != nil {
-			return fmt.Errorf("failed to read SrvVSchema for invariant check: %v / %v", err1, err2)
-		}
 		parser := sqlparser.NewTestParser()
-		srcVS := vindexes.BuildVSchema(srcSVS, parser)
-		dstVS := vindexes.BuildVSchema(dstSVS, parser)
-		srcPointsTarget := false
-		if r, ok := srcVS.ExternalKeyspaceRoutes[e.Cfg.SourceKeyspace]; ok && r.ExternalCluster != "" {
-			srcPointsTarget = true
-		}
-		dstPointsSource := false
-		if r, ok := dstVS.ExternalKeyspaceRoutes[e.Cfg.TargetKeyspace]; ok && r.ExternalCluster != "" {
-			dstPointsSource = true
-		}
-		if srcPointsTarget == dstPointsSource {
-			return fmt.Errorf("INVARIANT RoutingConsistency VIOLATED: sourcePointsTarget=%v targetPointsSource=%v (split or cyclic primary route!)",
-				srcPointsTarget, dstPointsSource)
-		}
-		owner := e.Source
-		if srcPointsTarget {
-			owner = e.Target
-		}
-		for _, shard := range e.Cfg.Shards {
-			for _, tbl := range e.Cfg.Tables {
-				if owner.Tablets[shard].IsDenied(tbl) {
-					return fmt.Errorf("INVARIANT RoutingConsistency VIOLATED: routed primary owner %s/%s has table %s write-denied while no journal is active",
-						owner.Role, shard, tbl)
+		var firstOwner *SimCluster
+		var firstRepTarget, firstRdTarget bool
+		for idx, cell := range e.Cfg.Cells {
+			srcSVS, err1 := e.Source.Topo.GetSrvVSchema(ctx, cell)
+			dstSVS, err2 := e.Target.Topo.GetSrvVSchema(ctx, cell)
+			if err1 != nil || err2 != nil {
+				return fmt.Errorf("failed to read SrvVSchema(%s) for invariant check: %v / %v", cell, err1, err2)
+			}
+			srcVS := vindexes.BuildVSchema(srcSVS, parser)
+			dstVS := vindexes.BuildVSchema(dstSVS, parser)
+
+			srcPointsTarget := false
+			if r, ok := srcVS.ExternalKeyspaceRoutes[e.Cfg.SourceKeyspace]; ok && r.ExternalCluster != "" {
+				srcPointsTarget = true
+			}
+			dstPointsSource := false
+			if r, ok := dstVS.ExternalKeyspaceRoutes[e.Cfg.TargetKeyspace]; ok && r.ExternalCluster != "" {
+				dstPointsSource = true
+			}
+			if srcPointsTarget == dstPointsSource {
+				return fmt.Errorf("INVARIANT RoutingConsistency VIOLATED in cell=%s: sourcePointsTarget=%v targetPointsSource=%v (split or cyclic primary route!)",
+					cell, srcPointsTarget, dstPointsSource)
+			}
+			owner := e.Source
+			if srcPointsTarget {
+				owner = e.Target
+			}
+			if idx == 0 {
+				firstOwner = owner
+			} else if owner != firstOwner {
+				return fmt.Errorf("INVARIANT MultiCellRoutingConsistency VIOLATED: cell=%s routes primary to %s while cell=%s routes to %s",
+					cell, owner.Role, e.Cfg.Cells[0], firstOwner.Role)
+			}
+
+			for _, shard := range e.Cfg.Shards {
+				for _, tbl := range e.Cfg.Tables {
+					if owner.Tablets[shard].IsDenied(tbl) {
+						return fmt.Errorf("INVARIANT RoutingConsistency VIOLATED: routed primary owner %s/%s has table %s write-denied while no journal is active",
+							owner.Role, shard, tbl)
+					}
 				}
 			}
-		}
 
-		// Also verify @replica routing agrees between both clusters when settled.
-		srcRepTarget := false
-		if r, ok := srcVS.ExternalKeyspaceRoutes[e.Cfg.SourceKeyspace+"@replica"]; ok && r.ExternalCluster != "" {
-			srcRepTarget = true
-		}
-		dstRepSource := false
-		if r, ok := dstVS.ExternalKeyspaceRoutes[e.Cfg.TargetKeyspace+"@replica"]; ok && r.ExternalCluster != "" {
-			dstRepSource = true
-		}
-		if srcRepTarget == dstRepSource {
-			return fmt.Errorf("INVARIANT ReplicaRoutingConsistency VIOLATED: sourceRepPointsTarget=%v targetRepPointsSource=%v",
-				srcRepTarget, dstRepSource)
+			srcRepTarget := false
+			if r, ok := srcVS.ExternalKeyspaceRoutes[e.Cfg.SourceKeyspace+"@replica"]; ok && r.ExternalCluster != "" {
+				srcRepTarget = true
+			}
+			dstRepSource := false
+			if r, ok := dstVS.ExternalKeyspaceRoutes[e.Cfg.TargetKeyspace+"@replica"]; ok && r.ExternalCluster != "" {
+				dstRepSource = true
+			}
+			if srcRepTarget == dstRepSource {
+				return fmt.Errorf("INVARIANT ReplicaRoutingConsistency VIOLATED in cell=%s: sourceRepPointsTarget=%v targetRepPointsSource=%v",
+					cell, srcRepTarget, dstRepSource)
+			}
+
+			srcRdTarget := false
+			if r, ok := srcVS.ExternalKeyspaceRoutes[e.Cfg.SourceKeyspace+"@rdonly"]; ok && r.ExternalCluster != "" {
+				srcRdTarget = true
+			}
+			dstRdSource := false
+			if r, ok := dstVS.ExternalKeyspaceRoutes[e.Cfg.TargetKeyspace+"@rdonly"]; ok && r.ExternalCluster != "" {
+				dstRdSource = true
+			}
+			if srcRdTarget == dstRdSource {
+				return fmt.Errorf("INVARIANT RdonlyRoutingConsistency VIOLATED in cell=%s: sourceRdPointsTarget=%v targetRdPointsSource=%v",
+					cell, srcRdTarget, dstRdSource)
+			}
+
+			if idx == 0 {
+				firstRepTarget = srcRepTarget
+				firstRdTarget = srcRdTarget
+			} else {
+				if srcRepTarget != firstRepTarget {
+					return fmt.Errorf("INVARIANT MultiCellReplicaRouting VIOLATED: cell=%s repTarget=%v != cell=%s repTarget=%v",
+						cell, srcRepTarget, e.Cfg.Cells[0], firstRepTarget)
+				}
+				if srcRdTarget != firstRdTarget {
+					return fmt.Errorf("INVARIANT MultiCellRdonlyRouting VIOLATED: cell=%s rdTarget=%v != cell=%s rdTarget=%v",
+						cell, srcRdTarget, e.Cfg.Cells[0], firstRdTarget)
+				}
+			}
 		}
 	}
 	return nil
