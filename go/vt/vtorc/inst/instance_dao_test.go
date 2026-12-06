@@ -1276,7 +1276,9 @@ func TestErrantGTIDCountGaugeIsResetWhenResolved(t *testing.T) {
 	require.NoError(t, detectErrantGTIDs(replicaInstance, replicaTablet))
 	require.Empty(t, replicaInstance.GtidErrant,
 		"GtidErrant should be cleared on the no-errant path so callers reusing the Instance don't see stale state")
-	require.EqualValues(t, 0, currentErrantGTIDCount.Counts()[replicaAlias],
+	replicaCount, ok := currentErrantGTIDCount.Counts()[replicaAlias]
+	require.True(t, ok, "gauge series must still exist for a live tablet after errant GTIDs are resolved; it must be kept at 0, not deleted")
+	require.EqualValues(t, 0, replicaCount,
 		"gauge should be reset to 0 after errant GTIDs are resolved")
 
 	// Third poll: this tablet is now the shard primary. Any value left over
@@ -1290,7 +1292,9 @@ func TestErrantGTIDCountGaugeIsResetWhenResolved(t *testing.T) {
 	}
 	require.NoError(t, detectErrantGTIDs(primaryInstance, primaryTablet))
 	require.Empty(t, primaryInstance.GtidErrant)
-	require.EqualValues(t, 0, currentErrantGTIDCount.Counts()[primaryAlias],
+	primaryCount, ok := currentErrantGTIDCount.Counts()[primaryAlias]
+	require.True(t, ok, "gauge series must still exist for a live tablet after it is promoted to primary; it must be kept at 0, not deleted")
+	require.EqualValues(t, 0, primaryCount,
 		"a promoted primary should report an errant GTID count of 0")
 }
 
