@@ -52,13 +52,14 @@ type FaultEvent struct {
 
 // FaultController deterministically injects faults into topo and tablet RPCs.
 type FaultController struct {
-	mu sync.Mutex
+	mu     sync.Mutex
+	hookMu sync.Mutex
 
 	// pauseDepth disables fault injection while > 0 (ref-counted so nested
 	// helpers like CheckInvariants -> HasActiveJournal never unpause an outer pause).
 	pauseDepth int
 
-	// inHook prevents recursive step-hook invocations while a hook runs.
+	// inHook prevents recursive mid-op action invocations while one is running.
 	inHook bool
 
 	// stepHook, when non-nil, fires deterministically before every mutating RPC
@@ -441,16 +442,16 @@ func (fc *FaultController) Check(layer, cluster, op, target string, mutating boo
 
 	var hook func(FaultEvent)
 	if mutating && fc.stepHook != nil && !fc.inHook {
-		fc.inHook = true
 		hook = fc.stepHook
 	}
 	fc.mu.Unlock()
 
 	if hook != nil {
+		// Serialize stepHook across concurrent shard goroutines (e.g.
+		// materializer forAllShards) so hooks are never silently dropped.
+		fc.hookMu.Lock()
 		hook(ev)
-		fc.mu.Lock()
-		fc.inHook = false
-		fc.mu.Unlock()
+		fc.hookMu.Unlock()
 	}
 
 	var fireCancel context.CancelFunc

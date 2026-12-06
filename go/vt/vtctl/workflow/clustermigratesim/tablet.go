@@ -31,6 +31,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/vt/key"
 	"vitess.io/vitess/go/vt/mysqlctl/tmutils"
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	querypb "vitess.io/vitess/go/vt/proto/query"
@@ -41,6 +42,7 @@ import (
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vtgate/vindexes"
 	"vitess.io/vitess/go/vt/vttablet/tmclient"
 )
 
@@ -149,6 +151,19 @@ type SimStream struct {
 
 	// CopyingTables lists tables still in copy phase (causes _vt.copy_state > 0).
 	CopyingTables []string
+
+	// Copying is true while the stream is executing chunked initial copy phase.
+	Copying bool
+
+	// ManualCopyStall is set by Nemesis to simulate stalled _vt.copy_state rows
+	// without interfering with a real chunked copy phase's CopyingTables state.
+	ManualCopyStall bool
+
+	// CopyCursors tracks the last copied primary key ID per table during chunked copy.
+	CopyCursors map[string]int64
+
+	// CopiedTables tracks tables whose copy phase has finished on this stream.
+	CopiedTables map[string]bool
 }
 
 // SimTablet is an in-memory simulation of a Vitess primary vttablet + MySQL.
@@ -193,20 +208,77 @@ type SimTablet struct {
 	// causing subsequent writes and VReplication mutations on this stale primary
 	// to fail with FAILED_PRECONDITION.
 	demoted bool
+
+	// fencingEpochs mirrors TabletManager.fencingEpochs, tracking the highest
+	// monotonic fencing epoch observed per scope.
+	fencingEpochs map[string]uint64
 }
 
 func newSimTablet(cluster, keyspace, shard string, tablet *topodatapb.Tablet, ts *topo.Server) *SimTablet {
 	return &SimTablet{
-		Cluster:      cluster,
-		Keyspace:     keyspace,
-		Shard:        shard,
-		Tablet:       tablet,
-		ts:           ts,
-		tables:       make(map[string]*simTable),
-		tabletDenied: make(map[string]bool),
-		openTxs:      make(map[int64]*SimOpenTx),
-		streams:      make(map[int32]*SimStream),
+		Cluster:       cluster,
+		Keyspace:      keyspace,
+		Shard:         shard,
+		Tablet:        tablet,
+		ts:            ts,
+		tables:        make(map[string]*simTable),
+		tabletDenied:  make(map[string]bool),
+		openTxs:       make(map[int64]*SimOpenTx),
+		streams:       make(map[int32]*SimStream),
+		fencingEpochs: make(map[string]uint64),
 	}
+}
+
+// checkFencingToken enforces server-side monotonic fencing tokens identically
+// to real TabletManager.checkFencingToken, including authoritative topo lookup
+// so freshly reparented primaries also reject delayed zombie packets.
+func (t *SimTablet) checkFencingToken(ctx context.Context) error {
+	tok, ok := tmclient.FencingTokenFromContext(ctx)
+	if !ok {
+		return nil
+	}
+	t.mu.Lock()
+	cached := t.fencingEpochs[tok.Scope]
+	t.mu.Unlock()
+	if tok.Epoch < cached {
+		return vterrors.Errorf(vtrpcpb.Code_ABORTED,
+			"sim: fencing token stale on %s/%s for %q: epoch %d < high-water %d",
+			t.Cluster, t.Shard, tok.Scope, tok.Epoch, cached)
+	}
+	highWater := cached
+	if t.ts != nil {
+		raw, _, err := t.ts.GetMetadataWithVersion(ctx, tok.Scope)
+		switch {
+		case err == nil:
+			topoEpoch, parseErr := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+			if parseErr != nil {
+				return vterrors.Wrapf(parseErr, "sim: invalid fencing epoch %q in topo for %q", raw, tok.Scope)
+			}
+			if topoEpoch > highWater {
+				highWater = topoEpoch
+			}
+		case topo.IsErrType(err, topo.NoNode):
+		default:
+			return vterrors.Wrapf(err, "sim: failed to verify fencing epoch for %q", tok.Scope)
+		}
+	}
+	t.mu.Lock()
+	if existing := t.fencingEpochs[tok.Scope]; existing > highWater {
+		highWater = existing
+	}
+	if tok.Epoch < highWater {
+		t.fencingEpochs[tok.Scope] = highWater
+		t.mu.Unlock()
+		return vterrors.Errorf(vtrpcpb.Code_ABORTED,
+			"sim: fencing token stale on %s/%s for %q: epoch %d < high-water %d",
+			t.Cluster, t.Shard, tok.Scope, tok.Epoch, highWater)
+	}
+	if tok.Epoch > highWater {
+		highWater = tok.Epoch
+	}
+	t.fencingEpochs[tok.Scope] = highWater
+	t.mu.Unlock()
+	return nil
 }
 
 func (t *SimTablet) cloneForReparent(newTablet *topodatapb.Tablet) *SimTablet {
@@ -225,14 +297,24 @@ func (t *SimTablet) cloneForReparent(newTablet *topodatapb.Tablet) *SimTablet {
 			DuplicateCount: tbl.DuplicateCount,
 		}
 	}
-	for id, tx := range t.openTxs {
-		txCopy := *tx
-		cp.openTxs[id] = &txCopy
-	}
+	// Do NOT copy uncommitted openTxs onto the promoted primary: in real MySQL
+	// an unplanned/planned reparent rolls back uncommitted transactions on the
+	// demoted primary rather than transferring open connections to the new primary.
 	for id, st := range t.streams {
 		stCopy := *st
 		if st.Bls != nil {
 			stCopy.Bls = proto.Clone(st.Bls).(*binlogdatapb.BinlogSource)
+		}
+		if len(st.CopyingTables) > 0 {
+			stCopy.CopyingTables = append([]string(nil), st.CopyingTables...)
+		}
+		if len(st.CopyCursors) > 0 {
+			stCopy.CopyCursors = make(map[string]int64, len(st.CopyCursors))
+			maps.Copy(stCopy.CopyCursors, st.CopyCursors)
+		}
+		if len(st.CopiedTables) > 0 {
+			stCopy.CopiedTables = make(map[string]bool, len(st.CopiedTables))
+			maps.Copy(stCopy.CopiedTables, st.CopiedTables)
 		}
 		cp.streams[id] = &stCopy
 	}
@@ -288,6 +370,18 @@ func (t *SimTablet) IsDenied(table string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.tabletDenied[table]
+}
+
+// SetManualDeniedForTest toggles in-memory DeniedTables on this tablet for
+// tests exercising real vtgate buffering right across a SwitchTraffic cutover.
+func (t *SimTablet) SetManualDeniedForTest(table string, denied bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if denied {
+		t.tabletDenied[table] = true
+	} else {
+		delete(t.tabletDenied, table)
+	}
 }
 
 // Write attempts a direct client INSERT to table. It fails with the exact
@@ -557,17 +651,119 @@ func parseSimGTID(pos string) (int64, error) {
 	return strconv.ParseInt(after, 10, 64)
 }
 
+// DelayedPacket models a destructive tablet RPC that already passed
+// client-side checkLocks() and entered the network, then was delayed in flight
+// until after the caller's lock lease expired and another operator took over.
+type DelayedPacket struct {
+	// Op is the intercepted RPC operation name (e.g. DropTable, VReplicationExec).
+	Op string
+
+	// Cluster is the target tablet cluster ("source" or "target").
+	Cluster string
+
+	// Shard is the target shard name.
+	Shard string
+
+	// Token carries the original wire FencingToken (zero if unfenced/Buggify).
+	Token tmclient.FencingToken
+
+	// Deliver executes the intercepted RPC directly on the target tablet.
+	Deliver func(ctx context.Context) error
+}
+
 // SimTMClient implements tmclient.TabletManagerClient over in-memory SimTablets
-// with deterministic fault injection and real VReplication replay.
+// with deterministic fault injection, virtual out-of-order packet delay queue,
+// and real VReplication replay.
 type SimTMClient struct {
 	tmclient.TabletManagerClient
 
-	mu      sync.RWMutex
-	tablets map[string]*SimTablet // hostname -> SimTablet
-	byKey   map[string]*SimTablet // "cluster/shard" -> SimTablet
-	faults  *FaultController
-	clock   *SimClock
-	onDrain func(tx *SimOpenTx) // optional callback when LOCK TABLES drains an open tx
+	mu              sync.RWMutex
+	tablets         map[string]*SimTablet // hostname -> SimTablet
+	byKey           map[string]*SimTablet // "cluster/keyspace/shard" -> SimTablet
+	faults          *FaultController
+	clock           *SimClock
+	onDrain         func(tx *SimOpenTx) // optional callback when LOCK TABLES drains an open tx
+	delayArmCount   int
+	delayFilterOp   string
+	delayed         []*DelayedPacket
+	chunkedCopySize int
+}
+
+// ArmDelayNextDestructiveRPC arms the virtual out-of-order network delay queue
+// so the Nth matching destructive tablet RPC (1-based) is intercepted AFTER
+// client-side checkLocks(), queued for late out-of-order delivery, and returns
+// a simulated network timeout to the caller.
+func (c *SimTMClient) ArmDelayNextDestructiveRPC(countdown int, opFilter string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.delayArmCount = countdown
+	c.delayFilterOp = opFilter
+}
+
+// DisarmDelay disarms future packet interceptions without dropping already
+// queued in-flight packets.
+func (c *SimTMClient) DisarmDelay() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.delayArmCount = 0
+	c.delayFilterOp = ""
+}
+
+// PendingDelayedCount returns the number of in-flight zombie packets currently
+// held in the virtual out-of-order network queue.
+func (c *SimTMClient) PendingDelayedCount() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.delayed)
+}
+
+// DeliverDelayedPackets delivers all queued in-flight packets directly to their
+// destination tablets with their original wire fencing token (bypassing client
+// checkLocks because the packets were already on the wire).
+func (c *SimTMClient) DeliverDelayedPackets(ctx context.Context) (delivered int, rejectedByFence int, errs []error) {
+	c.mu.Lock()
+	pkts := c.delayed
+	c.delayed = nil
+	c.mu.Unlock()
+
+	for _, pkt := range pkts {
+		deliverCtx := ctx
+		if pkt.Token.Scope != "" && pkt.Token.Epoch > 0 {
+			deliverCtx = tmclient.WithFencingToken(ctx, pkt.Token.Scope, pkt.Token.Epoch)
+		}
+		err := pkt.Deliver(deliverCtx)
+		delivered++
+		if err != nil {
+			if vterrors.Code(err) == vtrpcpb.Code_ABORTED {
+				rejectedByFence++
+			}
+			errs = append(errs, err)
+		}
+	}
+	return delivered, rejectedByFence, errs
+}
+
+func (c *SimTMClient) maybeEnqueueDelayedPacket(ctx context.Context, op, cluster, shard string, deliver func(ctx context.Context) error) error {
+	c.mu.Lock()
+	if c.delayArmCount <= 0 || (c.delayFilterOp != "" && c.delayFilterOp != op) {
+		c.mu.Unlock()
+		return nil
+	}
+	c.delayArmCount--
+	if c.delayArmCount > 0 {
+		c.mu.Unlock()
+		return nil
+	}
+	tok, _ := tmclient.FencingTokenFromContext(ctx)
+	c.delayed = append(c.delayed, &DelayedPacket{
+		Op:      op,
+		Cluster: cluster,
+		Shard:   shard,
+		Token:   tok,
+		Deliver: deliver,
+	})
+	c.mu.Unlock()
+	return fmt.Errorf("%w: delayed in-flight %s packet on %s/%s queued for out-of-order delivery", ErrInjectedFault, op, cluster, shard)
 }
 
 func newSimTMClient(faults *FaultController, clock *SimClock) *SimTMClient {
@@ -615,36 +811,211 @@ func (c *SimTMClient) peerTabletFor(dst *SimTablet, sourceKeyspace, sourceShard 
 }
 
 // StepStream replays up to maxEvents (<=0 means all available) from the source
-// shard's binlog into dst's stream. Returns number of events applied.
+// shard's binlog into dst's stream, executing chunked copy-phase (_vt.copy_state)
+// and in_keyrange filtering when configured. Returns number of rows/events applied.
 func (c *SimTMClient) StepStream(dst *SimTablet, streamID int32, maxEvents int) (int, error) {
+	totalApplied := 0
+	remaining := maxEvents
+	for {
+		dst.mu.Lock()
+		st := dst.streams[streamID]
+		if st == nil {
+			dst.mu.Unlock()
+			return totalApplied, fmt.Errorf("sim: stream %d not found on %s/%s", streamID, dst.Cluster, dst.Shard)
+		}
+		if st.State != "Running" {
+			dst.mu.Unlock()
+			return totalApplied, nil
+		}
+		sourceKeyspace := dst.Keyspace
+		sourceShard := dst.Shard
+		if st.Bls != nil {
+			if st.Bls.Keyspace != "" {
+				sourceKeyspace = st.Bls.Keyspace
+			}
+			if st.Bls.Shard != "" {
+				sourceShard = st.Bls.Shard
+			}
+		}
+		isCopying := st.Copying && len(st.CopyingTables) > 0
+		dst.mu.Unlock()
+
+		src := c.peerTabletFor(dst, sourceKeyspace, sourceShard)
+		if src == nil {
+			return totalApplied, fmt.Errorf("sim: peer tablet %s not found for %s/%s", sourceShard, dst.Cluster, dst.Shard)
+		}
+
+		if isCopying {
+			n, moreCopy, err := c.stepCopyChunk(src, dst, streamID)
+			totalApplied += n
+			if err != nil {
+				return totalApplied, err
+			}
+			if maxEvents > 0 {
+				remaining--
+				if remaining <= 0 {
+					return totalApplied, nil
+				}
+			}
+			if moreCopy {
+				continue
+			}
+			// Copy phase finished; continue to stream any remaining binlog events if maxEvents <= 0 or remaining > 0.
+		}
+
+		n, err := c.stepBinlogEvents(src, dst, streamID, remaining)
+		totalApplied += n
+		return totalApplied, err
+	}
+}
+
+// stepCopyChunk faithfully models Vitess vcopier + vplayer catch-up-between-chunks:
+//  1. Snapshot source rows > lastPK for the active copying table at sourceTip.
+//  2. Replay any concurrent binlog events in (st.Pos, sourceTip] ONLY for already-copied
+//     tables and already-copied PKs (<= lastPK) on the active table.
+//  3. Copy up to chunkedCopySize rows > lastPK matching in_keyrange into dst.
+//  4. Advance st.Pos = sourceTip and pop the table when exhausted.
+func (c *SimTMClient) stepCopyChunk(src, dst *SimTablet, streamID int32) (applied int, moreCopy bool, err error) {
 	dst.mu.Lock()
 	st := dst.streams[streamID]
-	if st == nil {
+	if st == nil || st.State != "Running" || !st.Copying || len(st.CopyingTables) == 0 {
 		dst.mu.Unlock()
-		return 0, fmt.Errorf("sim: stream %d not found on %s/%s", streamID, dst.Cluster, dst.Shard)
+		return 0, false, nil
 	}
-	if st.State != "Running" {
+	tbl := st.CopyingTables[0]
+	lastPK, hasCursor := st.CopyCursors[tbl]
+	if !hasCursor {
+		lastPK = -1
+	}
+	startPos := st.Pos
+	filter := st.Bls.GetFilter()
+	copiedSet := make(map[string]bool, len(st.CopiedTables))
+	maps.Copy(copiedSet, st.CopiedTables)
+	dst.mu.Unlock()
+
+	chunkSize := c.chunkedCopySize
+	if chunkSize <= 0 {
+		chunkSize = 2
+	}
+
+	type kvRow struct {
+		id  int64
+		val string
+	}
+	src.mu.Lock()
+	snapPos := int64(len(src.gtidLog))
+	var catchup []gtidEntry
+	if startPos > 0 && startPos < snapPos {
+		catchup = append(catchup, src.gtidLog[startPos:snapPos]...)
+	}
+	var pendingRows []kvRow
+	if srcTbl := src.tables[tbl]; srcTbl != nil {
+		for id, val := range srcTbl.Rows {
+			if id > lastPK && filterMatchesRow(filter, tbl, id) {
+				pendingRows = append(pendingRows, kvRow{id: id, val: val})
+			}
+		}
+	}
+	src.mu.Unlock()
+
+	slices.SortFunc(pendingRows, func(a, b kvRow) int {
+		if a.id < b.id {
+			return -1
+		}
+		if a.id > b.id {
+			return 1
+		}
+		return 0
+	})
+
+	moreRowsInTable := len(pendingRows) > chunkSize
+	if moreRowsInTable {
+		pendingRows = pendingRows[:chunkSize]
+	}
+
+	now := c.clock.Now().Unix()
+	dst.mu.Lock()
+	defer dst.mu.Unlock()
+	st = dst.streams[streamID]
+	if st == nil || st.State != "Running" || !st.Copying || len(st.CopyingTables) == 0 {
+		return 0, false, nil
+	}
+	if startPos > snapPos {
+		st.State = "Error"
+		st.Message = fmt.Sprintf("error: stream pos %d ahead of source tip %d during copy", startPos, snapPos)
+		st.TimeUpdated = now
+		return 0, false, nil
+	}
+
+	// Between-chunk catch-up: apply concurrent binlog events ONLY for already-copied
+	// tables and PKs <= lastPK on the current table (exact vcopier/vplayer semantics).
+	for _, entry := range catchup {
+		if !filterMatchesRow(filter, entry.Table, entry.WriteID) {
+			continue
+		}
+		if !copiedSet[entry.Table] && (entry.Table != tbl || entry.WriteID > lastPK) {
+			continue
+		}
+		if err := dst.commitLocked(entry.Op, entry.Table, entry.WriteID, entry.Payload, true); err != nil {
+			st.State = "Error"
+			st.Message = fmt.Sprintf("error: copy catchup %v", err)
+			st.TimeUpdated = now
+			return applied, false, nil
+		}
+		applied++
+	}
+
+	// Copy the next PK chunk from snapshot.
+	for _, row := range pendingRows {
+		if err := dst.commitLocked(RowOpInsert, tbl, row.id, row.val, true); err != nil {
+			st.State = "Error"
+			st.Message = fmt.Sprintf("error: copy chunk %v", err)
+			st.TimeUpdated = now
+			return applied, false, nil
+		}
+		lastPK = row.id
+		applied++
+	}
+
+	if st.CopyCursors == nil {
+		st.CopyCursors = make(map[string]int64)
+	}
+	if st.CopiedTables == nil {
+		st.CopiedTables = make(map[string]bool)
+	}
+	st.Pos = snapPos
+	st.TimeUpdated = now
+	if applied > 0 {
+		st.TransactionTimestamp = now
+	}
+	if moreRowsInTable {
+		st.CopyCursors[tbl] = lastPK
+		return applied, true, nil
+	}
+	// Finished this table!
+	delete(st.CopyCursors, tbl)
+	st.CopiedTables[tbl] = true
+	st.CopyingTables = st.CopyingTables[1:]
+	if len(st.CopyingTables) == 0 {
+		st.Copying = false
+		if st.Pos >= snapPos {
+			st.TimeHeartbeat = now
+		}
+		return applied, false, nil
+	}
+	return applied, true, nil
+}
+
+func (c *SimTMClient) stepBinlogEvents(src, dst *SimTablet, streamID int32, maxEvents int) (int, error) {
+	dst.mu.Lock()
+	st := dst.streams[streamID]
+	if st == nil || st.State != "Running" {
 		dst.mu.Unlock()
 		return 0, nil
-	}
-	sourceKeyspace := dst.Keyspace
-	sourceShard := dst.Shard
-	if st.Bls != nil {
-		if st.Bls.Keyspace != "" {
-			sourceKeyspace = st.Bls.Keyspace
-		}
-		if st.Bls.Shard != "" {
-			sourceShard = st.Bls.Shard
-		}
 	}
 	startPos := st.Pos
 	filter := st.Bls.GetFilter()
 	dst.mu.Unlock()
-
-	src := c.peerTabletFor(dst, sourceKeyspace, sourceShard)
-	if src == nil {
-		return 0, fmt.Errorf("sim: peer tablet %s not found for %s/%s", sourceShard, dst.Cluster, dst.Shard)
-	}
 
 	src.mu.Lock()
 	sourceTip := int64(len(src.gtidLog))
@@ -673,7 +1044,7 @@ func (c *SimTMClient) StepStream(dst *SimTablet, streamID int32, maxEvents int) 
 	}
 	applied := 0
 	for _, entry := range entries {
-		if filterMatchesTable(filter, entry.Table) {
+		if filterMatchesRow(filter, entry.Table, entry.WriteID) {
 			if err := dst.commitLocked(entry.Op, entry.Table, entry.WriteID, entry.Payload, true); err != nil {
 				st.State = "Error"
 				st.Message = fmt.Sprintf("error: %v", err)
@@ -689,20 +1060,83 @@ func (c *SimTMClient) StepStream(dst *SimTablet, streamID int32, maxEvents int) 
 	if st.Pos >= sourceTip {
 		st.TimeHeartbeat = now
 	}
-	if len(st.CopyingTables) > 0 {
+	if !st.Copying && len(st.CopyingTables) > 0 {
 		st.CopyingTables = nil
 	}
 	return applied, nil
 }
 
-func filterMatchesTable(filter *binlogdatapb.Filter, table string) bool {
+var (
+	simHashOnce  sync.Once
+	simHashVdx   vindexes.SingleColumn
+	reInKeyRange = regexp.MustCompile(`(?i)in_keyrange\((?:[^)]*,\s*)?'([^']*)'\)`)
+)
+
+// SimKeyspaceID computes the exact Vitess hash vindex keyspace ID for rowID,
+// matching vtgate's planner and vstreamer's in_keyrange(id, 'hash', ...) filter.
+func SimKeyspaceID(rowID int64) []byte {
+	simHashOnce.Do(func() {
+		v, err := vindexes.CreateVindex("hash", "hash", nil)
+		if err != nil {
+			panic(err)
+		}
+		simHashVdx = v.(vindexes.SingleColumn)
+	})
+	dests, err := simHashVdx.Map(context.Background(), nil, []sqltypes.Value{sqltypes.NewInt64(rowID)})
+	if err != nil || len(dests) == 0 {
+		return key.Uint64Key(uint64(rowID)).Bytes()
+	}
+	if ksid, ok := dests[0].(key.DestinationKeyspaceID); ok {
+		return []byte(ksid)
+	}
+	return key.Uint64Key(uint64(rowID)).Bytes()
+}
+
+// SimShardForRowID returns the shard name in shards that owns rowID under the
+// standard Vitess hash vindex.
+func SimShardForRowID(shards []string, rowID int64) string {
+	if len(shards) <= 1 {
+		if len(shards) == 1 {
+			return shards[0]
+		}
+		return "0"
+	}
+	ksid := SimKeyspaceID(rowID)
+	for _, s := range shards {
+		if s == "0" || s == "-" {
+			return s
+		}
+		krs, err := key.ParseShardingSpec(s)
+		if err == nil && len(krs) == 1 && key.KeyRangeContains(krs[0], ksid) {
+			return s
+		}
+	}
+	return shards[0]
+}
+
+func filterMatchesRow(filter *binlogdatapb.Filter, table string, rowID int64) bool {
 	if filter == nil || len(filter.Rules) == 0 {
 		return true
 	}
 	for _, r := range filter.Rules {
-		if r.Match == table || r.Match == "/.*" {
+		if r.Match != table && r.Match != "/.*" {
+			continue
+		}
+		if r.Filter == "" {
 			return true
 		}
+		if m := reInKeyRange.FindStringSubmatch(r.Filter); m != nil {
+			krStr := strings.TrimSpace(m[1])
+			if krStr == "" || krStr == "-" || krStr == "0" {
+				return true
+			}
+			krs, err := key.ParseShardingSpec(krStr)
+			if err != nil || len(krs) != 1 {
+				return false
+			}
+			return key.KeyRangeContains(krs[0], SimKeyspaceID(rowID))
+		}
+		return true
 	}
 	return false
 }
@@ -729,21 +1163,37 @@ func (c *SimTMClient) RefreshState(ctx context.Context, tablet *topodatapb.Table
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	si, err := t.ts.GetShard(ctx, t.Keyspace, t.Shard)
-	if err != nil {
-		return err
-	}
-	newDenied := make(map[string]bool)
-	for _, tc := range si.TabletControls {
-		if tc.TabletType == t.Tablet.Type {
-			for _, tbl := range tc.DeniedTables {
-				newDenied[tbl] = true
+	doRefresh := func(dctx context.Context) error {
+		if isPrimary {
+			if err := t.checkFencingToken(dctx); err != nil {
+				return err
 			}
 		}
+		si, err := t.ts.GetShard(dctx, t.Keyspace, t.Shard)
+		if err != nil {
+			return err
+		}
+		newDenied := make(map[string]bool)
+		for _, tc := range si.TabletControls {
+			if tc.TabletType == t.Tablet.Type {
+				for _, tbl := range tc.DeniedTables {
+					newDenied[tbl] = true
+				}
+			}
+		}
+		t.mu.Lock()
+		t.tabletDenied = newDenied
+		t.mu.Unlock()
+		return nil
 	}
-	t.mu.Lock()
-	t.tabletDenied = newDenied
-	t.mu.Unlock()
+	if isPrimary {
+		if err := c.maybeEnqueueDelayedPacket(ctx, "RefreshState", t.Cluster, t.Shard, doRefresh); err != nil {
+			return err
+		}
+	}
+	if err := doRefresh(ctx); err != nil {
+		return err
+	}
 	if isPrimary {
 		return c.faults.CheckAfter("tmc", t.Cluster, "RefreshState", t.Shard)
 	}
@@ -812,19 +1262,32 @@ func (c *SimTMClient) ApplySchema(ctx context.Context, tablet *topodatapb.Tablet
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := t.checkNotDemoted(); err != nil {
+	sqlCopy := change.SQL
+	doApply := func(dctx context.Context) error {
+		if err := t.checkFencingToken(dctx); err != nil {
+			return err
+		}
+		if err := t.checkNotDemoted(); err != nil {
+			return err
+		}
+		for stmt := range strings.SplitSeq(sqlCopy, ";") {
+			sqlStr := strings.TrimSpace(stmt)
+			if sqlStr == "" {
+				continue
+			}
+			if name := extractCreateTableName(sqlStr); name != "" {
+				t.CreateTable(name, sqlStr)
+			} else if name := extractDropTableName(sqlStr); name != "" {
+				t.DropTable(name)
+			}
+		}
+		return nil
+	}
+	if err := c.maybeEnqueueDelayedPacket(ctx, "ApplySchema", t.Cluster, t.Shard, doApply); err != nil {
 		return nil, err
 	}
-	for stmt := range strings.SplitSeq(change.SQL, ";") {
-		sqlStr := strings.TrimSpace(stmt)
-		if sqlStr == "" {
-			continue
-		}
-		if name := extractCreateTableName(sqlStr); name != "" {
-			t.CreateTable(name, sqlStr)
-		} else if name := extractDropTableName(sqlStr); name != "" {
-			t.DropTable(name)
-		}
+	if err := doApply(ctx); err != nil {
+		return nil, err
 	}
 	if aErr := c.faults.CheckAfter("tmc", t.Cluster, "ApplySchema", t.Shard); aErr != nil {
 		return nil, aErr
@@ -859,32 +1322,64 @@ func (c *SimTMClient) CreateVReplicationWorkflow(ctx context.Context, tablet *to
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := t.checkNotDemoted(); err != nil {
+	reqClone := proto.Clone(req).(*tabletmanagerdatapb.CreateVReplicationWorkflowRequest)
+	doCreate := func(dctx context.Context) error {
+		if err := t.checkFencingToken(dctx); err != nil {
+			return err
+		}
+		if err := t.checkNotDemoted(); err != nil {
+			return err
+		}
+		now := c.clock.Now().Unix()
+		state := "Stopped"
+		if reqClone.AutoStart {
+			state = "Running"
+		}
+		t.mu.Lock()
+		for _, bls := range reqClone.BinlogSource {
+			t.nextStreamID++
+			id := t.nextStreamID
+			st := &SimStream{
+				ID:                   id,
+				Workflow:             reqClone.Workflow,
+				State:                state,
+				Pos:                  0,
+				Bls:                  proto.Clone(bls).(*binlogdatapb.BinlogSource),
+				Cells:                strings.Join(reqClone.Cells, ","),
+				TabletTypes:          strings.Join(tabletTypesStrings(reqClone.TabletTypes), ","),
+				TimeUpdated:          now,
+				TimeHeartbeat:        now,
+				TransactionTimestamp: now,
+			}
+			if c.chunkedCopySize > 0 {
+				var copyTbls []string
+				for _, r := range bls.GetFilter().GetRules() {
+					if r.Match != "" && r.Match != "/.*" {
+						copyTbls = append(copyTbls, r.Match)
+					}
+				}
+				if len(copyTbls) > 0 {
+					slices.Sort(copyTbls)
+					st.Copying = true
+					st.CopyingTables = copyTbls
+					st.CopyCursors = make(map[string]int64, len(copyTbls))
+					for _, tbl := range copyTbls {
+						st.CopyCursors[tbl] = -1
+					}
+					st.CopiedTables = make(map[string]bool, len(copyTbls))
+				}
+			}
+			t.streams[id] = st
+		}
+		t.mu.Unlock()
+		return nil
+	}
+	if err := c.maybeEnqueueDelayedPacket(ctx, "CreateVReplicationWorkflow", t.Cluster, t.Shard, doCreate); err != nil {
 		return nil, err
 	}
-	now := c.clock.Now().Unix()
-	state := "Stopped"
-	if req.AutoStart {
-		state = "Running"
+	if err := doCreate(ctx); err != nil {
+		return nil, err
 	}
-	t.mu.Lock()
-	for _, bls := range req.BinlogSource {
-		t.nextStreamID++
-		id := t.nextStreamID
-		t.streams[id] = &SimStream{
-			ID:                   id,
-			Workflow:             req.Workflow,
-			State:                state,
-			Pos:                  0,
-			Bls:                  proto.Clone(bls).(*binlogdatapb.BinlogSource),
-			Cells:                strings.Join(req.Cells, ","),
-			TabletTypes:          strings.Join(tabletTypesStrings(req.TabletTypes), ","),
-			TimeUpdated:          now,
-			TimeHeartbeat:        now,
-			TransactionTimestamp: now,
-		}
-	}
-	t.mu.Unlock()
 	if aErr := c.faults.CheckAfter("tmc", t.Cluster, "CreateVReplicationWorkflow", t.Shard); aErr != nil {
 		return nil, aErr
 	}
@@ -901,6 +1396,9 @@ func (c *SimTMClient) UpdateVReplicationWorkflow(ctx context.Context, tablet *to
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := t.checkFencingToken(ctx); err != nil {
 		return nil, err
 	}
 	if err := t.checkNotDemoted(); err != nil {
@@ -953,11 +1451,15 @@ func (c *SimTMClient) ReadVReplicationWorkflow(ctx context.Context, tablet *topo
 	slices.Sort(ids)
 	for _, id := range ids {
 		st := t.streams[id]
+		stateVal := parseVReplState(st.State)
+		if st.State == "Running" && st.Copying && len(st.CopyingTables) > 0 {
+			stateVal = binlogdatapb.VReplicationWorkflowState_Copying
+		}
 		resp.Streams = append(resp.Streams, &tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
 			Id:                   st.ID,
 			Bls:                  proto.Clone(st.Bls).(*binlogdatapb.BinlogSource),
 			Pos:                  formatSimGTID(st.Pos),
-			State:                parseVReplState(st.State),
+			State:                stateVal,
 			Message:              st.Message,
 			TimeUpdated:          &vttimepb.Time{Seconds: st.TimeUpdated},
 			TimeHeartbeat:        &vttimepb.Time{Seconds: st.TimeHeartbeat},
@@ -1085,11 +1587,22 @@ func (c *SimTMClient) VReplicationExec(ctx context.Context, tablet *topodatapb.T
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := t.checkNotDemoted(); err != nil {
+	var qr *querypb.QueryResult
+	doExec := func(dctx context.Context) error {
+		if err := t.checkFencingToken(dctx); err != nil {
+			return err
+		}
+		if err := t.checkNotDemoted(); err != nil {
+			return err
+		}
+		var execErr error
+		qr, execErr = c.execVReplSQL(t, query)
+		return execErr
+	}
+	if err := c.maybeEnqueueDelayedPacket(ctx, "VReplicationExec", t.Cluster, t.Shard, doExec); err != nil {
 		return nil, err
 	}
-	qr, err := c.execVReplSQL(t, query)
-	if err != nil {
+	if err := doExec(ctx); err != nil {
 		return nil, err
 	}
 	if aErr := c.faults.CheckAfter("tmc", t.Cluster, "VReplicationExec", t.Shard); aErr != nil {
@@ -1292,6 +1805,9 @@ func (c *SimTMClient) ExecuteFetchAsDba(ctx context.Context, tablet *topodatapb.
 		var copyCount int64
 		for _, st := range t.streams {
 			copyCount += int64(len(st.CopyingTables))
+			if st.ManualCopyStall {
+				copyCount++
+			}
 		}
 		t.mu.Unlock()
 		res := sqltypes.MakeTestResult(
@@ -1316,10 +1832,22 @@ func (c *SimTMClient) ExecuteFetchAsDba(ctx context.Context, tablet *topodatapb.
 	}
 
 	if name := extractDropTableName(q); name != "" {
-		if err := t.checkNotDemoted(); err != nil {
+		doDrop := func(dctx context.Context) error {
+			if err := t.checkFencingToken(dctx); err != nil {
+				return err
+			}
+			if err := t.checkNotDemoted(); err != nil {
+				return err
+			}
+			t.DropTable(name)
+			return nil
+		}
+		if err := c.maybeEnqueueDelayedPacket(ctx, "DropTable", t.Cluster, t.Shard, doDrop); err != nil {
 			return nil, err
 		}
-		t.DropTable(name)
+		if err := doDrop(ctx); err != nil {
+			return nil, err
+		}
 		if aErr := c.faults.CheckAfter("tmc", t.Cluster, "DropTable", t.Shard); aErr != nil {
 			return nil, aErr
 		}
@@ -1348,6 +1876,9 @@ func (c *SimTMClient) ExecuteMultiFetchAsDba(ctx context.Context, tablet *topoda
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := t.checkFencingToken(ctx); err != nil {
+		return nil, err
+	}
 	if strings.Contains(lower, "lock tables") {
 		// Intentionally do NOT call checkNotDemoted: real vttablet executes
 		// LOCK TABLES READ on a demoted replica without error, so CP-1
@@ -1367,6 +1898,13 @@ func (c *SimTMClient) ExecuteMultiFetchAsDba(ctx context.Context, tablet *topoda
 func (c *SimTMClient) drainOpenTxsOnLockTables(t *SimTablet) (*querypb.QueryResult, error) {
 	var drained []*SimOpenTx
 	t.mu.Lock()
+	if t.demoted {
+		// On a demoted read-only tablet, uncommitted open transactions roll back
+		// and can never commit into the read-only server.
+		clear(t.openTxs)
+		t.mu.Unlock()
+		return &querypb.QueryResult{}, nil
+	}
 	// Check if any pinned transaction blocks LOCK TABLES READ.
 	for _, tx := range t.openTxs {
 		if tx.Pinned {

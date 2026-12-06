@@ -113,6 +113,11 @@ type SeedConfig struct {
 	// tick number and state fingerprint for coverage-guided multiverse branching.
 	OnTickFingerprint func(tick int, fp StateFingerprint)
 
+	// EnableRealVTGate wires full in-process production vtgate stacks into the
+	// seed so real SQL DML, multi-statement transactions, and buffer drains run
+	// alongside ClusterMigrate chaos. Keep false for single-goroutine replay.
+	EnableRealVTGate bool
+
 	// Buggify optionally enables planted regressions for DST mutation self-tests.
 	Buggify *clustermigrate.BuggifyConfig
 
@@ -193,6 +198,9 @@ var DeclaredSometimes = []string{
 	"primary_read_verified_strict_serializable",
 	"replica_and_rdonly_reads_verified",
 	"rdonly_switch_succeeded",
+	"mismatched_shards_switch_succeeded",
+	"chunked_copy_phase_blocked_switch",
+	"delayed_zombie_packet_fenced",
 }
 
 // RunSeed executes one fully deterministic Antithesis-style simulation run from
@@ -220,6 +228,7 @@ func RunSeed(ctx context.Context, cfg SeedConfig) (*SeedResult, error) {
 
 	simCfg := drawTopology(topoRNG)
 	simCfg.Buggify = cfg.Buggify
+	simCfg.EnableRealVTGate = cfg.EnableRealVTGate
 	env, err := clustermigratesim.NewSimEnv(ctx, simCfg)
 	if err != nil {
 		return nil, fmt.Errorf("seed=%d NewSimEnv failed: %w", cfg.Seed, err)
@@ -241,8 +250,8 @@ func RunSeed(ctx context.Context, cfg SeedConfig) (*SeedResult, error) {
 			res.Trace = append(res.Trace, msg)
 		}
 	}
-	record(fmt.Sprintf("init: shards=%v cells=%v srcKS=%s dstKS=%s tables=%v preExisting=%v",
-		simCfg.Shards, simCfg.Cells, simCfg.SourceKeyspace, simCfg.TargetKeyspace, simCfg.Tables, simCfg.PreExistingTargetTables))
+	record(fmt.Sprintf("init: srcShards=%v dstShards=%v chunkCopy=%d cells=%v srcKS=%s dstKS=%s tables=%v preExisting=%v",
+		simCfg.SourceShards, simCfg.TargetShards, simCfg.ChunkedCopySize, simCfg.Cells, simCfg.SourceKeyspace, simCfg.TargetKeyspace, simCfg.Tables, simCfg.PreExistingTargetTables))
 
 	// Half the seeds start from NotCreated (exercising flaky Create + rollback),
 	// half boot directly into an active replicated workflow for deeper switch/finalize chaos.
@@ -288,13 +297,14 @@ func RunSeed(ctx context.Context, cfg SeedConfig) (*SeedResult, error) {
 
 		// 3. VReplication (including uneven per-shard lag) & multi-cell vtgate cache refresh actor.
 		if workRNG.IntN(100) < 60 {
-			if len(env.Cfg.Shards) > 1 && workRNG.IntN(3) == 0 {
+			cluster := "target"
+			if workRNG.IntN(2) == 1 {
+				cluster = "source"
+			}
+			clShards := env.ShardsFor(cluster)
+			if len(clShards) > 1 && workRNG.IntN(3) == 0 {
 				// Step only one shard by 1 event to create uneven per-shard catch-up lag.
-				cluster := "target"
-				if workRNG.IntN(2) == 1 {
-					cluster = "source"
-				}
-				shard := env.Cfg.Shards[workRNG.IntN(len(env.Cfg.Shards))]
+				shard := clShards[workRNG.IntN(len(clShards))]
 				if applied, sErr := env.StepSingleShardVReplication(cluster, shard, 1); sErr == nil && applied > 0 {
 					cat.Sometimes("uneven_shard_lag_exercised", true)
 					record(fmt.Sprintf("t=%d vrepl: single-shard %s/%s stepped=%d", tick, cluster, shard, applied))
@@ -378,15 +388,33 @@ func RunSeed(ctx context.Context, cfg SeedConfig) (*SeedResult, error) {
 }
 
 func drawTopology(rng *rand.Rand) clustermigratesim.SimConfig {
-	numShards := 1 + rng.IntN(3)
-	var shards []string
-	switch numShards {
-	case 1:
-		shards = []string{"0"}
-	case 2:
-		shards = []string{"-80", "80-"}
+	var srcShards, dstShards []string
+	chunkedCopy := 0
+	switch rng.IntN(9) {
+	case 0, 1:
+		srcShards = []string{"0"}
+		dstShards = []string{"0"}
+	case 2, 3:
+		srcShards = []string{"-80", "80-"}
+		dstShards = []string{"-80", "80-"}
+	case 4, 5:
+		srcShards = []string{"-55", "55-aa", "aa-"}
+		dstShards = []string{"-55", "55-aa", "aa-"}
+	case 6:
+		// Mismatched unsharded -> 2 shards with chunked _vt.copy_state copy phase.
+		srcShards = []string{"0"}
+		dstShards = []string{"-80", "80-"}
+		chunkedCopy = 2
+	case 7:
+		// Mismatched 2 -> 4 shards with chunked _vt.copy_state copy phase.
+		srcShards = []string{"-80", "80-"}
+		dstShards = []string{"-40", "40-80", "80-c0", "c0-"}
+		chunkedCopy = 2
 	default:
-		shards = []string{"-55", "55-aa", "aa-"}
+		// Mismatched 2 shards -> unsharded with chunked _vt.copy_state copy phase.
+		srcShards = []string{"-80", "80-"}
+		dstShards = []string{"0"}
+		chunkedCopy = 2
 	}
 
 	targetKS := "commerce"
@@ -409,14 +437,22 @@ func drawTopology(rng *rand.Rand) clustermigratesim.SimConfig {
 		cells = []string{"zone1", "zone2"}
 	}
 
+	initRows := rng.IntN(3)
+	if chunkedCopy > 0 && initRows < 2 {
+		initRows = 2
+	}
+
 	return clustermigratesim.SimConfig{
-		Shards:                  shards,
+		Shards:                  srcShards,
+		SourceShards:            srcShards,
+		TargetShards:            dstShards,
+		ChunkedCopySize:         chunkedCopy,
 		Cells:                   cells,
 		SourceKeyspace:          "commerce",
 		TargetKeyspace:          targetKS,
 		Tables:                  tables,
 		PreExistingTargetTables: preExisting,
-		InitialRowsPerShard:     rng.IntN(3),
+		InitialRowsPerShard:     initRows,
 	}
 }
 
@@ -433,8 +469,52 @@ func stepClientTraffic(
 	if rng.IntN(2) == 1 {
 		gate = env.VTGatesB[cell]
 	}
-	shard := env.Cfg.Shards[rng.IntN(len(env.Cfg.Shards))]
+	clShards := env.ShardsFor(gate.Cluster)
+	shard := clShards[rng.IntN(len(clShards))]
 	tbl := env.Cfg.Tables[rng.IntN(len(env.Cfg.Tables))]
+
+	// When full production RealVTGate stacks are enabled, run real SQL DML and
+	// multi-statement transactions directly through vtgate.Executor alongside
+	// the lightweight stale-cache SimVTGate client.
+	if env.RealVTGateA != nil && rng.IntN(3) == 0 {
+		realGate := env.RealVTGateA
+		if rng.IntN(2) == 1 {
+			realGate = env.RealVTGateB
+		}
+		if rng.IntN(4) == 0 {
+			sess := realGate.NewSession("")
+			sqlCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			if _, bErr := realGate.ExecSQL(sqlCtx, sess, "BEGIN"); bErr == nil {
+				idA, wErr := env.RealSQLWrite(sqlCtx, realGate, tbl, clustermigratesim.RowOpInsert)
+				if wErr == nil {
+					res.WritesAccepted++
+					history.SyncFromOracle(env, "", tbl, idA)
+					cat.Sometimes("real_vtgate_sql_write_succeeded", true)
+				}
+				_, cErr := realGate.ExecSQL(sqlCtx, sess, "COMMIT")
+				if cErr == nil {
+					cat.Sometimes("real_vtgate_multistmt_tx_committed", true)
+				} else {
+					_, _ = realGate.ExecSQL(sqlCtx, sess, "ROLLBACK")
+				}
+			}
+			return fmt.Sprintf("client: real-vtgate(%s) sql-tx tbl=%s", realGate.Cluster, tbl), nil
+		}
+		op := clustermigratesim.RowOpInsert
+		if rng.IntN(4) == 3 {
+			op = clustermigratesim.RowOpUpdate
+		}
+		sqlCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		if id, wErr := env.RealSQLWrite(sqlCtx, realGate, tbl, op); wErr == nil {
+			res.WritesAccepted++
+			history.SyncFromOracle(env, "", tbl, id)
+			cat.Sometimes("real_vtgate_sql_write_succeeded", true)
+			return fmt.Sprintf("client: real-vtgate(%s) %s tbl=%s id=%d OK", realGate.Cluster, op, tbl, id), nil
+		}
+		return fmt.Sprintf("client: real-vtgate(%s) %s tbl=%s denied/err", realGate.Cluster, op, tbl), nil
+	}
 
 	switch rng.IntN(12) {
 	case 0:
@@ -582,7 +662,8 @@ func stepOperator(
 			if rng.IntN(2) == 1 {
 				repCluster = "target"
 			}
-			repShard := env.Cfg.Shards[rng.IntN(len(env.Cfg.Shards))]
+			repShards := env.ShardsFor(repCluster)
+			repShard := repShards[rng.IntN(len(repShards))]
 			env.Faults.ArmMidOpAction(1+rng.IntN(14), func(_ clustermigratesim.FaultEvent) {
 				_ = env.ReparentShardWithWrites(ctx, repCluster, repShard, 2)
 			})
@@ -605,12 +686,18 @@ func stepOperator(
 			if strings.Contains(err.Error(), "is Error") {
 				cat.Sometimes("vreplication_stream_error_blocked_switch", true)
 			}
+			if strings.Contains(err.Error(), "is Copying") || strings.Contains(err.Error(), "copy_state") {
+				cat.Sometimes("chunked_copy_phase_blocked_switch", true)
+			}
 			if fired {
 				cat.Sometimes("caller_disconnect_pre_ponr", true)
 			}
 			return fmt.Sprintf("op: SwitchForward(%v force=%v disconnect=%v) err=%v", types, force, fired, err)
 		}
 		cat.Sometimes("switch_forward_succeeded", true)
+		if !slices.Equal(env.Source.Shards, env.Target.Shards) {
+			cat.Sometimes("mismatched_shards_switch_succeeded", true)
+		}
 		if slices.Contains(types, topodatapb.TabletType_RDONLY) {
 			cat.Sometimes("rdonly_switch_succeeded", true)
 		}
@@ -640,7 +727,8 @@ func stepOperator(
 			if rng.IntN(2) == 1 {
 				repCluster = "target"
 			}
-			repShard := env.Cfg.Shards[rng.IntN(len(env.Cfg.Shards))]
+			repShards := env.ShardsFor(repCluster)
+			repShard := repShards[rng.IntN(len(repShards))]
 			env.Faults.ArmMidOpAction(1+rng.IntN(14), func(_ clustermigratesim.FaultEvent) {
 				_ = env.ReparentShardWithWrites(ctx, repCluster, repShard, 2)
 			})
@@ -741,15 +829,30 @@ func stepOperator(
 		return fmt.Sprintf("op: Status err=%v", err)
 
 	case 15, 16:
-		// Dedicated post-PoNR caller disconnect probe: when no flaky storm is
-		// active and workflow is ready to switch PRIMARY, arm a disconnect right
-		// in the post-PoNR step range so context.WithoutCancel durability is proven.
+		// Dedicated post-PoNR probe: when no flaky storm is active and workflow
+		// is ready to switch PRIMARY, alternate between (a) caller disconnect
+		// right in Steps 4-6 (proving context.WithoutCancel durability) and
+		// (b) a transient post-PoNR RPC fault in Steps 4-6 (leaving durable
+		// ponr_reached journal to verify post-PoNR crash recovery).
 		if !nemesis.State().FlakyActive && !hadJournal && !replicaPart {
 			writesTarget := env.WritesOnTarget(ctx)
 			types := []topodatapb.TabletType{topodatapb.TabletType_PRIMARY}
-			// Estimate post-PoNR RPC index from shard count: ~8*shards+3 puts
-			// the disconnect squarely after PoNR (Steps 4-6) on 1-, 2-, and 3-shard setups.
-			postPoNRStep := 8*len(env.Cfg.Shards) + 2 + rng.IntN(4)
+			// Estimate post-PoNR RPC index from total shard count (+2 for
+			// monotonic bumpFenceEpoch on source & target) so the fault lands
+			// squarely after PoNR (Steps 4-6) even on mismatched topologies.
+			shardSum := max(len(env.Source.Shards), len(env.Target.Shards))
+			postPoNRStep := 8*shardSum + 4 + rng.IntN(4)
+			if rng.IntN(2) == 0 {
+				env.Faults.ArmCountdown(postPoNRStep, true)
+				var err error
+				if !writesTarget {
+					err = env.SwitchTraffic(ctx, types, false)
+				} else {
+					err = env.ReverseTraffic(ctx, types, false)
+				}
+				env.Faults.DisarmCountdown()
+				return fmt.Sprintf("op: PostPoNRCrashProbe(step=%d) err=%v", postPoNRStep, err)
+			}
 			opCtx, cancel := context.WithCancel(ctx)
 			env.Faults.ArmContextCancel(postPoNRStep, cancel)
 			var err error
@@ -777,6 +880,38 @@ func stepOperator(
 		return fmt.Sprintf("op: Status err=%v", err)
 
 	default:
+		// Out-of-order delayed zombie packet probe: intercept a post-checkLocks()
+		// destructive tablet RPC on the wire, let a second operator bump the
+		// monotonic topo fencing epoch, then deliver the stale wire packet and
+		// verify server-side fencing rejects it!
+		if !nemesis.State().FlakyActive && !sourceDestroyed && env.HasWorkflowMeta(ctx) && rng.IntN(2) == 0 {
+			env.TMC.ArmDelayNextDestructiveRPC(1+rng.IntN(4), "")
+			writesTarget := env.WritesOnTarget(ctx)
+			types := []topodatapb.TabletType{topodatapb.TabletType_PRIMARY}
+			if !writesTarget {
+				_ = env.SwitchTraffic(ctx, types, false)
+			} else {
+				_ = env.ReverseTraffic(ctx, types, false)
+			}
+			env.TMC.DisarmDelay()
+			if env.TMC.PendingDelayedCount() > 0 {
+				// Second operator takes over and bumps the monotonic fencing epoch.
+				_, _ = env.StepAllVReplication(0)
+				if !writesTarget {
+					_ = env.SwitchTraffic(ctx, types, false)
+				} else {
+					_ = env.ReverseTraffic(ctx, types, false)
+				}
+				// Now deliver Op A's stale in-flight wire packet directly to the tablet!
+				env.Faults.SetPaused(true)
+				delivered, rejected, _ := env.TMC.DeliverDelayedPackets(ctx)
+				env.Faults.SetPaused(false)
+				if delivered > 0 && rejected == delivered {
+					cat.Sometimes("delayed_zombie_packet_fenced", true)
+				}
+				return fmt.Sprintf("op: DelayedZombiePacket delivered=%d fenced=%d", delivered, rejected)
+			}
+		}
 		_, err := env.Server.ClusterMigrateStatus(ctx, &vtctldatapb.ClusterMigrateStatusRequest{
 			Workflow:       clustermigratesim.DefaultWorkflowName,
 			TargetKeyspace: env.Cfg.TargetKeyspace,
@@ -1124,7 +1259,7 @@ func runQuiescenceAndConvergence(
 	// If workflow is still active and source is alive, prove it is NOT wedged:
 	// a clean post-heal write must succeed and invariants must hold.
 	if env.Lifecycle == clustermigratesim.LifecycleActive && !env.SourceDestroyed {
-		out := env.ClientWrite(env.VTGateA, env.Cfg.Shards[0], env.Cfg.Tables[0])
+		out := env.ClientWrite(env.VTGateA, "", env.Cfg.Tables[0])
 		cat.Eventually("eventually_client_writes_succeed", out.Accepted,
 			fmt.Sprintf("post-heal write rejected on VTGateA: %+v", out))
 		_, _ = env.StepAllVReplication(0)

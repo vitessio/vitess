@@ -214,7 +214,8 @@ func (n *Nemesis) Step(ctx context.Context, env *clustermigratesim.SimEnv, cat *
 		if n.rng.IntN(2) == 1 || env.SourceDestroyed {
 			cluster = "target"
 		}
-		shard := env.Cfg.Shards[n.rng.IntN(len(env.Cfg.Shards))]
+		shards := env.ShardsFor(cluster)
+		shard := shards[n.rng.IntN(len(shards))]
 		env.Faults.SetShardPartition(cluster, shard, true)
 		n.state.PartitionedShard = cluster + "/" + shard
 		cat.Sometimes("nemesis_shard_partition", true)
@@ -226,7 +227,8 @@ func (n *Nemesis) Step(ctx context.Context, env *clustermigratesim.SimEnv, cat *
 		if n.rng.IntN(2) == 1 || env.SourceDestroyed {
 			cluster = "target"
 		}
-		shard := env.Cfg.Shards[n.rng.IntN(len(env.Cfg.Shards))]
+		shards := env.ShardsFor(cluster)
+		shard := shards[n.rng.IntN(len(shards))]
 		if err := env.ReparentShard(ctx, cluster, shard); err == nil {
 			cat.Sometimes("nemesis_reparent", true)
 			return fmt.Sprintf("nemesis: reparent %s/%s", cluster, shard)
@@ -248,7 +250,7 @@ func (n *Nemesis) Step(ctx context.Context, env *clustermigratesim.SimEnv, cat *
 			n.state.CopyStalledShard = ""
 			return "nemesis: clear copy_state on " + prev
 		}
-		shard := env.Cfg.Shards[n.rng.IntN(len(env.Cfg.Shards))]
+		shard := env.Target.Shards[n.rng.IntN(len(env.Target.Shards))]
 		env.SetCopyInProgress(shard, true)
 		n.state.CopyStalledShard = shard
 		return "nemesis: stall copy_state on " + shard
@@ -260,13 +262,13 @@ func (n *Nemesis) Step(ctx context.Context, env *clustermigratesim.SimEnv, cat *
 		}
 		const rogue = "rogue_untracked"
 		if !n.state.RogueTableAdded {
-			for _, shard := range env.Cfg.Shards {
+			for _, shard := range env.Source.Shards {
 				env.Source.Tablets[shard].CreateTable(rogue, "")
 			}
 			n.state.RogueTableAdded = true
 			return "nemesis: add rogue_untracked table"
 		}
-		for _, shard := range env.Cfg.Shards {
+		for _, shard := range env.Source.Shards {
 			env.Source.Tablets[shard].DropTable(rogue)
 		}
 		n.state.RogueTableAdded = false
@@ -308,7 +310,8 @@ func (n *Nemesis) Step(ctx context.Context, env *clustermigratesim.SimEnv, cat *
 		if n.rng.IntN(2) == 1 || env.SourceDestroyed {
 			cluster = "target"
 		}
-		shard := env.Cfg.Shards[n.rng.IntN(len(env.Cfg.Shards))]
+		shards := env.ShardsFor(cluster)
+		shard := shards[n.rng.IntN(len(shards))]
 		env.Faults.SetReplicaPartition(cluster, shard, true)
 		n.state.PartitionedReplica = cluster + "/" + shard
 		cat.Sometimes("nemesis_replica_partition", true)
@@ -348,7 +351,8 @@ func (n *Nemesis) Step(ctx context.Context, env *clustermigratesim.SimEnv, cat *
 		if n.rng.IntN(2) == 1 && !env.SourceDestroyed {
 			cluster = "source"
 		}
-		shard := env.Cfg.Shards[n.rng.IntN(len(env.Cfg.Shards))]
+		shards := env.ShardsFor(cluster)
+		shard := shards[n.rng.IntN(len(shards))]
 		if env.SetStreamError(cluster, shard, "sim: transient vstreamer disconnect") {
 			n.state.StreamErrorActive = true
 			return fmt.Sprintf("nemesis: inject stream error on %s/%s", cluster, shard)
@@ -373,21 +377,25 @@ func (n *Nemesis) reapplyActiveConditions(env *clustermigratesim.SimEnv) {
 	}
 	if n.state.PartitionedShard != "" {
 		// Re-apply shard partition when clearing another partition.
-		for _, shard := range env.Cfg.Shards {
-			switch n.state.PartitionedShard {
-			case "source/" + shard:
+		for _, shard := range env.Source.Shards {
+			if n.state.PartitionedShard == "source/"+shard {
 				env.Faults.SetShardPartition("source", shard, true)
-			case "target/" + shard:
+			}
+		}
+		for _, shard := range env.Target.Shards {
+			if n.state.PartitionedShard == "target/"+shard {
 				env.Faults.SetShardPartition("target", shard, true)
 			}
 		}
 	}
 	if n.state.PartitionedReplica != "" {
-		for _, shard := range env.Cfg.Shards {
-			switch n.state.PartitionedReplica {
-			case "source/" + shard:
+		for _, shard := range env.Source.Shards {
+			if n.state.PartitionedReplica == "source/"+shard {
 				env.Faults.SetReplicaPartition("source", shard, true)
-			case "target/" + shard:
+			}
+		}
+		for _, shard := range env.Target.Shards {
+			if n.state.PartitionedReplica == "target/"+shard {
 				env.Faults.SetReplicaPartition("target", shard, true)
 			}
 		}
@@ -434,7 +442,7 @@ func (n *Nemesis) HealTransient(env *clustermigratesim.SimEnv) {
 		n.state.CopyStalledShard = ""
 	}
 	if n.state.RogueTableAdded && !env.SourceDestroyed {
-		for _, shard := range env.Cfg.Shards {
+		for _, shard := range env.Source.Shards {
 			env.Source.Tablets[shard].DropTable("rogue_untracked")
 		}
 		n.state.RogueTableAdded = false

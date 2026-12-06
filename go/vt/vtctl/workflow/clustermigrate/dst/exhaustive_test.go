@@ -313,3 +313,235 @@ func TestClusterMigrateExhaustiveAsymmetricLeaseExpirySweep(t *testing.T) {
 		})
 	}
 }
+
+// TestExhaustiveDelayedZombiePackets deterministically intercepts EVERY
+// destructive tablet RPC (1..N) across Cancel, SwitchTraffic, and ReverseTraffic
+// AFTER client-side checkLocks(), lets a competing operator take over (bumping
+// the monotonic topo fencing epoch) AND reparent the shard (clearing the tablet's
+// in-memory epoch cache), then delivers the delayed zombie wire packet directly
+// to the tablet. Proves server-side monotonic fencing rejects 100% of stale
+// in-flight zombie packets with Code_ABORTED and preserves every safety invariant.
+func TestExhaustiveDelayedZombiePackets(t *testing.T) {
+	ctx := t.Context()
+	allTypes := []topodatapb.TabletType{
+		topodatapb.TabletType_PRIMARY,
+		topodatapb.TabletType_REPLICA,
+		topodatapb.TabletType_RDONLY,
+	}
+
+	t.Run("DelayedCancelDropTableRejectedAfterRecreateAndSwitch", func(t *testing.T) {
+		for _, reparentBeforeDeliver := range []bool{false, true} {
+			env := newExhaustiveEnv(t, nil)
+			require.NoError(t, env.Create(ctx))
+			_, err := env.StepAllVReplication(0)
+			require.NoError(t, err)
+
+			env.TMC.ArmDelayNextDestructiveRPC(1, "DropTable")
+			cancelErr := env.Cancel(ctx, false)
+			env.TMC.DisarmDelay()
+			require.Error(t, cancelErr)
+			require.Equal(t, 1, env.TMC.PendingDelayedCount())
+
+			// Operator B finishes Cancel, re-creates, switches writes to target,
+			// and writes live data (bumping target's monotonic fence epoch).
+			require.NoError(t, env.Cancel(ctx, false))
+			require.NoError(t, env.Create(ctx))
+			_, err = env.StepAllVReplication(0)
+			require.NoError(t, err)
+			require.NoError(t, env.SwitchTraffic(ctx, allTypes, false))
+			require.NoError(t, env.RefreshVTGate(ctx, "source"))
+			require.NoError(t, env.RefreshVTGate(ctx, "target"))
+			w := env.ClientWrite(env.VTGateA, "-80", "orders")
+			require.True(t, w.Accepted)
+			if reparentBeforeDeliver {
+				require.NoError(t, env.ReparentShard(ctx, "target", "-80"))
+			}
+
+			delivered, rejected, errs := env.TMC.DeliverDelayedPackets(ctx)
+			require.Equal(t, 1, delivered)
+			require.Equal(t, 1, rejected, "reparent=%v delayed zombie DropTable MUST be rejected by server-side fencing: errs=%v", reparentBeforeDeliver, errs)
+			require.NoError(t, env.CheckInvariants(ctx))
+		}
+	})
+
+	for _, op := range []string{"SwitchForward", "ReverseTraffic", "Cancel"} {
+		t.Run(op, func(t *testing.T) {
+			totalIntercepted := 0
+			for step := 1; step <= 20; step++ {
+				env := newExhaustiveEnv(t, nil)
+				require.NoError(t, env.Create(ctx))
+				_, err := env.StepAllVReplication(0)
+				require.NoError(t, err)
+				if op == "ReverseTraffic" {
+					require.NoError(t, env.SwitchTraffic(ctx, allTypes, false))
+					_, err = env.StepAllVReplication(0)
+					require.NoError(t, err)
+				}
+
+				env.TMC.ArmDelayNextDestructiveRPC(step, "")
+				switch op {
+				case "SwitchForward":
+					_ = env.SwitchTraffic(ctx, allTypes, false)
+				case "ReverseTraffic":
+					_ = env.ReverseTraffic(ctx, allTypes, false)
+				case "Cancel":
+					_ = env.Cancel(ctx, false)
+				}
+				env.TMC.DisarmDelay()
+				pending := env.TMC.PendingDelayedCount()
+				if pending == 0 {
+					break
+				}
+				totalIntercepted += pending
+
+				// Competing Operator B takes over and advances the monotonic
+				// topo fencing epoch on both clusters.
+				_, _ = env.StepAllVReplication(0)
+				switch op {
+				case "SwitchForward":
+					require.NoError(t, env.SwitchTraffic(ctx, allTypes, false))
+				case "ReverseTraffic":
+					require.NoError(t, env.ReverseTraffic(ctx, allTypes, false))
+				case "Cancel":
+					if env.HasWorkflowMeta(ctx) {
+						require.NoError(t, env.Cancel(ctx, false))
+					} else {
+						// Op A succeeded despite the intercepted RefreshState retry;
+						// Op B creates a fresh workflow to bump monotonic epochs.
+						require.NoError(t, env.Create(ctx))
+					}
+				}
+
+				// Deliver Op A's delayed wire packet AFTER Op B finished!
+				delivered, rejected, errs := env.TMC.DeliverDelayedPackets(ctx)
+				require.Equal(t, pending, delivered)
+				require.Equal(t, pending, rejected,
+					"op=%s step=%d delayed zombie packet was NOT rejected by server-side fencing: errs=%v", op, step, errs)
+				require.NoError(t, env.CheckInvariants(ctx),
+					"op=%s step=%d violated invariant after delayed zombie packet delivery", op, step)
+			}
+			require.Positive(t, totalIntercepted, "op=%s intercepted 0 destructive packets", op)
+			t.Logf("%s: 100%% of %d delayed post-checkLocks zombie packets rejected by server-side monotonic fencing", op, totalIntercepted)
+		})
+	}
+}
+
+// TestMismatchedShardTopologiesAndChunkedCopy exercises real ClusterMigrate +
+// Materializer + buildReverseRuleFilter across mismatched shard counts
+// (1->2 unsharded-to-sharded, 2->4 split, and 2->1 merge) with chunked
+// _vt.copy_state copy phase, concurrent INSERT/UPDATE/DELETE during copy phase,
+// forward SwitchTraffic, ReverseTraffic, forward SwitchTraffic again, and Complete.
+func TestMismatchedShardTopologiesAndChunkedCopy(t *testing.T) {
+	topologies := []struct {
+		name         string
+		sourceShards []string
+		targetShards []string
+	}{
+		{
+			name:         "Unsharded_to_2Shards",
+			sourceShards: []string{"0"},
+			targetShards: []string{"-80", "80-"},
+		},
+		{
+			name:         "2Shards_to_4Shards",
+			sourceShards: []string{"-80", "80-"},
+			targetShards: []string{"-40", "40-80", "80-c0", "c0-"},
+		},
+		{
+			name:         "2Shards_to_Unsharded",
+			sourceShards: []string{"-80", "80-"},
+			targetShards: []string{"0"},
+		},
+	}
+
+	allTypes := []topodatapb.TabletType{
+		topodatapb.TabletType_PRIMARY,
+		topodatapb.TabletType_REPLICA,
+		topodatapb.TabletType_RDONLY,
+	}
+
+	for _, tc := range topologies {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			cfg := clustermigratesim.SimConfig{
+				SourceShards:        tc.sourceShards,
+				TargetShards:        tc.targetShards,
+				SourceKeyspace:      "commerce",
+				TargetKeyspace:      "commerce_fed",
+				Tables:              []string{"orders", "line_items"},
+				InitialRowsPerShard: 5,
+				ChunkedCopySize:     2,
+			}
+			env, err := clustermigratesim.NewSimEnv(ctx, cfg)
+			require.NoError(t, err)
+			t.Cleanup(env.Close)
+
+			require.NoError(t, env.Create(ctx))
+			require.NoError(t, env.CheckInvariants(ctx))
+
+			// While chunked copy is still in progress (_vt.copy_state > 0),
+			// SwitchTraffic MUST be rejected!
+			err = env.SwitchTraffic(ctx, allTypes, false)
+			require.Error(t, err, "SwitchTraffic must fail while chunked copy phase is active")
+
+			// Interleave chunked copy steps (1 chunk at a time) with live
+			// INSERT, UPDATE, and DELETE writes on source right in the middle
+			// of _vt.copy_state copy phase!
+			for step := range 12 {
+				_, err = env.StepAllVReplication(1)
+				require.NoError(t, err)
+				w1 := env.ClientWrite(env.VTGateA, "", "orders")
+				require.True(t, w1.Accepted)
+				if step%2 == 0 {
+					w2 := env.ClientMutate(env.VTGateA, "", "orders", clustermigratesim.RowOpUpdate)
+					require.True(t, w2.Accepted)
+				} else {
+					w3 := env.ClientMutate(env.VTGateA, "", "line_items", clustermigratesim.RowOpDelete)
+					require.True(t, w3.Accepted)
+				}
+				require.NoError(t, env.CheckInvariants(ctx))
+			}
+
+			// Finish copy + catch-up completely.
+			_, err = env.StepAllVReplication(0)
+			require.NoError(t, err)
+
+			// Forward SwitchTraffic (writes + reads to target with mismatched shard count!).
+			require.NoError(t, env.SwitchTraffic(ctx, allTypes, false))
+			require.NoError(t, env.RefreshVTGate(ctx, "source"))
+			require.NoError(t, env.RefreshVTGate(ctx, "target"))
+			require.NoError(t, env.CheckInvariants(ctx))
+
+			// Write new INSERT/UPDATE/DELETE directly on target shards!
+			for range 6 {
+				require.True(t, env.ClientWrite(env.VTGateA, "", "orders").Accepted)
+				require.True(t, env.ClientMutate(env.VTGateB, "", "orders", clustermigratesim.RowOpUpdate).Accepted)
+				require.True(t, env.ClientWrite(env.VTGateB, "", "line_items").Accepted)
+			}
+			_, err = env.StepAllVReplication(0)
+			require.NoError(t, err)
+			require.NoError(t, env.CheckInvariants(ctx))
+
+			// ReverseTraffic BACK to source across mismatched shard count!
+			require.NoError(t, env.ReverseTraffic(ctx, allTypes, false))
+			require.NoError(t, env.RefreshVTGate(ctx, "source"))
+			require.NoError(t, env.RefreshVTGate(ctx, "target"))
+			require.NoError(t, env.CheckInvariants(ctx))
+
+			for range 4 {
+				require.True(t, env.ClientWrite(env.VTGateA, "", "orders").Accepted)
+				require.True(t, env.ClientMutate(env.VTGateB, "", "orders", clustermigratesim.RowOpDelete).Accepted)
+			}
+			_, err = env.StepAllVReplication(0)
+			require.NoError(t, err)
+
+			// Switch forward again and Complete!
+			require.NoError(t, env.SwitchTraffic(ctx, allTypes, false))
+			require.NoError(t, env.RefreshVTGate(ctx, "source"))
+			require.NoError(t, env.RefreshVTGate(ctx, "target"))
+			require.True(t, env.ClientWrite(env.VTGateB, "", "orders").Accepted)
+			require.NoError(t, env.Complete(ctx, true, false))
+			require.NoError(t, env.CheckInvariants(ctx))
+		})
+	}
+}

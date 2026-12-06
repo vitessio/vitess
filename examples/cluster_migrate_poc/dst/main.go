@@ -54,6 +54,7 @@ func main() {
 		maxDepth        = flag.Int("max-depth", 3, "Max nested branch depth in --multiverse mode")
 		maxTimelines    = flag.Int("max-timelines", 500, "Max total timelines in --multiverse mode")
 		branchSplitsRaw = flag.String("branch-splits", "", "Comma-separated tick:seed branch splits for replaying a multiverse timeline")
+		realVTGate      = flag.Bool("real-vtgate", false, "Wire full production in-process vtgate stacks (Executor + TabletGateway + peerGateway + buffer.Buffer) into timelines")
 		verbose         = flag.Bool("verbose", false, "Print full event trace for single-seed replay")
 		requireAll      = flag.Bool("require-sometimes", true, "Fail campaign if any declared Sometimes assertion is never reached")
 	)
@@ -85,15 +86,16 @@ func main() {
 			}
 		}
 		seedCfg := dst.SeedConfig{
-			Seed:            *singleSeed,
-			Ticks:           *ticks,
-			ReadFaultProb:   *flakyRead,
-			WriteFaultProb:  *flakyWrite,
-			AfterCommitProb: *flakyAfter,
-			ConcurrentRate:  *concurrentRate,
-			LeaseExpiryRate: *leaseExpiryRate,
-			BranchSplits:    splits,
-			RecordTrace:     true,
+			Seed:             *singleSeed,
+			Ticks:            *ticks,
+			ReadFaultProb:    *flakyRead,
+			WriteFaultProb:   *flakyWrite,
+			AfterCommitProb:  *flakyAfter,
+			ConcurrentRate:   *concurrentRate,
+			LeaseExpiryRate:  *leaseExpiryRate,
+			EnableRealVTGate: *realVTGate,
+			BranchSplits:     splits,
+			RecordTrace:      true,
 		}
 		res, err := dst.RunSeed(ctx, seedCfg)
 		if err != nil {
@@ -137,6 +139,7 @@ func main() {
 			AfterCommitProb:    *flakyAfter,
 			ConcurrentRate:     *concurrentRate,
 			LeaseExpiryRate:    *leaseExpiryRate,
+			EnableRealVTGate:   *realVTGate,
 			StopOnFirstFailure: true,
 		})
 		if err != nil {
@@ -180,6 +183,7 @@ func main() {
 		AfterCommitProb:     *flakyAfter,
 		ConcurrentRate:      *concurrentRate,
 		LeaseExpiryRate:     *leaseExpiryRate,
+		EnableRealVTGate:    *realVTGate,
 		RequireAllSometimes: *requireAll,
 		StopOnFirstFailure:  true,
 	})

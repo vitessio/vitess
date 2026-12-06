@@ -67,6 +67,9 @@ type MultiverseConfig struct {
 	// LeaseExpiryRate optionally enables SimClock topo lock lease expiry zombie races.
 	LeaseExpiryRate float64
 
+	// EnableRealVTGate wires full in-process production vtgate stacks into timelines.
+	EnableRealVTGate bool
+
 	// Buggify optionally enables planted regressions for mutation self-tests.
 	Buggify *clustermigrate.BuggifyConfig
 
@@ -221,15 +224,16 @@ func RunMultiverse(ctx context.Context, cfg MultiverseConfig) (*MultiverseResult
 				var candidates []candidate
 
 				res, err := RunSeed(ctx, SeedConfig{
-					Seed:            job.baseSeed,
-					Ticks:           cfg.TicksPerTimeline,
-					ReadFaultProb:   cfg.ReadFaultProb,
-					WriteFaultProb:  cfg.WriteFaultProb,
-					AfterCommitProb: cfg.AfterCommitProb,
-					ConcurrentRate:  cfg.ConcurrentRate,
-					LeaseExpiryRate: cfg.LeaseExpiryRate,
-					BranchSplits:    job.splits,
-					Buggify:         cfg.Buggify,
+					Seed:             job.baseSeed,
+					Ticks:            cfg.TicksPerTimeline,
+					ReadFaultProb:    cfg.ReadFaultProb,
+					WriteFaultProb:   cfg.WriteFaultProb,
+					AfterCommitProb:  cfg.AfterCommitProb,
+					ConcurrentRate:   cfg.ConcurrentRate,
+					LeaseExpiryRate:  cfg.LeaseExpiryRate,
+					EnableRealVTGate: cfg.EnableRealVTGate,
+					BranchSplits:     job.splits,
+					Buggify:          cfg.Buggify,
 					OnTickFingerprint: func(tick int, fp StateFingerprint) {
 						if job.depth >= cfg.MaxDepth || tick < minSplitTick || tick >= cfg.TicksPerTimeline-6 {
 							return

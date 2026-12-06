@@ -25,7 +25,6 @@ import (
 )
 
 type rowKey struct {
-	shard string
 	table string
 	rowID int64
 }
@@ -63,7 +62,7 @@ func NewHistoryChecker(env *clustermigratesim.SimEnv) *HistoryChecker {
 	hc := &HistoryChecker{
 		rows: make(map[rowKey]*rowHistory),
 	}
-	for _, shard := range env.Cfg.Shards {
+	for _, shard := range env.Source.Shards {
 		for _, tbl := range env.Cfg.Tables {
 			snap := env.Source.Tablets[shard].SnapshotRows(tbl)
 			for id, val := range snap {
@@ -74,11 +73,11 @@ func NewHistoryChecker(env *clustermigratesim.SimEnv) *HistoryChecker {
 	return hc
 }
 
-// RecordWrite records an acknowledged INSERT, UPDATE, or DELETE for (shard, table, rowID).
-func (h *HistoryChecker) RecordWrite(shard, table string, rowID int64, op clustermigratesim.RowOp, payload string) {
+// RecordWrite records an acknowledged INSERT, UPDATE, or DELETE for (table, rowID).
+func (h *HistoryChecker) RecordWrite(_ string, table string, rowID int64, op clustermigratesim.RowOp, payload string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	k := rowKey{shard: shard, table: table, rowID: rowID}
+	k := rowKey{table: table, rowID: rowID}
 	rh, ok := h.rows[k]
 	if !ok {
 		rh = &rowHistory{
@@ -104,7 +103,7 @@ func (h *HistoryChecker) SyncFromOracle(env *clustermigratesim.SimEnv, shard, ta
 	wantVal, wantExists := env.ExpectedRowSnapshot(shard, table, rowID)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	k := rowKey{shard: shard, table: table, rowID: rowID}
+	k := rowKey{table: table, rowID: rowID}
 	rh, ok := h.rows[k]
 	if !ok {
 		if !wantExists {
@@ -141,17 +140,18 @@ func (h *HistoryChecker) VerifyRead(
 	// Check whether the routed cluster is currently the live writable owner for
 	// this table (a stale vtgate pointing at a fenced/non-owning cluster may
 	// lag behind until its SrvVSchema refreshes, which is expected).
+	routedShard := env.ShardForRowID(out.RoutedCluster, out.RowID)
 	var routedTablet *clustermigratesim.SimTablet
 	if out.RoutedCluster == "source" {
-		routedTablet = env.Source.Tablets[shard]
+		routedTablet = env.Source.Tablets[routedShard]
 	} else {
-		routedTablet = env.Target.Tablets[shard]
+		routedTablet = env.Target.Tablets[routedShard]
 	}
 	routedWritable := routedTablet != nil && routedTablet.HasTable(table) && !routedTablet.IsDenied(table)
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	k := rowKey{shard: shard, table: table, rowID: out.RowID}
+	k := rowKey{table: table, rowID: out.RowID}
 	rh := h.rows[k]
 
 	if out.Found {

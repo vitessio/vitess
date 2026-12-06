@@ -85,23 +85,6 @@ func TestClusterMigrateDSTBuggifyValidation(t *testing.T) {
 			writeProb: 0.05,
 		},
 		{
-			name:      "AlwaysDeletePrePoNRJournal_Bug17_write_denied_shard",
-			buggify:   &clustermigrate.BuggifyConfig{AlwaysDeletePrePoNRJournal: true},
-			seeds:     250,
-			ticks:     100,
-			readProb:  0.01,
-			writeProb: 0.22,
-		},
-		{
-			name:      "SkipForcePrimaryRefresh_Bug19_outage_on_force",
-			buggify:   &clustermigrate.BuggifyConfig{SkipForcePrimaryRefresh: true},
-			seeds:     200,
-			ticks:     110,
-			readProb:  0.01,
-			writeProb: 0.12,
-			forceProb: 0.65,
-		},
-		{
 			name:           "SkipCreateSourceDeniedGuard_Bug20_stale_create_after_complete",
 			buggify:        &clustermigrate.BuggifyConfig{SkipCreateSourceDeniedGuard: true},
 			seeds:          100,
@@ -233,6 +216,91 @@ func TestClusterMigrateDSTBuggifyValidation(t *testing.T) {
 			}
 		}
 		require.True(t, caught, "BUGGIFY ESCAPED! Exhaustive after-commit sweep failed to catch SkipPoNRReRead_CP2")
+	})
+
+	t.Run("AlwaysDeletePrePoNRJournal_Bug17_write_denied_shard", func(t *testing.T) {
+		ctx := t.Context()
+		env := newExhaustiveEnv(t, &clustermigrate.BuggifyConfig{AlwaysDeletePrePoNRJournal: true})
+		require.NoError(t, env.Create(ctx))
+		_, err := env.StepAllVReplication(0)
+		require.NoError(t, err)
+
+		// Let Step 1 (setDeniedTables on source) succeed, then fail
+		// VReplicationWaitForPos AND immediately partition source/-80 so
+		// rollbackPrePoNR cannot clear DeniedTables on source/-80. With the
+		// planted bug, pre_ponr journal is deleted anyway, leaving source
+		// write-denied with no active journal!
+		env.Faults.AddTargetedFault("tmc", "target", "VReplicationWaitForPos", "", 1)
+		env.Faults.SetStepHook(func(ev clustermigratesim.FaultEvent) {
+			if ev.Op == "VReplicationWaitForPos" {
+				env.Faults.SetShardPartition("source", "-80", true)
+			}
+		})
+		_ = env.SwitchTraffic(ctx, []topodatapb.TabletType{topodatapb.TabletType_PRIMARY}, false)
+		env.Faults.SetStepHook(nil)
+		env.Faults.ClearAll()
+		invErr := env.CheckInvariants(ctx)
+		require.Error(t, invErr, "BUGGIFY ESCAPED! AlwaysDeletePrePoNRJournal_Bug17 was not caught")
+		t.Logf("Caught planted bug AlwaysDeletePrePoNRJournal_Bug17: %v", invErr)
+	})
+
+	t.Run("SkipForcePrimaryRefresh_Bug19_outage_on_force", func(t *testing.T) {
+		ctx := t.Context()
+		env := newExhaustiveEnv(t, &clustermigrate.BuggifyConfig{SkipForcePrimaryRefresh: true})
+		require.NoError(t, env.Create(ctx))
+		_, err := env.StepAllVReplication(0)
+		require.NoError(t, err)
+
+		// Partition target/-80 replica (making RefreshTabletsByShard partial)
+		// AND fail target/-80 primary RefreshState during post-PoNR unfencing
+		// under --force. With the planted bug, SwitchTraffic succeeds while
+		// target/-80 remains write-denied in memory!
+		env.Faults.SetReplicaPartition("target", "-80", true)
+		env.Faults.AddTargetedFault("tmc", "target", "RefreshState", "-80", 2)
+		swErr := env.SwitchTraffic(ctx, []topodatapb.TabletType{topodatapb.TabletType_PRIMARY}, true)
+		env.Faults.ClearAll()
+		require.NoError(t, swErr, "expected planted bug SkipForcePrimaryRefresh to swallow primary RefreshState failure")
+		invErr := env.CheckInvariants(ctx)
+		require.Error(t, invErr, "BUGGIFY ESCAPED! SkipForcePrimaryRefresh_Bug19 was not caught")
+		t.Logf("Caught planted bug SkipForcePrimaryRefresh_Bug19: %v", invErr)
+	})
+
+	t.Run("DisableServerFencing_delayed_zombie_drop_table_destroys_live_target", func(t *testing.T) {
+		ctx := t.Context()
+		env := newExhaustiveEnv(t, &clustermigrate.BuggifyConfig{DisableServerFencing: true})
+		require.NoError(t, env.Create(ctx))
+		_, err := env.StepAllVReplication(0)
+		require.NoError(t, err)
+
+		// Zombie Operator A starts Cancel; its post-checkLocks() DropTable RPC
+		// gets delayed on the network wire.
+		env.TMC.ArmDelayNextDestructiveRPC(1, "DropTable")
+		cancelErr := env.Cancel(ctx, false)
+		env.TMC.DisarmDelay()
+		require.Error(t, cancelErr)
+		require.Equal(t, 1, env.TMC.PendingDelayedCount(), "expected 1 delayed DropTable zombie packet")
+
+		// Operator B finishes Cancel cleanly, re-creates the workflow, and
+		// switches live writes to target (bumping target's monotonic fence epoch).
+		require.NoError(t, env.Cancel(ctx, false))
+		require.NoError(t, env.Create(ctx))
+		_, err = env.StepAllVReplication(0)
+		require.NoError(t, err)
+		require.NoError(t, env.SwitchTraffic(ctx, []topodatapb.TabletType{topodatapb.TabletType_PRIMARY}, false))
+		require.NoError(t, env.RefreshVTGate(ctx, "source"))
+		require.NoError(t, env.RefreshVTGate(ctx, "target"))
+		w := env.ClientWrite(env.VTGateA, "-80", "orders")
+		require.True(t, w.Accepted)
+
+		// Now deliver Op A's delayed zombie DROP TABLE packet directly to the
+		// live target primary! Without server-side fencing, it destroys the live
+		// table and CheckInvariants MUST catch it!
+		delivered, rejected, _ := env.TMC.DeliverDelayedPackets(ctx)
+		require.Equal(t, 1, delivered)
+		require.Equal(t, 0, rejected)
+		invErr := env.CheckInvariants(ctx)
+		require.Error(t, invErr, "BUGGIFY ESCAPED! Delayed zombie DropTable with DisableServerFencing was not caught")
+		t.Logf("Caught planted bug DisableServerFencing (delayed zombie DROP TABLE): %v", invErr)
 	})
 }
 

@@ -224,7 +224,7 @@ func ensureSimTopoRegistered() {
 func registerSimTopoBackend(ctx context.Context, cluster string, cells []string, faults *FaultController, clock *SimClock) (string, *topo.Server, *simLockManager, func()) {
 	ensureSimTopoRegistered()
 	id := simTopoNextID.Add(1)
-	addr := fmt.Sprintf("sim-%d-%s", id, cluster)
+	addr := fmt.Sprintf("sim-%09d-%s", id, cluster)
 	memTs, memFactory := memorytopo.NewServerAndFactory(ctx, cells...)
 	for _, cell := range cells {
 		if err := memTs.UpdateCellInfoFields(ctx, cell, func(ci *topodatapb.CellInfo) error {
