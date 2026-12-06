@@ -1220,13 +1220,12 @@ func TestReadTopologyInstanceRecordsObserverTypeFromFullStatus(t *testing.T) {
 	assert.True(t, r.Down, "a fresh REPLICA observer reporting the primary down yields a quorum-down verdict")
 }
 
-// TestErrantGTIDCountGaugeIsDeletedWhenResolved verifies that the per-tablet
-// CurrentErrantGTIDCount gauge series is deleted when errant GTIDs are
-// reconciled on a subsequent poll. Previously, the gauge was reset to 0
-// (and only ever written when errant GTIDs were detected before that), so
-// the series stuck around exported at 0 forever
-// (https://github.com/vitessio/vitess/issues/22338).
-func TestErrantGTIDCountGaugeIsDeletedWhenResolved(t *testing.T) {
+// TestErrantGTIDCountGaugeIsResetWhenResolved verifies that the per-tablet
+// CurrentErrantGTIDCount gauge is reset to 0 when errant GTIDs are reconciled
+// on a subsequent poll. Live polled tablets keep reporting 0 so `== 0`
+// alerts keep working; only forgotten tablets lose their series
+// (https://github.com/vitessio/vitess/issues/20258).
+func TestErrantGTIDCountGaugeIsResetWhenResolved(t *testing.T) {
 	defer func() {
 		db.ClearVTOrcDatabase()
 		currentErrantGTIDCount.ResetAll()
@@ -1277,11 +1276,11 @@ func TestErrantGTIDCountGaugeIsDeletedWhenResolved(t *testing.T) {
 	require.NoError(t, detectErrantGTIDs(replicaInstance, replicaTablet))
 	require.Empty(t, replicaInstance.GtidErrant,
 		"GtidErrant should be cleared on the no-errant path so callers reusing the Instance don't see stale state")
-	_, ok := currentErrantGTIDCount.Counts()[replicaAlias]
-	require.False(t, ok, "gauge series should be deleted (no longer exported) after errant GTIDs are resolved")
+	require.EqualValues(t, 0, currentErrantGTIDCount.Counts()[replicaAlias],
+		"gauge should be reset to 0 after errant GTIDs are resolved")
 
-	// Third poll: this tablet is now the shard primary. Any series left over
-	// from before it was promoted must be deleted instead of exported at 0.
+	// Third poll: this tablet is now the shard primary. Any value left over
+	// from before it was promoted must be reset to 0.
 	primaryAlias := topoproto.TabletAliasString(primaryTablet.Alias)
 	currentErrantGTIDCount.Set(primaryAlias, 1)
 	primaryInstance := &Instance{
@@ -1291,8 +1290,8 @@ func TestErrantGTIDCountGaugeIsDeletedWhenResolved(t *testing.T) {
 	}
 	require.NoError(t, detectErrantGTIDs(primaryInstance, primaryTablet))
 	require.Empty(t, primaryInstance.GtidErrant)
-	_, ok = currentErrantGTIDCount.Counts()[primaryAlias]
-	require.False(t, ok, "a promoted primary should not export a stale errant GTID series")
+	require.EqualValues(t, 0, currentErrantGTIDCount.Counts()[primaryAlias],
+		"a promoted primary should report an errant GTID count of 0")
 }
 
 var logTestRuns atomic.Uint32
