@@ -76,29 +76,39 @@ func (s *Service) getTablesInKeyspace(ctx context.Context, ts *topo.Server, keys
 	if len(shards) == 0 {
 		return nil, fmt.Errorf("keyspace %s has no shards", keyspace)
 	}
-	primary := shards[0].PrimaryAlias
-	if primary == nil {
-		return nil, fmt.Errorf("shard does not have a primary: %v", shards[0].ShardName())
-	}
+	slices.SortFunc(shards, func(a, b *topo.ShardInfo) int {
+		return strings.Compare(a.ShardName(), b.ShardName())
+	})
 
-	ti, err := ts.GetTablet(ctx, primary)
-	if err != nil {
-		return nil, err
+	seen := make(map[string]bool)
+	var tables []string
+	for _, si := range shards {
+		primary := si.PrimaryAlias
+		if primary == nil {
+			return nil, fmt.Errorf("shard does not have a primary: %v", si.ShardName())
+		}
+		ti, err := ts.GetTablet(ctx, primary)
+		if err != nil {
+			return nil, err
+		}
+		schema, err := s.tmc.GetSchema(ctx, ti.Tablet, &tabletmanagerdatapb.GetSchemaRequest{Tables: []string{"/.*/"}})
+		if err != nil {
+			return nil, err
+		}
+		s.logger.Info("fetched keyspace table schema",
+			slog.String("keyspace", keyspace),
+			slog.String("shard", si.ShardName()),
+			slog.String("primary", topoproto.TabletAliasString(primary)),
+			slog.Int("table_count", len(schema.TableDefinitions)),
+		)
+		for _, td := range schema.TableDefinitions {
+			if !seen[td.Name] {
+				seen[td.Name] = true
+				tables = append(tables, td.Name)
+			}
+		}
 	}
-	schema, err := s.tmc.GetSchema(ctx, ti.Tablet, &tabletmanagerdatapb.GetSchemaRequest{Tables: []string{"/.*/"}})
-	if err != nil {
-		return nil, err
-	}
-	s.logger.Info("fetched keyspace table schema",
-		slog.String("keyspace", keyspace),
-		slog.String("primary", topoproto.TabletAliasString(primary)),
-		slog.Int("table_count", len(schema.TableDefinitions)),
-	)
-
-	tables := make([]string, 0, len(schema.TableDefinitions))
-	for _, td := range schema.TableDefinitions {
-		tables = append(tables, td.Name)
-	}
+	slices.Sort(tables)
 	return tables, nil
 }
 
@@ -152,12 +162,26 @@ func (s *Service) newLockChecker(sourceLockCtx context.Context, sourceKs string,
 	}
 }
 
+func canonicalTopoKey(cfg *topodatapb.TopoConfig) string {
+	if cfg == nil {
+		return ""
+	}
+	return cfg.Server + "/" + strings.TrimRight(cfg.Root, "/")
+}
+
+func lockOrderKey(topoKey, clusterAlias, keyspace string) string {
+	if topoKey != "" {
+		return topoKey + "::" + keyspace
+	}
+	return clusterAlias + "/" + keyspace
+}
+
 func lockBothClusterKeyspaces(
 	ctx context.Context,
 	sourceTs *topo.Server,
-	sourceCluster, sourceKs string,
+	sourceOrderKey, sourceKs string,
 	targetTs *topo.Server,
-	targetCluster, targetKs string,
+	targetOrderKey, targetKs string,
 	action string,
 	ttl time.Duration,
 ) (sourceLockCtx context.Context, targetLockCtx context.Context, unlock func(*error), err error) {
@@ -168,8 +192,8 @@ func lockBothClusterKeyspaces(
 		isSource bool
 	}
 	targets := []lockTarget{
-		{ts: sourceTs, order: sourceCluster + "/" + sourceKs, ks: sourceKs, isSource: true},
-		{ts: targetTs, order: targetCluster + "/" + targetKs, ks: targetKs, isSource: false},
+		{ts: sourceTs, order: sourceOrderKey, ks: sourceKs, isSource: true},
+		{ts: targetTs, order: targetOrderKey, ks: targetKs, isSource: false},
 	}
 	slices.SortFunc(targets, func(a, b lockTarget) int {
 		return strings.Compare(a.order, b.order)
@@ -177,13 +201,13 @@ func lockBothClusterKeyspaces(
 
 	ctx1, unlock1, err := targets[0].ts.LockKeyspace(ctx, targets[0].ks, action, topo.WithTTL(ttl))
 	if err != nil {
-		return nil, nil, nil, vterrors.Wrapf(err, "failed to lock keyspace %s", targets[0].order)
+		return nil, nil, nil, vterrors.Wrapf(err, "failed to lock keyspace %s", targets[0].ks)
 	}
 	ctx2, unlock2, err := targets[1].ts.LockKeyspace(ctx, targets[1].ks, action, topo.WithTTL(ttl))
 	if err != nil {
 		var ignored error
 		unlock1(&ignored)
-		return nil, nil, nil, vterrors.Wrapf(err, "failed to lock keyspace %s", targets[1].order)
+		return nil, nil, nil, vterrors.Wrapf(err, "failed to lock keyspace %s", targets[1].ks)
 	}
 
 	if targets[0].isSource {
@@ -242,11 +266,38 @@ func anyPrimaryDeniedForTables(ctx context.Context, ts *topo.Server, keyspace st
 	return false, nil
 }
 
+func allPrimariesDeniedForTables(ctx context.Context, ts *topo.Server, keyspace string, primaries []shardPrimary, tables []string) (bool, error) {
+	if len(tables) == 0 {
+		return true, nil
+	}
+	for _, sp := range primaries {
+		si, err := ts.GetShard(ctx, keyspace, sp.shard.ShardName())
+		if err != nil {
+			return false, err
+		}
+		deniedSet := make(map[string]bool)
+		for _, tc := range si.TabletControls {
+			if tc.TabletType != topodatapb.TabletType_PRIMARY {
+				continue
+			}
+			for _, dt := range tc.DeniedTables {
+				deniedSet[dt] = true
+			}
+		}
+		for _, tbl := range tables {
+			if !deniedSet[tbl] {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
 func (s *Service) inspectWorkflowStreams(
 	ctx context.Context,
 	primaries []shardPrimary,
 	workflow string,
-) (exists, allFrozen, allRunning bool, err error) {
+) (exists, allFrozen, anyRunning, allRunning bool, err error) {
 	allFrozen = true
 	allRunning = true
 	for _, sp := range primaries {
@@ -254,22 +305,24 @@ func (s *Service) inspectWorkflowStreams(
 			Workflow: workflow,
 		})
 		if err != nil {
-			return false, false, false, err
+			return false, false, false, false, err
 		}
 		if resp == nil || len(resp.Streams) == 0 {
-			return false, false, false, nil
+			return false, false, false, false, nil
 		}
 		exists = true
 		for _, st := range resp.Streams {
 			if st.Message != frozenMessage {
 				allFrozen = false
 			}
-			if st.State != binlogdatapb.VReplicationWorkflowState_Running {
+			if st.State == binlogdatapb.VReplicationWorkflowState_Running {
+				anyRunning = true
+			} else {
 				allRunning = false
 			}
 		}
 	}
-	return exists, exists && allFrozen, exists && allRunning, nil
+	return exists, exists && allFrozen, exists && anyRunning, exists && allRunning, nil
 }
 
 func (s *Service) verifyShardsRefreshable(ctx context.Context, ts *topo.Server, primaries []shardPrimary, force bool) error {
@@ -301,6 +354,24 @@ func (s *Service) verifyShardsRefreshable(ctx context.Context, ts *topo.Server, 
 	return eg.Wait()
 }
 
+func (s *Service) verifyPrimaryStillCurrent(ctx context.Context, ts *topo.Server, keyspace string, sp shardPrimary) error {
+	if s.buggify != nil && s.buggify.SkipFreshPrimaryVerify {
+		return nil
+	}
+	si, err := ts.GetShard(ctx, keyspace, sp.shard.ShardName())
+	if err != nil {
+		return vterrors.Wrapf(err, "failed to verify current primary for %s/%s", keyspace, sp.shard.ShardName())
+	}
+	if si.PrimaryAlias == nil || !topoproto.TabletAliasEqual(si.PrimaryAlias, sp.primary.Alias) {
+		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"shard %s/%s primary changed mid-operation from %s to %s; aborting to retry against current primary",
+			keyspace, sp.shard.ShardName(),
+			topoproto.TabletAliasString(sp.primary.Alias),
+			topoproto.TabletAliasString(si.PrimaryAlias))
+	}
+	return nil
+}
+
 func (s *Service) setDeniedTables(
 	ctx context.Context,
 	ts *topo.Server,
@@ -309,23 +380,53 @@ func (s *Service) setDeniedTables(
 	tables []string,
 	remove bool,
 	force bool,
+	checkLocks func() error,
 ) error {
 	eg, ectx := s.newShardErrGroup(ctx)
 	for _, sp := range primaries {
 		eg.Go(func() error {
-			if _, err := ts.UpdateShardFields(ectx, keyspace, sp.shard.ShardName(), func(si *topo.ShardInfo) error {
+			updatedSI, err := ts.UpdateShardFields(ectx, keyspace, sp.shard.ShardName(), func(si *topo.ShardInfo) error {
+				// Re-check BOTH cluster lock leases inside every CAS retry
+				// attempt so an expired or asymmetrically expired operator
+				// cannot overwrite a competing operator's DeniedTables.
+				if checkLocks != nil {
+					if lockErr := checkLocks(); lockErr != nil {
+						return lockErr
+					}
+				}
 				return si.UpdateDeniedTables(ectx, topo.UpdateDeniedTablesOpts{
 					AllowCreate: true,
 					Remove:      remove,
 					Tables:      tables,
 					TabletType:  topodatapb.TabletType_PRIMARY,
 				})
-			}); err != nil {
+			})
+			if err != nil {
 				return err
+			}
+			if checkLocks != nil {
+				if lockErr := checkLocks(); lockErr != nil {
+					return lockErr
+				}
 			}
 			rtCtx, cancel := context.WithTimeout(ectx, shardTabletRefreshTimeout)
 			defer cancel()
-			isPartial, details, err := topotools.RefreshTabletsByShard(rtCtx, ts, s.tmc, sp.shard, nil, s.consoleLogger)
+			refreshShard := sp.shard
+			refreshPrimary := sp.primary.Tablet
+			if updatedSI != nil {
+				refreshShard = updatedSI
+				if updatedSI.PrimaryAlias != nil && !topoproto.TabletAliasEqual(updatedSI.PrimaryAlias, sp.primary.Alias) {
+					if s.buggify == nil || !s.buggify.SkipFreshPrimaryVerify {
+						ti, tErr := ts.GetTablet(rtCtx, updatedSI.PrimaryAlias)
+						if tErr != nil {
+							return vterrors.Wrapf(tErr, "failed to load newly promoted primary %s for %s/%s",
+								topoproto.TabletAliasString(updatedSI.PrimaryAlias), keyspace, sp.shard.ShardName())
+						}
+						refreshPrimary = ti.Tablet
+					}
+				}
+			}
+			isPartial, details, err := topotools.RefreshTabletsByShard(rtCtx, ts, s.tmc, refreshShard, nil, s.consoleLogger)
 			if err != nil {
 				return err
 			}
@@ -333,14 +434,14 @@ func (s *Service) setDeniedTables(
 				if !force {
 					return vterrors.Errorf(vtrpcpb.Code_INTERNAL,
 						"partial tablet refresh after updating DeniedTables on %s/%s: %v",
-						sp.shard.Keyspace(), sp.shard.ShardName(), details)
+						refreshShard.Keyspace(), refreshShard.ShardName(), details)
 				}
 				// Never allow --force to swallow a failed PRIMARY RefreshState:
-				// fencing or unfencing DeniedTables must take effect on the writer.
+				// fencing or unfencing DeniedTables must take effect on the current writer.
 				if s.buggify == nil || !s.buggify.SkipForcePrimaryRefresh {
-					if pErr := s.tmc.RefreshState(rtCtx, sp.primary.Tablet); pErr != nil {
+					if pErr := s.tmc.RefreshState(rtCtx, refreshPrimary); pErr != nil {
 						return vterrors.Wrapf(pErr, "primary tablet %s failed RefreshState after updating DeniedTables on %s/%s despite --force",
-							topoproto.TabletAliasString(sp.primary.Alias), sp.shard.Keyspace(), sp.shard.ShardName())
+							topoproto.TabletAliasString(refreshPrimary.Alias), refreshShard.Keyspace(), refreshShard.ShardName())
 					}
 				}
 			}
@@ -350,12 +451,24 @@ func (s *Service) setDeniedTables(
 	return eg.Wait()
 }
 
-func (s *Service) collectPrimaryPositions(ctx context.Context, primaries []shardPrimary) (map[string]string, error) {
+func (s *Service) collectPrimaryPositions(ctx context.Context, ts *topo.Server, keyspace string, primaries []shardPrimary) (map[string]string, error) {
 	positions := make(map[string]string, len(primaries))
 	for _, sp := range primaries {
+		if err := s.verifyPrimaryStillCurrent(ctx, ts, keyspace, sp); err != nil {
+			return nil, err
+		}
 		pos, err := s.tmc.PrimaryPosition(ctx, sp.primary.Tablet)
 		if err != nil {
 			return nil, vterrors.Wrapf(err, "PrimaryPosition(%v) failed", sp.primary.Alias)
+		}
+		// Re-verify PrimaryAlias after reading PrimaryPosition so a reparent
+		// that happened concurrently cannot return a demoted replica's stale GTID.
+		if err := s.verifyPrimaryStillCurrent(ctx, ts, keyspace, sp); err != nil {
+			return nil, err
+		}
+		if pos == "" {
+			return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "empty PrimaryPosition returned by %s on %s/%s",
+				topoproto.TabletAliasString(sp.primary.Alias), keyspace, sp.shard.ShardName())
 		}
 		positions[sp.shard.ShardName()] = pos
 	}
@@ -363,14 +476,15 @@ func (s *Service) collectPrimaryPositions(ctx context.Context, primaries []shard
 }
 
 // drainInFlightTransactions executes two bounded LOCK TABLES ... READ cycles
-// separated by lockTablesDelay (matching MoveTables) so every in-flight write
-// transaction commits or rolls back before PrimaryPosition is read.
-func (s *Service) drainInFlightTransactions(ctx context.Context, primaries []shardPrimary, tables []string) error {
+// separated by lockTablesDelay (matching MoveTables) with a session-level
+// lock_wait_timeout so an idle open transaction fails fast in MySQL without
+// leaving an orphaned MDL waiter queued after rollback.
+func (s *Service) drainInFlightTransactions(ctx context.Context, ts *topo.Server, keyspace string, primaries []shardPrimary, tables []string) error {
 	if len(tables) == 0 {
 		return nil
 	}
 	var sb strings.Builder
-	sb.WriteString("LOCK TABLES ")
+	fmt.Fprintf(&sb, "SET SESSION lock_wait_timeout = %d; LOCK TABLES ", max(int(drainTimeout.Seconds()), 1))
 	for i, tbl := range tables {
 		if i > 0 {
 			sb.WriteString(", ")
@@ -378,6 +492,7 @@ func (s *Service) drainInFlightTransactions(ctx context.Context, primaries []sha
 		sb.WriteString(sqlescape.EscapeID(tbl))
 		sb.WriteString(" READ")
 	}
+	sb.WriteString("; UNLOCK TABLES")
 	lockStmt := sb.String()
 
 	for cycle := range lockTablesCycles {
@@ -390,12 +505,17 @@ func (s *Service) drainInFlightTransactions(ctx context.Context, primaries []sha
 		eg, ectx := s.newShardErrGroup(cycleCtx)
 		for _, sp := range primaries {
 			eg.Go(func() error {
-				_, err := s.tmc.ExecuteFetchAsDba(ectx, sp.primary.Tablet, true, &tabletmanagerdatapb.ExecuteFetchAsDbaRequest{
-					Query:        []byte(lockStmt),
+				if err := s.verifyPrimaryStillCurrent(ectx, ts, keyspace, sp); err != nil {
+					return err
+				}
+				if _, err := s.tmc.ExecuteMultiFetchAsDba(ectx, sp.primary.Tablet, false, &tabletmanagerdatapb.ExecuteMultiFetchAsDbaRequest{
+					Sql:          []byte(lockStmt),
 					MaxRows:      1,
 					ReloadSchema: true,
-				})
-				return err
+				}); err != nil {
+					return err
+				}
+				return s.verifyPrimaryStillCurrent(ectx, ts, keyspace, sp)
 			})
 		}
 		err := eg.Wait()
@@ -448,14 +568,15 @@ func (s *Service) waitForCatchupAndFreeze(
 	return eg.Wait()
 }
 
-func buildReverseRuleFilter(table, fromKs, toKs string, fromShard *topo.ShardInfo, fromKSSchema *vindexes.KeyspaceSchema) (string, error) {
+func buildReverseRuleFilter(table, fromKs, toKs string, fromShard, toShard *topo.ShardInfo, fromKSSchema, toKSSchema *vindexes.KeyspaceSchema, fanInAll bool) (string, error) {
 	var inKeyrange string
-	if fromKSSchema != nil && fromKSSchema.Keyspace != nil && fromKSSchema.Keyspace.Sharded {
+	equalRange := !fanInAll && fromShard != nil && toShard != nil && key.KeyRangeEqual(fromShard.KeyRange, toShard.KeyRange)
+	if !equalRange && fromKSSchema != nil && fromKSSchema.Keyspace != nil && fromKSSchema.Keyspace.Sharded {
 		vtable, ok := fromKSSchema.Tables[table]
 		if !ok {
 			return "", vterrors.Errorf(vtrpcpb.Code_INTERNAL, "table %s not found in vschema for keyspace %s", table, fromKs)
 		}
-		if vtable.Type != vindexes.TypeReference {
+		if vtable.Type != vindexes.TypeReference && vtable.Type != vindexes.TypeSequence {
 			if len(vtable.ColumnVindexes) == 0 || len(vtable.ColumnVindexes[0].Columns) == 0 {
 				return "", vterrors.Errorf(vtrpcpb.Code_INTERNAL, "no primary vindex found for table %s in keyspace %s", table, fromKs)
 			}
@@ -463,15 +584,68 @@ func buildReverseRuleFilter(table, fromKs, toKs string, fromShard *topo.ShardInf
 			for i, c := range vtable.ColumnVindexes[0].Columns {
 				cols[i] = sqlparser.String(c)
 			}
-			inKeyrange = fmt.Sprintf(" where in_keyrange(%s, '%s.%s', %s)",
+			// vstreamer runs on toShard (in toKs). Qualify with toKs only when
+			// toKs defines that vindex; otherwise pass the vindex type so
+			// vstreamer resolves it natively (e.g. sharded->unsharded or renamed vindex).
+			vindexRef := vtable.ColumnVindexes[0].Type
+			if toKSSchema != nil && toKSSchema.Vindexes != nil {
+				if _, ok := toKSSchema.Vindexes[vtable.ColumnVindexes[0].Name]; ok {
+					vindexRef = toKs + "." + vtable.ColumnVindexes[0].Name
+				}
+			}
+			inKeyrange = fmt.Sprintf(" where in_keyrange(%s, '%s', %s)",
 				strings.Join(cols, ", "),
-				toKs,
-				vtable.ColumnVindexes[0].Name,
+				vindexRef,
 				sqltypes.EncodeStringSQL(key.KeyRangeString(fromShard.KeyRange)),
 			)
 		}
 	}
 	return fmt.Sprintf("select * from %s%s", sqlescape.EscapeID(table), inKeyrange), nil
+}
+
+func primaryVindexesDifferForTables(fromSchema, toSchema *vindexes.KeyspaceSchema, tables []string) bool {
+	if fromSchema == nil || toSchema == nil || fromSchema.Keyspace == nil || toSchema.Keyspace == nil {
+		return true
+	}
+	if fromSchema.Keyspace.Sharded != toSchema.Keyspace.Sharded {
+		return true
+	}
+	if !fromSchema.Keyspace.Sharded {
+		return false
+	}
+	for _, tbl := range tables {
+		ft := fromSchema.Tables[tbl]
+		tt := toSchema.Tables[tbl]
+		if ft == nil || tt == nil {
+			return true
+		}
+		if len(ft.ColumnVindexes) == 0 || len(tt.ColumnVindexes) == 0 {
+			if len(ft.ColumnVindexes) != len(tt.ColumnVindexes) {
+				return true
+			}
+			continue
+		}
+		fv, tv := ft.ColumnVindexes[0], tt.ColumnVindexes[0]
+		if fv.Type != tv.Type || len(fv.Columns) != len(tv.Columns) {
+			return true
+		}
+		for i := range fv.Columns {
+			if !fv.Columns[i].Equal(tv.Columns[i]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseOnDDLAction(onDDL string) binlogdatapb.OnDDLAction {
+	if onDDL == "" {
+		return binlogdatapb.OnDDLAction_IGNORE
+	}
+	if v, ok := binlogdatapb.OnDDLAction_value[strings.ToUpper(onDDL)]; ok {
+		return binlogdatapb.OnDDLAction(v)
+	}
+	return binlogdatapb.OnDDLAction_IGNORE
 }
 
 func (s *Service) setupReverseVReplication(
@@ -481,11 +655,10 @@ func (s *Service) setupReverseVReplication(
 	fromPrimaries, toPrimaries []shardPrimary,
 	toPositions map[string]string,
 ) error {
-	if err := s.deleteWorkflow(ctx, fromPrimaries, from.workflow); err != nil {
-		return err
-	}
-
-	var fromKSSchema *vindexes.KeyspaceSchema
+	// Validate VSchemas, GTID positions, and filter rules BEFORE deleting any
+	// existing workflow on fromPrimaries so a transient GetVSchema error never
+	// destroys the existing workflow pre-PoNR.
+	var fromKSSchema, toKSSchema *vindexes.KeyspaceSchema
 	ksvs, err := from.ts.GetVSchema(ctx, from.keyspace)
 	if err != nil && !topo.IsErrType(err, topo.NoNode) {
 		return vterrors.Wrapf(err, "failed to get VSchema for %s.%s", from.peerName, from.keyspace)
@@ -496,22 +669,48 @@ func (s *Service) setupReverseVReplication(
 			return err
 		}
 	}
+	toVS, err := to.ts.GetVSchema(ctx, to.keyspace)
+	if err != nil && !topo.IsErrType(err, topo.NoNode) {
+		return vterrors.Wrapf(err, "failed to get VSchema for %s.%s", to.peerName, to.keyspace)
+	}
+	if toVS != nil && toVS.Keyspace != nil {
+		toKSSchema, err = vindexes.BuildKeyspaceSchema(toVS.Keyspace, to.keyspace, s.env.Parser())
+		if err != nil {
+			return err
+		}
+	}
 
+	fanInAll := primaryVindexesDifferForTables(fromKSSchema, toKSSchema, meta.Tables)
+	onDDL := parseOnDDLAction(meta.OnDdl)
+
+	type plannedStream struct {
+		fromSP shardPrimary
+		stmt   string
+	}
+	var planned []plannedStream
 	for _, fromSP := range fromPrimaries {
 		for _, toSP := range toPrimaries {
-			if fromSP.shard.KeyRange != nil && toSP.shard.KeyRange != nil &&
+			if !fanInAll && fromSP.shard.KeyRange != nil && toSP.shard.KeyRange != nil &&
 				!key.KeyRangeIntersect(fromSP.shard.KeyRange, toSP.shard.KeyRange) {
 				continue
+			}
+
+			startPos := toPositions[toSP.shard.ShardName()]
+			if startPos == "" {
+				return vterrors.Errorf(vtrpcpb.Code_INTERNAL,
+					"missing or empty GTID position for %s/%s; refusing to create reverse VReplication without start position",
+					to.keyspace, toSP.shard.ShardName())
 			}
 
 			reverseBls := &binlogdatapb.BinlogSource{
 				Keyspace:        to.keyspace,
 				Shard:           toSP.shard.ShardName(),
 				ExternalCluster: to.peerName,
+				OnDdl:           onDDL,
 				Filter:          &binlogdatapb.Filter{},
 			}
 			for _, tbl := range meta.Tables {
-				filter, err := buildReverseRuleFilter(tbl, from.keyspace, to.keyspace, fromSP.shard, fromKSSchema)
+				filter, err := buildReverseRuleFilter(tbl, from.keyspace, to.keyspace, fromSP.shard, toSP.shard, fromKSSchema, toKSSchema, fanInAll)
 				if err != nil {
 					return err
 				}
@@ -521,7 +720,6 @@ func (s *Service) setupReverseVReplication(
 				})
 			}
 
-			startPos := toPositions[toSP.shard.ShardName()]
 			stmt := binlogplayer.CreateVReplicationState(
 				from.workflow,
 				reverseBls,
@@ -531,22 +729,29 @@ func (s *Service) setupReverseVReplication(
 				binlogdatapb.VReplicationWorkflowType_Migrate,
 				binlogdatapb.VReplicationWorkflowSubType_None,
 			)
-			if _, err := s.tmc.VReplicationExec(ctx, fromSP.primary.Tablet, stmt); err != nil {
-				return vterrors.Wrapf(err, "failed to create reverse VReplication on %s", topoproto.TabletAliasString(fromSP.primary.Alias))
-			}
+			planned = append(planned, plannedStream{fromSP: fromSP, stmt: stmt})
+		}
+	}
 
-			// Use to.cells (the destination cluster's own cells) so clusters
-			// with different cell names stream cleanly in reverse.
-			if len(to.cells) > 0 || meta.TabletTypes != "" {
-				upd := fmt.Sprintf("update _vt.vreplication set cell=%s, tablet_types=%s where workflow=%s and db_name=%s",
-					sqltypes.EncodeStringSQL(strings.Join(to.cells, ",")),
-					sqltypes.EncodeStringSQL(meta.TabletTypes),
-					sqltypes.EncodeStringSQL(from.workflow),
-					sqltypes.EncodeStringSQL(fromSP.primary.DbName()),
-				)
-				if _, err := s.tmc.VReplicationExec(ctx, fromSP.primary.Tablet, upd); err != nil {
-					return err
-				}
+	if err := s.deleteWorkflow(ctx, fromPrimaries, from.workflow); err != nil {
+		return err
+	}
+
+	for _, ps := range planned {
+		if _, err := s.tmc.VReplicationExec(ctx, ps.fromSP.primary.Tablet, ps.stmt); err != nil {
+			return vterrors.Wrapf(err, "failed to create reverse VReplication on %s", topoproto.TabletAliasString(ps.fromSP.primary.Alias))
+		}
+		// Use to.cells (the destination cluster's own cells) so clusters
+		// with different cell names stream cleanly in reverse.
+		if len(to.cells) > 0 || meta.TabletTypes != "" {
+			upd := fmt.Sprintf("update _vt.vreplication set cell=%s, tablet_types=%s where workflow=%s and db_name=%s",
+				sqltypes.EncodeStringSQL(strings.Join(to.cells, ",")),
+				sqltypes.EncodeStringSQL(meta.TabletTypes),
+				sqltypes.EncodeStringSQL(from.workflow),
+				sqltypes.EncodeStringSQL(ps.fromSP.primary.DbName()),
+			)
+			if _, err := s.tmc.VReplicationExec(ctx, ps.fromSP.primary.Tablet, upd); err != nil {
+				return err
 			}
 		}
 	}
@@ -557,8 +762,14 @@ func (s *Service) startWorkflow(ctx context.Context, primaries []shardPrimary, w
 	for _, sp := range primaries {
 		query := fmt.Sprintf("update _vt.vreplication set state='Running', message='' where db_name=%s and workflow=%s",
 			sqltypes.EncodeStringSQL(sp.primary.DbName()), sqltypes.EncodeStringSQL(workflow))
-		if _, err := s.tmc.VReplicationExec(ctx, sp.primary.Tablet, query); err != nil {
+		qr, err := s.tmc.VReplicationExec(ctx, sp.primary.Tablet, query)
+		if err != nil {
 			return err
+		}
+		if qr != nil && qr.RowsAffected == 0 {
+			return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+				"startWorkflow affected 0 streams for workflow %s on %s/%s",
+				workflow, sp.shard.Keyspace(), sp.shard.ShardName())
 		}
 	}
 	return nil

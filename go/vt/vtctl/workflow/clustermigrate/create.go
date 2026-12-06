@@ -33,7 +33,6 @@ import (
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/topoproto"
-	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vterrors"
 )
 
@@ -75,11 +74,25 @@ func validateCreateRequest(req *vtctldatapb.ClusterMigrateCreateRequest) error {
 	case req.TargetTopo == nil || req.TargetTopo.Server == "" || req.TargetTopo.Root == "":
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "target_topo with server and root is required")
 	}
+	if strings.ContainsAny(req.Workflow, ":%* \t\n\r") {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid workflow name %q: must not contain ':', '%%', '*', or whitespace", req.Workflow)
+	}
+	if strings.HasSuffix(req.Workflow, reverseSuffix) {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid workflow name %q: must not end with reserved suffix %q", req.Workflow, reverseSuffix)
+	}
+	if req.OnDdl != "" {
+		if _, ok := binlogdatapb.OnDDLAction_value[strings.ToUpper(req.OnDdl)]; !ok {
+			return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid on_ddl value %q", req.OnDdl)
+		}
+	}
 	if err := topo.ValidatePeerClusterName(req.SourceCluster); err != nil {
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid source_cluster: %v", err)
 	}
 	if err := topo.ValidatePeerClusterName(req.TargetCluster); err != nil {
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid target_cluster: %v", err)
+	}
+	if canonicalTopoKey(req.SourceTopo) == canonicalTopoKey(req.TargetTopo) {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "source_topo and target_topo must refer to distinct topologies (use MoveTables for same-cluster migrations)")
 	}
 	if req.SourceTopo.TopoType == "" {
 		req.SourceTopo.TopoType = "etcd2"
@@ -111,7 +124,15 @@ func (s *Service) Create(ctx context.Context, req *vtctldatapb.ClusterMigrateCre
 	}
 	defer sourceTs.Close()
 
-	sourceLockCtx, targetLockCtx, unlock, err := lockBothClusterKeyspaces(ctx, sourceTs, req.SourceCluster, req.SourceKeyspace, s.ts, req.TargetCluster, req.TargetKeyspace, "ClusterMigrateCreate", defaultTimeout+60*time.Second)
+	sourceTopoKey := canonicalTopoKey(req.SourceTopo)
+	targetTopoKey := canonicalTopoKey(req.TargetTopo)
+	sourceLockCtx, targetLockCtx, unlock, err := lockBothClusterKeyspaces(
+		ctx,
+		sourceTs, lockOrderKey(sourceTopoKey, req.SourceCluster, req.SourceKeyspace), req.SourceKeyspace,
+		s.ts, lockOrderKey(targetTopoKey, req.TargetCluster, req.TargetKeyspace), req.TargetKeyspace,
+		"ClusterMigrateCreate",
+		defaultTimeout+60*time.Second,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -124,12 +145,8 @@ func (s *Service) Create(ctx context.Context, req *vtctldatapb.ClusterMigrateCre
 		return nil, vterrors.Errorf(vtrpcpb.Code_ALREADY_EXISTS, "ClusterMigrate workflow %s.%s already exists", req.TargetKeyspace, req.Workflow)
 	}
 
-	targetRules, err := topotools.GetKeyspaceRouteTargets(ctx, s.ts)
-	if err != nil {
+	if err := checkNoConflictingRoutes(ctx, sourceTs, s.ts, req.SourceKeyspace, req.TargetKeyspace); err != nil {
 		return nil, err
-	}
-	if r, ok := targetRules[req.TargetKeyspace]; ok && !r.IsExternal() && r.Keyspace == req.TargetKeyspace {
-		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "target keyspace %s already has a local routing rule", req.TargetKeyspace)
 	}
 
 	rawSourceTables, err := s.getTablesInKeyspace(ctx, sourceTs, req.SourceKeyspace)
@@ -167,7 +184,10 @@ func (s *Service) Create(ctx context.Context, req *vtctldatapb.ClusterMigrateCre
 		}
 	}
 
-	existingTargetTablesList, _ := s.getTablesInKeyspace(ctx, s.ts, req.TargetKeyspace)
+	existingTargetTablesList, err := s.getTablesInKeyspace(ctx, s.ts, req.TargetKeyspace)
+	if err != nil {
+		return nil, vterrors.Wrapf(err, "failed to list existing tables in target keyspace %s", req.TargetKeyspace)
+	}
 	existingTargetSet := make(map[string]bool, len(existingTargetTablesList))
 	for _, t := range existingTargetTablesList {
 		existingTargetSet[t] = true
@@ -187,17 +207,17 @@ func (s *Service) Create(ctx context.Context, req *vtctldatapb.ClusterMigrateCre
 	}
 
 	// Refuse to fence live writable tables that already exist on target (e.g.,
-	// a completed target keyspace when SkipSchemaCopy is false). If overlapping
-	// tables are already DeniedTables-fenced (artifacts of an earlier failed
-	// Create or Cancel --keep-data), include them in createdTables so cleanup
-	// drops them cleanly.
+	// a completed target keyspace when SkipSchemaCopy is false). Every
+	// overlapping table must be DeniedTables-fenced across ALL target shards
+	// (artifacts of an earlier failed Create or Cancel --keep-data) before we
+	// include them in createdTables for cleanup.
 	if s.buggify == nil || !s.buggify.SkipCreateSourceDeniedGuard {
 		if !req.SkipSchemaCopy && len(overlappingTargetTables) > 0 {
-			dstDenied, dErr := anyPrimaryDeniedForTables(ctx, s.ts, req.TargetKeyspace, targetPrimaries, overlappingTargetTables)
+			dstAllDenied, dErr := allPrimariesDeniedForTables(ctx, s.ts, req.TargetKeyspace, targetPrimaries, overlappingTargetTables)
 			if dErr != nil {
 				return nil, dErr
 			}
-			if !dstDenied {
+			if !dstAllDenied {
 				return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
 					"target keyspace %s already has live writable table(s): %s",
 					req.TargetKeyspace, strings.Join(overlappingTargetTables, ", "))
@@ -206,33 +226,115 @@ func (s *Service) Create(ctx context.Context, req *vtctldatapb.ClusterMigrateCre
 		}
 	}
 
+	if err := checkLocks(); err != nil {
+		return nil, err
+	}
 	if err := ensureExternalClusterRegistered(ctx, s.ts, req.SourceCluster, req.SourceTopo); err != nil {
 		return nil, vterrors.Wrapf(err, "failed to register source cluster %q on target topo", req.SourceCluster)
 	}
 	if err := ensureExternalClusterRegistered(ctx, sourceTs, req.TargetCluster, req.TargetTopo); err != nil {
 		return nil, vterrors.Wrapf(err, "failed to register target cluster %q on source topo", req.TargetCluster)
 	}
+	// Write per-workflow peer pre-warm/reference markers BEFORE createStreams so
+	// a concurrent Complete/Cancel on another keyspace cannot delete the shared
+	// ExternalVitessCluster while createStreams is running.
+	if err := s.ts.UpsertMetadata(ctx, peerMarkerKey(req.SourceCluster, req.TargetKeyspace, req.Workflow), req.Workflow); err != nil {
+		return nil, err
+	}
+	if err := sourceTs.UpsertMetadata(ctx, peerMarkerKey(req.TargetCluster, req.TargetKeyspace, req.Workflow), req.Workflow); err != nil {
+		return nil, err
+	}
 
 	targetVSchema, err := s.ts.GetVSchema(ctx, req.TargetKeyspace)
 	if err != nil {
-		return nil, vterrors.Wrapf(err, "failed to get target vschema for %s", req.TargetKeyspace)
-	}
-	var origTargetVSchema *topo.KeyspaceVSchemaInfo
-	if targetVSchema != nil && !targetVSchema.Sharded {
-		origTargetVSchema = &topo.KeyspaceVSchemaInfo{
-			Name:     req.TargetKeyspace,
-			Keyspace: targetVSchema.Keyspace.CloneVT(),
+		if topo.IsErrType(err, topo.NoNode) {
+			if ensureErr := s.ts.EnsureVSchema(ctx, req.TargetKeyspace); ensureErr != nil {
+				return nil, vterrors.Wrapf(ensureErr, "failed to initialize target vschema for %s", req.TargetKeyspace)
+			}
+			targetVSchema, err = s.ts.GetVSchema(ctx, req.TargetKeyspace)
 		}
+		if err != nil {
+			return nil, vterrors.Wrapf(err, "failed to get target vschema for %s", req.TargetKeyspace)
+		}
+	}
+	var origTargetVSchema *vschemapb.Keyspace
+	if targetVSchema != nil && !targetVSchema.Sharded {
+		origTargetVSchema = targetVSchema.Keyspace.CloneVT()
 		ensureUnshardedVSchemaTables(targetVSchema.Keyspace, tables)
+		if err := checkLocks(); err != nil {
+			return nil, err
+		}
 		if err := s.ts.SaveVSchema(ctx, targetVSchema); err != nil {
 			return nil, err
 		}
 	}
 
-	// Roll back any partial creation artifacts if a later step fails. Drop
-	// created tables and delete partial streams BEFORE lifting DeniedTables so
-	// target is never left with empty writable tables after a failed Create.
-	var streamsAttempted, deniedSet, routesSet bool
+	onDDL := req.OnDdl
+	if onDDL == "" {
+		onDDL = binlogdatapb.OnDDLAction_IGNORE.String()
+	}
+	createDDLMode := createDDLAsCopy
+	if req.SkipSchemaCopy {
+		createDDLMode = ""
+	} else if req.DropForeignKeys {
+		createDDLMode = createDDLAsCopyDropForeignKeys
+	}
+	tsp := req.TabletSelectionPreference
+	if tsp == tabletmanagerdatapb.TabletSelectionPreference_UNKNOWN {
+		tsp = tabletmanagerdatapb.TabletSelectionPreference_INORDER
+	}
+
+	sourceCells := req.Cells
+	if len(sourceCells) == 0 {
+		sourceCells = req.SourceTopo.Cells
+	}
+	if len(sourceCells) == 0 {
+		if known, kErr := sourceTs.GetKnownCells(ctx); kErr == nil {
+			sourceCells = known
+		}
+	}
+	targetCells := req.TargetCells
+	if len(targetCells) == 0 {
+		targetCells = req.TargetTopo.Cells
+	}
+	if len(targetCells) == 0 {
+		if known, kErr := s.ts.GetKnownCells(ctx); kErr == nil {
+			targetCells = known
+		}
+	}
+
+	meta := &clusterMigrateMeta{
+		Workflow:                  req.Workflow,
+		SourceKeyspace:            req.SourceKeyspace,
+		TargetKeyspace:            req.TargetKeyspace,
+		SourceCluster:             req.SourceCluster,
+		TargetCluster:             req.TargetCluster,
+		Tables:                    tables,
+		CreatedTables:             createdTables,
+		SourceCells:               sourceCells,
+		TargetCells:               targetCells,
+		TabletTypes:               topoproto.MakeStringTypeCSV(req.TabletTypes),
+		OnDdl:                     onDDL,
+		TabletSelectionPreference: tsp,
+		SkipSchemaCopy:            req.SkipSchemaCopy,
+		SourceTopoKey:             sourceTopoKey,
+		TargetTopoKey:             targetTopoKey,
+		Creating:                  true,
+	}
+
+	// Roll back any partial creation artifacts if a later step fails. Metadata
+	// is created with Creating=true BEFORE mutating shards, streams, or routes,
+	// and flipped to Creating=false via CAS at the atomic commit point. Because
+	// Creating lives inside the metadata object itself, even a delayed in-flight
+	// Create(meta) from a lease-expired zombie operator is self-guarding and can
+	// never appear as a committed workflow without routing rules.
+	var (
+		streamsAttempted bool
+		deniedSet        bool
+		routesSet        bool
+		metaAttempted    bool
+		metaVer          topo.Version
+	)
 	defer func() {
 		if err == nil {
 			return
@@ -252,8 +354,29 @@ func (s *Service) Create(ctx context.Context, req *vtctldatapb.ClusterMigrateCre
 		)
 		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(targetLockCtx), 30*time.Second)
 		defer cancel()
+		rollbackClean := true
+		if routesSet {
+			if rErr := deleteKeyspaceRouteTargets(rbCtx, s.ts, "ClusterMigrateCreateRollback", req.TargetKeyspace, checkLocks); rErr != nil {
+				rollbackClean = false
+			}
+			if rErr := deleteKeyspaceRouteTargets(rbCtx, sourceTs, "ClusterMigrateCreateRollback", req.SourceKeyspace, checkLocks); rErr != nil {
+				rollbackClean = false
+			}
+			if checkLocks() == nil {
+				if rErr := s.ts.RebuildSrvVSchema(rbCtx, nil); rErr != nil {
+					rollbackClean = false
+				}
+				if rErr := sourceTs.RebuildSrvVSchema(rbCtx, nil); rErr != nil {
+					rollbackClean = false
+				}
+			} else {
+				rollbackClean = false
+			}
+		}
 		if streamsAttempted {
-			_ = s.deleteWorkflow(rbCtx, targetPrimaries, req.Workflow)
+			if dErr := s.deleteWorkflow(rbCtx, targetPrimaries, req.Workflow); dErr != nil {
+				rollbackClean = false
+			}
 		}
 		if !req.SkipSchemaCopy && len(createdTables) > 0 {
 			for _, sp := range targetPrimaries {
@@ -266,6 +389,7 @@ func (s *Service) Create(ctx context.Context, req *vtctldatapb.ClusterMigrateCre
 						DisableForeignKeyChecks: true,
 						ReloadSchema:            true,
 					}); dropErr != nil {
+						rollbackClean = false
 						s.logger.Error("create rollback failed to drop table; retaining DeniedTables on shard to prevent split-brain",
 							slog.String("target_keyspace", req.TargetKeyspace),
 							slog.String("shard", sp.shard.ShardName()),
@@ -284,7 +408,8 @@ func (s *Service) Create(ctx context.Context, req *vtctldatapb.ClusterMigrateCre
 				// unfenced target shard (split-brain). Only lift DeniedTables if no
 				// schema/stream RPC was ever dispatched, or under Buggify self-test.
 				if deniedSet && len(droppedOnShard) > 0 && (!streamsAttempted || (s.buggify != nil && s.buggify.LiftDeniedOnFailedDrop)) {
-					if clearErr := s.setDeniedTables(rbCtx, s.ts, req.TargetKeyspace, []shardPrimary{sp}, droppedOnShard, true, true); clearErr != nil {
+					if clearErr := s.setDeniedTables(rbCtx, s.ts, req.TargetKeyspace, []shardPrimary{sp}, droppedOnShard, true, true, checkLocks); clearErr != nil {
+						rollbackClean = false
 						s.logger.Error("create rollback failed to clear DeniedTables on shard",
 							slog.String("target_keyspace", req.TargetKeyspace),
 							slog.String("shard", sp.shard.ShardName()),
@@ -294,48 +419,68 @@ func (s *Service) Create(ctx context.Context, req *vtctldatapb.ClusterMigrateCre
 				}
 			}
 		}
-		if routesSet {
-			_ = deleteKeyspaceRouteTargets(rbCtx, s.ts, "ClusterMigrateCreateRollback", req.TargetKeyspace, checkLocks)
-			_ = deleteKeyspaceRouteTargets(rbCtx, sourceTs, "ClusterMigrateCreateRollback", req.SourceKeyspace, checkLocks)
-			_ = s.ts.RebuildSrvVSchema(rbCtx, nil)
-			_ = sourceTs.RebuildSrvVSchema(rbCtx, nil)
+		if origTargetVSchema != nil && checkLocks() == nil {
+			if curVS, vsErr := s.ts.GetVSchema(rbCtx, req.TargetKeyspace); vsErr == nil && curVS != nil {
+				curVS.Keyspace = origTargetVSchema.CloneVT()
+				if svErr := s.ts.SaveVSchema(rbCtx, curVS); svErr != nil {
+					rollbackClean = false
+				}
+			}
 		}
-		if origTargetVSchema != nil {
-			_ = s.ts.SaveVSchema(rbCtx, origTargetVSchema)
+		if rollbackClean && checkLocks() == nil {
+			// Disambiguate an after-commit reply drop on saveMetaCAS: if meta
+			// committed in topo despite saveMetaCAS returning an error, load
+			// its version and delete it cleanly.
+			if metaVer == nil && metaAttempted {
+				if curMeta, curVer, rErr := s.loadMetaWithVersion(rbCtx, req.TargetKeyspace, req.Workflow); rErr == nil && curMeta != nil && curMeta.Creating {
+					metaVer = curVer
+				} else if rErr != nil && vterrors.Code(rErr) != vtrpcpb.Code_NOT_FOUND {
+					rollbackClean = false
+				}
+			}
+			if rollbackClean && metaVer != nil {
+				if mErr := s.deleteMetaCAS(rbCtx, req.TargetKeyspace, req.Workflow, metaVer); mErr != nil {
+					rollbackClean = false
+				}
+			}
 		}
-		_ = s.ts.DeleteMetadata(rbCtx, metaKey(req.TargetKeyspace, req.Workflow))
-		_ = s.cleanupPeerIfUnreferenced(rbCtx, s.ts, req.SourceCluster, req.TargetKeyspace, req.Workflow)
-		_ = s.cleanupPeerIfUnreferenced(rbCtx, sourceTs, req.TargetCluster, req.TargetKeyspace, req.Workflow)
+		if (metaVer == nil || rollbackClean) && checkLocks() == nil {
+			_ = s.cleanupPeerIfUnreferenced(rbCtx, s.ts, req.SourceCluster, req.TargetKeyspace, req.Workflow)
+			_ = s.cleanupPeerIfUnreferenced(rbCtx, sourceTs, req.TargetCluster, req.TargetKeyspace, req.Workflow)
+		}
 	}()
+
+	// Persist metadata with Creating=true before mutating target shards, streams,
+	// or routes so double-fault rollback failures or delayed zombie packets stay
+	// self-guarded until Cancel finishes cleanup.
+	if err = checkLocks(); err != nil {
+		return nil, err
+	}
+	if err = s.deleteOrphanJournal(ctx, req.TargetKeyspace, req.Workflow); err != nil {
+		return nil, err
+	}
+	if err = checkLocks(); err != nil {
+		return nil, err
+	}
+	metaAttempted = true
+	metaVer, err = s.saveMetaCAS(ctx, meta, nil)
+	if err != nil {
+		return nil, err
+	}
 
 	// Fence target tables BEFORE creating schema/streams so target tables are
 	// never momentarily writable during Create or after a partial failure.
-	if err = s.setDeniedTables(targetLockCtx, s.ts, req.TargetKeyspace, targetPrimaries, tables, false, false); err != nil {
+	if err = s.setDeniedTables(targetLockCtx, s.ts, req.TargetKeyspace, targetPrimaries, tables, false, false, checkLocks); err != nil {
 		return nil, vterrors.Wrapf(err, "failed to set initial denied tables on target keyspace %s", req.TargetKeyspace)
 	}
 	deniedSet = true
-
-	onDDL := req.OnDdl
-	if onDDL == "" {
-		onDDL = binlogdatapb.OnDDLAction_IGNORE.String()
-	}
-	createDDLMode := createDDLAsCopy
-	if req.SkipSchemaCopy {
-		createDDLMode = ""
-	} else if req.DropForeignKeys {
-		createDDLMode = createDDLAsCopyDropForeignKeys
-	}
-	tsp := req.TabletSelectionPreference
-	if tsp == tabletmanagerdatapb.TabletSelectionPreference_UNKNOWN {
-		tsp = tabletmanagerdatapb.TabletSelectionPreference_INORDER
-	}
 
 	ms := &vtctldatapb.MaterializeSettings{
 		Workflow:                  req.Workflow,
 		MaterializationIntent:     vtctldatapb.MaterializationIntent_MOVETABLES,
 		SourceKeyspace:            req.SourceKeyspace,
 		TargetKeyspace:            req.TargetKeyspace,
-		Cell:                      strings.Join(req.Cells, ","),
+		Cell:                      strings.Join(sourceCells, ","),
 		TabletTypes:               topoproto.MakeStringTypeCSV(req.TabletTypes),
 		TabletSelectionPreference: tsp,
 		ExternalCluster:           req.SourceCluster,
@@ -354,7 +499,7 @@ func (s *Service) Create(ctx context.Context, req *vtctldatapb.ClusterMigrateCre
 
 	createReq := &tabletmanagerdatapb.CreateVReplicationWorkflowRequest{
 		Workflow:                  req.Workflow,
-		Cells:                     req.Cells,
+		Cells:                     sourceCells,
 		TabletTypes:               req.TabletTypes,
 		WorkflowType:              binlogdatapb.VReplicationWorkflowType_Migrate,
 		DeferSecondaryKeys:        req.DeferSecondaryKeys,
@@ -367,38 +512,7 @@ func (s *Service) Create(ctx context.Context, req *vtctldatapb.ClusterMigrateCre
 		return nil, vterrors.Wrapf(err, "failed to create VReplication streams for ClusterMigrate %s", req.Workflow)
 	}
 
-	targetCells := req.TargetCells
-	if len(targetCells) == 0 {
-		targetCells = req.TargetTopo.Cells
-	}
-	meta := &clusterMigrateMeta{
-		Workflow:       req.Workflow,
-		SourceKeyspace: req.SourceKeyspace,
-		TargetKeyspace: req.TargetKeyspace,
-		SourceCluster:  req.SourceCluster,
-		TargetCluster:  req.TargetCluster,
-		Tables:         tables,
-		CreatedTables:  createdTables,
-		SourceCells:    req.Cells,
-		TargetCells:    targetCells,
-		TabletTypes:    topoproto.MakeStringTypeCSV(req.TabletTypes),
-	}
-
-	// Persist metadata, clear any stale orphan journal from a prior cancelled
-	// run of the same workflow name, and write per-workflow peer pre-warm markers.
-	if err = s.saveMeta(ctx, meta); err != nil {
-		return nil, err
-	}
-	if err = s.deleteJournal(ctx, req.TargetKeyspace, req.Workflow); err != nil {
-		return nil, err
-	}
-	if err = s.ts.UpsertMetadata(ctx, peerMarkerKey(req.SourceCluster, req.TargetKeyspace, req.Workflow), req.Workflow); err != nil {
-		return nil, err
-	}
-	if err = sourceTs.UpsertMetadata(ctx, peerMarkerKey(req.TargetCluster, req.TargetKeyspace, req.Workflow), req.Workflow); err != nil {
-		return nil, err
-	}
-
+	routesSet = true
 	sourceRoutes, targetRoutes := buildInitialRoutes(meta)
 	if err = updateKeyspaceRouteTargets(ctx, sourceTs, "ClusterMigrateCreate", sourceRoutes, checkLocks); err != nil {
 		return nil, vterrors.Wrapf(err, "failed to set initial routing rules on source cluster")
@@ -406,7 +520,6 @@ func (s *Service) Create(ctx context.Context, req *vtctldatapb.ClusterMigrateCre
 	if err = updateKeyspaceRouteTargets(ctx, s.ts, "ClusterMigrateCreate", targetRoutes, checkLocks); err != nil {
 		return nil, vterrors.Wrapf(err, "failed to set initial routing rules on target cluster")
 	}
-	routesSet = true
 
 	if err = checkLocks(); err != nil {
 		return nil, err
@@ -430,6 +543,22 @@ func (s *Service) Create(ctx context.Context, req *vtctldatapb.ClusterMigrateCre
 		}
 	}
 
+	// Atomic Create commit point: flip Creating=false via CAS so SwitchTraffic
+	// and Complete can proceed. Disambiguate after-commit reply drops by re-reading.
+	if err = checkLocks(); err != nil {
+		return nil, err
+	}
+	meta.Creating = false
+	if newMetaVer, commitErr := s.saveMetaCAS(ctx, meta, metaVer); commitErr != nil {
+		curMeta, _, readErr := s.loadMetaWithVersion(ctx, req.TargetKeyspace, req.Workflow)
+		if readErr != nil || curMeta == nil || curMeta.Creating {
+			err = vterrors.Wrapf(commitErr, "failed to commit create by clearing Creating flag")
+			return nil, err
+		}
+	} else {
+		metaVer = newMetaVer
+	}
+
 	s.logger.Info("created workflow",
 		slog.String("source_cluster", req.SourceCluster),
 		slog.String("source_keyspace", req.SourceKeyspace),
@@ -439,5 +568,15 @@ func (s *Service) Create(ctx context.Context, req *vtctldatapb.ClusterMigrateCre
 		slog.Int("tables", len(tables)),
 	)
 
-	return s.readWorkflowStatus(ctx, targetPrimaries, req.Workflow)
+	// Workflow is durably committed; a transient status read error must not roll it back.
+	statusResp, statusErr := s.readWorkflowStatus(ctx, targetPrimaries, req.Workflow)
+	if statusErr != nil {
+		s.logger.Warn("created workflow but failed to read initial status",
+			slog.String("target_keyspace", req.TargetKeyspace),
+			slog.String("workflow", req.Workflow),
+			slog.Any("error", statusErr),
+		)
+		return &vtctldatapb.WorkflowStatusResponse{}, nil
+	}
+	return statusResp, nil
 }

@@ -88,11 +88,32 @@ func (f *fencedTMClient) ExecuteFetchAsDba(ctx context.Context, tablet *topodata
 	return f.TabletManagerClient.ExecuteFetchAsDba(ctx, tablet, usePool, req)
 }
 
+func (f *fencedTMClient) ExecuteMultiFetchAsDba(ctx context.Context, tablet *topodatapb.Tablet, usePool bool, req *tabletmanagerdatapb.ExecuteMultiFetchAsDbaRequest) ([]*querypb.QueryResult, error) {
+	if err := f.checkLocks(); err != nil {
+		return nil, err
+	}
+	return f.TabletManagerClient.ExecuteMultiFetchAsDba(ctx, tablet, usePool, req)
+}
+
 func (f *fencedTMClient) ExecuteFetchAsAllPrivs(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ExecuteFetchAsAllPrivsRequest) (*querypb.QueryResult, error) {
 	if err := f.checkLocks(); err != nil {
 		return nil, err
 	}
 	return f.TabletManagerClient.ExecuteFetchAsAllPrivs(ctx, tablet, req)
+}
+
+func (f *fencedTMClient) PrimaryPosition(ctx context.Context, tablet *topodatapb.Tablet) (string, error) {
+	if err := f.checkLocks(); err != nil {
+		return "", err
+	}
+	return f.TabletManagerClient.PrimaryPosition(ctx, tablet)
+}
+
+func (f *fencedTMClient) VDiff(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.VDiffRequest) (*tabletmanagerdatapb.VDiffResponse, error) {
+	if err := f.checkLocks(); err != nil {
+		return nil, err
+	}
+	return f.TabletManagerClient.VDiff(ctx, tablet, req)
 }
 
 func (f *fencedTMClient) RefreshState(ctx context.Context, tablet *topodatapb.Tablet) error {

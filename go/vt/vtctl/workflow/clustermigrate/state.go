@@ -20,7 +20,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 
+	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -71,6 +73,27 @@ type clusterMigrateMeta struct {
 
 	// TabletTypes is the comma-separated tablet types for VReplication tablet picking.
 	TabletTypes string `json:"tablet_types,omitempty"`
+
+	// OnDdl records the VReplication OnDDL policy preserved across reverse/forward switches.
+	OnDdl string `json:"on_ddl,omitempty"`
+
+	// TabletSelectionPreference records the tablet selection preference for VReplication.
+	TabletSelectionPreference tabletmanagerdatapb.TabletSelectionPreference `json:"tablet_selection_preference,omitempty"`
+
+	// SkipSchemaCopy records whether Create skipped schema copy so Cancel clears DeniedTables properly.
+	SkipSchemaCopy bool `json:"skip_schema_copy,omitempty"`
+
+	// SourceTopoKey is the canonical source topo identity (server/root) used for deadlock-free lock ordering.
+	SourceTopoKey string `json:"source_topo_key,omitempty"`
+
+	// TargetTopoKey is the canonical target topo identity (server/root) used for deadlock-free lock ordering.
+	TargetTopoKey string `json:"target_topo_key,omitempty"`
+
+	// Creating is true while Create is still executing (before routes, SrvVSchema,
+	// and initial streams are committed). Storing this flag atomically inside the
+	// metadata object guarantees a delayed in-flight Create(meta) from a zombie
+	// operator can never appear as a committed workflow without routes.
+	Creating bool `json:"creating,omitempty"`
 }
 
 // switchJournalPhase represents the durable phase of a cross-cluster transition.
@@ -107,6 +130,9 @@ type clusterMigrateJournal struct {
 
 	// ReadRdonly records whether an in-progress switching_reads journal includes RDONLY.
 	ReadRdonly bool `json:"read_rdonly,omitempty"`
+
+	// IgnoredSource records whether a completing/cancelling attempt ran with --ignore-source-keyspace.
+	IgnoredSource bool `json:"ignored_source,omitempty"`
 }
 
 func metaKey(targetKeyspace, workflow string) string {
@@ -126,6 +152,43 @@ func directionString(d Direction) string {
 		return "forward"
 	}
 	return "backward"
+}
+
+// clearPhantomCancellingJournal checks whether a cancelling journal is a
+// phantom artifact left by a delayed in-flight Create(journal=cancelling) from
+// a lease-expired zombie Cancel that arrived AFTER a competing SwitchTraffic
+// already switched writes to target. A live Cancel never starts when writes
+// are on target, and SwitchTraffic cannot start while cancelling exists, so
+// (journal.Phase == cancelling && writesOnTarget) is exclusively a zombie
+// artifact. Clearing it via CAS breaks any 3-way deadlock between Cancel,
+// ReverseTraffic, and Complete.
+func (s *Service) clearPhantomCancellingJournal(
+	ctx context.Context,
+	meta *clusterMigrateMeta,
+	journal *clusterMigrateJournal,
+	journalVer topo.Version,
+	targetRules map[string]topo.KeyspaceRoute,
+	checkLocks func() error,
+) (cleared bool, err error) {
+	if journal == nil || journal.Phase != journalPhaseCancelling {
+		return false, nil
+	}
+	wantTargetLocal := topo.KeyspaceRoute{Keyspace: meta.TargetKeyspace}
+	if targetRules[meta.TargetKeyspace] != wantTargetLocal {
+		return false, nil
+	}
+	if err := checkLocks(); err != nil {
+		return false, err
+	}
+	s.logger.Warn("clearing phantom cancelling journal left by delayed zombie Cancel while writes are live on target",
+		slog.String("target_keyspace", meta.TargetKeyspace),
+		slog.String("workflow", meta.Workflow),
+		slog.Int64("attempt_id", journal.AttemptID),
+	)
+	if err := s.deleteJournalCAS(ctx, meta.TargetKeyspace, meta.Workflow, journalVer); err != nil {
+		return false, vterrors.Wrapf(err, "failed to clear phantom cancelling journal")
+	}
+	return true, nil
 }
 
 // shouldResumePostPoNR reports whether a write-switch retry should skip Steps 1
@@ -151,29 +214,46 @@ func shouldRecoverPrePoNR(journal *clusterMigrateJournal, direction Direction) b
 		journal.Direction == directionString(direction)
 }
 
-func (s *Service) saveMeta(ctx context.Context, meta *clusterMigrateMeta) error {
+func (s *Service) saveMetaCAS(ctx context.Context, meta *clusterMigrateMeta, version topo.Version) (topo.Version, error) {
 	raw, err := json.Marshal(meta)
-	if err != nil {
-		return err
-	}
-	return s.ts.UpsertMetadata(ctx, metaKey(meta.TargetKeyspace, meta.Workflow), string(raw))
-}
-
-func (s *Service) loadMeta(ctx context.Context, targetKeyspace, workflow string) (*clusterMigrateMeta, error) {
-	key := metaKey(targetKeyspace, workflow)
-	entries, err := s.ts.GetMetadata(ctx, key)
 	if err != nil {
 		return nil, err
 	}
-	raw, ok := entries[key]
-	if !ok {
-		return nil, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "ClusterMigrate workflow %s.%s not found", targetKeyspace, workflow)
+	return s.ts.SaveMetadataWithVersion(ctx, metaKey(meta.TargetKeyspace, meta.Workflow), string(raw), version)
+}
+
+func (s *Service) deleteMetaCAS(ctx context.Context, targetKeyspace, workflow string, version topo.Version) error {
+	if s.buggify != nil && s.buggify.SkipLeaseFencingCheck {
+		version = nil
+	} else if version == nil {
+		return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "refusing non-CAS metadata delete for %s.%s", targetKeyspace, workflow)
+	}
+	err := s.ts.DeleteMetadataWithVersion(ctx, metaKey(targetKeyspace, workflow), version)
+	if topo.IsErrType(err, topo.NoNode) {
+		return nil
+	}
+	return err
+}
+
+func (s *Service) loadMeta(ctx context.Context, targetKeyspace, workflow string) (*clusterMigrateMeta, error) {
+	meta, _, err := s.loadMetaWithVersion(ctx, targetKeyspace, workflow)
+	return meta, err
+}
+
+func (s *Service) loadMetaWithVersion(ctx context.Context, targetKeyspace, workflow string) (*clusterMigrateMeta, topo.Version, error) {
+	key := metaKey(targetKeyspace, workflow)
+	raw, ver, err := s.ts.GetMetadataWithVersion(ctx, key)
+	if err != nil {
+		if topo.IsErrType(err, topo.NoNode) {
+			return nil, nil, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "ClusterMigrate workflow %s.%s not found", targetKeyspace, workflow)
+		}
+		return nil, nil, err
 	}
 	var meta clusterMigrateMeta
 	if err := json.Unmarshal([]byte(raw), &meta); err != nil {
-		return nil, vterrors.Wrapf(err, "failed to decode ClusterMigrate metadata for %s.%s", targetKeyspace, workflow)
+		return nil, nil, vterrors.Wrapf(err, "failed to decode ClusterMigrate metadata for %s.%s", targetKeyspace, workflow)
 	}
-	return &meta, nil
+	return &meta, ver, nil
 }
 
 func (s *Service) saveJournalCAS(ctx context.Context, targetKeyspace, workflow string, journal *clusterMigrateJournal, version topo.Version) (topo.Version, error) {
@@ -208,13 +288,22 @@ func (s *Service) loadJournalWithVersion(ctx context.Context, targetKeyspace, wo
 	return &journal, ver, nil
 }
 
-func (s *Service) deleteJournal(ctx context.Context, targetKeyspace, workflow string) error {
-	return s.deleteJournalCAS(ctx, targetKeyspace, workflow, nil)
+// deleteOrphanJournal deletes a trailing journal left behind by an earlier
+// already-completed/cancelled run of the same workflow name (whose metadata no
+// longer exists). It loads the journal's current version and deletes using CAS.
+func (s *Service) deleteOrphanJournal(ctx context.Context, targetKeyspace, workflow string) error {
+	_, ver, err := s.loadJournalWithVersion(ctx, targetKeyspace, workflow)
+	if err != nil || ver == nil {
+		return err
+	}
+	return s.deleteJournalCAS(ctx, targetKeyspace, workflow, ver)
 }
 
 func (s *Service) deleteJournalCAS(ctx context.Context, targetKeyspace, workflow string, version topo.Version) error {
 	if s.buggify != nil && s.buggify.SkipLeaseFencingCheck {
 		version = nil
+	} else if version == nil {
+		return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "refusing non-CAS journal delete for %s.%s", targetKeyspace, workflow)
 	}
 	err := s.ts.DeleteMetadataWithVersion(ctx, journalKey(targetKeyspace, workflow), version)
 	if topo.IsErrType(err, topo.NoNode) {

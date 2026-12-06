@@ -21,6 +21,7 @@ import (
 
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
+	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtctldatapb "vitess.io/vitess/go/vt/proto/vtctldata"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/vtctl/workflow/clustermigrate"
@@ -52,8 +53,22 @@ func (s *Server) clusterMigrateService() *clustermigrate.Service {
 			return mz.createWorkflowStreams(req)
 		}),
 		clustermigrate.WithTabletCleanup(clustermigrate.TabletCleanupHooks{
-			DeleteVDiff:       s.deleteWorkflowVDiffData,
-			OptimizeCopyState: s.optimizeCopyStateTable,
+			DeleteVDiff: func(ctx context.Context, tmc tmclient.TabletManagerClient, tablet *topodatapb.Tablet, workflow string) {
+				if tmc == nil {
+					tmc = s.tmc
+				}
+				ws := *s
+				ws.tmc = tmc
+				ws.deleteWorkflowVDiffData(ctx, tablet, workflow)
+			},
+			OptimizeCopyState: func(tmc tmclient.TabletManagerClient, tablet *topodatapb.Tablet) {
+				if tmc == nil {
+					tmc = s.tmc
+				}
+				ws := *s
+				ws.tmc = tmc
+				ws.optimizeCopyStateTable(tablet)
+			},
 		}),
 	}
 	if s.options.clock != nil {

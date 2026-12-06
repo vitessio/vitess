@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"strings"
 
 	"google.golang.org/protobuf/proto"
 
@@ -133,13 +134,16 @@ func (s *Service) cleanupPeerIfUnreferenced(ctx context.Context, ts *topo.Server
 		}
 	}
 
-	// GetMetadata uses SQL LIKE patterns, so append "%" to match all keys under prefix.
-	markers, err := ts.GetMetadata(ctx, peerMarkerPrefix+":"+peerName+":%")
+	// Match exact prefix in Go so underscores in peerName do not act as SQL LIKE wildcards.
+	allMarkers, err := ts.GetMetadata(ctx, peerMarkerPrefix+":%")
 	if err != nil && !topo.IsErrType(err, topo.NoNode) {
 		return err
 	}
-	if len(markers) > 0 {
-		return nil
+	markerPrefix := peerMarkerPrefix + ":" + peerName + ":"
+	for k := range allMarkers {
+		if strings.HasPrefix(k, markerPrefix) {
+			return nil
+		}
 	}
 
 	allMeta, err := s.ts.GetMetadata(ctx, metaKeyPrefix+":%")
@@ -224,6 +228,79 @@ func deleteKeyspaceRouteTargets(ctx context.Context, ts *topo.Server, reason, ke
 		delete(*rules, keyspace+rdonlyTabletSuffix)
 		return nil
 	})
+}
+
+// checkNoConflictingRoutes rejects pre-existing keyspace, table, shard, or
+// mirror routing rules on source or target that would be hijacked or corrupted
+// by a new ClusterMigrate workflow.
+func checkNoConflictingRoutes(ctx context.Context, sourceTs, targetTs *topo.Server, sourceKs, targetKs string) error {
+	checkKeyspaceRules := func(ts *topo.Server, ks, side string) error {
+		rules, err := topotools.GetKeyspaceRouteTargets(ctx, ts)
+		if err != nil {
+			return err
+		}
+		for _, suffix := range []string{"", replicaTabletSuffix, rdonlyTabletSuffix} {
+			if r, ok := rules[ks+suffix]; ok {
+				return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+					"%s keyspace %s%s already has a keyspace routing rule (-> %s)",
+					side, ks, suffix, r.String())
+			}
+		}
+		rr, err := topotools.GetRoutingRules(ctx, ts)
+		if err != nil {
+			return err
+		}
+		for from, tos := range rr {
+			if routeMatchesKeyspace(from, ks) {
+				return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+					"%s keyspace %s has conflicting table routing rule %q -> %v", side, ks, from, tos)
+			}
+			for _, to := range tos {
+				if routeMatchesKeyspace(to, ks) {
+					return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+						"%s keyspace %s has conflicting table routing rule %q -> %q", side, ks, from, to)
+				}
+			}
+		}
+		srr, err := topotools.GetShardRoutingRules(ctx, ts)
+		if err != nil {
+			return err
+		}
+		for from, to := range srr {
+			fromKs, _ := topotools.ParseShardRoutingRuleKey(from)
+			if fromKs == ks || to == ks {
+				return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+					"%s keyspace %s has conflicting shard routing rule %q -> %q", side, ks, from, to)
+			}
+		}
+		mr, err := ts.GetMirrorRules(ctx)
+		if err != nil {
+			return err
+		}
+		for _, rule := range mr.GetRules() {
+			if routeMatchesKeyspace(rule.GetFromTable(), ks) || routeMatchesKeyspace(rule.GetToTable(), ks) {
+				return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+					"%s keyspace %s has conflicting mirror rule %q -> %q", side, ks, rule.GetFromTable(), rule.GetToTable())
+			}
+		}
+		return nil
+	}
+	if err := checkKeyspaceRules(targetTs, targetKs, "target"); err != nil {
+		return err
+	}
+	return checkKeyspaceRules(sourceTs, sourceKs, "source")
+}
+
+func routeMatchesKeyspace(tableSpec, keyspace string) bool {
+	if tableSpec == "" {
+		return false
+	}
+	ksPart, _, hasDot := strings.Cut(tableSpec, ".")
+	if !hasDot {
+		return false
+	}
+	ksPart, _, _ = strings.Cut(ksPart, "@")
+	return ksPart == keyspace
 }
 
 func describeRoutingState(ctx context.Context, sourceTs, targetTs *topo.Server, meta *clusterMigrateMeta) (string, error) {

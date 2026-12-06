@@ -73,7 +73,7 @@ func TestBuildReverseRuleFilter(t *testing.T) {
 	parser := sqlparser.NewTestParser()
 
 	unshardedShard := topo.NewShardInfo("commerce", "0", &topodatapb.Shard{}, nil)
-	filter, err := buildReverseRuleFilter("orders", "commerce", "commerce", unshardedShard, nil)
+	filter, err := buildReverseRuleFilter("orders", "commerce", "commerce", unshardedShard, unshardedShard, nil, nil, false)
 	require.NoError(t, err)
 	assert.Equal(t, "select * from `orders`", filter)
 
@@ -96,9 +96,23 @@ func TestBuildReverseRuleFilter(t *testing.T) {
 	shardedShard := topo.NewShardInfo("commerce", "-80", &topodatapb.Shard{
 		KeyRange: &topodatapb.KeyRange{End: []byte{0x80}},
 	}, nil)
-	filter, err = buildReverseRuleFilter("orders", "commerce", "commerce_fed", shardedShard, ksSchema)
+	targetSplitShard := topo.NewShardInfo("commerce_fed", "-40", &topodatapb.Shard{
+		KeyRange: &topodatapb.KeyRange{End: []byte{0x40}},
+	}, nil)
+	// Equal ranges with matching primary vindexes need no in_keyrange filter.
+	filter, err = buildReverseRuleFilter("orders", "commerce", "commerce_fed", shardedShard, shardedShard, ksSchema, ksSchema, false)
+	require.NoError(t, err)
+	assert.Equal(t, "select * from `orders`", filter)
+
+	// Unequal shard ranges qualify the vindex with toKs when present on target.
+	filter, err = buildReverseRuleFilter("orders", "commerce", "commerce_fed", shardedShard, targetSplitShard, ksSchema, ksSchema, false)
 	require.NoError(t, err)
 	assert.Equal(t, "select * from `orders` where in_keyrange(tenant_id, id, 'commerce_fed.hash', '-80')", filter)
+
+	// Sharded-to-unsharded falls back to the native vindex type when toKs has no vindex.
+	filter, err = buildReverseRuleFilter("orders", "commerce", "commerce_fed", shardedShard, unshardedShard, ksSchema, nil, true)
+	require.NoError(t, err)
+	assert.Equal(t, "select * from `orders` where in_keyrange(tenant_id, id, 'hash', '-80')", filter)
 }
 
 func TestParseTabletTypes(t *testing.T) {

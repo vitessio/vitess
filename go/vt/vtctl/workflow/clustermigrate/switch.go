@@ -92,7 +92,13 @@ func (s *Service) switchTraffic(ctx context.Context, req *vtctldatapb.ClusterMig
 	// Hold keyspace locks longer than the operation timeout so pre-PoNR rollback
 	// can always clear DeniedTables cleanly if catch-up times out.
 	lockTTL := timeout + 60*time.Second
-	sourceLockCtx, targetLockCtx, unlock, err := lockBothClusterKeyspaces(ctx, sourceTs, meta.SourceCluster, meta.SourceKeyspace, s.ts, meta.TargetCluster, meta.TargetKeyspace, "ClusterMigrateSwitchTraffic", lockTTL)
+	sourceLockCtx, targetLockCtx, unlock, err := lockBothClusterKeyspaces(
+		ctx,
+		sourceTs, lockOrderKey(meta.SourceTopoKey, meta.SourceCluster, meta.SourceKeyspace), meta.SourceKeyspace,
+		s.ts, lockOrderKey(meta.TargetTopoKey, meta.TargetCluster, meta.TargetKeyspace), meta.TargetKeyspace,
+		"ClusterMigrateSwitchTraffic",
+		lockTTL,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -106,13 +112,32 @@ func (s *Service) switchTraffic(ctx context.Context, req *vtctldatapb.ClusterMig
 	if err != nil {
 		return nil, err
 	}
+	if meta.Creating {
+		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"ClusterMigrate %s.%s did not finish creating; run ClusterMigrateCancel to clean up",
+			meta.TargetKeyspace, meta.Workflow)
+	}
 
-	if journal, jErr := s.loadJournal(ctx, meta.TargetKeyspace, meta.Workflow); jErr != nil {
+	if journal, journalVer, jErr := s.loadJournalWithVersion(ctx, meta.TargetKeyspace, meta.Workflow); jErr != nil {
 		return nil, jErr
-	} else if journal != nil && (journal.Phase == journalPhaseCompleting || journal.Phase == journalPhaseCancelling) {
+	} else if journal != nil && journal.Phase == journalPhaseCompleting {
 		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
 			"ClusterMigrate %s.%s is already %s; retry that operation to finish cleanup",
 			meta.TargetKeyspace, meta.Workflow, journal.Phase)
+	} else if journal != nil && journal.Phase == journalPhaseCancelling {
+		targetRules, rErr := topotools.GetKeyspaceRouteTargets(ctx, s.ts)
+		if rErr != nil {
+			return nil, rErr
+		}
+		cleared, cErr := s.clearPhantomCancellingJournal(ctx, meta, journal, journalVer, targetRules, checkLocks)
+		if cErr != nil {
+			return nil, cErr
+		}
+		if !cleared {
+			return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+				"ClusterMigrate %s.%s is already %s; retry that operation to finish cleanup",
+				meta.TargetKeyspace, meta.Workflow, journal.Phase)
+		}
 	}
 
 	startState, _ := describeRoutingState(ctx, sourceTs, s.ts, meta)
@@ -126,7 +151,16 @@ func (s *Service) switchTraffic(ctx context.Context, req *vtctldatapb.ClusterMig
 	}
 
 	if switchReplica || switchRdonly {
-		if err := s.switchReads(ctx, checkLocks, meta, sourceTs, switchReplica, switchRdonly, direction, maxLagSecs); err != nil {
+		// If writes just succeeded post-PoNR while the caller disconnected,
+		// finish switching the requested read types under a bounded detached
+		// context so reads are not stranded on the old cluster.
+		readCtx := ctx
+		var readCancel context.CancelFunc
+		if switchPrimary && ctx.Err() != nil {
+			readCtx, readCancel = context.WithTimeout(context.WithoutCancel(ctx), timeout+30*time.Second)
+			defer readCancel()
+		}
+		if err := s.switchReads(readCtx, checkLocks, meta, sourceTs, switchReplica, switchRdonly, direction, maxLagSecs); err != nil {
 			return nil, err
 		}
 	}
@@ -167,9 +201,9 @@ func (s *Service) switchReads(
 				"cannot switch reads while an incomplete %s switch (phase=%s) is pending; retry that operation first",
 				j.Direction, j.Phase)
 		}
-		if j.Direction != directionString(direction) || (j.ReadReplica && !switchReplica) || (j.ReadRdonly && !switchRdonly) {
+		if (j.ReadReplica && !switchReplica) || (j.ReadRdonly && !switchRdonly) {
 			return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
-				"cannot switch reads while an incomplete %s switching_reads (replica=%v, rdonly=%v) is pending; retry that operation first",
+				"cannot switch reads while an incomplete %s switching_reads (replica=%v, rdonly=%v) is pending; include those tablet types to finish or roll back",
 				j.Direction, j.ReadReplica, j.ReadRdonly)
 		}
 	}
@@ -267,8 +301,38 @@ func (s *Service) validateWorkflowReadyToSwitch(
 					"cannot switch traffic: workflow %s stream %d on shard %s is %s (must be Running, message: %s)",
 					workflow, st.Id, sp.shard.ShardName(), st.State.String(), st.Message)
 			}
-			if maxLagSecs > 0 && st.TimeUpdated != nil && st.TimeUpdated.Seconds > 0 {
-				lag := now - st.TimeUpdated.Seconds
+			if strings.Contains(strings.ToLower(st.Message), "error") {
+				return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+					"cannot switch traffic: workflow %s stream %d on shard %s has error message: %s",
+					workflow, st.Id, sp.shard.ShardName(), st.Message)
+			}
+			if st.Pos == "" {
+				return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+					"cannot switch traffic: workflow %s stream %d on shard %s has not initialized a replication position yet",
+					workflow, st.Id, sp.shard.ShardName())
+			}
+			if maxLagSecs > 0 {
+				if st.TimeUpdated == nil || st.TimeUpdated.Seconds == 0 {
+					return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+						"cannot switch traffic: workflow %s stream %d on shard %s has unknown replication lag (time_updated=0)",
+						workflow, st.Id, sp.shard.ShardName())
+				}
+				lastUpdated := st.TimeUpdated.Seconds
+				var lastTx, lastHeartbeat int64
+				if st.TransactionTimestamp != nil {
+					lastTx = st.TransactionTimestamp.Seconds
+				}
+				if st.TimeHeartbeat != nil {
+					lastHeartbeat = st.TimeHeartbeat.Seconds
+				}
+				// Match Vitess getVReplicationTrxLag: when idle at the tip,
+				// heartbeats set time_updated == time_heartbeat > transaction_timestamp.
+				// When replaying old binlogs or throttled, time_updated advances
+				// without matching time_heartbeat so lag reflects transaction_timestamp.
+				if lastTx == 0 || (lastUpdated == lastHeartbeat && lastUpdated > lastTx) {
+					lastTx = lastUpdated
+				}
+				lag := now - lastTx
 				if lag > maxLagSecs {
 					return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
 						"cannot switch traffic: workflow %s stream %d on shard %s lag is %ds (max allowed %ds)",
@@ -298,6 +362,30 @@ func (s *Service) validateWorkflowReadyToSwitch(
 					workflow, sp.shard.ShardName(), remaining)
 			}
 		}
+	}
+	return nil
+}
+
+func (s *Service) checkNoUntrackedTables(ctx context.Context, ts *topo.Server, keyspace, peerName string, trackedTables []string) error {
+	liveTablesRaw, err := s.getTablesInKeyspace(ctx, ts, keyspace)
+	if err != nil {
+		return vterrors.Wrapf(err, "failed to check live tables on %s.%s", peerName, keyspace)
+	}
+	liveTables := filterUserTables(liveTablesRaw)
+	tracked := make(map[string]bool, len(trackedTables))
+	for _, t := range trackedTables {
+		tracked[t] = true
+	}
+	var untracked []string
+	for _, t := range liveTables {
+		if !tracked[t] {
+			untracked = append(untracked, t)
+		}
+	}
+	if len(untracked) > 0 {
+		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"cannot switch traffic: untracked table(s) created on %s.%s after ClusterMigrateCreate: %s",
+			peerName, keyspace, strings.Join(untracked, ", "))
 	}
 	return nil
 }
@@ -350,30 +438,94 @@ func (s *Service) switchWrites(
 	if err != nil {
 		return err
 	}
-	if journal != nil && (journal.Phase == journalPhaseSwitchingReads || journal.Direction != directionString(direction)) {
-		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
-			"cannot start %s write switch while an incomplete %s switch (phase=%s) is pending; retry that operation first",
-			directionString(direction), journal.Direction, journal.Phase)
-	}
 
-	_, _, fromRevRunning, err := s.inspectWorkflowStreams(ctx, fromPrimaries, from.workflow)
+	_, _, _, fromRevRunning, err := s.inspectWorkflowStreams(ctx, fromPrimaries, from.workflow)
 	if err != nil {
 		return err
-	}
-
-	if journal == nil && fromRules[from.keyspace] == desiredFromRoute && toRules[to.keyspace] == desiredToRoute && fromRevRunning {
-		return nil
 	}
 
 	fromDenied, err := allPrimariesDenied(ctx, from.ts, from.keyspace, fromPrimaries)
 	if err != nil {
 		return err
 	}
+	toDenied, err := allPrimariesDenied(ctx, to.ts, to.keyspace, toPrimaries)
+	if err != nil {
+		return err
+	}
+
+	writesAlreadySwitched := fromRules[from.keyspace] == desiredFromRoute && toRules[to.keyspace] == desiredToRoute && fromRevRunning
+	if journal == nil && writesAlreadySwitched {
+		return nil
+	}
+	// If a prior all-tablet-types SwitchTraffic already finished switching writes
+	// and crashed mid-switchReads, allow retrying the same SwitchTraffic call to
+	// skip switchWrites and resume switchReads cleanly.
+	if journal != nil && journal.Phase == journalPhaseSwitchingReads && writesAlreadySwitched {
+		return nil
+	}
+	// Disambiguate a phantom pre_ponr journal left by a delayed in-flight
+	// Create(journal=pre_ponr) from a lease-expired zombie SwitchTraffic that
+	// landed AFTER a competing switch already finished and deleted its journal.
+	// A real pre_ponr switch ALWAYS has its destination side write-denied.
+	if journal != nil && journal.Phase == journalPhasePrePoNR {
+		if journal.Direction == directionString(direction) && writesAlreadySwitched && !toDenied {
+			if err := checkLocks(); err != nil {
+				return err
+			}
+			s.logger.Warn("clearing phantom pre_ponr journal left by delayed zombie switch after writes already switched",
+				slog.String("target_keyspace", meta.TargetKeyspace),
+				slog.String("workflow", meta.Workflow),
+				slog.String("direction", journal.Direction),
+			)
+			if err := s.deleteJournalCAS(ctx, meta.TargetKeyspace, meta.Workflow, journalVer); err != nil {
+				return vterrors.Wrapf(err, "failed to clear phantom pre_ponr journal")
+			}
+			return nil
+		}
+		// Opposite-direction phantom pre_ponr: e.g., zombie forward switch wrote
+		// pre_ponr(forward) after forward switch already completed, and caller
+		// is now running ReverseTraffic (where from=target is live & unfenced
+		// and to=source is denied).
+		fromCurrentlyLive := fromRules[from.keyspace] == (topo.KeyspaceRoute{Keyspace: from.keyspace}) && !fromDenied && toDenied
+		if journal.Direction != directionString(direction) && fromCurrentlyLive {
+			if err := checkLocks(); err != nil {
+				return err
+			}
+			s.logger.Warn("clearing phantom opposite-direction pre_ponr journal left by delayed zombie switch",
+				slog.String("target_keyspace", meta.TargetKeyspace),
+				slog.String("workflow", meta.Workflow),
+				slog.String("journal_direction", journal.Direction),
+				slog.String("requested_direction", directionString(direction)),
+			)
+			if err := s.deleteJournalCAS(ctx, meta.TargetKeyspace, meta.Workflow, journalVer); err != nil {
+				return vterrors.Wrapf(err, "failed to clear phantom pre_ponr journal")
+			}
+			journal = nil
+			journalVer = nil
+		}
+	}
+	if journal != nil && (journal.Phase == journalPhaseSwitchingReads || journal.Direction != directionString(direction)) {
+		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"cannot start %s write switch while an incomplete %s switch (phase=%s) is pending; retry that operation first",
+			directionString(direction), journal.Direction, journal.Phase)
+	}
 
 	resumePostPoNR := shouldResumePostPoNR(journal, direction, fromDenied)
+	if !resumePostPoNR && journal != nil && journal.Phase == journalPhasePoNR && journal.Direction == directionString(direction) {
+		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"inconsistent post-PoNR journal for %s.%s: journal is ponr_reached (%s) but source shards are no longer denied",
+			meta.TargetKeyspace, meta.Workflow, journal.Direction)
+	}
 
 	if !resumePostPoNR {
 		if shouldRecoverPrePoNR(journal, direction) {
+			// Hard SingleWriter guard: NEVER unfence fromPrimaries during pre-PoNR
+			// recovery unless every destination shard primary is confirmed denied.
+			if !toDenied {
+				return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+					"refusing pre-PoNR recovery for %s.%s: destination %s.%s is not write-denied",
+					meta.TargetKeyspace, meta.Workflow, to.peerName, to.keyspace)
+			}
 			s.logger.Warn("recovering from pre-PoNR switch crash",
 				slog.String("target_keyspace", meta.TargetKeyspace),
 				slog.String("workflow", meta.Workflow),
@@ -388,34 +540,29 @@ func (s *Service) switchWrites(
 			// previous rollbackPrePoNR failed mid-way. Safe because toPrimaries
 			// are still write-denied pre-PoNR. Respect force so a failed primary
 			// RefreshState is never silently swallowed.
-			if err := s.setDeniedTables(fromLockCtx, from.ts, from.keyspace, fromPrimaries, meta.Tables, true, force); err != nil {
+			if err := s.setDeniedTables(fromLockCtx, from.ts, from.keyspace, fromPrimaries, meta.Tables, true, force, checkLocks); err != nil {
 				return vterrors.Wrapf(err, "failed clearing leftover DeniedTables during pre-PoNR recovery")
 			}
 			if err := s.startWorkflow(ctx, toPrimaries, to.workflow); err != nil {
 				return vterrors.Wrapf(err, "failed restarting target streams during pre-PoNR recovery")
 			}
+			// Pre-PoNR recovery has fully restored normal pre-switch state
+			// (from writable, to streams Running). Clear the pre_ponr journal
+			// now so a transient lag check below does not leave a stale
+			// pre_ponr journal behind while restarted streams catch up.
+			if err := checkLocks(); err != nil {
+				return err
+			}
+			if err := s.deleteJournalCAS(ctx, meta.TargetKeyspace, meta.Workflow, journalVer); err != nil {
+				return vterrors.Wrapf(err, "failed clearing recovered pre-PoNR journal")
+			}
+			journal = nil
+			journalVer = nil
 		}
 
 		// Guard against newly created tables on from not covered by VReplication.
-		liveTablesRaw, err := s.getTablesInKeyspace(ctx, from.ts, from.keyspace)
-		if err != nil {
-			return vterrors.Wrapf(err, "failed to check live tables on %s.%s", from.peerName, from.keyspace)
-		}
-		liveTables := filterUserTables(liveTablesRaw)
-		tracked := make(map[string]bool, len(meta.Tables))
-		for _, t := range meta.Tables {
-			tracked[t] = true
-		}
-		var untracked []string
-		for _, t := range liveTables {
-			if !tracked[t] {
-				untracked = append(untracked, t)
-			}
-		}
-		if len(untracked) > 0 {
-			return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
-				"cannot switch traffic: untracked table(s) created on %s.%s after ClusterMigrateCreate: %s",
-				from.peerName, from.keyspace, strings.Join(untracked, ", "))
+		if err := s.checkNoUntrackedTables(ctx, from.ts, from.keyspace, from.peerName, meta.Tables); err != nil {
+			return err
 		}
 
 		if err := s.validateWorkflowReadyToSwitch(ctx, toPrimaries, to.workflow, maxLagSecs); err != nil {
@@ -467,7 +614,7 @@ func (s *Service) switchWrites(
 			if lockErr := checkLocks(); lockErr != nil {
 				return
 			}
-			if err := s.setDeniedTables(rbCtx, from.ts, from.keyspace, fromPrimaries, meta.Tables, true, force); err != nil {
+			if err := s.setDeniedTables(rbCtx, from.ts, from.keyspace, fromPrimaries, meta.Tables, true, force, checkLocks); err != nil {
 				rollbackOK = false
 				s.logger.Error("rollback failed to clear DeniedTables",
 					slog.String("cluster", from.peerName),
@@ -515,7 +662,7 @@ func (s *Service) switchWrites(
 			rollbackPrePoNR()
 			return err
 		}
-		if err := s.setDeniedTables(fromLockCtx, from.ts, from.keyspace, fromPrimaries, meta.Tables, false, force); err != nil {
+		if err := s.setDeniedTables(fromLockCtx, from.ts, from.keyspace, fromPrimaries, meta.Tables, false, force, checkLocks); err != nil {
 			rollbackPrePoNR()
 			return vterrors.Wrapf(err, "failed to stop writes on %s.%s", from.peerName, from.keyspace)
 		}
@@ -526,13 +673,20 @@ func (s *Service) switchWrites(
 			return err
 		}
 		if s.buggify == nil || !s.buggify.SkipDrainInFlightTx {
-			if err := s.drainInFlightTransactions(ctx, fromPrimaries, meta.Tables); err != nil {
+			if err := s.drainInFlightTransactions(ctx, from.ts, from.keyspace, fromPrimaries, meta.Tables); err != nil {
 				rollbackPrePoNR()
 				return vterrors.Wrapf(err, "failed to drain in-flight transactions on %s.%s", from.peerName, from.keyspace)
 			}
 		}
 
-		fromPositions, err := s.collectPrimaryPositions(ctx, fromPrimaries)
+		// Re-check for untracked tables AFTER writes are frozen so a CREATE TABLE
+		// that raced between pre-flight validation and Step 1a is never stranded.
+		if err := s.checkNoUntrackedTables(ctx, from.ts, from.keyspace, from.peerName, meta.Tables); err != nil {
+			rollbackPrePoNR()
+			return err
+		}
+
+		fromPositions, err := s.collectPrimaryPositions(ctx, from.ts, from.keyspace, fromPrimaries)
 		if err != nil {
 			rollbackPrePoNR()
 			return vterrors.Wrapf(err, "failed to read primary positions on %s.%s", from.peerName, from.keyspace)
@@ -548,7 +702,7 @@ func (s *Service) switchWrites(
 			return vterrors.Wrapf(err, "failed waiting for catchup on %s.%s", to.peerName, to.keyspace)
 		}
 
-		toPositions, err := s.collectPrimaryPositions(ctx, toPrimaries)
+		toPositions, err := s.collectPrimaryPositions(ctx, to.ts, to.keyspace, toPrimaries)
 		if err != nil {
 			rollbackPrePoNR()
 			return vterrors.Wrapf(err, "failed to read primary positions on %s.%s", to.peerName, to.keyspace)
@@ -573,10 +727,29 @@ func (s *Service) switchWrites(
 		journal.Phase = journalPhasePoNR
 		journal.FromPositions = fromPositions
 		journal.ToPositions = toPositions
-		journalVer, err = s.saveJournalCAS(ctx, meta.TargetKeyspace, meta.Workflow, journal, journalVer)
-		if err != nil {
-			rollbackPrePoNR()
-			return vterrors.Wrapf(err, "failed to persist PoNR switch journal")
+		newVer, saveErr := s.saveJournalCAS(ctx, meta.TargetKeyspace, meta.Workflow, journal, journalVer)
+		if saveErr != nil {
+			if s.buggify != nil && s.buggify.SkipPoNRReRead {
+				journalVer = nil
+				rollbackPrePoNR()
+				return vterrors.Wrapf(saveErr, "failed to persist PoNR switch journal")
+			}
+			// Re-read the journal to disambiguate an after-commit reply drop:
+			// if ponr_reached already committed in topo, we MUST proceed post-PoNR
+			// and MUST NEVER run rollbackPrePoNR (which would delete reverse streams
+			// while ponr_reached remains committed).
+			curJ, curVer, readErr := s.loadJournalWithVersion(ctx, meta.TargetKeyspace, meta.Workflow)
+			if readErr == nil && curJ != nil && curJ.Phase == journalPhasePoNR && curJ.AttemptID == journal.AttemptID {
+				journalVer = curVer
+			} else {
+				if readErr == nil && curJ != nil && curJ.Phase == journalPhasePrePoNR && curJ.AttemptID == journal.AttemptID {
+					journalVer = curVer
+					rollbackPrePoNR()
+				}
+				return vterrors.Wrapf(saveErr, "failed to persist PoNR switch journal")
+			}
+		} else {
+			journalVer = newVer
 		}
 	} else {
 		s.logger.Info("resuming post-PoNR write switch",
@@ -590,13 +763,14 @@ func (s *Service) switchWrites(
 	// never leaves to writable while routes still point to from.
 	postCtx, postCancel := context.WithTimeout(context.WithoutCancel(ctx), timeout+30*time.Second)
 	defer postCancel()
-	postToLockCtx := context.WithoutCancel(toLockCtx)
+	postToLockCtx, postToLockCancel := context.WithTimeout(context.WithoutCancel(toLockCtx), timeout+30*time.Second)
+	defer postToLockCancel()
 
 	// Step 4 (Post-PoNR): Allow writes on to primaries (only while lock leases remain valid).
 	if err := checkLocks(); err != nil {
 		return err
 	}
-	if err := s.setDeniedTables(postToLockCtx, to.ts, to.keyspace, toPrimaries, meta.Tables, true, force); err != nil {
+	if err := s.setDeniedTables(postToLockCtx, to.ts, to.keyspace, toPrimaries, meta.Tables, true, force, checkLocks); err != nil {
 		return vterrors.Wrapf(err, "failed to allow writes on %s.%s", to.peerName, to.keyspace)
 	}
 

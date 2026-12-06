@@ -99,11 +99,11 @@ type StreamCreator func(
 // TabletCleanupHooks optionally cleans up auxiliary VDiff data and optimizes
 // _vt.copy_state after workflow deletion on a tablet.
 type TabletCleanupHooks struct {
-	// DeleteVDiff removes VDiff rows associated with workflow on tablet.
-	DeleteVDiff func(ctx context.Context, tablet *topodatapb.Tablet, workflow string)
+	// DeleteVDiff removes VDiff rows associated with workflow on tablet using the fenced tmc.
+	DeleteVDiff func(ctx context.Context, tmc tmclient.TabletManagerClient, tablet *topodatapb.Tablet, workflow string)
 
-	// OptimizeCopyState asynchronously rebuilds _vt.copy_state on tablet.
-	OptimizeCopyState func(tablet *topodatapb.Tablet)
+	// OptimizeCopyState asynchronously rebuilds _vt.copy_state on tablet using the fenced tmc.
+	OptimizeCopyState func(tmc tmclient.TabletManagerClient, tablet *topodatapb.Tablet)
 }
 
 // BuggifyConfig enables deliberate planted regressions used exclusively by
@@ -132,6 +132,14 @@ type BuggifyConfig struct {
 	// SkipLeaseFencingCheck disables active keyspace lock lease verification
 	// before mutations (re-introducing Bug #21 zombie operator races).
 	SkipLeaseFencingCheck bool
+
+	// SkipFreshPrimaryVerify skips re-verifying topo PrimaryAlias during
+	// drainInFlightTransactions and collectPrimaryPositions (re-introducing CP-1).
+	SkipFreshPrimaryVerify bool
+
+	// SkipPoNRReRead skips re-reading the journal on ambiguous PoNR save error
+	// and immediately runs rollbackPrePoNR (re-introducing CP-2).
+	SkipPoNRReRead bool
 }
 
 // Option configures a Service.

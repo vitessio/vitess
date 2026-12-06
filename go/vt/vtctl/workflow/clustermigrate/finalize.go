@@ -49,6 +49,7 @@ func (s *Service) openSourceForFinalize(
 	ctx context.Context,
 	meta *clusterMigrateMeta,
 	ignoreSource bool,
+	requireSourceCleanup bool,
 	expectedPhase switchJournalPhase,
 ) (*topo.Server, error) {
 	if ignoreSource {
@@ -59,7 +60,20 @@ func (s *Service) openSourceForFinalize(
 		return sourceTs, nil
 	}
 	if isMissingExternalClusterErr(err) {
+		if expectedPhase == journalPhaseCancelling && meta.Creating {
+			s.logger.Warn("source peer registration absent for incomplete Create; continuing Cancel cleanup on target",
+				slog.String("target_keyspace", meta.TargetKeyspace),
+				slog.String("workflow", meta.Workflow),
+				slog.String("source_cluster", meta.SourceCluster),
+			)
+			return nil, nil
+		}
 		if j, jErr := s.loadJournal(ctx, meta.TargetKeyspace, meta.Workflow); jErr == nil && j != nil && j.Phase == expectedPhase {
+			if requireSourceCleanup && j.IgnoredSource {
+				return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+					"source peer %q was already removed by an earlier --ignore-source-keyspace attempt; pass --ignore-source-keyspace or clean up source manually",
+					meta.SourceCluster)
+			}
 			s.logger.Warn("source peer registration already cleaned up by earlier finalization attempt; continuing retry",
 				slog.String("target_keyspace", meta.TargetKeyspace),
 				slog.String("workflow", meta.Workflow),
@@ -75,10 +89,10 @@ func (s *Service) openSourceForFinalize(
 func (s *Service) runTabletCleanupHooks(ctx context.Context, primaries []shardPrimary, workflow string) {
 	for _, sp := range primaries {
 		if s.cleanup.DeleteVDiff != nil {
-			s.cleanup.DeleteVDiff(ctx, sp.primary.Tablet, workflow)
+			s.cleanup.DeleteVDiff(ctx, s.tmc, sp.primary.Tablet, workflow)
 		}
 		if s.cleanup.OptimizeCopyState != nil {
-			s.cleanup.OptimizeCopyState(sp.primary.Tablet)
+			s.cleanup.OptimizeCopyState(s.tmc, sp.primary.Tablet)
 		}
 	}
 }
@@ -91,7 +105,7 @@ func (s *Service) Complete(ctx context.Context, req *vtctldatapb.ClusterMigrateC
 		return nil, err
 	}
 
-	sourceTs, err := s.openSourceForFinalize(ctx, meta, req.IgnoreSourceKeyspace, journalPhaseCompleting)
+	sourceTs, err := s.openSourceForFinalize(ctx, meta, req.IgnoreSourceKeyspace, req.CleanupSource, journalPhaseCompleting)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +117,13 @@ func (s *Service) Complete(ctx context.Context, req *vtctldatapb.ClusterMigrateC
 	if sourceTs != nil {
 		var unlock func(*error)
 		var lockErr error
-		sourceLockCtx, targetLockCtx, unlock, lockErr = lockBothClusterKeyspaces(ctx, sourceTs, meta.SourceCluster, meta.SourceKeyspace, s.ts, meta.TargetCluster, meta.TargetKeyspace, "ClusterMigrateComplete", defaultTimeout+60*time.Second)
+		sourceLockCtx, targetLockCtx, unlock, lockErr = lockBothClusterKeyspaces(
+			ctx,
+			sourceTs, lockOrderKey(meta.SourceTopoKey, meta.SourceCluster, meta.SourceKeyspace), meta.SourceKeyspace,
+			s.ts, lockOrderKey(meta.TargetTopoKey, meta.TargetCluster, meta.TargetKeyspace), meta.TargetKeyspace,
+			"ClusterMigrateComplete",
+			defaultTimeout+60*time.Second,
+		)
 		if lockErr != nil {
 			return nil, lockErr
 		}
@@ -121,17 +141,62 @@ func (s *Service) Complete(ctx context.Context, req *vtctldatapb.ClusterMigrateC
 	s = s.withFencedTMC(checkLocks)
 
 	// Re-load metadata UNDER the lock to prevent a TOCTOU race with concurrent Cancel/Complete.
-	meta, err = s.loadMeta(ctx, req.TargetKeyspace, req.Workflow)
+	meta, metaVer, err := s.loadMetaWithVersion(ctx, req.TargetKeyspace, req.Workflow)
 	if err != nil {
 		return nil, err
+	}
+	if meta.Creating {
+		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"cannot complete ClusterMigrate %s.%s: Create did not finish (run ClusterMigrateCancel to clean up)",
+			meta.TargetKeyspace, meta.Workflow)
 	}
 
 	journal, journalVer, jErr := s.loadJournalWithVersion(ctx, meta.TargetKeyspace, meta.Workflow)
 	if jErr != nil {
 		return nil, jErr
 	}
+	if journal != nil && (journal.Phase == journalPhaseCancelling || (journal.Phase == journalPhasePrePoNR && journal.Direction == "forward")) {
+		targetRules, rErr := topotools.GetKeyspaceRouteTargets(ctx, s.ts)
+		if rErr != nil {
+			return nil, rErr
+		}
+		if journal.Phase == journalPhaseCancelling {
+			cleared, cErr := s.clearPhantomCancellingJournal(ctx, meta, journal, journalVer, targetRules, checkLocks)
+			if cErr != nil {
+				return nil, cErr
+			}
+			if cleared {
+				journal = nil
+				journalVer = nil
+			}
+		} else if targetRules[meta.TargetKeyspace] == (topo.KeyspaceRoute{Keyspace: meta.TargetKeyspace}) {
+			targetPrimaries, pErr := loadServingShardPrimaries(ctx, s.ts, meta.TargetKeyspace)
+			if pErr != nil {
+				return nil, pErr
+			}
+			dstDenied, dErr := allPrimariesDenied(ctx, s.ts, meta.TargetKeyspace, targetPrimaries)
+			if dErr != nil {
+				return nil, dErr
+			}
+			if !dstDenied {
+				if err := checkLocks(); err != nil {
+					return nil, err
+				}
+				s.logger.Warn("clearing phantom pre_ponr(forward) journal left by delayed zombie switch while target is live",
+					slog.String("target_keyspace", meta.TargetKeyspace),
+					slog.String("workflow", meta.Workflow),
+				)
+				if err := s.deleteJournalCAS(ctx, meta.TargetKeyspace, meta.Workflow, journalVer); err != nil {
+					return nil, err
+				}
+				journal = nil
+				journalVer = nil
+			}
+		}
+	}
 	resumingComplete := journal != nil && journal.Phase == journalPhaseCompleting
-	if journal != nil && !resumingComplete {
+	disasterFinalizeReads := req.IgnoreSourceKeyspace && journal != nil && journal.Phase == journalPhaseSwitchingReads
+	if journal != nil && !resumingComplete && !disasterFinalizeReads {
 		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
 			"cannot complete ClusterMigrate %s.%s while an incomplete %s switch (phase=%s) is pending; retry the switch first",
 			meta.TargetKeyspace, meta.Workflow, journal.Direction, journal.Phase)
@@ -151,15 +216,20 @@ func (s *Service) Complete(ctx context.Context, req *vtctldatapb.ClusterMigrateC
 		if targetRules[meta.TargetKeyspace] != wantLocal {
 			return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "cannot complete ClusterMigrate %s.%s: writes are not switched to target", meta.TargetKeyspace, meta.Workflow)
 		}
-		if targetRules[meta.TargetKeyspace+replicaTabletSuffix] != wantLocal {
-			return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "cannot complete ClusterMigrate %s.%s: replica reads are not switched to target", meta.TargetKeyspace, meta.Workflow)
+		if !disasterFinalizeReads {
+			if targetRules[meta.TargetKeyspace+replicaTabletSuffix] != wantLocal {
+				return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "cannot complete ClusterMigrate %s.%s: replica reads are not switched to target", meta.TargetKeyspace, meta.Workflow)
+			}
+			if targetRules[meta.TargetKeyspace+rdonlyTabletSuffix] != wantLocal {
+				return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "cannot complete ClusterMigrate %s.%s: rdonly reads are not switched to target", meta.TargetKeyspace, meta.Workflow)
+			}
 		}
 
-		_, _, toRunning, err := s.inspectWorkflowStreams(ctx, targetPrimaries, meta.Workflow)
+		_, _, anyForwardRunning, _, err := s.inspectWorkflowStreams(ctx, targetPrimaries, meta.Workflow)
 		if err != nil {
 			return nil, err
 		}
-		if toRunning {
+		if anyForwardRunning {
 			return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "cannot complete ClusterMigrate %s.%s: forward VReplication streams are still running", meta.TargetKeyspace, meta.Workflow)
 		}
 
@@ -170,9 +240,10 @@ func (s *Service) Complete(ctx context.Context, req *vtctldatapb.ClusterMigrateC
 			return nil, err
 		}
 		journalVer, err = s.saveJournalCAS(ctx, meta.TargetKeyspace, meta.Workflow, &clusterMigrateJournal{
-			Direction: "complete",
-			Phase:     journalPhaseCompleting,
-			AttemptID: s.now().UnixNano(),
+			Direction:     "complete",
+			Phase:         journalPhaseCompleting,
+			AttemptID:     s.now().UnixNano(),
+			IgnoredSource: req.IgnoreSourceKeyspace,
 		}, journalVer)
 		if err != nil {
 			return nil, vterrors.Wrapf(err, "failed to persist completing journal")
@@ -245,7 +316,7 @@ func (s *Service) Complete(ctx context.Context, req *vtctldatapb.ClusterMigrateC
 	if err := checkLocks(); err != nil {
 		return nil, err
 	}
-	if err := s.ts.DeleteMetadata(ctx, metaKey(meta.TargetKeyspace, meta.Workflow)); err != nil && !topo.IsErrType(err, topo.NoNode) {
+	if err := s.deleteMetaCAS(ctx, meta.TargetKeyspace, meta.Workflow, metaVer); err != nil {
 		return nil, err
 	}
 	if checkLocks() == nil {
@@ -277,7 +348,7 @@ func (s *Service) Cancel(ctx context.Context, req *vtctldatapb.ClusterMigrateCan
 		return nil, err
 	}
 
-	sourceTs, err := s.openSourceForFinalize(ctx, meta, req.IgnoreSourceKeyspace, journalPhaseCancelling)
+	sourceTs, err := s.openSourceForFinalize(ctx, meta, req.IgnoreSourceKeyspace, false, journalPhaseCancelling)
 	if err != nil {
 		return nil, err
 	}
@@ -288,7 +359,13 @@ func (s *Service) Cancel(ctx context.Context, req *vtctldatapb.ClusterMigrateCan
 	var sourceLockCtx, targetLockCtx context.Context
 	if sourceTs != nil {
 		var unlock func(*error)
-		sourceLockCtx, targetLockCtx, unlock, err = lockBothClusterKeyspaces(ctx, sourceTs, meta.SourceCluster, meta.SourceKeyspace, s.ts, meta.TargetCluster, meta.TargetKeyspace, "ClusterMigrateCancel", defaultTimeout+60*time.Second)
+		sourceLockCtx, targetLockCtx, unlock, err = lockBothClusterKeyspaces(
+			ctx,
+			sourceTs, lockOrderKey(meta.SourceTopoKey, meta.SourceCluster, meta.SourceKeyspace), meta.SourceKeyspace,
+			s.ts, lockOrderKey(meta.TargetTopoKey, meta.TargetCluster, meta.TargetKeyspace), meta.TargetKeyspace,
+			"ClusterMigrateCancel",
+			defaultTimeout+60*time.Second,
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -305,7 +382,7 @@ func (s *Service) Cancel(ctx context.Context, req *vtctldatapb.ClusterMigrateCan
 	s = s.withFencedTMC(checkLocks)
 
 	// Re-load metadata UNDER the lock to prevent a TOCTOU race with concurrent Complete/Cancel.
-	meta, err = s.loadMeta(ctx, req.TargetKeyspace, req.Workflow)
+	meta, metaVer, err := s.loadMetaWithVersion(ctx, req.TargetKeyspace, req.Workflow)
 	if err != nil {
 		return nil, err
 	}
@@ -314,13 +391,22 @@ func (s *Service) Cancel(ctx context.Context, req *vtctldatapb.ClusterMigrateCan
 	if err != nil {
 		return nil, err
 	}
-	if targetRules[meta.TargetKeyspace] == (topo.KeyspaceRoute{Keyspace: meta.TargetKeyspace}) {
-		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "cannot cancel ClusterMigrate %s.%s: writes are switched to target (reverse traffic first)", meta.TargetKeyspace, meta.Workflow)
-	}
-
 	journal, journalVer, err := s.loadJournalWithVersion(ctx, meta.TargetKeyspace, meta.Workflow)
 	if err != nil {
 		return nil, err
+	}
+	wantTargetLocal := topo.KeyspaceRoute{Keyspace: meta.TargetKeyspace}
+	if targetRules[meta.TargetKeyspace] == wantTargetLocal {
+		// If a zombie Cancel's delayed Create(journal=cancelling) landed after
+		// writes switched to target, clear the phantom cancelling journal so
+		// ReverseTraffic and Complete are not deadlocked.
+		if _, cErr := s.clearPhantomCancellingJournal(ctx, meta, journal, journalVer, targetRules, checkLocks); cErr != nil {
+			return nil, cErr
+		}
+		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "cannot cancel ClusterMigrate %s.%s: writes are switched to target (reverse traffic first)", meta.TargetKeyspace, meta.Workflow)
+	}
+	if sourceTs == nil && !req.KeepData && (targetRules[meta.TargetKeyspace+replicaTabletSuffix] == wantTargetLocal || targetRules[meta.TargetKeyspace+rdonlyTabletSuffix] == wantTargetLocal) {
+		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "cannot cancel ClusterMigrate %s.%s with --ignore-source-keyspace while replica or rdonly reads are routed to target (reverse reads first or pass --keep-data)", meta.TargetKeyspace, meta.Workflow)
 	}
 	resumingCancel := journal != nil && journal.Phase == journalPhaseCancelling
 	if !resumingCancel {
@@ -336,9 +422,10 @@ func (s *Service) Cancel(ctx context.Context, req *vtctldatapb.ClusterMigrateCan
 			return nil, err
 		}
 		journalVer, err = s.saveJournalCAS(ctx, meta.TargetKeyspace, meta.Workflow, &clusterMigrateJournal{
-			Direction: "cancel",
-			Phase:     journalPhaseCancelling,
-			AttemptID: s.now().UnixNano(),
+			Direction:     "cancel",
+			Phase:         journalPhaseCancelling,
+			AttemptID:     s.now().UnixNano(),
+			IgnoredSource: req.IgnoreSourceKeyspace,
 		}, journalVer)
 		if err != nil {
 			return nil, vterrors.Wrapf(err, "failed to persist cancelling journal")
@@ -356,6 +443,48 @@ func (s *Service) Cancel(ctx context.Context, req *vtctldatapb.ClusterMigrateCan
 		return nil, err
 	}
 	s.runTabletCleanupHooks(ctx, targetPrimaries, meta.Workflow)
+
+	// Remove routing rules and rebuild SrvVSchema on BOTH clusters BEFORE
+	// dropping target tables so active @replica/@rdonly reads are never routed
+	// to dropped target tables. Target tables remain DeniedTables-fenced during
+	// this window until DROP TABLE completes.
+	if sourceTs != nil {
+		sourcePrimaries, err := loadServingShardPrimaries(ctx, sourceTs, meta.SourceKeyspace)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkLocks(); err != nil {
+			return nil, err
+		}
+		if err := s.deleteWorkflow(ctx, sourcePrimaries, ReverseWorkflowName(meta.Workflow)); err != nil {
+			return nil, err
+		}
+		if err := checkLocks(); err != nil {
+			return nil, err
+		}
+		if err := s.setDeniedTables(sourceLockCtx, sourceTs, meta.SourceKeyspace, sourcePrimaries, meta.Tables, true, false, checkLocks); err != nil {
+			return nil, err
+		}
+		if err := deleteKeyspaceRouteTargets(ctx, sourceTs, "ClusterMigrateCancel", meta.SourceKeyspace, checkLocks); err != nil {
+			return nil, err
+		}
+		if err := checkLocks(); err != nil {
+			return nil, err
+		}
+		if err := sourceTs.RebuildSrvVSchema(ctx, nil); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := deleteKeyspaceRouteTargets(ctx, s.ts, "ClusterMigrateCancel", meta.TargetKeyspace, checkLocks); err != nil {
+		return nil, err
+	}
+	if err := checkLocks(); err != nil {
+		return nil, err
+	}
+	if err := s.ts.RebuildSrvVSchema(ctx, nil); err != nil {
+		return nil, err
+	}
 
 	// Drop tables BEFORE clearing DeniedTables so a failed DROP TABLE never
 	// leaves target tables both present and writable. When KeepData is true,
@@ -377,49 +506,40 @@ func (s *Service) Cancel(ctx context.Context, req *vtctldatapb.ClusterMigrateCan
 				}
 			}
 		}
+		tablesToUnfence := meta.CreatedTables
+		if meta.SkipSchemaCopy {
+			tablesToUnfence = meta.Tables
+		}
+		if len(tablesToUnfence) > 0 {
+			if err := checkLocks(); err != nil {
+				return nil, err
+			}
+			if err := s.setDeniedTables(targetLockCtx, s.ts, meta.TargetKeyspace, targetPrimaries, tablesToUnfence, true, true, checkLocks); err != nil {
+				return nil, err
+			}
+		}
 		if len(meta.CreatedTables) > 0 {
 			if err := checkLocks(); err != nil {
 				return nil, err
 			}
-			if err := s.setDeniedTables(targetLockCtx, s.ts, meta.TargetKeyspace, targetPrimaries, meta.CreatedTables, true, true); err != nil {
-				return nil, err
+			targetVS, vsErr := s.ts.GetVSchema(ctx, meta.TargetKeyspace)
+			if vsErr != nil && !topo.IsErrType(vsErr, topo.NoNode) {
+				return nil, vterrors.Wrapf(vsErr, "failed to load target vschema during cancel")
 			}
-		}
-		if err := checkLocks(); err != nil {
-			return nil, err
-		}
-		if targetVS, vsErr := s.ts.GetVSchema(ctx, meta.TargetKeyspace); vsErr == nil && targetVS != nil && !targetVS.Sharded {
-			for _, tbl := range meta.CreatedTables {
-				delete(targetVS.Tables, tbl)
-			}
-			if err := s.ts.SaveVSchema(ctx, targetVS); err != nil {
-				return nil, err
+			if targetVS != nil && !targetVS.Sharded {
+				for _, tbl := range meta.CreatedTables {
+					delete(targetVS.Tables, tbl)
+				}
+				if err := s.ts.SaveVSchema(ctx, targetVS); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
 
-	// Clean up source cluster BEFORE removing the source peer registration on
-	// target so any retry while source cleanup is unfinished can still open sourceTs.
+	// Clean up source peer registration BEFORE target peer registration so any
+	// retry while source cleanup is unfinished can still open sourceTs.
 	if sourceTs != nil {
-		sourcePrimaries, err := loadServingShardPrimaries(ctx, sourceTs, meta.SourceKeyspace)
-		if err != nil {
-			return nil, err
-		}
-		if err := checkLocks(); err != nil {
-			return nil, err
-		}
-		if err := s.deleteWorkflow(ctx, sourcePrimaries, ReverseWorkflowName(meta.Workflow)); err != nil {
-			return nil, err
-		}
-		if err := checkLocks(); err != nil {
-			return nil, err
-		}
-		if err := s.setDeniedTables(sourceLockCtx, sourceTs, meta.SourceKeyspace, sourcePrimaries, meta.Tables, true, false); err != nil {
-			return nil, err
-		}
-		if err := deleteKeyspaceRouteTargets(ctx, sourceTs, "ClusterMigrateCancel", meta.SourceKeyspace, checkLocks); err != nil {
-			return nil, err
-		}
 		if err := checkLocks(); err != nil {
 			return nil, err
 		}
@@ -432,10 +552,6 @@ func (s *Service) Cancel(ctx context.Context, req *vtctldatapb.ClusterMigrateCan
 		if err := sourceTs.RebuildSrvVSchema(ctx, nil); err != nil {
 			return nil, err
 		}
-	}
-
-	if err := deleteKeyspaceRouteTargets(ctx, s.ts, "ClusterMigrateCancel", meta.TargetKeyspace, checkLocks); err != nil {
-		return nil, err
 	}
 	if err := checkLocks(); err != nil {
 		return nil, err
@@ -456,7 +572,7 @@ func (s *Service) Cancel(ctx context.Context, req *vtctldatapb.ClusterMigrateCan
 	if err := checkLocks(); err != nil {
 		return nil, err
 	}
-	if err := s.ts.DeleteMetadata(ctx, metaKey(meta.TargetKeyspace, meta.Workflow)); err != nil && !topo.IsErrType(err, topo.NoNode) {
+	if err := s.deleteMetaCAS(ctx, meta.TargetKeyspace, meta.Workflow, metaVer); err != nil {
 		return nil, err
 	}
 	if checkLocks() == nil {
@@ -516,10 +632,31 @@ func (s *Service) Status(ctx context.Context, req *vtctldatapb.ClusterMigrateSta
 	resp.ForwardStatus = fwdStatus
 
 	sourceTs, err := s.ts.OpenExternalVitessClusterServer(ctx, meta.SourceCluster)
-	if err == nil {
+	if err != nil {
+		s.logger.Warn("failed to open source cluster while reading status",
+			slog.String("target_keyspace", meta.TargetKeyspace),
+			slog.String("workflow", meta.Workflow),
+			slog.String("source_cluster", meta.SourceCluster),
+			slog.Any("error", err),
+		)
+	} else {
 		defer sourceTs.Close()
-		if sourcePrimaries, spErr := loadServingShardPrimaries(ctx, sourceTs, meta.SourceKeyspace); spErr == nil {
-			if revStatus, revErr := s.readWorkflowStatus(ctx, sourcePrimaries, ReverseWorkflowName(meta.Workflow)); revErr == nil {
+		sourcePrimaries, spErr := loadServingShardPrimaries(ctx, sourceTs, meta.SourceKeyspace)
+		if spErr != nil {
+			s.logger.Warn("failed to load source shard primaries while reading status",
+				slog.String("source_cluster", meta.SourceCluster),
+				slog.String("source_keyspace", meta.SourceKeyspace),
+				slog.Any("error", spErr),
+			)
+		} else {
+			revStatus, revErr := s.readWorkflowStatus(ctx, sourcePrimaries, ReverseWorkflowName(meta.Workflow))
+			if revErr != nil {
+				s.logger.Warn("failed to read reverse workflow status",
+					slog.String("source_cluster", meta.SourceCluster),
+					slog.String("source_keyspace", meta.SourceKeyspace),
+					slog.Any("error", revErr),
+				)
+			} else {
 				resp.ReverseStatus = revStatus
 			}
 		}
