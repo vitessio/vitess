@@ -1,0 +1,1153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Vitess ClusterMigrate</title>
+<style>
+  :root {
+    --bg: #09090b;
+    --surface: #0e0e11;
+    --surface-2: #141418;
+    --surface-3: #1b1b21;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --text: #f4f4f5;
+    --text-2: #a1a1aa;
+    --text-3: #71717a;
+    --a: #10b981;
+    --a-dim: rgba(16, 185, 129, 0.12);
+    --b: #3b82f6;
+    --b-dim: rgba(59, 130, 246, 0.14);
+    --amber: #f59e0b;
+    --amber-dim: rgba(245, 158, 11, 0.14);
+    --red: #ef4444;
+    --red-dim: rgba(239, 68, 68, 0.14);
+    --mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Top bar */
+  header {
+    height: 52px;
+    padding: 0 20px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .brand-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--a);
+    box-shadow: 0 0 0 3px var(--a-dim);
+  }
+  .brand-dot.offline { background: var(--red); box-shadow: 0 0 0 3px var(--red-dim); }
+  .brand-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--text);
+  }
+  .brand-sub {
+    font-size: 12px;
+    color: var(--text-3);
+    font-family: var(--mono);
+  }
+
+  /* Lifecycle phase bar */
+  .phase-bar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 3px;
+  }
+  .phase-step {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-3);
+    padding: 3px 9px;
+    border-radius: 4px;
+    transition: all 0.15s;
+  }
+  .phase-step.active {
+    background: var(--surface-3);
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+  }
+  .phase-step.done {
+    color: var(--text-2);
+  }
+
+  /* Header right controls */
+  .header-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .worker-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .worker-pill:hover { border-color: var(--border-strong); color: var(--text); }
+  .worker-pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-3); }
+  .worker-pill.on-a { border-color: rgba(16,185,129,0.45); background: var(--a-dim); color: var(--text); }
+  .worker-pill.on-a .dot { background: var(--a); }
+  .worker-pill.on-b { border-color: rgba(59,130,246,0.45); background: var(--b-dim); color: var(--text); }
+  .worker-pill.on-b .dot { background: var(--b); }
+  .worker-pill .stat {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-3);
+  }
+  .worker-pill.on-a .stat, .worker-pill.on-b .stat { color: var(--text-2); }
+
+  .icon-btn {
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .icon-btn:hover:not(:disabled) { border-color: var(--border-strong); color: var(--text); background: var(--surface-2); }
+  .icon-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+  /* Main container */
+  .shell {
+    max-width: 1400px;
+    margin: 0 auto;
+    padding: 18px 20px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  /* Hero topology canvas */
+  .canvas-card {
+    background: var(--surface);
+    background-image: radial-gradient(rgba(255, 255, 255, 0.045) 1px, transparent 1px);
+    background-size: 20px 20px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    position: relative;
+    overflow: hidden;
+  }
+  .canvas-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 11px 16px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(14, 14, 17, 0.85);
+  }
+  .canvas-title {
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--text-2);
+  }
+  .legend {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    font-size: 11px;
+    color: var(--text-3);
+    font-family: var(--mono);
+  }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+  .legend-swatch { width: 10px; height: 2px; border-radius: 2px; }
+
+  svg#diagram {
+    width: 100%;
+    height: auto;
+    display: block;
+    padding: 10px 14px 6px;
+  }
+  @keyframes dashFlow {
+    to { stroke-dashoffset: -24; }
+  }
+  .flow-active {
+    stroke-dasharray: 6 6;
+    animation: dashFlow 0.8s linear infinite;
+  }
+  .flow-repl {
+    stroke-dasharray: 4 6;
+    animation: dashFlow 1s linear infinite;
+  }
+
+  /* Action dock */
+  .dock {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 16px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  .dock-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .dock-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-3);
+    margin-right: 4px;
+  }
+  .btn {
+    height: 31px;
+    padding: 0 11px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
+  }
+  .btn:hover:not(:disabled) {
+    background: var(--surface-3);
+    border-color: var(--border-strong);
+  }
+  .btn:disabled { opacity: 0.38; cursor: not-allowed; }
+  .btn.cta {
+    background: #f4f4f5;
+    color: #09090b;
+    border-color: #f4f4f5;
+    font-weight: 600;
+  }
+  .btn.cta:hover:not(:disabled) { background: #e4e4e7; border-color: #e4e4e7; }
+  .btn.danger { color: #fca5a5; border-color: rgba(239,68,68,0.3); }
+  .btn.danger:hover:not(:disabled) { background: var(--red-dim); border-color: rgba(239,68,68,0.55); color: #fecaca; }
+
+  /* Bottom 3-column strip */
+  .lower-grid {
+    display: grid;
+    grid-template-columns: 1.1fr 1fr 1.1fr;
+    gap: 14px;
+  }
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .panel-head {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .panel-head h3 {
+    margin: 0;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-2);
+  }
+  .panel-head .meta {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-3);
+    font-variant-numeric: tabular-nums;
+  }
+  .panel-body {
+    padding: 12px 14px;
+    flex: 1;
+  }
+
+  /* Latency telemetry */
+  .telemetry-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    margin-bottom: 10px;
+  }
+  .metric-block {
+    padding: 8px 10px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  .metric-label {
+    font-size: 11px;
+    color: var(--text-3);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .metric-val {
+    font-family: var(--mono);
+    font-size: 16px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    margin-top: 3px;
+  }
+  .metric-sub {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--text-3);
+    font-variant-numeric: tabular-nums;
+    margin-top: 2px;
+  }
+  canvas#latency-chart {
+    width: 100%;
+    height: 74px;
+    display: block;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+
+  /* Routing rules table */
+  table.rules-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 11.5px;
+  }
+  table.rules-table th {
+    text-align: left;
+    font-weight: 500;
+    color: var(--text-3);
+    padding: 4px 6px 7px;
+    border-bottom: 1px solid var(--border);
+    font-size: 10.5px;
+    text-transform: uppercase;
+  }
+  table.rules-table td {
+    padding: 6px;
+    border-bottom: 1px solid rgba(255,255,255,0.04);
+    color: var(--text-2);
+  }
+  table.rules-table tr:last-child td { border-bottom: none; }
+  .tag-a { color: var(--a); }
+  .tag-b { color: var(--b); }
+  .tag-muted { color: var(--text-3); }
+
+  /* Event log */
+  .log-list {
+    max-height: 185px;
+    overflow-y: auto;
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+  .log-row {
+    display: grid;
+    grid-template-columns: 74px 10px 1fr;
+    gap: 6px;
+    align-items: baseline;
+    padding: 4px 0;
+    border-bottom: 1px solid rgba(255,255,255,0.04);
+  }
+  .log-row:last-child { border-bottom: none; }
+  .log-ts { color: var(--text-3); font-variant-numeric: tabular-nums; }
+  .log-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; position: relative; top: -1px; }
+  .log-dot.ok { background: var(--a); }
+  .log-dot.error { background: var(--red); }
+  .log-dot.info { background: var(--text-3); }
+  .log-msg { color: var(--text-2); word-break: break-word; }
+  .log-msg.error { color: #fca5a5; }
+
+  .toast {
+    position: fixed;
+    bottom: 18px;
+    right: 20px;
+    padding: 9px 13px;
+    border-radius: 7px;
+    font-size: 12px;
+    background: var(--surface-3);
+    border: 1px solid var(--border-strong);
+    color: var(--text);
+    box-shadow: 0 12px 32px rgba(0,0,0,0.6);
+    display: none;
+    max-width: 460px;
+    z-index: 50;
+  }
+  .toast.show { display: block; }
+  .toast.err { border-color: rgba(239,68,68,0.55); color: #fecaca; }
+
+  @media (max-width: 1100px) {
+    .lower-grid { grid-template-columns: 1fr; }
+    .phase-bar { display: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span id="live-dot" class="brand-dot"></span>
+    <span class="brand-title">Vitess ClusterMigrate</span>
+    <span class="brand-sub">mysql 8.4 · dual etcd</span>
+  </div>
+
+  <div class="phase-bar" id="phase-bar">
+    <span class="phase-step" data-p="idle">Idle</span>
+    <span class="phase-step" data-p="streaming">Streaming</span>
+    <span class="phase-step" data-p="reads">Reads → B</span>
+    <span class="phase-step" data-p="writes">Writes → B</span>
+    <span class="phase-step" data-p="completed">Completed</span>
+  </div>
+
+  <div class="header-controls">
+    <button id="btn-wA" class="worker-pill" onclick="toggleWorker('A')">
+      <span class="dot"></span>
+      <span>Worker A</span>
+      <span id="hdr-wA" class="stat">0</span>
+    </button>
+    <button id="btn-wB" class="worker-pill" onclick="toggleWorker('B')">
+      <span class="dot"></span>
+      <span>Worker B</span>
+      <span id="hdr-wB" class="stat">0</span>
+    </button>
+    <button id="btn-reset" class="icon-btn" onclick="act('reset')">Reset</button>
+  </div>
+</header>
+
+<div class="shell">
+  <section class="canvas-card">
+    <div class="canvas-header">
+      <span class="canvas-title">Live Data Plane &amp; VReplication Topology</span>
+      <div class="legend">
+        <span class="legend-item"><span class="legend-swatch" style="background:#10b981;"></span>Cluster A route</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:#3b82f6;"></span>Cluster B route</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:#e4e4e7;"></span>VReplication</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:#f59e0b;"></span>vtgate buffer</span>
+      </div>
+    </div>
+
+    <svg id="diagram" viewBox="0 0 1120 390" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="arr-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#10b981" />
+        </marker>
+        <marker id="arr-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#3b82f6" />
+        </marker>
+        <marker id="arr-vr-fwd" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#e4e4e7" />
+        </marker>
+        <marker id="arr-vr-rev" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#f59e0b" />
+        </marker>
+      </defs>
+
+      <!-- Cluster A container -->
+      <rect id="box-a" x="22" y="54" width="490" height="316" rx="10" fill="rgba(14,14,17,0.88)" stroke="rgba(255,255,255,0.1)" stroke-width="1" />
+      <circle cx="40" cy="76" r="4" fill="#10b981" />
+      <text x="52" y="80" fill="#f4f4f5" font-size="12" font-weight="600">Cluster A</text>
+      <text x="118" y="80" fill="#71717a" font-size="11" font-family="ui-monospace, monospace">local topo · etcd-a · /vitess/a/global</text>
+      <text id="status-a" x="494" y="80" text-anchor="end" fill="#10b981" font-size="10.5" font-weight="600" font-family="ui-monospace, monospace">ONLINE</text>
+
+      <!-- Cluster B container -->
+      <rect id="box-b" x="608" y="54" width="490" height="316" rx="10" fill="rgba(14,14,17,0.88)" stroke="rgba(255,255,255,0.1)" stroke-width="1" />
+      <circle cx="626" cy="76" r="4" fill="#3b82f6" />
+      <text x="638" y="80" fill="#f4f4f5" font-size="12" font-weight="600">Cluster B</text>
+      <text x="704" y="80" fill="#71717a" font-size="11" font-family="ui-monospace, monospace">federated topo · etcd-b · /vitess/b/global</text>
+      <text id="status-b" x="1080" y="80" text-anchor="end" fill="#3b82f6" font-size="10.5" font-weight="600" font-family="ui-monospace, monospace">ONLINE</text>
+
+      <!-- Client source nodes -->
+      <rect id="node-wA" x="180" y="6" width="174" height="34" rx="6" fill="#141418" stroke="rgba(255,255,255,0.12)" stroke-width="1" />
+      <text x="267" y="21" text-anchor="middle" fill="#e4e4e7" font-size="11" font-weight="600">App Client A (TCP)</text>
+      <text id="txt-wA" x="267" y="34" text-anchor="middle" fill="#71717a" font-size="10" font-family="ui-monospace, monospace">idle</text>
+
+      <rect id="node-wB" x="766" y="6" width="174" height="34" rx="6" fill="#141418" stroke="rgba(255,255,255,0.12)" stroke-width="1" />
+      <text x="853" y="21" text-anchor="middle" fill="#e4e4e7" font-size="11" font-weight="600">App Client B (TCP)</text>
+      <text id="txt-wB" x="853" y="34" text-anchor="middle" fill="#71717a" font-size="10" font-family="ui-monospace, monospace">idle</text>
+
+      <!-- Routing paths drawn UNDER node boxes for clean joins -->
+      <path id="line-wA" d="M 267 40 L 267 100" stroke="#10b981" stroke-width="2" fill="none" opacity="0.22" marker-end="url(#arr-a)" />
+      <path id="line-wB" d="M 853 40 L 853 100" stroke="#3b82f6" stroke-width="2" fill="none" opacity="0.22" marker-end="url(#arr-b)" />
+
+      <!-- Primary write paths -->
+      <path id="line-vgA-prim" d="M 305 174 L 365 256" stroke="#10b981" stroke-width="2.2" fill="none" marker-end="url(#arr-a)" />
+      <path id="line-vgB-prim" d="M 815 174 L 755 256" stroke="#3b82f6" stroke-width="2.2" fill="none" marker-end="url(#arr-b)" />
+
+      <!-- Replica read paths -->
+      <path id="line-vgA-repl" d="M 225 174 L 155 256" stroke="#10b981" stroke-width="1.35" stroke-opacity="0.5" stroke-dasharray="3 4" fill="none" marker-end="url(#arr-a)" />
+      <path id="line-vgB-repl" d="M 895 174 L 965 256" stroke="#3b82f6" stroke-width="1.35" stroke-opacity="0.5" stroke-dasharray="3 4" fill="none" marker-end="url(#arr-b)" />
+
+      <!-- VReplication paths -->
+      <path id="line-vrepl-fwd" d="M 494 294 L 624 294" stroke="#e4e4e7" stroke-width="2" fill="none" opacity="0.14" marker-end="url(#arr-vr-fwd)" />
+      <path id="line-vrepl-rev" d="M 624 322 L 494 322" stroke="#f59e0b" stroke-width="2" fill="none" opacity="0.14" marker-end="url(#arr-vr-rev)" />
+
+      <!-- vtgate-a -->
+      <rect id="node-vgA" x="150" y="102" width="234" height="72" rx="8" fill="#141418" stroke="rgba(255,255,255,0.14)" stroke-width="1" />
+      <text x="164" y="122" fill="#f4f4f5" font-size="12" font-weight="600">vtgate-a</text>
+      <text x="370" y="122" text-anchor="end" fill="#71717a" font-size="10.5" font-family="ui-monospace, monospace">:15306</text>
+      <text id="txt-vgA-route" x="164" y="141" fill="#a1a1aa" font-size="10.5" font-family="ui-monospace, monospace">primary→101  replica→102</text>
+      <rect id="pill-bufA" x="164" y="150" width="206" height="17" rx="4" fill="#09090b" stroke="rgba(255,255,255,0.06)" />
+      <text id="txt-vgA-buf" x="267" y="162" text-anchor="middle" fill="#a1a1aa" font-size="9.8" font-family="ui-monospace, monospace">buffer idle · 0 switched</text>
+
+      <!-- vtgate-b -->
+      <rect id="node-vgB" x="736" y="102" width="234" height="72" rx="8" fill="#141418" stroke="rgba(255,255,255,0.14)" stroke-width="1" />
+      <text x="750" y="122" fill="#f4f4f5" font-size="12" font-weight="600">vtgate-b</text>
+      <text x="956" y="122" text-anchor="end" fill="#71717a" font-size="10.5" font-family="ui-monospace, monospace">:15307</text>
+      <text id="txt-vgB-route" x="750" y="141" fill="#a1a1aa" font-size="10.5" font-family="ui-monospace, monospace">primary→201  replica→202</text>
+      <rect id="pill-bufB" x="750" y="150" width="206" height="17" rx="4" fill="#09090b" stroke="rgba(255,255,255,0.06)" />
+      <text id="txt-vgB-buf" x="853" y="162" text-anchor="middle" fill="#a1a1aa" font-size="9.8" font-family="ui-monospace, monospace">buffer idle · 0 switched</text>
+
+      <!-- Cluster A tablets -->
+      <rect id="node-tA2" x="42" y="258" width="200" height="94" rx="8" fill="#141418" stroke="rgba(255,255,255,0.1)" stroke-width="1" />
+      <text x="56" y="279" fill="#d4d4d8" font-size="12" font-weight="600">tablet-a2</text>
+      <text x="228" y="279" text-anchor="end" fill="#71717a" font-size="10" font-family="ui-monospace, monospace">REPLICA</text>
+      <text x="56" y="298" fill="#71717a" font-size="10.5" font-family="ui-monospace, monospace">zone1-102 · id=102</text>
+      <text x="56" y="334" fill="#52525b" font-size="10.5" font-family="ui-monospace, monospace">read replica</text>
+
+      <rect id="node-tA1" x="266" y="258" width="226" height="94" rx="8" fill="#141418" stroke="rgba(16,185,129,0.55)" stroke-width="1.5" />
+      <text x="280" y="279" fill="#f4f4f5" font-size="12" font-weight="600">tablet-a1</text>
+      <text x="478" y="279" text-anchor="end" fill="#10b981" font-size="10" font-weight="600" font-family="ui-monospace, monospace">PRIMARY</text>
+      <text x="280" y="297" fill="#71717a" font-size="10.5" font-family="ui-monospace, monospace">zone1-101 · id=101</text>
+      <text id="txt-rows-a" x="280" y="324" fill="#f4f4f5" font-size="16" font-weight="600" font-family="ui-monospace, monospace">0 rows</text>
+      <text id="txt-denied-a" x="478" y="324" text-anchor="end" fill="#10b981" font-size="10.5" font-weight="600" font-family="ui-monospace, monospace">WRITABLE</text>
+      <text x="280" y="342" fill="#52525b" font-size="10" font-family="ui-monospace, monospace">commerce/0</text>
+
+      <!-- Cluster B tablets -->
+      <rect id="node-tB1" x="628" y="258" width="226" height="94" rx="8" fill="#141418" stroke="rgba(59,130,246,0.55)" stroke-width="1.5" />
+      <text x="642" y="279" fill="#f4f4f5" font-size="12" font-weight="600">tablet-b1</text>
+      <text x="840" y="279" text-anchor="end" fill="#3b82f6" font-size="10" font-weight="600" font-family="ui-monospace, monospace">PRIMARY</text>
+      <text x="642" y="297" fill="#71717a" font-size="10.5" font-family="ui-monospace, monospace">zone1-101 · id=201</text>
+      <text id="txt-rows-b" x="642" y="324" fill="#f4f4f5" font-size="16" font-weight="600" font-family="ui-monospace, monospace">0 rows</text>
+      <text id="txt-denied-b" x="840" y="324" text-anchor="end" fill="#3b82f6" font-size="10.5" font-weight="600" font-family="ui-monospace, monospace">WRITABLE</text>
+      <text x="642" y="342" fill="#52525b" font-size="10" font-family="ui-monospace, monospace">commerce/0</text>
+
+      <rect id="node-tB2" x="878" y="258" width="200" height="94" rx="8" fill="#141418" stroke="rgba(255,255,255,0.1)" stroke-width="1" />
+      <text x="892" y="279" fill="#d4d4d8" font-size="12" font-weight="600">tablet-b2</text>
+      <text x="1064" y="279" text-anchor="end" fill="#71717a" font-size="10" font-family="ui-monospace, monospace">REPLICA</text>
+      <text x="892" y="298" fill="#71717a" font-size="10.5" font-family="ui-monospace, monospace">zone1-102 · id=202</text>
+      <text x="892" y="334" fill="#52525b" font-size="10.5" font-family="ui-monospace, monospace">read replica</text>
+
+      <!-- VReplication status badge between clusters -->
+      <rect x="513" y="269" width="94" height="19" rx="4" fill="#141418" stroke="rgba(255,255,255,0.1)" />
+      <text id="txt-vrepl" x="560" y="282" text-anchor="middle" fill="#d4d4d8" font-size="9.8" font-weight="600" font-family="ui-monospace, monospace">VRepl idle</text>
+
+      <!-- Live animated packet layer -->
+      <g id="packet-layer"></g>
+    </svg>
+  </section>
+
+  <!-- Contextual action dock -->
+  <section class="dock">
+    <div class="dock-group">
+      <span class="dock-label">Setup</span>
+      <button id="act-seed" class="btn" onclick="act('seed')">Seed 50 Rows</button>
+      <button id="act-create" class="btn cta" onclick="act('create')">1. Create Migration</button>
+    </div>
+
+    <div class="dock-group">
+      <span class="dock-label">Cutover</span>
+      <button id="act-switch-reads" class="btn" onclick="act('switch-reads')">2. Switch Reads → B</button>
+      <button id="act-switch-writes" class="btn" onclick="act('switch-writes')">3. Switch Writes → B</button>
+      <button id="act-reverse-writes" class="btn" onclick="act('reverse-writes')">Reverse Writes → A</button>
+      <button id="act-reverse-reads" class="btn" onclick="act('reverse-reads')">Reverse Reads → A</button>
+    </div>
+
+    <div class="dock-group">
+      <span class="dock-label">Verify</span>
+      <button id="act-tx" class="btn" onclick="act('tx-test')">Multi-Stmt Tx</button>
+      <button id="act-complete" class="btn" onclick="act('complete')">4. Complete</button>
+      <button id="act-destroy" class="btn danger" onclick="act('destroy-a')">Destroy A &amp; Verify</button>
+    </div>
+  </section>
+
+  <!-- Lower 3-column telemetry & inspection strip -->
+  <section class="lower-grid">
+    <div class="panel">
+      <div class="panel-head">
+        <h3>Write Telemetry</h3>
+        <span class="meta" id="busy-meta">ready</span>
+      </div>
+      <div class="panel-body">
+        <div class="telemetry-row">
+          <div class="metric-block">
+            <div class="metric-label"><span>Worker A</span><span style="color:var(--a);">vtgate-a</span></div>
+            <div class="metric-val" id="m-wA">0 ok · 0 err</div>
+            <div class="metric-sub" id="m-wA-lat">last 0.0ms · max 0.0ms</div>
+          </div>
+          <div class="metric-block">
+            <div class="metric-label"><span>Worker B</span><span style="color:var(--b);">vtgate-b</span></div>
+            <div class="metric-val" id="m-wB">0 ok · 0 err</div>
+            <div class="metric-sub" id="m-wB-lat">last 0.0ms · max 0.0ms</div>
+          </div>
+        </div>
+        <canvas id="latency-chart" width="420" height="74"></canvas>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <h3>Global Topo Routing Rules</h3>
+        <span class="meta" id="peers-meta">peers: none</span>
+      </div>
+      <div class="panel-body" style="padding:8px 14px;">
+        <table class="rules-table">
+          <thead>
+            <tr>
+              <th>Route</th>
+              <th>etcd-a (Local)</th>
+              <th>etcd-b (Federated)</th>
+            </tr>
+          </thead>
+          <tbody id="rules-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <h3>Event Stream</h3>
+        <span class="meta" id="ts-meta">--:--:--</span>
+      </div>
+      <div class="panel-body" style="padding:6px 14px;">
+        <div class="log-list" id="log-box"></div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const SVG_NS = 'http://www.w3.org/2000/svg';
+let lastState = null;
+let prevAckedA = 0, prevAckedB = 0;
+let prevBufStopsA = 0, prevBufStopsB = 0;
+let prevRowsA = 0, prevRowsB = 0;
+let flashBufAUntil = 0, flashBufBUntil = 0;
+
+const packets = [];
+const ripples = [];
+
+function showToast(msg, isErr) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = 'toast show' + (isErr ? ' err' : '');
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => { el.className = 'toast'; }, 4200);
+}
+
+async function act(name) {
+  try {
+    const res = await fetch('/api/action/' + name, { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok || !data.ok) showToast(data.error || 'Action failed', true);
+    else showToast(data.message || 'Done', false);
+  } catch (e) {
+    showToast(e.message, true);
+  }
+  poll();
+}
+
+function toggleWorker(which) {
+  if (!lastState) return;
+  const running = which === 'A' ? lastState.workerA.running : lastState.workerB.running;
+  act('worker' + which + '/' + (running ? 'stop' : 'start'));
+}
+
+function sumMap(m) { return m ? Object.values(m).reduce((a, b) => a + b, 0) : 0; }
+function maxMap(m) {
+  if (!m) return 0;
+  const v = Object.values(m);
+  return v.length ? Math.max(...v) : 0;
+}
+
+// Smooth crisp packet animation engine
+function spawnPacket(pathId, color, radius, durationMs, delayMs, onArrive) {
+  const pathEl = document.getElementById(pathId);
+  if (!pathEl) return;
+  if (parseFloat(pathEl.getAttribute('opacity') || '1') <= 0.05) return;
+
+  const g = document.getElementById('packet-layer');
+  const dot = document.createElementNS(SVG_NS, 'circle');
+  dot.setAttribute('r', String(radius));
+  dot.setAttribute('fill', color);
+  dot.setAttribute('opacity', '0');
+  g.appendChild(dot);
+
+  packets.push({
+    el: dot,
+    pathEl,
+    startTime: performance.now() + (delayMs || 0),
+    duration: durationMs,
+    color,
+    onArrive,
+  });
+}
+
+function spawnRipple(cx, cy, color) {
+  const ring = document.createElementNS(SVG_NS, 'circle');
+  ring.setAttribute('cx', cx.toFixed(1));
+  ring.setAttribute('cy', cy.toFixed(1));
+  ring.setAttribute('r', '4');
+  ring.setAttribute('fill', 'none');
+  ring.setAttribute('stroke', color);
+  ring.setAttribute('stroke-width', '1.5');
+  ring.setAttribute('opacity', '0.7');
+  document.getElementById('packet-layer').appendChild(ring);
+  ripples.push({ el: ring, startTime: performance.now(), duration: 360 });
+}
+
+function spawnWriteFlow(worker, count, baseColor) {
+  const wPath = worker === 'A' ? 'line-wA' : 'line-wB';
+  const pPath = worker === 'A' ? 'line-vgA-prim' : 'line-vgB-prim';
+  const n = Math.min(Math.max(count, 1), 6);
+  for (let i = 0; i < n; i++) {
+    spawnPacket(wPath, baseColor, 3.2, 220, i * 80, () => {
+      const targetColor = document.getElementById(pPath).getAttribute('stroke') || baseColor;
+      spawnPacket(pPath, targetColor, 3.8, 380, 0, (pt) => spawnRipple(pt.x, pt.y, targetColor));
+    });
+  }
+}
+
+function tick(now) {
+  for (let i = packets.length - 1; i >= 0; i--) {
+    const p = packets[i];
+    if (now < p.startTime) continue;
+    const t = (now - p.startTime) / p.duration;
+    if (t >= 1) {
+      const len = p.pathEl.getTotalLength();
+      const endPt = p.pathEl.getPointAtLength(len);
+      p.el.remove();
+      packets.splice(i, 1);
+      if (p.onArrive) p.onArrive(endPt);
+      continue;
+    }
+    const len = p.pathEl.getTotalLength();
+    const pt = p.pathEl.getPointAtLength(t * len);
+    p.el.setAttribute('cx', pt.x.toFixed(1));
+    p.el.setAttribute('cy', pt.y.toFixed(1));
+    p.el.setAttribute('opacity', t < 0.12 ? (t / 0.12).toFixed(2) : '0.95');
+  }
+
+  for (let i = ripples.length - 1; i >= 0; i--) {
+    const r = ripples[i];
+    const t = (now - r.startTime) / r.duration;
+    if (t >= 1) {
+      r.el.remove();
+      ripples.splice(i, 1);
+      continue;
+    }
+    r.el.setAttribute('r', (4 + t * 18).toFixed(1));
+    r.el.setAttribute('opacity', ((1 - t) * 0.65).toFixed(2));
+  }
+
+  const vgA = document.getElementById('node-vgA');
+  const vgB = document.getElementById('node-vgB');
+  if (vgA) {
+    const f = now < flashBufAUntil;
+    vgA.setAttribute('stroke', f ? '#f59e0b' : 'rgba(255,255,255,0.14)');
+    vgA.setAttribute('stroke-width', f ? '2' : '1');
+  }
+  if (vgB) {
+    const f = now < flashBufBUntil;
+    vgB.setAttribute('stroke', f ? '#f59e0b' : 'rgba(255,255,255,0.14)');
+    vgB.setAttribute('stroke-width', f ? '2' : '1');
+  }
+
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+
+setInterval(() => {
+  if (!lastState) return;
+  const s = lastState;
+  if (s.clusterA.up) {
+    const c = s.clusterA.vtgateReplicaServerId === 202 ? '#3b82f6' : '#10b981';
+    spawnPacket('line-vgA-repl', c, 2.5, 560, 0);
+  }
+  if (s.clusterB.up) {
+    const c = s.clusterB.vtgateReplicaServerId === 102 ? '#10b981' : '#3b82f6';
+    spawnPacket('line-vgB-repl', c, 2.5, 560, 180);
+  }
+  const fwd = s.migration.forwardStatus;
+  const rev = s.migration.reverseStatus;
+  if (fwd === 'Running' || fwd === 'Copying') {
+    spawnPacket('line-vrepl-fwd', '#e4e4e7', 3.4, 440, 0, (pt) => spawnRipple(pt.x, pt.y, '#e4e4e7'));
+    spawnPacket('line-vrepl-fwd', '#a1a1aa', 2.6, 440, 210);
+  }
+  if (rev === 'Running' || rev === 'Copying') {
+    spawnPacket('line-vrepl-rev', '#f59e0b', 3.4, 440, 0, (pt) => spawnRipple(pt.x, pt.y, '#f59e0b'));
+    spawnPacket('line-vrepl-rev', '#fbbf24', 2.6, 440, 210);
+  }
+}, 520);
+
+function drawDualLatency(valsA, valsB) {
+  const c = document.getElementById('latency-chart');
+  if (!c) return;
+  const ctx = c.getContext('2d');
+  const w = c.width, h = c.height;
+  ctx.clearRect(0, 0, w, h);
+
+  // Subtle baseline grid
+  ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+  ctx.lineWidth = 1;
+  [0.25, 0.5, 0.75].forEach(f => {
+    ctx.beginPath();
+    ctx.moveTo(0, h * f);
+    ctx.lineTo(w, h * f);
+    ctx.stroke();
+  });
+
+  const all = [...(valsA || []), ...(valsB || [])];
+  const max = Math.max(15, ...all);
+
+  const plot = (vals, color) => {
+    if (!vals || vals.length < 2) return;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    vals.forEach((v, i) => {
+      const x = (i / (vals.length - 1)) * (w - 8) + 4;
+      const y = h - 6 - ((v / max) * (h - 14));
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  };
+  plot(valsA, '#10b981');
+  plot(valsB, '#3b82f6');
+
+  ctx.fillStyle = '#71717a';
+  ctx.font = '10px ui-monospace, monospace';
+  ctx.fillText(max.toFixed(0) + ' ms', 6, 12);
+}
+
+function updatePrimaryCTA(s) {
+  const ids = ['act-create', 'act-switch-reads', 'act-switch-writes', 'act-complete'];
+  ids.forEach(id => document.getElementById(id).classList.remove('cta'));
+
+  let activePhase = 'idle';
+  if (s.migration.completed) {
+    activePhase = 'completed';
+  } else if (!s.migration.active) {
+    document.getElementById('act-create').classList.add('cta');
+    activePhase = 'idle';
+  } else if (!s.migration.replicaReadsSwitched && !s.migration.writesSwitched) {
+    document.getElementById('act-switch-reads').classList.add('cta');
+    activePhase = 'streaming';
+  } else if (!s.migration.writesSwitched) {
+    document.getElementById('act-switch-writes').classList.add('cta');
+    activePhase = 'reads';
+  } else {
+    document.getElementById('act-complete').classList.add('cta');
+    activePhase = 'writes';
+  }
+
+  const order = ['idle', 'streaming', 'reads', 'writes', 'completed'];
+  const idx = order.indexOf(activePhase);
+  document.querySelectorAll('.phase-step').forEach(el => {
+    const i = order.indexOf(el.dataset.p);
+    el.className = 'phase-step' + (i === idx ? ' active' : (i < idx ? ' done' : ''));
+  });
+}
+
+function formatRuleTarget(val) {
+  if (!val) return '<span class="tag-muted">local (default)</span>';
+  if (val.startsWith('cluster_b/')) return `<span class="tag-b">${escapeHtml(val)}</span>`;
+  if (val.startsWith('cluster_a/')) return `<span class="tag-a">${escapeHtml(val)}</span>`;
+  return `<span>${escapeHtml(val)}</span>`;
+}
+
+function render(s) {
+  const prev = lastState;
+  lastState = s;
+
+  // Trigger packet flows from real deltas
+  const deltaA = Math.max(0, s.workerA.acked - prevAckedA);
+  const deltaB = Math.max(0, s.workerB.acked - prevAckedB);
+  prevAckedA = s.workerA.acked;
+  prevAckedB = s.workerB.acked;
+
+  if (prev) {
+    if (deltaA > 0) spawnWriteFlow('A', Math.ceil(deltaA / 2), '#10b981');
+    else if (s.workerA.running && s.clusterA.up) {
+      flashBufAUntil = performance.now() + 800;
+      spawnPacket('line-wA', '#f59e0b', 3.6, 220, 0);
+    }
+    if (deltaB > 0) spawnWriteFlow('B', Math.ceil(deltaB / 2), '#3b82f6');
+    else if (s.workerB.running && s.clusterB.up) {
+      flashBufBUntil = performance.now() + 800;
+      spawnPacket('line-wB', '#f59e0b', 3.6, 220, 0);
+    }
+    if (!s.workerA.running && s.clusterA.primaryRows > prevRowsA && s.clusterA.vtgatePrimaryServerId === 101) {
+      spawnWriteFlow('A', 4, '#10b981');
+    }
+    if (!s.workerB.running && s.clusterB.primaryRows > prevRowsB && s.clusterA.vtgatePrimaryServerId === 201 && !s.workerA.running) {
+      spawnWriteFlow('A', 3, '#3b82f6');
+    }
+  }
+  prevRowsA = s.clusterA.primaryRows;
+  prevRowsB = s.clusterB.primaryRows;
+
+  const curBufStopsA = sumMap(s.clusterA.buffer.switchedStops);
+  const curBufStopsB = sumMap(s.clusterB.buffer.switchedStops);
+  if (prev && curBufStopsA > prevBufStopsA) {
+    flashBufAUntil = performance.now() + 2400;
+    spawnWriteFlow('A', 5, '#f59e0b');
+  }
+  if (prev && curBufStopsB > prevBufStopsB) {
+    flashBufBUntil = performance.now() + 2400;
+    spawnWriteFlow('B', 5, '#f59e0b');
+  }
+  prevBufStopsA = curBufStopsA;
+  prevBufStopsB = curBufStopsB;
+
+  updatePrimaryCTA(s);
+
+  // Header
+  document.getElementById('live-dot').className = 'brand-dot';
+  document.getElementById('ts-meta').textContent = s.timestamp;
+  document.getElementById('busy-meta').textContent = s.busy ? ('running: ' + s.busyAction) : 'ready';
+  document.querySelectorAll('.dock .btn, #btn-reset').forEach(b => b.disabled = s.busy);
+
+  const btnA = document.getElementById('btn-wA');
+  btnA.className = 'worker-pill' + (s.workerA.running ? ' on-a' : '');
+  document.getElementById('hdr-wA').textContent = s.workerA.running ? (s.workerA.acked + ' ok') : 'off';
+
+  const btnB = document.getElementById('btn-wB');
+  btnB.className = 'worker-pill' + (s.workerB.running ? ' on-b' : '');
+  document.getElementById('hdr-wB').textContent = s.workerB.running ? (s.workerB.acked + ' ok') : 'off';
+
+  // Clusters
+  document.getElementById('status-a').textContent = s.clusterA.up ? 'ONLINE' : 'DESTROYED';
+  document.getElementById('status-a').setAttribute('fill', s.clusterA.up ? '#10b981' : '#ef4444');
+  document.getElementById('box-a').setAttribute('opacity', s.clusterA.up ? '1' : '0.35');
+
+  document.getElementById('status-b').textContent = s.clusterB.up ? 'ONLINE' : 'OFFLINE';
+  document.getElementById('status-b').setAttribute('fill', s.clusterB.up ? '#3b82f6' : '#ef4444');
+
+  // Tablets
+  document.getElementById('txt-rows-a').textContent = s.clusterA.up ? (s.clusterA.primaryRows + ' rows') : 'offline';
+  document.getElementById('txt-denied-a').textContent = !s.clusterA.up ? 'OFFLINE' : (s.clusterA.primaryDenied ? 'DENIED' : 'WRITABLE');
+  document.getElementById('txt-denied-a').setAttribute('fill', s.clusterA.primaryDenied ? '#ef4444' : '#10b981');
+  document.getElementById('node-tA1').setAttribute('stroke', s.clusterA.primaryDenied ? 'rgba(239,68,68,0.65)' : 'rgba(16,185,129,0.55)');
+
+  document.getElementById('txt-rows-b').textContent = s.clusterB.up ? (s.clusterB.primaryRows + ' rows') : 'offline';
+  document.getElementById('txt-denied-b').textContent = !s.clusterB.up ? 'OFFLINE' : (s.clusterB.primaryDenied ? 'DENIED' : 'WRITABLE');
+  document.getElementById('txt-denied-b').setAttribute('fill', s.clusterB.primaryDenied ? '#ef4444' : '#3b82f6');
+  document.getElementById('node-tB1').setAttribute('stroke', s.clusterB.primaryDenied ? 'rgba(239,68,68,0.65)' : 'rgba(59,130,246,0.55)');
+
+  // Client nodes & lines
+  const lWA = document.getElementById('line-wA');
+  lWA.setAttribute('opacity', s.workerA.running ? '0.9' : '0.2');
+  lWA.setAttribute('class', s.workerA.running ? 'flow-active' : '');
+  document.getElementById('txt-wA').textContent = s.workerA.running
+    ? `${s.workerA.acked} ok · ${s.workerA.lastLatMs.toFixed(1)} ms`
+    : (s.workerA.acked ? `${s.workerA.acked} ok (paused)` : 'idle');
+
+  const lWB = document.getElementById('line-wB');
+  lWB.setAttribute('opacity', s.workerB.running ? '0.9' : '0.2');
+  lWB.setAttribute('class', s.workerB.running ? 'flow-active' : '');
+  document.getElementById('txt-wB').textContent = s.workerB.running
+    ? `${s.workerB.acked} ok · ${s.workerB.lastLatMs.toFixed(1)} ms`
+    : (s.workerB.acked ? `${s.workerB.acked} ok (paused)` : 'idle');
+
+  // VTGates
+  document.getElementById('txt-vgA-route').textContent = s.clusterA.up
+    ? `primary→${s.clusterA.vtgatePrimaryServerId}  replica→${s.clusterA.vtgateReplicaServerId}` : 'offline';
+  document.getElementById('txt-vgB-route').textContent = s.clusterB.up
+    ? `primary→${s.clusterB.vtgatePrimaryServerId}  replica→${s.clusterB.vtgateReplicaServerId}` : 'offline';
+
+  const bufAReq = sumMap(s.clusterA.buffer.requestsBuffered);
+  const bufADur = maxMap(s.clusterA.buffer.failoverDurations);
+  document.getElementById('txt-vgA-buf').textContent = curBufStopsA > 0
+    ? `buffered ${bufAReq} · ${curBufStopsA} switch · ${bufADur}ms` : 'buffer ready · 0 switched';
+  document.getElementById('txt-vgA-buf').setAttribute('fill', curBufStopsA > 0 ? '#f59e0b' : '#71717a');
+
+  const bufBReq = sumMap(s.clusterB.buffer.requestsBuffered);
+  const bufBDur = maxMap(s.clusterB.buffer.failoverDurations);
+  document.getElementById('txt-vgB-buf').textContent = curBufStopsB > 0
+    ? `buffered ${bufBReq} · ${curBufStopsB} switch · ${bufBDur}ms` : 'buffer ready · 0 switched';
+  document.getElementById('txt-vgB-buf').setAttribute('fill', curBufStopsB > 0 ? '#f59e0b' : '#71717a');
+
+  // Primary route paths
+  const lAP = document.getElementById('line-vgA-prim');
+  if (!s.clusterA.up) {
+    lAP.setAttribute('opacity', '0');
+  } else if (s.clusterA.vtgatePrimaryServerId === 201) {
+    lAP.setAttribute('d', 'M 384 142 C 515 148, 560 228, 626 286');
+    lAP.setAttribute('stroke', '#3b82f6');
+    lAP.setAttribute('marker-end', 'url(#arr-b)');
+    lAP.setAttribute('opacity', '0.95');
+    lAP.setAttribute('class', s.workerA.running ? 'flow-active' : '');
+  } else {
+    lAP.setAttribute('d', 'M 305 174 L 365 256');
+    lAP.setAttribute('stroke', '#10b981');
+    lAP.setAttribute('marker-end', 'url(#arr-a)');
+    lAP.setAttribute('opacity', '0.95');
+    lAP.setAttribute('class', s.workerA.running ? 'flow-active' : '');
+  }
+
+  const lBP = document.getElementById('line-vgB-prim');
+  if (!s.clusterB.up) {
+    lBP.setAttribute('opacity', '0');
+  } else if (s.clusterB.vtgatePrimaryServerId === 101) {
+    lBP.setAttribute('d', 'M 736 142 C 605 148, 560 228, 494 286');
+    lBP.setAttribute('stroke', '#10b981');
+    lBP.setAttribute('marker-end', 'url(#arr-a)');
+    lBP.setAttribute('opacity', '0.95');
+    lBP.setAttribute('class', s.workerB.running ? 'flow-active' : '');
+  } else {
+    lBP.setAttribute('d', 'M 815 174 L 755 256');
+    lBP.setAttribute('stroke', '#3b82f6');
+    lBP.setAttribute('marker-end', 'url(#arr-b)');
+    lBP.setAttribute('opacity', '0.95');
+    lBP.setAttribute('class', s.workerB.running ? 'flow-active' : '');
+  }
+
+  // Replica route paths
+  const lAR = document.getElementById('line-vgA-repl');
+  if (!s.clusterA.up) {
+    lAR.setAttribute('opacity', '0');
+  } else if (s.clusterA.vtgateReplicaServerId === 202) {
+    lAR.setAttribute('d', 'M 384 122 C 570 96, 805 196, 916 256');
+    lAR.setAttribute('stroke', '#3b82f6');
+    lAR.setAttribute('marker-end', 'url(#arr-b)');
+    lAR.setAttribute('opacity', '0.75');
+  } else {
+    lAR.setAttribute('d', 'M 225 174 L 155 256');
+    lAR.setAttribute('stroke', '#10b981');
+    lAR.setAttribute('marker-end', 'url(#arr-a)');
+    lAR.setAttribute('opacity', '0.55');
+  }
+
+  const lBR = document.getElementById('line-vgB-repl');
+  if (!s.clusterB.up) {
+    lBR.setAttribute('opacity', '0');
+  } else if (s.clusterB.vtgateReplicaServerId === 102) {
+    lBR.setAttribute('d', 'M 736 122 C 550 96, 315 196, 204 256');
+    lBR.setAttribute('stroke', '#10b981');
+    lBR.setAttribute('marker-end', 'url(#arr-a)');
+    lBR.setAttribute('opacity', '0.75');
+  } else {
+    lBR.setAttribute('d', 'M 895 174 L 965 256');
+    lBR.setAttribute('stroke', '#3b82f6');
+    lBR.setAttribute('marker-end', 'url(#arr-b)');
+    lBR.setAttribute('opacity', '0.55');
+  }
+
+  // VReplication paths
+  const fwd = s.migration.forwardStatus || 'None';
+  const rev = s.migration.reverseStatus || 'None';
+  const fwdActive = fwd === 'Running' || fwd === 'Copying';
+  const revActive = rev === 'Running' || rev === 'Copying';
+  document.getElementById('line-vrepl-fwd').setAttribute('opacity', fwdActive ? '0.9' : '0.12');
+  document.getElementById('line-vrepl-fwd').setAttribute('class', fwdActive ? 'flow-repl' : '');
+  document.getElementById('line-vrepl-rev').setAttribute('opacity', revActive ? '0.9' : '0.12');
+  document.getElementById('line-vrepl-rev').setAttribute('class', revActive ? 'flow-repl' : '');
+
+  let vrLabel = 'VRepl idle';
+  if (s.migration.completed) vrLabel = 'Completed';
+  else if (fwdActive) vrLabel = 'A→B ' + fwd;
+  else if (revActive) vrLabel = 'B→A ' + rev;
+  else if (s.migration.active) vrLabel = `${fwd}/${rev}`;
+  document.getElementById('txt-vrepl').textContent = vrLabel;
+
+  // Telemetry panel
+  document.getElementById('m-wA').textContent = `${s.workerA.acked} ok · ${s.workerA.errors} err`;
+  document.getElementById('m-wA').style.color = s.workerA.errors > 0 ? 'var(--red)' : 'var(--text)';
+  document.getElementById('m-wA-lat').textContent = `last ${s.workerA.lastLatMs.toFixed(1)}ms · max ${s.workerA.maxLatMs.toFixed(1)}ms`;
+
+  document.getElementById('m-wB').textContent = `${s.workerB.acked} ok · ${s.workerB.errors} err`;
+  document.getElementById('m-wB').style.color = s.workerB.errors > 0 ? 'var(--red)' : 'var(--text)';
+  document.getElementById('m-wB-lat').textContent = `last ${s.workerB.lastLatMs.toFixed(1)}ms · max ${s.workerB.maxLatMs.toFixed(1)}ms`;
+
+  drawDualLatency(s.workerA.recentLatMs, s.workerB.recentLatMs);
+
+  // Routing rules table
+  const peers = [
+    ...(s.clusterA.externalPeers || []).map(p => 'A→' + p),
+    ...(s.clusterB.externalPeers || []).map(p => 'B→' + p),
+  ];
+  document.getElementById('peers-meta').textContent = peers.length ? ('peers: ' + peers.join(', ')) : 'peers: none';
+
+  const rA = s.clusterA.routingRules || {};
+  const rB = s.clusterB.routingRules || {};
+  const rows = [
+    ['commerce (primary)', rA['commerce'], rB['commerce']],
+    ['commerce@replica', rA['commerce@replica'], rB['commerce@replica']],
+    ['commerce@rdonly', rA['commerce@rdonly'], rB['commerce@rdonly']],
+  ];
+  document.getElementById('rules-tbody').innerHTML = rows.map(([k, a, b]) =>
+    `<tr><td>${k}</td><td>${formatRuleTarget(a)}</td><td>${formatRuleTarget(b)}</td></tr>`
+  ).join('');
+
+  // Event stream
+  document.getElementById('log-box').innerHTML = (s.events || []).slice().reverse().map(e =>
+    `<div class="log-row"><span class="log-ts">${e.time}</span><span class="log-dot ${e.level}"></span><span class="log-msg ${e.level}">${escapeHtml(e.msg)}</span></div>`
+  ).join('');
+}
+
+function escapeHtml(str) {
+  return String(str).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function poll() {
+  try {
+    const res = await fetch('/api/state');
+    const s = await res.json();
+    render(s);
+  } catch (e) {
+    document.getElementById('live-dot').className = 'brand-dot offline';
+  }
+}
+
+poll();
+setInterval(poll, 750);
+</script>
+</body>
+</html>
