@@ -63,6 +63,7 @@ type (
 
 		onLeave      map[*AliasedExpr]func(*AliasedExpr)
 		parameterize bool
+		redact       bool
 		useASTQuery  bool
 	}
 	// RewriteASTResult holds the result of rewriting the AST, including bind variable needs.
@@ -116,6 +117,10 @@ func Normalize(
 	views VSchemaViews,
 ) (*RewriteASTResult, error) {
 	nz := newNormalizer(reservedVars, bindVars, keyspace, selectLimit, setVarComment, sysVars, fkChecksState, views, parameterize)
+	return nz.normalize(in)
+}
+
+func (nz *normalizer) normalize(in Statement) (*RewriteASTResult, error) {
 	nz.shouldRewriteDatabaseFunc = shouldRewriteDatabaseFunc(in)
 	nz.determineQueryRewriteStrategy(in)
 
@@ -173,7 +178,7 @@ func (nz *normalizer) determineQueryRewriteStrategy(in Statement) {
 
 // walkDown processes nodes when traversing down the AST.
 // It handles normalization logic based on node types.
-func (nz *normalizer) walkDown(node, _ SQLNode) bool {
+func (nz *normalizer) walkDown(node, parent SQLNode) bool {
 	switch node := node.(type) {
 	case *Begin, *Commit, *Rollback, *Savepoint, *SRollback, *Release, *OtherAdmin, *Analyze,
 		*PrepareStmt, *ExecuteStmt, *FramePoint, *ColName, TableName, *ConvertType, *CreateProcedure:
@@ -200,6 +205,11 @@ func (nz *normalizer) walkDown(node, _ SQLNode) bool {
 		nz.convertComparison(node)
 	case *UpdateExpr:
 		nz.convertUpdateExpr(node)
+	case *UnaryExpr:
+		if lit, ok := node.Expr.(*Literal); ok && node.Operator == UMinusOp && nz.shouldParameterize() && nz.preserveRoundingDigits(node, parent) {
+			nz.err = validateLiteral(lit)
+			return false
+		}
 	case *StarExpr:
 		nz.hasStarInSelect = true
 		// No rewriting needed for prepare or execute statements.
@@ -292,8 +302,30 @@ func (nz *normalizer) walkUp(cursor *Cursor) bool {
 	return nz.err == nil
 }
 
+// ROUND and TRUNCATE infer the result scale from literal digit counts.
+// Replacing those literals with bind variables makes the scale dynamic.
+func (nz *normalizer) preserveRoundingDigits(digits Expr, parent SQLNode) bool {
+	if nz.redact {
+		return false
+	}
+	fn, ok := parent.(*FuncExpr)
+	if !ok || fn.Qualifier.NotEmpty() || len(fn.Exprs) != 2 || fn.Exprs[1] != digits {
+		return false
+	}
+	switch fn.Name.Lowered() {
+	case "round", "truncate":
+		return true
+	default:
+		return false
+	}
+}
+
 func (nz *normalizer) visitLiteral(cursor *Cursor, node *Literal) {
 	if !nz.shouldParameterize() {
+		return
+	}
+	if nz.preserveRoundingDigits(node, cursor.Parent()) {
+		nz.err = validateLiteral(node)
 		return
 	}
 	if nz.inSelect == 0 {

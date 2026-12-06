@@ -66,6 +66,14 @@ func TestNormalize(t *testing.T) {
 			"bv1": sqltypes.StringBindVariable("aa"),
 		},
 	}, {
+		// Negative ROUND/TRUNCATE digits must remain literals,
+		// while unrelated negative literals should still be parameterized.
+		in:      "select round(d, -1), truncate(d, -3), -1 from t",
+		outstmt: "select round(d, -1), truncate(d, -3), -:bv1 /* INT64 */ from t",
+		outbv: map[string]*querypb.BindVariable{
+			"bv1": sqltypes.Int64BindVariable(1),
+		},
+	}, {
 		// int val
 		in:      "select * from t where foobar = 1",
 		outstmt: "select * from t where foobar = :foobar /* INT64 */",

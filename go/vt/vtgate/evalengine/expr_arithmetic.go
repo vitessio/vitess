@@ -446,8 +446,6 @@ func (op *opArithMod) compile(c *compiler, left, right IR) (ctype, error) {
 			c.asm.Mod_ff()
 		case sqltypes.Decimal:
 			ct.Type = sqltypes.Decimal
-			ct.Size = max(lt.Size, rt.Size)
-			ct.Scale = max(lt.Scale, rt.Scale)
 			c.asm.Convert_xd(2, 0, 0)
 			c.asm.Mod_dd()
 		}
@@ -464,8 +462,6 @@ func (op *opArithMod) compile(c *compiler, left, right IR) (ctype, error) {
 			c.asm.Mod_ff()
 		case sqltypes.Decimal:
 			ct.Type = sqltypes.Decimal
-			ct.Size = max(lt.Size, rt.Size)
-			ct.Scale = max(lt.Scale, rt.Scale)
 			c.asm.Convert_xd(2, 0, 0)
 			c.asm.Mod_dd()
 		}
@@ -486,6 +482,10 @@ func (op *opArithMod) compile(c *compiler, left, right IR) (ctype, error) {
 		c.asm.Mod_ff()
 	}
 
+	if ct.Type == sqltypes.Decimal {
+		ct.Size = max(lt.Size, rt.Size)
+		ct.Scale = max(lt.Scale, rt.Scale)
+	}
 	c.asm.jumpDestination(skip1, skip2)
 	return ct, nil
 }

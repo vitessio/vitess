@@ -30,3 +30,9 @@ func TestRedactSQLStatements(t *testing.T) {
 
 	require.Equal(t, "select a, b, c from t where x = :x /* INT64 */ and y = :x /* INT64 */ and z = :z /* VARCHAR */", redactedSQL)
 }
+
+func TestRedactRoundingDigits(t *testing.T) {
+	redacted, err := NewTestParser().RedactSQLQuery("select round(d, 2), truncate(d, 0), round(d, -1), truncate(d, -3) from t")
+	require.NoError(t, err)
+	require.Equal(t, "select round(d, :redacted1 /* INT64 */), truncate(d, :redacted2 /* INT64 */), round(d, -:redacted3 /* INT64 */), truncate(d, -:redacted4 /* INT64 */) from t", redacted)
+}
