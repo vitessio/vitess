@@ -146,7 +146,7 @@ Not covered: the GCS, Azure Blob, Ceph, Consul and Kubernetes clients keep their
 **Migration**: remove `TLSv1.0`, `TLSv1.1` and `TLSv1.2` from those settings, and check that every TLS peer supports TLS 1.3 and has it enabled:
 
 - MySQL clients of VTGate.
-- MySQL servers that Vitess connects to, including unmanaged ones, and the replicas' own mysqld for replication over TLS.
+- MySQL servers that Vitess connects to, including unmanaged ones, and the replicas' own mysqld for replication over TLS. MySQL 5.7, MySQL 8.0 before 8.0.16 and any MySQL built against OpenSSL older than 1.1.1 lack TLS 1.3: Vitess can no longer connect to them over TLS, and replication over TLS fails when the source or the replica runs one of them. The error appears only when the replica's IO thread connects, for example after a reparent.
 - Clients and replicas that connect directly to a mysqld that uses the bundled my.cnf over TCP, including ones that never configured TLS: mysqld enables TLS by default, and a client in its default `PREFERRED` mode doesn't fall back to an unencrypted connection when the handshake fails.
 - The LDAP server, and S3-compatible object stores.
 - ZooKeeper: before 3.9 it enables only TLS 1.2 by default, so set `ssl.protocol=TLSv1.3`, or add `TLSv1.3` to `ssl.enabledProtocols`, before upgrading Vitess.

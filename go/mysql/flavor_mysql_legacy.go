@@ -193,7 +193,10 @@ func (mysqlFlavorLegacy) catchupToGTIDCommands(params *ConnParams, replPos repli
 		// We need to use TLS
 		cmd := fmt.Sprintf("CHANGE MASTER TO MASTER_HOST='%s', MASTER_PORT=%d, MASTER_USER='%s', MASTER_PASSWORD='%s', MASTER_AUTO_POSITION=1, MASTER_SSL=1", params.Host, params.Port, params.Uname, params.Pass)
 		// The replica's mysqld negotiates this connection: ask it for TLS 1.3,
-		// which every TLS connection that Vitess configures requires.
+		// which every TLS connection that Vitess configures requires. MySQL 5.7,
+		// 8.0 before 8.0.16 and builds against OpenSSL older than 1.1.1 lack
+		// TLS 1.3, so replication over TLS to or from them fails instead of
+		// falling back to TLS 1.2.
 		cmd += ", MASTER_TLS_VERSION='TLSv1.3'"
 		if params.SslCa != "" {
 			cmd += fmt.Sprintf(", MASTER_SSL_CA='%s'", params.SslCa)
@@ -228,7 +231,10 @@ func (mysqlFlavorLegacy) setReplicationSourceCommand(params *ConnParams, host st
 	}
 	if params.SslEnabled() {
 		// The replica's mysqld negotiates this connection: ask it for TLS 1.3,
-		// which every TLS connection that Vitess configures requires.
+		// which every TLS connection that Vitess configures requires. MySQL 5.7,
+		// 8.0 before 8.0.16 and builds against OpenSSL older than 1.1.1 lack
+		// TLS 1.3, so replication over TLS to or from them fails instead of
+		// falling back to TLS 1.2.
 		args = append(args, "MASTER_SSL = 1", "MASTER_TLS_VERSION = 'TLSv1.3'")
 	} else {
 		args = append(args, "GET_MASTER_PUBLIC_KEY = 1")
