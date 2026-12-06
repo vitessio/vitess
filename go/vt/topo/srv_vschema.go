@@ -25,6 +25,7 @@ import (
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/vterrors"
 
+	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vschemapb "vitess.io/vitess/go/vt/proto/vschema"
 )
 
@@ -220,6 +221,10 @@ func (ts *Server) RebuildSrvVSchema(ctx context.Context, cells []string) error {
 	}
 	srvVSchema.MirrorRules = mr
 
+	if err := ts.populateExternalClustersSrvVSchema(ctx, srvVSchema); err != nil {
+		return fmt.Errorf("populateExternalClustersSrvVSchema failed: %v", err)
+	}
+
 	// now save the SrvVSchema in all cells in parallel
 	for _, cell := range cells {
 		wg.Add(1)
@@ -236,4 +241,60 @@ func (ts *Server) RebuildSrvVSchema(ctx context.Context, cells []string) error {
 	wg.Wait()
 
 	return finalErr
+}
+
+func referencedExternalClusters(krr *vschemapb.KeyspaceRoutingRules) map[string]bool {
+	referenced := make(map[string]bool)
+	for _, rule := range krr.GetRules() {
+		if cluster := rule.GetToExternalCluster(); cluster != "" {
+			referenced[cluster] = true
+		}
+	}
+	return referenced
+}
+
+// populateExternalClustersSrvVSchema embeds ONLY external Vitess clusters that
+// are actively referenced by KeyspaceRoutingRules (or registered for pre-warming
+// with a ClusterMigrate metadata entry). It never dials peer topos during
+// RebuildSrvVSchema and never embeds peer keyspace VSchemas into
+// SrvVSchema.Keyspaces; vtgates watch live peer VSchemas directly from each
+// peer's ResilientServer.
+func (ts *Server) populateExternalClustersSrvVSchema(ctx context.Context, srvVSchema *vschemapb.SrvVSchema) error {
+	referenced := referencedExternalClusters(srvVSchema.KeyspaceRoutingRules)
+
+	// Also include external clusters registered for active ClusterMigrate
+	// workflows so source-side vtgates pre-warm peer gateways before the first
+	// routing rule flips to the target cluster.
+	if names, err := ts.GetExternalVitessClusters(ctx); err == nil {
+		for _, name := range names {
+			if referenced[name] {
+				continue
+			}
+			// Check whether this cluster is referenced by any ClusterMigrate
+			// pre-warm marker in topo metadata (only when metadata exists).
+			if meta, mErr := ts.GetMetadata(ctx, "cluster_migrate_peer:"+name+":%"); mErr == nil && len(meta) > 0 {
+				referenced[name] = true
+			}
+		}
+	}
+
+	if len(referenced) == 0 {
+		return nil
+	}
+
+	srvVSchema.ExternalClusters = make(map[string]*topodatapb.ExternalVitessCluster, len(referenced))
+	for name := range referenced {
+		vc, err := ts.GetExternalVitessCluster(ctx, name)
+		if err != nil {
+			if IsErrType(err, NoNode) {
+				continue
+			}
+			return fmt.Errorf("GetExternalVitessCluster(%s) failed: %v", name, err)
+		}
+		if vc == nil || vc.TopoConfig == nil {
+			continue
+		}
+		srvVSchema.ExternalClusters[name] = vc.CloneVT()
+	}
+	return nil
 }

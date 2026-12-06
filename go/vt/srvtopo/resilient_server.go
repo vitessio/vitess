@@ -25,6 +25,7 @@ import (
 
 	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/vt/log"
+	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	"vitess.io/vitess/go/vt/servenv"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/utils"
@@ -76,6 +77,8 @@ type ResilientServer struct {
 	*SrvKeyspaceWatcher
 	*SrvVSchemaWatcher
 	*SrvKeyspaceNamesQuery
+
+	peers *peerTopoManager
 }
 
 // NewResilientServer creates a new ResilientServer
@@ -91,7 +94,23 @@ func NewResilientServer(ctx context.Context, base *topo.Server, counts *stats.Co
 		SrvKeyspaceWatcher:    NewSrvKeyspaceWatcher(ctx, base, counts, srvTopoCacheRefresh, srvTopoCacheTTL),
 		SrvVSchemaWatcher:     NewSrvVSchemaWatcher(ctx, base, counts, srvTopoCacheRefresh, srvTopoCacheTTL),
 		SrvKeyspaceNamesQuery: NewSrvKeyspaceNamesQuery(base, counts, srvTopoCacheRefresh, srvTopoCacheTTL),
+		peers:                 newPeerTopoManager(ctx, counts),
 	}
+}
+
+// SyncExternalClusters asynchronously reconciles peer ResilientServer
+// connections and live SrvVSchema watches for mounted external clusters.
+func (server *ResilientServer) SyncExternalClusters(_ context.Context, clusters map[string]*topodatapb.ExternalVitessCluster, onVSchema PeerVSchemaCallback) {
+	server.peers.sync(clusters, onVSchema)
+}
+
+// GetSrvKeyspaceInCluster fetches SrvKeyspace for keyspace from either the
+// local cluster (cluster == "") or a mounted peer ResilientServer.
+func (server *ResilientServer) GetSrvKeyspaceInCluster(ctx context.Context, cluster, cell, keyspace string) (*topodatapb.SrvKeyspace, error) {
+	if cluster != "" {
+		return server.peers.getSrvKeyspace(ctx, cluster, cell, keyspace)
+	}
+	return server.GetSrvKeyspace(ctx, cell, keyspace)
 }
 
 // GetTopoServer returns the topo.Server that backs the resilient server.

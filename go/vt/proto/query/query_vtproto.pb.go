@@ -33,6 +33,7 @@ func (m *Target) CloneVT() *Target {
 	r.Shard = m.Shard
 	r.TabletType = m.TabletType
 	r.Cell = m.Cell
+	r.ExternalCluster = m.ExternalCluster
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -385,7 +386,6 @@ func (m *ExecuteRequest) CloneVT() *ExecuteRequest {
 		return (*ExecuteRequest)(nil)
 	}
 	r := new(ExecuteRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.Query = m.Query.CloneVT()
@@ -394,6 +394,13 @@ func (m *ExecuteRequest) CloneVT() *ExecuteRequest {
 	r.ReservedId = m.ReservedId
 	r.ReservedConnKeepAlive = m.ReservedConnKeepAlive
 	r.ReservedConnActivityRefresh = m.ReservedConnActivityRefresh
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if rhs := m.ReservedConnKeepAliveIds; rhs != nil {
 		tmpContainer := make([]int64, len(rhs))
 		copy(tmpContainer, rhs)
@@ -432,8 +439,14 @@ func (m *ResultWithError) CloneVT() *ResultWithError {
 		return (*ResultWithError)(nil)
 	}
 	r := new(ResultWithError)
-	r.Error = m.Error.CloneVT()
 	r.Result = m.Result.CloneVT()
+	if rhs := m.Error; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.RPCError }); ok {
+			r.Error = vtpb.CloneVT()
+		} else {
+			r.Error = proto.Clone(rhs).(*vtrpc.RPCError)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -450,13 +463,19 @@ func (m *StreamExecuteRequest) CloneVT() *StreamExecuteRequest {
 		return (*StreamExecuteRequest)(nil)
 	}
 	r := new(StreamExecuteRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.Query = m.Query.CloneVT()
 	r.Options = m.Options.CloneVT()
 	r.TransactionId = m.TransactionId
 	r.ReservedId = m.ReservedId
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -490,10 +509,16 @@ func (m *BeginRequest) CloneVT() *BeginRequest {
 		return (*BeginRequest)(nil)
 	}
 	r := new(BeginRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.Options = m.Options.CloneVT()
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -529,10 +554,16 @@ func (m *CommitRequest) CloneVT() *CommitRequest {
 		return (*CommitRequest)(nil)
 	}
 	r := new(CommitRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.TransactionId = m.TransactionId
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -566,10 +597,16 @@ func (m *RollbackRequest) CloneVT() *RollbackRequest {
 		return (*RollbackRequest)(nil)
 	}
 	r := new(RollbackRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.TransactionId = m.TransactionId
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -603,11 +640,17 @@ func (m *PrepareRequest) CloneVT() *PrepareRequest {
 		return (*PrepareRequest)(nil)
 	}
 	r := new(PrepareRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.TransactionId = m.TransactionId
 	r.Dtid = m.Dtid
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -640,10 +683,16 @@ func (m *CommitPreparedRequest) CloneVT() *CommitPreparedRequest {
 		return (*CommitPreparedRequest)(nil)
 	}
 	r := new(CommitPreparedRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.Dtid = m.Dtid
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -676,11 +725,17 @@ func (m *RollbackPreparedRequest) CloneVT() *RollbackPreparedRequest {
 		return (*RollbackPreparedRequest)(nil)
 	}
 	r := new(RollbackPreparedRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.TransactionId = m.TransactionId
 	r.Dtid = m.Dtid
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -713,10 +768,16 @@ func (m *CreateTransactionRequest) CloneVT() *CreateTransactionRequest {
 		return (*CreateTransactionRequest)(nil)
 	}
 	r := new(CreateTransactionRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.Dtid = m.Dtid
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if rhs := m.Participants; rhs != nil {
 		tmpContainer := make([]*Target, len(rhs))
 		for k, v := range rhs {
@@ -756,11 +817,17 @@ func (m *StartCommitRequest) CloneVT() *StartCommitRequest {
 		return (*StartCommitRequest)(nil)
 	}
 	r := new(StartCommitRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.TransactionId = m.TransactionId
 	r.Dtid = m.Dtid
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -794,11 +861,17 @@ func (m *SetRollbackRequest) CloneVT() *SetRollbackRequest {
 		return (*SetRollbackRequest)(nil)
 	}
 	r := new(SetRollbackRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.TransactionId = m.TransactionId
 	r.Dtid = m.Dtid
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -831,10 +904,16 @@ func (m *ConcludeTransactionRequest) CloneVT() *ConcludeTransactionRequest {
 		return (*ConcludeTransactionRequest)(nil)
 	}
 	r := new(ConcludeTransactionRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.Dtid = m.Dtid
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -867,10 +946,16 @@ func (m *ReadTransactionRequest) CloneVT() *ReadTransactionRequest {
 		return (*ReadTransactionRequest)(nil)
 	}
 	r := new(ReadTransactionRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.Dtid = m.Dtid
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -904,10 +989,16 @@ func (m *UnresolvedTransactionsRequest) CloneVT() *UnresolvedTransactionsRequest
 		return (*UnresolvedTransactionsRequest)(nil)
 	}
 	r := new(UnresolvedTransactionsRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.AbandonAge = m.AbandonAge
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -947,12 +1038,18 @@ func (m *BeginExecuteRequest) CloneVT() *BeginExecuteRequest {
 		return (*BeginExecuteRequest)(nil)
 	}
 	r := new(BeginExecuteRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.Query = m.Query.CloneVT()
 	r.Options = m.Options.CloneVT()
 	r.ReservedId = m.ReservedId
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if rhs := m.PreQueries; rhs != nil {
 		tmpContainer := make([]string, len(rhs))
 		copy(tmpContainer, rhs)
@@ -974,11 +1071,17 @@ func (m *BeginExecuteResponse) CloneVT() *BeginExecuteResponse {
 		return (*BeginExecuteResponse)(nil)
 	}
 	r := new(BeginExecuteResponse)
-	r.Error = m.Error.CloneVT()
 	r.Result = m.Result.CloneVT()
 	r.TransactionId = m.TransactionId
 	r.TabletAlias = m.TabletAlias.CloneVT()
 	r.SessionStateChanges = m.SessionStateChanges
+	if rhs := m.Error; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.RPCError }); ok {
+			r.Error = vtpb.CloneVT()
+		} else {
+			r.Error = proto.Clone(rhs).(*vtrpc.RPCError)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -995,12 +1098,18 @@ func (m *BeginStreamExecuteRequest) CloneVT() *BeginStreamExecuteRequest {
 		return (*BeginStreamExecuteRequest)(nil)
 	}
 	r := new(BeginStreamExecuteRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.Query = m.Query.CloneVT()
 	r.Options = m.Options.CloneVT()
 	r.ReservedId = m.ReservedId
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if rhs := m.PreQueries; rhs != nil {
 		tmpContainer := make([]string, len(rhs))
 		copy(tmpContainer, rhs)
@@ -1022,11 +1131,17 @@ func (m *BeginStreamExecuteResponse) CloneVT() *BeginStreamExecuteResponse {
 		return (*BeginStreamExecuteResponse)(nil)
 	}
 	r := new(BeginStreamExecuteResponse)
-	r.Error = m.Error.CloneVT()
 	r.Result = m.Result.CloneVT()
 	r.TransactionId = m.TransactionId
 	r.TabletAlias = m.TabletAlias.CloneVT()
 	r.SessionStateChanges = m.SessionStateChanges
+	if rhs := m.Error; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.RPCError }); ok {
+			r.Error = vtpb.CloneVT()
+		} else {
+			r.Error = proto.Clone(rhs).(*vtrpc.RPCError)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -1043,10 +1158,16 @@ func (m *MessageStreamRequest) CloneVT() *MessageStreamRequest {
 		return (*MessageStreamRequest)(nil)
 	}
 	r := new(MessageStreamRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.Name = m.Name
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -1080,10 +1201,16 @@ func (m *MessageAckRequest) CloneVT() *MessageAckRequest {
 		return (*MessageAckRequest)(nil)
 	}
 	r := new(MessageAckRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.Name = m.Name
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if rhs := m.Ids; rhs != nil {
 		tmpContainer := make([]*Value, len(rhs))
 		for k, v := range rhs {
@@ -1124,12 +1251,18 @@ func (m *ReserveExecuteRequest) CloneVT() *ReserveExecuteRequest {
 		return (*ReserveExecuteRequest)(nil)
 	}
 	r := new(ReserveExecuteRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.Query = m.Query.CloneVT()
 	r.TransactionId = m.TransactionId
 	r.Options = m.Options.CloneVT()
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if rhs := m.PreQueries; rhs != nil {
 		tmpContainer := make([]string, len(rhs))
 		copy(tmpContainer, rhs)
@@ -1151,10 +1284,16 @@ func (m *ReserveExecuteResponse) CloneVT() *ReserveExecuteResponse {
 		return (*ReserveExecuteResponse)(nil)
 	}
 	r := new(ReserveExecuteResponse)
-	r.Error = m.Error.CloneVT()
 	r.Result = m.Result.CloneVT()
 	r.ReservedId = m.ReservedId
 	r.TabletAlias = m.TabletAlias.CloneVT()
+	if rhs := m.Error; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.RPCError }); ok {
+			r.Error = vtpb.CloneVT()
+		} else {
+			r.Error = proto.Clone(rhs).(*vtrpc.RPCError)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -1171,12 +1310,18 @@ func (m *ReserveStreamExecuteRequest) CloneVT() *ReserveStreamExecuteRequest {
 		return (*ReserveStreamExecuteRequest)(nil)
 	}
 	r := new(ReserveStreamExecuteRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.Query = m.Query.CloneVT()
 	r.Options = m.Options.CloneVT()
 	r.TransactionId = m.TransactionId
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if rhs := m.PreQueries; rhs != nil {
 		tmpContainer := make([]string, len(rhs))
 		copy(tmpContainer, rhs)
@@ -1198,10 +1343,16 @@ func (m *ReserveStreamExecuteResponse) CloneVT() *ReserveStreamExecuteResponse {
 		return (*ReserveStreamExecuteResponse)(nil)
 	}
 	r := new(ReserveStreamExecuteResponse)
-	r.Error = m.Error.CloneVT()
 	r.Result = m.Result.CloneVT()
 	r.ReservedId = m.ReservedId
 	r.TabletAlias = m.TabletAlias.CloneVT()
+	if rhs := m.Error; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.RPCError }); ok {
+			r.Error = vtpb.CloneVT()
+		} else {
+			r.Error = proto.Clone(rhs).(*vtrpc.RPCError)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -1218,11 +1369,17 @@ func (m *ReserveBeginExecuteRequest) CloneVT() *ReserveBeginExecuteRequest {
 		return (*ReserveBeginExecuteRequest)(nil)
 	}
 	r := new(ReserveBeginExecuteRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.Query = m.Query.CloneVT()
 	r.Options = m.Options.CloneVT()
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if rhs := m.PreQueries; rhs != nil {
 		tmpContainer := make([]string, len(rhs))
 		copy(tmpContainer, rhs)
@@ -1249,12 +1406,18 @@ func (m *ReserveBeginExecuteResponse) CloneVT() *ReserveBeginExecuteResponse {
 		return (*ReserveBeginExecuteResponse)(nil)
 	}
 	r := new(ReserveBeginExecuteResponse)
-	r.Error = m.Error.CloneVT()
 	r.Result = m.Result.CloneVT()
 	r.TransactionId = m.TransactionId
 	r.ReservedId = m.ReservedId
 	r.TabletAlias = m.TabletAlias.CloneVT()
 	r.SessionStateChanges = m.SessionStateChanges
+	if rhs := m.Error; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.RPCError }); ok {
+			r.Error = vtpb.CloneVT()
+		} else {
+			r.Error = proto.Clone(rhs).(*vtrpc.RPCError)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -1271,11 +1434,17 @@ func (m *ReserveBeginStreamExecuteRequest) CloneVT() *ReserveBeginStreamExecuteR
 		return (*ReserveBeginStreamExecuteRequest)(nil)
 	}
 	r := new(ReserveBeginStreamExecuteRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.Query = m.Query.CloneVT()
 	r.Options = m.Options.CloneVT()
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if rhs := m.PreQueries; rhs != nil {
 		tmpContainer := make([]string, len(rhs))
 		copy(tmpContainer, rhs)
@@ -1302,12 +1471,18 @@ func (m *ReserveBeginStreamExecuteResponse) CloneVT() *ReserveBeginStreamExecute
 		return (*ReserveBeginStreamExecuteResponse)(nil)
 	}
 	r := new(ReserveBeginStreamExecuteResponse)
-	r.Error = m.Error.CloneVT()
 	r.Result = m.Result.CloneVT()
 	r.TransactionId = m.TransactionId
 	r.ReservedId = m.ReservedId
 	r.TabletAlias = m.TabletAlias.CloneVT()
 	r.SessionStateChanges = m.SessionStateChanges
+	if rhs := m.Error; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.RPCError }); ok {
+			r.Error = vtpb.CloneVT()
+		} else {
+			r.Error = proto.Clone(rhs).(*vtrpc.RPCError)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -1324,11 +1499,17 @@ func (m *ReleaseRequest) CloneVT() *ReleaseRequest {
 		return (*ReleaseRequest)(nil)
 	}
 	r := new(ReleaseRequest)
-	r.EffectiveCallerId = m.EffectiveCallerId.CloneVT()
 	r.ImmediateCallerId = m.ImmediateCallerId.CloneVT()
 	r.Target = m.Target.CloneVT()
 	r.TransactionId = m.TransactionId
 	r.ReservedId = m.ReservedId
+	if rhs := m.EffectiveCallerId; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtrpc.CallerID }); ok {
+			r.EffectiveCallerId = vtpb.CloneVT()
+		} else {
+			r.EffectiveCallerId = proto.Clone(rhs).(*vtrpc.CallerID)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -1574,6 +1755,13 @@ func (m *Target) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
+	}
+	if len(m.ExternalCluster) > 0 {
+		i -= len(m.ExternalCluster)
+		copy(dAtA[i:], m.ExternalCluster)
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.ExternalCluster)))
+		i--
+		dAtA[i] = 0x2a
 	}
 	if len(m.Cell) > 0 {
 		i -= len(m.Cell)
@@ -2615,12 +2803,24 @@ func (m *ExecuteRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -2711,12 +2911,24 @@ func (m *ResultWithError) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		dAtA[i] = 0x12
 	}
 	if m.Error != nil {
-		size, err := m.Error.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.Error).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.Error)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -2804,12 +3016,24 @@ func (m *StreamExecuteRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) 
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -2920,12 +3144,24 @@ func (m *BeginRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -3043,12 +3279,24 @@ func (m *CommitRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -3149,12 +3397,24 @@ func (m *RollbackRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -3262,12 +3522,24 @@ func (m *PrepareRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -3365,12 +3637,24 @@ func (m *CommitPreparedRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error)
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -3473,12 +3757,24 @@ func (m *RollbackPreparedRequest) MarshalToSizedBufferVT(dAtA []byte) (int, erro
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -3588,12 +3884,24 @@ func (m *CreateTransactionRequest) MarshalToSizedBufferVT(dAtA []byte) (int, err
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -3696,12 +4004,24 @@ func (m *StartCommitRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -3809,12 +4129,24 @@ func (m *SetRollbackRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -3912,12 +4244,24 @@ func (m *ConcludeTransactionRequest) MarshalToSizedBufferVT(dAtA []byte) (int, e
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -4015,12 +4359,24 @@ func (m *ReadTransactionRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -4126,12 +4482,24 @@ func (m *UnresolvedTransactionsRequest) MarshalToSizedBufferVT(dAtA []byte) (int
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -4268,12 +4636,24 @@ func (m *BeginExecuteRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -4343,12 +4723,24 @@ func (m *BeginExecuteResponse) MarshalToSizedBufferVT(dAtA []byte) (int, error) 
 		dAtA[i] = 0x12
 	}
 	if m.Error != nil {
-		size, err := m.Error.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.Error).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.Error)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -4440,12 +4832,24 @@ func (m *BeginStreamExecuteRequest) MarshalToSizedBufferVT(dAtA []byte) (int, er
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -4515,12 +4919,24 @@ func (m *BeginStreamExecuteResponse) MarshalToSizedBufferVT(dAtA []byte) (int, e
 		dAtA[i] = 0x12
 	}
 	if m.Error != nil {
-		size, err := m.Error.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.Error).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.Error)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -4585,12 +5001,24 @@ func (m *MessageStreamRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) 
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -4710,12 +5138,24 @@ func (m *MessageAckRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -4850,12 +5290,24 @@ func (m *ReserveExecuteRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error)
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -4918,12 +5370,24 @@ func (m *ReserveExecuteResponse) MarshalToSizedBufferVT(dAtA []byte) (int, error
 		dAtA[i] = 0x12
 	}
 	if m.Error != nil {
-		size, err := m.Error.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.Error).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.Error)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -5015,12 +5479,24 @@ func (m *ReserveStreamExecuteRequest) MarshalToSizedBufferVT(dAtA []byte) (int, 
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -5083,12 +5559,24 @@ func (m *ReserveStreamExecuteResponse) MarshalToSizedBufferVT(dAtA []byte) (int,
 		dAtA[i] = 0x12
 	}
 	if m.Error != nil {
-		size, err := m.Error.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.Error).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.Error)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -5184,12 +5672,24 @@ func (m *ReserveBeginExecuteRequest) MarshalToSizedBufferVT(dAtA []byte) (int, e
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -5264,12 +5764,24 @@ func (m *ReserveBeginExecuteResponse) MarshalToSizedBufferVT(dAtA []byte) (int, 
 		dAtA[i] = 0x12
 	}
 	if m.Error != nil {
-		size, err := m.Error.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.Error).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.Error)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -5365,12 +5877,24 @@ func (m *ReserveBeginStreamExecuteRequest) MarshalToSizedBufferVT(dAtA []byte) (
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -5445,12 +5969,24 @@ func (m *ReserveBeginStreamExecuteResponse) MarshalToSizedBufferVT(dAtA []byte) 
 		dAtA[i] = 0x12
 	}
 	if m.Error != nil {
-		size, err := m.Error.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.Error).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.Error)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -5518,12 +6054,24 @@ func (m *ReleaseRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		dAtA[i] = 0x12
 	}
 	if m.EffectiveCallerId != nil {
-		size, err := m.EffectiveCallerId.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.EffectiveCallerId).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.EffectiveCallerId)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -6115,6 +6663,10 @@ func (m *Target) SizeVT() (n int) {
 	if l > 0 {
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
+	l = len(m.ExternalCluster)
+	if l > 0 {
+		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
 	n += len(m.unknownFields)
 	return n
 }
@@ -6489,7 +7041,13 @@ func (m *ExecuteRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -6552,7 +7110,13 @@ func (m *ResultWithError) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.Error != nil {
-		l = m.Error.SizeVT()
+		if size, ok := interface{}(m.Error).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.Error)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.Result != nil {
@@ -6570,7 +7134,13 @@ func (m *StreamExecuteRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -6620,7 +7190,13 @@ func (m *BeginRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -6667,7 +7243,13 @@ func (m *CommitRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -6705,7 +7287,13 @@ func (m *RollbackRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -6743,7 +7331,13 @@ func (m *PrepareRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -6782,7 +7376,13 @@ func (m *CommitPreparedRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -6818,7 +7418,13 @@ func (m *RollbackPreparedRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -6857,7 +7463,13 @@ func (m *CreateTransactionRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -6899,7 +7511,13 @@ func (m *StartCommitRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -6941,7 +7559,13 @@ func (m *SetRollbackRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -6980,7 +7604,13 @@ func (m *ConcludeTransactionRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -7016,7 +7646,13 @@ func (m *ReadTransactionRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -7056,7 +7692,13 @@ func (m *UnresolvedTransactionsRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -7097,7 +7739,13 @@ func (m *BeginExecuteRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -7136,7 +7784,13 @@ func (m *BeginExecuteResponse) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.Error != nil {
-		l = m.Error.SizeVT()
+		if size, ok := interface{}(m.Error).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.Error)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.Result != nil {
@@ -7165,7 +7819,13 @@ func (m *BeginStreamExecuteRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -7204,7 +7864,13 @@ func (m *BeginStreamExecuteResponse) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.Error != nil {
-		l = m.Error.SizeVT()
+		if size, ok := interface{}(m.Error).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.Error)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.Result != nil {
@@ -7233,7 +7899,13 @@ func (m *MessageStreamRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -7273,7 +7945,13 @@ func (m *MessageAckRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -7319,7 +7997,13 @@ func (m *ReserveExecuteRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -7358,7 +8042,13 @@ func (m *ReserveExecuteResponse) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.Error != nil {
-		l = m.Error.SizeVT()
+		if size, ok := interface{}(m.Error).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.Error)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.Result != nil {
@@ -7383,7 +8073,13 @@ func (m *ReserveStreamExecuteRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -7422,7 +8118,13 @@ func (m *ReserveStreamExecuteResponse) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.Error != nil {
-		l = m.Error.SizeVT()
+		if size, ok := interface{}(m.Error).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.Error)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.Result != nil {
@@ -7447,7 +8149,13 @@ func (m *ReserveBeginExecuteRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -7489,7 +8197,13 @@ func (m *ReserveBeginExecuteResponse) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.Error != nil {
-		l = m.Error.SizeVT()
+		if size, ok := interface{}(m.Error).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.Error)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.Result != nil {
@@ -7521,7 +8235,13 @@ func (m *ReserveBeginStreamExecuteRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -7563,7 +8283,13 @@ func (m *ReserveBeginStreamExecuteResponse) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.Error != nil {
-		l = m.Error.SizeVT()
+		if size, ok := interface{}(m.Error).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.Error)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.Result != nil {
@@ -7595,7 +8321,13 @@ func (m *ReleaseRequest) SizeVT() (n int) {
 	var l int
 	_ = l
 	if m.EffectiveCallerId != nil {
-		l = m.EffectiveCallerId.SizeVT()
+		if size, ok := interface{}(m.EffectiveCallerId).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.EffectiveCallerId)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.ImmediateCallerId != nil {
@@ -7969,6 +8701,38 @@ func (m *Target) UnmarshalVT(dAtA []byte) error {
 				return io.ErrUnexpectedEOF
 			}
 			m.Cell = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 5:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ExternalCluster", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.ExternalCluster = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
@@ -10383,8 +11147,16 @@ func (m *ExecuteRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -10855,8 +11627,16 @@ func (m *ResultWithError) UnmarshalVT(dAtA []byte) error {
 			if m.Error == nil {
 				m.Error = &vtrpc.RPCError{}
 			}
-			if err := m.Error.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.Error).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.Error); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -10978,8 +11758,16 @@ func (m *StreamExecuteRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -11334,8 +12122,16 @@ func (m *BeginRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -11667,8 +12463,16 @@ func (m *CommitRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -11915,8 +12719,16 @@ func (m *RollbackRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -12163,8 +12975,16 @@ func (m *PrepareRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -12424,8 +13244,16 @@ func (m *CommitPreparedRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -12666,8 +13494,16 @@ func (m *RollbackPreparedRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -12927,8 +13763,16 @@ func (m *CreateTransactionRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -13203,8 +14047,16 @@ func (m *StartCommitRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -13483,8 +14335,16 @@ func (m *SetRollbackRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -13744,8 +14604,16 @@ func (m *ConcludeTransactionRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -13986,8 +14854,16 @@ func (m *ReadTransactionRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -14264,8 +15140,16 @@ func (m *UnresolvedTransactionsRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -14527,8 +15411,16 @@ func (m *BeginExecuteRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -14809,8 +15701,16 @@ func (m *BeginExecuteResponse) UnmarshalVT(dAtA []byte) error {
 			if m.Error == nil {
 				m.Error = &vtrpc.RPCError{}
 			}
-			if err := m.Error.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.Error).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.Error); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -15019,8 +15919,16 @@ func (m *BeginStreamExecuteRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -15301,8 +16209,16 @@ func (m *BeginStreamExecuteResponse) UnmarshalVT(dAtA []byte) error {
 			if m.Error == nil {
 				m.Error = &vtrpc.RPCError{}
 			}
-			if err := m.Error.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.Error).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.Error); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -15511,8 +16427,16 @@ func (m *MessageStreamRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -15789,8 +16713,16 @@ func (m *MessageAckRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -16101,8 +17033,16 @@ func (m *ReserveExecuteRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -16383,8 +17323,16 @@ func (m *ReserveExecuteResponse) UnmarshalVT(dAtA []byte) error {
 			if m.Error == nil {
 				m.Error = &vtrpc.RPCError{}
 			}
-			if err := m.Error.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.Error).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.Error); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -16561,8 +17509,16 @@ func (m *ReserveStreamExecuteRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -16843,8 +17799,16 @@ func (m *ReserveStreamExecuteResponse) UnmarshalVT(dAtA []byte) error {
 			if m.Error == nil {
 				m.Error = &vtrpc.RPCError{}
 			}
-			if err := m.Error.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.Error).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.Error); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -17021,8 +17985,16 @@ func (m *ReserveBeginExecuteRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -17316,8 +18288,16 @@ func (m *ReserveBeginExecuteResponse) UnmarshalVT(dAtA []byte) error {
 			if m.Error == nil {
 				m.Error = &vtrpc.RPCError{}
 			}
-			if err := m.Error.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.Error).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.Error); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -17545,8 +18525,16 @@ func (m *ReserveBeginStreamExecuteRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -17840,8 +18828,16 @@ func (m *ReserveBeginStreamExecuteResponse) UnmarshalVT(dAtA []byte) error {
 			if m.Error == nil {
 				m.Error = &vtrpc.RPCError{}
 			}
-			if err := m.Error.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.Error).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.Error); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:
@@ -18069,8 +19065,16 @@ func (m *ReleaseRequest) UnmarshalVT(dAtA []byte) error {
 			if m.EffectiveCallerId == nil {
 				m.EffectiveCallerId = &vtrpc.CallerID{}
 			}
-			if err := m.EffectiveCallerId.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.EffectiveCallerId).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.EffectiveCallerId); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 2:

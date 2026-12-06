@@ -44,6 +44,7 @@ package topo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -246,6 +247,12 @@ func NewWithFactory(factory Factory, serverAddress, root string) (*Server, error
 	}, nil
 }
 
+// AuthenticatedFactory is optionally implemented by a Factory that supports
+// per-server authentication and mTLS settings resolved from a local profile.
+type AuthenticatedFactory interface {
+	WithCredentialProfile(profile TopoCredentialProfile) Factory
+}
+
 // OpenServer returns a Server using the provided implementation,
 // address and root for the global server.
 func OpenServer(implementation, serverAddress, root string) (*Server, error) {
@@ -254,6 +261,30 @@ func OpenServer(implementation, serverAddress, root string) (*Server, error) {
 		return nil, NewError(NoImplementation, implementation)
 	}
 	return NewWithFactory(factory, serverAddress, root)
+}
+
+// OpenServerWithTopoConfig returns a Server configured from a TopoConfig,
+// resolving local credentials and mTLS paths when CredentialName is set.
+func OpenServerWithTopoConfig(cfg *topodata.TopoConfig) (*Server, error) {
+	if cfg == nil {
+		return nil, errors.New("nil topo config")
+	}
+	factory, ok := factories[cfg.TopoType]
+	if !ok {
+		return nil, NewError(NoImplementation, cfg.TopoType)
+	}
+	if cfg.CredentialName != "" {
+		authFactory, ok := factory.(AuthenticatedFactory)
+		if !ok {
+			return nil, fmt.Errorf("topo implementation %q does not support credential profiles (%q)", cfg.TopoType, cfg.CredentialName)
+		}
+		profile, err := LookupTopoCredentials(cfg.CredentialName)
+		if err != nil {
+			return nil, err
+		}
+		factory = authFactory.WithCredentialProfile(profile)
+	}
+	return NewWithFactory(factory, cfg.Server, cfg.Root)
 }
 
 // Open returns a Server using the command line parameter flags
@@ -400,8 +431,7 @@ func (ts *Server) OpenExternalVitessClusterServer(ctx context.Context, clusterNa
 	if vc == nil {
 		return nil, fmt.Errorf("no vitess cluster found with name %s", clusterName)
 	}
-	var externalTopo *Server
-	externalTopo, err = OpenServer(vc.TopoConfig.TopoType, vc.TopoConfig.Server, vc.TopoConfig.Root)
+	externalTopo, err := OpenServerWithTopoConfig(vc.TopoConfig)
 	if err != nil {
 		return nil, err
 	}

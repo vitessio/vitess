@@ -129,3 +129,23 @@ func (ksf keyspaceFilteringServer) WatchSrvVSchema(
 
 	ksf.server.WatchSrvVSchema(ctx, cell, filteringCallback)
 }
+
+// SyncExternalClusters forwards external cluster synchronization to the
+// underlying server when supported.
+func (ksf keyspaceFilteringServer) SyncExternalClusters(ctx context.Context, clusters map[string]*topodatapb.ExternalVitessCluster, onVSchema PeerVSchemaCallback) {
+	if ext, ok := ksf.server.(ExternalClusterServer); ok {
+		ext.SyncExternalClusters(ctx, clusters, onVSchema)
+	}
+}
+
+// GetSrvKeyspaceInCluster forwards cluster-scoped SrvKeyspace lookups to the
+// underlying server when supported.
+func (ksf keyspaceFilteringServer) GetSrvKeyspaceInCluster(ctx context.Context, cluster, cell, keyspace string) (*topodatapb.SrvKeyspace, error) {
+	if cluster != "" {
+		if ext, ok := ksf.server.(ExternalClusterServer); ok {
+			return ext.GetSrvKeyspaceInCluster(ctx, cluster, cell, keyspace)
+		}
+		return nil, topo.NewError(topo.NoNode, keyspace)
+	}
+	return ksf.GetSrvKeyspace(ctx, cell, keyspace)
+}

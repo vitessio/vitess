@@ -82,10 +82,7 @@ func (m *Tablet) CloneVT() *Tablet {
 	r.DbNameOverride = m.DbNameOverride
 	r.MysqlHostname = m.MysqlHostname
 	r.MysqlPort = m.MysqlPort
-	r.PrimaryTermStartTime = m.PrimaryTermStartTime.CloneVT()
 	r.DefaultConnCollation = m.DefaultConnCollation
-	r.TabletStartTime = m.TabletStartTime.CloneVT()
-	r.TabletShutdownTime = m.TabletShutdownTime.CloneVT()
 	if rhs := m.PortMap; rhs != nil {
 		tmpContainer := make(map[string]int32, len(rhs))
 		for k, v := range rhs {
@@ -99,6 +96,27 @@ func (m *Tablet) CloneVT() *Tablet {
 			tmpContainer[k] = v
 		}
 		r.Tags = tmpContainer
+	}
+	if rhs := m.PrimaryTermStartTime; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vttime.Time }); ok {
+			r.PrimaryTermStartTime = vtpb.CloneVT()
+		} else {
+			r.PrimaryTermStartTime = proto.Clone(rhs).(*vttime.Time)
+		}
+	}
+	if rhs := m.TabletStartTime; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vttime.Time }); ok {
+			r.TabletStartTime = vtpb.CloneVT()
+		} else {
+			r.TabletStartTime = proto.Clone(rhs).(*vttime.Time)
+		}
+	}
+	if rhs := m.TabletShutdownTime; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vttime.Time }); ok {
+			r.TabletShutdownTime = vtpb.CloneVT()
+		} else {
+			r.TabletShutdownTime = proto.Clone(rhs).(*vttime.Time)
+		}
 	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
@@ -171,10 +189,15 @@ func (m *Shard) CloneVT() *Shard {
 	}
 	r := new(Shard)
 	r.PrimaryAlias = m.PrimaryAlias.CloneVT()
-	r.PrimaryTermStartTime = m.PrimaryTermStartTime.CloneVT()
 	r.KeyRange = m.KeyRange.CloneVT()
 	r.IsPrimaryServing = m.IsPrimaryServing
-	r.VtorcState = m.VtorcState.CloneVT()
+	if rhs := m.PrimaryTermStartTime; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vttime.Time }); ok {
+			r.PrimaryTermStartTime = vtpb.CloneVT()
+		} else {
+			r.PrimaryTermStartTime = proto.Clone(rhs).(*vttime.Time)
+		}
+	}
 	if rhs := m.SourceShards; rhs != nil {
 		tmpContainer := make([]*Shard_SourceShard, len(rhs))
 		for k, v := range rhs {
@@ -188,6 +211,13 @@ func (m *Shard) CloneVT() *Shard {
 			tmpContainer[k] = v.CloneVT()
 		}
 		r.TabletControls = tmpContainer
+	}
+	if rhs := m.VtorcState; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtorcdata.Shard }); ok {
+			r.VtorcState = vtpb.CloneVT()
+		} else {
+			r.VtorcState = proto.Clone(rhs).(*vtorcdata.Shard)
+		}
 	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
@@ -207,12 +237,30 @@ func (m *Keyspace) CloneVT() *Keyspace {
 	r := new(Keyspace)
 	r.KeyspaceType = m.KeyspaceType
 	r.BaseKeyspace = m.BaseKeyspace
-	r.SnapshotTime = m.SnapshotTime.CloneVT()
 	r.DurabilityPolicy = m.DurabilityPolicy
 	r.ThrottlerConfig = m.ThrottlerConfig.CloneVT()
 	r.SidecarDbName = m.SidecarDbName
-	r.VtorcState = m.VtorcState.CloneVT()
-	r.QueryThrottlerConfig = m.QueryThrottlerConfig.CloneVT()
+	if rhs := m.SnapshotTime; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vttime.Time }); ok {
+			r.SnapshotTime = vtpb.CloneVT()
+		} else {
+			r.SnapshotTime = proto.Clone(rhs).(*vttime.Time)
+		}
+	}
+	if rhs := m.VtorcState; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vtorcdata.Keyspace }); ok {
+			r.VtorcState = vtpb.CloneVT()
+		} else {
+			r.VtorcState = proto.Clone(rhs).(*vtorcdata.Keyspace)
+		}
+	}
+	if rhs := m.QueryThrottlerConfig; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *querythrottler.Config }); ok {
+			r.QueryThrottlerConfig = vtpb.CloneVT()
+		} else {
+			r.QueryThrottlerConfig = proto.Clone(rhs).(*querythrottler.Config)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -326,8 +374,14 @@ func (m *ThrottledAppRule) CloneVT() *ThrottledAppRule {
 	r := new(ThrottledAppRule)
 	r.Name = m.Name
 	r.Ratio = m.Ratio
-	r.ExpiresAt = m.ExpiresAt.CloneVT()
 	r.Exempt = m.Exempt
+	if rhs := m.ExpiresAt; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *vttime.Time }); ok {
+			r.ExpiresAt = vtpb.CloneVT()
+		} else {
+			r.ExpiresAt = proto.Clone(rhs).(*vttime.Time)
+		}
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -438,13 +492,19 @@ func (m *SrvKeyspace) CloneVT() *SrvKeyspace {
 	}
 	r := new(SrvKeyspace)
 	r.ThrottlerConfig = m.ThrottlerConfig.CloneVT()
-	r.QueryThrottlerConfig = m.QueryThrottlerConfig.CloneVT()
 	if rhs := m.Partitions; rhs != nil {
 		tmpContainer := make([]*SrvKeyspace_KeyspacePartition, len(rhs))
 		for k, v := range rhs {
 			tmpContainer[k] = v.CloneVT()
 		}
 		r.Partitions = tmpContainer
+	}
+	if rhs := m.QueryThrottlerConfig; rhs != nil {
+		if vtpb, ok := interface{}(rhs).(interface{ CloneVT() *querythrottler.Config }); ok {
+			r.QueryThrottlerConfig = vtpb.CloneVT()
+		} else {
+			r.QueryThrottlerConfig = proto.Clone(rhs).(*querythrottler.Config)
+		}
 	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
@@ -504,6 +564,12 @@ func (m *TopoConfig) CloneVT() *TopoConfig {
 	r.TopoType = m.TopoType
 	r.Server = m.Server
 	r.Root = m.Root
+	r.CredentialName = m.CredentialName
+	if rhs := m.Cells; rhs != nil {
+		tmpContainer := make([]string, len(rhs))
+		copy(tmpContainer, rhs)
+		r.Cells = tmpContainer
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -678,24 +744,48 @@ func (m *Tablet) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		copy(dAtA[i:], m.unknownFields)
 	}
 	if m.TabletShutdownTime != nil {
-		size, err := m.TabletShutdownTime.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.TabletShutdownTime).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.TabletShutdownTime)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0x1
 		i--
 		dAtA[i] = 0x92
 	}
 	if m.TabletStartTime != nil {
-		size, err := m.TabletStartTime.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.TabletStartTime).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.TabletStartTime)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0x1
 		i--
@@ -709,12 +799,24 @@ func (m *Tablet) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		dAtA[i] = 0x80
 	}
 	if m.PrimaryTermStartTime != nil {
-		size, err := m.PrimaryTermStartTime.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.PrimaryTermStartTime).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.PrimaryTermStartTime)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0x72
 	}
@@ -1000,22 +1102,46 @@ func (m *Shard) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		copy(dAtA[i:], m.unknownFields)
 	}
 	if m.VtorcState != nil {
-		size, err := m.VtorcState.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.VtorcState).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.VtorcState)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0x4a
 	}
 	if m.PrimaryTermStartTime != nil {
-		size, err := m.PrimaryTermStartTime.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.PrimaryTermStartTime).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.PrimaryTermStartTime)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0x42
 	}
@@ -1107,22 +1233,46 @@ func (m *Keyspace) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		copy(dAtA[i:], m.unknownFields)
 	}
 	if m.QueryThrottlerConfig != nil {
-		size, err := m.QueryThrottlerConfig.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.QueryThrottlerConfig).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.QueryThrottlerConfig)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0x62
 	}
 	if m.VtorcState != nil {
-		size, err := m.VtorcState.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.VtorcState).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.VtorcState)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0x5a
 	}
@@ -1151,12 +1301,24 @@ func (m *Keyspace) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		dAtA[i] = 0x42
 	}
 	if m.SnapshotTime != nil {
-		size, err := m.SnapshotTime.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.SnapshotTime).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.SnapshotTime)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0x3a
 	}
@@ -1462,12 +1624,24 @@ func (m *ThrottledAppRule) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		dAtA[i] = 0x20
 	}
 	if m.ExpiresAt != nil {
-		size, err := m.ExpiresAt.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.ExpiresAt).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.ExpiresAt)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0x1a
 	}
@@ -1750,12 +1924,24 @@ func (m *SrvKeyspace) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		copy(dAtA[i:], m.unknownFields)
 	}
 	if m.QueryThrottlerConfig != nil {
-		size, err := m.QueryThrottlerConfig.MarshalToSizedBufferVT(dAtA[:i])
-		if err != nil {
-			return 0, err
+		if vtmsg, ok := interface{}(m.QueryThrottlerConfig).(interface {
+			MarshalToSizedBufferVT([]byte) (int, error)
+		}); ok {
+			size, err := vtmsg.MarshalToSizedBufferVT(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		} else {
+			encoded, err := proto.Marshal(m.QueryThrottlerConfig)
+			if err != nil {
+				return 0, err
+			}
+			i -= len(encoded)
+			copy(dAtA[i:], encoded)
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(encoded)))
 		}
-		i -= size
-		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
 		i--
 		dAtA[i] = 0x3a
 	}
@@ -1902,6 +2088,22 @@ func (m *TopoConfig) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
+	}
+	if len(m.CredentialName) > 0 {
+		i -= len(m.CredentialName)
+		copy(dAtA[i:], m.CredentialName)
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.CredentialName)))
+		i--
+		dAtA[i] = 0x2a
+	}
+	if len(m.Cells) > 0 {
+		for iNdEx := len(m.Cells) - 1; iNdEx >= 0; iNdEx-- {
+			i -= len(m.Cells[iNdEx])
+			copy(dAtA[i:], m.Cells[iNdEx])
+			i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.Cells[iNdEx])))
+			i--
+			dAtA[i] = 0x22
+		}
 	}
 	if len(m.Root) > 0 {
 		i -= len(m.Root)
@@ -2107,18 +2309,36 @@ func (m *Tablet) SizeVT() (n int) {
 		n += 1 + protohelpers.SizeOfVarint(uint64(m.MysqlPort))
 	}
 	if m.PrimaryTermStartTime != nil {
-		l = m.PrimaryTermStartTime.SizeVT()
+		if size, ok := interface{}(m.PrimaryTermStartTime).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.PrimaryTermStartTime)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.DefaultConnCollation != 0 {
 		n += 2 + protohelpers.SizeOfVarint(uint64(m.DefaultConnCollation))
 	}
 	if m.TabletStartTime != nil {
-		l = m.TabletStartTime.SizeVT()
+		if size, ok := interface{}(m.TabletStartTime).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.TabletStartTime)
+		}
 		n += 2 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.TabletShutdownTime != nil {
-		l = m.TabletShutdownTime.SizeVT()
+		if size, ok := interface{}(m.TabletShutdownTime).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.TabletShutdownTime)
+		}
 		n += 2 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	n += len(m.unknownFields)
@@ -2217,11 +2437,23 @@ func (m *Shard) SizeVT() (n int) {
 		n += 2
 	}
 	if m.PrimaryTermStartTime != nil {
-		l = m.PrimaryTermStartTime.SizeVT()
+		if size, ok := interface{}(m.PrimaryTermStartTime).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.PrimaryTermStartTime)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.VtorcState != nil {
-		l = m.VtorcState.SizeVT()
+		if size, ok := interface{}(m.VtorcState).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.VtorcState)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	n += len(m.unknownFields)
@@ -2242,7 +2474,13 @@ func (m *Keyspace) SizeVT() (n int) {
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.SnapshotTime != nil {
-		l = m.SnapshotTime.SizeVT()
+		if size, ok := interface{}(m.SnapshotTime).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.SnapshotTime)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	l = len(m.DurabilityPolicy)
@@ -2258,11 +2496,23 @@ func (m *Keyspace) SizeVT() (n int) {
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.VtorcState != nil {
-		l = m.VtorcState.SizeVT()
+		if size, ok := interface{}(m.VtorcState).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.VtorcState)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.QueryThrottlerConfig != nil {
-		l = m.QueryThrottlerConfig.SizeVT()
+		if size, ok := interface{}(m.QueryThrottlerConfig).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.QueryThrottlerConfig)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	n += len(m.unknownFields)
@@ -2369,7 +2619,13 @@ func (m *ThrottledAppRule) SizeVT() (n int) {
 		n += 9
 	}
 	if m.ExpiresAt != nil {
-		l = m.ExpiresAt.SizeVT()
+		if size, ok := interface{}(m.ExpiresAt).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.ExpiresAt)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.Exempt {
@@ -2494,7 +2750,13 @@ func (m *SrvKeyspace) SizeVT() (n int) {
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	if m.QueryThrottlerConfig != nil {
-		l = m.QueryThrottlerConfig.SizeVT()
+		if size, ok := interface{}(m.QueryThrottlerConfig).(interface {
+			SizeVT() int
+		}); ok {
+			l = size.SizeVT()
+		} else {
+			l = proto.Size(m.QueryThrottlerConfig)
+		}
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	n += len(m.unknownFields)
@@ -2550,6 +2812,16 @@ func (m *TopoConfig) SizeVT() (n int) {
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	l = len(m.Root)
+	if l > 0 {
+		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
+	if len(m.Cells) > 0 {
+		for _, s := range m.Cells {
+			l = len(s)
+			n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+		}
+	}
+	l = len(m.CredentialName)
 	if l > 0 {
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
@@ -3379,8 +3651,16 @@ func (m *Tablet) UnmarshalVT(dAtA []byte) error {
 			if m.PrimaryTermStartTime == nil {
 				m.PrimaryTermStartTime = &vttime.Time{}
 			}
-			if err := m.PrimaryTermStartTime.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.PrimaryTermStartTime).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.PrimaryTermStartTime); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 16:
@@ -3434,8 +3714,16 @@ func (m *Tablet) UnmarshalVT(dAtA []byte) error {
 			if m.TabletStartTime == nil {
 				m.TabletStartTime = &vttime.Time{}
 			}
-			if err := m.TabletStartTime.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.TabletStartTime).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.TabletStartTime); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 18:
@@ -3470,8 +3758,16 @@ func (m *Tablet) UnmarshalVT(dAtA []byte) error {
 			if m.TabletShutdownTime == nil {
 				m.TabletShutdownTime = &vttime.Time{}
 			}
-			if err := m.TabletShutdownTime.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.TabletShutdownTime).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.TabletShutdownTime); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		default:
@@ -4093,8 +4389,16 @@ func (m *Shard) UnmarshalVT(dAtA []byte) error {
 			if m.PrimaryTermStartTime == nil {
 				m.PrimaryTermStartTime = &vttime.Time{}
 			}
-			if err := m.PrimaryTermStartTime.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.PrimaryTermStartTime).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.PrimaryTermStartTime); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 9:
@@ -4129,8 +4433,16 @@ func (m *Shard) UnmarshalVT(dAtA []byte) error {
 			if m.VtorcState == nil {
 				m.VtorcState = &vtorcdata.Shard{}
 			}
-			if err := m.VtorcState.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.VtorcState).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.VtorcState); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		default:
@@ -4267,8 +4579,16 @@ func (m *Keyspace) UnmarshalVT(dAtA []byte) error {
 			if m.SnapshotTime == nil {
 				m.SnapshotTime = &vttime.Time{}
 			}
-			if err := m.SnapshotTime.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.SnapshotTime).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.SnapshotTime); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 8:
@@ -4403,8 +4723,16 @@ func (m *Keyspace) UnmarshalVT(dAtA []byte) error {
 			if m.VtorcState == nil {
 				m.VtorcState = &vtorcdata.Keyspace{}
 			}
-			if err := m.VtorcState.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.VtorcState).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.VtorcState); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 12:
@@ -4439,8 +4767,16 @@ func (m *Keyspace) UnmarshalVT(dAtA []byte) error {
 			if m.QueryThrottlerConfig == nil {
 				m.QueryThrottlerConfig = &querythrottler.Config{}
 			}
-			if err := m.QueryThrottlerConfig.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.QueryThrottlerConfig).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.QueryThrottlerConfig); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		default:
@@ -5105,8 +5441,16 @@ func (m *ThrottledAppRule) UnmarshalVT(dAtA []byte) error {
 			if m.ExpiresAt == nil {
 				m.ExpiresAt = &vttime.Time{}
 			}
-			if err := m.ExpiresAt.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.ExpiresAt).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.ExpiresAt); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		case 4:
@@ -6001,8 +6345,16 @@ func (m *SrvKeyspace) UnmarshalVT(dAtA []byte) error {
 			if m.QueryThrottlerConfig == nil {
 				m.QueryThrottlerConfig = &querythrottler.Config{}
 			}
-			if err := m.QueryThrottlerConfig.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
-				return err
+			if unmarshal, ok := interface{}(m.QueryThrottlerConfig).(interface {
+				UnmarshalVT([]byte) error
+			}); ok {
+				if err := unmarshal.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+					return err
+				}
+			} else {
+				if err := proto.Unmarshal(dAtA[iNdEx:postIndex], m.QueryThrottlerConfig); err != nil {
+					return err
+				}
 			}
 			iNdEx = postIndex
 		default:
@@ -6349,6 +6701,70 @@ func (m *TopoConfig) UnmarshalVT(dAtA []byte) error {
 				return io.ErrUnexpectedEOF
 			}
 			m.Root = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 4:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Cells", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Cells = append(m.Cells, string(dAtA[iNdEx:postIndex]))
+			iNdEx = postIndex
+		case 5:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field CredentialName", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.CredentialName = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
 		default:
 			iNdEx = preIndex

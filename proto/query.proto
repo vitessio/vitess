@@ -36,6 +36,10 @@ message Target {
   // cell is used for routing queries between vtgate and vttablets. It
   // is not used when Target is part of the Session sent by the client.
   string cell = 4;
+  // external_cluster is used internally by vtgate to route a query or shard
+  // session to a mounted peer Vitess cluster. It is always cleared on the wire
+  // before reaching a vttablet.
+  string external_cluster = 5;
 }
 
 // VTGateCallerID is sent by VTGate to VTTablet to describe the

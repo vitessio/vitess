@@ -22,6 +22,7 @@ option go_package = "vitess.io/vitess/go/vt/proto/vschema";
 package vschema;
 
 import "query.proto";
+import "topodata.proto";
 
 // RoutingRules specify the high level routing rules for the VSchema.
 message RoutingRules {
@@ -159,6 +160,9 @@ message SrvVSchema {
   ShardRoutingRules shard_routing_rules = 3;
   KeyspaceRoutingRules keyspace_routing_rules = 4;
   MirrorRules mirror_rules = 5; // mirror rules
+  // external_clusters maps peer cluster names to their topology configuration
+  // so vtgates can pre-warm connections and resolve cross-cluster routing rules.
+  map<string, topodata.ExternalVitessCluster> external_clusters = 6;
 }
 
 // ShardRoutingRules specify the shard routing rules for the VSchema.
@@ -180,6 +184,9 @@ message KeyspaceRoutingRules {
 message KeyspaceRoutingRule {
   string from_keyspace = 1;
   string to_keyspace = 2;
+  // to_external_cluster, when non-empty, routes traffic for from_keyspace to
+  // to_keyspace on the named peer Vitess cluster instead of the local cluster.
+  string to_external_cluster = 3;
 }
 
 // MirrorRules specify the high level mirror rules for the VSchema.

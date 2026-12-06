@@ -2331,3 +2331,88 @@ message UpdateQueryThrottlerConfigRequest {
 
 message UpdateQueryThrottlerConfigResponse {
 }
+
+message ClusterMigrateCreateRequest {
+  string workflow = 1;
+  string source_keyspace = 2;
+  string target_keyspace = 3;
+  // source_cluster is the peer name under which the source cluster is
+  // registered on the target topo.
+  string source_cluster = 4;
+  // target_cluster is the peer name under which the target cluster is
+  // registered on the source topo.
+  string target_cluster = 5;
+  topodata.TopoConfig source_topo = 6;
+  topodata.TopoConfig target_topo = 7;
+  // cells lists source-cluster cells for forward VReplication tablet picking.
+  repeated string cells = 8;
+  repeated topodata.TabletType tablet_types = 9;
+  bool skip_schema_copy = 10;
+  bool auto_start = 11;
+  // target_cells lists target-cluster cells for reverse VReplication tablet picking.
+  repeated string target_cells = 12;
+  bool defer_secondary_keys = 13;
+  string on_ddl = 14;
+  bool drop_foreign_keys = 15;
+  tabletmanagerdata.TabletSelectionPreference tablet_selection_preference = 16;
+}
+
+message ClusterMigrateSwitchTrafficRequest {
+  string target_keyspace = 1;
+  string workflow = 2;
+  repeated topodata.TabletType tablet_types = 3;
+  vttime.Duration max_replication_lag_allowed = 4;
+  vttime.Duration timeout = 5;
+  bool enable_reverse_replication = 6;
+  bool force = 7;
+}
+
+message ClusterMigrateSwitchTrafficResponse {
+  string summary = 1;
+  string current_state = 2;
+  string start_state = 3;
+}
+
+message ClusterMigrateCompleteRequest {
+  string target_keyspace = 1;
+  string workflow = 2;
+  // cleanup_source also removes routing rules, DeniedTables, and unreferenced
+  // peer registrations from the source cluster.
+  bool cleanup_source = 3;
+  // ignore_source_keyspace completes cleanup on the target cluster even if the
+  // source cluster is unreachable or already destroyed.
+  bool ignore_source_keyspace = 4;
+}
+
+message ClusterMigrateCompleteResponse {
+  string summary = 1;
+}
+
+message ClusterMigrateCancelRequest {
+  string target_keyspace = 1;
+  string workflow = 2;
+  bool keep_data = 3;
+  bool ignore_source_keyspace = 4;
+}
+
+message ClusterMigrateCancelResponse {
+  string summary = 1;
+}
+
+message ClusterMigrateStatusRequest {
+  string target_keyspace = 1;
+  string workflow = 2;
+}
+
+message ClusterMigrateStatusResponse {
+  string workflow = 1;
+  string source_cluster = 2;
+  string target_cluster = 3;
+  string source_keyspace = 4;
+  string target_keyspace = 5;
+  bool writes_switched = 6;
+  bool replica_reads_switched = 7;
+  bool rdonly_reads_switched = 8;
+  WorkflowStatusResponse forward_status = 9;
+  WorkflowStatusResponse reverse_status = 10;
+}

@@ -221,4 +221,74 @@ func UpdateKeyspaceRoutingRules(ctx context.Context, ts *topo.Server, reason str
 	return nil
 }
 
+// GetKeyspaceRouteTargetsMap converts a KeyspaceRoutingRules proto into a map
+// of fromKeyspace -> topo.KeyspaceRoute preserving ToExternalCluster.
+func GetKeyspaceRouteTargetsMap(rules *vschemapb.KeyspaceRoutingRules) map[string]topo.KeyspaceRoute {
+	out := make(map[string]topo.KeyspaceRoute)
+	if rules == nil {
+		return out
+	}
+	for _, rr := range rules.Rules {
+		out[rr.FromKeyspace] = topo.KeyspaceRoute{
+			Keyspace:        rr.ToKeyspace,
+			ExternalCluster: rr.ToExternalCluster,
+		}
+	}
+	return out
+}
+
+// GetKeyspaceRouteTargets fetches structured keyspace routing rules (including
+// external cluster targets) from the topology server.
+func GetKeyspaceRouteTargets(ctx context.Context, ts *topo.Server) (map[string]topo.KeyspaceRoute, error) {
+	krr, err := ts.GetKeyspaceRoutingRules(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return GetKeyspaceRouteTargetsMap(krr), nil
+}
+
+func buildKeyspaceRouteTargetsProto(routes map[string]topo.KeyspaceRoute) *vschemapb.KeyspaceRoutingRules {
+	krr := &vschemapb.KeyspaceRoutingRules{
+		Rules: make([]*vschemapb.KeyspaceRoutingRule, 0, len(routes)),
+	}
+	for from, target := range routes {
+		krr.Rules = append(krr.Rules, &vschemapb.KeyspaceRoutingRule{
+			FromKeyspace:      from,
+			ToKeyspace:        target.Keyspace,
+			ToExternalCluster: target.ExternalCluster,
+		})
+	}
+	return krr
+}
+
+// UpdateKeyspaceRouteTargets atomically updates structured keyspace routing
+// rules (including ToExternalCluster) under the topology RoutingRulesLock.
+func UpdateKeyspaceRouteTargets(ctx context.Context, ts *topo.Server, reason string,
+	update func(ctx context.Context, rules *map[string]topo.KeyspaceRoute) error,
+) (err error) {
+	lockCtx, unlock, lockErr := ts.LockRoutingRules(ctx, reason)
+	if lockErr != nil {
+		if !topo.IsErrType(lockErr, topo.NoNode) {
+			return lockErr
+		}
+		rules := make(map[string]topo.KeyspaceRoute)
+		if err := update(ctx, &rules); err != nil {
+			return err
+		}
+		return ts.CreateKeyspaceRoutingRules(ctx, buildKeyspaceRouteTargetsProto(rules))
+	}
+	defer unlock(&err)
+	rules, err := GetKeyspaceRouteTargets(lockCtx, ts)
+	if err != nil {
+		return err
+	}
+	if err := update(lockCtx, &rules); err != nil {
+		return err
+	}
+	if err := topo.CheckRoutingRulesLocked(lockCtx); err != nil {
+		return err
+	}
+	return ts.SaveKeyspaceRoutingRules(lockCtx, buildKeyspaceRouteTargetsProto(rules))
+}
+
 // endregion

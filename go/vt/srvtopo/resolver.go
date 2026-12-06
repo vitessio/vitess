@@ -87,10 +87,11 @@ type ResolvedShard struct {
 func (rs *ResolvedShard) WithKeyspace(newKeyspace string) *ResolvedShard {
 	return &ResolvedShard{
 		Target: &querypb.Target{
-			Keyspace:   newKeyspace,
-			Shard:      rs.Target.Shard,
-			TabletType: rs.Target.TabletType,
-			Cell:       rs.Target.Cell,
+			Keyspace:        newKeyspace,
+			Shard:           rs.Target.Shard,
+			TabletType:      rs.Target.TabletType,
+			Cell:            rs.Target.Cell,
+			ExternalCluster: rs.Target.ExternalCluster,
 		},
 		Gateway: rs.Gateway,
 	}
@@ -99,7 +100,25 @@ func (rs *ResolvedShard) WithKeyspace(newKeyspace string) *ResolvedShard {
 // GetKeyspaceShards return all the shards in a keyspace. It is only valid for the local cell.
 // Do not use it to further resolve shards, instead use the Resolve* methods.
 func (r *Resolver) GetKeyspaceShards(ctx context.Context, keyspace string, tabletType topodatapb.TabletType) (string, *topodatapb.SrvKeyspace, []*topodatapb.ShardReference, error) {
-	srvKeyspace, err := r.topoServ.GetSrvKeyspace(ctx, r.localCell, keyspace)
+	return r.GetKeyspaceShardsInCluster(ctx, "", keyspace, tabletType)
+}
+
+// GetKeyspaceShardsInCluster returns all shards for keyspace on either the
+// local cluster (cluster == "") or a mounted external cluster.
+func (r *Resolver) GetKeyspaceShardsInCluster(ctx context.Context, cluster, keyspace string, tabletType topodatapb.TabletType) (string, *topodatapb.SrvKeyspace, []*topodatapb.ShardReference, error) {
+	var (
+		srvKeyspace *topodatapb.SrvKeyspace
+		err         error
+	)
+	if cluster != "" {
+		ext, ok := r.topoServ.(ExternalClusterServer)
+		if !ok {
+			return "", nil, nil, vterrors.Errorf(vtrpcpb.Code_UNIMPLEMENTED, "srvtopo server does not support external cluster %q", cluster)
+		}
+		srvKeyspace, err = ext.GetSrvKeyspaceInCluster(ctx, cluster, r.localCell, keyspace)
+	} else {
+		srvKeyspace, err = r.topoServ.GetSrvKeyspace(ctx, r.localCell, keyspace)
+	}
 	if err != nil {
 		return "", nil, nil, vterrors.Wrapf(err, "keyspace %v fetch error", keyspace)
 	}
@@ -169,7 +188,13 @@ func (r *Resolver) GetAllKeyspaces(ctx context.Context) ([]string, error) {
 // - []*ResolvedShard:   shard1, 			shard2
 // - [][][]sqltypes.Value: [[id1a,id1b]],  [[id2a,id2b], [id3a,id3b]]
 func (r *Resolver) ResolveDestinationsMultiCol(ctx context.Context, keyspace string, tabletType topodatapb.TabletType, ids [][]sqltypes.Value, destinations []key.ShardDestination) ([]*ResolvedShard, [][][]sqltypes.Value, error) {
-	keyspace, _, allShards, err := r.GetKeyspaceShards(ctx, keyspace, tabletType)
+	return r.ResolveDestinationsMultiColInCluster(ctx, "", keyspace, tabletType, ids, destinations)
+}
+
+// ResolveDestinationsMultiColInCluster resolves destinations on either the
+// local cluster or a mounted external cluster, tagging Target.ExternalCluster.
+func (r *Resolver) ResolveDestinationsMultiColInCluster(ctx context.Context, cluster, keyspace string, tabletType topodatapb.TabletType, ids [][]sqltypes.Value, destinations []key.ShardDestination) ([]*ResolvedShard, [][][]sqltypes.Value, error) {
+	keyspace, _, allShards, err := r.GetKeyspaceShardsInCluster(ctx, cluster, keyspace, tabletType)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -177,6 +202,7 @@ func (r *Resolver) ResolveDestinationsMultiCol(ctx context.Context, keyspace str
 		resolved:   make(map[string]int),
 		resolver:   r,
 		ids:        ids,
+		cluster:    cluster,
 		keyspace:   keyspace,
 		tabletType: tabletType,
 	}
@@ -195,6 +221,7 @@ type resultAcc struct {
 	resolved   map[string]int
 	resolver   *Resolver
 	ids        [][]sqltypes.Value
+	cluster    string
 	keyspace   string
 	tabletType topodatapb.TabletType
 }
@@ -206,9 +233,10 @@ func (acc *resultAcc) resolveShard(idx int) func(shard string) error {
 		offsetInValues, ok := acc.resolved[shard]
 		if !ok {
 			target := &querypb.Target{
-				Keyspace:   acc.keyspace,
-				Shard:      shard,
-				TabletType: acc.tabletType,
+				Keyspace:        acc.keyspace,
+				Shard:           shard,
+				TabletType:      acc.tabletType,
+				ExternalCluster: acc.cluster,
 			}
 			// Right now we always set the Cell to ""
 			// Later we can fallback to another cell if needed.
@@ -246,7 +274,13 @@ func (acc *resultAcc) resolveShard(idx int) func(shard string) error {
 // - []*ResolvedShard:   shard1, shard2
 // - [][]*querypb.Value: [id1],  [id2, id3]
 func (r *Resolver) ResolveDestinations(ctx context.Context, keyspace string, tabletType topodatapb.TabletType, ids []*querypb.Value, destinations []key.ShardDestination) ([]*ResolvedShard, [][]*querypb.Value, error) {
-	keyspace, _, allShards, err := r.GetKeyspaceShards(ctx, keyspace, tabletType)
+	return r.ResolveDestinationsInCluster(ctx, "", keyspace, tabletType, ids, destinations)
+}
+
+// ResolveDestinationsInCluster resolves destinations on either the local
+// cluster or a mounted external cluster, tagging Target.ExternalCluster.
+func (r *Resolver) ResolveDestinationsInCluster(ctx context.Context, cluster, keyspace string, tabletType topodatapb.TabletType, ids []*querypb.Value, destinations []key.ShardDestination) ([]*ResolvedShard, [][]*querypb.Value, error) {
+	keyspace, _, allShards, err := r.GetKeyspaceShardsInCluster(ctx, cluster, keyspace, tabletType)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -259,10 +293,10 @@ func (r *Resolver) ResolveDestinations(ctx context.Context, keyspace string, tab
 		s, ok := resolved[shard]
 		if !ok {
 			target := &querypb.Target{
-				Keyspace:   keyspace,
-				Shard:      shard,
-				TabletType: tabletType,
-				Cell:       r.localCell,
+				Keyspace:        keyspace,
+				Shard:           shard,
+				TabletType:      tabletType,
+				ExternalCluster: cluster,
 			}
 			// Right now we always set the Cell to ""
 			// Later we can fallback to another cell if needed.

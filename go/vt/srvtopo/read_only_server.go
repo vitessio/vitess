@@ -92,3 +92,23 @@ func (ros readOnlyServer) WatchSrvKeyspace(ctx context.Context, cell, keyspace s
 func (ros readOnlyServer) WatchSrvVSchema(ctx context.Context, cell string, callback func(*vschemapb.SrvVSchema, error) bool) {
 	ros.underlying.WatchSrvVSchema(ctx, cell, callback)
 }
+
+// SyncExternalClusters forwards external cluster synchronization to the
+// underlying server when supported.
+func (ros readOnlyServer) SyncExternalClusters(ctx context.Context, clusters map[string]*topodatapb.ExternalVitessCluster, onVSchema PeerVSchemaCallback) {
+	if ext, ok := ros.underlying.(ExternalClusterServer); ok {
+		ext.SyncExternalClusters(ctx, clusters, onVSchema)
+	}
+}
+
+// GetSrvKeyspaceInCluster delegates cluster-scoped SrvKeyspace lookups to the
+// underlying server when supported.
+func (ros readOnlyServer) GetSrvKeyspaceInCluster(ctx context.Context, cluster, cell, keyspace string) (*topodatapb.SrvKeyspace, error) {
+	if cluster != "" {
+		if ext, ok := ros.underlying.(ExternalClusterServer); ok {
+			return ext.GetSrvKeyspaceInCluster(ctx, cluster, cell, keyspace)
+		}
+		return nil, topo.NewError(topo.NoNode, keyspace)
+	}
+	return ros.underlying.GetSrvKeyspace(ctx, cell, keyspace)
+}

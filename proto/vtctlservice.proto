@@ -389,4 +389,22 @@ service Vtctld {
   // UpdateQueryThrottlerConfig replaces a keyspace's query throttler config in its
   // Keyspace record and in every cell's SrvKeyspace.
   rpc UpdateQueryThrottlerConfig(vtctldata.UpdateQueryThrottlerConfigRequest) returns (vtctldata.UpdateQueryThrottlerConfigResponse) {};
+
+  // ClusterMigrateCreate creates a cross-cluster keyspace migration workflow
+  // with bidirectional peer registration and pre-warmed vtgate routing.
+  rpc ClusterMigrateCreate(vtctldata.ClusterMigrateCreateRequest) returns (vtctldata.WorkflowStatusResponse) {};
+  // ClusterMigrateSwitchTraffic switches read and/or write traffic from the
+  // source cluster to the target cluster with vtgate buffering and reverse
+  // replication.
+  rpc ClusterMigrateSwitchTraffic(vtctldata.ClusterMigrateSwitchTrafficRequest) returns (vtctldata.ClusterMigrateSwitchTrafficResponse) {};
+  // ClusterMigrateReverseTraffic reverses read and/or write traffic back from
+  // the target cluster to the source cluster with vtgate buffering.
+  rpc ClusterMigrateReverseTraffic(vtctldata.ClusterMigrateSwitchTrafficRequest) returns (vtctldata.ClusterMigrateSwitchTrafficResponse) {};
+  // ClusterMigrateComplete completes a switched cross-cluster migration.
+  rpc ClusterMigrateComplete(vtctldata.ClusterMigrateCompleteRequest) returns (vtctldata.ClusterMigrateCompleteResponse) {};
+  // ClusterMigrateCancel cancels an unswitched cross-cluster migration.
+  rpc ClusterMigrateCancel(vtctldata.ClusterMigrateCancelRequest) returns (vtctldata.ClusterMigrateCancelResponse) {};
+  // ClusterMigrateStatus reports routing and VReplication status for a
+  // cross-cluster migration.
+  rpc ClusterMigrateStatus(vtctldata.ClusterMigrateStatusRequest) returns (vtctldata.ClusterMigrateStatusResponse) {};
 }

@@ -57,8 +57,35 @@ var (
 	serverCaPath   string
 )
 
-// Factory is the consul topo.Factory implementation.
-type Factory struct{}
+// Factory is the etcd2 topo.Factory implementation.
+type Factory struct {
+	// username overrides etcd basic auth username when non-empty.
+	username string
+
+	// password overrides etcd basic auth password when non-empty.
+	password string
+
+	// certPath overrides the process-wide client TLS cert path when non-empty.
+	certPath string
+
+	// keyPath overrides the process-wide client TLS key path when non-empty.
+	keyPath string
+
+	// caPath overrides the process-wide server CA cert path when non-empty.
+	caPath string
+}
+
+// WithCredentialProfile returns a Factory configured with process-local auth
+// credentials and optional mTLS paths for an external etcd cluster.
+func (f Factory) WithCredentialProfile(profile topo.TopoCredentialProfile) topo.Factory {
+	return Factory{
+		username: profile.Username,
+		password: profile.Password,
+		certPath: profile.CertPath,
+		keyPath:  profile.KeyPath,
+		caPath:   profile.CaPath,
+	}
+}
 
 // HasGlobalReadOnlyCell is part of the topo.Factory interface.
 func (f Factory) HasGlobalReadOnlyCell(serverAddr, root string) bool {
@@ -67,7 +94,22 @@ func (f Factory) HasGlobalReadOnlyCell(serverAddr, root string) bool {
 
 // Create is part of the topo.Factory interface.
 func (f Factory) Create(cell, serverAddr, root string) (topo.Conn, error) {
-	return NewServer(serverAddr, root)
+	if f.username == "" && f.password == "" && f.certPath == "" && f.keyPath == "" && f.caPath == "" {
+		return NewServer(serverAddr, root)
+	}
+	cert := clientCertPath
+	if f.certPath != "" {
+		cert = f.certPath
+	}
+	key := clientKeyPath
+	if f.keyPath != "" {
+		key = f.keyPath
+	}
+	ca := serverCaPath
+	if f.caPath != "" {
+		ca = f.caPath
+	}
+	return newServerWithAuthOpts(serverAddr, root, cert, key, ca, f.username, f.password)
 }
 
 // Server is the implementation of topo.Server for etcd.
@@ -149,10 +191,16 @@ func newTLSConfig(certPath, keyPath, caPath string) (*tls.Config, error) {
 
 // NewServerWithOpts creates a new server with the provided TLS options
 func NewServerWithOpts(serverAddr, root, certPath, keyPath, caPath string) (*Server, error) {
+	return newServerWithAuthOpts(serverAddr, root, certPath, keyPath, caPath, "", "")
+}
+
+func newServerWithAuthOpts(serverAddr, root, certPath, keyPath, caPath, username, password string) (*Server, error) {
 	// TODO: Rename this to NewServer and change NewServer to a name that signifies it uses the process-wide TLS settings.
 	config := clientv3.Config{
 		Endpoints:   strings.Split(serverAddr, ","),
 		DialTimeout: 5 * time.Second,
+		Username:    username,
+		Password:    password,
 	}
 
 	tlscfg, err := newTLSConfig(certPath, keyPath, caPath)

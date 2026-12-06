@@ -489,6 +489,12 @@ message TopoConfig {
   string topo_type = 1;
   string server = 2;
   string root = 3;
+  // cells restricts which cells to watch on this external cluster.
+  // If empty, all known cells in the external topo are watched.
+  repeated string cells = 4;
+  // credential_name references a local credential profile (resolved from local
+  // files, never storing plaintext secrets in etcd or SrvVSchema).
+  string credential_name = 5;
 }
 
 message ExternalVitessCluster {
