@@ -291,7 +291,10 @@ func (stc *ScatterConn) executeMultiShard(
 
 			switch info.actionNeeded {
 			case nothing:
-				innerqr, err = qs.Execute(ctx, session, rs.Target, queries[i].Sql, queries[i].BindVariables, info.transactionID, info.reservedID, opts)
+				err = catchUpSettings(ctx, primitive, qs, session, rs, info, opts)
+				if err == nil {
+					innerqr, err = qs.Execute(ctx, session, rs.Target, queries[i].Sql, queries[i].BindVariables, info.transactionID, info.reservedID, opts)
+				}
 				if err != nil {
 					retryRequest(func() {
 						// we seem to have lost our connection. it was a reserved connection, let's try to recreate it
@@ -304,10 +307,13 @@ func (stc *ScatterConn) executeMultiShard(
 					})
 				}
 			case begin:
-				var state queryservice.TransactionState
-				state, innerqr, err = qs.BeginExecute(ctx, session, rs.Target, session.SavePoints(), queries[i].Sql, queries[i].BindVariables, reservedID, opts)
-				transactionID = state.TransactionID
-				alias = state.TabletAlias
+				err = catchUpSettings(ctx, primitive, qs, session, rs, info, opts)
+				if err == nil {
+					var state queryservice.TransactionState
+					state, innerqr, err = qs.BeginExecute(ctx, session, rs.Target, session.SavePoints(), queries[i].Sql, queries[i].BindVariables, reservedID, opts)
+					transactionID = state.TransactionID
+					alias = state.TabletAlias
+				}
 				if err != nil {
 					retryRequest(func() {
 						// we seem to have lost our connection. it was a reserved connection, let's try to recreate it
@@ -363,7 +369,7 @@ func triggerLockHeartBeat(session *econtext.SafeSession) bool {
 func (stc *ScatterConn) runLockQuery(ctx context.Context, session *econtext.SafeSession) {
 	rs := &srvtopo.ResolvedShard{Target: session.LockSession.Target, Gateway: stc.gateway}
 	query := &querypb.BoundQuery{Sql: "select 1", BindVariables: nil}
-	_, lockErr := stc.ExecuteLock(ctx, rs, query, session, sqlparser.IsUsedLock)
+	_, lockErr := stc.ExecuteLock(ctx, rs, query, session, sqlparser.IsUsedLock, true /* heartbeat */)
 	if lockErr != nil {
 		log.Warn("Locking heartbeat failed, held locks might be released", slog.Any("error", lockErr))
 	}
@@ -519,7 +525,10 @@ func (stc *ScatterConn) StreamExecuteMulti(
 
 			switch info.actionNeeded {
 			case nothing:
-				err = qs.StreamExecute(ctx, session, rs.Target, query, bindVars[i], transactionID, reservedID, opts, observedCallback)
+				err = catchUpSettings(ctx, primitive, qs, session, rs, info, opts)
+				if err == nil {
+					err = qs.StreamExecute(ctx, session, rs.Target, query, bindVars[i], transactionID, reservedID, opts, observedCallback)
+				}
 				if err != nil {
 					retryRequest(func() {
 						// we seem to have lost our connection. it was a reserved connection, let's try to recreate it
@@ -531,10 +540,13 @@ func (stc *ScatterConn) StreamExecuteMulti(
 					})
 				}
 			case begin:
-				var state queryservice.TransactionState
-				state, err = qs.BeginStreamExecute(ctx, session, rs.Target, session.SavePoints(), query, bindVars[i], reservedID, opts, observedCallback)
-				transactionID = state.TransactionID
-				alias = state.TabletAlias
+				err = catchUpSettings(ctx, primitive, qs, session, rs, info, opts)
+				if err == nil {
+					var state queryservice.TransactionState
+					state, err = qs.BeginStreamExecute(ctx, session, rs.Target, session.SavePoints(), query, bindVars[i], reservedID, opts, observedCallback)
+					transactionID = state.TransactionID
+					alias = state.TabletAlias
+				}
 				if err != nil {
 					retryRequest(func() {
 						// we seem to have lost our connection. it was a reserved connection, let's try to recreate it
@@ -820,7 +832,7 @@ func (stc *ScatterConn) multiGoTransaction(
 // It returns an error recorder in which each shard error is recorded positionally,
 // i.e. if rss[2] had an error, then the error recorder will store that error
 // in the second position.
-func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedShard, query *querypb.BoundQuery, session *econtext.SafeSession, lockFuncType sqlparser.LockingFuncType) (*sqltypes.Result, error) {
+func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedShard, query *querypb.BoundQuery, session *econtext.SafeSession, lockFuncType sqlparser.LockingFuncType, heartbeat bool) (*sqltypes.Result, error) {
 	var (
 		qr    *sqltypes.Result
 		err   error
@@ -836,7 +848,7 @@ func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedSha
 	}
 
 	opts = econtext.ExecuteOptions(ctx, session)
-	info, err := lockInfo(rs.Target, session, lockFuncType)
+	info, err := lockInfo(rs.Target, session, lockFuncType, heartbeat)
 	// Lock session is created on alphabetic sorted keyspace.
 	// This error will occur if the existing session target does not match the current target.
 	// This will happen either due to re-sharding or a new keyspace which comes before the existing order.
@@ -853,7 +865,10 @@ func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedSha
 
 	switch info.actionNeeded {
 	case nothing:
-		qr, err = qs.Execute(ctx, session, rs.Target, query.Sql, query.BindVariables, 0 /* transactionID */, reservedID, opts)
+		err = catchUpSettings(ctx, nil, qs, session, rs, info, opts)
+		if err == nil {
+			qr, err = qs.Execute(ctx, session, rs.Target, query.Sql, query.BindVariables, 0 /* transactionID */, reservedID, opts)
+		}
 		if err != nil && wasConnectionClosed(err) {
 			// TODO: try to acquire lock again.
 			session.ResetLock()
@@ -941,10 +956,11 @@ func actionInfo(ctx context.Context, target *querypb.Target, session *econtext.S
 	// Find and AppendOrUpdate. The higher level functions ensure that no
 	// duplicate (target) tuples can execute
 	// this at the same time.
-	shardSession, err := session.FindAndChangeSessionIfInSingleTxMode(target.Keyspace, target.Shard, target.TabletType, txMode)
+	sessionInfo, err := session.FindAndChangeSessionIfInSingleTxMode(target.Keyspace, target.Shard, target.TabletType, txMode)
 	if err != nil {
 		return nil, nil, err
 	}
+	shardSession := sessionInfo.ShardSession
 
 	shouldReserve := session.InReservedConn() && (shardSession == nil || shardSession.ReservedId == 0)
 	shouldBegin := session.InTransaction() && (shardSession == nil || shardSession.TransactionId == 0) && !autocommit
@@ -967,6 +983,7 @@ func actionInfo(ctx context.Context, target *querypb.Target, session *econtext.S
 		info.reservedID = shardSession.ReservedId
 		info.alias = shardSession.TabletAlias
 		info.rowsAffected = shardSession.RowsAffected
+		info.needsSettingsCatchUp = sessionInfo.NeedsSettingsCatchUp
 	}
 	// Set tablet alias for routing if tablet-specific targeting is active
 	if targetAlias := session.GetTargetTabletAlias(); targetAlias != nil {
@@ -982,7 +999,7 @@ func actionInfo(ctx context.Context, target *querypb.Target, session *econtext.S
 }
 
 // lockInfo looks at the current session, and returns information about what needs to be done for this tablet
-func lockInfo(target *querypb.Target, session *econtext.SafeSession, lockFuncType sqlparser.LockingFuncType) (*shardActionInfo, error) {
+func lockInfo(target *querypb.Target, session *econtext.SafeSession, lockFuncType sqlparser.LockingFuncType, heartbeat bool) (*shardActionInfo, error) {
 	info := &shardActionInfo{actionNeeded: nothing}
 	if session.LockSession != nil {
 		if !proto.Equal(target, session.LockSession.Target) {
@@ -990,6 +1007,9 @@ func lockInfo(target *querypb.Target, session *econtext.SafeSession, lockFuncTyp
 		}
 		info.reservedID = session.LockSession.ReservedId
 		info.alias = session.LockSession.TabletAlias
+		// The heartbeat runs beside the session's statements, so it leaves the
+		// settings to the next lock query.
+		info.needsSettingsCatchUp = !heartbeat && session.LockSession.SettingsVersion != session.SettingsVersion
 	}
 	// Only GetLock needs to start a reserved connection.
 	// Once in reserved connection, it will be used for other calls as well.
@@ -1010,8 +1030,9 @@ type shardActionInfo struct {
 
 	// ignoreOldSession is used when there is a retry on the same shard due to connection loss for a reserved connection.
 	// The old reference should be ignored and new shard session should be added to the session.
-	ignoreOldSession bool
-	rowsAffected     bool
+	ignoreOldSession     bool
+	rowsAffected         bool
+	needsSettingsCatchUp bool
 }
 
 func (sai *shardActionInfo) TransactionID() int64 {
@@ -1045,6 +1066,30 @@ func (sai *shardActionInfo) updateTransactionAndReservedID(txID int64, rID int64
 	newInfo.alias = alias
 	newInfo.rowsAffected = firstTimeRowsAffected
 	return &newInfo
+}
+
+// catchUpSettings sends the session's pre-queries to a reserved connection
+// that holds older settings, and records that it holds the session's. It runs
+// before a begin, so a stored transaction_isolation applies to the
+// transaction. Stored names are never removed, so the pre-queries reset every
+// variable an earlier failed catch-up left.
+func catchUpSettings(ctx context.Context, primitive engine.Primitive, qs queryservice.QueryService, session *econtext.SafeSession, rs *srvtopo.ResolvedShard, info *shardActionInfo, opts *querypb.ExecuteOptions) error {
+	if !info.needsSettingsCatchUp {
+		return nil
+	}
+	if opts.GetFetchLastInsertId() {
+		// The tablet's LAST_INSERT_ID reset and fetch belong to the query.
+		opts = opts.CloneVT()
+		opts.FetchLastInsertId = false
+	}
+	for _, sql := range session.SetPreQueries() {
+		if _, err := qs.Execute(ctx, session, rs.Target, sql, nil, info.transactionID, info.reservedID, opts); err != nil {
+			return err
+		}
+		session.Log(primitive, rs.Target, rs.Gateway, sql, false, nil)
+	}
+	session.RecordSettingsVersion(info.alias, info.reservedID)
+	return nil
 }
 
 type actionNeeded int

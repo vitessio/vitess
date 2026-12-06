@@ -134,12 +134,13 @@ func TestSingleDbPreFailOnFind(t *testing.T) {
 	require.NoError(t, err)
 
 	// shard session s1 for normal query again - should not fail as already part of the session.
-	ss, err := session.FindAndChangeSessionIfInSingleTxMode(
+	sessionInfo, err := session.FindAndChangeSessionIfInSingleTxMode(
 		"keyspace",
 		"1",
 		topodatapb.TabletType_UNKNOWN,
 		vtgatepb.TransactionMode_SINGLE)
 	require.NoError(t, err)
+	ss := sessionInfo.ShardSession
 	require.NotNil(t, ss)
 	require.False(t, ss.ReadOnly)
 	require.EqualValues(t, 1, ss.TabletAlias.Uid)
@@ -306,4 +307,60 @@ func TestShardSessionSnapshots(t *testing.T) {
 	session.ShardSessions[0].TransactionId = 999
 	assert.EqualValues(t, 20, snapshots[0].TransactionID,
 		"a snapshot must not observe later in-place updates of the live shard session")
+}
+
+// TestSettingsVersion checks that only a change to a MySQL variable bumps
+// the settings version, and that a reserved connection at another version is
+// behind until a catch-up on it is recorded.
+func TestSettingsVersion(t *testing.T) {
+	alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
+	session := NewSafeSession(&vtgatepb.Session{
+		InReservedConn: true,
+		ShardSessions:  []*vtgatepb.Session_ShardSession{{Target: &querypb.Target{Keyspace: "ks", Shard: "-80"}, TabletAlias: alias, ReservedId: 5}},
+	})
+	session.SetSystemVariable("time_zone", "'+01:00'")
+	assert.EqualValues(t, 1, session.SettingsVersion)
+	session.SetSystemVariable("time_zone", "'+01:00'")
+	assert.EqualValues(t, 1, session.SettingsVersion, "an unchanged value is not a change")
+	session.SetSystemVariable("sql_mode", "''")
+	assert.EqualValues(t, 2, session.SettingsVersion)
+	// a Vitess-aware variable never reaches MySQL
+	session.SetSystemVariable("transaction_mode", "'single'")
+	assert.EqualValues(t, 2, session.SettingsVersion)
+
+	sessionInfo, err := session.FindAndChangeSessionIfInSingleTxMode("ks", "-80", topodatapb.TabletType_UNKNOWN, vtgatepb.TransactionMode_MULTI)
+	require.NoError(t, err)
+	assert.True(t, sessionInfo.NeedsSettingsCatchUp)
+
+	session.RecordSettingsVersion(alias, 5)
+	sessionInfo, err = session.FindAndChangeSessionIfInSingleTxMode("ks", "-80", topodatapb.TabletType_UNKNOWN, vtgatepb.TransactionMode_MULTI)
+	require.NoError(t, err)
+	assert.False(t, sessionInfo.NeedsSettingsCatchUp)
+}
+
+// TestRecordSettingsVersion checks that the session's version is recorded only
+// on the shard session or lock session that holds the reserved connection.
+func TestRecordSettingsVersion(t *testing.T) {
+	alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
+	otherAlias := &topodatapb.TabletAlias{Cell: "cell", Uid: 2}
+	ss := &vtgatepb.Session_ShardSession{Target: &querypb.Target{Keyspace: "ks", Shard: "-80"}, TabletAlias: alias, ReservedId: 5}
+	session := NewSafeSession(&vtgatepb.Session{InReservedConn: true, SettingsVersion: 3, PostSessions: []*vtgatepb.Session_ShardSession{ss}})
+	session.RecordSettingsVersion(alias, 6)
+	session.RecordSettingsVersion(otherAlias, 5)
+	assert.Zero(t, ss.SettingsVersion, "another connection")
+	session.RecordSettingsVersion(alias, 5)
+	assert.EqualValues(t, 3, ss.SettingsVersion)
+
+	ls := &vtgatepb.Session_ShardSession{ReservedId: 6, TabletAlias: alias}
+	session.SetLockSession(ls)
+	assert.EqualValues(t, 3, ls.SettingsVersion, "a new lock session holds the session's settings")
+	session.SetSystemVariable("time_zone", "'+01:00'")
+	session.RecordSettingsVersion(alias, 6)
+	assert.EqualValues(t, 4, ls.SettingsVersion)
+	assert.EqualValues(t, 3, ss.SettingsVersion)
+
+	session.SetCommitOrder(vtgatepb.CommitOrder_POST)
+	require.NoError(t, session.ResetShard(alias))
+	session.RecordSettingsVersion(alias, 5)
+	assert.EqualValues(t, 3, ss.SettingsVersion, "a removed shard session")
 }

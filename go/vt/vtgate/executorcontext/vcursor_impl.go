@@ -322,7 +322,7 @@ func (vc *VCursorImpl) CloneForMirroring(ctx context.Context) engine.VCursor {
 
 	v := &VCursorImpl{
 		config:         vc.config,
-		SafeSession:    NewAutocommitSession(vc.SafeSession.Session),
+		SafeSession:    vc.SafeSession.autocommitCopy(),
 		keyspace:       vc.keyspace,
 		tabletType:     vc.tabletType,
 		destination:    vc.destination,
@@ -350,7 +350,7 @@ func (vc *VCursorImpl) CloneForMirroring(ctx context.Context) engine.VCursor {
 func (vc *VCursorImpl) CloneForReplicaWarming(ctx context.Context) engine.VCursor {
 	v := &VCursorImpl{
 		config:         vc.config,
-		SafeSession:    NewAutocommitSession(vc.SafeSession.Session),
+		SafeSession:    vc.SafeSession.autocommitCopy(),
 		keyspace:       vc.keyspace,
 		tabletType:     topodatapb.TabletType_REPLICA,
 		destination:    vc.destination,
@@ -953,7 +953,7 @@ func (vc *VCursorImpl) ExecuteMultiShardPerShard(ctx context.Context, primitive 
 	// in the vtgatepb.Session proto, so NewAutocommitSession would drop it and the
 	// EXPLAINs would route through the gateway to another tablet of that type. Carry the
 	// alias over so each EXPLAIN reaches the same tablet the wrapped query would.
-	standaloneSession := NewAutocommitSession(vc.SafeSession.Session)
+	standaloneSession := vc.SafeSession.autocommitCopy()
 	standaloneSession.SetTargetTabletAlias(vc.SafeSession.GetTargetTabletAlias())
 	results, errs := vc.executor.ExecuteMultiShardPerShard(ctx, primitive, rss, commentedShardQueries(queries, vc.marginComments), standaloneSession, false /* autocommit */, vc.observer, false /* fetchLastInsertID */)
 	vc.logShardsQueried(primitive, len(rss))
@@ -994,7 +994,7 @@ func (vc *VCursorImpl) ExecuteStandalone(ctx context.Context, primitive engine.P
 	}
 	// The autocommit flag is always set to false because we currently don't
 	// execute DMLs through ExecuteStandalone.
-	qr, errs := vc.executor.ExecuteMultiShard(ctx, primitive, rss, bqs, NewAutocommitSession(vc.SafeSession.Session), false /* autocommit */, vc.ignoreMaxMemoryRows, vc.observer, fetchLastInsertID)
+	qr, errs := vc.executor.ExecuteMultiShard(ctx, primitive, rss, bqs, vc.SafeSession.autocommitCopy(), false /* autocommit */, vc.ignoreMaxMemoryRows, vc.observer, fetchLastInsertID)
 	vc.logShardsQueried(primitive, len(rss))
 	if qr.InsertIDUpdated() {
 		vc.SetLastInsertID(qr.InsertID)

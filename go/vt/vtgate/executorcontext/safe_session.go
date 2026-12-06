@@ -227,9 +227,17 @@ func (session *SafeSession) resetCommonLocked() {
 // NewAutocommitSession returns a SafeSession based on the original
 // session, but with autocommit enabled.
 func (session *SafeSession) NewAutocommitSession() *SafeSession {
-	ss := NewAutocommitSession(session.Session)
+	ss := session.autocommitCopy()
 	ss.logging = session.logging
 	return ss
+}
+
+// autocommitCopy clones the session under the session mutex: a catch-up on
+// another goroutine of the same statement records its settings version.
+func (session *SafeSession) autocommitCopy() *SafeSession {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	return NewAutocommitSession(session.Session)
 }
 
 // IsFoundRowsHandled returns the foundRowsHandled.
@@ -497,23 +505,49 @@ func (session *SafeSession) ShardSessionsForReleaseAll() []*vtgatepb.Session_Sha
 // Returns:
 // - The matching ShardSession, if found and valid for the operation.
 // - An error if a Single-mode transaction attempts to span multiple shards.
-func (session *SafeSession) FindAndChangeSessionIfInSingleTxMode(keyspace, shard string, tabletType topodatapb.TabletType, txMode vtgatepb.TransactionMode) (*vtgatepb.Session_ShardSession, error) {
+func (session *SafeSession) FindAndChangeSessionIfInSingleTxMode(keyspace, shard string, tabletType topodatapb.TabletType, txMode vtgatepb.TransactionMode) (ShardSessionInfo, error) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 
 	shardSession := session.findSessionLocked(keyspace, shard, tabletType)
+	sessionInfo := ShardSessionInfo{
+		ShardSession:         shardSession,
+		NeedsSettingsCatchUp: shardSession != nil && shardSession.ReservedId != 0 && shardSession.SettingsVersion != session.SettingsVersion,
+	}
 
 	if shardSession == nil || !shardSession.ReadOnly || session.execReadQuery {
-		return shardSession, nil
+		return sessionInfo, nil
 	}
 
 	if err := session.singleModeErrorOnCrossShard(txMode, 0); err != nil {
-		return nil, err
+		return ShardSessionInfo{}, err
 	}
 
 	// the shard session is now used by dml query as well.
 	shardSession.ReadOnly = false
-	return shardSession, nil
+	return sessionInfo, nil
+}
+
+// ShardSessionInfo is a shard session and whether its reserved connection
+// needs the session's settings. NeedsSettingsCatchUp is read under the
+// session mutex; ShardSession is the live shard session.
+type ShardSessionInfo struct {
+	ShardSession         *vtgatepb.Session_ShardSession
+	NeedsSettingsCatchUp bool
+}
+
+// RecordSettingsVersion records that the reserved connection reservedID on
+// the tablet alias received the session's settings.
+func (session *SafeSession) RecordSettingsVersion(alias *topodatapb.TabletAlias, reservedID int64) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	for _, sessions := range [][]*vtgatepb.Session_ShardSession{session.PreSessions, session.ShardSessions, session.PostSessions, {session.LockSession}} {
+		for _, ss := range sessions {
+			if ss != nil && ss.ReservedId == reservedID && proto.Equal(ss.TabletAlias, alias) {
+				ss.SettingsVersion = session.SettingsVersion
+			}
+		}
+	}
 }
 
 func (session *SafeSession) findSessionLocked(keyspace, shard string, tabletType topodatapb.TabletType) *vtgatepb.Session_ShardSession {
@@ -567,6 +601,7 @@ func (session *SafeSession) AppendOrUpdate(target *querypb.Target, info ShardAct
 	if existingSession != nil {
 		existingSession.TransactionId = info.TransactionID()
 		existingSession.ReservedId = info.ReservedID()
+		existingSession.SettingsVersion = session.SettingsVersion
 		if !existingSession.RowsAffected {
 			existingSession.RowsAffected = info.RowsAffected()
 		}
@@ -579,12 +614,13 @@ func (session *SafeSession) AppendOrUpdate(target *querypb.Target, info ShardAct
 		return nil
 	}
 	newSession := &vtgatepb.Session_ShardSession{
-		Target:        target,
-		TabletAlias:   info.Alias(),
-		TransactionId: info.TransactionID(),
-		ReservedId:    info.ReservedID(),
-		RowsAffected:  info.RowsAffected(),
-		ReadOnly:      session.execReadQuery,
+		Target:          target,
+		TabletAlias:     info.Alias(),
+		TransactionId:   info.TransactionID(),
+		ReservedId:      info.ReservedID(),
+		RowsAffected:    info.RowsAffected(),
+		ReadOnly:        session.execReadQuery,
+		SettingsVersion: session.SettingsVersion,
 	}
 
 	// Always append, in order for rollback to succeed.
@@ -689,14 +725,24 @@ func (session *SafeSession) SetTargetString(target string) {
 	session.TargetString = target
 }
 
-// SetSystemVariable sets the system variable in the session.
+// SetSystemVariable sets the system variable in the session. A change to a
+// MySQL variable bumps the settings version.
 func (session *SafeSession) SetSystemVariable(name string, expr string) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	if old, ok := session.SystemVariables[name]; ok {
+		expr = sysvars.MergeFlags(name, old, expr)
+		if old == expr {
+			return
+		}
+	}
 	if session.SystemVariables == nil {
 		session.SystemVariables = make(map[string]string)
 	}
 	session.SystemVariables[name] = expr
+	if !sysvars.IsVitessAware(name) {
+		session.SettingsVersion++
+	}
 }
 
 // GetSystemVariables takes a visitor function that will receive each MySQL system variable in the session.
@@ -826,6 +872,7 @@ func (session *SafeSession) SetPreQueries() []string {
 func (session *SafeSession) SetLockSession(lockSession *vtgatepb.Session_ShardSession) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	lockSession.SettingsVersion = session.SettingsVersion
 	session.LockSession = lockSession
 	session.LastLockHeartbeat = time.Now().Unix()
 }
