@@ -140,6 +140,10 @@ type BuggifyConfig struct {
 	// SkipPoNRReRead skips re-reading the journal on ambiguous PoNR save error
 	// and immediately runs rollbackPrePoNR (re-introducing CP-2).
 	SkipPoNRReRead bool
+
+	// DisableServerFencing omits server-side monotonic fencing tokens from
+	// mutating tablet RPCs so delayed in-flight zombie packets are not rejected.
+	DisableServerFencing bool
 }
 
 // Option configures a Service.
@@ -220,6 +224,10 @@ type Service struct {
 
 	// buggify is nil in production; non-nil only during DST mutation self-tests.
 	buggify *BuggifyConfig
+
+	// fences maps each locked cluster's topo.Server to the monotonic fencing
+	// token allocated when this operation acquired its keyspace lock.
+	fences map[*topo.Server]tmclient.FencingToken
 }
 
 // NewService constructs a ClusterMigrate Service with the given dependencies and options.

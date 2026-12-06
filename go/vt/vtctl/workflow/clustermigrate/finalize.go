@@ -86,10 +86,11 @@ func (s *Service) openSourceForFinalize(
 	return nil, vterrors.Wrapf(err, "failed to open source cluster %q (pass --ignore-source-keyspace if source is unavailable)", meta.SourceCluster)
 }
 
-func (s *Service) runTabletCleanupHooks(ctx context.Context, primaries []shardPrimary, workflow string) {
+func (s *Service) runTabletCleanupHooks(ctx context.Context, ts *topo.Server, primaries []shardPrimary, workflow string) {
+	fencedCtx := s.fenceCtx(ctx, ts)
 	for _, sp := range primaries {
 		if s.cleanup.DeleteVDiff != nil {
-			s.cleanup.DeleteVDiff(ctx, s.tmc, sp.primary.Tablet, workflow)
+			s.cleanup.DeleteVDiff(fencedCtx, s.tmc, sp.primary.Tablet, workflow)
 		}
 		if s.cleanup.OptimizeCopyState != nil {
 			s.cleanup.OptimizeCopyState(s.tmc, sp.primary.Tablet)
@@ -138,7 +139,10 @@ func (s *Service) Complete(ctx context.Context, req *vtctldatapb.ClusterMigrateC
 		defer targetUnlock(&err)
 	}
 	checkLocks := s.newLockChecker(sourceLockCtx, meta.SourceKeyspace, targetLockCtx, meta.TargetKeyspace)
-	s = s.withFencedTMC(checkLocks)
+	s, err = s.withFencedClusterTMC(ctx, checkLocks, sourceTs, meta.SourceKeyspace, s.ts, meta.TargetKeyspace)
+	if err != nil {
+		return nil, err
+	}
 
 	// Re-load metadata UNDER the lock to prevent a TOCTOU race with concurrent Cancel/Complete.
 	meta, metaVer, err := s.loadMetaWithVersion(ctx, req.TargetKeyspace, req.Workflow)
@@ -253,10 +257,10 @@ func (s *Service) Complete(ctx context.Context, req *vtctldatapb.ClusterMigrateC
 	if err := checkLocks(); err != nil {
 		return nil, err
 	}
-	if err := s.deleteWorkflow(ctx, targetPrimaries, meta.Workflow); err != nil {
+	if err := s.deleteWorkflow(ctx, s.ts, targetPrimaries, meta.Workflow); err != nil {
 		return nil, vterrors.Wrapf(err, "failed to delete forward VReplication workflow %s", meta.Workflow)
 	}
-	s.runTabletCleanupHooks(ctx, targetPrimaries, meta.Workflow)
+	s.runTabletCleanupHooks(ctx, s.ts, targetPrimaries, meta.Workflow)
 
 	// Clean up source cluster BEFORE removing the source peer registration on
 	// target so any retry while source cleanup is unfinished can still open sourceTs.
@@ -269,10 +273,10 @@ func (s *Service) Complete(ctx context.Context, req *vtctldatapb.ClusterMigrateC
 			return nil, err
 		}
 		revWf := ReverseWorkflowName(meta.Workflow)
-		if err := s.deleteWorkflow(ctx, sourcePrimaries, revWf); err != nil {
+		if err := s.deleteWorkflow(ctx, sourceTs, sourcePrimaries, revWf); err != nil {
 			return nil, vterrors.Wrapf(err, "failed to delete reverse VReplication workflow %s", revWf)
 		}
-		s.runTabletCleanupHooks(ctx, sourcePrimaries, revWf)
+		s.runTabletCleanupHooks(ctx, sourceTs, sourcePrimaries, revWf)
 		if req.CleanupSource {
 			// Retain DeniedTables on the retired source keyspace so stray clients
 			// cannot split-brain into a zombie un-replicated copy after routes are removed.
@@ -379,7 +383,10 @@ func (s *Service) Cancel(ctx context.Context, req *vtctldatapb.ClusterMigrateCan
 		defer targetUnlock(&err)
 	}
 	checkLocks := s.newLockChecker(sourceLockCtx, meta.SourceKeyspace, targetLockCtx, meta.TargetKeyspace)
-	s = s.withFencedTMC(checkLocks)
+	s, err = s.withFencedClusterTMC(ctx, checkLocks, sourceTs, meta.SourceKeyspace, s.ts, meta.TargetKeyspace)
+	if err != nil {
+		return nil, err
+	}
 
 	// Re-load metadata UNDER the lock to prevent a TOCTOU race with concurrent Complete/Cancel.
 	meta, metaVer, err := s.loadMetaWithVersion(ctx, req.TargetKeyspace, req.Workflow)
@@ -439,10 +446,10 @@ func (s *Service) Cancel(ctx context.Context, req *vtctldatapb.ClusterMigrateCan
 	if err := checkLocks(); err != nil {
 		return nil, err
 	}
-	if err := s.deleteWorkflow(ctx, targetPrimaries, meta.Workflow); err != nil {
+	if err := s.deleteWorkflow(ctx, s.ts, targetPrimaries, meta.Workflow); err != nil {
 		return nil, err
 	}
-	s.runTabletCleanupHooks(ctx, targetPrimaries, meta.Workflow)
+	s.runTabletCleanupHooks(ctx, s.ts, targetPrimaries, meta.Workflow)
 
 	// Remove routing rules and rebuild SrvVSchema on BOTH clusters BEFORE
 	// dropping target tables so active @replica/@rdonly reads are never routed
@@ -456,7 +463,7 @@ func (s *Service) Cancel(ctx context.Context, req *vtctldatapb.ClusterMigrateCan
 		if err := checkLocks(); err != nil {
 			return nil, err
 		}
-		if err := s.deleteWorkflow(ctx, sourcePrimaries, ReverseWorkflowName(meta.Workflow)); err != nil {
+		if err := s.deleteWorkflow(ctx, sourceTs, sourcePrimaries, ReverseWorkflowName(meta.Workflow)); err != nil {
 			return nil, err
 		}
 		if err := checkLocks(); err != nil {
@@ -490,13 +497,14 @@ func (s *Service) Cancel(ctx context.Context, req *vtctldatapb.ClusterMigrateCan
 	// leaves target tables both present and writable. When KeepData is true,
 	// keep DeniedTables set on target so stray clients cannot write there.
 	if !req.KeepData {
+		fencedTargetCtx := s.fenceCtx(ctx, s.ts)
 		for _, sp := range targetPrimaries {
 			for _, tbl := range meta.CreatedTables {
 				if err := checkLocks(); err != nil {
 					return nil, err
 				}
 				q := fmt.Sprintf("DROP TABLE IF EXISTS %s.%s", sqlescape.EscapeID(sp.primary.DbName()), sqlescape.EscapeID(tbl))
-				if _, dropErr := s.tmc.ExecuteFetchAsDba(ctx, sp.primary.Tablet, true, &tabletmanagerdatapb.ExecuteFetchAsDbaRequest{
+				if _, dropErr := s.tmc.ExecuteFetchAsDba(fencedTargetCtx, sp.primary.Tablet, true, &tabletmanagerdatapb.ExecuteFetchAsDbaRequest{
 					Query:                   []byte(q),
 					MaxRows:                 1,
 					DisableForeignKeyChecks: true,

@@ -212,6 +212,13 @@ type TabletManager struct {
 	// first before other mutexes.
 	actionSema *semaphore.Weighted
 
+	// fencingMu protects fencingEpochs.
+	fencingMu sync.Mutex
+
+	// fencingEpochs tracks the highest observed monotonic fencing epoch per
+	// fencing scope so delayed in-flight RPCs from lease-expired callers are rejected.
+	fencingEpochs map[string]uint64
+
 	// mutex protects all the following fields (that start with '_'),
 	// only hold the mutex to update the fields, nothing else.
 	mutex sync.Mutex

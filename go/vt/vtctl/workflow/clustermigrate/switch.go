@@ -104,7 +104,10 @@ func (s *Service) switchTraffic(ctx context.Context, req *vtctldatapb.ClusterMig
 	}
 	defer unlock(&err)
 	checkLocks := s.newLockChecker(sourceLockCtx, meta.SourceKeyspace, targetLockCtx, meta.TargetKeyspace)
-	s = s.withFencedTMC(checkLocks)
+	s, err = s.withFencedClusterTMC(ctx, checkLocks, sourceTs, meta.SourceKeyspace, s.ts, meta.TargetKeyspace)
+	if err != nil {
+		return nil, err
+	}
 
 	// Re-load metadata UNDER the dual-topo lock to prevent a TOCTOU race with a
 	// concurrent Complete or Cancel that finished while we were waiting on locks.
@@ -532,7 +535,7 @@ func (s *Service) switchWrites(
 				slog.String("direction", directionString(direction)),
 			)
 			if direction == DirectionForward {
-				if err := s.deleteWorkflow(ctx, fromPrimaries, from.workflow); err != nil {
+				if err := s.deleteWorkflow(ctx, from.ts, fromPrimaries, from.workflow); err != nil {
 					return vterrors.Wrapf(err, "failed clearing partial reverse streams during pre-PoNR recovery")
 				}
 			}
@@ -543,7 +546,7 @@ func (s *Service) switchWrites(
 			if err := s.setDeniedTables(fromLockCtx, from.ts, from.keyspace, fromPrimaries, meta.Tables, true, force, checkLocks); err != nil {
 				return vterrors.Wrapf(err, "failed clearing leftover DeniedTables during pre-PoNR recovery")
 			}
-			if err := s.startWorkflow(ctx, toPrimaries, to.workflow); err != nil {
+			if err := s.startWorkflow(ctx, to.ts, toPrimaries, to.workflow); err != nil {
 				return vterrors.Wrapf(err, "failed restarting target streams during pre-PoNR recovery")
 			}
 			// Pre-PoNR recovery has fully restored normal pre-switch state
@@ -603,7 +606,7 @@ func (s *Service) switchWrites(
 			defer cancel()
 			rollbackOK := true
 			if reverseSetupAttempted && direction == DirectionForward {
-				if err := s.deleteWorkflow(rbCtx, fromPrimaries, from.workflow); err != nil {
+				if err := s.deleteWorkflow(rbCtx, from.ts, fromPrimaries, from.workflow); err != nil {
 					rollbackOK = false
 					s.logger.Error("rollback failed to delete reverse workflow",
 						slog.String("workflow", from.workflow),
@@ -625,7 +628,7 @@ func (s *Service) switchWrites(
 			if lockErr := checkLocks(); lockErr != nil {
 				return
 			}
-			if err := s.startWorkflow(rbCtx, toPrimaries, to.workflow); err != nil {
+			if err := s.startWorkflow(rbCtx, to.ts, toPrimaries, to.workflow); err != nil {
 				rollbackOK = false
 				s.logger.Error("rollback failed to restart workflow",
 					slog.String("cluster", to.peerName),
@@ -697,7 +700,7 @@ func (s *Service) switchWrites(
 			rollbackPrePoNR()
 			return err
 		}
-		if err := s.waitForCatchupAndFreeze(ctx, toPrimaries, to.workflow, fromPositions, timeout); err != nil {
+		if err := s.waitForCatchupAndFreeze(ctx, to.ts, toPrimaries, to.workflow, fromPositions, timeout); err != nil {
 			rollbackPrePoNR()
 			return vterrors.Wrapf(err, "failed waiting for catchup on %s.%s", to.peerName, to.keyspace)
 		}
@@ -803,7 +806,7 @@ func (s *Service) switchWrites(
 	if err := checkLocks(); err != nil {
 		return err
 	}
-	if err := s.startWorkflow(postCtx, fromPrimaries, from.workflow); err != nil {
+	if err := s.startWorkflow(postCtx, from.ts, fromPrimaries, from.workflow); err != nil {
 		return vterrors.Wrapf(err, "failed to start reverse VReplication on %s.%s", from.peerName, from.keyspace)
 	}
 

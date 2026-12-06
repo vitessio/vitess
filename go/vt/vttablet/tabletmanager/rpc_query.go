@@ -263,6 +263,9 @@ func (tm *TabletManager) executeMultiFetchAsDba(
 
 // ExecuteFetchAsDba will execute the given query, possibly disabling binlogs and reload schema.
 func (tm *TabletManager) ExecuteFetchAsDba(ctx context.Context, req *tabletmanagerdatapb.ExecuteFetchAsDbaRequest) (*querypb.QueryResult, error) {
+	if err := tm.checkFencingToken(ctx); err != nil {
+		return nil, err
+	}
 	results, err := tm.executeMultiFetchAsDba(
 		ctx,
 		req.DbName,
@@ -293,6 +296,9 @@ func (tm *TabletManager) ExecuteFetchAsDba(ctx context.Context, req *tabletmanag
 
 // ExecuteMultiFetchAsDba will execute the given queries, possibly disabling binlogs and reload schema.
 func (tm *TabletManager) ExecuteMultiFetchAsDba(ctx context.Context, req *tabletmanagerdatapb.ExecuteMultiFetchAsDbaRequest) ([]*querypb.QueryResult, error) {
+	if err := tm.checkFencingToken(ctx); err != nil {
+		return nil, err
+	}
 	sessionVariables := make([]ddlschema.SessionVariable, 0, len(req.SessionVariables))
 	for _, variable := range req.SessionVariables {
 		if variable == nil {
@@ -319,6 +325,9 @@ func (tm *TabletManager) ExecuteMultiFetchAsDba(ctx context.Context, req *tablet
 
 // ExecuteFetchAsAllPrivs will execute the given query, possibly reloading schema.
 func (tm *TabletManager) ExecuteFetchAsAllPrivs(ctx context.Context, req *tabletmanagerdatapb.ExecuteFetchAsAllPrivsRequest) (*querypb.QueryResult, error) {
+	if err := tm.checkFencingToken(ctx); err != nil {
+		return nil, err
+	}
 	if err := tm.waitForGrantsToHaveApplied(ctx); err != nil {
 		return nil, err
 	}

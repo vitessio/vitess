@@ -116,6 +116,9 @@ var (
 )
 
 func (tm *TabletManager) CreateVReplicationWorkflow(ctx context.Context, req *tabletmanagerdatapb.CreateVReplicationWorkflowRequest) (*tabletmanagerdatapb.CreateVReplicationWorkflowResponse, error) {
+	if err := tm.checkFencingToken(ctx); err != nil {
+		return nil, err
+	}
 	if req == nil || len(req.BinlogSource) == 0 {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid request, no binlog source specified")
 	}
@@ -256,6 +259,9 @@ func (tm *TabletManager) DeleteTableData(ctx context.Context, req *tabletmanager
 }
 
 func (tm *TabletManager) DeleteVReplicationWorkflow(ctx context.Context, req *tabletmanagerdatapb.DeleteVReplicationWorkflowRequest) (*tabletmanagerdatapb.DeleteVReplicationWorkflowResponse, error) {
+	if err := tm.checkFencingToken(ctx); err != nil {
+		return nil, err
+	}
 	if req == nil || req.Workflow == "" {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid request, no workflow provided")
 	}
@@ -539,6 +545,9 @@ func isStreamCopying(tm *TabletManager, id int64) (bool, error) {
 // workflow stream when the record is updated, so we also in effect
 // restart the workflow stream via the update.
 func (tm *TabletManager) UpdateVReplicationWorkflow(ctx context.Context, req *tabletmanagerdatapb.UpdateVReplicationWorkflowRequest) (*tabletmanagerdatapb.UpdateVReplicationWorkflowResponse, error) {
+	if err := tm.checkFencingToken(ctx); err != nil {
+		return nil, err
+	}
 	bindVars := map[string]*querypb.BindVariable{
 		"wf": sqltypes.StringBindVariable(req.Workflow),
 		"db": sqltypes.StringBindVariable(tm.DBConfigs.DBName),
@@ -721,6 +730,9 @@ func configOptionPath(key string) string {
 // Note: today this is only used during Reshard as all of the vreplication
 // streams need to be migrated from the old shards to the new ones.
 func (tm *TabletManager) UpdateVReplicationWorkflows(ctx context.Context, req *tabletmanagerdatapb.UpdateVReplicationWorkflowsRequest) (*tabletmanagerdatapb.UpdateVReplicationWorkflowsResponse, error) {
+	if err := tm.checkFencingToken(ctx); err != nil {
+		return nil, err
+	}
 	query, err := tm.buildUpdateVReplicationWorkflowsQuery(req)
 	if err != nil {
 		return nil, err
@@ -1023,6 +1035,9 @@ func (tm *TabletManager) ValidateVReplicationPermissions(ctx context.Context, re
 
 // VReplicationExec executes a vreplication command.
 func (tm *TabletManager) VReplicationExec(ctx context.Context, query string) (*querypb.QueryResult, error) {
+	if err := tm.checkFencingToken(ctx); err != nil {
+		return nil, err
+	}
 	// Replace any provided sidecar database qualifiers with the correct one.
 	uq, err := tm.Env.Parser().ReplaceTableQualifiers(query, sidecar.DefaultName, sidecar.GetName())
 	if err != nil {

@@ -80,6 +80,9 @@ func (tm *TabletManager) PreflightSchema(ctx context.Context, changes []string) 
 
 // ApplySchema will apply a schema change
 func (tm *TabletManager) ApplySchema(ctx context.Context, change *tmutils.SchemaChange) (*tabletmanagerdatapb.SchemaChangeResult, error) {
+	if err := tm.checkFencingToken(ctx); err != nil {
+		return nil, err
+	}
 	if err := tm.lock(ctx); err != nil {
 		return nil, err
 	}

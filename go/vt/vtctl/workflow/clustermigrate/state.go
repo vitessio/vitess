@@ -21,6 +21,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strconv"
+	"strings"
 
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
@@ -38,6 +40,10 @@ const (
 	// peerMarkerPrefix marks peer clusters referenced by active ClusterMigrate
 	// workflows so RebuildSrvVSchema pre-warms them without exposing plain Mounts.
 	peerMarkerPrefix = "cluster_migrate_peer"
+
+	// fenceKeyPrefix namespaces persistent per-keyspace monotonic fencing epochs
+	// in topo metadata so tablets reject delayed zombie RPCs across lock handoffs.
+	fenceKeyPrefix = "cluster_migrate_fence"
 )
 
 // clusterMigrateMeta stores durable cross-cluster migration configuration on
@@ -145,6 +151,47 @@ func journalKey(targetKeyspace, workflow string) string {
 
 func peerMarkerKey(peerName, targetKeyspace, workflow string) string {
 	return fmt.Sprintf("%s:%s:%s:%s", peerMarkerPrefix, peerName, targetKeyspace, workflow)
+}
+
+// FenceKey returns the persistent topo metadata key storing the monotonic
+// server-side fencing epoch for keyspace.
+func FenceKey(keyspace string) string {
+	return fmt.Sprintf("%s:%s", fenceKeyPrefix, keyspace)
+}
+
+// bumpFenceEpoch atomically allocates and persists the next monotonic fencing
+// epoch for keyspace in ts using versioned metadata CAS. Epochs are never
+// deleted on workflow completion so delayed zombie RPCs can never beat a future
+// workflow's epoch.
+func bumpFenceEpoch(ctx context.Context, ts *topo.Server, keyspace string) (uint64, error) {
+	key := FenceKey(keyspace)
+	const maxAttempts = 10
+	for range maxAttempts {
+		raw, ver, err := ts.GetMetadataWithVersion(ctx, key)
+		var next uint64
+		switch {
+		case err == nil:
+			cur, parseErr := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+			if parseErr != nil {
+				return 0, vterrors.Wrapf(parseErr, "invalid fencing epoch %q in topo for %s", raw, key)
+			}
+			next = cur + 1
+		case topo.IsErrType(err, topo.NoNode):
+			ver = nil
+			next = 1
+		default:
+			return 0, vterrors.Wrapf(err, "failed to read fencing epoch for %s", keyspace)
+		}
+
+		if _, saveErr := ts.SaveMetadataWithVersion(ctx, key, strconv.FormatUint(next, 10), ver); saveErr != nil {
+			if topo.IsErrType(saveErr, topo.BadVersion) || topo.IsErrType(saveErr, topo.NodeExists) {
+				continue
+			}
+			return 0, vterrors.Wrapf(saveErr, "failed to advance fencing epoch for %s to %d", keyspace, next)
+		}
+		return next, nil
+	}
+	return 0, vterrors.Errorf(vtrpcpb.Code_ABORTED, "fencing epoch CAS contention on %s after %d attempts", keyspace, maxAttempts)
 }
 
 func directionString(d Direction) string {

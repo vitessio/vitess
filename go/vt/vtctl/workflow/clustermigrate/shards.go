@@ -329,7 +329,7 @@ func (s *Service) verifyShardsRefreshable(ctx context.Context, ts *topo.Server, 
 	eg, ectx := s.newShardErrGroup(ctx)
 	for _, sp := range primaries {
 		eg.Go(func() error {
-			rtCtx, cancel := context.WithTimeout(ectx, shardTabletRefreshTimeout)
+			rtCtx, cancel := context.WithTimeout(s.fenceCtx(ectx, ts), shardTabletRefreshTimeout)
 			defer cancel()
 			isPartial, details, err := topotools.RefreshTabletsByShard(rtCtx, ts, s.tmc, sp.shard, nil, s.consoleLogger)
 			if err != nil {
@@ -409,7 +409,7 @@ func (s *Service) setDeniedTables(
 					return lockErr
 				}
 			}
-			rtCtx, cancel := context.WithTimeout(ectx, shardTabletRefreshTimeout)
+			rtCtx, cancel := context.WithTimeout(s.fenceCtx(ectx, ts), shardTabletRefreshTimeout)
 			defer cancel()
 			refreshShard := sp.shard
 			refreshPrimary := sp.primary.Tablet
@@ -508,7 +508,7 @@ func (s *Service) drainInFlightTransactions(ctx context.Context, ts *topo.Server
 				if err := s.verifyPrimaryStillCurrent(ectx, ts, keyspace, sp); err != nil {
 					return err
 				}
-				if _, err := s.tmc.ExecuteMultiFetchAsDba(ectx, sp.primary.Tablet, false, &tabletmanagerdatapb.ExecuteMultiFetchAsDbaRequest{
+				if _, err := s.tmc.ExecuteMultiFetchAsDba(s.fenceCtx(ectx, ts), sp.primary.Tablet, false, &tabletmanagerdatapb.ExecuteMultiFetchAsDbaRequest{
 					Sql:          []byte(lockStmt),
 					MaxRows:      1,
 					ReloadSchema: true,
@@ -529,12 +529,13 @@ func (s *Service) drainInFlightTransactions(ctx context.Context, ts *topo.Server
 
 func (s *Service) waitForCatchupAndFreeze(
 	ctx context.Context,
+	toTs *topo.Server,
 	toPrimaries []shardPrimary,
 	workflow string,
 	fromPositions map[string]string,
 	timeout time.Duration,
 ) error {
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	waitCtx, cancel := context.WithTimeout(s.fenceCtx(ctx, toTs), timeout)
 	defer cancel()
 
 	eg, ectx := s.newShardErrGroup(waitCtx)
@@ -733,12 +734,13 @@ func (s *Service) setupReverseVReplication(
 		}
 	}
 
-	if err := s.deleteWorkflow(ctx, fromPrimaries, from.workflow); err != nil {
+	if err := s.deleteWorkflow(ctx, from.ts, fromPrimaries, from.workflow); err != nil {
 		return err
 	}
 
+	fencedFromCtx := s.fenceCtx(ctx, from.ts)
 	for _, ps := range planned {
-		if _, err := s.tmc.VReplicationExec(ctx, ps.fromSP.primary.Tablet, ps.stmt); err != nil {
+		if _, err := s.tmc.VReplicationExec(fencedFromCtx, ps.fromSP.primary.Tablet, ps.stmt); err != nil {
 			return vterrors.Wrapf(err, "failed to create reverse VReplication on %s", topoproto.TabletAliasString(ps.fromSP.primary.Alias))
 		}
 		// Use to.cells (the destination cluster's own cells) so clusters
@@ -750,7 +752,7 @@ func (s *Service) setupReverseVReplication(
 				sqltypes.EncodeStringSQL(from.workflow),
 				sqltypes.EncodeStringSQL(ps.fromSP.primary.DbName()),
 			)
-			if _, err := s.tmc.VReplicationExec(ctx, ps.fromSP.primary.Tablet, upd); err != nil {
+			if _, err := s.tmc.VReplicationExec(fencedFromCtx, ps.fromSP.primary.Tablet, upd); err != nil {
 				return err
 			}
 		}
@@ -758,11 +760,12 @@ func (s *Service) setupReverseVReplication(
 	return nil
 }
 
-func (s *Service) startWorkflow(ctx context.Context, primaries []shardPrimary, workflow string) error {
+func (s *Service) startWorkflow(ctx context.Context, ts *topo.Server, primaries []shardPrimary, workflow string) error {
+	fencedCtx := s.fenceCtx(ctx, ts)
 	for _, sp := range primaries {
 		query := fmt.Sprintf("update _vt.vreplication set state='Running', message='' where db_name=%s and workflow=%s",
 			sqltypes.EncodeStringSQL(sp.primary.DbName()), sqltypes.EncodeStringSQL(workflow))
-		qr, err := s.tmc.VReplicationExec(ctx, sp.primary.Tablet, query)
+		qr, err := s.tmc.VReplicationExec(fencedCtx, sp.primary.Tablet, query)
 		if err != nil {
 			return err
 		}
@@ -775,10 +778,11 @@ func (s *Service) startWorkflow(ctx context.Context, primaries []shardPrimary, w
 	return nil
 }
 
-func (s *Service) deleteWorkflow(ctx context.Context, primaries []shardPrimary, workflow string) error {
+func (s *Service) deleteWorkflow(ctx context.Context, ts *topo.Server, primaries []shardPrimary, workflow string) error {
+	fencedCtx := s.fenceCtx(ctx, ts)
 	for _, sp := range primaries {
 		query := fmt.Sprintf(sqlDeleteWorkflow, sqltypes.EncodeStringSQL(sp.primary.DbName()), sqltypes.EncodeStringSQL(workflow))
-		if _, err := s.tmc.VReplicationExec(ctx, sp.primary.Tablet, query); err != nil {
+		if _, err := s.tmc.VReplicationExec(fencedCtx, sp.primary.Tablet, query); err != nil {
 			return err
 		}
 	}

@@ -138,7 +138,10 @@ func (s *Service) Create(ctx context.Context, req *vtctldatapb.ClusterMigrateCre
 	}
 	defer unlock(&err)
 	checkLocks := s.newLockChecker(sourceLockCtx, req.SourceKeyspace, targetLockCtx, req.TargetKeyspace)
-	s = s.withFencedTMC(checkLocks)
+	s, err = s.withFencedClusterTMC(ctx, checkLocks, sourceTs, req.SourceKeyspace, s.ts, req.TargetKeyspace)
+	if err != nil {
+		return nil, err
+	}
 
 	// Re-check existence under locks to prevent duplicate Create races.
 	if existing, loadErr := s.loadMeta(ctx, req.TargetKeyspace, req.Workflow); loadErr == nil && existing != nil {
@@ -177,7 +180,7 @@ func (s *Service) Create(ctx context.Context, req *vtctldatapb.ClusterMigrateCre
 		// in-memory DeniedTables left by a prior dropped reply or
 		// Cancel --ignore-source-keyspace is reconciled before Create succeeds.
 		for _, sp := range sourcePrimaries {
-			if rErr := s.tmc.RefreshState(ctx, sp.primary.Tablet); rErr != nil {
+			if rErr := s.tmc.RefreshState(s.fenceCtx(ctx, sourceTs), sp.primary.Tablet); rErr != nil {
 				return nil, vterrors.Wrapf(rErr, "failed to refresh source primary %s on %s/%s",
 					topoproto.TabletAliasString(sp.primary.Alias), req.SourceKeyspace, sp.shard.ShardName())
 			}
@@ -374,16 +377,17 @@ func (s *Service) Create(ctx context.Context, req *vtctldatapb.ClusterMigrateCre
 			}
 		}
 		if streamsAttempted {
-			if dErr := s.deleteWorkflow(rbCtx, targetPrimaries, req.Workflow); dErr != nil {
+			if dErr := s.deleteWorkflow(rbCtx, s.ts, targetPrimaries, req.Workflow); dErr != nil {
 				rollbackClean = false
 			}
 		}
 		if !req.SkipSchemaCopy && len(createdTables) > 0 {
+			fencedTargetRBCtx := s.fenceCtx(rbCtx, s.ts)
 			for _, sp := range targetPrimaries {
 				var droppedOnShard []string
 				for _, tbl := range createdTables {
 					q := fmt.Sprintf("DROP TABLE IF EXISTS %s.%s", sqlescape.EscapeID(sp.primary.DbName()), sqlescape.EscapeID(tbl))
-					if _, dropErr := s.tmc.ExecuteFetchAsDba(rbCtx, sp.primary.Tablet, true, &tabletmanagerdatapb.ExecuteFetchAsDbaRequest{
+					if _, dropErr := s.tmc.ExecuteFetchAsDba(fencedTargetRBCtx, sp.primary.Tablet, true, &tabletmanagerdatapb.ExecuteFetchAsDbaRequest{
 						Query:                   []byte(q),
 						MaxRows:                 1,
 						DisableForeignKeyChecks: true,
@@ -508,7 +512,7 @@ func (s *Service) Create(ctx context.Context, req *vtctldatapb.ClusterMigrateCre
 		TabletSelectionPreference: tsp,
 	}
 	streamsAttempted = true
-	if err = s.createStreams(ctx, sourceTs, s.tmc, ms, createReq); err != nil {
+	if err = s.createStreams(s.fenceCtx(ctx, s.ts), sourceTs, s.tmc, ms, createReq); err != nil {
 		return nil, vterrors.Wrapf(err, "failed to create VReplication streams for ClusterMigrate %s", req.Workflow)
 	}
 
@@ -538,7 +542,7 @@ func (s *Service) Create(ctx context.Context, req *vtctldatapb.ClusterMigrateCre
 		if err = checkLocks(); err != nil {
 			return nil, err
 		}
-		if err = s.startWorkflow(ctx, targetPrimaries, req.Workflow); err != nil {
+		if err = s.startWorkflow(ctx, s.ts, targetPrimaries, req.Workflow); err != nil {
 			return nil, vterrors.Wrapf(err, "failed to start VReplication streams for %s", req.Workflow)
 		}
 	}

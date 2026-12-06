@@ -204,6 +204,9 @@ func (tm *TabletManager) ExecuteHook(ctx context.Context, hk *hook.Hook) *hook.H
 
 // RefreshState reload the tablet record from the topo server.
 func (tm *TabletManager) RefreshState(ctx context.Context) error {
+	if err := tm.checkFencingToken(ctx); err != nil {
+		return err
+	}
 	if err := tm.lock(ctx); err != nil {
 		return err
 	}

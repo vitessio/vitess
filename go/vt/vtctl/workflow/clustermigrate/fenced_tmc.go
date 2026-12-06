@@ -23,6 +23,7 @@ import (
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/vttablet/tmclient"
 )
 
@@ -127,4 +128,58 @@ func (s *Service) withFencedTMC(checkLocks func() error) *Service {
 	cp := *s
 	cp.tmc = newFencedTMClient(s.tmc, checkLocks)
 	return &cp
+}
+
+// withFencedClusterTMC wraps s with client-side lock-lease fencing AND allocates
+// monotonic server-side fencing epochs on each locked cluster's topo so tablets
+// reject delayed in-flight zombie RPCs even after a packet passes checkLocks.
+func (s *Service) withFencedClusterTMC(
+	ctx context.Context,
+	checkLocks func() error,
+	sourceTs *topo.Server,
+	sourceKs string,
+	targetTs *topo.Server,
+	targetKs string,
+) (*Service, error) {
+	cp := s.withFencedTMC(checkLocks)
+	fences := make(map[*topo.Server]tmclient.FencingToken, 2)
+	if targetTs != nil && targetKs != "" {
+		if err := checkLocks(); err != nil {
+			return nil, err
+		}
+		epoch, err := bumpFenceEpoch(ctx, targetTs, targetKs)
+		if err != nil {
+			return nil, err
+		}
+		fences[targetTs] = tmclient.FencingToken{
+			Scope: FenceKey(targetKs),
+			Epoch: epoch,
+		}
+	}
+	if sourceTs != nil && sourceKs != "" {
+		if err := checkLocks(); err != nil {
+			return nil, err
+		}
+		epoch, err := bumpFenceEpoch(ctx, sourceTs, sourceKs)
+		if err != nil {
+			return nil, err
+		}
+		fences[sourceTs] = tmclient.FencingToken{
+			Scope: FenceKey(sourceKs),
+			Epoch: epoch,
+		}
+	}
+	cp.fences = fences
+	return cp, nil
+}
+
+// fenceCtx attaches the monotonic server-side fencing token for ts to ctx.
+func (s *Service) fenceCtx(ctx context.Context, ts *topo.Server) context.Context {
+	if s.buggify != nil && s.buggify.DisableServerFencing {
+		return ctx
+	}
+	if tok, ok := s.fences[ts]; ok && tok.Scope != "" && tok.Epoch > 0 {
+		return tmclient.WithFencingToken(ctx, tok.Scope, tok.Epoch)
+	}
+	return ctx
 }
