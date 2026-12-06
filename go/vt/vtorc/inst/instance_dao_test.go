@@ -1298,6 +1298,66 @@ func TestErrantGTIDCountGaugeIsResetWhenResolved(t *testing.T) {
 		"a promoted primary should report an errant GTID count of 0")
 }
 
+// TestErrantGTIDCountGaugeNotRecreatedByInFlightPoll covers the ordering where a
+// poll has already read a tablet when that tablet is forgotten: ForgetInstance
+// deletes the gauge series and the poll then publishes its result. Publishing
+// must not recreate the deleted series.
+func TestErrantGTIDCountGaugeNotRecreatedByInFlightPoll(t *testing.T) {
+	InitializeForgetAliasesCache()
+
+	replicaTablet := &topodatapb.Tablet{
+		Alias:    &topodatapb.TabletAlias{Cell: "zone1", Uid: 112},
+		Keyspace: "ks",
+		Shard:    "0",
+	}
+	primaryTablet := &topodatapb.Tablet{
+		Alias:    &topodatapb.TabletAlias{Cell: "zone1", Uid: 101},
+		Keyspace: "ks",
+		Shard:    "0",
+	}
+	replicaAlias := topoproto.TabletAliasString(replicaTablet.Alias)
+	primaryAlias := topoproto.TabletAliasString(primaryTablet.Alias)
+
+	defer func() {
+		forgetAliases.Delete(replicaAlias)
+		forgetAliases.Delete(primaryAlias)
+		currentErrantGTIDCount.ResetAll()
+		db.ClearVTOrcDatabase()
+	}()
+	db.ClearVTOrcDatabase()
+	currentErrantGTIDCount.ResetAll()
+	for _, query := range initialSQL {
+		_, err := db.ExecVTOrc(query)
+		require.NoError(t, err)
+	}
+
+	primaryUUID := "230ea8ea-81e3-11e4-972a-e25ec4bd140a"
+	replicaUUID := "316d193c-70e5-11e5-adb2-ecf4bb2262ff"
+	replicaInstance := &Instance{
+		InstanceAlias:          replicaTablet.Alias,
+		ServerUUID:             replicaUUID,
+		SourceUUID:             primaryUUID,
+		AncestryUUID:           replicaUUID + "," + primaryUUID,
+		ExecutedGtidSet:        primaryUUID + ":1-100," + replicaUUID + ":1",
+		primaryExecutedGtidSet: primaryUUID + ":1-100",
+	}
+
+	// The tablet is deleted from the topo and forgotten while the poll is in flight.
+	require.NoError(t, ForgetInstance(replicaTablet.Alias))
+	// The poll now publishes the count it computed.
+	require.NoError(t, detectErrantGTIDs(replicaInstance, replicaTablet))
+	_, ok := currentErrantGTIDCount.Counts()[replicaAlias]
+	require.False(t, ok, "a poll that finishes after ForgetInstance must not recreate the replica's gauge series")
+
+	// Same ordering for a tablet that is (or becomes) the shard primary, which
+	// takes the early-reset path and publishes 0 rather than a detected count.
+	primaryInstance := &Instance{InstanceAlias: primaryTablet.Alias}
+	require.NoError(t, ForgetInstance(primaryTablet.Alias))
+	require.NoError(t, detectErrantGTIDs(primaryInstance, primaryTablet))
+	_, ok = currentErrantGTIDCount.Counts()[primaryAlias]
+	require.False(t, ok, "a poll that finishes after ForgetInstance must not recreate the primary's gauge series")
+}
+
 var logTestRuns atomic.Uint32
 
 // newRunUIDOffset returns a multiple of 1000 that no earlier call returned. A
