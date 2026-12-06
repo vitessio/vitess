@@ -1,0 +1,144 @@
+/*
+Copyright 2026 The Vitess Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package dst
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"vitess.io/vitess/go/vt/vtctl/workflow/clustermigrate"
+)
+
+// TestClusterMigrateDSTMultiverse runs Antithesis-style coverage-guided
+// multiverse tree branching with ambiguous after-commit RPC reply drops,
+// stacking multiple rare fault states back-to-back across forked timelines.
+func TestClusterMigrateDSTMultiverse(t *testing.T) {
+	ctx := t.Context()
+	res, err := RunMultiverse(ctx, MultiverseConfig{
+		BaseSeed:           30000,
+		RootSeeds:          24,
+		TicksPerTimeline:   85,
+		BranchFactor:       3,
+		MaxDepth:           3,
+		MaxTimelines:       180,
+		Workers:            4,
+		ReadFaultProb:      0.06,
+		WriteFaultProb:     0.18,
+		AfterCommitProb:    0.10,
+		ConcurrentRate:     0.10,
+		StopOnFirstFailure: true,
+	})
+	require.NoError(t, err)
+
+	t.Logf("Multiverse summary (roots=%d forked=%d ticks=%d uniqueFPs=%d maxDepth=%d readF=%d writeF=%d afterF=%d dur=%s):\n%s",
+		res.RootTimelines, res.ForkedTimelines, res.TotalTicks, res.UniqueFingerprints,
+		res.MaxDepthReached, res.TotalReadFaults, res.TotalWriteFaults,
+		res.TotalAfterCommitFaults, res.Duration, res.Catalog.FormatSummary())
+
+	require.Empty(t, res.Catalog.Violations(), "%s", res.FormatFailure())
+	assert.GreaterOrEqual(t, res.UniqueFingerprints, 15, "expected multiverse to discover diverse state fingerprints")
+	assert.Greater(t, res.ForkedTimelines, 20, "expected multiverse to fork child timelines from deep states")
+	assert.GreaterOrEqual(t, res.MaxDepthReached, 2, "expected nested branching depth >= 2")
+	assert.Greater(t, res.TotalAfterCommitFaults, 10, "expected ambiguous after-commit reply drops to fire")
+}
+
+// TestClusterMigrateDSTBuggifyValidation performs Antithesis-style mutation
+// self-testing: it deliberately activates 5 real production regressions one at
+// a time and asserts that our DST engine catches EVERY SINGLE planted bug.
+func TestClusterMigrateDSTBuggifyValidation(t *testing.T) {
+	cases := []struct {
+		name           string
+		buggify        *clustermigrate.BuggifyConfig
+		seeds          int
+		ticks          int
+		readProb       float64
+		writeProb      float64
+		concurrentRate float64
+		forceProb      float64
+	}{
+		{
+			name:      "SkipDrainInFlightTx_loses_in_flight_writes",
+			buggify:   &clustermigrate.BuggifyConfig{SkipDrainInFlightTx: true},
+			seeds:     100,
+			ticks:     90,
+			readProb:  0.02,
+			writeProb: 0.05,
+		},
+		{
+			name:      "LiftDeniedOnFailedDrop_Bug16_split_brain",
+			buggify:   &clustermigrate.BuggifyConfig{LiftDeniedOnFailedDrop: true},
+			seeds:     250,
+			ticks:     100,
+			readProb:  0.01,
+			writeProb: 0.25,
+		},
+		{
+			name:      "AlwaysDeletePrePoNRJournal_Bug17_write_denied_shard",
+			buggify:   &clustermigrate.BuggifyConfig{AlwaysDeletePrePoNRJournal: true},
+			seeds:     250,
+			ticks:     100,
+			readProb:  0.01,
+			writeProb: 0.22,
+		},
+		{
+			name:      "SkipForcePrimaryRefresh_Bug19_outage_on_force",
+			buggify:   &clustermigrate.BuggifyConfig{SkipForcePrimaryRefresh: true},
+			seeds:     200,
+			ticks:     110,
+			readProb:  0.01,
+			writeProb: 0.12,
+			forceProb: 0.65,
+		},
+		{
+			name:           "SkipCreateSourceDeniedGuard_Bug20_stale_create_after_complete",
+			buggify:        &clustermigrate.BuggifyConfig{SkipCreateSourceDeniedGuard: true},
+			seeds:          100,
+			ticks:          90,
+			readProb:       0.02,
+			writeProb:      0.08,
+			concurrentRate: 0.15,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			res, err := RunCampaign(ctx, CampaignConfig{
+				BaseSeed:            70000,
+				Seeds:               tc.seeds,
+				TicksPerSeed:        tc.ticks,
+				Workers:             4,
+				ReadFaultProb:       tc.readProb,
+				WriteFaultProb:      tc.writeProb,
+				AfterCommitProb:     0,
+				ConcurrentRate:      tc.concurrentRate,
+				ForceProb:           tc.forceProb,
+				Buggify:             tc.buggify,
+				RequireAllSometimes: false,
+				StopOnFirstFailure:  true,
+			})
+			require.NoError(t, err)
+			require.NotEmpty(t, res.Catalog.Violations(),
+				"BUGGIFY ESCAPED! DST failed to catch planted bug %s across %d seeds (%d ticks)",
+				tc.name, res.SeedsCompleted, res.TotalTicks)
+			t.Logf("Caught planted bug %s in %d seeds (%s): %s",
+				tc.name, res.SeedsCompleted, res.Duration, res.Catalog.Violations()[0].String())
+		})
+	}
+}

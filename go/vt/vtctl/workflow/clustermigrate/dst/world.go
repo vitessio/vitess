@@ -1,0 +1,860 @@
+/*
+Copyright 2026 The Vitess Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package dst
+
+import (
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"sync"
+
+	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtctldatapb "vitess.io/vitess/go/vt/proto/vtctldata"
+	"vitess.io/vitess/go/vt/vtctl/workflow/clustermigrate"
+	"vitess.io/vitess/go/vt/vtctl/workflow/clustermigratesim"
+)
+
+// BranchSplit forks the workload, nemesis, and fault PRNG streams at Tick so
+// multiverse exploration can branch divergent futures from an identical prefix.
+type BranchSplit struct {
+	// Tick is the 1-based tick at which the child PRNG seed takes effect.
+	Tick int
+
+	// Seed is the child PRNG seed applied from Tick onward.
+	Seed uint64
+}
+
+// StateFingerprint captures a compact, comparable summary of the simulation
+// state used by the multiverse explorer to detect novel or rare deep states.
+type StateFingerprint struct {
+	Lifecycle          clustermigratesim.MigrationLifecycle
+	JournalPhase       string
+	JournalDirection   string
+	WritesOnTarget     bool
+	FlakyActive        bool
+	SourcePartitioned  bool
+	TargetPartitioned  bool
+	ShardPartitioned   bool
+	ReplicaPartitioned bool
+	SecondaryActive    bool
+	SourceDestroyed    bool
+	HadAfterCommitDrop bool
+}
+
+// IsInteresting reports whether fp represents a deep or rare fault/recovery
+// state worth branching child timelines from.
+func (fp StateFingerprint) IsInteresting() bool {
+	return fp.JournalPhase != "" ||
+		fp.SourceDestroyed ||
+		fp.ReplicaPartitioned ||
+		fp.HadAfterCommitDrop ||
+		(fp.SecondaryActive && (fp.FlakyActive || fp.ShardPartitioned || fp.SourcePartitioned || fp.TargetPartitioned))
+}
+
+// SeedConfig configures a single deterministic Antithesis-style simulation run.
+type SeedConfig struct {
+	// Seed is the single master PRNG seed determining the entire simulation.
+	Seed uint64
+
+	// Ticks is the number of discrete simulation steps before quiescence.
+	Ticks int
+
+	// ReadFaultProb is the base random flaky error probability on read RPCs.
+	ReadFaultProb float64
+
+	// WriteFaultProb is the base random flaky error probability on mutating RPCs.
+	WriteFaultProb float64
+
+	// AfterCommitProb is the base probability of ambiguous after-commit reply drops
+	// (mutation commits on server, then reply drops so caller sees error).
+	AfterCommitProb float64
+
+	// ConcurrentRate is the per-tick probability [0..1] of launching 2 concurrent
+	// operator goroutines racing against each other under active flaky faults.
+	// Leave 0 for strictly single-goroutine bit-for-bit deterministic replay.
+	ConcurrentRate float64
+
+	// ForceProb optionally raises the probability of passing --force on switches.
+	ForceProb float64
+
+	// BranchSplits optionally forks the PRNG streams at specified ticks to
+	// replay or explore a multiverse child timeline.
+	BranchSplits []BranchSplit
+
+	// OnTickFingerprint is optionally invoked after every tick with the current
+	// tick number and state fingerprint for coverage-guided multiverse branching.
+	OnTickFingerprint func(tick int, fp StateFingerprint)
+
+	// Buggify optionally enables planted regressions for DST mutation self-tests.
+	Buggify *clustermigrate.BuggifyConfig
+
+	// RecordTrace records every tick's action string for failure diagnostics.
+	RecordTrace bool
+}
+
+// SeedResult summarizes the outcome of one deterministic seed run.
+type SeedResult struct {
+	// Seed is the master PRNG seed for this run.
+	Seed uint64
+
+	// BranchSplits records the multiverse fork path taken by this run (nil for root).
+	BranchSplits []BranchSplit
+
+	// TicksExecuted is the number of ticks completed before halting or quiescence.
+	TicksExecuted int
+
+	// ReadFaultsInjected counts random read RPC faults triggered in this run.
+	ReadFaultsInjected int
+
+	// WriteFaultsInjected counts random write/rollback RPC faults triggered in this run.
+	WriteFaultsInjected int
+
+	// AfterCommitFaultsInjected counts ambiguous after-commit reply drops triggered.
+	AfterCommitFaultsInjected int
+
+	// WritesAccepted counts client mutations accepted across the run.
+	WritesAccepted int
+
+	// Catalog holds all Always, Sometimes, and Eventually results for this seed.
+	Catalog *Catalog
+
+	// Trace holds the ordered log of actions executed (populated when RecordTrace is true).
+	Trace []string
+}
+
+// DeclaredSometimes enumerates every reachability property that a multi-seed
+// Antithesis campaign MUST hit at least once to prove deep fault-space coverage.
+var DeclaredSometimes = []string{
+	"nemesis_flaky_storm_active",
+	"nemesis_cluster_partition",
+	"nemesis_shard_partition",
+	"nemesis_replica_partition",
+	"nemesis_reparent",
+	"nemesis_clock_jump",
+	"secondary_workflow_overlapped",
+	"force_switch_under_replica_partition",
+	"caller_disconnect_pre_ponr",
+	"caller_disconnect_post_ponr_completed",
+	"ambiguous_after_commit_fault_fired",
+	"flaky_create_failed",
+	"flaky_switch_forward_failed",
+	"flaky_switch_reverse_failed",
+	"flaky_cancel_failed",
+	"flaky_complete_failed",
+	"journal_pre_ponr_observed",
+	"journal_ponr_observed",
+	"journal_switching_reads_observed",
+	"journal_completing_observed",
+	"journal_cancelling_observed",
+	"recovered_from_journal",
+	"stale_vtgate_write_denied",
+	"switch_forward_succeeded",
+	"switch_reverse_succeeded",
+	"complete_succeeded",
+	"cancel_succeeded",
+	"recreate_after_cancel_succeeded",
+	"destroyed_source_complete_succeeded",
+	"update_or_delete_accepted",
+	"in_flight_tx_committed",
+}
+
+// RunSeed executes one fully deterministic Antithesis-style simulation run from
+// cfg.Seed, followed by a post-nemesis quiescence and liveness convergence check.
+func RunSeed(ctx context.Context, cfg SeedConfig) (*SeedResult, error) {
+	if cfg.Ticks <= 0 {
+		cfg.Ticks = 120
+	}
+	if cfg.ReadFaultProb <= 0 {
+		cfg.ReadFaultProb = 0.08
+	}
+	if cfg.WriteFaultProb <= 0 {
+		cfg.WriteFaultProb = 0.16
+	}
+	if cfg.AfterCommitProb < 0 {
+		cfg.AfterCommitProb = 0
+	}
+
+	topoRNG := rand.New(rand.NewPCG(cfg.Seed, cfg.Seed^0x9e3779b97f4a7c15))
+	workRNG := rand.New(rand.NewPCG(cfg.Seed^0xa0761d6478bd642f, cfg.Seed^0xe7037ed1a0b428db))
+	nemesis := NewNemesis(cfg.Seed, cfg.ReadFaultProb, cfg.WriteFaultProb, cfg.AfterCommitProb)
+
+	cat := NewCatalog(cfg.Seed)
+	cat.DeclareSometimes(DeclaredSometimes...)
+
+	simCfg := drawTopology(topoRNG)
+	simCfg.Buggify = cfg.Buggify
+	env, err := clustermigratesim.NewSimEnv(ctx, simCfg)
+	if err != nil {
+		return nil, fmt.Errorf("seed=%d NewSimEnv failed: %w", cfg.Seed, err)
+	}
+	defer env.Close()
+
+	// Enable per-RPC mid-operation write interleaving and safety checks between
+	// every single mutating topo and tablet RPC.
+	env.EnableMidOpInterleaving(true)
+
+	res := &SeedResult{
+		Seed:         cfg.Seed,
+		BranchSplits: slices.Clone(cfg.BranchSplits),
+		Catalog:      cat,
+	}
+	record := func(msg string) {
+		if cfg.RecordTrace {
+			res.Trace = append(res.Trace, msg)
+		}
+	}
+	record(fmt.Sprintf("init: shards=%v srcKS=%s dstKS=%s tables=%v preExisting=%v",
+		simCfg.Shards, simCfg.SourceKeyspace, simCfg.TargetKeyspace, simCfg.Tables, simCfg.PreExistingTargetTables))
+
+	// Half the seeds start from NotCreated (exercising flaky Create + rollback),
+	// half boot directly into an active replicated workflow for deeper switch/finalize chaos.
+	if topoRNG.IntN(2) == 1 {
+		if err := env.Create(ctx); err != nil {
+			cat.Always(0, "initial_create_succeeds", false, err.Error())
+			return res, nil
+		}
+		_, _ = env.StepAllVReplication(0)
+		record("init: active workflow created & synced")
+	}
+
+	var openTxIDs []int64
+	splitIdx := 0
+
+	for tick := 1; tick <= cfg.Ticks; tick++ {
+		res.TicksExecuted = tick
+
+		// Apply any multiverse branch split scheduled for this exact tick so
+		// child timelines share prefix 0..tick-1 and diverge from tick onward.
+		for splitIdx < len(cfg.BranchSplits) && cfg.BranchSplits[splitIdx].Tick == tick {
+			bSeed := cfg.BranchSplits[splitIdx].Seed
+			workRNG = rand.New(rand.NewPCG(bSeed^0xa0761d6478bd642f, bSeed^0xe7037ed1a0b428db))
+			nemesis.Reseed(bSeed, env)
+			record(fmt.Sprintf("t=%d multiverse: forked branch seed=%d", tick, bSeed))
+			splitIdx++
+		}
+
+		// 1. Nemesis actor fires ~30% of ticks (flaky storms, partitions, reparents, lag).
+		if workRNG.IntN(100) < 30 {
+			ev := nemesis.Step(ctx, env, cat)
+			record(fmt.Sprintf("t=%d %s", tick, ev))
+		}
+
+		// 2. Client traffic actor (INSERT / UPDATE / DELETE + open/commit in-flight txs).
+		actMsg := stepClientTraffic(workRNG, env, &openTxIDs, cat, res)
+		record(fmt.Sprintf("t=%d %s", tick, actMsg))
+
+		// 3. VReplication & vtgate cache refresh actor.
+		if workRNG.IntN(100) < 60 {
+			if applied, sErr := env.StepAllVReplication(1 + workRNG.IntN(4)); sErr == nil && applied > 0 {
+				record(fmt.Sprintf("t=%d vrepl: stepped=%d", tick, applied))
+			}
+		}
+		if workRNG.IntN(100) < 40 {
+			cluster := "source"
+			if workRNG.IntN(2) == 1 {
+				cluster = "target"
+			}
+			env.Faults.SetPaused(true)
+			_ = env.RefreshVTGate(ctx, cluster)
+			env.Faults.SetPaused(false)
+		}
+
+		// 4. Operator lifecycle actor (sequential or 2-goroutine concurrent race).
+		var opMsg string
+		if cfg.ConcurrentRate > 0 && workRNG.Float64() < cfg.ConcurrentRate {
+			opMsg = stepConcurrentOperators(ctx, workRNG, env, nemesis, cat)
+		} else {
+			opMsg = stepOperator(ctx, workRNG, env, nemesis, cat, cfg.ForceProb)
+		}
+		record(fmt.Sprintf("t=%d %s", tick, opMsg))
+
+		// 5. Observe durable journal phases and after-commit drops for Sometimes reachability.
+		observeJournalSometimes(ctx, env, cat)
+		afterCount := env.Faults.AfterCommitFaultCount()
+		if afterCount > 0 {
+			cat.Sometimes("ambiguous_after_commit_fault_fired", true)
+		}
+
+		// 6. Always invariants verified on every tick.
+		invErr := env.CheckInvariants(ctx)
+		if !cat.Always(tick, "safety_invariants", invErr == nil, fmt.Sprintf("%v", invErr)) {
+			record(fmt.Sprintf("t=%d VIOLATION: %v", tick, invErr))
+			break
+		}
+
+		// 7. Report state fingerprint for multiverse coverage-guided branching.
+		if cfg.OnTickFingerprint != nil {
+			lc, _, srcDest, secAct := env.LifecycleState()
+			j := env.InspectJournal(ctx)
+			ns := nemesis.State()
+			cfg.OnTickFingerprint(tick, StateFingerprint{
+				Lifecycle:          lc,
+				JournalPhase:       j.Phase,
+				JournalDirection:   j.Direction,
+				WritesOnTarget:     env.WritesOnTarget(ctx),
+				FlakyActive:        ns.FlakyActive,
+				SourcePartitioned:  ns.SourcePartitioned,
+				TargetPartitioned:  ns.TargetPartitioned,
+				ShardPartitioned:   ns.PartitionedShard != "",
+				ReplicaPartitioned: ns.PartitionedReplica != "",
+				SecondaryActive:    secAct,
+				SourceDestroyed:    srcDest,
+				HadAfterCommitDrop: afterCount > 0,
+			})
+		}
+	}
+
+	// 8. Quiescence & Liveness (Eventually) phase: heal all transient nemesis
+	// conditions and prove the workflow converges to a clean, un-journaled state
+	// with zero wedged locks and 100% exact row parity.
+	if len(cat.Violations()) == 0 {
+		runQuiescenceAndConvergence(ctx, env, nemesis, &openTxIDs, cat, record)
+	}
+
+	res.ReadFaultsInjected, res.WriteFaultsInjected = env.Faults.RandomFaultCounts()
+	res.AfterCommitFaultsInjected = env.Faults.AfterCommitFaultCount()
+	return res, nil
+}
+
+func drawTopology(rng *rand.Rand) clustermigratesim.SimConfig {
+	numShards := 1 + rng.IntN(3)
+	var shards []string
+	switch numShards {
+	case 1:
+		shards = []string{"0"}
+	case 2:
+		shards = []string{"-80", "80-"}
+	default:
+		shards = []string{"-55", "55-aa", "aa-"}
+	}
+
+	targetKS := "commerce"
+	if rng.IntN(2) == 1 {
+		targetKS = "commerce_fed"
+	}
+	tables := []string{"orders"}
+	if rng.IntN(2) == 1 {
+		tables = append(tables, "line_items")
+	}
+	var preExisting []string
+	if rng.IntN(2) == 1 {
+		preExisting = []string{"audit_log"}
+	}
+
+	return clustermigratesim.SimConfig{
+		Shards:                  shards,
+		SourceKeyspace:          "commerce",
+		TargetKeyspace:          targetKS,
+		Tables:                  tables,
+		PreExistingTargetTables: preExisting,
+		InitialRowsPerShard:     rng.IntN(3),
+	}
+}
+
+func stepClientTraffic(
+	rng *rand.Rand,
+	env *clustermigratesim.SimEnv,
+	openTxIDs *[]int64,
+	cat *Catalog,
+	res *SeedResult,
+) string {
+	gate := env.VTGateA
+	if rng.IntN(2) == 1 {
+		gate = env.VTGateB
+	}
+	shard := env.Cfg.Shards[rng.IntN(len(env.Cfg.Shards))]
+	tbl := env.Cfg.Tables[rng.IntN(len(env.Cfg.Tables))]
+
+	switch rng.IntN(10) {
+	case 0:
+		if len(*openTxIDs) < 4 {
+			pinned := rng.IntN(4) == 0
+			tx, err := env.BeginInFlightTx(gate, shard, tbl, pinned)
+			if err == nil && tx != nil {
+				*openTxIDs = append(*openTxIDs, tx.ID)
+				return fmt.Sprintf("client: begin tx=%d pinned=%v on %s/%s", tx.ID, pinned, gate.Cluster, shard)
+			}
+		}
+		return "client: begin tx skipped"
+
+	case 1:
+		if len(*openTxIDs) > 0 {
+			idx := rng.IntN(len(*openTxIDs))
+			txID := (*openTxIDs)[idx]
+			*openTxIDs = slices.Delete(*openTxIDs, idx, idx+1)
+			committed, err := env.CommitInFlightTx(txID)
+			if err == nil && committed {
+				cat.Sometimes("in_flight_tx_committed", true)
+				return fmt.Sprintf("client: commit tx=%d", txID)
+			}
+		}
+		return "client: commit tx noop"
+
+	default:
+		op := clustermigratesim.RowOpInsert
+		switch rng.IntN(5) {
+		case 3:
+			op = clustermigratesim.RowOpUpdate
+		case 4:
+			op = clustermigratesim.RowOpDelete
+		}
+		out := env.ClientMutate(gate, shard, tbl, op)
+		if out.Accepted {
+			res.WritesAccepted++
+			if op != clustermigratesim.RowOpInsert {
+				cat.Sometimes("update_or_delete_accepted", true)
+			}
+		}
+		if out.DeniedByRule {
+			cat.Sometimes("stale_vtgate_write_denied", true)
+		}
+		return fmt.Sprintf("client: %s gate=%s shard=%s tbl=%s accepted=%v denied=%v",
+			op, gate.Cluster, shard, tbl, out.Accepted, out.DeniedByRule)
+	}
+}
+
+func stepOperator(
+	ctx context.Context,
+	rng *rand.Rand,
+	env *clustermigratesim.SimEnv,
+	nemesis *Nemesis,
+	cat *Catalog,
+	forceProb float64,
+) string {
+	hadJournal := env.HasActiveJournal(ctx)
+	lc, cancelKeepData, sourceDestroyed, secondaryActive := env.LifecycleState()
+
+	if lc == clustermigratesim.LifecycleNotCreated ||
+		(lc == clustermigratesim.LifecycleCancelled && !cancelKeepData && !sourceDestroyed) {
+		recreating := lc == clustermigratesim.LifecycleCancelled
+		opCtx, cancel := context.WithCancel(ctx)
+		armedDisconnect := false
+		if rng.IntN(5) == 0 {
+			env.Faults.ArmContextCancel(1+rng.IntN(12), cancel)
+			armedDisconnect = true
+		}
+		err := env.Create(opCtx)
+		fired := false
+		if armedDisconnect {
+			fired = env.Faults.DisarmContextCancel()
+		}
+		cancel()
+		if err != nil {
+			cat.Sometimes("flaky_create_failed", true)
+			return fmt.Sprintf("op: Create(recreate=%v disconnect=%v) err=%v", recreating, fired, err)
+		}
+		if recreating {
+			cat.Sometimes("recreate_after_cancel_succeeded", true)
+		}
+		return fmt.Sprintf("op: Create(recreate=%v) OK", recreating)
+	}
+
+	if lc != clustermigratesim.LifecycleActive {
+		// Occasionally fire a stale/accidental Create against a finalized
+		// (completed or cancelled-keep-data) migration to verify Create NEVER
+		// re-creates from a retired write-denied source or fences live target tables.
+		if lc == clustermigratesim.LifecycleCompleted && !sourceDestroyed && rng.IntN(10) == 0 {
+			err := env.Create(ctx)
+			return fmt.Sprintf("op: StaleCreateAfterComplete err=%v", err)
+		}
+		return "op: workflow finalized"
+	}
+
+	replicaPart := nemesis.State().PartitionedReplica != ""
+	shardPart := nemesis.State().PartitionedShard != ""
+	flakyOn := nemesis.State().FlakyActive
+
+	switch rng.IntN(18) {
+	case 0, 1, 2, 3, 4:
+		types := drawRandomTabletTypes(rng)
+		force := (replicaPart && rng.IntN(2) == 0) || (shardPart && rng.IntN(3) == 0) || (flakyOn && rng.IntN(4) == 0) || (forceProb > 0 && rng.Float64() < forceProb)
+		opCtx, cancel := context.WithCancel(ctx)
+		armedDisconnect := false
+		if !nemesis.State().FlakyActive && slices.Contains(types, topodatapb.TabletType_PRIMARY) && rng.IntN(4) == 0 {
+			// Inject caller disconnect across both pre-PoNR (2..12) and post-PoNR (14..38) windows.
+			k := 2 + rng.IntN(36)
+			env.Faults.ArmContextCancel(k, cancel)
+			armedDisconnect = true
+		}
+		err := env.SwitchTraffic(opCtx, types, force)
+		fired := false
+		if armedDisconnect {
+			fired = env.Faults.DisarmContextCancel()
+		}
+		cancel()
+		if err != nil {
+			cat.Sometimes("flaky_switch_forward_failed", true)
+			if fired {
+				cat.Sometimes("caller_disconnect_pre_ponr", true)
+			}
+			return fmt.Sprintf("op: SwitchForward(%v force=%v disconnect=%v) err=%v", types, force, fired, err)
+		}
+		cat.Sometimes("switch_forward_succeeded", true)
+		if force && replicaPart {
+			cat.Sometimes("force_switch_under_replica_partition", true)
+		}
+		if fired {
+			cat.Sometimes("caller_disconnect_post_ponr_completed", true)
+		}
+		if hadJournal && !env.HasActiveJournal(ctx) {
+			cat.Sometimes("recovered_from_journal", true)
+		}
+		return fmt.Sprintf("op: SwitchForward(%v force=%v disconnect=%v) OK", types, force, fired)
+
+	case 5, 6, 7, 8, 9:
+		types := drawRandomTabletTypes(rng)
+		force := (replicaPart && rng.IntN(2) == 0) || (shardPart && rng.IntN(3) == 0) || (flakyOn && rng.IntN(4) == 0) || (forceProb > 0 && rng.Float64() < forceProb)
+		opCtx, cancel := context.WithCancel(ctx)
+		armedDisconnect := false
+		if !nemesis.State().FlakyActive && slices.Contains(types, topodatapb.TabletType_PRIMARY) && rng.IntN(4) == 0 {
+			k := 2 + rng.IntN(36)
+			env.Faults.ArmContextCancel(k, cancel)
+			armedDisconnect = true
+		}
+		err := env.ReverseTraffic(opCtx, types, force)
+		fired := false
+		if armedDisconnect {
+			fired = env.Faults.DisarmContextCancel()
+		}
+		cancel()
+		if err != nil {
+			cat.Sometimes("flaky_switch_reverse_failed", true)
+			if fired {
+				cat.Sometimes("caller_disconnect_pre_ponr", true)
+			}
+			return fmt.Sprintf("op: SwitchReverse(%v force=%v disconnect=%v) err=%v", types, force, fired, err)
+		}
+		cat.Sometimes("switch_reverse_succeeded", true)
+		if force && replicaPart {
+			cat.Sometimes("force_switch_under_replica_partition", true)
+		}
+		if fired {
+			cat.Sometimes("caller_disconnect_post_ponr_completed", true)
+		}
+		if hadJournal && !env.HasActiveJournal(ctx) {
+			cat.Sometimes("recovered_from_journal", true)
+		}
+		return fmt.Sprintf("op: SwitchReverse(%v force=%v disconnect=%v) OK", types, force, fired)
+
+	case 10, 11:
+		keepData := rng.IntN(2) == 1
+		err := env.Cancel(ctx, keepData)
+		if err != nil {
+			cat.Sometimes("flaky_cancel_failed", true)
+			return fmt.Sprintf("op: Cancel(keepData=%v) err=%v", keepData, err)
+		}
+		cat.Sometimes("cancel_succeeded", true)
+		if hadJournal {
+			cat.Sometimes("recovered_from_journal", true)
+		}
+		return fmt.Sprintf("op: Cancel(keepData=%v) OK", keepData)
+
+	case 12, 13:
+		cleanup := rng.IntN(2) == 1
+		ignoreSource := sourceDestroyed || rng.IntN(5) == 0
+		err := env.Complete(ctx, cleanup, ignoreSource)
+		if err != nil {
+			cat.Sometimes("flaky_complete_failed", true)
+			return fmt.Sprintf("op: Complete(cleanup=%v ignore=%v) err=%v", cleanup, ignoreSource, err)
+		}
+		cat.Sometimes("complete_succeeded", true)
+		if sourceDestroyed {
+			cat.Sometimes("destroyed_source_complete_succeeded", true)
+		}
+		if hadJournal {
+			cat.Sometimes("recovered_from_journal", true)
+		}
+		return fmt.Sprintf("op: Complete(cleanup=%v ignore=%v) OK", cleanup, ignoreSource)
+
+	case 14:
+		// Permanently destroy source cluster once writes + replica reads are on target,
+		// exercising Complete --ignore-source-keyspace under flaky target faults.
+		if !sourceDestroyed && !secondaryActive && env.WritesOnTarget(ctx) && !env.HasActiveJournal(ctx) && rng.IntN(3) == 0 {
+			env.Faults.SetPaused(true)
+			_ = env.SwitchTraffic(ctx, []topodatapb.TabletType{topodatapb.TabletType_REPLICA}, false)
+			env.Faults.SetPaused(false)
+			env.DestroySourceCluster()
+			err := env.Complete(ctx, false, true)
+			if err != nil {
+				cat.Sometimes("flaky_complete_failed", true)
+				return fmt.Sprintf("op: DestroySource+Complete err=%v", err)
+			}
+			cat.Sometimes("complete_succeeded", true)
+			cat.Sometimes("destroyed_source_complete_succeeded", true)
+			return "op: DestroySource+Complete OK"
+		}
+		_, err := env.Server.ClusterMigrateStatus(ctx, &vtctldatapb.ClusterMigrateStatusRequest{
+			Workflow:       clustermigratesim.DefaultWorkflowName,
+			TargetKeyspace: env.Cfg.TargetKeyspace,
+		})
+		return fmt.Sprintf("op: Status err=%v", err)
+
+	case 15, 16:
+		// Dedicated post-PoNR caller disconnect probe: when no flaky storm is
+		// active and workflow is ready to switch PRIMARY, arm a disconnect right
+		// in the post-PoNR step range so context.WithoutCancel durability is proven.
+		if !nemesis.State().FlakyActive && !hadJournal && !replicaPart {
+			writesTarget := env.WritesOnTarget(ctx)
+			types := []topodatapb.TabletType{topodatapb.TabletType_PRIMARY}
+			// Estimate post-PoNR RPC index from shard count: ~8*shards+3 puts
+			// the disconnect squarely after PoNR (Steps 4-6) on 1-, 2-, and 3-shard setups.
+			postPoNRStep := 8*len(env.Cfg.Shards) + 2 + rng.IntN(4)
+			opCtx, cancel := context.WithCancel(ctx)
+			env.Faults.ArmContextCancel(postPoNRStep, cancel)
+			var err error
+			if !writesTarget {
+				err = env.SwitchTraffic(opCtx, types, false)
+			} else {
+				err = env.ReverseTraffic(opCtx, types, false)
+			}
+			fired := env.Faults.DisarmContextCancel()
+			cancel()
+			if err == nil && fired {
+				cat.Sometimes("caller_disconnect_post_ponr_completed", true)
+				return fmt.Sprintf("op: DisconnectSwitch(postPoNR=%d) COMPLETED despite disconnect", postPoNRStep)
+			}
+			if err != nil && fired {
+				cat.Sometimes("caller_disconnect_pre_ponr", true)
+				return fmt.Sprintf("op: DisconnectSwitch(step=%d) rolled back: %v", postPoNRStep, err)
+			}
+			return fmt.Sprintf("op: DisconnectSwitch(step=%d fired=%v) err=%v", postPoNRStep, fired, err)
+		}
+		_, err := env.Server.ClusterMigrateStatus(ctx, &vtctldatapb.ClusterMigrateStatusRequest{
+			Workflow:       clustermigratesim.DefaultWorkflowName,
+			TargetKeyspace: env.Cfg.TargetKeyspace,
+		})
+		return fmt.Sprintf("op: Status err=%v", err)
+
+	default:
+		_, err := env.Server.ClusterMigrateStatus(ctx, &vtctldatapb.ClusterMigrateStatusRequest{
+			Workflow:       clustermigratesim.DefaultWorkflowName,
+			TargetKeyspace: env.Cfg.TargetKeyspace,
+		})
+		return fmt.Sprintf("op: Status err=%v", err)
+	}
+}
+
+// stepConcurrentOperators launches 2 operator goroutines racing arbitrary
+// lifecycle operations concurrently while random flaky faults and mid-op
+// client writes are active.
+func stepConcurrentOperators(
+	ctx context.Context,
+	rng *rand.Rand,
+	env *clustermigratesim.SimEnv,
+	nemesis *Nemesis,
+	cat *Catalog,
+) string {
+	lc, cancelKeepData, sourceDestroyed, _ := env.LifecycleState()
+	if lc == clustermigratesim.LifecycleCompleted || (lc == clustermigratesim.LifecycleCancelled && (cancelKeepData || sourceDestroyed)) {
+		return "concurrent: workflow finalized"
+	}
+
+	// Draw both actions deterministically up front before spawning goroutines.
+	type actionSpec struct {
+		kind     int
+		types    []topodatapb.TabletType
+		keepData bool
+		cleanup  bool
+		force    bool
+	}
+	drawAction := func() actionSpec {
+		return actionSpec{
+			kind:     rng.IntN(6),
+			types:    drawRandomTabletTypes(rng),
+			keepData: rng.IntN(2) == 1,
+			cleanup:  rng.IntN(2) == 1,
+			force:    nemesis.State().PartitionedReplica != "" && rng.IntN(2) == 0,
+		}
+	}
+	a1 := drawAction()
+	a2 := drawAction()
+
+	runOne := func(a actionSpec) string {
+		switch a.kind {
+		case 0:
+			err := env.Create(ctx)
+			return fmt.Sprintf("Create(err=%v)", err != nil)
+		case 1:
+			err := env.SwitchTraffic(ctx, a.types, a.force)
+			return fmt.Sprintf("SwitchFwd(err=%v)", err != nil)
+		case 2:
+			err := env.ReverseTraffic(ctx, a.types, a.force)
+			return fmt.Sprintf("SwitchRev(err=%v)", err != nil)
+		case 3:
+			err := env.Cancel(ctx, a.keepData)
+			return fmt.Sprintf("Cancel(err=%v)", err != nil)
+		case 4:
+			err := env.Complete(ctx, a.cleanup, sourceDestroyed)
+			return fmt.Sprintf("Complete(err=%v)", err != nil)
+		default:
+			_, err := env.Server.ClusterMigrateStatus(ctx, &vtctldatapb.ClusterMigrateStatusRequest{
+				Workflow:       clustermigratesim.DefaultWorkflowName,
+				TargetKeyspace: env.Cfg.TargetKeyspace,
+			})
+			return fmt.Sprintf("Status(err=%v)", err != nil)
+		}
+	}
+
+	var r1, r2 string
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		r1 = runOne(a1)
+	}()
+	go func() {
+		defer wg.Done()
+		r2 = runOne(a2)
+	}()
+	wg.Wait()
+
+	cat.Sometimes("concurrent_op_race_under_flaky_faults", true)
+	return fmt.Sprintf("concurrent: [%s || %s]", r1, r2)
+}
+
+func observeJournalSometimes(ctx context.Context, env *clustermigratesim.SimEnv, cat *Catalog) {
+	j := env.InspectJournal(ctx)
+	if !j.Exists {
+		return
+	}
+	switch j.Phase {
+	case "pre_ponr":
+		cat.Sometimes("journal_pre_ponr_observed", true)
+	case "ponr_reached":
+		cat.Sometimes("journal_ponr_observed", true)
+	case "switching_reads":
+		cat.Sometimes("journal_switching_reads_observed", true)
+	case "completing":
+		cat.Sometimes("journal_completing_observed", true)
+	case "cancelling":
+		cat.Sometimes("journal_cancelling_observed", true)
+	}
+}
+
+// runQuiescenceAndConvergence heals all transient nemesis conditions and proves
+// every Eventually property holds: any interrupted journal converges cleanly,
+// VReplication catches up to 100% exact row parity, and no workflow or lock is wedged.
+func runQuiescenceAndConvergence(
+	ctx context.Context,
+	env *clustermigratesim.SimEnv,
+	nemesis *Nemesis,
+	openTxIDs *[]int64,
+	cat *Catalog,
+	record func(string),
+) {
+	nemesis.HealTransient(env)
+	record("quiescence: healed all transient nemesis faults")
+
+	// Commit or drain any remaining open transactions.
+	for _, txID := range *openTxIDs {
+		_, _ = env.CommitInFlightTx(txID)
+	}
+	*openTxIDs = nil
+
+	// Catch up all running VReplication streams so lag is 0.
+	_, _ = env.StepAllVReplication(0)
+	if !env.SourceDestroyed {
+		_ = env.RefreshVTGate(ctx, "source")
+	}
+	_ = env.RefreshVTGate(ctx, "target")
+
+	// Recover any interrupted durable journal left behind by random flaky faults.
+	var convergeErr error
+	if env.HasWorkflowMeta(ctx) {
+		j := env.InspectJournal(ctx)
+		if j.Exists {
+			record(fmt.Sprintf("quiescence: recovering pending journal phase=%s dir=%s rep=%v rdonly=%v",
+				j.Phase, j.Direction, j.ReadReplica, j.ReadRdonly))
+			switch j.Phase {
+			case "pre_ponr", "ponr_reached":
+				types := []topodatapb.TabletType{topodatapb.TabletType_PRIMARY}
+				if j.Direction == "forward" {
+					convergeErr = env.SwitchTraffic(ctx, types, false)
+				} else {
+					convergeErr = env.ReverseTraffic(ctx, types, false)
+				}
+			case "switching_reads":
+				var types []topodatapb.TabletType
+				if j.ReadReplica {
+					types = append(types, topodatapb.TabletType_REPLICA)
+				}
+				if j.ReadRdonly {
+					types = append(types, topodatapb.TabletType_RDONLY)
+				}
+				if j.Direction == "forward" {
+					convergeErr = env.SwitchTraffic(ctx, types, false)
+				} else {
+					convergeErr = env.ReverseTraffic(ctx, types, false)
+				}
+			case "completing":
+				convergeErr = env.Complete(ctx, false, env.SourceDestroyed)
+			case "cancelling":
+				convergeErr = env.Cancel(ctx, false)
+			}
+			if convergeErr == nil && !env.HasActiveJournal(ctx) {
+				cat.Sometimes("recovered_from_journal", true)
+			}
+		}
+	}
+
+	// Note: once workflow metadata is deleted (Complete/Cancel durably committed),
+	// a trailing best-effort deleteJournal failure may leave an orphan journal
+	// that future Create clears. An active workflow MUST converge to zero journal.
+	cat.Eventually("eventually_journal_converges",
+		convergeErr == nil && (!env.HasWorkflowMeta(ctx) || !env.HasActiveJournal(ctx)),
+		fmt.Sprintf("journal failed to converge: err=%v hasMeta=%v activeJournal=%+v",
+			convergeErr, env.HasWorkflowMeta(ctx), env.InspectJournal(ctx)))
+
+	// Catch up streams once more after recovery and refresh both vtgates.
+	_, _ = env.StepAllVReplication(0)
+	if !env.SourceDestroyed {
+		_ = env.RefreshVTGate(ctx, "source")
+	}
+	_ = env.RefreshVTGate(ctx, "target")
+
+	// If workflow is still active and source is alive, prove it is NOT wedged:
+	// a clean post-heal write must succeed and invariants must hold.
+	if env.Lifecycle == clustermigratesim.LifecycleActive && !env.SourceDestroyed {
+		out := env.ClientWrite(env.VTGateA, env.Cfg.Shards[0], env.Cfg.Tables[0])
+		cat.Eventually("eventually_client_writes_succeed", out.Accepted,
+			fmt.Sprintf("post-heal write rejected on VTGateA: %+v", out))
+		_, _ = env.StepAllVReplication(0)
+	}
+
+	invErr := env.CheckInvariants(ctx)
+	cat.Eventually("eventually_safety_and_exact_parity", invErr == nil, fmt.Sprintf("%v", invErr))
+}
+
+func drawRandomTabletTypes(rng *rand.Rand) []topodatapb.TabletType {
+	switch rng.IntN(5) {
+	case 0:
+		return []topodatapb.TabletType{topodatapb.TabletType_PRIMARY}
+	case 1:
+		return []topodatapb.TabletType{topodatapb.TabletType_REPLICA}
+	case 2:
+		return []topodatapb.TabletType{topodatapb.TabletType_RDONLY}
+	case 3:
+		return []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY}
+	default:
+		return []topodatapb.TabletType{
+			topodatapb.TabletType_PRIMARY,
+			topodatapb.TabletType_REPLICA,
+			topodatapb.TabletType_RDONLY,
+		}
+	}
+}
