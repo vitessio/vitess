@@ -1587,12 +1587,31 @@ func (vc *VCursorImpl) PlannerWarning(message string) {
 	})
 }
 
+func (vc *VCursorImpl) findKeyspaceSchema(keyspace string) *vindexes.KeyspaceSchema {
+	if vc.vschema == nil {
+		return nil
+	}
+	route := vc.vschema.FindKeyspaceRoute(keyspace, vc.tabletType)
+	if route.IsExternal() {
+		return vc.vschema.FindExternalKeyspaceSchema(route.ExternalCluster, route.Keyspace)
+	}
+	if ks := vc.vschema.Keyspaces[route.Keyspace]; ks != nil {
+		return ks
+	}
+	// The planner may pass an already-routed external target keyspace name
+	// (from table.Keyspace.Name) when source and target keyspaces differ.
+	if extCluster, targetKs := vc.vschema.ResolveClusterForKeyspace(keyspace, vc.tabletType); extCluster != "" {
+		return vc.vschema.FindExternalKeyspaceSchema(extCluster, targetKs)
+	}
+	return nil
+}
+
 // ForeignKeyMode implements the VCursor interface
 func (vc *VCursorImpl) ForeignKeyMode(keyspace string) (vschemapb.Keyspace_ForeignKeyMode, error) {
 	if vc.config.ForeignKeyMode == vschemapb.Keyspace_disallow {
 		return vschemapb.Keyspace_disallow, nil
 	}
-	ks := vc.vschema.Keyspaces[keyspace]
+	ks := vc.findKeyspaceSchema(keyspace)
 	if ks == nil {
 		return 0, vterrors.VT14004(keyspace)
 	}
@@ -1608,7 +1627,7 @@ func (vc *VCursorImpl) AllowCrossKeyspaceReads(keyspace string) (bool, error) {
 	if keyspace == "" {
 		return false, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "AllowCrossKeyspaceReads called with empty keyspace")
 	}
-	ks := vc.vschema.Keyspaces[keyspace]
+	ks := vc.findKeyspaceSchema(keyspace)
 	if ks == nil {
 		return false, vterrors.VT14004(keyspace)
 	}
@@ -1616,7 +1635,7 @@ func (vc *VCursorImpl) AllowCrossKeyspaceReads(keyspace string) (bool, error) {
 }
 
 func (vc *VCursorImpl) KeyspaceError(keyspace string) error {
-	ks := vc.vschema.Keyspaces[keyspace]
+	ks := vc.findKeyspaceSchema(keyspace)
 	if ks == nil {
 		return vterrors.VT14004(keyspace)
 	}

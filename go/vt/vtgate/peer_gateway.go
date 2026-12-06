@@ -46,6 +46,18 @@ const (
 
 var peerGatewayLog = log.NewPrefixedLogger("vtgate/peer")
 
+// PeerHealthCheckFactory constructs a discovery.HealthCheck for an external
+// peer cluster when in-process simulation or testing replaces gRPC dialing.
+type PeerHealthCheckFactory func(ctx context.Context, peerName string, peerTS *topo.Server, peerCell string, cells []string, keyspaces []string) discovery.HealthCheck
+
+// SetPeerHealthCheckFactory installs an optional HealthCheck factory for
+// external peer gateways connected via UpsertExternalClusters.
+func (gw *TabletGateway) SetPeerHealthCheckFactory(fn PeerHealthCheckFactory) {
+	gw.peersMu.Lock()
+	defer gw.peersMu.Unlock()
+	gw.peerHCFactory = fn
+}
+
 // peerGateway manages the asynchronous connection, HealthCheck, and
 // KeyspaceEventWatcher for a mounted external Vitess cluster.
 type peerGateway struct {
@@ -279,15 +291,23 @@ func (gw *TabletGateway) connectPeerLoop(ctx context.Context, peer *peerGateway,
 		if len(peer.keyspaces) > 0 {
 			filter = discovery.NewFilterByKeyspace(peer.keyspaces)
 		}
-		hc := discovery.NewHealthCheck(
-			ctx,
-			healthCheckRetryDelay,
-			healthCheckTimeout,
-			peerTS,
-			peerCell,
-			strings.Join(cells, ","),
-			filter,
-		)
+		gw.peersMu.RLock()
+		hcFactory := gw.peerHCFactory
+		gw.peersMu.RUnlock()
+		var hc discovery.HealthCheck
+		if hcFactory != nil {
+			hc = hcFactory(ctx, peer.name, peerTS, peerCell, cells, peer.keyspaces)
+		} else {
+			hc = discovery.NewHealthCheck(
+				ctx,
+				healthCheckRetryDelay,
+				healthCheckTimeout,
+				peerTS,
+				peerCell,
+				strings.Join(cells, ","),
+				filter,
+			)
+		}
 
 		var kev *discovery.KeyspaceEventWatcher
 		if gw.buffer != nil {

@@ -120,6 +120,10 @@ type TabletGateway struct {
 	// peers maps registered external cluster names to their pre-warmed peer gateways.
 	peers map[string]*peerGateway
 
+	// peerHCFactory optionally overrides discovery.NewHealthCheck for peer
+	// gateways (used by in-process simulation/testing harnesses).
+	peerHCFactory PeerHealthCheckFactory
+
 	// buffer, if enabled, buffers requests during a detected PRIMARY failover.
 	buffer *buffer.Buffer
 
@@ -174,27 +178,37 @@ func (gw *TabletGateway) setupBuffering(ctx context.Context) {
 		log.Info("Query buffering is disabled")
 		return
 	}
+	gw.EnableBufferingWithConfig(ctx, cfg)
+}
+
+// EnableBufferingWithConfig enables failover and MoveTables query buffering on
+// gw using an explicit buffer.Config (rather than process-global flags).
+func (gw *TabletGateway) EnableBufferingWithConfig(ctx context.Context, cfg *buffer.Config) {
+	if cfg == nil || !cfg.Enabled || gw.buffer != nil {
+		return
+	}
 	gw.buffer = buffer.New(cfg)
 
 	gw.kev = discovery.NewKeyspaceEventWatcher(ctx, gw.srvTopoServer, gw.hc, gw.localCell)
 	ksChan := gw.kev.Subscribe()
 	bufferCtx, bufferCancel := context.WithCancel(ctx)
 
-	go func(ctx context.Context, c chan *discovery.KeyspaceEvent, buffer *buffer.Buffer) {
+	go func(ctx context.Context, c chan *discovery.KeyspaceEvent, kev *discovery.KeyspaceEventWatcher, buf *buffer.Buffer) {
 		defer bufferCancel()
+		defer kev.Unsubscribe(c)
 
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case result := <-ksChan:
-				if result == nil {
+			case result, ok := <-c:
+				if !ok || result == nil {
 					return
 				}
-				buffer.HandleKeyspaceEvent(result)
+				buf.HandleKeyspaceEvent(result)
 			}
 		}
-	}(bufferCtx, ksChan, gw.buffer)
+	}(bufferCtx, ksChan, gw.kev, gw.buffer)
 }
 
 func (gw *TabletGateway) setupBalancer() {
