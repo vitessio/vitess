@@ -883,3 +883,100 @@ func TestImplicitTxOnAutocommitOff(t *testing.T) {
 		assert.False(t, inTx, "expected RELEASE SAVEPOINT to not start a transaction")
 	})
 }
+
+// connValue reads a variable from the MySQL connection that serves the
+// session's current target, with the connection's id. vtgate answers
+// @@variable from the session's settings, so the value comes from
+// performance_schema, which only MySQL can answer.
+func connValue(t *testing.T, conn *mysql.Conn, variable string) (value, connID string) {
+	t.Helper()
+	qr := utils.Exec(t, conn, "select variable_value, connection_id() from performance_schema.variables_by_thread where thread_id = ps_current_thread_id() and variable_name = '"+variable+"'")
+	require.Len(t, qr.Rows, 1)
+	return qr.Rows[0][0].ToString(), qr.Rows[0][1].ToString()
+}
+
+// TestTargetedSetReachesOtherConnections: a SET under one shard target
+// reaches the reserved connection the session holds on another shard before
+// its next query, and the temporary table on that connection survives.
+func TestTargetedSetReachesOtherConnections(t *testing.T) {
+	conn, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+	utils.Exec(t, conn, "create temporary table catchup_temp(id bigint primary key)")
+	utils.Exec(t, conn, "insert into catchup_temp(id) values (1)")
+	before, connID := connValue(t, conn, "time_zone")
+	require.NotEqual(t, "+01:00", before)
+
+	utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
+	utils.Exec(t, conn, "set time_zone = '+01:00'")
+
+	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+	value, id := connValue(t, conn, "time_zone")
+	assert.Equal(t, "+01:00", value)
+	assert.Equal(t, connID, id, "the same reserved connection")
+	utils.AssertMatches(t, conn, "select id from catchup_temp", "[[INT64(1)]]")
+}
+
+// TestCatchUpInsideTransaction: a reserved connection that holds a
+// transaction catches up inside it, MySQL accepts transaction_isolation there,
+// and the connection holds the value after the commit.
+func TestCatchUpInsideTransaction(t *testing.T) {
+	conn, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	defer conn.Close()
+	utils.Exec(t, conn, "delete from test where id in (701, 705)")
+
+	// A temporary table reserves a connection on each shard. Without one, the
+	// tablet runs a transaction with settings on its settings pool and applies
+	// the session's settings to it on every query.
+	connIDs := map[string]string{}
+	for _, shard := range []string{"-80", "80-"} {
+		utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
+		utils.Exec(t, conn, "create temporary table catchup_tx(id bigint)")
+		_, connIDs[shard] = connValue(t, conn, "transaction_isolation")
+	}
+	utils.Exec(t, conn, "use "+keyspaceName)
+	utils.Exec(t, conn, "begin")
+	// the hash vindex maps 701 to -80 and 705 to 80-
+	utils.Exec(t, conn, "insert into test(id) values (701), (705)")
+	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+	utils.Exec(t, conn, "set @@session.transaction_isolation = 'read-committed'")
+	utils.Exec(t, conn, "use "+keyspaceName)
+	utils.AssertMatches(t, conn, "select count(*) from test where id in (701, 705)", "[[INT64(2)]]")
+
+	utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
+	value, id := connValue(t, conn, "transaction_isolation")
+	assert.Equal(t, "READ-COMMITTED", value)
+	assert.Equal(t, connIDs["80-"], id, "the same reserved connection")
+
+	utils.Exec(t, conn, "use "+keyspaceName)
+	utils.Exec(t, conn, "commit")
+	utils.Exec(t, conn, "delete from test where id in (701, 705)")
+}
+
+// TestFlagVariableCatchUp: SETs of different optimizer_switch flags all reach
+// a reserved connection made after them, as MySQL merges each assignment into
+// the current flags. The connection gets the stored value, as a catch-up does.
+// An empty assignment changes nothing, and a binary string merges like any
+// other.
+func TestFlagVariableCatchUp(t *testing.T) {
+	conn, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+	utils.Exec(t, conn, "create temporary table catchup_flags(id bigint)")
+	utils.Exec(t, conn, "use "+keyspaceName)
+	utils.Exec(t, conn, "set optimizer_switch = 'index_merge=off'")
+	utils.Exec(t, conn, "set optimizer_switch = ''")
+	utils.Exec(t, conn, "set optimizer_switch = binary 'mrr=off'")
+
+	for _, shard := range []string{"-80", "80-"} {
+		utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
+		value, _ := connValue(t, conn, "optimizer_switch")
+		assert.Contains(t, value, "index_merge=off", shard)
+		assert.Contains(t, value, "mrr=off", shard)
+	}
+}
