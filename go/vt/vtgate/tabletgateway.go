@@ -561,10 +561,12 @@ func (gw *TabletGateway) healthyTablets(target *querypb.Target, tabletTypes []to
 	if typesWithTablets < 2 {
 		return tablets
 	}
-	// A tablet that changes type between the calls above is listed under
-	// both types. Keep it once, so the lag filter and the balancer don't
-	// count it twice, with the entry from the later call, which has its
-	// current type: the tablet rejects the other.
+	// A tablet that changes type while the lists above are read can be
+	// listed under both types: the healthcheck adds it to the new type's
+	// list before it removes it from the old type's, and the lists are read
+	// without its lock. Keep it once, so the lag filter and the balancer
+	// don't count it twice. The kept entry can carry the old type. The
+	// tablet then rejects it, and withRetry tries another tablet.
 	last := make(map[tabletUID]int, len(tablets))
 	for i, th := range tablets {
 		last[tabletUID{cell: th.Tablet.Alias.Cell, uid: th.Tablet.Alias.Uid}] = i
