@@ -1,0 +1,1279 @@
+/*
+Copyright 2026 The Vitess Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package clustermigratesim
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+
+	"google.golang.org/protobuf/encoding/prototext"
+	"google.golang.org/protobuf/proto"
+
+	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/vt/mysqlctl/tmutils"
+	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
+	querypb "vitess.io/vitess/go/vt/proto/query"
+	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
+	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
+	vttimepb "vitess.io/vitess/go/vt/proto/vttime"
+	"vitess.io/vitess/go/vt/sqlparser"
+	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vttablet/tmclient"
+)
+
+// RowOp describes a DML mutation recorded in a tablet's simulated binlog.
+type RowOp string
+
+const (
+	RowOpInsert RowOp = "INSERT"
+	RowOpUpdate RowOp = "UPDATE"
+	RowOpDelete RowOp = "DELETE"
+)
+
+// gtidEntry represents one committed write in a simulated tablet's binlog.
+type gtidEntry struct {
+	// Pos is the 1-based monotonic GTID sequence on this shard.
+	Pos int64
+
+	// Op is INSERT, UPDATE, or DELETE.
+	Op RowOp
+
+	// Table is the target table name.
+	Table string
+
+	// WriteID is the primary key / globally unique row identifier tracked by the oracle.
+	WriteID int64
+
+	// Payload is the row value (empty for DELETE).
+	Payload string
+}
+
+// simTable stores schema and rows for one table on a SimTablet.
+type simTable struct {
+	// Name is the table name.
+	Name string
+
+	// DDL is the CREATE TABLE statement returned by GetSchema.
+	DDL string
+
+	// Rows maps globally unique write ID -> payload.
+	Rows map[int64]string
+
+	// DuplicateCount increments if the same write ID is ever written twice directly.
+	DuplicateCount int
+}
+
+// SimOpenTx models an in-flight write transaction that already passed the
+// tabletDenied check before RefreshState ran and has not yet committed.
+type SimOpenTx struct {
+	// ID is the unique transaction identifier.
+	ID int64
+
+	// Cluster is "source" or "target".
+	Cluster string
+
+	// Shard is the shard name.
+	Shard string
+
+	// Table is the table being written.
+	Table string
+
+	// WriteID is the write ID that will be committed when the tx finishes.
+	WriteID int64
+
+	// Pinned simulates an idle open transaction that blocks LOCK TABLES READ
+	// until unpinned or timed out.
+	Pinned bool
+
+	// Committed is true once the transaction has committed into the tablet.
+	Committed bool
+}
+
+// SimStream models one row in _vt.vreplication on a SimTablet.
+type SimStream struct {
+	// ID is the stream primary key in _vt.vreplication.
+	ID int32
+
+	// Workflow is the VReplication workflow name.
+	Workflow string
+
+	// State is "Stopped", "Running", "Copying", or "Error".
+	State string
+
+	// Message holds status notes such as "Frozen".
+	Message string
+
+	// Pos is the last replicated GTID sequence number from the source shard.
+	Pos int64
+
+	// Bls describes the source cluster, keyspace, shard, and table filter.
+	Bls *binlogdatapb.BinlogSource
+
+	// Cells is the configured source cell list.
+	Cells string
+
+	// TabletTypes is the configured tablet types CSV.
+	TabletTypes string
+
+	// TimeUpdated is the virtual Unix timestamp of the last heartbeat/event.
+	TimeUpdated int64
+
+	// TransactionTimestamp is the virtual Unix timestamp of the last replicated tx.
+	TransactionTimestamp int64
+
+	// CopyingTables lists tables still in copy phase (causes _vt.copy_state > 0).
+	CopyingTables []string
+}
+
+// SimTablet is an in-memory simulation of a Vitess primary vttablet + MySQL.
+type SimTablet struct {
+	mu sync.Mutex
+
+	// Cluster is "source" or "target".
+	Cluster string
+
+	// Keyspace is the Vitess keyspace name.
+	Keyspace string
+
+	// Shard is the Vitess shard name.
+	Shard string
+
+	// Tablet is the topo Tablet proto for this tablet.
+	Tablet *topodatapb.Tablet
+
+	// ts points to this cluster's topo server so RefreshState reads live topo.
+	ts *topo.Server
+
+	// tables stores schema and committed rows by table name.
+	tables map[string]*simTable
+
+	// gtidLog is the ordered binlog of committed writes on this shard.
+	gtidLog []gtidEntry
+
+	// tabletDenied is the in-memory DeniedTables set enforced on writes,
+	// updated ONLY when RefreshState succeeds (modeling non-atomic topo vs tablet state).
+	tabletDenied map[string]bool
+
+	// openTxs stores in-flight write transactions that passed tabletDenied before RefreshState.
+	openTxs map[int64]*SimOpenTx
+
+	// nextStreamID allocates deterministic stream IDs.
+	nextStreamID int32
+
+	// streams maps stream ID -> SimStream.
+	streams map[int32]*SimStream
+}
+
+func newSimTablet(cluster, keyspace, shard string, tablet *topodatapb.Tablet, ts *topo.Server) *SimTablet {
+	return &SimTablet{
+		Cluster:      cluster,
+		Keyspace:     keyspace,
+		Shard:        shard,
+		Tablet:       tablet,
+		ts:           ts,
+		tables:       make(map[string]*simTable),
+		tabletDenied: make(map[string]bool),
+		openTxs:      make(map[int64]*SimOpenTx),
+		streams:      make(map[int32]*SimStream),
+	}
+}
+
+func (t *SimTablet) cloneForReparent(newTablet *topodatapb.Tablet) *SimTablet {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	cp := newSimTablet(t.Cluster, t.Keyspace, t.Shard, newTablet, t.ts)
+	cp.nextStreamID = t.nextStreamID
+	cp.gtidLog = append(cp.gtidLog, t.gtidLog...)
+	for name, tbl := range t.tables {
+		rows := make(map[int64]string, len(tbl.Rows))
+		maps.Copy(rows, tbl.Rows)
+		cp.tables[name] = &simTable{
+			Name:           tbl.Name,
+			DDL:            tbl.DDL,
+			Rows:           rows,
+			DuplicateCount: tbl.DuplicateCount,
+		}
+	}
+	for id, tx := range t.openTxs {
+		txCopy := *tx
+		cp.openTxs[id] = &txCopy
+	}
+	for id, st := range t.streams {
+		stCopy := *st
+		if st.Bls != nil {
+			stCopy.Bls = proto.Clone(st.Bls).(*binlogdatapb.BinlogSource)
+		}
+		cp.streams[id] = &stCopy
+	}
+	return cp
+}
+
+// CreateTable creates a table if it does not already exist.
+func (t *SimTablet) CreateTable(name, ddl string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, exists := t.tables[name]; exists {
+		return
+	}
+	if ddl == "" {
+		ddl = fmt.Sprintf("CREATE TABLE `%s` (`id` bigint NOT NULL, `payload` varchar(255), PRIMARY KEY (`id`))", name)
+	}
+	t.tables[name] = &simTable{
+		Name: name,
+		DDL:  ddl,
+		Rows: make(map[int64]string),
+	}
+}
+
+// DropTable removes a table if it exists.
+func (t *SimTablet) DropTable(name string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.tables, name)
+}
+
+// HasTable reports whether the table exists on this tablet.
+func (t *SimTablet) HasTable(name string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, ok := t.tables[name]
+	return ok
+}
+
+// TableNames returns a sorted slice of existing user table names.
+func (t *SimTablet) TableNames() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	names := make([]string, 0, len(t.tables))
+	for name := range t.tables {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
+// IsDenied reports whether table is currently denied in memory on this tablet.
+func (t *SimTablet) IsDenied(table string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.tabletDenied[table]
+}
+
+// Write attempts a direct client INSERT to table. It fails with the exact
+// Vitess DeniedTables error string when tabletDenied blocks the table.
+func (t *SimTablet) Write(table string, writeID int64, payload string) error {
+	return t.Mutate(RowOpInsert, table, writeID, payload)
+}
+
+// Mutate attempts a direct client INSERT, UPDATE, or DELETE on table.
+func (t *SimTablet) Mutate(op RowOp, table string, rowID int64, payload string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.tabletDenied[table] {
+		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"disallowed due to rule: enforce denied tables (table=%s)", table)
+	}
+	return t.commitLocked(op, table, rowID, payload, false)
+}
+
+// BeginOpenTx starts an in-flight write tx if table is NOT currently denied.
+// Once started, this tx can still commit even if RefreshState later sets tabletDenied
+// (until LOCK TABLES READ drains it), modeling real pooled-connection races.
+func (t *SimTablet) BeginOpenTx(txID int64, table string, writeID int64, pinned bool) (*SimOpenTx, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.tabletDenied[table] {
+		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"disallowed due to rule: enforce denied tables (table=%s)", table)
+	}
+	if _, ok := t.tables[table]; !ok {
+		return nil, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "table %s does not exist", table)
+	}
+	tx := &SimOpenTx{
+		ID:      txID,
+		Cluster: t.Cluster,
+		Shard:   t.Shard,
+		Table:   table,
+		WriteID: writeID,
+		Pinned:  pinned,
+	}
+	t.openTxs[txID] = tx
+	return tx, nil
+}
+
+// CommitOpenTx commits an open transaction into the tablet's binlog and table.
+func (t *SimTablet) CommitOpenTx(txID int64) (bool, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	tx, ok := t.openTxs[txID]
+	if !ok {
+		return false, nil
+	}
+	delete(t.openTxs, txID)
+	if tx.Committed {
+		return false, nil
+	}
+	if err := t.commitLocked(RowOpInsert, tx.Table, tx.WriteID, fmt.Sprintf("tx-%d", tx.WriteID), false); err != nil {
+		return false, err
+	}
+	tx.Committed = true
+	return true, nil
+}
+
+// AbortOpenTx drops an open transaction without committing.
+func (t *SimTablet) AbortOpenTx(txID int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.openTxs, txID)
+}
+
+func (t *SimTablet) commitLocked(op RowOp, table string, writeID int64, payload string, fromVRepl bool) error {
+	tbl, ok := t.tables[table]
+	if !ok {
+		return vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "table %s does not exist on %s/%s", table, t.Cluster, t.Shard)
+	}
+	if op == "" {
+		op = RowOpInsert
+	}
+	switch op {
+	case RowOpInsert:
+		if _, exists := tbl.Rows[writeID]; exists {
+			if fromVRepl {
+				// VReplication replay is idempotent on PK.
+				return nil
+			}
+			tbl.DuplicateCount++
+		}
+		tbl.Rows[writeID] = payload
+	case RowOpUpdate:
+		tbl.Rows[writeID] = payload
+	case RowOpDelete:
+		delete(tbl.Rows, writeID)
+	}
+	pos := int64(len(t.gtidLog) + 1)
+	t.gtidLog = append(t.gtidLog, gtidEntry{
+		Pos:     pos,
+		Op:      op,
+		Table:   table,
+		WriteID: writeID,
+		Payload: payload,
+	})
+	return nil
+}
+
+// PrimaryPositionString returns the current simulated GTID string.
+func (t *SimTablet) PrimaryPositionString() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return formatSimGTID(int64(len(t.gtidLog)))
+}
+
+// SnapshotRows returns a copy of committed write IDs across all tables (or one table if non-empty).
+func (t *SimTablet) SnapshotRows(table string) map[int64]string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make(map[int64]string)
+	for name, tbl := range t.tables {
+		if table != "" && name != table {
+			continue
+		}
+		maps.Copy(out, tbl.Rows)
+	}
+	return out
+}
+
+// DuplicateWrites returns the total direct duplicate-write count across tables.
+func (t *SimTablet) DuplicateWrites() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	total := 0
+	for _, tbl := range t.tables {
+		total += tbl.DuplicateCount
+	}
+	return total
+}
+
+// HasRunningStream reports whether any VReplication stream is currently Running.
+func (t *SimTablet) HasRunningStream() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, st := range t.streams {
+		if st.State == "Running" {
+			return true
+		}
+	}
+	return false
+}
+
+// StreamsSnapshot returns a copy of all VReplication streams on this tablet.
+func (t *SimTablet) StreamsSnapshot() []SimStream {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]SimStream, 0, len(t.streams))
+	for _, st := range t.streams {
+		cp := *st
+		out = append(out, cp)
+	}
+	slices.SortFunc(out, func(a, b SimStream) int {
+		return int(a.ID - b.ID)
+	})
+	return out
+}
+
+func formatSimGTID(pos int64) string {
+	return fmt.Sprintf("SimGTID/1-%d", pos)
+}
+
+func parseSimGTID(pos string) (int64, error) {
+	pos = strings.TrimSpace(pos)
+	if pos == "" {
+		return 0, nil
+	}
+	after, ok := strings.CutPrefix(pos, "SimGTID/1-")
+	if !ok {
+		return 0, fmt.Errorf("sim: invalid GTID %q", pos)
+	}
+	return strconv.ParseInt(after, 10, 64)
+}
+
+// SimTMClient implements tmclient.TabletManagerClient over in-memory SimTablets
+// with deterministic fault injection and real VReplication replay.
+type SimTMClient struct {
+	tmclient.TabletManagerClient
+
+	mu      sync.RWMutex
+	tablets map[string]*SimTablet // hostname -> SimTablet
+	byKey   map[string]*SimTablet // "cluster/shard" -> SimTablet
+	faults  *FaultController
+	clock   *SimClock
+	onDrain func(tx *SimOpenTx) // optional callback when LOCK TABLES drains an open tx
+}
+
+func newSimTMClient(faults *FaultController, clock *SimClock) *SimTMClient {
+	return &SimTMClient{
+		tablets: make(map[string]*SimTablet),
+		byKey:   make(map[string]*SimTablet),
+		faults:  faults,
+		clock:   clock,
+	}
+}
+
+func (c *SimTMClient) registerTablet(t *SimTablet) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.tablets[t.Tablet.Hostname] = t
+	if t.Tablet.Type == topodatapb.TabletType_PRIMARY {
+		c.byKey[t.Cluster+"/"+t.Keyspace+"/"+t.Shard] = t
+	}
+}
+
+func (c *SimTMClient) resolveTablet(tablet *topodatapb.Tablet) (*SimTablet, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if tablet == nil {
+		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "sim: nil tablet")
+	}
+	t := c.tablets[tablet.Hostname]
+	if t == nil {
+		return nil, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "sim: unknown tablet %s", tablet.Hostname)
+	}
+	return t, nil
+}
+
+func (c *SimTMClient) peerTabletFor(dst *SimTablet, sourceKeyspace, sourceShard string) *SimTablet {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	peerCluster := "source"
+	if dst.Cluster == "source" {
+		peerCluster = "target"
+	}
+	if sourceKeyspace == "" {
+		sourceKeyspace = dst.Keyspace
+	}
+	return c.byKey[peerCluster+"/"+sourceKeyspace+"/"+sourceShard]
+}
+
+// StepStream replays up to maxEvents (<=0 means all available) from the source
+// shard's binlog into dst's stream. Returns number of events applied.
+func (c *SimTMClient) StepStream(dst *SimTablet, streamID int32, maxEvents int) (int, error) {
+	dst.mu.Lock()
+	st := dst.streams[streamID]
+	if st == nil {
+		dst.mu.Unlock()
+		return 0, fmt.Errorf("sim: stream %d not found on %s/%s", streamID, dst.Cluster, dst.Shard)
+	}
+	if st.State != "Running" {
+		dst.mu.Unlock()
+		return 0, nil
+	}
+	sourceKeyspace := dst.Keyspace
+	sourceShard := dst.Shard
+	if st.Bls != nil {
+		if st.Bls.Keyspace != "" {
+			sourceKeyspace = st.Bls.Keyspace
+		}
+		if st.Bls.Shard != "" {
+			sourceShard = st.Bls.Shard
+		}
+	}
+	startPos := st.Pos
+	filter := st.Bls.GetFilter()
+	dst.mu.Unlock()
+
+	src := c.peerTabletFor(dst, sourceKeyspace, sourceShard)
+	if src == nil {
+		return 0, fmt.Errorf("sim: peer tablet %s not found for %s/%s", sourceShard, dst.Cluster, dst.Shard)
+	}
+
+	src.mu.Lock()
+	var entries []gtidEntry
+	if startPos < int64(len(src.gtidLog)) {
+		avail := src.gtidLog[startPos:]
+		if maxEvents > 0 && len(avail) > maxEvents {
+			avail = avail[:maxEvents]
+		}
+		entries = append(entries, avail...)
+	}
+	src.mu.Unlock()
+
+	now := c.clock.Now().Unix()
+	dst.mu.Lock()
+	defer dst.mu.Unlock()
+	st = dst.streams[streamID]
+	if st == nil || st.State != "Running" {
+		return 0, nil
+	}
+	applied := 0
+	for _, entry := range entries {
+		if filterMatchesTable(filter, entry.Table) {
+			if err := dst.commitLocked(entry.Op, entry.Table, entry.WriteID, entry.Payload, true); err != nil {
+				return applied, err
+			}
+		}
+		st.Pos = entry.Pos
+		st.TransactionTimestamp = now
+		applied++
+	}
+	st.TimeUpdated = now
+	if len(st.CopyingTables) > 0 {
+		st.CopyingTables = nil
+	}
+	return applied, nil
+}
+
+func filterMatchesTable(filter *binlogdatapb.Filter, table string) bool {
+	if filter == nil || len(filter.Rules) == 0 {
+		return true
+	}
+	for _, r := range filter.Rules {
+		if r.Match == table || r.Match == "/.*" {
+			return true
+		}
+	}
+	return false
+}
+
+// RefreshState reloads DeniedTables from this tablet's cluster topo.
+func (c *SimTMClient) RefreshState(ctx context.Context, tablet *topodatapb.Tablet) error {
+	t, err := c.resolveTablet(tablet)
+	if err != nil {
+		return err
+	}
+	if t.Tablet.Type == topodatapb.TabletType_REPLICA {
+		if err := c.faults.CheckReplica(t.Cluster, t.Shard, "RefreshState"); err != nil {
+			return err
+		}
+	}
+	// Treat REPLICA RefreshState as non-mutating for stepHook/countdowns so
+	// RefreshTabletsByShard's parallel PRIMARY+REPLICA fan-out is 100%
+	// deterministic (replica failures are still exercised by CheckReplica and
+	// random read faults).
+	isPrimary := t.Tablet.Type == topodatapb.TabletType_PRIMARY
+	if err := c.faults.Check("tmc", t.Cluster, "RefreshState", t.Shard, isPrimary); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	si, err := t.ts.GetShard(ctx, t.Keyspace, t.Shard)
+	if err != nil {
+		return err
+	}
+	newDenied := make(map[string]bool)
+	for _, tc := range si.TabletControls {
+		if tc.TabletType == t.Tablet.Type {
+			for _, tbl := range tc.DeniedTables {
+				newDenied[tbl] = true
+			}
+		}
+	}
+	t.mu.Lock()
+	t.tabletDenied = newDenied
+	t.mu.Unlock()
+	if isPrimary {
+		return c.faults.CheckAfter("tmc", t.Cluster, "RefreshState", t.Shard)
+	}
+	return nil
+}
+
+// GetSchema returns the simulated tablet's current table definitions.
+func (c *SimTMClient) GetSchema(ctx context.Context, tablet *topodatapb.Tablet, request *tabletmanagerdatapb.GetSchemaRequest) (*tabletmanagerdatapb.SchemaDefinition, error) {
+	t, err := c.resolveTablet(tablet)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.faults.Check("tmc", t.Cluster, "GetSchema", t.Shard, false); err != nil {
+		return nil, err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	sd := &tabletmanagerdatapb.SchemaDefinition{
+		DatabaseSchema: fmt.Sprintf("CREATE DATABASE `vt_%s`", t.Keyspace),
+	}
+	names := make([]string, 0, len(t.tables))
+	for name := range t.tables {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		if len(request.GetTables()) > 0 && !matchesTablePatterns(name, request.GetTables()) {
+			continue
+		}
+		if matchesTablePatterns(name, request.GetExcludeTables()) {
+			continue
+		}
+		tbl := t.tables[name]
+		sd.TableDefinitions = append(sd.TableDefinitions, &tabletmanagerdatapb.TableDefinition{
+			Name:   tbl.Name,
+			Schema: tbl.DDL,
+			Type:   tmutils.TableBaseTable,
+		})
+	}
+	return sd, nil
+}
+
+func matchesTablePatterns(name string, patterns []string) bool {
+	for _, pat := range patterns {
+		if pat == name {
+			return true
+		}
+		if len(pat) >= 2 && strings.HasPrefix(pat, "/") && strings.HasSuffix(pat, "/") {
+			if re, err := regexp.Compile(pat[1 : len(pat)-1]); err == nil && re.MatchString(name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ApplySchema applies CREATE TABLE or DROP TABLE statements on the simulated tablet.
+func (c *SimTMClient) ApplySchema(ctx context.Context, tablet *topodatapb.Tablet, change *tmutils.SchemaChange) (*tabletmanagerdatapb.SchemaChangeResult, error) {
+	t, err := c.resolveTablet(tablet)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.faults.Check("tmc", t.Cluster, "ApplySchema", t.Shard, true); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for stmt := range strings.SplitSeq(change.SQL, ";") {
+		sqlStr := strings.TrimSpace(stmt)
+		if sqlStr == "" {
+			continue
+		}
+		if name := extractCreateTableName(sqlStr); name != "" {
+			t.CreateTable(name, sqlStr)
+		} else if name := extractDropTableName(sqlStr); name != "" {
+			t.DropTable(name)
+		}
+	}
+	return &tabletmanagerdatapb.SchemaChangeResult{}, nil
+}
+
+// PrimaryPosition returns the tablet's current simulated GTID position.
+func (c *SimTMClient) PrimaryPosition(ctx context.Context, tablet *topodatapb.Tablet) (string, error) {
+	t, err := c.resolveTablet(tablet)
+	if err != nil {
+		return "", err
+	}
+	if err := c.faults.Check("tmc", t.Cluster, "PrimaryPosition", t.Shard, false); err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return t.PrimaryPositionString(), nil
+}
+
+// CreateVReplicationWorkflow creates VReplication streams for a new workflow.
+func (c *SimTMClient) CreateVReplicationWorkflow(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.CreateVReplicationWorkflowRequest) (*tabletmanagerdatapb.CreateVReplicationWorkflowResponse, error) {
+	t, err := c.resolveTablet(tablet)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.faults.Check("tmc", t.Cluster, "CreateVReplicationWorkflow", t.Shard, true); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	now := c.clock.Now().Unix()
+	state := "Stopped"
+	if req.AutoStart {
+		state = "Running"
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, bls := range req.BinlogSource {
+		t.nextStreamID++
+		id := t.nextStreamID
+		t.streams[id] = &SimStream{
+			ID:                   id,
+			Workflow:             req.Workflow,
+			State:                state,
+			Pos:                  0,
+			Bls:                  proto.Clone(bls).(*binlogdatapb.BinlogSource),
+			Cells:                strings.Join(req.Cells, ","),
+			TabletTypes:          strings.Join(tabletTypesStrings(req.TabletTypes), ","),
+			TimeUpdated:          now,
+			TransactionTimestamp: now,
+		}
+	}
+	return &tabletmanagerdatapb.CreateVReplicationWorkflowResponse{}, nil
+}
+
+// UpdateVReplicationWorkflow updates stream state on the tablet.
+func (c *SimTMClient) UpdateVReplicationWorkflow(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.UpdateVReplicationWorkflowRequest) (*tabletmanagerdatapb.UpdateVReplicationWorkflowResponse, error) {
+	t, err := c.resolveTablet(tablet)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.faults.Check("tmc", t.Cluster, "UpdateVReplicationWorkflow", t.Shard, true); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	now := c.clock.Now().Unix()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, st := range t.streams {
+		if st.Workflow != req.Workflow {
+			continue
+		}
+		if req.State != nil {
+			st.State = req.State.String()
+		}
+		if req.Message != nil {
+			st.Message = *req.Message
+		}
+		st.TimeUpdated = now
+	}
+	return &tabletmanagerdatapb.UpdateVReplicationWorkflowResponse{}, nil
+}
+
+// ReadVReplicationWorkflow returns all streams for req.Workflow on this tablet.
+func (c *SimTMClient) ReadVReplicationWorkflow(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
+	t, err := c.resolveTablet(tablet)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.faults.Check("tmc", t.Cluster, "ReadVReplicationWorkflow", t.Shard, false); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	resp := &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
+		Workflow: req.Workflow,
+	}
+	ids := make([]int32, 0, len(t.streams))
+	for id, st := range t.streams {
+		if st.Workflow == req.Workflow {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		st := t.streams[id]
+		resp.Streams = append(resp.Streams, &tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
+			Id:                   st.ID,
+			Bls:                  proto.Clone(st.Bls).(*binlogdatapb.BinlogSource),
+			Pos:                  formatSimGTID(st.Pos),
+			State:                parseVReplState(st.State),
+			Message:              st.Message,
+			TimeUpdated:          &vttimepb.Time{Seconds: st.TimeUpdated},
+			TransactionTimestamp: &vttimepb.Time{Seconds: st.TransactionTimestamp},
+		})
+	}
+	return resp, nil
+}
+
+// ReadVReplicationWorkflows returns all workflows matching req on this tablet.
+func (c *SimTMClient) ReadVReplicationWorkflows(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowsRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowsResponse, error) {
+	t, err := c.resolveTablet(tablet)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.faults.Check("tmc", t.Cluster, "ReadVReplicationWorkflows", t.Shard, false); err != nil {
+		return nil, err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	byWf := make(map[string]*tabletmanagerdatapb.ReadVReplicationWorkflowResponse)
+	ids := make([]int32, 0, len(t.streams))
+	for id := range t.streams {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		st := t.streams[id]
+		if len(req.GetIncludeWorkflows()) > 0 && !slices.Contains(req.GetIncludeWorkflows(), st.Workflow) {
+			continue
+		}
+		if slices.Contains(req.GetExcludeWorkflows(), st.Workflow) {
+			continue
+		}
+		wfResp, ok := byWf[st.Workflow]
+		if !ok {
+			wfResp = &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{Workflow: st.Workflow}
+			byWf[st.Workflow] = wfResp
+		}
+		wfResp.Streams = append(wfResp.Streams, &tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
+			Id:                   st.ID,
+			Bls:                  proto.Clone(st.Bls).(*binlogdatapb.BinlogSource),
+			Pos:                  formatSimGTID(st.Pos),
+			State:                parseVReplState(st.State),
+			Message:              st.Message,
+			TimeUpdated:          &vttimepb.Time{Seconds: st.TimeUpdated},
+			TransactionTimestamp: &vttimepb.Time{Seconds: st.TransactionTimestamp},
+		})
+	}
+	names := make([]string, 0, len(byWf))
+	for name := range byWf {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	out := &tabletmanagerdatapb.ReadVReplicationWorkflowsResponse{}
+	for _, name := range names {
+		out.Workflows = append(out.Workflows, byWf[name])
+	}
+	return out, nil
+}
+
+// VReplicationWaitForPos catches up the stream to targetPos (unless faulted/stopped).
+func (c *SimTMClient) VReplicationWaitForPos(ctx context.Context, tablet *topodatapb.Tablet, id int32, pos string) error {
+	t, err := c.resolveTablet(tablet)
+	if err != nil {
+		return err
+	}
+	if err := c.faults.Check("tmc", t.Cluster, "VReplicationWaitForPos", t.Shard, true); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	targetSeq, err := parseSimGTID(pos)
+	if err != nil {
+		return err
+	}
+	// Advance the stream deterministically to catch up to targetSeq.
+	if _, err := c.StepStream(t, id, 0); err != nil {
+		return err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	st := t.streams[id]
+	if st == nil {
+		return vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "sim: stream %d missing", id)
+	}
+	if st.Pos < targetSeq {
+		return vterrors.Errorf(vtrpcpb.Code_DEADLINE_EXCEEDED,
+			"sim: stream %d on %s/%s at pos %d < target %d (state=%s)", id, t.Cluster, t.Shard, st.Pos, targetSeq, st.State)
+	}
+	return nil
+}
+
+// VReplicationExec executes _vt.vreplication INSERT/UPDATE/DELETE statements.
+func (c *SimTMClient) VReplicationExec(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
+	t, err := c.resolveTablet(tablet)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.faults.Check("tmc", t.Cluster, "VReplicationExec", t.Shard, true); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	qr, err := c.execVReplSQL(t, query)
+	if err != nil {
+		return nil, err
+	}
+	if aErr := c.faults.CheckAfter("tmc", t.Cluster, "VReplicationExec", t.Shard); aErr != nil {
+		return nil, aErr
+	}
+	return qr, nil
+}
+
+var (
+	reUpdateByID       = regexp.MustCompile(`(?i)update\s+_vt\.vreplication\s+set\s+state\s*=\s*'([^']+)'(?:,\s*message\s*=\s*'([^']*)')?\s+where\s+id\s*=\s*(\d+)`)
+	reUpdateByWorkflow = regexp.MustCompile(`(?i)update\s+_vt\.vreplication\s+set\s+state\s*=\s*'([^']+)'(?:,\s*message\s*=\s*'([^']*)')?\s+where\s+(?:db_name\s*=\s*'[^']*'\s+and\s+)?workflow\s*=\s*'([^']+)'`)
+	reUpdateCell       = regexp.MustCompile(`(?i)update\s+_vt\.vreplication\s+set\s+cell\s*=\s*'([^']*)'\s+where\s+workflow\s*=\s*'([^']+)'`)
+	reDeleteWorkflow   = regexp.MustCompile(`(?i)delete\s+from\s+_vt\.vreplication\s+where\s+(?:db_name\s*=\s*'[^']*'\s+and\s+)?workflow\s*=\s*'([^']+)'`)
+	reCreateTable      = regexp.MustCompile("(?i)create\\s+table\\s+(?:if\\s+not\\s+exists\\s+)?(?:`?[^`\\s.]+`?\\.)?`?([a-zA-Z0-9_]+)`?")
+	reDropTable        = regexp.MustCompile("(?i)drop\\s+table\\s+(?:if\\s+exists\\s+)?(?:`?[^`\\s.]+`?\\.)?`?([a-zA-Z0-9_]+)`?")
+)
+
+func (c *SimTMClient) execVReplSQL(t *SimTablet, query string) (*querypb.QueryResult, error) {
+	q := strings.TrimSpace(query)
+	lower := strings.ToLower(q)
+	now := c.clock.Now().Unix()
+
+	if m := reUpdateByID.FindStringSubmatch(q); m != nil {
+		id64, _ := strconv.ParseInt(m[3], 10, 32)
+		t.mu.Lock()
+		if st := t.streams[int32(id64)]; st != nil {
+			st.State = m[1]
+			st.Message = m[2]
+			st.TimeUpdated = now
+		}
+		t.mu.Unlock()
+		return &querypb.QueryResult{RowsAffected: 1}, nil
+	}
+
+	if m := reUpdateByWorkflow.FindStringSubmatch(q); m != nil {
+		t.mu.Lock()
+		var affected uint64
+		for _, st := range t.streams {
+			if st.Workflow == m[3] {
+				st.State = m[1]
+				st.Message = m[2]
+				st.TimeUpdated = now
+				affected++
+			}
+		}
+		t.mu.Unlock()
+		return &querypb.QueryResult{RowsAffected: affected}, nil
+	}
+
+	if m := reUpdateCell.FindStringSubmatch(q); m != nil {
+		t.mu.Lock()
+		var affected uint64
+		for _, st := range t.streams {
+			if st.Workflow == m[2] {
+				st.Cells = m[1]
+				affected++
+			}
+		}
+		t.mu.Unlock()
+		return &querypb.QueryResult{RowsAffected: affected}, nil
+	}
+
+	if m := reDeleteWorkflow.FindStringSubmatch(q); m != nil {
+		t.mu.Lock()
+		var affected uint64
+		for id, st := range t.streams {
+			if st.Workflow == m[1] {
+				delete(t.streams, id)
+				affected++
+			}
+		}
+		t.mu.Unlock()
+		return &querypb.QueryResult{RowsAffected: affected}, nil
+	}
+
+	if strings.HasPrefix(lower, "insert into _vt.vreplication") {
+		return c.execInsertVRepl(t, q, now)
+	}
+
+	if strings.HasPrefix(lower, "delete from _vt.copy_state") {
+		return &querypb.QueryResult{}, nil
+	}
+
+	return &querypb.QueryResult{}, nil
+}
+
+func (c *SimTMClient) execInsertVRepl(t *SimTablet, query string, now int64) (*querypb.QueryResult, error) {
+	stmt, err := sqlparser.NewTestParser().Parse(query)
+	if err != nil {
+		return nil, fmt.Errorf("sim: failed to parse vreplication insert %q: %w", query, err)
+	}
+	ins, ok := stmt.(*sqlparser.Insert)
+	if !ok {
+		return nil, fmt.Errorf("sim: expected Insert, got %T", stmt)
+	}
+	rows, ok := ins.Rows.(sqlparser.Values)
+	if !ok || len(rows) == 0 {
+		return nil, errors.New("sim: expected Values in insert")
+	}
+
+	colIdx := make(map[string]int, len(ins.Columns))
+	for i, col := range ins.Columns {
+		colIdx[strings.ToLower(col.String())] = i
+	}
+	getStr := func(row sqlparser.ValTuple, col string) string {
+		idx, ok := colIdx[col]
+		if !ok || idx >= len(row) {
+			return ""
+		}
+		if lit, ok := row[idx].(*sqlparser.Literal); ok {
+			return lit.Val
+		}
+		return sqlparser.String(row[idx])
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, row := range rows {
+		wf := getStr(row, "workflow")
+		srcText := getStr(row, "source")
+		posStr := getStr(row, "pos")
+		state := getStr(row, "state")
+		if state == "" {
+			state = "Stopped"
+		}
+		cells := getStr(row, "cell")
+		tt := getStr(row, "tablet_types")
+
+		bls := &binlogdatapb.BinlogSource{}
+		if srcText != "" {
+			if err := prototext.Unmarshal([]byte(srcText), bls); err != nil {
+				return nil, fmt.Errorf("sim: failed to unmarshal BinlogSource %q: %w", srcText, err)
+			}
+		}
+		posSeq, err := parseSimGTID(posStr)
+		if err != nil {
+			return nil, err
+		}
+
+		t.nextStreamID++
+		id := t.nextStreamID
+		t.streams[id] = &SimStream{
+			ID:                   id,
+			Workflow:             wf,
+			State:                state,
+			Pos:                  posSeq,
+			Bls:                  bls,
+			Cells:                cells,
+			TabletTypes:          tt,
+			TimeUpdated:          now,
+			TransactionTimestamp: now,
+		}
+	}
+	return &querypb.QueryResult{RowsAffected: uint64(len(rows))}, nil
+}
+
+// ExecuteFetchAsDba handles copy_state checks, LOCK TABLES READ drain, and DROP TABLE.
+func (c *SimTMClient) ExecuteFetchAsDba(ctx context.Context, tablet *topodatapb.Tablet, usePool bool, req *tabletmanagerdatapb.ExecuteFetchAsDbaRequest) (*querypb.QueryResult, error) {
+	t, err := c.resolveTablet(tablet)
+	if err != nil {
+		return nil, err
+	}
+	q := strings.TrimSpace(string(req.GetQuery()))
+	lower := strings.ToLower(q)
+
+	// Background optimizeCopyStateTable runs in an untracked goroutine; keep it
+	// out of FaultController so simulation traces stay 100% deterministic.
+	if strings.Contains(lower, "alter table _vt.copy_state") {
+		return &querypb.QueryResult{}, nil
+	}
+
+	opName := "ExecuteFetchAsDba"
+	mutating := true
+	switch {
+	case strings.HasPrefix(lower, "select count(*) from _vt.copy_state"):
+		opName = "CheckCopyState"
+		mutating = false
+	case strings.HasPrefix(lower, "optimize table _vt.copy_state"),
+		strings.HasPrefix(lower, "delete from _vt.vdiff"):
+		// Auxiliary background housekeeping (optimizeCopyStateTable runs in a
+		// detached goroutine); keep it out of deterministic stepHook/countdowns.
+		return &querypb.QueryResult{}, nil
+	case strings.HasPrefix(lower, "lock tables"):
+		opName = "LockTables"
+	case strings.HasPrefix(lower, "drop table"):
+		opName = "DropTable"
+	}
+	if err := c.faults.Check("tmc", t.Cluster, opName, t.Shard, mutating); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if strings.HasPrefix(lower, "select count(*) from _vt.copy_state") {
+		t.mu.Lock()
+		var copyCount int64
+		for _, st := range t.streams {
+			copyCount += int64(len(st.CopyingTables))
+		}
+		t.mu.Unlock()
+		res := sqltypes.MakeTestResult(
+			sqltypes.MakeTestFields("count(*)", "int64"),
+			strconv.FormatInt(copyCount, 10),
+		)
+		return sqltypes.ResultToProto3(res), nil
+	}
+
+	if strings.HasPrefix(lower, "lock tables") {
+		qr, err := c.drainOpenTxsOnLockTables(t)
+		if err != nil {
+			return nil, err
+		}
+		if aErr := c.faults.CheckAfter("tmc", t.Cluster, "LockTables", t.Shard); aErr != nil {
+			return nil, aErr
+		}
+		return qr, nil
+	}
+
+	if name := extractDropTableName(q); name != "" {
+		t.DropTable(name)
+		if aErr := c.faults.CheckAfter("tmc", t.Cluster, "DropTable", t.Shard); aErr != nil {
+			return nil, aErr
+		}
+		return &querypb.QueryResult{}, nil
+	}
+
+	return &querypb.QueryResult{}, nil
+}
+
+func (c *SimTMClient) drainOpenTxsOnLockTables(t *SimTablet) (*querypb.QueryResult, error) {
+	var drained []*SimOpenTx
+	t.mu.Lock()
+	// Check if any pinned transaction blocks LOCK TABLES READ.
+	for _, tx := range t.openTxs {
+		if tx.Pinned {
+			t.mu.Unlock()
+			return nil, vterrors.Errorf(vtrpcpb.Code_DEADLINE_EXCEEDED,
+				"sim: LOCK TABLES READ timed out due to pinned tx %d on %s/%s", tx.ID, t.Cluster, t.Shard)
+		}
+	}
+	// Deterministic drain of all unpinned open transactions.
+	txIDs := make([]int64, 0, len(t.openTxs))
+	for id := range t.openTxs {
+		txIDs = append(txIDs, id)
+	}
+	slices.Sort(txIDs)
+	for _, id := range txIDs {
+		tx := t.openTxs[id]
+		delete(t.openTxs, id)
+		if tx.Committed {
+			continue
+		}
+		if err := t.commitLocked(RowOpInsert, tx.Table, tx.WriteID, fmt.Sprintf("tx-%d", tx.WriteID), false); err != nil {
+			t.mu.Unlock()
+			return nil, err
+		}
+		tx.Committed = true
+		drained = append(drained, tx)
+	}
+	t.mu.Unlock()
+
+	if c.onDrain != nil {
+		for _, tx := range drained {
+			c.onDrain(tx)
+		}
+	}
+	return &querypb.QueryResult{}, nil
+}
+
+// ExecuteFetchAsAllPrivs handles table creation or auxiliary queries from materializer.
+func (c *SimTMClient) ExecuteFetchAsAllPrivs(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ExecuteFetchAsAllPrivsRequest) (*querypb.QueryResult, error) {
+	t, err := c.resolveTablet(tablet)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.faults.Check("tmc", t.Cluster, "ExecuteFetchAsAllPrivs", t.Shard, true); err != nil {
+		return nil, err
+	}
+	return &querypb.QueryResult{}, nil
+}
+
+// ExecuteFetchAsApp returns an empty result for auxiliary app queries.
+func (c *SimTMClient) ExecuteFetchAsApp(ctx context.Context, tablet *topodatapb.Tablet, usePool bool, req *tabletmanagerdatapb.ExecuteFetchAsAppRequest) (*querypb.QueryResult, error) {
+	t, err := c.resolveTablet(tablet)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.faults.Check("tmc", t.Cluster, "ExecuteFetchAsApp", t.Shard, false); err != nil {
+		return nil, err
+	}
+	return &querypb.QueryResult{}, nil
+}
+
+// VDiff is a no-op success during Complete/Cancel cleanup.
+func (c *SimTMClient) VDiff(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.VDiffRequest) (*tabletmanagerdatapb.VDiffResponse, error) {
+	t, err := c.resolveTablet(tablet)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.faults.Check("tmc", t.Cluster, "VDiff", t.Shard, false); err != nil {
+		return nil, err
+	}
+	return &tabletmanagerdatapb.VDiffResponse{}, nil
+}
+
+func extractCreateTableName(sql string) string {
+	if m := reCreateTable.FindStringSubmatch(sql); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+func extractDropTableName(sql string) string {
+	if m := reDropTable.FindStringSubmatch(sql); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+func tabletTypesStrings(types []topodatapb.TabletType) []string {
+	out := make([]string, 0, len(types))
+	for _, tt := range types {
+		out = append(out, strings.ToLower(tt.String()))
+	}
+	return out
+}
+
+func parseVReplState(state string) binlogdatapb.VReplicationWorkflowState {
+	switch strings.ToLower(state) {
+	case "running":
+		return binlogdatapb.VReplicationWorkflowState_Running
+	case "copying":
+		return binlogdatapb.VReplicationWorkflowState_Copying
+	case "error":
+		return binlogdatapb.VReplicationWorkflowState_Error
+	case "init":
+		return binlogdatapb.VReplicationWorkflowState_Init
+	default:
+		return binlogdatapb.VReplicationWorkflowState_Stopped
+	}
+}
