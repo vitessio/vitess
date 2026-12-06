@@ -579,7 +579,7 @@ func rulesReferenceKeyspace(vs *vschemapb.SrvVSchema, keyspace string) bool {
 			return true
 		}
 	}
-	_, routed := primaryKeyspaceRoute(vs, keyspace)
+	_, _, routed := primaryKeyspaceRoute(vs, keyspace)
 	return routed
 }
 
@@ -603,13 +603,13 @@ func rulesReferenceKeyspace(vs *vschemapb.SrvVSchema, keyspace string) bool {
 // rule's source. Every writer keys these rules by the source keyspace, with an
 // @replica or @rdonly suffix for the other tablet types, so the migration's
 // target is never a from-keyspace and never becomes scannable through this.
-func primaryKeyspaceRoute(vs *vschemapb.SrvVSchema, keyspace string) (string, bool) {
+func primaryKeyspaceRoute(vs *vschemapb.SrvVSchema, keyspace string) (string, string, bool) {
 	for _, rule := range vs.GetKeyspaceRoutingRules().GetRules() {
 		if rule.GetFromKeyspace() == keyspace {
-			return rule.GetToKeyspace(), true
+			return rule.GetToKeyspace(), rule.GetToExternalCluster(), true
 		}
 	}
-	return "", false
+	return "", "", false
 }
 
 func (kss *keyspaceState) getMoveTablesStatus(vs *vschemapb.SrvVSchema) (*MoveTablesState, error) {
@@ -690,12 +690,12 @@ func (kss *keyspaceState) getMoveTablesStatus(vs *vschemapb.SrvVSchema) (*MoveTa
 	// switched, and with no table rule for a denied table -- the multi-tenant
 	// case -- reports them as not. See the limits on rulesReferenceKeyspace
 	// for what a manual route costs.
-	to, routed := primaryKeyspaceRoute(vs, kss.keyspace)
-	if routed && to != kss.keyspace {
+	to, toExt, routed := primaryKeyspaceRoute(vs, kss.keyspace)
+	if routed && (to != kss.keyspace || toExt != "") {
 		mtState.Typ = MoveTablesRegular
 		mtState.State = MoveTablesSwitched
 		log.Info("getMoveTablesStatus: MoveTables writes switched by a keyspace routing rule",
-			slog.String("keyspace", kss.keyspace), slog.String("routed_to", to), slog.String("state", mtState.String()))
+			slog.String("keyspace", kss.keyspace), slog.String("routed_to", to), slog.String("external_cluster", toExt), slog.String("state", mtState.String()))
 		return mtState, nil
 	}
 

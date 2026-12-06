@@ -35,6 +35,7 @@ import (
 	vschemapb "vitess.io/vitess/go/vt/proto/vschema"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/sqlparser"
+	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/evalengine"
 )
@@ -77,6 +78,17 @@ type VSchema struct {
 	Keyspaces            map[string]*KeyspaceSchema `json:"keyspaces"`
 	ShardRoutingRules    map[string]string          `json:"shard_routing_rules"`
 	KeyspaceRoutingRules map[string]string          `json:"keyspace_routing_rules"`
+
+	// ExternalKeyspaceRoutes maps fromKeyspace[@tabletType] to a structured
+	// route on a mounted peer Vitess cluster (never mixing peer keyspaces into
+	// local Keyspaces or globalTables).
+	ExternalKeyspaceRoutes map[string]topo.KeyspaceRoute `json:"external_keyspace_routes,omitempty"`
+
+	// ExternalKeyspaces holds live peer keyspace schemas keyed by
+	// externalCluster -> keyspaceName, populated by VSchemaManager from peer
+	// SrvVSchema watches.
+	ExternalKeyspaces map[string]map[string]*KeyspaceSchema `json:"-"`
+
 	// created is the time when the VSchema object was created. Used to detect if a cached
 	// copy of the vschema is stale.
 	created time.Time
@@ -184,6 +196,10 @@ func (t *BaseTable) GetTableName() sqlparser.TableName {
 type Keyspace struct {
 	Name    string
 	Sharded bool
+
+	// ExternalCluster names the mounted peer cluster when this Keyspace belongs
+	// to an external Vitess cluster; empty for the local cluster.
+	ExternalCluster string `json:",omitempty"`
 }
 
 // ColumnVindex contains the index info for each index of a table.
@@ -1143,15 +1159,59 @@ func RebuildRoutingRules(source *vschemapb.SrvVSchema, vschema *VSchema, parser 
 
 func buildKeyspaceRoutingRule(source *vschemapb.SrvVSchema, vschema *VSchema) {
 	vschema.KeyspaceRoutingRules = nil
+	vschema.ExternalKeyspaceRoutes = nil
 	sourceRules := source.GetKeyspaceRoutingRules().GetRules()
 	if len(sourceRules) == 0 {
 		return
 	}
 	rulesMap := make(map[string]string, len(sourceRules))
+	extMap := make(map[string]topo.KeyspaceRoute)
 	for _, rr := range sourceRules {
-		rulesMap[rr.FromKeyspace] = rr.ToKeyspace
+		if rr.ToExternalCluster != "" {
+			extMap[rr.FromKeyspace] = topo.KeyspaceRoute{
+				Keyspace:        rr.ToKeyspace,
+				ExternalCluster: rr.ToExternalCluster,
+			}
+		} else {
+			rulesMap[rr.FromKeyspace] = rr.ToKeyspace
+		}
 	}
-	vschema.KeyspaceRoutingRules = rulesMap
+	if len(rulesMap) > 0 {
+		vschema.KeyspaceRoutingRules = rulesMap
+	}
+	if len(extMap) > 0 {
+		vschema.ExternalKeyspaceRoutes = extMap
+	}
+}
+
+// SetExternalKeyspaceSchemas builds and attaches live KeyspaceSchemas from
+// connected peer clusters without polluting local Keyspaces or globalTables.
+func (vschema *VSchema) SetExternalKeyspaceSchemas(peerSrvVSchemas map[string]*vschemapb.SrvVSchema, parser *sqlparser.Parser) {
+	if len(peerSrvVSchemas) == 0 {
+		vschema.ExternalKeyspaces = nil
+		return
+	}
+	ext := make(map[string]map[string]*KeyspaceSchema, len(peerSrvVSchemas))
+	for cluster, peerSrv := range peerSrvVSchemas {
+		if peerSrv == nil || len(peerSrv.Keyspaces) == 0 {
+			continue
+		}
+		ksMap := make(map[string]*KeyspaceSchema, len(peerSrv.Keyspaces))
+		for ksName, ksProto := range peerSrv.Keyspaces {
+			kss, err := BuildKeyspaceSchema(ksProto, ksName, parser)
+			if err != nil {
+				kss = &KeyspaceSchema{
+					Keyspace: &Keyspace{Name: ksName, Sharded: ksProto.GetSharded(), ExternalCluster: cluster},
+					Error:    err,
+				}
+			} else if kss != nil && kss.Keyspace != nil {
+				kss.Keyspace.ExternalCluster = cluster
+			}
+			ksMap[ksName] = kss
+		}
+		ext[cluster] = ksMap
+	}
+	vschema.ExternalKeyspaces = ext
 }
 
 func buildMirrorRule(source *vschemapb.SrvVSchema, vschema *VSchema, parser *sqlparser.Parser) {
@@ -1480,33 +1540,108 @@ func (vschema *VSchema) FirstKeyspace() *Keyspace {
 	return ks.Keyspace
 }
 
-// findRoutedKeyspace checks if there is a keyspace routing rule for the given keyspace and tablet type.
-func (vschema *VSchema) findRoutedKeyspace(keyspace string, tabletType topodatapb.TabletType) string {
-	if len(vschema.KeyspaceRoutingRules) == 0 {
-		return keyspace
+// FindKeyspaceRoute returns the structured destination (local or external
+// cluster) for keyspace and tabletType after applying KeyspaceRoutingRules.
+func (vschema *VSchema) FindKeyspaceRoute(keyspace string, tabletType topodatapb.TabletType) topo.KeyspaceRoute {
+	if keyspace == "" || (len(vschema.KeyspaceRoutingRules) == 0 && len(vschema.ExternalKeyspaceRoutes) == 0) {
+		return topo.KeyspaceRoute{Keyspace: keyspace}
 	}
 	tabletTypeSuffix := TabletTypeSuffix[tabletType]
 	if tabletTypeSuffix == "@primary" {
 		tabletTypeSuffix = ""
 	}
-	routedKeyspace, ok := vschema.KeyspaceRoutingRules[keyspace+tabletTypeSuffix]
-	if ok {
-		return routedKeyspace
-	} else {
-		if tabletTypeSuffix != "" {
-			// if it was @replica or @rdonly and had no route, default to the route for @primary
-			routedKeyspace, ok = vschema.KeyspaceRoutingRules[keyspace]
-			if ok {
-				return routedKeyspace
+	if ext, ok := vschema.ExternalKeyspaceRoutes[keyspace+tabletTypeSuffix]; ok {
+		return ext
+	}
+	if local, ok := vschema.KeyspaceRoutingRules[keyspace+tabletTypeSuffix]; ok {
+		return topo.KeyspaceRoute{Keyspace: local}
+	}
+	if tabletTypeSuffix != "" {
+		if ext, ok := vschema.ExternalKeyspaceRoutes[keyspace]; ok {
+			return ext
+		}
+		if local, ok := vschema.KeyspaceRoutingRules[keyspace]; ok {
+			return topo.KeyspaceRoute{Keyspace: local}
+		}
+	}
+	return topo.KeyspaceRoute{Keyspace: keyspace}
+}
+
+// ResolveClusterForKeyspace maps a keyspace name seen during shard resolution
+// to its (externalCluster, targetKeyspace) pair.
+func (vschema *VSchema) ResolveClusterForKeyspace(keyspace string, tabletType topodatapb.TabletType) (cluster, targetKeyspace string) {
+	route := vschema.FindKeyspaceRoute(keyspace, tabletType)
+	if route.IsExternal() {
+		return route.ExternalCluster, route.Keyspace
+	}
+	// If keyspace is already the renamed target keyspace of an active external
+	// route (sourceKs != targetKs), resolve to that peer cluster when no local
+	// keyspace with that name exists.
+	if _, isLocal := vschema.Keyspaces[keyspace]; !isLocal && len(vschema.ExternalKeyspaceRoutes) > 0 {
+		tabletTypeSuffix := TabletTypeSuffix[tabletType]
+		if tabletTypeSuffix == "@primary" {
+			tabletTypeSuffix = ""
+		}
+		for from, ext := range vschema.ExternalKeyspaceRoutes {
+			if ext.Keyspace == keyspace && (tabletTypeSuffix == "" || strings.HasSuffix(from, tabletTypeSuffix) || !strings.Contains(from, "@")) {
+				return ext.ExternalCluster, ext.Keyspace
 			}
 		}
 	}
-	return keyspace
+	return "", route.Keyspace
+}
+
+// FindExternalKeyspaceSchema returns the live KeyspaceSchema for a keyspace on
+// a mounted peer cluster, or synthesizes an unsharded placeholder if the peer
+// VSchema has not arrived yet.
+func (vschema *VSchema) FindExternalKeyspaceSchema(cluster, keyspace string) *KeyspaceSchema {
+	if clusterMap, ok := vschema.ExternalKeyspaces[cluster]; ok {
+		if ks, ok := clusterMap[keyspace]; ok {
+			return ks
+		}
+	}
+	return &KeyspaceSchema{
+		Keyspace: &Keyspace{Name: keyspace, Sharded: false, ExternalCluster: cluster},
+		Tables:   make(map[string]*BaseTable),
+		Vindexes: make(map[string]Vindex),
+	}
+}
+
+func (vschema *VSchema) findExternalTable(cluster, keyspace, tablename string) (*BaseTable, error) {
+	kss := vschema.FindExternalKeyspaceSchema(cluster, keyspace)
+	if kss.Error != nil {
+		return nil, kss.Error
+	}
+	if tbl, ok := kss.Tables[tablename]; ok {
+		return tbl, nil
+	}
+	if !kss.Keyspace.Sharded {
+		return &BaseTable{
+			Name:     sqlparser.NewIdentifierCS(tablename),
+			Keyspace: kss.Keyspace,
+		}, nil
+	}
+	return nil, NotFoundError{TableName: tablename}
+}
+
+// FindRoutedKeyspace returns the effective local keyspace for keyspace and
+// tabletType after applying KeyspaceRoutingRules.
+func (vschema *VSchema) FindRoutedKeyspace(keyspace string, tabletType topodatapb.TabletType) string {
+	return vschema.FindKeyspaceRoute(keyspace, tabletType).Keyspace
+}
+
+// findRoutedKeyspace checks if there is a keyspace routing rule for the given keyspace and tablet type.
+func (vschema *VSchema) findRoutedKeyspace(keyspace string, tabletType topodatapb.TabletType) string {
+	return vschema.FindKeyspaceRoute(keyspace, tabletType).Keyspace
 }
 
 // FindRoutedTable finds a table checking the routing rules.
 func (vschema *VSchema) FindRoutedTable(keyspace, tablename string, tabletType topodatapb.TabletType) (*BaseTable, error) {
-	keyspace = vschema.findRoutedKeyspace(keyspace, tabletType)
+	route := vschema.FindKeyspaceRoute(keyspace, tabletType)
+	if route.IsExternal() {
+		return vschema.findExternalTable(route.ExternalCluster, route.Keyspace, tablename)
+	}
+	keyspace = route.Keyspace
 	qualified := tablename
 	if keyspace != "" {
 		qualified = keyspace + "." + tablename
@@ -1530,8 +1665,23 @@ func (vschema *VSchema) FindRoutedTable(keyspace, tablename string, tabletType t
 			return rr.Tables[0], nil
 		}
 	}
-	return vschema.findTable(
+	tbl, err := vschema.findTable(
 		keyspace,
+		tablename,
+		true, /* constructUnshardedTableIfNotFound */
+	)
+	if err != nil || tbl == nil || keyspace != "" || tbl.Keyspace == nil {
+		return tbl, err
+	}
+	unqualRoute := vschema.FindKeyspaceRoute(tbl.Keyspace.Name, tabletType)
+	if unqualRoute.IsExternal() {
+		return vschema.findExternalTable(unqualRoute.ExternalCluster, unqualRoute.Keyspace, tablename)
+	}
+	if unqualRoute.Keyspace == tbl.Keyspace.Name {
+		return tbl, nil
+	}
+	return vschema.findTable(
+		unqualRoute.Keyspace,
 		tablename,
 		true, /* constructUnshardedTableIfNotFound */
 	)

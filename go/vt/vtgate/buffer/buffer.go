@@ -191,55 +191,110 @@ func (b *Buffer) GetConfig() *Config {
 // If it does not return an error, it may return a RetryDoneFunc which must be
 // called after the request was retried.
 func (b *Buffer) WaitForFailoverEnd(ctx context.Context, keyspace, shard string, kev *discovery.KeyspaceEventWatcher, err error) (RetryDoneFunc, error) {
+	return b.WaitForFailoverEndInCluster(ctx, "", keyspace, shard, kev, err)
+}
+
+// WaitForFailoverEndInCluster buffers requests for (cluster, keyspace, shard)
+// using the cluster's own KeyspaceEventWatcher so buffering works identically
+// for local shards and mounted peer-cluster shards.
+func (b *Buffer) WaitForFailoverEndInCluster(ctx context.Context, cluster, keyspace, shard string, kev *discovery.KeyspaceEventWatcher, err error) (RetryDoneFunc, error) {
 	// If an err is given, it must be related to a failover.
 	// We never buffer requests with other errors.
 	if err != nil && !CausedByFailover(err) {
 		return nil, nil
 	}
 
-	sb := b.getOrCreateBuffer(keyspace, shard)
+	sb := b.getOrCreateBufferInCluster(cluster, keyspace, shard)
 	if sb == nil {
 		// Buffer is shut down. Ignore all calls.
-		requestsSkipped.Add([]string{keyspace, shard, skippedShutdown}, 1)
+		requestsSkipped.Add([]string{bufferStatsKeyspace(cluster, keyspace), shard, skippedShutdown}, 1)
 		return nil, nil
 	}
 	if sb.disabled() {
-		requestsSkipped.Add([]string{keyspace, shard, skippedDisabled}, 1)
+		requestsSkipped.Add([]string{bufferStatsKeyspace(cluster, keyspace), shard, skippedDisabled}, 1)
 		return nil, nil
 	}
 	return sb.waitForFailoverEnd(ctx, keyspace, shard, kev, err)
 }
 
 func (b *Buffer) HandleKeyspaceEvent(ksevent *discovery.KeyspaceEvent) {
-	log.Info("Keyspace Event received", slog.String("keyspace", ksevent.Keyspace))
+	b.HandleKeyspaceEventInCluster("", ksevent)
+}
+
+// HandleKeyspaceEventInCluster delivers a KeyspaceEvent from either the local
+// cluster (cluster == "") or a peer cluster's KeyspaceEventWatcher.
+func (b *Buffer) HandleKeyspaceEventInCluster(cluster string, ksevent *discovery.KeyspaceEvent) {
+	log.Info("Keyspace Event received",
+		slog.String("keyspace", ksevent.Keyspace),
+		slog.String("cluster", cluster),
+	)
 	for _, shard := range ksevent.Shards {
-		sb := b.getOrCreateBuffer(shard.Target.Keyspace, shard.Target.Shard)
+		sb := b.getOrCreateBufferInCluster(cluster, shard.Target.Keyspace, shard.Target.Shard)
 		if sb != nil {
 			sb.recordKeyspaceEvent(shard.Tablet, shard.Serving, ksevent)
 		}
 	}
 }
 
-// getOrCreateBuffer returns the ShardBuffer for the given keyspace and shard.
-// It returns nil if Buffer is shut down and all calls should be ignored.
+// NotifyKeyspaceRouteSwitched drains any active shard buffers for
+// (cluster, keyspace) after a primary KeyspaceRoutingRule redirects traffic
+// elsewhere. Safe for concurrent calls without data races.
+func (b *Buffer) NotifyKeyspaceRouteSwitched(cluster, keyspace string) {
+	if b == nil || b.stopped.Load() || keyspace == "" {
+		return
+	}
+	b.buffers.Range(func(_, value any) bool {
+		sb := value.(*shardBuffer)
+		if sb.cluster == cluster && sb.keyspace == keyspace {
+			sb.notifyMoveTablesSwitched()
+		}
+		return true
+	})
+}
+
+func bufferMapKey(cluster, keyspace, shard string) string {
+	if cluster == "" {
+		return topoproto.KeyspaceShardString(keyspace, shard)
+	}
+	return cluster + "/" + topoproto.KeyspaceShardString(keyspace, shard)
+}
+
+func bufferStatsKeyspace(cluster, keyspace string) string {
+	if cluster == "" {
+		return keyspace
+	}
+	return cluster + "/" + keyspace
+}
+
+// getOrCreateBuffer returns the ShardBuffer for the local cluster's keyspace and shard.
 func (b *Buffer) getOrCreateBuffer(keyspace, shard string) *shardBuffer {
+	return b.getOrCreateBufferInCluster("", keyspace, shard)
+}
+
+// getOrCreateBufferInCluster returns the ShardBuffer for (cluster, keyspace, shard).
+// It returns nil if Buffer is shut down and all calls should be ignored.
+func (b *Buffer) getOrCreateBufferInCluster(cluster, keyspace, shard string) *shardBuffer {
 	if b.stopped.Load() {
 		return nil
 	}
 
-	key := topoproto.KeyspaceShardString(keyspace, shard)
+	key := bufferMapKey(cluster, keyspace, shard)
 
 	if v, ok := b.buffers.Load(key); ok {
 		return v.(*shardBuffer)
 	}
 
-	return b.createBuffer(keyspace, shard)
+	return b.createBufferInCluster(cluster, keyspace, shard)
 }
 
-// createBuffer creates the ShardBuffer for the given keyspace and shard after
-// getOrCreateBuffer() did not find it. It returns nil if Buffer is shut down.
 func (b *Buffer) createBuffer(keyspace, shard string) *shardBuffer {
-	key := topoproto.KeyspaceShardString(keyspace, shard)
+	return b.createBufferInCluster("", keyspace, shard)
+}
+
+// createBufferInCluster creates the ShardBuffer for (cluster, keyspace, shard) after
+// getOrCreateBufferInCluster() did not find it. It returns nil if Buffer is shut down.
+func (b *Buffer) createBufferInCluster(cluster, keyspace, shard string) *shardBuffer {
+	key := bufferMapKey(cluster, keyspace, shard)
 
 	// Look the buffer up again under createMu because a concurrent caller could
 	// have created it in the meantime. Creating a second shardBuffer would reset
@@ -249,12 +304,12 @@ func (b *Buffer) createBuffer(keyspace, shard string) *shardBuffer {
 		b.createMu.Unlock()
 		return v.(*shardBuffer)
 	}
-	sb := newShardBufferHealthCheck(b, b.config.bufferingMode(keyspace, shard), keyspace, shard)
+	sb := newShardBufferHealthCheck(b, b.config.bufferingMode(keyspace, shard), cluster, keyspace, shard)
 	b.buffers.Store(key, sb)
 	b.createMu.Unlock()
 
 	// Shutdown may have completed its Range between the stopped check in
-	// getOrCreateBuffer() and the Store, so this buffer would never be visited.
+	// getOrCreateBufferInCluster() and the Store, so this buffer would never be visited.
 	// Clean it up.
 	if b.stopped.Load() {
 		if actual, ok := b.buffers.LoadAndDelete(key); ok && actual == sb {

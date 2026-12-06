@@ -99,6 +99,7 @@ type statsAggregatorKey struct {
 // This implementation uses the new healthcheck module.
 type TabletGateway struct {
 	queryservice.QueryService
+	ctx                  context.Context
 	hc                   discovery.HealthCheck
 	kev                  *discovery.KeyspaceEventWatcher
 	srvTopoServer        srvtopo.Server
@@ -111,6 +112,12 @@ type TabletGateway struct {
 	mu sync.Mutex
 	// statusAggregators maps statsAggregatorKey to *TabletStatusAggregator.
 	statusAggregators sync.Map
+
+	// peersMu protects peers.
+	peersMu sync.RWMutex
+
+	// peers maps registered external cluster names to their pre-warmed peer gateways.
+	peers map[string]*peerGateway
 
 	// buffer, if enabled, buffers requests during a detected PRIMARY failover.
 	buffer *buffer.Buffer
@@ -147,10 +154,12 @@ func NewTabletGateway(ctx context.Context, hc discovery.HealthCheck, serv srvtop
 		hc = createHealthCheck(ctx, healthCheckRetryDelay, healthCheckTimeout, topoServer, localCell, CellsToWatch)
 	}
 	gw := &TabletGateway{
+		ctx:           ctx,
 		hc:            hc,
 		srvTopoServer: serv,
 		localCell:     localCell,
 		retryCount:    retryCount,
+		peers:         make(map[string]*peerGateway),
 	}
 	gw.setupBuffering(ctx)
 	gw.setupBalancer()
@@ -232,7 +241,14 @@ func (gw *TabletGateway) setupBalancer() {
 
 // QueryServiceByAlias satisfies the Gateway interface
 func (gw *TabletGateway) QueryServiceByAlias(ctx context.Context, alias *topodatapb.TabletAlias, target *querypb.Target) (queryservice.QueryService, error) {
-	qs, err := gw.hc.TabletConnection(ctx, alias, target)
+	hc, _, wireTarget, _, isExt, err := gw.resolveTarget(target)
+	if err != nil {
+		return nil, NewShardError(err, target)
+	}
+	qs, err := hc.TabletConnection(ctx, alias, wireTarget)
+	if isExt {
+		return queryservice.Wrap(qs, gw.withClearedExternalCluster()), NewShardError(err, target)
+	}
 	return queryservice.Wrap(qs, gw.withShardError), NewShardError(err, target)
 }
 
@@ -312,6 +328,7 @@ func (gw *TabletGateway) Close(_ context.Context) error {
 	if gw.buffer != nil {
 		gw.buffer.Shutdown()
 	}
+	gw.closePeers()
 	return gw.hc.Close()
 }
 
@@ -367,13 +384,20 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 
 	bufferedOnce := false
 	for i := 0; i < gw.retryCount+1; i++ {
+		hc, kev, wireTarget, localCell, isExt, resolveErr := gw.resolveTarget(target)
+		if resolveErr != nil {
+			err = resolveErr
+			break
+		}
+
 		// Check if we should buffer PRIMARY queries which failed due to an ongoing failover.
 		// Note: We only buffer once and only "!inTransaction" queries i.e.
 		// a) no transaction is necessary (e.g. critical reads) or
 		// b) no transaction was created yet.
 		if gw.buffer != nil && !bufferedOnce && !opts.InTransaction && target.TabletType == topodatapb.TabletType_PRIMARY {
-			// The next call blocks if we should buffer during a failover.
-			retryDone, bufferErr := gw.buffer.WaitForFailoverEnd(ctx, target.Keyspace, target.Shard, gw.kev, err)
+			// Use the target cluster's own KeyspaceEventWatcher so buffering
+			// works identically for local shards and mounted peer-cluster shards.
+			retryDone, bufferErr := gw.buffer.WaitForFailoverEndInCluster(ctx, target.ExternalCluster, target.Keyspace, target.Shard, kev, err)
 
 			// Request may have been buffered.
 			if retryDone != nil {
@@ -391,19 +415,19 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 			}
 		}
 
-		tablets := gw.hc.GetHealthyTabletStats(target)
+		tablets := hc.GetHealthyTabletStats(wireTarget)
 		if len(tablets) == 0 {
 			// if we have a keyspace event watcher, check if the reason why our primary is not available is that it's currently being resharded
 			// or if a reparent operation is in progress.
 			// We only check for whether reshard is ongoing or primary is serving or not, only if the target is primary. We don't want to buffer
 			// replica queries, so it doesn't make any sense to check for resharding or reparenting in that case.
-			if kev := gw.kev; kev != nil && target.TabletType == topodatapb.TabletType_PRIMARY {
-				if kev.TargetIsBeingResharded(ctx, target) {
-					log.V(2).Info("current keyspace is being resharded, retrying", slog.String("keyspace", target.Keyspace), slog.String("stack", string(debug.Stack())))
+			if kev != nil && target.TabletType == topodatapb.TabletType_PRIMARY {
+				if kev.TargetIsBeingResharded(ctx, wireTarget) {
+					log.V(2).Info("current keyspace is being resharded, retrying", slog.String("keyspace", wireTarget.Keyspace), slog.String("stack", string(debug.Stack())))
 					err = vterrors.Errorf(vtrpcpb.Code_CLUSTER_EVENT, buffer.ClusterEventReshardingInProgress)
 					continue
 				}
-				primary, shouldBuffer := kev.ShouldStartBufferingForTarget(ctx, target)
+				primary, shouldBuffer := kev.ShouldStartBufferingForTarget(ctx, wireTarget)
 				if shouldBuffer {
 					err = vterrors.Errorf(vtrpcpb.Code_CLUSTER_EVENT, buffer.ClusterEventReparentInProgress)
 					continue
@@ -422,7 +446,14 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 			break
 		}
 
-		th := gw.getBalancerTablet(target, tablets, invalidTablets, opts)
+		var th *discovery.TabletHealth
+		if isExt {
+			// Use localCell shuffle for peer tablets so local balancer cell
+			// policies and state never collide with peer cluster tablets.
+			th = gw.pickPeerTablet(localCell, tablets, invalidTablets)
+		} else {
+			th = gw.getBalancerTablet(wireTarget, localCell, tablets, invalidTablets, opts)
+		}
 		if th == nil {
 			// do not override error from last attempt.
 			if err == nil {
@@ -443,7 +474,7 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 
 		startTime := time.Now()
 		var canRetry bool
-		canRetry, err = inner(ctx, target, th.Conn)
+		canRetry, err = inner(ctx, wireTarget, th.Conn)
 		gw.updateStats(target, startTime, err)
 		if canRetry {
 			invalidTablets[topoproto.TabletAliasString(tabletLastUsed.Alias)] = true
@@ -456,7 +487,7 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 
 // getBalancerTablet selects a tablet for the given query target, using the configured balancer if enabled. Otherwise, it will
 // select a random tablet, with preference to the local cell.
-func (gw *TabletGateway) getBalancerTablet(target *querypb.Target, tablets []*discovery.TabletHealth, invalidTablets map[string]bool, opts queryservice.WrapOpts) *discovery.TabletHealth {
+func (gw *TabletGateway) getBalancerTablet(target *querypb.Target, localCell string, tablets []*discovery.TabletHealth, invalidTablets map[string]bool, opts queryservice.WrapOpts) *discovery.TabletHealth {
 	// Return early if no tablets are available
 	if len(tablets) == 0 {
 		return nil
@@ -499,7 +530,24 @@ func (gw *TabletGateway) getBalancerTablet(target *querypb.Target, tablets []*di
 	// If the balancer isn't enabled, or it didn't return a tablet, shuffle the tablets
 	// and return the first one. (This will always contain at least one tablet due to the
 	// check above).
-	gw.shuffleTablets(gw.localCell, tablets)
+	gw.shuffleTablets(localCell, tablets)
+	return tablets[0]
+}
+
+func (gw *TabletGateway) pickPeerTablet(peerCell string, tablets []*discovery.TabletHealth, invalidTablets map[string]bool) *discovery.TabletHealth {
+	if len(tablets) == 0 {
+		return nil
+	}
+	if len(invalidTablets) > 0 {
+		tablets = slices.DeleteFunc(tablets, func(t *discovery.TabletHealth) bool {
+			_, isInvalid := invalidTablets[topoproto.TabletAliasString(t.Tablet.Alias)]
+			return isInvalid
+		})
+		if len(tablets) == 0 {
+			return nil
+		}
+	}
+	gw.shuffleTablets(peerCell, tablets)
 	return tablets[0]
 }
 

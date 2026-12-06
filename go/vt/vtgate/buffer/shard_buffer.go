@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -95,6 +96,7 @@ type shardBuffer struct {
 	// Immutable fields set at construction.
 	buf      *Buffer
 	mode     bufferMode
+	cluster  string
 	keyspace string
 	shard    string
 
@@ -121,6 +123,12 @@ type shardBuffer struct {
 	lastReparent time.Time
 	// currentPrimary is tracked to determine when to update "lastReparent".
 	currentPrimary *topodatapb.TabletAlias
+
+	// bufferingForMoveTables is true while the active buffering window was
+	// triggered by ClusterEventMoveTables (DeniedTables) so periodic Serving=true
+	// healthchecks from the denied primary do not prematurely drain the buffer.
+	bufferingForMoveTables bool
+
 	// timeoutThread will be set while a failover is in progress and the object is
 	// in the BUFFERING state.
 	timeoutThread *timeoutThread
@@ -129,18 +137,20 @@ type shardBuffer struct {
 	wg sync.WaitGroup
 }
 
-func newShardBufferHealthCheck(buf *Buffer, mode bufferMode, keyspace, shard string) *shardBuffer {
-	statsKey := []string{keyspace, shard}
+func newShardBufferHealthCheck(buf *Buffer, mode bufferMode, cluster, keyspace, shard string) *shardBuffer {
+	statsKs := bufferStatsKeyspace(cluster, keyspace)
+	statsKey := []string{statsKs, shard}
 	initVariablesForShard(statsKey)
 
 	return &shardBuffer{
 		buf:            buf,
 		mode:           mode,
+		cluster:        cluster,
 		keyspace:       keyspace,
 		shard:          shard,
 		statsKey:       statsKey,
-		statsKeyJoined: fmt.Sprintf("%s.%s", keyspace, shard),
-		logTooRecent:   logutil.NewThrottledLogger(fmt.Sprintf("FailoverTooRecent-%v", topoproto.KeyspaceShardString(keyspace, shard)), 5*time.Second),
+		statsKeyJoined: fmt.Sprintf("%s.%s", statsKs, shard),
+		logTooRecent:   logutil.NewThrottledLogger(fmt.Sprintf("FailoverTooRecent-%v", bufferMapKey(cluster, keyspace, shard)), 5*time.Second),
 		// state defaults to stateIdle (zero value).
 	}
 }
@@ -320,6 +330,7 @@ func (sb *shardBuffer) startBufferingLocked(ctx context.Context, kev *discovery.
 	sb.lastStart = sb.timeNow()
 	sb.logErrorIfStateNotLocked(stateIdle)
 	sb.state.Store(int32(stateBuffering))
+	sb.bufferingForMoveTables = err != nil && strings.Contains(err.Error(), ClusterEventMoveTables)
 	sb.queue = make([]*entry, 0)
 
 	sb.timeoutThread = newTimeoutThread(sb, sb.buf.config.MaxFailoverDuration)
@@ -555,6 +566,12 @@ func (sb *shardBuffer) recordKeyspaceEvent(alias *topodatapb.TabletAlias, stillS
 	// heuristically determine the reason why vtgate is currently buffering
 	moveTablesSwitched := keyspaceEvent.MoveTablesState.State == discovery.MoveTablesSwitched
 
+	// Ignore periodic Serving=true healthcheck updates from the write-denied
+	// primary while buffering for a MoveTables/ClusterMigrate traffic switch.
+	if sb.bufferingForMoveTables && !moveTablesSwitched && stillServing {
+		return
+	}
+
 	switch {
 	case moveTablesSwitched:
 		reason = stopMoveTablesSwitchingTraffic
@@ -567,6 +584,14 @@ func (sb *shardBuffer) recordKeyspaceEvent(alias *topodatapb.TabletAlias, stillS
 		msg = stopShardMissingMessage
 	}
 	sb.stopBufferingLocked(reason, msg)
+}
+
+// notifyMoveTablesSwitched drains the shard buffer under sb.mu after a
+// KeyspaceRoutingRule switches primary traffic elsewhere.
+func (sb *shardBuffer) notifyMoveTablesSwitched() {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	sb.stopBufferingLocked(stopMoveTablesSwitchingTraffic, stopMoveTablesSwitchingTrafficMessage)
 }
 
 func (sb *shardBuffer) stopBufferingDueToMaxDuration() {
@@ -583,6 +608,7 @@ func (sb *shardBuffer) stopBufferingLocked(reason stopReason, details string) {
 	}
 
 	// Stop buffering.
+	sb.bufferingForMoveTables = false
 	sb.lastEnd = sb.timeNow()
 	d := sb.lastEnd.Sub(sb.lastStart)
 

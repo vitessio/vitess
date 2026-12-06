@@ -859,33 +859,38 @@ func (session *SafeSession) ResetLock() {
 	session.AdvisoryLock = nil
 }
 
-// ResetShard reset the shard session for the provided tablet alias.
+// ResetShard resets the shard session for the provided tablet alias.
 func (session *SafeSession) ResetShard(tabletAlias *topodatapb.TabletAlias) error {
+	return session.ResetShardForTarget(tabletAlias, nil)
+}
+
+// ResetShardForTarget resets the shard session matching tabletAlias (and
+// target.ExternalCluster when target is non-nil) so colliding tablet aliases
+// across peer clusters cannot evict the wrong shard session.
+func (session *SafeSession) ResetShardForTarget(tabletAlias *topodatapb.TabletAlias, target *querypb.Target) error {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 
-	// Always append, in order for rollback to succeed.
 	switch session.commitOrder {
 	case vtgatepb.CommitOrder_NORMAL:
-		newSessions, err := removeShard(tabletAlias, session.ShardSessions)
+		newSessions, err := removeShard(tabletAlias, target, session.ShardSessions)
 		if err != nil {
 			return err
 		}
 		session.ShardSessions = newSessions
 	case vtgatepb.CommitOrder_PRE:
-		newSessions, err := removeShard(tabletAlias, session.PreSessions)
+		newSessions, err := removeShard(tabletAlias, target, session.PreSessions)
 		if err != nil {
 			return err
 		}
 		session.PreSessions = newSessions
 	case vtgatepb.CommitOrder_POST:
-		newSessions, err := removeShard(tabletAlias, session.PostSessions)
+		newSessions, err := removeShard(tabletAlias, target, session.PostSessions)
 		if err != nil {
 			return err
 		}
 		session.PostSessions = newSessions
 	default:
-		// Should be unreachable
 		return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "[BUG] SafeSession.ResetShard: unexpected commitOrder")
 	}
 	return nil
@@ -970,10 +975,13 @@ func (session *SafeSession) SetSessionTrackGtids(enable bool) {
 	session.ReadAfterWrite.SessionTrackGtids = enable
 }
 
-func removeShard(tabletAlias *topodatapb.TabletAlias, sessions []*vtgatepb.Session_ShardSession) ([]*vtgatepb.Session_ShardSession, error) {
+func removeShard(tabletAlias *topodatapb.TabletAlias, target *querypb.Target, sessions []*vtgatepb.Session_ShardSession) ([]*vtgatepb.Session_ShardSession, error) {
 	idx := -1
 	for i, session := range sessions {
 		if proto.Equal(session.TabletAlias, tabletAlias) {
+			if target != nil && session.Target.GetExternalCluster() != target.GetExternalCluster() {
+				continue
+			}
 			if session.TransactionId != 0 {
 				return nil, vterrors.VT13001("removing shard session when in transaction")
 			}

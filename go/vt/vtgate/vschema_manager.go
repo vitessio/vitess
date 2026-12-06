@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 
 	"vitess.io/vitess/go/vt/graph"
@@ -45,11 +46,24 @@ type VSchemaManager struct {
 	mu                sync.Mutex
 	currentSrvVschema *vschemapb.SrvVSchema
 	currentVschema    *vindexes.VSchema
+	peerSrvVSchemas   map[string]*vschemapb.SrvVSchema
 	serv              srvtopo.Server
 	cell              string
 	subscriber        func(vschema *vindexes.VSchema, stats *VSchemaStats)
 	schema            SchemaInfo
 	parser            *sqlparser.Parser
+
+	// onUpsertExternalClusters starts or updates peer connections before
+	// publishing a new VSchema that may route to them.
+	onUpsertExternalClusters func(clusters map[string]*topodatapb.ExternalVitessCluster, watchedKeyspaces map[string][]string)
+
+	// onPruneExternalClusters tears down removed peer connections AFTER the new
+	// VSchema is published so in-flight queries never see a closed peer.
+	onPruneExternalClusters func(clusters map[string]*topodatapb.ExternalVitessCluster)
+
+	// onKeyspaceRouteChanged notifies listeners after a primary keyspace routing
+	// rule changes away from oldTarget so buffered queries can drain.
+	onKeyspaceRouteChanged func(oldTarget topo.KeyspaceRoute)
 }
 
 // SchemaInfo is an interface to schema tracker.
@@ -116,42 +130,162 @@ func (vm *VSchemaManager) UpdateVSchema(ctx context.Context, ks *topo.KeyspaceVS
 // VSchemaUpdate builds the VSchema from SrvVschema and call subscribers.
 func (vm *VSchemaManager) VSchemaUpdate(v *vschemapb.SrvVSchema, err error) bool {
 	log.Info("Received vschema update")
+	transientErr := false
 	switch {
 	case err == nil:
 		// Good case, we can try to save that value.
 	case topo.IsErrType(err, topo.NoNode):
 		// If the SrvVschema disappears, we need to clear our record.
-		// Otherwise, keep what we already had before.
 		v = nil
 	default:
 		log.Error("SrvVschema watch error", slog.Any("error", err))
-		// Watch error, increment our counters.
 		if vschemaCounters != nil {
 			vschemaCounters.Add("WatchError", 1)
 		}
+		transientErr = true
 	}
 
+	if v != nil && vm.onUpsertExternalClusters != nil {
+		vm.onUpsertExternalClusters(v.GetExternalClusters(), watchedPeerKeyspaces(v))
+	}
+
+	var switchedTargets []topo.KeyspaceRoute
+	func() {
+		vm.mu.Lock()
+		defer vm.mu.Unlock()
+
+		// Preserve last-known SrvVSchema across transient watch errors so we do
+		// not emit spurious route-change notifications on recovery.
+		if transientErr && vm.currentSrvVschema != nil {
+			if vm.subscriber != nil && vm.currentVschema != nil {
+				vm.subscriber(vm.currentVschema, vSchemaStats(err, vm.currentVschema))
+			}
+			return
+		}
+
+		oldRoutes := primaryKeyspaceRouteMap(vm.currentSrvVschema)
+		newRoutes := primaryKeyspaceRouteMap(v)
+		switchedTargets = switchedKeyspaceRouteTargets(oldRoutes, newRoutes)
+
+		vm.currentSrvVschema = v
+		vschema := vm.currentVschema
+
+		if v == nil {
+			if vm.currentVschema == nil {
+				vschema = vindexes.BuildVSchema(&vschemapb.SrvVSchema{}, vm.parser)
+			}
+		} else {
+			vschema = vm.buildAndEnhanceVSchemaLocked(v)
+			vm.currentVschema = vschema
+		}
+
+		if vm.subscriber != nil {
+			vm.subscriber(vschema, vSchemaStats(err, vschema))
+		}
+	}()
+
+	if !transientErr && vm.onPruneExternalClusters != nil {
+		if v != nil {
+			vm.onPruneExternalClusters(v.GetExternalClusters())
+		} else {
+			vm.onPruneExternalClusters(nil)
+		}
+	}
+
+	if vm.onKeyspaceRouteChanged != nil {
+		for _, oldTarget := range switchedTargets {
+			vm.onKeyspaceRouteChanged(oldTarget)
+		}
+	}
+	return true
+}
+
+// PeerVSchemaUpdate applies a live SrvVSchema update received from a mounted
+// peer cluster and republishes the enhanced VSchema.
+func (vm *VSchemaManager) PeerVSchemaUpdate(cluster string, peerSrv *vschemapb.SrvVSchema) {
 	vm.mu.Lock()
 	defer vm.mu.Unlock()
 
-	// keep a copy of the latest SrvVschema and Vschema
-	vm.currentSrvVschema = v // TODO: should we do this locking?
-	vschema := vm.currentVschema
-
-	if v == nil {
-		// We encountered an error, build an empty vschema.
-		if vm.currentVschema == nil {
-			vschema = vindexes.BuildVSchema(&vschemapb.SrvVSchema{}, vm.parser)
-		}
+	if vm.peerSrvVSchemas == nil {
+		vm.peerSrvVSchemas = make(map[string]*vschemapb.SrvVSchema)
+	}
+	if peerSrv == nil {
+		delete(vm.peerSrvVSchemas, cluster)
 	} else {
-		vschema = vm.buildAndEnhanceVSchema(v)
-		vm.currentVschema = vschema
+		vm.peerSrvVSchemas[cluster] = peerSrv.CloneVT()
 	}
 
-	if vm.subscriber != nil {
-		vm.subscriber(vschema, vSchemaStats(err, vschema))
+	if vm.currentSrvVschema == nil {
+		return
 	}
-	return true
+	vschema := vm.buildAndEnhanceVSchemaLocked(vm.currentSrvVschema)
+	vm.currentVschema = vschema
+	if vm.subscriber != nil {
+		vm.subscriber(vschema, vSchemaStats(nil, vschema))
+	}
+}
+
+func watchedPeerKeyspaces(v *vschemapb.SrvVSchema) map[string][]string {
+	out := make(map[string][]string)
+	seen := make(map[string]map[string]bool)
+	for _, rule := range v.GetKeyspaceRoutingRules().GetRules() {
+		cluster := rule.GetToExternalCluster()
+		ks := rule.GetToKeyspace()
+		if cluster == "" || ks == "" {
+			continue
+		}
+		if seen[cluster] == nil {
+			seen[cluster] = make(map[string]bool)
+		}
+		if !seen[cluster][ks] {
+			seen[cluster][ks] = true
+			out[cluster] = append(out[cluster], ks)
+		}
+	}
+	return out
+}
+
+// primaryKeyspaceRouteMap extracts primary-only keyspace routing rules
+// (rules without an @replica or @rdonly suffix).
+func primaryKeyspaceRouteMap(v *vschemapb.SrvVSchema) map[string]topo.KeyspaceRoute {
+	routes := make(map[string]topo.KeyspaceRoute)
+	for _, rule := range v.GetKeyspaceRoutingRules().GetRules() {
+		from := rule.GetFromKeyspace()
+		if strings.Contains(from, "@") {
+			continue
+		}
+		routes[from] = topo.KeyspaceRoute{
+			Keyspace:        rule.GetToKeyspace(),
+			ExternalCluster: rule.GetToExternalCluster(),
+		}
+	}
+	return routes
+}
+
+// switchedKeyspaceRouteTargets returns every previous primary destination whose
+// routing changed between oldRoutes and newRoutes.
+func switchedKeyspaceRouteTargets(oldRoutes, newRoutes map[string]topo.KeyspaceRoute) []topo.KeyspaceRoute {
+	var switched []topo.KeyspaceRoute
+	for fromKs, oldTo := range oldRoutes {
+		newTo, exists := newRoutes[fromKs]
+		localSelf := topo.KeyspaceRoute{Keyspace: fromKs}
+		if !exists {
+			if oldTo != localSelf {
+				switched = append(switched, oldTo)
+			}
+			continue
+		}
+		if oldTo != newTo {
+			switched = append(switched, oldTo)
+		}
+	}
+	for fromKs, newTo := range newRoutes {
+		localSelf := topo.KeyspaceRoute{Keyspace: fromKs}
+		if _, hadOld := oldRoutes[fromKs]; !hadOld && newTo != localSelf {
+			switched = append(switched, localSelf)
+		}
+	}
+	return switched
 }
 
 func vSchemaStats(err error, vschema *vindexes.VSchema) *VSchemaStats {
@@ -175,39 +309,34 @@ func vSchemaStats(err error, vschema *vindexes.VSchema) *VSchemaStats {
 func (vm *VSchemaManager) Rebuild() {
 	vm.mu.Lock()
 	v := vm.currentSrvVschema
-	vm.mu.Unlock()
-
-	log.Info("Received schema update")
 	if v == nil {
+		vm.mu.Unlock()
 		log.Info("No vschema to enhance")
 		return
 	}
-
-	vschema := vm.buildAndEnhanceVSchema(v)
-	vm.mu.Lock()
+	vschema := vm.buildAndEnhanceVSchemaLocked(v)
 	vm.currentVschema = vschema
+	subscriber := vm.subscriber
 	vm.mu.Unlock()
 
-	if vm.subscriber != nil {
-		vm.subscriber(vschema, vSchemaStats(nil, vschema))
+	log.Info("Received schema update")
+	if subscriber != nil {
+		subscriber(vschema, vSchemaStats(nil, vschema))
 		log.Info("Sent vschema to subscriber")
 	}
 }
 
-// buildAndEnhanceVSchema builds a new VSchema and uses information from the schema tracker to update it
-func (vm *VSchemaManager) buildAndEnhanceVSchema(v *vschemapb.SrvVSchema) *vindexes.VSchema {
+// buildAndEnhanceVSchemaLocked builds a new VSchema with live peer schemas and
+// local SchemaTracker metadata. Caller must hold vm.mu.
+func (vm *VSchemaManager) buildAndEnhanceVSchemaLocked(v *vschemapb.SrvVSchema) *vindexes.VSchema {
 	vschema := vindexes.BuildVSchema(v, vm.parser)
+	if len(vm.peerSrvVSchemas) > 0 {
+		vschema.SetExternalKeyspaceSchemas(vm.peerSrvVSchemas, vm.parser)
+	}
 	if vm.schema != nil {
 		vm.updateFromSchema(vschema)
-		// We mark the keyspaces that have foreign key management in Vitess and have cyclic foreign keys
-		// to have an error. This makes all queries against them to fail.
 		markErrorIfCyclesInFk(vschema)
-		// Add tables from schema tracking into globally routable tables, if they are not already present.
-		// We need to skip if already present, to handle the case where MoveTables has switched traffic
-		// and removed the source vschema but not from the source database because user asked to --keep-data
 		vindexes.AddAdditionalGlobalTables(v, vschema)
-
-		// Since views may have changed, we need to rebuild routing rules so that views are properly considered.
 		vindexes.RebuildRoutingRules(v, vschema, vm.parser)
 	}
 	return vschema

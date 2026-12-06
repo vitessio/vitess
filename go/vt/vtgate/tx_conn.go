@@ -196,11 +196,11 @@ func recordCommitTime(session *econtext.SafeSession, twopc bool, startTime time.
 	}
 }
 
-func (txc *TxConn) queryService(ctx context.Context, alias *topodatapb.TabletAlias) (queryservice.QueryService, error) {
+func (txc *TxConn) queryService(ctx context.Context, alias *topodatapb.TabletAlias, target *querypb.Target) (queryservice.QueryService, error) {
 	if alias == nil {
 		return txc.tabletGateway, nil
 	}
-	qs, err := txc.tabletGateway.QueryServiceByAlias(ctx, alias, nil)
+	qs, err := txc.tabletGateway.QueryServiceByAlias(ctx, alias, target)
 	if err != nil {
 		return nil, vterrors.VT15001(vterrors.Code(err), err.Error())
 	}
@@ -213,7 +213,7 @@ func (txc *TxConn) commitShard(ctx context.Context, s *vtgatepb.Session_ShardSes
 	}
 	var qs queryservice.QueryService
 	var err error
-	qs, err = txc.queryService(ctx, s.TabletAlias)
+	qs, err = txc.queryService(ctx, s.TabletAlias, s.Target)
 	if err != nil {
 		return err
 	}
@@ -425,7 +425,7 @@ func (txc *TxConn) Rollback(ctx context.Context, session *econtext.SafeSession) 
 		if s.TransactionId == 0 {
 			return nil
 		}
-		qs, err := txc.queryService(ctx, s.TabletAlias)
+		qs, err := txc.queryService(ctx, s.TabletAlias, s.Target)
 		if err != nil {
 			return err
 		}
@@ -460,7 +460,7 @@ func (txc *TxConn) Release(ctx context.Context, session *econtext.SafeSession) e
 		if s.ReservedId == 0 && s.TransactionId == 0 {
 			return nil
 		}
-		qs, err := txc.queryService(ctx, s.TabletAlias)
+		qs, err := txc.queryService(ctx, s.TabletAlias, s.Target)
 		if err != nil {
 			return err
 		}
@@ -486,7 +486,7 @@ func (txc *TxConn) ReleaseLock(ctx context.Context, session *econtext.SafeSessio
 	if ls.ReservedId == 0 {
 		return nil
 	}
-	qs, err := txc.queryService(ctx, ls.TabletAlias)
+	qs, err := txc.queryService(ctx, ls.TabletAlias, ls.Target)
 	if err != nil {
 		return err
 	}
@@ -506,7 +506,7 @@ func (txc *TxConn) ReleaseAll(ctx context.Context, session *econtext.SafeSession
 		if s.ReservedId == 0 && s.TransactionId == 0 {
 			return nil
 		}
-		qs, err := txc.queryService(ctx, s.TabletAlias)
+		qs, err := txc.queryService(ctx, s.TabletAlias, s.Target)
 		if err != nil {
 			return err
 		}
@@ -594,7 +594,7 @@ func (txc *TxConn) rollbackTx(ctx context.Context, dtid string, mmShard *vtgatep
 }
 
 func (txc *TxConn) rollbackMM(ctx context.Context, dtid string, mmShard *vtgatepb.Session_ShardSession) error {
-	qs, err := txc.queryService(ctx, mmShard.TabletAlias)
+	qs, err := txc.queryService(ctx, mmShard.TabletAlias, mmShard.Target)
 	if err != nil {
 		return err
 	}

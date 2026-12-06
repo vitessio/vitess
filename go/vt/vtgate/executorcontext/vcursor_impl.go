@@ -629,7 +629,11 @@ func (vc *VCursorImpl) SelectedKeyspace() (*vindexes.Keyspace, error) {
 	if ignoreKeyspace(vc.keyspace) {
 		return nil, ErrNoKeyspace
 	}
-	ks, ok := vc.vschema.Keyspaces[vc.keyspace]
+	route := vc.vschema.FindKeyspaceRoute(vc.keyspace, vc.tabletType)
+	if route.IsExternal() {
+		return vc.vschema.FindExternalKeyspaceSchema(route.ExternalCluster, route.Keyspace).Keyspace, nil
+	}
+	ks, ok := vc.vschema.Keyspaces[route.Keyspace]
 	if !ok {
 		return nil, vterrors.VT05003(vc.keyspace)
 	}
@@ -693,8 +697,15 @@ func (vc *VCursorImpl) FirstSortedKeyspace() (*vindexes.Keyspace, error) {
 		return nil, errNoDbAvailable
 	}
 	keyspaces := vc.getSortedServingKeyspaces()
-
-	return keyspaces[0], nil
+	ks := keyspaces[0]
+	route := vc.vschema.FindKeyspaceRoute(ks.Name, vc.tabletType)
+	if route.IsExternal() {
+		return vc.vschema.FindExternalKeyspaceSchema(route.ExternalCluster, route.Keyspace).Keyspace, nil
+	}
+	if routedKS, ok := vc.vschema.Keyspaces[route.Keyspace]; ok {
+		return routedKS.Keyspace, nil
+	}
+	return ks, nil
 }
 
 // SysVarSetEnabled implements the ContextVSchema interface
@@ -737,6 +748,13 @@ func (vc *VCursorImpl) AllKeyspace() ([]*vindexes.Keyspace, error) {
 func (vc *VCursorImpl) FindKeyspace(keyspace string) (*vindexes.Keyspace, error) {
 	if len(vc.vschema.Keyspaces) == 0 {
 		return nil, errNoDbAvailable
+	}
+	route := vc.vschema.FindKeyspaceRoute(keyspace, vc.tabletType)
+	if route.IsExternal() {
+		return vc.vschema.FindExternalKeyspaceSchema(route.ExternalCluster, route.Keyspace).Keyspace, nil
+	}
+	if ks, ok := vc.vschema.Keyspaces[route.Keyspace]; ok {
+		return ks.Keyspace, nil
 	}
 	for _, ks := range vc.vschema.Keyspaces {
 		if ks.Keyspace.Name == keyspace {
@@ -1074,6 +1092,15 @@ func (vc *VCursorImpl) fixupPartiallyMovedShards(rss []*srvtopo.ResolvedShard) (
 }
 
 func (vc *VCursorImpl) ResolveDestinations(ctx context.Context, keyspace string, ids []*querypb.Value, destinations []key.ShardDestination) ([]*srvtopo.ResolvedShard, [][]*querypb.Value, error) {
+	if vc.vschema != nil {
+		if cluster, targetKs := vc.vschema.ResolveClusterForKeyspace(keyspace, vc.tabletType); cluster != "" {
+			if clusterResolver, ok := vc.resolver.(interface {
+				ResolveDestinationsInCluster(ctx context.Context, cluster, keyspace string, tabletType topodatapb.TabletType, ids []*querypb.Value, destinations []key.ShardDestination) ([]*srvtopo.ResolvedShard, [][]*querypb.Value, error)
+			}); ok {
+				return clusterResolver.ResolveDestinationsInCluster(ctx, cluster, targetKs, vc.tabletType, ids, destinations)
+			}
+		}
+	}
 	rss, values, err := vc.resolver.ResolveDestinations(ctx, keyspace, vc.tabletType, ids, destinations)
 	if err != nil {
 		return nil, nil, err
@@ -1088,6 +1115,15 @@ func (vc *VCursorImpl) ResolveDestinations(ctx context.Context, keyspace string,
 }
 
 func (vc *VCursorImpl) ResolveDestinationsMultiCol(ctx context.Context, keyspace string, ids [][]sqltypes.Value, destinations []key.ShardDestination) ([]*srvtopo.ResolvedShard, [][][]sqltypes.Value, error) {
+	if vc.vschema != nil {
+		if cluster, targetKs := vc.vschema.ResolveClusterForKeyspace(keyspace, vc.tabletType); cluster != "" {
+			if clusterResolver, ok := vc.resolver.(interface {
+				ResolveDestinationsMultiColInCluster(ctx context.Context, cluster, keyspace string, tabletType topodatapb.TabletType, ids [][]sqltypes.Value, destinations []key.ShardDestination) ([]*srvtopo.ResolvedShard, [][][]sqltypes.Value, error)
+			}); ok {
+				return clusterResolver.ResolveDestinationsMultiColInCluster(ctx, cluster, targetKs, vc.tabletType, ids, destinations)
+			}
+		}
+	}
 	rss, values, err := vc.resolver.ResolveDestinationsMultiCol(ctx, keyspace, vc.tabletType, ids, destinations)
 	if err != nil {
 		return nil, nil, err
@@ -1235,7 +1271,11 @@ func (vc *VCursorImpl) TargetDestination(qualifier string) (key.ShardDestination
 	if keyspaceName == "" {
 		return nil, nil, 0, ErrNoKeyspace
 	}
-	keyspace := vc.vschema.Keyspaces[keyspaceName]
+	route := vc.vschema.FindKeyspaceRoute(keyspaceName, vc.tabletType)
+	if route.IsExternal() {
+		return vc.destination, vc.vschema.FindExternalKeyspaceSchema(route.ExternalCluster, route.Keyspace).Keyspace, vc.tabletType, nil
+	}
+	keyspace := vc.vschema.Keyspaces[route.Keyspace]
 	if keyspace == nil {
 		return nil, nil, 0, vterrors.VT05003(keyspaceName)
 	}
