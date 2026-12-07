@@ -13,9 +13,9 @@
 # release App's token and dispatches publish.yml, which publishes the
 # release from its tag.
 #
-# Every Monday the workflow starts one dry run for each branch listed in the
-# RELEASE_BRANCHES repository variable (space separated), so a branch that
-# can no longer be released is noticed before release day.
+# Every Monday the workflow starts one dry run for each supported release
+# branch, listed in the schedule job, so a branch that can no longer be
+# released is noticed before release day.
 
 name: Release
 
@@ -56,7 +56,7 @@ permissions: {}
 jobs:
   schedule:
     name: Start the weekly dry runs
-    if: github.event_name == 'schedule' && vars.RELEASE_BRANCHES != ''
+    if: github.event_name == 'schedule' && github.repository == 'vitessio/vitess'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -71,7 +71,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          RELEASE_BRANCHES: ${{ vars.RELEASE_BRANCHES }}
+          # The supported release branches: add release-X.0 once vX.0.0 is
+          # out, remove it at its end of life.
+          RELEASE_BRANCHES: release-23.0 release-24.0
         run: |
           for branch in ${RELEASE_BRANCHES}; do
             if [[ ! "${branch}" =~ ^release-[0-9]+\.0$ ]]; then

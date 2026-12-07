@@ -12,7 +12,7 @@ This document describes the target process and what is in place today.
 | Part | State |
 |---|---|
 | Dry run: plan, release commits, packages, `vitess/lite` image, Java build | in place |
-| Weekly scheduled dry run of every supported branch | in place, needs the `RELEASE_BRANCHES` repository variable |
+| Weekly scheduled dry run of every supported branch | in place |
 | Release run: a dry run plus the approval gate and the push of the commits and tags | in place, needs the release App and the `release` environment |
 | `publish.yml`: GitHub release with the packages | in place |
 | `publish.yml`: Java client on Maven Central | in place, needs the `maven-central` environment |
@@ -151,15 +151,16 @@ release branch's tag-triggered `docker_build_images.yml`, as before, and the Jav
 
 Needed for the dry run:
 
-- Repository variable `RELEASE_BRANCHES`: the supported release branches, space separated, for example
-  `release-23.0 release-24.0`. Without it the weekly schedule does nothing.
-- In a fork that rehearses the workflow, repository variable `RELEASE_UPSTREAM` set to
-  `vitessio/vitess`, so the plan looks up pull requests, milestones and release blockers there. The fork
-  needs the release branch and the previous tag.
+- Repository variable `REThe dry run needs no settings. The weekly schedule runs only in `vitessio/vitess`, for the release
+branches listed in `release.yml`'s `schedule` job: add `release-X.0` there once vX.0.0 is out, and remove
+it at its end of life.
 
-Needed for the release run and publishing:
+Needed for the dry run in a fork that rehearses the workflow:
 
-- A release App that only pushes to release branches and creates tags. Rulesets let an App bypass
+- Repository variable `RELEASE_UPSTREAM` set to `vitessio/vitess`, so the plan looks up pull requests,
+  milestones and release blockers there. The fork needs the release branch and the previous tag.
+
+lease App that only pushes to release branches and creates tags. Rulesets let an App bypass
   them by identity, not by key, and the key of `vitess-bot` is available to many workflows, including
   `pull_request_target` ones.
 - The release-branch patterns in rulesets of their own, separate from `main`, with the release App as
