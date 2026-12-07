@@ -107,12 +107,9 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 		return err
 	}
 
-	// Perform any requested pre backup initialization queries.
-	if err := mysqlctl.ExecuteBackupInitSQL(ctx, &backupParams); err != nil {
-		return vterrors.Wrap(err, "failed to execute backup init SQL queries")
-	}
-
-	// Prevent concurrent backups, and record stats
+	// Prevent concurrent backups, and record stats. The init SQL queries are
+	// part of the backup, so it begins before they run: a backup that is
+	// refused runs none, and the tablet reports the backup while they run.
 	backupMode := backupModeOnline
 	if engine.ShouldDrainForBackup(req) {
 		backupMode = backupModeOffline
@@ -121,6 +118,11 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 		return err
 	}
 	defer tm.endBackup(backupMode)
+
+	// Perform any requested pre backup initialization queries.
+	if err := mysqlctl.ExecuteBackupInitSQL(ctx, &backupParams); err != nil {
+		return vterrors.Wrap(err, "failed to execute backup init SQL queries")
+	}
 
 	var originalType topodatapb.TabletType
 	if engine.ShouldDrainForBackup(req) {
