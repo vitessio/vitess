@@ -1367,7 +1367,7 @@ func (cached *SysVarReservedConn) CachedSize(alloc bool) int64 {
 	}
 	size := int64(0)
 	if alloc {
-		size += int64(80)
+		size += int64(64)
 	}
 	// field Name string
 	size += hack.RuntimeAllocSize(int64(len(cached.Name)))
@@ -1379,8 +1379,6 @@ func (cached *SysVarReservedConn) CachedSize(alloc bool) int64 {
 	}
 	// field Expr string
 	size += hack.RuntimeAllocSize(int64(len(cached.Expr)))
-	// field CharsetExpr string
-	size += hack.RuntimeAllocSize(int64(len(cached.CharsetExpr)))
 	return size
 }
 

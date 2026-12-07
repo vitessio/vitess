@@ -80,13 +80,11 @@ type (
 
 	// SysVarReservedConn implements the SetOp interface and will write the changes variable into the session
 	SysVarReservedConn struct {
-		Name                   string
-		Keyspace               *vindexes.Keyspace
-		TargetDestination      key.ShardDestination `json:",omitempty"`
-		Expr                   string
-		SupportSetVar          bool
-		CheckConnectionCharset bool   `json:",omitempty"`
-		CharsetExpr            string `json:",omitempty"`
+		Name              string
+		Keyspace          *vindexes.Keyspace
+		TargetDestination key.ShardDestination `json:",omitempty"`
+		Expr              string
+		SupportSetVar     bool
 	}
 
 	// SysVarSetAware implements the SetOp interface and will write the changes variable into the session
@@ -115,6 +113,15 @@ func (s *Set) TryExecute(ctx context.Context, vcursor VCursor, bindVars map[stri
 	}
 	env := evalengine.NewExpressionEnv(ctx, bindVars, vcursor)
 	env.Row = input.Rows[0]
+	// The assignments that need judging once evaluated are judged before the first
+	// one takes effect, as MySQL changes nothing when a SET fails.
+	for _, setOp := range s.Ops {
+		if check, ok := setOp.(*SysVarCheckAndIgnore); ok && check.CheckConnectionCharset {
+			if err := check.validateConnectionCharset(ctx, vcursor, env); err != nil {
+				return nil, err
+			}
+		}
+	}
 	for _, setOp := range s.Ops {
 		err := setOp.Execute(ctx, vcursor, env)
 		if err != nil {
@@ -226,6 +233,10 @@ func (svci *SysVarCheckAndIgnore) VariableName() string {
 
 // Execute implements the SetOp interface method
 func (svci *SysVarCheckAndIgnore) Execute(ctx context.Context, vcursor VCursor, env *evalengine.ExpressionEnv) error {
+	if svci.CheckConnectionCharset {
+		// Judged before the first assignment of the SET, by Set.
+		return nil
+	}
 	rss, _, err := vcursor.ResolveDestinations(ctx, svci.Keyspace.Name, nil, []key.ShardDestination{svci.TargetDestination})
 	if err != nil {
 		return err
@@ -233,17 +244,6 @@ func (svci *SysVarCheckAndIgnore) Execute(ctx context.Context, vcursor VCursor, 
 
 	if len(rss) != 1 {
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "Unexpected error, DestinationKeyspaceID mapping to multiple shards: %v", svci.TargetDestination)
-	}
-	if svci.CheckConnectionCharset {
-		query := fmt.Sprintf("select %s from dual", svci.Expr)
-		qr, err := execShard(ctx, nil, vcursor, query, env.BindVars, rss[0], false /* rollbackOnError */, false /* canAutocommit */, false)
-		if err != nil {
-			return err
-		}
-		if len(qr.Rows) != 1 || len(qr.Rows[0]) != 1 {
-			return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "unexpected result validating connection character set for %s", svci.Name)
-		}
-		return validateConnectionCharsetValue(qr.Rows[0][0], svci.Name, svci.CharsetExpr, vcursor.Environment().CollationEnv())
 	}
 	checkSysVarQuery := fmt.Sprintf("select 1 from dual where @@%s = %s", svci.Name, svci.Expr)
 	if svci.Name == "sql_mode" {
@@ -334,14 +334,7 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		vcursor.Session().SetSysVar(svs.Name, storedValue)
 		return nil
 	}
-	var needReservedConn bool
-	var storedValue string
-	var err error
-	if svs.CheckConnectionCharset {
-		needReservedConn, storedValue, err = svs.checkAndUpdateConnectionCharset(ctx, vcursor, env)
-	} else {
-		needReservedConn, storedValue, err = svs.checkAndUpdateSysVar(ctx, vcursor, env)
-	}
+	needReservedConn, storedValue, err := svs.checkAndUpdateSysVar(ctx, vcursor, env)
 	if err != nil {
 		return err
 	}
@@ -383,13 +376,7 @@ func (svs *SysVarReservedConn) evaluateOnShard(ctx context.Context, vcursor VCur
 	if len(qr.Rows) != 1 || len(qr.Rows[0]) != 1 {
 		return sqltypes.Value{}, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "unexpected result evaluating %s: %d rows", svs.Name, len(qr.Rows))
 	}
-	value := qr.Rows[0][0]
-	if svs.CheckConnectionCharset {
-		if err := validateConnectionCharsetValue(value, svs.Name, svs.CharsetExpr, vcursor.Environment().CollationEnv()); err != nil {
-			return sqltypes.Value{}, err
-		}
-	}
-	return value, nil
+	return qr.Rows[0][0], nil
 }
 
 func (svs *SysVarReservedConn) execSetStatement(ctx context.Context, vcursor VCursor, rss []*srvtopo.ResolvedShard, env *evalengine.ExpressionEnv, value string) error {
@@ -453,36 +440,31 @@ func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor
 	return false, storedValue, nil
 }
 
-func (svs *SysVarReservedConn) checkAndUpdateConnectionCharset(ctx context.Context, vcursor VCursor, env *evalengine.ExpressionEnv) (needReservedConn bool, storedValue string, err error) {
-	rss, _, err := vcursor.ResolveDestinations(ctx, svs.Keyspace.Name, nil, []key.ShardDestination{key.DestinationKeyspaceID{0}})
+// validateConnectionCharset evaluates the assigned expression on a shard and judges the
+// value it resolves to.
+func (svci *SysVarCheckAndIgnore) validateConnectionCharset(ctx context.Context, vcursor VCursor, env *evalengine.ExpressionEnv) error {
+	rss, _, err := vcursor.ResolveDestinations(ctx, svci.Keyspace.Name, nil, []key.ShardDestination{svci.TargetDestination})
 	if err != nil {
-		return false, "", err
+		return err
 	}
-	query := fmt.Sprintf("select not (@@%s <=> %s) changed, %s new from dual", svs.Name, svs.Expr, svs.Expr)
+	if len(rss) != 1 {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "Unexpected error, DestinationKeyspaceID mapping to multiple shards: %v", svci.TargetDestination)
+	}
+	query := fmt.Sprintf("select %s from dual", svci.Expr)
 	qr, err := execShard(ctx, nil, vcursor, query, env.BindVars, rss[0], false /* rollbackOnError */, false /* canAutocommit */, false)
 	if err != nil {
-		return false, "", err
+		return err
 	}
-	if len(qr.Rows) != 1 || len(qr.Rows[0]) != 2 {
-		return false, "", vterrors.Errorf(vtrpcpb.Code_INTERNAL, "unexpected result validating connection character set for %s", svs.Name)
+	if len(qr.Rows) != 1 || len(qr.Rows[0]) != 1 {
+		return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "unexpected result validating connection character set for %s", svci.Name)
 	}
-	changed, err := qr.Rows[0][0].ToBool()
-	if err != nil {
-		return false, "", err
+	value := qr.Rows[0][0]
+	if value.IsNull() && strings.HasPrefix(svci.Expr, ":"+sqlparser.UserDefinedVariableName) {
+		// The value of a user variable is bound before the SET runs, so one that the
+		// same SET assigns is still NULL here: it cannot be judged.
+		return nil
 	}
-	value := qr.Rows[0][1]
-	if err := validateConnectionCharsetValue(value, svs.Name, svs.CharsetExpr, vcursor.Environment().CollationEnv()); err != nil {
-		return false, "", err
-	}
-	if !changed {
-		return false, "", nil
-	}
-	var buf strings.Builder
-	value.EncodeSQL(&buf)
-	storedValue = buf.String()
-	vcursor.Session().SetSysVar(svs.Name, storedValue)
-	vcursor.Session().NeedsReservedConn()
-	return true, storedValue, nil
+	return validateConnectionCharsetValue(value, svci.Name, svci.CharsetExpr, vcursor.Environment().CollationEnv())
 }
 
 func validateConnectionCharsetValue(value sqltypes.Value, name, expression string, env *collations.Environment) error {
@@ -502,14 +484,14 @@ func validateConnectionCharsetValue(value sqltypes.Value, name, expression strin
 	if safe {
 		return nil
 	}
-	if expression == "" {
-		if value.IsNull() {
-			expression = "null"
-		} else {
-			expression = value.ToString()
-		}
+	resolved := "null"
+	if !value.IsNull() {
+		resolved = value.ToString()
 	}
-	return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unsupported connection character set %s for %s: use utf8mb4", expression, name)
+	if expression == "" || expression == resolved {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unsupported connection character set %s for %s: use utf8mb4", resolved, name)
+	}
+	return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unsupported connection character set '%s' (from %s) for %s: use utf8mb4", resolved, expression, name)
 }
 
 // sqlModeJudgmentQuery selects the session's current sql_mode alongside the assigned

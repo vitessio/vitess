@@ -438,19 +438,19 @@ func TestExecutorSetOp(t *testing.T) {
 		in:              "set character_set_connection = concat('sj', 'is')",
 		result:          returnResult("character_set_connection", "varchar", "sjis"),
 		disallowResConn: true,
-		err:             "unsupported connection character set concat('sj', 'is') for character_set_connection: use utf8mb4",
+		err:             "unsupported connection character set 'sjis' (from concat('sj', 'is')) for character_set_connection: use utf8mb4",
 	}, {
 		// a system variable is judged by the value it resolves to
 		in:              "set character_set_client = @@global.character_set_server",
 		result:          returnResult("character_set_client", "varchar", "sjis"),
 		disallowResConn: true,
-		err:             "unsupported connection character set @@global.character_set_server for character_set_client: use utf8mb4",
+		err:             "unsupported connection character set 'sjis' (from @@global.character_set_server) for character_set_client: use utf8mb4",
 	}, {
 		// the normalizer turns @@autocommit into a non-user bind variable
 		in:              "set character_set_client = @@autocommit",
 		result:          returnResult("character_set_client", "varchar", "sjis"),
 		disallowResConn: true,
-		err:             "unsupported connection character set :__vtautocommit for character_set_client: use utf8mb4",
+		err:             "unsupported connection character set 'sjis' (from :__vtautocommit) for character_set_client: use utf8mb4",
 	}, {
 		// a hex literal is not a character set name
 		in:     "set character_set_client = 0x75746638",
@@ -460,6 +460,23 @@ func TestExecutorSetOp(t *testing.T) {
 		// a user variable is judged after it is resolved
 		in:              "set character_set_client = @old_character_set_client",
 		result:          returnResult("character_set_client", "varchar", "utf8mb4"),
+		disallowResConn: true,
+	}, {
+		// the error names the value of a user variable as well as the variable
+		in:              "set character_set_client = @old_character_set_client",
+		result:          returnResult("character_set_client", "varchar", "sjis"),
+		disallowResConn: true,
+		err:             "unsupported connection character set 'sjis' (from @old_character_set_client) for character_set_client: use utf8mb4",
+	}, {
+		// DEFAULT is the global value
+		in:              "set character_set_client = default",
+		result:          returnResult("character_set_client", "varchar", "sjis"),
+		disallowResConn: true,
+		err:             "unsupported connection character set 'sjis' (from DEFAULT) for character_set_client: use utf8mb4",
+	}, {
+		// a user variable that the same SET assigns is still NULL when it is checked
+		in:              "set @v = 'utf8mb4', character_set_client = @v",
+		result:          returnResult("character_set_client", "varchar", "NULL"),
 		disallowResConn: true,
 	}, {
 		in:              "set collation_connection = @@collation_database",

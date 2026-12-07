@@ -165,10 +165,6 @@ func buildSetOpIgnore(s setting) planFunc {
 
 func buildSetOpCheckAndIgnore(s setting) planFunc {
 	return func(expr *sqlparser.SetExpr, schema plancontext.VSchema, _ *expressionConverter) (engine.SetOp, error) {
-		if _, ok := expr.Expr.(*sqlparser.Default); ok && isConnectionCharsetVariable(s.name) {
-			value := "@@global." + s.name
-			return planSysVarCheckIgnoreValue(expr, schema, value)
-		}
 		return planSysVarCheckIgnore(expr, schema, s.boolean)
 	}
 }
@@ -275,44 +271,56 @@ func validateConnectionCharsetPlan(inner planFunc) planFunc {
 			return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unsupported connection character set %s for %s: use utf8mb4", sqlparser.String(expr.Expr), expr.Var.Name.Lowered())
 		}
 
-		op, err := inner(expr, vschema, ec)
+		// What is left is judged at execution, once its value is known, before any
+		// assignment of the SET takes effect. DEFAULT is the global value.
+		var op engine.SetOp
+		var err error
+		display := charsetExprDisplay(expr.Expr)
+		if _, ok := expr.Expr.(*sqlparser.Default); ok {
+			op, err = planSysVarCheckIgnoreValue(expr, vschema, "@@global."+expr.Var.Name.Lowered())
+		} else {
+			op, err = inner(expr, vschema, ec)
+		}
 		if err != nil {
 			return nil, err
 		}
-		switch op := op.(type) {
-		case *engine.SysVarCheckAndIgnore:
-			op.CheckConnectionCharset = true
-			op.CharsetExpr = sqlparser.String(expr.Expr)
-		case *engine.SysVarReservedConn:
-			op.CheckConnectionCharset = true
-			op.CharsetExpr = sqlparser.String(expr.Expr)
-		default:
+		check, ok := op.(*engine.SysVarCheckAndIgnore)
+		if !ok {
 			return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "cannot validate connection character set assignment for %s", expr.Var.Name.Lowered())
 		}
-		return op, nil
+		check.CheckConnectionCharset = true
+		check.CharsetExpr = display
+		return check, nil
 	}
+}
+
+// charsetExprDisplay is how an expression that is judged at execution is named in the
+// error: a user variable by its name, as the client wrote it, rather than by the
+// bind variable that carries it.
+func charsetExprDisplay(expr sqlparser.Expr) string {
+	switch expr := expr.(type) {
+	case *sqlparser.Default:
+		return "DEFAULT"
+	case *sqlparser.Argument:
+		if name, ok := strings.CutPrefix(expr.Name, sqlparser.UserDefinedVariableName); ok {
+			return "@" + name
+		}
+	}
+	return sqlparser.String(expr)
 }
 
 func buildSetOpReservedConn(s setting) planFunc {
 	return func(expr *sqlparser.SetExpr, vschema plancontext.VSchema, _ *expressionConverter) (engine.SetOp, error) {
 		if !vschema.SysVarSetEnabled() {
-			if _, isDefault := expr.Expr.(*sqlparser.Default); isDefault && isConnectionCharsetVariable(s.name) {
-				return planSysVarCheckIgnoreValue(expr, vschema, "@@global."+s.name)
-			}
 			return planSysVarCheckIgnore(expr, vschema, s.boolean)
 		}
 		ks, err := vschema.AnyKeyspace()
 		if err != nil {
 			return nil, err
 		}
-		var value string
-		if _, isDefault := expr.Expr.(*sqlparser.Default); isDefault && isConnectionCharsetVariable(s.name) {
-			value = "@@global." + s.name
-		} else {
-			value, err = extractValue(expr, s.boolean)
-			if err != nil {
-				return nil, err
-			}
+		value, err := extractValue(expr, s.boolean)
+		if err != nil {
+			return nil, err
 		}
 
 		value = provideAppliedCase(value, s.storageCase)
@@ -324,15 +332,6 @@ func buildSetOpReservedConn(s setting) planFunc {
 			Expr:              value,
 			SupportSetVar:     s.supportSetVar,
 		}, nil
-	}
-}
-
-func isConnectionCharsetVariable(name string) bool {
-	switch name {
-	case "character_set_client", "character_set_connection", "character_set_results", "collation_connection":
-		return true
-	default:
-		return false
 	}
 }
 
