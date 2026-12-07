@@ -875,3 +875,61 @@ func TestBackupInitSQLReconcilesSuperReadOnlyAfterLockTimeout(t *testing.T) {
 	}
 	assert.True(t, fake.SuperReadOnly.Load(), "super_read_only should be restored after lock release")
 }
+
+// TestBackupInitSQLPrimaryTermChange checks that a primary promoted into a new
+// term during init SQL skips resetting super_read_only, whereas a primary
+// whose term is unchanged still has super_read_only restored.
+func TestBackupInitSQLPrimaryTermChange(t *testing.T) {
+	t.Run("promoted to new term skips reset", func(t *testing.T) {
+		ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_PRIMARY)
+		useFakeBackupStorage(t)
+		fake.SuperReadOnly.Store(true)
+		fake.ReadOnly = true
+		fake.ExpectedExecuteSuperQueryList = []string{"OPTIMIZE TABLE foo"}
+
+		var promoteErr error
+		fake.ExecuteSuperQueryListCallback = func() {
+			fake.ExecuteSuperQueryListCallback = nil
+			_, promoteErr = tm.PromoteReplica(ctx, false)
+		}
+
+		err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{
+			AllowPrimary: true,
+			BackupEngine: new(primaryDrainEngine),
+			InitSql: &tabletmanagerdatapb.BackupRequest_InitSQL{
+				Queries:     []string{"OPTIMIZE TABLE foo"},
+				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
+				Timeout:     &vttime.Duration{Seconds: 30},
+				FailOnError: true,
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, promoteErr)
+		assert.Equal(t, topodatapb.TabletType_PRIMARY, tm.Tablet().Type)
+		assert.False(t, fake.SuperReadOnly.Load(), "primary promoted to a new term must not have super_read_only re-enabled")
+		assert.False(t, fake.ReadOnly, "primary promoted to a new term must remain read-write")
+	})
+
+	t.Run("unchanged term restores super_read_only", func(t *testing.T) {
+		ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_PRIMARY)
+		useFakeBackupStorage(t)
+		fake.SuperReadOnly.Store(true)
+		fake.ReadOnly = true
+		fake.ExpectedExecuteSuperQueryList = []string{"OPTIMIZE TABLE foo"}
+
+		err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{
+			AllowPrimary: true,
+			BackupEngine: new(primaryDrainEngine),
+			InitSql: &tabletmanagerdatapb.BackupRequest_InitSQL{
+				Queries:     []string{"OPTIMIZE TABLE foo"},
+				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
+				Timeout:     &vttime.Duration{Seconds: 30},
+				FailOnError: true,
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, topodatapb.TabletType_PRIMARY, tm.Tablet().Type)
+		assert.True(t, fake.SuperReadOnly.Load(), "super_read_only should be restored when primary term is unchanged")
+		assert.True(t, fake.ReadOnly, "read_only should be restored when primary term is unchanged")
+	})
+}

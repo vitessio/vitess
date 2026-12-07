@@ -286,12 +286,12 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 // times out, it schedules an asynchronous reset once the lock is free so an
 // unpromoted replica does not remain super_read_only=OFF.
 func (tm *TabletManager) resetSuperReadOnlyAfterInitSQL(ctx context.Context, initialTablet *topodatapb.Tablet, reset mysqlctl.ResetSuperReadOnlyFunc, l logutil.Logger) error {
-	resetIfNotPromoted := func() error {
+	resetIfNotPromoted := func(log logutil.Logger) error {
 		latest := tm.Tablet()
 		if latest.Type == topodatapb.TabletType_PRIMARY &&
 			(initialTablet.Type != topodatapb.TabletType_PRIMARY ||
 				!proto.Equal(initialTablet.PrimaryTermStartTime, latest.PrimaryTermStartTime)) {
-			l.Info("Skipping super_read_only reset after init SQL queries because the tablet was promoted to primary")
+			log.Info("Skipping super_read_only reset after init SQL queries because the tablet was promoted to primary")
 			return nil
 		}
 		return reset()
@@ -301,20 +301,23 @@ func (tm *TabletManager) resetSuperReadOnlyAfterInitSQL(ctx context.Context, ini
 		tm.beforeResetSuperReadOnlyLock()
 	}
 	if err := tm.lock(ctx); err != nil {
+		// Background reconciliation must not write to the RPC stream, which may
+		// still be in use by Backup or already closed.
+		bgLogger := logutil.NewConsoleLogger()
 		go tm.tmState.goWatch(func(watchCtx context.Context) {
 			if lockErr := tm.lock(watchCtx); lockErr != nil {
-				l.Error("Failed to acquire action lock to reset super_read_only after init SQL queries", slog.Any("error", lockErr))
+				bgLogger.Error("Failed to acquire action lock to reset super_read_only after init SQL queries", slog.Any("error", lockErr))
 				return
 			}
 			defer tm.unlock()
-			if resetErr := resetIfNotPromoted(); resetErr != nil {
-				l.Error("Failed to reset super_read_only after init SQL queries", slog.Any("error", resetErr))
+			if resetErr := resetIfNotPromoted(bgLogger); resetErr != nil {
+				bgLogger.Error("Failed to reset super_read_only after init SQL queries", slog.Any("error", resetErr))
 			}
 		})
 		return err
 	}
 	defer tm.unlock()
-	return resetIfNotPromoted()
+	return resetIfNotPromoted(l)
 }
 
 // primarySemiSyncAction returns the semi-sync action that the keyspace's
