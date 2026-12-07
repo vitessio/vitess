@@ -410,6 +410,11 @@ func TestChangeCaseWrappedEnumSet(t *testing.T) {
 	enum := NewTypeEx(sqltypes.Enum, collations.CollationUtf8mb4ID, true, 0, 0, nil)
 	set := NewTypeEx(sqltypes.Set, collations.CollationUtf8mb4ID, true, 0, 0, nil)
 	text := NewTypeEx(sqltypes.VarChar, collations.CollationBinaryID, true, 0, 0, nil)
+	enumCI := NewTypeEx(sqltypes.Enum, collations.CollationUtf8mb4ID, true, 0, 0, nil)
+	enumBin := NewTypeEx(sqltypes.Enum, collations.CollationUtf8mb4BinID, true, 0, 0, nil)
+	// the schema gives every column a non-nil Values
+	noValues := EnumSetValues(nil)
+	binaryValues := NewTypeEx(sqltypes.VarBinary, collations.CollationBinaryID, true, 0, 0, &noValues)
 	enumLatin1 := NewTypeEx(sqltypes.Enum, collations.ID(8), true, 0, 0, nil)
 	enumUtf8mb4Bin := NewTypeEx(sqltypes.Enum, collations.CollationUtf8mb4BinID, true, 0, 0, nil)
 
@@ -437,6 +442,11 @@ func TestChangeCaseWrappedEnumSet(t *testing.T) {
 		{`LOWER(column0)`, [2]Type{text, text}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.VarChar, []byte("Ab"))}, 255, `VARBINARY("Ab")`, sqltypes.VarBinary, ""},
 		{`LOWER(COALESCE(column0, column0))`, [2]Type{text, text}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.VarChar, []byte("Ab"))}, 255, `VARBINARY("Ab")`, sqltypes.VarBinary, ""},
 		{`UPPER(CONCAT(column0, column0))`, [2]Type{text, text}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.VarChar, []byte("Ab"))}, 255, `VARBINARY("AbAb")`, sqltypes.VarBinary, ""},
+		// a binary column keeps its value, whatever Values the schema gives its type
+		{`LOWER(column0)`, [2]Type{binaryValues, binaryValues}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.VarBinary, []byte("Ab"))}, 255, `VARBINARY("Ab")`, sqltypes.VarBinary, ""},
+		{`UPPER(column0)`, [2]Type{binaryValues, binaryValues}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.VarBinary, []byte("Ab"))}, 255, `VARBINARY("Ab")`, sqltypes.VarBinary, ""},
+		{`LOWER(column0) = 'ab'`, [2]Type{binaryValues, binaryValues}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.VarBinary, []byte("Ab"))}, 255, `INT64(0)`, sqltypes.Int64, ""},
+		{`UPPER(COALESCE(column0, column1))`, [2]Type{enumCI, enumBin}, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("ab"))}, 255, `VARCHAR("AB")`, sqltypes.VarChar, ""},
 		// a text value next to the ENUM is text in the connection collation
 		{`LOWER(COALESCE(column0, 'X'))`, [2]Type{enum, enum}, [2]sqltypes.Value{sqltypes.NULL}, 255, `VARCHAR("x")`, sqltypes.VarChar, ""},
 		// and fails as any text does when that collation has no case mapping, in both paths
@@ -489,6 +499,52 @@ func TestChangeCaseWrappedEnumSet(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, tc.typ, static.Type(), "bad static type from compiler")
 			}
+		})
+	}
+}
+
+// TestCoalesceEnumCollation checks that COALESCE over ENUM columns keeps the collation
+// that it aggregates, as MySQL does: utf8mb4_bin for a mix of utf8mb4_0900_ai_ci and
+// utf8mb4_bin, in either order, whatever LOWER and UPPER do with the labels. The
+// interpreter has no static types and is not compared.
+func TestCoalesceEnumCollation(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	enumCI := NewTypeEx(sqltypes.Enum, collations.CollationUtf8mb4ID, true, 0, 0, nil)
+	enumBin := NewTypeEx(sqltypes.Enum, collations.CollationUtf8mb4BinID, true, 0, 0, nil)
+
+	for _, tc := range []struct {
+		expression string
+		values     [2]sqltypes.Value
+	}{
+		{`COALESCE(column0, column1) = 'A'`, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("a")), sqltypes.NULL}},
+		{`COALESCE(column1, column0) = 'A'`, [2]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("a")), sqltypes.NULL}},
+	} {
+		t.Run(tc.expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.expression)
+			require.NoError(t, err)
+			compiled, err := Translate(expr, &Config{
+				ResolveColumn: func(col *sqlparser.ColName) (int, error) {
+					if col.Name.String() == "column1" {
+						return 1, nil
+					}
+					return 0, nil
+				},
+				ResolveType: func(expr sqlparser.Expr) (Type, bool) {
+					if col, ok := expr.(*sqlparser.ColName); ok && col.Name.String() == "column1" {
+						return enumBin, true
+					}
+					return enumCI, true
+				},
+				Collation:         collations.CollationUtf8mb4ID,
+				Environment:       venv,
+				NoConstantFolding: true,
+			})
+			require.NoError(t, err)
+			env := EmptyExpressionEnv(venv)
+			env.Row = tc.values[:]
+			vm, err := env.Evaluate(compiled)
+			require.NoError(t, err)
+			require.Equal(t, "INT64(0)", vm.String())
 		})
 	}
 }

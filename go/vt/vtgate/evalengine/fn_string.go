@@ -667,6 +667,7 @@ func enumSetLabelType(arg IR, env *ExpressionEnv) (ctype, bool, error) {
 		}
 	case *builtinCoalesce:
 		var typ ctype
+		var ca collationAggregation
 		hasLabel := false
 		onlyLabels := true
 		for _, inner := range expr.Arguments {
@@ -685,15 +686,18 @@ func enumSetLabelType(arg IR, env *ExpressionEnv) (ctype, bool, error) {
 				return ctype{}, false, err
 			}
 			if innerLabel {
-				if !hasLabel {
-					typ = innerTyp
-					hasLabel = true
+				// the collation is the aggregated one, as the compiler gives it
+				if err := ca.add(innerTyp.Col, env.collationEnv); err != nil {
+					return ctype{}, false, err
 				}
+				typ = innerTyp
+				hasLabel = true
 				continue
 			}
 			onlyLabels = false
 		}
 		if hasLabel && onlyLabels {
+			typ.Col = ca.result()
 			return typ, true, nil
 		}
 	}
@@ -784,7 +788,7 @@ func (call *builtinChangeCase) compile(c *compiler) (ctype, error) {
 	// is no longer a hex or bit literal.
 	res := ctype{Size: str.Size, Col: str.Col, Flag: nullableFlags(str.Flag) | str.Flag&flagExplicitCollation}
 	switch {
-	case str.Type == sqltypes.Enum || str.Type == sqltypes.Set || str.Values != nil:
+	case str.Type == sqltypes.Enum || str.Type == sqltypes.Set || str.Flag&flagEnumSetLabel != 0:
 		// The labels of an ENUM or SET are in the character set of the column, when
 		// it has a collation: keep it, and change their case with it. Otherwise they
 		// are in the connection collation.

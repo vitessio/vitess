@@ -57,6 +57,11 @@ const (
 	// flagExplicitCollation marks that this value has an explicit collation
 	flagExplicitCollation typeFlag = 1 << 10
 
+	// flagEnumSetLabel marks the result of an expression that returns the label of an
+	// ENUM or SET as it is, such as COALESCE, whose type is text in the collation of the
+	// labels
+	flagEnumSetLabel typeFlag = 1 << 12
+
 	// flagAmbiguousType marks that the type of this value depends on the value at runtime
 	// and cannot be computed accurately
 	flagAmbiguousType typeFlag = 1 << 11

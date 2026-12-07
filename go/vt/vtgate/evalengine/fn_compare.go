@@ -68,7 +68,6 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 
 	f := flagNullable
 	var (
-		labelCol    collations.TypedCollation
 		onlyEnumSet = true
 		hasEnumSet  bool
 	)
@@ -83,9 +82,6 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 		switch tt.Type {
 		case sqltypes.Enum, sqltypes.Set:
 			hasEnumSet = true
-			if labelCol.Collation == collations.Unknown {
-				labelCol = tt.Col
-			}
 		case sqltypes.Null:
 		default:
 			onlyEnumSet = false
@@ -111,9 +107,8 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 
 	result := ctype{Type: ta.result(), Flag: f, Col: ca.result()}
 	if onlyEnumSet && hasEnumSet {
-		result.Col = labelCol
-		values := EnumSetValues(nil)
-		result.Values = &values
+		// the collation stays the aggregated one, as MySQL gives it
+		result.Flag |= flagEnumSetLabel
 	}
 	return result, nil
 }
