@@ -1158,8 +1158,6 @@ func GetIntFromValue(val any) int {
 }
 
 // WaitForDetectedProblems waits until the given analysis code, alias, keyspace and shard count matches the count expected.
-// VTOrc deletes the series for a resolved problem instead of exporting it at 0, so an expected count of 0 means the
-// key must be absent rather than present with value 0.
 func WaitForDetectedProblems(t *testing.T, vtorcInstance *cluster.VTOrcProcess, code, alias, ks, shard string, expect int) {
 	t.Helper()
 	key := strings.Join([]string{code, alias, ks, shard}, ".")
@@ -1169,13 +1167,6 @@ func WaitForDetectedProblems(t *testing.T, vtorcInstance *cluster.VTOrcProcess, 
 		problems, ok := vars["DetectedProblems"].(map[string]any)
 		assert.True(c, ok, "DetectedProblems metric not yet available")
 		actual, ok := problems[key]
-		if expect == 0 {
-			assert.False(c, ok,
-				"The metric DetectedProblems[%s] should be absent after the problem is resolved but is %v (all problems: %+v)",
-				key, GetIntFromValue(actual), problems,
-			)
-			return
-		}
 		actual = GetIntFromValue(actual)
 		assert.True(c, ok,
 			"The metric DetectedProblems[%s] should exist but does not (all problems: %+v)",

@@ -428,7 +428,12 @@ func refreshTablets(tablets []*topo.TabletInfo, query string, args []any, loader
 	for _, tabletAlias := range toForget {
 		if err := inst.ForgetInstance(tabletAlias); err != nil {
 			log.Error("Failed to forget instance", slog.String("tablet", topoproto.TabletAliasString(tabletAlias)), slog.Any("error", err))
+			continue
 		}
+		// ForgetInstance deletes the tablet's errant-GTID series, which lives
+		// in the inst package. Delete its detected-problems series too, which
+		// lives here, so a forgotten tablet leaves no series behind.
+		deleteDetectedProblemsForTablet(topoproto.TabletAliasString(tabletAlias))
 	}
 }
 

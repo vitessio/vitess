@@ -447,6 +447,23 @@ func (mg *GaugesWithMultiLabels) DeleteKey(key string) {
 	mg.delete(key)
 }
 
+// DeleteByLabel deletes every gauge series whose label at position labelIndex
+// matches labelValue, so those series are no longer exported. Use it when you
+// know only one label value and not the full label tuple, e.g. deleting all
+// series of one tablet from a gauge labelled by analysis, tablet alias,
+// keyspace and shard. Series that don't have a label at labelIndex are left
+// untouched.
+func (mg *GaugesWithMultiLabels) DeleteByLabel(labelIndex int, labelValue string) {
+	mg.mu.Lock()
+	defer mg.mu.Unlock()
+	want := safeLabel(labelValue)
+	for key := range mg.counts {
+		if parts := strings.Split(key, "."); labelIndex < len(parts) && parts[labelIndex] == want {
+			delete(mg.counts, key)
+		}
+	}
+}
+
 // GaugesFuncWithMultiLabels is a wrapper around CountersFuncWithMultiLabels
 // for values that go up/down for implementations (like Prometheus) that
 // need to differ between Counters and Gauges.
