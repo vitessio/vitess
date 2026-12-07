@@ -113,7 +113,7 @@ func (s *Server) Close() {
 	s.cli = nil
 }
 
-func newTLSConfig(certPath, keyPath, caPath string) (*tls.Config, error) {
+func newTLSConfig(endpoint, certPath, keyPath, caPath string) (*tls.Config, error) {
 	var (
 		tlscfg *tls.Config
 		cert   *tls.Certificate
@@ -128,14 +128,14 @@ func newTLSConfig(certPath, keyPath, caPath string) (*tls.Config, error) {
 		}
 	}
 
-	if caPath != "" {
+	if caPath != "" && requiresTLS(endpoint) {
 		cp, err = tlsutil.NewCertPool([]string{caPath})
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	if (certPath != "" && keyPath != "") || caPath != "" {
+	if (certPath != "" && keyPath != "") || (caPath != "" && requiresTLS(endpoint)) {
 		tlscfg = &tls.Config{
 			MinVersion:         tls.VersionTLS12,
 			RootCAs:            cp,
@@ -150,6 +150,12 @@ func newTLSConfig(certPath, keyPath, caPath string) (*tls.Config, error) {
 	return tlscfg, nil
 }
 
+func requiresTLS(endpoint string) bool {
+	endpoint = strings.ToLower(endpoint)
+	return strings.HasPrefix(endpoint, "https://") ||
+		strings.HasPrefix(endpoint, "unixs:")
+}
+
 // NewServerWithOpts creates a new server with the provided TLS options
 func NewServerWithOpts(serverAddr, root, certPath, keyPath, caPath string) (*Server, error) {
 	// TODO: Rename this to NewServer and change NewServer to a name that signifies it uses the process-wide TLS settings.
@@ -158,7 +164,7 @@ func NewServerWithOpts(serverAddr, root, certPath, keyPath, caPath string) (*Ser
 		DialTimeout: 5 * time.Second,
 	}
 
-	tlscfg, err := newTLSConfig(certPath, keyPath, caPath)
+	tlscfg, err := newTLSConfig(config.Endpoints[0], certPath, keyPath, caPath)
 	if err != nil {
 		return nil, err
 	}
