@@ -104,6 +104,10 @@ func TestGaugesWithMultiLabelsDeleteByLabel(t *testing.T) {
 	c.DeleteByLabel(3, "k")
 	assert.Equal(t, int64(3), c.Counts()["x.t2.k"])
 
+	// A negative index is treated as no match and deletes nothing.
+	c.DeleteByLabel(-1, "t1")
+	assert.Equal(t, int64(3), c.Counts()["x.t2.k"])
+
 	// Label values are escaped like the stored keys, so dots match too.
 	c.Set([]string{"x", "t.3", "k"}, 4)
 	c.DeleteByLabel(1, "t.3")

@@ -458,7 +458,7 @@ func (mg *GaugesWithMultiLabels) DeleteByLabel(labelIndex int, labelValue string
 	defer mg.mu.Unlock()
 	want := safeLabel(labelValue)
 	for key := range mg.counts {
-		if parts := strings.Split(key, "."); labelIndex < len(parts) && parts[labelIndex] == want {
+		if parts := strings.Split(key, "."); labelIndex >= 0 && labelIndex < len(parts) && parts[labelIndex] == want {
 			delete(mg.counts, key)
 		}
 	}

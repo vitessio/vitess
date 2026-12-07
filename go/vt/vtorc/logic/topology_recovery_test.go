@@ -841,6 +841,59 @@ func TestDeleteDetectedProblemsForTablet(t *testing.T) {
 	assert.EqualValues(t, 1, detectedProblems.Counts()[detectedProblems.GetLabelName(string(inst.ReplicationStopped), staying, "ks", "0")])
 }
 
+// TestUpdateDetectedProblemsGaugeSerializesWithForgetDelete interleaves the
+// two critical sections that share detectedProblemsGaugeMu. Without the mutex,
+// a publish that started before the forget-time deletion could Set a series
+// after the delete removed it, leaving an orphan series at 0 forever.
+func TestUpdateDetectedProblemsGaugeSerializesWithForgetDelete(t *testing.T) {
+	detectedProblems.ResetAll()
+	defer detectedProblems.ResetAll()
+
+	alias := "zone1-0000000100"
+	names := []string{string(inst.ReplicationStopped), alias, "ks", "0"}
+	key := detectedProblems.GetLabelName(names...)
+
+	// A publish that started before the forget: hold the shared mutex while
+	// its Set lands, and check the forget-time deletion waits for it.
+	detectedProblemsGaugeMu.Lock()
+	detectedProblems.Set(names, 1)
+	deleteDone := make(chan struct{})
+	go func() {
+		deleteDetectedProblemsForTablet(alias)
+		close(deleteDone)
+	}()
+	select {
+	case <-deleteDone:
+		t.Fatal("deleteDetectedProblemsForTablet must not run while a publish holds the shared mutex")
+	case <-time.After(50 * time.Millisecond):
+	}
+	detectedProblemsGaugeMu.Unlock()
+	<-deleteDone
+
+	// The publish landed before the deletion, so the deletion removes its
+	// series and no orphan is left behind.
+	_, ok := detectedProblems.Counts()[key]
+	assert.False(t, ok, "the forget-time deletion must remove the series the publish landed before it")
+
+	// The converse ordering: the deletion's critical section runs first; a
+	// publish must wait for it instead of interleaving. In production the
+	// forget cache is set before the deletion runs, so the waiting publish
+	// then sees the tablet as forgotten and skips it.
+	detectedProblemsGaugeMu.Lock()
+	updateDone := make(chan struct{})
+	go func() {
+		updateDetectedProblemsGauge(nil)
+		close(updateDone)
+	}()
+	select {
+	case <-updateDone:
+		t.Fatal("updateDetectedProblemsGauge must not run while the forget-time deletion holds the shared mutex")
+	case <-time.After(50 * time.Millisecond):
+	}
+	detectedProblemsGaugeMu.Unlock()
+	<-updateDone
+}
+
 func TestRecoverShardAnalyses(t *testing.T) {
 	// DeadPrimary and PrimaryHasPrimary have detectionAnalysisPriorityShardWideAction,
 	// so they require ordered execution. ReplicationStopped requires ordered execution
