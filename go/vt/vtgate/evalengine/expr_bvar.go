@@ -120,15 +120,16 @@ func (bv *BindVariable) typeof(env *ExpressionEnv) (ctype, error) {
 	}
 }
 
-// bindVarSizeScale derieves the declared size and scale of an untypes bind
-// variable from its value.
+// bindVarSizeScale infers precision metadata for an untyped bind variable
 func bindVarSizeScale(bvar *querypb.BindVariable) (int32, int32) {
 	if len(bvar.Value) == 0 {
 		return 0, 0
 	}
 	switch tt := bvar.Type; {
 	case sqltypes.IsDecimal(tt):
-		return decimal.SizeAndScaleFromString(string(bvar.Value))
+		// Leave width unknown so values with the same scale share a compiled variant.
+		_, scale := decimal.SizeAndScaleFromString(string(bvar.Value))
+		return 0, scale
 	case tt == sqltypes.Datetime || tt == sqltypes.Timestamp || tt == sqltypes.Time:
 		prec := min(datetime.SizeFromString(string(bvar.Value)), datetime.DefaultPrecision)
 		return prec, prec

@@ -1676,6 +1676,49 @@ func TestCompiledUntypedBindVariablePrecision(t *testing.T) {
 	}
 }
 
+// TestCompiledUntypedDecimalBindVariableCache checks that changing the decimal
+// width does not create another compiled variant, but changing the scale does.
+func TestCompiledUntypedDecimalBindVariableCache(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	expr, err := venv.Parser().ParseExpr("round(:v, 1)")
+	require.NoError(t, err)
+	translated, err := evalengine.Translate(expr, &evalengine.Config{
+		Collation:   collations.CollationUtf8mb4ID,
+		Environment: venv,
+	})
+	require.NoError(t, err)
+	untyped, ok := translated.(*evalengine.UntypedExpr)
+	require.True(t, ok)
+	bindVars := map[string]*querypb.BindVariable{}
+	env := evalengine.NewExpressionEnv(t.Context(), bindVars, evalengine.NewEmptyVCursor(venv, time.UTC))
+	var first *evalengine.CompiledExpr
+	for _, tc := range []struct {
+		value     sqltypes.DecimalString
+		want      string
+		sameScale bool
+	}{
+		{"9.5", "DECIMAL(9.5)", true},
+		{"99.5", "DECIMAL(99.5)", true},
+		{"12", "DECIMAL(12)", false},
+		{"999.5", "DECIMAL(999.5)", true},
+	} {
+		bindVars["v"] = sqltypes.DecimalBindVariable(tc.value)
+		compiled, err := untyped.Compile(env)
+		require.NoError(t, err)
+		switch {
+		case first == nil:
+			first = compiled
+		case tc.sameScale:
+			require.Same(t, first, compiled, "value %s should reuse the compiled variant", tc.value)
+		default:
+			require.NotSame(t, first, compiled, "value %s needs a different scale", tc.value)
+		}
+		result, err := env.EvaluateVM(compiled)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, result.String())
+	}
+}
+
 // TestCompiledTypedBindVariablePrecision checks that the size and scale
 // declared by a normalized literal Argument reach the compiled expression.
 func TestCompiledTypedBindVariablePrecision(t *testing.T) {
