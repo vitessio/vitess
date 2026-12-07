@@ -756,19 +756,17 @@ func TestBackupInitSQLResetsSuperReadOnlyOnReplica(t *testing.T) {
 	fake.ExpectedExecuteSuperQueryList = []string{"OPTIMIZE TABLE foo"}
 
 	superReadOnlyDuringQuery := true
-	superReadOnlyWhileLocked := true
+	superReadOnlyBeforeLock := true
 	lockHeld := make(chan struct{})
-	releaseLock := make(chan struct{})
+	waitingForLock := make(chan struct{})
+	tm.beforeResetSuperReadOnlyLock = func() {
+		close(waitingForLock)
+	}
 	fake.ExecuteSuperQueryListCallback = func() {
 		fake.ExecuteSuperQueryListCallback = nil
 		superReadOnlyDuringQuery = fake.SuperReadOnly.Load()
 		require.NoError(t, tm.lock(ctx))
 		close(lockHeld)
-		go func() {
-			<-releaseLock
-			superReadOnlyWhileLocked = fake.SuperReadOnly.Load()
-			tm.unlock()
-		}()
 	}
 
 	backupDone := make(chan error, 1)
@@ -784,15 +782,22 @@ func TestBackupInitSQLResetsSuperReadOnlyOnReplica(t *testing.T) {
 		})
 	}()
 
-	<-lockHeld
-	// Give the init SQL reset path a moment to reach tm.lock and verify it
-	// does not reset super_read_only while the action lock is held.
-	time.Sleep(50 * time.Millisecond)
-	close(releaseLock)
+	select {
+	case <-lockHeld:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for init SQL query to acquire action lock")
+	}
+	select {
+	case <-waitingForLock:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for super_read_only reset to reach action lock")
+	}
+	superReadOnlyBeforeLock = fake.SuperReadOnly.Load()
+	tm.unlock()
 
 	require.NoError(t, <-backupDone)
 	assert.False(t, superReadOnlyDuringQuery, "super_read_only should be disabled while init SQL runs")
-	assert.False(t, superReadOnlyWhileLocked, "super_read_only reset must wait for the action lock")
+	assert.False(t, superReadOnlyBeforeLock, "super_read_only reset must wait for the action lock")
 	assert.Equal(t, topodatapb.TabletType_REPLICA, tm.Tablet().Type)
 	assert.True(t, fake.SuperReadOnly.Load(), "super_read_only should be restored on replica")
 	assert.True(t, fake.ReadOnly, "read_only should be restored on replica")

@@ -297,8 +297,11 @@ func (tm *TabletManager) resetSuperReadOnlyAfterInitSQL(ctx context.Context, ini
 		return reset()
 	}
 
+	if tm.beforeResetSuperReadOnlyLock != nil {
+		tm.beforeResetSuperReadOnlyLock()
+	}
 	if err := tm.lock(ctx); err != nil {
-		tm.tmState.goWatch(func(watchCtx context.Context) {
+		go tm.tmState.goWatch(func(watchCtx context.Context) {
 			if lockErr := tm.lock(watchCtx); lockErr != nil {
 				l.Error("Failed to acquire action lock to reset super_read_only after init SQL queries", slog.Any("error", lockErr))
 				return
