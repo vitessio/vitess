@@ -421,32 +421,6 @@ func (mg *GaugesWithMultiLabels) ResetKey(key string) {
 	mg.set(key, 0)
 }
 
-// Delete removes the gauge series for the given label values entirely, so it
-// is no longer exported, instead of being exported at 0.
-// len(names) must be equal to len(Labels).
-//
-// Pull-based backends (Prometheus, /debug/vars) drop the series. Push-based
-// backends (statsd, opentsdb) only stop sending updates, so a statsd server
-// can keep reporting the gauge's last value.
-func (mg *GaugesWithMultiLabels) Delete(names []string) {
-	if len(names) != len(mg.labels) {
-		panic("GaugesWithMultiLabels: wrong number of values in Delete")
-	}
-	mg.delete(safeJoinLabels(names, mg.combinedLabels))
-}
-
-// DeleteKey deletes a specific key from the gauges, so the series is no
-// longer exported.
-//
-// It is the equivalent of `Delete(names)` except that it expects the key to
-// be obtained from the internal counters map.
-//
-// This is useful when you range over all internal counts and you want to
-// delete specific keys.
-func (mg *GaugesWithMultiLabels) DeleteKey(key string) {
-	mg.delete(key)
-}
-
 // DeleteByLabel deletes every gauge series whose label at position labelIndex
 // matches labelValue, so those series are no longer exported. Use it when you
 // know only one label value and not the full label tuple, e.g. deleting all
