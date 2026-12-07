@@ -21,6 +21,7 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+	"unicode/utf8"
 
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/collations/charset"
@@ -375,8 +376,17 @@ func changeCaseUnicode(dst, src []byte, cs charset.Charset, upper bool) []byte {
 	// No mapping in the table encodes longer than its source character, so
 	// reserving len(src) lets the loop append without growing dst again.
 	dst = slices.Grow(dst, len(src))
+	// UTF-8 text, JSON's included, is often mostly ASCII, which needs no
+	// decoding.
+	asciiRuns := isUTF8(cs)
 	var encoded [4]byte
 	for len(src) > 0 {
+		if asciiRuns && src[0] < utf8.RuneSelf {
+			dst, src = changeCaseASCII(dst, src, upper)
+			if len(src) == 0 {
+				break
+			}
+		}
 		r, width, ok := cs.DecodeRune(src)
 		if ok {
 			if changed := unicaseInfo_default.changeCase(r, upper); changed != r {
@@ -395,6 +405,31 @@ func changeCaseUnicode(dst, src []byte, cs charset.Charset, upper bool) []byte {
 		src = src[width:]
 	}
 	return dst
+}
+
+// changeCaseASCII appends the ASCII characters at the start of src, encoded in
+// UTF-8, to dst with their case changed through unicaseInfo_default, and
+// returns dst and the rest of src. UTF-8 encodes an ASCII character as its
+// code point in one byte, and the table maps every ASCII character to an ASCII
+// character, so these bytes need no charset decoding or encoding.
+func changeCaseASCII(dst, src []byte, upper bool) ([]byte, []byte) {
+	for i, b := range src {
+		if b >= utf8.RuneSelf {
+			return dst, src[i:]
+		}
+		dst = append(dst, byte(unicaseInfo_default.changeCase(rune(b), upper)))
+	}
+	return dst, nil
+}
+
+// isUTF8 reports whether cs is utf8mb3 or utf8mb4.
+func isUTF8(cs charset.Charset) bool {
+	switch cs.(type) {
+	case charset.Charset_utf8mb3, charset.Charset_utf8mb4:
+		return true
+	default:
+		return false
+	}
 }
 
 func collationBinary(left, right []byte, rightPrefix bool) int {

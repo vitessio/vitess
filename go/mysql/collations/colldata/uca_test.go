@@ -226,13 +226,20 @@ func TestMalformedInput(t *testing.T) {
 // the Unicode character sets against MySQL 8.0.46 and 8.4.9. They use MySQL's
 // default case table, which leaves characters outside the BMP, and characters
 // that later Unicode versions gave a case mapping, in their case. It also
-// checks that each case change allocates its result only once.
+// checks every ASCII character, which the UTF-8 character sets change without
+// decoding, and that each case change allocates its result only once.
 func TestUnicodeBinCaseChange(t *testing.T) {
 	// a, ÿ, dotless ı, final ς, KELVIN SIGN, ⱥ, capital ẞ, then DESERET 𐐨.
 	const supplementary = "\U00010428"
 	const input = "a\u00ff\u0131\u03c2\u212a\u2c65\u1e9e" + supplementary
 	const upper = "A\u0178I\u03a3\u212a\u2c65\u1e9e" + supplementary
 	const lower = "a\u00ff\u0131\u03c2k\u2c65\u1e9e" + supplementary
+	// Of the ASCII characters, only a to z and A to Z change case.
+	asciiBytes := make([]byte, utf8.RuneSelf)
+	for i := range asciiBytes {
+		asciiBytes[i] = byte(i)
+	}
+	ascii := string(asciiBytes)
 	names := []string{
 		"utf8mb4_bin", "utf8mb3_bin", "utf16_bin", "utf16le_bin", "utf32_bin", "ucs2_bin",
 	}
@@ -248,6 +255,11 @@ func TestUnicodeBinCaseChange(t *testing.T) {
 				upperWant = strings.TrimSuffix(upperWant, supplementary)
 				lowerWant = strings.TrimSuffix(lowerWant, supplementary)
 			}
+			// ASCII on both sides, so the input starts and ends in an ASCII run
+			// and goes back to one after the other characters.
+			in = ascii + in + ascii
+			upperWant = strings.ToUpper(ascii) + upperWant + strings.ToUpper(ascii)
+			lowerWant = strings.ToLower(ascii) + lowerWant + strings.ToLower(ascii)
 			src, err := charset.ConvertFromUTF8(nil, cs, []byte(in))
 			require.NoError(t, err)
 
