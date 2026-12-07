@@ -619,3 +619,20 @@ func testKeyspaceLock(t *testing.T, ts *topo.Server) {
 		require.NoError(t, err)
 	}
 }
+
+func TestNewTLSConfigWithClientCertAndCAOnBareEndpoint(t *testing.T) {
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+
+	tlsConfig, err := newTLSConfig(
+		"localhost:2379",
+		certs.ClientCert,
+		certs.ClientKey,
+		certs.ServerCA,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, tlsConfig)
+
+	want, err := tlsutil.NewCertPool([]string{certs.ServerCA})
+	require.NoError(t, err)
+	require.True(t, want.Equal(tlsConfig.RootCAs))
+}

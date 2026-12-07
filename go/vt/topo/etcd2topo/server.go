@@ -128,7 +128,7 @@ func newTLSConfig(endpoint, certPath, keyPath, caPath string) (*tls.Config, erro
 		}
 	}
 
-	if caPath != "" && requiresTLS(endpoint) {
+	if caPath != "" && (cert != nil || requiresTLS(endpoint)) {
 		cp, err = tlsutil.NewCertPool([]string{caPath})
 		if err != nil {
 			return nil, err
