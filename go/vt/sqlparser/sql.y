@@ -6256,9 +6256,13 @@ alter_table_options:
   {
     $$ = &DDL{Action: AlterStr}
   }
-| AUTO_INCREMENT equal_opt expression
+| AUTO_INCREMENT equal_opt INTEGRAL
   {
-    $$ = &DDL{Action: AlterStr, AutoIncSpec: &AutoIncSpec{Value: tryCastExpr($3)}}
+    $$ = &DDL{Action: AlterStr, AutoIncSpec: &AutoIncSpec{Value: NewIntVal($3)}}
+  }
+| AUTO_INCREMENT equal_opt FLOAT
+  {
+    $$ = &DDL{Action: AlterStr, AutoIncSpec: &AutoIncSpec{Value: NewFloatVal($3)}}
   }
 | AVG_ROW_LENGTH equal_opt table_opt_value
   {

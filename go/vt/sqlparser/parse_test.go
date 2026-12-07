@@ -4466,6 +4466,18 @@ var (
 			output: "alter table t",
 		},
 		{
+			input:  "alter table t auto_increment 5",
+			output: "alter table t",
+		},
+		{
+			input:  "alter table t auto_increment = 1.5",
+			output: "alter table t",
+		},
+		{
+			input:  "alter table t auto_increment = 0.0",
+			output: "alter table t",
+		},
+		{
 			input:  "alter table t avg_row_length=1",
 			output: "alter table t",
 		},
@@ -6489,6 +6501,43 @@ func TestInvalid(t *testing.T) {
 		},
 		{
 			input: "select max(*) over () from t",
+			err:   "syntax error",
+		},
+		// https://github.com/dolthub/dolt/issues/12584
+		{
+			input: "ALTER TABLE test2 AUTO_INCREMENT = TRUE;",
+			err:   "syntax error",
+		},
+		{
+			input: "ALTER TABLE test2 AUTO_INCREMENT = FALSE;",
+			err:   "syntax error",
+		},
+		{
+			input: "ALTER TABLE test2 AUTO_INCREMENT = NULL;",
+			err:   "syntax error",
+		},
+		{
+			input: "ALTER TABLE test2 AUTO_INCREMENT = 'a';",
+			err:   "syntax error",
+		},
+		{
+			input: "ALTER TABLE test2 AUTO_INCREMENT = -1;",
+			err:   "syntax error",
+		},
+		{
+			input: "ALTER TABLE test2 AUTO_INCREMENT = -0.0;",
+			err:   "syntax error",
+		},
+		{
+			input: "ALTER TABLE test2 AUTO_INCREMENT = -1.5;",
+			err:   "syntax error",
+		},
+		{
+			input: "ALTER TABLE test2 AUTO_INCREMENT = -0;",
+			err:   "syntax error",
+		},
+		{
+			input: "ALTER TABLE test2 AUTO_INCREMENT = 0x10;",
 			err:   "syntax error",
 		},
 	}
