@@ -151,7 +151,8 @@ release branch's tag-triggered `docker_build_images.yml`, as before, and the Jav
 
 The dry run needs no settings. The weekly schedule runs only in `vitessio/vitess`, for the release
 branches listed in `release.yml`'s `schedule` job: add `release-X.0` there once vX.0.0 is out, and remove
-it at its end of life.
+it at its end of life (see [How to Release](./how-to-release.md#release) and the
+[End-of-Life Process](./eol-process.md)).
 
 Needed for the dry run in a fork that rehearses the workflow:
 
@@ -168,7 +169,8 @@ Needed for the release run and publishing:
 - The release-branch patterns in rulesets of their own, separate from `main`'s
   (`require-pull-request-release`, `restrict-updates-release`), with the release App as bypass actor.
   The App is also a bypass actor of each supported branch's `require-status-checks-release-X.0` and of
-  `protect-release-tags`. When a release branch is cut, add the App to its new status checks ruleset.
+  `protect-release-tags`. Add the App to a release branch's status checks ruleset with its GA release,
+  and remove it at its end of life.
   The maintainers stay bypass actors of `protect-release-tags` while RC and GA releases are still
   tagged by hand with the `vitess-releaser` tool; then the App becomes its only bypass actor.
 - A `release` environment restricted to `main`, holding the release App's client ID (environment variable
