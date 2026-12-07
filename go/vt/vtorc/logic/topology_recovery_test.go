@@ -797,6 +797,50 @@ func TestShardWideRecoveryIgnoredTablets(t *testing.T) {
 	}
 }
 
+func TestUpdateDetectedProblemsGauge(t *testing.T) {
+	detectedProblems.ResetAll()
+	defer detectedProblems.ResetAll()
+
+	active := map[string][]*inst.DetectionAnalysis{
+		"ks/0": {{
+			Analysis:              inst.ReplicationStopped,
+			AnalyzedInstanceAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
+			AnalyzedKeyspace:      "ks",
+			AnalyzedShard:         "0",
+		}},
+	}
+	// A series for another tablet's problem that has since resolved.
+	resolvedKey := detectedProblems.GetLabelName(string(inst.PrimaryIsReadOnly), "zone1-0000000101", "ks", "0")
+	detectedProblems.Set([]string{string(inst.PrimaryIsReadOnly), "zone1-0000000101", "ks", "0"}, 1)
+
+	updateDetectedProblemsGauge(active)
+
+	activeKey := detectedProblems.GetLabelName(string(inst.ReplicationStopped), "zone1-0000000100", "ks", "0")
+	assert.EqualValues(t, 1, detectedProblems.Counts()[activeKey])
+	resolved, ok := detectedProblems.Counts()[resolvedKey]
+	require.True(t, ok, "a resolved problem's series must still be present")
+	assert.EqualValues(t, 0, resolved, "a resolved problem must report 0, not be deleted")
+}
+
+func TestDeleteDetectedProblemsForTablet(t *testing.T) {
+	detectedProblems.ResetAll()
+	defer detectedProblems.ResetAll()
+
+	forgotten := "zone1-0000000100"
+	staying := "zone1-0000000101"
+	detectedProblems.Set([]string{string(inst.ReplicationStopped), forgotten, "ks", "0"}, 1)
+	detectedProblems.Set([]string{string(inst.PrimaryIsReadOnly), forgotten, "ks", "0"}, 1)
+	detectedProblems.Set([]string{string(inst.ReplicationStopped), staying, "ks", "0"}, 1)
+
+	deleteDetectedProblemsForTablet(forgotten)
+
+	for _, analysis := range []inst.AnalysisCode{inst.ReplicationStopped, inst.PrimaryIsReadOnly} {
+		_, ok := detectedProblems.Counts()[detectedProblems.GetLabelName(string(analysis), forgotten, "ks", "0")]
+		assert.Falsef(t, ok, "the forgotten tablet's %s series should be deleted", analysis)
+	}
+	assert.EqualValues(t, 1, detectedProblems.Counts()[detectedProblems.GetLabelName(string(inst.ReplicationStopped), staying, "ks", "0")])
+}
+
 func TestRecoverShardAnalyses(t *testing.T) {
 	// DeadPrimary and PrimaryHasPrimary have detectionAnalysisPriorityShardWideAction,
 	// so they require ordered execution. ReplicationStopped requires ordered execution

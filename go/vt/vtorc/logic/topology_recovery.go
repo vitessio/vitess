@@ -124,13 +124,10 @@ var (
 	// detectedProblems is used to track the number of detected problems.
 	//
 	// When an issue is active it will be set to 1, when it is no longer active
-	// its series is deleted so it is no longer exported.
-	detectedProblems = stats.NewGaugesWithMultiLabels("DetectedProblems", "Count of the different detected problems", []string{
-		"Analysis",
-		"TabletAlias",
-		"Keyspace",
-		"Shard",
-	})
+	// it will be reset back to 0. Series of forgotten tablets are deleted in
+	// the forget path so they don't accumulate.
+	detectedProblemsLabels = []string{"Analysis", "TabletAlias", "Keyspace", "Shard"}
+	detectedProblems       = stats.NewGaugesWithMultiLabels("DetectedProblems", "Count of the different detected problems", detectedProblemsLabels)
 
 	// shardsLockCounter is a count of in-flight shard locks.
 	shardsLockCounter atomic.Int64
@@ -1446,32 +1443,8 @@ func CheckAndRecover() {
 
 	// Regardless of if the problem is solved or not we want to monitor active
 	// issues, we use a map of labels and set a counter to `1` for each problem
-	// then we delete any series that is not present in the current analysis.
-	active := make(map[string]struct{})
-	for _, shardAnalyses := range analysisByShard {
-		for _, e := range shardAnalyses {
-			if e.Analysis != inst.NoProblem {
-				names := [...]string{
-					string(e.Analysis),
-					topoproto.TabletAliasString(e.AnalyzedInstanceAlias),
-					e.AnalyzedKeyspace,
-					e.AnalyzedShard,
-				}
-
-				key := detectedProblems.GetLabelName(names[:]...)
-				active[key] = struct{}{}
-				detectedProblems.Set(names[:], 1)
-			}
-		}
-	}
-
-	// Delete any non-active problems so their series are no longer exported
-	// instead of lingering at 0 forever.
-	for key := range detectedProblems.Counts() {
-		if _, ok := active[key]; !ok {
-			detectedProblems.DeleteKey(key)
-		}
-	}
+	// then we reset any counter that is not present in the current analysis.
+	updateDetectedProblemsGauge(analysisByShard)
 
 	// Shuffle shard keys to ensure random processing order. Randomness helps reduce
 	// global shard lock contention when many VTOrcs watch the same shard(s). Within
@@ -1487,6 +1460,49 @@ func CheckAndRecover() {
 			recoverShardAnalyses(analysisByShard[key], executeCheckAndRecoverFunction)
 		}()
 	}
+}
+
+// updateDetectedProblemsGauge publishes the detected-problems gauge: every
+// currently active problem is set to 1, and every other known series is reset
+// to 0 (not deleted, so dashboards matching `== 0` for a resolved problem keep
+// working). Problems of tablets that are being forgotten are skipped, so a
+// tick that started before the forget cannot recreate the series that the
+// forget path deletes.
+func updateDetectedProblemsGauge(analysisByShard map[string][]*inst.DetectionAnalysis) {
+	active := make(map[string]struct{})
+	for _, shardAnalyses := range analysisByShard {
+		for _, e := range shardAnalyses {
+			if e.Analysis != inst.NoProblem {
+				if inst.InstanceIsForgotten(e.AnalyzedInstanceAlias) {
+					continue
+				}
+				names := [...]string{
+					string(e.Analysis),
+					topoproto.TabletAliasString(e.AnalyzedInstanceAlias),
+					e.AnalyzedKeyspace,
+					e.AnalyzedShard,
+				}
+
+				key := detectedProblems.GetLabelName(names[:]...)
+				active[key] = struct{}{}
+				detectedProblems.Set(names[:], 1)
+			}
+		}
+	}
+
+	// Reset any non-active problems.
+	for key := range detectedProblems.Counts() {
+		if _, ok := active[key]; !ok {
+			detectedProblems.ResetKey(key)
+		}
+	}
+}
+
+// deleteDetectedProblemsForTablet deletes every detected-problems series that
+// belongs to the given tablet alias. It is called when a tablet is forgotten,
+// so series of tablets that leave the cluster don't accumulate.
+func deleteDetectedProblemsForTablet(tabletAliasString string) {
+	detectedProblems.DeleteByLabel(slices.Index(detectedProblemsLabels, "TabletAlias"), tabletAliasString)
 }
 
 func postPrsCompletion(topologyRecovery *TopologyRecovery, analysisEntry *inst.DetectionAnalysis, promotedReplica *inst.Instance) {

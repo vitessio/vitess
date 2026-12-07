@@ -390,7 +390,7 @@ func TestVTOrcRepairs(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 200, status)
 
-		// wait for the detected problem's series to be deleted (an expected count of 0 means absent).
+		// wait for detected problem to be cleared.
 		utils.WaitForDetectedProblems(
 			t, vtOrcProcess,
 			string(inst.PrimaryIsReadOnly),

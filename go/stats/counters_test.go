@@ -80,6 +80,38 @@ func TestGaugesWithMultiLabelsDelete(t *testing.T) {
 	assert.Equal(t, int64(7), c.Counts()["c1.c2"])
 }
 
+func TestGaugesWithMultiLabelsDeleteByLabel(t *testing.T) {
+	clearStats()
+	c := NewGaugesWithMultiLabels("gauges_multi_labels_delete_by_label", "help", []string{"a", "b", "c"})
+	c.Set([]string{"x", "t1", "k"}, 1)
+	c.Set([]string{"y", "t1", "k"}, 2)
+	c.Set([]string{"x", "t2", "k"}, 3)
+
+	// DeleteByLabel removes every series matching one label value, leaving
+	// the others alone.
+	c.DeleteByLabel(1, "t1")
+	_, ok := c.Counts()["x.t1.k"]
+	assert.False(t, ok, "series with label value t1 should be gone")
+	_, ok = c.Counts()["y.t1.k"]
+	assert.False(t, ok, "series with label value t1 should be gone")
+	assert.Equal(t, int64(3), c.Counts()["x.t2.k"])
+
+	// An exact label match is required, not a substring match.
+	c.DeleteByLabel(1, "t")
+	assert.Equal(t, int64(3), c.Counts()["x.t2.k"])
+
+	// An out-of-range index deletes nothing.
+	c.DeleteByLabel(3, "k")
+	assert.Equal(t, int64(3), c.Counts()["x.t2.k"])
+
+	// Label values are escaped like the stored keys, so dots match too.
+	c.Set([]string{"x", "t.3", "k"}, 4)
+	c.DeleteByLabel(1, "t.3")
+	_, ok = c.Counts()["x.t_3.k"]
+	assert.False(t, ok, "series with a dot in the label value should be matched escaped")
+	assert.Equal(t, int64(3), c.Counts()["x.t2.k"])
+}
+
 // TestGaugesDeleteConcurrentWithCounts verifies that Delete/DeleteKey are safe
 // to call concurrently with Counts(), which the Prometheus backend does on
 // every scrape.
