@@ -23,6 +23,8 @@ import (
 	"log/slog"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"vitess.io/vitess/go/protoutil"
 	"vitess.io/vitess/go/vt/proto/vttime"
 	"vitess.io/vitess/go/vt/topotools"
@@ -102,15 +104,7 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 		InitSQL:              req.InitSql.CloneVT(),
 		IncludeBinlogs:       req.IncludeBinlogs,
 		ResetSuperReadOnly: func(resetCtx context.Context, reset mysqlctl.ResetSuperReadOnlyFunc) error {
-			if err := tm.lock(resetCtx); err != nil {
-				return err
-			}
-			defer tm.unlock()
-			if tablet.Type != topodatapb.TabletType_PRIMARY && tm.Tablet().Type == topodatapb.TabletType_PRIMARY {
-				l.Info("Skipping super_read_only reset after init SQL queries because the tablet was promoted to primary")
-				return nil
-			}
-			return reset()
+			return tm.resetSuperReadOnlyAfterInitSQL(resetCtx, currentTablet, reset, l)
 		},
 	}
 	// Refuse an invalid IncludeBinlogs request before the init SQL queries run.
@@ -284,6 +278,40 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 	returnErr := mysqlctl.Backup(ctx, backupParams)
 
 	return returnErr
+}
+
+// resetSuperReadOnlyAfterInitSQL restores super_read_only under the action
+// lock, skipping the reset if the tablet was promoted to PRIMARY since
+// initialTablet was captured from local state. If acquiring the action lock
+// times out, it schedules an asynchronous reset once the lock is free so an
+// unpromoted replica does not remain super_read_only=OFF.
+func (tm *TabletManager) resetSuperReadOnlyAfterInitSQL(ctx context.Context, initialTablet *topodatapb.Tablet, reset mysqlctl.ResetSuperReadOnlyFunc, l logutil.Logger) error {
+	resetIfNotPromoted := func() error {
+		latest := tm.Tablet()
+		if latest.Type == topodatapb.TabletType_PRIMARY &&
+			(initialTablet.Type != topodatapb.TabletType_PRIMARY ||
+				!proto.Equal(initialTablet.PrimaryTermStartTime, latest.PrimaryTermStartTime)) {
+			l.Info("Skipping super_read_only reset after init SQL queries because the tablet was promoted to primary")
+			return nil
+		}
+		return reset()
+	}
+
+	if err := tm.lock(ctx); err != nil {
+		tm.tmState.goWatch(func(watchCtx context.Context) {
+			if lockErr := tm.lock(watchCtx); lockErr != nil {
+				l.Error("Failed to acquire action lock to reset super_read_only after init SQL queries", slog.Any("error", lockErr))
+				return
+			}
+			defer tm.unlock()
+			if resetErr := resetIfNotPromoted(); resetErr != nil {
+				l.Error("Failed to reset super_read_only after init SQL queries", slog.Any("error", resetErr))
+			}
+		})
+		return err
+	}
+	defer tm.unlock()
+	return resetIfNotPromoted()
 }
 
 // primarySemiSyncAction returns the semi-sync action that the keyspace's
