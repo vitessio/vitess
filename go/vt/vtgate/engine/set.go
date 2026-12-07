@@ -459,11 +459,6 @@ func (svci *SysVarCheckAndIgnore) validateConnectionCharset(ctx context.Context,
 		return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "unexpected result validating connection character set for %s", svci.Name)
 	}
 	value := qr.Rows[0][0]
-	if value.IsNull() && strings.HasPrefix(svci.Expr, ":"+sqlparser.UserDefinedVariableName) {
-		// The value of a user variable is bound before the SET runs, so one that the
-		// same SET assigns is still NULL here: it cannot be judged.
-		return nil
-	}
 	return validateConnectionCharsetValue(value, svci.Name, svci.CharsetExpr, vcursor.Environment().CollationEnv())
 }
 
@@ -491,7 +486,10 @@ func validateConnectionCharsetValue(value sqltypes.Value, name, expression strin
 	if expression == "" || expression == resolved {
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unsupported connection character set %s for %s: use utf8mb4", resolved, name)
 	}
-	return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unsupported connection character set '%s' (from %s) for %s: use utf8mb4", resolved, expression, name)
+	if !value.IsNull() {
+		resolved = "'" + resolved + "'"
+	}
+	return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unsupported connection character set %s (from %s) for %s: use utf8mb4", resolved, expression, name)
 }
 
 // sqlModeJudgmentQuery selects the session's current sql_mode alongside the assigned

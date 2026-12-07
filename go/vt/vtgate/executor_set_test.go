@@ -474,10 +474,12 @@ func TestExecutorSetOp(t *testing.T) {
 		disallowResConn: true,
 		err:             "unsupported connection character set 'sjis' (from DEFAULT) for character_set_client: use utf8mb4",
 	}, {
-		// a user variable that the same SET assigns is still NULL when it is checked
+		// MySQL evaluates every expression of a SET before it assigns any, so a user
+		// variable that the same SET assigns is still NULL when it is checked
 		in:              "set @v = 'utf8mb4', character_set_client = @v",
 		result:          returnResult("character_set_client", "varchar", "NULL"),
 		disallowResConn: true,
+		err:             "unsupported connection character set null (from @v) for character_set_client: use utf8mb4",
 	}, {
 		in:              "set collation_connection = @@collation_database",
 		result:          returnResult("collation_connection", "varchar", "utf8mb4_0900_ai_ci"),

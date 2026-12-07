@@ -223,9 +223,10 @@ func TestSetTable(t *testing.T) {
 			`ExecuteMultiShard ks.-20: select @@character_set_server from dual {} false false`,
 		},
 	}, {
-		// the value of a user variable is bound before the SET runs: one that the same
-		// SET assigns is still NULL when it is checked, and cannot be judged
-		testName: "sysvar check and ignore does not judge a user variable the same SET assigns",
+		// the value of a user variable is bound before the SET runs, as MySQL
+		// evaluates every expression of a SET before it assigns any: a NULL one is
+		// refused, whether or not the same SET assigns it
+		testName: "sysvar check and ignore rejects a NULL user variable",
 		setOps: []SetOp{
 			&SysVarCheckAndIgnore{
 				Name:                   "character_set_client",
@@ -240,6 +241,7 @@ func TestSetTable(t *testing.T) {
 			sqltypes.MakeTestFields("charset", "varchar"),
 			"NULL",
 		)},
+		expectedError: "unsupported connection character set null (from @v) for character_set_client: use utf8mb4",
 		expectedQueryLog: []string{
 			`ResolveDestinations ks [] Destinations:DestinationAnyShard()`,
 			`ExecuteMultiShard ks.-20: select :__vtudvv from dual {} false false`,
