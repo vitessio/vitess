@@ -111,13 +111,11 @@ var (
 // row is gone, so no later refresh retries, and the series would otherwise be
 // exported forever.
 func TestForgetTabletCleansMetricsWhenInstanceNotFound(t *testing.T) {
-	orcDB, cached, err := db.OpenVTOrcWithCache()
+	// The VTOrc SQLite handle is a process-wide cached singleton
+	// (sqlutils.knownDBs) that Close() does not evict, so a test must not
+	// close it or every later test in the package sees "database is closed".
+	_, _, err := db.OpenVTOrcWithCache()
 	require.NoError(t, err)
-	if !cached {
-		t.Cleanup(func() {
-			require.NoError(t, orcDB.Close())
-		})
-	}
 
 	// Use an alias no other test in this package uses: ForgetInstance seeds
 	// the inst-package forgetAliases cache, which logic tests cannot reset.
