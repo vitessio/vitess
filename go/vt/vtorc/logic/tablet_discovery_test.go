@@ -105,6 +105,35 @@ var (
 	}
 )
 
+// TestForgetTabletCleansMetricsWhenInstanceNotFound verifies that the
+// detected-problems series of a tablet with no database_instance row is
+// deleted even though ForgetInstance returns a not-found error: the tablet
+// row is gone, so no later refresh retries, and the series would otherwise be
+// exported forever.
+func TestForgetTabletCleansMetricsWhenInstanceNotFound(t *testing.T) {
+	orcDB, cached, err := db.OpenVTOrcWithCache()
+	require.NoError(t, err)
+	if !cached {
+		t.Cleanup(func() {
+			require.NoError(t, orcDB.Close())
+		})
+	}
+
+	// Use an alias no other test in this package uses: ForgetInstance seeds
+	// the inst-package forgetAliases cache, which logic tests cannot reset.
+	alias := &topodatapb.TabletAlias{Cell: "zone1", Uid: 9999}
+	aliasString := topoproto.TabletAliasString(alias)
+
+	detectedProblems.ResetAll()
+	defer detectedProblems.ResetAll()
+	detectedProblems.Set([]string{string(inst.ReplicationStopped), aliasString, "ks", "0"}, 1)
+
+	forgetTablet(alias)
+
+	_, ok := detectedProblems.Counts()[detectedProblems.GetLabelName(string(inst.ReplicationStopped), aliasString, "ks", "0")]
+	assert.False(t, ok, "the detected-problems series must be deleted even when ForgetInstance reports the instance not found")
+}
+
 func TestShouldWatchTablet(t *testing.T) {
 	oldClustersToWatch := clustersToWatch
 	defer func() {

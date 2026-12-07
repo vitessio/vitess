@@ -1462,13 +1462,24 @@ func CheckAndRecover() {
 	}
 }
 
+// detectedProblemsGaugeMu serializes updateDetectedProblemsGauge against
+// deleteDetectedProblemsForTablet. Without it, a tick that passes
+// InstanceIsForgotten can Set a series that the forget-time deletion just
+// removed, leaving an orphan series at 0 forever.
+var detectedProblemsGaugeMu sync.Mutex
+
 // updateDetectedProblemsGauge publishes the detected-problems gauge: every
 // currently active problem is set to 1, and every other known series is reset
 // to 0 (not deleted, so dashboards matching `== 0` for a resolved problem keep
 // working). Problems of tablets that are being forgotten are skipped, so a
 // tick that started before the forget cannot recreate the series that the
-// forget path deletes.
+// forget path deletes. The whole publish runs under detectedProblemsGaugeMu,
+// so a publish that started before the forget-time deletion either lands
+// before it (and is deleted by it) or sees the tablet forgotten and skips.
 func updateDetectedProblemsGauge(analysisByShard map[string][]*inst.DetectionAnalysis) {
+	detectedProblemsGaugeMu.Lock()
+	defer detectedProblemsGaugeMu.Unlock()
+
 	active := make(map[string]struct{})
 	for _, shardAnalyses := range analysisByShard {
 		for _, e := range shardAnalyses {
@@ -1500,8 +1511,14 @@ func updateDetectedProblemsGauge(analysisByShard map[string][]*inst.DetectionAna
 
 // deleteDetectedProblemsForTablet deletes every detected-problems series that
 // belongs to the given tablet alias. It is called when a tablet is forgotten,
-// so series of tablets that leave the cluster don't accumulate.
+// so series of tablets that leave the cluster don't accumulate. It shares
+// detectedProblemsGaugeMu with updateDetectedProblemsGauge, so it cannot run
+// concurrently with (and be undone by) an in-flight publish. It is idempotent
+// and deletes nothing when the tablet has no series.
 func deleteDetectedProblemsForTablet(tabletAliasString string) {
+	detectedProblemsGaugeMu.Lock()
+	defer detectedProblemsGaugeMu.Unlock()
+
 	detectedProblems.DeleteByLabel(slices.Index(detectedProblemsLabels, "TabletAlias"), tabletAliasString)
 }
 
