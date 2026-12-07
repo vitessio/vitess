@@ -325,6 +325,15 @@ func (client *gRPCVtctldClient) GetBackups(ctx context.Context, in *vtctldatapb.
 	return client.c.GetBackups(ctx, in, opts...)
 }
 
+// GetBufferPoolPageLoadStatus is part of the vtctlservicepb.VtctldClient interface.
+func (client *gRPCVtctldClient) GetBufferPoolPageLoadStatus(ctx context.Context, in *vtctldatapb.GetBufferPoolPageLoadStatusRequest, opts ...grpc.CallOption) (*vtctldatapb.GetBufferPoolPageLoadStatusResponse, error) {
+	if client.c == nil {
+		return nil, status.Error(codes.Unavailable, connClosedMsg)
+	}
+
+	return client.c.GetBufferPoolPageLoadStatus(ctx, in, opts...)
+}
+
 // GetCellInfo is part of the vtctlservicepb.VtctldClient interface.
 func (client *gRPCVtctldClient) GetCellInfo(ctx context.Context, in *vtctldatapb.GetCellInfoRequest, opts ...grpc.CallOption) (*vtctldatapb.GetCellInfoResponse, error) {
 	if client.c == nil {
@@ -595,6 +604,15 @@ func (client *gRPCVtctldClient) LaunchSchemaMigration(ctx context.Context, in *v
 	return client.c.LaunchSchemaMigration(ctx, in, opts...)
 }
 
+// LoadBufferPoolPagesFromPrimary is part of the vtctlservicepb.VtctldClient interface.
+func (client *gRPCVtctldClient) LoadBufferPoolPagesFromPrimary(ctx context.Context, in *vtctldatapb.LoadBufferPoolPagesFromPrimaryRequest, opts ...grpc.CallOption) (*vtctldatapb.LoadBufferPoolPagesFromPrimaryResponse, error) {
+	if client.c == nil {
+		return nil, status.Error(codes.Unavailable, connClosedMsg)
+	}
+
+	return client.c.LoadBufferPoolPagesFromPrimary(ctx, in, opts...)
+}
+
 // LookupVindexComplete is part of the vtctlservicepb.VtctldClient interface.
 func (client *gRPCVtctldClient) LookupVindexComplete(ctx context.Context, in *vtctldatapb.LookupVindexCompleteRequest, opts ...grpc.CallOption) (*vtctldatapb.LookupVindexCompleteResponse, error) {
 	if client.c == nil {
@@ -827,6 +845,15 @@ func (client *gRPCVtctldClient) ReshardCreate(ctx context.Context, in *vtctldata
 	}
 
 	return client.c.ReshardCreate(ctx, in, opts...)
+}
+
+// RestartWithBufferPoolPrewarm is part of the vtctlservicepb.VtctldClient interface.
+func (client *gRPCVtctldClient) RestartWithBufferPoolPrewarm(ctx context.Context, in *vtctldatapb.RestartWithBufferPoolPrewarmRequest, opts ...grpc.CallOption) (*vtctldatapb.RestartWithBufferPoolPrewarmResponse, error) {
+	if client.c == nil {
+		return nil, status.Error(codes.Unavailable, connClosedMsg)
+	}
+
+	return client.c.RestartWithBufferPoolPrewarm(ctx, in, opts...)
 }
 
 // RestoreFromBackup is part of the vtctlservicepb.VtctldClient interface.

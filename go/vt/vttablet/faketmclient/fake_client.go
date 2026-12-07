@@ -422,6 +422,36 @@ func (client *FakeTabletManagerClient) RestoreFromBackup(ctx context.Context, ta
 	return &eofEventStream{}, nil
 }
 
+//
+// Buffer pool warm-up related methods
+//
+
+type eofBufferPoolPagesStream struct{}
+
+func (e *eofBufferPoolPagesStream) Recv() (*tabletmanagerdatapb.SendBufferPoolPagesResponse, error) {
+	return nil, io.EOF
+}
+
+// LoadBufferPoolPagesFromPrimary is part of the tmclient.TabletManagerClient interface.
+func (client *FakeTabletManagerClient) LoadBufferPoolPagesFromPrimary(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryRequest) (*tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryResponse, error) {
+	return &tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryResponse{}, nil
+}
+
+// RestartWithBufferPoolPrewarm is part of the tmclient.TabletManagerClient interface.
+func (client *FakeTabletManagerClient) RestartWithBufferPoolPrewarm(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.RestartWithBufferPoolPrewarmRequest) (*tabletmanagerdatapb.RestartWithBufferPoolPrewarmResponse, error) {
+	return &tabletmanagerdatapb.RestartWithBufferPoolPrewarmResponse{}, nil
+}
+
+// SendBufferPoolPages is part of the tmclient.TabletManagerClient interface.
+func (client *FakeTabletManagerClient) SendBufferPoolPages(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.SendBufferPoolPagesRequest) (tmclient.BufferPoolPagesStream, error) {
+	return &eofBufferPoolPagesStream{}, nil
+}
+
+// GetBufferPoolPageLoadStatus is part of the tmclient.TabletManagerClient interface.
+func (client *FakeTabletManagerClient) GetBufferPoolPageLoadStatus(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.GetBufferPoolPageLoadStatusRequest) (*tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse, error) {
+	return &tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse{}, nil
+}
+
 // Throttler related methods
 
 func (client *FakeTabletManagerClient) CheckThrottler(ctx context.Context, tablet *topodatapb.Tablet, request *tabletmanagerdatapb.CheckThrottlerRequest) (*tabletmanagerdatapb.CheckThrottlerResponse, error) {

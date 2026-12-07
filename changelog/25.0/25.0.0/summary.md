@@ -12,6 +12,7 @@
         - [VTOrc failover of an unreachable primary `vttablet` via replica quorum](#vtorc-quorum-unreachable-primary)
         - [Query throttler `TABLET_THROTTLER` strategy](#vttablet-query-throttler-tablet-throttler)
         - [Back up binary logs with full builtin backups](#backup-include-binlogs)
+        - [Warm a tablet's InnoDB buffer pool before it serves](#vttablet-buffer-pool-warm-up)
     - **[Breaking Changes](#breaking-changes)**
         - [`glog` logging removed](#glog-removed)
         - [`--watch-replication-stream` flag removed](#vttablet-watch-replication-stream-removed)
@@ -221,6 +222,20 @@ Things to be aware of:
 **Upgrade order**: upgrade both `vtctld` and the tablets before using `--include-binlogs` with `vtctldclient Backup` or `BackupShard`. An older `vtctld` or `vttablet` silently ignores the field and takes a backup without binary logs.
 
 See [#17667](https://github.com/vitessio/vitess/issues/17667).
+
+#### <a id="vttablet-buffer-pool-warm-up"/>Warm a tablet's InnoDB buffer pool before it serves</a>
+
+Three new `vtctldclient` commands, with matching `vtctld` and tablet manager RPCs, fill a tablet's InnoDB buffer pool before it serves queries:
+
+- `LoadBufferPoolPagesFromPrimary <alias>` copies the shard primary's buffer pool page list to a `REPLICA`, restarts the replica's `mysqld`, and loads the list, so that the replica holds the primary's working set before a `PlannedReparentShard` promotes it. The primary dumps all of its pages for the copy, so its own `ib_buffer_pool` file then lists all of them, not the default 25%.
+- `RestartWithBufferPoolPrewarm <alias>` restarts the `mysqld` of a `REPLICA` or `RDONLY` tablet with `innodb_buffer_pool_dump_pct` at 100, so that the shutdown writes the full page list and the startup loads all of it. By default MySQL reloads only the most recently used 25% of the pages.
+- `GetBufferPoolPageLoadStatus <alias>` prints, as JSON, the phase of the tablet's last job, its error, its start and end times, and the load's progress. The other two commands start a job and return, so poll this one until the phase is `COMPLETE` or `FAILED`.
+
+The tablet is `DRAINED` while its `mysqld` restarts and while its buffer pool loads, and it doesn't ack semi-sync writes for that time. While `mysqld` restarts, a `PlannedReparentShard` of the shard fails and an `EmergencyReparentShard` waits for the tablet. The tablet then returns to its type, with replication as it was and semi-sync as the keyspace's durability policy sets it. `--load-timeout` bounds the load (1 hour by default): a load that takes longer continues in the background, the tablet returns to serving, and the job ends `FAILED`. `--mysql-shutdown-timeout` bounds the shutdown. A tablet refuses a job with `FAILED_PRECONDITION` if it is the primary, if another job or a backup is running on it, or if draining it would leave the primary fewer semi-sync ackers than it waits for. A tablet also refuses a job while a backup's init SQL queries (`--init-backup-sql-queries`) run, so a job can't restart `mysqld` under them.
+
+If a job fails after `mysqld` shuts down (`mysqld` won't start or stops answering, or the locks can't be retaken), the tablet stays `DRAINED`. If `mysqld` is down, start it first, then change the tablet's type back with `ChangeTabletType`. If `vttablet` dies after the shutdown, nothing restarts `mysqld`: start it by hand. A restarted `vttablet` returns to its `--init-tablet-type`; `DRAINED` survives only with `--init-tablet-type-lookup`.
+
+The commands target MySQL 8.4. A `vtctld` or `vttablet` older than v25 returns `UNIMPLEMENTED`, and so does an older primary to a warm-up, which then fails before it touches the replica.
 
 ### <a id="breaking-changes"/>Breaking Changes</a>
 

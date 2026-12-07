@@ -43,7 +43,7 @@ var File_tabletmanagerservice_proto protoreflect.FileDescriptor
 
 const file_tabletmanagerservice_proto_rawDesc = "" +
 	"\n" +
-	"\x1atabletmanagerservice.proto\x12\x14tabletmanagerservice\x1a\x17tabletmanagerdata.proto2\x8f>\n" +
+	"\x1atabletmanagerservice.proto\x12\x14tabletmanagerservice\x1a\x17tabletmanagerdata.proto2\xc8B\n" +
 	"\rTabletManager\x12I\n" +
 	"\x04Ping\x12\x1e.tabletmanagerdata.PingRequest\x1a\x1f.tabletmanagerdata.PingResponse\"\x00\x12L\n" +
 	"\x05Sleep\x12\x1f.tabletmanagerdata.SleepRequest\x1a .tabletmanagerdata.SleepResponse\"\x00\x12^\n" +
@@ -115,7 +115,11 @@ const file_tabletmanagerservice_proto_rawDesc = "" +
 	"\x13ReplicaWasRestarted\x12-.tabletmanagerdata.ReplicaWasRestartedRequest\x1a..tabletmanagerdata.ReplicaWasRestartedResponse\"\x00\x12\x8e\x01\n" +
 	"\x1bStopReplicationAndGetStatus\x125.tabletmanagerdata.StopReplicationAndGetStatusRequest\x1a6.tabletmanagerdata.StopReplicationAndGetStatusResponse\"\x00\x12g\n" +
 	"\x0ePromoteReplica\x12(.tabletmanagerdata.PromoteReplicaRequest\x1a).tabletmanagerdata.PromoteReplicaResponse\"\x00\x12Q\n" +
-	"\x06Backup\x12 .tabletmanagerdata.BackupRequest\x1a!.tabletmanagerdata.BackupResponse\"\x000\x01\x12r\n" +
+	"\x06Backup\x12 .tabletmanagerdata.BackupRequest\x1a!.tabletmanagerdata.BackupResponse\"\x000\x01\x12\x97\x01\n" +
+	"\x1eLoadBufferPoolPagesFromPrimary\x128.tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest\x1a9.tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse\"\x00\x12\x91\x01\n" +
+	"\x1cRestartWithBufferPoolPrewarm\x126.tabletmanagerdata.RestartWithBufferPoolPrewarmRequest\x1a7.tabletmanagerdata.RestartWithBufferPoolPrewarmResponse\"\x00\x12x\n" +
+	"\x13SendBufferPoolPages\x12-.tabletmanagerdata.SendBufferPoolPagesRequest\x1a..tabletmanagerdata.SendBufferPoolPagesResponse\"\x000\x01\x12\x8e\x01\n" +
+	"\x1bGetBufferPoolPageLoadStatus\x125.tabletmanagerdata.GetBufferPoolPageLoadStatusRequest\x1a6.tabletmanagerdata.GetBufferPoolPageLoadStatusResponse\"\x00\x12r\n" +
 	"\x11RestoreFromBackup\x12+.tabletmanagerdata.RestoreFromBackupRequest\x1a,.tabletmanagerdata.RestoreFromBackupResponse\"\x000\x01\x12g\n" +
 	"\x0eCheckThrottler\x12(.tabletmanagerdata.CheckThrottlerRequest\x1a).tabletmanagerdata.CheckThrottlerResponse\"\x00\x12s\n" +
 	"\x12GetThrottlerStatus\x12,.tabletmanagerdata.GetThrottlerStatusRequest\x1a-.tabletmanagerdata.GetThrottlerStatusResponse\"\x00B3Z1vitess.io/vitess/go/vt/proto/tabletmanagerserviceb\x06proto3"
@@ -188,79 +192,87 @@ var file_tabletmanagerservice_proto_goTypes = []any{
 	(*tabletmanagerdata.StopReplicationAndGetStatusRequest)(nil),      // 64: tabletmanagerdata.StopReplicationAndGetStatusRequest
 	(*tabletmanagerdata.PromoteReplicaRequest)(nil),                   // 65: tabletmanagerdata.PromoteReplicaRequest
 	(*tabletmanagerdata.BackupRequest)(nil),                           // 66: tabletmanagerdata.BackupRequest
-	(*tabletmanagerdata.RestoreFromBackupRequest)(nil),                // 67: tabletmanagerdata.RestoreFromBackupRequest
-	(*tabletmanagerdata.CheckThrottlerRequest)(nil),                   // 68: tabletmanagerdata.CheckThrottlerRequest
-	(*tabletmanagerdata.GetThrottlerStatusRequest)(nil),               // 69: tabletmanagerdata.GetThrottlerStatusRequest
-	(*tabletmanagerdata.PingResponse)(nil),                            // 70: tabletmanagerdata.PingResponse
-	(*tabletmanagerdata.SleepResponse)(nil),                           // 71: tabletmanagerdata.SleepResponse
-	(*tabletmanagerdata.ExecuteHookResponse)(nil),                     // 72: tabletmanagerdata.ExecuteHookResponse
-	(*tabletmanagerdata.GetSchemaResponse)(nil),                       // 73: tabletmanagerdata.GetSchemaResponse
-	(*tabletmanagerdata.GetPermissionsResponse)(nil),                  // 74: tabletmanagerdata.GetPermissionsResponse
-	(*tabletmanagerdata.GetGlobalStatusVarsResponse)(nil),             // 75: tabletmanagerdata.GetGlobalStatusVarsResponse
-	(*tabletmanagerdata.SetReadOnlyResponse)(nil),                     // 76: tabletmanagerdata.SetReadOnlyResponse
-	(*tabletmanagerdata.SetReadWriteResponse)(nil),                    // 77: tabletmanagerdata.SetReadWriteResponse
-	(*tabletmanagerdata.ChangeTagsResponse)(nil),                      // 78: tabletmanagerdata.ChangeTagsResponse
-	(*tabletmanagerdata.ChangeTypeResponse)(nil),                      // 79: tabletmanagerdata.ChangeTypeResponse
-	(*tabletmanagerdata.RefreshStateResponse)(nil),                    // 80: tabletmanagerdata.RefreshStateResponse
-	(*tabletmanagerdata.RunHealthCheckResponse)(nil),                  // 81: tabletmanagerdata.RunHealthCheckResponse
-	(*tabletmanagerdata.ReloadSchemaResponse)(nil),                    // 82: tabletmanagerdata.ReloadSchemaResponse
-	(*tabletmanagerdata.PreflightSchemaResponse)(nil),                 // 83: tabletmanagerdata.PreflightSchemaResponse
-	(*tabletmanagerdata.ApplySchemaResponse)(nil),                     // 84: tabletmanagerdata.ApplySchemaResponse
-	(*tabletmanagerdata.ResetSequencesResponse)(nil),                  // 85: tabletmanagerdata.ResetSequencesResponse
-	(*tabletmanagerdata.LockTablesResponse)(nil),                      // 86: tabletmanagerdata.LockTablesResponse
-	(*tabletmanagerdata.UnlockTablesResponse)(nil),                    // 87: tabletmanagerdata.UnlockTablesResponse
-	(*tabletmanagerdata.ExecuteQueryResponse)(nil),                    // 88: tabletmanagerdata.ExecuteQueryResponse
-	(*tabletmanagerdata.ExecuteFetchAsDbaResponse)(nil),               // 89: tabletmanagerdata.ExecuteFetchAsDbaResponse
-	(*tabletmanagerdata.ExecuteMultiFetchAsDbaResponse)(nil),          // 90: tabletmanagerdata.ExecuteMultiFetchAsDbaResponse
-	(*tabletmanagerdata.ExecuteFetchAsAllPrivsResponse)(nil),          // 91: tabletmanagerdata.ExecuteFetchAsAllPrivsResponse
-	(*tabletmanagerdata.ExecuteFetchAsAppResponse)(nil),               // 92: tabletmanagerdata.ExecuteFetchAsAppResponse
-	(*tabletmanagerdata.GetUnresolvedTransactionsResponse)(nil),       // 93: tabletmanagerdata.GetUnresolvedTransactionsResponse
-	(*tabletmanagerdata.ReadTransactionResponse)(nil),                 // 94: tabletmanagerdata.ReadTransactionResponse
-	(*tabletmanagerdata.GetTransactionInfoResponse)(nil),              // 95: tabletmanagerdata.GetTransactionInfoResponse
-	(*tabletmanagerdata.ConcludeTransactionResponse)(nil),             // 96: tabletmanagerdata.ConcludeTransactionResponse
-	(*tabletmanagerdata.MysqlHostMetricsResponse)(nil),                // 97: tabletmanagerdata.MysqlHostMetricsResponse
-	(*tabletmanagerdata.ReplicationStatusResponse)(nil),               // 98: tabletmanagerdata.ReplicationStatusResponse
-	(*tabletmanagerdata.PrimaryStatusResponse)(nil),                   // 99: tabletmanagerdata.PrimaryStatusResponse
-	(*tabletmanagerdata.PrimaryPositionResponse)(nil),                 // 100: tabletmanagerdata.PrimaryPositionResponse
-	(*tabletmanagerdata.WaitForPositionResponse)(nil),                 // 101: tabletmanagerdata.WaitForPositionResponse
-	(*tabletmanagerdata.StopReplicationResponse)(nil),                 // 102: tabletmanagerdata.StopReplicationResponse
-	(*tabletmanagerdata.StopReplicationMinimumResponse)(nil),          // 103: tabletmanagerdata.StopReplicationMinimumResponse
-	(*tabletmanagerdata.StartReplicationResponse)(nil),                // 104: tabletmanagerdata.StartReplicationResponse
-	(*tabletmanagerdata.RestartReplicationResponse)(nil),              // 105: tabletmanagerdata.RestartReplicationResponse
-	(*tabletmanagerdata.StartReplicationUntilAfterResponse)(nil),      // 106: tabletmanagerdata.StartReplicationUntilAfterResponse
-	(*tabletmanagerdata.GetReplicasResponse)(nil),                     // 107: tabletmanagerdata.GetReplicasResponse
-	(*tabletmanagerdata.CreateVReplicationWorkflowResponse)(nil),      // 108: tabletmanagerdata.CreateVReplicationWorkflowResponse
-	(*tabletmanagerdata.DeleteTableDataResponse)(nil),                 // 109: tabletmanagerdata.DeleteTableDataResponse
-	(*tabletmanagerdata.DeleteVReplicationWorkflowResponse)(nil),      // 110: tabletmanagerdata.DeleteVReplicationWorkflowResponse
-	(*tabletmanagerdata.HasVReplicationWorkflowsResponse)(nil),        // 111: tabletmanagerdata.HasVReplicationWorkflowsResponse
-	(*tabletmanagerdata.ReadVReplicationWorkflowResponse)(nil),        // 112: tabletmanagerdata.ReadVReplicationWorkflowResponse
-	(*tabletmanagerdata.ReadVReplicationWorkflowsResponse)(nil),       // 113: tabletmanagerdata.ReadVReplicationWorkflowsResponse
-	(*tabletmanagerdata.UpdateVReplicationWorkflowResponse)(nil),      // 114: tabletmanagerdata.UpdateVReplicationWorkflowResponse
-	(*tabletmanagerdata.UpdateVReplicationWorkflowsResponse)(nil),     // 115: tabletmanagerdata.UpdateVReplicationWorkflowsResponse
-	(*tabletmanagerdata.ValidateVReplicationPermissionsResponse)(nil), // 116: tabletmanagerdata.ValidateVReplicationPermissionsResponse
-	(*tabletmanagerdata.VReplicationExecResponse)(nil),                // 117: tabletmanagerdata.VReplicationExecResponse
-	(*tabletmanagerdata.VReplicationWaitForPosResponse)(nil),          // 118: tabletmanagerdata.VReplicationWaitForPosResponse
-	(*tabletmanagerdata.UpdateSequenceTablesResponse)(nil),            // 119: tabletmanagerdata.UpdateSequenceTablesResponse
-	(*tabletmanagerdata.GetMaxValueForSequencesResponse)(nil),         // 120: tabletmanagerdata.GetMaxValueForSequencesResponse
-	(*tabletmanagerdata.VDiffResponse)(nil),                           // 121: tabletmanagerdata.VDiffResponse
-	(*tabletmanagerdata.ResetReplicationResponse)(nil),                // 122: tabletmanagerdata.ResetReplicationResponse
-	(*tabletmanagerdata.InitPrimaryResponse)(nil),                     // 123: tabletmanagerdata.InitPrimaryResponse
-	(*tabletmanagerdata.PopulateReparentJournalResponse)(nil),         // 124: tabletmanagerdata.PopulateReparentJournalResponse
-	(*tabletmanagerdata.ReadReparentJournalInfoResponse)(nil),         // 125: tabletmanagerdata.ReadReparentJournalInfoResponse
-	(*tabletmanagerdata.InitReplicaResponse)(nil),                     // 126: tabletmanagerdata.InitReplicaResponse
-	(*tabletmanagerdata.DemotePrimaryResponse)(nil),                   // 127: tabletmanagerdata.DemotePrimaryResponse
-	(*tabletmanagerdata.UndoDemotePrimaryResponse)(nil),               // 128: tabletmanagerdata.UndoDemotePrimaryResponse
-	(*tabletmanagerdata.ReplicaWasPromotedResponse)(nil),              // 129: tabletmanagerdata.ReplicaWasPromotedResponse
-	(*tabletmanagerdata.ResetReplicationParametersResponse)(nil),      // 130: tabletmanagerdata.ResetReplicationParametersResponse
-	(*tabletmanagerdata.FullStatusResponse)(nil),                      // 131: tabletmanagerdata.FullStatusResponse
-	(*tabletmanagerdata.SetReplicationSourceResponse)(nil),            // 132: tabletmanagerdata.SetReplicationSourceResponse
-	(*tabletmanagerdata.ReplicaWasRestartedResponse)(nil),             // 133: tabletmanagerdata.ReplicaWasRestartedResponse
-	(*tabletmanagerdata.StopReplicationAndGetStatusResponse)(nil),     // 134: tabletmanagerdata.StopReplicationAndGetStatusResponse
-	(*tabletmanagerdata.PromoteReplicaResponse)(nil),                  // 135: tabletmanagerdata.PromoteReplicaResponse
-	(*tabletmanagerdata.BackupResponse)(nil),                          // 136: tabletmanagerdata.BackupResponse
-	(*tabletmanagerdata.RestoreFromBackupResponse)(nil),               // 137: tabletmanagerdata.RestoreFromBackupResponse
-	(*tabletmanagerdata.CheckThrottlerResponse)(nil),                  // 138: tabletmanagerdata.CheckThrottlerResponse
-	(*tabletmanagerdata.GetThrottlerStatusResponse)(nil),              // 139: tabletmanagerdata.GetThrottlerStatusResponse
+	(*tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest)(nil),   // 67: tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest
+	(*tabletmanagerdata.RestartWithBufferPoolPrewarmRequest)(nil),     // 68: tabletmanagerdata.RestartWithBufferPoolPrewarmRequest
+	(*tabletmanagerdata.SendBufferPoolPagesRequest)(nil),              // 69: tabletmanagerdata.SendBufferPoolPagesRequest
+	(*tabletmanagerdata.GetBufferPoolPageLoadStatusRequest)(nil),      // 70: tabletmanagerdata.GetBufferPoolPageLoadStatusRequest
+	(*tabletmanagerdata.RestoreFromBackupRequest)(nil),                // 71: tabletmanagerdata.RestoreFromBackupRequest
+	(*tabletmanagerdata.CheckThrottlerRequest)(nil),                   // 72: tabletmanagerdata.CheckThrottlerRequest
+	(*tabletmanagerdata.GetThrottlerStatusRequest)(nil),               // 73: tabletmanagerdata.GetThrottlerStatusRequest
+	(*tabletmanagerdata.PingResponse)(nil),                            // 74: tabletmanagerdata.PingResponse
+	(*tabletmanagerdata.SleepResponse)(nil),                           // 75: tabletmanagerdata.SleepResponse
+	(*tabletmanagerdata.ExecuteHookResponse)(nil),                     // 76: tabletmanagerdata.ExecuteHookResponse
+	(*tabletmanagerdata.GetSchemaResponse)(nil),                       // 77: tabletmanagerdata.GetSchemaResponse
+	(*tabletmanagerdata.GetPermissionsResponse)(nil),                  // 78: tabletmanagerdata.GetPermissionsResponse
+	(*tabletmanagerdata.GetGlobalStatusVarsResponse)(nil),             // 79: tabletmanagerdata.GetGlobalStatusVarsResponse
+	(*tabletmanagerdata.SetReadOnlyResponse)(nil),                     // 80: tabletmanagerdata.SetReadOnlyResponse
+	(*tabletmanagerdata.SetReadWriteResponse)(nil),                    // 81: tabletmanagerdata.SetReadWriteResponse
+	(*tabletmanagerdata.ChangeTagsResponse)(nil),                      // 82: tabletmanagerdata.ChangeTagsResponse
+	(*tabletmanagerdata.ChangeTypeResponse)(nil),                      // 83: tabletmanagerdata.ChangeTypeResponse
+	(*tabletmanagerdata.RefreshStateResponse)(nil),                    // 84: tabletmanagerdata.RefreshStateResponse
+	(*tabletmanagerdata.RunHealthCheckResponse)(nil),                  // 85: tabletmanagerdata.RunHealthCheckResponse
+	(*tabletmanagerdata.ReloadSchemaResponse)(nil),                    // 86: tabletmanagerdata.ReloadSchemaResponse
+	(*tabletmanagerdata.PreflightSchemaResponse)(nil),                 // 87: tabletmanagerdata.PreflightSchemaResponse
+	(*tabletmanagerdata.ApplySchemaResponse)(nil),                     // 88: tabletmanagerdata.ApplySchemaResponse
+	(*tabletmanagerdata.ResetSequencesResponse)(nil),                  // 89: tabletmanagerdata.ResetSequencesResponse
+	(*tabletmanagerdata.LockTablesResponse)(nil),                      // 90: tabletmanagerdata.LockTablesResponse
+	(*tabletmanagerdata.UnlockTablesResponse)(nil),                    // 91: tabletmanagerdata.UnlockTablesResponse
+	(*tabletmanagerdata.ExecuteQueryResponse)(nil),                    // 92: tabletmanagerdata.ExecuteQueryResponse
+	(*tabletmanagerdata.ExecuteFetchAsDbaResponse)(nil),               // 93: tabletmanagerdata.ExecuteFetchAsDbaResponse
+	(*tabletmanagerdata.ExecuteMultiFetchAsDbaResponse)(nil),          // 94: tabletmanagerdata.ExecuteMultiFetchAsDbaResponse
+	(*tabletmanagerdata.ExecuteFetchAsAllPrivsResponse)(nil),          // 95: tabletmanagerdata.ExecuteFetchAsAllPrivsResponse
+	(*tabletmanagerdata.ExecuteFetchAsAppResponse)(nil),               // 96: tabletmanagerdata.ExecuteFetchAsAppResponse
+	(*tabletmanagerdata.GetUnresolvedTransactionsResponse)(nil),       // 97: tabletmanagerdata.GetUnresolvedTransactionsResponse
+	(*tabletmanagerdata.ReadTransactionResponse)(nil),                 // 98: tabletmanagerdata.ReadTransactionResponse
+	(*tabletmanagerdata.GetTransactionInfoResponse)(nil),              // 99: tabletmanagerdata.GetTransactionInfoResponse
+	(*tabletmanagerdata.ConcludeTransactionResponse)(nil),             // 100: tabletmanagerdata.ConcludeTransactionResponse
+	(*tabletmanagerdata.MysqlHostMetricsResponse)(nil),                // 101: tabletmanagerdata.MysqlHostMetricsResponse
+	(*tabletmanagerdata.ReplicationStatusResponse)(nil),               // 102: tabletmanagerdata.ReplicationStatusResponse
+	(*tabletmanagerdata.PrimaryStatusResponse)(nil),                   // 103: tabletmanagerdata.PrimaryStatusResponse
+	(*tabletmanagerdata.PrimaryPositionResponse)(nil),                 // 104: tabletmanagerdata.PrimaryPositionResponse
+	(*tabletmanagerdata.WaitForPositionResponse)(nil),                 // 105: tabletmanagerdata.WaitForPositionResponse
+	(*tabletmanagerdata.StopReplicationResponse)(nil),                 // 106: tabletmanagerdata.StopReplicationResponse
+	(*tabletmanagerdata.StopReplicationMinimumResponse)(nil),          // 107: tabletmanagerdata.StopReplicationMinimumResponse
+	(*tabletmanagerdata.StartReplicationResponse)(nil),                // 108: tabletmanagerdata.StartReplicationResponse
+	(*tabletmanagerdata.RestartReplicationResponse)(nil),              // 109: tabletmanagerdata.RestartReplicationResponse
+	(*tabletmanagerdata.StartReplicationUntilAfterResponse)(nil),      // 110: tabletmanagerdata.StartReplicationUntilAfterResponse
+	(*tabletmanagerdata.GetReplicasResponse)(nil),                     // 111: tabletmanagerdata.GetReplicasResponse
+	(*tabletmanagerdata.CreateVReplicationWorkflowResponse)(nil),      // 112: tabletmanagerdata.CreateVReplicationWorkflowResponse
+	(*tabletmanagerdata.DeleteTableDataResponse)(nil),                 // 113: tabletmanagerdata.DeleteTableDataResponse
+	(*tabletmanagerdata.DeleteVReplicationWorkflowResponse)(nil),      // 114: tabletmanagerdata.DeleteVReplicationWorkflowResponse
+	(*tabletmanagerdata.HasVReplicationWorkflowsResponse)(nil),        // 115: tabletmanagerdata.HasVReplicationWorkflowsResponse
+	(*tabletmanagerdata.ReadVReplicationWorkflowResponse)(nil),        // 116: tabletmanagerdata.ReadVReplicationWorkflowResponse
+	(*tabletmanagerdata.ReadVReplicationWorkflowsResponse)(nil),       // 117: tabletmanagerdata.ReadVReplicationWorkflowsResponse
+	(*tabletmanagerdata.UpdateVReplicationWorkflowResponse)(nil),      // 118: tabletmanagerdata.UpdateVReplicationWorkflowResponse
+	(*tabletmanagerdata.UpdateVReplicationWorkflowsResponse)(nil),     // 119: tabletmanagerdata.UpdateVReplicationWorkflowsResponse
+	(*tabletmanagerdata.ValidateVReplicationPermissionsResponse)(nil), // 120: tabletmanagerdata.ValidateVReplicationPermissionsResponse
+	(*tabletmanagerdata.VReplicationExecResponse)(nil),                // 121: tabletmanagerdata.VReplicationExecResponse
+	(*tabletmanagerdata.VReplicationWaitForPosResponse)(nil),          // 122: tabletmanagerdata.VReplicationWaitForPosResponse
+	(*tabletmanagerdata.UpdateSequenceTablesResponse)(nil),            // 123: tabletmanagerdata.UpdateSequenceTablesResponse
+	(*tabletmanagerdata.GetMaxValueForSequencesResponse)(nil),         // 124: tabletmanagerdata.GetMaxValueForSequencesResponse
+	(*tabletmanagerdata.VDiffResponse)(nil),                           // 125: tabletmanagerdata.VDiffResponse
+	(*tabletmanagerdata.ResetReplicationResponse)(nil),                // 126: tabletmanagerdata.ResetReplicationResponse
+	(*tabletmanagerdata.InitPrimaryResponse)(nil),                     // 127: tabletmanagerdata.InitPrimaryResponse
+	(*tabletmanagerdata.PopulateReparentJournalResponse)(nil),         // 128: tabletmanagerdata.PopulateReparentJournalResponse
+	(*tabletmanagerdata.ReadReparentJournalInfoResponse)(nil),         // 129: tabletmanagerdata.ReadReparentJournalInfoResponse
+	(*tabletmanagerdata.InitReplicaResponse)(nil),                     // 130: tabletmanagerdata.InitReplicaResponse
+	(*tabletmanagerdata.DemotePrimaryResponse)(nil),                   // 131: tabletmanagerdata.DemotePrimaryResponse
+	(*tabletmanagerdata.UndoDemotePrimaryResponse)(nil),               // 132: tabletmanagerdata.UndoDemotePrimaryResponse
+	(*tabletmanagerdata.ReplicaWasPromotedResponse)(nil),              // 133: tabletmanagerdata.ReplicaWasPromotedResponse
+	(*tabletmanagerdata.ResetReplicationParametersResponse)(nil),      // 134: tabletmanagerdata.ResetReplicationParametersResponse
+	(*tabletmanagerdata.FullStatusResponse)(nil),                      // 135: tabletmanagerdata.FullStatusResponse
+	(*tabletmanagerdata.SetReplicationSourceResponse)(nil),            // 136: tabletmanagerdata.SetReplicationSourceResponse
+	(*tabletmanagerdata.ReplicaWasRestartedResponse)(nil),             // 137: tabletmanagerdata.ReplicaWasRestartedResponse
+	(*tabletmanagerdata.StopReplicationAndGetStatusResponse)(nil),     // 138: tabletmanagerdata.StopReplicationAndGetStatusResponse
+	(*tabletmanagerdata.PromoteReplicaResponse)(nil),                  // 139: tabletmanagerdata.PromoteReplicaResponse
+	(*tabletmanagerdata.BackupResponse)(nil),                          // 140: tabletmanagerdata.BackupResponse
+	(*tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse)(nil),  // 141: tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse
+	(*tabletmanagerdata.RestartWithBufferPoolPrewarmResponse)(nil),    // 142: tabletmanagerdata.RestartWithBufferPoolPrewarmResponse
+	(*tabletmanagerdata.SendBufferPoolPagesResponse)(nil),             // 143: tabletmanagerdata.SendBufferPoolPagesResponse
+	(*tabletmanagerdata.GetBufferPoolPageLoadStatusResponse)(nil),     // 144: tabletmanagerdata.GetBufferPoolPageLoadStatusResponse
+	(*tabletmanagerdata.RestoreFromBackupResponse)(nil),               // 145: tabletmanagerdata.RestoreFromBackupResponse
+	(*tabletmanagerdata.CheckThrottlerResponse)(nil),                  // 146: tabletmanagerdata.CheckThrottlerResponse
+	(*tabletmanagerdata.GetThrottlerStatusResponse)(nil),              // 147: tabletmanagerdata.GetThrottlerStatusResponse
 }
 var file_tabletmanagerservice_proto_depIdxs = []int32{
 	0,   // 0: tabletmanagerservice.TabletManager.Ping:input_type -> tabletmanagerdata.PingRequest
@@ -330,81 +342,89 @@ var file_tabletmanagerservice_proto_depIdxs = []int32{
 	64,  // 64: tabletmanagerservice.TabletManager.StopReplicationAndGetStatus:input_type -> tabletmanagerdata.StopReplicationAndGetStatusRequest
 	65,  // 65: tabletmanagerservice.TabletManager.PromoteReplica:input_type -> tabletmanagerdata.PromoteReplicaRequest
 	66,  // 66: tabletmanagerservice.TabletManager.Backup:input_type -> tabletmanagerdata.BackupRequest
-	67,  // 67: tabletmanagerservice.TabletManager.RestoreFromBackup:input_type -> tabletmanagerdata.RestoreFromBackupRequest
-	68,  // 68: tabletmanagerservice.TabletManager.CheckThrottler:input_type -> tabletmanagerdata.CheckThrottlerRequest
-	69,  // 69: tabletmanagerservice.TabletManager.GetThrottlerStatus:input_type -> tabletmanagerdata.GetThrottlerStatusRequest
-	70,  // 70: tabletmanagerservice.TabletManager.Ping:output_type -> tabletmanagerdata.PingResponse
-	71,  // 71: tabletmanagerservice.TabletManager.Sleep:output_type -> tabletmanagerdata.SleepResponse
-	72,  // 72: tabletmanagerservice.TabletManager.ExecuteHook:output_type -> tabletmanagerdata.ExecuteHookResponse
-	73,  // 73: tabletmanagerservice.TabletManager.GetSchema:output_type -> tabletmanagerdata.GetSchemaResponse
-	74,  // 74: tabletmanagerservice.TabletManager.GetPermissions:output_type -> tabletmanagerdata.GetPermissionsResponse
-	75,  // 75: tabletmanagerservice.TabletManager.GetGlobalStatusVars:output_type -> tabletmanagerdata.GetGlobalStatusVarsResponse
-	76,  // 76: tabletmanagerservice.TabletManager.SetReadOnly:output_type -> tabletmanagerdata.SetReadOnlyResponse
-	77,  // 77: tabletmanagerservice.TabletManager.SetReadWrite:output_type -> tabletmanagerdata.SetReadWriteResponse
-	78,  // 78: tabletmanagerservice.TabletManager.ChangeTags:output_type -> tabletmanagerdata.ChangeTagsResponse
-	79,  // 79: tabletmanagerservice.TabletManager.ChangeType:output_type -> tabletmanagerdata.ChangeTypeResponse
-	80,  // 80: tabletmanagerservice.TabletManager.RefreshState:output_type -> tabletmanagerdata.RefreshStateResponse
-	81,  // 81: tabletmanagerservice.TabletManager.RunHealthCheck:output_type -> tabletmanagerdata.RunHealthCheckResponse
-	82,  // 82: tabletmanagerservice.TabletManager.ReloadSchema:output_type -> tabletmanagerdata.ReloadSchemaResponse
-	83,  // 83: tabletmanagerservice.TabletManager.PreflightSchema:output_type -> tabletmanagerdata.PreflightSchemaResponse
-	84,  // 84: tabletmanagerservice.TabletManager.ApplySchema:output_type -> tabletmanagerdata.ApplySchemaResponse
-	85,  // 85: tabletmanagerservice.TabletManager.ResetSequences:output_type -> tabletmanagerdata.ResetSequencesResponse
-	86,  // 86: tabletmanagerservice.TabletManager.LockTables:output_type -> tabletmanagerdata.LockTablesResponse
-	87,  // 87: tabletmanagerservice.TabletManager.UnlockTables:output_type -> tabletmanagerdata.UnlockTablesResponse
-	88,  // 88: tabletmanagerservice.TabletManager.ExecuteQuery:output_type -> tabletmanagerdata.ExecuteQueryResponse
-	89,  // 89: tabletmanagerservice.TabletManager.ExecuteFetchAsDba:output_type -> tabletmanagerdata.ExecuteFetchAsDbaResponse
-	90,  // 90: tabletmanagerservice.TabletManager.ExecuteMultiFetchAsDba:output_type -> tabletmanagerdata.ExecuteMultiFetchAsDbaResponse
-	91,  // 91: tabletmanagerservice.TabletManager.ExecuteFetchAsAllPrivs:output_type -> tabletmanagerdata.ExecuteFetchAsAllPrivsResponse
-	92,  // 92: tabletmanagerservice.TabletManager.ExecuteFetchAsApp:output_type -> tabletmanagerdata.ExecuteFetchAsAppResponse
-	93,  // 93: tabletmanagerservice.TabletManager.GetUnresolvedTransactions:output_type -> tabletmanagerdata.GetUnresolvedTransactionsResponse
-	94,  // 94: tabletmanagerservice.TabletManager.ReadTransaction:output_type -> tabletmanagerdata.ReadTransactionResponse
-	95,  // 95: tabletmanagerservice.TabletManager.GetTransactionInfo:output_type -> tabletmanagerdata.GetTransactionInfoResponse
-	96,  // 96: tabletmanagerservice.TabletManager.ConcludeTransaction:output_type -> tabletmanagerdata.ConcludeTransactionResponse
-	97,  // 97: tabletmanagerservice.TabletManager.MysqlHostMetrics:output_type -> tabletmanagerdata.MysqlHostMetricsResponse
-	98,  // 98: tabletmanagerservice.TabletManager.ReplicationStatus:output_type -> tabletmanagerdata.ReplicationStatusResponse
-	99,  // 99: tabletmanagerservice.TabletManager.PrimaryStatus:output_type -> tabletmanagerdata.PrimaryStatusResponse
-	100, // 100: tabletmanagerservice.TabletManager.PrimaryPosition:output_type -> tabletmanagerdata.PrimaryPositionResponse
-	101, // 101: tabletmanagerservice.TabletManager.WaitForPosition:output_type -> tabletmanagerdata.WaitForPositionResponse
-	102, // 102: tabletmanagerservice.TabletManager.StopReplication:output_type -> tabletmanagerdata.StopReplicationResponse
-	103, // 103: tabletmanagerservice.TabletManager.StopReplicationMinimum:output_type -> tabletmanagerdata.StopReplicationMinimumResponse
-	104, // 104: tabletmanagerservice.TabletManager.StartReplication:output_type -> tabletmanagerdata.StartReplicationResponse
-	105, // 105: tabletmanagerservice.TabletManager.RestartReplication:output_type -> tabletmanagerdata.RestartReplicationResponse
-	106, // 106: tabletmanagerservice.TabletManager.StartReplicationUntilAfter:output_type -> tabletmanagerdata.StartReplicationUntilAfterResponse
-	107, // 107: tabletmanagerservice.TabletManager.GetReplicas:output_type -> tabletmanagerdata.GetReplicasResponse
-	108, // 108: tabletmanagerservice.TabletManager.CreateVReplicationWorkflow:output_type -> tabletmanagerdata.CreateVReplicationWorkflowResponse
-	109, // 109: tabletmanagerservice.TabletManager.DeleteTableData:output_type -> tabletmanagerdata.DeleteTableDataResponse
-	110, // 110: tabletmanagerservice.TabletManager.DeleteVReplicationWorkflow:output_type -> tabletmanagerdata.DeleteVReplicationWorkflowResponse
-	111, // 111: tabletmanagerservice.TabletManager.HasVReplicationWorkflows:output_type -> tabletmanagerdata.HasVReplicationWorkflowsResponse
-	112, // 112: tabletmanagerservice.TabletManager.ReadVReplicationWorkflow:output_type -> tabletmanagerdata.ReadVReplicationWorkflowResponse
-	113, // 113: tabletmanagerservice.TabletManager.ReadVReplicationWorkflows:output_type -> tabletmanagerdata.ReadVReplicationWorkflowsResponse
-	114, // 114: tabletmanagerservice.TabletManager.UpdateVReplicationWorkflow:output_type -> tabletmanagerdata.UpdateVReplicationWorkflowResponse
-	115, // 115: tabletmanagerservice.TabletManager.UpdateVReplicationWorkflows:output_type -> tabletmanagerdata.UpdateVReplicationWorkflowsResponse
-	116, // 116: tabletmanagerservice.TabletManager.ValidateVReplicationPermissions:output_type -> tabletmanagerdata.ValidateVReplicationPermissionsResponse
-	117, // 117: tabletmanagerservice.TabletManager.VReplicationExec:output_type -> tabletmanagerdata.VReplicationExecResponse
-	118, // 118: tabletmanagerservice.TabletManager.VReplicationWaitForPos:output_type -> tabletmanagerdata.VReplicationWaitForPosResponse
-	119, // 119: tabletmanagerservice.TabletManager.UpdateSequenceTables:output_type -> tabletmanagerdata.UpdateSequenceTablesResponse
-	120, // 120: tabletmanagerservice.TabletManager.GetMaxValueForSequences:output_type -> tabletmanagerdata.GetMaxValueForSequencesResponse
-	121, // 121: tabletmanagerservice.TabletManager.VDiff:output_type -> tabletmanagerdata.VDiffResponse
-	122, // 122: tabletmanagerservice.TabletManager.ResetReplication:output_type -> tabletmanagerdata.ResetReplicationResponse
-	123, // 123: tabletmanagerservice.TabletManager.InitPrimary:output_type -> tabletmanagerdata.InitPrimaryResponse
-	124, // 124: tabletmanagerservice.TabletManager.PopulateReparentJournal:output_type -> tabletmanagerdata.PopulateReparentJournalResponse
-	125, // 125: tabletmanagerservice.TabletManager.ReadReparentJournalInfo:output_type -> tabletmanagerdata.ReadReparentJournalInfoResponse
-	126, // 126: tabletmanagerservice.TabletManager.InitReplica:output_type -> tabletmanagerdata.InitReplicaResponse
-	127, // 127: tabletmanagerservice.TabletManager.DemotePrimary:output_type -> tabletmanagerdata.DemotePrimaryResponse
-	128, // 128: tabletmanagerservice.TabletManager.UndoDemotePrimary:output_type -> tabletmanagerdata.UndoDemotePrimaryResponse
-	129, // 129: tabletmanagerservice.TabletManager.ReplicaWasPromoted:output_type -> tabletmanagerdata.ReplicaWasPromotedResponse
-	130, // 130: tabletmanagerservice.TabletManager.ResetReplicationParameters:output_type -> tabletmanagerdata.ResetReplicationParametersResponse
-	131, // 131: tabletmanagerservice.TabletManager.FullStatus:output_type -> tabletmanagerdata.FullStatusResponse
-	132, // 132: tabletmanagerservice.TabletManager.SetReplicationSource:output_type -> tabletmanagerdata.SetReplicationSourceResponse
-	133, // 133: tabletmanagerservice.TabletManager.ReplicaWasRestarted:output_type -> tabletmanagerdata.ReplicaWasRestartedResponse
-	134, // 134: tabletmanagerservice.TabletManager.StopReplicationAndGetStatus:output_type -> tabletmanagerdata.StopReplicationAndGetStatusResponse
-	135, // 135: tabletmanagerservice.TabletManager.PromoteReplica:output_type -> tabletmanagerdata.PromoteReplicaResponse
-	136, // 136: tabletmanagerservice.TabletManager.Backup:output_type -> tabletmanagerdata.BackupResponse
-	137, // 137: tabletmanagerservice.TabletManager.RestoreFromBackup:output_type -> tabletmanagerdata.RestoreFromBackupResponse
-	138, // 138: tabletmanagerservice.TabletManager.CheckThrottler:output_type -> tabletmanagerdata.CheckThrottlerResponse
-	139, // 139: tabletmanagerservice.TabletManager.GetThrottlerStatus:output_type -> tabletmanagerdata.GetThrottlerStatusResponse
-	70,  // [70:140] is the sub-list for method output_type
-	0,   // [0:70] is the sub-list for method input_type
+	67,  // 67: tabletmanagerservice.TabletManager.LoadBufferPoolPagesFromPrimary:input_type -> tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest
+	68,  // 68: tabletmanagerservice.TabletManager.RestartWithBufferPoolPrewarm:input_type -> tabletmanagerdata.RestartWithBufferPoolPrewarmRequest
+	69,  // 69: tabletmanagerservice.TabletManager.SendBufferPoolPages:input_type -> tabletmanagerdata.SendBufferPoolPagesRequest
+	70,  // 70: tabletmanagerservice.TabletManager.GetBufferPoolPageLoadStatus:input_type -> tabletmanagerdata.GetBufferPoolPageLoadStatusRequest
+	71,  // 71: tabletmanagerservice.TabletManager.RestoreFromBackup:input_type -> tabletmanagerdata.RestoreFromBackupRequest
+	72,  // 72: tabletmanagerservice.TabletManager.CheckThrottler:input_type -> tabletmanagerdata.CheckThrottlerRequest
+	73,  // 73: tabletmanagerservice.TabletManager.GetThrottlerStatus:input_type -> tabletmanagerdata.GetThrottlerStatusRequest
+	74,  // 74: tabletmanagerservice.TabletManager.Ping:output_type -> tabletmanagerdata.PingResponse
+	75,  // 75: tabletmanagerservice.TabletManager.Sleep:output_type -> tabletmanagerdata.SleepResponse
+	76,  // 76: tabletmanagerservice.TabletManager.ExecuteHook:output_type -> tabletmanagerdata.ExecuteHookResponse
+	77,  // 77: tabletmanagerservice.TabletManager.GetSchema:output_type -> tabletmanagerdata.GetSchemaResponse
+	78,  // 78: tabletmanagerservice.TabletManager.GetPermissions:output_type -> tabletmanagerdata.GetPermissionsResponse
+	79,  // 79: tabletmanagerservice.TabletManager.GetGlobalStatusVars:output_type -> tabletmanagerdata.GetGlobalStatusVarsResponse
+	80,  // 80: tabletmanagerservice.TabletManager.SetReadOnly:output_type -> tabletmanagerdata.SetReadOnlyResponse
+	81,  // 81: tabletmanagerservice.TabletManager.SetReadWrite:output_type -> tabletmanagerdata.SetReadWriteResponse
+	82,  // 82: tabletmanagerservice.TabletManager.ChangeTags:output_type -> tabletmanagerdata.ChangeTagsResponse
+	83,  // 83: tabletmanagerservice.TabletManager.ChangeType:output_type -> tabletmanagerdata.ChangeTypeResponse
+	84,  // 84: tabletmanagerservice.TabletManager.RefreshState:output_type -> tabletmanagerdata.RefreshStateResponse
+	85,  // 85: tabletmanagerservice.TabletManager.RunHealthCheck:output_type -> tabletmanagerdata.RunHealthCheckResponse
+	86,  // 86: tabletmanagerservice.TabletManager.ReloadSchema:output_type -> tabletmanagerdata.ReloadSchemaResponse
+	87,  // 87: tabletmanagerservice.TabletManager.PreflightSchema:output_type -> tabletmanagerdata.PreflightSchemaResponse
+	88,  // 88: tabletmanagerservice.TabletManager.ApplySchema:output_type -> tabletmanagerdata.ApplySchemaResponse
+	89,  // 89: tabletmanagerservice.TabletManager.ResetSequences:output_type -> tabletmanagerdata.ResetSequencesResponse
+	90,  // 90: tabletmanagerservice.TabletManager.LockTables:output_type -> tabletmanagerdata.LockTablesResponse
+	91,  // 91: tabletmanagerservice.TabletManager.UnlockTables:output_type -> tabletmanagerdata.UnlockTablesResponse
+	92,  // 92: tabletmanagerservice.TabletManager.ExecuteQuery:output_type -> tabletmanagerdata.ExecuteQueryResponse
+	93,  // 93: tabletmanagerservice.TabletManager.ExecuteFetchAsDba:output_type -> tabletmanagerdata.ExecuteFetchAsDbaResponse
+	94,  // 94: tabletmanagerservice.TabletManager.ExecuteMultiFetchAsDba:output_type -> tabletmanagerdata.ExecuteMultiFetchAsDbaResponse
+	95,  // 95: tabletmanagerservice.TabletManager.ExecuteFetchAsAllPrivs:output_type -> tabletmanagerdata.ExecuteFetchAsAllPrivsResponse
+	96,  // 96: tabletmanagerservice.TabletManager.ExecuteFetchAsApp:output_type -> tabletmanagerdata.ExecuteFetchAsAppResponse
+	97,  // 97: tabletmanagerservice.TabletManager.GetUnresolvedTransactions:output_type -> tabletmanagerdata.GetUnresolvedTransactionsResponse
+	98,  // 98: tabletmanagerservice.TabletManager.ReadTransaction:output_type -> tabletmanagerdata.ReadTransactionResponse
+	99,  // 99: tabletmanagerservice.TabletManager.GetTransactionInfo:output_type -> tabletmanagerdata.GetTransactionInfoResponse
+	100, // 100: tabletmanagerservice.TabletManager.ConcludeTransaction:output_type -> tabletmanagerdata.ConcludeTransactionResponse
+	101, // 101: tabletmanagerservice.TabletManager.MysqlHostMetrics:output_type -> tabletmanagerdata.MysqlHostMetricsResponse
+	102, // 102: tabletmanagerservice.TabletManager.ReplicationStatus:output_type -> tabletmanagerdata.ReplicationStatusResponse
+	103, // 103: tabletmanagerservice.TabletManager.PrimaryStatus:output_type -> tabletmanagerdata.PrimaryStatusResponse
+	104, // 104: tabletmanagerservice.TabletManager.PrimaryPosition:output_type -> tabletmanagerdata.PrimaryPositionResponse
+	105, // 105: tabletmanagerservice.TabletManager.WaitForPosition:output_type -> tabletmanagerdata.WaitForPositionResponse
+	106, // 106: tabletmanagerservice.TabletManager.StopReplication:output_type -> tabletmanagerdata.StopReplicationResponse
+	107, // 107: tabletmanagerservice.TabletManager.StopReplicationMinimum:output_type -> tabletmanagerdata.StopReplicationMinimumResponse
+	108, // 108: tabletmanagerservice.TabletManager.StartReplication:output_type -> tabletmanagerdata.StartReplicationResponse
+	109, // 109: tabletmanagerservice.TabletManager.RestartReplication:output_type -> tabletmanagerdata.RestartReplicationResponse
+	110, // 110: tabletmanagerservice.TabletManager.StartReplicationUntilAfter:output_type -> tabletmanagerdata.StartReplicationUntilAfterResponse
+	111, // 111: tabletmanagerservice.TabletManager.GetReplicas:output_type -> tabletmanagerdata.GetReplicasResponse
+	112, // 112: tabletmanagerservice.TabletManager.CreateVReplicationWorkflow:output_type -> tabletmanagerdata.CreateVReplicationWorkflowResponse
+	113, // 113: tabletmanagerservice.TabletManager.DeleteTableData:output_type -> tabletmanagerdata.DeleteTableDataResponse
+	114, // 114: tabletmanagerservice.TabletManager.DeleteVReplicationWorkflow:output_type -> tabletmanagerdata.DeleteVReplicationWorkflowResponse
+	115, // 115: tabletmanagerservice.TabletManager.HasVReplicationWorkflows:output_type -> tabletmanagerdata.HasVReplicationWorkflowsResponse
+	116, // 116: tabletmanagerservice.TabletManager.ReadVReplicationWorkflow:output_type -> tabletmanagerdata.ReadVReplicationWorkflowResponse
+	117, // 117: tabletmanagerservice.TabletManager.ReadVReplicationWorkflows:output_type -> tabletmanagerdata.ReadVReplicationWorkflowsResponse
+	118, // 118: tabletmanagerservice.TabletManager.UpdateVReplicationWorkflow:output_type -> tabletmanagerdata.UpdateVReplicationWorkflowResponse
+	119, // 119: tabletmanagerservice.TabletManager.UpdateVReplicationWorkflows:output_type -> tabletmanagerdata.UpdateVReplicationWorkflowsResponse
+	120, // 120: tabletmanagerservice.TabletManager.ValidateVReplicationPermissions:output_type -> tabletmanagerdata.ValidateVReplicationPermissionsResponse
+	121, // 121: tabletmanagerservice.TabletManager.VReplicationExec:output_type -> tabletmanagerdata.VReplicationExecResponse
+	122, // 122: tabletmanagerservice.TabletManager.VReplicationWaitForPos:output_type -> tabletmanagerdata.VReplicationWaitForPosResponse
+	123, // 123: tabletmanagerservice.TabletManager.UpdateSequenceTables:output_type -> tabletmanagerdata.UpdateSequenceTablesResponse
+	124, // 124: tabletmanagerservice.TabletManager.GetMaxValueForSequences:output_type -> tabletmanagerdata.GetMaxValueForSequencesResponse
+	125, // 125: tabletmanagerservice.TabletManager.VDiff:output_type -> tabletmanagerdata.VDiffResponse
+	126, // 126: tabletmanagerservice.TabletManager.ResetReplication:output_type -> tabletmanagerdata.ResetReplicationResponse
+	127, // 127: tabletmanagerservice.TabletManager.InitPrimary:output_type -> tabletmanagerdata.InitPrimaryResponse
+	128, // 128: tabletmanagerservice.TabletManager.PopulateReparentJournal:output_type -> tabletmanagerdata.PopulateReparentJournalResponse
+	129, // 129: tabletmanagerservice.TabletManager.ReadReparentJournalInfo:output_type -> tabletmanagerdata.ReadReparentJournalInfoResponse
+	130, // 130: tabletmanagerservice.TabletManager.InitReplica:output_type -> tabletmanagerdata.InitReplicaResponse
+	131, // 131: tabletmanagerservice.TabletManager.DemotePrimary:output_type -> tabletmanagerdata.DemotePrimaryResponse
+	132, // 132: tabletmanagerservice.TabletManager.UndoDemotePrimary:output_type -> tabletmanagerdata.UndoDemotePrimaryResponse
+	133, // 133: tabletmanagerservice.TabletManager.ReplicaWasPromoted:output_type -> tabletmanagerdata.ReplicaWasPromotedResponse
+	134, // 134: tabletmanagerservice.TabletManager.ResetReplicationParameters:output_type -> tabletmanagerdata.ResetReplicationParametersResponse
+	135, // 135: tabletmanagerservice.TabletManager.FullStatus:output_type -> tabletmanagerdata.FullStatusResponse
+	136, // 136: tabletmanagerservice.TabletManager.SetReplicationSource:output_type -> tabletmanagerdata.SetReplicationSourceResponse
+	137, // 137: tabletmanagerservice.TabletManager.ReplicaWasRestarted:output_type -> tabletmanagerdata.ReplicaWasRestartedResponse
+	138, // 138: tabletmanagerservice.TabletManager.StopReplicationAndGetStatus:output_type -> tabletmanagerdata.StopReplicationAndGetStatusResponse
+	139, // 139: tabletmanagerservice.TabletManager.PromoteReplica:output_type -> tabletmanagerdata.PromoteReplicaResponse
+	140, // 140: tabletmanagerservice.TabletManager.Backup:output_type -> tabletmanagerdata.BackupResponse
+	141, // 141: tabletmanagerservice.TabletManager.LoadBufferPoolPagesFromPrimary:output_type -> tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse
+	142, // 142: tabletmanagerservice.TabletManager.RestartWithBufferPoolPrewarm:output_type -> tabletmanagerdata.RestartWithBufferPoolPrewarmResponse
+	143, // 143: tabletmanagerservice.TabletManager.SendBufferPoolPages:output_type -> tabletmanagerdata.SendBufferPoolPagesResponse
+	144, // 144: tabletmanagerservice.TabletManager.GetBufferPoolPageLoadStatus:output_type -> tabletmanagerdata.GetBufferPoolPageLoadStatusResponse
+	145, // 145: tabletmanagerservice.TabletManager.RestoreFromBackup:output_type -> tabletmanagerdata.RestoreFromBackupResponse
+	146, // 146: tabletmanagerservice.TabletManager.CheckThrottler:output_type -> tabletmanagerdata.CheckThrottlerResponse
+	147, // 147: tabletmanagerservice.TabletManager.GetThrottlerStatus:output_type -> tabletmanagerdata.GetThrottlerStatusResponse
+	74,  // [74:148] is the sub-list for method output_type
+	0,   // [0:74] is the sub-list for method input_type
 	0,   // [0:0] is the sub-list for extension type_name
 	0,   // [0:0] is the sub-list for extension extendee
 	0,   // [0:0] is the sub-list for field type_name

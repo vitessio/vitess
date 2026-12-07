@@ -22,6 +22,7 @@ import (
 	replicationdata "vitess.io/vitess/go/vt/proto/replicationdata"
 	tabletmanagerdata "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodata "vitess.io/vitess/go/vt/proto/topodata"
+	tmclient "vitess.io/vitess/go/vt/vttablet/tmclient"
 )
 
 // MockTabletManagerClient is a mock of TabletManagerClient interface.
@@ -313,6 +314,21 @@ func (mr *MockTabletManagerClientMockRecorder) FullStatus(ctx, tablet any) *gomo
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FullStatus", reflect.TypeOf((*MockTabletManagerClient)(nil).FullStatus), ctx, tablet)
 }
 
+// GetBufferPoolPageLoadStatus mocks base method.
+func (m *MockTabletManagerClient) GetBufferPoolPageLoadStatus(ctx context.Context, tablet *topodata.Tablet, req *tabletmanagerdata.GetBufferPoolPageLoadStatusRequest) (*tabletmanagerdata.GetBufferPoolPageLoadStatusResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetBufferPoolPageLoadStatus", ctx, tablet, req)
+	ret0, _ := ret[0].(*tabletmanagerdata.GetBufferPoolPageLoadStatusResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetBufferPoolPageLoadStatus indicates an expected call of GetBufferPoolPageLoadStatus.
+func (mr *MockTabletManagerClientMockRecorder) GetBufferPoolPageLoadStatus(ctx, tablet, req any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetBufferPoolPageLoadStatus", reflect.TypeOf((*MockTabletManagerClient)(nil).GetBufferPoolPageLoadStatus), ctx, tablet, req)
+}
+
 // GetGlobalStatusVars mocks base method.
 func (m *MockTabletManagerClient) GetGlobalStatusVars(ctx context.Context, tablet *topodata.Tablet, variables []string) (map[string]string, error) {
 	m.ctrl.T.Helper()
@@ -475,6 +491,21 @@ func (m *MockTabletManagerClient) InitReplica(ctx context.Context, tablet *topod
 func (mr *MockTabletManagerClientMockRecorder) InitReplica(ctx, tablet, parent, replicationPosition, timeCreatedNS, semiSync any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "InitReplica", reflect.TypeOf((*MockTabletManagerClient)(nil).InitReplica), ctx, tablet, parent, replicationPosition, timeCreatedNS, semiSync)
+}
+
+// LoadBufferPoolPagesFromPrimary mocks base method.
+func (m *MockTabletManagerClient) LoadBufferPoolPagesFromPrimary(ctx context.Context, tablet *topodata.Tablet, req *tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest) (*tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LoadBufferPoolPagesFromPrimary", ctx, tablet, req)
+	ret0, _ := ret[0].(*tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LoadBufferPoolPagesFromPrimary indicates an expected call of LoadBufferPoolPagesFromPrimary.
+func (mr *MockTabletManagerClientMockRecorder) LoadBufferPoolPagesFromPrimary(ctx, tablet, req any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBufferPoolPagesFromPrimary", reflect.TypeOf((*MockTabletManagerClient)(nil).LoadBufferPoolPagesFromPrimary), ctx, tablet, req)
 }
 
 // LockTables mocks base method.
@@ -781,6 +812,21 @@ func (mr *MockTabletManagerClientMockRecorder) RestartReplication(ctx, tablet, s
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RestartReplication", reflect.TypeOf((*MockTabletManagerClient)(nil).RestartReplication), ctx, tablet, semiSync)
 }
 
+// RestartWithBufferPoolPrewarm mocks base method.
+func (m *MockTabletManagerClient) RestartWithBufferPoolPrewarm(ctx context.Context, tablet *topodata.Tablet, req *tabletmanagerdata.RestartWithBufferPoolPrewarmRequest) (*tabletmanagerdata.RestartWithBufferPoolPrewarmResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RestartWithBufferPoolPrewarm", ctx, tablet, req)
+	ret0, _ := ret[0].(*tabletmanagerdata.RestartWithBufferPoolPrewarmResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// RestartWithBufferPoolPrewarm indicates an expected call of RestartWithBufferPoolPrewarm.
+func (mr *MockTabletManagerClientMockRecorder) RestartWithBufferPoolPrewarm(ctx, tablet, req any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RestartWithBufferPoolPrewarm", reflect.TypeOf((*MockTabletManagerClient)(nil).RestartWithBufferPoolPrewarm), ctx, tablet, req)
+}
+
 // RestoreFromBackup mocks base method.
 func (m *MockTabletManagerClient) RestoreFromBackup(ctx context.Context, tablet *topodata.Tablet, req *tabletmanagerdata.RestoreFromBackupRequest) (logutil.EventStream, error) {
 	m.ctrl.T.Helper()
@@ -808,6 +854,21 @@ func (m *MockTabletManagerClient) RunHealthCheck(ctx context.Context, tablet *to
 func (mr *MockTabletManagerClientMockRecorder) RunHealthCheck(ctx, tablet any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RunHealthCheck", reflect.TypeOf((*MockTabletManagerClient)(nil).RunHealthCheck), ctx, tablet)
+}
+
+// SendBufferPoolPages mocks base method.
+func (m *MockTabletManagerClient) SendBufferPoolPages(ctx context.Context, tablet *topodata.Tablet, req *tabletmanagerdata.SendBufferPoolPagesRequest) (tmclient.BufferPoolPagesStream, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SendBufferPoolPages", ctx, tablet, req)
+	ret0, _ := ret[0].(tmclient.BufferPoolPagesStream)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// SendBufferPoolPages indicates an expected call of SendBufferPoolPages.
+func (mr *MockTabletManagerClientMockRecorder) SendBufferPoolPages(ctx, tablet, req any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SendBufferPoolPages", reflect.TypeOf((*MockTabletManagerClient)(nil).SendBufferPoolPages), ctx, tablet, req)
 }
 
 // SetReadOnly mocks base method.

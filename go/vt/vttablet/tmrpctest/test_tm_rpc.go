@@ -1506,6 +1506,124 @@ func tmRPCTestBackupPanic(ctx context.Context, t *testing.T, client tmclient.Tab
 	expectHandleRPCPanic(t, "Backup", true /*verbose*/, err)
 }
 
+//
+// Buffer pool warm-up related methods
+//
+
+var (
+	testBufferPoolMysqlShutdownTimeout = protoutil.DurationToProto(7 * time.Second)
+	testBufferPoolLoadTimeout          = protoutil.DurationToProto(9 * time.Second)
+
+	testLoadBufferPoolPagesFromPrimaryRequest = &tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryRequest{
+		MysqlShutdownTimeout: testBufferPoolMysqlShutdownTimeout,
+		LoadTimeout:          testBufferPoolLoadTimeout,
+	}
+	testRestartWithBufferPoolPrewarmRequest = &tabletmanagerdatapb.RestartWithBufferPoolPrewarmRequest{
+		MysqlShutdownTimeout: testBufferPoolMysqlShutdownTimeout,
+		LoadTimeout:          testBufferPoolLoadTimeout,
+	}
+	testBufferPoolPagesMessages = []*tabletmanagerdatapb.SendBufferPoolPagesResponse{
+		{Tablespaces: []*tabletmanagerdatapb.BufferPoolTablespace{{Id: 5, Name: "vt_ks/t"}}},
+		{Pages: []byte("5,1\n")},
+	}
+	testBufferPoolPageLoadStatus = &tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse{
+		Phase:       tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse_LOADING,
+		PagesLoaded: 1,
+		PagesTotal:  2,
+	}
+
+	testLoadBufferPoolPagesFromPrimaryCalled = false
+	testRestartWithBufferPoolPrewarmCalled   = false
+)
+
+func (fra *fakeRPCTM) LoadBufferPoolPagesFromPrimary(ctx context.Context, req *tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryRequest) (*tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryResponse, error) {
+	if fra.panics {
+		panic(errors.New("test-triggered panic"))
+	}
+	compare(fra.t, "LoadBufferPoolPagesFromPrimary args", req, testLoadBufferPoolPagesFromPrimaryRequest)
+	testLoadBufferPoolPagesFromPrimaryCalled = true
+	return &tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryResponse{}, nil
+}
+
+func tmRPCTestLoadBufferPoolPagesFromPrimary(ctx context.Context, t *testing.T, client tmclient.TabletManagerClient, tablet *topodatapb.Tablet) {
+	rp, err := client.LoadBufferPoolPagesFromPrimary(ctx, tablet, testLoadBufferPoolPagesFromPrimaryRequest)
+	compareError(t, "LoadBufferPoolPagesFromPrimary", err, rp, &tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryResponse{})
+	assert.True(t, testLoadBufferPoolPagesFromPrimaryCalled)
+}
+
+func tmRPCTestLoadBufferPoolPagesFromPrimaryPanic(ctx context.Context, t *testing.T, client tmclient.TabletManagerClient, tablet *topodatapb.Tablet) {
+	_, err := client.LoadBufferPoolPagesFromPrimary(ctx, tablet, testLoadBufferPoolPagesFromPrimaryRequest)
+	expectHandleRPCPanic(t, "LoadBufferPoolPagesFromPrimary", true /*verbose*/, err)
+}
+
+func (fra *fakeRPCTM) RestartWithBufferPoolPrewarm(ctx context.Context, req *tabletmanagerdatapb.RestartWithBufferPoolPrewarmRequest) (*tabletmanagerdatapb.RestartWithBufferPoolPrewarmResponse, error) {
+	if fra.panics {
+		panic(errors.New("test-triggered panic"))
+	}
+	compare(fra.t, "RestartWithBufferPoolPrewarm args", req, testRestartWithBufferPoolPrewarmRequest)
+	testRestartWithBufferPoolPrewarmCalled = true
+	return &tabletmanagerdatapb.RestartWithBufferPoolPrewarmResponse{}, nil
+}
+
+func tmRPCTestRestartWithBufferPoolPrewarm(ctx context.Context, t *testing.T, client tmclient.TabletManagerClient, tablet *topodatapb.Tablet) {
+	rp, err := client.RestartWithBufferPoolPrewarm(ctx, tablet, testRestartWithBufferPoolPrewarmRequest)
+	compareError(t, "RestartWithBufferPoolPrewarm", err, rp, &tabletmanagerdatapb.RestartWithBufferPoolPrewarmResponse{})
+	assert.True(t, testRestartWithBufferPoolPrewarmCalled)
+}
+
+func tmRPCTestRestartWithBufferPoolPrewarmPanic(ctx context.Context, t *testing.T, client tmclient.TabletManagerClient, tablet *topodatapb.Tablet) {
+	_, err := client.RestartWithBufferPoolPrewarm(ctx, tablet, testRestartWithBufferPoolPrewarmRequest)
+	expectHandleRPCPanic(t, "RestartWithBufferPoolPrewarm", true /*verbose*/, err)
+}
+
+func (fra *fakeRPCTM) SendBufferPoolPages(ctx context.Context, req *tabletmanagerdatapb.SendBufferPoolPagesRequest, send func(*tabletmanagerdatapb.SendBufferPoolPagesResponse) error) error {
+	if fra.panics {
+		panic(errors.New("test-triggered panic"))
+	}
+	for _, msg := range testBufferPoolPagesMessages {
+		if err := send(msg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func tmRPCTestSendBufferPoolPages(ctx context.Context, t *testing.T, client tmclient.TabletManagerClient, tablet *topodatapb.Tablet) {
+	stream, err := client.SendBufferPoolPages(ctx, tablet, &tabletmanagerdatapb.SendBufferPoolPagesRequest{})
+	require.NoError(t, err)
+	for i, want := range testBufferPoolPagesMessages {
+		got, err := stream.Recv()
+		require.NoError(t, err, "message %d", i)
+		compare(t, fmt.Sprintf("SendBufferPoolPages message %d", i), got, want)
+	}
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, io.EOF)
+}
+
+func tmRPCTestSendBufferPoolPagesPanic(ctx context.Context, t *testing.T, client tmclient.TabletManagerClient, tablet *topodatapb.Tablet) {
+	stream, err := client.SendBufferPoolPages(ctx, tablet, &tabletmanagerdatapb.SendBufferPoolPagesRequest{})
+	require.NoError(t, err)
+	_, err = stream.Recv()
+	expectHandleRPCPanic(t, "SendBufferPoolPages", true /*verbose*/, err)
+}
+
+func (fra *fakeRPCTM) GetBufferPoolPageLoadStatus(ctx context.Context, req *tabletmanagerdatapb.GetBufferPoolPageLoadStatusRequest) (*tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse, error) {
+	if fra.panics {
+		panic(errors.New("test-triggered panic"))
+	}
+	return testBufferPoolPageLoadStatus, nil
+}
+
+func tmRPCTestGetBufferPoolPageLoadStatus(ctx context.Context, t *testing.T, client tmclient.TabletManagerClient, tablet *topodatapb.Tablet) {
+	rp, err := client.GetBufferPoolPageLoadStatus(ctx, tablet, &tabletmanagerdatapb.GetBufferPoolPageLoadStatusRequest{})
+	compareError(t, "GetBufferPoolPageLoadStatus", err, rp, testBufferPoolPageLoadStatus)
+}
+
+func tmRPCTestGetBufferPoolPageLoadStatusPanic(ctx context.Context, t *testing.T, client tmclient.TabletManagerClient, tablet *topodatapb.Tablet) {
+	_, err := client.GetBufferPoolPageLoadStatus(ctx, tablet, &tabletmanagerdatapb.GetBufferPoolPageLoadStatusRequest{})
+	expectHandleRPCPanic(t, "GetBufferPoolPageLoadStatus", false /*verbose*/, err)
+}
+
 func (fra *fakeRPCTM) RestoreFromBackup(ctx context.Context, logger logutil.Logger, request *tabletmanagerdatapb.RestoreFromBackupRequest) error {
 	if fra.panics {
 		panic(errors.New("test-triggered panic"))
@@ -1650,6 +1768,12 @@ func Run(t *testing.T, client tmclient.TabletManagerClient, tablet *topodatapb.T
 	tmRPCTestBackup(ctx, t, client, tablet)
 	tmRPCTestRestoreFromBackup(ctx, t, client, tablet, restoreFromBackupRequest)
 
+	// Buffer pool warm-up related methods
+	tmRPCTestLoadBufferPoolPagesFromPrimary(ctx, t, client, tablet)
+	tmRPCTestRestartWithBufferPoolPrewarm(ctx, t, client, tablet)
+	tmRPCTestSendBufferPoolPages(ctx, t, client, tablet)
+	tmRPCTestGetBufferPoolPageLoadStatus(ctx, t, client, tablet)
+
 	// Throttler related methods
 	tmRPCTestCheckThrottler(ctx, t, client, tablet, checkThrottlerRequest)
 
@@ -1711,6 +1835,12 @@ func Run(t *testing.T, client tmclient.TabletManagerClient, tablet *topodatapb.T
 	// Backup / restore related methods
 	tmRPCTestBackupPanic(ctx, t, client, tablet)
 	tmRPCTestRestoreFromBackupPanic(ctx, t, client, tablet, restoreFromBackupRequest)
+
+	// Buffer pool warm-up related methods
+	tmRPCTestLoadBufferPoolPagesFromPrimaryPanic(ctx, t, client, tablet)
+	tmRPCTestRestartWithBufferPoolPrewarmPanic(ctx, t, client, tablet)
+	tmRPCTestSendBufferPoolPagesPanic(ctx, t, client, tablet)
+	tmRPCTestGetBufferPoolPageLoadStatusPanic(ctx, t, client, tablet)
 
 	client.Close()
 }

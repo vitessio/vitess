@@ -1583,6 +1583,91 @@ func (client *Client) Backup(ctx context.Context, tablet *topodatapb.Tablet, req
 	}, nil
 }
 
+// LoadBufferPoolPagesFromPrimary is part of the tmclient.TabletManagerClient interface.
+func (client *Client) LoadBufferPoolPagesFromPrimary(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryRequest) (*tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryResponse, error) {
+	c, closer, err := client.dialer.dial(ctx, tablet)
+	if err != nil {
+		return nil, err
+	}
+	defer closer.Close()
+
+	response, err := c.LoadBufferPoolPagesFromPrimary(ctx, req)
+	if err != nil {
+		return nil, vterrors.FromGRPC(err)
+	}
+	return response, nil
+}
+
+// RestartWithBufferPoolPrewarm is part of the tmclient.TabletManagerClient interface.
+func (client *Client) RestartWithBufferPoolPrewarm(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.RestartWithBufferPoolPrewarmRequest) (*tabletmanagerdatapb.RestartWithBufferPoolPrewarmResponse, error) {
+	c, closer, err := client.dialer.dial(ctx, tablet)
+	if err != nil {
+		return nil, err
+	}
+	defer closer.Close()
+
+	response, err := c.RestartWithBufferPoolPrewarm(ctx, req)
+	if err != nil {
+		return nil, vterrors.FromGRPC(err)
+	}
+	return response, nil
+}
+
+// bufferPoolPagesStreamAdapter releases the connection when Recv fails (io.EOF included) or
+// when the stream's context ends, whichever comes first, and only once.
+type bufferPoolPagesStreamAdapter struct {
+	stream  tabletmanagerservicepb.TabletManager_SendBufferPoolPagesClient
+	release func()
+	// stopAfterFunc stops the context watcher once Recv has released the connection.
+	stopAfterFunc func() bool
+}
+
+func (a *bufferPoolPagesStreamAdapter) Recv() (*tabletmanagerdatapb.SendBufferPoolPagesResponse, error) {
+	resp, err := a.stream.Recv()
+	if err != nil {
+		a.stopAfterFunc()
+		a.release()
+		return nil, vterrors.FromGRPC(err)
+	}
+	return resp, nil
+}
+
+// SendBufferPoolPages is part of the tmclient.TabletManagerClient interface.
+func (client *Client) SendBufferPoolPages(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.SendBufferPoolPagesRequest) (tmclient.BufferPoolPagesStream, error) {
+	c, closer, err := client.dialer.dial(ctx, tablet)
+	if err != nil {
+		return nil, err
+	}
+	// Closing twice would corrupt the cached dialer's reference count.
+	release := sync.OnceFunc(func() { closer.Close() })
+
+	stream, err := c.SendBufferPoolPages(ctx, req)
+	if err != nil {
+		release()
+		return nil, vterrors.FromGRPC(err)
+	}
+	return &bufferPoolPagesStreamAdapter{
+		stream:        stream,
+		release:       release,
+		stopAfterFunc: context.AfterFunc(ctx, release),
+	}, nil
+}
+
+// GetBufferPoolPageLoadStatus is part of the tmclient.TabletManagerClient interface.
+func (client *Client) GetBufferPoolPageLoadStatus(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.GetBufferPoolPageLoadStatusRequest) (*tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse, error) {
+	c, closer, err := client.dialer.dial(ctx, tablet)
+	if err != nil {
+		return nil, err
+	}
+	defer closer.Close()
+
+	response, err := c.GetBufferPoolPageLoadStatus(ctx, req)
+	if err != nil {
+		return nil, vterrors.FromGRPC(err)
+	}
+	return response, nil
+}
+
 // CheckThrottler is part of the tmclient.TabletManagerClient interface.
 // It always tries to use a cached client via the dialer pool as this is
 // called very frequently between tablets when the throttler is enabled in

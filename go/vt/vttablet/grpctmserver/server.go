@@ -696,6 +696,33 @@ func (s *server) Backup(request *tabletmanagerdatapb.BackupRequest, stream table
 	return s.tm.Backup(ctx, logger, request)
 }
 
+func (s *server) LoadBufferPoolPagesFromPrimary(ctx context.Context, request *tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryRequest) (response *tabletmanagerdatapb.LoadBufferPoolPagesFromPrimaryResponse, err error) {
+	defer s.tm.HandleRPCPanic(ctx, "LoadBufferPoolPagesFromPrimary", request, response, true /*verbose*/, &err)
+	ctx = callinfo.GRPCCallInfo(ctx)
+	return s.tm.LoadBufferPoolPagesFromPrimary(ctx, request)
+}
+
+func (s *server) RestartWithBufferPoolPrewarm(ctx context.Context, request *tabletmanagerdatapb.RestartWithBufferPoolPrewarmRequest) (response *tabletmanagerdatapb.RestartWithBufferPoolPrewarmResponse, err error) {
+	defer s.tm.HandleRPCPanic(ctx, "RestartWithBufferPoolPrewarm", request, response, true /*verbose*/, &err)
+	ctx = callinfo.GRPCCallInfo(ctx)
+	return s.tm.RestartWithBufferPoolPrewarm(ctx, request)
+}
+
+func (s *server) SendBufferPoolPages(request *tabletmanagerdatapb.SendBufferPoolPagesRequest, stream tabletmanagerservicepb.TabletManager_SendBufferPoolPagesServer) (err error) {
+	ctx := stream.Context()
+	defer s.tm.HandleRPCPanic(ctx, "SendBufferPoolPages", request, nil, true /*verbose*/, &err)
+	ctx = callinfo.GRPCCallInfo(ctx)
+	return s.tm.SendBufferPoolPages(ctx, request, stream.Send)
+}
+
+func (s *server) GetBufferPoolPageLoadStatus(ctx context.Context, request *tabletmanagerdatapb.GetBufferPoolPageLoadStatusRequest) (response *tabletmanagerdatapb.GetBufferPoolPageLoadStatusResponse, err error) {
+	// Not verbose: callers poll the status.
+	defer s.tm.HandleRPCPanic(ctx, "GetBufferPoolPageLoadStatus", request, response,
+		false /*verbose*/, &err)
+	ctx = callinfo.GRPCCallInfo(ctx)
+	return s.tm.GetBufferPoolPageLoadStatus(ctx, request)
+}
+
 func (s *server) RestoreFromBackup(request *tabletmanagerdatapb.RestoreFromBackupRequest, stream tabletmanagerservicepb.TabletManager_RestoreFromBackupServer) (err error) {
 	ctx := stream.Context()
 	defer s.tm.HandleRPCPanic(ctx, "RestoreFromBackup", request, nil, true /*verbose*/, &err)

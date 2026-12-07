@@ -211,6 +211,18 @@ service TabletManager {
 
   rpc Backup(tabletmanagerdata.BackupRequest) returns (stream tabletmanagerdata.BackupResponse) {};
 
+  // LoadBufferPoolPagesFromPrimary warms the InnoDB buffer pool from the primary's page list.
+  rpc LoadBufferPoolPagesFromPrimary(tabletmanagerdata.LoadBufferPoolPagesFromPrimaryRequest) returns (tabletmanagerdata.LoadBufferPoolPagesFromPrimaryResponse) {};
+
+  // RestartWithBufferPoolPrewarm restarts mysqld and reloads the buffer pool it had.
+  rpc RestartWithBufferPoolPrewarm(tabletmanagerdata.RestartWithBufferPoolPrewarmRequest) returns (tabletmanagerdata.RestartWithBufferPoolPrewarmResponse) {};
+
+  // SendBufferPoolPages streams the tablet's buffer pool page list.
+  rpc SendBufferPoolPages(tabletmanagerdata.SendBufferPoolPagesRequest) returns (stream tabletmanagerdata.SendBufferPoolPagesResponse) {};
+
+  // GetBufferPoolPageLoadStatus reports the progress of the buffer pool warm-up.
+  rpc GetBufferPoolPageLoadStatus(tabletmanagerdata.GetBufferPoolPageLoadStatusRequest) returns (tabletmanagerdata.GetBufferPoolPageLoadStatusResponse) {};
+
   // RestoreFromBackup deletes all local data and restores it from the latest backup.
   rpc RestoreFromBackup(tabletmanagerdata.RestoreFromBackupRequest) returns (stream tabletmanagerdata.RestoreFromBackupResponse) {};
 
