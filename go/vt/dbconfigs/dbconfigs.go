@@ -411,7 +411,11 @@ func (dbcfgs *DBConfigs) Clone() *DBConfigs {
 // parameters. This is only for legacy support.
 // If no per-user parameters are supplied, then the defaultSocketFile
 // is used to initialize the per-user conn params.
-func (dbcfgs *DBConfigs) InitWithSocket(defaultSocketFile string, collationEnv *collations.Environment) {
+// It returns an error when a user's connections use TLS and the
+// configured minimal TLS version is not allowed.
+func (dbcfgs *DBConfigs) InitWithSocket(
+	defaultSocketFile string, collationEnv *collations.Environment,
+) error {
 	for _, userKey := range All {
 		uc, cp := dbcfgs.getParams(userKey)
 		// TODO @rafael: For ExternalRepl we need to respect the provided host / port
@@ -460,9 +464,18 @@ func (dbcfgs *DBConfigs) InitWithSocket(defaultSocketFile string, collationEnv *
 			cp.TLSMinVersion = dbcfgs.TLSMinVersion
 			cp.ServerName = dbcfgs.ServerName
 		}
+		// A connection checks the minimal TLS version only when it starts
+		// its TLS handshake. Check it here too, so that a process whose
+		// connections can't succeed fails at startup instead.
+		if cp.SslEnabled() {
+			if err := vttls.ValidateTLSMinVersion(cp.TLSMinVersion); err != nil {
+				return vterrors.Wrapf(err, "invalid minimal TLS version for the %s user", userKey)
+			}
+		}
 	}
 
 	log.Info("DBConfigs", slog.String("db_configs", dbcfgs.String()))
+	return nil
 }
 
 func (dbcfgs *DBConfigs) getParams(userKey string) (*UserConfig, *mysql.ConnParams) {

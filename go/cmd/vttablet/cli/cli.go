@@ -40,6 +40,7 @@ import (
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/utils"
 	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttablet/tabletmanager"
 	"vitess.io/vitess/go/vt/vttablet/tabletmanager/semisyncmonitor"
 	"vitess.io/vitess/go/vt/vttablet/tabletmanager/vdiff"
@@ -235,9 +236,13 @@ func initConfig(tabletAlias *topodatapb.TabletAlias, collationEnv *collations.En
 	// If connection parameters were specified, socketFile will be empty.
 	// Otherwise, the socketFile (read from mycnf) will be used to initialize
 	// dbconfigs.
-	config.DB.InitWithSocket(socketFile, collationEnv)
-	for _, cfg := range config.ExternalConnections {
-		cfg.InitWithSocket("", collationEnv)
+	if err := config.DB.InitWithSocket(socketFile, collationEnv); err != nil {
+		return nil, nil, err
+	}
+	for name, cfg := range config.ExternalConnections {
+		if err := cfg.InitWithSocket("", collationEnv); err != nil {
+			return nil, nil, vterrors.Wrapf(err, "external connection %s", name)
+		}
 	}
 	return config, mycnf, nil
 }

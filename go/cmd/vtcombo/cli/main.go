@@ -231,7 +231,9 @@ func run(cmd *cobra.Command, args []string) (err error) {
 		// We want to ensure we can write to this database
 		mysqld.SetReadOnly(ctx, false)
 	} else {
-		dbconfigs.GlobalDBConfigs.InitWithSocket("", env.CollationEnv())
+		if err := dbconfigs.GlobalDBConfigs.InitWithSocket("", env.CollationEnv()); err != nil {
+			return err
+		}
 		mysqld.Mysqld = mysqlctl.NewMysqld(&dbconfigs.GlobalDBConfigs)
 		servenv.OnClose(mysqld.Mysqld.Close)
 	}

@@ -39,9 +39,12 @@ import (
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/log/logtest"
 	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vttls"
 	"vitess.io/vitess/go/yaml2"
 
 	querypb "vitess.io/vitess/go/vt/proto/query"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 func TestInit(t *testing.T) {
@@ -50,7 +53,7 @@ func TestInit(t *testing.T) {
 		dbaParams: mysql.ConnParams{Host: "host"},
 		Charset:   "utf8",
 	}
-	dbConfigs.InitWithSocket("default", collations.MySQL8())
+	require.NoError(t, dbConfigs.InitWithSocket("default", collations.MySQL8()))
 	assert.Equal(t, mysql.ConnParams{UnixSocket: "socket", Charset: collations.CollationUtf8mb3ID}, dbConfigs.appParams)
 	assert.Equal(t, mysql.ConnParams{Host: "host", Charset: collations.CollationUtf8mb3ID}, dbConfigs.dbaParams)
 	assert.Equal(t, mysql.ConnParams{UnixSocket: "default", Charset: collations.CollationUtf8mb3ID}, dbConfigs.appdebugParams)
@@ -87,7 +90,7 @@ func TestInit(t *testing.T) {
 		},
 	}
 	logs := logtest.Capture(t, slog.LevelInfo)
-	dbConfigs.InitWithSocket("default", collations.MySQL8())
+	require.NoError(t, dbConfigs.InitWithSocket("default", collations.MySQL8()))
 
 	record := logs.Record(t, "DBConfigs")
 	assert.Equal(t, "INFO", record["level"])
@@ -172,7 +175,7 @@ func TestInit(t *testing.T) {
 			Flags: 2,
 		},
 	}
-	dbConfigs.InitWithSocket("default", collations.MySQL8())
+	require.NoError(t, dbConfigs.InitWithSocket("default", collations.MySQL8()))
 	want = mysql.ConnParams{
 		Host:       "a",
 		Port:       1,
@@ -207,6 +210,68 @@ func TestInit(t *testing.T) {
 		Charset:    collations.CollationUtf8mb3ID,
 	}
 	assert.Equal(t, want, dbConfigs.dbaParams)
+
+	// A minimal TLS version that the TLS handshake would reject stops
+	// the initialization, but only for users whose connections use TLS.
+	tlsCases := []struct {
+		name          string
+		sslMode       vttls.SslMode
+		socket        string
+		tlsMinVersion string
+		wantErr       string
+	}{{
+		name:          "a disallowed version with TLS in use",
+		sslMode:       vttls.Required,
+		tlsMinVersion: "TLSv1.2",
+		wantErr:       "for the dba user: TLS version TLSv1.2 is no longer supported",
+	}, {
+		name:          "a disallowed version with TLS preferred over TCP",
+		sslMode:       vttls.Preferred,
+		tlsMinVersion: "TLSv1.2",
+		wantErr:       "for the dba user: TLS version TLSv1.2 is no longer supported",
+	}, {
+		name:          "an unknown version with TLS in use",
+		sslMode:       vttls.VerifyIdentity,
+		tlsMinVersion: "TLSv9",
+		wantErr:       "for the dba user: Invalid TLS version specified: TLSv9",
+	}, {
+		name:          "the allowed version with TLS in use",
+		sslMode:       vttls.Required,
+		tlsMinVersion: "TLSv1.3",
+	}, {
+		name:          "the default version with TLS in use",
+		sslMode:       vttls.Required,
+		tlsMinVersion: "",
+	}, {
+		name:          "a disallowed version with TLS disabled",
+		sslMode:       vttls.Disabled,
+		tlsMinVersion: "TLSv1.2",
+	}, {
+		name:          "a disallowed version with TLS preferred over a unix socket",
+		sslMode:       vttls.Preferred,
+		socket:        "b",
+		tlsMinVersion: "TLSv1.2",
+	}}
+	for _, tc := range tlsCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dbConfigs := DBConfigs{
+				Host:          "a",
+				Port:          1,
+				Socket:        tc.socket,
+				SslMode:       tc.sslMode,
+				TLSMinVersion: tc.tlsMinVersion,
+				// Only the dba user connects with TLS.
+				Dba: UserConfig{User: "dba", UseSSL: true},
+			}
+			err := dbConfigs.InitWithSocket("default", collations.MySQL8())
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+		})
+	}
 }
 
 func TestUseTCP(t *testing.T) {
@@ -223,7 +288,7 @@ func TestUseTCP(t *testing.T) {
 		},
 		Charset: "utf8",
 	}
-	dbConfigs.InitWithSocket("default", collations.MySQL8())
+	require.NoError(t, dbConfigs.InitWithSocket("default", collations.MySQL8()))
 
 	want := mysql.ConnParams{
 		Host:    "a",
@@ -256,7 +321,7 @@ func TestMultiStatementsAreNotNegotiated(t *testing.T) {
 		App:     UserConfig{User: "app"},
 		Dba:     UserConfig{User: "dba"},
 	}
-	dbConfigs.InitWithSocket("default", collations.MySQL8())
+	require.NoError(t, dbConfigs.InitWithSocket("default", collations.MySQL8()))
 
 	// Walk the connectors off the type rather than off a list kept by hand, so
 	// that a connector added later cannot be quietly left out.
