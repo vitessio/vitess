@@ -13,9 +13,9 @@ This document describes the target process and what is in place today.
 |---|---|
 | Dry run: plan, release commits, packages, `vitess/lite` image, Java build | in place |
 | Weekly scheduled dry run of every supported branch | in place |
-| Release run: a dry run plus the approval gate and the push of the commits and tags | in place, needs the release App and the `release` environment |
+| Release run: a dry run plus the approval gate and the push of the commits and tags | in place |
 | `publish.yml`: GitHub release with the packages | in place |
-| `publish.yml`: Java client on Maven Central | in place, needs the `maven-central` environment |
+| `publish.yml`: Java client on Maven Central | in place |
 | `publish.yml`: Docker Hub check, milestones, release notes on `main`, Slack | not built yet |
 
 Until the publishing half lands, patch releases still follow [How to Release](./how-to-release.md).
@@ -149,9 +149,7 @@ release branch's tag-triggered `docker_build_images.yml`, as before, and the Jav
 
 ## Repository settings
 
-Needed for the dry run:
-
-- Repository variable `REThe dry run needs no settings. The weekly schedule runs only in `vitessio/vitess`, for the release
+The dry run needs no settings. The weekly schedule runs only in `vitessio/vitess`, for the release
 branches listed in `release.yml`'s `schedule` job: add `release-X.0` there once vX.0.0 is out, and remove
 it at its end of life.
 
@@ -160,16 +158,23 @@ Needed for the dry run in a fork that rehearses the workflow:
 - Repository variable `RELEASE_UPSTREAM` set to `vitessio/vitess`, so the plan looks up pull requests,
   milestones and release blockers there. The fork needs the release branch and the previous tag.
 
-lease App that only pushes to release branches and creates tags. Rulesets let an App bypass
-  them by identity, not by key, and the key of `vitess-bot` is available to many workflows, including
-  `pull_request_target` ones.
-- The release-branch patterns in rulesets of their own, separate from `main`, with the release App as
-  bypass actor (pull request, status checks, restrict updates), and the release App as the only bypass
-  actor of `protect-release-tags`.
+Needed for the release run and publishing:
+
+- A release App, the GitHub App `vitess-releaser` (not the tool of that name), with only the Contents
+  permission (read and write), installed on this repository only. Rulesets let an App bypass them by
+  identity, not by key, and the key of `vitess-bot` is available to many workflows, including
+  `pull_request_target` ones. Without the Workflows permission, a release commit that changes a
+  workflow cannot be pushed.
+- The release-branch patterns in rulesets of their own, separate from `main`'s
+  (`require-pull-request-release`, `restrict-updates-release`), with the release App as bypass actor.
+  The App is also a bypass actor of each supported branch's `require-status-checks-release-X.0` and of
+  `protect-release-tags`. When a release branch is cut, add the App to its new status checks ruleset.
+  The maintainers stay bypass actors of `protect-release-tags` while RC and GA releases are still
+  tagged by hand with the `vitess-releaser` tool; then the App becomes its only bypass actor.
 - A `release` environment restricted to `main`, holding the release App's client ID (environment variable
-  `RELEASE_APP_CLIENT_ID`) and key (environment secret `RELEASE_APP_PRIVATE_KEY`), with the release team as
+  `RELEASE_APP_CLIENT_ID`) and key (environment secret `RELEASE_APP_PRIVATE_KEY`), with the maintainers as
   required reviewers, "prevent self-review" on and administrator bypass off.
-- Repository variable `RELEASE_BOT` set to the release App's bot account, `<app-slug>[bot]`: the
+- Repository variable `RELEASE_BOT` set to the release App's bot account, `vitess-releaser[bot]`: the
   release commits are authored by it, and the `push` job refuses to push them with another App.
 - A `maven-central` environment restricted to `main`, holding the Central Portal user token (secrets
   `CENTRAL_USERNAME` and `CENTRAL_PASSWORD`) and the project's signing key (secrets `MAVEN_GPG_KEY`,
