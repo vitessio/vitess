@@ -101,6 +101,17 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 		BackupEngine:         backupEngine,
 		InitSQL:              req.InitSql.CloneVT(),
 		IncludeBinlogs:       req.IncludeBinlogs,
+		ResetSuperReadOnly: func(resetCtx context.Context, reset mysqlctl.ResetSuperReadOnlyFunc) error {
+			if err := tm.lock(resetCtx); err != nil {
+				return err
+			}
+			defer tm.unlock()
+			if tablet.Type != topodatapb.TabletType_PRIMARY && tm.Tablet().Type == topodatapb.TabletType_PRIMARY {
+				l.Info("Skipping super_read_only reset after init SQL queries because the tablet was promoted to primary")
+				return nil
+			}
+			return reset()
+		},
 	}
 	// Refuse an invalid IncludeBinlogs request before the init SQL queries run.
 	if err := mysqlctl.ValidateIncludeBinlogs(backupParams); err != nil {

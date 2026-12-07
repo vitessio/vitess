@@ -597,7 +597,15 @@ func ExecuteBackupInitSQL(ctx context.Context, params *BackupParams) error {
 	}
 	if resetFunc != nil {
 		defer func() {
-			if err := resetFunc(); err != nil {
+			reset := resetFunc
+			if params.ResetSuperReadOnly != nil {
+				reset = func() error {
+					resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), superReadOnlyResetTimeout)
+					defer cancel()
+					return params.ResetSuperReadOnly(resetCtx, resetFunc)
+				}
+			}
+			if err := reset(); err != nil {
 				params.Logger.Error("Failed to reset super_read_only after init SQL queries", slog.Any("error", err))
 			}
 		}()

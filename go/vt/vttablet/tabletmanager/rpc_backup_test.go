@@ -711,3 +711,68 @@ func TestBackupBeginsBeforeInitSQL(t *testing.T) {
 	assert.False(t, tm.IsBackupRunning())
 	assert.Zero(t, statsBackupIsRunning.Counts()[backupModeOffline])
 }
+
+// TestBackupInitSQLDoesNotResetSuperReadOnlyAfterPromotion checks that if a
+// replica is promoted to primary while backup init SQL queries are running, the
+// deferred super_read_only reset does not turn super_read_only back on for the
+// new primary.
+func TestBackupInitSQLDoesNotResetSuperReadOnlyAfterPromotion(t *testing.T) {
+	ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+	useFakeBackupStorage(t)
+	fake.SuperReadOnly.Store(true)
+	fake.ReadOnly = true
+	fake.ExpectedExecuteSuperQueryList = []string{"OPTIMIZE TABLE foo"}
+
+	var promoteErr error
+	fake.ExecuteSuperQueryListCallback = func() {
+		fake.ExecuteSuperQueryListCallback = nil
+		_, promoteErr = tm.PromoteReplica(ctx, false)
+	}
+
+	err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{
+		BackupEngine: new(primaryDrainEngine),
+		InitSql: &tabletmanagerdatapb.BackupRequest_InitSQL{
+			Queries:     []string{"OPTIMIZE TABLE foo"},
+			TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA},
+			Timeout:     &vttime.Duration{Seconds: 30},
+			FailOnError: true,
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, promoteErr)
+	assert.Equal(t, topodatapb.TabletType_PRIMARY, tm.Tablet().Type)
+	assert.False(t, fake.SuperReadOnly.Load(), "promoted primary must not have super_read_only re-enabled")
+	assert.False(t, fake.ReadOnly, "promoted primary must remain read-write")
+}
+
+// TestBackupInitSQLResetsSuperReadOnlyOnReplica checks that a replica that is
+// not promoted while backup init SQL queries run still has super_read_only
+// restored afterwards.
+func TestBackupInitSQLResetsSuperReadOnlyOnReplica(t *testing.T) {
+	ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+	useFakeBackupStorage(t)
+	fake.SuperReadOnly.Store(true)
+	fake.ReadOnly = true
+	fake.ExpectedExecuteSuperQueryList = []string{"OPTIMIZE TABLE foo"}
+
+	superReadOnlyDuringQuery := true
+	fake.ExecuteSuperQueryListCallback = func() {
+		fake.ExecuteSuperQueryListCallback = nil
+		superReadOnlyDuringQuery = fake.SuperReadOnly.Load()
+	}
+
+	err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{
+		BackupEngine: new(primaryDrainEngine),
+		InitSql: &tabletmanagerdatapb.BackupRequest_InitSQL{
+			Queries:     []string{"OPTIMIZE TABLE foo"},
+			TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA},
+			Timeout:     &vttime.Duration{Seconds: 30},
+			FailOnError: true,
+		},
+	})
+	require.NoError(t, err)
+	assert.False(t, superReadOnlyDuringQuery, "super_read_only should be disabled while init SQL runs")
+	assert.Equal(t, topodatapb.TabletType_REPLICA, tm.Tablet().Type)
+	assert.True(t, fake.SuperReadOnly.Load(), "super_read_only should be restored on replica")
+	assert.True(t, fake.ReadOnly, "read_only should be restored on replica")
+}
