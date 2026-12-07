@@ -38,6 +38,7 @@ import (
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttablet/sandboxconn"
 )
@@ -640,7 +641,8 @@ func TestTabletGatewayTabletTypePool(t *testing.T) {
 // healthcheck does when the tablet changes type between two reads.
 type changingTypeHealthCheck struct {
 	*discovery.FakeHealthCheck
-	also map[topodatapb.TabletType]*discovery.TabletHealth
+	also    map[topodatapb.TabletType]*discovery.TabletHealth
+	current *discovery.TabletHealth
 }
 
 func (hc *changingTypeHealthCheck) GetHealthyTabletStats(target *querypb.Target) []*discovery.TabletHealth {
@@ -651,49 +653,67 @@ func (hc *changingTypeHealthCheck) GetHealthyTabletStats(target *querypb.Target)
 	return tablets
 }
 
+func (hc *changingTypeHealthCheck) GetTabletHealthByAlias(alias *topodatapb.TabletAlias) (*discovery.TabletHealth, error) {
+	if hc.current != nil && topoproto.TabletAliasEqual(alias, hc.current.Tablet.Alias) {
+		return hc.current, nil
+	}
+	return hc.FakeHealthCheck.GetTabletHealthByAlias(alias)
+}
+
 // A tablet that changes type while the gateway reads a pool's tablets is
-// listed under both types. The gateway keeps it once, with the type from the
-// later read, which is the tablet's current type.
+// listed under both types. The gateway keeps it once, with the type of its
+// current health, whichever list it was read from last.
 func TestTabletGatewayTabletTypePoolTabletChangesType(t *testing.T) {
-	ctx := utils.LeakCheckContext(t)
-	fhc := discovery.NewFakeHealthCheck(nil)
-	hc := &changingTypeHealthCheck{FakeHealthCheck: fhc}
-	tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
-	defer tg.Close(ctx)
+	for _, tc := range []struct {
+		name     string
+		from, to topodatapb.TabletType
+	}{
+		{"replica to rdonly", topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY},
+		{"rdonly to replica", topodatapb.TabletType_RDONLY, topodatapb.TabletType_REPLICA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := utils.LeakCheckContext(t)
+			fhc := discovery.NewFakeHealthCheck(nil)
+			hc := &changingTypeHealthCheck{FakeHealthCheck: fhc}
+			tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
+			defer tg.Close(ctx)
 
-	// The replica becomes an rdonly tablet after the gateway reads the
-	// replicas, and before it reads the rdonly tablets.
-	changing := addTargetRecordingTablet(fhc, 1001, topodatapb.TabletType_REPLICA, true)
-	replicaHealth := fhc.GetHealthyTabletStats(&querypb.Target{Keyspace: "ks", Shard: "0", TabletType: topodatapb.TabletType_REPLICA})
-	require.Len(t, replicaHealth, 1)
-	changed := *replicaHealth[0]
-	changed.Target = &querypb.Target{Keyspace: "ks", Shard: "0", TabletType: topodatapb.TabletType_RDONLY}
-	hc.also = map[topodatapb.TabletType]*discovery.TabletHealth{topodatapb.TabletType_RDONLY: &changed}
-	changing.Tablet().Type = topodatapb.TabletType_RDONLY
-	rdonly := addTargetRecordingTablet(fhc, 1002, topodatapb.TabletType_RDONLY, true)
+			// The tablet changes type while the gateway reads the pool's
+			// lists, so it is in its old type's list and its new type's.
+			changing := addTargetRecordingTablet(fhc, 1001, tc.from, true)
+			fromHealth := fhc.GetHealthyTabletStats(&querypb.Target{Keyspace: "ks", Shard: "0", TabletType: tc.from})
+			require.Len(t, fromHealth, 1)
+			changed := *fromHealth[0]
+			changed.Target = &querypb.Target{Keyspace: "ks", Shard: "0", TabletType: tc.to}
+			hc.also = map[topodatapb.TabletType]*discovery.TabletHealth{tc.to: &changed}
+			hc.current = &changed
+			changing.Tablet().Type = tc.to
+			other := addTargetRecordingTablet(fhc, 1002, tc.to, true)
 
-	poolTarget := &querypb.Target{
-		Keyspace:    "ks",
-		Shard:       "0",
-		TabletType:  topodatapb.TabletType_REPLICA,
-		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY},
-	}
-	tablets := tg.healthyTablets(poolTarget, poolTarget.TabletTypes)
-	require.Len(t, tablets, 2)
-	for _, th := range tablets {
-		assert.Equal(t, topodatapb.TabletType_RDONLY, th.Target.TabletType)
-	}
+			poolTarget := &querypb.Target{
+				Keyspace:    "ks",
+				Shard:       "0",
+				TabletType:  topodatapb.TabletType_REPLICA,
+				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY},
+			}
+			tablets := tg.healthyTablets(poolTarget, poolTarget.TabletTypes)
+			require.Len(t, tablets, 2)
+			for _, th := range tablets {
+				assert.Equal(t, tc.to, th.Target.TabletType)
+			}
 
-	// Every query succeeds on the tablet that changed type, which accepts
-	// only its current type.
-	rdonlyHealth, err := fhc.GetTabletHealthByAlias(rdonly.Tablet().Alias)
-	require.NoError(t, err)
-	rdonlyHealth.Serving = false
-	for range 10 {
-		_, err := tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
-		require.NoError(t, err)
+			// Every query succeeds on the tablet that changed type, which
+			// accepts only its current type.
+			otherHealth, err := fhc.GetTabletHealthByAlias(other.Tablet().Alias)
+			require.NoError(t, err)
+			otherHealth.Serving = false
+			for range 10 {
+				_, err := tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
+				require.NoError(t, err)
+			}
+			assert.EqualValues(t, 10, changing.ExecCount.Load())
+		})
 	}
-	assert.EqualValues(t, 10, changing.ExecCount.Load())
 }
 
 // An error from a pool names the tablet type of the tablet that failed, or

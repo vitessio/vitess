@@ -565,19 +565,30 @@ func (gw *TabletGateway) healthyTablets(target *querypb.Target, tabletTypes []to
 	// listed under both types: the healthcheck adds it to the new type's
 	// list before it removes it from the old type's, and the lists are read
 	// without its lock. Keep it once, so the lag filter and the balancer
-	// don't count it twice. The kept entry can carry the old type. The
-	// tablet then rejects it, and withRetry tries another tablet.
-	last := make(map[tabletUID]int, len(tablets))
-	for i, th := range tablets {
-		last[tabletUID{cell: th.Tablet.Alias.Cell, uid: th.Tablet.Alias.Uid}] = i
-	}
+	// don't count it twice, with the type of its current health.
+	position := make(map[tabletUID]int, len(tablets))
 	deduped := tablets[:0]
-	for i, th := range tablets {
-		if last[tabletUID{cell: th.Tablet.Alias.Cell, uid: th.Tablet.Alias.Uid}] == i {
-			deduped = append(deduped, th)
+	for _, th := range tablets {
+		uid := tabletUID{cell: th.Tablet.Alias.Cell, uid: th.Tablet.Alias.Uid}
+		if i, ok := position[uid]; ok {
+			deduped[i] = gw.currentEntry(deduped[i], th)
+			continue
 		}
+		position[uid] = len(deduped)
+		deduped = append(deduped, th)
 	}
 	return discovery.FilterStatsByReplicationLag(deduped)
+}
+
+// currentEntry returns whichever of a tablet's two entries, earlier and
+// later, has the type of the tablet's current health. If the healthcheck no
+// longer has the tablet, it returns the later entry.
+func (gw *TabletGateway) currentEntry(earlier, later *discovery.TabletHealth) *discovery.TabletHealth {
+	current, err := gw.hc.GetTabletHealthByAlias(earlier.Tablet.Alias)
+	if err == nil && earlier.Target.GetTabletType() == current.Target.GetTabletType() {
+		return earlier
+	}
+	return later
 }
 
 // tabletUID identifies a tablet by its alias.
