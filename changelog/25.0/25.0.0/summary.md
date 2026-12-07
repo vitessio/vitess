@@ -146,7 +146,7 @@ Not covered: the GCS, Azure Blob, Ceph and Consul clients, the Vault clients beh
 
 **Migration**: remove `TLSv1.0`, `TLSv1.1` and `TLSv1.2` from those settings, and check that every TLS peer supports TLS 1.3 and has it enabled:
 
-- MySQL clients of VTGate.
+- MySQL clients of VTGate. Before upgrading, watch the `MysqlServerConnCountByTLSVer` gauge (`vtgate_mysql_server_conn_count_by_tls_ver` in Prometheus), which v24 also exports, on every VTGate and over a period that covers periodic jobs. It counts open MySQL connections by TLS version, and VTGate supports TLS 1.3, so clients whose connections appear under `TLS10`, `TLS11` or `TLS12` don't use TLS 1.3 and will fail to connect.
 - MySQL servers that Vitess connects to, including unmanaged ones, and the replicas' own mysqld for replication over TLS. MySQL 5.7, MySQL 8.0 before 8.0.16 and any MySQL built against OpenSSL older than 1.1.1 lack TLS 1.3: Vitess can no longer connect to them over TLS, and replication over TLS fails when the source or the replica runs one of them. The error appears only when the replica's IO thread connects, for example after a reparent.
 - Clients and replicas that connect directly to a mysqld that uses the bundled my.cnf over TCP, including ones that never configured TLS: mysqld enables TLS by default, and a client in its default `PREFERRED` mode doesn't fall back to an unencrypted connection when the handshake fails.
 - The LDAP server, S3-compatible object stores, and any HTTPS endpoint that VTAdmin's `--http-tablet-url-tmpl` points at.
