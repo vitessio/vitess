@@ -537,7 +537,7 @@ func (sb *shardBuffer) recordKeyspaceEvent(alias *topodatapb.TabletAlias, stillS
 	sb.mu.Lock()
 	defer sb.mu.Unlock()
 
-	log.V(2).Info("disruption in shard resolved",
+	log.Debug("disruption in shard resolved",
 		slog.String("keyspace", sb.keyspace),
 		slog.String("shard", sb.shard),
 		slog.Bool("serving", stillServing),

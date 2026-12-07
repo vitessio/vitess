@@ -214,8 +214,10 @@ func DiscoverInstance(tabletAlias *topodatapb.TabletAlias, forceDiscovery bool) 
 			slog.Bool("force_discovery", forceDiscovery),
 			slog.Any("error", err),
 			slog.String("error_code", vterrors.Code(err).String()))
-	} else {
+	} else if forceDiscovery {
 		log.Info("Discovered", instance.LogAttrs(slog.String("tablet", tabletAliasString), slog.Bool("force_discovery", forceDiscovery))...)
+	} else if log.Enabled(slog.LevelDebug) {
+		log.Debug("Discovered", instance.LogAttrs(slog.String("tablet", tabletAliasString), slog.Bool("force_discovery", forceDiscovery))...)
 	}
 
 	if instance == nil {

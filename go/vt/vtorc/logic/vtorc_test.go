@@ -31,6 +31,7 @@ import (
 	replicationdatapb "vitess.io/vitess/go/vt/proto/replicationdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vttimepb "vitess.io/vitess/go/vt/proto/vttime"
+	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/vtctl/grpcvtctldserver/testutil"
@@ -187,6 +188,7 @@ func TestDiscoverInstanceLogs(t *testing.T) {
 			LastSqlError: "Duplicate entry 'row-value-sentinel' for key 'PRIMARY'",
 		},
 	}
+	require.NoError(t, inst.SaveShard(topo.NewShardInfo("ks", "0", &topodatapb.Shard{}, nil)))
 
 	t.Run("discovered", func(t *testing.T) {
 		tablet := saveTablet(100, false)
@@ -216,5 +218,26 @@ func TestDiscoverInstanceLogs(t *testing.T) {
 		assert.Equal(t, topoproto.TabletAliasString(tablet.Alias), record["tablet"])
 		assert.NotContains(t, record, "error")
 		assert.NotContains(t, record, "error_code")
+	})
+
+	t.Run("routine poll demotes Discovered to DEBUG", func(t *testing.T) {
+		infoTablet := saveTablet(401, false)
+		infoLogs := logtest.Capture(t, slog.LevelInfo)
+		DiscoverInstance(infoTablet.Alias, false)
+		for _, record := range infoLogs.Records(t) {
+			assert.NotEqual(t, "Discovered", record["msg"])
+		}
+		instance, found, err := inst.ReadInstance(infoTablet.Alias)
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.True(t, instance.IsLastCheckValid)
+
+		debugTablet := saveTablet(402, false)
+		debugLogs := logtest.Capture(t, slog.LevelDebug)
+		DiscoverInstance(debugTablet.Alias, false)
+		record := debugLogs.Record(t, "Discovered")
+		assert.Equal(t, "DEBUG", record["level"])
+		assert.Equal(t, false, record["force_discovery"])
+		assert.Contains(t, record["last_sql_error"], "row-value-sentinel")
 	})
 }

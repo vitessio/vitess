@@ -13,7 +13,6 @@ Usage:
 
 Examples:
 mysqlctld \
-	--log_dir=${VTDATAROOT}/logs \
 	--tablet-uid=100 \
 	--mysql-port=17100 \
 	--socket-file=/path/to/socket-file
@@ -61,7 +60,7 @@ Flags:
       --dba-idle-timeout duration                                                     Idle timeout for dba connections (default 1m0s)
       --dba-pool-size int                                                             Size of the connection pool for dba connections (default 20)
       --grpc-auth-mode string                                                         Which auth plugin implementation to use (eg: static)
-      --grpc-auth-mtls-allowed-substrings string                                      List of substrings of at least one of the client certificate names (separated by colon).
+      --grpc-auth-mtls-allowed-substrings string                                      Colon-separated list of substrings, at least one of which must appear in the subject of the verified client certificate. Required with --grpc-auth-mode=mtls, where no entry can be empty.
       --grpc-auth-static-client-creds string                                          When using --grpc-auth-mode=static in the server, this file provides the credentials to use to authenticate with server.
       --grpc-auth-static-password-file string                                         JSON File to read the users/passwords from.
       --grpc-bind-address string                                                      Bind address for gRPC calls. If empty, listen on all addresses.
@@ -89,14 +88,10 @@ Flags:
       --grpc-server-keepalive-timeout duration                                        After having pinged for keepalive check, the server waits for a duration of Timeout and if no activity is seen even after that the connection is closed. (default 10s)
   -h, --help[=true|false]                                                             help for mysqlctld
       --init-db-sql-file string                                                       Path to .sql file to run after mysqld initialization
-      --keep-logs duration                                                            keep logs for this long (using ctime) (zero to keep forever)
-      --keep-logs-by-mtime duration                                                   keep logs for this long (using mtime) (zero to keep forever)
       --lameduck-period duration                                                      keep running at least this long after SIGTERM before stopping (default 50ms)
       --log-err-stacks[=true|false]                                                   log stack traces for errors
       --log-format string                                                             log output format: json for machine-readable JSON, text for human-readable colored output (default "json")
-      --log-level string                                                              minimum log level when structured logging is enabled (debug, info, warn, error) (default "info")
-      --log-rotate-max-size uint                                                      size in bytes at which logs are rotated (glog.MaxSize) (default 1887436800)
-      --log-structured[=true|false]                                                   enable structured JSON logging (default true)
+      --log-level string                                                              minimum log level (debug, info, warn, error) (default "info")
       --max-stack-size int                                                            configure the maximum stack size in bytes (default 67108864)
       --mysql-port int                                                                MySQL port (default 3306)
       --mysql-server-version string                                                   MySQL server version to advertise. (default "8.4.6-Vitess")
@@ -110,7 +105,6 @@ Flags:
       --port int                                                                      port for the server
       --pprof strings                                                                 enable profiling
       --pprof-http[=true|false]                                                       enable pprof http endpoints
-      --purge-logs-interval duration                                                  how often try to remove old logs (default 1h0m0s)
       --replication-connect-retry duration                                            how long to wait in between replica reconnect attempts. Only precise to the second. (default 10s)
       --security-policy string                                                        the name of a registered security policy to use for controlling access to URLs - empty means allow all for anyone (built-in policies: deny-all, read-only)
       --service-map strings                                                           comma separated list of services to enable (or disable if prefixed with '-') Example: grpc-queryservice

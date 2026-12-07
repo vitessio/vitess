@@ -152,7 +152,7 @@ var ErrThrottlerNotOpen = errors.New("throttler not open")
 type throttlerTopoService interface {
 	GetTablet(ctx context.Context, alias *topodatapb.TabletAlias) (*topo.TabletInfo, error)
 	GetShard(ctx context.Context, keyspace, shard string) (*topo.ShardInfo, error)
-	FindAllTabletAliasesInShard(ctx context.Context, keyspace, shard string) ([]*topodatapb.TabletAlias, error)
+	GetTabletsByShard(ctx context.Context, keyspace, shard string) ([]*topo.TabletInfo, error)
 	GetSrvKeyspace(ctx context.Context, cell, keyspace string) (*topodatapb.SrvKeyspace, error)
 }
 
@@ -1299,17 +1299,15 @@ func (throttler *Throttler) refreshInventory(ctx context.Context) error {
 		ctx, cancel := context.WithTimeout(ctx, inventoryRefreshInterval)
 		defer cancel()
 
-		tabletAliases, err := throttler.ts.FindAllTabletAliasesInShard(ctx, throttler.keyspace, throttler.shard)
+		// One read of the shard's tablets: it reads each cell's CellInfo
+		// once, rather than once per tablet record as GetTablet does.
+		tablets, err := throttler.ts.GetTabletsByShard(ctx, throttler.keyspace, throttler.shard)
 		if err != nil {
 			return err
 		}
-		for _, tabletAlias := range tabletAliases {
-			tablet, err := throttler.ts.GetTablet(ctx, tabletAlias)
-			if err != nil {
-				return err
-			}
+		for _, tablet := range tablets {
 			if throttler.throttleTabletTypesMap[tablet.Type] {
-				addProbe(topoproto.TabletAliasString(tabletAlias), tablet.Tablet, base.ShardScope, &clusterSettingsCopy, clusterProbes.TabletProbes)
+				addProbe(topoproto.TabletAliasString(tablet.Alias), tablet.Tablet, base.ShardScope, &clusterSettingsCopy, clusterProbes.TabletProbes)
 			}
 		}
 

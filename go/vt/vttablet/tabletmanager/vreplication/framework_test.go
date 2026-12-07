@@ -373,7 +373,8 @@ func (ftc *fakeTabletConn) VStream(ctx context.Context, request *binlogdatapb.VS
 // vstreamRowsHook allows you to do work just before calling VStreamRows.
 var vstreamRowsHook func(ctx context.Context)
 
-// vstreamRowsSendHook allows you to do work just before VStreamRows calls send.
+// vstreamRowsSendHook allows you to do work just before VStreamRows or VStreamTables calls
+// send.
 var vstreamRowsSendHook func(ctx context.Context)
 
 // VStreamRows directly calls into the pre-initialized engine.
@@ -398,6 +399,20 @@ func (ftc *fakeTabletConn) VStreamRows(ctx context.Context, request *binlogdatap
 		}
 		return send(rows)
 	}, vstreamOptions)
+}
+
+// VStreamTables directly calls into the pre-initialized engine.
+func (ftc *fakeTabletConn) VStreamTables(ctx context.Context,
+	request *binlogdatapb.VStreamTablesRequest,
+	send func(*binlogdatapb.VStreamTablesResponse) error,
+) error {
+	hookedSend := func(response *binlogdatapb.VStreamTablesResponse) error {
+		if vstreamRowsSendHook != nil {
+			vstreamRowsSendHook(ctx)
+		}
+		return send(response)
+	}
+	return streamerEngine.StreamTables(ctx, hookedSend, request.Options)
 }
 
 // --------------------------------------
