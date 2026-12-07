@@ -114,36 +114,39 @@ func (s *Server) Close() {
 }
 
 func newTLSConfig(certPath, keyPath, caPath string) (*tls.Config, error) {
-	var tlscfg *tls.Config
-	// If TLS is enabled, attach TLS config info.
-	if certPath != "" && keyPath != "" {
-		var (
-			cert *tls.Certificate
-			cp   *x509.CertPool
-			err  error
-		)
+	var (
+		tlscfg *tls.Config
+		cert   *tls.Certificate
+		cp     *x509.CertPool
+		err    error
+	)
 
+	if certPath != "" && keyPath != "" {
 		cert, err = tlsutil.NewCert(certPath, keyPath, nil)
 		if err != nil {
 			return nil, err
 		}
+	}
 
-		if caPath != "" {
-			cp, err = tlsutil.NewCertPool([]string{caPath})
-			if err != nil {
-				return nil, err
-			}
+	if caPath != "" {
+		cp, err = tlsutil.NewCertPool([]string{caPath})
+		if err != nil {
+			return nil, err
 		}
+	}
 
+	if (certPath != "" && keyPath != "") || caPath != "" {
 		tlscfg = &tls.Config{
 			MinVersion:         tls.VersionTLS12,
 			RootCAs:            cp,
 			InsecureSkipVerify: false,
 		}
+
 		if cert != nil {
 			tlscfg.Certificates = []tls.Certificate{*cert}
 		}
 	}
+
 	return tlscfg, nil
 }
 

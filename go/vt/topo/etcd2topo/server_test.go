@@ -188,6 +188,16 @@ func startEtcdWithTLS(t *testing.T) (string, *tlstest.ClientServerKeyPairs) {
 // surface at construction time, so a misconfigured or unreachable topo
 // address is reported at startup rather than as timeouts on later topo
 // operations.
+// TestNewTLSConfigWithCAOnly verifies that TLS configuration is created
+// when only a CA certificate is provided.
+func TestNewTLSConfigWithCAOnly(t *testing.T) {
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+
+	tlsConfig, err := newTLSConfig("", "", certs.ServerCA)
+	require.NoError(t, err)
+	require.NotNil(t, tlsConfig)
+	require.NotEmpty(t, tlsConfig.RootCAs.Subjects())
+}
 func TestNewServerAgainstUnreachableEtcd(t *testing.T) {
 	// Reserve a port and close the listener again, so nothing is listening
 	// at the address.
