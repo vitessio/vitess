@@ -822,6 +822,38 @@ func TestUpdateDetectedProblemsGauge(t *testing.T) {
 	assert.EqualValues(t, 0, resolved, "a resolved problem must report 0, not be deleted")
 }
 
+// TestUpdateDetectedProblemsGaugeSkipsForgottenTablet verifies that a tablet in
+// the forget cache is not published as an active problem, so a tick that races
+// a forget cannot recreate the series the forget path deletes.
+//
+// It uses a Uid no other test uses: inst.ForgetInstance seeds the process-wide
+// inst forget cache, which logic tests cannot reset, so a shared alias would
+// leak the forgotten state into other tests.
+func TestUpdateDetectedProblemsGaugeSkipsForgottenTablet(t *testing.T) {
+	detectedProblems.ResetAll()
+	defer detectedProblems.ResetAll()
+
+	alias := &topodatapb.TabletAlias{Cell: "zone1", Uid: 9998}
+	// Seed the process-wide forget cache. ForgetInstance sets the cache before
+	// touching the database, so the error from the absent tablet row is
+	// irrelevant here.
+	_ = inst.ForgetInstance(alias)
+
+	active := map[string][]*inst.DetectionAnalysis{
+		"ks/0": {{
+			Analysis:              inst.ReplicationStopped,
+			AnalyzedInstanceAlias: alias,
+			AnalyzedKeyspace:      "ks",
+			AnalyzedShard:         "0",
+		}},
+	}
+	updateDetectedProblemsGauge(active)
+
+	key := detectedProblems.GetLabelName(string(inst.ReplicationStopped), topoproto.TabletAliasString(alias), "ks", "0")
+	_, ok := detectedProblems.Counts()[key]
+	assert.False(t, ok, "a forgotten tablet's problem must not be published")
+}
+
 func TestDeleteDetectedProblemsForTablet(t *testing.T) {
 	detectedProblems.ResetAll()
 	defer detectedProblems.ResetAll()
@@ -849,7 +881,11 @@ func TestUpdateDetectedProblemsGaugeSerializesWithForgetDelete(t *testing.T) {
 	detectedProblems.ResetAll()
 	defer detectedProblems.ResetAll()
 
-	alias := "zone1-0000000100"
+	// A unique Uid: ForgetInstance seeds the process-wide forget cache, which
+	// logic tests cannot reset, so reusing another test's alias would leak the
+	// forgotten state into it.
+	aliasProto := &topodatapb.TabletAlias{Cell: "zone1", Uid: 9997}
+	alias := topoproto.TabletAliasString(aliasProto)
 	names := []string{string(inst.ReplicationStopped), alias, "ks", "0"}
 	key := detectedProblems.GetLabelName(names...)
 
@@ -879,10 +915,19 @@ func TestUpdateDetectedProblemsGaugeSerializesWithForgetDelete(t *testing.T) {
 	// publish must wait for it instead of interleaving. In production the
 	// forget cache is set before the deletion runs, so the waiting publish
 	// then sees the tablet as forgotten and skips it.
+	_ = inst.ForgetInstance(aliasProto)
+	active := map[string][]*inst.DetectionAnalysis{
+		"ks/0": {{
+			Analysis:              inst.ReplicationStopped,
+			AnalyzedInstanceAlias: aliasProto,
+			AnalyzedKeyspace:      "ks",
+			AnalyzedShard:         "0",
+		}},
+	}
 	detectedProblemsGaugeMu.Lock()
 	updateDone := make(chan struct{})
 	go func() {
-		updateDetectedProblemsGauge(nil)
+		updateDetectedProblemsGauge(active)
 		close(updateDone)
 	}()
 	select {
@@ -892,6 +937,11 @@ func TestUpdateDetectedProblemsGaugeSerializesWithForgetDelete(t *testing.T) {
 	}
 	detectedProblemsGaugeMu.Unlock()
 	<-updateDone
+
+	// The publish saw the tablet as forgotten and skipped it, so it did not
+	// recreate the series the deletion removed.
+	_, ok = detectedProblems.Counts()[key]
+	assert.False(t, ok, "a forgotten tablet's series must not be recreated by a publish")
 }
 
 func TestRecoverShardAnalyses(t *testing.T) {

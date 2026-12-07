@@ -59,27 +59,6 @@ func TestGaugesWithSingleLabelDelete(t *testing.T) {
 	assert.Equal(t, int64(7), c.Counts()["c1"])
 }
 
-func TestGaugesWithMultiLabelsDelete(t *testing.T) {
-	clearStats()
-	c := NewGaugesWithMultiLabels("gauges_multi_labels_delete", "help", []string{"a", "b"})
-	c.Set([]string{"c1", "c2"}, 5)
-	c.Set([]string{"c3", "c4"}, 6)
-
-	// Delete removes the series for the given label values.
-	c.Delete([]string{"c1", "c2"})
-	_, ok := c.Counts()["c1.c2"]
-	assert.False(t, ok, "series should be gone after Delete")
-	assert.Equal(t, int64(6), c.Counts()["c3.c4"])
-
-	// DeleteKey removes a series by its joined key.
-	c.DeleteKey("c3.c4")
-	assert.Empty(t, c.Counts())
-
-	// The label combination can be re-created afterwards.
-	c.Set([]string{"c1", "c2"}, 7)
-	assert.Equal(t, int64(7), c.Counts()["c1.c2"])
-}
-
 func TestGaugesWithMultiLabelsDeleteByLabel(t *testing.T) {
 	clearStats()
 	c := NewGaugesWithMultiLabels("gauges_multi_labels_delete_by_label", "help", []string{"a", "b", "c"})
@@ -116,9 +95,9 @@ func TestGaugesWithMultiLabelsDeleteByLabel(t *testing.T) {
 	assert.Equal(t, int64(3), c.Counts()["x.t2.k"])
 }
 
-// TestGaugesDeleteConcurrentWithCounts verifies that Delete/DeleteKey are safe
-// to call concurrently with Counts(), which the Prometheus backend does on
-// every scrape.
+// TestGaugesDeleteConcurrentWithCounts verifies that Delete and DeleteByLabel
+// are safe to call concurrently with Counts(), which the Prometheus backend
+// does on every scrape.
 func TestGaugesDeleteConcurrentWithCounts(t *testing.T) {
 	clearStats()
 
@@ -143,12 +122,8 @@ func TestGaugesDeleteConcurrentWithCounts(t *testing.T) {
 				key := fmt.Sprintf("k%d", (id+i)%numKeys)
 				gs.Delete(key)
 				gs.Set(key, int64(i))
-				gm.Delete([]string{key})
+				gm.DeleteByLabel(0, key)
 				gm.Set([]string{key}, int64(i))
-				if id%4 == 0 {
-					gm.DeleteKey(key)
-					gm.Set([]string{key}, int64(i))
-				}
 
 				// Counts() returns a snapshot under the lock: its length
 				// can vary between 0 and numKeys, but must never exceed
