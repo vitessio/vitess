@@ -136,6 +136,7 @@ Every TLS connection that Vitess configures now requires TLS 1.3. In December 20
 - the LDAP authentication server
 - the etcd and ZooKeeper topo clients
 - the S3 backup storage client
+- VTAdmin's experimental passthrough to tablets' `/debug/vars`, whose `--http-tablet-url-tmpl` uses `https` by default
 - MySQL replication over TLS, which Vitess now configures with `SOURCE_TLS_VERSION = 'TLSv1.3'` (`MASTER_TLS_VERSION` before MySQL 8.0.26)
 - mysqld: the bundled my.cnf files for MySQL 8.0.26 and later set `tls_version = TLSv1.3`, which covers every TLS connection to mysqld over TCP, replicas' included
 
@@ -148,7 +149,7 @@ Not covered: the GCS, Azure Blob, Ceph and Consul clients, the Vault clients beh
 - MySQL clients of VTGate.
 - MySQL servers that Vitess connects to, including unmanaged ones, and the replicas' own mysqld for replication over TLS. MySQL 5.7, MySQL 8.0 before 8.0.16 and any MySQL built against OpenSSL older than 1.1.1 lack TLS 1.3: Vitess can no longer connect to them over TLS, and replication over TLS fails when the source or the replica runs one of them. The error appears only when the replica's IO thread connects, for example after a reparent.
 - Clients and replicas that connect directly to a mysqld that uses the bundled my.cnf over TCP, including ones that never configured TLS: mysqld enables TLS by default, and a client in its default `PREFERRED` mode doesn't fall back to an unencrypted connection when the handshake fails.
-- The LDAP server, and S3-compatible object stores.
+- The LDAP server, S3-compatible object stores, and any HTTPS endpoint that VTAdmin's `--http-tablet-url-tmpl` points at.
 - ZooKeeper: before 3.9 it enables only TLS 1.2 by default, so set `ssl.protocol=TLSv1.3`, or add `TLSv1.3` to `ssl.enabledProtocols`, before upgrading Vitess.
 
 A MySQL 8.0.26 or later server built against OpenSSL older than 1.1.1 lacks TLS 1.3, so with the bundled `tls_version` it offers no TLS at all: clients in `preferred` mode connect unencrypted, and clients that require TLS fail. Set `tls_version` for it in a file named in `EXTRA_MY_CNF`.
