@@ -5629,6 +5629,62 @@ func TestTabletTypePoolLostConnectionUsesOtherShardSession(t *testing.T) {
 	assert.Equal(t, topodatapb.TabletType_RDONLY, session.ShardSessions[0].Target.TabletType)
 }
 
+// A targeted SET under a pool runs on one of the session's shard sessions on
+// the shard. Each of the others, such as one made for each tablet type of the
+// pool, catches up on its next query, under the pool or under one type. Under
+// the pool, an rdonly shard session catches up with its own tablet type.
+func TestTabletTypePoolTargetedSetCatchesUpEveryShardSession(t *testing.T) {
+	ks := "TestTabletTypePoolSet"
+	ctx, executor, _, _, replica, rdonly := setupTabletTypePool(t, ks)
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{Autocommit: true, InReservedConn: true, EnableSystemSettings: true})
+	exec := func(sql string) {
+		t.Helper()
+		_, err := executor.Execute(ctx, nil, "TestExecute", session, sql, nil, false)
+		require.NoError(t, err, sql)
+	}
+	exec("use `" + ks + ":-20@replica`")
+	exec("select id from t")
+	exec("use `" + ks + ":-20@rdonly`")
+	exec("select id from t")
+	require.Len(t, session.ShardSessions, 2)
+
+	exec("use `" + ks + ":-20@replica,rdonly`")
+	for _, sbc := range []*sandboxconn.SandboxConn{replica, rdonly} {
+		sbc.SetResults([]*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("time_zone", "varchar"), "+01:00")})
+	}
+	exec("set time_zone = '+01:00'")
+	sent(replica)
+	sent(rdonly)
+	reservedID := func(sbc *sandboxconn.SandboxConn) int64 {
+		for _, ss := range session.ShardSessions {
+			if topoproto.TabletAliasEqual(ss.TabletAlias, sbc.Tablet().Alias) {
+				return ss.ReservedId
+			}
+		}
+		return 0
+	}
+
+	// Under the pool, the replica's connection fails, and the query runs on
+	// the rdonly shard session, which catches up with its own tablet type.
+	rdonlyID := reservedID(rdonly)
+	replica.MustFailCodes[vtrpcpb.Code_UNAVAILABLE] = 1
+	exec("select id from t")
+	assert.Equal(t, []sentQuery{
+		{sql: "set time_zone = '+01:00'", reservedID: rdonlyID},
+		{sql: "select id from t", reservedID: rdonlyID},
+	}, sent(rdonly))
+
+	// Under one type, the replica gets the settings too.
+	sent(replica)
+	exec("use `" + ks + ":-20@replica`")
+	exec("select id from t")
+	queries := sent(replica)
+	require.NotEmpty(t, queries)
+	assert.Equal(t, "set time_zone = '+01:00'", queries[0].sql)
+	assert.Equal(t, sentQuery{sql: "select id from t", reservedID: reservedID(replica)}, queries[len(queries)-1])
+}
+
 // A session pinned to a tablet alias stays on that tablet. If the tablet
 // leaves the healthcheck, its reserved connection fails instead of moving to
 // another tablet, which the pinned session couldn't use afterwards.
