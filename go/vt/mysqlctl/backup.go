@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -461,9 +462,7 @@ func Restore(ctx context.Context, params RestoreParams) (*BackupManifest, error)
 	// Restore owns the set of excluded backups: use a fresh map (seeded from any caller-provided
 	// value) so the in-place writes below never mutate a caller's map.
 	excludedBackups := make(map[string]bool, len(params.ExcludeBackupNames))
-	for name := range params.ExcludeBackupNames {
-		excludedBackups[name] = true
-	}
+	maps.Copy(excludedBackups, params.ExcludeBackupNames)
 	params.ExcludeBackupNames = excludedBackups
 
 	var (
@@ -473,10 +472,7 @@ func Restore(ctx context.Context, params RestoreParams) (*BackupManifest, error)
 		manifest       *BackupManifest
 		// lastRestoreErr is the error of the most recent failed restore attempt.
 		lastRestoreErr error
-		// mysqldMayBeStopped is set when the most recent failed attempt used an engine that stops
-		// mysqld to restore files.
-		mysqldMayBeStopped bool
-		attempts           int
+		attempts       int
 	)
 	for {
 		restorePath, err = FindBackupToRestore(ctx, params, bhs)
@@ -500,14 +496,6 @@ func Restore(ctx context.Context, params RestoreParams) (*BackupManifest, error)
 		params.Logger.Info("Restore: found restore path", slog.String("restore_path", restorePath.String()))
 		if params.DryRun {
 			return nil, nil
-		}
-		if mysqldMayBeStopped && !re.ShouldStartMySQLAfterRestore() {
-			// This engine restores into a running mysqld, which a failed restore by an engine that
-			// stops mysqld may have left stopped. Fall back to an older backup that doesn't need it.
-			params.Logger.Warn("Restore: skipping backup whose engine needs a running mysqld after a failed restore",
-				slog.String("backup_name", bh.Name()))
-			excludedBackups[bh.Name()] = true
-			continue
 		}
 		// Scope stats to selected backup engine.
 		reParams := params.Copy()
@@ -533,7 +521,11 @@ func Restore(ctx context.Context, params RestoreParams) (*BackupManifest, error)
 			slog.Any("error", err))
 		excludedBackups[bh.Name()] = true
 		lastRestoreErr = err
-		mysqldMayBeStopped = re.ShouldStartMySQLAfterRestore()
+		if re.ShouldStartMySQLAfterRestore() {
+			// A failed restore by an engine that stops mysqld may leave it stopped, and some engines
+			// restore into a running mysqld. Select only among the engines that do not.
+			params.AllowedBackupEngines = enginesThatStartMySQL(params.AllowedBackupEngines)
+		}
 	}
 
 	if re.ShouldStartMySQLAfterRestore() { // all engines except mysqlshell since MySQL is always running there

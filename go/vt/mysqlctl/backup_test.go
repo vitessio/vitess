@@ -773,16 +773,100 @@ type fakeRunningServerBackupEngine struct {
 
 func (fakeRunningServerBackupEngine) ShouldStartMySQLAfterRestore() bool { return false }
 
+const runningServerEngineName = "fake-running-server"
+
+// registerFakeRunningServerEngine registers fakeRunningServerBackupEngine, sharing the env's call
+// recording, as the engine of backups that name runningServerEngineName.
+func registerFakeRunningServerEngine(t *testing.T, env *fakeBackupRestoreEnv) {
+	t.Helper()
+	BackupRestoreEngineMap[runningServerEngineName] = fakeRunningServerBackupEngine{env.backupEngine}
+	t.Cleanup(func() { delete(BackupRestoreEngineMap, runningServerEngineName) })
+}
+
+// TestRestoreFallbackKeepsFalseExclusionValues verifies that a caller's ExcludeBackupNames entry
+// whose value is false does not exclude the backup, as FindBackupToRestore reads it.
+func TestRestoreFallbackKeepsFalseExclusionValues(t *testing.T) {
+	enableRestoreFallback(t)
+	env := createFakeBackupRestoreEnv(t)
+
+	older := newFakeFullBackupHandle(t, "older", time.Now().Add(-2*time.Hour))
+	newer := newFakeFullBackupHandle(t, "newer", time.Now().Add(-1*time.Hour))
+	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
+		BackupHandles: []backupstorage.BackupHandle{older, newer},
+	}
+	env.restoreParams.ExcludeBackupNames = map[string]bool{"newer": false}
+	env.backupEngine.ExecuteRestoreReturn = FakeBackupEngineExecuteRestoreReturn{
+		Manifest: &BackupManifest{BackupMethod: fakeBackupEngineName},
+	}
+
+	_, err := Restore(env.ctx, env.restoreParams)
+	require.NoError(t, err, env.logger.Events)
+
+	require.Len(t, env.backupEngine.ExecuteRestoreCalls, 1)
+	require.Equal(t, "newer", env.backupEngine.ExecuteRestoreCalls[0].BackupHandle.Name())
+}
+
+// TestRestoreFallbackReturnsFailedBackupManifest verifies that when only backups that need a
+// running mysqld remain after a failed restore, Restore returns the manifest of the backup that
+// failed, not the manifest of a backup it skipped.
+func TestRestoreFallbackReturnsFailedBackupManifest(t *testing.T) {
+	enableRestoreFallback(t)
+	env := createFakeBackupRestoreEnv(t)
+	registerFakeRunningServerEngine(t, env)
+
+	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
+		BackupHandles: []backupstorage.BackupHandle{
+			newFakeFullBackupHandleForEngine(t, "running-server", runningServerEngineName, time.Now().Add(-2*time.Hour)),
+			newFakeFullBackupHandle(t, "physical", time.Now().Add(-1*time.Hour)),
+		},
+	}
+	env.backupEngine.ExecuteRestoreReturn = FakeBackupEngineExecuteRestoreReturn{Err: errors.New("corrupt backup")}
+
+	manifest, err := Restore(env.ctx, env.restoreParams)
+	require.ErrorContains(t, err, "corrupt backup")
+	require.NotNil(t, manifest)
+	require.Equal(t, fakeBackupEngineName, manifest.BackupMethod)
+}
+
+// TestRestoreFallbackReadsEachManifestOncePerSelection verifies that skipping backups that need a
+// running mysqld does not select the backups again one at a time, which reads every MANIFEST for
+// each skipped backup.
+func TestRestoreFallbackReadsEachManifestOncePerSelection(t *testing.T) {
+	enableRestoreFallback(t)
+	env := createFakeBackupRestoreEnv(t)
+	registerFakeRunningServerEngine(t, env)
+
+	oldestRunningServer := newFakeFullBackupHandleForEngine(t, "running-server-1", runningServerEngineName, time.Now().Add(-4*time.Hour))
+	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
+		BackupHandles: []backupstorage.BackupHandle{
+			newFakeFullBackupHandle(t, "physical-old", time.Now().Add(-5*time.Hour)),
+			oldestRunningServer,
+			newFakeFullBackupHandleForEngine(t, "running-server-2", runningServerEngineName, time.Now().Add(-3*time.Hour)),
+			newFakeFullBackupHandleForEngine(t, "running-server-3", runningServerEngineName, time.Now().Add(-2*time.Hour)),
+			newFakeFullBackupHandle(t, "physical-new", time.Now().Add(-1*time.Hour)),
+		},
+	}
+	env.backupEngine.ExecuteRestoreReturnF = func(bh backupstorage.BackupHandle) FakeBackupEngineExecuteRestoreReturn {
+		if bh.Name() == "physical-new" {
+			return FakeBackupEngineExecuteRestoreReturn{nil, errors.New("corrupt backup")}
+		}
+		return FakeBackupEngineExecuteRestoreReturn{&BackupManifest{BackupMethod: fakeBackupEngineName}, nil}
+	}
+
+	_, err := Restore(env.ctx, env.restoreParams)
+	require.NoError(t, err, env.logger.Events)
+
+	// One selection before the failed restore and one after it.
+	require.Len(t, oldestRunningServer.ReadFileCalls, 2)
+}
+
 // TestRestoreFallbackSkipsBackupsThatNeedARunningMysqld verifies that after a restore fails with an
 // engine that stops mysqld, the fallback skips a backup whose engine needs a running mysqld and
 // restores the next-older backup that does not.
 func TestRestoreFallbackSkipsBackupsThatNeedARunningMysqld(t *testing.T) {
 	enableRestoreFallback(t)
 	env := createFakeBackupRestoreEnv(t)
-
-	const runningServerEngineName = "fake-running-server"
-	BackupRestoreEngineMap[runningServerEngineName] = fakeRunningServerBackupEngine{env.backupEngine}
-	t.Cleanup(func() { delete(BackupRestoreEngineMap, runningServerEngineName) })
+	registerFakeRunningServerEngine(t, env)
 
 	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
 		BackupHandles: []backupstorage.BackupHandle{

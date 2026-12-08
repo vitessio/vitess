@@ -219,6 +219,26 @@ func (p *RestoreParams) canFallBackToOlderBackup() bool {
 	return restoreFallbackToOlderBackup && !p.IsIncrementalRecovery()
 }
 
+// enginesThatStartMySQL returns the names of the backup engines that restore files with mysqld
+// stopped and start it afterwards, narrowed to allowed when allowed is not empty. The engine that
+// just failed is one of them, so the result is never empty, which AllowedBackupEngines would read
+// as every engine being allowed.
+func enginesThatStartMySQL(allowed []string) []string {
+	var names []string
+	for name, engine := range BackupRestoreEngineMap {
+		if engine.ShouldStartMySQLAfterRestore() && (len(allowed) == 0 || slices.Contains(allowed, name)) {
+			names = append(names, name)
+		}
+	}
+	if len(allowed) == 0 && slices.Contains(names, builtinBackupEngineName) {
+		// A backup taken before manifests recorded their engine has no BackupMethod, and the builtin
+		// engine restores it.
+		names = append(names, "")
+	}
+	slices.Sort(names)
+	return names
+}
+
 // RestoreEngine is the interface to restore a backup with a given engine.
 // Returns the manifest of a backup if successful, otherwise returns an error
 type RestoreEngine interface {
