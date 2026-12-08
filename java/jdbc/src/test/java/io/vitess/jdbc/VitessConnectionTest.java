@@ -26,7 +26,11 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.vitess.client.Context;
+import io.vitess.client.SQLFuture;
+import io.vitess.client.VTGateConnection;
 import io.vitess.client.VTSession;
+import io.vitess.client.cursor.Cursor;
 import io.vitess.proto.Query;
 import io.vitess.proto.Query.ExecuteOptions.TransactionIsolation;
 import io.vitess.proto.Topodata;
@@ -36,11 +40,16 @@ import java.lang.reflect.Field;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.sql.SQLTransactionRollbackException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Properties;
 
 import org.junit.Test;
 import org.mockito.Mockito;
+import org.mockito.invocation.InvocationOnMock;
 
 /**
  * Created by harshit.gangal on 19/01/16.
@@ -253,6 +262,294 @@ public class VitessConnectionTest extends BaseTest {
     assertEquals(TransactionIsolation.READ_UNCOMMITTED,
         conn.getVtSession().getSession().getOptions().getTransactionIsolation());
     assertEquals(Connection.TRANSACTION_READ_UNCOMMITTED, conn.getTransactionIsolation());
+  }
+
+  @Test
+  public void testRollbackClearsLatchedSessionWithoutImplicitBegin() throws Exception {
+    FakeVtgate vtgate = new FakeVtgate();
+    VitessConnection conn = latchedConnection(vtgate, false);
+
+    conn.rollback();
+
+    assertEquals(Collections.singletonList("rollback"), vtgate.statements);
+    assertFalse(conn.getVtSession().isErrorUntilRollback());
+  }
+
+  @Test
+  public void testRollbackSendsNothingWhenSessionIsCleanAndNotInTransaction() throws Exception {
+    FakeVtgate vtgate = new FakeVtgate();
+    VitessConnection conn = connectionTo(vtgate, false);
+
+    conn.rollback();
+
+    assertEquals(Collections.emptyList(), vtgate.statements);
+  }
+
+  @Test
+  public void testSetAutoCommitClearsLatchedSessionWithoutImplicitBegin() throws Exception {
+    FakeVtgate vtgate = new FakeVtgate();
+    VitessConnection conn = latchedConnection(vtgate, false);
+
+    conn.setAutoCommit(true);
+
+    assertEquals(Collections.singletonList("rollback"), vtgate.statements);
+    assertFalse(conn.getVtSession().isErrorUntilRollback());
+    assertTrue(conn.getAutoCommit());
+  }
+
+  @Test
+  public void testSetAutoCommitClearsLatchedSessionWhenAutoCommitAlreadyOn() throws Exception {
+    FakeVtgate vtgate = new FakeVtgate();
+    VitessConnection conn = latchedConnection(vtgate, true);
+
+    conn.setAutoCommit(true);
+
+    assertEquals(Collections.singletonList("rollback"), vtgate.statements);
+    assertFalse(conn.getVtSession().isErrorUntilRollback());
+  }
+
+  @Test
+  public void testSetAutoCommitSendsNothingWhenSessionIsClean() throws Exception {
+    FakeVtgate vtgate = new FakeVtgate();
+    VitessConnection conn = connectionTo(vtgate, false);
+
+    conn.setAutoCommit(true);
+
+    assertEquals(Collections.emptyList(), vtgate.statements);
+  }
+
+  @Test
+  public void testCloseClearsLatchedSessionWithoutImplicitBegin() throws Exception {
+    FakeVtgate vtgate = new FakeVtgate();
+    VitessConnection conn = latchedConnection(vtgate, false);
+    VTSession vtSession = conn.getVtSession();
+
+    conn.close();
+
+    assertEquals(Collections.singletonList("rollback"), vtgate.statements);
+    assertFalse(vtSession.isErrorUntilRollback());
+    assertTrue(conn.isClosed());
+  }
+
+  @Test
+  public void testCloseClearsLatchedSessionWhenAutoCommitOn() throws Exception {
+    FakeVtgate vtgate = new FakeVtgate();
+    VitessConnection conn = latchedConnection(vtgate, true);
+
+    conn.close();
+
+    assertEquals(Collections.singletonList("rollback"), vtgate.statements);
+    assertTrue(conn.isClosed());
+  }
+
+  @Test
+  public void testCloseSendsNothingWhenSessionIsClean() throws Exception {
+    FakeVtgate vtgate = new FakeVtgate();
+    VitessConnection conn = connectionTo(vtgate, true);
+
+    conn.close();
+
+    assertEquals(Collections.emptyList(), vtgate.statements);
+    assertTrue(conn.isClosed());
+  }
+
+  @Test
+  public void testCommitOnLatchedSessionThrowsInsteadOfSilentlySucceeding() throws Exception {
+    FakeVtgate vtgate = new FakeVtgate();
+    VitessConnection conn = latchedConnection(vtgate, false);
+
+    try {
+      conn.commit();
+      fail("commit() must not report success for a transaction vtgate already aborted");
+    } catch (SQLTransactionRollbackException expected) {
+    }
+
+    assertEquals(Collections.emptyList(), vtgate.statements);
+    assertTrue(conn.getVtSession().isErrorUntilRollback());
+  }
+
+  @Test
+  public void testRollbackAfterFailedCommitClearsLatchedSession() throws Exception {
+    FakeVtgate vtgate = new FakeVtgate();
+    VitessConnection conn = latchedConnection(vtgate, false);
+    try {
+      conn.commit();
+      fail("expected the commit on a latched session to fail");
+    } catch (SQLTransactionRollbackException expected) {
+    }
+
+    conn.rollback();
+
+    assertEquals(Collections.singletonList("rollback"), vtgate.statements);
+    assertFalse(conn.getVtSession().isErrorUntilRollback());
+  }
+
+  @Test
+  public void testCommitSendsNothingWhenSessionIsCleanAndNotInTransaction() throws Exception {
+    FakeVtgate vtgate = new FakeVtgate();
+    VitessConnection conn = connectionTo(vtgate, false);
+
+    conn.commit();
+
+    assertEquals(Collections.emptyList(), vtgate.statements);
+  }
+
+  @Test
+  public void testIsValidHealsLatchedSessionWithoutImplicitBegin() throws Exception {
+    FakeVtgate vtgate = new FakeVtgate();
+    VitessConnection conn = latchedConnection(vtgate, false);
+
+    assertTrue(conn.isValid(0));
+
+    assertEquals(Collections.singletonList("rollback"), vtgate.statements);
+    assertFalse(conn.getVtSession().isErrorUntilRollback());
+  }
+
+  @Test
+  public void testIsValidHealsLatchedSessionWhenAutoCommitOn() throws Exception {
+    FakeVtgate vtgate = new FakeVtgate();
+    VitessConnection conn = latchedConnection(vtgate, true);
+
+    assertTrue(conn.isValid(0));
+
+    assertEquals(Collections.singletonList("rollback"), vtgate.statements);
+    assertFalse(conn.getVtSession().isErrorUntilRollback());
+  }
+
+  @Test
+  public void testIsValidHealsLatchedSessionOnReadOnlyConnection() throws Exception {
+    FakeVtgate vtgate = new FakeVtgate();
+    VitessConnection conn = latchedConnection(vtgate, true);
+    conn.setReadOnly(true);
+
+    assertTrue(conn.isValid(0));
+
+    assertEquals(Collections.singletonList("rollback"), vtgate.statements);
+    assertFalse(conn.getVtSession().isErrorUntilRollback());
+  }
+
+  @Test
+  public void testIsValidFalseWhenClearingRollbackFails() throws Exception {
+    FakeVtgate vtgate = new FakeVtgate();
+    vtgate.failRollbacks = true;
+    VitessConnection conn = latchedConnection(vtgate, true);
+
+    assertFalse(conn.isValid(0));
+  }
+
+  @Test
+  public void testIsValidBoundsClearingRollbackByTheTimeoutArgument() throws Exception {
+    FakeVtgate vtgate = new FakeVtgate();
+    VitessConnection conn = latchedConnection(vtgate, true);
+
+    assertTrue(conn.isValid(5));
+
+    long remainingMillis = remainingMillis(vtgate.contexts.get(0));
+    assertTrue("rollback deadline should follow the 5 s timeout argument but had "
+        + remainingMillis + " ms left", remainingMillis <= 5000);
+  }
+
+  @Test
+  public void testIsValidUsesConnectionTimeoutWhenTimeoutArgumentIsZero() throws Exception {
+    FakeVtgate vtgate = new FakeVtgate();
+    VitessConnection conn = latchedConnection(vtgate, true);
+
+    assertTrue(conn.isValid(0));
+
+    long remainingMillis = remainingMillis(vtgate.contexts.get(0));
+    assertTrue("rollback deadline should follow the connection timeout of " + conn.getTimeout()
+        + " ms but had " + remainingMillis + " ms left",
+        remainingMillis <= conn.getTimeout() && remainingMillis > conn.getTimeout() - 5000);
+  }
+
+  @Test
+  public void testCloseClosesStatementsAndConnectionWhenClearingRollbackFails() throws Exception {
+    FakeVtgate vtgate = new FakeVtgate();
+    vtgate.failRollbacks = true;
+    VitessConnection conn = latchedConnection(vtgate, false);
+    Statement statement = conn.createStatement();
+
+    conn.close();
+
+    assertTrue(statement.isClosed());
+    assertTrue(conn.isClosed());
+  }
+
+  @Test
+  public void testIsValidTrueForHealthyConnection() throws Exception {
+    FakeVtgate vtgate = new FakeVtgate();
+    VitessConnection conn = connectionTo(vtgate, true);
+
+    assertTrue(conn.isValid(0));
+    assertEquals(Collections.emptyList(), vtgate.statements);
+  }
+
+  @Test
+  public void testIsValidFalseWhenClosed() throws SQLException {
+    VitessConnection conn = getVitessConnection();
+    conn.close();
+
+    assertFalse(conn.isValid(0));
+  }
+
+  private static long remainingMillis(Context context) {
+    return context.getDeadline().getMillis() - System.currentTimeMillis();
+  }
+
+  private VitessConnection connectionTo(FakeVtgate vtgate, boolean autoCommit)
+      throws SQLException {
+    VitessConnection conn = Mockito.spy(getVitessConnection());
+    doReturn(vtgate.connection).when(conn).getVtGateConn();
+    conn.getVtSession().setAutoCommit(autoCommit);
+    return conn;
+  }
+
+  private VitessConnection latchedConnection(FakeVtgate vtgate, boolean autoCommit)
+      throws SQLException {
+    VitessConnection conn = connectionTo(vtgate, autoCommit);
+    conn.getVtSession().setSession(
+        conn.getVtSession().getSession().toBuilder().setErrorUntilRollback(true).build());
+    return conn;
+  }
+
+  private static class FakeVtgate {
+
+    private final List<String> statements = new ArrayList<>();
+    private final List<Context> contexts = new ArrayList<>();
+    private final VTGateConnection connection = mock(VTGateConnection.class);
+    private boolean failRollbacks;
+
+    FakeVtgate() throws SQLException {
+      when(connection.execute(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any()))
+          .thenAnswer(this::execute);
+    }
+
+    private SQLFuture<Cursor> execute(InvocationOnMock invocation) throws SQLException {
+      Context context = invocation.getArgument(0);
+      String sql = invocation.getArgument(1);
+      VTSession vtSession = invocation.getArgument(3);
+      contexts.add(context);
+      statements.add(sql);
+
+      SQLFuture<Cursor> result = mock(SQLFuture.class);
+      boolean isRollback = "rollback".equalsIgnoreCase(sql);
+      if (isRollback && failRollbacks) {
+        when(result.checkedGet()).thenThrow(new SQLException("vtgate unavailable"));
+      } else if (vtSession.isErrorUntilRollback() && !isRollback) {
+        when(result.checkedGet()).thenThrow(new SQLException(
+            "VT09032: previous transaction failed. Issue a ROLLBACK to resolve the failure."));
+      } else {
+        if (isRollback) {
+          clearErrorUntilRollback(vtSession);
+        }
+        when(result.checkedGet()).thenReturn(mock(Cursor.class));
+      }
+      return result;
+    }
+
+    private static void clearErrorUntilRollback(VTSession vtSession) {
+      vtSession.setSession(vtSession.getSession().toBuilder().setErrorUntilRollback(false).build());
+    }
   }
 
   interface Runthis {

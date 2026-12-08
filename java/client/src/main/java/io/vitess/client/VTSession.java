@@ -91,6 +91,10 @@ public class VTSession {
     return this.session.getShardSessionsCount() > 0;
   }
 
+  public boolean isErrorUntilRollback() {
+    return this.session.getErrorUntilRollback();
+  }
+
   /**
    * Returns this session's transaction isolation level.
    *
