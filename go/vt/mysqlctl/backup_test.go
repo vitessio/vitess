@@ -1161,7 +1161,7 @@ func TestExecuteBackupInitSQL(t *testing.T) {
 		err := ExecuteBackupInitSQL(ctx, params)
 		require.NoError(t, err)
 		assert.True(t, hookCalled, "ResetSuperReadOnly hook should be called")
-		assert.NoError(t, hookCtxErr, "reset context should not be canceled when parent context is canceled")
+		require.NoError(t, hookCtxErr, "reset context should not be canceled when parent context is canceled")
 		assert.False(t, mysqld.SuperReadOnly.Load(), "super_read_only should remain false when reset is skipped")
 	})
 

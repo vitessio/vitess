@@ -23,8 +23,6 @@ import (
 	"log/slog"
 	"time"
 
-	"google.golang.org/protobuf/proto"
-
 	"vitess.io/vitess/go/protoutil"
 	"vitess.io/vitess/go/vt/proto/vttime"
 	"vitess.io/vitess/go/vt/topotools"
@@ -104,7 +102,7 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 		InitSQL:              req.InitSql.CloneVT(),
 		IncludeBinlogs:       req.IncludeBinlogs,
 		ResetSuperReadOnly: func(resetCtx context.Context, reset mysqlctl.ResetSuperReadOnlyFunc) error {
-			return tm.resetSuperReadOnlyAfterInitSQL(resetCtx, currentTablet, reset, l)
+			return tm.resetSuperReadOnlyAfterInitSQL(resetCtx, reset, l)
 		},
 	}
 	// Refuse an invalid IncludeBinlogs request before the init SQL queries run.
@@ -281,17 +279,19 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 }
 
 // resetSuperReadOnlyAfterInitSQL restores super_read_only under the action
-// lock, skipping the reset if the tablet was promoted to PRIMARY since
-// initialTablet was captured from local state. If acquiring the action lock
-// times out, it schedules an asynchronous reset once the lock is free so an
-// unpromoted replica does not remain super_read_only=OFF.
-func (tm *TabletManager) resetSuperReadOnlyAfterInitSQL(ctx context.Context, initialTablet *topodatapb.Tablet, reset mysqlctl.ResetSuperReadOnlyFunc, l logutil.Logger) error {
-	resetIfNotPromoted := func(log logutil.Logger) error {
-		latest := tm.Tablet()
-		if latest.Type == topodatapb.TabletType_PRIMARY &&
-			(initialTablet.Type != topodatapb.TabletType_PRIMARY ||
-				!proto.Equal(initialTablet.PrimaryTermStartTime, latest.PrimaryTermStartTime)) {
-			log.Info("Skipping super_read_only reset after init SQL queries because the tablet was promoted to primary")
+// lock, skipping the reset if read_only is already off (which means another
+// operation such as PromoteReplica, InitPrimary, UndoDemotePrimary, or
+// SetReadWrite made MySQL writable while init SQL ran). If acquiring the action
+// lock times out, it logs and schedules an asynchronous reset once the lock is
+// free so an unpromoted replica does not remain super_read_only=OFF.
+func (tm *TabletManager) resetSuperReadOnlyAfterInitSQL(ctx context.Context, reset mysqlctl.ResetSuperReadOnlyFunc, l logutil.Logger) error {
+	resetIfReadOnly := func(checkCtx context.Context, log logutil.Logger) error {
+		readOnly, err := tm.MysqlDaemon.IsReadOnly(checkCtx)
+		if err != nil {
+			return err
+		}
+		if !readOnly {
+			log.Info("Skipping super_read_only reset after init SQL queries because read_only is already off")
 			return nil
 		}
 		return reset()
@@ -304,20 +304,21 @@ func (tm *TabletManager) resetSuperReadOnlyAfterInitSQL(ctx context.Context, ini
 		// Background reconciliation must not write to the RPC stream, which may
 		// still be in use by Backup or already closed.
 		bgLogger := logutil.NewConsoleLogger()
+		l.Info("Action lock busy after init SQL queries; super_read_only reset will run once the lock is released", slog.Any("error", err))
 		go tm.tmState.goWatch(func(watchCtx context.Context) {
 			if lockErr := tm.lock(watchCtx); lockErr != nil {
 				bgLogger.Error("Failed to acquire action lock to reset super_read_only after init SQL queries", slog.Any("error", lockErr))
 				return
 			}
 			defer tm.unlock()
-			if resetErr := resetIfNotPromoted(bgLogger); resetErr != nil {
+			if resetErr := resetIfReadOnly(watchCtx, bgLogger); resetErr != nil {
 				bgLogger.Error("Failed to reset super_read_only after init SQL queries", slog.Any("error", resetErr))
 			}
 		})
-		return err
+		return nil
 	}
 	defer tm.unlock()
-	return resetIfNotPromoted(l)
+	return resetIfReadOnly(ctx, l)
 }
 
 // primarySemiSyncAction returns the semi-sync action that the keyspace's
