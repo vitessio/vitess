@@ -303,7 +303,7 @@ func OpenTabletDiscovery() <-chan time.Time {
 	}
 	// Validate the consistent hash ring flags.
 	if err := validateRingConfig(ringSize, ringIndex, ringWatchersPerShard); err != nil {
-		log.Error(err.Error())
+		log.Error("Invalid VTOrc ring configuration", slog.Any("error", err))
 		os.Exit(1)
 	}
 	logRingConfig()
