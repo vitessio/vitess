@@ -729,7 +729,7 @@ The new `--vstream-metrics-include-caller` flag adds a `CallerID` label to `VStr
 
 A target can now name more than one tablet type, separated by commas: ``USE `ks@replica,rdonly` ``, or a session `TargetString` of `ks@rdonly,replica`. `USE` needs the target in backquotes, because of the comma. VTGate serves each query from the healthy `REPLICA` and `RDONLY` tablets of a shard as one pool, and the configured tablet balancer picks across all of them.
 
-VTGate filters the pool by replication lag as a whole. `--min-number-serving-vttablets` keeps that many of the least lagged tablets in the pool, not that many of each type, so `RDONLY` tablets that lag behind fresh `REPLICA` tablets don't serve the pool, or the other way around.
+VTGate filters the pool by replication lag as a whole. A tablet lagging more than `--discovery-low-replication-lag` serves the pool only to bring it up to `--min-number-serving-vttablets` tablets, and only while its lag is under `--discovery-high-replication-lag-minimum-serving`. That count is for the pool, not for each type. So lagging `RDONLY` tablets don't serve the pool when it has at least that many fresh `REPLICA` tablets, or the other way around. With the default of 2, a pool of one fresh `REPLICA` and one lagging `RDONLY` still serves from both.
 
 Read-only transactions and reserved connections stay on the tablet that served their first query, under that tablet's own type. If the tablet changes type, even to the pool's other type, a transaction on it fails and a reserved connection is made again, as for a target that names one tablet type.
 
