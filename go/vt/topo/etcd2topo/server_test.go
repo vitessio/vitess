@@ -225,12 +225,33 @@ func TestNewTLSConfigWithCAOnly(t *testing.T) {
 	require.True(t, want.Equal(tlsConfig.RootCAs))
 }
 
+// TestNewTLSConfigWithCAOnlyPlaintextEndpoint verifies that a CA-only
+// configuration does not enable TLS for a plaintext endpoint.
 func TestNewTLSConfigWithCAOnlyPlaintextEndpoint(t *testing.T) {
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 
 	tlsConfig, err := newTLSConfig("localhost:2379", "", "", certs.ServerCA)
 	require.NoError(t, err)
 	require.Nil(t, tlsConfig)
+}
+
+// TestNewTLSConfigWithClientCertAndCAOnBareEndpoint verifies that a
+// client certificate enables TLS and that the CA is loaded for a bare endpoint.
+func TestNewTLSConfigWithClientCertAndCAOnBareEndpoint(t *testing.T) {
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+
+	tlsConfig, err := newTLSConfig(
+		"localhost:2379",
+		certs.ClientCert,
+		certs.ClientKey,
+		certs.ServerCA,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, tlsConfig)
+
+	want, err := tlsutil.NewCertPool([]string{certs.ServerCA})
+	require.NoError(t, err)
+	require.True(t, want.Equal(tlsConfig.RootCAs))
 }
 
 // TestNewUniqueEphemeralKVLogsDeleteFailure cancels the lock node creation
@@ -285,6 +306,8 @@ func TestEtcd2TLS(t *testing.T) {
 	require.Equalf(t, testVal, string(val), "Value returned doesn't match %s, err: %v", testVal, err)
 }
 
+// TestEtcd2TLSWithCAOnly verifies that a CA-only client can connect to
+// an etcd server that does not require a client certificate.
 func TestEtcd2TLSWithCAOnly(t *testing.T) {
 	clientAddr, certs := startEtcdWithTLS(t, false)
 
@@ -618,21 +641,4 @@ func testKeyspaceLock(t *testing.T, ts *topo.Server) {
 	if err := lockDescriptor.Unlock(ctx); err != nil {
 		require.NoError(t, err)
 	}
-}
-
-func TestNewTLSConfigWithClientCertAndCAOnBareEndpoint(t *testing.T) {
-	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
-
-	tlsConfig, err := newTLSConfig(
-		"localhost:2379",
-		certs.ClientCert,
-		certs.ClientKey,
-		certs.ServerCA,
-	)
-	require.NoError(t, err)
-	require.NotNil(t, tlsConfig)
-
-	want, err := tlsutil.NewCertPool([]string{certs.ServerCA})
-	require.NoError(t, err)
-	require.True(t, want.Equal(tlsConfig.RootCAs))
 }
