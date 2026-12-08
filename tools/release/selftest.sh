@@ -601,6 +601,8 @@ cat > "${JAVA_DIR}/bin/mvn" <<'EOF'
 printf '%s\n' "$@" > "${JAVA_STUB_DIR}/mvn-args"
 env > "${JAVA_STUB_DIR}/mvn-env"
 [ -z "${JAVA_STUB_MVN_FAIL:-}" ] || exit 1
+signed=true
+case " $* " in *" -Dgpg.skip "*) signed=false ;; esac
 staging="$(mktemp -d)"
 for artifact in vitess-parent vitess-client vitess-example vitess-grpc-client vitess-jdbc; do
   [ "${artifact}" = "${JAVA_STUB_MVN_SKIP:-}" ] && continue
@@ -611,7 +613,9 @@ for artifact in vitess-parent vitess-client vitess-example vitess-grpc-client vi
     echo x > "${dir}/${file}.md5"
     key="${JAVA_STUB_KEY}"
     [ "${file}" = "${JAVA_STUB_MVN_OTHER_KEY:-}" ] && key="${JAVA_STUB_OTHER_KEY}"
-    if [ "${file}" = "${JAVA_STUB_MVN_NOT_SIGNATURE:-}" ]; then
+    if [ "${signed}" = false ]; then
+      :
+    elif [ "${file}" = "${JAVA_STUB_MVN_NOT_SIGNATURE:-}" ]; then
       echo x > "${dir}/${file}.asc"
     elif [ "${file}" != "${JAVA_STUB_MVN_UNSIGNED:-}" ]; then
       gpg --homedir "${JAVA_STUB_DIR}/gnupg" --batch --local-user "${key}!" --armor --detach-sign -o "${dir}/${file}.asc" "${dir}/${file}"
@@ -620,6 +624,7 @@ for artifact in vitess-parent vitess-client vitess-example vitess-grpc-client vi
   # A signature of the POM in place of the jar's, and a jar changed after
   # it was signed.
   jar="${dir}/${artifact}-24.0.6.jar"
+  [ "${signed}" = true ] || continue
   [ "${artifact}-24.0.6.jar" != "${JAVA_STUB_MVN_SWAPPED:-}" ] || cp "${dir}/${artifact}-24.0.6.pom.asc" "${jar}.asc"
   [ "${artifact}-24.0.6.jar" != "${JAVA_STUB_MVN_CHANGED:-}" ] || echo y >> "${jar}"
 done
@@ -703,6 +708,25 @@ reset_java
 assert_fails "a bundle without an artifact is refused" run_java DEPLOY=false JAVA_STUB_MVN_SKIP=vitess-example
 reset_java
 assert_fails "a failed Maven build fails" run_java JAVA_STUB_MVN_FAIL=1
+# build-java.sh, the dry run's build: the same bundle, unsigned.
+run_build_java() {
+  (
+    cd "${JAVA_DIR}"
+    env PATH="${JAVA_DIR}/bin:${PATH}" JAVA_STUB_DIR="${JAVA_DIR}" VERSION=24.0.6 "$@" "${SELF_DIR}/build-java.sh"
+  )
+}
+reset_java
+if run_build_java VERSION=24.0.6 >/dev/null 2>&1; then pass; else fail "the dry run builds the bundle"; fi
+assert_eq "-Dgpg.skip -DskipUpload=true deploy" "$(grep -x -e -Dgpg.skip -e -DskipUpload=true -e deploy "${JAVA_DIR}/mvn-args" | tr '\n' ' ' | sed 's/ $//')" \
+  "the dry run builds the bundle with the release profile's deploy, without signing or uploading"
+assert_eq "" "$(unzip -Z1 "${JAVA_DIR}/java/target/central-publishing/central-bundle.zip" | grep '\.asc$')" "the dry run signs nothing"
+reset_java
+assert_fails "a bundle without an artifact fails the dry run" run_build_java JAVA_STUB_MVN_SKIP=vitess-example
+reset_java
+assert_fails "a POM at another version fails the dry run" run_build_java VERSION=24.0.7
+assert_eq "false" "$([ -e "${JAVA_DIR}/mvn-args" ] && echo true || echo false)" "a POM at another version builds nothing"
+reset_java
+assert_fails "a failed Maven build fails the dry run" run_build_java JAVA_STUB_MVN_FAIL=1
 gpgconf --homedir "${JAVA_DIR}/gnupg" --kill gpg-agent 2>/dev/null || true
 rm -rf "${JAVA_DIR:?}"
 

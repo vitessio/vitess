@@ -176,6 +176,57 @@ update_java() {
   fi
 }
 
+# Prints "groupId artifactId version" of the parent POM in DIR/java and of
+# each of its modules: the artifacts that the release profile deploys.
+java_artifacts() {
+  python3 -I - "$1/java" <<'EOF'
+import os, sys, xml.etree.ElementTree as ET
+ns = {"m": "http://maven.apache.org/POM/4.0.0"}
+def read(path):
+    root = ET.parse(path).getroot()
+    group = root.findtext("m:groupId", namespaces=ns) or root.findtext("m:parent/m:groupId", namespaces=ns)
+    version = root.findtext("m:version", namespaces=ns) or root.findtext("m:parent/m:version", namespaces=ns)
+    return root, f"{group} {root.findtext('m:artifactId', namespaces=ns)} {version}"
+top = sys.argv[1]
+root, line = read(os.path.join(top, "pom.xml"))
+print(line)
+for module in root.findall("m:modules/m:module", namespaces=ns):
+    print(read(os.path.join(top, module.text, "pom.xml"))[1])
+EOF
+}
+
+# Fails unless there are ARTIFACTS, as java_artifacts prints them, and every
+# one is at VERSION.
+check_java_artifact_versions() {
+  local artifacts="$1" version="$2" artifact artifact_version
+  [ -n "${artifacts}" ] || die "found no Java artifacts"
+  while read -r _ artifact artifact_version; do
+    if [ "${artifact_version}" != "${version}" ]; then
+      die "${artifact} is at version ${artifact_version}, not ${version}"
+    fi
+  done <<< "${artifacts}"
+}
+
+# Prints the path of the Central bundle that the release profile wrote under
+# java/target, and fails if there is none.
+find_java_bundle() {
+  local bundle
+  bundle="$(find java/target -name '*.zip' -path '*central-publishing*' | head -n 1)"
+  [ -n "${bundle}" ] || die "the release profile wrote no bundle"
+  printf '%s\n' "${bundle}"
+}
+
+# Fails unless the Central bundle BUNDLE holds the POM of each of ARTIFACTS,
+# as java_artifacts prints them.
+check_bundle_poms() {
+  local bundle="$1" artifacts="$2" listing group artifact version path
+  listing="$(unzip -Z1 "${bundle}")"
+  while read -r group artifact version; do
+    path="${group//.//}/${artifact}/${version}/${artifact}-${version}.pom"
+    grep -qxF "${path}" <<< "${listing}" || die "the bundle lacks ${path}"
+  done <<< "${artifacts}"
+}
+
 # Lists the example files whose image tags follow the release: the operator
 # manifests and, on branches that still carry it, the compose example.
 example_files() {

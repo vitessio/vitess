@@ -93,25 +93,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Prints "groupId artifactId version" of the parent POM and of each of its
-# modules, the artifacts that the release profile deploys.
-java_artifacts() {
-  python3 -I - java <<'EOF'
-import os, sys, xml.etree.ElementTree as ET
-ns = {"m": "http://maven.apache.org/POM/4.0.0"}
-def read(path):
-    root = ET.parse(path).getroot()
-    group = root.findtext("m:groupId", namespaces=ns) or root.findtext("m:parent/m:groupId", namespaces=ns)
-    version = root.findtext("m:version", namespaces=ns) or root.findtext("m:parent/m:version", namespaces=ns)
-    return root, f"{group} {root.findtext('m:artifactId', namespaces=ns)} {version}"
-top = sys.argv[1]
-root, line = read(os.path.join(top, "pom.xml"))
-print(line)
-for module in root.findall("m:modules/m:module", namespaces=ns):
-    print(read(os.path.join(top, module.text, "pom.xml"))[1])
-EOF
-}
-
 # Prints the header that authorizes requests to the Central Portal. It goes
 # to curl on stdin (-H @-), never on a command line.
 central_auth_header() {
@@ -175,14 +156,10 @@ build_bundle() {
 # it is signed, all by one subkey of the project's signing key. Sets bundle
 # to its path and signer to that subkey.
 check_bundle() {
-  local listing group artifact version path file
-  bundle="$(find java/target -name '*.zip' -path '*central-publishing*' | head -n 1)"
-  [ -n "${bundle}" ] || die "the release profile wrote no bundle"
+  local listing file
+  bundle="$(find_java_bundle)"
+  check_bundle_poms "${bundle}" "${artifacts}"
   listing="$(unzip -Z1 "${bundle}")"
-  while read -r group artifact version; do
-    path="${group//.//}/${artifact}/${version}/${artifact}-${version}.pom"
-    grep -qxF "${path}" <<< "${listing}" || die "the bundle lacks ${path}"
-  done <<< "${artifacts}"
   while IFS= read -r file; do
     case "${file}" in
       */|*.asc|*.md5|*.sha1|*.sha256|*.sha512) continue ;;
@@ -263,13 +240,8 @@ upload_bundle() {
   done <<< "${artifacts}"
 }
 
-artifacts="$(java_artifacts)"
-[ -n "${artifacts}" ] || die "found no Java artifacts"
-while read -r _ artifact version; do
-  if [ "${version}" != "${VERSION}" ]; then
-    die "${artifact} is at version ${version}, not ${VERSION}"
-  fi
-done <<< "${artifacts}"
+artifacts="$(java_artifacts .)"
+check_java_artifact_versions "${artifacts}" "${VERSION}"
 total="$(wc -l <<< "${artifacts}")"
 
 log "== asking the Central Portal about ${total} artifacts of ${VERSION}"

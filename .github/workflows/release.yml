@@ -425,19 +425,18 @@ jobs:
           ref: ${{ needs.prepare.outputs.release_sha }}
 
       # Everything the release profile does at deploy time except signing and
-      # uploading: sources, javadoc and the Central bundle validation. The
-      # runner image ships the JDK and Maven.
+      # uploading: jars, sources, javadoc and the Central bundle, which must
+      # hold every artifact. The runner image ships the JDK and Maven.
       - name: Run the release build
         working-directory: release
         env:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           export JAVA_HOME="${JAVA_HOME_21_X64:?the runner image has no JDK 21}"
-          mvn -B -f java/pom.xml -P release -DskipTests -Dgpg.skip verify
-          ls -l java/*/target/*"${VERSION}"*.jar
+          "${GITHUB_WORKSPACE}/tools/release/build-java.sh"
 
-      # The jars are not uploaded: publish.yml deploys the ones it builds from
-      # the tag.
+      # Nothing is uploaded: publish.yml builds, signs and uploads the bundle
+      # from the tag.
 
   # The only job of a release run that writes anything outside the run. The
   # release environment holds the release App's key, admits only main and
