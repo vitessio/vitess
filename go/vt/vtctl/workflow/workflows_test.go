@@ -19,6 +19,7 @@ package workflow
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -28,11 +29,15 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/sqltypes"
-	"vitess.io/vitess/go/vt/proto/binlogdata"
+	"vitess.io/vitess/go/test/utils"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
+	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vttablet/tmclient"
 
+	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
+	querypb "vitess.io/vitess/go/vt/proto/query"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtctldatapb "vitess.io/vitess/go/vt/proto/vtctldata"
@@ -70,7 +75,7 @@ func TestGetStreamState(t *testing.T) {
 				State: "Stopped",
 			},
 			rstream: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
-				State: binlogdata.VReplicationWorkflowState_Stopped,
+				State: binlogdatapb.VReplicationWorkflowState_Stopped,
 			},
 			want: "Stopped",
 		},
@@ -204,28 +209,34 @@ func TestFetchCopyStatesByShardStream(t *testing.T) {
 		Tablet: tablet2,
 	}
 
-	readVReplicationResponse := map[*topo.TabletInfo]*tabletmanagerdatapb.ReadVReplicationWorkflowsResponse{
-		ti: {
-			Workflows: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
-				{
-					Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
-						{
-							Id: 1,
-						}, {
-							Id: 2,
+	readVReplicationResponse := []*shardWorkflows{
+		{
+			tablet: ti,
+			workflows: &tabletmanagerdatapb.ReadVReplicationWorkflowsResponse{
+				Workflows: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
+					{
+						Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
+							{
+								Id: 1,
+							}, {
+								Id: 2,
+							},
 						},
 					},
 				},
 			},
 		},
-		ti2: {
-			Workflows: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
-				{
-					Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
-						{
-							Id: 1,
-						}, {
-							Id: 2,
+		{
+			tablet: ti2,
+			workflows: &tabletmanagerdatapb.ReadVReplicationWorkflowsResponse{
+				Workflows: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
+					{
+						Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
+							{
+								Id: 1,
+							}, {
+								Id: 2,
+							},
 						},
 					},
 				},
@@ -382,4 +393,381 @@ func TestGetWorkflowsCancelsSiblingGetShardOnFailure(t *testing.T) {
 	default:
 		t.Fatal("expected sibling GetShard context to be canceled when another shard failed")
 	}
+}
+
+// shardGetCounter counts global GetShard calls observed through a shardGetHookFactory hook.
+type shardGetCounter struct {
+	// mu protects counts.
+	mu sync.Mutex
+
+	// counts maps "<keyspace>/<shard>" to the number of global GetShard calls.
+	counts map[string]int
+}
+
+// newShardGetCounter constructs an empty shardGetCounter.
+func newShardGetCounter() *shardGetCounter {
+	return &shardGetCounter{
+		counts: make(map[string]int),
+	}
+}
+
+// hook records one global GetShard call for the given keyspace and shard.
+func (c *shardGetCounter) hook(_ context.Context, keyspace, shard string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.counts[keyspace+"/"+shard]++
+	return nil
+}
+
+// reset clears all recorded GetShard counts.
+func (c *shardGetCounter) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.counts)
+}
+
+// total returns the total number of recorded global GetShard calls.
+func (c *shardGetCounter) total() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	total := 0
+	for _, n := range c.counts {
+		total += n
+	}
+	return total
+}
+
+// count returns the number of recorded global GetShard calls for one shard.
+func (c *shardGetCounter) count(keyspace, shard string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.counts[keyspace+"/"+shard]
+}
+
+// workflowsFakeTMC serves preconfigured workflow and copy-state responses for GetWorkflows tests.
+type workflowsFakeTMC struct {
+	tmclient.TabletManagerClient
+
+	// workflowsByTablet maps tablet alias strings to ReadVReplicationWorkflows responses.
+	workflowsByTablet map[string]*tabletmanagerdatapb.ReadVReplicationWorkflowsResponse
+
+	// copyStatesByTablet maps tablet alias strings to _vt.copy_state query results.
+	copyStatesByTablet map[string]*querypb.QueryResult
+}
+
+// ReadVReplicationWorkflows returns a cloned workflow response for a tablet.
+func (f *workflowsFakeTMC) ReadVReplicationWorkflows(
+	ctx context.Context,
+	tablet *topodatapb.Tablet,
+	_ *tabletmanagerdatapb.ReadVReplicationWorkflowsRequest,
+) (*tabletmanagerdatapb.ReadVReplicationWorkflowsResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	alias := topoproto.TabletAliasString(tablet.Alias)
+	resp, ok := f.workflowsByTablet[alias]
+	if !ok {
+		return &tabletmanagerdatapb.ReadVReplicationWorkflowsResponse{}, nil
+	}
+	return resp.CloneVT(), nil
+}
+
+// VReplicationExec returns configured copy-state rows for a tablet.
+func (f *workflowsFakeTMC) VReplicationExec(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	alias := topoproto.TabletAliasString(tablet.Alias)
+	if qr, ok := f.copyStatesByTablet[alias]; ok {
+		return qr.CloneVT(), nil
+	}
+	return sqltypes.ResultToProto3(&sqltypes.Result{}), nil
+}
+
+// testShardSpec defines a shard and its primary tablet for GetWorkflows tests.
+type testShardSpec struct {
+	// shard is the shard name.
+	shard string
+
+	// uid is the primary tablet UID.
+	uid uint32
+
+	// isPrimaryServing controls the shard's IsPrimaryServing field in topo.
+	isPrimaryServing bool
+
+	// tabletControls are the shard's TabletControls stored in topo.
+	tabletControls []*topodatapb.Shard_TabletControl
+}
+
+// setupMultiShardWorkflowTestEnv builds a multi-shard, multi-workflow Server backed by a counting topo.
+func setupMultiShardWorkflowTestEnv(
+	t *testing.T,
+	ctx context.Context,
+	keyspace string,
+	shardSpecs []testShardSpec,
+	workflowNames []string,
+) (*Server, *shardGetCounter, map[string]*topo.TabletInfo) {
+	t.Helper()
+
+	const cell = "zone1"
+	ts, hf := newShardGetHookTopoServer(t, ctx, cell)
+	counter := newShardGetCounter()
+	hf.setOnShardGet(counter.hook)
+
+	require.NoError(t, ts.CreateKeyspace(ctx, keyspace, &topodatapb.Keyspace{}))
+
+	tmc := &workflowsFakeTMC{
+		workflowsByTablet:  make(map[string]*tabletmanagerdatapb.ReadVReplicationWorkflowsResponse, len(shardSpecs)),
+		copyStatesByTablet: make(map[string]*querypb.QueryResult, len(shardSpecs)),
+	}
+	tablets := make(map[string]*topo.TabletInfo, len(shardSpecs))
+
+	for idx, spec := range shardSpecs {
+		require.NoError(t, ts.CreateShard(ctx, keyspace, spec.shard))
+
+		alias := &topodatapb.TabletAlias{Cell: cell, Uid: spec.uid}
+		tablet := &topodatapb.Tablet{
+			Alias:    alias,
+			Keyspace: keyspace,
+			Shard:    spec.shard,
+			Type:     topodatapb.TabletType_PRIMARY,
+		}
+		require.NoError(t, ts.CreateTablet(ctx, tablet))
+
+		_, err := ts.UpdateShardFields(ctx, keyspace, spec.shard, func(si *topo.ShardInfo) error {
+			si.PrimaryAlias = alias
+			si.IsPrimaryServing = spec.isPrimaryServing
+			si.TabletControls = spec.tabletControls
+			return nil
+		})
+		require.NoError(t, err)
+
+		ti, err := ts.GetTablet(ctx, alias)
+		require.NoError(t, err)
+		tablets[spec.shard] = ti
+
+		var wfResponses []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse
+		for wfIdx, wfName := range workflowNames {
+			streams := []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
+				{
+					Id: int32(wfIdx*10 + 1),
+					Bls: &binlogdatapb.BinlogSource{
+						Keyspace: "source_ks",
+						Shard:    spec.shard,
+					},
+					State: binlogdatapb.VReplicationWorkflowState_Running,
+				},
+			}
+			if wfIdx == 0 {
+				streams = []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
+					{
+						Id: 2,
+						Bls: &binlogdatapb.BinlogSource{
+							Keyspace: "source_ks",
+							Shard:    spec.shard,
+						},
+						State: binlogdatapb.VReplicationWorkflowState_Running,
+					},
+					{
+						Id: 1,
+						Bls: &binlogdatapb.BinlogSource{
+							Keyspace: "source_ks",
+							Shard:    spec.shard,
+						},
+						State: binlogdatapb.VReplicationWorkflowState_Running,
+					},
+				}
+			}
+			wfResponses = append(wfResponses, &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
+				Workflow:        wfName,
+				WorkflowType:    binlogdatapb.VReplicationWorkflowType_MoveTables,
+				WorkflowSubType: binlogdatapb.VReplicationWorkflowSubType_None,
+				Cells:           cell,
+				Streams:         streams,
+			})
+		}
+
+		aliasStr := topoproto.TabletAliasString(alias)
+		tmc.workflowsByTablet[aliasStr] = &tabletmanagerdatapb.ReadVReplicationWorkflowsResponse{
+			Workflows: wfResponses,
+		}
+
+		if idx == 0 {
+			tmc.copyStatesByTablet[aliasStr] = sqltypes.ResultToProto3(sqltypes.MakeTestResult(
+				sqltypes.MakeTestFields("vrepl_id|table_name|lastpk", "int64|varchar|varchar"),
+				"1|t1|42",
+			))
+		}
+	}
+
+	ws := NewServer(vtenv.NewTestEnv(), ts, tmc)
+	counter.reset()
+	return ws, counter, tablets
+}
+
+// TestGetWorkflowsReadsEachShardOnce verifies that GetWorkflows with IncludeLogs
+// disabled reads each shard record from global topology only once regardless of
+// how many workflows exist on the keyspace, while preserving shard metadata,
+// stream ordering, copy states, and isolation of TabletControls across workflows.
+func TestGetWorkflowsReadsEachShardOnce(t *testing.T) {
+	ctx := t.Context()
+
+	const keyspace = "target_ks"
+	shardSpecs := []testShardSpec{
+		{
+			shard:            "-40",
+			uid:              100,
+			isPrimaryServing: true,
+			tabletControls: []*topodatapb.Shard_TabletControl{
+				{
+					TabletType:   topodatapb.TabletType_PRIMARY,
+					DeniedTables: []string{"t1"},
+				},
+			},
+		},
+		{
+			shard:            "40-80",
+			uid:              101,
+			isPrimaryServing: false,
+			tabletControls: []*topodatapb.Shard_TabletControl{
+				{
+					TabletType:   topodatapb.TabletType_REPLICA,
+					Cells:        []string{"zone1"},
+					DeniedTables: []string{"t2"},
+				},
+			},
+		},
+		{
+			shard:            "80-c0",
+			uid:              102,
+			isPrimaryServing: true,
+			tabletControls: []*topodatapb.Shard_TabletControl{
+				{
+					TabletType:   topodatapb.TabletType_PRIMARY,
+					DeniedTables: []string{"t3"},
+				},
+			},
+		},
+		{
+			shard:            "c0-",
+			uid:              103,
+			isPrimaryServing: false,
+		},
+	}
+	workflowNames := []string{"wf1", "wf2", "wf3"}
+
+	ws, counter, tablets := setupMultiShardWorkflowTestEnv(t, ctx, keyspace, shardSpecs, workflowNames)
+
+	t.Run("all shards multiple workflows", func(t *testing.T) {
+		counter.reset()
+
+		res, err := ws.GetWorkflows(ctx, &vtctldatapb.GetWorkflowsRequest{
+			Keyspace: keyspace,
+		})
+		require.NoError(t, err)
+
+		assert.Equal(t, len(shardSpecs), counter.total(), "expected exactly one global GetShard call per shard")
+		for _, spec := range shardSpecs {
+			assert.Equal(t, 1, counter.count(keyspace, spec.shard), "shard %s should be read once", spec.shard)
+		}
+
+		require.Len(t, res.Workflows, len(workflowNames))
+		byName := make(map[string]*vtctldatapb.Workflow, len(res.Workflows))
+		for _, wf := range res.Workflows {
+			byName[wf.Name] = wf
+		}
+
+		for _, wfName := range workflowNames {
+			wf := byName[wfName]
+			require.NotNil(t, wf, "missing workflow %s", wfName)
+			require.Len(t, wf.ShardStreams, len(shardSpecs))
+			assert.Equal(t, "source_ks", wf.Source.Keyspace)
+			assert.Equal(t, keyspace, wf.Target.Keyspace)
+			assert.Equal(t, []string{"-40", "40-80", "80-c0", "c0-"}, wf.Source.Shards)
+			assert.Equal(t, []string{"-40", "40-80", "80-c0", "c0-"}, wf.Target.Shards)
+
+			for _, spec := range shardSpecs {
+				ssKey := fmt.Sprintf("%s/%s", spec.shard, tablets[spec.shard].AliasString())
+				ss := wf.ShardStreams[ssKey]
+				require.NotNil(t, ss, "missing shard stream %s for workflow %s", ssKey, wfName)
+				assert.Equal(t, spec.isPrimaryServing, ss.IsPrimaryServing)
+				utils.MustMatch(t, spec.tabletControls, ss.TabletControls)
+
+				if wfName == "wf1" {
+					require.Len(t, ss.Streams, 2)
+					assert.Equal(t, int64(1), ss.Streams[0].Id)
+					assert.Equal(t, int64(2), ss.Streams[1].Id)
+					if spec.shard == "-40" {
+						assert.Equal(t, binlogdatapb.VReplicationWorkflowState_Copying.String(), ss.Streams[0].State)
+						require.Len(t, ss.Streams[0].CopyStates, 1)
+						assert.Equal(t, "t1", ss.Streams[0].CopyStates[0].Table)
+						assert.Equal(t, "42", ss.Streams[0].CopyStates[0].LastPk)
+					}
+				} else {
+					require.Len(t, ss.Streams, 1)
+				}
+			}
+		}
+
+		firstKey := "-40/" + tablets["-40"].AliasString()
+		byName["wf1"].ShardStreams[firstKey].TabletControls[0].DeniedTables[0] = "mutated"
+		assert.Equal(t, []string{"t1"}, byName["wf2"].ShardStreams[firstKey].TabletControls[0].DeniedTables)
+		assert.Equal(t, []string{"t1"}, byName["wf3"].ShardStreams[firstKey].TabletControls[0].DeniedTables)
+	})
+
+	t.Run("shard subset", func(t *testing.T) {
+		counter.reset()
+
+		subset := []string{"-40", "80-c0"}
+		res, err := ws.GetWorkflows(ctx, &vtctldatapb.GetWorkflowsRequest{
+			Keyspace: keyspace,
+			Shards:   subset,
+		})
+		require.NoError(t, err)
+
+		assert.Equal(t, len(subset), counter.total(), "expected exactly one global GetShard call per requested shard")
+		assert.Equal(t, 1, counter.count(keyspace, "-40"))
+		assert.Equal(t, 0, counter.count(keyspace, "40-80"))
+		assert.Equal(t, 1, counter.count(keyspace, "80-c0"))
+		assert.Equal(t, 0, counter.count(keyspace, "c0-"))
+
+		require.Len(t, res.Workflows, len(workflowNames))
+		for _, wf := range res.Workflows {
+			assert.Equal(t, subset, wf.Target.Shards)
+			assert.Len(t, wf.ShardStreams, len(subset))
+		}
+	})
+}
+
+// TestBuildWorkflowsCanceledContext verifies that buildWorkflows stops and returns
+// context.Canceled when the context is already canceled.
+func TestBuildWorkflowsCanceledContext(t *testing.T) {
+	wf := &workflowFetcher{}
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	ti := &topo.TabletInfo{
+		Tablet: &topodatapb.Tablet{
+			Alias:    &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
+			Keyspace: "target_ks",
+			Shard:    "-80",
+		},
+	}
+	results := []*shardWorkflows{
+		{
+			shard:  topo.NewShardInfo("target_ks", "-80", &topodatapb.Shard{IsPrimaryServing: true}, nil),
+			tablet: ti,
+			workflows: &tabletmanagerdatapb.ReadVReplicationWorkflowsResponse{
+				Workflows: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
+					{Workflow: "wf1"},
+				},
+			},
+		},
+	}
+
+	_, err := wf.buildWorkflows(canceledCtx, results, nil, &vtctldatapb.GetWorkflowsRequest{
+		Keyspace: "target_ks",
+	})
+	require.ErrorIs(t, err, context.Canceled)
 }
