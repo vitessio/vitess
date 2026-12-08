@@ -34,7 +34,6 @@ import (
 	"vitess.io/vitess/go/vt/srvtopo"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/topoproto"
-	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vterrors"
 
 	querypb "vitess.io/vitess/go/vt/proto/query"
@@ -532,15 +531,16 @@ func (mts MoveTablesState) String() string {
 // the denied tables together. A keyspace not referenced by any rule therefore
 // cannot be part of an in-progress MoveTables.
 //
-// Four deliberate limits of this gate:
+// Three deliberate limits of this gate:
 //
 //   - A workflow created with --no-routing-rules writes no rules at all, so
 //     its keyspaces exit early here while setupInitialDeniedTables still
 //     denies the tables on the target shards. That window is bounded by the
 //     first traffic switch: --no-routing-rules is a create-time request field
 //     that is never persisted on the workflow, and the traffic switcher never
-//     consults it, so changeWriteRoute writes the ordinary table routing rules
-//     naming both keyspaces at SwitchWrites, and the gate reports the workflow
+//     consults it, so changeWriteRoute writes the ordinary routing rules
+//     naming the source at SwitchWrites (table rules, or a shard rule for a
+//     shard-by-shard migration), and the gate reports the workflow
 //     from then on — which is where the state is needed, since that is when
 //     denied tables move to the source and start failing live writes. Until
 //     then the flag means Vitess routes nothing to those target tables, so
@@ -567,20 +567,6 @@ func (mts MoveTablesState) String() string {
 //     which used to go undetected entirely, currently requires.
 //     https://github.com/vitessio/vitess/issues/21076 tracks a direct signal
 //     that would remove the need to infer this from the rules at all.
-//
-//   - A shard-by-shard SwitchWrites denies the tables on the source
-//     (stopSourceWrites) before it rewrites the shard routing rules
-//     (changeWriteRoute), and until it does the only rule naming the source
-//     is the Create-time target.shard -> source, which references it as a
-//     to-keyspace. A SrvVSchema update landing in that window reports no
-//     migration for the source. Nothing is released by that: onSrvVSchema
-//     only re-checks consistency for a reported migration, and the
-//     any-rules-exist gate this replaces classified the same window as
-//     switched, since the source.shard rule does not exist yet. Admitting
-//     to-keyspaces would close it by scanning the source of every in-flight
-//     shard-by-shard migration from Create to SwitchWrites;
-//     https://github.com/vitessio/vitess/issues/21076 tracks the direct
-//     signal that would close it for free.
 func rulesReferenceKeyspace(vs *vschemapb.SrvVSchema, keyspace string) bool {
 	prefix := keyspace + "."
 	for _, rule := range vs.GetRoutingRules().GetRules() {
@@ -600,10 +586,10 @@ func rulesReferenceKeyspace(vs *vschemapb.SrvVSchema, keyspace string) bool {
 		// changeWriteRoute replaces that with source.shard -> target at
 		// SwitchWrites, after stopSourceWrites has denied the tables on the
 		// source. A reverse switch restores the first shape with the
-		// keyspaces swapped. So outside of SwitchWrites itself the keyspace
-		// holding denied tables is a from-keyspace, and one referenced only
-		// as a to-keyspace has nothing for the scan to find; the window
-		// inside SwitchWrites is the fourth limit above.
+		// keyspaces swapped. So the keyspace holding denied tables is a
+		// from-keyspace of a shard rule, or named by the table rules Create
+		// also writes. While those table rules exist, one referenced only as
+		// a to-keyspace of a shard rule has nothing for the scan to find.
 		if rule.GetFromKeyspace() == keyspace {
 			return true
 		}
@@ -641,12 +627,10 @@ func primaryKeyspaceRoute(vs *vschemapb.SrvVSchema, keyspace string) (string, bo
 	return "", false
 }
 
+// getMoveTablesStatus reports whether a MoveTables workflow is switching, or
+// has switched, the writes of this keyspace's denied tables.
+// Note: you MUST be holding kss.mu when calling this function.
 func (kss *keyspaceState) getMoveTablesStatus(vs *vschemapb.SrvVSchema) (*MoveTablesState, error) {
-	mtState := &MoveTablesState{
-		Typ:   MoveTablesNone,
-		State: MoveTablesUnknown,
-	}
-
 	// If no routing rules reference this keyspace, then movetables is not in
 	// progress for it, exit early. This check must be scoped to the keyspace:
 	// every keyspaceState on every vtgate runs this on every SrvVSchema
@@ -654,131 +638,356 @@ func (kss *keyspaceState) getMoveTablesStatus(vs *vschemapb.SrvVSchema) (*MoveTa
 	// from the global topo server — an unrelated routing rule must not turn
 	// one SrvVSchema write into a cluster-wide shard-record read storm.
 	if !rulesReferenceKeyspace(vs, kss.keyspace) {
-		return mtState, nil
+		return &MoveTablesState{Typ: MoveTablesNone, State: MoveTablesUnknown}, nil
 	}
 
-	shortCtx, cancel := context.WithTimeout(context.Background(), topo.RemoteOperationTimeout)
-	defer cancel()
-	ts, err := kss.kew.ts.GetTopoServer()
-	if err != nil {
-		return mtState, err
-	}
-	// Collect all current shard information from the topo.
-	var shardInfos []*topo.ShardInfo
-	mu := sync.Mutex{}
-	eg, ectx := errgroup.WithContext(shortCtx)
+	shards := make([]string, 0, len(kss.shards))
 	for _, sstate := range kss.shards {
+		shards = append(shards, sstate.target.Shard)
+	}
+	shardInfos, err := kss.kew.readShards(kss.keyspace, shards)
+	if err != nil {
+		return &MoveTablesState{Typ: MoveTablesNone, State: MoveTablesUnknown}, err
+	}
+	return moveTablesStatusFromShards(kss.keyspace, vs, shardInfos), nil
+}
+
+// readShards reads the given shard records of a keyspace from the global topo
+// server, in parallel, bounded by topo.RemoteOperationTimeout.
+func (kew *KeyspaceEventWatcher) readShards(
+	keyspace string, shards []string,
+) ([]*topo.ShardInfo, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), topo.RemoteOperationTimeout)
+	defer cancel()
+	ts, err := kew.ts.GetTopoServer()
+	if err != nil {
+		return nil, err
+	}
+	shardInfos := make([]*topo.ShardInfo, len(shards))
+	eg, ectx := errgroup.WithContext(ctx)
+	for i, shard := range shards {
 		eg.Go(func() error {
-			si, err := ts.GetShard(ectx, kss.keyspace, sstate.target.Shard)
+			si, err := ts.GetShard(ectx, keyspace, shard)
 			if err != nil {
 				return err
 			}
-			mu.Lock()
-			defer mu.Unlock()
-			shardInfos = append(shardInfos, si)
+			shardInfos[i] = si
 			return nil
 		})
 	}
 	if err := eg.Wait(); err != nil {
-		return mtState, err
+		return nil, err
 	}
+	return shardInfos, nil
+}
 
-	// Check if any shard has denied tables and if so, record one of these to check where it
-	// currently points to using the (shard) routing rules.
-	var shardsWithDeniedTables []string
-	var oneDeniedTable string
+// moveTablesStatusFromShards classifies a keyspace's MoveTables state from its
+// shard records and the routing rules in the SrvVSchema. Every shard that
+// denies tables gives a verdict of its own (see writeRoutes.shardVerdict), and
+// the keyspace has switched once every shard with a verdict has.
+func moveTablesStatusFromShards(
+	keyspace string, vs *vschemapb.SrvVSchema, shardInfos []*topo.ShardInfo,
+) *MoveTablesState {
+	if !anyDeniedTables(shardInfos) {
+		return &MoveTablesState{Typ: MoveTablesNone, State: MoveTablesUnknown}
+	}
+	routes := newWriteRoutes(keyspace, vs)
+	verdicts := make([]shardSwitchVerdict, 0, len(shardInfos))
+	// switchingShard and switchingTable name a table whose writes still land
+	// in this keyspace, for the log.
+	var switchingShard, switchingTable string
+	for _, si := range shardInfos {
+		verdict, table := routes.shardVerdict(si)
+		if verdict == shardNotSwitched && switchingTable == "" {
+			switchingShard, switchingTable = si.ShardName(), table
+		}
+		verdicts = append(verdicts, verdict)
+	}
+	state := moveTablesStateFromVerdicts(moveTablesTypeFor(keyspace, vs), verdicts)
+	switch {
+	case state.Typ == MoveTablesNone:
+	case state.State == MoveTablesSwitched && routes.routesKeyspaceAway():
+		log.Info("getMoveTablesStatus: MoveTables writes switched by a keyspace routing rule",
+			slog.String("keyspace", keyspace), slog.String("routed_to", routes.keyspaceRoute),
+			slog.String("state", state.String()))
+	case state.Typ == MoveTablesShardByShard:
+		log.Info("getMoveTablesStatus: declaring partial move tables",
+			slog.String("keyspace", keyspace), slog.String("state", state.String()),
+			slog.String("switching_shard", switchingShard),
+			slog.String("switching_table", switchingTable))
+	default:
+		log.Info("getMoveTablesStatus: declaring regular move tables",
+			slog.String("keyspace", keyspace), slog.String("state", state.String()),
+			slog.String("switching_shard", switchingShard),
+			slog.String("switching_table", switchingTable))
+	}
+	return state
+}
+
+// anyDeniedTables reports whether any shard denies a table, so the routing
+// rules need resolving.
+func anyDeniedTables(shardInfos []*topo.ShardInfo) bool {
 	for _, si := range shardInfos {
 		for _, tc := range si.TabletControls {
 			if len(tc.DeniedTables) > 0 {
-				oneDeniedTable = tc.DeniedTables[0]
-				shardsWithDeniedTables = append(shardsWithDeniedTables, si.ShardName())
+				return true
 			}
 		}
 	}
-	if len(shardsWithDeniedTables) == 0 {
-		return mtState, nil
-	}
+	return false
+}
 
-	// A primary keyspace routing rule naming this keyspace as its source
-	// decides first. It is what a multi-tenant migration writes, that
-	// migration is validated as exclusive with a shard-by-shard one and writes
-	// no table rule, and the shard-by-shard classification below would
-	// otherwise capture it: a stale shard routing rule left by a completed
-	// shard-by-shard migration of this keyspace would report a multi-tenant
-	// source as shard-by-shard, releasing buffering while its writes are
-	// still denied, or holding it after they have switched. Writes are
-	// switched once the rule points somewhere else. While it still points at
-	// the keyspace itself the route has not moved, but that decides nothing
-	// on its own: a self route is a no-op for routing (findRoutedKeyspace
-	// returns the keyspace unchanged and FindRoutedTable goes on to the table
-	// rules), and an operator can hold one by hand (ApplyKeyspaceRoutingRules)
-	// on a keyspace that is also the source of an ordinary MoveTables, whose
-	// SwitchWrites moves the table rules and leaves the self route alone. So a
-	// self route only rules out the shard-by-shard classification; the
-	// table-rule classification below still decides whether writes have
-	// switched, and with no table rule for a denied table -- the multi-tenant
-	// case -- reports them as not. See the limits on rulesReferenceKeyspace
-	// for what a manual route costs.
-	to, routed := primaryKeyspaceRoute(vs, kss.keyspace)
-	if routed && to != kss.keyspace {
-		mtState.Typ = MoveTablesRegular
-		mtState.State = MoveTablesSwitched
-		log.Info("getMoveTablesStatus: MoveTables writes switched by a keyspace routing rule",
-			slog.String("keyspace", kss.keyspace), slog.String("routed_to", to), slog.String("state", mtState.String()))
-		return mtState, nil
-	}
+// shardSwitchVerdict is what one shard's denied tables say about a MoveTables
+// switch of the shard's keyspace.
+type shardSwitchVerdict int
 
-	// Check if a shard by shard migration of this keyspace is in progress and
-	// if so detect if it has been switched. Only shard routing rules naming
-	// this keyspace as their source count: a rule for another keyspace, stale
-	// or not, says nothing about this one, and every keyspace on every vtgate
-	// sees the whole cluster's rules here. A keyspace routing rule on this
-	// keyspace rules it out entirely, see above.
-	isPartialTables := false
+const (
+	// shardNoMoveTables means no routing rule sends a write to any of the
+	// shard's denied tables anywhere, so the shard says nothing about a
+	// MoveTables: its denied tables, if any, belong to no workflow.
+	shardNoMoveTables shardSwitchVerdict = iota
+	// shardNotSwitched means writes to at least one denied table still go to
+	// this keyspace.
+	shardNotSwitched
+	// shardSwitched means writes to every routed denied table go elsewhere.
+	shardSwitched
+)
+
+// moveTablesStateFromVerdicts combines the shard verdicts of a keyspace: no
+// MoveTables if no shard has a verdict, switched if every shard with one has
+// switched, and switching otherwise.
+func moveTablesStateFromVerdicts(
+	typ MoveTablesType, verdicts []shardSwitchVerdict,
+) *MoveTablesState {
+	state := &MoveTablesState{Typ: MoveTablesNone, State: MoveTablesUnknown}
+	decided := false
+	switched := true
+	for _, verdict := range verdicts {
+		switch verdict {
+		case shardNotSwitched:
+			decided = true
+			switched = false
+		case shardSwitched:
+			decided = true
+		}
+	}
+	if !decided {
+		return state
+	}
+	state.Typ = typ
+	state.State = MoveTablesSwitching
+	if switched {
+		state.State = MoveTablesSwitched
+	}
+	return state
+}
+
+// moveTablesTypeFor reports a shard-by-shard migration when a shard routing
+// rule is keyed by the keyspace and no primary keyspace routing rule names it.
+// A multi-tenant migration routes the whole keyspace and is validated as
+// exclusive with a shard-by-shard one, so a stale shard routing rule left by a
+// completed shard-by-shard migration must not make it one. The type only
+// labels the state; the verdicts decide it.
+func moveTablesTypeFor(keyspace string, vs *vschemapb.SrvVSchema) MoveTablesType {
+	if _, routed := primaryKeyspaceRoute(vs, keyspace); routed {
+		return MoveTablesRegular
+	}
+	for _, rule := range vs.GetShardRoutingRules().GetRules() {
+		if rule.GetFromKeyspace() == keyspace {
+			return MoveTablesShardByShard
+		}
+	}
+	return MoveTablesRegular
+}
+
+// writeRoutes resolves, from the routing rules in a SrvVSchema, the keyspace
+// vtgate sends a primary write for one of a keyspace's denied tables to: a
+// primary keyspace routing rule, then the table routing rules, then the shard
+// routing rule of the keyspace those give (VSchema.FindRoutedShard). It covers
+// the rule shapes the MoveTables workflows write, not every rule an operator
+// can apply by hand.
+//
+// A MoveTables normally leaves no table without a rule while its writes are
+// denied. Three shapes do, and keep the keyspace's own writes:
+//
+//   - A multi-tenant migration writes only keyspace routing rules. While
+//     SwitchWrites runs, stopSourceWrites has denied the tables on the source
+//     but changeWriteRoute has not repointed the keyspace's self route yet.
+//     A self route is a no-op for routing, and an operator can also hold one
+//     by hand on the source of an ordinary MoveTables, so the table rules
+//     still decide first when there are any. A denied table no workflow owns
+//     can't be told apart from a multi-tenant one here, so under a self route
+//     it keeps the keyspace switching, as it always has.
+//   - Its own shard routing rule sends a shard elsewhere (shard-by-shard).
+//   - Another keyspace's shard routing rule sends the shard here: the
+//     create-time rule of a shard-by-shard migration, which a sibling
+//     workflow's Complete or Cancel leaves without table rules
+//     (deleteRoutingRules removes the table rules they all share).
+//
+// Any other denied table without a rule belongs to no workflow -- one left by
+// an earlier operation, or set with SetShardTabletControl -- and is skipped.
+// A workflow created with --no-routing-rules has no rules until
+// changeWriteRoute writes them, so it is not seen before then. Rules for
+// replica and rdonly reads say nothing about writes and are ignored.
+//
+// It runs under kss.mu on every SrvVSchema update, for every shard and every
+// denied table, so each table is resolved once and lookups don't allocate.
+type writeRoutes struct {
+	keyspace string
+	// keyspaceRoute is where the keyspace's primary keyspace routing rule
+	// sends its writes, or "" without one.
+	keyspaceRoute string
+	// tables maps each primary table rule's from-table to its first
+	// to-table.
+	tables map[string]string
+	// targeted holds the first to-table of every primary table rule.
+	targeted map[string]bool
+	// shards maps a shard routing rule's from-keyspace and shard to its
+	// to-keyspace.
+	shards map[string]map[string]string
+	// shardsInto holds the shards a shard routing rule sends to this
+	// keyspace.
+	shardsInto map[string]bool
+	// resolved memoizes tableRoute per denied table.
+	resolved map[string]tableRoute
+}
+
+// tableRoute is where the keyspace and table routing rules send a table's
+// writes, before shard routing rules apply.
+type tableRoute struct {
+	keyspace string
+	routed   bool
+}
+
+func newWriteRoutes(keyspace string, vs *vschemapb.SrvVSchema) *writeRoutes {
+	keyspaceRoute, _ := primaryKeyspaceRoute(vs, keyspace)
+	tableRules := vs.GetRoutingRules().GetRules()
+	r := &writeRoutes{
+		keyspace:      keyspace,
+		keyspaceRoute: keyspaceRoute,
+		tables:        make(map[string]string, len(tableRules)),
+		targeted:      make(map[string]bool, len(tableRules)),
+		shards:        make(map[string]map[string]string),
+		shardsInto:    make(map[string]bool),
+		resolved:      make(map[string]tableRoute),
+	}
+	for _, rule := range tableRules {
+		toTables := rule.GetToTables()
+		// A tablet type suffix (t@replica) marks a read rule.
+		if len(toTables) == 0 || strings.Contains(rule.GetFromTable(), "@") {
+			continue
+		}
+		r.tables[rule.GetFromTable()] = toTables[0]
+		r.targeted[toTables[0]] = true
+	}
+	for _, rule := range vs.GetShardRoutingRules().GetRules() {
+		from := rule.GetFromKeyspace()
+		if r.shards[from] == nil {
+			r.shards[from] = make(map[string]string)
+		}
+		r.shards[from][rule.GetShard()] = rule.GetToKeyspace()
+		if rule.GetToKeyspace() == keyspace {
+			r.shardsInto[rule.GetShard()] = true
+		}
+	}
+	return r
+}
+
+// routesKeyspaceAway reports whether a primary keyspace routing rule sends the
+// keyspace's writes to another keyspace.
+func (r *writeRoutes) routesKeyspaceAway() bool {
+	return r.keyspaceRoute != "" && r.keyspaceRoute != r.keyspace
+}
+
+// shardVerdict resolves the write route of every table the shard denies. With
+// shardNotSwitched it also returns the table whose writes still land here.
+func (r *writeRoutes) shardVerdict(si *topo.ShardInfo) (shardSwitchVerdict, string) {
+	verdict := shardNoMoveTables
+	for _, tc := range si.TabletControls {
+		for _, table := range tc.DeniedTables {
+			keyspace, routed := r.writeKeyspace(table, si.ShardName())
+			if !routed {
+				continue
+			}
+			if keyspace == r.keyspace {
+				return shardNotSwitched, table
+			}
+			verdict = shardSwitched
+		}
+	}
+	return verdict, ""
+}
+
+// writeKeyspace returns the keyspace a primary write to the table on the
+// shard goes to, and false if no rule routes it.
+func (r *writeRoutes) writeKeyspace(table, shard string) (string, bool) {
+	keyspace, routed := r.tableKeyspace(table, shard)
 	if !routed {
-		for _, rule := range vs.GetShardRoutingRules().GetRules() {
-			if rule.GetFromKeyspace() == kss.keyspace {
-				isPartialTables = true
-				break
-			}
-		}
+		return "", false
 	}
-
-	if isPartialTables {
-		srr := topotools.GetShardRoutingRulesMap(vs.GetShardRoutingRules())
-		mtState.Typ = MoveTablesShardByShard
-		mtState.State = MoveTablesSwitched
-		for _, shard := range shardsWithDeniedTables {
-			ruleKey := topotools.GetShardRoutingRuleKey(kss.keyspace, shard)
-			if _, ok := srr[ruleKey]; ok {
-				// still pointing to the source shard
-				mtState.State = MoveTablesSwitching
-				break
-			}
-		}
-		log.Info("getMoveTablesStatus: declaring partial move tables",
-			slog.String("keyspace", kss.keyspace), slog.String("state", mtState.String()))
-		return mtState, nil
+	if to, ok := r.shards[keyspace][shard]; ok {
+		return to, true
 	}
+	return keyspace, true
+}
 
-	// It wasn't a shard by shard migration, but since we have denied tables it must be a
-	// regular MoveTables.
-	mtState.Typ = MoveTablesRegular
-	mtState.State = MoveTablesSwitching
-	rr := topotools.GetRoutingRulesMap(vs.GetRoutingRules())
-	if rr != nil {
-		r, ok := rr[oneDeniedTable]
-		// If a rule exists for the table and points to the target keyspace, writes have been switched.
-		if ok && len(r) > 0 && r[0] != fmt.Sprintf("%s.%s", kss.keyspace, oneDeniedTable) {
-			mtState.State = MoveTablesSwitched
-			log.Info("getMoveTablesStatus: writes have been switched for table",
-				slog.String("keyspace", kss.keyspace), slog.String("table", oneDeniedTable), slog.String("routed_to", r[0]))
-		}
+// tableKeyspace returns the keyspace the keyspace and table routing rules send
+// the table's writes to, before shard routing rules apply.
+func (r *writeRoutes) tableKeyspace(table, shard string) (string, bool) {
+	if r.routesKeyspaceAway() {
+		return r.keyspaceRoute, true
 	}
-	log.Info("getMoveTablesStatus: declaring regular move tables",
-		slog.String("keyspace", kss.keyspace), slog.String("state", mtState.String()))
+	route, ok := r.resolved[table]
+	if !ok {
+		route = r.resolveTable(table)
+		r.resolved[table] = route
+	}
+	if route.routed {
+		return route.keyspace, true
+	}
+	if _, ok := r.shards[r.keyspace][shard]; ok {
+		return r.keyspace, true
+	}
+	if r.shardsInto[shard] {
+		return r.keyspace, true
+	}
+	return "", false
+}
 
-	return mtState, nil
+// resolveTable resolves the table rules for one of the keyspace's tables.
+func (r *writeRoutes) resolveTable(table string) tableRoute {
+	qualified := r.keyspace + "." + table
+	// The qualified rule first: the unqualified one can belong to a
+	// same-named table of another keyspace's workflow.
+	if keyspace, ok := r.ruleKeyspace(qualified); ok {
+		return tableRoute{keyspace: keyspace, routed: true}
+	}
+	// A switch deletes its target's own qualified rule, so while the
+	// reverse switch runs only other names route here, such as the forward
+	// source's qualified rule.
+	// That also covers the unqualified rule: a workflow writes it next to
+	// the qualified ones, and it can belong to another keyspace's table.
+	if r.targeted[qualified] {
+		return tableRoute{keyspace: r.keyspace, routed: true}
+	}
+	if r.keyspaceRoute == r.keyspace {
+		return tableRoute{keyspace: r.keyspace, routed: true}
+	}
+	return tableRoute{}
+}
+
+// ruleKeyspace returns the keyspace of the first to-table of the table rule
+// for fromTable. MoveTables writes keyspace-qualified to-tables.
+func (r *writeRoutes) ruleKeyspace(fromTable string) (string, bool) {
+	toTable, ok := r.tables[fromTable]
+	if !ok {
+		return "", false
+	}
+	keyspace, _, qualified := strings.Cut(toTable, ".")
+	if !qualified {
+		return "", false
+	}
+	return keyspace, true
 }
 
 // onSrvKeyspace is the callback that updates this keyspace with fresh topology data from our
