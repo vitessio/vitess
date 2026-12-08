@@ -1301,3 +1301,22 @@ func TestLogReadTopologyInstanceErrorLogs(t *testing.T) {
 	assert.NotContains(t, record, "hint")
 	assert.Equal(t, "read failed", record["error"])
 }
+
+// TestWriteInstanceErrorLogsTablet checks that a refused write includes the
+// tablet alias when available and omits it when the instance is nil.
+func TestWriteInstanceErrorLogsTablet(t *testing.T) {
+	alias := &topodatapb.TabletAlias{Cell: "zone1", Uid: 401}
+	logs := logtest.Capture(t, slog.LevelInfo)
+
+	require.NoError(t, WriteInstance(&Instance{InstanceAlias: alias}, true, errors.New("shard not found")))
+	record := logs.Record(t, "writeInstance: will not update database_instance due to error")
+	assert.Equal(t, "INFO", record["level"])
+	assert.Equal(t, topoproto.TabletAliasString(alias), record["tablet"])
+	assert.Equal(t, "shard not found", record["error"])
+
+	logs.Reset()
+	require.NoError(t, WriteInstance(nil, false, errors.New("shard not found")))
+	record = logs.Record(t, "writeInstance: will not update database_instance due to error")
+	assert.NotContains(t, record, "tablet")
+	assert.Equal(t, "shard not found", record["error"])
+}

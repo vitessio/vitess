@@ -44,6 +44,7 @@ package topo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -299,7 +300,21 @@ func (ts *Server) ConnForCell(ctx context.Context, cell string) (Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	return ts.connForCellInfo(cell, ci, true /*replace*/)
+}
 
+// errCellConnReplaced is returned by connForCellInfo when the cell's cached
+// connection points elsewhere than the given CellInfo and replace is false.
+var errCellConnReplaced = errors.New("the cell's connection was replaced since its CellInfo was read")
+
+// connForCellInfo returns the connection to the topo server that ci
+// describes: the cached connection for the cell if it already points at
+// ci's address and root, or a new connection if the cell has none yet. If
+// the cached connection points elsewhere, the cell was re-pointed, and the
+// new connection replaces it when replace is set, as for a CellInfo just
+// read; otherwise ci may be the older of the two, and the caller gets
+// errCellConnReplaced rather than a superseded connection reinstalled.
+func (ts *Server) connForCellInfo(cell string, ci *topodata.CellInfo, replace bool) (Conn, error) {
 	// Return a cached client if present.
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
@@ -307,6 +322,9 @@ func (ts *Server) ConnForCell(ctx context.Context, cell string) (Conn, error) {
 	if cached && ci.ServerAddress == cc.cellInfo.ServerAddress && ci.Root == cc.cellInfo.Root {
 		// Client exists in cache, for the same ServerAddress and Root as the cell has now.
 		return cc.conn, nil
+	}
+	if cached && !replace {
+		return nil, errCellConnReplaced
 	}
 
 	// Either we have no client for the cell yet, or the cell name was re-used with a different ServerAddress
@@ -337,6 +355,54 @@ func (ts *Server) ConnForCell(ctx context.Context, cell string) (Conn, error) {
 		return nil, NewError(NoNode, err.Error())
 	default:
 		return nil, vterrors.Wrap(err, fmt.Sprintf("failed to create topo connection to %v, %v", ci.ServerAddress, ci.Root))
+	}
+}
+
+// cellReader is the part of a cell's connection that a read that spans
+// cells uses. A connection chosen from a CellInfo read earlier in the same
+// call can read, but not write or lock: the type enforces it.
+type cellReader interface {
+	Get(ctx context.Context, filePath string) ([]byte, Version, error)
+}
+
+// connForCellFunc returns the connection to read a cell with. readerForCell
+// is ConnForCell; connForCellInfos returns one that reads no CellInfo.
+type connForCellFunc func(ctx context.Context, cell string) (cellReader, error)
+
+// readerForCell is ConnForCell as a connForCellFunc.
+func (ts *Server) readerForCell(ctx context.Context, cell string) (cellReader, error) {
+	return ts.ConnForCell(ctx, cell)
+}
+
+// connForCellInfos returns a connForCellFunc that connects to cells from
+// one read of their CellInfo records rather than reading each cell's
+// CellInfo from the global topo server. A read that spans cells, such as
+// the tablets of a shard, reads the records once with readCellInfos and
+// connects to every cell from them, as ConnForCell would from the records
+// it reads. A cell whose record could not be read gets the error of that
+// read, and a cell with no record a NoNode error, as ConnForCell would
+// return.
+func (ts *Server) connForCellInfos(cis *cellInfos) connForCellFunc {
+	return func(ctx context.Context, cell string) (cellReader, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if cell == GlobalCell {
+			return ts.globalCell, nil
+		}
+		ci, err := cis.get(ctx, cell)
+		if err != nil {
+			return nil, err
+		}
+		conn, err := ts.connForCellInfo(cell, ci, false /*replace*/)
+		if errors.Is(err, errCellConnReplaced) {
+			// Another caller connected to the cell at another address or
+			// root since the record was read, so ci may be superseded.
+			// Read it again, as ConnForCell does, rather than reinstall
+			// it over the newer connection.
+			return ts.ConnForCell(ctx, cell)
+		}
+		return conn, err
 	}
 }
 

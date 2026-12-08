@@ -976,6 +976,8 @@ func JSONStoredNumbers(yield Query) {
 			}
 			yield("column0 = column1", row, false)
 			yield("column0 < column1", row, false)
+			yield(fmt.Sprintf("column0 = JSON_ARRAY(%s)", rhs), row, false)
+			yield(fmt.Sprintf("column0 < JSON_ARRAY(%s)", rhs), row, false)
 			yield(fmt.Sprintf("column0 IN (JSON_ARRAY(%s))", rhs), row, false)
 			if rhs == lhs {
 				yield("column0->'$[0]' + 0", row, false)
@@ -1694,6 +1696,11 @@ func FnLower(yield Query) {
 		yield(fmt.Sprintf("LOWER(%s)", str), nil, false)
 		yield(fmt.Sprintf("LCASE(%s)", str), nil, false)
 	}
+	yield(`LOWER(JSON_OBJECT('A', 'B')) = '{"a": "b"}'`, nil, false)
+	yield(`LOWER(UPPER(JSON_ARRAY('a'))) = '["a"]'`, nil, false)
+	// MySQL sets the binary flag on _bin results, so HEX compares the bytes. MySQL's
+	// utf8mb4_bin lowercases KELVIN SIGN, but not capital ẞ or DESERET 𐐀.
+	yield("HEX(LOWER(_utf8mb4 'A\u0178\u212a\u1e9e\U00010400' COLLATE utf8mb4_bin))", nil, false)
 }
 
 func FnUpper(yield Query) {
@@ -1701,6 +1708,17 @@ func FnUpper(yield Query) {
 		yield(fmt.Sprintf("UPPER(%s)", str), nil, false)
 		yield(fmt.Sprintf("UCASE(%s)", str), nil, false)
 	}
+	yield(`UPPER(JSON_OBJECT('a', 'b')) = '{"A": "B"}'`, nil, false)
+	yield(`UPPER(JSON_OBJECT('a', 'b')) = '{"a": "b"}'`, nil, false)
+	yield("UPPER(1) = '1.0'", nil, false)
+	yield(`UPPER(LOWER(JSON_OBJECT('A', 'B'))) = '{"A": "B"}'`, nil, false)
+	// MySQL sets the binary flag on _bin results, so HEX compares the bytes. MySQL's
+	// utf8mb4_bin uppercases ÿ, dotless ı and final ς, but not ⱥ, ɐ, Georgian ა
+	// or DESERET 𐐨.
+	const binSample = "a\u00ff\u0131\u03c2\u2c65\u0250\u10d0\U00010428"
+	const binSampleUpper = "A\u0178I\u03a3\u2c65\u0250\u10d0\U00010428"
+	yield("HEX(UPPER(_utf8mb4 '"+binSample+"' COLLATE utf8mb4_bin))", nil, false)
+	yield("UPPER(JSON_ARRAY('"+binSample+"')) = '[\""+binSampleUpper+"\"]'", nil, false)
 }
 
 func FnCharLength(yield Query) {

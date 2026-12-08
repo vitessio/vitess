@@ -20,6 +20,8 @@ import (
 	"bytes"
 	"math"
 	"math/bits"
+	"slices"
+	"unicode/utf8"
 
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/collations/charset"
@@ -350,6 +352,84 @@ func (c *Collation_unicode_bin) Wildcard(pat []byte, matchOne rune, matchMany ru
 		return a == b
 	}
 	return newUnicodeWildcardMatcher(c.charset, equals, c.Collate, pat, matchOne, matchMany, escape)
+}
+
+var _ CaseAwareCollation = (*Collation_unicode_bin)(nil)
+
+// ToUpper appends src to dst in upper case. MySQL's _bin collations of the
+// Unicode character sets change case with its default Unicode case table, which
+// covers only the BMP, so characters outside it keep their case.
+func (c *Collation_unicode_bin) ToUpper(dst, src []byte) []byte {
+	return changeCaseUnicode(dst, src, c.charset, true)
+}
+
+// ToLower appends src to dst in lower case, with the case table that ToUpper
+// uses.
+func (c *Collation_unicode_bin) ToLower(dst, src []byte) []byte {
+	return changeCaseUnicode(dst, src, c.charset, false)
+}
+
+// changeCaseUnicode appends src, encoded in cs, to dst with each character's
+// case changed through unicaseInfo_default. Unlike MySQL, which stops changing
+// case at a malformed sequence, it copies the sequence unchanged and goes on.
+func changeCaseUnicode(dst, src []byte, cs charset.Charset, upper bool) []byte {
+	// No mapping in the table encodes longer than its source character, so
+	// reserving len(src) lets the loop append without growing dst again.
+	dst = slices.Grow(dst, len(src))
+	// UTF-8 text, JSON's included, is often mostly ASCII, which needs no
+	// decoding.
+	asciiRuns := isUTF8(cs)
+	var encoded [4]byte
+	for len(src) > 0 {
+		if asciiRuns && src[0] < utf8.RuneSelf {
+			dst, src = changeCaseASCII(dst, src, upper)
+			if len(src) == 0 {
+				break
+			}
+		}
+		r, width, ok := cs.DecodeRune(src)
+		if ok {
+			if changed := unicaseInfo_default.changeCase(r, upper); changed != r {
+				// The table maps BMP characters to BMP characters, which every
+				// Unicode character set encodes in at most 4 bytes.
+				if n := cs.EncodeRune(encoded[:], changed); n > 0 {
+					dst = append(dst, encoded[:n]...)
+					src = src[width:]
+					continue
+				}
+			}
+		}
+		// DecodeRune skips at least one byte of a non-empty input.
+		width = max(width, 1)
+		dst = append(dst, src[:width]...)
+		src = src[width:]
+	}
+	return dst
+}
+
+// changeCaseASCII appends the ASCII characters at the start of src, encoded in
+// UTF-8, to dst with their case changed through unicaseInfo_default, and
+// returns dst and the rest of src. UTF-8 encodes an ASCII character as its
+// code point in one byte, and the table maps every ASCII character to an ASCII
+// character, so these bytes need no charset decoding or encoding.
+func changeCaseASCII(dst, src []byte, upper bool) ([]byte, []byte) {
+	for i, b := range src {
+		if b >= utf8.RuneSelf {
+			return dst, src[i:]
+		}
+		dst = append(dst, byte(unicaseInfo_default.changeCase(rune(b), upper)))
+	}
+	return dst, nil
+}
+
+// isUTF8 reports whether cs is utf8mb3 or utf8mb4.
+func isUTF8(cs charset.Charset) bool {
+	switch cs.(type) {
+	case charset.Charset_utf8mb3, charset.Charset_utf8mb4:
+		return true
+	default:
+		return false
+	}
 }
 
 func collationBinary(left, right []byte, rightPrefix bool) int {
