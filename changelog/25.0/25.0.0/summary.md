@@ -91,6 +91,7 @@
         - [`vtbackup` can refuse backups with errant GTIDs](#vtbackup-errant-gtid-checks)
         - [`vtbackup` stops catching up at the primary's committed position](#vtbackup-stop-at-committed-position)
         - [`BackupShard` can choose the tablet type to back up from](#backup-shard-tablet-types)
+        - [Restore can fall back to an older backup](#restore-fallback-to-older-backup)
     - **[VTAdmin](#minor-changes-vtadmin)**
         - [vtadmin-web updated to node v24.21.0 (LTS)](#vtadmin-updated-node)
     - **[General](#minor-changes-general)**
@@ -1119,6 +1120,14 @@ Passing `--tablet-types=rdonly,replica` prioritises backups from an `RDONLY` tab
 | unset | unchanged, including the existing fallback to the primary under `--allow-primary` |
 
 `--tablet-types` needs a v25 `vtctld`. An older `vtctld` ignores the field and uses the lowest-lag tablet of any of those types, so `--tablet-types=rdonly` against it can back up from a `REPLICA`. Upgrade `vtctld` before relying on the flag.
+
+#### <a id="restore-fallback-to-older-backup"/>Restore can fall back to an older backup</a>
+
+A restore fails when the selected backup cannot be restored, for example because a data file is corrupt or unreadable and survives the per-file retry. A new `--restore-fallback-to-older-backup` flag, available on `vttablet`, `vtbackup`, `vtcombo`, `vtctld` and `vttestserver`, makes the restore exclude that backup and try the next-older complete backup instead, for at most 3 attempts in total.
+
+The flag is off by default, so restores behave as before. Only a normal full-backup restore falls back. A point-in-time or incremental restore always uses the backups resolved for the requested position and never falls back.
+
+An older backup means more binary log to apply after the restore. The restored tablet can only catch up if the source it replicates from still retains the binary logs from the older backup's position, so enable the flag only when your binary log retention covers more than one backup interval.
 
 ### <a id="minor-changes-vtadmin"/>VTAdmin</a>
 

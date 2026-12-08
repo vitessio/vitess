@@ -175,6 +175,10 @@ type RestoreParams struct {
 	MysqlShutdownTimeout time.Duration
 	// AllowedBackupEngines if present will filter out any backups taken with engines not included in the list
 	AllowedBackupEngines []string
+	// ExcludeBackupNames lists backup names that must be skipped when selecting a full backup to restore.
+	// Restore populates this as it falls back from backups whose restore failed, so that FindBackupToRestore
+	// selects the next-older complete backup instead of retrying one that is corrupt or unreadable.
+	ExcludeBackupNames map[string]bool
 }
 
 func (p *RestoreParams) Copy() RestoreParams {
@@ -205,6 +209,14 @@ func (p *RestoreParams) IsIncrementalRecovery() bool {
 		return true
 	}
 	return false
+}
+
+// canFallBackToOlderBackup reports whether a failed restore may fall back to an older backup.
+// Fallback must be enabled with --restore-fallback-to-older-backup, and only a normal full-backup
+// restore falls back. Point-in-time and incremental restores must use the exact backup(s)
+// resolved for the requested position, so they never fall back.
+func (p *RestoreParams) canFallBackToOlderBackup() bool {
+	return restoreFallbackToOlderBackup && !p.IsIncrementalRecovery()
 }
 
 // RestoreEngine is the interface to restore a backup with a given engine.
@@ -608,6 +620,15 @@ func FindBackupToRestore(ctx context.Context, params RestoreParams, bhs []backup
 					continue
 				}
 				bh := manifestHandleMap.Handle(bm)
+
+				// Skip backups that a previous restore attempt already failed on, so we fall back
+				// to the next-older complete backup instead of retrying one that is corrupt.
+				if params.ExcludeBackupNames[bh.Name()] {
+					params.Logger.Info("Skipping backup excluded after a failed restore attempt",
+						slog.String("dir", backupDir),
+						slog.String("backup_name", bh.Name()))
+					continue
+				}
 
 				// check if the backup can be used with this MySQL version, unless
 				// the engine that created the backup opts out of the version check.

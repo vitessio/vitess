@@ -31,6 +31,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -632,6 +633,141 @@ func TestMySQLShellEngineShouldSkipVersionCheck(t *testing.T) {
 
 	mysqlShellRestoreSkipVersionCheck = false
 	require.False(t, be.ShouldSkipVersionCheck())
+}
+
+// newFakeFullBackupHandle returns a FakeBackupHandle whose MANIFEST decodes to a full backup
+// taken at backupTime, recorded as created by the fake backup engine.
+func newFakeFullBackupHandle(t *testing.T, name string, backupTime time.Time) *FakeBackupHandle {
+	manifest := BackupManifest{
+		BackupTime:   FormatRFC3339(backupTime),
+		BackupMethod: fakeBackupEngineName,
+		Keyspace:     "test",
+		Shard:        "-",
+		MySQLVersion: "8.0.32",
+	}
+	manifestBytes, err := json.Marshal(manifest)
+	require.Nil(t, err)
+	return &FakeBackupHandle{
+		NameV: name,
+		ReadFileReturnF: func(context.Context, string) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewBuffer(manifestBytes)), nil
+		},
+	}
+}
+
+// enableRestoreFallback turns on --restore-fallback-to-older-backup for the duration of a test.
+func enableRestoreFallback(t *testing.T) {
+	t.Helper()
+	previous := restoreFallbackToOlderBackup
+	restoreFallbackToOlderBackup = true
+	t.Cleanup(func() { restoreFallbackToOlderBackup = previous })
+}
+
+// TestRestoreFallsBackToOlderBackupOnFailure verifies that when fallback is enabled and restoring
+// the latest backup fails, Restore falls back to the next-older complete backup rather than
+// failing outright.
+func TestRestoreFallsBackToOlderBackupOnFailure(t *testing.T) {
+	enableRestoreFallback(t)
+	env := createFakeBackupRestoreEnv(t)
+
+	older := newFakeFullBackupHandle(t, "older", time.Now().Add(-2*time.Hour))
+	newer := newFakeFullBackupHandle(t, "newer", time.Now().Add(-1*time.Hour))
+	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
+		BackupHandles: []backupstorage.BackupHandle{older, newer},
+	}
+	// The latest backup fails to restore; the older backup succeeds.
+	env.backupEngine.ExecuteRestoreReturnF = func(bh backupstorage.BackupHandle) FakeBackupEngineExecuteRestoreReturn {
+		if bh.Name() == "newer" {
+			return FakeBackupEngineExecuteRestoreReturn{nil, errors.New("corrupt backup")}
+		}
+		return FakeBackupEngineExecuteRestoreReturn{&BackupManifest{BackupMethod: fakeBackupEngineName}, nil}
+	}
+
+	_, err := Restore(env.ctx, env.restoreParams)
+	require.NoError(t, err, env.logger.Events)
+
+	require.Equal(t, 2, len(env.backupEngine.ExecuteRestoreCalls))
+	require.Equal(t, "newer", env.backupEngine.ExecuteRestoreCalls[0].BackupHandle.Name())
+	require.Equal(t, "older", env.backupEngine.ExecuteRestoreCalls[1].BackupHandle.Name())
+}
+
+// TestRestoreDoesNotFallBackByDefault verifies that, unless fallback is enabled, a failed restore
+// of the latest backup is returned to the caller and no older backup is attempted.
+func TestRestoreDoesNotFallBackByDefault(t *testing.T) {
+	env := createFakeBackupRestoreEnv(t)
+
+	older := newFakeFullBackupHandle(t, "older", time.Now().Add(-2*time.Hour))
+	newer := newFakeFullBackupHandle(t, "newer", time.Now().Add(-1*time.Hour))
+	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
+		BackupHandles: []backupstorage.BackupHandle{older, newer},
+	}
+	env.backupEngine.ExecuteRestoreReturnF = func(bh backupstorage.BackupHandle) FakeBackupEngineExecuteRestoreReturn {
+		if bh.Name() == "newer" {
+			return FakeBackupEngineExecuteRestoreReturn{nil, errors.New("corrupt backup")}
+		}
+		return FakeBackupEngineExecuteRestoreReturn{&BackupManifest{BackupMethod: fakeBackupEngineName}, nil}
+	}
+
+	_, err := Restore(env.ctx, env.restoreParams)
+	require.ErrorContains(t, err, "corrupt backup")
+
+	require.Equal(t, 1, len(env.backupEngine.ExecuteRestoreCalls))
+	require.Equal(t, "newer", env.backupEngine.ExecuteRestoreCalls[0].BackupHandle.Name())
+}
+
+// TestRestoreFailsAfterExhaustingFallbackAttempts verifies that the fallback is bounded: after
+// maxRestoreAttempts total restores, Restore gives up even if older backups remain.
+func TestRestoreFailsAfterExhaustingFallbackAttempts(t *testing.T) {
+	enableRestoreFallback(t)
+	env := createFakeBackupRestoreEnv(t)
+
+	handles := []backupstorage.BackupHandle{
+		newFakeFullBackupHandle(t, "b1", time.Now().Add(-4*time.Hour)),
+		newFakeFullBackupHandle(t, "b2", time.Now().Add(-3*time.Hour)),
+		newFakeFullBackupHandle(t, "b3", time.Now().Add(-2*time.Hour)),
+		newFakeFullBackupHandle(t, "b4", time.Now().Add(-1*time.Hour)),
+	}
+	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{BackupHandles: handles}
+	env.backupEngine.ExecuteRestoreReturnF = func(backupstorage.BackupHandle) FakeBackupEngineExecuteRestoreReturn {
+		return FakeBackupEngineExecuteRestoreReturn{nil, errors.New("corrupt backup")}
+	}
+
+	_, err := Restore(env.ctx, env.restoreParams)
+	require.Error(t, err)
+	require.Equal(t, maxRestoreAttempts, len(env.backupEngine.ExecuteRestoreCalls))
+}
+
+// TestRestoreParamsCanFallBackToOlderBackup verifies that fallback is off unless enabled, and that
+// once enabled only normal full-backup restores are eligible; point-in-time / incremental restores
+// are not.
+func TestRestoreParamsCanFallBackToOlderBackup(t *testing.T) {
+	full := RestoreParams{}
+	require.False(t, full.canFallBackToOlderBackup())
+
+	enableRestoreFallback(t)
+	require.True(t, full.canFallBackToOlderBackup())
+
+	pitrTimestamp := RestoreParams{RestoreToTimestamp: time.Now()}
+	require.False(t, pitrTimestamp.canFallBackToOlderBackup())
+
+	pos, err := replication.ParsePosition(replication.Mysql56FlavorID, "8bc65c84-3fe4-11ed-a912-257f0fcdd6c9:1-100")
+	require.NoError(t, err)
+	pitrPos := RestoreParams{RestoreToPos: pos}
+	require.False(t, pitrPos.canFallBackToOlderBackup())
+}
+
+// TestRestoreFallbackFlag verifies that --restore-fallback-to-older-backup is registered, is off
+// by default, and enables fallback when set.
+func TestRestoreFallbackFlag(t *testing.T) {
+	previous := restoreFallbackToOlderBackup
+	t.Cleanup(func() { restoreFallbackToOlderBackup = previous })
+
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	registerBackupFlags(fs)
+	require.False(t, restoreFallbackToOlderBackup)
+
+	require.NoError(t, fs.Parse([]string{"--restore-fallback-to-older-backup"}))
+	require.True(t, restoreFallbackToOlderBackup)
 }
 
 type forTest []FileEntry

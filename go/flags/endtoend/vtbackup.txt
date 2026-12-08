@@ -212,6 +212,7 @@ Flags:
       --pprof-http[=true|false]                                     enable pprof http endpoints
       --remote-operation-timeout duration                           time to wait for a remote operation (default 15s)
       --restart-before-backup[=true|false]                          Perform a mysqld clean/full restart after applying binlogs, but before taking the backup. Only makes sense to work around xtrabackup bugs.
+      --restore-fallback-to-older-backup[=true|false]               if set, a restore whose selected backup fails falls back to the next-older complete backup, for at most 3 attempts in total. Only full-backup restores fall back, never point-in-time or incremental restores.
       --restore-with-clone[=true|false]                             (init parameter) will perform the restore phase with MySQL CLONE, requires either --clone-from-primary or --clone-from-tablet
       --s3-backup-aws-endpoint string                               endpoint of the S3 backend (region must be provided).
       --s3-backup-aws-min-partsize int                              Minimum part size to use, defaults to 5MiB but can be increased due to the dataset size. (default 5242880)
