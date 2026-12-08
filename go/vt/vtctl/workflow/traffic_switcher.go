@@ -1183,6 +1183,20 @@ func (ts *trafficSwitcher) switchDeniedTables(ctx context.Context, backward bool
 	return nil
 }
 
+// rebuildSrvVSchemaAfterRevert rebuilds the SrvVSchema once cancelMigration
+// has reverted the denied tables. They aren't in the SrvVSchema, so its
+// rebuild is what tells vtgates the switch was cancelled and ends the
+// buffering of the writes it denied. Without it, that buffering ends at its
+// maximum duration, so a failure only delays them, and it gets a timeout of
+// its own so that it can't hold up the rest of the cancel.
+func (ts *trafficSwitcher) rebuildSrvVSchemaAfterRevert(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	defer cancel()
+	if err := ts.TopoServer().RebuildSrvVSchema(ctx, nil); err != nil {
+		ts.Logger().Warningf("cancelMigration (%v): could not rebuild the SrvVSchema: %v", ts.WorkflowName(), err)
+	}
+}
+
 // cancelMigration attempts to revert all changes made during the migration so that we can get back to the
 // state when traffic switching (or reversing) was initiated.
 func (ts *trafficSwitcher) cancelMigration(ctx context.Context, sm *StreamMigrator) error {
@@ -1209,6 +1223,9 @@ func (ts *trafficSwitcher) cancelMigration(ctx context.Context, sm *StreamMigrat
 		if !ts.IsMultiTenantMigration() {
 			ts.Logger().Infof("cancelMigration (%v): adding denied tables to target", ts.WorkflowName())
 			err = ts.switchDeniedTables(cmCtx, true /* revert */)
+			if err == nil {
+				ts.rebuildSrvVSchemaAfterRevert(cmCtx)
+			}
 		} else {
 			ts.Logger().Infof("cancelMigration (%v): multi-tenant, not adding denied tables to target", ts.WorkflowName())
 		}
