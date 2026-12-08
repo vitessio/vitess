@@ -1638,10 +1638,10 @@ func TestCompiledUnixTimestampDeclaredScale(t *testing.T) {
 }
 
 // TestCompiledUntypedBindVariablePrecision checks that untyped bind variables
-// carry the scale or fractional precision of their value, so the compiled
-// program agrees with the interpreter and MySQL.
+// infer the scale or fractional precision of their value in both evaluators
 func TestCompiledUntypedBindVariablePrecision(t *testing.T) {
 	venv := vtenv.NewTestEnv()
+	const overscale = "0.12345678901234567890123456789091"
 	for _, tc := range []struct {
 		query string
 		bv    *querypb.BindVariable
@@ -1650,6 +1650,9 @@ func TestCompiledUntypedBindVariablePrecision(t *testing.T) {
 		{"round(:v, 1)", sqltypes.DecimalBindVariable("12.55"), "DECIMAL(12.6)"},
 		{"truncate(:v, 1)", sqltypes.DecimalBindVariable("12.55"), "DECIMAL(12.5)"},
 		{"round(:v, 1)", sqltypes.DecimalBindVariable("0.05"), "DECIMAL(0.1)"},
+		{"truncate(:v, 40)", sqltypes.DecimalBindVariable(overscale), "DECIMAL(0.123456789012345678901234567890)"},
+		{"coalesce(:v, 0.1)", sqltypes.DecimalBindVariable(overscale), "DECIMAL(0.123456789012345678901234567891)"},
+		{"round(:v, 1)", sqltypes.DecimalBindVariable("0.0499999999999999999999999999999"), "DECIMAL(0.0)"},
 		{"unix_timestamp(:v)", sqltypes.ValueBindVariable(sqltypes.MakeTrusted(sqltypes.Datetime, []byte("2020-01-02 03:04:05.123"))), "DECIMAL(1577934245.123)"},
 		{"date_add(:v, interval 1 second) + 0", sqltypes.ValueBindVariable(sqltypes.MakeTrusted(sqltypes.Time, []byte("10:11:12.123"))), "DECIMAL(101113.123)"},
 	} {
@@ -1676,11 +1679,11 @@ func TestCompiledUntypedBindVariablePrecision(t *testing.T) {
 	}
 }
 
-// TestCompiledUntypedDecimalBindVariableCache checks that changing the decimal
-// width does not create another compiled variant, but changing the scale does.
+// TestCompiledUntypedDecimalBindVariableCache checks that the inferred scale,
+// capped at 30, distinguishes compiled variants while decimal width does not.
 func TestCompiledUntypedDecimalBindVariableCache(t *testing.T) {
 	venv := vtenv.NewTestEnv()
-	expr, err := venv.Parser().ParseExpr("round(:v, 1)")
+	expr, err := venv.Parser().ParseExpr("round(:v, 40)")
 	require.NoError(t, err)
 	translated, err := evalengine.Translate(expr, &evalengine.Config{
 		Collation:   collations.CollationUtf8mb4ID,
@@ -1691,31 +1694,45 @@ func TestCompiledUntypedDecimalBindVariableCache(t *testing.T) {
 	require.True(t, ok)
 	bindVars := map[string]*querypb.BindVariable{}
 	env := evalengine.NewExpressionEnv(t.Context(), bindVars, evalengine.NewEmptyVCursor(venv, time.UTC))
-	var first *evalengine.CompiledExpr
+	variants := map[int32]*evalengine.CompiledExpr{}
+	const scale30 = "0.123456789012345678901234567890"
 	for _, tc := range []struct {
-		value     sqltypes.DecimalString
-		want      string
-		sameScale bool
+		value sqltypes.DecimalString
+		scale int32
+		want  string
 	}{
-		{"9.5", "DECIMAL(9.5)", true},
-		{"99.5", "DECIMAL(99.5)", true},
-		{"12", "DECIMAL(12)", false},
-		{"999.5", "DECIMAL(999.5)", true},
+		{"9.5", 1, "9.5"},
+		{"99.5", 1, "99.5"},
+		{"12", 0, "12"},
+		{"999.5", 1, "999.5"},
+		{"0.12345678901234567890123456789", 29, "0.12345678901234567890123456789"},
+		{scale30, 30, scale30},
+		{scale30 + "9", 30, "0.123456789012345678901234567891"},
+		{"-0.99999999999999999999999999999950000000000000000000", 30, "-1.000000000000000000000000000000"},
 	} {
-		bindVars["v"] = sqltypes.DecimalBindVariable(tc.value)
-		compiled, err := untyped.Compile(env)
-		require.NoError(t, err)
-		switch {
-		case first == nil:
-			first = compiled
-		case tc.sameScale:
-			require.Same(t, first, compiled, "value %s should reuse the compiled variant", tc.value)
-		default:
-			require.NotSame(t, first, compiled, "value %s needs a different scale", tc.value)
-		}
-		result, err := env.EvaluateVM(compiled)
-		require.NoError(t, err)
-		require.Equal(t, tc.want, result.String())
+		t.Run(string(tc.value), func(t *testing.T) {
+			bindVars["v"] = sqltypes.DecimalBindVariable(tc.value)
+			compiled, err := untyped.Compile(env)
+			require.NoError(t, err)
+			if previous, ok := variants[tc.scale]; ok {
+				assert.Same(t, previous, compiled, "values with scale %d should reuse the compiled variant", tc.scale)
+			} else {
+				for scale, previous := range variants {
+					assert.NotSame(t, previous, compiled, "scales %d and %d need different variants", scale, tc.scale)
+				}
+				variants[tc.scale] = compiled
+			}
+			typ, err := env.TypeOf(compiled)
+			require.NoError(t, err)
+			assert.Equal(t, tc.scale, typ.Scale())
+			vm, err := env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			ast, err := env.EvaluateAST(untyped)
+			require.NoError(t, err)
+			want := "DECIMAL(" + tc.want + ")"
+			assert.Equal(t, want, vm.String(), "VM")
+			assert.Equal(t, want, ast.String(), "interpreter")
+		})
 	}
 }
 

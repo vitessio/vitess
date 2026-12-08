@@ -999,7 +999,7 @@ func decimalRoundingScale(scale int32, digits IR) int32 {
 	return int32(min(int64(scale), max(0, digit)))
 }
 
-// constantROundingDigits resolves a literal digits argument, including a
+// constantRoundingDigits resolves a literal digits argument, including a
 // negated literal such as the -1 in ROUND(x, -1), which is translated as a
 // NegateExpr until constant folding has run.
 func constantRoundingDigits(digits IR) (int64, bool) {

@@ -127,10 +127,14 @@ func (asm *assembler) PushBVar_vector(key string) {
 	}, "PUSH VECTOR(:%q)", key)
 }
 
-func push_d(env *ExpressionEnv, raw []byte) int {
+func push_d(env *ExpressionEnv, raw []byte, inferScale bool) int {
 	var dec decimal.Decimal
 	dec, env.vm.err = decimal.NewFromMySQL(raw)
-	env.vm.stack[env.vm.sp] = env.vm.arena.newEvalDecimal(dec, 0, 0)
+	scale := -dec.Exponent()
+	if inferScale {
+		scale = untypedDecimalBindScale(raw)
+	}
+	env.vm.stack[env.vm.sp] = env.vm.arena.newEvalDecimalWithPrec(dec, scale)
 	env.vm.sp++
 	return 1
 }
@@ -155,7 +159,7 @@ func (asm *assembler) PushColumn_d(offset int) {
 		if col.IsNull() {
 			return push_null(env)
 		}
-		return push_d(env, col.Raw())
+		return push_d(env, col.Raw(), false)
 	}, "PUSH DECIMAL(:%d)", offset)
 }
 
@@ -183,7 +187,7 @@ func (asm *assembler) PushColumn_set(offset int, values *EnumSetValues) {
 	}, "PUSH SET(:%d)", offset)
 }
 
-func (asm *assembler) PushBVar_d(key string) {
+func (asm *assembler) PushBVar_d(key string, inferScale bool) {
 	asm.adjustStack(1)
 
 	asm.emit(func(env *ExpressionEnv) int {
@@ -192,7 +196,7 @@ func (asm *assembler) PushBVar_d(key string) {
 		if env.vm.err != nil {
 			return 0
 		}
-		return push_d(env, bvar.Value)
+		return push_d(env, bvar.Value, inferScale)
 	}, "PUSH DECIMAL(:%q)", key)
 }
 

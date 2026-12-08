@@ -17,6 +17,8 @@ limitations under the License.
 package evalengine
 
 import (
+	"bytes"
+
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/datetime"
 	"vitess.io/vitess/go/mysql/decimal"
@@ -90,7 +92,11 @@ func (bv *BindVariable) eval(env *ExpressionEnv) (eval, error) {
 			return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "query argument '%s' cannot be a tuple", bv.Key)
 		}
 		typ := bvar.Type
-		return valueToEval(sqltypes.MakeTrusted(typ, bvar.Value), typedCoercionCollation(typ, collations.CollationForType(typ, bv.Collation)), nil)
+		value, err := valueToEval(sqltypes.MakeTrusted(typ, bvar.Value), typedCoercionCollation(typ, collations.CollationForType(typ, bv.Collation)), nil)
+		if d, ok := value.(*evalDecimal); ok && err == nil && !bv.typed() {
+			d.length = untypedDecimalBindScale(bvar.Value)
+		}
+		return value, err
 	}
 }
 
@@ -128,13 +134,21 @@ func bindVarSizeScale(bvar *querypb.BindVariable) (int32, int32) {
 	switch tt := bvar.Type; {
 	case sqltypes.IsDecimal(tt):
 		// Leave width unknown so values with the same scale share a compiled variant.
-		_, scale := decimal.SizeAndScaleFromString(string(bvar.Value))
-		return 0, scale
+		return 0, untypedDecimalBindScale(bvar.Value)
 	case tt == sqltypes.Datetime || tt == sqltypes.Timestamp || tt == sqltypes.Time:
 		prec := min(datetime.SizeFromString(string(bvar.Value)), datetime.DefaultPrecision)
 		return prec, prec
 	}
 	return 0, 0
+}
+
+// untypedDecimalBindScale caps the inferred type and display scale without
+// changing the parsed decimal's precision for arithmetic
+func untypedDecimalBindScale(raw []byte) int32 {
+	if dot := bytes.IndexByte(raw, '.'); dot >= 0 {
+		return int32(min(len(raw)-dot-1, decimal.MyMaxScale))
+	}
+	return 0
 }
 
 func (bvar *BindVariable) compile(c *compiler) (ctype, error) {
@@ -162,7 +176,7 @@ func (bvar *BindVariable) compile(c *compiler) (ctype, error) {
 		typ.Type = sqltypes.Float64
 		c.asm.PushBVar_f(bvar.Key)
 	case sqltypes.IsDecimal(tt):
-		c.asm.PushBVar_d(bvar.Key)
+		c.asm.PushBVar_d(bvar.Key, !bvar.typed())
 	case sqltypes.IsText(tt):
 		switch tt {
 		case sqltypes.HexNum:
