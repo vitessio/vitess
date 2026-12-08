@@ -18,12 +18,15 @@ package logic
 
 import (
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"vitess.io/vitess/go/vt/log/logtest"
 )
 
 // watchersFor returns the set of ring indices that watch the given
@@ -270,23 +273,63 @@ func TestValidateRingConfig(t *testing.T) {
 	}
 }
 
-// TestLogRingConfig exercises each branch of logRingConfig for coverage; it
-// asserts the calls do not panic across the disabled, no-op, and partitioned
-// configurations.
+// TestLogRingConfig checks the records logRingConfig emits for each ring
+// configuration: none when the ring is disabled, one Info saying the ring has
+// no partitioning effect when it is no larger than the watcher count, one Info
+// with each instance's share of the fleet when it partitions, and an extra
+// Warn about the missing redundancy when a single instance watches each shard.
 func TestLogRingConfig(t *testing.T) {
 	origSize, origIndex, origWatchers := ringSize, ringIndex, ringWatchersPerShard
 	t.Cleanup(func() {
 		ringSize, ringIndex, ringWatchersPerShard = origSize, origIndex, origWatchers
 	})
 
-	cases := [][3]int{
-		{1, 0, 3}, // disabled
-		{3, 0, 3}, // no-op (ring-size <= watchers)
-		{8, 1, 3}, // partitioned
-		{8, 0, 1}, // partitioned, single watcher (no-redundancy warning)
+	// wantLog is a record's level and the substrings its message must contain.
+	type wantLog struct {
+		level string
+		parts []string
 	}
-	for _, c := range cases {
-		ringSize, ringIndex, ringWatchersPerShard = c[0], c[1], c[2]
-		assert.NotPanics(t, logRingConfig)
+	tests := []struct {
+		name             string
+		ringSize         int
+		ringIndex        int
+		watchersPerShard int
+		want             []wantLog
+	}{
+		{
+			name: "disabled", ringSize: 1, ringIndex: 0, watchersPerShard: 3,
+		},
+		{
+			name: "no partitioning effect", ringSize: 3, ringIndex: 0, watchersPerShard: 3,
+			want: []wantLog{{"INFO", []string{"size 3, index 0, 3 watchers/shard", "no partitioning effect"}}},
+		},
+		{
+			name: "partitioned", ringSize: 8, ringIndex: 1, watchersPerShard: 3,
+			want: []wantLog{{"INFO", []string{"size 8, index 1, 3 watchers/shard", "each instance watches ~3/8 of the fleet"}}},
+		},
+		{
+			name: "partitioned with a single watcher", ringSize: 8, ringIndex: 0, watchersPerShard: 1,
+			want: []wantLog{
+				{"WARN", []string{"--vtorc-ring-watchers-per-shard=1", "provides no redundancy"}},
+				{"INFO", []string{"size 8, index 0, 1 watchers/shard", "each instance watches ~1/8 of the fleet"}},
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ringSize, ringIndex, ringWatchersPerShard = tc.ringSize, tc.ringIndex, tc.watchersPerShard
+			logs := logtest.Capture(t, slog.LevelInfo)
+
+			logRingConfig()
+
+			records := logs.Records(t)
+			require.Len(t, records, len(tc.want), "logs:\n%s", logs.String())
+			for i, want := range tc.want {
+				assert.Equal(t, want.level, records[i]["level"])
+				for _, part := range want.parts {
+					assert.Contains(t, records[i]["msg"], part)
+				}
+			}
+		})
 	}
 }
