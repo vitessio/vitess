@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -673,6 +674,41 @@ func getDebugVar(t *testing.T, port int, varPath []string) (string, error) {
 	val, _, _, err = jsonparser.Get(body, varPath...)
 	require.NoError(t, err)
 	return string(val), nil
+}
+
+// assertBufferStopsOnSwitch asserts that the vtgates ended the buffering of
+// the keyspace's writes when a MoveTables switch did, at least once, and never
+// on a health update from a primary or as a cancel. slowSwitch is set when a
+// switch command outlasted the buffer's maximum duration, which then also
+// ended a buffering legitimately.
+func assertBufferStopsOnSwitch(t *testing.T, keyspace string, slowSwitch bool) {
+	t.Helper()
+	switched := 0
+	for _, cell := range vc.Cells {
+		for _, vtgate := range cell.Vtgates {
+			stops, err := getDebugVar(t, vtgate.Port, []string{"BufferStops"})
+			require.NoError(t, err)
+			counts := make(map[string]int)
+			require.NoError(t, json.Unmarshal([]byte(stops), &counts))
+			for key, count := range counts {
+				if count == 0 || !strings.HasPrefix(key, keyspace+".") {
+					continue
+				}
+				switch {
+				case strings.HasSuffix(key, ".MaxDurationExceeded") && slowSwitch:
+					log.Info("a slow MoveTables switch ended buffering at its maximum duration",
+						slog.String("stop", key), slog.Int("count", count))
+				case strings.HasSuffix(key, ".MaxDurationExceeded"), strings.HasSuffix(key, ".NewPrimarySeen"),
+					strings.HasSuffix(key, ".MoveTablesSwitchCancelled"):
+					assert.Failf(t, "MoveTables buffering didn't end on the switch",
+						"vtgate %d: %s = %d", vtgate.Port, key, count)
+				case strings.HasSuffix(key, ".MoveTablesSwitchedTraffic"):
+					switched += count
+				}
+			}
+		}
+	}
+	assert.Positive(t, switched, "no buffering of %s's writes ended on a MoveTables switch", keyspace)
 }
 
 func confirmWorkflowHasCopiedNoData(t *testing.T, defaultTargetKs, workflow string) {

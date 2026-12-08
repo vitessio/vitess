@@ -252,7 +252,9 @@ func testPartialMoveTablesBasic(t *testing.T, flavor workflowFlavor) {
 	require.Contains(t, err.Error(), fmt.Sprintf("target: %s.-80.primary", sourceKeyspace), "Query was routed to the target before any SwitchTraffic")
 
 	// Switch all traffic for the shard
+	switchStart := time.Now()
 	mt80Dash.SwitchReadsAndWrites()
+	slowSwitch := time.Since(switchStart) > loadTestBufferingWindowDuration
 	time.Sleep(loadTestBufferingWindowDuration + 1*time.Second)
 
 	// Confirm global routing rules -- everything should still be routed
@@ -335,7 +337,9 @@ func testPartialMoveTablesBasic(t *testing.T, flavor workflowFlavor) {
 
 	catchup(t, targetTabDash80, workflowName, "MoveTables")
 	vdiff(t, targetKeyspace, workflowName, defaultCellName, nil)
+	switchStart = time.Now()
 	mtDash80.SwitchReadsAndWrites()
+	slowSwitch = slowSwitch || time.Since(switchStart) > loadTestBufferingWindowDuration
 	time.Sleep(loadTestBufferingWindowDuration + 1*time.Second)
 
 	// Confirm global routing rules: everything should still be routed
@@ -346,6 +350,7 @@ func testPartialMoveTablesBasic(t *testing.T, flavor workflowFlavor) {
 	// target side (customer2).
 	require.Equal(t, postCutoverShardRoutingRules, getShardRoutingRules(t))
 	lg.stop()
+	assertBufferStopsOnSwitch(t, sourceKeyspace, slowSwitch)
 
 	// Cancel both reverse workflows (as we've done the cutover), which should
 	// clean up both the global routing rules and the shard routing rules.

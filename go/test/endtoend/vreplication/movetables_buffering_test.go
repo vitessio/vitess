@@ -18,6 +18,7 @@ package vreplication
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -56,14 +57,28 @@ func TestMoveTablesBuffering(t *testing.T) {
 	catchup(t, targetTab2, defaultWorkflowName, "MoveTables")
 	vdiff(t, defaultTargetKs, defaultWorkflowName, "", nil)
 	waitForLowLag(t, defaultTargetKs, defaultWorkflowName)
+	// A table that no workflow owns, denied on the source, must not keep the
+	// buffering from ending on the switches (#22416). The denied tables are
+	// kept sorted, and this one sorts before the workflow's.
+	err = vc.VtctldClient.ExecuteCommand("SetShardTabletControl", "--denied-tables=a_unowned_table",
+		defaultSourceKs+"/0", "primary")
+	require.NoError(t, err)
+	slowSwitch := false
+	timeSwitch := func(switchTraffic func(*testing.T)) {
+		start := time.Now()
+		switchTraffic(t)
+		slowSwitch = slowSwitch || time.Since(start) > loadTestBufferingWindowDuration
+	}
 	for range 10 {
-		tstWorkflowSwitchReadsAndWrites(t)
+		timeSwitch(tstWorkflowSwitchReadsAndWrites)
 		lg.waitForTrafficToResume()
-		tstWorkflowReverseReadsAndWrites(t)
+		timeSwitch(tstWorkflowReverseReadsAndWrites)
 		lg.waitForTrafficToResume()
 	}
 	log.Info("SwitchWrites done")
 	lg.stop()
+	assertBufferStopsOnSwitch(t, defaultSourceKs, slowSwitch)
+	assertBufferStopsOnSwitch(t, defaultTargetKs, slowSwitch)
 
 	log.Info("TestMoveTablesBuffering: done")
 }
