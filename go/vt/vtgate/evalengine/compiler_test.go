@@ -2134,3 +2134,84 @@ func TestFromUnixtimeDecimalPrecision(t *testing.T) {
 	assert.Equal(t, sqltypes.Datetime, typ.Type())
 	assert.EqualValues(t, 5, typ.Size())
 }
+
+// typedColumns translates expr with every column typed, as the planner does,
+// and returns the row to evaluate it on: c0 = 0 and n is NULL.
+func typedColumns(t *testing.T, expr string) (evalengine.Expr, []sqltypes.Value, error) {
+	venv := vtenv.NewTestEnv()
+	fields := []*querypb.Field{
+		{Name: "c0", Type: sqltypes.Int64, Charset: collations.CollationBinaryID},
+		{Name: "n", Type: sqltypes.Int64, Charset: collations.CollationBinaryID},
+		{Name: "vc", Type: sqltypes.VarChar, Charset: collations.CollationUtf8mb4ID},
+		{Name: "l1", Type: sqltypes.VarChar, Charset: collations.CollationLatin1Swedish},
+		{Name: "gbk", Type: sqltypes.VarChar, Charset: 28}, // gbk_chinese_ci
+		{Name: "bin", Type: sqltypes.VarBinary, Charset: collations.CollationBinaryID},
+		{Name: "vec", Type: sqltypes.Vector, Charset: collations.CollationBinaryID},
+		{Name: "dt", Type: sqltypes.Datetime, Charset: collations.CollationBinaryID},
+	}
+	row := []sqltypes.Value{
+		sqltypes.NewInt64(0),
+		sqltypes.NULL,
+		sqltypes.MakeTrusted(sqltypes.VarChar, []byte("abc")),
+		sqltypes.MakeTrusted(sqltypes.VarChar, []byte{0xe9}),
+		sqltypes.MakeTrusted(sqltypes.VarChar, []byte("x")),
+		sqltypes.MakeTrusted(sqltypes.VarBinary, []byte("x")),
+		sqltypes.MakeTrusted(sqltypes.Vector, []byte{0x00, 0x00, 0x80, 0x3f}),
+		sqltypes.MakeTrusted(sqltypes.Datetime, []byte("2026-12-31 23:59:59")),
+	}
+	parsed, err := venv.Parser().ParseExpr(expr)
+	require.NoError(t, err)
+	resolver := evalengine.FieldResolver(fields)
+	translated, err := evalengine.Translate(parsed, &evalengine.Config{
+		Collation:         collations.CollationUtf8mb4ID,
+		Environment:       venv,
+		NoConstantFolding: true,
+		ResolveColumn:     resolver.Column,
+		ResolveType:       resolver.Type,
+	})
+	return translated, row, err
+}
+
+// A CASE or COALESCE that cannot be compiled fails translation, also below an
+// operator or function that compiles it as an argument.
+func TestCaseCoalesceCompileError(t *testing.T) {
+	for _, expr := range []string{
+		"NOT CASE WHEN c0 THEN vc COLLATE utf8mb4_bin ELSE l1 COLLATE latin1_bin END",
+		"NOT COALESCE(vc COLLATE utf8mb4_bin, l1 COLLATE latin1_bin)",
+		"COALESCE(vc COLLATE utf8mb4_bin, l1 COLLATE latin1_bin) IN ('abc')",
+		"NOT COALESCE(n, gbk)",
+		"ELT(COALESCE(vc COLLATE utf8mb4_bin, l1 COLLATE latin1_bin), 'a')",
+	} {
+		t.Run(expr, func(t *testing.T) {
+			_, _, err := typedColumns(t, expr)
+			assert.Error(t, err)
+		})
+	}
+}
+
+// The VM returns a VECTOR and a bit literal as they are, like the interpreter.
+func TestCaseCoalesceKeepsValue(t *testing.T) {
+	const vec = `VECTOR("\x00\x00\x80?")`
+	for expr, want := range map[string]string{
+		"COALESCE(n, vec)":                            vec,
+		"COALESCE(vec, n)":                            vec,
+		"COALESCE(vec, dt)":                           vec,
+		"CONCAT(COALESCE(vec, dt), '')":               `VARCHAR("\x00\x00\x80?")`,
+		"(CASE WHEN c0 THEN dt ELSE vec END) IS NULL": "INT64(0)",
+		"IF(c0, 'abc', b'1') + 0":                     "FLOAT64(1)",
+		"(CASE WHEN c0 THEN vc ELSE b'1' END) + 0":    "FLOAT64(1)",
+		"CASE WHEN c0 THEN bin ELSE b'1' END = 1":     "INT64(1)",
+	} {
+		t.Run(expr, func(t *testing.T) {
+			translated, row, err := typedColumns(t, expr)
+			require.NoError(t, err)
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(vtenv.NewTestEnv(), time.UTC))
+			env.Row = row
+			compiled, ok := translated.(*evalengine.CompiledExpr)
+			require.True(t, ok, "not compiled")
+			res, err := env.EvaluateVM(compiled)
+			require.NoError(t, err, "vm")
+			assert.Equal(t, want, res.String(), "vm")
+		})
+	}
+}

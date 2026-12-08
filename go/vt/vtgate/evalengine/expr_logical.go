@@ -348,7 +348,7 @@ func (n *NotExpr) eval(env *ExpressionEnv) (eval, error) {
 func (expr *NotExpr) compile(c *compiler) (ctype, error) {
 	arg, err := expr.Inner.compile(c)
 	if err != nil {
-		return ctype{}, nil
+		return ctype{}, err
 	}
 
 	skip := c.compileNullCheck1(arg)
@@ -656,6 +656,10 @@ func coerceResult(e eval, ct ctype, now time.Time, allowZeroDate bool) (eval, er
 	if e == nil {
 		return nil, nil
 	}
+	// the type of the expression does not count a VECTOR argument
+	if e.SQLType() == sqltypes.Vector {
+		return e, nil
+	}
 	ct = widenType(ct, e)
 	switch {
 	case sqltypes.IsNumber(ct.Type):
@@ -672,6 +676,10 @@ func coerceResult(e eval, ct ctype, now time.Time, allowZeroDate bool) (eval, er
 		case col.Collation == collations.Unknown:
 			return e, nil
 		case ct.Type == sqltypes.VarBinary || ct.Type == sqltypes.Binary:
+			// evalToBinary drops the numeric flag of a bit literal
+			if b, ok := e.(*evalBytes); ok && b.isBinary() {
+				return e, nil
+			}
 			return evalToBinary(e), nil
 		default:
 			// a VARCHAR, or a TEXT or BLOB, which evalCoerce has no
