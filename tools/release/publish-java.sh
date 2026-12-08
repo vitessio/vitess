@@ -126,13 +126,16 @@ published_artifacts() {
 }
 
 # Builds, signs and bundles the artifacts with the release profile. Maven
-# gets no credentials: it never uploads.
+# never uploads, so it runs without the Central Portal token: neither on its
+# command line, nor in its settings, nor in its environment, where every
+# plugin of the build could read it.
 build_bundle() {
   local settings="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/maven-settings.xml"
   echo '<settings/>' > "${settings}"
   # -Dgpg.signer=bc signs with the key in MAVEN_GPG_KEY, without gpg or
   # gpg-agent.
-  "${MVN}" -B -f java/pom.xml -s "${settings}" -P release -DskipTests -Dgpg.signer=bc -DskipUpload=true clean deploy
+  env -u CENTRAL_USERNAME -u CENTRAL_PASSWORD \
+    "${MVN}" -B -f java/pom.xml -s "${settings}" -P release -DskipTests -Dgpg.signer=bc -DskipUpload=true clean deploy
 }
 
 # Checks that the bundle holds every artifact's POM and that every file in

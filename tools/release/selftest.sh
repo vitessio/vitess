@@ -586,6 +586,7 @@ EOF
 cat > "${JAVA_DIR}/bin/mvn" <<'EOF'
 #!/bin/bash
 printf '%s\n' "$@" > "${JAVA_STUB_DIR}/mvn-args"
+env > "${JAVA_STUB_DIR}/mvn-env"
 [ -z "${JAVA_STUB_MVN_FAIL:-}" ] || exit 1
 staging="$(mktemp -d)"
 for artifact in vitess-parent vitess-client vitess-example vitess-grpc-client vitess-jdbc; do
@@ -630,7 +631,8 @@ if run_java >/dev/null 2>&1; then pass; else fail "an unpublished version is pub
 assert_eq "-DskipUpload=true" "$(grep -x -- -DskipUpload=true "${JAVA_DIR}/mvn-args")" "Maven never uploads"
 if cmp -s "${JAVA_DIR}/java/target/central-publishing/central-bundle.zip" "${JAVA_DIR}/uploaded.zip"; then pass; else fail "the checked bundle is the one uploaded"; fi
 assert_eq "5" "$(find "${JAVA_DIR}/published" -type f | wc -l)" "the uploaded bundle is published"
-assert_eq "" "$(grep -F secret "${JAVA_DIR}/mvn-args")" "Maven gets no token"
+assert_eq "" "$(grep -F secret "${JAVA_DIR}/mvn-args")" "Maven gets no token on its command line"
+assert_eq "" "$(grep -E '^CENTRAL_(USERNAME|PASSWORD)=|secret' "${JAVA_DIR}/mvn-env")" "Maven gets no token in its environment"
 assert_eq "" "$(grep -F -e secret -e "$(printf 'user:secret' | base64 -w0)" "${JAVA_DIR}/curl-args")" "the token is not on curl's command line"
 assert_eq "published by this run, deployment 28570f16-da32-4c14-bd2e-c1acc0782365." "$(sed -n 3p "${JAVA_DIR}/out/java.md")" "the summary names the deployment"
 rm -f "${JAVA_DIR}/mvn-args" "${JAVA_DIR}/uploaded.zip"
