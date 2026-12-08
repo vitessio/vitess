@@ -740,6 +740,37 @@ func TestTabletGatewayTabletTypePoolErrorTarget(t *testing.T) {
 	require.ErrorContains(t, err, "target: ks.0.rdonly")
 }
 
+// A target that reaches the gateway with a tablet type list other than the
+// supported pool is refused before any tablet is picked, as the target-string
+// parser refuses it.
+func TestTabletGatewayRefusesUnsupportedTabletTypePool(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+	hc := discovery.NewFakeHealthCheck(nil)
+	tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
+	defer tg.Close(ctx)
+	replica := addTargetRecordingTablet(hc, 1001, topodatapb.TabletType_REPLICA, true)
+	rdonly := addTargetRecordingTablet(hc, 1002, topodatapb.TabletType_RDONLY, true)
+
+	for _, pool := range [][]topodatapb.TabletType{
+		{topodatapb.TabletType_RDONLY},
+		{topodatapb.TabletType_REPLICA, topodatapb.TabletType_PRIMARY},
+		{topodatapb.TabletType_REPLICA, topodatapb.TabletType_REPLICA},
+		{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY, topodatapb.TabletType_REPLICA},
+	} {
+		target := &querypb.Target{
+			Keyspace:    "ks",
+			Shard:       "0",
+			TabletType:  pool[0],
+			TabletTypes: pool,
+		}
+		_, err := tg.Execute(ctx, nil, target, "query", nil, 0, 0, nil)
+		require.ErrorContains(t, err, "unsupported tablet type pool "+topoproto.MakeStringTypeCSV(pool))
+		require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+	}
+	require.Zero(t, replica.ExecCount.Load())
+	require.Zero(t, rdonly.ExecCount.Load())
+}
+
 // missingTabletHealthCheck returns no tablets for the first misses reads, as
 // the healthcheck does for a tablet that changes type between a pool's reads.
 type missingTabletHealthCheck struct {

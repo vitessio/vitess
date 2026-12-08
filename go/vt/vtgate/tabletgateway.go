@@ -355,6 +355,12 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 	var err error
 	invalidTablets := make(map[string]bool)
 
+	// The target-string parser accepts only a supported pool, but a target can
+	// reach the gateway by other paths. Refuse any other list here, before the
+	// balancer keys an allocation by it.
+	if len(target.TabletTypes) > 0 && !topoproto.IsSupportedTabletTypePool(target.TabletTypes) {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unsupported tablet type pool %s: only replica,rdonly is supported", topoproto.MakeStringTypeCSV(target.TabletTypes))
+	}
 	tabletTypes := allowedTabletTypes(target)
 	if len(tabletTypes) == 0 {
 		requested := target.TabletType.String()

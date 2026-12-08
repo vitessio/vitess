@@ -153,10 +153,16 @@ func parseTabletTypePool(s string) ([]topodatapb.TabletType, error) {
 	if err != nil {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid tablet type pool %s: %v", s, err)
 	}
-	if len(pool) != 2 ||
-		!slices.Contains(pool, topodatapb.TabletType_REPLICA) ||
-		!slices.Contains(pool, topodatapb.TabletType_RDONLY) {
+	if !IsSupportedTabletTypePool(pool) {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unsupported tablet type pool %s: only replica,rdonly is supported", s)
 	}
 	return pool, nil
+}
+
+// IsSupportedTabletTypePool reports whether pool is a supported pool of
+// tablet types: exactly replica and rdonly, in either order.
+func IsSupportedTabletTypePool(pool []topodatapb.TabletType) bool {
+	return len(pool) == 2 &&
+		slices.Contains(pool, topodatapb.TabletType_REPLICA) &&
+		slices.Contains(pool, topodatapb.TabletType_RDONLY)
 }
