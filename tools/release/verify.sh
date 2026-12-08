@@ -22,8 +22,9 @@
 # the commit hashes that the prepare job reported as job outputs, which other
 # jobs cannot change, and checks the commits themselves against what
 # prepare.sh makes: the release commit changes nothing outside changelog/ but
-# version strings and example image tags, and the back-to-dev commit is
-# exactly the bump to the next SNAPSHOT.
+# version strings and example image tags, it is a release of VERSION as
+# publish.yml will require of its tag, and the back-to-dev commit is exactly
+# the bump to the next SNAPSHOT.
 #
 # Run in a checkout of the base commit into which the bundle has been
 # fetched (see .github/actions/release-checkout).
@@ -74,6 +75,12 @@ log "== checking the release commit"
 if ! problems="$(check_release_commit "${BASE_SHA}" "${RELEASE_SHA}" "${VERSION}")"; then
   log "${problems}"
   die "the release commit is not what prepare.sh makes"
+fi
+# What publish.yml will require of the tag, which can no longer change once
+# it is pushed.
+if ! problems="$(check_release_contents "${RELEASE_SHA}" "${VERSION}")"; then
+  log "${problems}"
+  die "the release commit is not a release of ${VERSION}"
 fi
 
 log "== checking the back-to-dev commit"

@@ -19,7 +19,8 @@
 # of publish.yml and only the release App can create release tags, so this
 # is where publishing decides that it acts on a real release: a patch tag
 # vX.0.Z with Z > 0, on the commit that its Go module tag v0.X.Z also points
-# to, on the release-X.0 branch, whose version.go reads X.0.Z.
+# to, on the release-X.0 branch, whose version.go reads X.0.Z and which has
+# the changelog and release notes of X.0.Z.
 #
 # Run in a checkout with the tags and the remote's release branches.
 #
@@ -77,14 +78,11 @@ fi
 if ! git merge-base --is-ancestor "${sha}" "${branch_ref}"; then
   die "${TAG} (${sha}) is not on ${release_branch}"
 fi
-tag_version="$(git show "${sha}:go/vt/servenv/version.go" | sed -n 's/^const versionName = "\(.*\)"$/\1/p')"
-if [ "${tag_version}" != "${version}" ]; then
-  die "version.go at ${TAG} reads '${tag_version}', not ${version}"
+if ! problems="$(check_release_contents "${sha}" "${version}")"; then
+  log "${problems}"
+  die "${TAG} is not a release of ${version}"
 fi
 notes_path="changelog/${major}.0/${version}/release_notes.md"
-if ! git cat-file -e "${sha}:${notes_path}" 2>/dev/null; then
-  die "${TAG} has no ${notes_path}"
-fi
 
 log "${TAG} is ${sha} on ${release_branch}"
 gh_output version "${version}"

@@ -430,18 +430,60 @@ assert_fails "a version line moved to another file fails" in_repo check_release_
   "$(make_release 'sed -i "/<version>/d" java/client/pom.xml' 'echo "<version>24.0.6</version>" >> go/vt/servenv/version.go')" 24.0.6
 assert_fails "a binary change in an example fails" in_repo check_release_commit "${release_base}" \
   "$(make_release 'printf "\\0\\1" >> examples/operator/101_initial_cluster.yaml')" 24.0.6
-good_back_to_dev="$(
-  cd "${REPO_DIR}"
-  git checkout -q --detach "${good_release}"
-  update_version_go . 24.0.7-SNAPSHOT
-  sed -i 's/24.0.6/24.0.7-SNAPSHOT/' java/client/pom.xml
-  git add -A
-  git commit -q -m back-to-dev
-  git rev-parse HEAD
-)"
+# make_back_to_dev RELEASE [FILES]: the back-to-dev commit prepare.sh makes
+# on RELEASE, bumping only the given version files (default: both).
+make_back_to_dev() {
+  local release="$1" files="${2:-version.go pom.xml}"
+  (
+    cd "${REPO_DIR}"
+    git checkout -q --detach "${release}"
+    [[ " ${files} " != *" version.go "* ]] || update_version_go . 24.0.7-SNAPSHOT
+    [[ " ${files} " != *" pom.xml "* ]] || sed -i 's/24.0.6/24.0.7-SNAPSHOT/' java/client/pom.xml
+    git add -A
+    git commit -q -m back-to-dev
+    git rev-parse HEAD
+  )
+}
+good_back_to_dev="$(make_back_to_dev "${good_release}")"
 if in_repo check_back_to_dev_commit "${good_release}" "${good_back_to_dev}" 24.0.6 24.0.7 >/dev/null; then pass; else fail "the back-to-dev commit prepare.sh makes passes"; fi
 assert_fails "a back-to-dev commit to another version fails" in_repo check_back_to_dev_commit "${good_release}" "${good_back_to_dev}" 24.0.6 24.0.8
 assert_fails "a back-to-dev commit on another parent fails" in_repo check_back_to_dev_commit "${release_base}" "${good_back_to_dev}" 24.0.6 24.0.7
+assert_fails "a back-to-dev commit that leaves version.go fails" in_repo check_back_to_dev_commit "${good_release}" \
+  "$(make_back_to_dev "${good_release}" pom.xml)" 24.0.6 24.0.7
+
+echo "== release contents"
+# What publish.yml requires of the tag: check_release_commit alone accepts
+# a release commit without the version bump or without the release notes.
+unbumped_release="$(make_release 'sed -i "s/\"24.0.6\"/\"24.0.6-SNAPSHOT\"/" go/vt/servenv/version.go')"
+notes_less_release="$(make_release 'rm changelog/24.0/24.0.6/release_notes.md')"
+if in_repo check_release_contents "${good_release}" 24.0.6 >/dev/null; then pass; else fail "the release commit prepare.sh makes is a release"; fi
+assert_fails "a release commit that leaves version.go is not a release" in_repo check_release_contents "${unbumped_release}" 24.0.6
+assert_fails "a release commit without release notes is not a release" in_repo check_release_contents "${notes_less_release}" 24.0.6
+assert_fails "a release commit without a changelog is not a release" in_repo check_release_contents \
+  "$(make_release 'rm changelog/24.0/24.0.6/changelog.md')" 24.0.6
+assert_fails "a release commit of another version is not a release" in_repo check_release_contents "${good_release}" 24.0.7
+
+echo "== verify"
+# verify.sh against the commits that a bundle brought in as refs/release/*.
+# run_verify RELEASE BACK_TO_DEV KEY=VALUE...: the bundle holds RELEASE and
+# BACK_TO_DEV, which prepare reported, overridden by the assignments.
+run_verify() {
+  local release="$1" back_to_dev="$2"
+  shift 2
+  in_repo git update-ref refs/release/release "${release}"
+  in_repo git update-ref refs/release/back-to-dev "${back_to_dev}"
+  in_repo env BASE_SHA="${release_base}" RELEASE_SHA="${release}" BACK_TO_DEV_SHA="${back_to_dev}" VERSION=24.0.6 NEXT_VERSION=24.0.7 \
+    OUT_DIR="${REPO_DIR}/.verify-out" GITHUB_STEP_SUMMARY= "$@" "${SELF_DIR}/verify.sh"
+}
+if run_verify "${good_release}" "${good_back_to_dev}" >/dev/null 2>&1; then pass; else fail "the commits prepare.sh makes pass verify"; fi
+assert_fails "a bundle that holds another release commit than prepare reported fails verify" \
+  run_verify "${good_release}" "${good_back_to_dev}" RELEASE_SHA="${notes_less_release}"
+assert_fails "a release commit without release notes fails verify" \
+  run_verify "${notes_less_release}" "$(make_back_to_dev "${notes_less_release}")"
+assert_fails "a release commit that leaves version.go fails verify" \
+  run_verify "${unbumped_release}" "$(make_back_to_dev "${unbumped_release}" pom.xml)"
+in_repo git update-ref -d refs/release/release
+in_repo git update-ref -d refs/release/back-to-dev
 
 echo "== push"
 # The remote holds only the base commit; push.sh runs in a shallow clone of

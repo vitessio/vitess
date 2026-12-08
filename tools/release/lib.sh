@@ -479,6 +479,33 @@ check_release_commit() {
   return "${bad}"
 }
 
+# Prints the version that version.go reads at COMMIT; fails if it has none.
+commit_version_go() {
+  git show "$1:go/vt/servenv/version.go" | sed -n 's/^const versionName = "\(.*\)"$/\1/p'
+}
+
+# Prints what COMMIT lacks to be the release VERSION, and fails if it lacks
+# anything: version.go must read VERSION, and the changelog and the release
+# notes of VERSION must exist. check-tag.sh requires this of a tag before
+# publishing it, so verify.sh requires it before the tag is pushed.
+check_release_contents() {
+  local commit="$1" version="$2" major notes_dir actual file bad=0
+  major="${version%%.*}"
+  notes_dir="changelog/${major}.0/${version}"
+  actual="$(commit_version_go "${commit}" 2>/dev/null)" || actual=""
+  if [ "${actual}" != "${version}" ]; then
+    printf "version.go reads '%s', not %s\n" "${actual}" "${version}"
+    bad=1
+  fi
+  for file in changelog.md release_notes.md; do
+    if ! git cat-file -e "${commit}:${notes_dir}/${file}" 2>/dev/null; then
+      printf 'there is no %s\n' "${notes_dir}/${file}"
+      bad=1
+    fi
+  done
+  return "${bad}"
+}
+
 # Checks that BACK_TO_DEV is the back-to-dev commit on top of the release
 # commit RELEASE of VERSION: its only parent is RELEASE and it is exactly the
 # bump to NEXT_VERSION-SNAPSHOT in the version files. Prints what is wrong
@@ -500,6 +527,10 @@ check_back_to_dev_commit() {
   fi
   if ! is_version_bump "${release}" "${back_to_dev}" "${version}" "${next_version}-SNAPSHOT"; then
     printf 'the back-to-dev commit is not exactly the bump from %s to %s-SNAPSHOT\n' "${version}" "${next_version}"
+    return 1
+  fi
+  if [ "$(commit_version_go "${back_to_dev}" 2>/dev/null || true)" != "${next_version}-SNAPSHOT" ]; then
+    printf 'version.go does not read %s-SNAPSHOT after the back-to-dev commit\n' "${next_version}"
     return 1
   fi
 }
