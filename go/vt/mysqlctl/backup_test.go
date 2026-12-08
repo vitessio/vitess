@@ -727,9 +727,10 @@ func TestRestoreFailsAfterExhaustingFallbackAttempts(t *testing.T) {
 	enableRestoreFallback(t)
 	env := createFakeBackupRestoreEnv(t)
 
+	lastAttemptedTime := time.Now().Add(-3 * time.Hour)
 	handles := []backupstorage.BackupHandle{
 		newFakeFullBackupHandle(t, "b1", time.Now().Add(-4*time.Hour)),
-		newFakeFullBackupHandle(t, "b2", time.Now().Add(-3*time.Hour)),
+		newFakeFullBackupHandle(t, "b2", lastAttemptedTime),
 		newFakeFullBackupHandle(t, "b3", time.Now().Add(-2*time.Hour)),
 		newFakeFullBackupHandle(t, "b4", time.Now().Add(-1*time.Hour)),
 	}
@@ -738,9 +739,13 @@ func TestRestoreFailsAfterExhaustingFallbackAttempts(t *testing.T) {
 		return FakeBackupEngineExecuteRestoreReturn{nil, errors.New("corrupt backup")}
 	}
 
-	_, err := Restore(env.ctx, env.restoreParams)
+	manifest, err := Restore(env.ctx, env.restoreParams)
 	require.Error(t, err)
 	require.Len(t, env.backupEngine.ExecuteRestoreCalls, maxRestoreAttempts)
+	// The manifest is the one of the backup whose restore failed last, which callers read the
+	// engine from.
+	require.NotNil(t, manifest)
+	require.Equal(t, FormatRFC3339(lastAttemptedTime), manifest.BackupTime)
 }
 
 // TestRestoreFallbackReturnsLastRestoreErrorWhenNoOlderBackupRemains verifies that when every
@@ -750,7 +755,8 @@ func TestRestoreFallbackReturnsLastRestoreErrorWhenNoOlderBackupRemains(t *testi
 	enableRestoreFallback(t)
 	env := createFakeBackupRestoreEnv(t)
 
-	older := newFakeFullBackupHandle(t, "older", time.Now().Add(-2*time.Hour))
+	olderTime := time.Now().Add(-2 * time.Hour)
+	older := newFakeFullBackupHandle(t, "older", olderTime)
 	newer := newFakeFullBackupHandle(t, "newer", time.Now().Add(-1*time.Hour))
 	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
 		BackupHandles: []backupstorage.BackupHandle{older, newer},
@@ -759,10 +765,14 @@ func TestRestoreFallbackReturnsLastRestoreErrorWhenNoOlderBackupRemains(t *testi
 		return FakeBackupEngineExecuteRestoreReturn{nil, fmt.Errorf("corrupt backup %s", bh.Name())}
 	}
 
-	_, err := Restore(env.ctx, env.restoreParams)
+	manifest, err := Restore(env.ctx, env.restoreParams)
 	require.ErrorContains(t, err, "corrupt backup older")
 	require.NotErrorIs(t, err, ErrNoCompleteBackup)
 	require.Len(t, env.backupEngine.ExecuteRestoreCalls, 2)
+	// The manifest is the one of the backup whose restore failed last, which callers read the
+	// engine from.
+	require.NotNil(t, manifest)
+	require.Equal(t, FormatRFC3339(olderTime), manifest.BackupTime)
 }
 
 // fakeRunningServerBackupEngine is a fake backup engine that, like mysqlshell, restores into a
@@ -781,29 +791,6 @@ func registerFakeRunningServerEngine(t *testing.T, env *fakeBackupRestoreEnv) {
 	t.Helper()
 	BackupRestoreEngineMap[runningServerEngineName] = fakeRunningServerBackupEngine{env.backupEngine}
 	t.Cleanup(func() { delete(BackupRestoreEngineMap, runningServerEngineName) })
-}
-
-// TestRestoreFallbackKeepsFalseExclusionValues verifies that a caller's ExcludeBackupNames entry
-// whose value is false does not exclude the backup, as FindBackupToRestore reads it.
-func TestRestoreFallbackKeepsFalseExclusionValues(t *testing.T) {
-	enableRestoreFallback(t)
-	env := createFakeBackupRestoreEnv(t)
-
-	older := newFakeFullBackupHandle(t, "older", time.Now().Add(-2*time.Hour))
-	newer := newFakeFullBackupHandle(t, "newer", time.Now().Add(-1*time.Hour))
-	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
-		BackupHandles: []backupstorage.BackupHandle{older, newer},
-	}
-	env.restoreParams.ExcludeBackupNames = map[string]bool{"newer": false}
-	env.backupEngine.ExecuteRestoreReturn = FakeBackupEngineExecuteRestoreReturn{
-		Manifest: &BackupManifest{BackupMethod: fakeBackupEngineName},
-	}
-
-	_, err := Restore(env.ctx, env.restoreParams)
-	require.NoError(t, err, env.logger.Events)
-
-	require.Len(t, env.backupEngine.ExecuteRestoreCalls, 1)
-	require.Equal(t, "newer", env.backupEngine.ExecuteRestoreCalls[0].BackupHandle.Name())
 }
 
 // TestRestoreFallbackReturnsFailedBackupManifest verifies that when only backups that need a
@@ -888,6 +875,68 @@ func TestRestoreFallbackSkipsBackupsThatNeedARunningMysqld(t *testing.T) {
 	require.Len(t, env.backupEngine.ExecuteRestoreCalls, 2)
 	require.Equal(t, "physical-new", env.backupEngine.ExecuteRestoreCalls[0].BackupHandle.Name())
 	require.Equal(t, "physical-old", env.backupEngine.ExecuteRestoreCalls[1].BackupHandle.Name())
+}
+
+// TestRestoreFallbackTriesBackupWithoutEngineNameAfterRepeatedFailures verifies that skipping
+// backups that need a running mysqld after a failed restore keeps a backup taken before manifests
+// recorded their engine, which the builtin engine restores, selectable on every later attempt.
+func TestRestoreFallbackTriesBackupWithoutEngineNameAfterRepeatedFailures(t *testing.T) {
+	enableRestoreFallback(t)
+	env := createFakeBackupRestoreEnv(t)
+	previousBuiltin, hadBuiltin := BackupRestoreEngineMap[builtinBackupEngineName]
+	BackupRestoreEngineMap[builtinBackupEngineName] = env.backupEngine
+	t.Cleanup(func() {
+		if hadBuiltin {
+			BackupRestoreEngineMap[builtinBackupEngineName] = previousBuiltin
+			return
+		}
+		delete(BackupRestoreEngineMap, builtinBackupEngineName)
+	})
+
+	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
+		BackupHandles: []backupstorage.BackupHandle{
+			newFakeFullBackupHandleForEngine(t, "legacy", "", time.Now().Add(-3*time.Hour)),
+			newFakeFullBackupHandle(t, "middle", time.Now().Add(-2*time.Hour)),
+			newFakeFullBackupHandle(t, "newest", time.Now().Add(-1*time.Hour)),
+		},
+	}
+	env.backupEngine.ExecuteRestoreReturnF = func(bh backupstorage.BackupHandle) FakeBackupEngineExecuteRestoreReturn {
+		if bh.Name() == "legacy" {
+			return FakeBackupEngineExecuteRestoreReturn{&BackupManifest{BackupMethod: builtinBackupEngineName}, nil}
+		}
+		return FakeBackupEngineExecuteRestoreReturn{nil, errors.New("corrupt backup")}
+	}
+
+	_, err := Restore(env.ctx, env.restoreParams)
+	require.NoError(t, err, env.logger.Events)
+
+	require.Len(t, env.backupEngine.ExecuteRestoreCalls, 3)
+	require.Equal(t, "legacy", env.backupEngine.ExecuteRestoreCalls[2].BackupHandle.Name())
+}
+
+// TestRestoreFallbackStopsWhenContextIsDone verifies that a restore that failed because its
+// context is done does not fall back to an older backup: the next attempt could not run either.
+func TestRestoreFallbackStopsWhenContextIsDone(t *testing.T) {
+	enableRestoreFallback(t)
+	env := createFakeBackupRestoreEnv(t)
+
+	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
+		BackupHandles: []backupstorage.BackupHandle{
+			newFakeFullBackupHandle(t, "older", time.Now().Add(-2*time.Hour)),
+			newFakeFullBackupHandle(t, "newer", time.Now().Add(-1*time.Hour)),
+		},
+	}
+	ctx, cancel := context.WithCancel(env.ctx)
+	t.Cleanup(cancel)
+	env.backupEngine.ExecuteRestoreReturnF = func(backupstorage.BackupHandle) FakeBackupEngineExecuteRestoreReturn {
+		cancel()
+		return FakeBackupEngineExecuteRestoreReturn{nil, errors.New("restore interrupted")}
+	}
+
+	manifest, err := Restore(ctx, env.restoreParams)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotNil(t, manifest)
+	require.Len(t, env.backupEngine.ExecuteRestoreCalls, 1)
 }
 
 // TestRestoreParamsCanFallBackToOlderBackup verifies that fallback is off unless enabled, and that

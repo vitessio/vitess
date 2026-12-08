@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -458,12 +457,7 @@ func Restore(ctx context.Context, params RestoreParams) (*BackupManifest, error)
 	// per-file retry), fall back to the next-older complete backup and try again, up to
 	// maxRestoreAttempts. This only applies to a normal full-backup restore; point-in-time and
 	// incremental restores never fall back.
-	//
-	// Restore owns the set of excluded backups: use a fresh map (seeded from any caller-provided
-	// value) so the in-place writes below never mutate a caller's map.
-	excludedBackups := make(map[string]bool, len(params.ExcludeBackupNames))
-	maps.Copy(excludedBackups, params.ExcludeBackupNames)
-	params.ExcludeBackupNames = excludedBackups
+	params.excludeBackupNames = make(map[string]bool)
 
 	var (
 		restorePath    *RestorePath
@@ -512,6 +506,10 @@ func Restore(ctx context.Context, params RestoreParams) (*BackupManifest, error)
 		if !params.canFallBackToOlderBackup() || attempts >= maxRestoreAttempts {
 			return backupManifest, err
 		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			// The next attempt could not run either.
+			return backupManifest, ctxErr
+		}
 		// The selected backup could not be restored. Exclude it and fall back to the next-older
 		// complete backup rather than failing to bring the tablet up.
 		params.Logger.Warn("Restore: error restoring from backup, falling back to an older backup",
@@ -519,12 +517,10 @@ func Restore(ctx context.Context, params RestoreParams) (*BackupManifest, error)
 			slog.Int("attempt", attempts),
 			slog.Int("max_attempts", maxRestoreAttempts),
 			slog.Any("error", err))
-		excludedBackups[bh.Name()] = true
+		params.excludeBackupNames[bh.Name()] = true
 		lastRestoreErr = err
 		if re.ShouldStartMySQLAfterRestore() {
-			// A failed restore by an engine that stops mysqld may leave it stopped, and some engines
-			// restore into a running mysqld. Select only among the engines that do not.
-			params.AllowedBackupEngines = enginesThatStartMySQL(params.AllowedBackupEngines)
+			params.skipBackupsNeedingRunningMysqld = true
 		}
 	}
 
