@@ -132,6 +132,32 @@ type keyspaceState struct {
 	shards       map[string]*shardState
 
 	moveTablesState *MoveTablesState
+
+	// lastSrvVSchema is the last SrvVSchema onSrvVSchema received: the rules
+	// a mark's shard read is classified with.
+	lastSrvVSchema *vschemapb.SrvVSchema
+	// srvVSchemaSwitching is set when the last classification of every shard,
+	// on a SrvVSchema update, found a switch in progress. A mark's verdict
+	// can't overrule it.
+	srvVSchemaSwitching bool
+	// marks holds the shards MarkShardMoveTablesSwitching marked since the
+	// last SrvVSchema update, with what each one's shard read found.
+	marks map[string]shardMark
+	// markGeneration numbers the marks, so that a read applies only to the
+	// mark that started it.
+	markGeneration uint64
+	// markDeadline is when a moveTablesState set by marks stops holding back
+	// keyspace events: the first mark's buffering limit. It is zero when the
+	// state came from a SrvVSchema update.
+	markDeadline time.Time
+}
+
+// shardMark is a shard marked as buffering for a MoveTables switch of writes.
+type shardMark struct {
+	generation uint64
+	verdict    shardSwitchVerdict
+	// pending is set until the mark's read of the shard record is applied.
+	pending bool
 }
 
 // isConsistent returns whether the keyspace is currently consistent or not.
@@ -295,7 +321,8 @@ func (kss *keyspaceState) ensureConsistentLocked() {
 		return
 	}
 
-	if kss.moveTablesState != nil && kss.moveTablesState.Typ != MoveTablesNone && kss.moveTablesState.State != MoveTablesSwitched {
+	if kss.moveTablesState != nil && kss.moveTablesState.Typ != MoveTablesNone &&
+		kss.moveTablesState.State != MoveTablesSwitched && !kss.markExpiredLocked() {
 		return
 	}
 
@@ -354,6 +381,8 @@ func (kss *keyspaceState) ensureConsistentLocked() {
 	log.Info("keyspace is now consistent", slog.String("keyspace", kss.keyspace))
 
 	kss.moveTablesState = nil
+	kss.srvVSchemaSwitching = false
+	kss.clearMarksLocked()
 
 	for shard, sstate := range kss.shards {
 		ksevent.Shards = append(ksevent.Shards, ShardEvent{
@@ -753,6 +782,17 @@ const (
 	shardSwitched
 )
 
+func (v shardSwitchVerdict) String() string {
+	switch v {
+	case shardNotSwitched:
+		return "not switched"
+	case shardSwitched:
+		return "switched"
+	default:
+		return "no MoveTables"
+	}
+}
+
 // moveTablesStateFromVerdicts combines the shard verdicts of a keyspace: no
 // MoveTables if no shard has a verdict, switched if every shard with one has
 // switched, and switching otherwise.
@@ -1081,6 +1121,7 @@ func (kss *keyspaceState) onSrvVSchema(vs *vschemapb.SrvVSchema, err error) bool
 	// Use a local for the new state — getMoveTablesStatus returns (nil, err)
 	// on failure, and assigning directly into kss.moveTablesState would
 	// silently clobber the previously-tracked state on a transient topo blip.
+	kss.lastSrvVSchema = vs
 	newState, kerr := kss.getMoveTablesStatus(vs)
 	if kerr != nil {
 		log.Error("onSrvVSchema: failed to get move tables status",
@@ -1089,11 +1130,16 @@ func (kss *keyspaceState) onSrvVSchema(vs *vschemapb.SrvVSchema, err error) bool
 			slog.String("error_code", vterrors.Code(kerr).String()))
 		return true
 	}
+	wasMoveTables := kss.moveTablesState != nil && kss.moveTablesState.Typ != MoveTablesNone
+	// This classification read every shard, so it replaces the marks'.
 	kss.moveTablesState = newState
-	if kss.moveTablesState != nil && kss.moveTablesState.Typ != MoveTablesNone {
+	kss.srvVSchemaSwitching = newState.Typ != MoveTablesNone &&
+		newState.State == MoveTablesSwitching
+	kss.clearMarksLocked()
+	if newState.Typ != MoveTablesNone || wasMoveTables {
 		// Mark the keyspace as inconsistent. ensureConsistentLocked() checks if the workflow is
-		// switched, and if so, it will send an event to the buffering subscribers to indicate that
-		// buffering can be stopped.
+		// switched, or no longer exists because it was cancelled, and if so, it will send an
+		// event to the buffering subscribers to indicate that buffering can be stopped.
 		kss.consistent = false
 		kss.ensureConsistentLocked()
 	}
@@ -1292,6 +1338,136 @@ func (kew *KeyspaceEventWatcher) WaitForConsistentKeyspaces(ctx context.Context,
 		case <-time.After(waitConsistentKeyspacesCheck):
 		}
 	}
+}
+
+// MarkShardMoveTablesSwitching marks the given shard as buffering for a
+// MoveTables switch of writes, which denied a table on it, and returns
+// whether the shard was found. Unlike MarkShardNotServing it leaves the shard
+// serving, so no health update can end the buffering: the keyspace is held
+// switching until a SrvVSchema update shows the switch or its cancel, or
+// maxDuration (the buffer's own limit) passes.
+//
+// No SrvVSchema update comes with the denied table (stopSourceWrites doesn't
+// rebuild it), so the watcher's state can't tell a switch in progress from a
+// stale error or a table no workflow owns. A read of the shard's record, off
+// the request path, decides that and releases the buffering when no switch is
+// in progress.
+func (kew *KeyspaceEventWatcher) MarkShardMoveTablesSwitching(
+	ctx context.Context, keyspace, shard string, maxDuration time.Duration,
+) bool {
+	kss := kew.getKeyspaceStatus(ctx, keyspace)
+	if kss == nil {
+		// Only happens if the keyspace was deleted.
+		return false
+	}
+	generation, ok := kss.markMoveTablesSwitching(shard, maxDuration)
+	if !ok {
+		return false
+	}
+	go kss.readMark(shard, generation)
+	return true
+}
+
+// markMoveTablesSwitching records the mark of MarkShardMoveTablesSwitching and
+// returns its generation.
+func (kss *keyspaceState) markMoveTablesSwitching(
+	shard string, maxDuration time.Duration,
+) (uint64, bool) {
+	kss.mu.Lock()
+	defer kss.mu.Unlock()
+	if kss.shards[shard] == nil {
+		// This only happens if the shard is deleted, or if
+		// the keyspace event watcher hasn't seen the shard at all.
+		return 0, false
+	}
+	if kss.markExpiredLocked() {
+		// The hold of the earlier marks is over, and their verdicts with it.
+		kss.clearMarksLocked()
+	}
+	if kss.marks == nil {
+		kss.marks = make(map[string]shardMark)
+	}
+	kss.markGeneration++
+	kss.marks[shard] = shardMark{generation: kss.markGeneration, pending: true}
+	// Later marks don't extend the hold: a switch denies its tables on every
+	// shard at once, and a stuck one must not hold the keyspace forever.
+	if kss.markDeadline.IsZero() {
+		kss.markDeadline = time.Now().Add(maxDuration)
+	}
+	kss.moveTablesState = kss.markStateLocked()
+	kss.consistent = false
+	log.Info("MarkShardMoveTablesSwitching: buffering for a MoveTables switch of writes",
+		slog.String("keyspace", kss.keyspace), slog.String("shard", shard))
+	return kss.markGeneration, true
+}
+
+// readMark reads the record of a marked shard and applies it. A read error
+// leaves the mark pending, for the next SrvVSchema update or the mark's
+// expiry.
+func (kss *keyspaceState) readMark(shard string, generation uint64) {
+	shardInfos, err := kss.kew.readShards(kss.keyspace, []string{shard})
+	if err != nil {
+		log.Warn("MarkShardMoveTablesSwitching: failed to read the marked shard",
+			slog.String("keyspace", kss.keyspace), slog.String("shard", shard),
+			slog.Any("error", err))
+		return
+	}
+	kss.applyMarkVerdict(shard, generation, shardInfos[0])
+}
+
+// applyMarkVerdict classifies the record a mark read with the current rules
+// and releases the buffering if no marked shard is still switching. It drops
+// the record if the keyspace was deleted or the mark is gone or newer: a
+// SrvVSchema update since the mark classified every shard and stands.
+func (kss *keyspaceState) applyMarkVerdict(
+	shard string, generation uint64, si *topo.ShardInfo,
+) {
+	kss.mu.Lock()
+	defer kss.mu.Unlock()
+	// A gone mark reads as generation 0, which no mark has.
+	if kss.marks[shard].generation != generation || kss.deleted {
+		return
+	}
+	verdict, _ := newWriteRoutes(kss.keyspace, kss.lastSrvVSchema).shardVerdict(si)
+	kss.marks[shard] = shardMark{generation: generation, verdict: verdict}
+	kss.moveTablesState = kss.markStateLocked()
+	log.Info("MarkShardMoveTablesSwitching: read the marked shard",
+		slog.String("keyspace", kss.keyspace), slog.String("shard", shard),
+		slog.String("verdict", verdict.String()),
+		slog.String("state", kss.moveTablesState.String()))
+	kss.ensureConsistentLocked()
+}
+
+// markStateLocked combines the verdicts of the marked shards: a shard whose
+// read is pending counts as still switching, and so does the keyspace when
+// the last SrvVSchema update found it switching.
+func (kss *keyspaceState) markStateLocked() *MoveTablesState {
+	verdicts := make([]shardSwitchVerdict, 0, len(kss.marks)+1)
+	if kss.srvVSchemaSwitching {
+		verdicts = append(verdicts, shardNotSwitched)
+	}
+	for _, mark := range kss.marks {
+		verdict := mark.verdict
+		if mark.pending {
+			verdict = shardNotSwitched
+		}
+		verdicts = append(verdicts, verdict)
+	}
+	typ := moveTablesTypeFor(kss.keyspace, kss.lastSrvVSchema)
+	return moveTablesStateFromVerdicts(typ, verdicts)
+}
+
+// markExpiredLocked reports whether the moveTablesState set by marks has
+// outlived the buffering that made them.
+func (kss *keyspaceState) markExpiredLocked() bool {
+	return !kss.markDeadline.IsZero() && time.Now().After(kss.markDeadline)
+}
+
+// clearMarksLocked forgets the marks, once a SrvVSchema update or a keyspace
+// event has replaced their state.
+func (kss *keyspaceState) clearMarksLocked() {
+	kss.marks = nil
+	kss.markDeadline = time.Time{}
 }
 
 // MarkShardNotServing marks the given shard not serving.

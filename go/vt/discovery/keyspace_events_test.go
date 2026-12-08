@@ -1988,3 +1988,438 @@ func TestOnSrvVSchemaUnregistersAfterDelete(t *testing.T) {
 		})
 	}
 }
+
+// TestMoveTablesBufferingLifecycle drives a KeyspaceEventWatcher through the
+// buffering of a MoveTables switch of writes: MarkShardMoveTablesSwitching
+// starts it, and only a SrvVSchema update that shows the switch, a cancel, the
+// mark's own shard read or its expiry ends it.
+func TestMoveTablesBufferingLifecycle(t *testing.T) {
+	t.Run("health update during the switch doesn't release", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.startSwitch(t)
+		l.primary("-80", 1, true, 10)
+		l.requireNoEvent(t, "a serving health update from the source primary")
+	})
+
+	t.Run("switched SrvVSchema releases without a health update", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.startSwitch(t)
+		l.switched()
+		ev := l.requireEvent(t, "switched SrvVSchema")
+		assert.Equal(t, MoveTablesSwitched, ev.MoveTablesState.State)
+	})
+
+	t.Run("cancel releases", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.startSwitch(t)
+		l.deny(t, "-80")
+		l.unswitched()
+		ev := l.requireEvent(t, "cancelled switch")
+		assert.Equal(t, MoveTablesNone, ev.MoveTablesState.Typ)
+	})
+
+	t.Run("stale error releases after the read", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.deny(t, "-80", "t1")
+		l.switched()
+		l.requireEvent(t, "switched SrvVSchema")
+		l.mark(t, "-80")
+		ev := l.requireEvent(t, "a mark whose shard has switched")
+		assert.Equal(t, MoveTablesSwitched, ev.MoveTablesState.State)
+		// The release forgot -80's mark and its hold, so the next buffering
+		// is decided by its own shard alone.
+		assert.True(t, l.deadline().IsZero())
+		l.deny(t, "80-", "junk")
+		l.mark(t, "80-")
+		ev = l.requireEvent(t, "a later mark whose shard denies only an unowned table")
+		assert.Equal(t, MoveTablesNone, ev.MoveTablesState.Typ)
+	})
+
+	t.Run("unowned denied table releases after the read", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.unswitched()
+		l.deny(t, "-80", "junk")
+		l.mark(t, "-80")
+		ev := l.requireEvent(t, "a mark whose shard denies only an unowned table")
+		assert.Equal(t, MoveTablesNone, ev.MoveTablesState.Typ)
+	})
+
+	t.Run("a shard with no verdict doesn't release another still switching", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.unswitched()
+		l.deny(t, "-80", "t1")
+		l.deny(t, "80-", "junk")
+		l.mark(t, "-80")
+		deadline := l.deadline()
+		l.mark(t, "80-")
+		l.requireNoEvent(t, "80- has no verdict while -80 is switching")
+		assert.Equal(t, deadline, l.deadline(), "a later mark doesn't extend the hold")
+		l.switched()
+		ev := l.requireEvent(t, "switched SrvVSchema")
+		assert.Equal(t, MoveTablesSwitched, ev.MoveTablesState.State)
+	})
+
+	t.Run("a mark doesn't overrule a SrvVSchema that found the switch", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.startSwitch(t)
+		// An unrelated SrvVSchema update inside the switch classifies every
+		// shard and finds -80 switching.
+		l.unswitched()
+		l.deny(t, "80-", "junk")
+		l.mark(t, "80-")
+		l.requireNoEvent(t, "80- has no verdict while the SrvVSchema found -80 switching")
+		// Once the hold expires and is released, a later mark no longer
+		// counts the SrvVSchema's finding.
+		l.kss.mu.Lock()
+		l.kss.markDeadline = time.Now().Add(-time.Second)
+		l.kss.mu.Unlock()
+		l.primary("-80", 1, true, 10)
+		l.requireEvent(t, "a health update after the marks expired")
+		l.mark(t, "80-")
+		ev := l.requireEvent(t, "a later mark whose shard denies only an unowned table")
+		assert.Equal(t, MoveTablesNone, ev.MoveTablesState.Typ)
+	})
+
+	t.Run("a late read of an earlier mark on the same shard is dropped", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.startSwitch(t)
+		first := l.generation("-80")
+		l.kss.mu.Lock()
+		l.kss.markDeadline = time.Now().Add(-time.Second)
+		l.kss.mu.Unlock()
+		l.primary("-80", 1, true, 10)
+		l.requireEvent(t, "a health update after the mark expired")
+		l.mark(t, "-80")
+		// The first mark's read was slower than its hold.
+		l.kss.applyMarkVerdict("-80", first, l.undenied())
+		l.requireNoEvent(t, "the first mark's read returning after the second mark")
+	})
+
+	t.Run("a read after a failed SrvVSchema classification applies", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		logs := logtest.Capture(t, slog.LevelWarn)
+		l.unswitched()
+		require.NoError(t, l.ts.DeleteShard(t.Context(), "source", "-80"))
+		require.True(t, l.kew.MarkShardMoveTablesSwitching(t.Context(), "source", "-80", time.Minute))
+		logs.Wait(t, "MarkShardMoveTablesSwitching: failed to read the marked shard")
+		// This classification fails on the missing shard record, so it
+		// replaces neither the mark nor its state.
+		l.unswitched()
+		l.requireNoEvent(t, "a SrvVSchema update that failed to classify")
+		l.kss.applyMarkVerdict("-80", l.generation("-80"), l.undenied())
+		ev := l.requireEvent(t, "the mark's read with the current rules")
+		assert.Equal(t, MoveTablesNone, ev.MoveTablesState.Typ)
+	})
+
+	t.Run("expired marks don't hold a later mark", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.startSwitch(t)
+		l.kss.mu.Lock()
+		l.kss.markDeadline = time.Now().Add(-time.Second)
+		l.kss.mu.Unlock()
+		l.deny(t, "80-", "junk")
+		l.mark(t, "80-")
+		ev := l.requireEvent(t, "a mark whose shard denies only an unowned table")
+		assert.Equal(t, MoveTablesNone, ev.MoveTablesState.Typ)
+	})
+
+	t.Run("cancel after a SrvVSchema found the switch releases", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.deny(t, "-80", "t1")
+		l.unswitched()
+		l.requireNoEvent(t, "the SrvVSchema found -80 switching")
+		l.deny(t, "-80")
+		l.unswitched()
+		ev := l.requireEvent(t, "cancelled switch")
+		assert.Equal(t, MoveTablesNone, ev.MoveTablesState.Typ)
+	})
+
+	t.Run("mark expires", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.startSwitch(t)
+		generation := l.generation("-80")
+		l.kss.mu.Lock()
+		l.kss.markDeadline = time.Now().Add(-time.Second)
+		l.kss.mu.Unlock()
+		l.primary("-80", 1, true, 10)
+		l.requireEvent(t, "a health update after the mark expired")
+		// A read still in flight when the expired mark was released finds
+		// its mark gone.
+		l.kss.applyMarkVerdict("-80", generation, l.undenied())
+		// The release forgot -80's mark, so the next buffering is decided
+		// by its own shard alone.
+		l.deny(t, "80-", "junk")
+		l.mark(t, "80-")
+		ev := l.requireEvent(t, "a later mark whose shard denies only an unowned table")
+		assert.Equal(t, MoveTablesNone, ev.MoveTablesState.Typ)
+	})
+
+	t.Run("SrvVSchema update replaces the mark's expiring state", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.startSwitch(t)
+		l.unswitched()
+		l.kss.mu.Lock()
+		defer l.kss.mu.Unlock()
+		assert.Equal(t, MoveTablesSwitching, l.kss.moveTablesState.State)
+		assert.False(t, l.kss.markExpiredLocked())
+		assert.True(t, l.kss.markDeadline.IsZero(), "a SrvVSchema classification doesn't expire")
+		assert.Empty(t, l.kss.marks)
+	})
+
+	t.Run("failed read keeps buffering", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		logs := logtest.Capture(t, slog.LevelWarn)
+		l.unswitched()
+		require.NoError(t, l.ts.DeleteShard(t.Context(), "source", "-80"))
+		require.True(t, l.kew.MarkShardMoveTablesSwitching(t.Context(), "source", "-80", time.Minute))
+		logs.Wait(t, "MarkShardMoveTablesSwitching: failed to read the marked shard")
+		l.primary("-80", 1, true, 10)
+		l.requireNoEvent(t, "a health update while the mark's read failed")
+	})
+
+	t.Run("reparent during MoveTables buffering", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.startSwitch(t)
+		l.primary("-80", 1, false, 10)
+		l.switched()
+		l.requireNoEvent(t, "switched while -80 has no serving primary")
+		l.primary("-80", 3, true, 20)
+		ev := l.requireEvent(t, "the new primary serves")
+		assert.Equal(t, MoveTablesSwitched, ev.MoveTablesState.State)
+	})
+
+	t.Run("reparent with an unowned denied table and an unrelated workflow", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.deny(t, "-80", "junk")
+		l.unswitched()
+		l.primary("-80", 1, false, 10)
+		l.primary("-80", 3, true, 20)
+		l.requireEvent(t, "the new primary serves")
+	})
+
+	t.Run("mark with no SrvVSchema", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.deny(t, "-80", "t1")
+		l.mark(t, "-80")
+		ev := l.requireEvent(t, "a mark with no routing rules to resolve")
+		assert.Equal(t, MoveTablesNone, ev.MoveTablesState.Typ)
+	})
+
+	t.Run("keyspace deleted during read", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.startSwitch(t)
+		l.kss.mu.Lock()
+		l.kss.deleted = true
+		l.kss.mu.Unlock()
+		l.kss.applyMarkVerdict("-80", l.generation("-80"), l.undenied())
+		l.requireNoEvent(t, "a read that returns after the keyspace was deleted")
+	})
+
+	t.Run("unknown shard", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		assert.False(t, l.kew.MarkShardMoveTablesSwitching(t.Context(), "source", "c0-", time.Minute))
+		assert.True(t, l.kss.isConsistent())
+	})
+
+	t.Run("shard-by-shard switch releases on its shard rule", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		create := []*vschemapb.ShardRoutingRule{
+			{FromKeyspace: "target", ToKeyspace: "source", Shard: "-80"},
+			{FromKeyspace: "target", ToKeyspace: "source", Shard: "80-"},
+		}
+		l.apply(l.unswitchedRules(), create)
+		l.deny(t, "-80", "t1")
+		l.mark(t, "-80")
+		l.primary("-80", 1, true, 10)
+		l.requireNoEvent(t, "a serving health update from the source primary")
+		l.apply(l.unswitchedRules(), []*vschemapb.ShardRoutingRule{
+			{FromKeyspace: "source", ToKeyspace: "target", Shard: "-80"},
+			{FromKeyspace: "target", ToKeyspace: "source", Shard: "80-"},
+		})
+		ev := l.requireEvent(t, "-80's shard rule switched")
+		assert.Equal(t, MoveTablesShardByShard, ev.MoveTablesState.Typ)
+		assert.Equal(t, MoveTablesSwitched, ev.MoveTablesState.State)
+	})
+}
+
+// moveTablesLifecycle is the fixture of TestMoveTablesBufferingLifecycle: a
+// watcher over a memorytopo keyspace "source" with shards -80 and 80-, both
+// with a serving primary, and a subscription to its keyspace events.
+type moveTablesLifecycle struct {
+	ts     *topo.Server
+	kew    *KeyspaceEventWatcher
+	kss    *keyspaceState
+	events chan *KeyspaceEvent
+}
+
+func newMoveTablesLifecycle(t *testing.T) *moveTablesLifecycle {
+	ctx := t.Context()
+	ts := memorytopo.NewServer(ctx, "zone1")
+	t.Cleanup(ts.Close)
+	require.NoError(t, ts.CreateKeyspace(ctx, "source", &topodatapb.Keyspace{}))
+	kss := &keyspaceState{
+		keyspace:   "source",
+		consistent: true,
+		lastKeyspace: &topodatapb.SrvKeyspace{
+			Partitions: []*topodatapb.SrvKeyspace_KeyspacePartition{{
+				ServedType: topodatapb.TabletType_PRIMARY,
+				ShardReferences: []*topodatapb.ShardReference{
+					{Name: "-80"}, {Name: "80-"},
+				},
+			}},
+		},
+		shards: make(map[string]*shardState),
+	}
+	for i, shard := range []string{"-80", "80-"} {
+		require.NoError(t, ts.CreateShard(ctx, "source", shard))
+		kss.shards[shard] = &shardState{
+			target: &querypb.Target{
+				Keyspace: "source", Shard: shard, TabletType: topodatapb.TabletType_PRIMARY,
+			},
+			serving:              true,
+			externallyReparented: 10,
+			currentPrimary:       &topodatapb.TabletAlias{Cell: "zone1", Uid: uint32(i + 1)},
+		}
+	}
+	kew := &KeyspaceEventWatcher{
+		ts:               &realTopoBackedServer{ts: ts},
+		localCell:        "zone1",
+		keyspaces:        map[string]*keyspaceState{"source": kss},
+		missingKeyspaces: make(map[string]time.Time),
+		subs:             make(map[chan *KeyspaceEvent]struct{}),
+	}
+	kss.kew = kew
+	return &moveTablesLifecycle{ts: ts, kew: kew, kss: kss, events: kew.Subscribe()}
+}
+
+// deny sets the PRIMARY denied tables of the shard without a SrvVSchema
+// update, as stopSourceWrites does.
+func (l *moveTablesLifecycle) deny(t *testing.T, shard string, tables ...string) {
+	t.Helper()
+	_, err := l.ts.UpdateShardFields(t.Context(), "source", shard, func(si *topo.ShardInfo) error {
+		si.TabletControls = nil
+		if len(tables) > 0 {
+			si.TabletControls = []*topodatapb.Shard_TabletControl{{
+				TabletType:   topodatapb.TabletType_PRIMARY,
+				DeniedTables: tables,
+			}}
+		}
+		return nil
+	})
+	require.NoError(t, err)
+}
+
+// apply delivers a SrvVSchema with the given rules, as the SrvVSchema watcher
+// does, and returns it.
+func (l *moveTablesLifecycle) apply(
+	tables []*vschemapb.RoutingRule, shards []*vschemapb.ShardRoutingRule,
+) *vschemapb.SrvVSchema {
+	vs := &vschemapb.SrvVSchema{
+		RoutingRules:      &vschemapb.RoutingRules{Rules: tables},
+		ShardRoutingRules: &vschemapb.ShardRoutingRules{Rules: shards},
+	}
+	l.kss.onSrvVSchema(vs, nil)
+	return vs
+}
+
+// unswitchedRules are MoveTables's table rules for t1 from Create until
+// SwitchWrites.
+func (l *moveTablesLifecycle) unswitchedRules() []*vschemapb.RoutingRule {
+	return []*vschemapb.RoutingRule{
+		{FromTable: "t1", ToTables: []string{"source.t1"}},
+		{FromTable: "source.t1", ToTables: []string{"source.t1"}},
+		{FromTable: "target.t1", ToTables: []string{"source.t1"}},
+	}
+}
+
+// unswitched and switched deliver MoveTables's rules for t1 before and after
+// SwitchWrites.
+func (l *moveTablesLifecycle) unswitched() *vschemapb.SrvVSchema {
+	return l.apply(l.unswitchedRules(), nil)
+}
+
+func (l *moveTablesLifecycle) switched() *vschemapb.SrvVSchema {
+	return l.apply([]*vschemapb.RoutingRule{
+		{FromTable: "t1", ToTables: []string{"target.t1"}},
+		{FromTable: "source.t1", ToTables: []string{"target.t1"}},
+	}, nil)
+}
+
+// startSwitch is SwitchWrites up to the first buffered write: the rules of
+// Create, t1 denied on -80, and -80 marked.
+func (l *moveTablesLifecycle) startSwitch(t *testing.T) {
+	t.Helper()
+	l.unswitched()
+	l.deny(t, "-80", "t1")
+	l.mark(t, "-80")
+	l.requireNoEvent(t, "a mark whose shard is switching")
+}
+
+// generation returns the generation of the shard's mark.
+func (l *moveTablesLifecycle) generation(shard string) uint64 {
+	l.kss.mu.Lock()
+	defer l.kss.mu.Unlock()
+	return l.kss.marks[shard].generation
+}
+
+// deadline returns when the marks stop holding back keyspace events.
+func (l *moveTablesLifecycle) deadline() time.Time {
+	l.kss.mu.Lock()
+	defer l.kss.mu.Unlock()
+	return l.kss.markDeadline
+}
+
+// undenied is a record of -80 that denies no table, as a mark's read can
+// return.
+func (l *moveTablesLifecycle) undenied() *topo.ShardInfo {
+	return topo.NewShardInfo("source", "-80", &topodatapb.Shard{}, nil)
+}
+
+// primary delivers a PRIMARY health update for the shard.
+func (l *moveTablesLifecycle) primary(shard string, uid uint32, serving bool, termStart int64) {
+	l.kss.onHealthCheck(&TabletHealth{
+		Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: uid}},
+		Target: &querypb.Target{
+			Keyspace: "source", Shard: shard, TabletType: topodatapb.TabletType_PRIMARY,
+		},
+		Serving:              serving,
+		PrimaryTermStartTime: termStart,
+	})
+}
+
+// mark marks the shard as buffering for a MoveTables switch and waits until
+// the mark's shard read has been applied. The read applies its verdict and
+// broadcasts any event under kss.mu, so both are done once this returns.
+func (l *moveTablesLifecycle) mark(t *testing.T, shard string) {
+	t.Helper()
+	require.True(t, l.kew.MarkShardMoveTablesSwitching(t.Context(), "source", shard, time.Minute))
+	require.Eventually(t, func() bool {
+		l.kss.mu.Lock()
+		defer l.kss.mu.Unlock()
+		mark, ok := l.kss.marks[shard]
+		return !ok || !mark.pending
+	}, 30*time.Second, time.Millisecond, "the read of the mark of %s was not applied", shard)
+}
+
+// requireEvent returns the next keyspace event, waiting for it.
+func (l *moveTablesLifecycle) requireEvent(t *testing.T, msg string) *KeyspaceEvent {
+	t.Helper()
+	select {
+	case ev := <-l.events:
+		return ev
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "no keyspace event", msg)
+	}
+	return nil
+}
+
+// requireNoEvent asserts that no keyspace event has been broadcast. Every
+// broadcast happens before the call that causes it returns.
+func (l *moveTablesLifecycle) requireNoEvent(t *testing.T, msg string) {
+	t.Helper()
+	select {
+	case ev := <-l.events:
+		require.FailNow(t, "unexpected keyspace event", "%s: %+v", msg, ev)
+	default:
+	}
+}
