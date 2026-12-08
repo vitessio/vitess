@@ -124,6 +124,10 @@ type shardBuffer struct {
 	// timeoutThread will be set while a failover is in progress and the object is
 	// in the BUFFERING state.
 	timeoutThread *timeoutThread
+	// moveTablesBuffering is set when the current or last buffering started
+	// for a write to a table a MoveTables SwitchTraffic denied, rather than
+	// for a failover.
+	moveTablesBuffering bool
 	// wg tracks all pending Go routines. waitForShutdown() will use this field to
 	// block on them.
 	wg sync.WaitGroup
@@ -303,15 +307,26 @@ func (sb *shardBuffer) shouldBufferLocked(failoverDetected bool) bool {
 }
 
 func (sb *shardBuffer) startBufferingLocked(ctx context.Context, kev *discovery.KeyspaceEventWatcher, err error) bool {
+	moveTables := isErrorDueToMoveTables(err)
 	if kev != nil {
-		if !kev.MarkShardNotServing(ctx, sb.keyspace, sb.shard, isErrorDueToReparenting(err)) {
-			// We failed to mark the shard as not serving. Do not buffer the request.
+		var marked bool
+		if moveTables {
+			// The source primary keeps serving through the switch, so its
+			// health updates must not end this buffering.
+			marked = kev.MarkShardMoveTablesSwitching(ctx, sb.keyspace, sb.shard,
+				sb.buf.config.MaxFailoverDuration)
+		} else {
+			marked = kev.MarkShardNotServing(ctx, sb.keyspace, sb.shard, isErrorDueToReparenting(err))
+		}
+		if !marked {
+			// We failed to mark the shard. Do not buffer the request.
 			// This can happen if the keyspace has been deleted or if the keyspace even watcher
 			// hasn't yet seen the shard. Keyspace event watcher might not stop buffering for this
 			// request at all until it times out. It's better to not buffer this request.
 			return false
 		}
 	}
+	sb.moveTablesBuffering = moveTables
 	// Reset monitoring data from previous failover.
 	lastRequestsInFlightMax.Set(sb.statsKey, 0)
 	lastRequestsDryRunMax.Set(sb.statsKey, 0)
@@ -559,6 +574,15 @@ func (sb *shardBuffer) recordKeyspaceEvent(alias *topodatapb.TabletAlias, stillS
 	case moveTablesSwitched:
 		reason = stopMoveTablesSwitchingTraffic
 		msg = stopMoveTablesSwitchingTrafficMessage
+	case sb.moveTablesBuffering && stillServing && keyspaceEvent.MoveTablesState.Typ == discovery.MoveTablesNone:
+		reason = stopMoveTablesSwitchCancelled
+		msg = stopMoveTablesSwitchCancelledMessage
+	case sb.moveTablesBuffering && stillServing && keyspaceEvent.MoveTablesState.State == discovery.MoveTablesSwitching:
+		// The keyspace event watcher stopped holding the switch at the
+		// maximum duration of the first buffering it held, which can have
+		// started before this one.
+		reason = stopMaxFailoverDurationExceeded
+		msg = "stopping buffering because the MoveTables switch did not finish in time"
 	case stillServing:
 		reason = stopFailoverEndDetected
 		msg = stopFailoverEndDetectedMessage

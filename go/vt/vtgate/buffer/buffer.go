@@ -112,6 +112,14 @@ func isErrorDueToReparenting(err error) bool {
 	return true
 }
 
+// isErrorDueToMoveTables reports whether a query rule with the FAIL_RETRY
+// action refused the query, which is how SwitchTraffic denies a MoveTables's
+// tables on its source.
+func isErrorDueToMoveTables(err error) bool {
+	return vterrors.Code(err) == vtrpcpb.Code_FAILED_PRECONDITION &&
+		strings.Contains(err.Error(), ClusterEventMoveTables)
+}
+
 // for debugging purposes
 func getReason(err error) string {
 	for _, ce := range ClusterEvents {
@@ -131,9 +139,7 @@ func isFailoverError(err error) (string, bool) {
 	case vtrpcpb.Code_CLUSTER_EVENT:
 		isFailover = true
 	case vtrpcpb.Code_FAILED_PRECONDITION:
-		if strings.Contains(err.Error(), ClusterEventMoveTables) {
-			isFailover = true
-		}
+		isFailover = isErrorDueToMoveTables(err)
 	}
 	if isFailover {
 		reason = getReason(err)

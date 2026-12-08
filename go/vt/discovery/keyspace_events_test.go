@@ -2215,6 +2215,18 @@ func TestMoveTablesBufferingLifecycle(t *testing.T) {
 		l.requireNoEvent(t, "a read that returns after the keyspace was deleted")
 	})
 
+	t.Run("no topo server keeps buffering", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		logs := logtest.Capture(t, slog.LevelWarn)
+		l.unswitched()
+		// Test topo servers that serve no topo.Server, which gateway tests
+		// use, return none.
+		l.kew.ts = &fakeTopoServer{}
+		require.True(t, l.kew.MarkShardMoveTablesSwitching(t.Context(), "source", "-80", time.Minute))
+		logs.Wait(t, "MarkShardMoveTablesSwitching: failed to read the marked shard")
+		l.requireNoEvent(t, "a mark whose read had no topo server")
+	})
+
 	t.Run("unknown shard", func(t *testing.T) {
 		l := newMoveTablesLifecycle(t)
 		assert.False(t, l.kew.MarkShardMoveTablesSwitching(t.Context(), "source", "c0-", time.Minute))

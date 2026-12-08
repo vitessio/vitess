@@ -39,6 +39,7 @@ import (
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vschemapb "vitess.io/vitess/go/vt/proto/vschema"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 var (
@@ -691,6 +692,9 @@ func (kew *KeyspaceEventWatcher) readShards(
 	ts, err := kew.ts.GetTopoServer()
 	if err != nil {
 		return nil, err
+	}
+	if ts == nil {
+		return nil, vterrors.New(vtrpcpb.Code_UNAVAILABLE, "no topo server to read shard records from")
 	}
 	shardInfos := make([]*topo.ShardInfo, len(shards))
 	eg, ectx := errgroup.WithContext(ctx)

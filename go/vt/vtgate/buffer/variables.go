@@ -105,7 +105,10 @@ var (
 // stopReason is used in "stopsByReason" as "Reason" label.
 type stopReason string
 
-var stopReasons = []stopReason{stopShardMissing, stopFailoverEndDetected, stopMaxFailoverDurationExceeded, stopShutdown}
+var stopReasons = []stopReason{
+	stopShardMissing, stopFailoverEndDetected, stopMaxFailoverDurationExceeded, stopShutdown,
+	stopMoveTablesSwitchingTraffic, stopMoveTablesSwitchCancelled,
+}
 
 const (
 	stopShardMissing                stopReason = "ReshardingComplete"
@@ -113,10 +116,12 @@ const (
 	stopMaxFailoverDurationExceeded stopReason = "MaxDurationExceeded"
 	stopShutdown                    stopReason = "Shutdown"
 	stopMoveTablesSwitchingTraffic  stopReason = "MoveTablesSwitchedTraffic"
+	stopMoveTablesSwitchCancelled   stopReason = "MoveTablesSwitchCancelled"
 
 	stopMoveTablesSwitchingTrafficMessage = "MoveTables has switched writes"
 	stopFailoverEndDetectedMessage        = "a primary promotion has been detected"
 	stopShardMissingMessage               = "the keyspace has been resharded"
+	stopMoveTablesSwitchCancelledMessage  = "the MoveTables switch was cancelled or its tables are not being moved"
 )
 
 // evictedReason is used in "requestsEvicted" as "Reason" label.
