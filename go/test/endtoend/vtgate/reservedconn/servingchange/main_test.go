@@ -256,19 +256,52 @@ func TestTabletTypePool(t *testing.T) {
 	assert.True(t, served[replica], "no query reached the replica")
 	assert.True(t, served[rdonly], "no query reached the rdonly tablet")
 
+	// startOnRdonly starts a read-only transaction on conn, again until its
+	// first query lands on the rdonly tablet. The balancer picks the tablet,
+	// and only a transaction on the rdonly tablet ends by alias under a type
+	// other than the target's first.
+	startOnRdonly := func() {
+		t.Helper()
+		for range 50 {
+			utils.Exec(t, conn, "start transaction read only")
+			if servedBy() == rdonly {
+				return
+			}
+			utils.Exec(t, conn, "rollback")
+		}
+		require.FailNow(t, "no read-only transaction landed on the rdonly tablet")
+	}
+
 	// A read-only transaction stays on one tablet, and commits there.
-	utils.Exec(t, conn, "start transaction read only")
-	inTx := servedBy()
+	startOnRdonly()
 	for range 5 {
-		assert.Equal(t, inTx, servedBy())
+		assert.Equal(t, rdonly, servedBy())
 	}
 	utils.Exec(t, conn, "commit")
 
+	// One also rolls back there.
+	startOnRdonly()
+	for range 5 {
+		assert.Equal(t, rdonly, servedBy())
+	}
+	utils.Exec(t, conn, "rollback")
+
 	// A SET reserves a connection, which stays on one tablet. Closing the
-	// session releases it there.
+	// session releases it there. The session is opened again until its
+	// reserved connection lands on the rdonly tablet, so the release runs
+	// by alias under RDONLY.
 	{
-		conn := connect()
-		utils.Exec(t, conn, "set sql_mode = ''")
+		var conn *mysql.Conn
+		for range 50 {
+			conn = connect()
+			utils.Exec(t, conn, "set sql_mode = ''")
+			if servedByConn(conn) == rdonly {
+				break
+			}
+			conn.Close()
+			conn = nil
+		}
+		require.NotNil(t, conn, "no reserved connection landed on the rdonly tablet")
 		held := servedByConn(conn)
 		for range 5 {
 			assert.Equal(t, held, servedByConn(conn))
