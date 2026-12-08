@@ -615,7 +615,7 @@ func (wf *workflowFetcher) forAllShards(
 	eg, egCtx := errgroup.WithContext(ctx)
 	for _, shard := range shards {
 		eg.Go(func() error {
-			si, err := wf.ts.GetShard(ctx, keyspace, shard)
+			si, err := wf.ts.GetShard(egCtx, keyspace, shard)
 			if err != nil {
 				return err
 			}

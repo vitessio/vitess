@@ -17,7 +17,12 @@ limitations under the License.
 package workflow
 
 import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -25,6 +30,8 @@ import (
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/proto/binlogdata"
 	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/topo/memorytopo"
+	"vitess.io/vitess/go/vt/vtenv"
 
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
@@ -241,4 +248,138 @@ func TestFetchCopyStatesByShardStream(t *testing.T) {
 	assert.Len(t, copyStates3, 2)
 
 	assert.Nil(t, copyStatesByStreamId["80-/2"])
+}
+
+// shardGetHookFactory wraps a memorytopo factory to intercept global GetShard calls.
+type shardGetHookFactory struct {
+	*memorytopo.Factory
+
+	// mu protects onShardGet.
+	mu sync.Mutex
+
+	// onShardGet is an optional hook invoked before each global GetShard read.
+	onShardGet func(ctx context.Context, keyspace, shard string) error
+}
+
+// Create wraps the global cell connection with shardGetHookConn.
+func (f *shardGetHookFactory) Create(cell, serverAddr, root string) (topo.Conn, error) {
+	conn, err := f.Factory.Create(cell, serverAddr, root)
+	if err != nil || cell != topo.GlobalCell {
+		return conn, err
+	}
+	return &shardGetHookConn{Conn: conn, factory: f}, nil
+}
+
+// setOnShardGet sets or clears the hook invoked before global GetShard reads.
+func (f *shardGetHookFactory) setOnShardGet(fn func(ctx context.Context, keyspace, shard string) error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.onShardGet = fn
+}
+
+// shardGetHookConn intercepts global topo Get calls for shard records.
+type shardGetHookConn struct {
+	topo.Conn
+
+	// factory owns the shared GetShard hook.
+	factory *shardGetHookFactory
+}
+
+// Get invokes any configured shard hook before delegating to the underlying connection.
+func (c *shardGetHookConn) Get(ctx context.Context, filePath string) ([]byte, topo.Version, error) {
+	if ks, shard, ok := parseShardTopoPath(filePath); ok {
+		c.factory.mu.Lock()
+		hook := c.factory.onShardGet
+		c.factory.mu.Unlock()
+
+		if hook != nil {
+			if err := hook(ctx, ks, shard); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	return c.Conn.Get(ctx, filePath)
+}
+
+// parseShardTopoPath extracts keyspace and shard from a global shard record path.
+func parseShardTopoPath(filePath string) (string, string, bool) {
+	parts := strings.Split(strings.TrimPrefix(filePath, "/"), "/")
+	if len(parts) != 5 || parts[0] != topo.KeyspacesPath || parts[2] != topo.ShardsPath || parts[4] != topo.ShardFile {
+		return "", "", false
+	}
+	return parts[1], parts[3], true
+}
+
+// newShardGetHookTopoServer constructs a memorytopo server that can intercept global GetShard calls.
+func newShardGetHookTopoServer(t *testing.T, ctx context.Context, cells ...string) (*topo.Server, *shardGetHookFactory) {
+	t.Helper()
+
+	baseTS, memFactory := memorytopo.NewServerAndFactory(ctx, cells...)
+	t.Cleanup(baseTS.Close)
+
+	hf := &shardGetHookFactory{
+		Factory: memFactory,
+	}
+	ts, err := topo.NewWithFactory(hf, "", "")
+	require.NoError(t, err)
+	t.Cleanup(ts.Close)
+
+	return ts, hf
+}
+
+// TestGetWorkflowsCancelsSiblingGetShardOnFailure verifies that when one shard's
+// global GetShard call fails inside forAllShards, sibling GetShard calls receive
+// context cancellation promptly.
+func TestGetWorkflowsCancelsSiblingGetShardOnFailure(t *testing.T) {
+	ctx := t.Context()
+	const keyspace = "target_ks"
+
+	ts, hf := newShardGetHookTopoServer(t, ctx, "zone1")
+	require.NoError(t, ts.CreateKeyspace(ctx, keyspace, &topodatapb.Keyspace{}))
+	require.NoError(t, ts.CreateShard(ctx, keyspace, "-80"))
+	require.NoError(t, ts.CreateShard(ctx, keyspace, "80-"))
+
+	ws := NewServer(vtenv.NewTestEnv(), ts, nil)
+
+	boomErr := errors.New("injected shard read failure")
+	siblingStarted := make(chan struct{})
+	siblingCanceled := make(chan struct{})
+	var startOnce sync.Once
+	var cancelOnce sync.Once
+
+	hf.setOnShardGet(func(ctx context.Context, ks, shard string) error {
+		switch shard {
+		case "80-":
+			startOnce.Do(func() { close(siblingStarted) })
+			select {
+			case <-ctx.Done():
+				cancelOnce.Do(func() { close(siblingCanceled) })
+				return ctx.Err()
+			case <-time.After(30 * time.Second):
+				return errors.New("timed out waiting for sibling GetShard cancellation")
+			}
+		case "-80":
+			select {
+			case <-siblingStarted:
+				return boomErr
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(30 * time.Second):
+				return errors.New("timed out waiting for sibling GetShard to start")
+			}
+		default:
+			return nil
+		}
+	})
+
+	_, err := ws.GetWorkflows(ctx, &vtctldatapb.GetWorkflowsRequest{
+		Keyspace: keyspace,
+	})
+	require.ErrorIs(t, err, boomErr)
+
+	select {
+	case <-siblingCanceled:
+	default:
+		t.Fatal("expected sibling GetShard context to be canceled when another shard failed")
+	}
 }
