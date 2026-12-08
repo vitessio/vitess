@@ -123,7 +123,7 @@ release branch's tag-triggered `docker_build_images.yml`, as before, and the Jav
 | `build-image` | Builds `vitess/lite` without pushing it and checks `vtgate --version`. | in place |
 | `build-java` | Runs the release profile's `deploy` without signing or uploading, and checks that the Central bundle it builds holds every artifact, so a bundle that cannot be built is found before the tag is pushed. | in place |
 | `verify` | Checks the bundle against `prepare`'s commit hashes and that it changes only versions outside `changelog/`, and that the release commit is what `publish.yml` will require of the tag: `version.go` reads the version, and its changelog and release notes exist; renders the diff to approve. | in place |
-| `push` | Release run: waits for approval (environment `release`), re-checks release blockers, the branch tip and the tag, pushes both tags (`vX.Y.Z`, `v0.X.Z`) and the back-to-dev commit atomically by their hashes, dispatches `publish.yml`. Next: create the next milestone. | in place, partly |
+| `push` | Release run: waits for approval (environment `release`), re-checks release blockers, the branch tip and the tag, pushes both tags (`vX.Y.Z`, `v0.X.Z`) and the back-to-dev commit atomically by their hashes, dispatches `publish.yml`. Re-run after a push that succeeded, it pushes nothing again and dispatches `publish.yml`. Next: create the next milestone. | in place, partly |
 
 `publish.yml`, input `tag`:
 

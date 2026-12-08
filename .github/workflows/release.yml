@@ -573,7 +573,7 @@ jobs:
             elif [ "${RESULT_PUSH}" = "success" ]; then
               echo "The tags of ${TAG} and the back-to-dev commit are pushed, and publish.yml publishes the release from the tag."
             elif [ "${RESULT_PUSH}" = "failure" ] || [ "${RESULT_PUSH}" = "cancelled" ]; then
-              echo "The push job did not finish. The push is atomic, so either nothing or everything was pushed: check ${RELEASE_BRANCH} and the tags of ${TAG} before dispatching again."
+              echo "The push job did not finish. The push is atomic, so either nothing or everything was pushed. Re-run the push job: if everything was pushed, it pushes nothing again and starts publishing; if nothing was, it pushes once approved."
             else
               echo "Nothing has been pushed or published. The plan, the release commits and the release notes are attached to this run as artifacts; each job's own summary shows the details."
             fi

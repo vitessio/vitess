@@ -45,6 +45,7 @@
 #   OUT_DIR          required, receives push.md
 #
 # Outputs: none; fails when anything is off, and then nothing is pushed.
+# Run again after a push that succeeded, it pushes nothing and succeeds.
 
 set -euo pipefail
 
@@ -99,6 +100,32 @@ remote_ref() {
   remote_git ls-remote "${PUSH_URL}" "$1" | awk -v ref="$1" '$2 == ref { print $1 }'
 }
 
+# Succeeds when the release branch of the remote holds the back-to-dev
+# commit: it is at it, or, since patch releases have no code freeze, a pull
+# request merged after the push has moved it on.
+branch_holds_back_to_dev() {
+  local tip="$1"
+  [ "${tip}" != "${BACK_TO_DEV_SHA}" ] || return 0
+  [ -n "${tip}" ] || return 1
+  remote_git fetch --quiet --no-tags "${PUSH_URL}" "+refs/heads/${RELEASE_BRANCH}:refs/push-check/${RELEASE_BRANCH}"
+  git merge-base --is-ancestor "${BACK_TO_DEV_SHA}" "refs/push-check/${RELEASE_BRANCH}"
+}
+
+# Writes push.md, headed by TITLE.
+write_summary() {
+  mkdir -p "${OUT_DIR}"
+  {
+    echo "## $1"
+    echo
+    echo "| Ref | Commit |"
+    echo "|---|---|"
+    echo "| \`${tag}\` | \`${RELEASE_SHA}\` |"
+    echo "| \`${go_tag}\` | \`${RELEASE_SHA}\` |"
+    echo "| \`${RELEASE_BRANCH}\` | \`${BACK_TO_DEV_SHA}\` |"
+  } > "${OUT_DIR}/push.md"
+  gh_step_summary "${OUT_DIR}/push.md"
+}
+
 log "== checking the commits"
 if [ "$(git rev-parse --verify --quiet "${RELEASE_SHA}^{commit}")" != "${RELEASE_SHA}" ] \
   || [ "$(git rev-parse --verify --quiet "${BACK_TO_DEV_SHA}^{commit}")" != "${BACK_TO_DEV_SHA}" ]; then
@@ -116,6 +143,19 @@ for sha in "${RELEASE_SHA}" "${BACK_TO_DEV_SHA}"; do
     die "commit ${sha} is authored and committed by '${identity/|/' and '}', but ${AUTHOR} pushes it"
   fi
 done
+
+# A re-run of the push job after a push that succeeded, when the run then
+# failed before it started publish.yml: both tags are on the release commit
+# and the branch holds the back-to-dev commit. Nothing is pushed again, and
+# the job goes on to start publishing.
+if [ "$(remote_ref "refs/tags/${tag}")" = "${RELEASE_SHA}" ] && [ "$(remote_ref "refs/tags/${go_tag}")" = "${RELEASE_SHA}" ]; then
+  if ! branch_holds_back_to_dev "$(remote_ref "refs/heads/${RELEASE_BRANCH}")"; then
+    die "${tag} and ${go_tag} are already on ${RELEASE_SHA}, but ${RELEASE_BRANCH} in ${REPO} does not hold the back-to-dev commit ${BACK_TO_DEV_SHA}"
+  fi
+  write_summary "${tag} was already pushed"
+  log "${tag} and ${go_tag} are already on ${RELEASE_SHA} and ${RELEASE_BRANCH} holds ${BACK_TO_DEV_SHA}: nothing to push"
+  exit 0
+fi
 
 log "== checking for release blockers in ${UPSTREAM}"
 blockers="$(gh api "repos/${UPSTREAM}/issues?state=open&labels=$(jq -rn --arg l "Release Blocker: ${RELEASE_BRANCH}" '$l | @uri')&per_page=100" \
@@ -149,27 +189,13 @@ if [ "$(remote_ref "refs/tags/${tag}")" != "${RELEASE_SHA}" ] \
   || [ "$(remote_ref "refs/tags/${go_tag}")" != "${RELEASE_SHA}" ]; then
   die "the push succeeded, but ${REPO} does not show ${tag} and ${go_tag} at ${RELEASE_SHA}"
 fi
-# A pull request merged right after the push moves the branch on, since
-# patch releases have no code freeze: the branch must hold the back-to-dev
-# commit, not stay at it.
 branch_tip="$(remote_ref "refs/heads/${RELEASE_BRANCH}")"
+if ! branch_holds_back_to_dev "${branch_tip}"; then
+  die "the push succeeded, but ${RELEASE_BRANCH} in ${REPO} is at ${branch_tip}, which does not hold the back-to-dev commit ${BACK_TO_DEV_SHA}"
+fi
 if [ "${branch_tip}" != "${BACK_TO_DEV_SHA}" ]; then
-  remote_git fetch --quiet --no-tags "${PUSH_URL}" "+refs/heads/${RELEASE_BRANCH}:refs/push-check/${RELEASE_BRANCH}"
-  if ! git merge-base --is-ancestor "${BACK_TO_DEV_SHA}" "refs/push-check/${RELEASE_BRANCH}"; then
-    die "the push succeeded, but ${RELEASE_BRANCH} in ${REPO} is at ${branch_tip}, which does not hold the back-to-dev commit ${BACK_TO_DEV_SHA}"
-  fi
   log "${RELEASE_BRANCH} has moved on to ${branch_tip} since the push, past the back-to-dev commit"
 fi
 
-mkdir -p "${OUT_DIR}"
-{
-  echo "## Pushed ${tag}"
-  echo
-  echo "| Ref | Commit |"
-  echo "|---|---|"
-  echo "| \`${tag}\` | \`${RELEASE_SHA}\` |"
-  echo "| \`${go_tag}\` | \`${RELEASE_SHA}\` |"
-  echo "| \`${RELEASE_BRANCH}\` | \`${BACK_TO_DEV_SHA}\` |"
-} > "${OUT_DIR}/push.md"
-gh_step_summary "${OUT_DIR}/push.md"
+write_summary "Pushed ${tag}"
 log "pushed ${tag} and ${go_tag} at ${RELEASE_SHA} and ${RELEASE_BRANCH} at ${BACK_TO_DEV_SHA}"

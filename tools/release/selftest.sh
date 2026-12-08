@@ -763,7 +763,20 @@ rm "${REMOTE}/hooks/update"
 if run_push GH_STUB_BLOCKERS= >/dev/null 2>&1; then pass; else fail "the push succeeds from a shallow clone"; fi
 assert_eq "$(printf 'refs/heads/release-24.0 %s\nrefs/tags/v0.24.6 %s\nrefs/tags/v24.0.6 %s' "${good_back_to_dev}" "${good_release}" "${good_release}")" \
   "$(remote_refs)" "the push creates both tags on the release commit and moves the branch to the back-to-dev commit"
-assert_fails "a second push of the same release fails" run_push
+# A re-run of the push job after this push succeeds without pushing again:
+# the remote now refuses every push.
+cat > "${REMOTE}/hooks/pre-receive" <<'HOOK'
+#!/bin/sh
+exit 1
+HOOK
+chmod +x "${REMOTE}/hooks/pre-receive"
+if run_push GH_STUB_BLOCKERS= >/dev/null 2>&1; then pass; else fail "a re-run after the push succeeds without pushing"; fi
+assert_eq "## v24.0.6 was already pushed" "$(head -n 1 "${PUSH_DIR}/out/push.md")" "a re-run after the push says it was already pushed"
+rm "${REMOTE}/hooks/pre-receive"
+in_repo git push -q -f "${REMOTE}" "$(in_repo git commit-tree -p "${good_back_to_dev}" -m merged "${good_back_to_dev}^{tree}"):refs/heads/release-24.0"
+if run_push GH_STUB_BLOCKERS= >/dev/null 2>&1; then pass; else fail "a re-run after the push succeeds once the branch has moved on"; fi
+in_repo git push -q -f "${REMOTE}" "${release_base}:refs/heads/release-24.0"
+assert_fails "a re-run after the push fails when the branch lost the back-to-dev commit" run_push GH_STUB_BLOCKERS=
 # A pull request merged right after the push: the remote moves the branch
 # on as soon as it has received it.
 git -C "${REMOTE}" tag -d v24.0.6 v0.24.6 >/dev/null
