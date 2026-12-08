@@ -132,7 +132,7 @@ release branch's tag-triggered `docker_build_images.yml`, as before, and the Jav
 | `verify` | Checks that the tag is a patch tag `vX.0.Z` whose Go module tag `v0.X.Z` points to the same commit, on `release-X.0`, with a matching `version.go` and release notes. Fails unless dispatched from `main`. | in place |
 | `github` | Builds the packages from the tag, smoke-tests them, creates or finds the draft release, uploads the packages and `SHA256SUMS`, checks the assets' digests, publishes. It becomes the latest release if, by the tags just before publishing, it is the newest patch of the highest major with a GA. A published release is never changed: its assets are checked against its own `SHA256SUMS`, and a missing or changed one stops the job, since packages built again would not match it. | in place |
 | `images` | Waits for the Docker image build that the tag starts (dispatches one if the tag has none, re-runs a failed one), checks `--version` of `vitess/lite` and `vitess/vttestserver` and that every other image tag exists. | planned |
-| `java` | Runs once `github` has published the release. Asks the Central Portal whether the version is published; a failed lookup stops the job. If not, builds and signs the Java client from the tag, without uploading, checks that the bundle holds every artifact, signed by one key, then uploads that bundle through the Central Portal API and waits until it is published; if so, only checks; if only partly, stops. Names the signing key and the deployment in the summary. Only `vitessio/vitess` uploads: elsewhere the bundle is built, signed and checked, never uploaded. Runs for every patch release. | in place |
+| `java` | Runs once `github` has published the release. Asks the Central Portal whether the version is published; a failed lookup stops the job. If not, checks that `MAVEN_GPG_KEY` is a subkey of the project's signing key, builds and signs the Java client from the tag, without uploading and without the Central Portal token, checks that the bundle holds every artifact and that every signature verifies against its file with that one subkey, then uploads that bundle through the Central Portal API and waits until it is published; if so, only checks; if only partly, stops. Names the signing key and the deployment in the summary. Only `vitessio/vitess` uploads: elsewhere the bundle is built, signed and checked, never uploaded. Runs for every patch release. | in place |
 | `chores` | Sets and closes milestones, rebuilds the rolling changelog pull request against `main`, posts to Slack. One release at a time. | planned |
 
 ## What it replaces
@@ -184,11 +184,13 @@ Needed for the release run and publishing:
   `gpg-agent`. The key is `Vitess Release <cncf-vitess-maintainers@lists.cncf.io>`, fingerprint
   `68C5 5A94 EF6A 8FE5 1730  13BA 1C51 B26E 1699 368B`, an RSA 4096 key that only certifies; the
   environment holds only its RSA 4096 signing subkey (`gpg --export-secret-subkeys SUBKEY!`), so a leaked
-  secret is fixed by revoking the subkey and adding another, under the same fingerprint. The master key,
+  secret is fixed by revoking the subkey and adding another, under the same fingerprint.
+  `publish-java.sh` pins that fingerprint: it builds nothing unless `MAVEN_GPG_KEY` is a subkey of it, and
+  uploads nothing unless every signature verifies with that subkey. The master key,
   its passphrase and its revocation certificate are kept offline by the maintainers. The key is RSA rather
   than Ed25519 because no post-quantum OpenPGP signature is usable yet with GnuPG, Maven and Central, and
   RSA 4096 should hold out longest against a quantum computer; replace it with an RFC 9980 key once they
-  support one. Maven gets no credentials and never uploads; the job uploads the checked bundle and
+  support one. Maven gets no Central Portal token and never uploads; the job uploads the checked bundle and
   waits until the deployment is published, for at most an hour. Past that the job fails, and the
   deployment may still be published: dispatch `publish.yml` again only once the
   [Central Portal](https://central.sonatype.com/publishing/deployments) shows it published or failed,

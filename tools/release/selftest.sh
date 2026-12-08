@@ -542,14 +542,27 @@ echo "== java publishing"
 # a directory of published artifacts and publishing what is uploaded.
 JAVA_DIR="$(mktemp -d)"
 mkdir -p "${JAVA_DIR}/bin" "${JAVA_DIR}/published"
-# Two throwaway signing keys: the stub signs with the first, or with the
-# second for one file.
+# Two throwaway project keys shaped like the real one: a primary key that
+# only certifies, with a signing subkey. The first is the project's key; the
+# stub signs with its subkey, or with the second's for one file.
 mkdir -m 700 "${JAVA_DIR}/gnupg"
+java_gpg() {
+  gpg --homedir "${JAVA_DIR}/gnupg" --batch --pinentry-mode loopback --passphrase '' "$@"
+}
+java_primaries=()
+java_subkeys=()
 for n in 1 2; do
-  gpg --homedir "${JAVA_DIR}/gnupg" --batch --passphrase '' --quick-gen-key "Selftest ${n} <selftest${n}@example.invalid>" ed25519 sign never 2>/dev/null
+  java_gpg --quick-gen-key "Selftest ${n} <selftest${n}@example.invalid>" ed25519 cert never 2>/dev/null
+  primary="$(java_gpg --with-colons --list-keys "selftest${n}@example.invalid" 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')"
+  java_gpg --quick-add-key "${primary}" ed25519 sign never 2>/dev/null
+  java_primaries+=("${primary}")
+  java_subkeys+=("$(java_gpg --with-colons --list-keys "${primary}" 2>/dev/null | awk -F: '$1 == "sub" { sub_key = 1; next } sub_key && $1 == "fpr" { print $10; exit }')")
 done
-java_keys="$(gpg --homedir "${JAVA_DIR}/gnupg" --with-colons --list-keys 2>/dev/null | awk -F: '$1=="fpr"{print $10}')"
-java_key="$(sed -n 1p <<< "${java_keys}")"
+java_key="${java_subkeys[0]}"
+# What MAVEN_GPG_KEY holds: the signing subkey without the primary's secret.
+java_export() {
+  java_gpg --armor --export-secret-subkeys "$1!" 2>/dev/null
+}
 cp -r "${FIXTURE}/java" "${JAVA_DIR}/java"
 java_version="$(read_pom_version "${JAVA_DIR}")"
 find "${JAVA_DIR}/java" -name pom.xml -exec sed -i "s/${java_version}/24.0.6/g" {} +
@@ -594,7 +607,7 @@ for artifact in vitess-parent vitess-client vitess-example vitess-grpc-client vi
   dir="${staging}/io/vitess/${artifact}/24.0.6"
   mkdir -p "${dir}"
   for file in "${artifact}-24.0.6.pom" "${artifact}-24.0.6.jar"; do
-    echo x > "${dir}/${file}"
+    echo "${file}" > "${dir}/${file}"
     echo x > "${dir}/${file}.md5"
     key="${JAVA_STUB_KEY}"
     [ "${file}" = "${JAVA_STUB_MVN_OTHER_KEY:-}" ] && key="${JAVA_STUB_OTHER_KEY}"
@@ -604,6 +617,11 @@ for artifact in vitess-parent vitess-client vitess-example vitess-grpc-client vi
       gpg --homedir "${JAVA_STUB_DIR}/gnupg" --batch --local-user "${key}!" --armor --detach-sign -o "${dir}/${file}.asc" "${dir}/${file}"
     fi
   done
+  # A signature of the POM in place of the jar's, and a jar changed after
+  # it was signed.
+  jar="${dir}/${artifact}-24.0.6.jar"
+  [ "${artifact}-24.0.6.jar" != "${JAVA_STUB_MVN_SWAPPED:-}" ] || cp "${dir}/${artifact}-24.0.6.pom.asc" "${jar}.asc"
+  [ "${artifact}-24.0.6.jar" != "${JAVA_STUB_MVN_CHANGED:-}" ] || echo y >> "${jar}"
 done
 mkdir -p java/target/central-publishing
 (cd "${staging}" && zip -qr - io) > java/target/central-publishing/central-bundle.zip
@@ -615,7 +633,8 @@ run_java() {
   (
     cd "${JAVA_DIR}"
     env PATH="${JAVA_DIR}/bin:${PATH}" JAVA_STUB_DIR="${JAVA_DIR}" VERSION=24.0.6 DEPLOY=true \
-      JAVA_STUB_KEY="${java_key}" JAVA_STUB_OTHER_KEY="$(sed -n 2p <<< "${java_keys}")" CENTRAL_POLL_SECONDS=0 \
+      JAVA_STUB_KEY="${java_key}" JAVA_STUB_OTHER_KEY="${java_subkeys[1]}" CENTRAL_POLL_SECONDS=0 \
+      RELEASE_KEY="${java_primaries[0]}" MAVEN_GPG_KEY="$(java_export "${java_key}")" \
       OUT_DIR="${JAVA_DIR}/out" CENTRAL_USERNAME=user CENTRAL_PASSWORD=secret GITHUB_REPOSITORY= GITHUB_STEP_SUMMARY= \
       "$@" "${SELF_DIR}/publish-java.sh"
   )
@@ -660,9 +679,22 @@ reset_java
 if run_java DEPLOY=false >/dev/null 2>&1; then pass; else fail "a dry run builds the bundle"; fi
 assert_eq "false" "$(uploaded)" "a dry run does not upload"
 assert_eq "" "$(ls "${JAVA_DIR}/published")" "a dry run publishes nothing"
-assert_eq "Signed by the key \`${java_key}\`." "$(grep '^Signed by' "${JAVA_DIR}/out/java.md")" "the summary names the signing key"
+assert_eq "Signed by the key \`${java_key}\`, a subkey of the project's signing key \`${java_primaries[0]}\`." \
+  "$(grep '^Signed by' "${JAVA_DIR}/out/java.md")" "the summary names the signing key"
 reset_java
-assert_fails "a bundle signed by two keys is refused" run_java DEPLOY=false JAVA_STUB_MVN_OTHER_KEY=vitess-jdbc-24.0.6.jar
+assert_fails "a file signed by another key is refused" run_java DEPLOY=false JAVA_STUB_MVN_OTHER_KEY=vitess-jdbc-24.0.6.jar
+reset_java
+assert_fails "a signature of another file is refused" run_java DEPLOY=false JAVA_STUB_MVN_SWAPPED=vitess-jdbc-24.0.6.jar
+reset_java
+assert_fails "a file changed after signing is refused" run_java DEPLOY=false JAVA_STUB_MVN_CHANGED=vitess-jdbc-24.0.6.jar
+reset_java
+assert_fails "a signing key of another project stops before the build" run_java \
+  MAVEN_GPG_KEY="$(java_export "${java_subkeys[1]}")" JAVA_STUB_KEY="${java_subkeys[1]}"
+assert_eq "false" "$([ -e "${JAVA_DIR}/mvn-args" ] && echo true || echo false)" "a signing key of another project builds nothing"
+assert_eq "false" "$(uploaded)" "a signing key of another project uploads nothing"
+reset_java
+assert_fails "a missing signing key stops before the build" run_java MAVEN_GPG_KEY=
+assert_eq "false" "$([ -e "${JAVA_DIR}/mvn-args" ] && echo true || echo false)" "a missing signing key builds nothing"
 reset_java
 assert_fails "a signature file that is not a signature is refused" run_java DEPLOY=false JAVA_STUB_MVN_NOT_SIGNATURE=vitess-client-24.0.6.pom
 reset_java

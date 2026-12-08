@@ -41,6 +41,9 @@
 #   MAVEN_GPG_KEY         required unless every artifact is published and
 #                         DEPLOY=true, the ASCII-armored signing key
 #   MAVEN_GPG_PASSPHRASE  the signing key's passphrase
+#   RELEASE_KEY           fingerprint of the project's signing key
+#                         (68C55A94EF6A8FE5173013BA1C51B26E1699368B); only
+#                         the self-test sets another
 #   CENTRAL_URL           the Central Portal (https://central.sonatype.com)
 #   CENTRAL_WAIT_SECONDS  how long to wait for publishing (3600)
 #   CENTRAL_POLL_SECONDS  how often to ask meanwhile (30)
@@ -61,6 +64,10 @@ CENTRAL_URL="${CENTRAL_URL:-https://central.sonatype.com}"
 CENTRAL_WAIT_SECONDS="${CENTRAL_WAIT_SECONDS:-3600}"
 CENTRAL_POLL_SECONDS="${CENTRAL_POLL_SECONDS:-30}"
 MVN="${MVN:-mvn}"
+# Vitess Release <cncf-vitess-maintainers@lists.cncf.io>, which only
+# certifies: MAVEN_GPG_KEY holds one of its signing subkeys, so a new
+# subkey needs no change here.
+RELEASE_KEY="${RELEASE_KEY:-68C55A94EF6A8FE5173013BA1C51B26E1699368B}"
 
 case "${DEPLOY}" in
   true|false) ;;
@@ -74,6 +81,17 @@ fi
 if [[ "${VERSION}" == *-SNAPSHOT ]]; then
   die "${VERSION} is a development version"
 fi
+
+# A throwaway keyring holding the public half of MAVEN_GPG_KEY, removed on
+# exit with the gpg-agent that importing it started.
+keyring=""
+cleanup() {
+  if [ -n "${keyring}" ]; then
+    gpgconf --homedir "${keyring}" --kill gpg-agent 2>/dev/null || true
+    rm -rf "${keyring:?}"
+  fi
+}
+trap cleanup EXIT
 
 # Prints "groupId artifactId version" of the parent POM and of each of its
 # modules, the artifacts that the release profile deploys.
@@ -125,6 +143,21 @@ published_artifacts() {
   done <<< "${artifacts}"
 }
 
+# Imports MAVEN_GPG_KEY into the keyring and checks that it is a key of
+# RELEASE_KEY, before anything is built and signed with it.
+import_signing_key() {
+  local primaries
+  [ -n "${MAVEN_GPG_KEY:-}" ] || die "MAVEN_GPG_KEY is required to sign the bundle"
+  keyring="$(mktemp -d)"
+  gpg --homedir "${keyring}" --batch --quiet --import <<< "${MAVEN_GPG_KEY}" 2>/dev/null \
+    || die "MAVEN_GPG_KEY is not an OpenPGP key"
+  primaries="$(gpg --homedir "${keyring}" --batch --with-colons --list-keys \
+    | awk -F: '$1 == "pub" { primary = 1; next } primary && $1 == "fpr" { print $10; primary = 0 }')"
+  if [ "${primaries}" != "${RELEASE_KEY}" ]; then
+    die "MAVEN_GPG_KEY holds the key '${primaries//$'\n'/ }', not a subkey of the project's signing key ${RELEASE_KEY}; nothing was built"
+  fi
+}
+
 # Builds, signs and bundles the artifacts with the release profile. Maven
 # never uploads, so it runs without the Central Portal token: neither on its
 # command line, nor in its settings, nor in its environment, where every
@@ -139,8 +172,8 @@ build_bundle() {
 }
 
 # Checks that the bundle holds every artifact's POM and that every file in
-# it is signed, all by one key. Sets bundle to its path and signer to that
-# key.
+# it is signed, all by one subkey of the project's signing key. Sets bundle
+# to its path and signer to that subkey.
 check_bundle() {
   local listing group artifact version path file
   bundle="$(find java/target -name '*.zip' -path '*central-publishing*' | head -n 1)"
@@ -160,31 +193,33 @@ check_bundle() {
   log "the bundle ${bundle} holds every artifact, signed by ${signer}"
 }
 
-# Prints the fingerprint of the key that made every signature in BUNDLE, or
-# its key ID if the signatures name no fingerprint. All signatures must come
-# from one key: the release's signing subkey.
+# Prints the fingerprint of the subkey that made every signature in BUNDLE.
+# Each signature must verify against its file with a subkey of RELEASE_KEY
+# from the keyring, and all must come from the same subkey.
 bundle_signer() {
-  local bundle="$1" listing="$2" home file packets issuer issuers=""
-  home="$(mktemp -d)"
+  local bundle="$1" listing="$2" dir file status key keys=""
+  dir="$(mktemp -d)"
   while IFS= read -r file; do
     case "${file}" in
       *.asc) ;;
       *) continue ;;
     esac
-    packets="$(unzip -p "${bundle}" "${file}" | gpg --homedir "${home}" --batch --list-packets 2>/dev/null)" || true
-    issuer="$(grep -oE 'issuer fpr v[0-9]+ [0-9A-F]+' <<< "${packets}" | head -n 1 | awk '{print $NF}')" || true
-    if [ -z "${issuer}" ]; then
-      issuer="$(grep -oE '^:signature packet: .*keyid [0-9A-F]+' <<< "${packets}" | head -n 1 | awk '{print $NF}')" || true
+    unzip -p "${bundle}" "${file}" > "${dir}/signature"
+    unzip -p "${bundle}" "${file%.asc}" > "${dir}/file"
+    status="$(gpg --homedir "${keyring}" --batch --status-fd 1 --verify "${dir}/signature" "${dir}/file" 2>/dev/null)" || status=""
+    key="$(awk -v primary="${RELEASE_KEY}" '$1 == "[GNUPG:]" && $2 == "VALIDSIG" && $NF == primary { print $3 }' <<< "${status}")"
+    if ! grep -q '^\[GNUPG:\] GOODSIG ' <<< "${status}" || [ -z "${key}" ]; then
+      rm -rf "${dir:?}"
+      die "${file} in the bundle is not a valid signature of ${file%.asc} by the project's signing key ${RELEASE_KEY}"
     fi
-    [ -n "${issuer}" ] || { rm -rf "${home:?}"; die "${file} in the bundle is not a signature"; }
-    issuers+="${issuer}"$'\n'
+    keys+="${key}"$'\n'
   done <<< "${listing}"
-  rm -rf "${home:?}"
-  issuers="$(sort -u <<< "${issuers%$'\n'}")"
-  if [ "$(wc -l <<< "${issuers}")" -ne 1 ]; then
-    die "the bundle is signed by more than one key:"$'\n'"${issuers}"
+  rm -rf "${dir:?}"
+  keys="$(sort -u <<< "${keys%$'\n'}")"
+  if [ "$(wc -l <<< "${keys}")" -ne 1 ]; then
+    die "the bundle is signed by more than one subkey:"$'\n'"${keys}"
   fi
-  echo "${issuers}"
+  echo "${keys}"
 }
 
 # Uploads the checked bundle to the Central Portal, which publishes it once
@@ -252,6 +287,7 @@ if [ "${DEPLOY}" = "true" ] && [ "${count}" -eq "${total}" ]; then
   state="already published; checked"
 elif [ "${DEPLOY}" = "true" ]; then
   log "== building and signing ${VERSION}"
+  import_signing_key
   build_bundle
   check_bundle
   log "== uploading ${bundle}"
@@ -259,6 +295,7 @@ elif [ "${DEPLOY}" = "true" ]; then
   state="published by this run, deployment ${deployment}"
 else
   log "== building and signing ${VERSION}, without uploading"
+  import_signing_key
   build_bundle
   check_bundle
   if [ "${count}" -eq "${total}" ]; then
@@ -275,7 +312,7 @@ mkdir -p "${OUT_DIR}"
   echo "${state}."
   if [ -n "${signer:-}" ]; then
     echo
-    echo "Signed by the key \`${signer}\`."
+    echo "Signed by the key \`${signer}\`, a subkey of the project's signing key \`${RELEASE_KEY}\`."
   fi
   echo
   echo "| Artifact | Version |"
