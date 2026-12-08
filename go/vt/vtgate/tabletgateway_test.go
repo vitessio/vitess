@@ -716,6 +716,61 @@ func TestTabletGatewayTabletTypePoolTabletChangesType(t *testing.T) {
 	}
 }
 
+// staleTypeHealthCheck lists a tablet only under its old type, stale, for
+// the first reads, as the healthcheck can between a tablet's type change and
+// its move to the new type's list.
+type staleTypeHealthCheck struct {
+	*discovery.FakeHealthCheck
+	stale      *discovery.TabletHealth
+	staleReads int
+}
+
+func (hc *staleTypeHealthCheck) GetHealthyTabletStats(target *querypb.Target) []*discovery.TabletHealth {
+	if hc.staleReads > 0 {
+		hc.staleReads--
+		if target.TabletType == hc.stale.Target.TabletType {
+			return []*discovery.TabletHealth{hc.stale}
+		}
+		return nil
+	}
+	return hc.FakeHealthCheck.GetHealthyTabletStats(target)
+}
+
+// A pool that reads a tablet only under its old type sends it that type,
+// which the tablet rejects. A retry that reads the tablet under its new
+// type sends it there, though the retry excludes the tablet under its old
+// type.
+func TestTabletGatewayTabletTypePoolRetriesTabletUnderNewType(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+	fhc := discovery.NewFakeHealthCheck(nil)
+	hc := &staleTypeHealthCheck{FakeHealthCheck: fhc}
+	tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
+	defer tg.Close(ctx)
+
+	// The tablet changed from RDONLY to REPLICA. The first attempt reads an
+	// empty REPLICA list, then the RDONLY list, which still holds it.
+	changed := addTargetRecordingTablet(fhc, 1001, topodatapb.TabletType_REPLICA, true)
+	current, err := fhc.GetTabletHealthByAlias(changed.Tablet().Alias)
+	require.NoError(t, err)
+	stale := *current
+	stale.Target = &querypb.Target{Keyspace: "ks", Shard: "0", TabletType: topodatapb.TabletType_RDONLY}
+	hc.stale = &stale
+	hc.staleReads = 2
+
+	poolTarget := &querypb.Target{
+		Keyspace:    "ks",
+		Shard:       "0",
+		TabletType:  topodatapb.TabletType_REPLICA,
+		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY},
+	}
+	_, err = tg.Execute(ctx, nil, poolTarget, "query", nil, 0, 0, nil)
+	require.NoError(t, err)
+	targets := changed.recordedTargets()
+	require.Len(t, targets, 2)
+	assert.Equal(t, topodatapb.TabletType_RDONLY, targets[0].TabletType)
+	assert.Equal(t, topodatapb.TabletType_REPLICA, targets[1].TabletType)
+}
+
 // An error from a pool names the tablet type of the tablet that failed, or
 // the pool if no tablet was tried.
 func TestTabletGatewayTabletTypePoolErrorTarget(t *testing.T) {

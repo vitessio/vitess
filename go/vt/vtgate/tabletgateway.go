@@ -449,7 +449,7 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 		// execute
 		if th.Conn == nil {
 			err = vterrors.VT14003(tabletLastUsed)
-			invalidTablets[topoproto.TabletAliasString(tabletLastUsed.Alias)] = true
+			invalidTablets[invalidTabletKey(th)] = true
 			continue
 		}
 
@@ -462,7 +462,7 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 		canRetry, err = inner(ctx, tabletTarget, th.Conn)
 		gw.updateStats(tabletTarget, startTime, err)
 		if canRetry {
-			invalidTablets[topoproto.TabletAliasString(tabletLastUsed.Alias)] = true
+			invalidTablets[invalidTabletKey(th)] = true
 			continue
 		}
 		break
@@ -481,7 +481,7 @@ func (gw *TabletGateway) getBalancerTablet(target *querypb.Target, tablets []*di
 	// Filter out the tablets that we've tried before (if any)
 	if len(invalidTablets) > 0 {
 		tablets = slices.DeleteFunc(tablets, func(t *discovery.TabletHealth) bool {
-			_, isInvalid := invalidTablets[topoproto.TabletAliasString(t.Tablet.Alias)]
+			_, isInvalid := invalidTablets[invalidTabletKey(t)]
 			return isInvalid
 		})
 
@@ -595,6 +595,15 @@ func (gw *TabletGateway) currentEntry(earlier, later *discovery.TabletHealth) *d
 		return earlier
 	}
 	return later
+}
+
+// invalidTabletKey is the key withRetry excludes a tablet by after a failed
+// try: its alias and the type it was tried under. A pool can list a tablet
+// under its old type, after it changed type and before the healthcheck moved
+// it, and the tablet then rejects that type. Under its new type, the tablet
+// can still serve the pool, so a retry can pick it again.
+func invalidTabletKey(th *discovery.TabletHealth) string {
+	return topoproto.TabletAliasString(th.Tablet.Alias) + "/" + th.Target.GetTabletType().String()
 }
 
 // tabletUID identifies a tablet by its alias.
