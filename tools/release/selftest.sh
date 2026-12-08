@@ -485,6 +485,222 @@ assert_fails "a release commit that leaves version.go fails verify" \
 in_repo git update-ref -d refs/release/release
 in_repo git update-ref -d refs/release/back-to-dev
 
+echo "== check-tag"
+# check-tag.sh in an empty repository against a remote that holds the
+# release branch and the tags given to tag_remote.
+TAG_DIR="$(mktemp -d)"
+TAG_REMOTE="${TAG_DIR}/remote.git"
+# tag_remote BRANCH_TIP COMMIT [GO_COMMIT]: release-24.0 at BRANCH_TIP, and
+# v24.0.6 and v0.24.6 on COMMIT, or v0.24.6 on GO_COMMIT.
+tag_remote() {
+  rm -rf "${TAG_REMOTE}"
+  git init -q --bare "${TAG_REMOTE}"
+  in_repo git push -q "${TAG_REMOTE}" "$1:refs/heads/release-24.0" "$2:refs/tags/v24.0.6" "${3:-$2}:refs/tags/v0.24.6"
+}
+# shellcheck disable=SC2120 # assert_fails passes the arguments
+run_check_tag() {
+  rm -rf "${TAG_DIR}/clone"
+  git init -q "${TAG_DIR}/clone"
+  (cd "${TAG_DIR}/clone" && env TAG=v24.0.6 REMOTE="file://${TAG_REMOTE}" GITHUB_OUTPUT="${TAG_DIR}/output" "$@" "${SELF_DIR}/check-tag.sh")
+}
+tag_remote "${good_back_to_dev}" "${good_release}"
+rm -f "${TAG_DIR}/output"
+if run_check_tag >/dev/null 2>&1; then pass; else fail "a pushed release passes check-tag"; fi
+assert_eq "$(printf 'version=24.0.6\nrelease_branch=release-24.0\nsha=%s\ngo_tag=v0.24.6\nnotes_path=changelog/24.0/24.0.6/release_notes.md' "${good_release}")" \
+  "$(cat "${TAG_DIR}/output" 2>/dev/null)" "check-tag derives what publishing needs from the tag"
+assert_fails "a GA tag is not a patch release" run_check_tag TAG=v24.0.0
+assert_fails "a tag of a minor version is not a patch release" run_check_tag TAG=v24.1.6
+assert_fails "a tag missing from the remote fails" run_check_tag TAG=v24.0.7
+git -C "${TAG_REMOTE}" tag -f -a -m v24.0.6 v24.0.6 "${good_release}" >/dev/null
+rm -f "${TAG_DIR}/output"
+if run_check_tag >/dev/null 2>&1; then pass; else fail "an annotated tag passes check-tag"; fi
+assert_eq "sha=${good_release}" "$(grep '^sha=' "${TAG_DIR}/output" 2>/dev/null)" "an annotated tag is peeled to its commit"
+tag_remote "${good_back_to_dev}" "${good_release}" "${good_back_to_dev}"
+assert_fails "a Go module tag on another commit fails" run_check_tag
+tag_remote "${release_base}" "${good_release}"
+assert_fails "a tag that is not on the release branch fails" run_check_tag
+tag_remote "${unbumped_release}" "${unbumped_release}"
+assert_fails "a tag whose version.go reads another version fails" run_check_tag
+tag_remote "${notes_less_release}" "${notes_less_release}"
+assert_fails "a tag without release notes fails" run_check_tag
+rm -rf "${TAG_DIR}"
+
+echo "== GitHub release"
+# publish-github.sh against stubs of gh and curl that keep the repository's
+# releases in a JSON file and log every request that changes them.
+GH_DIR="$(mktemp -d)"
+mkdir -p "${GH_DIR}/bin" "${GH_DIR}/packages"
+cat > "${GH_DIR}/bin/gh" <<'EOF'
+#!/usr/bin/env python3
+import json, os, subprocess, sys
+state_dir = os.environ["GH_STUB_DIR"]
+state_file = os.path.join(state_dir, "state.json")
+state = json.load(open(state_file))
+args = sys.argv[2:]  # after "api"
+method, jq, fields, headers, path = "GET", None, {}, [], None
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "-X": method = args[i + 1]; i += 2
+    elif a == "--jq": jq = args[i + 1]; i += 2
+    elif a == "-H": headers.append(args[i + 1]); i += 2
+    elif a == "--paginate": i += 1
+    elif a in ("-f", "-F"):
+        k, v = args[i + 1].split("=", 1)
+        if a == "-F" and v.startswith("@"): v = open(v[1:]).read()
+        elif a == "-F" and v in ("true", "false"): v = v == "true"
+        fields[k] = v; i += 2
+    else: path = a; i += 1
+path = path.split("?")[0]
+parts = path.split("/")[3:]  # after repos/OWNER/NAME
+if method != "GET":
+    with open(os.path.join(state_dir, "mutations"), "a") as log:
+        log.write(f"{method} {path} {json.dumps(fields, sort_keys=True)}\n")
+def release(rid):
+    for r in state["releases"]:
+        if r["id"] == rid: return r
+    sys.exit("gh: Not Found (HTTP 404)")
+def view(r):
+    return dict(r, assets=[{k: a[k] for k in ("id", "name", "digest")} for a in state["assets"] if a["release"] == r["id"]])
+out = None
+if parts == ["releases"] and method == "GET":
+    out = [view(r) for r in state["releases"]]
+elif parts == ["releases"] and method == "POST":
+    state["next_id"] += 1
+    r = {"id": state["next_id"], "tag_name": fields["tag_name"], "name": fields.get("name"), "body": fields.get("body"),
+         "draft": fields.get("draft", False), "html_url": f"https://github.com/r/releases/{state['next_id']}"}
+    state["releases"].append(r); out = view(r)
+elif parts[:2] == ["releases", "tags"]:
+    rs = [r for r in state["releases"] if r["tag_name"] == parts[2] and not r["draft"]]
+    if not rs: sys.exit("gh: Not Found (HTTP 404)")
+    out = view(rs[0])
+elif parts[:2] == ["releases", "assets"]:
+    aid = int(parts[2])
+    if method == "DELETE":
+        state["assets"] = [a for a in state["assets"] if a["id"] != aid]; out = ""
+    else:
+        sys.stdout.write(open(os.path.join(state_dir, "content", str(aid))).read()); sys.exit(0)
+elif len(parts) == 3 and parts[0] == "releases" and parts[2] == "assets":
+    out = view(release(int(parts[1])))["assets"]
+elif len(parts) == 2 and parts[0] == "releases":
+    r = release(int(parts[1]))
+    if method == "PATCH":
+        if "tag_name" not in fields: r["tag_name"] = "untagged-0123"
+        r.update(fields)
+    out = view(r)
+elif parts[:3] == ["git", "matching-refs", "tags"]:
+    out = [{"ref": t} for t in state["tags"] if t.startswith("refs/tags/" + parts[3])]
+else:
+    sys.exit(f"gh stub: unexpected {method} {path}")
+json.dump(state, open(state_file, "w"))
+if out == "": sys.exit(0)
+if jq:
+    sys.stdout.write(subprocess.run(["jq", "-r", jq], input=json.dumps(out), capture_output=True, text=True, check=True).stdout)
+else:
+    json.dump(out, sys.stdout)
+EOF
+cat > "${GH_DIR}/bin/curl" <<'EOF'
+#!/usr/bin/env python3
+import hashlib, json, os, shutil, sys
+state_dir = os.environ["GH_STUB_DIR"]
+state_file = os.path.join(state_dir, "state.json")
+state = json.load(open(state_file))
+sys.stdin.read()
+args = sys.argv[1:]
+upload = args[args.index("-T") + 1]
+url = args[-1]
+rid = int(url.split("/releases/")[1].split("/")[0])
+name = url.split("name=")[1]
+data = open(upload, "rb").read()
+digest = "sha256:" + hashlib.sha256(data).hexdigest()
+if name == os.environ.get("GH_STUB_CORRUPT"): digest = "sha256:" + "0" * 64
+state["next_id"] += 1
+state["assets"].append({"id": state["next_id"], "release": rid, "name": name, "digest": digest})
+os.makedirs(os.path.join(state_dir, "content"), exist_ok=True)
+shutil.copy(upload, os.path.join(state_dir, "content", str(state["next_id"])))
+with open(os.path.join(state_dir, "mutations"), "a") as log:
+    log.write(f"UPLOAD {rid} {name}\n")
+json.dump(state, open(state_file, "w"))
+print("{}")
+EOF
+chmod +x "${GH_DIR}/bin/gh" "${GH_DIR}/bin/curl"
+for package in vitess-24.0.6-abc.tar.gz vitess_24.0.6-1_amd64.deb vitess-24.0.6-1.x86_64.rpm; do
+  echo "${package}" > "${GH_DIR}/packages/${package}"
+done
+(cd "${GH_DIR}/packages" && sha256sum vitess* > SHA256SUMS)
+echo "# Release of Vitess v24.0.6" > "${GH_DIR}/notes.md"
+# gh_state TAGS: no releases, and the remote tags TAGS (space separated).
+gh_state() {
+  jq -n --arg tags "$1" '{next_id: 100, releases: [], assets: [], tags: ($tags | split(" ") | map("refs/tags/" + .))}' > "${GH_DIR}/state.json"
+  rm -rf "${GH_DIR}/mutations" "${GH_DIR}/content"
+}
+# shellcheck disable=SC2120 # assert_fails passes the arguments
+run_github() {
+  env PATH="${GH_DIR}/bin:${PATH}" GH_STUB_DIR="${GH_DIR}" GH_TOKEN=token REPO=vitessio/vitess TAG=v24.0.6 \
+    NOTES_FILE="${GH_DIR}/notes.md" PACKAGES_DIR="${GH_DIR}/packages" OUT_DIR="${GH_DIR}/out" GITHUB_STEP_SUMMARY= \
+    "$@" "${SELF_DIR}/publish-github.sh"
+}
+gh_release() {
+  jq -c '.releases[] | select(.tag_name == "v24.0.6") | {draft, make_latest}' "${GH_DIR}/state.json"
+}
+gh_assets() {
+  jq -r '.assets[].name' "${GH_DIR}/state.json" | sort | tr '\n' ' '
+}
+all_assets="SHA256SUMS vitess-24.0.6-1.x86_64.rpm vitess-24.0.6-abc.tar.gz vitess_24.0.6-1_amd64.deb "
+gh_state "v23.0.0 v23.0.9 v24.0.0 v24.0.5 v24.0.6"
+if run_github >/dev/null 2>&1; then pass; else fail "a new release is published"; fi
+assert_eq '{"draft":false,"make_latest":"true"}' "$(gh_release)" "the newest patch of the newest major becomes the latest release"
+assert_eq "${all_assets}" "$(gh_assets)" "the release holds the packages and SHA256SUMS"
+assert_eq "POST" "$(head -n 1 "${GH_DIR}/mutations" | cut -d' ' -f1)" "the release is created first"
+assert_eq "true" "$(head -n 1 "${GH_DIR}/mutations" | cut -d' ' -f3- | jq '.draft')" "the release is created as a draft"
+gh_state "v24.0.0 v24.0.6 v24.0.7"
+run_github >/dev/null 2>&1 || true
+assert_eq '{"draft":false,"make_latest":"false"}' "$(gh_release)" "a patch older than a released one does not become the latest release"
+gh_state "v24.0.0 v24.0.6 v25.0.0"
+run_github >/dev/null 2>&1 || true
+assert_eq '{"draft":false,"make_latest":"false"}' "$(gh_release)" "a patch of an older major does not become the latest release"
+# A draft left by an earlier attempt, with a stale package.
+gh_state "v24.0.0 v24.0.6"
+jq '.releases = [{id: 1, tag_name: "v24.0.6", name: "old", body: "old", draft: true, html_url: "u"}]
+  | .assets = [{id: 2, release: 1, name: "vitess-old.tar.gz", digest: "sha256:00"}]' "${GH_DIR}/state.json" > "${GH_DIR}/state.new"
+mv "${GH_DIR}/state.new" "${GH_DIR}/state.json"
+if run_github >/dev/null 2>&1; then pass; else fail "a draft left by an earlier attempt is finished"; fi
+assert_eq "${all_assets}" "$(gh_assets)" "the draft holds exactly this run's packages once published"
+assert_eq '{"draft":false,"make_latest":"true"}' "$(gh_release)" "the finished draft is published"
+assert_eq "1" "$(jq '.releases | length' "${GH_DIR}/state.json")" "finishing a draft creates no other release"
+gh_state "v24.0.0 v24.0.6"
+assert_fails "an upload whose digest differs fails" run_github GH_STUB_CORRUPT=vitess_24.0.6-1_amd64.deb
+assert_eq '{"draft":true,"make_latest":null}' "$(gh_release)" "a release whose upload differs stays a draft"
+# A published release: run again, and with its assets tampered with.
+gh_state "v24.0.0 v24.0.6"
+run_github >/dev/null 2>&1 || true
+rm -f "${GH_DIR}/mutations"
+if run_github >/dev/null 2>&1; then pass; else fail "a published release is checked"; fi
+assert_eq "" "$(cat "${GH_DIR}/mutations" 2>/dev/null)" "checking a published release changes nothing"
+assert_eq "[v24.0.6](https://github.com/r/releases/101): already published; checked." "$(sed -n 3p "${GH_DIR}/out/github.md")" \
+  "the summary says the release was only checked"
+jq '(.assets[] | select(.name == "vitess-24.0.6-1.x86_64.rpm") | .digest) = "sha256:1111"' "${GH_DIR}/state.json" > "${GH_DIR}/state.new"
+mv "${GH_DIR}/state.new" "${GH_DIR}/state.json"
+assert_fails "a published release whose asset differs from its SHA256SUMS fails" run_github
+assert_eq "" "$(cat "${GH_DIR}/mutations" 2>/dev/null)" "a changed asset of a published release is not replaced"
+jq '.assets |= map(select(.name != "SHA256SUMS"))' "${GH_DIR}/state.json" > "${GH_DIR}/state.new"
+mv "${GH_DIR}/state.new" "${GH_DIR}/state.json"
+assert_fails "a published release without SHA256SUMS fails" run_github
+assert_eq "" "$(cat "${GH_DIR}/mutations" 2>/dev/null)" "a published release without SHA256SUMS gets none"
+gh_state "v24.0.0 v24.0.6"
+run_github >/dev/null 2>&1 || true
+mv "${GH_DIR}/packages/vitess-24.0.6-1.x86_64.rpm" "${GH_DIR}/vitess-24.0.6-2.x86_64.rpm"
+(cd "${GH_DIR}/packages" && cp "${GH_DIR}/vitess-24.0.6-2.x86_64.rpm" . && sha256sum vitess* > SHA256SUMS)
+rm -f "${GH_DIR}/mutations"
+assert_fails "a published release with other packages than this run built fails" run_github
+assert_eq "" "$(cat "${GH_DIR}/mutations" 2>/dev/null)" "other packages are not added to a published release"
+gh_state "v24.0.0 v24.0.6"
+jq '.releases = [{id: 1, tag_name: "v24.0.6", draft: true}, {id: 2, tag_name: "v24.0.6", draft: true}]' "${GH_DIR}/state.json" > "${GH_DIR}/state.new"
+mv "${GH_DIR}/state.new" "${GH_DIR}/state.json"
+assert_fails "two releases of the tag fail" run_github
+assert_eq "" "$(cat "${GH_DIR}/mutations" 2>/dev/null)" "two releases of the tag are left alone"
+rm -rf "${GH_DIR}"
+
 echo "== push"
 # The remote holds only the base commit; push.sh runs in a shallow clone of
 # it into which the release commits were fetched, as in the push job.
