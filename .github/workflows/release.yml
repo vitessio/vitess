@@ -182,8 +182,8 @@ jobs:
           REPO: ${{ github.repository }}
         run: gh run download "${GITHUB_RUN_ID}" --repo "${REPO}" --name release-plan --dir "${RUNNER_TEMP}/plan"
 
-      # The release commits are authored by the App that will push them once
-      # publishing lands. Its public profile is all that is needed here.
+      # The release commits are authored by the release App, which pushes
+      # them. Its public profile is all that is needed here.
       - name: Resolve the identity of the release commits
         id: identity
         env:
@@ -444,7 +444,7 @@ jobs:
   push:
     name: Push the release
     needs: [plan, prepare, verify, build-packages, build-image, build-java]
-    if: inputs.release && github.ref_name == github.event.repository.default_branch
+    if: inputs.release && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: release

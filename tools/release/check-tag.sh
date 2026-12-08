@@ -16,7 +16,8 @@
 
 # Checks that TAG is a patch release that publish.yml may publish, and
 # derives what the publishing jobs need from it. The tag is the only input
-# of publish.yml and only the release App can create release tags, so this
+# of publish.yml and only the release App and the maintainers can create
+# release tags, so this
 # is where publishing decides that it acts on a real release: a patch tag
 # vX.0.Z with Z > 0, on the commit that its Go module tag v0.X.Z also points
 # to, on the release-X.0 branch, whose version.go reads X.0.Z and which has

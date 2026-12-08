@@ -161,6 +161,7 @@ jobs:
               - 'tools/release/**'
               - 'go/tools/release-notes/**'
               - '.github/workflows/release.yml'
+              - '.github/workflows/publish.yml'
               - '.github/actions/release-checkout/**'
               - 'go/vt/servenv/version.go'
               - 'java/**/pom.xml'

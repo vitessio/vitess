@@ -99,8 +99,9 @@ touch an allowlist of paths. The release tree does not get its own CI run: it di
 commit only in version strings, the changelog and example image tags.
 
 **Publishing works from the tag alone.** `publish.yml` runs on `main` with the tag as its only input.
-Only the release App can create release tags, and nobody can move or delete them, so the tag is the
-authorisation and publishing needs no approval of its own. Every step checks before it acts: a GitHub
+Only the release App can create release tags, and nobody else can move or delete them, so the tag is
+the authorisation and publishing needs no approval of its own. Until RC and GA releases move to the
+workflow too, the maintainers can still create and change release tags by hand (see the settings below). Every step checks before it acts: a GitHub
 release, an image tag or a Maven version that already exists is verified and never rewritten.
 Dispatching `publish.yml` again is the way to finish or repair a release, also days later; it runs the
 current code of `main`, so a bug in a publish step is fixed there first.

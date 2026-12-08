@@ -210,7 +210,7 @@ upload_bundle() {
     | curl --fail-with-body --silent --show-error -H @- \
       --form "bundle=@${bundle};type=application/octet-stream" \
       "${CENTRAL_URL}/api/v1/publisher/upload?name=${name}&publishingType=AUTOMATIC")" \
-    || die "the Central Portal refused the bundle: ${deployment:-no response}"
+    || die "the upload failed: ${deployment:-no response}"$'\n'"the Central Portal may still have received it as the deployment 'Vitess v${VERSION}'; dispatch publish.yml again only once the Central Portal shows no such deployment, or shows it published or failed"
   [[ "${deployment}" =~ ^[0-9A-Za-z-]+$ ]] || die "unexpected answer from the Central Portal to the upload: ${deployment}"
   log "== deployment ${deployment} uploaded; waiting until the Central Portal has published it"
   deadline=$((SECONDS + CENTRAL_WAIT_SECONDS))

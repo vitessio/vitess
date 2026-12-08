@@ -22,9 +22,9 @@
 # Run from a clean checkout of the planned base commit. Both commits carry
 # the committer date of that base commit, so the same plan yields the same
 # commit hashes, whichever run prepares it, as long as what the release notes
-# read from GitHub at that time (the open known issues) has not changed. Commits bypass local git
-# hooks: the content is validated here, and the workflow runs without any
-# hooks.
+# read from GitHub at that time (the open known issues) has not changed.
+# Commits bypass local git hooks: the content is validated here, and the
+# workflow runs without any hooks.
 #
 # The release notes list the pull requests of the plan, not the ones of the
 # milestone. They are rendered by go/tools/release-notes of the repository

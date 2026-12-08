@@ -3,7 +3,9 @@
 #
 # The release run of release.yml dispatches this workflow once it has pushed
 # the tags. The tag is the only input and the only authorisation: only the
-# release App can create release tags and nobody can move or delete them.
+# release App and, while RC and GA releases are still tagged by hand, the
+# maintainers can create release tags, and nobody else can move or delete
+# them.
 # Every job checks before it acts and never rewrites what is already
 # published, so dispatching this workflow again finishes or repairs a
 # release, with the current code of main.

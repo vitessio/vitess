@@ -15,9 +15,10 @@
 # limitations under the License.
 
 # Shared helpers for the patch release automation driven by
-# .github/workflows/release.yml. Every function here is a pure function of
-# its arguments and the files it is pointed at; nothing in this file talks
-# to GitHub or pushes anything. tools/release/selftest.sh covers it.
+# .github/workflows/release.yml and publish.yml. They read their arguments,
+# the files and commits they are pointed at and, for the pull requests of
+# commits, the GitHub API; nothing in this file writes to GitHub or pushes
+# anything. tools/release/selftest.sh covers it.
 
 set -euo pipefail
 # Without this, a command that fails inside $(...) does not stop the script
