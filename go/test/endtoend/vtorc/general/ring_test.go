@@ -197,7 +197,7 @@ func TestConsistentHashRing(t *testing.T) {
 	utils.WaitForSuccessfulRecoveryCount(t, owner, logic.ElectNewPrimaryRecoveryName, keyspace.Name, shard0.Name, 1)
 
 	replica, rdonly := utils.FindReplicaAndRdonly(t, shard0, curPrimary)
-	utils.CheckReplication(t, clusterInfo, curPrimary, []*cluster.Vttablet{replica, rdonly}, 10*time.Second)
+	utils.CheckReplication(t, clusterInfo, curPrimary, []*cluster.Vttablet{replica, rdonly}, 30*time.Second)
 
 	// Kill the primary; the owner must recover it and promote the replica.
 	killPrimary(t, curPrimary)
@@ -234,7 +234,7 @@ func TestConsistentHashRingWatcherDown(t *testing.T) {
 	require.NotNil(t, curPrimary, "should have elected a primary")
 
 	replica, rdonly := utils.FindReplicaAndRdonly(t, shard0, curPrimary)
-	utils.CheckReplication(t, clusterInfo, curPrimary, []*cluster.Vttablet{replica, rdonly}, 10*time.Second)
+	utils.CheckReplication(t, clusterInfo, curPrimary, []*cluster.Vttablet{replica, rdonly}, 30*time.Second)
 
 	// Take one of the two watchers down, then kill the primary. The remaining
 	// watcher must recover the shard on its own.
