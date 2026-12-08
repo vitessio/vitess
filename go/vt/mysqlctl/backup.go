@@ -471,10 +471,21 @@ func Restore(ctx context.Context, params RestoreParams) (*BackupManifest, error)
 		re             RestoreEngine
 		backupManifest *BackupManifest
 		manifest       *BackupManifest
+		// lastRestoreErr is the error of the most recent failed restore attempt.
+		lastRestoreErr error
+		// mysqldMayBeStopped is set when the most recent failed attempt used an engine that stops
+		// mysqld to restore files.
+		mysqldMayBeStopped bool
+		attempts           int
 	)
-	for attempt := 1; ; attempt++ {
+	for {
 		restorePath, err = FindBackupToRestore(ctx, params, bhs)
 		if err != nil {
+			if lastRestoreErr != nil && errors.Is(err, ErrNoCompleteBackup) {
+				// There is no older backup left to fall back to. Return why the last restore failed,
+				// since callers retry on ErrNoCompleteBackup without that context.
+				return backupManifest, lastRestoreErr
+			}
 			return nil, err
 		}
 		if restorePath.IsEmpty() {
@@ -490,6 +501,14 @@ func Restore(ctx context.Context, params RestoreParams) (*BackupManifest, error)
 		if params.DryRun {
 			return nil, nil
 		}
+		if mysqldMayBeStopped && !re.ShouldStartMySQLAfterRestore() {
+			// This engine restores into a running mysqld, which a failed restore by an engine that
+			// stops mysqld may have left stopped. Fall back to an older backup that doesn't need it.
+			params.Logger.Warn("Restore: skipping backup whose engine needs a running mysqld after a failed restore",
+				slog.String("backup_name", bh.Name()))
+			excludedBackups[bh.Name()] = true
+			continue
+		}
 		// Scope stats to selected backup engine.
 		reParams := params.Copy()
 		reParams.Stats = params.Stats.Scope(
@@ -497,21 +516,24 @@ func Restore(ctx context.Context, params RestoreParams) (*BackupManifest, error)
 			backupstats.Implementation(textutil.Title(backupEngineImplementation)),
 		)
 
+		attempts++
 		manifest, err = re.ExecuteRestore(ctx, reParams, bh)
 		if err == nil {
 			break
 		}
-		if !params.canFallBackToOlderBackup() || attempt >= maxRestoreAttempts {
+		if !params.canFallBackToOlderBackup() || attempts >= maxRestoreAttempts {
 			return backupManifest, err
 		}
 		// The selected backup could not be restored. Exclude it and fall back to the next-older
 		// complete backup rather than failing to bring the tablet up.
 		params.Logger.Warn("Restore: error restoring from backup, falling back to an older backup",
 			slog.String("backup_name", bh.Name()),
-			slog.Int("attempt", attempt),
+			slog.Int("attempt", attempts),
 			slog.Int("max_attempts", maxRestoreAttempts),
 			slog.Any("error", err))
 		excludedBackups[bh.Name()] = true
+		lastRestoreErr = err
+		mysqldMayBeStopped = re.ShouldStartMySQLAfterRestore()
 	}
 
 	if re.ShouldStartMySQLAfterRestore() { // all engines except mysqlshell since MySQL is always running there
