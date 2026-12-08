@@ -167,12 +167,12 @@ func TestIsInRingSegment_NoShardOrphaned(t *testing.T) {
 	}
 }
 
-// TestIsInRingSegment_ResizePreservesCoverage is the core property: a resize of
-// m instances keeps at least max(0, watchersPerShard-m) of a shard's watchers.
-// For m=1 that is watchersPerShard-1. This is what rendezvous hashing buys over
-// modulo, where nearly every shard would remap at once. It also documents the
-// limit: once m >= watchersPerShard the old and new watcher sets can be
-// disjoint.
+// TestIsInRingSegment_ResizePreservesCoverage is the core property: for rings
+// of at least watchersPerShard instances, a resize of m instances keeps at
+// least max(0, watchersPerShard-m) of a shard's watchers. For m=1 that is
+// watchersPerShard-1. This is what rendezvous hashing buys over modulo, where
+// nearly every shard would remap at once. It also documents the limit: once
+// m >= watchersPerShard the old and new watcher sets can be disjoint.
 //
 // This bounds the overlap of the two watcher sets, not live coverage. Each
 // instance restarts to adopt a new ring size, so whether a shard stays watched

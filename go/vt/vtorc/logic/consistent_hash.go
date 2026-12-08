@@ -60,10 +60,10 @@ func higherRank(weightA uint64, indexA int, weightB uint64, indexB int) bool {
 // at least max(0, k-m) and can become disjoint once m >= k.
 // TestIsInRingSegment_ResizePreservesCoverage asserts this bound.
 //
-// The bound holds when the larger of the two rings has at least k instances. A
-// ring of at most k instances has every instance watching every shard, so
-// resizing it can share fewer watchers than the bound says: with k=3, going
-// from 2 instances to 1 shares one.
+// The bound holds when the larger of the two rings has at least k instances. If
+// it has fewer, every instance watches every shard in both rings, so the sets
+// share only as many watchers as the smaller ring has instances. That can be
+// fewer than the bound says: with k=3, going from 2 instances to 1 shares one.
 //
 // Turning that set overlap into gap-free live coverage during a resize must
 // account for the restart each instance needs to adopt new ring flags: it is
@@ -75,7 +75,11 @@ func higherRank(weightA uint64, indexA int, weightB uint64, indexB int) bool {
 // surviving instance onto the new size before removing any old index. In
 // arbitrary restart order (any one instance offline at a time) at least one
 // watcher survives only when the old and new watcher sets share >= 2
-// instances, i.e. a change of at most k-2 instances per rollout.
+// instances. When the larger of the two rings has at least k instances, that is
+// a change of at most k-2 instances per rollout. When it has fewer, the sets
+// share as many watchers as the smaller ring has instances, so a resize to or
+// from a single instance never qualifies: with k=3, removing index 1 before
+// restarting index 0 in a 2 to 1 shrink leaves every shard unwatched.
 //
 // When ringSize <= watchersPerShard every instance is always within the top-k,
 // so all instances watch every shard — matching the full-fleet default.
