@@ -60,6 +60,11 @@ func higherRank(weightA uint64, indexA int, weightB uint64, indexB int) bool {
 // at least max(0, k-m) and can become disjoint once m >= k.
 // TestIsInRingSegment_ResizePreservesCoverage asserts this bound.
 //
+// The bound holds when the larger of the two rings has at least k instances. A
+// ring of at most k instances has every instance watching every shard, so
+// resizing it can share fewer watchers than the bound says: with k=3, going
+// from 2 instances to 1 shares one.
+//
 // Turning that set overlap into gap-free live coverage during a resize must
 // account for the restart each instance needs to adopt new ring flags: it is
 // briefly offline while restarting, so it does not watch during that window.
