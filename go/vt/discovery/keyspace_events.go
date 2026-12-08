@@ -1103,9 +1103,11 @@ func (kss *keyspaceState) isServing() bool {
 
 // onSrvVSchema is called from a Watcher in the topo server whenever the SrvVSchema is updated by Vitess.
 // For the purposes here, we are interested in updates to the RoutingRules,
-// ShardRoutingRules or KeyspaceRoutingRules.
-// In addition, the traffic switcher updates SrvVSchema when the DeniedTables attributes in a Shard
-// record is modified.
+// ShardRoutingRules or KeyspaceRoutingRules, which tell whether a MoveTables
+// has switched its writes. Changes to the DeniedTables of a Shard record don't
+// update the SrvVSchema (see MarkShardMoveTablesSwitching), so a cancelled
+// switch is seen here only because cancelMigration rebuilds the SrvVSchema
+// once it has reverted them.
 func (kss *keyspaceState) onSrvVSchema(vs *vschemapb.SrvVSchema, err error) bool {
 	kss.mu.Lock()
 	defer kss.mu.Unlock()

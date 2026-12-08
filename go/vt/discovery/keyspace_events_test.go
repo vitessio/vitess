@@ -2059,6 +2059,26 @@ func TestMoveTablesBufferingLifecycle(t *testing.T) {
 		assert.Equal(t, MoveTablesSwitched, ev.MoveTablesState.State)
 	})
 
+	t.Run("a switched shard doesn't release another still switching", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		// -80 has switched its writes shard by shard, and 80- is switching.
+		l.apply(l.unswitchedRules(), []*vschemapb.ShardRoutingRule{
+			{FromKeyspace: "source", ToKeyspace: "target", Shard: "-80"},
+			{FromKeyspace: "target", ToKeyspace: "source", Shard: "80-"},
+		})
+		l.deny(t, "-80", "t1")
+		l.deny(t, "80-", "t1")
+		l.mark(t, "80-")
+		l.mark(t, "-80")
+		l.requireNoEvent(t, "-80 has switched while 80- is switching")
+		l.apply(l.unswitchedRules(), []*vschemapb.ShardRoutingRule{
+			{FromKeyspace: "source", ToKeyspace: "target", Shard: "-80"},
+			{FromKeyspace: "source", ToKeyspace: "target", Shard: "80-"},
+		})
+		ev := l.requireEvent(t, "80-'s shard rule switched")
+		assert.Equal(t, MoveTablesSwitched, ev.MoveTablesState.State)
+	})
+
 	t.Run("a mark doesn't overrule a SrvVSchema that found the switch", func(t *testing.T) {
 		l := newMoveTablesLifecycle(t)
 		l.startSwitch(t)

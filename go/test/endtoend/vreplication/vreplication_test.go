@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"runtime"
 	"strconv"
@@ -2070,10 +2071,53 @@ func testSwitchWritesErrorHandling(t *testing.T, sourceTablets, targetTablets []
 		// after the timeout is reached -- as the vplayer query is blocking
 		// on the table lock in the MySQL layer.
 		wg := sync.WaitGroup{}
+		// The writer below must not outlive the test, even if it fails.
+		defer wg.Wait()
+		switchDone := make(chan struct{})
+		// Writes the switch denies are buffered until it is cancelled, and
+		// then succeed on the source. They autocommit: VTGate doesn't retry a
+		// statement in a transaction once its buffering ends.
+		moveTables := workflowType == binlogdatapb.VReplicationWorkflowType_MoveTables.String()
+		var stopsBefore map[string]int
+		var writeConn *mysql.Conn
+		if moveTables {
+			stopsBefore = bufferStops(t, sourceKs)
+			writeConn = getConnection(t, vc.ClusterConfig.hostname, vc.ClusterConfig.vtgateMySQLPort)
+			defer writeConn.Close()
+			_, err = writeConn.ExecuteFetch(fmt.Sprintf("use `%s`", sourceKs), 1, false)
+			require.NoError(t, err)
+		}
+		var writeErrs []error
+		slowWrite := false
 		wg.Go(func() {
+			defer close(switchDone)
 			out, err = vc.VtctldClient.ExecuteCommandWithOutput(workflowType, "--workflow", workflow, "--target-keyspace", targetKs,
 				"SwitchTraffic", "--tablet-types=primary", "--timeout", timeout.String())
 		})
+		if moveTables {
+			// The writes start halfway through the switch, so that the cancel
+			// usually comes within the buffer's maximum duration. A write
+			// buffered for longer than that, on a slow runner, ends its
+			// buffering legitimately and fails its retry.
+			wg.Go(func() {
+				next := time.After(timeout / 2)
+				for i := numTestRows; i < numTestRows+600; i++ {
+					select {
+					case <-switchDone:
+						return
+					case <-next:
+					}
+					next = time.After(100 * time.Millisecond)
+					start := time.Now()
+					_, err := writeConn.ExecuteFetch(fmt.Sprintf("insert into customer (cid, name) values (%d, 'bufferedCustomer')",
+						startingTestRowID+i), 1, false)
+					slowWrite = slowWrite || time.Since(start) > loadTestBufferingWindowDuration
+					if err != nil {
+						writeErrs = append(writeErrs, err)
+					}
+				}
+			})
+		}
 		time.Sleep(timeout)
 		// Now we can unblock things and let it continue.
 		unlockTargetTable()
@@ -2083,6 +2127,22 @@ func testSwitchWritesErrorHandling(t *testing.T, sourceTablets, targetTablets []
 		require.Error(t, err)
 		require.Contains(t, out, "failed to sync up replication between the source and target")
 		require.NotContains(t, out, "cancel migration failed")
+		if moveTables {
+			// The cancel, not a health update or the buffer's maximum
+			// duration, ended the buffering of the denied writes.
+			stops := bufferStops(t, sourceKs)
+			for reason, count := range stops {
+				stops[reason] = count - stopsBefore[reason]
+			}
+			if slowWrite {
+				log.Info("a write was buffered for longer than the buffer's maximum duration",
+					slog.Any("stops", stops), slog.Any("errors", writeErrs))
+			} else {
+				assert.Empty(t, writeErrs, "writes buffered during the cancelled switch failed")
+				assert.Positive(t, stops["MoveTablesSwitchCancelled"], "the cancel didn't end the buffering of %s's writes", sourceKs)
+				assert.Zero(t, stops["MaxDurationExceeded"]+stops["NewPrimarySeen"], "buffer stops: %v", stops)
+			}
+		}
 		// Confirm that queries still work fine.
 		_, err = execVtgateQuery(vtgateConn, sourceKs, "select * from customer limit 1")
 		require.NoError(t, err)

@@ -683,32 +683,38 @@ func getDebugVar(t *testing.T, port int, varPath []string) (string, error) {
 // ended a buffering legitimately.
 func assertBufferStopsOnSwitch(t *testing.T, keyspace string, slowSwitch bool) {
 	t.Helper()
-	switched := 0
+	stops := bufferStops(t, keyspace)
+	for _, reason := range []string{"MaxDurationExceeded", "NewPrimarySeen", "MoveTablesSwitchCancelled"} {
+		if reason == "MaxDurationExceeded" && slowSwitch && stops[reason] > 0 {
+			log.Info("a slow MoveTables switch ended buffering at its maximum duration",
+				slog.Int("count", stops[reason]))
+			continue
+		}
+		assert.Zero(t, stops[reason], "MoveTables buffering of %s ended with %s", keyspace, reason)
+	}
+	assert.Positive(t, stops["MoveTablesSwitchedTraffic"], "no buffering of %s's writes ended on a MoveTables switch", keyspace)
+}
+
+// bufferStops returns the number of times the vtgates stopped buffering the
+// keyspace's requests, by reason, over all its shards.
+func bufferStops(t *testing.T, keyspace string) map[string]int {
+	t.Helper()
+	stops := make(map[string]int)
 	for _, cell := range vc.Cells {
 		for _, vtgate := range cell.Vtgates {
-			stops, err := getDebugVar(t, vtgate.Port, []string{"BufferStops"})
+			vars, err := getDebugVar(t, vtgate.Port, []string{"BufferStops"})
 			require.NoError(t, err)
 			counts := make(map[string]int)
-			require.NoError(t, json.Unmarshal([]byte(stops), &counts))
+			require.NoError(t, json.Unmarshal([]byte(vars), &counts))
 			for key, count := range counts {
-				if count == 0 || !strings.HasPrefix(key, keyspace+".") {
+				if !strings.HasPrefix(key, keyspace+".") {
 					continue
 				}
-				switch {
-				case strings.HasSuffix(key, ".MaxDurationExceeded") && slowSwitch:
-					log.Info("a slow MoveTables switch ended buffering at its maximum duration",
-						slog.String("stop", key), slog.Int("count", count))
-				case strings.HasSuffix(key, ".MaxDurationExceeded"), strings.HasSuffix(key, ".NewPrimarySeen"),
-					strings.HasSuffix(key, ".MoveTablesSwitchCancelled"):
-					assert.Failf(t, "MoveTables buffering didn't end on the switch",
-						"vtgate %d: %s = %d", vtgate.Port, key, count)
-				case strings.HasSuffix(key, ".MoveTablesSwitchedTraffic"):
-					switched += count
-				}
+				stops[key[strings.LastIndex(key, ".")+1:]] += count
 			}
 		}
 	}
-	assert.Positive(t, switched, "no buffering of %s's writes ended on a MoveTables switch", keyspace)
+	return stops
 }
 
 func confirmWorkflowHasCopiedNoData(t *testing.T, defaultTargetKs, workflow string) {
