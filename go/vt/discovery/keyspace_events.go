@@ -1146,8 +1146,8 @@ func (kss *keyspaceState) isServing() bool {
 // ShardRoutingRules or KeyspaceRoutingRules, which tell whether a MoveTables
 // has switched its writes. Changes to the DeniedTables of a Shard record don't
 // update the SrvVSchema (see MarkShardMoveTablesSwitching), so a cancelled
-// switch is seen here only because cancelMigration rebuilds the SrvVSchema
-// once it has reverted them.
+// switch is seen here only if an unrelated SrvVSchema update follows it. A held
+// shard's health updates see it otherwise (see rereadMarkLocked).
 func (kss *keyspaceState) onSrvVSchema(vs *vschemapb.SrvVSchema, err error) bool {
 	kss.mu.Lock()
 	defer kss.mu.Unlock()

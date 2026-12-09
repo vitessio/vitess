@@ -913,6 +913,18 @@ func TestMoveTablesBufferingEndsOnSwitch(t *testing.T) {
 	t.Run("cancel", func(t *testing.T) {
 		mb := newMoveTablesBuffering(t, enabledConfig())
 		released := mb.bufferWrite(t)
+		// cancelMigration allows the writes on the source again, with no
+		// SrvVSchema update: the source primary's next health update shows
+		// it.
+		mb.deny(t)
+		mb.hc.Broadcast(mb.primary)
+		require.NoError(t, <-released)
+		mb.requireStop(t, stopMoveTablesSwitchCancelled)
+	})
+
+	t.Run("SrvVSchema update after a cancel", func(t *testing.T) {
+		mb := newMoveTablesBuffering(t, enabledConfig())
+		released := mb.bufferWrite(t)
 		mb.deny(t)
 		mb.saveRules(t, unswitchedRules())
 		require.NoError(t, <-released)

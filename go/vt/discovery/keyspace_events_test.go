@@ -1991,8 +1991,9 @@ func TestOnSrvVSchemaUnregistersAfterDelete(t *testing.T) {
 
 // TestMoveTablesBufferingLifecycle drives a KeyspaceEventWatcher through the
 // buffering of a MoveTables switch of writes: MarkShardMoveTablesSwitching
-// starts it, and only a SrvVSchema update that shows the switch, a cancel, the
-// mark's own shard read or its expiry ends it.
+// starts it, and only a SrvVSchema update that shows the switch or its cancel,
+// a read of the marked shard (when the mark starts, and on each serving health
+// update of its primary) that finds no switch, or the mark's expiry ends it.
 func TestMoveTablesBufferingLifecycle(t *testing.T) {
 	t.Run("health update during the switch doesn't release", func(t *testing.T) {
 		l := newMoveTablesLifecycle(t)
@@ -2029,7 +2030,7 @@ func TestMoveTablesBufferingLifecycle(t *testing.T) {
 		assert.Equal(t, MoveTablesSwitched, ev.MoveTablesState.State)
 	})
 
-	t.Run("cancel releases", func(t *testing.T) {
+	t.Run("SrvVSchema update after a cancel releases", func(t *testing.T) {
 		l := newMoveTablesLifecycle(t)
 		l.startSwitch(t)
 		l.deny(t, "-80")
@@ -2163,7 +2164,7 @@ func TestMoveTablesBufferingLifecycle(t *testing.T) {
 		assert.Equal(t, MoveTablesNone, ev.MoveTablesState.Typ)
 	})
 
-	t.Run("cancel after a SrvVSchema found the switch releases", func(t *testing.T) {
+	t.Run("SrvVSchema update after a cancel the last one found switching releases", func(t *testing.T) {
 		l := newMoveTablesLifecycle(t)
 		l.deny(t, "-80", "t1")
 		l.unswitched()

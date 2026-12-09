@@ -2088,19 +2088,20 @@ func testSwitchWritesErrorHandling(t *testing.T, sourceTablets, targetTablets []
 			require.NoError(t, err)
 		}
 		var writeErrs []error
-		slowWrite := false
+		var firstWrite, switchEnd time.Time
 		wg.Go(func() {
 			defer close(switchDone)
 			out, err = vc.VtctldClient.ExecuteCommandWithOutput(workflowType, "--workflow", workflow, "--target-keyspace", targetKs,
 				"SwitchTraffic", "--tablet-types=primary", "--timeout", timeout.String())
+			switchEnd = time.Now()
 		})
 		if moveTables {
-			// The writes start halfway through the switch, so that the cancel
-			// usually comes within the buffer's maximum duration. A write
-			// buffered for longer than that, on a slow runner, ends its
-			// buffering legitimately and fails its retry.
+			// The writes start at least a second before the switch times
+			// out, so that the cancel and the source primary's next health
+			// update (the tablets send one every 5s) usually come within the
+			// buffer's maximum duration.
 			wg.Go(func() {
-				next := time.After(timeout / 2)
+				next := time.After(timeout - time.Second)
 				for i := numTestRows; i < numTestRows+600; i++ {
 					select {
 					case <-switchDone:
@@ -2108,10 +2109,11 @@ func testSwitchWritesErrorHandling(t *testing.T, sourceTablets, targetTablets []
 					case <-next:
 					}
 					next = time.After(100 * time.Millisecond)
-					start := time.Now()
+					if firstWrite.IsZero() {
+						firstWrite = time.Now()
+					}
 					_, err := writeConn.ExecuteFetch(fmt.Sprintf("insert into customer (cid, name) values (%d, 'bufferedCustomer')",
 						startingTestRowID+i), 1, false)
-					slowWrite = slowWrite || time.Since(start) > loadTestBufferingWindowDuration
 					if err != nil {
 						writeErrs = append(writeErrs, err)
 					}
@@ -2128,14 +2130,22 @@ func testSwitchWritesErrorHandling(t *testing.T, sourceTablets, targetTablets []
 		require.Contains(t, out, "failed to sync up replication between the source and target")
 		require.NotContains(t, out, "cancel migration failed")
 		if moveTables {
-			// The cancel, not a health update or the buffer's maximum
-			// duration, ended the buffering of the denied writes.
+			// The cancel, seen on the source primary's first health update
+			// after it, ended the buffering of the denied writes, not the
+			// buffer's maximum duration.
 			stops := bufferStops(t, sourceKs)
 			for reason, count := range stops {
 				stops[reason] = count - stopsBefore[reason]
 			}
-			if slowWrite {
-				log.Info("a write was buffered for longer than the buffer's maximum duration",
+			// The cancel is seen up to a health update interval after the
+			// switch command returns. On a runner slow enough that the
+			// first write's buffering could reach its maximum duration
+			// before that, it ends there legitimately.
+			healthUpdateInterval := 5 * time.Second
+			slowRunner := switchEnd.Sub(firstWrite) > loadTestBufferingWindowDuration-healthUpdateInterval-time.Second
+			if slowRunner {
+				log.Info("the switch was too slow to cancel within the buffer's maximum duration",
+					slog.Duration("buffered_before_cancel", switchEnd.Sub(firstWrite)),
 					slog.Any("stops", stops), slog.Any("errors", writeErrs))
 			} else {
 				assert.Empty(t, writeErrs, "writes buffered during the cancelled switch failed")

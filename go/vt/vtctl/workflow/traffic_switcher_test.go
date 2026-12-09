@@ -364,9 +364,6 @@ func TestCancelMigration_TABLES(t *testing.T) {
 		// reverse cancels a ReverseTraffic: a forward switch of the reverse
 		// workflow, whose own reverse workflow is the original one.
 		reverse bool
-		// multiTenant cancels a multi-tenant migration, which reverts no
-		// denied tables and so doesn't rebuild the SrvVSchema.
-		multiTenant bool
 		// sourceShards are the source keyspace's shards; the default is "0".
 		sourceShards []string
 		// originalStreams are the original workflow's streams that the
@@ -377,14 +374,6 @@ func TestCancelMigration_TABLES(t *testing.T) {
 	}{
 		{
 			name: "SwitchTraffic",
-			queries: map[int][]string{
-				200: {"update _vt.vreplication set state='Running', message='' where db_name='vt_targetks' and workflow='wf1'"},
-				100: {"delete from _vt.vreplication where db_name = 'vt_sourceks' and workflow = 'wf1_reverse'"},
-			},
-		},
-		{
-			name:        "multi-tenant SwitchTraffic",
-			multiTenant: true,
 			queries: map[int][]string{
 				200: {"update _vt.vreplication set state='Running', message='' where db_name='vt_targetks' and workflow='wf1'"},
 				100: {"delete from _vt.vreplication where db_name = 'vt_sourceks' and workflow = 'wf1_reverse'"},
@@ -451,9 +440,6 @@ func TestCancelMigration_TABLES(t *testing.T) {
 			}
 			ts, _, err := env.ws.getWorkflowState(ctx, keyspace, workflow)
 			require.NoError(t, err)
-			if tc.multiTenant {
-				ts.options = &vtctldatapb.WorkflowOptions{TenantId: "tenant"}
-			}
 
 			sm, err := BuildStreamMigrator(ctx, ts, false, sqlparser.NewTestParser())
 			require.NoError(t, err)
@@ -482,22 +468,12 @@ func TestCancelMigration_TABLES(t *testing.T) {
 			err = topo.CheckKeyspaceLocked(ctx, ts.sourceKeyspace)
 			require.NoError(t, err)
 
-			// Reverting the denied tables changes nothing in the SrvVSchema,
-			// so vtgates learn of the cancel only from its rebuild.
-			require.NoError(t, env.ts.DeleteSrvVSchema(ctx, defaultCellName))
-
 			err = ts.cancelMigration(ctx, sm)
 			require.NoError(t, err)
 
 			// Expect the queries to be cleared
 			for tabletID := range tc.queries {
 				assert.Empty(t, env.tmc.vrQueries[tabletID])
-			}
-			_, err = env.ts.GetSrvVSchema(ctx, defaultCellName)
-			if tc.multiTenant {
-				assert.True(t, topo.IsErrType(err, topo.NoNode), "a multi-tenant cancel must not rebuild the SrvVSchema: %v", err)
-			} else {
-				assert.NoError(t, err, "cancelMigration must rebuild the SrvVSchema")
 			}
 		})
 	}
