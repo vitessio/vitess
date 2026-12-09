@@ -2272,6 +2272,26 @@ func TestMoveTablesBufferingLifecycle(t *testing.T) {
 		assert.Equal(t, MoveTablesShardByShard, ev.MoveTablesState.Typ)
 		assert.Equal(t, MoveTablesSwitched, ev.MoveTablesState.State)
 	})
+
+	t.Run("a shard-by-shard switch whose table rules are deleted keeps buffering", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		create := []*vschemapb.ShardRoutingRule{
+			{FromKeyspace: "target", ToKeyspace: "source", Shard: "-80"},
+			{FromKeyspace: "target", ToKeyspace: "source", Shard: "80-"},
+		}
+		l.apply(l.unswitchedRules(), create)
+		l.deny(t, "-80", "t1")
+		l.mark(t, "-80")
+		// The 80- workflow's Cancel deletes the table rules the workflows
+		// share and its own shard rule, so no rule names the source as a
+		// from-keyspace any more.
+		l.apply(nil, create[:1])
+		l.requireNoEvent(t, "a SrvVSchema update without the table rules while -80 is switching")
+		l.deny(t, "-80")
+		l.apply(nil, create[:1])
+		ev := l.requireEvent(t, "cancelled switch")
+		assert.Equal(t, MoveTablesNone, ev.MoveTablesState.Typ)
+	})
 }
 
 // moveTablesLifecycle is the fixture of TestMoveTablesBufferingLifecycle: a

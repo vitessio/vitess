@@ -559,7 +559,8 @@ func (mts MoveTablesState) String() string {
 // unquoted keyspace.table form), for regular as well as shard-by-shard
 // workflows, at every stage from Create until Complete deletes the rules and
 // the denied tables together. A keyspace not referenced by any rule therefore
-// cannot be part of an in-progress MoveTables.
+// cannot start a MoveTables; one already in a MoveTables state is read anyway
+// (see getMoveTablesStatus).
 //
 // Three deliberate limits of this gate:
 //
@@ -667,7 +668,12 @@ func (kss *keyspaceState) getMoveTablesStatus(vs *vschemapb.SrvVSchema) (*MoveTa
 	// update, and falling through fetches all of the keyspace's shard records
 	// from the global topo server — an unrelated routing rule must not turn
 	// one SrvVSchema write into a cluster-wide shard-record read storm.
-	if !rulesReferenceKeyspace(vs, kss.keyspace) {
+	// A keyspace already in a MoveTables state is read anyway: the rules can
+	// stop naming it while its tables are still denied, such as when a sibling
+	// shard-by-shard workflow's Cancel deletes the table rules they share, and
+	// only its shard records can tell that from a cancel of its own. It is read
+	// until the switch completes or is cancelled.
+	if !rulesReferenceKeyspace(vs, kss.keyspace) && !kss.movingTablesLocked() {
 		return &MoveTablesState{Typ: MoveTablesNone, State: MoveTablesUnknown}, nil
 	}
 
@@ -680,6 +686,12 @@ func (kss *keyspaceState) getMoveTablesStatus(vs *vschemapb.SrvVSchema) (*MoveTa
 		return &MoveTablesState{Typ: MoveTablesNone, State: MoveTablesUnknown}, err
 	}
 	return moveTablesStatusFromShards(kss.keyspace, vs, shardInfos), nil
+}
+
+// movingTablesLocked reports whether the keyspace is in a MoveTables state,
+// set by a SrvVSchema update or a mark.
+func (kss *keyspaceState) movingTablesLocked() bool {
+	return kss.moveTablesState != nil && kss.moveTablesState.Typ != MoveTablesNone
 }
 
 // readShards reads the given shard records of a keyspace from the global topo
@@ -1136,7 +1148,7 @@ func (kss *keyspaceState) onSrvVSchema(vs *vschemapb.SrvVSchema, err error) bool
 			slog.String("error_code", vterrors.Code(kerr).String()))
 		return true
 	}
-	wasMoveTables := kss.moveTablesState != nil && kss.moveTablesState.Typ != MoveTablesNone
+	wasMoveTables := kss.movingTablesLocked()
 	// This classification read every shard, so it replaces the marks'.
 	kss.moveTablesState = newState
 	kss.srvVSchemaSwitching = newState.Typ != MoveTablesNone &&
