@@ -157,7 +157,6 @@ func (aj *ApplyJoin) AddJoinPredicate(ctx *plancontext.PlanningContext, expr sql
 	for _, pred := range preds {
 		lhsID := TableID(aj.LHS)
 		col := breakExpressionInLHSandRHS(ctx, unwrapJoinPredicate(pred), lhsID)
-		col.Original = pred
 		if pushDown {
 			newPred := ctx.PredTracker.NewJoinPredicate(col.RHSExpr)
 			col.JoinPredicateID = &newPred.ID

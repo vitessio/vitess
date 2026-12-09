@@ -2510,5 +2510,119 @@
         "Query": "select a from (select 1 from dual union all select 2 from dual) as dt(a) where exists (with recursive qn as (select a * 0 as b from dual union all select b + 1 from qn where b = 0) select 1 from qn where b = a)"
       }
     }
+  },
+  {
+    "comment": "recursive CTE term keeps its placeholder when its route merges with a NOT EXISTS subquery",
+    "query": "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT w.id+1 FROM w LEFT JOIN music e ON e.id = w.id WHERE NOT EXISTS (SELECT 1 FROM music m2 WHERE m2.id = e.id)) SELECT * FROM w",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT w.id+1 FROM w LEFT JOIN music e ON e.id = w.id WHERE NOT EXISTS (SELECT 1 FROM music m2 WHERE m2.id = e.id)) SELECT * FROM w",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "JoinVars": {
+          "w_id": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select id from `user` where 1 != 1",
+            "Query": "select id from `user`"
+          },
+          {
+            "OperatorType": "VindexLookup",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "Values": [
+              ":w_id"
+            ],
+            "Vindex": "music_user_map",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "IN",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select `name`, keyspace_id from name_user_vdx where 1 != 1",
+                "Query": "select `name`, keyspace_id from name_user_vdx where `name` in ::__vals",
+                "Values": [
+                  "::name"
+                ],
+                "Vindex": "user_index"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "ByDestination",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select :w_id + 1 as `w.id+1` from (select 1 from dual where 1 != 1) as _vt_cte left join music as e on e.id = :w_id where 1 != 1",
+                "Query": "select :w_id + 1 as `w.id+1` from (select 1 from dual) as _vt_cte left join music as e on e.id = :w_id where not exists (select 1 from music as m2 where m2.id = e.id)"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "recursive CTE term keeps its placeholder when its route merges again with another join",
+    "query": "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT e.id FROM w LEFT JOIN user e ON e.id = w.id JOIN user_extra ue ON ue.user_id = e.id) SELECT * FROM w",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT e.id FROM w LEFT JOIN user e ON e.id = w.id JOIN user_extra ue ON ue.user_id = e.id) SELECT * FROM w",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "JoinVars": {
+          "w_id": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select id from `user` where 1 != 1",
+            "Query": "select id from `user`"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select e.id from (select 1 from dual where 1 != 1) as _vt_cte left join `user` as e on e.id = :w_id, user_extra as ue where 1 != 1",
+            "Query": "select e.id from (select 1 from dual) as _vt_cte left join `user` as e on e.id = :w_id, user_extra as ue where ue.user_id = e.id",
+            "Values": [
+              ":w_id"
+            ],
+            "Vindex": "user_index"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
   }
 ]

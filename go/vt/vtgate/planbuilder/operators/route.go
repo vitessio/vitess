@@ -51,12 +51,6 @@ type (
 		// this field will contain the conditions under which this route is valid
 		Conditions []engine.Condition
 
-		// NoRoutesSpecialHandling is set when an unmerged CTE is omitted from
-		// an outer join and replaced by a synthesized dual placeholder. Such a
-		// route must still be sent to an arbitrary shard when routing yields no
-		// destination, otherwise the NULL-extended preserved row is lost.
-		NoRoutesSpecialHandling bool
-
 		ResultColumns int
 	}
 

@@ -36,6 +36,10 @@ type (
 		dmlOperator        Operator
 		inJoin             bool
 		syntheticDualCount int
+		// materializedPlaceholder records that a 1-row placeholder was added for
+		// an outer-join side omitted from the SQL, so the built statement needs
+		// to be sent somewhere even when routing finds no destination.
+		materializedPlaceholder bool
 	}
 )
 
@@ -47,23 +51,19 @@ func (qb *queryBuilder) asOrderAndLimit() sqlparser.OrderAndLimit {
 	return qb.stmt.(sqlparser.OrderAndLimit)
 }
 
-func ToSQL(ctx *plancontext.PlanningContext, op Operator) (_ sqlparser.Statement, _ Operator, err error) {
+// ToSQL builds the statement for op. The boolean reports that the statement
+// holds a placeholder for an omitted outer-join side, which the engine route
+// must account for when routing yields no destination.
+func ToSQL(ctx *plancontext.PlanningContext, op Operator) (_ sqlparser.Statement, _ Operator, _ bool, err error) {
 	defer PanicHandler(&err)
 
 	q := &queryBuilder{ctx: ctx}
 	buildQuery(op, q)
-	if sel, ok := q.stmt.(*sqlparser.Select); ok && len(sel.From) == 0 && (sel.SelectExprs == nil || len(sel.SelectExprs.Exprs) == 0) {
-		sel.SelectExprs = &sqlparser.SelectExprs{
-			Exprs: []sqlparser.SelectExpr{
-				&sqlparser.AliasedExpr{Expr: sqlparser.NewIntLiteral("1")},
-			},
-		}
-	}
 	if ctx.SemTable != nil {
 		q.sortTables()
 	}
 	sqlparser.RemoveKeyspaceIgnoreSysSchema(q.stmt)
-	return q.stmt, q.dmlOperator, nil
+	return q.stmt, q.dmlOperator, q.materializedPlaceholder, nil
 }
 
 // includeTable will return false if the table is a CTE, and it is not merged
@@ -639,6 +639,7 @@ func (qb *queryBuilder) addSyntheticDualTable(others ...sqlparser.Statement) {
 		return
 	}
 	sel.From = append(sel.From, qb.syntheticDualTableExpr(others...))
+	qb.materializedPlaceholder = true
 }
 
 func (qb *queryBuilder) syntheticDualTableExpr(others ...sqlparser.Statement) sqlparser.TableExpr {
@@ -719,6 +720,7 @@ func buildApplyJoin(op *ApplyJoin, qb *queryBuilder) {
 		// placeholder so both the ON predicate and null-extension survive.
 		qb.addSyntheticDualTable(qbR.stmt)
 		qbR.addSyntheticDualTable(qb.stmt)
+		qb.materializedPlaceholder = qb.materializedPlaceholder || qbR.materializedPlaceholder
 		qb.joinWith(qbR, pred, op.JoinType)
 		return
 	}
@@ -732,6 +734,7 @@ func buildApplyJoin(op *ApplyJoin, qb *queryBuilder) {
 	default:
 		qb.joinWith(qbR, pred, op.JoinType)
 	}
+	qb.materializedPlaceholder = qb.materializedPlaceholder || qbR.materializedPlaceholder
 }
 
 func buildUnion(op *Union, qb *queryBuilder) {
@@ -747,6 +750,7 @@ func buildUnion(op *Union, qb *queryBuilder) {
 		qbOther := &queryBuilder{ctx: qb.ctx}
 		buildQuery(src, qbOther)
 		qb.unionWith(qbOther, op.distinct)
+		qb.materializedPlaceholder = qb.materializedPlaceholder || qbOther.materializedPlaceholder
 	}
 }
 
@@ -817,6 +821,7 @@ func buildRecursiveCTE(op *RecurseCTE, qb *queryBuilder) {
 	buildQuery(op.Seed(), qb)
 	qbR := &queryBuilder{ctx: qb.ctx}
 	buildQuery(op.Term(), qbR)
+	qb.materializedPlaceholder = qb.materializedPlaceholder || qbR.materializedPlaceholder
 	infoFor, err := qb.ctx.SemTable.TableInfoFor(op.OuterID)
 	if err != nil {
 		panic(err)

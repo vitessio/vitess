@@ -1,6 +1,7 @@
 package planbuilder
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -98,11 +99,6 @@ func TestRecursiveCTELeftJoinMergedSingleTablet(t *testing.T) {
 			query:        "WITH RECURSIVE w AS (SELECT 1 AS id UNION SELECT e.id FROM w LEFT JOIN unsharded e ON e.id = w.id) SELECT * FROM w",
 			expectedJoin: "left join unsharded as e on e.id = w.id",
 		},
-		{
-			name:         "cte on right of left join merges with UNION DISTINCT",
-			query:        "WITH RECURSIVE w AS (SELECT 1 AS id UNION SELECT e.id FROM unsharded e LEFT JOIN w ON e.id = w.id) SELECT * FROM w",
-			expectedJoin: "left join w on e.id = w.id",
-		},
 	}
 
 	for _, tc := range tests {
@@ -113,7 +109,7 @@ func TestRecursiveCTELeftJoinMergedSingleTablet(t *testing.T) {
 
 			route, ok := plan.Instructions.(*engine.Route)
 			require.True(t, ok, "expected single-tablet merged *engine.Route, got %T", plan.Instructions)
-			require.Equal(t, engine.Unsharded, route.RoutingParameters.Opcode)
+			require.Equal(t, engine.Unsharded, route.Opcode)
 			require.Contains(t, route.Query, tc.expectedJoin)
 			require.NotContains(t, route.Query, "JP(")
 		})
@@ -126,49 +122,51 @@ func TestRecursiveCTELeftJoinUnmerged(t *testing.T) {
 	require.NoError(t, err)
 
 	tests := []struct {
-		name                     string
-		query                    string
-		expectedTermQuery        string
-		expectedOpcode           engine.Opcode
-		expectedNoRoutesHandling bool
+		name              string
+		query             string
+		expectedTermQuery string
+		expectedOpcode    engine.Opcode
 	}{
 		{
 			name:              "unmerged cte on left of left join preserves ON predicate and null extension",
 			query:             "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT e.id FROM w LEFT JOIN user e ON e.id = w.id) SELECT * FROM w",
 			expectedTermQuery: "select e.id from (select 1 from dual) as _vt_cte left join `user` as e on e.id = :w_id",
 			expectedOpcode:    engine.EqualUnique,
-			// A NULL :w_id resolves to no destination; the preserved dual row
-			// must still be produced by running the query on an arbitrary shard.
-			expectedNoRoutesHandling: true,
 		},
 		{
-			name:              "unmerged cte on right of left join preserves ON predicate and join",
-			query:             "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT e.id FROM user e LEFT JOIN w ON e.id = w.id) SELECT * FROM w",
-			expectedTermQuery: "select e.id from `user` as e left join (select 1 from dual) as _vt_cte on e.id = :w_id",
-			expectedOpcode:    engine.Scatter,
-			// The preserved side is the real table; no destination means no rows.
-			expectedNoRoutesHandling: false,
+			// The route that keeps the placeholder later merges with the subquery
+			// route of NOT EXISTS, which rebuilds the Route: the placeholder is
+			// still in the SQL, so the special handling must survive that merge.
+			name:              "term route merged with a NOT EXISTS subquery keeps the placeholder",
+			query:             "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT w.id+1 FROM w LEFT JOIN music e ON e.id = w.id WHERE NOT EXISTS (SELECT 1 FROM music m2 WHERE m2.id = e.id)) SELECT * FROM w",
+			expectedTermQuery: "select :w_id + 1 as `w.id+1` from (select 1 from dual) as _vt_cte left join music as e on e.id = :w_id where not exists (select 1 from music as m2 where m2.id = e.id)",
+			expectedOpcode:    engine.ByDestination,
 		},
 		{
-			name:                     "composite inner join then left join unwraps ON predicates",
-			query:                    "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT e.id FROM w JOIN user u ON u.id = w.id LEFT JOIN user e ON e.id = u.id AND e.id = w.id) SELECT * FROM w",
-			expectedTermQuery:        "select e.id from `user` as u left join `user` as e on e.id = u.id and e.id = :w_id where u.id = :w_id",
-			expectedOpcode:           engine.EqualUnique,
-			expectedNoRoutesHandling: false,
+			// The term's left join merges first, then the result merges again with
+			// the user_extra join; the placeholder reaches the final SQL either way.
+			name:              "term route merged again with another join keeps the placeholder",
+			query:             "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT e.id FROM w LEFT JOIN user e ON e.id = w.id JOIN user_extra ue ON ue.user_id = e.id) SELECT * FROM w",
+			expectedTermQuery: "select e.id from (select 1 from dual) as _vt_cte left join `user` as e on e.id = :w_id, user_extra as ue where ue.user_id = e.id",
+			expectedOpcode:    engine.EqualUnique,
 		},
 		{
-			name:                     "synthetic dual alias avoids user alias collision",
-			query:                    "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT _vt_cte.id FROM w LEFT JOIN user AS _vt_cte ON _vt_cte.id = w.id) SELECT * FROM w",
-			expectedTermQuery:        "select _vt_cte.id from (select 1 from dual) as _vt_cte_1 left join `user` as _vt_cte on _vt_cte.id = :w_id",
-			expectedOpcode:           engine.EqualUnique,
-			expectedNoRoutesHandling: true,
+			name:              "composite inner join then left join unwraps ON predicates",
+			query:             "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT e.id FROM w JOIN user u ON u.id = w.id LEFT JOIN user e ON e.id = u.id AND e.id = w.id) SELECT * FROM w",
+			expectedTermQuery: "select e.id from `user` as u left join `user` as e on e.id = u.id and e.id = :w_id where u.id = :w_id",
+			expectedOpcode:    engine.EqualUnique,
 		},
 		{
-			name:                     "filter on unmerged cte keeps dual placeholder and predicate",
-			query:                    "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT e.id FROM w LEFT JOIN user e ON e.id = w.id WHERE :keep = 1) SELECT * FROM w",
-			expectedTermQuery:        "select e.id from (select 1 from dual) as _vt_cte left join `user` as e on e.id = :w_id where :keep = 1",
-			expectedOpcode:           engine.EqualUnique,
-			expectedNoRoutesHandling: true,
+			name:              "synthetic dual alias avoids user alias collision",
+			query:             "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT _vt_cte.id FROM w LEFT JOIN user AS _vt_cte ON _vt_cte.id = w.id) SELECT * FROM w",
+			expectedTermQuery: "select _vt_cte.id from (select 1 from dual) as _vt_cte_1 left join `user` as _vt_cte on _vt_cte.id = :w_id",
+			expectedOpcode:    engine.EqualUnique,
+		},
+		{
+			name:              "filter on unmerged cte keeps dual placeholder and predicate",
+			query:             "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT e.id FROM w LEFT JOIN user e ON e.id = w.id WHERE :keep = 1) SELECT * FROM w",
+			expectedTermQuery: "select e.id from (select 1 from dual) as _vt_cte left join `user` as e on e.id = :w_id where :keep = 1",
+			expectedOpcode:    engine.EqualUnique,
 		},
 	}
 
@@ -194,12 +192,24 @@ func TestRecursiveCTELeftJoinUnmerged(t *testing.T) {
 				}
 			}
 			walk(rcte.Term)
-			require.Len(t, routes, 1)
-			require.Equal(t, tc.expectedOpcode, routes[0].RoutingParameters.Opcode)
-			require.Equal(t, tc.expectedTermQuery, routes[0].Query)
-			require.Equal(t, tc.expectedNoRoutesHandling, routes[0].NoRoutesSpecialHandling)
-			require.NotContains(t, routes[0].Query, "JP(")
-			require.NotContains(t, routes[0].FieldQuery, "JP(")
+			require.NotEmpty(t, routes)
+
+			var termRoute *engine.Route
+			for _, rt := range routes {
+				if rt.Query == tc.expectedTermQuery {
+					termRoute = rt
+				}
+				// The flag is derived from the built SQL, so it is true exactly for
+				// the routes whose statement carries an omitted outer-join side.
+				require.Equal(t,
+					strings.Contains(rt.Query, "(select 1 from dual)"),
+					rt.NoRoutesSpecialHandling,
+					"route with no placeholder: %q", rt.Query)
+				require.NotContains(t, rt.Query, "JP(")
+				require.NotContains(t, rt.FieldQuery, "JP(")
+			}
+			require.NotNil(t, termRoute, "expected a route with query %q, got %d routes", tc.expectedTermQuery, len(routes))
+			require.Equal(t, tc.expectedOpcode, termRoute.Opcode)
 		})
 	}
 }

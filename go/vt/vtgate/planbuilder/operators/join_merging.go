@@ -52,14 +52,7 @@ func (jm *joinMerger) mergeJoinInputs(ctx *plancontext.PlanningContext, lhs, rhs
 			debugNoRewrite("apply join merge blocked: dual routing with non-inner join type %s and multi-shard routing %s", jm.joinType.ToString(), newRouting.OpCode().String())
 			return nil
 		}
-		merged := jm.merge(ctx, lhsRoute, rhsRoute, newRouting)
-		if !jm.joinType.IsInner() && isCTERecursionRoute(lhsRoute) {
-			// The CTE side is omitted from the SQL and replaced by a dual
-			// placeholder. If the routing finds no destination, the engine must
-			// still run the query somewhere to get the NULL-extended row.
-			merged.NoRoutesSpecialHandling = true
-		}
-		return merged
+		return jm.merge(ctx, lhsRoute, rhsRoute, newRouting)
 
 	// If a dual is on the right side.
 	case b == dual:
@@ -235,25 +228,6 @@ func getRoutingType(r Routing) routingType {
 	panic(fmt.Sprintf("switch should be exhaustive, got %T", r))
 }
 
-// isCTERecursionRoute reports whether r is the placeholder route for a
-// recursive CTE reference, which has a QueryTable but no vschema table. Pushed
-// filters or projections around the table are unwrapped first.
-func isCTERecursionRoute(r *Route) bool {
-	src := r.Source
-	for {
-		switch op := src.(type) {
-		case *Filter:
-			src = op.Source
-		case *Projection:
-			src = op.Source
-		case *Table:
-			return op.QTable != nil && op.VTable == nil
-		default:
-			return false
-		}
-	}
-}
-
 func newJoinMerge(predicates []sqlparser.Expr, joinType sqlparser.JoinType) *joinMerger {
 	return &joinMerger{
 		predicates: predicates,
@@ -299,7 +273,5 @@ func (jm *joinMerger) merge(ctx *plancontext.PlanningContext, op1, op2 *Route, r
 		MergedWith:    []*Route{op2},
 		Routing:       r,
 		Conditions:    conditions,
-		// A placeholder materialized for one input survives in the merged SQL.
-		NoRoutesSpecialHandling: op1.NoRoutesSpecialHandling || op2.NoRoutesSpecialHandling,
 	}
 }
