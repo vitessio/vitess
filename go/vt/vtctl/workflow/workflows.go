@@ -272,10 +272,6 @@ func (wf *workflowFetcher) buildWorkflows(
 	copyStatesByShardStreamId map[string][]*vtctldatapb.Workflow_Stream_CopyState,
 	req *vtctldatapb.GetWorkflowsRequest,
 ) ([]*vtctldatapb.Workflow, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
 	workflowsMap := make(map[string]*vtctldatapb.Workflow, len(results))
 	workflowMetadataMap := make(map[string]*workflowMetadata, len(results))
 
