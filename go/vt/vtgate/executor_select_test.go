@@ -1385,6 +1385,30 @@ func TestSelectBindvars(t *testing.T) {
 	testQueryLog(t, executor, logChan, "TestExecute", "SELECT", "select id from `user` where `name` = :name", 2)
 }
 
+// A negative key from CASE or COALESCE has the type of all the branches, and
+// still routes like the integer.
+func TestSelectEqualNegativeKeyFromCaseCoalesce(t *testing.T) {
+	// normalized, the literals are bind variables and the expression is compiled
+	executor, sbc1, sbc2, _, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
+	session := &vtgatepb.Session{TargetString: "@primary"}
+
+	_, err := executorExec(ctx, executor, session, "select id from user where id = -13", nil)
+	require.NoError(t, err)
+	// the key -13 is in the shard of sbc1
+	require.Len(t, sbc1.Queries, 1)
+	require.NotContains(t, sbc1.Queries[0].Sql, "1 != 1")
+
+	for _, expr := range []string{"coalesce(-13, 'x')", "coalesce(-13, 1.5)", "coalesce(-13, 1e0)", "if(1, -13, 'x')"} {
+		sbc1.Queries, sbc2.Queries = nil, nil
+		_, err := executorExec(ctx, executor, session, "select id from user where id = "+expr, nil)
+		require.NoError(t, err)
+		require.Len(t, sbc1.Queries, 1, expr)
+		// a key with no destination only asks for the fields, with "1 != 1"
+		assert.NotContains(t, sbc1.Queries[0].Sql, "1 != 1", expr)
+		assert.Empty(t, sbc2.Queries, expr)
+	}
+}
+
 func TestSelectEqual(t *testing.T) {
 	executor, sbc1, sbc2, sbclookup, ctx := createExecutorEnv(t)
 

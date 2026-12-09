@@ -25,6 +25,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/key"
@@ -119,9 +120,10 @@ func (vind *Hash) Hash(id sqltypes.Value) ([]byte, error) {
 	var num uint64
 	var err error
 
-	if id.IsSigned() {
+	// CASE and COALESCE can return a negative integer as a DECIMAL, a DOUBLE or
+	// text, which is the same signed key.
+	if str := id.RawStr(); id.IsSigned() || strings.HasPrefix(str, "-") {
 		// This is ToUint64 with no check on negative values.
-		str := id.ToString()
 		var ival int64
 		ival, err = strconv.ParseInt(str, 10, 64)
 		num = uint64(ival)

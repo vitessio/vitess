@@ -559,6 +559,10 @@ func wider(e eval, ct ctype) bool {
 	case sqltypes.IsNumber(ct.Type):
 		return e.SQLType() != ct.Type
 	case sqltypes.IsDateOrTime(ct.Type):
+		// a kept VECTOR is not a temporal value
+		if _, ok := e.(*evalTemporal); !ok {
+			return true
+		}
 		prec := temporalPrecision(ct)
 		return prec >= 0 && e.Size() > prec
 	case sqltypes.IsTextOrBinary(ct.Type):

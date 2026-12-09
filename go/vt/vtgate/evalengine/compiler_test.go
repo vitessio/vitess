@@ -2172,6 +2172,29 @@ func typedColumns(t *testing.T, expr string) (evalengine.Expr, []sqltypes.Value,
 	return translated, row, err
 }
 
+// A VECTOR chosen where the type is temporal is left to the interpreter: the
+// operator above must not read it as a temporal value.
+func TestCaseCoalesceVectorAsTemporal(t *testing.T) {
+	for _, expr := range []string{
+		"COALESCE(vec, dt) + 0",
+		"COALESCE(vec, dt) = dt",
+		"YEAR(COALESCE(vec, dt))",
+		"(CASE WHEN c0 THEN dt ELSE vec END) + 0",
+		"IFNULL(vec, dt) + 0",
+	} {
+		t.Run(expr, func(t *testing.T) {
+			translated, row, err := typedColumns(t, expr)
+			require.NoError(t, err)
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(vtenv.NewTestEnv(), time.UTC))
+			env.Row = row
+			assert.NotPanics(t, func() {
+				_, err = env.Evaluate(translated)
+			})
+			assert.NoError(t, err)
+		})
+	}
+}
+
 // A CASE or COALESCE that cannot be compiled fails translation, also below an
 // operator or function that compiles it as an argument.
 func TestCaseCoalesceCompileError(t *testing.T) {

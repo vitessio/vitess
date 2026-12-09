@@ -642,6 +642,10 @@ func (c *CaseExpr) eval(env *ExpressionEnv) (eval, error) {
 	if !matched {
 		return nil, nil
 	}
+	// the type does not count a VECTOR, and a VECTOR has no temporal value
+	if result != nil && result.SQLType() == sqltypes.Vector && sqltypes.IsDateOrTime(ta.result()) {
+		return result, nil
+	}
 	return evalCoerce(result, ta.result(), ta.size, ta.scale, ca.result().Collation, env.now, env.sqlmode.AllowZeroDate())
 }
 
