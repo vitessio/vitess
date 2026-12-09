@@ -17,13 +17,9 @@ limitations under the License.
 package vtcombo
 
 import (
-<<<<<<< HEAD
 	"context"
-||||||| parent of bb9f452a9c (Synchronize vtcombo database lifecycle and tablet registry access (#21713))
-=======
 	"fmt"
 	"sync"
->>>>>>> bb9f452a9c (Synchronize vtcombo database lifecycle and tablet registry access (#21713))
 	"testing"
 	"time"
 
