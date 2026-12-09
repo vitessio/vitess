@@ -283,6 +283,7 @@ func (i *refreshTestActionInfo) TransactionID() int64           { return i.trans
 func (i *refreshTestActionInfo) ReservedID() int64              { return i.reservedID }
 func (i *refreshTestActionInfo) RowsAffected() bool             { return false }
 func (i *refreshTestActionInfo) Alias() *topodatapb.TabletAlias { return i.alias }
+func (i *refreshTestActionInfo) SentSettings() bool             { return false }
 
 // TestTempTableCommandLease verifies the command-scoped lease: an immediate
 // refresh when the command starts, and a settling refresh when it stops —

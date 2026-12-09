@@ -24,7 +24,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"vitess.io/vitess/go/mysql/sqlerror"
+	"vitess.io/vitess/go/mysql/sqlmode"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtgatepb "vitess.io/vitess/go/vt/proto/vtgate"
@@ -32,6 +35,8 @@ import (
 
 type fakeInfo struct {
 	transactionID int64
+	reservedID    int64
+	sentSettings  bool
 	alias         *topodatapb.TabletAlias
 }
 
@@ -40,7 +45,7 @@ func (s *fakeInfo) TransactionID() int64 {
 }
 
 func (s *fakeInfo) ReservedID() int64 {
-	return 0
+	return s.reservedID
 }
 
 func (s *fakeInfo) RowsAffected() bool {
@@ -49,6 +54,10 @@ func (s *fakeInfo) RowsAffected() bool {
 
 func (s *fakeInfo) Alias() *topodatapb.TabletAlias {
 	return s.alias
+}
+
+func (s *fakeInfo) SentSettings() bool {
+	return s.sentSettings
 }
 
 func info(txId, uid int) ShardActionInfo {
@@ -332,7 +341,7 @@ func TestSettingsVersion(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, sessionInfo.NeedsSettingsCatchUp)
 
-	session.RecordSettingsVersion(alias, 5)
+	session.RecordSettingsVersion(alias, 5, session.SettingsVersion)
 	sessionInfo, err = session.FindAndChangeSessionIfInSingleTxMode("ks", "-80", topodatapb.TabletType_UNKNOWN, vtgatepb.TransactionMode_MULTI)
 	require.NoError(t, err)
 	assert.False(t, sessionInfo.NeedsSettingsCatchUp)
@@ -345,22 +354,273 @@ func TestRecordSettingsVersion(t *testing.T) {
 	otherAlias := &topodatapb.TabletAlias{Cell: "cell", Uid: 2}
 	ss := &vtgatepb.Session_ShardSession{Target: &querypb.Target{Keyspace: "ks", Shard: "-80"}, TabletAlias: alias, ReservedId: 5}
 	session := NewSafeSession(&vtgatepb.Session{InReservedConn: true, SettingsVersion: 3, PostSessions: []*vtgatepb.Session_ShardSession{ss}})
-	session.RecordSettingsVersion(alias, 6)
-	session.RecordSettingsVersion(otherAlias, 5)
+	session.RecordSettingsVersion(alias, 6, session.SettingsVersion)
+	session.RecordSettingsVersion(otherAlias, 5, session.SettingsVersion)
 	assert.Zero(t, ss.SettingsVersion, "another connection")
-	session.RecordSettingsVersion(alias, 5)
+	session.RecordSettingsVersion(alias, 5, session.SettingsVersion)
 	assert.EqualValues(t, 3, ss.SettingsVersion)
 
 	ls := &vtgatepb.Session_ShardSession{ReservedId: 6, TabletAlias: alias}
 	session.SetLockSession(ls)
 	assert.EqualValues(t, 3, ls.SettingsVersion, "a new lock session holds the session's settings")
 	session.SetSystemVariable("time_zone", "'+01:00'")
-	session.RecordSettingsVersion(alias, 6)
+	session.RecordSettingsVersion(alias, 6, session.SettingsVersion)
 	assert.EqualValues(t, 4, ls.SettingsVersion)
 	assert.EqualValues(t, 3, ss.SettingsVersion)
 
 	session.SetCommitOrder(vtgatepb.CommitOrder_POST)
 	require.NoError(t, session.ResetShard(alias))
-	session.RecordSettingsVersion(alias, 5)
+	session.RecordSettingsVersion(alias, 5, session.SettingsVersion)
 	assert.EqualValues(t, 3, ss.SettingsVersion, "a removed shard session")
+}
+
+// settingsSession returns a session with one reserved shard session on
+// alias, reserved ID 5, stamped at 0.
+func settingsSession(alias *topodatapb.TabletAlias) (*SafeSession, *vtgatepb.Session_ShardSession) {
+	ss := &vtgatepb.Session_ShardSession{Target: &querypb.Target{Keyspace: "ks", Shard: "-80"}, TabletAlias: alias, ReservedId: 5}
+	return NewSafeSession(&vtgatepb.Session{InReservedConn: true, ShardSessions: []*vtgatepb.Session_ShardSession{ss}}), ss
+}
+
+func catchUpSQL(cu SettingsCatchUp) []string {
+	out := []string{cu.SQL}
+	for _, s := range cu.Settings {
+		out = append(out, s.SQL)
+	}
+	return out
+}
+
+// TestSettingsSince checks that a catch-up sends the names changed since
+// the stamp and the marked names, and resets a marked name a rollback
+// deleted.
+func TestSettingsSince(t *testing.T) {
+	session := NewSafeSession(&vtgatepb.Session{})
+	session.SetSystemVariable("time_zone", "'+01:00'")
+	session.SetSystemVariable("sql_safe_updates", "1")
+	session.SetSystemVariable("foreign_key_checks", "0")
+
+	cu := session.SettingsSince(1, nil)
+	assert.EqualValues(t, 3, cu.Version)
+	assert.Equal(t, []string{
+		"set foreign_key_checks = 0, sql_safe_updates = 1",
+		"set foreign_key_checks = 0",
+		"set sql_safe_updates = 1",
+	}, catchUpSQL(cu))
+	assert.Equal(t, []string{"foreign_key_checks", "sql_safe_updates"}, cu.Names())
+
+	cu = session.SettingsSince(3, map[string]int64{"time_zone": 0})
+	assert.Equal(t, []string{"set time_zone = '+01:00'", "set time_zone = '+01:00'"}, catchUpSQL(cu))
+
+	cu = session.SettingsSince(3, nil)
+	assert.Empty(t, cu.Settings)
+	assert.Empty(t, cu.SQL)
+
+	// a rollback deletes a name with no previous value
+	session.rejected = map[string]uint64{"time_zone": 1, "foreign_key_checks": 3}
+	session.hasRejected.Store(true)
+	session.ResolvePendingSettings()
+	cu = session.SettingsSince(3, map[string]int64{"time_zone": 0, "foreign_key_checks": 0})
+	// the global isn't a constant, so each name goes alone
+	assert.Equal(t, []string{
+		"",
+		"set foreign_key_checks = @@global.foreign_key_checks",
+		"set time_zone = default",
+	}, catchUpSQL(cu))
+}
+
+// TestSettingsSinceFlagsMark checks that a marked list of flags that isn't
+// above the stamp starts over with the default command, since MySQL merges
+// an assigned list into the connection's.
+func TestSettingsSinceFlagsMark(t *testing.T) {
+	session := NewSafeSession(&vtgatepb.Session{})
+	session.SetSystemVariable("optimizer_switch", "'index_merge=off'")
+	session.SetSystemVariable("optimizer_trace", "_binary'enabled=on'")
+
+	cu := session.SettingsSince(2, map[string]int64{"optimizer_switch": 0, "optimizer_trace": 0})
+	assert.Equal(t, []string{
+		"set optimizer_switch = 'default,index_merge=off', optimizer_trace = _binary'default,enabled=on'",
+		"set optimizer_switch = 'default,index_merge=off'",
+		"set optimizer_trace = _binary'default,enabled=on'",
+	}, catchUpSQL(cu))
+
+	// above the stamp, the stored list is sent as is unless it is marked:
+	// the list merges into whatever flag a lost set changed
+	cu = session.SettingsSince(0, nil)
+	assert.Equal(t, "set optimizer_switch = 'index_merge=off', optimizer_trace = _binary'enabled=on'", cu.SQL)
+	cu = session.SettingsSince(0, map[string]int64{"optimizer_switch": 0})
+	assert.Equal(t, "set optimizer_switch = 'default,index_merge=off', optimizer_trace = _binary'enabled=on'", cu.SQL)
+
+	session.rejected = map[string]uint64{"optimizer_switch": 1}
+	session.hasRejected.Store(true)
+	session.ResolvePendingSettings()
+	cu = session.SettingsSince(2, map[string]int64{"optimizer_switch": 0})
+	assert.Equal(t, "set optimizer_switch = default", cu.SQL)
+}
+
+// TestPendingSystemVariable checks that a stored value is pending with the
+// value it replaced until a kept connection accepts it, and that a refusal
+// rolls it back at the end of the statement unless a connection accepted it.
+func TestPendingSystemVariable(t *testing.T) {
+	alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
+	session, ss := settingsSession(alias)
+
+	session.SetSystemVariable("time_zone", "'+01:00'")
+	assert.True(t, session.IsPendingSystemVariable("time_zone"))
+	assert.Nil(t, session.PendingSystemVariables["time_zone"].Previous, "no previous value")
+	session.RecordSettingsVersion(alias, 5, 1)
+	assert.False(t, session.IsPendingSystemVariable("time_zone"))
+
+	// a value the session never applied is replaced, keeping the committed one
+	session.SetSystemVariable("time_zone", "'+02:00'")
+	session.SetSystemVariable("time_zone", "'+03:00'")
+	pending := session.PendingSystemVariables["time_zone"]
+	assert.Equal(t, "'+01:00'", pending.GetPrevious())
+	assert.EqualValues(t, 1, pending.PreviousVersion)
+	assert.EqualValues(t, 3, session.SystemVariableVersions["time_zone"])
+
+	// a SET back to the previous value is a change at a fresh version
+	session.SetSystemVariable("time_zone", "'+01:00'")
+	assert.EqualValues(t, 4, session.SystemVariableVersions["time_zone"])
+	assert.True(t, session.IsPendingSystemVariable("time_zone"))
+	session.SetSystemVariable("time_zone", "'+03:00'")
+
+	// a refusal rolls back at the end of the statement, to the old version
+	assert.False(t, session.Refused(alias, 5, 0, 1, Setting{Name: "time_zone"}, sqlerror.ERUnknownTimeZone))
+	assert.Equal(t, "'+03:00'", session.SystemVariables["time_zone"], "resolved at the end of the statement")
+	session.ResolvePendingSettings()
+	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+	assert.EqualValues(t, 1, session.SystemVariableVersions["time_zone"])
+	assert.False(t, session.IsPendingSystemVariable("time_zone"))
+	assert.EqualValues(t, 5, session.SettingsVersion, "the counter never goes back")
+
+	// an acceptance anywhere in the statement wins over a refusal
+	session.SetSystemVariable("time_zone", "'+04:00'")
+	assert.False(t, session.Refused(alias, 5, 0, 1, Setting{Name: "time_zone"}, sqlerror.ERUnknownTimeZone))
+	session.AcceptSetting(alias, 5, Setting{Name: "time_zone", Version: 6})
+	session.ResolvePendingSettings()
+	assert.Equal(t, "'+04:00'", session.SystemVariables["time_zone"])
+	assert.False(t, session.IsPendingSystemVariable("time_zone"))
+
+	// a rollback with no previous value deletes the name
+	session.SetSystemVariable("sql_safe_updates", "1")
+	session.Refused(alias, 5, 0, ss.SettingsVersion, Setting{Name: "sql_safe_updates"}, sqlerror.ERWrongValueForVar)
+	session.ResolvePendingSettings()
+	assert.NotContains(t, session.SystemVariables, "sql_safe_updates")
+	assert.NotContains(t, session.SystemVariableVersions, "sql_safe_updates")
+
+	// a stamp with proof commits, one without doesn't
+	session.SetSystemVariable("sql_safe_updates", "1")
+	require.NoError(t, session.AppendOrUpdate(ss.Target, &fakeInfo{transactionID: 9, alias: alias}, &vtgatepb.Session_ShardSession{Target: ss.Target}, vtgatepb.TransactionMode_MULTI))
+	assert.True(t, session.IsPendingSystemVariable("sql_safe_updates"), "a plain begin sends no settings")
+	require.NoError(t, session.AppendOrUpdate(ss.Target, &fakeInfo{transactionID: 9, sentSettings: true, alias: alias}, &vtgatepb.Session_ShardSession{Target: ss.Target}, vtgatepb.TransactionMode_MULTI))
+	assert.False(t, session.IsPendingSystemVariable("sql_safe_updates"), "a reserveBegin sent them")
+
+	// a value an older vtgate overwrote leaves a dead pending entry
+	session.SetSystemVariable("default_week_format", "1")
+	session.SystemVariables["default_week_format"] = "2"
+	assert.False(t, session.IsPendingSystemVariable("default_week_format"))
+	session.Refused(alias, 5, 0, 0, Setting{Name: "default_week_format"}, sqlerror.ERWrongValueForVar)
+	session.ResolvePendingSettings()
+	assert.Equal(t, "2", session.SystemVariables["default_week_format"])
+
+	// the session carries versions, pending values and marks through a round trip
+	session.MarkUncertain(alias, 5, []string{"time_zone"}, 7)
+	data, err := session.MarshalVT()
+	require.NoError(t, err)
+	got := &vtgatepb.Session{}
+	require.NoError(t, got.UnmarshalVT(data))
+	assert.True(t, proto.Equal(session.Session, got))
+	assert.Equal(t, map[string]int64{"time_zone": 7}, got.ShardSessions[0].UncertainSettings)
+	assert.NotEmpty(t, got.PendingSystemVariables)
+	assert.NotEmpty(t, got.SystemVariableVersions)
+}
+
+// TestUncertainMarks checks that marks force a catch-up and stay with the
+// connection until a catch-up sends them or the connection is gone.
+func TestUncertainMarks(t *testing.T) {
+	alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
+	session, ss := settingsSession(alias)
+	session.SetSystemVariable("time_zone", "'+01:00'")
+	session.RecordSettingsVersion(alias, 5, 1)
+
+	session.MarkUncertain(alias, 5, []string{"time_zone", "sql_mode"}, 3)
+	session.MarkUncertain(alias, 5, []string{"time_zone"}, 4)
+	session.MarkUncertain(alias, 6, []string{"profiling"}, 4)
+	assert.Equal(t, map[string]int64{"time_zone": 4, "sql_mode": 3}, ss.UncertainSettings)
+
+	info, err := session.FindAndChangeSessionIfInSingleTxMode("ks", "-80", topodatapb.TabletType_UNKNOWN, vtgatepb.TransactionMode_MULTI)
+	require.NoError(t, err)
+	assert.True(t, info.NeedsSettingsCatchUp, "a current stamp with a mark")
+	assert.Equal(t, ss.UncertainSettings, info.UncertainSettings)
+
+	session.RecordSettingsVersion(alias, 5, 1)
+	assert.Empty(t, ss.UncertainSettings)
+	info, err = session.FindAndChangeSessionIfInSingleTxMode("ks", "-80", topodatapb.TabletType_UNKNOWN, vtgatepb.TransactionMode_MULTI)
+	require.NoError(t, err)
+	assert.False(t, info.NeedsSettingsCatchUp)
+
+	// a commit that renews the reserved ID in place and ResetTx keep them
+	session.MarkUncertain(alias, 5, []string{"time_zone"}, 3)
+	ss.TransactionId = 0
+	session.ResetTx()
+	require.Len(t, session.ShardSessions, 1)
+	assert.Equal(t, map[string]int64{"time_zone": 3}, session.ShardSessions[0].UncertainSettings)
+
+	// a slot with no reservation never catches up
+	ss.ReservedId = 0
+	info, err = session.FindAndChangeSessionIfInSingleTxMode("ks", "-80", topodatapb.TabletType_UNKNOWN, vtgatepb.TransactionMode_MULTI)
+	require.NoError(t, err)
+	assert.False(t, info.NeedsSettingsCatchUp)
+
+	// a new reserved ID is a connection that received every setting
+	require.NoError(t, session.AppendOrUpdate(ss.Target, &fakeInfo{reservedID: 8, sentSettings: true, alias: alias}, ss, vtgatepb.TransactionMode_MULTI))
+	assert.Empty(t, ss.UncertainSettings)
+
+	session.MarkUncertain(alias, 8, []string{"time_zone"}, 0)
+	require.NoError(t, session.ResetShard(alias))
+	assert.Empty(t, session.ShardSessions)
+
+	ls := &vtgatepb.Session_ShardSession{ReservedId: 6, TabletAlias: alias}
+	session.SetLockSession(ls)
+	session.MarkUncertain(alias, 6, []string{"time_zone"}, 0)
+	assert.True(t, session.LockSessionInfo().NeedsSettingsCatchUp)
+	session.ResetLock()
+	assert.Nil(t, session.LockSessionInfo().ShardSession)
+}
+
+// TestSettingsSinceNonConstantReset checks that a reset value that isn't a
+// constant is never combined with other names: the tablet refuses a
+// non-constant sql_mode in a set with other assignments.
+func TestSettingsSinceNonConstantReset(t *testing.T) {
+	session := NewSafeSession(&vtgatepb.Session{})
+	session.SetSystemVariable("time_zone", "'+01:00'")
+
+	cu := session.SettingsSince(0, map[string]int64{"sql_mode": 0})
+	assert.Empty(t, cu.SQL)
+	assert.Equal(t, []string{
+		"set sql_mode = " + sqlmode.NeutralizedGlobalExpr,
+		"set time_zone = '+01:00'",
+	}, catchUpSQL(cu)[1:])
+
+	cu = session.SettingsSince(1, map[string]int64{"sql_mode": 0})
+	assert.Equal(t, "set sql_mode = "+sqlmode.NeutralizedGlobalExpr, cu.SQL, "alone, it is one statement")
+
+	cu = session.SettingsSince(0, map[string]int64{"profiling": 0})
+	assert.Equal(t, "set profiling = default, time_zone = '+01:00'", cu.SQL, "default is a constant")
+}
+
+// TestNestedStatementDoesNotResolve checks that only the outermost
+// statement on a session rolls back refused values: a nested one may run
+// beside a sibling that is applying the value.
+func TestNestedStatementDoesNotResolve(t *testing.T) {
+	alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
+	session, _ := settingsSession(alias)
+	session.SetSystemVariable("time_zone", "'+01:00'")
+
+	session.BeginStatement()
+	session.BeginStatement()
+	session.Refused(alias, 5, 0, 0, Setting{Name: "time_zone"}, sqlerror.ERUnknownTimeZone)
+	session.EndStatement()
+	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"], "a nested statement")
+	session.EndStatement()
+	assert.NotContains(t, session.SystemVariables, "time_zone")
 }
