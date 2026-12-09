@@ -203,7 +203,8 @@ func (s *Server) LockName(ctx context.Context, dirPath, contents string) (topo.L
 // lock is used by Lock(), LockWithTTL(), LockName(), TryLock() and primary election.
 // If wait is false, it returns a topo.NodeExists error instead of
 // waiting for older lock files to go away. With untilUnlock, the
-// lease's KeepAlive runs until Unlock. Otherwise it runs only as long as ctx.
+// lease's KeepAlive does not end with ctx, and Unlock stops it; see
+// keepAlive. Otherwise it runs only as long as ctx.
 func (s *Server) lock(ctx context.Context, dirPath, contents string, ttl int, wait, untilUnlock bool) (topo.LockDescriptor, error) {
 	nodePath := path.Join(s.root, dirPath, locksPath)
 
