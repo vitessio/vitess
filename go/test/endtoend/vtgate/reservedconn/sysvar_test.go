@@ -24,7 +24,10 @@ import (
 	"time"
 
 	"vitess.io/vitess/go/mysql/sqlerror"
+	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/test/endtoend/cluster"
 	"vitess.io/vitess/go/test/endtoend/utils"
+	"vitess.io/vitess/go/vt/vtgate/vtgateconn"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1068,28 +1071,56 @@ func threadValue(t *testing.T, direct *mysql.Conn, connID, variable string) stri
 	return qr.Rows[0][0].ToString()
 }
 
+// grpcSession returns a gRPC session with system settings enabled, which
+// lets a test store a value the session's connections never checked, as a
+// session that moved between vtgates can carry.
+func grpcSession(t *testing.T, target string) *vtgateconn.VTGateSession {
+	t.Helper()
+	conn, err := cluster.DialVTGate(t.Context(), t.Name(), fmt.Sprintf("%s:%d", clusterInstance.Hostname, clusterInstance.VtgateGrpcPort), "", "")
+	require.NoError(t, err)
+	t.Cleanup(conn.Close)
+	session := conn.Session(target, nil)
+	session.SessionPb().EnableSystemSettings = true
+	return session
+}
+
+func grpcExec(t *testing.T, session *vtgateconn.VTGateSession, query string) *sqltypes.Result {
+	t.Helper()
+	qr, err := session.Execute(t.Context(), query, nil, false)
+	require.NoError(t, err, query)
+	return qr
+}
+
+// storeUnchecked stores a value in the session with no RPC, at a new version.
+func storeUnchecked(session *vtgateconn.VTGateSession, name, value string) {
+	pb := session.SessionPb()
+	pb.SystemVariables[name] = value
+	pb.SettingsVersion++
+	pb.SystemVariableVersions[name] = pb.SettingsVersion
+}
+
+// grpcConnValue reads a variable of the MySQL connection that serves the
+// session's target, with the connection's id.
+func grpcConnValue(t *testing.T, session *vtgateconn.VTGateSession, variable string) (value, connID string) {
+	t.Helper()
+	qr := grpcExec(t, session, "select variable_value, connection_id() from performance_schema.variables_by_thread where thread_id = ps_current_thread_id() and variable_name = '"+variable+"'")
+	require.Len(t, qr.Rows, 1)
+	return qr.Rows[0][0].ToString(), qr.Rows[0][1].ToString()
+}
+
 // TestCombinedCatchUpFallsBack: when MySQL refuses a reserved connection's
 // combined catch-up, each variable is sent alone. The accepted one applies,
-// the query fails with MySQL's error, and a corrective SET recovers. The
-// refused value is stored with no RPC under a target where the session has
-// no connection, as a value that one shard accepts and another refuses.
+// the query fails with MySQL's error, and a corrective SET recovers.
 func TestCombinedCatchUpFallsBack(t *testing.T) {
-	conn, err := mysql.Connect(t.Context(), &vtParams)
-	require.NoError(t, err)
-	defer conn.Close()
+	session := grpcSession(t, keyspaceName+":80-")
+	grpcExec(t, session, "create temporary table fallback_temp(id bigint)")
+	_, connID := grpcConnValue(t, session, "sql_safe_updates")
+	grpcExec(t, session, "set sql_safe_updates = 0")
+	grpcExec(t, session, "set time_zone = '+00:00'")
 
-	utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
-	utils.Exec(t, conn, "create temporary table fallback_temp(id bigint)")
-	_, connID := connValue(t, conn, "sql_safe_updates")
-	utils.Exec(t, conn, "set sql_safe_updates = 0")
-	utils.Exec(t, conn, "set time_zone = '+00:00'")
-
-	utils.Exec(t, conn, "use `"+keyspaceName+":80-@replica`")
-	utils.Exec(t, conn, "set sql_safe_updates = 1")
-	utils.Exec(t, conn, "set time_zone = 'No/Such_Zone'")
-
-	utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
-	_, err = utils.ExecAllowError(t, conn, "select id from fallback_temp")
+	storeUnchecked(session, "sql_safe_updates", "1")
+	storeUnchecked(session, "time_zone", "'No/Such_Zone'")
+	_, err := session.Execute(t.Context(), "select id from fallback_temp", nil, false)
 	require.ErrorContains(t, err, "Unknown or incorrect time zone")
 
 	direct, err := utils.GetMySQLConn(clusterInstance.Keyspaces[0].Shards[1].PrimaryTablet(), "vt_"+keyspaceName)
@@ -1098,13 +1129,31 @@ func TestCombinedCatchUpFallsBack(t *testing.T) {
 	assert.Equal(t, "ON", threadValue(t, direct, connID, "sql_safe_updates"), "applied alone")
 	assert.Equal(t, "+00:00", threadValue(t, direct, connID, "time_zone"))
 
-	utils.Exec(t, conn, "use `"+keyspaceName+":80-@replica`")
-	utils.Exec(t, conn, "set time_zone = '+01:00'")
-	utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
-	utils.Exec(t, conn, "select id from fallback_temp")
-	value, id := connValue(t, conn, "time_zone")
+	grpcExec(t, session, "set time_zone = '+01:00'")
+	grpcExec(t, session, "select id from fallback_temp")
+	value, id := grpcConnValue(t, session, "time_zone")
 	assert.Equal(t, "+01:00", value)
 	assert.Equal(t, connID, id)
+}
+
+// TestFailedSetMarksBehindConnection: a SET's send first catches up a
+// connection that was behind. When the catch-up applies the SET's value
+// alone and MySQL refuses another variable, the SET fails, and the
+// connection gets the session's value back before its next query.
+func TestFailedSetMarksBehindConnection(t *testing.T) {
+	session := grpcSession(t, keyspaceName+":-80")
+	grpcExec(t, session, "create temporary table behind_temp(id bigint)")
+	grpcExec(t, session, "set default_week_format = 1")
+	grpcExec(t, session, "set time_zone = '+00:00'")
+
+	storeUnchecked(session, "time_zone", "'No/Such_Zone'")
+	_, err := session.Execute(t.Context(), "set default_week_format = 2", nil, false)
+	require.ErrorContains(t, err, "Unknown or incorrect time zone")
+
+	grpcExec(t, session, "set time_zone = '+00:00'")
+	grpcExec(t, session, "select id from behind_temp")
+	value, _ := grpcConnValue(t, session, "default_week_format")
+	assert.Equal(t, "1", value)
 }
 
 // TestStreamingCatchUp: a streaming query brings a behind reserved connection
