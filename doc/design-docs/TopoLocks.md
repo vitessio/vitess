@@ -15,11 +15,15 @@ The implementations of `LockShard` and `CheckShardLocked` differ slightly for al
 
 ### Etcd
 
-In Etcd implementation, we use `KeepAlive` API to keep renewing the context that we have for acquiring the shard lock every 10 seconds. The duration of the lease is controlled by the `--topo-etcd-lease-ttl` flag which defaults to 10 seconds. Once we acquire the shard lock, the context for acquiring the shard lock expires and that stops the KeepAlives too.
+In the Etcd implementation, a lock is a key attached to a lease, and etcd deletes the key when the lease expires or is revoked. The lock asks etcd for a lease whose TTL is `--topo-etcd-lease-ttl` (30 seconds by default), or 24 hours for a named lock. `LockWithTTL` asks instead for the TTL given with `topo.WithTTL`, rounded down to whole seconds. etcd may grant a longer TTL than requested.
 
-The shard lock is released either when the unlock function is called, or if the lease ttl expires. This guards against servers crashing while holding the shard lock.
+Locks taken with `Lock`, `TryLock` or `LockWithTTL`, such as shard and keyspace locks, renew their lease with the `KeepAlive` API. This `KeepAlive` does not run on the context for acquiring the lock, so it continues after that context ends. If the etcd client ends the `KeepAlive`, as it may during an etcd outage, the lock retries renewing the same lease with `KeepAliveOnce`, and starts a new `KeepAlive` once a renewal succeeds. Renewal stops when the lock is unlocked, when the topo client is closed, or when etcd reports that the lease does not exist. In that last case the process logs `lease of the lock expired before the lock was released`. The lock never takes a new lease. See `keepAlive` in `go/vt/topo/etcd2topo/lock.go`.
 
-The Check function of etcd, is unique in the sense that apart from just checking whether the shard is locked or not, it also renews the lease by running `KeepAliveOnce`.
+Unlocking stops the renewal and asks etcd to revoke the lease. If the revoke returns an error, the key may remain until its lease expires. A lock whose lease is no longer renewed, for example because the process holding it died, is released when etcd expires the lease. This guards against servers crashing while holding the lock.
+
+The Check function of etcd renews the lease once with `KeepAliveOnce`, and fails if that renewal fails.
+
+Named locks (`LockName`) and leader election run their `KeepAlive` on the context they are taken with, and nothing starts a new one once it ends. `topo.Server` ends a named lock's context once the lock is acquired, so after that only `Check` renews a named lock's lease.
 
 
 ### ZooKeeper
