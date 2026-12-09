@@ -125,15 +125,28 @@ install_protoc() {
 install_zookeeper() {
   local version="$1"
   local dist="$2"
-  zk="zookeeper-$version"
-  # This is how we'd download directly from source:
-  # wget "https://dlcdn.apache.org/zookeeper/$zk/apache-$zk.tar.gz"
-  "${VTROOT}/tools/wget-retry" -q "${VITESS_RESOURCES_DOWNLOAD_URL}/apache-${zk}.tar.gz"
-  tar -xzf "$dist/apache-$zk.tar.gz"
-  mvn -q -f $dist/apache-$zk/zookeeper-contrib/zookeeper-contrib-fatjar/pom.xml clean install -P fatjar -DskipTests
-  mkdir -p $dist/lib
-  cp "$dist/apache-$zk/zookeeper-contrib/zookeeper-contrib-fatjar/target/$zk-fatjar.jar" "$dist/lib/$zk-fatjar.jar"
-  rm -rf "$dist/apache-$zk"
+  local zk="zookeeper-$version"
+  local file="apache-${zk}-bin.tar.gz"
+
+  # SHA512 checksum for the Zookeeper 3.9.7 binary release from Apache.
+  local sha512="69ce6bf0b6df9a9ecdf080bdc15758eef97ef176a88f1408214f2327fe6e5349fedf738031977e6fc2f52cb636b45779653389a6bfda75be9c82dd3e72f24f25"
+
+  # dlcdn.apache.org only serves current releases; fall back to archive.apache.org
+  # once this version is rotated out. Tries must be bounded: wget-retry retries a
+  # 404 forever by default and the fallback would never be tried.
+  "${VTROOT}/tools/wget-retry" -q -t 3 -O "$file" "https://dlcdn.apache.org/zookeeper/${zk}/${file}" ||
+    "${VTROOT}/tools/wget-retry" -q -t 3 -O "$file" "https://archive.apache.org/dist/zookeeper/${zk}/${file}"
+
+  if command -v sha512sum &>/dev/null; then
+    echo "$sha512  $file" | sha512sum -c - || fail "SHA512 checksum verification failed for $file"
+  else
+    echo "$sha512  $file" | shasum -a 512 -c - || fail "SHA512 checksum verification failed for $file"
+  fi
+
+  tar -xzf "$file"
+  mkdir -p "$dist/lib"
+  cp "$dist/apache-${zk}-bin/lib/"*.jar "$dist/lib/"
+  rm -rf "$dist/apache-${zk}-bin" "$file"
 }
 
 
