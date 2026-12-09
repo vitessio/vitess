@@ -331,11 +331,6 @@ func (stc *ScatterConn) executeMultiShard(
 				state, innerqr, err = qs.ReserveExecute(ctx, session, rs.Target, session.SetPreQueries(), queries[i].Sql, queries[i].BindVariables, transactionID, opts)
 				reservedID = state.ReservedID
 				alias = state.TabletAlias
-				// The session has a transaction on this shard but no reserved
-				// connection. The tablet applies the full settings to that
-				// transaction's connection before the query, so unless the
-				// connection was lost, the pending values commit.
-				acceptSettingsOnOpenTransaction(session, transactionID, err)
 			case reserveBegin:
 				var state queryservice.ReservedTransactionState
 				state, innerqr, err = qs.ReserveBeginExecute(ctx, session, rs.Target, session.SetPreQueries(), session.SavePoints(), queries[i].Sql, queries[i].BindVariables, opts)
@@ -570,11 +565,6 @@ func (stc *ScatterConn) StreamExecuteMulti(
 				state, err = qs.ReserveStreamExecute(ctx, session, rs.Target, session.SetPreQueries(), query, bindVars[i], transactionID, opts, observedCallback)
 				reservedID = state.ReservedID
 				alias = state.TabletAlias
-				// The session has a transaction on this shard but no reserved
-				// connection. The tablet applies the full settings to that
-				// transaction's connection before the query, so unless the
-				// connection was lost, the pending values commit.
-				acceptSettingsOnOpenTransaction(session, transactionID, err)
 			case reserveBegin:
 				var state queryservice.ReservedTransactionState
 				state, err = qs.ReserveBeginStreamExecute(ctx, session, rs.Target, session.SetPreQueries(), session.SavePoints(), query, bindVars[i], opts, observedCallback)
@@ -1076,12 +1066,6 @@ func (sai *shardActionInfo) Alias() *topodatapb.TabletAlias {
 	return sai.alias
 }
 
-// SentSettings reports whether the call sent the session's settings as
-// pre-queries.
-func (sai *shardActionInfo) SentSettings() bool {
-	return sai.actionNeeded == reserve || sai.actionNeeded == reserveBegin
-}
-
 func (sai *shardActionInfo) updateTransactionAndReservedID(txID int64, rID int64, alias *topodatapb.TabletAlias, qr *sqltypes.Result) *shardActionInfo {
 	firstTimeRowsAffected := false
 	if txID != 0 && qr != nil && !sai.rowsAffected {
@@ -1108,11 +1092,11 @@ func (sai *shardActionInfo) updateTransactionAndReservedID(txID int64, rID int64
 //
 // A reset value that isn't a constant is sent in a set of its own, and the
 // other variables in one combined set. When MySQL refuses the combined set,
-// it applies none of it, and each of its variables is sent alone, once: a
-// value MySQL accepts commits, and a pending value it refuses rolls back at
-// the end of the statement. The query fails with the refusal. A set with no
-// known outcome marks the connection with each variable it sent, and its
-// next catch-up sends them again.
+// it applies none of it, and each of its variables is sent alone, once. The
+// query fails with a refusal. The value was checked when it was set, so that
+// happens only when shards disagree about it, until the client sends a
+// corrective SET. A set with no known outcome marks the connection with each
+// variable it sent, and its next catch-up sends them again.
 func catchUpSettings(ctx context.Context, primitive engine.Primitive, qs queryservice.QueryService, session *econtext.SafeSession, rs *srvtopo.ResolvedShard, info *shardActionInfo, opts *querypb.ExecuteOptions) error {
 	if !info.needsSettingsCatchUp {
 		return nil
@@ -1213,18 +1197,6 @@ func sendSetting(ctx context.Context, primitive engine.Primitive, qs queryservic
 // whether the connection holds the session's value of it anyway.
 func refused(session *econtext.SafeSession, info *shardActionInfo, setting econtext.Setting, err error) bool {
 	return session.Refused(info.alias, info.reservedID, info.transactionID, info.settingsVersion, setting, engine.SettingErrorCode(err))
-}
-
-// acceptSettingsOnOpenTransaction commits the session's pending values after
-// a call that sent them to a transaction the session already has open on the
-// shard, with no reserved connection. The tablet applied them to the
-// transaction's connection before the query, and the connection returns to
-// the tablet's pool when the transaction ends, where vtgate can't reset a
-// value it applied. Only a lost connection is gone.
-func acceptSettingsOnOpenTransaction(session *econtext.SafeSession, transactionID int64, err error) {
-	if transactionID != 0 && (err == nil || !wasConnectionClosed(err)) {
-		session.AcceptPendingSettings()
-	}
 }
 
 type actionNeeded int

@@ -330,7 +330,19 @@ func (t *noopVCursor) GetSysVar(name string) (string, bool) {
 	return "", false
 }
 
-func (t *noopVCursor) CommitSysVarOnTargetConn(*querypb.Target, string) {
+func (t *noopVCursor) SetSysVarToSend(string, string, []*srvtopo.ResolvedShard, bool) func() {
+	return nil
+}
+
+func (t *noopVCursor) HasConnectionOn(*querypb.Target) bool {
+	return false
+}
+
+func (t *noopVCursor) LockSession() *srvtopo.ResolvedShard {
+	return nil
+}
+
+func (t *noopVCursor) MarkLockSysVarUncertain(string) {
 }
 
 func (t *noopVCursor) MarkSysVarUncertain(*querypb.Target, string) {
@@ -595,8 +607,35 @@ func (f *loggingVCursor) GetSysVar(name string) (string, bool) {
 	return value, ok
 }
 
-func (f *loggingVCursor) CommitSysVarOnTargetConn(target *querypb.Target, name string) {
-	f.log = append(f.log, fmt.Sprintf("SysVar commit on target conn (%s,%s)", target.Shard, name))
+func (f *loggingVCursor) SetSysVarToSend(name string, expr string, _ []*srvtopo.ResolvedShard, _ bool) func() {
+	if old, ok := f.sysVars[name]; ok && old == expr {
+		return nil
+	}
+	f.log = append(f.log, fmt.Sprintf("SysVar set with (%s,%v)", name, expr))
+	if f.sysVars == nil {
+		f.sysVars = map[string]string{}
+	}
+	f.sysVars[name] = expr
+	return func() {
+		f.log = append(f.log, fmt.Sprintf("SysVar restore (%s)", name))
+	}
+}
+
+func (f *loggingVCursor) HasConnectionOn(target *querypb.Target) bool {
+	for _, rs := range f.shardSession {
+		if rs.Target.Shard == target.Shard {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *loggingVCursor) LockSession() *srvtopo.ResolvedShard {
+	return nil
+}
+
+func (f *loggingVCursor) MarkLockSysVarUncertain(name string) {
+	f.log = append(f.log, fmt.Sprintf("SysVar lock uncertain (%s)", name))
 }
 
 func (f *loggingVCursor) MarkSysVarUncertain(target *querypb.Target, name string) {

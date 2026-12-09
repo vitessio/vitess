@@ -233,10 +233,6 @@ type Session struct {
 	// to the settings_version at which it last changed. A variable with no
 	// entry has version 0.
 	SystemVariableVersions map[string]uint64 `protobuf:"bytes,30,rep,name=system_variable_versions,json=systemVariableVersions,proto3" json:"system_variable_versions,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
-	// pending_system_variables holds the variables whose value MySQL hasn't
-	// accepted on a connection the session keeps. vtgate restores the previous
-	// value when MySQL rejects the pending one.
-	PendingSystemVariables map[string]*Session_PendingSystemVariable `protobuf:"bytes,31,rep,name=pending_system_variables,json=pendingSystemVariables,proto3" json:"pending_system_variables,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields          protoimpl.UnknownFields
 	sizeCache              protoimpl.SizeCache
 }
@@ -470,13 +466,6 @@ func (x *Session) GetSettingsVersion() uint64 {
 func (x *Session) GetSystemVariableVersions() map[string]uint64 {
 	if x != nil {
 		return x.SystemVariableVersions
-	}
-	return nil
-}
-
-func (x *Session) GetPendingSystemVariables() map[string]*Session_PendingSystemVariable {
-	if x != nil {
-		return x.PendingSystemVariables
 	}
 	return nil
 }
@@ -2165,78 +2154,11 @@ func (x *Session_ShardSession) GetUncertainSettings() map[string]int64 {
 	return nil
 }
 
-// PendingSystemVariable is a value in system_variables that no connection
-// the session keeps is known to have applied yet.
-type Session_PendingSystemVariable struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// value is the pending value. The entry applies only while
-	// system_variables holds it.
-	Value string `protobuf:"bytes,1,opt,name=value,proto3" json:"value,omitempty"`
-	// previous is the value the pending one replaced, unset when the
-	// variable had none.
-	Previous *string `protobuf:"bytes,2,opt,name=previous,proto3,oneof" json:"previous,omitempty"`
-	// previous_version is the version of the previous value.
-	PreviousVersion uint64 `protobuf:"varint,3,opt,name=previous_version,json=previousVersion,proto3" json:"previous_version,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
-}
-
-func (x *Session_PendingSystemVariable) Reset() {
-	*x = Session_PendingSystemVariable{}
-	mi := &file_vtgate_proto_msgTypes[30]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *Session_PendingSystemVariable) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*Session_PendingSystemVariable) ProtoMessage() {}
-
-func (x *Session_PendingSystemVariable) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[30]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use Session_PendingSystemVariable.ProtoReflect.Descriptor instead.
-func (*Session_PendingSystemVariable) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{0, 6}
-}
-
-func (x *Session_PendingSystemVariable) GetValue() string {
-	if x != nil {
-		return x.Value
-	}
-	return ""
-}
-
-func (x *Session_PendingSystemVariable) GetPrevious() string {
-	if x != nil && x.Previous != nil {
-		return *x.Previous
-	}
-	return ""
-}
-
-func (x *Session_PendingSystemVariable) GetPreviousVersion() uint64 {
-	if x != nil {
-		return x.PreviousVersion
-	}
-	return 0
-}
-
 var File_vtgate_proto protoreflect.FileDescriptor
 
 const file_vtgate_proto_rawDesc = "" +
 	"\n" +
-	"\fvtgate.proto\x12\x06vtgate\x1a\x10binlogdata.proto\x1a\vquery.proto\x1a\x0etopodata.proto\x1a\vvtrpc.proto\"\xe2\x15\n" +
+	"\fvtgate.proto\x12\x06vtgate\x1a\x10binlogdata.proto\x1a\vquery.proto\x1a\x0etopodata.proto\x1a\vvtrpc.proto\"\x80\x13\n" +
 	"\aSession\x12%\n" +
 	"\x0ein_transaction\x18\x01 \x01(\bR\rinTransaction\x12C\n" +
 	"\x0eshard_sessions\x18\x02 \x03(\v2\x1c.vtgate.Session.ShardSessionR\rshardSessions\x12\x1e\n" +
@@ -2272,8 +2194,7 @@ const file_vtgate_proto_rawDesc = "" +
 	"\x11migration_context\x18\x1b \x01(\tR\x10migrationContext\x120\n" +
 	"\x14error_until_rollback\x18\x1c \x01(\bR\x12errorUntilRollback\x12)\n" +
 	"\x10settings_version\x18\x1d \x01(\x04R\x0fsettingsVersion\x12e\n" +
-	"\x18system_variable_versions\x18\x1e \x03(\v2+.vtgate.Session.SystemVariableVersionsEntryR\x16systemVariableVersions\x12e\n" +
-	"\x18pending_system_variables\x18\x1f \x03(\v2+.vtgate.Session.PendingSystemVariablesEntryR\x16pendingSystemVariables\x1a\xce\x03\n" +
+	"\x18system_variable_versions\x18\x1e \x03(\v2+.vtgate.Session.SystemVariableVersionsEntryR\x16systemVariableVersions\x1a\xce\x03\n" +
 	"\fShardSession\x12%\n" +
 	"\x06target\x18\x01 \x01(\v2\r.query.TargetR\x06target\x12%\n" +
 	"\x0etransaction_id\x18\x02 \x01(\x03R\rtransactionId\x128\n" +
@@ -2301,15 +2222,7 @@ const file_vtgate_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\v2\x13.vtgate.PrepareDataR\x05value:\x028\x01\x1aI\n" +
 	"\x1bSystemVariableVersionsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\x1a\x86\x01\n" +
-	"\x15PendingSystemVariable\x12\x14\n" +
-	"\x05value\x18\x01 \x01(\tR\x05value\x12\x1f\n" +
-	"\bprevious\x18\x02 \x01(\tH\x00R\bprevious\x88\x01\x01\x12)\n" +
-	"\x10previous_version\x18\x03 \x01(\x04R\x0fpreviousVersionB\v\n" +
-	"\t_previous\x1ap\n" +
-	"\x1bPendingSystemVariablesEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12;\n" +
-	"\x05value\x18\x02 \x01(\v2%.vtgate.Session.PendingSystemVariableR\x05value:\x028\x01J\x04\b\x03\x10\x04\"]\n" +
+	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01J\x04\b\x03\x10\x04\"]\n" +
 	"\vPrepareData\x12+\n" +
 	"\x11prepare_statement\x18\x01 \x01(\tR\x10prepareStatement\x12!\n" +
 	"\fparams_count\x18\x02 \x01(\x05R\vparamsCount\"\xac\x01\n" +
@@ -2441,64 +2354,62 @@ func file_vtgate_proto_rawDescGZIP() []byte {
 }
 
 var file_vtgate_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_vtgate_proto_msgTypes = make([]protoimpl.MessageInfo, 33)
+var file_vtgate_proto_msgTypes = make([]protoimpl.MessageInfo, 31)
 var file_vtgate_proto_goTypes = []any{
-	(TransactionMode)(0),                  // 0: vtgate.TransactionMode
-	(CommitOrder)(0),                      // 1: vtgate.CommitOrder
-	(*Session)(nil),                       // 2: vtgate.Session
-	(*PrepareData)(nil),                   // 3: vtgate.PrepareData
-	(*ReadAfterWrite)(nil),                // 4: vtgate.ReadAfterWrite
-	(*ExecuteMultiRequest)(nil),           // 5: vtgate.ExecuteMultiRequest
-	(*ExecuteMultiResponse)(nil),          // 6: vtgate.ExecuteMultiResponse
-	(*ExecuteRequest)(nil),                // 7: vtgate.ExecuteRequest
-	(*ExecuteResponse)(nil),               // 8: vtgate.ExecuteResponse
-	(*ExecuteBatchRequest)(nil),           // 9: vtgate.ExecuteBatchRequest
-	(*ExecuteBatchResponse)(nil),          // 10: vtgate.ExecuteBatchResponse
-	(*StreamExecuteRequest)(nil),          // 11: vtgate.StreamExecuteRequest
-	(*StreamExecuteResponse)(nil),         // 12: vtgate.StreamExecuteResponse
-	(*StreamExecuteMultiRequest)(nil),     // 13: vtgate.StreamExecuteMultiRequest
-	(*StreamExecuteMultiResponse)(nil),    // 14: vtgate.StreamExecuteMultiResponse
-	(*ResolveTransactionRequest)(nil),     // 15: vtgate.ResolveTransactionRequest
-	(*ResolveTransactionResponse)(nil),    // 16: vtgate.ResolveTransactionResponse
-	(*VStreamFlags)(nil),                  // 17: vtgate.VStreamFlags
-	(*VStreamRequest)(nil),                // 18: vtgate.VStreamRequest
-	(*VStreamResponse)(nil),               // 19: vtgate.VStreamResponse
-	(*PrepareRequest)(nil),                // 20: vtgate.PrepareRequest
-	(*PrepareResponse)(nil),               // 21: vtgate.PrepareResponse
-	(*CloseSessionRequest)(nil),           // 22: vtgate.CloseSessionRequest
-	(*CloseSessionResponse)(nil),          // 23: vtgate.CloseSessionResponse
-	(*BinlogDumpGTIDRequest)(nil),         // 24: vtgate.BinlogDumpGTIDRequest
-	(*BinlogDumpResponse)(nil),            // 25: vtgate.BinlogDumpResponse
-	(*Session_ShardSession)(nil),          // 26: vtgate.Session.ShardSession
-	nil,                                   // 27: vtgate.Session.UserDefinedVariablesEntry
-	nil,                                   // 28: vtgate.Session.SystemVariablesEntry
-	nil,                                   // 29: vtgate.Session.AdvisoryLockEntry
-	nil,                                   // 30: vtgate.Session.PrepareStatementEntry
-	nil,                                   // 31: vtgate.Session.SystemVariableVersionsEntry
-	(*Session_PendingSystemVariable)(nil), // 32: vtgate.Session.PendingSystemVariable
-	nil,                                   // 33: vtgate.Session.PendingSystemVariablesEntry
-	nil,                                   // 34: vtgate.Session.ShardSession.UncertainSettingsEntry
-	(*query.ExecuteOptions)(nil),          // 35: query.ExecuteOptions
-	(*query.QueryWarning)(nil),            // 36: query.QueryWarning
-	(*vtrpc.CallerID)(nil),                // 37: vtrpc.CallerID
-	(*vtrpc.RPCError)(nil),                // 38: vtrpc.RPCError
-	(*query.QueryResult)(nil),             // 39: query.QueryResult
-	(*query.BoundQuery)(nil),              // 40: query.BoundQuery
-	(*query.ResultWithError)(nil),         // 41: query.ResultWithError
-	(topodata.TabletType)(0),              // 42: topodata.TabletType
-	(*binlogdata.VGtid)(nil),              // 43: binlogdata.VGtid
-	(*binlogdata.Filter)(nil),             // 44: binlogdata.Filter
-	(*binlogdata.VEvent)(nil),             // 45: binlogdata.VEvent
-	(*query.Field)(nil),                   // 46: query.Field
-	(*topodata.TabletAlias)(nil),          // 47: topodata.TabletAlias
-	(*query.Target)(nil),                  // 48: query.Target
-	(*query.BindVariable)(nil),            // 49: query.BindVariable
+	(TransactionMode)(0),               // 0: vtgate.TransactionMode
+	(CommitOrder)(0),                   // 1: vtgate.CommitOrder
+	(*Session)(nil),                    // 2: vtgate.Session
+	(*PrepareData)(nil),                // 3: vtgate.PrepareData
+	(*ReadAfterWrite)(nil),             // 4: vtgate.ReadAfterWrite
+	(*ExecuteMultiRequest)(nil),        // 5: vtgate.ExecuteMultiRequest
+	(*ExecuteMultiResponse)(nil),       // 6: vtgate.ExecuteMultiResponse
+	(*ExecuteRequest)(nil),             // 7: vtgate.ExecuteRequest
+	(*ExecuteResponse)(nil),            // 8: vtgate.ExecuteResponse
+	(*ExecuteBatchRequest)(nil),        // 9: vtgate.ExecuteBatchRequest
+	(*ExecuteBatchResponse)(nil),       // 10: vtgate.ExecuteBatchResponse
+	(*StreamExecuteRequest)(nil),       // 11: vtgate.StreamExecuteRequest
+	(*StreamExecuteResponse)(nil),      // 12: vtgate.StreamExecuteResponse
+	(*StreamExecuteMultiRequest)(nil),  // 13: vtgate.StreamExecuteMultiRequest
+	(*StreamExecuteMultiResponse)(nil), // 14: vtgate.StreamExecuteMultiResponse
+	(*ResolveTransactionRequest)(nil),  // 15: vtgate.ResolveTransactionRequest
+	(*ResolveTransactionResponse)(nil), // 16: vtgate.ResolveTransactionResponse
+	(*VStreamFlags)(nil),               // 17: vtgate.VStreamFlags
+	(*VStreamRequest)(nil),             // 18: vtgate.VStreamRequest
+	(*VStreamResponse)(nil),            // 19: vtgate.VStreamResponse
+	(*PrepareRequest)(nil),             // 20: vtgate.PrepareRequest
+	(*PrepareResponse)(nil),            // 21: vtgate.PrepareResponse
+	(*CloseSessionRequest)(nil),        // 22: vtgate.CloseSessionRequest
+	(*CloseSessionResponse)(nil),       // 23: vtgate.CloseSessionResponse
+	(*BinlogDumpGTIDRequest)(nil),      // 24: vtgate.BinlogDumpGTIDRequest
+	(*BinlogDumpResponse)(nil),         // 25: vtgate.BinlogDumpResponse
+	(*Session_ShardSession)(nil),       // 26: vtgate.Session.ShardSession
+	nil,                                // 27: vtgate.Session.UserDefinedVariablesEntry
+	nil,                                // 28: vtgate.Session.SystemVariablesEntry
+	nil,                                // 29: vtgate.Session.AdvisoryLockEntry
+	nil,                                // 30: vtgate.Session.PrepareStatementEntry
+	nil,                                // 31: vtgate.Session.SystemVariableVersionsEntry
+	nil,                                // 32: vtgate.Session.ShardSession.UncertainSettingsEntry
+	(*query.ExecuteOptions)(nil),       // 33: query.ExecuteOptions
+	(*query.QueryWarning)(nil),         // 34: query.QueryWarning
+	(*vtrpc.CallerID)(nil),             // 35: vtrpc.CallerID
+	(*vtrpc.RPCError)(nil),             // 36: vtrpc.RPCError
+	(*query.QueryResult)(nil),          // 37: query.QueryResult
+	(*query.BoundQuery)(nil),           // 38: query.BoundQuery
+	(*query.ResultWithError)(nil),      // 39: query.ResultWithError
+	(topodata.TabletType)(0),           // 40: topodata.TabletType
+	(*binlogdata.VGtid)(nil),           // 41: binlogdata.VGtid
+	(*binlogdata.Filter)(nil),          // 42: binlogdata.Filter
+	(*binlogdata.VEvent)(nil),          // 43: binlogdata.VEvent
+	(*query.Field)(nil),                // 44: query.Field
+	(*topodata.TabletAlias)(nil),       // 45: topodata.TabletAlias
+	(*query.Target)(nil),               // 46: query.Target
+	(*query.BindVariable)(nil),         // 47: query.BindVariable
 }
 var file_vtgate_proto_depIdxs = []int32{
 	26, // 0: vtgate.Session.shard_sessions:type_name -> vtgate.Session.ShardSession
-	35, // 1: vtgate.Session.options:type_name -> query.ExecuteOptions
+	33, // 1: vtgate.Session.options:type_name -> query.ExecuteOptions
 	0,  // 2: vtgate.Session.transaction_mode:type_name -> vtgate.TransactionMode
-	36, // 3: vtgate.Session.warnings:type_name -> query.QueryWarning
+	34, // 3: vtgate.Session.warnings:type_name -> query.QueryWarning
 	26, // 4: vtgate.Session.pre_sessions:type_name -> vtgate.Session.ShardSession
 	26, // 5: vtgate.Session.post_sessions:type_name -> vtgate.Session.ShardSession
 	27, // 6: vtgate.Session.user_defined_variables:type_name -> vtgate.Session.UserDefinedVariablesEntry
@@ -2508,63 +2419,61 @@ var file_vtgate_proto_depIdxs = []int32{
 	29, // 10: vtgate.Session.advisory_lock:type_name -> vtgate.Session.AdvisoryLockEntry
 	30, // 11: vtgate.Session.prepare_statement:type_name -> vtgate.Session.PrepareStatementEntry
 	31, // 12: vtgate.Session.system_variable_versions:type_name -> vtgate.Session.SystemVariableVersionsEntry
-	33, // 13: vtgate.Session.pending_system_variables:type_name -> vtgate.Session.PendingSystemVariablesEntry
-	37, // 14: vtgate.ExecuteMultiRequest.caller_id:type_name -> vtrpc.CallerID
-	2,  // 15: vtgate.ExecuteMultiRequest.session:type_name -> vtgate.Session
-	38, // 16: vtgate.ExecuteMultiResponse.error:type_name -> vtrpc.RPCError
-	2,  // 17: vtgate.ExecuteMultiResponse.session:type_name -> vtgate.Session
-	39, // 18: vtgate.ExecuteMultiResponse.results:type_name -> query.QueryResult
-	37, // 19: vtgate.ExecuteRequest.caller_id:type_name -> vtrpc.CallerID
-	2,  // 20: vtgate.ExecuteRequest.session:type_name -> vtgate.Session
-	40, // 21: vtgate.ExecuteRequest.query:type_name -> query.BoundQuery
-	38, // 22: vtgate.ExecuteResponse.error:type_name -> vtrpc.RPCError
-	2,  // 23: vtgate.ExecuteResponse.session:type_name -> vtgate.Session
-	39, // 24: vtgate.ExecuteResponse.result:type_name -> query.QueryResult
-	37, // 25: vtgate.ExecuteBatchRequest.caller_id:type_name -> vtrpc.CallerID
-	2,  // 26: vtgate.ExecuteBatchRequest.session:type_name -> vtgate.Session
-	40, // 27: vtgate.ExecuteBatchRequest.queries:type_name -> query.BoundQuery
-	38, // 28: vtgate.ExecuteBatchResponse.error:type_name -> vtrpc.RPCError
-	2,  // 29: vtgate.ExecuteBatchResponse.session:type_name -> vtgate.Session
-	41, // 30: vtgate.ExecuteBatchResponse.results:type_name -> query.ResultWithError
-	37, // 31: vtgate.StreamExecuteRequest.caller_id:type_name -> vtrpc.CallerID
-	40, // 32: vtgate.StreamExecuteRequest.query:type_name -> query.BoundQuery
-	2,  // 33: vtgate.StreamExecuteRequest.session:type_name -> vtgate.Session
-	39, // 34: vtgate.StreamExecuteResponse.result:type_name -> query.QueryResult
-	2,  // 35: vtgate.StreamExecuteResponse.session:type_name -> vtgate.Session
-	37, // 36: vtgate.StreamExecuteMultiRequest.caller_id:type_name -> vtrpc.CallerID
-	2,  // 37: vtgate.StreamExecuteMultiRequest.session:type_name -> vtgate.Session
-	41, // 38: vtgate.StreamExecuteMultiResponse.result:type_name -> query.ResultWithError
-	2,  // 39: vtgate.StreamExecuteMultiResponse.session:type_name -> vtgate.Session
-	37, // 40: vtgate.ResolveTransactionRequest.caller_id:type_name -> vtrpc.CallerID
-	37, // 41: vtgate.VStreamRequest.caller_id:type_name -> vtrpc.CallerID
-	42, // 42: vtgate.VStreamRequest.tablet_type:type_name -> topodata.TabletType
-	43, // 43: vtgate.VStreamRequest.vgtid:type_name -> binlogdata.VGtid
-	44, // 44: vtgate.VStreamRequest.filter:type_name -> binlogdata.Filter
-	17, // 45: vtgate.VStreamRequest.flags:type_name -> vtgate.VStreamFlags
-	45, // 46: vtgate.VStreamResponse.events:type_name -> binlogdata.VEvent
-	37, // 47: vtgate.PrepareRequest.caller_id:type_name -> vtrpc.CallerID
-	2,  // 48: vtgate.PrepareRequest.session:type_name -> vtgate.Session
-	40, // 49: vtgate.PrepareRequest.query:type_name -> query.BoundQuery
-	38, // 50: vtgate.PrepareResponse.error:type_name -> vtrpc.RPCError
-	2,  // 51: vtgate.PrepareResponse.session:type_name -> vtgate.Session
-	46, // 52: vtgate.PrepareResponse.fields:type_name -> query.Field
-	37, // 53: vtgate.CloseSessionRequest.caller_id:type_name -> vtrpc.CallerID
-	2,  // 54: vtgate.CloseSessionRequest.session:type_name -> vtgate.Session
-	38, // 55: vtgate.CloseSessionResponse.error:type_name -> vtrpc.RPCError
-	37, // 56: vtgate.BinlogDumpGTIDRequest.caller_id:type_name -> vtrpc.CallerID
-	42, // 57: vtgate.BinlogDumpGTIDRequest.tablet_type:type_name -> topodata.TabletType
-	47, // 58: vtgate.BinlogDumpGTIDRequest.tablet_alias:type_name -> topodata.TabletAlias
-	48, // 59: vtgate.Session.ShardSession.target:type_name -> query.Target
-	47, // 60: vtgate.Session.ShardSession.tablet_alias:type_name -> topodata.TabletAlias
-	34, // 61: vtgate.Session.ShardSession.uncertain_settings:type_name -> vtgate.Session.ShardSession.UncertainSettingsEntry
-	49, // 62: vtgate.Session.UserDefinedVariablesEntry.value:type_name -> query.BindVariable
-	3,  // 63: vtgate.Session.PrepareStatementEntry.value:type_name -> vtgate.PrepareData
-	32, // 64: vtgate.Session.PendingSystemVariablesEntry.value:type_name -> vtgate.Session.PendingSystemVariable
-	65, // [65:65] is the sub-list for method output_type
-	65, // [65:65] is the sub-list for method input_type
-	65, // [65:65] is the sub-list for extension type_name
-	65, // [65:65] is the sub-list for extension extendee
-	0,  // [0:65] is the sub-list for field type_name
+	35, // 13: vtgate.ExecuteMultiRequest.caller_id:type_name -> vtrpc.CallerID
+	2,  // 14: vtgate.ExecuteMultiRequest.session:type_name -> vtgate.Session
+	36, // 15: vtgate.ExecuteMultiResponse.error:type_name -> vtrpc.RPCError
+	2,  // 16: vtgate.ExecuteMultiResponse.session:type_name -> vtgate.Session
+	37, // 17: vtgate.ExecuteMultiResponse.results:type_name -> query.QueryResult
+	35, // 18: vtgate.ExecuteRequest.caller_id:type_name -> vtrpc.CallerID
+	2,  // 19: vtgate.ExecuteRequest.session:type_name -> vtgate.Session
+	38, // 20: vtgate.ExecuteRequest.query:type_name -> query.BoundQuery
+	36, // 21: vtgate.ExecuteResponse.error:type_name -> vtrpc.RPCError
+	2,  // 22: vtgate.ExecuteResponse.session:type_name -> vtgate.Session
+	37, // 23: vtgate.ExecuteResponse.result:type_name -> query.QueryResult
+	35, // 24: vtgate.ExecuteBatchRequest.caller_id:type_name -> vtrpc.CallerID
+	2,  // 25: vtgate.ExecuteBatchRequest.session:type_name -> vtgate.Session
+	38, // 26: vtgate.ExecuteBatchRequest.queries:type_name -> query.BoundQuery
+	36, // 27: vtgate.ExecuteBatchResponse.error:type_name -> vtrpc.RPCError
+	2,  // 28: vtgate.ExecuteBatchResponse.session:type_name -> vtgate.Session
+	39, // 29: vtgate.ExecuteBatchResponse.results:type_name -> query.ResultWithError
+	35, // 30: vtgate.StreamExecuteRequest.caller_id:type_name -> vtrpc.CallerID
+	38, // 31: vtgate.StreamExecuteRequest.query:type_name -> query.BoundQuery
+	2,  // 32: vtgate.StreamExecuteRequest.session:type_name -> vtgate.Session
+	37, // 33: vtgate.StreamExecuteResponse.result:type_name -> query.QueryResult
+	2,  // 34: vtgate.StreamExecuteResponse.session:type_name -> vtgate.Session
+	35, // 35: vtgate.StreamExecuteMultiRequest.caller_id:type_name -> vtrpc.CallerID
+	2,  // 36: vtgate.StreamExecuteMultiRequest.session:type_name -> vtgate.Session
+	39, // 37: vtgate.StreamExecuteMultiResponse.result:type_name -> query.ResultWithError
+	2,  // 38: vtgate.StreamExecuteMultiResponse.session:type_name -> vtgate.Session
+	35, // 39: vtgate.ResolveTransactionRequest.caller_id:type_name -> vtrpc.CallerID
+	35, // 40: vtgate.VStreamRequest.caller_id:type_name -> vtrpc.CallerID
+	40, // 41: vtgate.VStreamRequest.tablet_type:type_name -> topodata.TabletType
+	41, // 42: vtgate.VStreamRequest.vgtid:type_name -> binlogdata.VGtid
+	42, // 43: vtgate.VStreamRequest.filter:type_name -> binlogdata.Filter
+	17, // 44: vtgate.VStreamRequest.flags:type_name -> vtgate.VStreamFlags
+	43, // 45: vtgate.VStreamResponse.events:type_name -> binlogdata.VEvent
+	35, // 46: vtgate.PrepareRequest.caller_id:type_name -> vtrpc.CallerID
+	2,  // 47: vtgate.PrepareRequest.session:type_name -> vtgate.Session
+	38, // 48: vtgate.PrepareRequest.query:type_name -> query.BoundQuery
+	36, // 49: vtgate.PrepareResponse.error:type_name -> vtrpc.RPCError
+	2,  // 50: vtgate.PrepareResponse.session:type_name -> vtgate.Session
+	44, // 51: vtgate.PrepareResponse.fields:type_name -> query.Field
+	35, // 52: vtgate.CloseSessionRequest.caller_id:type_name -> vtrpc.CallerID
+	2,  // 53: vtgate.CloseSessionRequest.session:type_name -> vtgate.Session
+	36, // 54: vtgate.CloseSessionResponse.error:type_name -> vtrpc.RPCError
+	35, // 55: vtgate.BinlogDumpGTIDRequest.caller_id:type_name -> vtrpc.CallerID
+	40, // 56: vtgate.BinlogDumpGTIDRequest.tablet_type:type_name -> topodata.TabletType
+	45, // 57: vtgate.BinlogDumpGTIDRequest.tablet_alias:type_name -> topodata.TabletAlias
+	46, // 58: vtgate.Session.ShardSession.target:type_name -> query.Target
+	45, // 59: vtgate.Session.ShardSession.tablet_alias:type_name -> topodata.TabletAlias
+	32, // 60: vtgate.Session.ShardSession.uncertain_settings:type_name -> vtgate.Session.ShardSession.UncertainSettingsEntry
+	47, // 61: vtgate.Session.UserDefinedVariablesEntry.value:type_name -> query.BindVariable
+	3,  // 62: vtgate.Session.PrepareStatementEntry.value:type_name -> vtgate.PrepareData
+	63, // [63:63] is the sub-list for method output_type
+	63, // [63:63] is the sub-list for method input_type
+	63, // [63:63] is the sub-list for extension type_name
+	63, // [63:63] is the sub-list for extension extendee
+	0,  // [0:63] is the sub-list for field type_name
 }
 
 func init() { file_vtgate_proto_init() }
@@ -2572,14 +2481,13 @@ func file_vtgate_proto_init() {
 	if File_vtgate_proto != nil {
 		return
 	}
-	file_vtgate_proto_msgTypes[30].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_vtgate_proto_rawDesc), len(file_vtgate_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   33,
+			NumMessages:   31,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

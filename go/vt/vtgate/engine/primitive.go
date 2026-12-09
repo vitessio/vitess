@@ -202,15 +202,28 @@ type (
 		// GetSysVar returns the session's value of the system variable name.
 		GetSysVar(name string) (string, bool)
 
-		// CommitSysVarOnTargetConn commits the pending value of name when the
-		// session has a reserved connection or an open transaction on the
-		// target, where a targeted set of name succeeded.
-		CommitSysVarOnTargetConn(target *querypb.Target, name string)
+		// SetSysVarToSend stores the system variable ahead of a set sent to
+		// the shard sessions on rss, and to the lock connection when lock is
+		// set. It returns a func that restores the previous value for a send
+		// that failed, or nil when nothing changed.
+		SetSysVarToSend(name string, expr string, rss []*srvtopo.ResolvedShard, lock bool) (restore func())
+
+		// HasConnectionOn reports whether the session has a reserved
+		// connection or an open transaction on the target.
+		HasConnectionOn(target *querypb.Target) bool
+
+		// LockSession returns the shard of the session's lock connection, or
+		// nil when the session holds none.
+		LockSession() *srvtopo.ResolvedShard
 
 		// MarkSysVarUncertain marks name on the reserved connection the
-		// session has on the target, where a targeted set of name ended with
-		// no known outcome.
+		// session has on the target, where a set of name ended with no known
+		// outcome.
 		MarkSysVarUncertain(target *querypb.Target, name string)
+
+		// MarkLockSysVarUncertain marks name on the lock connection, where a
+		// set of name ended with no known outcome.
+		MarkLockSysVarUncertain(name string)
 
 		// NeedsReservedConn marks this session as needing a dedicated connection to underlying database
 		NeedsReservedConn()

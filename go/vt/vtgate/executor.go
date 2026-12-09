@@ -270,10 +270,6 @@ func (e *Executor) Execute(
 	span.Annotate("method", method)
 	trace.AnnotateSQL(span, sqlparser.Preview(sql))
 	defer span.Finish()
-	// Pending values MySQL refused during the statement roll back at the end
-	// of the outermost one.
-	safeSession.BeginStatement()
-	defer safeSession.EndStatement()
 
 	logStats := logstats.NewLogStats(ctx, method, sql, safeSession.GetSessionUUID(), bindVars, streamlog.GetQueryLogConfig())
 	// The command is real activity on this session: lease refreshes for the
@@ -346,10 +342,6 @@ func (e *Executor) StreamExecute(
 	span.Annotate("method", method)
 	trace.AnnotateSQL(span, sqlparser.Preview(sql))
 	defer span.Finish()
-	// Pending values MySQL refused during the statement roll back at the end
-	// of the outermost one.
-	safeSession.BeginStatement()
-	defer safeSession.EndStatement()
 
 	logStats := logstats.NewLogStats(ctx, method, sql, safeSession.GetSessionUUID(), bindVars, streamlog.GetQueryLogConfig())
 	// See Execute: the lease keeps the session's idle temp-table reserved
@@ -1697,10 +1689,6 @@ func isValidPayloadSize(query string) bool {
 
 // Prepare executes a prepare statements.
 func (e *Executor) Prepare(ctx context.Context, method string, safeSession *econtext.SafeSession, sql string) (fld []*querypb.Field, paramsCount uint16, err error) {
-	// Pending values MySQL refused during the statement roll back at the end
-	// of the outermost one.
-	safeSession.BeginStatement()
-	defer safeSession.EndStatement()
 	logStats := logstats.NewLogStats(ctx, method, sql, safeSession.GetSessionUUID(), nil, streamlog.GetQueryLogConfig())
 	// Preparing a statement is session activity too — MySQL resets
 	// wait_timeout for COM_STMT_PREPARE — so it leases refreshes for the

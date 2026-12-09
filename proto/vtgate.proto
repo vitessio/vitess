@@ -182,24 +182,6 @@ message Session {
   // to the settings_version at which it last changed. A variable with no
   // entry has version 0.
   map<string, uint64> system_variable_versions = 30;
-
-  // PendingSystemVariable is a value in system_variables that no connection
-  // the session keeps is known to have applied yet.
-  message PendingSystemVariable {
-    // value is the pending value. The entry applies only while
-    // system_variables holds it.
-    string value = 1;
-    // previous is the value the pending one replaced, unset when the
-    // variable had none.
-    optional string previous = 2;
-    // previous_version is the version of the previous value.
-    uint64 previous_version = 3;
-  }
-
-  // pending_system_variables holds the variables whose value MySQL hasn't
-  // accepted on a connection the session keeps. vtgate restores the previous
-  // value when MySQL rejects the pending one.
-  map<string, PendingSystemVariable> pending_system_variables = 31;
 }
 
 // PrepareData keeps the prepared statement and other information related for execution of it.

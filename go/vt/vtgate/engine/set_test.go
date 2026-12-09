@@ -69,6 +69,7 @@ func TestSetSystemVariableAsString(t *testing.T) {
 		"ExecuteMultiShard ks.-20: select dummy_expr from dual where @@x != dummy_expr {} false false",
 		"SysVar set with (x,'foobar')",
 		"Needs Reserved Conn",
+		"ExecuteMultiShard ks.-20: set x = 'foobar' {} false false",
 	})
 }
 
@@ -299,9 +300,8 @@ func TestSetTable(t *testing.T) {
 			`ResolveDestinations ks [] Destinations:DestinationAnyShard()`,
 			`Needs Reserved Conn`,
 			`ExecuteMultiShard ks.-20: select dummy_expr from dual {} false false`,
-			`ExecuteMultiShard ks.-20: set x = 123456 {} false false`,
 			`SysVar set with (x,123456)`,
-			`SysVar commit on target conn (-20,x)`,
+			`ExecuteMultiShard ks.-20: set x = 123456 {} false false`,
 		},
 	}, {
 		// the expression is evaluated on the reserved connection the SET is then
@@ -329,9 +329,8 @@ func TestSetTable(t *testing.T) {
 			`ResolveDestinations ks [] Destinations:DestinationAnyShard()`,
 			`Needs Reserved Conn`,
 			`ExecuteMultiShard ks.-20: select get_lock('x', 0) from dual {} false false`,
-			`ExecuteMultiShard ks.-20: set x = 1 {} false false`,
 			`SysVar set with (x,1)`,
-			`SysVar commit on target conn (-20,x)`,
+			`ExecuteMultiShard ks.-20: set x = 1 {} false false`,
 		},
 	}, {
 		// a targeted SET whose evaluation fails must not leave its value in the
@@ -452,9 +451,8 @@ func TestSetTable(t *testing.T) {
 			`ResolveDestinations ks [] Destinations:DestinationAnyShard()`,
 			`Needs Reserved Conn`,
 			`ExecuteMultiShard ks.-20: select @@sql_mode orig, concat('STRICT_TRANS', '_TABLES') new {} false false`,
-			`ExecuteMultiShard ks.-20: set sql_mode = 'STRICT_TRANS_TABLES' {} false false`,
 			`SysVar set with (sql_mode,'STRICT_TRANS_TABLES')`,
-			`SysVar commit on target conn (-20,sql_mode)`,
+			`ExecuteMultiShard ks.-20: set sql_mode = 'STRICT_TRANS_TABLES' {} false false`,
 		},
 	}, {
 		testName: "sysvar set not modifying setting",
@@ -730,10 +728,9 @@ func TestSetTable(t *testing.T) {
 		)},
 		disableSetVar: true,
 	}, {
-		// with shard sessions, no SET reaches them: the value the sql_mode
-		// check returned is stored, and each connection catches up on it
-		// before its next query
-		testName:     "sql_mode stores the value the sql_mode check returned and sends nothing to the shard sessions",
+		// on the reserved-connection path the SET carries the judged value rather than
+		// the expression, so the shard applies exactly what the session stores
+		testName:     "sql_mode applies the judged value to the shard sessions, not the expression",
 		mysqlVersion: "8.0.0",
 		setOps: []SetOp{
 			&SysVarReservedConn{
@@ -749,6 +746,7 @@ func TestSetTable(t *testing.T) {
 			`ExecuteMultiShard ks.-20: select @@sql_mode orig, concat('STRICT_TRANS', '_TABLES') new {} false false`,
 			"SysVar set with (sql_mode,'STRICT_TRANS_TABLES')",
 			"Needs Reserved Conn",
+			`ExecuteMultiShard ks.-20: set sql_mode = 'STRICT_TRANS_TABLES' {} false false`,
 		},
 		qr: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("orig|new", "varchar|varchar"),
 			"|STRICT_TRANS_TABLES",
@@ -1037,13 +1035,16 @@ func TestSysVarSetErr(t *testing.T) {
 	}
 
 	// the evaluation succeeds and the SET itself fails: it must not leave its
-	// value in the session, so no "SysVar set with". The error is neither a
-	// refusal nor a lost connection, so the reserved connection is marked.
+	// value in the session, so the value stored ahead of it is restored. The
+	// error is neither a refusal nor a lost connection, so the reserved
+	// connection is marked.
 	expectedQueryLog := []string{
 		`ResolveDestinations ks [] Destinations:DestinationAnyShard()`,
 		"Needs Reserved Conn",
 		`ExecuteMultiShard ks.-20: select dummy_expr from dual {} false false`,
+		`SysVar set with (x,123456)`,
 		`ExecuteMultiShard ks.-20: set x = 123456 {} false false`,
+		`SysVar restore (x)`,
 		`SysVar uncertain (-20,x)`,
 	}
 
@@ -1063,8 +1064,9 @@ func TestSysVarSetErr(t *testing.T) {
 	vc.ExpectLog(t, expectedQueryLog)
 }
 
-// TestSysVarSetUnresolvedTarget: a targeted SET of a stored variable sends
-// nothing, but still fails on a target that doesn't resolve.
+// TestSysVarSetUnresolvedTarget: a targeted SET of a stored variable, with no
+// connection on the target, sends nothing, but still fails on a target that
+// doesn't resolve.
 func TestSysVarSetUnresolvedTarget(t *testing.T) {
 	set := &Set{
 		Ops: []SetOp{&SysVarReservedConn{
