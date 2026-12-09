@@ -1171,9 +1171,14 @@ func (vc *VCursorImpl) SetSysVarToSend(name string, expr string, rss []*srvtopo.
 	return vc.SafeSession.SetSystemVariableToSend(name, expr, targets, lock)
 }
 
-// HasConnectionOn implements the SessionActions interface
-func (vc *VCursorImpl) HasConnectionOn(target *querypb.Target) bool {
-	return vc.SafeSession.HasConnectionOn(target)
+// ReservedConnShards implements the SessionActions interface
+func (vc *VCursorImpl) ReservedConnShards() []*srvtopo.ResolvedShard {
+	targets := vc.SafeSession.ReservedConnTargets()
+	rss := make([]*srvtopo.ResolvedShard, len(targets))
+	for i, target := range targets {
+		rss[i] = &srvtopo.ResolvedShard{Target: target, Gateway: vc.resolver.GetGateway()}
+	}
+	return rss
 }
 
 // LockSession implements the SessionActions interface

@@ -286,18 +286,18 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		if len(rss) == 0 {
 			return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "no shard for the target of SET %s: %v", svs.Name, svs.TargetDestination)
 		}
-		if !vcursor.Session().HasConnectionOn(rss[0].Target) {
-			// With no connection on the target, the value reaches the
-			// connection the next query reserves in its pre-queries, so a SET
-			// of a variable the session already stores needs no RPC.
-			storedValue, ok, err := svs.evaluateLocally(vcursor, env)
-			if err != nil {
-				return err
-			}
-			if ok {
-				svs.store(vcursor, storedValue)
-				return nil
-			}
+		// A SET of a variable the session already stores is evaluated in
+		// vtgate, so a catch-up of a value MySQL refuses doesn't run before
+		// a corrective SET.
+		localValue, local, err := svs.evaluateLocally(vcursor, env)
+		if err != nil {
+			return err
+		}
+		if local && len(vcursor.Session().ShardSession()) == 0 && vcursor.Session().LockSession() == nil {
+			// With no connection, the value reaches the connection the next
+			// query reserves in its pre-queries, so it needs no RPC.
+			svs.store(vcursor, localValue)
+			return nil
 		}
 		// A targeted session's SET is evaluated once on the target shard, like
 		// an untargeted one's, and the value is what the SET applies and the
@@ -321,16 +321,19 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		// session, so the mark must then stay with it.
 		wasReserved := vcursor.Session().InReservedConn()
 		vcursor.Session().NeedsReservedConn()
-		value, err := svs.evaluateOnShard(ctx, vcursor, env, rss[0])
-		if err != nil {
-			if !wasReserved && len(vcursor.Session().ShardSession()) == 0 {
-				vcursor.Session().ResetReservedConn()
+		storedValue := localValue
+		if !local {
+			value, err := svs.evaluateOnShard(ctx, vcursor, env, rss[0])
+			if err != nil {
+				if !wasReserved && len(vcursor.Session().ShardSession()) == 0 {
+					vcursor.Session().ResetReservedConn()
+				}
+				return err
 			}
-			return err
+			var buf strings.Builder
+			value.EncodeSQL(&buf)
+			storedValue = buf.String()
 		}
-		var buf strings.Builder
-		value.EncodeSQL(&buf)
-		storedValue := buf.String()
 		target := rss[0].Target
 		// The value is stored before the set, so a transaction on the target
 		// with no reserved connection gets it in its pre-queries. Storing
@@ -372,12 +375,18 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		return nil
 	}
 	if svs.SupportSetVar && vcursor.CanUseSetVar() && sysvars.IsSafeSetVarValue(storedValue) {
-		// A SET_VAR hint carries the value, and reserved connections catch
-		// up on their next query.
-		vcursor.Session().SetSysVar(svs.Name, storedValue)
-		return nil
+		// A SET_VAR hint carries the value to a query with no reserved
+		// connection. The reserved connections and the lock connection get
+		// the set, so MySQL checks the value. A transaction with no reserved
+		// connection isn't reserved for it.
+		rss = vcursor.Session().ReservedConnShards()
+		if len(rss) == 0 && lock == nil {
+			vcursor.Session().SetSysVar(svs.Name, storedValue)
+			return nil
+		}
+		return svs.sendToConnections(ctx, vcursor, env, rss, lock, storedValue, false)
 	}
-	return svs.sendToConnections(ctx, vcursor, env, rss, lock, storedValue)
+	return svs.sendToConnections(ctx, vcursor, env, rss, lock, storedValue, true)
 }
 
 // sendToConnections stores the value and sends the set to every connection
@@ -391,13 +400,17 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 // The value is stored before the send, so a transaction with no reserved
 // connection gets it in the pre-queries the tablet applies and tracks. A set
 // outside them would stay on the connection when it goes back to the pool. A
-// failed send restores the previous value. Each connection may have applied
-// the value unless its own error shows MySQL refused it or the connection was
-// lost, so it is marked. The errors of several shard sessions don't say which
-// shard each came from, so then every shard session is marked.
-func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VCursor, env *evalengine.ExpressionEnv, rss []*srvtopo.ResolvedShard, lock *srvtopo.ResolvedShard, storedValue string) error {
+// failed send restores the previous value. A connection that was behind may
+// have applied the value in its catch-up before the set, so the restore
+// marks it. Any other connection may have applied the value unless its own
+// error shows MySQL refused it or the connection was lost, so it is marked.
+// The errors of several shard sessions don't say which shard each came from,
+// so then every shard session is marked.
+func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VCursor, env *evalengine.ExpressionEnv, rss []*srvtopo.ResolvedShard, lock *srvtopo.ResolvedShard, storedValue string, needReservedConn bool) error {
 	restore := vcursor.Session().SetSysVarToSend(svs.Name, storedValue, rss, lock != nil)
-	vcursor.Session().NeedsReservedConn()
+	if needReservedConn {
+		vcursor.Session().NeedsReservedConn()
+	}
 	if restore == nil {
 		return nil
 	}

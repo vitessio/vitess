@@ -752,13 +752,18 @@ func markUncertainLocked(ss *vtgatepb.Session_ShardSession, name string) {
 	ss.UncertainSettings[name] = ss.TransactionId
 }
 
-// HasConnectionOn reports whether the session has a reserved connection or an
-// open transaction on the target.
-func (session *SafeSession) HasConnectionOn(target *querypb.Target) bool {
+// ReservedConnTargets returns the targets of the shard sessions that hold a
+// reserved connection.
+func (session *SafeSession) ReservedConnTargets() []*querypb.Target {
 	session.mu.Lock()
 	defer session.mu.Unlock()
-	ss := session.findSessionLocked(target.Keyspace, target.Shard, target.TabletType)
-	return ss != nil && (ss.ReservedId != 0 || ss.TransactionId != 0)
+	var targets []*querypb.Target
+	for _, ss := range session.ShardSessions {
+		if ss.ReservedId != 0 {
+			targets = append(targets, ss.Target)
+		}
+	}
+	return targets
 }
 
 // LockSessionTarget returns the lock session's target, or nil when the
@@ -967,7 +972,9 @@ func (session *SafeSession) SetSystemVariable(name string, expr string) {
 // connections already at the session's settings version moves to the new
 // version, as the set brings it the value. When the value changes, it
 // returns a func that restores the previous value and version, for a send
-// that failed. It returns nil when nothing changed.
+// that failed. The restore also marks each of those reserved connections it
+// didn't move: the catch-up before the set may have applied the value there,
+// whatever error the send then met. It returns nil when nothing changed.
 func (session *SafeSession) SetSystemVariableToSend(name string, expr string, targets []*querypb.Target, lock bool) (restore func()) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
@@ -984,9 +991,15 @@ func (session *SafeSession) SetSystemVariableToSend(name string, expr string, ta
 	if lock {
 		sent = append(sent, session.LockSession)
 	}
+	var behind []*vtgatepb.Session_ShardSession
 	for _, ss := range sent {
-		if ss != nil && ss.ReservedId != 0 && ss.SettingsVersion == before && len(ss.UncertainSettings) == 0 {
+		if ss == nil || ss.ReservedId == 0 {
+			continue
+		}
+		if ss.SettingsVersion == before && len(ss.UncertainSettings) == 0 {
 			ss.SettingsVersion = session.SettingsVersion
+		} else {
+			behind = append(behind, ss)
 		}
 	}
 	return func() {
@@ -1001,6 +1014,9 @@ func (session *SafeSession) SetSystemVariableToSend(name string, expr string, ta
 			session.SystemVariableVersions[name] = oldVersion
 		} else {
 			delete(session.SystemVariableVersions, name)
+		}
+		for _, ss := range behind {
+			markUncertainLocked(ss, name)
 		}
 	}
 }

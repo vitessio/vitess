@@ -334,8 +334,8 @@ func (t *noopVCursor) SetSysVarToSend(string, string, []*srvtopo.ResolvedShard, 
 	return nil
 }
 
-func (t *noopVCursor) HasConnectionOn(*querypb.Target) bool {
-	return false
+func (t *noopVCursor) ReservedConnShards() []*srvtopo.ResolvedShard {
+	return nil
 }
 
 func (t *noopVCursor) LockSession() *srvtopo.ResolvedShard {
@@ -621,13 +621,8 @@ func (f *loggingVCursor) SetSysVarToSend(name string, expr string, _ []*srvtopo.
 	}
 }
 
-func (f *loggingVCursor) HasConnectionOn(target *querypb.Target) bool {
-	for _, rs := range f.shardSession {
-		if rs.Target.Shard == target.Shard {
-			return true
-		}
-	}
-	return false
+func (f *loggingVCursor) ReservedConnShards() []*srvtopo.ResolvedShard {
+	return f.shardSession
 }
 
 func (f *loggingVCursor) LockSession() *srvtopo.ResolvedShard {

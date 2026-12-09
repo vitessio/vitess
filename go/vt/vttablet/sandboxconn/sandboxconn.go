@@ -143,7 +143,7 @@ type SandboxConn struct {
 	EphemeralShardErr error
 
 	// SQLErrors maps a statement to the errors Execute returns for it, one
-	// per call, in order. Once they run out, the statement runs as usual.
+	// per call, in order. A nil error, or none left, runs it as usual.
 	SQLErrors map[string][]error
 
 	// SettingsPool makes the Reserve calls return no reserved ID, as a
@@ -390,7 +390,9 @@ func (sbc *SandboxConn) Execute(ctx context.Context, session queryservice.Sessio
 	}
 	if errs := sbc.SQLErrors[query]; len(errs) > 0 {
 		sbc.SQLErrors[query] = errs[1:]
-		return nil, errs[0]
+		if errs[0] != nil {
+			return nil, errs[0]
+		}
 	}
 	if err := sbc.waitForExecDelay(ctx); err != nil {
 		return nil, err

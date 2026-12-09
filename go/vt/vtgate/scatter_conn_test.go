@@ -1057,61 +1057,59 @@ func TestTargetedSetCatchUpAcrossShardsAndKeyspaces(t *testing.T) {
 	)
 }
 
-// TestUntargetedSetCatchUp is #21015: an untargeted SET of a variable a
-// SET_VAR hint carries sends nothing to the session's connections, so none
-// can fail it, and each catches up on its next query. A connection whose catch-up fails fails that query, which is
-// not sent, stays behind on the same reservation, and catches up once the
-// failure clears.
+// TestUntargetedSetCatchUp is #21015 for a variable a SET_VAR hint carries:
+// the SET is sent to the session's reserved connections, so MySQL checks
+// the value there. When one fails it, nothing is stored and every reserved
+// connection catches up on the session's value. Once it succeeds, a query
+// carries the hint and nothing is sent again.
 func TestUntargetedSetCatchUp(t *testing.T) {
-	for _, tc := range []struct {
-		name, set, probe, probeFields, probeTypes, probeRow, settings string
-		// hint is the SET_VAR hint the session adds to a select
-		hint string
-	}{{
-		name:        "sql_mode",
-		set:         "set sql_mode = 'STRICT_TRANS_TABLES'",
-		probe:       "select @@sql_mode orig, 'STRICT_TRANS_TABLES' new",
-		probeFields: "orig|new", probeTypes: "varchar|varchar", probeRow: "|STRICT_TRANS_TABLES",
-		settings: "set sql_mode = 'STRICT_TRANS_TABLES'",
-		hint:     "/*+ SET_VAR(sql_mode = 'STRICT_TRANS_TABLES') */ ",
-	}} {
-		t.Run(tc.name, func(t *testing.T) {
-			env := newSettingsEnv(t)
-			session := reservedSession(KsTestSharded)
-			first, other := env.primaries["-20"], env.primaries["40-60"]
-
-			env.exec(t, session, "select 1 from user where id = 1")
-			env.exec(t, session, "select 1 from user where id = 3")
-			firstID := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY).ReservedId
-			otherID := shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).ReservedId
-			sent(first)
-			sent(other)
-
-			first.SetResults([]*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields(tc.probeFields, tc.probeTypes), tc.probeRow)})
-			other.MustFailExecute[sqlparser.StmtSet] = 1
-			env.exec(t, session, tc.set)
-			assertSent(t, first, sentQuery{sql: tc.probe, reservedID: firstID})
-			assertSent(t, other)
-
-			require.ErrorContains(t, env.execErr(session, "select 1 from user where id = 3"), "failed query: "+tc.settings)
-			assertSent(t, other, sentQuery{sql: tc.settings, reservedID: otherID})
-			ss := shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY)
-			assert.Equal(t, otherID, ss.ReservedId)
-			assert.Zero(t, ss.SettingsVersion)
-
-			env.exec(t, session, "select 1 from user where id = 3")
-			assertSent(t, other,
-				sentQuery{sql: tc.settings, reservedID: otherID},
-				sentQuery{sql: "select " + tc.hint + "1 from `user` where id = 3", reservedID: otherID},
-			)
-
-			env.exec(t, session, "select 1 from user where id = 1")
-			assertSent(t, first,
-				sentQuery{sql: tc.settings, reservedID: firstID},
-				sentQuery{sql: "select " + tc.hint + "1 from `user` where id = 1", reservedID: firstID},
-			)
-		})
+	const (
+		set      = "set sql_mode = 'STRICT_TRANS_TABLES'"
+		probe    = "select @@sql_mode orig, 'STRICT_TRANS_TABLES' new"
+		settings = "set sql_mode = 'STRICT_TRANS_TABLES'"
+		hint     = "/*+ SET_VAR(sql_mode = 'STRICT_TRANS_TABLES') */ "
+	)
+	probeResult := func() []*sqltypes.Result {
+		return []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("orig|new", "varchar|varchar"), "|STRICT_TRANS_TABLES")}
 	}
+	env := newSettingsEnv(t)
+	session := reservedSession(KsTestSharded)
+	first, other := env.primaries["-20"], env.primaries["40-60"]
+
+	env.exec(t, session, "select 1 from user where id = 1")
+	env.exec(t, session, "select 1 from user where id = 3")
+	firstID := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY).ReservedId
+	otherID := shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).ReservedId
+	sent(first)
+	sent(other)
+
+	first.SetResults(probeResult())
+	other.MustFailExecute[sqlparser.StmtSet] = 1
+	require.ErrorContains(t, env.execErr(session, set), "failed query: "+settings)
+	assertSent(t, first,
+		sentQuery{sql: probe, reservedID: firstID},
+		sentQuery{sql: settings, reservedID: firstID},
+	)
+	assertSent(t, other, sentQuery{sql: settings, reservedID: otherID})
+	assert.NotContains(t, session.SystemVariables, "sql_mode")
+
+	// the first result answers the catch-up's set
+	first.SetResults(append([]*sqltypes.Result{{}}, probeResult()...))
+	env.exec(t, session, set)
+	assertSent(t, first,
+		// the connection may have applied the value, so it resets it
+		sentQuery{sql: "set sql_mode = " + sqlmode.NeutralizedGlobalExpr, reservedID: firstID},
+		sentQuery{sql: probe, reservedID: firstID},
+		sentQuery{sql: settings, reservedID: firstID},
+	)
+	// the value is stored before the send, so the catch-up sends it
+	assertSent(t, other,
+		sentQuery{sql: settings, reservedID: otherID},
+		sentQuery{sql: settings, reservedID: otherID},
+	)
+
+	env.exec(t, session, "select 1 from user where id = 3")
+	assertSent(t, other, sentQuery{sql: "select " + hint + "1 from `user` where id = 3", reservedID: otherID})
 }
 
 // TestCatchUpLostConnection: a connection lost during its catch-up is

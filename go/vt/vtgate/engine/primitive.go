@@ -208,9 +208,9 @@ type (
 		// that failed, or nil when nothing changed.
 		SetSysVarToSend(name string, expr string, rss []*srvtopo.ResolvedShard, lock bool) (restore func())
 
-		// HasConnectionOn reports whether the session has a reserved
-		// connection or an open transaction on the target.
-		HasConnectionOn(target *querypb.Target) bool
+		// ReservedConnShards returns the shards of the shard sessions that
+		// hold a reserved connection.
+		ReservedConnShards() []*srvtopo.ResolvedShard
 
 		// LockSession returns the shard of the session's lock connection, or
 		// nil when the session holds none.
