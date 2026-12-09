@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 
+	"vitess.io/vitess/go/mysql/decimal"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/key"
 )
@@ -120,8 +121,33 @@ func (vind *Hash) Hash(id sqltypes.Value) ([]byte, error) {
 	var num uint64
 	var err error
 
-	// CASE and COALESCE can return a negative integer as a DECIMAL, a DOUBLE or
-	// text, which is the same signed key.
+	// CASE and COALESCE can return an integer key as a DECIMAL or a DOUBLE, which
+	// can be in exponent form (1e+15) or carry a scale (-13.00). Read the number
+	// itself, and accept it only when it is integral and in range.
+	if id.IsFloat() || id.IsDecimal() {
+		d, err := decimal.NewFromString(id.RawStr())
+		if err != nil {
+			return nil, err
+		}
+		if !d.Equal(d.Truncate(0)) {
+			return nil, fmt.Errorf("could not map %v to a keyspace id: not an integer", id)
+		}
+		var ok bool
+		if d.Sign() < 0 {
+			var ival int64
+			ival, ok = d.Int64()
+			num = uint64(ival)
+		} else {
+			num, ok = d.Uint64()
+		}
+		if !ok {
+			return nil, fmt.Errorf("could not map %v to a keyspace id: out of range", id)
+		}
+		return vhash(num), nil
+	}
+
+	// CASE and COALESCE can also return a negative integer as text, which is the
+	// same signed key.
 	if str := id.RawStr(); id.IsSigned() || strings.HasPrefix(str, "-") {
 		// This is ToUint64 with no check on negative values.
 		var ival int64

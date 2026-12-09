@@ -1409,6 +1409,32 @@ func TestSelectEqualNegativeKeyFromCaseCoalesce(t *testing.T) {
 	}
 }
 
+func TestSelectEqualExponentKeyFromCoalesce(t *testing.T) {
+	// coalesce(n, 1e0) is a DOUBLE, which is in exponent form from 1e15 on.
+	// 2e15 is in the shard of sbc2 and -3e15 in the shard of sbc1.
+	executor, sbc1, sbc2, _, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
+	session := &vtgatepb.Session{TargetString: "@primary"}
+
+	for _, key := range []string{"2000000000000000", "-3000000000000000"} {
+		sbc1.Queries, sbc2.Queries = nil, nil
+		_, err := executorExec(ctx, executor, session, "select id from user where id = "+key, nil)
+		require.NoError(t, err)
+		wantSbc1, wantSbc2 := len(sbc1.Queries), len(sbc2.Queries)
+		require.Equal(t, 1, wantSbc1+wantSbc2, key)
+
+		expr := "coalesce(" + key + ", 1e0)"
+		sbc1.Queries, sbc2.Queries = nil, nil
+		_, err = executorExec(ctx, executor, session, "select id from user where id = "+expr, nil)
+		require.NoError(t, err)
+		require.Len(t, sbc1.Queries, wantSbc1, expr)
+		require.Len(t, sbc2.Queries, wantSbc2, expr)
+		// a key with no destination only asks for the fields, with "1 != 1"
+		for _, q := range append(sbc1.Queries, sbc2.Queries...) {
+			assert.NotContains(t, q.Sql, "1 != 1", expr)
+		}
+	}
+}
+
 func TestSelectEqual(t *testing.T) {
 	executor, sbc1, sbc2, sbclookup, ctx := createExecutorEnv(t)
 

@@ -141,8 +141,35 @@ func TestHashMapNegativeKeyOtherTypes(t *testing.T) {
 		assert.Equal(t, want, got, id.String())
 	}
 
-	// not an integer: still no destination
-	for _, id := range []sqltypes.Value{sqltypes.NewDecimal("-5.5"), sqltypes.NewVarChar("-a")} {
+	// A DOUBLE of magnitude 1e15 or more is in exponent form, and a DECIMAL can
+	// carry a scale: both are still the integer key.
+	for _, tc := range []struct {
+		id   sqltypes.Value
+		want sqltypes.Value
+	}{
+		{sqltypes.NewFloat64(1e15), sqltypes.NewInt64(1e15)},
+		{sqltypes.NewFloat64(-1e15), sqltypes.NewInt64(-1e15)},
+		{sqltypes.NewFloat64(1e19), sqltypes.NewUint64(1e19)},
+		{sqltypes.NewDecimal("-13.00"), sqltypes.NewInt64(-13)},
+		{sqltypes.NewDecimal("13.00"), sqltypes.NewInt64(13)},
+	} {
+		want, err := hashTest.Map(t.Context(), nil, []sqltypes.Value{tc.want})
+		require.NoError(t, err)
+		require.IsType(t, key.DestinationKeyspaceID{}, want[0])
+		got, err := hashTest.Map(t.Context(), nil, []sqltypes.Value{tc.id})
+		require.NoError(t, err)
+		assert.Equal(t, want, got, tc.id.String())
+	}
+
+	// not an integer, or out of range: still no destination
+	for _, id := range []sqltypes.Value{
+		sqltypes.NewDecimal("-5.5"),
+		sqltypes.NewVarChar("-a"),
+		sqltypes.NewFloat64(1.5e15 + 0.5),
+		sqltypes.NewFloat64(1e20),
+		sqltypes.NewFloat64(-1e19),
+		sqltypes.NewDecimal("18446744073709551616"),
+	} {
 		got, err := hashTest.Map(t.Context(), nil, []sqltypes.Value{id})
 		require.NoError(t, err)
 		assert.Equal(t, []key.ShardDestination{key.DestinationNone{}}, got, id.String())
