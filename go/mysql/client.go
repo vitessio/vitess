@@ -270,7 +270,8 @@ func (c *Conn) clientHandshake(params *ConnParams, attributes ConnectionAttribut
 			}
 		}
 
-		if err := vttls.ValidateTLSMinVersion(params.TLSMinVersion); err != nil {
+		tlsMinVersion, err := vttls.TLSVersionToNumber(params.TLSMinVersion)
+		if err != nil {
 			return sqlerror.NewSQLErrorf(sqlerror.CRSSLConnectionError,
 				sqlerror.SSUnknownSQLState, "invalid minimal TLS version: %v", err)
 		}
@@ -280,6 +281,9 @@ func (c *Conn) clientHandshake(params *ConnParams, attributes ConnectionAttribut
 		if err != nil {
 			return sqlerror.NewSQLErrorf(sqlerror.CRSSLConnectionError, sqlerror.SSUnknownSQLState, "error loading client cert and ca: %v", err)
 		}
+		// The deprecated TLSv1.2 setting lowers the floor for servers
+		// without TLS 1.3; one that has it still negotiates TLS 1.3.
+		clientConfig.MinVersion = tlsMinVersion
 
 		// Send the SSLRequest packet.
 		if err := c.writeSSLRequest(capabilities, uint8(params.Charset), params); err != nil {

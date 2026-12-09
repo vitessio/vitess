@@ -22,6 +22,7 @@ package dbconfigs
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"log/slog"
 	"os"
@@ -150,7 +151,7 @@ func registerBaseFlags(fs *pflag.FlagSet) {
 	utils.SetFlagStringVar(fs, &GlobalDBConfigs.SslCaPath, "db-ssl-ca-path", "", "connection ssl ca path")
 	utils.SetFlagStringVar(fs, &GlobalDBConfigs.SslCert, "db-ssl-cert", "", "connection ssl certificate")
 	utils.SetFlagStringVar(fs, &GlobalDBConfigs.SslKey, "db-ssl-key", "", "connection ssl key")
-	utils.SetFlagStringVar(fs, &GlobalDBConfigs.TLSMinVersion, "db-tls-min-version", "", "Configures the minimal TLS version negotiated when SSL is enabled. Defaults to TLSv1.3, the only option.")
+	utils.SetFlagStringVar(fs, &GlobalDBConfigs.TLSMinVersion, "db-tls-min-version", "", "Configures the minimal TLS version negotiated when SSL is enabled. Defaults to TLSv1.3. Options: TLSv1.3, and TLSv1.2, which is deprecated and removed in v26.")
 	utils.SetFlagStringVar(fs, &GlobalDBConfigs.ServerName, "db-server-name", "", "server name of the DB we are connecting to.")
 	utils.SetFlagIntVar(fs, &GlobalDBConfigs.ConnectTimeoutMilliseconds, "db-connect-timeout-ms", 0, "connection timeout to mysqld in milliseconds (0 for no timeout)")
 	utils.SetFlagBoolVar(fs, &GlobalDBConfigs.EnableQueryInfo, "db-conn-query-info", false, "enable parsing and processing of QUERY_OK info fields")
@@ -412,10 +413,12 @@ func (dbcfgs *DBConfigs) Clone() *DBConfigs {
 // If no per-user parameters are supplied, then the defaultSocketFile
 // is used to initialize the per-user conn params.
 // It returns an error when a user's connections use TLS and the
-// configured minimal TLS version is not allowed.
+// configured minimal TLS version is not allowed, and logs a deprecation
+// warning when they use TLS with the deprecated TLSv1.2.
 func (dbcfgs *DBConfigs) InitWithSocket(
 	defaultSocketFile string, collationEnv *collations.Environment,
 ) error {
+	tlsDeprecated := false
 	for _, userKey := range All {
 		uc, cp := dbcfgs.getParams(userKey)
 		// TODO @rafael: For ExternalRepl we need to respect the provided host / port
@@ -468,10 +471,18 @@ func (dbcfgs *DBConfigs) InitWithSocket(
 		// its TLS handshake. Check it here too, so that a process whose
 		// connections can't succeed fails at startup instead.
 		if cp.SslEnabled() {
-			if err := vttls.ValidateTLSMinVersion(cp.TLSMinVersion); err != nil {
+			tlsMinVersion, err := vttls.TLSVersionToNumber(cp.TLSMinVersion)
+			if err != nil {
 				return vterrors.Wrapf(err, "invalid minimal TLS version for the %s user", userKey)
 			}
+			if tlsMinVersion < tls.VersionTLS13 {
+				tlsDeprecated = true
+			}
 		}
+	}
+	// The users share one setting, so it is named once.
+	if tlsDeprecated {
+		vttls.WarnDeprecatedTLSMinVersion("--db-tls-min-version or tlsMinVersion")
 	}
 
 	log.Info("DBConfigs", slog.String("db_configs", dbcfgs.String()))

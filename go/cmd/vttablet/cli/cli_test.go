@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -100,9 +101,9 @@ func TestInitConfigLogsRedactedConfig(t *testing.T) {
 }
 
 // TestInitConfigRejectsOldTLSVersion checks that vttablet refuses to start
-// when its tablet config file asks for a minimal TLS version older than 1.3
+// when its tablet config file asks for a minimal TLS version older than 1.2
 // for the database or for an external connection that uses TLS, and that it
-// starts with TLSv1.3.
+// starts with TLSv1.3, or with the deprecated TLSv1.2 and a warning.
 func TestInitConfigRejectsOldTLSVersion(t *testing.T) {
 	// The database and the external connection both require TLS for the
 	// dba user. The %s verbs are their minimal TLS versions.
@@ -127,12 +128,17 @@ externalConnections:
 		wantErr    string
 	}{
 		{name: "TLSv1.3 everywhere", dbVersion: "TLSv1.3", extVersion: "TLSv1.3"},
+		{name: "deprecated TLSv1.2 everywhere", dbVersion: "TLSv1.2", extVersion: "TLSv1.2"},
 		{
-			name: "database", dbVersion: "TLSv1.2", extVersion: "TLSv1.3",
+			name:      "deprecated TLSv1.2 for the external connection",
+			dbVersion: "TLSv1.3", extVersion: "TLSv1.2",
+		},
+		{
+			name: "database", dbVersion: "TLSv1.1", extVersion: "TLSv1.3",
 			wantErr: "invalid minimal TLS version for the",
 		},
 		{
-			name: "external connection", dbVersion: "TLSv1.3", extVersion: "TLSv1.2",
+			name: "external connection", dbVersion: "TLSv1.3", extVersion: "TLSv1.1",
 			wantErr: "external connection ext",
 		},
 	}
@@ -145,15 +151,26 @@ externalConnections:
 			t.Cleanup(func() { tabletConfig = oldTabletConfig })
 			tabletConfig = cfgFile
 
+			logs := logtest.Capture(t, slog.LevelWarn)
 			alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
 			config, _, err := initConfig(alias, collations.MySQL8())
 			if tt.wantErr == "" {
 				require.NoError(t, err)
 				require.Contains(t, config.ExternalConnections, "ext")
+				// The database and the external connection each warn once
+				// when they ask for the deprecated TLSv1.2.
+				wantWarnings := 0
+				for _, version := range []string{tt.dbVersion, tt.extVersion} {
+					if version == "TLSv1.2" {
+						wantWarnings++
+					}
+				}
+				assert.Equal(t, wantWarnings,
+					strings.Count(logs.String(), "minimal TLS version is deprecated"))
 				return
 			}
 			require.ErrorContains(t, err, tt.wantErr)
-			require.ErrorContains(t, err, "TLSv1.3 is the minimum")
+			require.ErrorContains(t, err, "the minimum is TLSv1.3")
 			if tt.extVersion == "TLSv1.3" {
 				assert.NotContains(t, err.Error(), "external connection")
 			}

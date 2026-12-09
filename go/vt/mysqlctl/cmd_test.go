@@ -35,7 +35,7 @@ import (
 // TestMysqldAndMycnfRejectOldTLSVersion checks that CreateMysqldAndMycnf
 // and OpenMysqldAndMycnf, which mysqlctl, mysqlctld, vtbackup and vtcombo
 // call at startup, fail when the database connection settings use TLS with
-// a minimal TLS version older than 1.3.
+// a minimal TLS version older than 1.2.
 func TestMysqldAndMycnfRejectOldTLSVersion(t *testing.T) {
 	const (
 		tabletUID = uint32(11113)
@@ -55,14 +55,14 @@ func TestMysqldAndMycnfRejectOldTLSVersion(t *testing.T) {
 	oldDBConfigs := dbconfigs.GlobalDBConfigs
 	t.Cleanup(func() { dbconfigs.GlobalDBConfigs = oldDBConfigs })
 	dbconfigs.GlobalDBConfigs.SslMode = vttls.Required
-	dbconfigs.GlobalDBConfigs.TLSMinVersion = "TLSv1.2"
+	dbconfigs.GlobalDBConfigs.TLSMinVersion = "TLSv1.1"
 	dbconfigs.GlobalDBConfigs.Dba.UseSSL = true
 
 	_, _, err = CreateMysqldAndMycnf(tabletUID, "", mysqlPort, collations.MySQL8())
-	require.ErrorContains(t, err, "TLSv1.3 is the minimum")
+	require.ErrorContains(t, err, "the minimum is TLSv1.3")
 	assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
 
 	_, _, err = OpenMysqldAndMycnf(tabletUID, collations.MySQL8())
-	require.ErrorContains(t, err, "TLSv1.3 is the minimum")
+	require.ErrorContains(t, err, "the minimum is TLSv1.3")
 	assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
 }

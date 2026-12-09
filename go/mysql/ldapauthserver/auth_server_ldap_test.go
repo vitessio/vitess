@@ -17,10 +17,12 @@ limitations under the License.
 package ldapauthserver
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -118,7 +120,7 @@ func TestFailedRefreshDoesNotFreezeFutureUpdates(t *testing.T) {
 }
 
 // TestClientImplConnectRejectsOldTLSVersion checks that a TLS version
-// older than 1.3 is refused before the client dials the LDAP server, so
+// older than 1.2 is refused before the client dials the LDAP server, so
 // that the refusal leaks no connection. Nothing listens on the address,
 // so a dial would fail first, with a different error.
 func TestClientImplConnectRejectsOldTLSVersion(t *testing.T) {
@@ -128,32 +130,36 @@ func TestClientImplConnectRejectsOldTLSVersion(t *testing.T) {
 	require.NoError(t, ln.Close())
 
 	client := &ClientImpl{}
-	err = client.Connect("tcp", &ServerConfig{LdapServer: addr, LdapTLSMinVersion: "TLSv1.2"})
-	require.ErrorContains(t, err, "TLSv1.3 is the minimum")
+	err = client.Connect("tcp", &ServerConfig{LdapServer: addr, LdapTLSMinVersion: "TLSv1.1"})
+	require.ErrorContains(t, err, "the minimum is TLSv1.3")
 	require.Nil(t, client.Conn)
 }
 
 // TestLoadAuthServerLdapChecksTLSVersion checks that loading the LDAP
-// config, which VTGate does at startup, refuses a minimal TLS version
-// older than 1.3 and accepts TLSv1.3 or no version.
+// config, which VTGate does at startup, refuses a minimal TLS version older
+// than 1.2, accepts TLSv1.3 or no version, and accepts the deprecated
+// TLSv1.2 with a warning. It also checks the floor of the TLS config that
+// Connect upgrades its connections with: the deprecated TLSv1.2 lowers it.
 func TestLoadAuthServerLdapChecksTLSVersion(t *testing.T) {
 	tests := []struct {
-		version string
-		wantErr bool
+		version        string
+		wantErr        bool
+		wantMinVersion uint16
 	}{
-		{version: "", wantErr: false},
-		{version: "TLSv1.3", wantErr: false},
+		{version: "", wantMinVersion: tls.VersionTLS13},
+		{version: "TLSv1.3", wantMinVersion: tls.VersionTLS13},
+		{version: "TLSv1.2", wantMinVersion: tls.VersionTLS12},
 		{version: "TLSv1.0", wantErr: true},
 		{version: "TLSv1.1", wantErr: true},
-		{version: "TLSv1.2", wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run("version="+tt.version, func(t *testing.T) {
+			logs := logtest.Capture(t, slog.LevelWarn)
 			config := fmt.Sprintf(`{"LdapServer": "ldap.example.com:389", "LdapTLSMinVersion": %q}`,
 				tt.version)
 			asl, err := loadAuthServerLdap("", config)
 			if tt.wantErr {
-				require.ErrorContains(t, err, "TLSv1.3 is the minimum")
+				require.ErrorContains(t, err, "the minimum is TLSv1.3")
 				assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
 				assert.Nil(t, asl)
 				return
@@ -161,6 +167,23 @@ func TestLoadAuthServerLdapChecksTLSVersion(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, "ldap.example.com:389", asl.LdapServer)
 			assert.Equal(t, tt.version, asl.LdapTLSMinVersion)
+
+			var warnings []string
+			for _, record := range logs.Records(t) {
+				if strings.Contains(record["msg"].(string), "minimal TLS version is deprecated") {
+					warnings = append(warnings, record["setting"].(string))
+				}
+			}
+			if tt.wantMinVersion == tls.VersionTLS12 {
+				assert.Equal(t, []string{"LdapTLSMinVersion"}, warnings)
+			} else {
+				assert.Empty(t, warnings)
+			}
+
+			tlsConfig, err := ldapTLSConfig(&asl.ServerConfig)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantMinVersion, tlsConfig.MinVersion)
+			assert.Equal(t, "ldap.example.com", tlsConfig.ServerName)
 		})
 	}
 }

@@ -138,7 +138,7 @@ Flags:
       --db-ssl-cert string                                                            connection ssl certificate
       --db-ssl-key string                                                             connection ssl key
       --db-ssl-mode SslMode                                                           SSL mode to connect with. One of disabled, preferred, required, verify_ca & verify_identity.
-      --db-tls-min-version string                                                     Configures the minimal TLS version negotiated when SSL is enabled. Defaults to TLSv1.3, the only option.
+      --db-tls-min-version string                                                     Configures the minimal TLS version negotiated when SSL is enabled. Defaults to TLSv1.3. Options: TLSv1.3, and TLSv1.2, which is deprecated and removed in v26.
       --dba-idle-timeout duration                                                     Idle timeout for dba connections (default 1m0s)
       --dba-pool-size int                                                             Size of the connection pool for dba connections (default 20)
       --degraded-threshold duration                                                   replication lag after which a replica is considered degraded (default 30s)

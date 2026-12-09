@@ -23,6 +23,7 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -213,27 +214,35 @@ func TestInit(t *testing.T) {
 
 	// A minimal TLS version that the TLS handshake would reject stops
 	// the initialization, but only for users whose connections use TLS.
+	// The deprecated TLSv1.2 is accepted with one warning, however many
+	// users use it.
 	tlsCases := []struct {
 		name          string
 		sslMode       vttls.SslMode
 		socket        string
 		tlsMinVersion string
 		wantErr       string
+		wantWarning   bool
 	}{{
 		name:          "a disallowed version with TLS in use",
 		sslMode:       vttls.Required,
-		tlsMinVersion: "TLSv1.2",
-		wantErr:       "for the dba user: TLS version TLSv1.2 is no longer supported",
+		tlsMinVersion: "TLSv1.1",
+		wantErr:       "for the app user: TLS version TLSv1.1 is no longer supported",
 	}, {
 		name:          "a disallowed version with TLS preferred over TCP",
 		sslMode:       vttls.Preferred,
-		tlsMinVersion: "TLSv1.2",
-		wantErr:       "for the dba user: TLS version TLSv1.2 is no longer supported",
+		tlsMinVersion: "TLSv1.0",
+		wantErr:       "for the app user: TLS version TLSv1.0 is no longer supported",
 	}, {
 		name:          "an unknown version with TLS in use",
 		sslMode:       vttls.VerifyIdentity,
 		tlsMinVersion: "TLSv9",
-		wantErr:       "for the dba user: Invalid TLS version specified: TLSv9",
+		wantErr:       "for the app user: Invalid TLS version specified: TLSv9",
+	}, {
+		name:          "the deprecated version with TLS in use",
+		sslMode:       vttls.Required,
+		tlsMinVersion: "TLSv1.2",
+		wantWarning:   true,
 	}, {
 		name:          "the allowed version with TLS in use",
 		sslMode:       vttls.Required,
@@ -245,12 +254,16 @@ func TestInit(t *testing.T) {
 	}, {
 		name:          "a disallowed version with TLS disabled",
 		sslMode:       vttls.Disabled,
+		tlsMinVersion: "TLSv1.1",
+	}, {
+		name:          "the deprecated version with TLS disabled",
+		sslMode:       vttls.Disabled,
 		tlsMinVersion: "TLSv1.2",
 	}, {
 		name:          "a disallowed version with TLS preferred over a unix socket",
 		sslMode:       vttls.Preferred,
 		socket:        "b",
-		tlsMinVersion: "TLSv1.2",
+		tlsMinVersion: "TLSv1.1",
 	}}
 	for _, tc := range tlsCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -260,16 +273,29 @@ func TestInit(t *testing.T) {
 				Socket:        tc.socket,
 				SslMode:       tc.sslMode,
 				TLSMinVersion: tc.tlsMinVersion,
-				// Only the dba user connects with TLS.
+				// The dba and app users connect with TLS.
 				Dba: UserConfig{User: "dba", UseSSL: true},
+				App: UserConfig{User: "app", UseSSL: true},
 			}
+			logs := logtest.Capture(t, slog.LevelWarn)
 			err := dbConfigs.InitWithSocket("default", collations.MySQL8())
-			if tc.wantErr == "" {
-				require.NoError(t, err)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
 				return
 			}
-			require.ErrorContains(t, err, tc.wantErr)
-			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+			require.NoError(t, err)
+			var warnings []string
+			for _, record := range logs.Records(t) {
+				if strings.Contains(record["msg"].(string), "minimal TLS version is deprecated") {
+					warnings = append(warnings, record["setting"].(string))
+				}
+			}
+			if tc.wantWarning {
+				assert.Equal(t, []string{"--db-tls-min-version or tlsMinVersion"}, warnings)
+			} else {
+				assert.Empty(t, warnings)
+			}
 		})
 	}
 }

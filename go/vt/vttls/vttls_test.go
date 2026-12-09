@@ -119,8 +119,9 @@ func handshake(t *testing.T, serverConfig, clientConfig *tls.Config) handshakeRe
 
 // tlsVersions are the protocol versions the handshakes that depend on
 // the version's mechanics, such as session resumption, are run with:
-// the ones that ClientConfig and ServerConfig allow.
-var tlsVersions = []uint16{tls.VersionTLS13}
+// TLS 1.3, and TLS 1.2, to which the deprecated TLSv1.2 settings lower the
+// floor of the configs that ClientConfig and ServerConfig return.
+var tlsVersions = []uint16{tls.VersionTLS12, tls.VersionTLS13}
 
 // recordResumption wraps config's VerifyConnection so that the test
 // can tell whether the handshake that the callback rejected was a
@@ -243,14 +244,17 @@ func TestClientConfigCRL(t *testing.T) {
 				// configurations share the session cache, which is
 				// keyed by server name.
 				server := revokedServer.Clone()
+				server.MinVersion = version
 				server.MaxVersion = version
 				sessionCache := tls.NewLRUClientSessionCache(1)
 				beforeRevocation, err := ClientConfig(mode, "", "", certs.ServerCA, "", certs.RevokedServerName)
 				require.NoError(t, err)
+				beforeRevocation.MinVersion = version
 				beforeRevocation.MaxVersion = version
 				beforeRevocation.ClientSessionCache = sessionCache
 				afterRevocation, err := ClientConfig(mode, "", "", certs.ServerCA, certs.ServerCRL, certs.RevokedServerName)
 				require.NoError(t, err)
+				afterRevocation.MinVersion = version
 				afterRevocation.MaxVersion = version
 				afterRevocation.ClientSessionCache = sessionCache
 				resumed := recordResumption(afterRevocation)
@@ -403,22 +407,97 @@ func TestServerTLSEnabled(t *testing.T) {
 	})
 }
 
-// TestValidateTLSMinVersion checks that only TLS 1.3, or no value, is
-// accepted as a minimal TLS version, and that an older version is
-// refused rather than silently raised.
-func TestValidateTLSMinVersion(t *testing.T) {
-	for _, version := range []string{"", "TLSv1.3", "tlsv1.3"} {
-		require.NoError(t, ValidateTLSMinVersion(version), "version %q", version)
+// TestTLSVersionToNumber checks that TLS 1.3, or no value, and the
+// deprecated TLSv1.2 are accepted as a minimal TLS version, and that older
+// versions are refused rather than silently raised. It then checks, through
+// real handshakes, what a floor lowered to TLS 1.2 does: peers that support
+// TLS 1.3 still negotiate it, with the post-quantum key exchange, and only
+// a peer without it falls back to TLS 1.2.
+func TestTLSVersionToNumber(t *testing.T) {
+	for version, want := range map[string]uint16{
+		"": tls.VersionTLS13, "TLSv1.3": tls.VersionTLS13, "tlsv1.3": tls.VersionTLS13,
+		"TLSv1.2": tls.VersionTLS12, "tlsv1.2": tls.VersionTLS12,
+	} {
+		got, err := TLSVersionToNumber(version)
+		require.NoError(t, err, "version %q", version)
+		require.Equal(t, want, got, "version %q", version)
 	}
-	for _, version := range []string{"TLSv1.0", "TLSv1.1", "TLSv1.2", "tlsv1.2"} {
-		err := ValidateTLSMinVersion(version)
-		require.ErrorContains(t, err, "TLSv1.3 is the minimum", "version %q", version)
+	for _, version := range []string{"TLSv1.0", "TLSv1.1", "tlsv1.1"} {
+		got, err := TLSVersionToNumber(version)
+		require.ErrorContains(t, err, "is no longer supported", "version %q", version)
+		require.Equal(t, uint16(tls.VersionTLS13), got, "version %q fails closed", version)
 		require.Equal(t, vtrpc.Code_INVALID_ARGUMENT, vterrors.Code(err), "version %q", version)
 	}
 	for _, version := range []string{"TLSv1.4", "1.3", "bogus"} {
-		err := ValidateTLSMinVersion(version)
+		got, err := TLSVersionToNumber(version)
+		require.Equal(t, uint16(tls.VersionTLS13), got, "version %q fails closed", version)
 		require.ErrorContains(t, err, "Invalid TLS version specified", "version %q", version)
 		require.Equal(t, vtrpc.Code_INVALID_ARGUMENT, vterrors.Code(err), "version %q", version)
+	}
+
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	newServer := func(t *testing.T, minVersion, maxVersion uint16) *tls.Config {
+		server, err := ServerConfig(certs.ServerCert, certs.ServerKey, "", "", certs.ServerCA)
+		require.NoError(t, err)
+		server.MinVersion = minVersion
+		server.MaxVersion = maxVersion
+		return server
+	}
+	newClient := func(t *testing.T, minVersion, maxVersion uint16) *tls.Config {
+		client, err := ClientConfig(VerifyIdentity, "", "", certs.ServerCA, "", certs.ServerName)
+		require.NoError(t, err)
+		client.MinVersion = minVersion
+		client.MaxVersion = maxVersion
+		return client
+	}
+	// A MaxVersion of 0 means the newest version that Go supports.
+	tests := []struct {
+		name                     string
+		server, client           *tls.Config
+		wantVersion              uint16
+		wantErr, wantPostQuantum bool
+	}{{
+		name:        "a server with a TLS 1.2 floor and a client with TLS 1.3",
+		server:      newServer(t, tls.VersionTLS12, 0),
+		client:      newClient(t, tls.VersionTLS13, 0),
+		wantVersion: tls.VersionTLS13, wantPostQuantum: true,
+	}, {
+		name:        "a client with a TLS 1.2 floor and a server with TLS 1.3",
+		server:      newServer(t, tls.VersionTLS13, 0),
+		client:      newClient(t, tls.VersionTLS12, 0),
+		wantVersion: tls.VersionTLS13, wantPostQuantum: true,
+	}, {
+		name:        "a server with a TLS 1.2 floor and a client without TLS 1.3",
+		server:      newServer(t, tls.VersionTLS12, 0),
+		client:      newClient(t, tls.VersionTLS12, tls.VersionTLS12),
+		wantVersion: tls.VersionTLS12,
+	}, {
+		name:        "a client with a TLS 1.2 floor and a server without TLS 1.3",
+		server:      newServer(t, tls.VersionTLS12, tls.VersionTLS12),
+		client:      newClient(t, tls.VersionTLS12, 0),
+		wantVersion: tls.VersionTLS12,
+	}, {
+		name:    "a server with the default floor and a client without TLS 1.3",
+		server:  newServer(t, tls.VersionTLS13, 0),
+		client:  newClient(t, tls.VersionTLS12, tls.VersionTLS12),
+		wantErr: true,
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res := handshake(t, tt.server, tt.client)
+			if tt.wantErr {
+				require.Error(t, res.clientErr)
+				require.Error(t, res.serverErr)
+				return
+			}
+			require.NoError(t, res.clientErr)
+			require.NoError(t, res.serverErr)
+			require.Equal(t, tls.VersionName(tt.wantVersion),
+				tls.VersionName(res.clientState.Version))
+			if tt.wantPostQuantum {
+				require.Equal(t, tls.X25519MLKEM768, res.clientState.CurveID)
+			}
+		})
 	}
 }
 
@@ -470,13 +549,16 @@ func TestServerConfigCRL(t *testing.T) {
 			_, err := rand.Read(ticketKey[:])
 			require.NoError(t, err)
 			beforeRevocation := newServerConfig(t, "")
+			beforeRevocation.MinVersion = version
 			beforeRevocation.MaxVersion = version
 			beforeRevocation.SetSessionTicketKeys([][32]byte{ticketKey})
 			afterRevocation := newServerConfig(t, certs.ClientCRL)
+			afterRevocation.MinVersion = version
 			afterRevocation.MaxVersion = version
 			afterRevocation.SetSessionTicketKeys([][32]byte{ticketKey})
 
 			clientConfig := newClientConfig(t, certs.RevokedClientCert, certs.RevokedClientKey)
+			clientConfig.MinVersion = version
 			clientConfig.ClientSessionCache = tls.NewLRUClientSessionCache(1)
 			resumed := recordResumption(afterRevocation)
 
