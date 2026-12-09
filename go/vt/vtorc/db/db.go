@@ -17,17 +17,28 @@
 package db
 
 import (
+	"context"
 	"database/sql"
+	"database/sql/driver"
 	"log/slog"
-	"net/url"
 	"os"
-	"strings"
-	"unicode"
+
+	"modernc.org/sqlite"
 
 	"vitess.io/vitess/go/vt/external/golib/sqlutils"
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/vtorc/config"
 )
+
+// vtorcSQLiteDriverName is the database/sql driver registered for VTOrc's
+// SQLite connections with an in-memory temporary storage default.
+const vtorcSQLiteDriverName = "vtorc-sqlite"
+
+func init() {
+	drv := &sqlite.Driver{}
+	drv.RegisterConnectionHook(setDefaultTempStoreMemory)
+	sql.Register(vtorcSQLiteDriverName, drv)
+}
 
 var Db DB = (*vtorcDB)(nil)
 
@@ -63,55 +74,37 @@ func OpenVTOrcWithCache() (db *sql.DB, fromCache bool, err error) {
 	return db, fromCache, err
 }
 
+// setDefaultTempStoreMemory sets PRAGMA temp_store = MEMORY when the DSN has
+// not already configured a non-default temp_store value.
+func setDefaultTempStoreMemory(conn sqlite.ExecQuerierContext, _ string) error {
+	rows, err := conn.QueryContext(context.Background(), "PRAGMA temp_store", nil)
+	if err != nil {
+		return err
+	}
+	var vals [1]driver.Value
+	err = rows.Next(vals[:])
+	closeErr := rows.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if tempStore, ok := vals[0].(int64); ok && tempStore == 0 {
+		_, err = conn.ExecContext(context.Background(), "PRAGMA temp_store = MEMORY", nil)
+		return err
+	}
+	return nil
+}
+
 // openSQLiteDB returns the cached single-connection SQLite pool for dataFile.
 func openSQLiteDB(dataFile string) (*sql.DB, bool, error) {
-	db, fromCache, err := sqlutils.GetSQLiteDB(sqliteDSN(dataFile))
+	db, fromCache, err := sqlutils.GetSQLiteDBWithDriver(vtorcSQLiteDriverName, dataFile)
 	if db != nil {
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
 	}
 	return db, fromCache, err
-}
-
-// sqliteDSN appends _pragma=temp_store(MEMORY) to a SQLite DSN unless
-// temp_store is already set, keeping temporary tables and query sorters in
-// memory across all pool connections.
-func sqliteDSN(dataFile string) string {
-	if dataFile == "" || dataFile[0] == '?' {
-		return dataFile
-	}
-	if _, query, hasQuery := strings.Cut(dataFile, "?"); hasQuery {
-		values, err := url.ParseQuery(query)
-		if err != nil || hasTempStorePragma(values["_pragma"]) {
-			return dataFile
-		}
-		if strings.HasSuffix(dataFile, "?") || strings.HasSuffix(dataFile, "&") {
-			return dataFile + "_pragma=temp_store(MEMORY)"
-		}
-		return dataFile + "&_pragma=temp_store(MEMORY)"
-	}
-	return dataFile + "?_pragma=temp_store(MEMORY)"
-}
-
-// hasTempStorePragma reports whether any _pragma value sets temp_store.
-func hasTempStorePragma(pragmas []string) bool {
-	for _, pragma := range pragmas {
-		trimmed := strings.ToLower(strings.TrimSpace(pragma))
-		if after, ok := strings.CutPrefix(trimmed, "main."); ok {
-			trimmed = strings.TrimLeftFunc(after, unicode.IsSpace)
-		} else if after, ok := strings.CutPrefix(trimmed, "temp."); ok {
-			trimmed = strings.TrimLeftFunc(after, unicode.IsSpace)
-		}
-		rest, ok := strings.CutPrefix(trimmed, "temp_store")
-		if !ok {
-			continue
-		}
-		rest = strings.TrimLeftFunc(rest, unicode.IsSpace)
-		if len(rest) > 0 && (rest[0] == '(' || rest[0] == '=') {
-			return true
-		}
-	}
-	return false
 }
 
 // registerVTOrcDeployment updates the vtorc_db_deployments table upon successful deployment

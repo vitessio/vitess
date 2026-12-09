@@ -28,110 +28,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/vt/external/golib/sqlutils"
 	"vitess.io/vitess/go/vt/vtorc/config"
 )
-
-// TestSQLiteDSN checks that sqliteDSN appends _pragma=temp_store(MEMORY)
-// unless temp_store is already set or the input cannot take query parameters.
-func TestSQLiteDSN(t *testing.T) {
-	tests := []struct {
-		name     string
-		dataFile string
-		want     string
-	}{
-		{
-			name:     "default in-memory URI",
-			dataFile: "file::memory:?mode=memory&cache=shared",
-			want:     "file::memory:?mode=memory&cache=shared&_pragma=temp_store(MEMORY)",
-		},
-		{
-			name:     "bare memory DSN",
-			dataFile: ":memory:",
-			want:     ":memory:?_pragma=temp_store(MEMORY)",
-		},
-		{
-			name:     "plain file path",
-			dataFile: "/var/lib/vtorc/vtorc.db",
-			want:     "/var/lib/vtorc/vtorc.db?_pragma=temp_store(MEMORY)",
-		},
-		{
-			name:     "file URI without query",
-			dataFile: "file:/var/lib/vtorc/vtorc.db",
-			want:     "file:/var/lib/vtorc/vtorc.db?_pragma=temp_store(MEMORY)",
-		},
-		{
-			name:     "file URI with other pragma",
-			dataFile: "file:/var/lib/vtorc/vtorc.db?cache=shared&_pragma=busy_timeout(5000)",
-			want:     "file:/var/lib/vtorc/vtorc.db?cache=shared&_pragma=busy_timeout(5000)&_pragma=temp_store(MEMORY)",
-		},
-		{
-			name:     "temp_store_directory pragma does not suppress temp_store",
-			dataFile: "file:/var/lib/vtorc/vtorc.db?_pragma=temp_store_directory('/tmp')",
-			want:     "file:/var/lib/vtorc/vtorc.db?_pragma=temp_store_directory('/tmp')&_pragma=temp_store(MEMORY)",
-		},
-		{
-			name:     "explicit temp_store function syntax is preserved",
-			dataFile: "file:/var/lib/vtorc/vtorc.db?_pragma=temp_store(FILE)",
-			want:     "file:/var/lib/vtorc/vtorc.db?_pragma=temp_store(FILE)",
-		},
-		{
-			name:     "explicit temp_store after another pragma is preserved",
-			dataFile: "file::memory:?mode=memory&_pragma=busy_timeout(5000)&_pragma=temp_store(1)",
-			want:     "file::memory:?mode=memory&_pragma=busy_timeout(5000)&_pragma=temp_store(1)",
-		},
-		{
-			name:     "explicit temp_store assignment syntax is preserved",
-			dataFile: "file:/var/lib/vtorc/vtorc.db?_pragma=TEMP_STORE=FILE",
-			want:     "file:/var/lib/vtorc/vtorc.db?_pragma=TEMP_STORE=FILE",
-		},
-		{
-			name:     "explicit temp_store assignment with spaces is preserved",
-			dataFile: "file:/var/lib/vtorc/vtorc.db?_pragma=temp_store+%3D+1",
-			want:     "file:/var/lib/vtorc/vtorc.db?_pragma=temp_store+%3D+1",
-		},
-		{
-			name:     "explicit temp_store with leading whitespace is preserved",
-			dataFile: "file:/var/lib/vtorc/vtorc.db?_pragma=+temp_store(FILE)",
-			want:     "file:/var/lib/vtorc/vtorc.db?_pragma=+temp_store(FILE)",
-		},
-		{
-			name:     "schema-qualified temp_store is preserved",
-			dataFile: "file:/var/lib/vtorc/vtorc.db?_pragma=main.temp_store(FILE)",
-			want:     "file:/var/lib/vtorc/vtorc.db?_pragma=main.temp_store(FILE)",
-		},
-		{
-			name:     "trailing question mark",
-			dataFile: "file:/var/lib/vtorc/vtorc.db?",
-			want:     "file:/var/lib/vtorc/vtorc.db?_pragma=temp_store(MEMORY)",
-		},
-		{
-			name:     "trailing ampersand",
-			dataFile: "file:/var/lib/vtorc/vtorc.db?cache=shared&",
-			want:     "file:/var/lib/vtorc/vtorc.db?cache=shared&_pragma=temp_store(MEMORY)",
-		},
-		{
-			name:     "empty string unchanged",
-			dataFile: "",
-			want:     "",
-		},
-		{
-			name:     "leading question mark unchanged",
-			dataFile: "?mode=memory",
-			want:     "?mode=memory",
-		},
-		{
-			name:     "invalid query escape unchanged",
-			dataFile: "file:/var/lib/vtorc/vtorc.db?%ZZ",
-			want:     "file:/var/lib/vtorc/vtorc.db?%ZZ",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, sqliteDSN(tt.dataFile))
-		})
-	}
-}
 
 // TestOpenVTOrcTempStoreMemory checks that OpenVTOrc sets temp_store = MEMORY
 // and sorts past SQLite's 2 MiB cache without spilling to disk.
@@ -236,13 +135,81 @@ func setTestSQLiteDataFile(t *testing.T, dataFile string) {
 }
 
 // TestSQLiteTempStoreSurvivesConnectionReopen checks that temp_store = MEMORY
-// persists across connection reopens through OpenVTOrcWithCache and that
-// explicit overrides are preserved across reopens.
+// persists across connection reopens through OpenVTOrcWithCache, that explicit
+// FILE overrides in any SQLite pragma spelling are preserved, and that the
+// VTOrc driver hook does not affect the default sqlite driver.
 func TestSQLiteTempStoreSurvivesConnectionReopen(t *testing.T) {
 	ctx := t.Context()
 
-	t.Run("default MEMORY survives reopen", func(t *testing.T) {
-		setTestSQLiteDataFile(t, filepath.Join(t.TempDir(), "vtorc.db"))
+	cases := []struct {
+		name      string
+		query     string
+		wantStore int
+	}{
+		{
+			name:      "default MEMORY survives reopen",
+			wantStore: 2,
+		},
+		{
+			name:      "explicit DEFAULT resolves to MEMORY",
+			query:     "?_pragma=temp_store(DEFAULT)",
+			wantStore: 2,
+		},
+		{
+			name:      "explicit FILE override survives reopen",
+			query:     "?_pragma=temp_store(FILE)",
+			wantStore: 1,
+		},
+		{
+			name:      "double-quoted FILE override survives reopen",
+			query:     `?_pragma="temp_store"(FILE)`,
+			wantStore: 1,
+		},
+		{
+			name:      "bracket-quoted FILE override survives reopen",
+			query:     "?_pragma=[temp_store](FILE)",
+			wantStore: 1,
+		},
+		{
+			name:      "comment-prefixed FILE override survives reopen",
+			query:     "?_pragma=/*c*/temp_store(FILE)",
+			wantStore: 1,
+		},
+		{
+			name:      "schema-qualified numeric FILE override survives reopen",
+			query:     "?_pragma=main.temp_store=1",
+			wantStore: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setTestSQLiteDataFile(t, filepath.Join(t.TempDir(), "vtorc.db")+tc.query)
+			orcDB, fromCache, err := OpenVTOrcWithCache()
+			require.NoError(t, err)
+			require.False(t, fromCache)
+			t.Cleanup(func() {
+				require.NoError(t, orcDB.Close())
+			})
+
+			var tempStore int
+			require.NoError(t, orcDB.QueryRowContext(ctx, "PRAGMA temp_store").Scan(&tempStore))
+			assert.Equal(t, tc.wantStore, tempStore)
+
+			orcDB.SetMaxIdleConns(0)
+			require.GreaterOrEqual(t, orcDB.Stats().MaxIdleClosed, int64(1))
+			orcDB.SetMaxIdleConns(1)
+
+			tempStore = -1
+			require.NoError(t, orcDB.QueryRowContext(ctx, "PRAGMA temp_store").Scan(&tempStore))
+			assert.Equal(t, tc.wantStore, tempStore, "expected PRAGMA temp_store = %d on reopened connection", tc.wantStore)
+		})
+	}
+
+	t.Run("default sqlite driver stays isolated from VTOrc hook", func(t *testing.T) {
+		dsn := filepath.Join(t.TempDir(), "shared.db")
+		setTestSQLiteDataFile(t, dsn)
+
 		orcDB, fromCache, err := OpenVTOrcWithCache()
 		require.NoError(t, err)
 		require.False(t, fromCache)
@@ -250,39 +217,19 @@ func TestSQLiteTempStoreSurvivesConnectionReopen(t *testing.T) {
 			require.NoError(t, orcDB.Close())
 		})
 
-		var tempStore int
-		require.NoError(t, orcDB.QueryRowContext(ctx, "PRAGMA temp_store").Scan(&tempStore))
-		assert.Equal(t, 2, tempStore)
-
-		orcDB.SetMaxIdleConns(0)
-		require.GreaterOrEqual(t, orcDB.Stats().MaxIdleClosed, int64(1))
-		orcDB.SetMaxIdleConns(1)
-
-		tempStore = 0
-		require.NoError(t, orcDB.QueryRowContext(ctx, "PRAGMA temp_store").Scan(&tempStore))
-		assert.Equal(t, 2, tempStore, "expected PRAGMA temp_store = MEMORY (2) on reopened connection")
-	})
-
-	t.Run("explicit FILE override survives reopen", func(t *testing.T) {
-		setTestSQLiteDataFile(t, filepath.Join(t.TempDir(), "vtorc-file.db")+"?_pragma=temp_store(FILE)")
-		orcDB, fromCache, err := OpenVTOrcWithCache()
+		defaultDB, defaultFromCache, err := sqlutils.GetSQLiteDB(dsn)
 		require.NoError(t, err)
-		require.False(t, fromCache)
+		require.False(t, defaultFromCache)
+		require.NotSame(t, orcDB, defaultDB)
 		t.Cleanup(func() {
-			require.NoError(t, orcDB.Close())
+			require.NoError(t, defaultDB.Close())
 		})
 
-		var tempStore int
-		require.NoError(t, orcDB.QueryRowContext(ctx, "PRAGMA temp_store").Scan(&tempStore))
-		assert.Equal(t, 1, tempStore, "expected explicit PRAGMA temp_store = FILE (1)")
-
-		orcDB.SetMaxIdleConns(0)
-		require.GreaterOrEqual(t, orcDB.Stats().MaxIdleClosed, int64(1))
-		orcDB.SetMaxIdleConns(1)
-
-		tempStore = 0
-		require.NoError(t, orcDB.QueryRowContext(ctx, "PRAGMA temp_store").Scan(&tempStore))
-		assert.Equal(t, 1, tempStore, "expected explicit PRAGMA temp_store = FILE (1) on reopened connection")
+		var orcTempStore, defaultTempStore int
+		require.NoError(t, orcDB.QueryRowContext(ctx, "PRAGMA temp_store").Scan(&orcTempStore))
+		require.NoError(t, defaultDB.QueryRowContext(ctx, "PRAGMA temp_store").Scan(&defaultTempStore))
+		assert.Equal(t, 2, orcTempStore)
+		assert.Equal(t, 0, defaultTempStore)
 	})
 }
 
