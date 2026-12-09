@@ -4402,3 +4402,22 @@ func TestSetVarHintLeavesPending(t *testing.T) {
 	assert.False(t, session.InReservedConn())
 	assert.True(t, session.IsPendingSystemVariable("sql_safe_updates"))
 }
+
+// TestUntargetedSetNullBindKeepsValue: a bind variable that evaluates to NULL
+// goes to the probe, which stores nothing for it, so the stored value stays.
+func TestUntargetedSetNullBindKeepsValue(t *testing.T) {
+	env := newSettingsEnv(t)
+	first := env.primaries["-20"]
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+	first.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+	env.exec(t, session, "set time_zone = '+01:00'")
+	sent(first)
+
+	// The catch-up's set and the probe each take a result; the probe's has
+	// no rows, as MySQL returns for NULL.
+	first.SetResults([]*sqltypes.Result{{}, {}})
+	_, err := env.executor.Execute(env.ctx, nil, "TestSettingsCatchup", session, "set time_zone = :tz", map[string]*querypb.BindVariable{"tz": sqltypes.NullBindVariable}, false)
+	require.NoError(t, err)
+	assert.Contains(t, sent(first), sentQuery{sql: "select :tz from dual where @@time_zone != :tz", reservedID: shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY).ReservedId}, "a NULL value goes to the probe")
+	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+}

@@ -291,8 +291,12 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		if _, stored := vcursor.Session().GetSysVar(svs.Name); stored {
 			// A value the session stores reaches each reserved connection
 			// in its catch-up, so a SET that corrects a refused value needs
-			// no connection.
-			return svs.storeEvaluated(vcursor, env)
+			// no connection. A NULL value goes to the probe, which stores
+			// nothing for it.
+			stored, err := svs.storeEvaluated(vcursor, env)
+			if err != nil || stored {
+				return err
+			}
 		}
 	}
 	// For those running on advanced vitess settings.
@@ -429,18 +433,23 @@ func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor
 }
 
 // storeEvaluated evaluates Value in vtgate and stores it, encoded as the
-// probe encodes MySQL's result.
-func (svs *SysVarReservedConn) storeEvaluated(vcursor VCursor, env *evalengine.ExpressionEnv) error {
+// probe encodes MySQL's result. It stores nothing for NULL and reports
+// whether it stored the value.
+func (svs *SysVarReservedConn) storeEvaluated(vcursor VCursor, env *evalengine.ExpressionEnv) (bool, error) {
 	res, err := env.Evaluate(svs.Value)
 	if err != nil {
-		return err
+		return false, err
+	}
+	value := res.Value(vcursor.ConnCollation())
+	if value.IsNull() {
+		return false, nil
 	}
 	var buf strings.Builder
-	res.Value(vcursor.ConnCollation()).EncodeSQL(&buf)
+	value.EncodeSQL(&buf)
 	storedValue := buf.String()
 	vcursor.Session().SetSysVar(svs.Name, storedValue)
 	svs.reserveUnlessSetVar(vcursor, storedValue)
-	return nil
+	return true, nil
 }
 
 // reserveUnlessSetVar marks the session reserved when a SET_VAR hint can't
