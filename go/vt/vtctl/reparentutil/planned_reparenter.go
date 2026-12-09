@@ -388,6 +388,9 @@ func (pr *PlannedReparenter) performInitialPromotion(
 // with the elect's (divergent GTID history). It also fails closed on file-position
 // (non-GTID) tablets, whose per-tablet binlog coordinates cannot be compared across
 // tablets to establish containment.
+//
+// performInitialPromotion calls it because no primary has ever existed, and performPotentialPromotion calls it
+// after it has demoted every tablet, because DemotePrimary reports only executed positions.
 func (pr *PlannedReparenter) checkPrimaryElectContainsAllPositions(
 	ctx context.Context,
 	primaryElect *topodatapb.Tablet,
@@ -432,13 +435,13 @@ func (pr *PlannedReparenter) checkPrimaryElectContainsAllPositions(
 				// of failing closed on a legitimately fresh tablet.
 				sqlErr, isSQLErr := sqlerror.NewSQLErrorFromError(err).(*sqlerror.SQLError)
 				if !isSQLErr || sqlErr == nil || sqlErr.Number() != sqlerror.ERNotReplica {
-					rec.RecordError(vterrors.Wrapf(err, "cannot get replication status of tablet %v; all tablets must be reachable to safely promote primary-elect %v during initial promotion", alias, primaryElectAliasStr))
+					rec.RecordError(vterrors.Wrapf(err, "cannot get replication status of tablet %v; all tablets must be reachable to safely promote primary-elect %v", alias, primaryElectAliasStr))
 					return
 				}
 
 				primaryStatus, psErr := pr.tmc.PrimaryStatus(posCtx, tablet)
 				if psErr != nil {
-					rec.RecordError(vterrors.Wrapf(psErr, "cannot get primary status of non-replicating tablet %v; all tablets must be reachable to safely promote primary-elect %v during initial promotion", alias, primaryElectAliasStr))
+					rec.RecordError(vterrors.Wrapf(psErr, "cannot get primary status of non-replicating tablet %v; all tablets must be reachable to safely promote primary-elect %v", alias, primaryElectAliasStr))
 					return
 				}
 				pos, decErr := replication.DecodePosition(primaryStatus.Position)
@@ -759,6 +762,15 @@ func (pr *PlannedReparenter) performPotentialPromotion(
 	// primary. It's up to the caller to choose a suitable candidate, and to
 	// choose another if this check fails.
 	if err := verifyPrimaryElectDominates(primaryElectAliasStr, positionMap, primaryElectExplicit); err != nil {
+		return err
+	}
+
+	// DemotePrimary reports the executed position, which leaves out the transactions that a replica has
+	// received but not applied. Promoting the primary-elect discards the ones that it has not received
+	// itself, so compare the received positions of the other tablets as well. If the primary-elect is behind
+	// because it has not applied its relay log, the check refuses too, and EmergencyReparentShard, which waits
+	// for relay logs to be applied, is the way out.
+	if err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, primaryElectExplicit); err != nil {
 		return err
 	}
 
