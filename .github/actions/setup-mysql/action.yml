@@ -79,14 +79,14 @@ runs:
           # libtinfo5 is also needed for older MySQL 5.7 builds. Separate
           # statements for the same fail-fast reason as libaio1 above.
           download_with_ip_failover \
-            https://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2ubuntu0.3_amd64.deb \
-            libtinfo5_6.3-2ubuntu0.3_amd64.deb || {
+            https://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2ubuntu0.4_amd64.deb \
+            libtinfo5_6.3-2ubuntu0.4_amd64.deb || {
             echo "Failed to download libtinfo5. The pinned version may have been superseded and removed from archive.ubuntu.com; check https://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/ for the current version."
             exit 1
           }
-          echo "4df4288404108f1a156d014e8764a064e977e34e6d44931ab60451694c03c90d  libtinfo5_6.3-2ubuntu0.3_amd64.deb" | sha256sum --check
-          sudo dpkg -i libtinfo5_6.3-2ubuntu0.3_amd64.deb
-          rm libtinfo5_6.3-2ubuntu0.3_amd64.deb
+          echo "ced0914b02b9ea9b1a221c1d273eb454dbb2630a9a2976043044a99be5495a28  libtinfo5_6.3-2ubuntu0.4_amd64.deb" | sha256sum --check
+          sudo dpkg -i libtinfo5_6.3-2ubuntu0.4_amd64.deb
+          rm libtinfo5_6.3-2ubuntu0.4_amd64.deb
           sudo DEBIAN_FRONTEND="noninteractive" apt-get install -y mysql-client=5.7* mysql-community-server=5.7* mysql-server=5.7* libncurses6
         elif [[ "$FLAVOR" == "mysql-8.0" ]]; then
           echo mysql-apt-config mysql-apt-config/select-server select mysql-8.0 | sudo debconf-set-selections
