@@ -803,11 +803,11 @@ func TestBackupInitSQLResetsSuperReadOnlyOnReplica(t *testing.T) {
 	assert.True(t, fake.ReadOnly, "read_only should be restored on replica")
 }
 
-// TestBackupInitSQLWithAllowPrimaryDoesNotResetSuperReadOnlyAfterOverlappingPromotion
-// checks that when topo already reflects PRIMARY from an overlapping promotion
-// before MySQL becomes writable, the local tablet snapshot still detects the
-// promotion and skips resetting super_read_only.
-func TestBackupInitSQLWithAllowPrimaryDoesNotResetSuperReadOnlyAfterOverlappingPromotion(t *testing.T) {
+// TestBackupInitSQLWithAllowPrimaryDoesNotResetSuperReadOnlyAfterPromotion
+// checks that an AllowPrimary backup whose initial topo read already sees
+// PRIMARY from an overlapping promotion still skips resetting super_read_only
+// once PromoteReplica makes MySQL writable during init SQL.
+func TestBackupInitSQLWithAllowPrimaryDoesNotResetSuperReadOnlyAfterPromotion(t *testing.T) {
 	ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
 	useFakeBackupStorage(t)
 	fake.SuperReadOnly.Store(true)
@@ -935,11 +935,11 @@ func TestBackupInitSQLReconcilesSuperReadOnlyAfterLockTimeout(t *testing.T) {
 	})
 }
 
-// TestBackupInitSQLPrimaryTermChange checks that a primary promoted into a new
-// term during init SQL skips resetting super_read_only, whereas a primary
-// whose term is unchanged still has super_read_only restored.
-func TestBackupInitSQLPrimaryTermChange(t *testing.T) {
-	t.Run("promoted to new term skips reset", func(t *testing.T) {
+// TestBackupInitSQLOnPrimary checks that a read-only primary that becomes
+// writable via PromoteReplica during init SQL skips resetting super_read_only,
+// whereas a primary that remains read-only still has super_read_only restored.
+func TestBackupInitSQLOnPrimary(t *testing.T) {
+	t.Run("promoted primary skips reset", func(t *testing.T) {
 		ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_PRIMARY)
 		useFakeBackupStorage(t)
 		fake.SuperReadOnly.Store(true)
@@ -965,11 +965,11 @@ func TestBackupInitSQLPrimaryTermChange(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, promoteErr)
 		assert.Equal(t, topodatapb.TabletType_PRIMARY, tm.Tablet().Type)
-		assert.False(t, fake.SuperReadOnly.Load(), "primary promoted to a new term must not have super_read_only re-enabled")
-		assert.False(t, fake.ReadOnly, "primary promoted to a new term must remain read-write")
+		assert.False(t, fake.SuperReadOnly.Load(), "promoted primary must not have super_read_only re-enabled")
+		assert.False(t, fake.ReadOnly, "promoted primary must remain read-write")
 	})
 
-	t.Run("unchanged term restores super_read_only", func(t *testing.T) {
+	t.Run("unmodified read-only primary restores super_read_only", func(t *testing.T) {
 		ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_PRIMARY)
 		useFakeBackupStorage(t)
 		fake.SuperReadOnly.Store(true)
@@ -988,8 +988,8 @@ func TestBackupInitSQLPrimaryTermChange(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.Equal(t, topodatapb.TabletType_PRIMARY, tm.Tablet().Type)
-		assert.True(t, fake.SuperReadOnly.Load(), "super_read_only should be restored when primary term is unchanged")
-		assert.True(t, fake.ReadOnly, "read_only should be restored when primary term is unchanged")
+		assert.True(t, fake.SuperReadOnly.Load(), "super_read_only should be restored when primary remains read-only")
+		assert.True(t, fake.ReadOnly, "read_only should be restored when primary remains read-only")
 	})
 }
 
@@ -1006,9 +1006,11 @@ func TestBackupInitSQLDoesNotResetSuperReadOnlyAfterUndoDemotePrimary(t *testing
 	initialTerm := tm.Tablet().PrimaryTermStartTime.CloneVT()
 
 	var undoErr error
+	var termAfterUndo *vttime.Time
 	fake.ExecuteSuperQueryListCallback = func() {
 		fake.ExecuteSuperQueryListCallback = nil
 		undoErr = tm.UndoDemotePrimary(ctx, false)
+		termAfterUndo = tm.Tablet().PrimaryTermStartTime.CloneVT()
 	}
 
 	err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{
@@ -1024,7 +1026,7 @@ func TestBackupInitSQLDoesNotResetSuperReadOnlyAfterUndoDemotePrimary(t *testing
 	require.NoError(t, err)
 	require.NoError(t, undoErr)
 	assert.Equal(t, topodatapb.TabletType_PRIMARY, tm.Tablet().Type)
-	assert.True(t, proto.Equal(initialTerm, tm.Tablet().PrimaryTermStartTime), "PrimaryTermStartTime should remain unchanged")
+	assert.True(t, proto.Equal(initialTerm, termAfterUndo), "UndoDemotePrimary should keep PrimaryTermStartTime unchanged")
 	assert.False(t, fake.SuperReadOnly.Load(), "recovered primary must not have super_read_only re-enabled")
 	assert.False(t, fake.ReadOnly, "recovered primary must remain read-write")
 }

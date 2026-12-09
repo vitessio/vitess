@@ -47,9 +47,9 @@ const (
 	// Queries used for RPCs
 	getGlobalStatusQuery = "SELECT variable_name, variable_value FROM performance_schema.global_status"
 
-	// superReadOnlyResetTimeout bounds the reset function returned by
-	// SetSuperReadOnly.
-	superReadOnlyResetTimeout = 1 * time.Minute
+	// SuperReadOnlyResetTimeout bounds the reset function returned by
+	// SetSuperReadOnly and the read_only check before running it.
+	SuperReadOnlyResetTimeout = 1 * time.Minute
 )
 
 type (
@@ -903,7 +903,7 @@ func (mysqld *Mysqld) SetSuperReadOnly(ctx context.Context, on bool, opts ...Set
 	var resetFunc ResetSuperReadOnlyFunc
 	if on != superReadOnlyEnabled {
 		resetFunc = func() error {
-			resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), superReadOnlyResetTimeout)
+			resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), SuperReadOnlyResetTimeout)
 			defer cancel()
 			return mysqld.execSetSuperReadOnly(resetCtx, superReadOnlyEnabled, setSuperReadOnlyOptions{})
 		}

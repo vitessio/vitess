@@ -600,7 +600,7 @@ func ExecuteBackupInitSQL(ctx context.Context, params *BackupParams) error {
 			reset := resetFunc
 			if params.ResetSuperReadOnly != nil {
 				reset = func() error {
-					resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), superReadOnlyResetTimeout)
+					resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), SuperReadOnlyResetTimeout)
 					defer cancel()
 					return params.ResetSuperReadOnly(resetCtx, resetFunc)
 				}

@@ -285,7 +285,9 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 // lock times out, it logs and schedules an asynchronous reset once the lock is
 // free so an unpromoted replica does not remain super_read_only=OFF.
 func (tm *TabletManager) resetSuperReadOnlyAfterInitSQL(ctx context.Context, reset mysqlctl.ResetSuperReadOnlyFunc, l logutil.Logger) error {
-	resetIfReadOnly := func(checkCtx context.Context, log logutil.Logger) error {
+	resetIfReadOnly := func(baseCtx context.Context, log logutil.Logger) error {
+		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), mysqlctl.SuperReadOnlyResetTimeout)
+		defer cancel()
 		readOnly, err := tm.MysqlDaemon.IsReadOnly(checkCtx)
 		if err != nil {
 			return err
