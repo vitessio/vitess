@@ -112,10 +112,10 @@ func isErrorDueToReparenting(err error) bool {
 	return true
 }
 
-// isErrorDueToMoveTables reports whether a query rule with the FAIL_RETRY
+// IsErrorDueToMoveTables reports whether a query rule with the FAIL_RETRY
 // action refused the query, which is how SwitchTraffic denies a MoveTables's
 // tables on its source.
-func isErrorDueToMoveTables(err error) bool {
+func IsErrorDueToMoveTables(err error) bool {
 	return vterrors.Code(err) == vtrpcpb.Code_FAILED_PRECONDITION &&
 		strings.Contains(err.Error(), ClusterEventMoveTables)
 }
@@ -139,7 +139,7 @@ func isFailoverError(err error) (string, bool) {
 	case vtrpcpb.Code_CLUSTER_EVENT:
 		isFailover = true
 	case vtrpcpb.Code_FAILED_PRECONDITION:
-		isFailover = isErrorDueToMoveTables(err)
+		isFailover = IsErrorDueToMoveTables(err)
 	}
 	if isFailover {
 		reason = getReason(err)
@@ -195,23 +195,26 @@ func (b *Buffer) GetConfig() *Config {
 // failover, buffering may be started.
 // It returns an error if buffering failed (e.g. buffer full).
 // If it does not return an error, it may return a RetryDoneFunc which must be
-// called after the request was retried.
-func (b *Buffer) WaitForFailoverEnd(ctx context.Context, keyspace, shard string, kev *discovery.KeyspaceEventWatcher, err error) (RetryDoneFunc, error) {
+// called after the request was retried. switchCancelled reports that the
+// buffering, started by a write to a table a MoveTables switch denied, ended
+// because the keyspace no longer shows that switch: it was cancelled, so the
+// source primary should serve the write again.
+func (b *Buffer) WaitForFailoverEnd(ctx context.Context, keyspace, shard string, kev *discovery.KeyspaceEventWatcher, err error) (retryDone RetryDoneFunc, switchCancelled bool, bufferErr error) {
 	// If an err is given, it must be related to a failover.
 	// We never buffer requests with other errors.
 	if err != nil && !CausedByFailover(err) {
-		return nil, nil
+		return nil, false, nil
 	}
 
 	sb := b.getOrCreateBuffer(keyspace, shard)
 	if sb == nil {
 		// Buffer is shut down. Ignore all calls.
 		requestsSkipped.Add([]string{keyspace, shard, skippedShutdown}, 1)
-		return nil, nil
+		return nil, false, nil
 	}
 	if sb.disabled() {
 		requestsSkipped.Add([]string{keyspace, shard, skippedDisabled}, 1)
-		return nil, nil
+		return nil, false, nil
 	}
 	return sb.waitForFailoverEnd(ctx, keyspace, shard, kev, err)
 }

@@ -37,6 +37,7 @@ import (
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vtgate/buffer"
 	"vitess.io/vitess/go/vt/vttablet/sandboxconn"
 )
 
@@ -398,6 +399,153 @@ func TestWithRetry(t *testing.T) {
 			}
 		})
 	}
+
+	// A query that hit a table a MoveTables SwitchTraffic denied on the
+	// source primary.
+	deniedErr := vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+		"disallowed due to rule: enforce denied tables")
+	opened := func(open bool) queryservice.WrapOpts {
+		return queryservice.WrapOpts{OpenedDedicatedConn: func() bool { return open }}
+	}
+	// A buffered request fails with the buffer's error when its context
+	// ends; one that isn't buffered never waits on it.
+	shortCtx := func(t *testing.T) context.Context {
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		t.Cleanup(cancel)
+		return ctx
+	}
+
+	t.Run("a denied query that left a transaction open isn't buffered", func(t *testing.T) {
+		tg, target := newBufferingGateway(t)
+		calls := 0
+		err := tg.withRetry(shortCtx(t), target, nil, "BeginExecute", opened(true),
+			func(context.Context, *querypb.Target, queryservice.QueryService) (bool, error) {
+				calls++
+				return true, deniedErr
+			})
+		require.ErrorContains(t, err, "enforce denied tables")
+		assert.NotContains(t, err.Error(), "failed to automatically buffer")
+		assert.Equal(t, 1, calls)
+	})
+
+	t.Run("a denied query that left nothing open is buffered", func(t *testing.T) {
+		tg, target := newBufferingGateway(t)
+		err := tg.withRetry(shortCtx(t), target, nil, "ReserveExecute", opened(false),
+			func(context.Context, *querypb.Target, queryservice.QueryService) (bool, error) {
+				return true, deniedErr
+			})
+		require.ErrorContains(t, err, "failed to automatically buffer")
+	})
+
+	t.Run("a reparent error after a begin is buffered", func(t *testing.T) {
+		tg, target := newBufferingGateway(t)
+		err := tg.withRetry(shortCtx(t), target, nil, "BeginExecute", opened(true),
+			func(context.Context, *querypb.Target, queryservice.QueryService) (bool, error) {
+				return true, vterrors.Errorf(vtrpcpb.Code_CLUSTER_EVENT, buffer.ClusterEventReparentInProgress)
+			})
+		require.ErrorContains(t, err, "failed to automatically buffer")
+	})
+
+	t.Run("a denied replica query that left a transaction open tries another replica", func(t *testing.T) {
+		tg, primary := newBufferingGateway(t)
+		target := &querypb.Target{
+			Keyspace: primary.Keyspace, Shard: primary.Shard,
+			TabletType: topodatapb.TabletType_REPLICA,
+		}
+		hc := tg.hc.(*discovery.FakeHealthCheck)
+		for port := range int32(2) {
+			hc.AddTestTablet("cell", "1.1.1.2", 1002+port, target.Keyspace, target.Shard,
+				target.TabletType, true, 10, nil)
+		}
+		calls := 0
+		err := tg.withRetry(t.Context(), target, nil, "BeginExecute", opened(true),
+			func(context.Context, *querypb.Target, queryservice.QueryService) (bool, error) {
+				calls++
+				if calls == 1 {
+					return true, deniedErr
+				}
+				return false, nil
+			})
+		require.NoError(t, err)
+		assert.Equal(t, 2, calls)
+	})
+
+	// bufferDeniedWrite buffers a write the source primary denied, ends the
+	// buffering with a keyspace event in state, and returns how many
+	// times the write reached the primary and its error.
+	bufferDeniedWrite := func(t *testing.T, state discovery.MoveTablesState) (int, error) {
+		tg, target := newBufferingGateway(t)
+		calls := 0
+		done := make(chan error, 1)
+		go func() {
+			done <- tg.withRetry(t.Context(), target, nil, "Execute", queryservice.WrapOpts{},
+				func(context.Context, *querypb.Target, queryservice.QueryService) (bool, error) {
+					calls++
+					if calls == 1 {
+						return true, deniedErr
+					}
+					return false, nil
+				})
+		}()
+		primary := tg.hc.GetHealthyTabletStats(target)[0].Tablet
+		event := &discovery.KeyspaceEvent{
+			Keyspace: target.Keyspace,
+			Shards: []discovery.ShardEvent{{
+				Tablet:  primary.Alias,
+				Target:  target,
+				Serving: true,
+			}},
+			MoveTablesState: state,
+		}
+		var err error
+		// The event ends the buffering only once the write is buffered.
+		require.Eventually(t, func() bool {
+			tg.buffer.HandleKeyspaceEvent(event)
+			select {
+			case err = <-done:
+				return true
+			default:
+				return false
+			}
+		}, 30*time.Second, 10*time.Millisecond)
+		return calls, err
+	}
+
+	t.Run("a cancelled switch retries the source primary", func(t *testing.T) {
+		calls, err := bufferDeniedWrite(t, discovery.MoveTablesState{Typ: discovery.MoveTablesNone})
+		require.NoError(t, err)
+		assert.Equal(t, 2, calls)
+	})
+
+	t.Run("a completed switch doesn't retry the source primary", func(t *testing.T) {
+		// The executor replans the write on the new routing rules.
+		calls, err := bufferDeniedWrite(t, discovery.MoveTablesState{
+			Typ: discovery.MoveTablesRegular, State: discovery.MoveTablesSwitched,
+		})
+		require.ErrorContains(t, err, "enforce denied tables")
+		assert.Equal(t, 1, calls)
+	})
+}
+
+// newBufferingGateway returns a gateway that buffers the PRIMARY requests of
+// its one serving primary, with no keyspace event watcher, and the target of
+// that primary.
+func newBufferingGateway(t *testing.T) (*TabletGateway, *querypb.Target) {
+	t.Helper()
+	ctx := t.Context()
+	hc := discovery.NewFakeHealthCheck(nil)
+	tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
+	t.Cleanup(func() { tg.Close(ctx) })
+	cfg := buffer.NewDefaultConfig()
+	cfg.Enabled = true
+	cfg.Window = 30 * time.Second
+	cfg.MaxFailoverDuration = 30 * time.Second
+	require.Nil(t, tg.buffer, "buffering is off by default")
+	tg.buffer = buffer.New(cfg)
+	target := &querypb.Target{Keyspace: "ks", Shard: "0", TabletType: topodatapb.TabletType_PRIMARY}
+	hc.AddTestTablet("cell", "1.1.1.1", 1001, target.Keyspace, target.Shard, target.TabletType,
+		true, 10, nil)
+	return tg, target
 }
 
 // TestGetStatsAggregatorDoesNotBlockOnGatewayLock verifies that recording
