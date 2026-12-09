@@ -41,7 +41,7 @@ func commandInitConfig(cmd *cobra.Command, args []string) error {
 	// Generate my.cnf from scratch and use it to find mysqld.
 	mysqld, cnf, err := mysqlctl.CreateMysqldAndMycnf(tabletUID, mysqlSocket, mysqlPort, collationEnv)
 	if err != nil {
-		return fmt.Errorf("failed to initialize mysql config: %v", err)
+		return fmt.Errorf("failed to initialize mysql config or connection settings: %v", err)
 	}
 	defer mysqld.Close()
 	if err := mysqld.InitConfig(cnf); err != nil {
