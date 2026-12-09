@@ -63,6 +63,17 @@ jobs:
             (cd "${mod}" && go get -u ./...)
           done
 
+          # modernc.org/sqlite must run with the exact modernc.org/libc version its own go.mod
+          # names (see "Fragile modernc.org/libc dependency" in its doc.go), but go get -u moves
+          # libc and memory past it. Put both back to the versions that sqlite requires.
+          sqlite=$(go list -m -f '{{.Path}}@{{.Version}}' modernc.org/sqlite)
+          pins=$(go mod graph | awk -v sqlite="${sqlite}" '$1 == sqlite && $2 ~ /^modernc\.org\/(libc|memory)@/ { print $2 }')
+          if [ "$(echo "${pins}" | wc -w)" -ne 2 ]; then
+            echo "::error::Expected ${sqlite} to require modernc.org/libc and modernc.org/memory, found: ${pins}"
+            exit 1
+          fi
+          go get ${pins}
+
           output=$(git status -s)
           if [ -z "${output}" ]; then
             exit 0
@@ -86,7 +97,7 @@ jobs:
           team-reviewers: Release
           title: "Upgrade the Golang Dependencies"
           body: |
-            This Pull Request updates all the Golang dependencies to their latest version using `go get -u ./...`, both for the root module and for the tool modules under `tools/`.
+            This Pull Request updates all the Golang dependencies to their latest version using `go get -u ./...`, both for the root module and for the tool modules under `tools/`. It keeps `modernc.org/libc` and `modernc.org/memory` at the versions that `modernc.org/sqlite` requires.
 
             cc @vitessio/release
           base: main

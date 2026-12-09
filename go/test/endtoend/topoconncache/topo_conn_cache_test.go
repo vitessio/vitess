@@ -32,6 +32,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/test/endtoend/cluster"
+	"vitess.io/vitess/go/test/endtoend/throttler"
+	"vitess.io/vitess/go/vt/topo"
 )
 
 /*
@@ -48,6 +50,72 @@ func TestVtctldListAllTablets(t *testing.T) {
 	testFailedRepoint(t)
 	deleteCell(t)
 	addCellback(t)
+	testThrottlerInventoryReads(t)
+}
+
+// testThrottlerInventoryReads enables the tablet throttler and counts each
+// primary's topo operations on the global cell over three of its inventory
+// refreshes, which run every 10s. A refresh reads the shard's tablets with
+// one List of the cells and one Get of the shard record, whatever the
+// number of cells and tablets in the shard (here two cells and three
+// tablets): it reads each cell's CellInfo once, from the List, rather than
+// once per replication graph and tablet record through ConnForCell.
+func testThrottlerInventoryReads(t *testing.T) {
+	throttler.EnableLagThrottlerAndWaitForStatus(t, clusterInstance)
+
+	primaries := []*cluster.Vttablet{shard1Primary, shard2Primary}
+	start := make(map[string]map[string]float64, len(primaries))
+	now := make(map[string]map[string]float64, len(primaries))
+	for _, primary := range primaries {
+		ops, ok := globalTopoOps(primary)
+		require.True(t, ok, "reading %s's vars", primary.Alias)
+		start[primary.Alias] = ops
+	}
+	require.Eventually(t, func() bool {
+		for _, primary := range primaries {
+			ops, ok := globalTopoOps(primary)
+			if !ok {
+				return false
+			}
+			now[primary.Alias] = ops
+			if ops["List"]-start[primary.Alias]["List"] < 3 {
+				return false
+			}
+		}
+		return true
+	}, time.Minute, time.Second, "waiting for three inventory refreshes on each primary: global topo operations at start %v, now %v", start, now)
+
+	for _, primary := range primaries {
+		t.Run(primary.Alias, func(t *testing.T) {
+			lists := now[primary.Alias]["List"] - start[primary.Alias]["List"]
+			assert.Zero(t, now[primary.Alias]["ListDir"]-start[primary.Alias]["ListDir"], "ListDir of the cells over %v refreshes", lists)
+			// One Get of the shard record per refresh, give or take a
+			// refresh in flight at either sample.
+			assert.InDelta(t, lists, now[primary.Alias]["Get"]-start[primary.Alias]["Get"], 1, "global Gets over %v refreshes", lists)
+		})
+	}
+}
+
+// globalTopoOps returns the tablet's count of topo operations on the global
+// cell, by operation, from its TopologyConnOperations vars.
+func globalTopoOps(tablet *cluster.Vttablet) (map[string]float64, bool) {
+	vars := tablet.VttabletProcess.GetVars()
+	if vars == nil {
+		return nil, false
+	}
+	ops, _ := vars["TopologyConnOperations"].(map[string]any)
+	histograms, _ := ops["Histograms"].(map[string]any)
+	counts := make(map[string]float64)
+	for key, histogram := range histograms {
+		// A key is <operation>.<cell>.
+		op, cell, found := strings.Cut(key, ".")
+		if !found || cell != topo.GlobalCell {
+			continue
+		}
+		h, _ := histogram.(map[string]any)
+		counts[op], _ = h["Count"].(float64)
+	}
+	return counts, true
 }
 
 func vtctldHealthCheckURL() string {
