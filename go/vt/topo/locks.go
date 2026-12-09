@@ -344,9 +344,10 @@ func newFuncLockOption(f func(*lockOptions)) *funcLockOption {
 	}
 }
 
-// WithTTL allows you to specify how long the underlying topo server
-// implementation should hold the lock after its holder stops renewing it, for
-// example because the holder died. The lock is renewed until it is released.
+// WithTTL allows you to specify the TTL that the underlying topo server
+// implementation asks for the lock's lease or session. It matters once the
+// holder stops renewing the lock, for example because the holder died. Only
+// blocking locks use it: TryLock and named locks ignore it.
 // This provides a way to override the global ttl values that are set via
 // --topo-consul-lock-session-ttl and --topo-etcd-lease-ttl.
 // Note: This option is ignored by the ZooKeeper implementation as it does not
