@@ -391,7 +391,7 @@ func TestGetWorkflowsCancelsSiblingGetShardOnFailure(t *testing.T) {
 	select {
 	case <-siblingCanceled:
 	default:
-		t.Fatal("expected sibling GetShard context to be canceled when another shard failed")
+		require.Fail(t, "expected sibling GetShard context to be canceled when another shard failed")
 	}
 }
 
