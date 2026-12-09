@@ -88,7 +88,7 @@ func startRingVTOrcs(t *testing.T, config cluster.VTOrcConfiguration, size, watc
 		}))
 	}
 
-	for _, vtorc := range vtorcs {
+	for index, vtorc := range vtorcs {
 		status, _ := utils.MakeAPICallRetry(t, vtorc, "/debug/health", func(code int, _ string) bool {
 			return code != 200
 		})
@@ -97,6 +97,7 @@ func startRingVTOrcs(t *testing.T, config cluster.VTOrcConfiguration, size, watc
 		utils.CheckVarExists(t, vtorc, "VtorcRingIndex")
 		utils.CheckVarExists(t, vtorc, "VtorcRingWatchersPerShard")
 		require.Equal(t, size, utils.GetIntFromValue(vtorc.GetVars()["VtorcRingSize"]))
+		require.Equal(t, index, utils.GetIntFromValue(vtorc.GetVars()["VtorcRingIndex"]))
 		require.Equal(t, watchersPerShard, utils.GetIntFromValue(vtorc.GetVars()["VtorcRingWatchersPerShard"]))
 	}
 	return vtorcs
