@@ -46,6 +46,10 @@ import (
 	"vitess.io/vitess/go/vt/vttablet/tmclient"
 )
 
+// ringIndexUnset is the value of --vtorc-ring-index when the flag is not set.
+// It is only valid while the ring is disabled.
+const ringIndexUnset = -1
+
 var (
 	ts               *topo.Server
 	tmc              tmclient.TabletManagerClient
@@ -68,7 +72,7 @@ var (
 	// from the --vtorc-ring-* flags. ringSize defaults to 1 (disabled) so entry
 	// points that do not register these flags via the CLI behave as before.
 	ringSize             = 1
-	ringIndex            int
+	ringIndex            = ringIndexUnset
 	ringWatchersPerShard = 3
 
 	// ErrNoPrimaryTablet is a fixed error message.
@@ -148,7 +152,7 @@ func RegisterFlags(fs *pflag.FlagSet) {
 	utils.SetFlagStringSliceVar(fs, &cellsNoRecovery, "cells-no-recovery", cellsNoRecovery, "Comma-separated list of cells in which VTOrc skips recovery actions when the analyzed tablet is in one of these cells. For ClusterHasNoPrimary (no primary exists in the shard), recovery is suppressed only when every cell that has tablets in the shard is listed; a partial deny-list lets the initial election proceed. Detection still happens and discovery still spans all cells. Cells are validated against the topology at startup. Example: \"cell1,cell2\"")
 	utils.SetFlagDurationVar(fs, &shutdownWaitTime, "shutdown-wait-time", shutdownWaitTime, "Maximum time to wait for VTOrc to release all the locks that it is holding before shutting down on SIGTERM")
 	utils.SetFlagIntVar(fs, &ringSize, "vtorc-ring-size", 1, "Total number of VTOrc instances in the consistent hash ring. 1 (the default) disables partitioning and watches the full fleet. When greater than --vtorc-ring-watchers-per-shard, each shard is watched by only the top --vtorc-ring-watchers-per-shard instances chosen by rendezvous hashing, reducing per-instance load.")
-	utils.SetFlagIntVar(fs, &ringIndex, "vtorc-ring-index", 0, "Zero-based ordinal of this VTOrc instance within the consistent hash ring. Must be in the range [0, vtorc-ring-size).")
+	utils.SetFlagIntVar(fs, &ringIndex, "vtorc-ring-index", ringIndexUnset, "Zero-based ordinal of this VTOrc instance within the consistent hash ring. Required when --vtorc-ring-size is greater than 1, and then must be in the range [0, vtorc-ring-size).")
 	utils.SetFlagIntVar(fs, &ringWatchersPerShard, "vtorc-ring-watchers-per-shard", 3, "Number of VTOrc instances that watch each shard (the rendezvous-hashing top-k). Must be >= 1. Defaults to 3 for three-way coverage. Ring sizes <= this value watch the full fleet.")
 }
 
@@ -259,7 +263,11 @@ func validateRingConfig(ringSize, ringIndex, watchersPerShard int) error {
 	if ringSize < 1 {
 		return fmt.Errorf("--vtorc-ring-size must be >= 1, got %d", ringSize)
 	}
-	if ringIndex < 0 || ringIndex >= ringSize {
+	if ringIndex == ringIndexUnset {
+		if ringSize > 1 {
+			return fmt.Errorf("--vtorc-ring-index must be set when --vtorc-ring-size is greater than 1, got --vtorc-ring-size %d", ringSize)
+		}
+	} else if ringIndex < 0 || ringIndex >= ringSize {
 		return fmt.Errorf("--vtorc-ring-index %d is out of range [0, %d)", ringIndex, ringSize)
 	}
 	if watchersPerShard < 1 {

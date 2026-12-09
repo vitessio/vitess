@@ -254,10 +254,13 @@ func TestValidateRingConfig(t *testing.T) {
 		wantErr          string
 	}{
 		{name: "valid disabled", ringSize: 1, ringIndex: 0, watchersPerShard: 3},
+		{name: "valid disabled with the index unset", ringSize: 1, ringIndex: -1, watchersPerShard: 3},
 		{name: "valid partitioned", ringSize: 8, ringIndex: 7, watchersPerShard: 3},
 		{name: "ring size zero", ringSize: 0, ringIndex: 0, watchersPerShard: 3, wantErr: "--vtorc-ring-size must be >= 1"},
-		{name: "index negative", ringSize: 4, ringIndex: -1, watchersPerShard: 3, wantErr: "out of range"},
+		{name: "index unset with the ring enabled", ringSize: 4, ringIndex: -1, watchersPerShard: 3, wantErr: "--vtorc-ring-index must be set when --vtorc-ring-size is greater than 1"},
+		{name: "index negative", ringSize: 4, ringIndex: -2, watchersPerShard: 3, wantErr: "out of range"},
 		{name: "index too large", ringSize: 4, ringIndex: 4, watchersPerShard: 3, wantErr: "out of range"},
+		{name: "index too large with the ring disabled", ringSize: 1, ringIndex: 1, watchersPerShard: 3, wantErr: "out of range"},
 		{name: "watchers zero", ringSize: 4, ringIndex: 0, watchersPerShard: 0, wantErr: "--vtorc-ring-watchers-per-shard must be >= 1"},
 	}
 	for _, tc := range tests {
