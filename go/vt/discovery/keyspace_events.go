@@ -157,8 +157,10 @@ type keyspaceState struct {
 type shardMark struct {
 	generation uint64
 	verdict    shardSwitchVerdict
-	// pending is set until the mark's read of the shard record is applied.
+	// pending is set until a read of the shard record is applied.
 	pending bool
+	// reading is set while a read of the shard record is in flight.
+	reading bool
 }
 
 // isConsistent returns whether the keyspace is currently consistent or not.
@@ -499,6 +501,32 @@ func (kss *keyspaceState) onHealthCheck(th *TabletHealth) {
 	}
 
 	kss.ensureConsistentLocked()
+	if th.Serving {
+		kss.rereadMarkLocked(th.Target.Shard)
+	}
+}
+
+// rereadMarkLocked starts a new read of a marked shard whose last read found
+// it switching, or failed. A cancelled switch allows the writes on the source
+// again without a SrvVSchema update, so the serving health updates of the
+// shard's primary are what show it. It reads one shard record per health
+// update at most, only while the shard is held, and never two at once.
+func (kss *keyspaceState) rereadMarkLocked(shard string) {
+	mark, ok := kss.marks[shard]
+	if !ok || mark.reading {
+		return
+	}
+	if kss.markExpiredLocked() {
+		// The mark no longer holds the keyspace, so its read can't release it.
+		return
+	}
+	if !mark.pending && mark.verdict != shardNotSwitched {
+		return
+	}
+	mark.reading = true
+	kss.marks[shard] = mark
+	// The read ends within topo.RemoteOperationTimeout.
+	go kss.readMark(shard, mark.generation)
 }
 
 type MoveTablesStatus int
@@ -1361,15 +1389,17 @@ func (kew *KeyspaceEventWatcher) WaitForConsistentKeyspaces(ctx context.Context,
 // MarkShardMoveTablesSwitching marks the given shard as buffering for a
 // MoveTables switch of writes, which denied a table on it, and returns
 // whether the shard was found. Unlike MarkShardNotServing it leaves the shard
-// serving, so no health update can end the buffering: the keyspace is held
-// switching until a SrvVSchema update shows the switch or its cancel, or
-// maxDuration (the buffer's own limit) passes.
+// serving, so a health update alone can't end the buffering: the keyspace is
+// held switching until a SrvVSchema update shows the switch or its cancel, a
+// read of the shard's record shows that it no longer denies a table being
+// moved, or maxDuration (the buffer's own limit) passes.
 //
 // No SrvVSchema update comes with the denied table (stopSourceWrites doesn't
 // rebuild it), so the watcher's state can't tell a switch in progress from a
 // stale error or a table no workflow owns. A read of the shard's record, off
 // the request path, decides that and releases the buffering when no switch is
-// in progress.
+// in progress. Each serving health update of the shard's primary reads it
+// again while it is held, which is how a cancel is seen.
 func (kew *KeyspaceEventWatcher) MarkShardMoveTablesSwitching(
 	ctx context.Context, keyspace, shard string, maxDuration time.Duration,
 ) bool {
@@ -1406,7 +1436,7 @@ func (kss *keyspaceState) markMoveTablesSwitching(
 		kss.marks = make(map[string]shardMark)
 	}
 	kss.markGeneration++
-	kss.marks[shard] = shardMark{generation: kss.markGeneration, pending: true}
+	kss.marks[shard] = shardMark{generation: kss.markGeneration, pending: true, reading: true}
 	// Later marks don't extend the hold: a switch denies its tables on every
 	// shard at once, and a stuck one must not hold the keyspace forever.
 	if kss.markDeadline.IsZero() {
@@ -1420,17 +1450,30 @@ func (kss *keyspaceState) markMoveTablesSwitching(
 }
 
 // readMark reads the record of a marked shard and applies it. A read error
-// leaves the mark pending, for the next SrvVSchema update or the mark's
-// expiry.
+// leaves the mark as it was, for the next health update of the shard's
+// primary, SrvVSchema update or the mark's expiry.
 func (kss *keyspaceState) readMark(shard string, generation uint64) {
 	shardInfos, err := kss.kew.readShards(kss.keyspace, []string{shard})
 	if err != nil {
 		log.Warn("MarkShardMoveTablesSwitching: failed to read the marked shard",
 			slog.String("keyspace", kss.keyspace), slog.String("shard", shard),
 			slog.Any("error", err))
+		kss.endMarkRead(shard, generation)
 		return
 	}
 	kss.applyMarkVerdict(shard, generation, shardInfos[0])
+}
+
+// endMarkRead records that a read of the mark of the given generation failed.
+func (kss *keyspaceState) endMarkRead(shard string, generation uint64) {
+	kss.mu.Lock()
+	defer kss.mu.Unlock()
+	mark, ok := kss.marks[shard]
+	if !ok || mark.generation != generation {
+		return
+	}
+	mark.reading = false
+	kss.marks[shard] = mark
 }
 
 // applyMarkVerdict classifies the record a mark read with the current rules

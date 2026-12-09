@@ -1997,8 +1997,28 @@ func TestMoveTablesBufferingLifecycle(t *testing.T) {
 	t.Run("health update during the switch doesn't release", func(t *testing.T) {
 		l := newMoveTablesLifecycle(t)
 		l.startSwitch(t)
-		l.primary("-80", 1, true, 10)
+		l.healthUpdate(t, "-80")
 		l.requireNoEvent(t, "a serving health update from the source primary")
+	})
+
+	t.Run("health update after a cancel releases", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.startSwitch(t)
+		// cancelMigration allows the writes on the source again, with no
+		// SrvVSchema update.
+		l.deny(t, "-80")
+		l.requireNoEvent(t, "the cancel's revert, before a health update")
+		l.healthUpdate(t, "-80")
+		ev := l.requireEvent(t, "a health update after the cancel's revert")
+		assert.Equal(t, MoveTablesNone, ev.MoveTablesState.Typ)
+	})
+
+	t.Run("health update of another shard doesn't read the marked one", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.startSwitch(t)
+		l.deny(t, "-80")
+		l.primary(t, "80-", 2, true, 10)
+		l.requireNoEvent(t, "a health update from a shard with no mark")
 	})
 
 	t.Run("switched SrvVSchema releases without a health update", func(t *testing.T) {
@@ -2093,7 +2113,7 @@ func TestMoveTablesBufferingLifecycle(t *testing.T) {
 		l.kss.mu.Lock()
 		l.kss.markDeadline = time.Now().Add(-time.Second)
 		l.kss.mu.Unlock()
-		l.primary("-80", 1, true, 10)
+		l.primary(t, "-80", 1, true, 10)
 		l.requireEvent(t, "a health update after the marks expired")
 		l.mark(t, "80-")
 		ev := l.requireEvent(t, "a later mark whose shard denies only an unowned table")
@@ -2107,7 +2127,7 @@ func TestMoveTablesBufferingLifecycle(t *testing.T) {
 		l.kss.mu.Lock()
 		l.kss.markDeadline = time.Now().Add(-time.Second)
 		l.kss.mu.Unlock()
-		l.primary("-80", 1, true, 10)
+		l.primary(t, "-80", 1, true, 10)
 		l.requireEvent(t, "a health update after the mark expired")
 		l.mark(t, "-80")
 		// The first mark's read was slower than its hold.
@@ -2161,7 +2181,7 @@ func TestMoveTablesBufferingLifecycle(t *testing.T) {
 		l.kss.mu.Lock()
 		l.kss.markDeadline = time.Now().Add(-time.Second)
 		l.kss.mu.Unlock()
-		l.primary("-80", 1, true, 10)
+		l.primary(t, "-80", 1, true, 10)
 		l.requireEvent(t, "a health update after the mark expired")
 		// A read still in flight when the expired mark was released finds
 		// its mark gone.
@@ -2193,17 +2213,89 @@ func TestMoveTablesBufferingLifecycle(t *testing.T) {
 		require.NoError(t, l.ts.DeleteShard(t.Context(), "source", "-80"))
 		require.True(t, l.kew.MarkShardMoveTablesSwitching(t.Context(), "source", "-80", time.Minute))
 		logs.Wait(t, "MarkShardMoveTablesSwitching: failed to read the marked shard")
-		l.primary("-80", 1, true, 10)
-		l.requireNoEvent(t, "a health update while the mark's read failed")
+		l.waitForRead(t, "-80")
+		reads := l.topo.reads.Load()
+		l.healthUpdate(t, "-80")
+		assert.Equal(t, reads+1, l.topo.reads.Load(), "the health update read the shard again")
+		l.requireNoEvent(t, "a health update while the mark's reads fail")
+	})
+
+	t.Run("health updates read a held shard one read at a time", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.startSwitch(t)
+		reads := l.topo.reads.Load()
+		gate := make(chan struct{})
+		l.topo.gate = gate
+		for range 3 {
+			l.deliver("-80", 1, true, 10)
+		}
+		require.Eventually(t, func() bool {
+			return l.topo.reads.Load() == reads+1
+		}, 30*time.Second, time.Millisecond, "the first health update didn't read the shard")
+		assert.Never(t, func() bool {
+			return l.topo.reads.Load() > reads+1
+		}, 100*time.Millisecond, time.Millisecond, "a health update read the shard while a read was in flight")
+		close(gate)
+		l.waitForRead(t, "-80")
+		l.requireNoEvent(t, "health updates during the switch")
+	})
+
+	t.Run("health updates don't read a shard that isn't switching", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.unswitched()
+		l.deny(t, "-80", "t1")
+		l.deny(t, "80-", "junk")
+		l.mark(t, "-80")
+		l.mark(t, "80-")
+		reads := l.topo.reads.Load()
+		l.healthUpdate(t, "80-")
+		assert.Equal(t, reads, l.topo.reads.Load(), "a health update read a shard with no switch")
+		l.requireNoEvent(t, "80- has no verdict while -80 is switching")
+	})
+
+	t.Run("a not-serving health update doesn't read", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.startSwitch(t)
+		reads := l.topo.reads.Load()
+		l.primary(t, "-80", 1, false, 10)
+		assert.Equal(t, reads, l.topo.reads.Load(), "a not-serving health update read the shard")
+	})
+
+	t.Run("health updates don't read once the hold has expired", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		l.startSwitch(t)
+		// 80- has no serving primary, so the expired hold isn't released.
+		l.primary(t, "80-", 2, false, 10)
+		l.kss.mu.Lock()
+		l.kss.markDeadline = time.Now().Add(-time.Second)
+		l.kss.mu.Unlock()
+		reads := l.topo.reads.Load()
+		l.healthUpdate(t, "-80")
+		assert.Equal(t, reads, l.topo.reads.Load(), "a health update read a shard no longer held")
+		l.requireNoEvent(t, "80- has no serving primary")
+	})
+
+	t.Run("health update retries a failed read", func(t *testing.T) {
+		l := newMoveTablesLifecycle(t)
+		logs := logtest.Capture(t, slog.LevelWarn)
+		l.unswitched()
+		l.kew.ts = &fakeTopoServer{}
+		require.True(t, l.kew.MarkShardMoveTablesSwitching(t.Context(), "source", "-80", time.Minute))
+		logs.Wait(t, "MarkShardMoveTablesSwitching: failed to read the marked shard")
+		l.waitForRead(t, "-80")
+		l.kew.ts = l.topo
+		l.healthUpdate(t, "-80")
+		ev := l.requireEvent(t, "a health update whose read finds no denied table")
+		assert.Equal(t, MoveTablesNone, ev.MoveTablesState.Typ)
 	})
 
 	t.Run("reparent during MoveTables buffering", func(t *testing.T) {
 		l := newMoveTablesLifecycle(t)
 		l.startSwitch(t)
-		l.primary("-80", 1, false, 10)
+		l.primary(t, "-80", 1, false, 10)
 		l.switched()
 		l.requireNoEvent(t, "switched while -80 has no serving primary")
-		l.primary("-80", 3, true, 20)
+		l.primary(t, "-80", 3, true, 20)
 		ev := l.requireEvent(t, "the new primary serves")
 		assert.Equal(t, MoveTablesSwitched, ev.MoveTablesState.State)
 	})
@@ -2212,8 +2304,8 @@ func TestMoveTablesBufferingLifecycle(t *testing.T) {
 		l := newMoveTablesLifecycle(t)
 		l.deny(t, "-80", "junk")
 		l.unswitched()
-		l.primary("-80", 1, false, 10)
-		l.primary("-80", 3, true, 20)
+		l.primary(t, "-80", 1, false, 10)
+		l.primary(t, "-80", 3, true, 20)
 		l.requireEvent(t, "the new primary serves")
 	})
 
@@ -2262,7 +2354,7 @@ func TestMoveTablesBufferingLifecycle(t *testing.T) {
 		l.apply(l.unswitchedRules(), create)
 		l.deny(t, "-80", "t1")
 		l.mark(t, "-80")
-		l.primary("-80", 1, true, 10)
+		l.primary(t, "-80", 1, true, 10)
 		l.requireNoEvent(t, "a serving health update from the source primary")
 		l.apply(l.unswitchedRules(), []*vschemapb.ShardRoutingRule{
 			{FromKeyspace: "source", ToKeyspace: "target", Shard: "-80"},
@@ -2299,6 +2391,7 @@ func TestMoveTablesBufferingLifecycle(t *testing.T) {
 // with a serving primary, and a subscription to its keyspace events.
 type moveTablesLifecycle struct {
 	ts     *topo.Server
+	topo   *countingTopoServer
 	kew    *KeyspaceEventWatcher
 	kss    *keyspaceState
 	events chan *KeyspaceEvent
@@ -2333,15 +2426,35 @@ func newMoveTablesLifecycle(t *testing.T) *moveTablesLifecycle {
 			currentPrimary:       &topodatapb.TabletAlias{Cell: "zone1", Uid: uint32(i + 1)},
 		}
 	}
+	counting := &countingTopoServer{}
+	counting.ts = ts
 	kew := &KeyspaceEventWatcher{
-		ts:               &realTopoBackedServer{ts: ts},
+		ts:               counting,
 		localCell:        "zone1",
 		keyspaces:        map[string]*keyspaceState{"source": kss},
 		missingKeyspaces: make(map[string]time.Time),
 		subs:             make(map[chan *KeyspaceEvent]struct{}),
 	}
 	kss.kew = kew
-	return &moveTablesLifecycle{ts: ts, kew: kew, kss: kss, events: kew.Subscribe()}
+	return &moveTablesLifecycle{
+		ts: ts, topo: counting, kew: kew, kss: kss, events: kew.Subscribe(),
+	}
+}
+
+// countingTopoServer serves a topo.Server and counts the shard reads that ask
+// for it. While gate is set, they block until it is closed.
+type countingTopoServer struct {
+	realTopoBackedServer
+	reads atomic.Int32
+	gate  chan struct{}
+}
+
+func (c *countingTopoServer) GetTopoServer() (*topo.Server, error) {
+	c.reads.Add(1)
+	if c.gate != nil {
+		<-c.gate
+	}
+	return c.ts, nil
 }
 
 // deny sets the PRIMARY denied tables of the shard without a SrvVSchema
@@ -2427,8 +2540,20 @@ func (l *moveTablesLifecycle) undenied() *topo.ShardInfo {
 	return topo.NewShardInfo("source", "-80", &topodatapb.Shard{}, nil)
 }
 
-// primary delivers a PRIMARY health update for the shard.
-func (l *moveTablesLifecycle) primary(shard string, uid uint32, serving bool, termStart int64) {
+// primary delivers a PRIMARY health update for the shard and waits until every
+// read of a mark it started has finished.
+func (l *moveTablesLifecycle) primary(
+	t *testing.T, shard string, uid uint32, serving bool, termStart int64,
+) {
+	t.Helper()
+	l.deliver(shard, uid, serving, termStart)
+	for _, marked := range []string{"-80", "80-"} {
+		l.waitForRead(t, marked)
+	}
+}
+
+// deliver delivers a PRIMARY health update for the shard.
+func (l *moveTablesLifecycle) deliver(shard string, uid uint32, serving bool, termStart int64) {
 	l.kss.onHealthCheck(&TabletHealth{
 		Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: uid}},
 		Target: &querypb.Target{
@@ -2437,6 +2562,28 @@ func (l *moveTablesLifecycle) primary(shard string, uid uint32, serving bool, te
 		Serving:              serving,
 		PrimaryTermStartTime: termStart,
 	})
+}
+
+// healthUpdate delivers a serving health update from the shard's primary and
+// waits until any read of a mark it started has finished.
+func (l *moveTablesLifecycle) healthUpdate(t *testing.T, shard string) {
+	t.Helper()
+	l.kss.mu.Lock()
+	primary := l.kss.shards[shard].currentPrimary
+	l.kss.mu.Unlock()
+	l.primary(t, shard, primary.GetUid(), true, 10)
+}
+
+// waitForRead waits until no read of the shard's mark is in flight. A read
+// applies its verdict and broadcasts any event under kss.mu, so both are done
+// once this returns.
+func (l *moveTablesLifecycle) waitForRead(t *testing.T, shard string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		l.kss.mu.Lock()
+		defer l.kss.mu.Unlock()
+		return !l.kss.marks[shard].reading
+	}, 30*time.Second, time.Millisecond, "the read of the mark of %s did not finish", shard)
 }
 
 // mark marks the shard as buffering for a MoveTables switch and waits until
