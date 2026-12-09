@@ -265,6 +265,8 @@ func TestShouldWatchTablet_Ring(t *testing.T) {
 	}{
 		{name: "ring watcher watches the tablet", ringSize: 4, ringIndex: 0, watchersPerShard: 1, tablet: ksMinus80, want: true},
 		{name: "ring non-watcher skips the tablet", ringSize: 4, ringIndex: 1, watchersPerShard: 1, tablet: ksMinus80, want: false},
+		{name: "second-ranked ring watcher watches the tablet", ringSize: 4, ringIndex: 3, watchersPerShard: 2, tablet: ksMinus80, want: true},
+		{name: "third-ranked ring instance skips the tablet", ringSize: 4, ringIndex: 1, watchersPerShard: 2, tablet: ksMinus80, want: false},
 		{name: "ring watcher of another keyspace", ringSize: 4, ringIndex: 2, watchersPerShard: 1, tablet: otherZero, want: true},
 		{name: "ring non-watcher of another keyspace", ringSize: 4, ringIndex: 0, watchersPerShard: 1, tablet: otherZero, want: false},
 		{name: "ring size at watchers per shard watches everything", ringSize: 3, ringIndex: 1, watchersPerShard: 3, tablet: otherZero, want: true},
