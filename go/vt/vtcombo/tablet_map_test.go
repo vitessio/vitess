@@ -501,9 +501,15 @@ func TestCloseTabletsBeforeTopoServerClose(t *testing.T) {
 		return err == nil && si.PrimaryAlias.GetUid() == alias.Uid && watches() > watchesBefore
 	}, 30*time.Second, 10*time.Millisecond, "the primary's shard sync loop did not start watching the shard")
 
+	tabletMapMu.Lock()
 	oldTabletMap := tabletMap
 	tabletMap = map[uint32]*comboTablet{alias.Uid: {alias: alias, keyspace: "ks", shard: "0", tm: tm}}
-	t.Cleanup(func() { tabletMap = oldTabletMap })
+	tabletMapMu.Unlock()
+	t.Cleanup(func() {
+		tabletMapMu.Lock()
+		defer tabletMapMu.Unlock()
+		tabletMap = oldTabletMap
+	})
 	// CloseTablets runs once per process: give this test its own run, and leave a fresh one for any other test.
 	closeTabletsOnce, closeTabletsDone = sync.Once{}, make(chan struct{})
 	t.Cleanup(func() { closeTabletsOnce, closeTabletsDone = sync.Once{}, make(chan struct{}) })

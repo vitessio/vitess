@@ -292,7 +292,8 @@ func CloseTablets() {
 	closeTabletsOnce.Do(func() {
 		defer close(closeTabletsDone)
 		var wg sync.WaitGroup
-		for _, tablet := range tabletMap {
+		// snapshotTablets takes tabletMapMu: DeleteKs can still unregister tablets while the hooks run.
+		for _, tablet := range snapshotTablets() {
 			wg.Go(tablet.tm.Close)
 		}
 		wg.Wait()
