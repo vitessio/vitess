@@ -371,10 +371,6 @@ func scanWorkflow(
 	shardStreamKey := fmt.Sprintf("%s/%s", tablet.Shard, tablet.AliasString())
 	shardStream, ok := workflow.ShardStreams[shardStreamKey]
 	if !ok {
-		if si == nil || si.Shard == nil {
-			return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "missing shard info for shard %s", tablet.Shard)
-		}
-
 		shardStream = &vtctldatapb.Workflow_ShardStream{
 			Streams:          nil,
 			TabletControls:   cloneTabletControls(si.GetTabletControls()),
