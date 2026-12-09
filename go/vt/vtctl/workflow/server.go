@@ -3068,8 +3068,6 @@ func (s *Server) switchReads(ctx context.Context, req *vtctldatapb.WorkflowSwitc
 	// For switching reads, we need to lock both source and target keyspaces.
 	// The target lock is needed because we update denied tables when removing
 	// mirror rules.
-	// A vtctld that stops renewing the keyspace locks keeps them for the command
-	// timeout.
 	ksLockTTL, set, err := protoutil.DurationFromProto(req.GetTimeout())
 	if err != nil {
 		return nil, vterrors.Wrapf(err, "unable to parse Timeout into a valid duration")
