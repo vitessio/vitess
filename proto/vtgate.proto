@@ -183,8 +183,8 @@ message Session {
   // entry has version 0.
   map<string, uint64> system_variable_versions = 30;
 
-  // PendingSystemVariable is a value in system_variables that no kept
-  // connection is known to hold yet.
+  // PendingSystemVariable is a value in system_variables that no connection
+  // the session keeps is known to have applied yet.
   message PendingSystemVariable {
     // value is the pending value. The entry applies only while
     // system_variables holds it.
@@ -197,8 +197,8 @@ message Session {
   }
 
   // pending_system_variables holds the variables whose value MySQL hasn't
-  // accepted on a kept connection. vtgate restores the previous value when
-  // MySQL rejects the pending one.
+  // accepted on a connection the session keeps. vtgate restores the previous
+  // value when MySQL rejects the pending one.
   map<string, PendingSystemVariable> pending_system_variables = 31;
 }
 

@@ -42,9 +42,10 @@ func SettingErrorCode(err error) sqlerror.ErrorCode {
 	return sqlerror.NewSQLErrorFromError(err).(*sqlerror.SQLError).Number()
 }
 
-// WasConnectionClosed reports whether err means the tablet lost the
-// connection, so vtgate never uses it again.
-func WasConnectionClosed(err error) bool {
+// wasConnectionClosed reports whether err means the tablet lost the
+// connection, so vtgate never uses it again. It is the same check as
+// wasConnectionClosed in the vtgate package.
+func wasConnectionClosed(err error) bool {
 	sqlErr := sqlerror.NewSQLErrorFromError(err).(*sqlerror.SQLError)
 	message := sqlErr.Error()
 

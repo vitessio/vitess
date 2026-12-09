@@ -27,6 +27,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/vt/concurrency"
@@ -330,7 +331,11 @@ func (stc *ScatterConn) executeMultiShard(
 				state, innerqr, err = qs.ReserveExecute(ctx, session, rs.Target, session.SetPreQueries(), queries[i].Sql, queries[i].BindVariables, transactionID, opts)
 				reservedID = state.ReservedID
 				alias = state.TabletAlias
-				acceptSettingsOnHeldTransaction(session, transactionID, err)
+				// The session has a transaction on this shard but no reserved
+				// connection. The tablet applies the full settings to that
+				// transaction's connection before the query, so unless the
+				// connection was lost, the pending values commit.
+				acceptSettingsOnOpenTransaction(session, transactionID, err)
 			case reserveBegin:
 				var state queryservice.ReservedTransactionState
 				state, innerqr, err = qs.ReserveBeginExecute(ctx, session, rs.Target, session.SetPreQueries(), session.SavePoints(), queries[i].Sql, queries[i].BindVariables, opts)
@@ -565,7 +570,11 @@ func (stc *ScatterConn) StreamExecuteMulti(
 				state, err = qs.ReserveStreamExecute(ctx, session, rs.Target, session.SetPreQueries(), query, bindVars[i], transactionID, opts, observedCallback)
 				reservedID = state.ReservedID
 				alias = state.TabletAlias
-				acceptSettingsOnHeldTransaction(session, transactionID, err)
+				// The session has a transaction on this shard but no reserved
+				// connection. The tablet applies the full settings to that
+				// transaction's connection before the query, so unless the
+				// connection was lost, the pending values commit.
+				acceptSettingsOnOpenTransaction(session, transactionID, err)
 			case reserveBegin:
 				var state queryservice.ReservedTransactionState
 				state, err = qs.ReserveBeginStreamExecute(ctx, session, rs.Target, session.SetPreQueries(), session.SavePoints(), query, bindVars[i], opts, observedCallback)
@@ -907,7 +916,17 @@ func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedSha
 }
 
 func wasConnectionClosed(err error) bool {
-	return engine.WasConnectionClosed(err)
+	sqlErr := sqlerror.NewSQLErrorFromError(err).(*sqlerror.SQLError)
+	message := sqlErr.Error()
+
+	switch sqlErr.Number() {
+	case sqlerror.CRServerGone, sqlerror.CRServerLost:
+		return true
+	case sqlerror.ERQueryInterrupted:
+		return vterrors.TxClosed.MatchString(message)
+	default:
+		return false
+	}
 }
 
 // requireNewQS this checks if we need to fallback to new tablet.
@@ -996,15 +1015,16 @@ func actionInfo(ctx context.Context, target *querypb.Target, session *econtext.S
 // lockInfo looks at the current session, and returns information about what needs to be done for this tablet
 func lockInfo(target *querypb.Target, session *econtext.SafeSession, lockFuncType sqlparser.LockingFuncType, heartbeat bool) (*shardActionInfo, error) {
 	info := &shardActionInfo{actionNeeded: nothing}
-	if lockSession := session.LockSessionInfo(); lockSession.ShardSession != nil {
-		if !proto.Equal(target, lockSession.ShardSession.Target) {
-			return nil, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "target does match the existing lock session target: (%v, %v)", target, lockSession.ShardSession.Target)
+	if session.LockSession != nil {
+		if !proto.Equal(target, session.LockSession.Target) {
+			return nil, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "target does match the existing lock session target: (%v, %v)", target, session.LockSession.Target)
 		}
-		info.reservedID = lockSession.ShardSession.ReservedId
-		info.alias = lockSession.ShardSession.TabletAlias
+		info.reservedID = session.LockSession.ReservedId
+		info.alias = session.LockSession.TabletAlias
 		// The heartbeat runs beside the session's statements, so it leaves the
 		// settings to the next lock query.
 		if !heartbeat {
+			lockSession := session.LockSessionInfo()
 			info.needsSettingsCatchUp = lockSession.NeedsSettingsCatchUp
 			info.settingsVersion = lockSession.SettingsVersion
 			info.uncertainSettings = lockSession.UncertainSettings
@@ -1029,13 +1049,15 @@ type shardActionInfo struct {
 
 	// ignoreOldSession is used when there is a retry on the same shard due to connection loss for a reserved connection.
 	// The old reference should be ignored and new shard session should be added to the session.
-	ignoreOldSession     bool
-	rowsAffected         bool
+	ignoreOldSession bool
+	rowsAffected     bool
+
+	// needsSettingsCatchUp, settingsVersion and uncertainSettings are whether
+	// the reserved connection needs the session's settings, its settings
+	// version and its marks.
 	needsSettingsCatchUp bool
-	// settingsVersion and uncertainSettings are the reserved connection's
-	// stamp and marks.
-	settingsVersion   uint64
-	uncertainSettings map[string]int64
+	settingsVersion      uint64
+	uncertainSettings    map[string]int64
 }
 
 func (sai *shardActionInfo) TransactionID() int64 {
@@ -1078,18 +1100,19 @@ func (sai *shardActionInfo) updateTransactionAndReservedID(txID int64, rID int64
 }
 
 // catchUpSettings brings a reserved connection up to the session's settings
-// before a query runs on it. It sends one set with each variable whose
-// version is above the connection's stamp and each variable the connection
-// is marked uncertain for, then stamps the connection. It runs before a
-// begin, so a stored transaction_isolation applies to the transaction.
+// before a query runs on it. It sends each variable whose version is above
+// the connection's settings version and each variable the connection is
+// marked uncertain for, then sets the connection's settings version. It
+// runs before a begin, so a stored transaction_isolation applies to the
+// transaction.
 //
-// When MySQL refuses the combined set, it applies none of it, and each
-// variable is sent alone, once: a value MySQL accepts commits, and a pending
-// value it refuses rolls back at the end of the statement. The query fails
-// with the refusal. A reset value that isn't a constant is never combined,
-// so with one among several variables, each is sent alone from the start.
-// A set with no known outcome marks the connection with each variable it
-// sent, and its next catch-up sends them again.
+// A reset value that isn't a constant is sent in a set of its own, and the
+// other variables in one combined set. When MySQL refuses the combined set,
+// it applies none of it, and each of its variables is sent alone, once: a
+// value MySQL accepts commits, and a pending value it refuses rolls back at
+// the end of the statement. The query fails with the refusal. A set with no
+// known outcome marks the connection with each variable it sent, and its
+// next catch-up sends them again.
 func catchUpSettings(ctx context.Context, primitive engine.Primitive, qs queryservice.QueryService, session *econtext.SafeSession, rs *srvtopo.ResolvedShard, info *shardActionInfo, opts *querypb.ExecuteOptions) error {
 	if !info.needsSettingsCatchUp {
 		return nil
@@ -1100,64 +1123,90 @@ func catchUpSettings(ctx context.Context, primitive engine.Primitive, qs queryse
 		opts.FetchLastInsertId = false
 	}
 	cu := session.SettingsSince(info.settingsVersion, info.uncertainSettings)
-	if len(cu.Settings) == 0 {
-		session.RecordSettingsVersion(info.alias, info.reservedID, cu.Version)
-		return nil
-	}
-	if cu.SQL == "" {
-		// a setting must be sent alone, so each is
-		return catchUpEachSetting(ctx, primitive, qs, session, rs, info, opts, cu)
-	}
-	_, err := qs.Execute(ctx, session, rs.Target, cu.SQL, nil, info.transactionID, info.reservedID, opts)
-	switch {
-	case err == nil:
-		session.Log(primitive, rs.Target, rs.Gateway, cu.SQL, false, nil)
-		session.RecordSettingsVersion(info.alias, info.reservedID, cu.Version)
-		return nil
-	case wasConnectionClosed(err):
-		// the caller drops the connection, and its marks with it
-		return err
-	case !engine.IsSettingRejection(err):
-		session.MarkUncertain(info.alias, info.reservedID, cu.Names(), info.transactionID)
-		return err
-	case len(cu.Settings) == 1:
-		if !refused(session, info, cu.Settings[0], err) {
+	var refusal error
+	for _, setting := range cu.Settings {
+		if !setting.SendAlone {
+			continue
+		}
+		refusedErr, err := sendSetting(ctx, primitive, qs, session, rs, info, opts, setting)
+		if err != nil {
 			return err
 		}
-		// the mark was the only work
-		session.RecordSettingsVersion(info.alias, info.reservedID, cu.Version)
-		return nil
+		if refusal == nil {
+			refusal = refusedErr
+		}
 	}
-	return catchUpEachSetting(ctx, primitive, qs, session, rs, info, opts, cu)
-}
-
-// catchUpEachSetting sends each setting of cu alone, once, and stamps the
-// connection when it holds every one.
-func catchUpEachSetting(ctx context.Context, primitive engine.Primitive, qs queryservice.QueryService, session *econtext.SafeSession, rs *srvtopo.ResolvedShard, info *shardActionInfo, opts *querypb.ExecuteOptions, cu econtext.SettingsCatchUp) error {
-	var firstErr error
-	for _, setting := range cu.Settings {
-		_, err := qs.Execute(ctx, session, rs.Target, setting.SQL, nil, info.transactionID, info.reservedID, opts)
+	combined := cu.Combined()
+	switch {
+	case len(combined) == 1:
+		refusedErr, err := sendSetting(ctx, primitive, qs, session, rs, info, opts, combined[0])
+		if err != nil {
+			return err
+		}
+		if refusal == nil {
+			refusal = refusedErr
+		}
+	case len(combined) > 1:
+		_, err := qs.Execute(ctx, session, rs.Target, cu.SQL, nil, info.transactionID, info.reservedID, opts)
 		switch {
 		case err == nil:
-			session.Log(primitive, rs.Target, rs.Gateway, setting.SQL, false, nil)
-			session.AcceptSetting(info.alias, info.reservedID, setting)
-		case wasConnectionClosed(err):
-			return err
-		case engine.IsSettingRejection(err):
-			if !refused(session, info, setting, err) && firstErr == nil {
-				firstErr = err
+			session.Log(primitive, rs.Target, rs.Gateway, cu.SQL, false, nil)
+			for _, setting := range combined {
+				session.AcceptSetting(info.alias, info.reservedID, setting)
 			}
-		default:
-			session.MarkUncertain(info.alias, info.reservedID, []string{setting.Name}, info.transactionID)
+		case wasConnectionClosed(err):
+			// the caller drops the connection, and its marks with it
 			return err
+		case !engine.IsSettingRejection(err):
+			names := make([]string, len(combined))
+			for i, setting := range combined {
+				names[i] = setting.Name
+			}
+			session.MarkUncertain(info.alias, info.reservedID, names, info.transactionID)
+			return err
+		default:
+			// MySQL applied none of the set, so each variable goes alone
+			for _, setting := range combined {
+				refusedErr, err := sendSetting(ctx, primitive, qs, session, rs, info, opts, setting)
+				if err != nil {
+					return err
+				}
+				if refusal == nil {
+					refusal = refusedErr
+				}
+			}
 		}
 	}
-	if firstErr != nil {
-		// the connection isn't stamped, and the query doesn't run
-		return firstErr
+	if refusal != nil {
+		// the connection keeps its settings version, and the query doesn't run
+		return refusal
 	}
 	session.RecordSettingsVersion(info.alias, info.reservedID, cu.Version)
 	return nil
+}
+
+// sendSetting sends one setting by itself. It returns MySQL's refusal when
+// the connection doesn't hold the session's value afterwards, and an error
+// that ends the catch-up when the connection was lost or the outcome is
+// unknown, which marks the connection.
+func sendSetting(ctx context.Context, primitive engine.Primitive, qs queryservice.QueryService, session *econtext.SafeSession, rs *srvtopo.ResolvedShard, info *shardActionInfo, opts *querypb.ExecuteOptions, setting econtext.Setting) (refusal, err error) {
+	_, err = qs.Execute(ctx, session, rs.Target, setting.SQL, nil, info.transactionID, info.reservedID, opts)
+	switch {
+	case err == nil:
+		session.Log(primitive, rs.Target, rs.Gateway, setting.SQL, false, nil)
+		session.AcceptSetting(info.alias, info.reservedID, setting)
+		return nil, nil
+	case wasConnectionClosed(err):
+		return nil, err
+	case engine.IsSettingRejection(err):
+		if refused(session, info, setting, err) {
+			return nil, nil
+		}
+		return err, nil
+	default:
+		session.MarkUncertain(info.alias, info.reservedID, []string{setting.Name}, info.transactionID)
+		return nil, err
+	}
 }
 
 // refused records MySQL's refusal of one setting sent alone, and reports
@@ -1166,12 +1215,13 @@ func refused(session *econtext.SafeSession, info *shardActionInfo, setting econt
 	return session.Refused(info.alias, info.reservedID, info.transactionID, info.settingsVersion, setting, engine.SettingErrorCode(err))
 }
 
-// acceptSettingsOnHeldTransaction commits the session's pending values after
-// a call that sent them to a held transaction with no reserved ID. The tablet
-// applied them to the transaction's connection before the query, and the
-// connection returns to the tablet's pool when the transaction ends, where
-// vtgate can't reset a value it applied. Only a lost connection is gone.
-func acceptSettingsOnHeldTransaction(session *econtext.SafeSession, transactionID int64, err error) {
+// acceptSettingsOnOpenTransaction commits the session's pending values after
+// a call that sent them to a transaction the session already has open on the
+// shard, with no reserved connection. The tablet applied them to the
+// transaction's connection before the query, and the connection returns to
+// the tablet's pool when the transaction ends, where vtgate can't reset a
+// value it applied. Only a lost connection is gone.
+func acceptSettingsOnOpenTransaction(session *econtext.SafeSession, transactionID int64, err error) {
 	if transactionID != 0 && (err == nil || !wasConnectionClosed(err)) {
 		session.AcceptPendingSettings()
 	}

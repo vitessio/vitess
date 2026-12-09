@@ -297,7 +297,7 @@ func buildSetOpReservedConn(s setting) planFunc {
 // localSetValue returns the value of a SET that vtgate can evaluate the way
 // MySQL evaluates the probe's select: a string or integer or decimal
 // literal, a boolean, or a bind argument. The probe never stores NULL, so
-// NULL keeps the probe. sql_mode is judged on a
+// NULL keeps the probe. sql_mode is checked on a
 // shard. A list of flags merges into the variable's current value unless it
 // starts over with the default command, so only such a list is evaluated.
 func localSetValue(expr *sqlparser.SetExpr, s setting, vschema plancontext.VSchema) evalengine.Expr {

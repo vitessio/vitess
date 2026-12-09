@@ -1672,7 +1672,7 @@ func twoShardSession(t *testing.T, env *settingsEnv, begin bool) (*econtext.Safe
 
 // TestCatchUpSendsChangedVariables is mattlord's point 1: a catch-up inside
 // a transaction sends only the variables changed since the connection's
-// stamp, so a stored explicit_defaults_for_timestamp, which MySQL refuses
+// settings version, so a stored explicit_defaults_for_timestamp, which MySQL refuses
 // inside a transaction, isn't sent again.
 func TestCatchUpSendsChangedVariables(t *testing.T) {
 	env := newSettingsEnv(t)
@@ -1710,17 +1710,17 @@ func TestCatchUpRejectedRollsBack(t *testing.T) {
 	session.SetSystemVariable("time_zone", "'+01:00'")
 	env.exec(t, session, otherShard)
 	sent(otherSbc)
-	stamp := other.SettingsVersion
-	require.EqualValues(t, 1, stamp)
+	settingsVersion := other.SettingsVersion
+	require.EqualValues(t, 1, settingsVersion)
 
 	session.SetSystemVariable("time_zone", "'No/Such_Zone'")
 	failSQL(otherSbc, "set time_zone = 'No/Such_Zone'", refusal(sqlerror.ERUnknownTimeZone, "Unknown or incorrect time zone: 'No/Such_Zone'"))
 	require.ErrorContains(t, env.execErr(session, otherShard), "Unknown or incorrect time zone")
 	assertSent(t, otherSbc, sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: other.ReservedId})
 	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
-	assert.Equal(t, stamp, session.SystemVariableVersions["time_zone"])
+	assert.Equal(t, settingsVersion, session.SystemVariableVersions["time_zone"])
 	assert.False(t, session.IsPendingSystemVariable("time_zone"))
-	assert.Equal(t, stamp, other.SettingsVersion)
+	assert.Equal(t, settingsVersion, other.SettingsVersion)
 
 	env.exec(t, session, otherShard)
 	assertSent(t, otherSbc, sentQuery{sql: otherSelect, reservedID: other.ReservedId})
@@ -1729,8 +1729,8 @@ func TestCatchUpRejectedRollsBack(t *testing.T) {
 
 // TestCatchUpFallsBackToEachVariable: when MySQL refuses the combined set,
 // each variable is sent alone. The accepted one commits, the refused one
-// rolls back, and the connection isn't stamped, so it gets the accepted one
-// again before its next query.
+// rolls back, and the connection keeps its settings version, so it gets the
+// accepted one again before its next query.
 func TestCatchUpFallsBackToEachVariable(t *testing.T) {
 	env := newSettingsEnv(t)
 	session, _, other := twoShardSession(t, env, false)
@@ -1902,7 +1902,7 @@ var notSettableInTx = refusal(sqlerror.ERVariableNotSettableInTransaction, "Vari
 // TestMarkedResendInSameTransaction is Max's required test: a catch-up of
 // explicit_defaults_for_timestamp inside a transaction times out on one
 // shard and is refused on the other, so the value rolls back. The marked
-// connection's resend meets 1766 under the same transaction, which proves
+// connection's resend meets 1766 under the same transaction, which means
 // the timed-out set was refused too: the mark drops and the query runs.
 func TestMarkedResendInSameTransaction(t *testing.T) {
 	for _, sameTx := range []bool{true, false} {
@@ -1947,7 +1947,7 @@ func TestMarkedResendInSameTransaction(t *testing.T) {
 
 // TestMarkedResendOnlyName: the marked name is the only one the connection
 // owes, and its old value meets 1766 under the same transaction, so the
-// connection is stamped and the query runs.
+// connection gets the session's settings version and the query runs.
 func TestMarkedResendOnlyName(t *testing.T) {
 	env := newSettingsEnv(t)
 	session, _, other := twoShardSession(t, env, false)
@@ -1979,9 +1979,10 @@ func TestMarkedResendOnlyName(t *testing.T) {
 }
 
 // TestMarkedResendOwedChange: a marked name whose version is above the
-// connection's stamp is a change the client made in the transaction. 1766
-// drops the mark, but the connection still owes the change, so the query
-// fails, the connection isn't stamped, and a pending value rolls back.
+// connection's settings version is a change the client made in the
+// transaction. 1766 drops the mark, but the connection still owes the
+// change, so the query fails, the connection keeps its settings version, and
+// a pending value rolls back.
 func TestMarkedResendOwedChange(t *testing.T) {
 	for _, committed := range []bool{true, false} {
 		t.Run(fmt.Sprintf("committed=%v", committed), func(t *testing.T) {
@@ -1999,14 +2000,14 @@ func TestMarkedResendOwedChange(t *testing.T) {
 			require.Error(t, env.execErr(session, query))
 			require.Len(t, other.UncertainSettings, 1)
 			require.Equal(t, !committed, session.IsPendingSystemVariable("explicit_defaults_for_timestamp"))
-			stamp := other.SettingsVersion
+			settingsVersion := other.SettingsVersion
 			sent(otherSbc)
 
 			failSQL(otherSbc, "set explicit_defaults_for_timestamp = 1", notSettableInTx)
 			require.ErrorContains(t, env.execErr(session, otherShard), "can't be set within a transaction")
 			assertSent(t, otherSbc, sentQuery{sql: "set explicit_defaults_for_timestamp = 1", reservedID: other.ReservedId})
 			assert.Empty(t, other.UncertainSettings)
-			assert.Equal(t, stamp, other.SettingsVersion)
+			assert.Equal(t, settingsVersion, other.SettingsVersion)
 			if committed {
 				assert.Equal(t, "1", session.SystemVariables["explicit_defaults_for_timestamp"])
 			} else {
@@ -2017,7 +2018,7 @@ func TestMarkedResendOwedChange(t *testing.T) {
 }
 
 // TestMarkedResendFails: a resend that times out again keeps the mark and
-// the stamp and fails the query. The next one succeeds.
+// the connection's settings version and fails the query. The next one succeeds.
 func TestMarkedResendFails(t *testing.T) {
 	env := newSettingsEnv(t)
 	session, _, other := twoShardSession(t, env, false)
@@ -2028,14 +2029,14 @@ func TestMarkedResendFails(t *testing.T) {
 	failSQL(otherSbc, "set time_zone = '+02:00'", deadline())
 	failSQL(env.primaries["-20"], "set time_zone = '+02:00'", refusal(sqlerror.ERUnknownTimeZone, "Unknown or incorrect time zone: '+02:00'"))
 	require.Error(t, env.execErr(session, bothShards))
-	stamp := other.SettingsVersion
+	settingsVersion := other.SettingsVersion
 	sent(otherSbc)
 
 	failSQL(otherSbc, "set time_zone = '+01:00'", deadline())
 	require.ErrorContains(t, env.execErr(session, otherShard), "deadline")
 	assertSent(t, otherSbc, sentQuery{sql: "set time_zone = '+01:00'", reservedID: other.ReservedId})
 	assert.Equal(t, map[string]int64{"time_zone": 0}, other.UncertainSettings)
-	assert.Equal(t, stamp, other.SettingsVersion)
+	assert.Equal(t, settingsVersion, other.SettingsVersion)
 
 	env.exec(t, session, otherShard)
 	assertSent(t, otherSbc,
@@ -2046,7 +2047,7 @@ func TestMarkedResendFails(t *testing.T) {
 }
 
 // TestFusedCallsCommitPending checks which calls that send the settings as
-// pre-queries prove a kept connection holds them.
+// pre-queries show that a connection the session keeps has applied them.
 func TestFusedCallsCommitPending(t *testing.T) {
 	pending := func(session *econtext.SafeSession) bool {
 		return session.IsPendingSystemVariable("time_zone")
@@ -2112,7 +2113,7 @@ func TestFusedCallsCommitPending(t *testing.T) {
 		{name: "deadline", err: deadline(), commit: true},
 		{name: "lost connection", err: sqlerror.NewSQLError(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "lost connection")},
 	} {
-		t.Run("held transaction with no reserved ID, "+tc.name, func(t *testing.T) {
+		t.Run("open transaction with no reserved connection, "+tc.name, func(t *testing.T) {
 			env := newSettingsEnv(t)
 			sbc := env.primaries["-20"]
 			sbc.SettingsPool = true
@@ -2208,7 +2209,8 @@ func TestCatchUpNonConstantReset(t *testing.T) {
 }
 
 // TestCatchUpMarkedFlags: a marked list of flags is sent with the default
-// command first even when it is above the stamp, so a flag the lost set
+// command first even when its version is above the connection's settings
+// version, so a flag the lost set
 // changed doesn't survive.
 func TestCatchUpMarkedFlags(t *testing.T) {
 	env := newSettingsEnv(t)

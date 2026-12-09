@@ -202,14 +202,14 @@ type (
 		// GetSysVar returns the session's value of the system variable name.
 		GetSysVar(name string) (string, bool)
 
-		// CommitSysVarIfHeld commits the pending value of name when the
-		// session holds a connection on the target, where a targeted set of
-		// name succeeded.
-		CommitSysVarIfHeld(target *querypb.Target, name string)
+		// CommitSysVarOnTargetConn commits the pending value of name when the
+		// session has a reserved connection or an open transaction on the
+		// target, where a targeted set of name succeeded.
+		CommitSysVarOnTargetConn(target *querypb.Target, name string)
 
 		// MarkSysVarUncertain marks name on the reserved connection the
-		// session holds on the target, where a targeted set of name ended
-		// with no known outcome.
+		// session has on the target, where a targeted set of name ended with
+		// no known outcome.
 		MarkSysVarUncertain(target *querypb.Target, name string)
 
 		// NeedsReservedConn marks this session as needing a dedicated connection to underlying database

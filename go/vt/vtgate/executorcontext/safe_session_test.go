@@ -375,7 +375,7 @@ func TestRecordSettingsVersion(t *testing.T) {
 }
 
 // settingsSession returns a session with one reserved shard session on
-// alias, reserved ID 5, stamped at 0.
+// alias, reserved ID 5, at settings version 0.
 func settingsSession(alias *topodatapb.TabletAlias) (*SafeSession, *vtgatepb.Session_ShardSession) {
 	ss := &vtgatepb.Session_ShardSession{Target: &querypb.Target{Keyspace: "ks", Shard: "-80"}, TabletAlias: alias, ReservedId: 5}
 	return NewSafeSession(&vtgatepb.Session{InReservedConn: true, ShardSessions: []*vtgatepb.Session_ShardSession{ss}}), ss
@@ -390,7 +390,8 @@ func catchUpSQL(cu SettingsCatchUp) []string {
 }
 
 // TestSettingsSince checks that a catch-up sends the names changed since
-// the stamp and the marked names, and resets a marked name a rollback
+// the connection's settings version and the marked names, and resets a
+// marked name a rollback
 // deleted.
 func TestSettingsSince(t *testing.T) {
 	session := NewSafeSession(&vtgatepb.Session{})
@@ -405,7 +406,7 @@ func TestSettingsSince(t *testing.T) {
 		"set foreign_key_checks = 0",
 		"set sql_safe_updates = 1",
 	}, catchUpSQL(cu))
-	assert.Equal(t, []string{"foreign_key_checks", "sql_safe_updates"}, cu.Names())
+	assert.Equal(t, cu.Settings, cu.Combined())
 
 	cu = session.SettingsSince(3, map[string]int64{"time_zone": 0})
 	assert.Equal(t, []string{"set time_zone = '+01:00'", "set time_zone = '+01:00'"}, catchUpSQL(cu))
@@ -419,16 +420,18 @@ func TestSettingsSince(t *testing.T) {
 	session.hasRejected.Store(true)
 	session.ResolvePendingSettings()
 	cu = session.SettingsSince(3, map[string]int64{"time_zone": 0, "foreign_key_checks": 0})
-	// the global isn't a constant, so each name goes alone
+	// the global isn't a constant, so foreign_key_checks is sent by itself
 	assert.Equal(t, []string{
-		"",
+		"set time_zone = default",
 		"set foreign_key_checks = @@global.foreign_key_checks",
 		"set time_zone = default",
 	}, catchUpSQL(cu))
+	require.Len(t, cu.Combined(), 1)
+	assert.Equal(t, "time_zone", cu.Combined()[0].Name)
 }
 
 // TestSettingsSinceFlagsMark checks that a marked list of flags that isn't
-// above the stamp starts over with the default command, since MySQL merges
+// above the connection's settings version starts over with the default command, since MySQL merges
 // an assigned list into the connection's.
 func TestSettingsSinceFlagsMark(t *testing.T) {
 	session := NewSafeSession(&vtgatepb.Session{})
@@ -442,7 +445,8 @@ func TestSettingsSinceFlagsMark(t *testing.T) {
 		"set optimizer_trace = _binary'default,enabled=on'",
 	}, catchUpSQL(cu))
 
-	// above the stamp, the stored list is sent as is unless it is marked:
+	// above the settings version, the stored list is sent as is unless it is
+	// marked:
 	// the list merges into whatever flag a lost set changed
 	cu = session.SettingsSince(0, nil)
 	assert.Equal(t, "set optimizer_switch = 'index_merge=off', optimizer_trace = _binary'enabled=on'", cu.SQL)
@@ -457,7 +461,8 @@ func TestSettingsSinceFlagsMark(t *testing.T) {
 }
 
 // TestPendingSystemVariable checks that a stored value is pending with the
-// value it replaced until a kept connection accepts it, and that a refusal
+// value it replaced until a connection the session keeps applies it, and
+// that a refusal
 // rolls it back at the end of the statement unless a connection accepted it.
 func TestPendingSystemVariable(t *testing.T) {
 	alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
@@ -507,7 +512,8 @@ func TestPendingSystemVariable(t *testing.T) {
 	assert.NotContains(t, session.SystemVariables, "sql_safe_updates")
 	assert.NotContains(t, session.SystemVariableVersions, "sql_safe_updates")
 
-	// a stamp with proof commits, one without doesn't
+	// a settings version set by a call that applied the settings commits, one
+	// set by a call that didn't doesn't
 	session.SetSystemVariable("sql_safe_updates", "1")
 	require.NoError(t, session.AppendOrUpdate(ss.Target, &fakeInfo{transactionID: 9, alias: alias}, &vtgatepb.Session_ShardSession{Target: ss.Target}, vtgatepb.TransactionMode_MULTI))
 	assert.True(t, session.IsPendingSystemVariable("sql_safe_updates"), "a plain begin sends no settings")
@@ -549,7 +555,7 @@ func TestUncertainMarks(t *testing.T) {
 
 	info, err := session.FindAndChangeSessionIfInSingleTxMode("ks", "-80", topodatapb.TabletType_UNKNOWN, vtgatepb.TransactionMode_MULTI)
 	require.NoError(t, err)
-	assert.True(t, info.NeedsSettingsCatchUp, "a current stamp with a mark")
+	assert.True(t, info.NeedsSettingsCatchUp, "a current settings version with a mark")
 	assert.Equal(t, ss.UncertainSettings, info.UncertainSettings)
 
 	session.RecordSettingsVersion(alias, 5, 1)
@@ -588,24 +594,29 @@ func TestUncertainMarks(t *testing.T) {
 }
 
 // TestSettingsSinceNonConstantReset checks that a reset value that isn't a
-// constant is never combined with other names: the tablet refuses a
-// non-constant sql_mode in a set with other assignments.
+// constant is sent by itself and the other names together: the tablet
+// refuses a non-constant sql_mode in a set with other assignments.
 func TestSettingsSinceNonConstantReset(t *testing.T) {
 	session := NewSafeSession(&vtgatepb.Session{})
 	session.SetSystemVariable("time_zone", "'+01:00'")
 
-	cu := session.SettingsSince(0, map[string]int64{"sql_mode": 0})
-	assert.Empty(t, cu.SQL)
-	assert.Equal(t, []string{
-		"set sql_mode = " + sqlmode.NeutralizedGlobalExpr,
-		"set time_zone = '+01:00'",
-	}, catchUpSQL(cu)[1:])
+	session.SetSystemVariable("sql_safe_updates", "1")
 
-	cu = session.SettingsSince(1, map[string]int64{"sql_mode": 0})
-	assert.Equal(t, "set sql_mode = "+sqlmode.NeutralizedGlobalExpr, cu.SQL, "alone, it is one statement")
+	cu := session.SettingsSince(0, map[string]int64{"sql_mode": 0})
+	assert.Equal(t, []string{
+		"set sql_safe_updates = 1, time_zone = '+01:00'",
+		"set sql_mode = " + sqlmode.NeutralizedGlobalExpr,
+		"set sql_safe_updates = 1",
+		"set time_zone = '+01:00'",
+	}, catchUpSQL(cu))
+	assert.True(t, cu.Settings[0].SendAlone)
+
+	cu = session.SettingsSince(2, map[string]int64{"sql_mode": 0})
+	assert.Empty(t, cu.SQL, "nothing is combined")
+	require.Len(t, cu.Settings, 1)
 
 	cu = session.SettingsSince(0, map[string]int64{"profiling": 0})
-	assert.Equal(t, "set profiling = default, time_zone = '+01:00'", cu.SQL, "default is a constant")
+	assert.Equal(t, "set profiling = default, sql_safe_updates = 1, time_zone = '+01:00'", cu.SQL, "default is a constant")
 }
 
 // TestNestedStatementDoesNotResolve checks that only the outermost

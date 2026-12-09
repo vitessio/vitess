@@ -4319,12 +4319,13 @@ func TestUntargetedSetRejectedValue(t *testing.T) {
 	})
 }
 
-// TestTargetedSetOnHeldConnection: a targeted SET that runs on a connection
-// the session holds commits, and one that ends with no known outcome marks
-// that connection, so its next catch-up sends the session's value. With no
-// held connection the value stays pending.
-func TestTargetedSetOnHeldConnection(t *testing.T) {
-	t.Run("held", func(t *testing.T) {
+// TestTargetedSetOnReservedConnection: a targeted SET that runs on a
+// reserved connection the session has on the target commits, and one that
+// ends with no known outcome marks that connection, so its next catch-up
+// sends the session's value. With no reserved connection on the target the
+// value stays pending.
+func TestTargetedSetOnReservedConnection(t *testing.T) {
+	t.Run("reserved", func(t *testing.T) {
 		env := newSettingsEnv(t)
 		first := env.primaries["-20"]
 		session := reservedSession(KsTestSharded + ":-20")
@@ -4351,7 +4352,7 @@ func TestTargetedSetOnHeldConnection(t *testing.T) {
 		)
 		assert.Empty(t, ss.UncertainSettings)
 	})
-	t.Run("not held", func(t *testing.T) {
+	t.Run("not reserved", func(t *testing.T) {
 		env := newSettingsEnv(t)
 		first := env.primaries["-20"]
 		first.SettingsPool = true
@@ -4387,7 +4388,7 @@ func TestUntargetedSetCorrectsWithoutReservedConnection(t *testing.T) {
 	assert.False(t, session.IsPendingSystemVariable("time_zone"))
 }
 
-// TestSetVarHintLeavesPending: a SET_VAR hint never proves MySQL accepted a
+// TestSetVarHintLeavesPending: a SET_VAR hint never shows MySQL accepted a
 // value, so the value stays pending.
 func TestSetVarHintLeavesPending(t *testing.T) {
 	env := newSettingsEnv(t)

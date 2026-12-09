@@ -234,8 +234,8 @@ type Session struct {
 	// entry has version 0.
 	SystemVariableVersions map[string]uint64 `protobuf:"bytes,30,rep,name=system_variable_versions,json=systemVariableVersions,proto3" json:"system_variable_versions,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
 	// pending_system_variables holds the variables whose value MySQL hasn't
-	// accepted on a kept connection. vtgate restores the previous value when
-	// MySQL rejects the pending one.
+	// accepted on a connection the session keeps. vtgate restores the previous
+	// value when MySQL rejects the pending one.
 	PendingSystemVariables map[string]*Session_PendingSystemVariable `protobuf:"bytes,31,rep,name=pending_system_variables,json=pendingSystemVariables,proto3" json:"pending_system_variables,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields          protoimpl.UnknownFields
 	sizeCache              protoimpl.SizeCache
@@ -2165,8 +2165,8 @@ func (x *Session_ShardSession) GetUncertainSettings() map[string]int64 {
 	return nil
 }
 
-// PendingSystemVariable is a value in system_variables that no kept
-// connection is known to hold yet.
+// PendingSystemVariable is a value in system_variables that no connection
+// the session keeps is known to have applied yet.
 type Session_PendingSystemVariable struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// value is the pending value. The entry applies only while

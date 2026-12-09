@@ -1162,9 +1162,9 @@ func (vc *VCursorImpl) GetSysVar(name string) (string, bool) {
 	return vc.SafeSession.GetSystemVariable(name)
 }
 
-// CommitSysVarIfHeld implements the SessionActions interface
-func (vc *VCursorImpl) CommitSysVarIfHeld(target *querypb.Target, name string) {
-	vc.SafeSession.CommitSystemVariableIfHeld(target, name)
+// CommitSysVarOnTargetConn implements the SessionActions interface
+func (vc *VCursorImpl) CommitSysVarOnTargetConn(target *querypb.Target, name string) {
+	vc.SafeSession.CommitSystemVariableOnTargetConn(target, name)
 }
 
 // MarkSysVarUncertain implements the SessionActions interface

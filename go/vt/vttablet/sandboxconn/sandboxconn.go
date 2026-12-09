@@ -147,8 +147,8 @@ type SandboxConn struct {
 	SQLErrors map[string][]error
 
 	// SettingsPool makes the Reserve calls return no reserved ID, as a
-	// tablet does when it runs the query on its settings pool or on a held
-	// transaction's connection.
+	// tablet does when it runs the query on its settings pool or on the
+	// connection of a transaction the session already has open.
 	SettingsPool bool
 
 	// KeepAliveGoneIDs, when set, makes a reserved-connection keepalive touch
@@ -881,7 +881,7 @@ func (sbc *SandboxConn) ReserveExecute(ctx context.Context, session queryservice
 		reservedID = 0
 	}
 	result, err := sbc.Execute(ctx, session, target, sql, bindVariables, transactionID, reservedID, options)
-	if transactionID != 0 && reservedID != 0 {
+	if transactionID != 0 {
 		sbc.setTxReservedID(transactionID, reservedID)
 	}
 	return queryservice.ReservedState{
@@ -898,7 +898,7 @@ func (sbc *SandboxConn) ReserveStreamExecute(ctx context.Context, session querys
 		reservedID = 0
 	}
 	err := sbc.StreamExecute(ctx, session, target, sql, bindVariables, transactionID, reservedID, options, callback)
-	if transactionID != 0 && reservedID != 0 {
+	if transactionID != 0 {
 		sbc.setTxReservedID(transactionID, reservedID)
 	}
 	return queryservice.ReservedState{

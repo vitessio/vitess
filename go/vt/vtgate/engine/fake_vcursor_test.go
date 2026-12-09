@@ -330,7 +330,7 @@ func (t *noopVCursor) GetSysVar(name string) (string, bool) {
 	return "", false
 }
 
-func (t *noopVCursor) CommitSysVarIfHeld(*querypb.Target, string) {
+func (t *noopVCursor) CommitSysVarOnTargetConn(*querypb.Target, string) {
 }
 
 func (t *noopVCursor) MarkSysVarUncertain(*querypb.Target, string) {
@@ -595,8 +595,8 @@ func (f *loggingVCursor) GetSysVar(name string) (string, bool) {
 	return value, ok
 }
 
-func (f *loggingVCursor) CommitSysVarIfHeld(target *querypb.Target, name string) {
-	f.log = append(f.log, fmt.Sprintf("SysVar commit if held (%s,%s)", target.Shard, name))
+func (f *loggingVCursor) CommitSysVarOnTargetConn(target *querypb.Target, name string) {
+	f.log = append(f.log, fmt.Sprintf("SysVar commit on target conn (%s,%s)", target.Shard, name))
 }
 
 func (f *loggingVCursor) MarkSysVarUncertain(target *querypb.Target, name string) {

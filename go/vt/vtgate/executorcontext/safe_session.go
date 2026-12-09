@@ -545,7 +545,7 @@ func (session *SafeSession) FindAndChangeSessionIfInSingleTxMode(keyspace, shard
 type ShardSessionInfo struct {
 	ShardSession         *vtgatepb.Session_ShardSession
 	NeedsSettingsCatchUp bool
-	// SettingsVersion is the shard session's stamp.
+	// SettingsVersion is the shard session's settings version.
 	SettingsVersion uint64
 	// UncertainSettings is a copy of the shard session's marks.
 	UncertainSettings map[string]int64
@@ -587,23 +587,24 @@ func (session *SafeSession) reservedSessionsLocked(alias *topodatapb.TabletAlias
 
 // RecordSettingsVersion records that the reserved connection reservedID on
 // the tablet alias holds the session's settings at version, after a catch-up
-// that sent each name above its stamp and each name it marked. It clears the
-// connection's marks and commits every pending value at or below version.
+// that sent each name whose version is above the connection's settings
+// version and each name it marked. It clears the connection's marks and
+// commits every pending value at or below version.
 func (session *SafeSession) RecordSettingsVersion(alias *topodatapb.TabletAlias, reservedID int64, version uint64) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	session.reservedSessionsLocked(alias, reservedID, func(ss *vtgatepb.Session_ShardSession) {
 		ss.UncertainSettings = nil
-		session.stampLocked(ss, version, true /* proof */)
+		session.setSettingsVersionLocked(ss, version, true /* applied */)
 	})
 }
 
-// stampLocked records that ss holds the session's settings at version. With
-// proof, a kept connection holds them, so every live pending value at or
-// below version commits.
-func (session *SafeSession) stampLocked(ss *vtgatepb.Session_ShardSession, version uint64, proof bool) {
+// setSettingsVersionLocked sets the settings version of ss. When applied, a
+// connection the session keeps has applied the session's settings up to
+// version, so every live pending value at or below version commits.
+func (session *SafeSession) setSettingsVersionLocked(ss *vtgatepb.Session_ShardSession, version uint64, applied bool) {
 	ss.SettingsVersion = version
-	if !proof {
+	if !applied {
 		return
 	}
 	for name := range session.PendingSystemVariables {
@@ -627,8 +628,8 @@ func (session *SafeSession) livePendingLocked(name string) *vtgatepb.Session_Pen
 	return pending
 }
 
-// IsPendingSystemVariable reports whether name holds a value no kept
-// connection is known to hold.
+// IsPendingSystemVariable reports whether name holds a value no connection
+// the session keeps is known to have applied.
 func (session *SafeSession) IsPendingSystemVariable(name string) bool {
 	session.mu.Lock()
 	defer session.mu.Unlock()
@@ -642,10 +643,12 @@ type Setting struct {
 	SQL string
 	// Version is the name's version when the catch-up was built.
 	Version uint64
-	// Alone is set for a reset value that isn't a constant. The tablet
+	// SendAlone is set for a reset value that isn't a constant. The tablet
 	// refuses a non-constant sql_mode in a set with other assignments, so
 	// such a value is sent in a set of its own.
-	Alone      bool
+	SendAlone bool
+	// assignment is `name = value`, without `set`, for joining several
+	// settings into one statement.
 	assignment string
 }
 
@@ -653,36 +656,32 @@ type Setting struct {
 type SettingsCatchUp struct {
 	// Settings are sorted by name.
 	Settings []Setting
-	// SQL sets every assignment in one statement. It is empty when there is
-	// more than one setting and one of them must be sent alone.
+	// SQL sets every setting but the SendAlone ones in one statement. It is
+	// empty when there is none.
 	SQL string
 	// Version is the session's version when the catch-up was built.
 	Version uint64
 }
 
-// Names returns the names the catch-up sets.
-func (cu SettingsCatchUp) Names() []string {
-	names := make([]string, len(cu.Settings))
-	for i, s := range cu.Settings {
-		names[i] = s.Name
-	}
-	return names
+// Combined returns the settings SQL sets.
+func (cu SettingsCatchUp) Combined() []Setting {
+	return slices.DeleteFunc(slices.Clone(cu.Settings), func(s Setting) bool { return s.SendAlone })
 }
 
-// SettingsSince returns the catch-up for a reserved connection stamped at
-// stamp with the marks marks: each name whose version is above stamp, with
-// its value, and each marked name. A marked name may hold a value the
+// SettingsSince returns the catch-up for a reserved connection at the
+// settings version settingsVersion with the marks marks: each name whose
+// version is above settingsVersion, with its value, and each marked name. A marked name may hold a value the
 // session never stored, so it is sent as a value that replaces the
 // connection's: a list of flags with the default command first, since MySQL
 // merges an assigned list into the current one, or the reset value of a
 // name a rollback deleted.
-func (session *SafeSession) SettingsSince(stamp uint64, marks map[string]int64) SettingsCatchUp {
+func (session *SafeSession) SettingsSince(settingsVersion uint64, marks map[string]int64) SettingsCatchUp {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	cu := SettingsCatchUp{Version: session.SettingsVersion}
 	names := make([]string, 0, len(marks))
 	for name, version := range session.SystemVariableVersions {
-		if _, marked := marks[name]; version > stamp && !marked {
+		if _, marked := marks[name]; version > settingsVersion && !marked {
 			names = append(names, name)
 		}
 	}
@@ -694,25 +693,27 @@ func (session *SafeSession) SettingsSince(stamp uint64, marks map[string]int64) 
 		version := session.SystemVariableVersions[name]
 		value, stored := session.SystemVariables[name]
 		_, marked := marks[name]
-		alone := false
+		sendAlone := false
 		switch {
 		case stored && marked && sysvars.IsFlags(name):
 			value = sysvars.FlagsReset(value)
-		case stored && version > stamp:
+		case stored && version > settingsVersion:
 		case !marked:
 			continue
 		case !stored:
 			value = sysvars.ResetValue(name)
-			alone = value != "default"
+			sendAlone = value != "default"
 		}
 		assignment := fmt.Sprintf("%s = %s", name, value)
-		cu.Settings = append(cu.Settings, Setting{Name: name, SQL: "set " + assignment, Version: version, Alone: alone, assignment: assignment})
+		cu.Settings = append(cu.Settings, Setting{Name: name, SQL: "set " + assignment, Version: version, SendAlone: sendAlone, assignment: assignment})
 	}
-	if len(cu.Settings) == 1 || (len(cu.Settings) > 1 && !slices.ContainsFunc(cu.Settings, func(s Setting) bool { return s.Alone })) {
-		assignments := make([]string, len(cu.Settings))
-		for i, s := range cu.Settings {
-			assignments[i] = s.assignment
+	var assignments []string
+	for _, s := range cu.Settings {
+		if !s.SendAlone {
+			assignments = append(assignments, s.assignment)
 		}
+	}
+	if len(assignments) > 0 {
 		cu.SQL = "set " + strings.Join(assignments, ", ")
 	}
 	return cu
@@ -732,10 +733,11 @@ func (session *SafeSession) AcceptSetting(alias *topodatapb.TabletAlias, reserve
 	})
 }
 
-// AcceptPendingSettings commits every pending value. A held transaction with
-// no reserved ID received the session's settings from the tablet, and its
-// connection returns to the tablet's pool when the transaction ends, so a
-// value it may hold can't roll back.
+// AcceptPendingSettings commits every pending value. A transaction the
+// session has open on a shard with no reserved connection received the
+// session's settings from the tablet, and its connection returns to the
+// tablet's pool when the transaction ends, so a value it may have applied
+// can't roll back.
 func (session *SafeSession) AcceptPendingSettings() {
 	session.mu.Lock()
 	defer session.mu.Unlock()
@@ -763,16 +765,16 @@ func (session *SafeSession) MarkUncertain(alias *topodatapb.TabletAlias, reserve
 }
 
 // Refused records that MySQL refused s, sent alone with the error code to
-// the reserved connection reservedID on the tablet alias, stamped at stamp,
-// under the transaction transactionID. It reports whether the connection
-// holds the session's value of s's name anyway.
+// the reserved connection reservedID on the tablet alias, at the settings
+// version settingsVersion, under the transaction transactionID. It reports
+// whether the connection holds the session's value of s's name anyway.
 //
 // 1766 refuses the variable for the whole transaction whatever the value, so
 // a mark the connection got under the same transaction was refused too, and
-// it drops. A name above stamp is a change the connection still owes: a
-// pending value rolls back at the end of the statement, and the connection
-// doesn't hold the session's value.
-func (session *SafeSession) Refused(alias *topodatapb.TabletAlias, reservedID, transactionID int64, stamp uint64, s Setting, code sqlerror.ErrorCode) bool {
+// it drops. A name whose version is above settingsVersion is a change the
+// connection still owes: a pending value rolls back at the end of the
+// statement, and the connection doesn't hold the session's value.
+func (session *SafeSession) Refused(alias *topodatapb.TabletAlias, reservedID, transactionID int64, settingsVersion uint64, s Setting, code sqlerror.ErrorCode) bool {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	dropped := false
@@ -784,7 +786,7 @@ func (session *SafeSession) Refused(alias *topodatapb.TabletAlias, reservedID, t
 			}
 		})
 	}
-	if session.SystemVariableVersions[s.Name] > stamp {
+	if session.SystemVariableVersions[s.Name] > settingsVersion {
 		if session.livePendingLocked(s.Name) != nil {
 			if session.rejected == nil {
 				session.rejected = make(map[string]uint64)
@@ -843,10 +845,10 @@ func (session *SafeSession) ResolvePendingSettings() {
 	session.hasRejected.Store(false)
 }
 
-// CommitSystemVariableIfHeld commits name's pending value when the session
-// holds a shard session with a reserved or transaction ID on the target: a
+// CommitSystemVariableOnTargetConn commits name's pending value when the
+// session has a reserved connection or an open transaction on the target: a
 // targeted set of name succeeded on that connection.
-func (session *SafeSession) CommitSystemVariableIfHeld(target *querypb.Target, name string) {
+func (session *SafeSession) CommitSystemVariableOnTargetConn(target *querypb.Target, name string) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	ss := session.findSessionLocked(target.Keyspace, target.Shard, target.TabletType)
@@ -859,7 +861,7 @@ func (session *SafeSession) CommitSystemVariableIfHeld(target *querypb.Target, n
 }
 
 // MarkSystemVariableUncertain marks name on the reserved connection the
-// session holds on the target: a targeted set of name on it ended with no
+// session has on the target: a targeted set of name on it ended with no
 // known outcome.
 func (session *SafeSession) MarkSystemVariableUncertain(target *querypb.Target, name string) {
 	session.mu.Lock()
@@ -926,16 +928,16 @@ func (session *SafeSession) AppendOrUpdate(target *querypb.Target, info ShardAct
 	session.autocommitState = notAutocommittable
 
 	// A new reserved ID, or a new transaction from a call that sent the
-	// settings, is a connection that received them.
-	proof := info.ReservedID() != 0 || (info.SentSettings() && info.TransactionID() != 0)
+	// settings, is a connection that applied them.
+	applied := info.ReservedID() != 0 || (info.SentSettings() && info.TransactionID() != 0)
 	if existingSession != nil {
 		existingSession.TransactionId = info.TransactionID()
 		if existingSession.ReservedId != info.ReservedID() {
-			// the marks belong to the connection the shard session held
+			// the marks belong to the shard session's previous reserved connection
 			existingSession.UncertainSettings = nil
 		}
 		existingSession.ReservedId = info.ReservedID()
-		session.stampLocked(existingSession, session.SettingsVersion, proof)
+		session.setSettingsVersionLocked(existingSession, session.SettingsVersion, applied)
 		if !existingSession.RowsAffected {
 			existingSession.RowsAffected = info.RowsAffected()
 		}
@@ -948,15 +950,14 @@ func (session *SafeSession) AppendOrUpdate(target *querypb.Target, info ShardAct
 		return nil
 	}
 	newSession := &vtgatepb.Session_ShardSession{
-		Target:          target,
-		TabletAlias:     info.Alias(),
-		TransactionId:   info.TransactionID(),
-		ReservedId:      info.ReservedID(),
-		RowsAffected:    info.RowsAffected(),
-		ReadOnly:        session.execReadQuery,
-		SettingsVersion: session.SettingsVersion,
+		Target:        target,
+		TabletAlias:   info.Alias(),
+		TransactionId: info.TransactionID(),
+		ReservedId:    info.ReservedID(),
+		RowsAffected:  info.RowsAffected(),
+		ReadOnly:      session.execReadQuery,
 	}
-	session.stampLocked(newSession, session.SettingsVersion, proof)
+	session.setSettingsVersionLocked(newSession, session.SettingsVersion, applied)
 
 	// Always append, in order for rollback to succeed.
 	switch session.commitOrder {
@@ -1062,7 +1063,8 @@ func (session *SafeSession) SetTargetString(target string) {
 
 // SetSystemVariable sets the system variable in the session. A change to a
 // MySQL variable bumps the settings version, versions the name, and stays
-// pending with the value it replaced until a kept connection accepts it.
+// pending with the value it replaced until a connection the session keeps
+// applies it.
 func (session *SafeSession) SetSystemVariable(name string, expr string) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
@@ -1236,7 +1238,7 @@ func (session *SafeSession) SetPreQueries() []string {
 func (session *SafeSession) SetLockSession(lockSession *vtgatepb.Session_ShardSession) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
-	session.stampLocked(lockSession, session.SettingsVersion, true /* proof */)
+	session.setSettingsVersionLocked(lockSession, session.SettingsVersion, true /* applied */)
 	session.LockSession = lockSession
 	session.LastLockHeartbeat = time.Now().Unix()
 }
