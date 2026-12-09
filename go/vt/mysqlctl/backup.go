@@ -503,12 +503,9 @@ func Restore(ctx context.Context, params RestoreParams) (*BackupManifest, error)
 		if err == nil {
 			break
 		}
-		if !params.canFallBackToOlderBackup() || attempts >= maxRestoreAttempts {
+		// Once the context is done the next attempt could not run either, so it does not fall back.
+		if !params.canFallBackToOlderBackup() || attempts >= maxRestoreAttempts || ctx.Err() != nil {
 			return backupManifest, err
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			// The next attempt could not run either.
-			return backupManifest, ctxErr
 		}
 		// The selected backup could not be restored. Exclude it and fall back to the next-older
 		// complete backup rather than failing to bring the tablet up.

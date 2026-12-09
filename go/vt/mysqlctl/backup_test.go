@@ -915,7 +915,8 @@ func TestRestoreFallbackTriesBackupWithoutEngineNameAfterRepeatedFailures(t *tes
 }
 
 // TestRestoreFallbackStopsWhenContextIsDone verifies that a restore that failed because its
-// context is done does not fall back to an older backup: the next attempt could not run either.
+// context is done does not fall back to an older backup, since the next attempt could not run
+// either, and returns the error of the restore, as it does with fallback disabled.
 func TestRestoreFallbackStopsWhenContextIsDone(t *testing.T) {
 	enableRestoreFallback(t)
 	env := createFakeBackupRestoreEnv(t)
@@ -934,9 +935,35 @@ func TestRestoreFallbackStopsWhenContextIsDone(t *testing.T) {
 	}
 
 	manifest, err := Restore(ctx, env.restoreParams)
-	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, err, "restore interrupted")
 	require.NotNil(t, manifest)
 	require.Len(t, env.backupEngine.ExecuteRestoreCalls, 1)
+}
+
+// TestRestoreSelectsBackupThatNeedsARunningMysqldWhenNoRestoreFailed verifies that a backup whose
+// engine needs a running mysqld is still selected when no restore has failed, even when an older
+// backup of another engine exists.
+func TestRestoreSelectsBackupThatNeedsARunningMysqldWhenNoRestoreFailed(t *testing.T) {
+	env := createFakeBackupRestoreEnv(t)
+	registerFakeRunningServerEngine(t, env)
+
+	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
+		BackupHandles: []backupstorage.BackupHandle{
+			newFakeFullBackupHandle(t, "physical", time.Now().Add(-2*time.Hour)),
+			newFakeFullBackupHandleForEngine(t, "running-server", runningServerEngineName, time.Now().Add(-1*time.Hour)),
+		},
+	}
+	env.backupEngine.ExecuteRestoreReturn = FakeBackupEngineExecuteRestoreReturn{
+		Manifest: &BackupManifest{BackupMethod: runningServerEngineName},
+	}
+	// An engine that restores into a running mysqld leaves it running.
+	env.mysqld.Running = true
+
+	_, err := Restore(env.ctx, env.restoreParams)
+	require.NoError(t, err, env.logger.Events)
+
+	require.Len(t, env.backupEngine.ExecuteRestoreCalls, 1)
+	require.Equal(t, "running-server", env.backupEngine.ExecuteRestoreCalls[0].BackupHandle.Name())
 }
 
 // TestRestoreParamsCanFallBackToOlderBackup verifies that fallback is off unless enabled, and that
