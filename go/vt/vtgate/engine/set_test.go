@@ -1093,3 +1093,21 @@ func TestSysVarSetUnresolvedTarget(t *testing.T) {
 		"Needs Reserved Conn",
 	})
 }
+
+// TestSysVarSetTargetWithNoShard: a targeted SET whose target resolves to no
+// shard fails.
+func TestSysVarSetTargetWithNoShard(t *testing.T) {
+	set := &Set{
+		Ops: []SetOp{&SysVarReservedConn{
+			Name:              "time_zone",
+			Keyspace:          &vindexes.Keyspace{Name: "ks", Sharded: true},
+			TargetDestination: key.DestinationNone{},
+			Expr:              "'+01:00'",
+		}},
+		Input: &SingleRow{},
+	}
+	vc := &loggingVCursor{}
+	_, err := set.TryExecute(t.Context(), vc, map[string]*querypb.BindVariable{}, false)
+	require.ErrorContains(t, err, "no shard for the target of SET time_zone")
+	vc.ExpectLog(t, []string{"ResolveDestinations ks [] Destinations:DestinationNone()"})
+}

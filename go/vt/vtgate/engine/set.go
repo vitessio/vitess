@@ -283,6 +283,9 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		if err != nil {
 			return err
 		}
+		if len(rss) == 0 {
+			return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "no shard for the target of SET %s: %v", svs.Name, svs.TargetDestination)
+		}
 		stored, err := svs.storeEvaluated(vcursor, env)
 		if err != nil {
 			return err
