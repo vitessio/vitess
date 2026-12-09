@@ -274,14 +274,14 @@ func (s *Server) lock(ctx context.Context, dirPath, contents string, ttl int, wa
 // renew a lease whose KeepAlive the etcd client gave up on.
 const keepAliveRetryDelay = time.Second
 
-// keepAlive drains leaseKA until ctx ends. The etcd client closes leaseKA when
-// it gets no response for a whole TTL, for example during an etcd outage, but
-// the lease can outlive the outage: a new etcd leader gives every lease a fresh
-// TTL. keepAlive then renews the same lease and starts a new KeepAlive on it,
-// until etcd reports the lease gone. It never grants a new lease: a holder that
-// lost its lease no longer holds the lock. Each renewal attempt gets
-// attemptTimeout, because one sent to an etcd member that stopped answering
-// without closing its connection never returns.
+// keepAlive drains leaseKA. The etcd client may close leaseKA while the lease
+// still exists, for example during an etcd outage. keepAlive then tries to renew
+// the same lease, and starts a new KeepAlive on it once that succeeds. It
+// returns when ctx ends, when the client is closed, or when etcd reports the
+// lease gone. It never grants a new lease: a holder that lost its lease no
+// longer holds the lock. Each renewal attempt gets attemptTimeout, because one
+// sent to an etcd member that stopped answering without closing its connection
+// may not return.
 func (s *Server) keepAlive(ctx context.Context, cli *clientv3.Client, leaseID clientv3.LeaseID, nodePath string, leaseKA <-chan *clientv3.LeaseKeepAliveResponse, attemptTimeout time.Duration) {
 	for {
 		for range leaseKA {
