@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"vitess.io/vitess/go/vt/vtgate/evalengine"
 
@@ -418,4 +419,35 @@ func (sr *shardResult) StreamExecute(_ context.Context, _ VCursor, _ map[string]
 		}
 	}
 	return sr.sendErr
+}
+
+// lateStream fails at once when fail is set. Otherwise it waits for the
+// context to end, then writes wrote, as a shard's catch-up writes the session
+// when its call returns.
+type lateStream struct {
+	fail  bool
+	wrote bool
+}
+
+func (s *lateStream) StreamExecute(ctx context.Context, _ VCursor, _ map[string]*querypb.BindVariable, _ bool, _ bool, _ func(*sqltypes.Result) error) error {
+	if s.fail {
+		return errors.New("shard failed")
+	}
+	<-ctx.Done()
+	time.Sleep(10 * time.Millisecond)
+	s.wrote = true
+	return ctx.Err()
+}
+
+// TestMergeSortWaitsForStreams checks that MergeSort returns only after every
+// stream has returned, so no stream writes the session after the statement.
+func TestMergeSortWaitsForStreams(t *testing.T) {
+	failing, late := &lateStream{fail: true}, &lateStream{}
+	ms := &MergeSort{
+		Primitives: []StreamExecutor{failing, late},
+		OrderBy:    evalengine.Comparison{{Col: 0, Type: evalengine.NewType(sqltypes.Int64, collations.CollationBinaryID)}},
+	}
+	err := ms.TryStreamExecute(t.Context(), &noopVCursor{}, nil, false, func(*sqltypes.Result) error { return nil })
+	require.EqualError(t, err, "shard failed")
+	require.True(t, late.wrote, "the stream still ran after MergeSort returned")
 }
