@@ -23,10 +23,12 @@ import (
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/srvtopo"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/vt/vtgate/evalengine"
 
+	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/key"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
@@ -299,6 +301,7 @@ func TestSetTable(t *testing.T) {
 			`ExecuteMultiShard ks.-20: select dummy_expr from dual {} false false`,
 			`ExecuteMultiShard ks.-20: set x = 123456 {} false false`,
 			`SysVar set with (x,123456)`,
+			`SysVar commit if held (-20,x)`,
 		},
 	}, {
 		// the expression is evaluated on the reserved connection the SET is then
@@ -328,6 +331,7 @@ func TestSetTable(t *testing.T) {
 			`ExecuteMultiShard ks.-20: select get_lock('x', 0) from dual {} false false`,
 			`ExecuteMultiShard ks.-20: set x = 1 {} false false`,
 			`SysVar set with (x,1)`,
+			`SysVar commit if held (-20,x)`,
 		},
 	}, {
 		// a targeted SET whose evaluation fails must not leave its value in the
@@ -450,6 +454,7 @@ func TestSetTable(t *testing.T) {
 			`ExecuteMultiShard ks.-20: select @@sql_mode orig, concat('STRICT_TRANS', '_TABLES') new {} false false`,
 			`ExecuteMultiShard ks.-20: set sql_mode = 'STRICT_TRANS_TABLES' {} false false`,
 			`SysVar set with (sql_mode,'STRICT_TRANS_TABLES')`,
+			`SysVar commit if held (-20,sql_mode)`,
 		},
 	}, {
 		testName: "sysvar set not modifying setting",
@@ -1031,12 +1036,14 @@ func TestSysVarSetErr(t *testing.T) {
 	}
 
 	// the evaluation succeeds and the SET itself fails: it must not leave its
-	// value in the session, so no "SysVar set with"
+	// value in the session, so no "SysVar set with". The error is neither a
+	// refusal nor a lost connection, so the held connection is marked.
 	expectedQueryLog := []string{
 		`ResolveDestinations ks [] Destinations:DestinationAnyShard()`,
 		"Needs Reserved Conn",
 		`ExecuteMultiShard ks.-20: select dummy_expr from dual {} false false`,
 		`ExecuteMultiShard ks.-20: set x = 123456 {} false false`,
+		`SysVar uncertain (-20,x)`,
 	}
 
 	set := &Set{
@@ -1053,4 +1060,35 @@ func TestSysVarSetErr(t *testing.T) {
 	_, err := set.TryExecute(t.Context(), vc, map[string]*querypb.BindVariable{}, false)
 	require.EqualError(t, err, "error")
 	vc.ExpectLog(t, expectedQueryLog)
+}
+
+// TestSysVarSetUnresolvedTarget: a targeted SET of a stored variable sends
+// nothing, but still fails on a target that doesn't resolve.
+func TestSysVarSetUnresolvedTarget(t *testing.T) {
+	set := &Set{
+		Ops: []SetOp{&SysVarReservedConn{
+			Name:              "time_zone",
+			Keyspace:          &vindexes.Keyspace{Name: "ks", Sharded: true},
+			TargetDestination: key.DestinationShard("-20"),
+			Expr:              "'+01:00'",
+			Value:             evalengine.NewLiteralString([]byte("+01:00"), collations.SystemCollation),
+		}},
+		Input: &SingleRow{},
+	}
+	vc := &loggingVCursor{
+		shardErr: errors.New("no such shard"),
+		sysVars:  map[string]string{"time_zone": "'+00:00'"},
+	}
+	_, err := set.TryExecute(t.Context(), vc, map[string]*querypb.BindVariable{}, false)
+	require.EqualError(t, err, "no such shard")
+	assert.Equal(t, "'+00:00'", vc.sysVars["time_zone"])
+
+	vc = &loggingVCursor{shards: []string{"-20"}, sysVars: map[string]string{"time_zone": "'+00:00'"}}
+	_, err = set.TryExecute(t.Context(), vc, map[string]*querypb.BindVariable{}, false)
+	require.NoError(t, err)
+	vc.ExpectLog(t, []string{
+		"ResolveDestinations ks [] Destinations:DestinationShard(-20)",
+		"SysVar set with (time_zone,'+01:00')",
+		"Needs Reserved Conn",
+	})
 }

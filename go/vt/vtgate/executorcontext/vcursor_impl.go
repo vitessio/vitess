@@ -1157,6 +1157,21 @@ func (vc *VCursorImpl) SetSysVar(name string, expr string) {
 	vc.SafeSession.SetSystemVariable(name, expr)
 }
 
+// GetSysVar implements the SessionActions interface
+func (vc *VCursorImpl) GetSysVar(name string) (string, bool) {
+	return vc.SafeSession.GetSystemVariable(name)
+}
+
+// CommitSysVarIfHeld implements the SessionActions interface
+func (vc *VCursorImpl) CommitSysVarIfHeld(target *querypb.Target, name string) {
+	vc.SafeSession.CommitSystemVariableIfHeld(target, name)
+}
+
+// MarkSysVarUncertain implements the SessionActions interface
+func (vc *VCursorImpl) MarkSysVarUncertain(target *querypb.Target, name string) {
+	vc.SafeSession.MarkSystemVariableUncertain(target, name)
+}
+
 func (vc *VCursorImpl) CheckForReservedConnection(setVarComment string, stmt sqlparser.Statement) {
 	if setVarComment == "" {
 		return

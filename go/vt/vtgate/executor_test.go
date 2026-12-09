@@ -4221,3 +4221,184 @@ func TestExecutorShowReplicationStatusNoResult(t *testing.T) {
 	assert.NotContains(t, record, "error_code")
 	assert.NotContains(t, logs.String(), "<nil>")
 }
+
+// assertNothingSent checks that no primary in env received a statement.
+func assertNothingSent(t *testing.T, env *settingsEnv) {
+	t.Helper()
+	for shard, sbc := range env.primaries {
+		assert.Empty(t, sent(sbc), shard)
+	}
+}
+
+var noSuchZone = refusal(sqlerror.ERUnknownTimeZone, "Unknown or incorrect time zone: 'No/Such_Zone'")
+
+// TestUntargetedSetRejectedValue is mattlord's case: an untargeted SET of a
+// value MySQL refuses returns OK, and a corrective SET stores its value with
+// no round trip, so the session never gets stuck behind the refused value.
+func TestUntargetedSetRejectedValue(t *testing.T) {
+	const probe = "select 'No/Such_Zone' from dual where @@time_zone != 'No/Such_Zone'"
+	setBad := func(t *testing.T, env *settingsEnv, session *econtext.SafeSession) {
+		t.Helper()
+		first := env.primaries["-20"]
+		first.SetResults([]*sqltypes.Result{evalResult("No/Such_Zone")})
+		failSQL(first, "set time_zone = 'No/Such_Zone'", noSuchZone)
+		env.exec(t, session, "set time_zone = 'No/Such_Zone'")
+		require.Equal(t, []string{probe}, sqls(sent(first)))
+	}
+
+	t.Run("corrective SET, then release_lock", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first := env.primaries["-20"]
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+		env.exec(t, session, "select get_lock('l', 1) from dual")
+		lockID := session.LockSession.ReservedId
+		sent(first)
+		setBad(t, env, session)
+
+		env.exec(t, session, "set time_zone = '+00:00'")
+		assertNothingSent(t, env)
+		env.exec(t, session, "select release_lock('l') from dual")
+		assertSent(t, first,
+			sentQuery{sql: "set time_zone = '+00:00'", reservedID: lockID},
+			sentQuery{sql: "select release_lock('l') from dual", reservedID: lockID},
+		)
+		assert.False(t, session.IsPendingSystemVariable("time_zone"))
+	})
+	t.Run("release_lock first", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first := env.primaries["-20"]
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+		env.exec(t, session, "select get_lock('l', 1) from dual")
+		lockID := session.LockSession.ReservedId
+		sent(first)
+		setBad(t, env, session)
+
+		require.ErrorContains(t, env.execErr(session, "select release_lock('l') from dual"), "Unknown or incorrect time zone")
+		require.NotNil(t, session.LockSession, "the lock is still held")
+		assert.NotContains(t, session.SystemVariables, "time_zone")
+		sent(first)
+		env.exec(t, session, "select release_lock('l') from dual")
+		assertSent(t, first, sentQuery{sql: "select release_lock('l') from dual", reservedID: lockID})
+	})
+	for _, targeted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("temporary-table connection, targeted correction=%v", targeted), func(t *testing.T) {
+			env := newSettingsEnv(t)
+			first := env.primaries["-20"]
+			session := reservedSession(KsTestSharded)
+			env.exec(t, session, "select 1 from user where id = 1")
+			firstID := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY).ReservedId
+			sent(first)
+			setBad(t, env, session)
+
+			if targeted {
+				env.exec(t, session, "use `"+KsTestSharded+":-20`")
+			}
+			env.exec(t, session, "set time_zone = '+00:00'")
+			assertNothingSent(t, env)
+			env.exec(t, session, "select 1 from user where id = 1")
+			assertSent(t, first,
+				sentQuery{sql: "set time_zone = '+00:00'", reservedID: firstID},
+				sentQuery{sql: "select 1 from `user` where id = 1", reservedID: firstID},
+			)
+		})
+	}
+	t.Run("temporary-table connection, select", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first := env.primaries["-20"]
+		session := reservedSession(KsTestSharded)
+		env.exec(t, session, "select 1 from user where id = 1")
+		firstID := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY).ReservedId
+		sent(first)
+		setBad(t, env, session)
+
+		require.ErrorContains(t, env.execErr(session, "select 1 from user where id = 1"), "Unknown or incorrect time zone")
+		assert.NotContains(t, session.SystemVariables, "time_zone")
+		sent(first)
+		env.exec(t, session, "select 1 from user where id = 1")
+		assertSent(t, first, sentQuery{sql: "select 1 from `user` where id = 1", reservedID: firstID})
+	})
+}
+
+// TestTargetedSetOnHeldConnection: a targeted SET that runs on a connection
+// the session holds commits, and one that ends with no known outcome marks
+// that connection, so its next catch-up sends the session's value. With no
+// held connection the value stays pending.
+func TestTargetedSetOnHeldConnection(t *testing.T) {
+	t.Run("held", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first := env.primaries["-20"]
+		session := reservedSession(KsTestSharded + ":-20")
+		env.exec(t, session, "select 1 from user")
+		ss := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY)
+		first.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+		env.exec(t, session, "set time_zone = '+01:00'")
+		assert.False(t, session.IsPendingSystemVariable("time_zone"))
+		env.exec(t, session, "select 1 from user")
+		require.Equal(t, session.SettingsVersion, ss.SettingsVersion)
+		sent(first)
+
+		first.SetResults([]*sqltypes.Result{evalResult("+02:00")})
+		failSQL(first, "set time_zone = '+02:00'", deadline())
+		require.ErrorContains(t, env.execErr(session, "set time_zone = concat('+02', ':00')"), "deadline")
+		assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+		assert.Equal(t, map[string]int64{"time_zone": 0}, ss.UncertainSettings)
+		sent(first)
+
+		env.exec(t, session, "select 1 from user")
+		assertSent(t, first,
+			sentQuery{sql: "set time_zone = '+01:00'", reservedID: ss.ReservedId},
+			sentQuery{sql: "select 1 from `user`", reservedID: ss.ReservedId},
+		)
+		assert.Empty(t, ss.UncertainSettings)
+	})
+	t.Run("not held", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first := env.primaries["-20"]
+		first.SettingsPool = true
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded + ":-20", EnableSystemSettings: true})
+		first.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+		env.exec(t, session, "set time_zone = '+01:00'")
+		assert.Empty(t, session.ShardSessions)
+		assert.True(t, session.IsPendingSystemVariable("time_zone"))
+	})
+}
+
+// TestUntargetedSetCorrectsWithoutReservedConnection: a session with no
+// reserved connection corrects a value MySQL would refuse with no round
+// trip, and its first reservation applies and commits the correction.
+func TestUntargetedSetCorrectsWithoutReservedConnection(t *testing.T) {
+	env := newSettingsEnv(t)
+	first := env.primaries["-20"]
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+	first.SetResults([]*sqltypes.Result{evalResult("No/Such_Zone")})
+	env.exec(t, session, "set time_zone = 'No/Such_Zone'")
+	sent(first)
+
+	env.exec(t, session, "set time_zone = '+00:00'")
+	assertNothingSent(t, env)
+	assert.Equal(t, "'+00:00'", session.SystemVariables["time_zone"])
+
+	env.exec(t, session, "select 1 from user where id = 1")
+	ss := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY)
+	assertSent(t, first,
+		sentQuery{sql: "set time_zone = '+00:00'"},
+		sentQuery{sql: "select 1 from `user` where id = 1", reservedID: ss.ReservedId},
+	)
+	assert.False(t, session.IsPendingSystemVariable("time_zone"))
+}
+
+// TestSetVarHintLeavesPending: a SET_VAR hint never proves MySQL accepted a
+// value, so the value stays pending.
+func TestSetVarHintLeavesPending(t *testing.T) {
+	env := newSettingsEnv(t)
+	first := env.primaries["-20"]
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+	first.SetResults([]*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("v", "int64"), "1")})
+	env.exec(t, session, "set sql_safe_updates = 1")
+	sent(first)
+
+	env.exec(t, session, "select 1 from user where id = 1")
+	assertSent(t, first, sentQuery{sql: "select /*+ SET_VAR(sql_safe_updates = 1) */ 1 from `user` where id = 1"})
+	assert.False(t, session.InReservedConn())
+	assert.True(t, session.IsPendingSystemVariable("sql_safe_updates"))
+}

@@ -326,6 +326,16 @@ func (t *noopVCursor) SetSysVar(name string, expr string) {
 	// panic("implement me")
 }
 
+func (t *noopVCursor) GetSysVar(name string) (string, bool) {
+	return "", false
+}
+
+func (t *noopVCursor) CommitSysVarIfHeld(*querypb.Target, string) {
+}
+
+func (t *noopVCursor) MarkSysVarUncertain(*querypb.Target, string) {
+}
+
 func (t *noopVCursor) InReservedConn() bool {
 	panic("implement me")
 }
@@ -480,6 +490,7 @@ type loggingVCursor struct {
 	dbDDLPlugin     string
 	ksAvailable     bool
 	inReservedConn  bool
+	sysVars         map[string]string
 	systemVariables map[string]string
 	disableSetVar   bool
 
@@ -573,6 +584,23 @@ func (f *loggingVCursor) SetUDV(key string, value any) error {
 
 func (f *loggingVCursor) SetSysVar(name string, expr string) {
 	f.log = append(f.log, fmt.Sprintf("SysVar set with (%s,%v)", name, expr))
+	if f.sysVars == nil {
+		f.sysVars = map[string]string{}
+	}
+	f.sysVars[name] = expr
+}
+
+func (f *loggingVCursor) GetSysVar(name string) (string, bool) {
+	value, ok := f.sysVars[name]
+	return value, ok
+}
+
+func (f *loggingVCursor) CommitSysVarIfHeld(target *querypb.Target, name string) {
+	f.log = append(f.log, fmt.Sprintf("SysVar commit if held (%s,%s)", target.Shard, name))
+}
+
+func (f *loggingVCursor) MarkSysVarUncertain(target *querypb.Target, name string) {
+	f.log = append(f.log, fmt.Sprintf("SysVar uncertain (%s,%s)", target.Shard, name))
 }
 
 func (f *loggingVCursor) NeedsReservedConn() {

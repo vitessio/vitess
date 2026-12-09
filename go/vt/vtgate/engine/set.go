@@ -82,6 +82,10 @@ type (
 		TargetDestination key.ShardDestination `json:",omitempty"`
 		Expr              string
 		SupportSetVar     bool
+		// Value is Expr as vtgate can evaluate it, set when Expr is a
+		// literal or a bind argument. A SET of a variable the session
+		// already stores evaluates it and sends nothing.
+		Value evalengine.Expr `json:"-"`
 	}
 
 	// SysVarSetAware implements the SetOp interface and will write the changes variable into the session
@@ -273,12 +277,26 @@ func (svs *SysVarReservedConn) VariableName() string {
 
 // Execute implements the SetOp interface method
 func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env *evalengine.ExpressionEnv) error {
-	// For those running on advanced vitess settings.
+	// A targeted SET fails on a target that doesn't resolve, even when it
+	// sends nothing.
+	var rss []*srvtopo.ResolvedShard
 	if svs.TargetDestination != nil {
-		rss, _, err := vcursor.ResolveDestinations(ctx, svs.Keyspace.Name, nil, []key.ShardDestination{svs.TargetDestination})
+		var err error
+		rss, _, err = vcursor.ResolveDestinations(ctx, svs.Keyspace.Name, nil, []key.ShardDestination{svs.TargetDestination})
 		if err != nil {
 			return err
 		}
+	}
+	if svs.Value != nil {
+		if _, stored := vcursor.Session().GetSysVar(svs.Name); stored {
+			// A value the session stores reaches each reserved connection
+			// in its catch-up, so a SET that corrects a refused value needs
+			// no connection.
+			return svs.storeEvaluated(vcursor, env)
+		}
+	}
+	// For those running on advanced vitess settings.
+	if svs.TargetDestination != nil {
 		// A targeted session's SET is evaluated once on the target shard, like
 		// an untargeted one's, and the value is what the SET applies and the
 		// session stores. The session replays the stored text as a connection
@@ -311,13 +329,22 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		var buf strings.Builder
 		value.EncodeSQL(&buf)
 		storedValue := buf.String()
-		if err := svs.execSetStatement(ctx, vcursor, rss, env, storedValue); err != nil {
-			// the statement failed, so the session must not store its value
+		target := rss[0].Target
+		if err := svs.execSetStatement(ctx, vcursor, rss[:1], env, storedValue); err != nil {
+			// The statement failed, so the session must not store its value.
+			// With no known outcome, the held connection may hold it anyway,
+			// so its next catch-up sends the session's value.
+			if !IsSettingRejection(err) && !WasConnectionClosed(err) {
+				vcursor.Session().MarkSysVarUncertain(target, svs.Name)
+			}
 			return err
 		}
 		// Storing bumps the settings version, so every reserved connection
-		// catches up on its next query, this one included.
+		// catches up on its next query, this one included. The value is
+		// pending until a kept connection holds it: one the session holds on
+		// the target ran the set, and a pooled one proves nothing.
 		vcursor.Session().SetSysVar(svs.Name, storedValue)
+		vcursor.Session().CommitSysVarIfHeld(target, svs.Name)
 		return nil
 	}
 	// Reserved connections catch up on their next query.
@@ -397,14 +424,33 @@ func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor
 	value.EncodeSQL(&buf)
 	storedValue := buf.String()
 	vcursor.Session().SetSysVar(svs.Name, storedValue)
+	svs.reserveUnlessSetVar(vcursor, storedValue)
+	return nil
+}
 
-	// If the condition below is true, we want to use reserved connection instead of SET_VAR query hint.
-	// MySQL supports SET_VAR only in MySQL80 and for a limited set of system variables, and the
-	// hint cannot carry a value that would terminate the comment it lives in.
+// storeEvaluated evaluates Value in vtgate and stores it, encoded as the
+// probe encodes MySQL's result.
+func (svs *SysVarReservedConn) storeEvaluated(vcursor VCursor, env *evalengine.ExpressionEnv) error {
+	res, err := env.Evaluate(svs.Value)
+	if err != nil {
+		return err
+	}
+	var buf strings.Builder
+	res.Value(vcursor.ConnCollation()).EncodeSQL(&buf)
+	storedValue := buf.String()
+	vcursor.Session().SetSysVar(svs.Name, storedValue)
+	svs.reserveUnlessSetVar(vcursor, storedValue)
+	return nil
+}
+
+// reserveUnlessSetVar marks the session reserved when a SET_VAR hint can't
+// carry the stored value. MySQL supports SET_VAR only in MySQL80 and for a
+// limited set of system variables, and the hint cannot carry a value that
+// would terminate the comment it lives in.
+func (svs *SysVarReservedConn) reserveUnlessSetVar(vcursor VCursor, storedValue string) {
 	if !svs.SupportSetVar || !vcursor.CanUseSetVar() || !sysvars.IsSafeSetVarValue(storedValue) {
 		vcursor.Session().NeedsReservedConn()
 	}
-	return nil
 }
 
 // sqlModeJudgmentQuery selects the session's current sql_mode alongside the assigned
