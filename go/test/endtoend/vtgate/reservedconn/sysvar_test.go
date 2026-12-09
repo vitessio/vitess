@@ -988,9 +988,8 @@ func TestFlagVariableCatchUp(t *testing.T) {
 }
 
 // TestSetExplicitDefaultsInTransaction: a SET of explicit_defaults_for_timestamp
-// inside a transaction returns OK, and MySQL refuses it on the next query's
-// catch-up, which fails with its error. The value rolls back, so the query
-// after it runs, and the connections keep the value they had.
+// inside a transaction fails with MySQL's 1766, stores nothing, and leaves
+// the transaction and the connections' values as they were.
 func TestSetExplicitDefaultsInTransaction(t *testing.T) {
 	conn, err := mysql.Connect(t.Context(), &vtParams)
 	require.NoError(t, err)
@@ -1007,8 +1006,7 @@ func TestSetExplicitDefaultsInTransaction(t *testing.T) {
 	utils.Exec(t, conn, "begin")
 	// the hash vindex maps 702 to -80 and 706 to 80-
 	utils.Exec(t, conn, "insert into test(id) values (702), (706)")
-	utils.Exec(t, conn, "set explicit_defaults_for_timestamp = 1 - @@explicit_defaults_for_timestamp")
-	_, err = utils.ExecAllowError(t, conn, "select count(*) from test where id in (702, 706)")
+	_, err = utils.ExecAllowError(t, conn, "set explicit_defaults_for_timestamp = 1 - @@explicit_defaults_for_timestamp")
 	require.ErrorContains(t, err, "(errno 1766)")
 	utils.AssertMatches(t, conn, "select count(*) from test where id in (702, 706)", "[[INT64(2)]]")
 	utils.Exec(t, conn, "commit")
@@ -1059,4 +1057,105 @@ func TestInvalidReservedConnValueRecovers(t *testing.T) {
 	require.ErrorContains(t, err, "(errno 1232)")
 	utils.Exec(t, conn, "set @@default_week_format = 1")
 	utils.Exec(t, conn, "select id from test where id = 1")
+}
+
+// threadValue reads a variable of the MySQL connection connID, through a
+// direct connection to the tablet's MySQL.
+func threadValue(t *testing.T, direct *mysql.Conn, connID, variable string) string {
+	t.Helper()
+	qr := utils.Exec(t, direct, "select v.variable_value from performance_schema.variables_by_thread v join performance_schema.threads th on th.thread_id = v.thread_id where th.processlist_id = "+connID+" and v.variable_name = '"+variable+"'")
+	require.Len(t, qr.Rows, 1)
+	return qr.Rows[0][0].ToString()
+}
+
+// TestCombinedCatchUpFallsBack: when MySQL refuses a reserved connection's
+// combined catch-up, each variable is sent alone. The accepted one applies,
+// the query fails with MySQL's error, and a corrective SET recovers. The
+// refused value is stored with no RPC under a target where the session has
+// no connection, as a value that one shard accepts and another refuses.
+func TestCombinedCatchUpFallsBack(t *testing.T) {
+	conn, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
+	utils.Exec(t, conn, "create temporary table fallback_temp(id bigint)")
+	_, connID := connValue(t, conn, "sql_safe_updates")
+	utils.Exec(t, conn, "set sql_safe_updates = 0")
+	utils.Exec(t, conn, "set time_zone = '+00:00'")
+
+	utils.Exec(t, conn, "use `"+keyspaceName+":80-@replica`")
+	utils.Exec(t, conn, "set sql_safe_updates = 1")
+	utils.Exec(t, conn, "set time_zone = 'No/Such_Zone'")
+
+	utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
+	_, err = utils.ExecAllowError(t, conn, "select id from fallback_temp")
+	require.ErrorContains(t, err, "Unknown or incorrect time zone")
+
+	direct, err := utils.GetMySQLConn(clusterInstance.Keyspaces[0].Shards[1].PrimaryTablet(), "vt_"+keyspaceName)
+	require.NoError(t, err)
+	defer direct.Close()
+	assert.Equal(t, "ON", threadValue(t, direct, connID, "sql_safe_updates"), "applied alone")
+	assert.Equal(t, "+00:00", threadValue(t, direct, connID, "time_zone"))
+
+	utils.Exec(t, conn, "use `"+keyspaceName+":80-@replica`")
+	utils.Exec(t, conn, "set time_zone = '+01:00'")
+	utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
+	utils.Exec(t, conn, "select id from fallback_temp")
+	value, id := connValue(t, conn, "time_zone")
+	assert.Equal(t, "+01:00", value)
+	assert.Equal(t, connID, id)
+}
+
+// TestStreamingCatchUp: a streaming query brings a behind reserved connection
+// up to the session's settings before it runs.
+func TestStreamingCatchUp(t *testing.T) {
+	conn, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+	utils.Exec(t, conn, "create temporary table stream_temp(id bigint)")
+	utils.Exec(t, conn, "set time_zone = '+00:00'")
+	utils.Exec(t, conn, "use `"+keyspaceName+":-80@replica`")
+	utils.Exec(t, conn, "set time_zone = '+01:00'")
+	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+	utils.Exec(t, conn, "set workload = olap")
+	utils.Exec(t, conn, "select id from stream_temp")
+	value, _ := connValue(t, conn, "time_zone")
+	assert.Equal(t, "+01:00", value)
+}
+
+// TestSettingsPoolTransactionBadSet: in a transaction with no reserved
+// connection, a SET of a value MySQL refuses fails with its error and stores
+// nothing, and the transaction and the session keep working. A value MySQL
+// accepts doesn't stay on the pooled connections after the commit.
+func TestSettingsPoolTransactionBadSet(t *testing.T) {
+	conn, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	defer conn.Close()
+	utils.Exec(t, conn, "delete from test where id in (703, 707)")
+
+	utils.Exec(t, conn, "set sql_safe_updates = 0")
+	utils.Exec(t, conn, "begin")
+	// the hash vindex maps 703 to -80 and 707 to 80-
+	utils.Exec(t, conn, "insert into test(id) values (703), (707)")
+	_, err = utils.ExecAllowError(t, conn, "set time_zone = 'No/Such_Zone'")
+	require.ErrorContains(t, err, "Unknown or incorrect time zone")
+	utils.AssertMatches(t, conn, "select count(*) from test where id in (703, 707)", "[[INT64(2)]]")
+	utils.Exec(t, conn, "set time_zone = '+05:00'")
+	utils.AssertMatches(t, conn, "select count(*) from test where id in (703, 707)", "[[INT64(2)]]")
+	utils.Exec(t, conn, "commit")
+	utils.Exec(t, conn, "delete from test where id in (703, 707)")
+
+	other, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	defer other.Close()
+	for _, shard := range []string{"-80", "80-"} {
+		utils.Exec(t, other, "use `"+keyspaceName+":"+shard+"`")
+		for range 5 {
+			value, _ := connValue(t, other, "time_zone")
+			assert.NotEqual(t, "+05:00", value, shard)
+		}
+	}
 }
