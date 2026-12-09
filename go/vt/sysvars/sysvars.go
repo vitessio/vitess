@@ -20,6 +20,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"vitess.io/vitess/go/mysql/sqlmode"
 )
 
 // This information lives here, because it's needed from the vtgate planbuilder, the vtgate engine,
@@ -420,4 +422,44 @@ func flagName(flag string) string {
 
 func isDefaultFlag(flag string) bool {
 	return strings.EqualFold(flag, "default")
+}
+
+// ResetValue returns the SQL that resets the session variable name to the
+// value a new connection has. foreign_key_checks and unique_checks read the
+// global, because MySQL Bug#121262 makes `default` set the opposite of the
+// global value. sql_mode reads the global with the lexer modes stripped, the
+// value every connection Vitess creates starts with.
+func ResetValue(name string) string {
+	switch name {
+	case ForeignKeyChecks, UniqueChecks:
+		return "@@global." + name
+	case SQLMode.Name:
+		return sqlmode.NeutralizedGlobalExpr
+	}
+	return "default"
+}
+
+// FlagsReset returns a list of flags, an SQL string literal, with the
+// default command first. MySQL merges an assigned list into the current one,
+// and the default command resets every flag first, so the result sets the
+// variable to the list over the global value. A literal FlagsReset can't
+// split is returned unchanged.
+func FlagsReset(value string) string {
+	prefix := ""
+	if strings.HasPrefix(value, "_binary") {
+		prefix = "_binary"
+	}
+	flags, ok := flagList(value)
+	if !ok {
+		return value
+	}
+	if slices.ContainsFunc(flags, isDefaultFlag) {
+		return value
+	}
+	return prefix + "'" + strings.Join(append([]string{"default"}, flags...), ",") + "'"
+}
+
+// IsFlags reports whether name is a variable whose value is a list of flags.
+func IsFlags(name string) bool {
+	return flagVariableNames()[name]
 }

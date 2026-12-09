@@ -20,6 +20,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"vitess.io/vitess/go/mysql/sqlmode"
 )
 
 func TestMergeFlags(t *testing.T) {
@@ -46,4 +48,19 @@ func TestMergeFlags(t *testing.T) {
 			assert.Equal(t, tt.want, MergeFlags(tt.variable, tt.stored, tt.assigned))
 		})
 	}
+}
+
+func TestResetValue(t *testing.T) {
+	assert.Equal(t, "default", ResetValue("time_zone"))
+	assert.Equal(t, "@@global.foreign_key_checks", ResetValue(ForeignKeyChecks))
+	assert.Equal(t, "@@global.unique_checks", ResetValue(UniqueChecks))
+	assert.Equal(t, sqlmode.NeutralizedGlobalExpr, ResetValue(SQLMode.Name))
+}
+
+func TestFlagsReset(t *testing.T) {
+	assert.Equal(t, "'default,index_merge=off'", FlagsReset("'index_merge=off'"))
+	assert.Equal(t, "_binary'default,index_merge=off'", FlagsReset("_binary'index_merge=off'"))
+	assert.Equal(t, "'default'", FlagsReset("''"))
+	assert.Equal(t, "'index_merge=off,default'", FlagsReset("'index_merge=off,default'"), "the list already starts over")
+	assert.Equal(t, `'mrr=off\''`, FlagsReset(`'mrr=off\''`), "a literal it can't split")
 }
