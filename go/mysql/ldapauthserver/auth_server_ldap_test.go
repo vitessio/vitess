@@ -28,6 +28,9 @@ import (
 	ldap "gopkg.in/ldap.v2"
 
 	"vitess.io/vitess/go/vt/log/logtest"
+	"vitess.io/vitess/go/vt/vterrors"
+
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 type MockLdapClient struct{}
@@ -128,4 +131,36 @@ func TestClientImplConnectRejectsOldTLSVersion(t *testing.T) {
 	err = client.Connect("tcp", &ServerConfig{LdapServer: addr, LdapTLSMinVersion: "TLSv1.2"})
 	require.ErrorContains(t, err, "TLSv1.3 is the minimum")
 	require.Nil(t, client.Conn)
+}
+
+// TestLoadAuthServerLdapChecksTLSVersion checks that loading the LDAP
+// config, which VTGate does at startup, refuses a minimal TLS version
+// older than 1.3 and accepts TLSv1.3 or no version.
+func TestLoadAuthServerLdapChecksTLSVersion(t *testing.T) {
+	tests := []struct {
+		version string
+		wantErr bool
+	}{
+		{version: "", wantErr: false},
+		{version: "TLSv1.3", wantErr: false},
+		{version: "TLSv1.0", wantErr: true},
+		{version: "TLSv1.1", wantErr: true},
+		{version: "TLSv1.2", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run("version="+tt.version, func(t *testing.T) {
+			config := fmt.Sprintf(`{"LdapServer": "ldap.example.com:389", "LdapTLSMinVersion": %q}`,
+				tt.version)
+			asl, err := loadAuthServerLdap("", config)
+			if tt.wantErr {
+				require.ErrorContains(t, err, "TLSv1.3 is the minimum")
+				assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+				assert.Nil(t, asl)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "ldap.example.com:389", asl.LdapServer)
+			assert.Equal(t, tt.version, asl.LdapTLSMinVersion)
+		})
+	}
 }

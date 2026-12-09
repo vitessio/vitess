@@ -17,6 +17,7 @@ limitations under the License.
 package cli
 
 import (
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -29,8 +30,10 @@ import (
 	"vitess.io/vitess/go/vt/log/logtest"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
+	"vitess.io/vitess/go/vt/vterrors"
 
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 // TestRunFailsToStartTabletManager tests the code path in 'run' where we fail to start the TabletManager
@@ -94,4 +97,67 @@ func TestInitConfigLogsRedactedConfig(t *testing.T) {
 	assert.Contains(t, record["config"], "user: vt_app_cfg")
 	assert.Contains(t, record["config"], "password: '****'")
 	assert.NotContains(t, logs.String(), password)
+}
+
+// TestInitConfigRejectsOldTLSVersion checks that vttablet refuses to start
+// when its tablet config file asks for a minimal TLS version older than 1.3
+// for the database or for an external connection that uses TLS, and that it
+// starts with TLSv1.3.
+func TestInitConfigRejectsOldTLSVersion(t *testing.T) {
+	// The database and the external connection both require TLS for the
+	// dba user. The %s verbs are their minimal TLS versions.
+	const cfgTemplate = `db:
+  host: localhost
+  sslMode: required
+  tlsMinVersion: %s
+  dba:
+    useSsl: true
+externalConnections:
+  ext:
+    host: ext.example.com
+    sslMode: required
+    tlsMinVersion: %s
+    dba:
+      useSsl: true
+`
+	tests := []struct {
+		name       string
+		dbVersion  string
+		extVersion string
+		wantErr    string
+	}{
+		{name: "TLSv1.3 everywhere", dbVersion: "TLSv1.3", extVersion: "TLSv1.3"},
+		{
+			name: "database", dbVersion: "TLSv1.2", extVersion: "TLSv1.3",
+			wantErr: "invalid minimal TLS version for the",
+		},
+		{
+			name: "external connection", dbVersion: "TLSv1.3", extVersion: "TLSv1.2",
+			wantErr: "external connection ext",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := fmt.Sprintf(cfgTemplate, tt.dbVersion, tt.extVersion)
+			cfgFile := filepath.Join(t.TempDir(), "tablet.yaml")
+			require.NoError(t, os.WriteFile(cfgFile, []byte(cfg), 0o644))
+			oldTabletConfig := tabletConfig
+			t.Cleanup(func() { tabletConfig = oldTabletConfig })
+			tabletConfig = cfgFile
+
+			alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
+			config, _, err := initConfig(alias, collations.MySQL8())
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				require.Contains(t, config.ExternalConnections, "ext")
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+			require.ErrorContains(t, err, "TLSv1.3 is the minimum")
+			if tt.extVersion == "TLSv1.3" {
+				assert.NotContains(t, err.Error(), "external connection")
+			}
+			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+		})
+	}
 }

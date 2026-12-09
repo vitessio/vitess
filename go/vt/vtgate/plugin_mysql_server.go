@@ -1830,12 +1830,19 @@ type mysqlServer struct {
 	heartbeatCancel context.CancelFunc
 }
 
-// initTLSConfig inits tls config for the given mysql listener
-func initTLSConfig(ctx context.Context, srv *mysqlServer, mysqlSslCert, mysqlSslKey, mysqlSslCa, mysqlSslCrl, mysqlSslServerCA string, mysqlServerRequireSecureTransport bool) error {
+// initTLSConfig inits tls config for the given mysql listener. It returns
+// an error, and changes nothing, when the minimal TLS version is not
+// allowed or the TLS config can't be built.
+func initTLSConfig(
+	ctx context.Context, srv *mysqlServer,
+	mysqlSslCert, mysqlSslKey, mysqlSslCa, mysqlSslCrl, mysqlSslServerCA string,
+	mysqlServerRequireSecureTransport bool, mysqlTLSMinVersion string,
+) error {
+	if err := vttls.ValidateTLSMinVersion(mysqlTLSMinVersion); err != nil {
+		return err
+	}
 	serverConfig, err := vttls.ServerConfig(mysqlSslCert, mysqlSslKey, mysqlSslCa, mysqlSslCrl, mysqlSslServerCA)
 	if err != nil {
-		log.Error("vttls.ServerConfig failed", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
-		os.Exit(1)
 		return err
 	}
 	srv.tcpListener.TLSConfig.Store(serverConfig)
@@ -1936,13 +1943,14 @@ func initMySQLProtocol(vtgate *VTGate) *mysqlServer {
 			os.Exit(1)
 		}
 		if tlsEnabled {
-			if err := vttls.ValidateTLSMinVersion(mysqlTLSMinVersion); err != nil {
-				log.Error("vttls.ValidateTLSMinVersion failed", slog.Any("error", err),
+			err := initTLSConfig(context.Background(), srv, mysqlSslCert, mysqlSslKey,
+				mysqlSslCa, mysqlSslCrl, mysqlSslServerCA, mysqlServerRequireSecureTransport,
+				mysqlTLSMinVersion)
+			if err != nil {
+				log.Error("initTLSConfig failed", slog.Any("error", err),
 					slog.String("error_code", vterrors.Code(err).String()))
 				os.Exit(1)
 			}
-
-			_ = initTLSConfig(context.Background(), srv, mysqlSslCert, mysqlSslKey, mysqlSslCa, mysqlSslCrl, mysqlSslServerCA, mysqlServerRequireSecureTransport)
 		}
 		srv.tcpListener.AllowClearTextWithoutTLS.Store(mysqlAllowClearTextWithoutTLS)
 		// Check for the connection threshold

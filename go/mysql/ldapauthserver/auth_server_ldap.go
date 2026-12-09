@@ -31,6 +31,7 @@ import (
 	"vitess.io/vitess/go/mysql"
 	"vitess.io/vitess/go/netutil"
 	"vitess.io/vitess/go/vt/log"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttls"
 
 	querypb "vitess.io/vitess/go/vt/proto/query"
@@ -63,26 +64,9 @@ func Init(ldapAuthConfigFile, ldapAuthConfigString, ldapAuthMethod string) {
 		log.Error("Invalid mysql_ldap_auth_method value: only support mysql_clear_password or dialog")
 		os.Exit(1)
 	}
-	ldapAuthServer := &AuthServerLdap{
-		Client:       &ClientImpl{},
-		ServerConfig: ServerConfig{},
-	}
-
-	data := []byte(ldapAuthConfigString)
-	if ldapAuthConfigFile != "" {
-		var err error
-		data, err = os.ReadFile(ldapAuthConfigFile)
-		if err != nil {
-			log.Error("Failed to read mysql_ldap_auth_config_file", slog.Any("error", err))
-			os.Exit(1)
-		}
-	}
-	if err := json.Unmarshal(data, ldapAuthServer); err != nil {
-		log.Error("Error parsing AuthServerLdap config", slog.Any("error", err))
-		os.Exit(1)
-	}
-	if err := vttls.ValidateTLSMinVersion(ldapAuthServer.LdapTLSMinVersion); err != nil {
-		log.Error("Invalid LdapTLSMinVersion in AuthServerLdap config", slog.Any("error", err))
+	ldapAuthServer, err := loadAuthServerLdap(ldapAuthConfigFile, ldapAuthConfigString)
+	if err != nil {
+		log.Error("Failed to load the AuthServerLdap config", slog.Any("error", err))
 		os.Exit(1)
 	}
 
@@ -99,6 +83,32 @@ func Init(ldapAuthConfigFile, ldapAuthConfigString, ldapAuthMethod string) {
 
 	ldapAuthServer.methods = []mysql.AuthMethod{authMethod}
 	mysql.RegisterAuthServer("ldap", ldapAuthServer)
+}
+
+// loadAuthServerLdap reads the AuthServerLdap config from configFile, or
+// from configString when configFile is empty, and checks its minimal TLS
+// version, so that VTGate fails at startup rather than at each login.
+func loadAuthServerLdap(configFile, configString string) (*AuthServerLdap, error) {
+	ldapAuthServer := &AuthServerLdap{
+		Client:       &ClientImpl{},
+		ServerConfig: ServerConfig{},
+	}
+
+	data := []byte(configString)
+	if configFile != "" {
+		var err error
+		data, err = os.ReadFile(configFile)
+		if err != nil {
+			return nil, vterrors.Wrapf(err, "failed to read mysql_ldap_auth_config_file")
+		}
+	}
+	if err := json.Unmarshal(data, ldapAuthServer); err != nil {
+		return nil, vterrors.Wrapf(err, "error parsing AuthServerLdap config")
+	}
+	if err := vttls.ValidateTLSMinVersion(ldapAuthServer.LdapTLSMinVersion); err != nil {
+		return nil, vterrors.Wrapf(err, "invalid LdapTLSMinVersion in AuthServerLdap config")
+	}
+	return ldapAuthServer, nil
 }
 
 // AuthMethods returns the list of registered auth methods

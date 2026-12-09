@@ -402,9 +402,10 @@ func testInitTLSConfig(t *testing.T, serverCA bool) {
 		}
 
 		srv := &mysqlServer{tcpListener: &mysql.Listener{}}
-		if err := initTLSConfig(ctx, srv, path.Join(root, "server-cert.pem"), path.Join(root, "server-key.pem"), path.Join(root, "ca-cert.pem"), path.Join(root, "ca-crl.pem"), serverCACert, true); err != nil {
-			require.NoError(t, err)
-		}
+		err := initTLSConfig(ctx, srv, path.Join(root, "server-cert.pem"),
+			path.Join(root, "server-key.pem"), path.Join(root, "ca-cert.pem"),
+			path.Join(root, "ca-crl.pem"), serverCACert, true, "TLSv1.3")
+		require.NoError(t, err)
 
 		serverConfig := srv.tcpListener.TLSConfig.Load()
 		require.NotNil(t, serverConfig, "init tls config shouldn't create nil server config")
@@ -416,6 +417,30 @@ func testInitTLSConfig(t *testing.T, serverCA bool) {
 
 		require.NotEqual(t, serverConfig, srv.tcpListener.TLSConfig.Load(), "init tls config should have been recreated after SIGHUP")
 	})
+}
+
+// TestInitTLSConfigRejectsOldTLSVersion checks that VTGate's MySQL
+// listener refuses a minimal TLS version older than 1.3 before it builds a
+// TLS config. The certificates are valid, so without the check the call
+// would succeed.
+func TestInitTLSConfigRejectsOldTLSVersion(t *testing.T) {
+	root := t.TempDir()
+	tlstest.CreateCA(root)
+	tlstest.CreateCRL(root, tlstest.CA)
+	tlstest.CreateSignedCert(root, tlstest.CA, "01", "server", "server.example.com")
+
+	for _, version := range []string{"TLSv1.0", "TLSv1.1", "TLSv1.2", "TLSv1.4"} {
+		t.Run(version, func(t *testing.T) {
+			srv := &mysqlServer{tcpListener: &mysql.Listener{}}
+			err := initTLSConfig(t.Context(), srv, path.Join(root, "server-cert.pem"),
+				path.Join(root, "server-key.pem"), path.Join(root, "ca-cert.pem"),
+				path.Join(root, "ca-crl.pem"), "", true, version)
+			require.ErrorContains(t, err, "TLSv1.3")
+			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+			assert.Nil(t, srv.tcpListener.TLSConfig.Load(), "no TLS config may be stored")
+			assert.Nil(t, srv.sigChan, "no SIGHUP handler may be started")
+		})
+	}
 }
 
 // TestKillMethods test the mysql plugin for kill method calls.
