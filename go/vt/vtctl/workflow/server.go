@@ -3198,11 +3198,10 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 		}
 	}
 
-	// A vtctld that stops renewing the keyspace locks keeps them for longer than
-	// waitTimeout*X -- where X is the number of sub-steps where the waitTimeout
-	// value is used: stopping existing streams, waiting for replication to catch
-	// up, initializing the target sequences, and completing the detached
-	// post-journal tail.
+	// The keyspace locks' TTL is waitTimeout for each sub-step that uses it --
+	// stopping existing streams, waiting for replication to catch up, and
+	// initializing the target sequences -- plus postJournalTimeout for the
+	// detached post-journal tail.
 	postJournalTimeout := max(waitTimeout, 30*time.Second)
 	ksLockTTL := waitTimeout*3 + postJournalTimeout
 	startPostJournalCtx := func(ctx context.Context) (context.Context, context.CancelFunc) {
