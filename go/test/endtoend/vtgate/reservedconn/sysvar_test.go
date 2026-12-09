@@ -19,6 +19,7 @@ package reservedconn
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -938,12 +939,17 @@ func TestCatchUpInsideTransaction(t *testing.T) {
 		_, connIDs[shard] = connValue(t, conn, "transaction_isolation")
 	}
 	utils.Exec(t, conn, "use "+keyspaceName)
+	// MySQL refuses explicit_defaults_for_timestamp inside a transaction even
+	// when unchanged, so a catch-up inside one sends only what changed in it
+	utils.Exec(t, conn, "set explicit_defaults_for_timestamp = 0")
 	utils.Exec(t, conn, "begin")
 	// the hash vindex maps 701 to -80 and 705 to 80-
 	utils.Exec(t, conn, "insert into test(id) values (701), (705)")
 	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
 	utils.Exec(t, conn, "set @@session.transaction_isolation = 'read-committed'")
 	utils.Exec(t, conn, "use "+keyspaceName)
+	utils.AssertMatches(t, conn, "select count(*) from test where id in (701, 705)", "[[INT64(2)]]")
+	utils.Exec(t, conn, "set time_zone = '+01:00'")
 	utils.AssertMatches(t, conn, "select count(*) from test where id in (701, 705)", "[[INT64(2)]]")
 
 	utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
@@ -979,4 +985,78 @@ func TestFlagVariableCatchUp(t *testing.T) {
 		assert.Contains(t, value, "index_merge=off", shard)
 		assert.Contains(t, value, "mrr=off", shard)
 	}
+}
+
+// TestSetExplicitDefaultsInTransaction: a SET of explicit_defaults_for_timestamp
+// inside a transaction returns OK, and MySQL refuses it on the next query's
+// catch-up, which fails with its error. The value rolls back, so the query
+// after it runs, and the connections keep the value they had.
+func TestSetExplicitDefaultsInTransaction(t *testing.T) {
+	conn, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	defer conn.Close()
+	utils.Exec(t, conn, "delete from test where id in (702, 706)")
+
+	before := map[string]string{}
+	for _, shard := range []string{"-80", "80-"} {
+		utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
+		utils.Exec(t, conn, "create temporary table explicit_tx(id bigint)")
+		before[shard], _ = connValue(t, conn, "explicit_defaults_for_timestamp")
+	}
+	utils.Exec(t, conn, "use "+keyspaceName)
+	utils.Exec(t, conn, "begin")
+	// the hash vindex maps 702 to -80 and 706 to 80-
+	utils.Exec(t, conn, "insert into test(id) values (702), (706)")
+	utils.Exec(t, conn, "set explicit_defaults_for_timestamp = 1 - @@explicit_defaults_for_timestamp")
+	_, err = utils.ExecAllowError(t, conn, "select count(*) from test where id in (702, 706)")
+	require.ErrorContains(t, err, "(errno 1766)")
+	utils.AssertMatches(t, conn, "select count(*) from test where id in (702, 706)", "[[INT64(2)]]")
+	utils.Exec(t, conn, "commit")
+
+	for _, shard := range []string{"-80", "80-"} {
+		utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
+		value, _ := connValue(t, conn, "explicit_defaults_for_timestamp")
+		assert.Equal(t, before[shard], value, shard)
+	}
+	utils.Exec(t, conn, "use "+keyspaceName)
+	utils.Exec(t, conn, "delete from test where id in (702, 706)")
+
+	// The marks rely on two MySQL facts. 1766 depends only on an open
+	// transaction, not on what ran in it.
+	tablet := clusterInstance.Keyspaces[0].Shards[0].PrimaryTablet()
+	direct, err := utils.GetMySQLConn(tablet, "vt_"+keyspaceName)
+	require.NoError(t, err)
+	defer direct.Close()
+	utils.Exec(t, direct, "begin")
+	_, err = direct.ExecuteFetch("set explicit_defaults_for_timestamp = 1", 1, false)
+	require.ErrorContains(t, err, "(errno 1766)")
+	utils.Exec(t, direct, "rollback")
+
+	// A list of flags that starts with default resets every other flag to
+	// the global value in one assignment.
+	global := utils.Exec(t, direct, "select @@global.optimizer_switch").Rows[0][0].ToString()
+	require.Contains(t, global, "mrr_cost_based=on")
+	require.Contains(t, global, "index_merge=on")
+	utils.Exec(t, direct, "set optimizer_switch = 'mrr_cost_based=off'")
+	utils.Exec(t, direct, "set optimizer_switch = 'default,index_merge=off'")
+	session := utils.Exec(t, direct, "select @@session.optimizer_switch").Rows[0][0].ToString()
+	assert.Equal(t, strings.Replace(global, "index_merge=on", "index_merge=off", 1), session)
+}
+
+// TestInvalidReservedConnValueRecovers is #21150: a fresh session stores a
+// value MySQL refuses, every query that reserves a connection fails with
+// MySQL's error, and a corrective SET gets through and fixes the session.
+// The probe compares the value with the variable's, so it stores '1x', which
+// compares as 1, and not 'not-a-number', which compares as 0. vtgate answers
+// select 1 itself, so the queries read a table.
+func TestInvalidReservedConnValueRecovers(t *testing.T) {
+	conn, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	utils.Exec(t, conn, "set @@default_week_format = '1x'")
+	_, err = utils.ExecAllowError(t, conn, "select id from test where id = 1")
+	require.ErrorContains(t, err, "(errno 1232)")
+	utils.Exec(t, conn, "set @@default_week_format = 1")
+	utils.Exec(t, conn, "select id from test where id = 1")
 }
