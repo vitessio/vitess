@@ -1603,16 +1603,16 @@ func TestWorkflowDeletePartialMoveTables(t *testing.T) {
 		},
 	}
 
-	mockPartialStreams := func(env *testEnv, reqKeyspace, streamSourceKeyspace, wfName, activeShard string) {
+	mockPartialStreams := func(env *testEnv, reqKeyspace, streamSourceKeyspace, wfName string, activeShards ...string) {
 		for _, tablet := range env.tablets[reqKeyspace] {
 			var streams []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream
-			if tablet.Shard == activeShard {
+			if slices.Contains(activeShards, tablet.Shard) {
 				streams = []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
 					{
 						Id: 1,
 						Bls: &binlogdatapb.BinlogSource{
 							Keyspace: streamSourceKeyspace,
-							Shard:    activeShard,
+							Shard:    tablet.Shard,
 							Tables:   []string{tableName},
 							Filter: &binlogdatapb.Filter{
 								Rules: []*binlogdatapb.Rule{
@@ -1663,6 +1663,37 @@ func TestWorkflowDeletePartialMoveTables(t *testing.T) {
 		initialRules := map[string]string{
 			targetKsName + ".-80": sourceKsName,
 			sourceKsName + ".80-": targetKsName,
+		}
+		require.NoError(t, topotools.SaveShardRoutingRules(ctx, env.ts, initialRules))
+
+		resp, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+			Keyspace: targetKsName,
+			Workflow: wfName,
+		})
+		require.ErrorIs(t, err, ErrWorkflowDeleteWritesSwitched)
+		require.Nil(t, resp)
+
+		gotRules, err := topotools.GetShardRoutingRules(ctx, env.ts)
+		require.NoError(t, err)
+		require.Equal(t, initialRules, gotRules)
+	})
+
+	t.Run("refuses delete when workflow owns two shards and only one has switched", func(t *testing.T) {
+		fourShards := []string{"-40", "40-80", "80-c0", "c0-"}
+		env := newTestEnv(t, ctx, defaultCellName,
+			&testKeyspace{KeyspaceName: sourceKsName, ShardNames: fourShards},
+			&testKeyspace{KeyspaceName: targetKsName, ShardNames: fourShards},
+		)
+		t.Cleanup(env.close)
+		env.tmc.schema = schema
+
+		wfName := "partialFirstHalf"
+		mockPartialStreams(env, targetKsName, sourceKsName, wfName, "-40", "40-80")
+		initialRules := map[string]string{
+			sourceKsName + ".-40":   targetKsName,
+			targetKsName + ".40-80": sourceKsName,
+			targetKsName + ".80-c0": sourceKsName,
+			targetKsName + ".c0-":   sourceKsName,
 		}
 		require.NoError(t, topotools.SaveShardRoutingRules(ctx, env.ts, initialRules))
 
