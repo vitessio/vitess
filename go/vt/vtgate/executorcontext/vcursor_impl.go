@@ -1190,6 +1190,15 @@ func (vc *VCursorImpl) InTransactionWithoutReservedConn(rss []*srvtopo.ResolvedS
 	return vc.SafeSession.InTransactionWithoutReservedConn(targets)
 }
 
+// InTransactionOn implements the SessionActions interface
+func (vc *VCursorImpl) InTransactionOn(rss []*srvtopo.ResolvedShard) bool {
+	targets := make([]*querypb.Target, len(rss))
+	for i, rs := range rss {
+		targets[i] = rs.Target
+	}
+	return vc.SafeSession.InTransactionOn(targets)
+}
+
 // LockSession implements the SessionActions interface
 func (vc *VCursorImpl) LockSession() *srvtopo.ResolvedShard {
 	target := vc.SafeSession.LockSessionTarget()

@@ -216,6 +216,10 @@ type (
 		// on rss has a transaction open with no reserved connection.
 		InTransactionWithoutReservedConn(rss []*srvtopo.ResolvedShard) bool
 
+		// InTransactionOn reports whether a shard session on rss has a
+		// transaction open.
+		InTransactionOn(rss []*srvtopo.ResolvedShard) bool
+
 		// LockSession returns the shard of the session's lock connection, or
 		// nil when the session holds none.
 		LockSession() *srvtopo.ResolvedShard

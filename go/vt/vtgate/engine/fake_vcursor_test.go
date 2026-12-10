@@ -342,6 +342,10 @@ func (t *noopVCursor) InTransactionWithoutReservedConn([]*srvtopo.ResolvedShard)
 	return false
 }
 
+func (t *noopVCursor) InTransactionOn([]*srvtopo.ResolvedShard) bool {
+	return false
+}
+
 func (t *noopVCursor) LockSession() *srvtopo.ResolvedShard {
 	return nil
 }
@@ -633,6 +637,10 @@ func (f *loggingVCursor) ReservedConnShards() []*srvtopo.ResolvedShard {
 }
 
 func (f *loggingVCursor) InTransactionWithoutReservedConn([]*srvtopo.ResolvedShard) bool {
+	return false
+}
+
+func (f *loggingVCursor) InTransactionOn([]*srvtopo.ResolvedShard) bool {
 	return false
 }
 

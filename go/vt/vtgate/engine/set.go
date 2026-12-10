@@ -294,6 +294,14 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		if err != nil {
 			return err
 		}
+		// In a transaction the target hasn't joined yet, the evaluation on
+		// the target opens the transaction first, with the session's
+		// settings, as the set would carry a value stored before it to the
+		// new transaction, where MySQL may refuse it until the transaction
+		// ends.
+		if local && vcursor.Session().InTransaction() && !vcursor.Session().InTransactionOn(rss[:1]) {
+			local = false
+		}
 		if local && len(vcursor.Session().ShardSession()) == 0 && vcursor.Session().LockSession() == nil {
 			// With no connection, the value reaches the connection the next
 			// query reserves in its pre-queries, so it needs no RPC.

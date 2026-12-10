@@ -1044,34 +1044,71 @@ func TestSetExplicitDefaultsInTransaction(t *testing.T) {
 	assert.Equal(t, strings.Replace(global, "index_merge=on", "index_merge=off", 1), session)
 }
 
-// TestTargetedSetBeforeTransaction: a targeted SET of
-// explicit_defaults_for_timestamp in a transaction reaches a reserved
-// connection that was behind in its catch-up, before the transaction begins
-// on it, and then fails with 1766. The session doesn't store the value, so
-// the connection's next query in the transaction fails instead of running
-// with it, and the connection gets the session's value after the rollback.
-func TestTargetedSetBeforeTransaction(t *testing.T) {
+// TestSetBeforeTransaction: a SET of explicit_defaults_for_timestamp in a
+// transaction, on a reserved connection that was behind in its catch-up
+// and isn't in the transaction yet, fails with 1766. A targeted SET
+// evaluates the value on the connection first, which brings it up to the
+// session's settings and begins the transaction there, so the transaction
+// carries on. An untargeted SET's value reaches the connection in its
+// catch-up before the transaction begins on it. The session doesn't store
+// the value, so the connection's next query in the transaction fails
+// instead of running with it. Either way, the connection has the session's
+// value after the rollback.
+func TestSetBeforeTransaction(t *testing.T) {
+	for _, targeted := range []bool{true, false} {
+		t.Run(fmt.Sprintf("targeted=%v", targeted), func(t *testing.T) {
+			conn, err := mysql.Connect(t.Context(), &vtParams)
+			require.NoError(t, err)
+			defer conn.Close()
+
+			utils.Exec(t, conn, "set explicit_defaults_for_timestamp = 0")
+			utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+			utils.Exec(t, conn, "create temporary table before_tx(id bigint)")
+			// a SET on 80- leaves -80's reserved connection behind
+			utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
+			utils.Exec(t, conn, "set default_week_format = 1")
+
+			if targeted {
+				utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+			} else {
+				utils.Exec(t, conn, "use "+keyspaceName)
+			}
+			utils.Exec(t, conn, "begin")
+			_, err = utils.ExecAllowError(t, conn, "set explicit_defaults_for_timestamp = 1")
+			require.ErrorContains(t, err, "(errno 1766)")
+			_, err = utils.ExecAllowError(t, conn, "select id from test where id = 1")
+			if targeted {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "(errno 1766)", "the connection holds a value the session doesn't store")
+			}
+			utils.Exec(t, conn, "rollback")
+
+			utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+			value, _ := connValue(t, conn, "explicit_defaults_for_timestamp")
+			assert.Equal(t, "OFF", value)
+		})
+	}
+}
+
+// TestTargetedSetOpensTransaction: a targeted SET of
+// explicit_defaults_for_timestamp in a transaction that hasn't reached the
+// target yet opens the transaction there with the session's value, on the
+// settings pool, and then fails with 1766. The transaction carries on with
+// the session's value.
+func TestTargetedSetOpensTransaction(t *testing.T) {
 	conn, err := mysql.Connect(t.Context(), &vtParams)
 	require.NoError(t, err)
 	defer conn.Close()
 
 	utils.Exec(t, conn, "set explicit_defaults_for_timestamp = 0")
-	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
-	utils.Exec(t, conn, "create temporary table before_tx(id bigint)")
-	// a SET on 80- leaves -80's reserved connection behind
 	utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
-	utils.Exec(t, conn, "set default_week_format = 1")
-
-	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
 	utils.Exec(t, conn, "begin")
 	_, err = utils.ExecAllowError(t, conn, "set explicit_defaults_for_timestamp = 1")
 	require.ErrorContains(t, err, "(errno 1766)")
-	_, err = utils.ExecAllowError(t, conn, "select id from test where id = 1")
-	require.ErrorContains(t, err, "(errno 1766)", "the connection holds a value the session doesn't store")
-	utils.Exec(t, conn, "rollback")
-
 	value, _ := connValue(t, conn, "explicit_defaults_for_timestamp")
 	assert.Equal(t, "OFF", value)
+	utils.Exec(t, conn, "rollback")
 }
 
 // TestInvalidReservedConnValueRecovers is #21150: a fresh session stores a

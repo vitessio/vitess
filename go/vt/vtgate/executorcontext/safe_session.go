@@ -800,6 +800,20 @@ func (session *SafeSession) InTransactionWithoutReservedConn(targets []*querypb.
 	return false
 }
 
+// InTransactionOn reports whether a shard session on one of targets has a
+// transaction open.
+func (session *SafeSession) InTransactionOn(targets []*querypb.Target) bool {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	for _, target := range targets {
+		ss := session.findSessionLocked(target.Keyspace, target.Shard, target.TabletType)
+		if ss != nil && ss.TransactionId != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // LockSessionTarget returns the lock session's target, or nil when the
 // session holds no lock connection.
 func (session *SafeSession) LockSessionTarget() *querypb.Target {
