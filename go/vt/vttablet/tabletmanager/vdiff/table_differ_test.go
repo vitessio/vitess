@@ -1328,9 +1328,10 @@ func TestInitializeSnapshotPosition(t *testing.T) {
 // TestInvalidSnapshotPositionErrorIsNonEphemeral verifies that a snapshot
 // position that does not parse fails the vdiff for good. retryVDiffs persists
 // last_error as a string and rebuilds it before classifying it, so the errno
-// must survive that round trip, also with wrapping context on the way up;
-// otherwise the engine retries the vdiff, and restarts the target workflow,
-// every 30 seconds.
+// must survive that round trip, also should a caller add context on the way
+// up; otherwise the engine retries the vdiff, and restarts the target workflow,
+// every 30 seconds. TestUpdateStateKeepsErrnoOfLongError covers positions too
+// long for last_error.
 func TestInvalidSnapshotPositionErrorIsNonEphemeral(t *testing.T) {
 	tablet := &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "cell1", Uid: 100}}
 	_, origErr := decodeSnapshotPosition("MySQL56/not-a-gtid-set", tablet)

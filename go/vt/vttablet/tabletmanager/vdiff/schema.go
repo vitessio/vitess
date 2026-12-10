@@ -16,6 +16,9 @@ limitations under the License.
 
 package vdiff
 
+// maxLastErrorLen is the size of the _vt.vdiff.last_error column, varbinary(1024).
+const maxLastErrorLen = 1024
+
 const (
 	sqlNewVDiff    = "insert into _vt.vdiff(keyspace, workflow, state, options, shard, db_name, vdiff_uuid) values(%a, %a, %a, %a, %a, %a, %a)"
 	sqlResumeVDiff = `update _vt.vdiff as vd, _vt.vdiff_table as vdt set vd.started_at = NULL, vd.completed_at = NULL, vd.state = 'pending',
@@ -43,7 +46,8 @@ const (
 	sqlVDiffSummary          = vdiffSummaryCols + `vdt.report as report` + vdiffSummaryFrom
 	sqlVDiffSummaryNoSamples = vdiffSummaryCols + `JSON_REMOVE(vdt.report, '$.MismatchedRowsSample', '$.ExtraRowsSourceSample', '$.ExtraRowsTargetSample') as report` + vdiffSummaryFrom
 	// sqlUpdateVDiffState has a penultimate placeholder for any additional columns you want to update, e.g. `, foo = 1`.
-	// It also truncates the error if needed to ensure that we can save the state when the error text is very long.
+	// It also truncates the error if needed to ensure that we can save the state when the error text is very long;
+	// updateState already truncates it to maxLastErrorLen, keeping its end.
 	sqlUpdateVDiffState   = "update _vt.vdiff set state = %s, last_error = left(%s, 1024) %s where id = %d and db_name = %s"
 	sqlUpdateVDiffStopped = `update _vt.vdiff as vd, _vt.vdiff_table as vdt set vd.state = 'stopped', vdt.state = 'stopped', vd.last_error = ''
 							where vd.id = vdt.vdiff_id and vd.id = %a and vd.db_name = %a and vd.state != 'completed'`

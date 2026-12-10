@@ -181,9 +181,14 @@ func (ct *controller) updateState(dbClient binlogplayer.DBClient, state VDiffSta
 		// Clear out any previous error for the vdiff on this shard
 		err = errors.New("")
 	}
+	// last_error holds at most maxLastErrorLen bytes. Truncate in the middle so
+	// that the end of the text, where a MySQL error carries its
+	// "(errno N) (sqlstate S)" suffix, is kept: retryVDiffs rebuilds the error
+	// from this text, and one rebuilt without its errno counts as ephemeral and
+	// is retried.
 	query := sqlparser.BuildParsedQuery(sqlUpdateVDiffState,
 		encodeString(string(state)),
-		encodeString(err.Error()),
+		encodeString(binlogplayer.LimitString(err.Error(), maxLastErrorLen)),
 		extraCols,
 		ct.id,
 		encodeString(ct.vde.dbName),
