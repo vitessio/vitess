@@ -58,6 +58,7 @@
         - [MySQL-faithful validation and rejection of unsupported `sql_mode` values](#vtgate-sql-mode-rejection)
         - [New `VEXPLAIN MYSQLPLAN` statement](#vtgate-vexplain-mysqlplan)
         - [VStream metrics report live streams and can include the caller](#vtgate-vstream-metrics)
+        - [Cross-shard `JSON_ARRAYAGG` and `JSON_OBJECTAGG`](#vtgate-cross-shard-json-aggregation)
     - **[Reparent](#minor-changes-reparent)**
         - [`EmergencyReparentShard` no longer waits on replicas that cannot win the election](#ers-lagging-relay-log-wait)
         - [`EmergencyReparentShard` can explicitly recover from split brain](#ers-allow-split-brain-promotion)
@@ -790,6 +791,25 @@ Like a plain `EXPLAIN`, the per-shard `EXPLAIN FORMAT=JSON` queries `VEXPLAIN MY
 `VStreamsCount` now also drops streams that end without an error, such as a shard stream ended by a resharding journal event. Previously those streams were counted as active forever.
 
 The new `--vstream-metrics-include-caller` flag adds a `CallerID` label to `VStreamsCreated`, `VStreamsCount`, `VStreamsEventsStreamed`, `VStreamsEndedWithErrors`, `VStreamsLag`, and `VStreamsTransactionsChunked`, so each streaming application can be monitored separately. The label is set to the principal of the effective caller ID in the `VStreamRequest`, or to the MySQL user for SQL `VSTREAM`; streams without one get an empty `CallerID`. The `VStreamRequest` principal is set by the client and is not authenticated by VTGate. Each distinct principal adds a series per keyspace, shard, and tablet type, and the counters keep their series until VTGate restarts, so the number of series grows with the distinct principals seen over the process lifetime, not only those of open streams. For example, if each client instance sets its own principal, the number of series grows with every instance that has connected, so consider the cardinality before enabling the flag. The flag is off by default, and the metrics keep their existing labels when it is off.
+
+#### <a id="vtgate-cross-shard-json-aggregation"/>Cross-shard `JSON_ARRAYAGG` and `JSON_OBJECTAGG`</a>
+
+VTGate now supports `JSON_ARRAYAGG` and `JSON_OBJECTAGG` in scatter queries and cross-shard `GROUP BY`, which failed with `VT12001`. MySQL aggregates on each shard and VTGate merges the documents: arrays are concatenated, and in objects the last duplicate key wins. As in MySQL, element order and the winner of a duplicate key are not guaranteed.
+
+A use of the merged result that VTGate cannot match to MySQL is rejected when the statement is planned, in most cases with `VT12001`:
+
+- Any merged result can be returned, counted, tested with `IS NULL`, `IS TRUE`, `NOT`, `AND` and `OR`, and passed to `JSON_EXTRACT`, `JSON_REMOVE`, `JSON_ARRAY`, `JSON_OBJECT` (as a value), `COALESCE`, `IFNULL` and the results of `IF` and `CASE`.
+- Comparisons (including `IN` and `NULLIF`), arithmetic, conversion to a number or a temporal type, `GROUP BY`, `ORDER BY` and `DISTINCT` are rejected over values of binary, bit, decimal, temporal, JSON or unknown type, whose exact type is lost between the shards and VTGate.
+- `LIKE`, `REGEXP`, conversion to a character type, simple `CASE` and other functions that VTGate evaluates work only over arrays of integer, string, `ENUM` and `SET` values.
+- `BETWEEN`, `GREATEST` and `LEAST` over a merged result are rejected, and so is a condition of `IF` or of a searched `CASE` that is a merged result or is computed from one, unless it is a comparison or one of the tests above.
+- The aggregation itself is rejected over a join that VTGate evaluates and over a derived table with a `LIMIT` or an aggregation, and `JSON_OBJECTAGG` also under a correlated `EXISTS` that VTGate evaluates.
+
+Results can differ from MySQL, mostly as they do for any JSON value that VTGate evaluates:
+
+- VTGate prints object keys in lexicographic order, where MySQL orders them by length first ([#21210](https://github.com/vitessio/vitess/issues/21210)), and doubles of 1e15 and above that have a fraction in exponent notation ([#21208](https://github.com/vitessio/vitess/issues/21208)). This applies to a document that an expression returns (such as `JSON_EXTRACT` or `IFNULL`), and to a merged document returned beside a column that VTGate computes (such as `COUNT(*) + 1`) or in a `UNION` with one. The keys of objects nested in a `JSON_OBJECTAGG` result always come in that order. Otherwise a bare aggregate is printed as in MySQL.
+- `<`, `<=`, `>` and `>=` between two objects that have the same number of members can return the opposite of MySQL's answer.
+- A string in a merged document does not convert to a date or a time (`CAST(... AS DATE)` returns `NULL`), `ORDER BY` sorts whole arrays and objects by value, which MySQL does not, and `DISTINCT` can drop a JSON `null`.
+- A JSON value that a subquery or join passes into another shard query arrives there as a string.
 
 ### <a id="minor-changes-reparent"/>Reparent</a>
 
