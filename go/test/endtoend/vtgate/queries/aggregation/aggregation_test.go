@@ -17,6 +17,7 @@ limitations under the License.
 package aggregation
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -54,6 +55,7 @@ func startWithoutSchemaTracking(t *testing.T) (utils.MySQLCompare, func()) {
 			"t9",
 			"aggr_test",
 			"aggr_test_dates",
+			"aggr_test_doubles",
 			"t7_xxhash",
 			"t7_xxhash_idx",
 			"t1",
@@ -841,4 +843,267 @@ func TestJsonAggregation(t *testing.T) {
 
 	mcmp.Exec("select count(1) from t3 where id6 = 2 group by id7 having json_arrayagg(id5+1) = json_array(2, 6)")
 	mcmp.Exec(`select count(1) from t3 where id6 = 2 group by id7 having json_objectagg(id5+1, id7) = json_object("2",1,"6",1)`)
+}
+
+// TestJsonAggregationCrossShard tests json_arrayagg/json_objectagg when the
+// aggregation is split between mysql and vtgate: the function runs on each
+// shard and vtgate merges the per-shard JSON partials.
+func TestJsonAggregationCrossShard(t *testing.T) {
+	mcmp, closer := start(t)
+	defer closer()
+
+	// id6 is t3's sharding key: hash(1) places rows on shard -80 and hash(4)
+	// places rows on shard 80-, so this data genuinely spans both shards.
+	mcmp.Exec("insert into t3(id5, id6, id7) values (1,1,10), (2,1,10), (3,1,20), (9,4,30), (10,4,30), (11,4,40)")
+
+	// One-time plan-shape check: grouping by id7 (non-unique lookup vindex)
+	// must produce a scatter with the merge running at the vtgate level.
+	res, err := mcmp.VtConn.ExecuteFetch("vexplain plan select id7, json_arrayagg(id5) from t3 group by id7", 100, false)
+	require.NoError(t, err)
+	require.Contains(t, fmt.Sprintf("%v", res.Rows), "json_arrayagg_merge")
+	require.Contains(t, fmt.Sprintf("%v", res.Rows), "Scatter")
+
+	// Rows sharing an id7 group value also share the sharding key id6, so
+	// every group is produced by exactly one shard. MySQL still documents the
+	// element order as undefined, so compare the groups as sorted multisets.
+	mQr, vtQr := mcmp.ExecNoCompare("select id7, json_arrayagg(id5) from t3 group by id7 order by id7")
+	compareGroupedJSONArrays(t, mQr, vtQr)
+	mcmp.Exec("select id7, json_objectagg(id5, id6) from t3 group by id7 order by id7")
+
+	// A true multi-shard array merge: element order across shards is not
+	// guaranteed, so compare the elements as sorted multisets.
+	mQr, vtQr = mcmp.ExecNoCompare("select json_arrayagg(id5) from t3")
+	compareJSONArrays(t, mQr, vtQr)
+
+	// A true multi-shard object merge: the keys (id5) are globally unique and
+	// of differing lengths, so the merged object is deterministic and pins the
+	// key length-then-bytes emit order against MySQL's normalization.
+	mcmp.Exec("select json_objectagg(id5, id7) from t3")
+
+	// The merged value used inside an expression; extracting by key stays
+	// order-independent, so a byte comparison is safe multi-shard.
+	mcmp.Exec(`select json_extract(json_objectagg(id5, id7), '$."1"') from t3`)
+
+	// Wide DECIMAL(20,8) values must survive the object merge verbatim: the
+	// merge re-emits member values and must not round them through float64.
+	// bet_logs is hash sharded on id: 1 and 2 live on -80, 4 on 80-. The keys
+	// are distinct and of equal length, so the merged object is deterministic.
+	mcmp.Exec("insert into bet_logs(id, merchant_game_id, bet_amount, game_id) values " +
+		"(1, 1, 123456789012.12345678, 1), (2, 1, 1.50000000, 1), (4, 2, 99999999999.00000001, 2)")
+	mcmp.Exec("select json_objectagg(id, bet_amount) from bet_logs")
+
+	// Comparing such a merge is rejected: MySQL keeps DECIMAL values inside an
+	// aggregated JSON document as an opaque decimal subtype the shard
+	// protocol's text round trip erases.
+	utils.AssertContainsError(t, mcmp.VtConn,
+		"select json_objectagg(id, bet_amount) = '{}' from bet_logs",
+		"not preserved across shard serialization")
+
+	// HAVING over the merged value compared with a JSON document; the id7=20
+	// group holds exactly one element, so the comparison does not depend on
+	// MySQL's undefined element order.
+	mcmp.Exec("select id7 from t3 group by id7 having json_arrayagg(id5) = json_array(3) order by id7")
+
+	// Ordinary comparisons against a string comparand plan and match MySQL:
+	// both engines treat the string as a JSON string scalar (never equal to
+	// an array document), not as parsed JSON.
+	mcmp.Exec("select id7 from t3 group by id7 having json_arrayagg(id5) = '[1, 2]' order by id7")
+	mcmp.Exec("select id7, json_arrayagg(id5) = '[1, 2]', json_arrayagg(id5) <=> '[1, 2]' from t3 group by id7 order by id7")
+	mcmp.Exec("select id7, nullif(json_arrayagg(id5), '[1, 2]') is null from t3 group by id7 order by id7")
+	mcmp.Exec("select id7, cast(json_arrayagg(id5) as char) = '[3]' from t3 group by id7 order by id7")
+
+	// LIKE and REGEXP on this merged value stay supported: a scalar,
+	// non-lossy array aggregate is the one class whose text serialization
+	// the evalengine reproduces byte-identically to MySQL.
+	mcmp.Exec("select json_arrayagg(id5) like '[%' from t3")
+	mcmp.Exec("select json_arrayagg(id5) regexp '.*' from t3")
+
+	// Every function that coerces the merged document to text is rejected
+	// over a document that can contain an object: the evalengine serializes
+	// object keys in lexicographic rather than MySQL's length-then-bytes
+	// order, so LOWER would return different text than MySQL.
+	utils.AssertContainsError(t, mcmp.VtConn,
+		"select lower(json_objectagg(id5, id7)) from t3",
+		"LOWER consumes a vtgate-merged JSON aggregate")
+
+	// The same holds for a JSON_OBJECT member name and for a UNION that
+	// converts the document to text next to a text column.
+	utils.AssertContainsError(t, mcmp.VtConn,
+		"select json_object(json_objectagg(id5, id7), 1) from t3",
+		"JSON_OBJECT consumes a vtgate-merged JSON aggregate")
+	utils.AssertContainsError(t, mcmp.VtConn,
+		"select json_objectagg(id5, id7) from t3 union all select 'x' from t3",
+		"UNION converts a vtgate-merged JSON aggregate to text")
+
+	// A merged document as the condition of IF is rejected: MySQL tests the
+	// number it converts to and takes the false branch for an array, where
+	// the evalengine would take the true branch. A null test in the
+	// condition and the document as a result stay supported.
+	utils.AssertContainsError(t, mcmp.VtConn,
+		"select if(json_arrayagg(id5), 1, 0) from t3",
+		"IF with a vtgate-merged JSON aggregate as its condition")
+	mcmp.Exec("select if(json_arrayagg(id5) is null, 1, 0), if(count(*) > 100, json_arrayagg(id5), null) from t3")
+
+	// IN and simple CASE over a non-lossy merged value plan and match MySQL,
+	// including through a JSON-returning wrapper around the merge. BETWEEN
+	// is rejected, since MySQL never compares its operands as JSON and the
+	// evalengine would, and GREATEST stays rejected as a conservative policy.
+	mcmp.Exec("select id7 from t3 group by id7 having 1 in (json_arrayagg(id5))")
+	mcmp.Exec("select 0 in (json_extract(json_arrayagg(id5), '$'), '0') from t3")
+	mcmp.Exec("select id7, case json_arrayagg(id5) when '[3]' then 1 else 0 end from t3 group by id7 order by id7")
+	utils.AssertContainsError(t, mcmp.VtConn,
+		"select id7 from t3 group by id7 having json_arrayagg(id5) between 1 and 2",
+		"BETWEEN over a vtgate-merged JSON aggregate")
+	utils.AssertContainsError(t, mcmp.VtConn,
+		"select greatest(json_arrayagg(id5), 2) from t3",
+		"GREATEST over a vtgate-merged JSON aggregate")
+
+	// Aggregating values whose MySQL JSON scalar subtype cannot survive the
+	// shard protocol's text serialization stays supported for raw output,
+	// but vtgate-level JSON comparisons over such a merge are rejected, and
+	// so is writing it back through INSERT ... SELECT.
+	mQr, vtQr = mcmp.ExecNoCompare("select json_arrayagg(cast(id5 as binary)) from t3")
+	compareJSONArrays(t, mQr, vtQr)
+	utils.AssertContainsError(t, mcmp.VtConn,
+		"select json_arrayagg(cast(id5 as binary)) = '[]' from t3",
+		"not preserved across shard serialization")
+	utils.AssertContainsError(t, mcmp.VtConn,
+		"select j, count(*) from (select json_arrayagg(cast(id5 as binary)) as j from t3) t group by j",
+		"GROUP BY consumes a vtgate-merged JSON aggregate")
+	utils.AssertContainsError(t, mcmp.VtConn,
+		"insert into aggr_test(id, val1) select 100, json_arrayagg(cast(id5 as decimal(3, 0))) from t3 where id5 in (1, 9)",
+		"INSERT ... SELECT consumes a vtgate-merged JSON aggregate")
+
+	// A null test of such a merge returns an integer, so vtgate may compare
+	// it: DISTINCT, ORDER BY and a scalar subquery over the test stay supported.
+	// MySQL returns the DISTINCT column as an INT.
+	mcmp.AssertMatchesNoCompare("select distinct isnull(json_arrayagg(cast(id5 as binary))) from t3 group by id7", "[[INT32(0)]]", "[[INT64(0)]]")
+	mcmp.Exec("select id7, json_arrayagg(cast(id5 as binary)) is null as n from t3 group by id7 order by n, id7")
+	mcmp.Exec("select (select isnull(json_arrayagg(cast(id5 as binary))) from t3) = 0")
+
+	// Temporal values reach vtgate as JSON strings: MySQL converts a JSON
+	// datetime to a DATETIME and to the number 0, where the string converts
+	// to NULL and to its leading digits, so every operation that reads the
+	// scalar is rejected. aggr_test_dates is hash sharded on id: 1 lives on
+	// -80 and 4 on 80-, and both rows hold the same value, so the raw output
+	// is deterministic.
+	mcmp.Exec("insert into aggr_test_dates(id, val1, val2) values (1, '2023-01-01 10:11:12', '2023-01-02'), (4, '2023-01-01 10:11:12', '2023-01-02')")
+	mcmp.Exec("select json_arrayagg(val1), json_extract(json_arrayagg(val1), '$[0]') from aggr_test_dates")
+	mcmp.Exec("select json_arrayagg(val1) is null, json_arrayagg(val1) is true from aggr_test_dates")
+	utils.AssertContainsError(t, mcmp.VtConn,
+		"select cast(json_extract(json_arrayagg(val1), '$[0]') as datetime) from aggr_test_dates",
+		"CAST consumes a vtgate-merged JSON aggregate whose MySQL binary, bit, decimal, or temporal scalar subtype")
+	utils.AssertContainsError(t, mcmp.VtConn,
+		"select cast(json_extract(json_arrayagg(val1), '$[0]') as signed) from aggr_test_dates",
+		"CAST consumes a vtgate-merged JSON aggregate whose MySQL binary, bit, decimal, or temporal scalar subtype")
+	utils.AssertContainsError(t, mcmp.VtConn,
+		"select json_extract(json_arrayagg(val1), '$[0]') + 0 from aggr_test_dates",
+		"+ consumes a vtgate-merged JSON aggregate")
+	utils.AssertContainsError(t, mcmp.VtConn,
+		"select date_add(json_extract(json_arrayagg(val1), '$[0]'), interval 1 day) from aggr_test_dates",
+		"DATE_ADD consumes a vtgate-merged JSON aggregate")
+
+	// DOUBLE values keep raw output and comparisons, but MySQL prints
+	// 3922024541026610.5 in fixed notation where the evalengine would
+	// re-serialize it as 3.9220245410266105e15, so operations that consume
+	// the document's text are rejected. aggr_test_doubles is hash sharded on
+	// id: 1 and 2 live on -80 and 4 on 80-; rows 1 and 4 hold the same value.
+	mcmp.Exec("insert into aggr_test_doubles(id, val1) values (1, 3922024541026610.5), (2, 1.5), (4, 3922024541026610.5)")
+	mcmp.Exec("select json_arrayagg(val1) from aggr_test_doubles where id in (1, 4)")
+	mcmp.Exec("select json_arrayagg(val1) = cast('[3922024541026610.5, 3922024541026610.5]' as json) from aggr_test_doubles where id in (1, 4)")
+	mQr, vtQr = mcmp.ExecNoCompare("select json_arrayagg(val1) from aggr_test_doubles")
+	compareJSONArrays(t, mQr, vtQr)
+	utils.AssertContainsError(t, mcmp.VtConn,
+		"select json_arrayagg(val1) like '%3922024541026610.5%' from aggr_test_doubles",
+		"LIKE consumes a vtgate-merged JSON aggregate")
+	utils.AssertContainsError(t, mcmp.VtConn,
+		"select cast(json_arrayagg(val1) as char) from aggr_test_doubles",
+		"CAST consumes a vtgate-merged JSON aggregate whose text serialization")
+
+	// NULL rows become JSON null elements (json_arrayagg) and JSON null
+	// member values (json_objectagg) on the shards and must survive the
+	// merge. aggr_test is hash sharded on id: 1, 2 and 5 live on -80, 4 on 80-.
+	mcmp.Exec("insert into aggr_test(id, val1, val2) values (1,'a',1), (2,'b',null), (4,'c',3), (5,'d',null)")
+	mQr, vtQr = mcmp.ExecNoCompare("select json_arrayagg(val2) from aggr_test")
+	compareJSONArrays(t, mQr, vtQr)
+	mcmp.Exec("select json_objectagg(id, val2) from aggr_test")
+
+	// LOWER and UPPER over a merged array of strings change the case of its
+	// text as MySQL does, non-ASCII letters included. Rows 3 and 6 live on
+	// different shards and hold the same string, so the merged text is
+	// deterministic; MD5 compares it byte for byte.
+	mcmp.Exec("insert into aggr_test(id, val1, val2) values (3, 'Café', 7), (6, 'Café', 7)")
+	mcmp.AssertMatches(`select md5(upper(json_arrayagg(val1))) = md5('["CAFÉ", "CAFÉ"]'), md5(lower(json_arrayagg(val1))) = md5('["café", "café"]') from aggr_test where val2 = 7`,
+		`[[INT64(1) INT64(1)]]`)
+
+	// A NULL json_objectagg key must fail on the shard and surface MySQL's
+	// error 3158 through vtgate.
+	_, err = mcmp.ExecAllowAndCompareError("select json_objectagg(null, id5) from t3", utils.CompareOptions{})
+	require.ErrorContains(t, err, "may not contain NULL member names")
+
+	// Shards without rows contribute SQL NULL partials, which the merge skips.
+	// The surviving rows all live on one shard, but MySQL's element order is
+	// still undefined, so compare the array as a sorted element multiset.
+	mcmp.Exec("delete from t3 where id6 = 4")
+	mQr, vtQr = mcmp.ExecNoCompare("select json_arrayagg(id5) from t3")
+	compareJSONArrays(t, mQr, vtQr)
+	mcmp.Exec("select json_objectagg(id5, id7) from t3")
+
+	// Empty input across all shards must produce SQL NULL, not [] or {}.
+	mcmp.Exec("delete from t3")
+	mcmp.Exec("select json_arrayagg(id5) from t3")
+	mcmp.Exec("select json_objectagg(id5, id7) from t3")
+
+	// Aggregation over an unmergeable join cannot be pushed down and must
+	// fail with a clear plan-time error.
+	utils.AssertContainsError(t, mcmp.VtConn, "select json_arrayagg(t3.id5) from t3 join t9 on t3.id7 = t9.id1", "must be pushed down to MySQL")
+
+	// A group key that genuinely spans shards: id6=1 lives on -80 and id6=4
+	// on 80-, so the id7=50 group must merge partials from two shards, while
+	// the id7=60 group stays single-shard. Merge order is not guaranteed, so
+	// compare each group's array as a sorted element multiset.
+	mcmp.Exec("insert into t3(id5, id6, id7) values (100, 1, 50), (200, 4, 50), (300, 1, 60)")
+	mQr, vtQr = mcmp.ExecNoCompare("select id7, json_arrayagg(id5) from t3 group by id7 order by id7")
+	compareGroupedJSONArrays(t, mQr, vtQr)
+
+	// The grouped object merge of the same data is deterministic: member
+	// order is normalized (key length, then bytes) on both sides.
+	mcmp.Exec("select id7, json_objectagg(id5, id6) from t3 group by id7 order by id7")
+}
+
+// sortedJSONArrayElements unmarshals a JSON array and returns its elements as
+// sorted raw JSON strings: comparing raw elements keeps values such as wide
+// decimals byte-exact instead of weakening them through float64.
+func sortedJSONArrayElements(t *testing.T, raw []byte) []string {
+	var elems []json.RawMessage
+	require.NoError(t, json.Unmarshal(raw, &elems))
+
+	out := make([]string, 0, len(elems))
+	for _, e := range elems {
+		out = append(out, string(e))
+	}
+	slices.Sort(out)
+	return out
+}
+
+// compareJSONArrays compares a single-row, single-column json_arrayagg result
+// from mysql and vitess as sorted element multisets: neither MySQL's element
+// order nor the cross-shard merge order is guaranteed.
+func compareJSONArrays(t *testing.T, mRes, vtRes *sqltypes.Result) {
+	require.Len(t, mRes.Rows, 1)
+	require.Len(t, vtRes.Rows, 1)
+	require.Equal(t, sortedJSONArrayElements(t, mRes.Rows[0][0].Raw()), sortedJSONArrayElements(t, vtRes.Rows[0][0].Raw()))
+}
+
+// compareGroupedJSONArrays compares a grouped json_arrayagg result (group key
+// in the first column, array in the second) from mysql and vitess: rows must
+// match pairwise on the group key, and each group's array is compared as a
+// sorted element multiset.
+func compareGroupedJSONArrays(t *testing.T, mRes, vtRes *sqltypes.Result) {
+	require.Len(t, vtRes.Rows, len(mRes.Rows))
+	for i, mRow := range mRes.Rows {
+		vtRow := vtRes.Rows[i]
+		require.Equal(t, mRow[0].ToString(), vtRow[0].ToString())
+		require.Equal(t, sortedJSONArrayElements(t, mRow[1].Raw()), sortedJSONArrayElements(t, vtRow[1].Raw()))
+	}
 }
