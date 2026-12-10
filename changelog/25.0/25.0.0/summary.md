@@ -78,6 +78,7 @@
         - [Table ACL: statements whose tables cannot be determined are denied under strict table ACL](#vttablet-table-acl-undetermined-table-set)
         - [Table ACL: reads embedded in non-SELECT statements are now checked](#vttablet-table-acl-embedded-reads)
         - [Tablets outside `--throttle-tablet-types` keep their on-demand heartbeats running](#vttablet-throttler-unprobed-heartbeats)
+        - [Throttler rules can target VTGate VStreams separately from VReplication workflows](#vttablet-throttler-vtgate-vstream-app)
         - [Shard-wide topo reads read each cell's `CellInfo` once](#topo-shard-reads-cell-info-once)
         - [A dormant tablet throttler refreshes its tablet inventory once a minute](#vttablet-throttler-dormant-inventory-refresh)
         - [New `DDLCommitWait` type in the `Waits` timings](#vttablet-ddl-commit-wait-timings)
@@ -978,6 +979,24 @@ While the throttler on such a tablet is being checked, the tablet now asks the p
 Each tablet decides from its own `--throttle-tablet-types` whether the primary probes it, so set the flag to the same value on the primary and on the other tablets of the keyspace. A tablet that lists its own type while the primary does not would ask for heartbeats only once a minute, as before.
 
 See [#20248](https://github.com/vitessio/vitess/issues/20248) for details.
+
+#### <a id="vttablet-throttler-vtgate-vstream-app"/>Throttler rules can target VTGate VStreams separately from VReplication workflows</a>
+
+A VTGate `VStream` reaches the source tablet through the same VStream RPC as the VReplication workflows that stream from it, such as MoveTables, Reshard, Materialize, and Online DDL. The source tablet's vstreamer used to check its throttler as `vstreamer` (`rowstreamer` in the copy phase) for both, so a throttler rule for those names applied to CDC clients and to every workflow sourced from the keyspace at once.
+
+VTGate now marks the streams of its `VStream` API, and for them the source tablet checks its throttler as `vstreamer:vtgate-vstream` and `rowstreamer:vtgate-vstream`. The throttler matches each part of an app name, so a rule for the new `vtgate-vstream` app applies to VTGate VStreams only. For example, to exempt them while workflows stay throttled:
+
+```sh
+vtctldclient UpdateThrottlerConfig --throttle-app vtgate-vstream --throttle-app-exempt --throttle-app-duration 8760h <keyspace>
+```
+
+Existing rules for `vstreamer` and `rowstreamer` still apply to VTGate VStreams, so current configurations keep working, with one difference for fractional ratios. The throttler draws against a rule's `--throttle-app-ratio` once for the whole app name and once more for each of its parts, so a single-part name such as `vstreamer` is drawn twice, while `vstreamer:vtgate-vstream` is drawn once, for its `vstreamer` part. Under `--throttle-app vstreamer --throttle-app-ratio 0.5`, VTGate VStreams were denied on about 75% of their checks before this change and are denied on about 50% now. The default ratio of 1 is unaffected. A site that throttles `vstreamer` and `rowstreamer` at the same fractional ratio can keep the old rate by adding a `vtgate-vstream` rule at that ratio: VTGate VStreams are then drawn once per part again, which matches the old double draw (about 75% at 0.5). As for any app, an exempt rule takes precedence over throttle rules: with `vtgate-vstream` exempted, a throttle rule for `vstreamer` no longer pauses VTGate VStreams.
+
+Exempting `vtgate-vstream` also stops those streams from keeping on-demand heartbeats running. An exempt app's check returns before the throttler requests heartbeats, as for any exempt app. With `--heartbeat-on-demand-duration` set on the primary, or with neither it nor `--heartbeat-enable` set, `_vt.heartbeat` rows are written only while something requests them, and every VTGate VStream renewed that lease with its throttler checks: on a primary source directly, on a replica source through the replica's stimulation of the primary. Once exempted, the rows stop whenever nothing else checks the throttler, and a stream that sets `stream_keyspace_heartbeats` stops receiving `_vt.heartbeat` row events. With `--heartbeat-enable` and no `--heartbeat-on-demand-duration`, heartbeats are written continuously and the exemption changes nothing. The throttler's status, as shown by `vtctldclient GetThrottlerStatus`, lists the checks of VTGate VStreams under the new names, `vstreamer:vtgate-vstream` and `rowstreamer:vtgate-vstream`, rather than `vstreamer` and `rowstreamer`, while they aren't exempt: an exempt app's check returns before the status records it, so with `vtgate-vstream` exempted, VTGate VStreams don't appear in the status at all.
+
+The new names are used only when both VTGate and the source VTTablet include this change. With an older VTGate or VTTablet, VTGate VStreams check the throttler as `vstreamer` and `rowstreamer`, as before.
+
+See [#21673](https://github.com/vitessio/vitess/issues/21673) for details.
 
 
 #### <a id="topo-shard-reads-cell-info-once"/>Shard-wide topo reads read each cell's `CellInfo` once</a>

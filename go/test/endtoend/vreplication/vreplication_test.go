@@ -833,6 +833,88 @@ func testVStreamFrom(t *testing.T, vtgate *cluster.VtgateProcess, table string, 
 	}
 }
 
+// vstreamRow is a row of a "vstream * from <table>" result: the op column and the table's first column.
+type vstreamRow struct {
+	op, pk string
+}
+
+// testVStreamCopyAndBinlog streams `vstream * from <table>` through VTGate from scratch, so the stream starts with a
+// copy phase, and requires that it delivers wantCopyRows rows, that is the whole table. It then runs dml and requires
+// that the stream delivers wantBinlogRows, in order, each as its op and the value of the table's first column. Each
+// read waits up to defaultTimeout, which is how a throttled stream fails this test: a throttled copy phase sends
+// neither fields nor rows.
+func testVStreamCopyAndBinlog(t *testing.T, vtgate *cluster.VtgateProcess, table string, wantCopyRows int, dml func(), wantBinlogRows []vstreamRow) {
+	vtParams := mysql.ConnParams{
+		Host: "localhost",
+		Port: vtgate.MySQLServerPort,
+	}
+	streamConn, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	defer streamConn.Close()
+	_, err = streamConn.ExecuteFetch("set workload='olap'", 1000, false)
+	require.NoError(t, err)
+
+	// The stream's fields and rows arrive only once the source tablet lets the stream through, so a goroutine
+	// reads them and the test waits on it with a timeout. On return, done ends a blocked send, closing the
+	// connection ends a blocked read, and draining rows waits for the goroutine.
+	rows := make(chan vstreamRow)
+	readErr := make(chan error, 1)
+	done := make(chan struct{})
+	defer func() {
+		close(done)
+		streamConn.Close()
+		for range rows {
+		}
+	}()
+	go func() {
+		defer close(rows)
+		if err := streamConn.ExecuteStreamFetch("vstream * from " + table); err != nil {
+			readErr <- err
+			return
+		}
+		if _, err := streamConn.Fields(); err != nil {
+			readErr <- err
+			return
+		}
+		for {
+			row, err := streamConn.FetchNext(nil)
+			if err == nil && len(row) < 2 {
+				err = io.EOF
+			}
+			if err != nil {
+				readErr <- err
+				return
+			}
+			select {
+			case rows <- vstreamRow{op: row[0].ToString(), pk: row[1].ToString()}:
+			case <-done:
+				return
+			}
+		}
+	}()
+	next := func(what string) vstreamRow {
+		select {
+		case row, ok := <-rows:
+			if !ok {
+				require.FailNow(t, fmt.Sprintf("the stream ended while waiting for %s: %v", what, <-readErr))
+			}
+			return row
+		case <-time.After(defaultTimeout):
+			require.FailNow(t, fmt.Sprintf("no row within %s while waiting for %s", defaultTimeout, what))
+		}
+		return vstreamRow{}
+	}
+
+	for i := range wantCopyRows {
+		row := next(fmt.Sprintf("copy row %d of %d", i+1, wantCopyRows))
+		require.Equal(t, "+", row.op, "copy rows are inserts")
+	}
+	dml()
+	for _, want := range wantBinlogRows {
+		require.Equal(t, want, next(fmt.Sprintf("binlog row %+v", want)))
+	}
+}
+
 func shardCustomer(t *testing.T, testReverse bool, cells []*Cell, sourceCellOrAlias string, withOpenTx bool) {
 	t.Run("shardCustomer", func(t *testing.T) {
 		workflow := "p2c"
@@ -1496,6 +1578,72 @@ func materializeProduct(t *testing.T) {
 				waitForRowCountInTablet(t, tab, keyspace, workflow, 5)
 				// Confirm that we updated the stats on the target tablets as expected.
 				confirmVReplicationThrottling(t, tab, defaultSourceKs, workflow, sourceThrottlerAppName)
+			}
+		})
+		t.Run("exempt-vtgate-vstream", func(t *testing.T) {
+			// The source tablet checks a VTGate VStream as vstreamer:vtgate-vstream in the binlog phase and as
+			// rowstreamer:vtgate-vstream in the copy phase, so a rule for vtgate-vstream applies to VTGate VStreams
+			// only. With vstreamer still throttled from the previous step, also throttle rowstreamer, so that a
+			// stream which starts with a copy phase is throttled in both of its phases, then exempt vtgate-vstream:
+			// a VTGate VStream started from scratch must copy the whole table and then deliver binlog events, while
+			// the Materialize workflow, which checks as vstreamer and rowstreamer, stays throttled.
+			// The rules are removed at the end of this step, and by these cleanups if the step fails first:
+			// a leftover rowstreamer rule would block the copy phase of every later workflow.
+			err := throttler.ThrottleKeyspaceApp(vc.VtctldClient, defaultSourceKs, throttlerapp.RowStreamerName)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				require.NoError(t, throttler.UnthrottleKeyspaceApp(vc.VtctldClient, defaultSourceKs, throttlerapp.RowStreamerName))
+			})
+			err = throttler.ExemptKeyspaceApp(vc.VtctldClient, defaultSourceKs, throttlerapp.VTGateVStreamName)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				require.NoError(t, throttler.UnthrottleKeyspaceApp(vc.VtctldClient, defaultSourceKs, throttlerapp.VTGateVStreamName))
+			})
+			vtgateVStreamer := throttlerapp.VStreamerName.Concatenate(throttlerapp.VTGateVStreamName)
+			vtgateRowStreamer := throttlerapp.RowStreamerName.Concatenate(throttlerapp.VTGateVStreamName)
+			for _, tab := range productTablets {
+				require.True(t, waitForTabletThrottlingStatus(t, tab, sourceThrottlerAppName, throttlerStatusThrottled))
+				require.True(t, waitForTabletThrottlingStatus(t, tab, throttlerapp.RowStreamerName, throttlerStatusThrottled))
+				require.True(t, waitForTabletThrottlingStatus(t, tab, vtgateVStreamer, throttlerStatusNotThrottled))
+				require.True(t, waitForTabletThrottlingStatus(t, tab, vtgateRowStreamer, throttlerStatusNotThrottled))
+			}
+
+			vtgateConn := getConnection(t, vc.ClusterConfig.hostname, vc.ClusterConfig.vtgateMySQLPort)
+			defer vtgateConn.Close()
+			qr, err := execVtgateQuery(vtgateConn, defaultSourceKs, "select count(*) from product")
+			require.NoError(t, err)
+			productRows, err := qr.Rows[0][0].ToInt64()
+			require.NoError(t, err)
+			// No other step uses pid 0. The copy phase forwards every event of a table whose copy has started, so
+			// the insert and the delete reach the stream whether or not the copy has completed by then, and they
+			// cancel out in the materialized table.
+			insertThenDelete := func() {
+				_, err := execVtgateQuery(vtgateConn, defaultSourceKs, "insert into product(pid, description) values(0, 'vtgate-vstream')")
+				require.NoError(t, err)
+				_, err = execVtgateQuery(vtgateConn, defaultSourceKs, "delete from product where pid = 0")
+				require.NoError(t, err)
+			}
+			testVStreamCopyAndBinlog(t, defaultCell.Vtgates[0], "product", int(productRows), insertThenDelete,
+				[]vstreamRow{{op: "+", pk: "0"}, {op: "-", pk: "0"}})
+
+			// The workflow is still throttled: its vstreamer check is denied on the source tablets, and the rows
+			// inserted in the previous step have not been materialized.
+			for _, tab := range productTablets {
+				require.True(t, waitForTabletThrottlingStatus(t, tab, sourceThrottlerAppName, throttlerStatusThrottled))
+			}
+			for _, tab := range customerTablets {
+				waitForRowCountInTablet(t, tab, keyspace, workflow, 5)
+			}
+
+			// Leave only the vstreamer rule, which the next step lifts. The cleanups above repeat these removals,
+			// which is harmless; here they come before the checks that the exemption is gone.
+			err = throttler.UnthrottleKeyspaceApp(vc.VtctldClient, defaultSourceKs, throttlerapp.RowStreamerName)
+			require.NoError(t, err)
+			err = throttler.UnthrottleKeyspaceApp(vc.VtctldClient, defaultSourceKs, throttlerapp.VTGateVStreamName)
+			require.NoError(t, err)
+			for _, tab := range productTablets {
+				require.True(t, waitForTabletThrottlingStatus(t, tab, throttlerapp.RowStreamerName, throttlerStatusNotThrottled))
+				require.True(t, waitForTabletThrottlingStatus(t, tab, vtgateVStreamer, throttlerStatusThrottled))
 			}
 		})
 		t.Run("unthrottle-app-product", func(t *testing.T) {

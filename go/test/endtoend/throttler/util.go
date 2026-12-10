@@ -247,14 +247,19 @@ func WaitForSrvKeyspace(clusterInstance *cluster.LocalProcessCluster, cell, keys
 // Keyspace that is still initializing before it becomes serving.
 func throttleAppRaw(vtctldProcess *cluster.VtctldClientProcess, keyspaceName string, throttlerApp throttlerapp.Name, throttle bool) (result string, err error) {
 	args := []string{}
-	args = append(args, "UpdateThrottlerConfig")
 	if throttle {
 		args = append(args, "--throttle-app", throttlerApp.String())
 		args = append(args, "--throttle-app-duration", "1h")
 	} else {
 		args = append(args, "--unthrottle-app", throttlerApp.String())
 	}
-	args = append(args, keyspaceName)
+	return updateThrottlerConfigRaw(vtctldProcess, keyspaceName, args...)
+}
+
+// updateThrottlerConfigRaw runs vtctldclient UpdateThrottlerConfig with the given arguments on the keyspace,
+// retrying every second until it succeeds or ConfigTimeout passes.
+func updateThrottlerConfigRaw(vtctldProcess *cluster.VtctldClientProcess, keyspaceName string, args ...string) (result string, err error) {
+	args = append(append([]string{"UpdateThrottlerConfig"}, args...), keyspaceName)
 
 	ctx, cancel := context.WithTimeout(context.Background(), ConfigTimeout)
 	defer cancel()
@@ -304,6 +309,13 @@ func ThrottleKeyspaceApp(vtctldProcess *cluster.VtctldClientProcess, keyspaceNam
 // ThrottleApp unthrottles given app name
 func UnthrottleKeyspaceApp(vtctldProcess *cluster.VtctldClientProcess, keyspaceName string, throttlerApp throttlerapp.Name) error {
 	_, err := throttleAppRaw(vtctldProcess, keyspaceName, throttlerApp, false)
+	return err
+}
+
+// ExemptKeyspaceApp exempts the given app name from the keyspace's throttler for the next hour. The rule is removed
+// with UnthrottleKeyspaceApp.
+func ExemptKeyspaceApp(vtctldProcess *cluster.VtctldClientProcess, keyspaceName string, throttlerApp throttlerapp.Name) error {
+	_, err := updateThrottlerConfigRaw(vtctldProcess, keyspaceName, "--throttle-app", throttlerApp.String(), "--throttle-app-exempt", "--throttle-app-duration", "1h")
 	return err
 }
 
