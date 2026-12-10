@@ -276,10 +276,6 @@ func (wf *workflowFetcher) buildWorkflows(
 	workflowMetadataMap := make(map[string]*workflowMetadata, len(results))
 
 	for _, sw := range results {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-
 		// In the old implementation, we knew we had at most one (0 <= N <= 1)
 		// workflow for each shard primary we queried. There might be multiple
 		// rows (streams) comprising that workflow, so we would aggregate the

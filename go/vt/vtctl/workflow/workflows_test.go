@@ -738,36 +738,3 @@ func TestGetWorkflowsReadsEachShardOnce(t *testing.T) {
 		}
 	})
 }
-
-// TestBuildWorkflowsCanceledContext verifies that buildWorkflows stops and returns
-// context.Canceled when the context is already canceled.
-func TestBuildWorkflowsCanceledContext(t *testing.T) {
-	wf := &workflowFetcher{}
-
-	canceledCtx, cancel := context.WithCancel(t.Context())
-	cancel()
-
-	ti := &topo.TabletInfo{
-		Tablet: &topodatapb.Tablet{
-			Alias:    &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
-			Keyspace: "target_ks",
-			Shard:    "-80",
-		},
-	}
-	results := []*shardWorkflows{
-		{
-			shard:  topo.NewShardInfo("target_ks", "-80", &topodatapb.Shard{IsPrimaryServing: true}, nil),
-			tablet: ti,
-			workflows: &tabletmanagerdatapb.ReadVReplicationWorkflowsResponse{
-				Workflows: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
-					{Workflow: "wf1"},
-				},
-			},
-		},
-	}
-
-	_, err := wf.buildWorkflows(canceledCtx, results, nil, &vtctldatapb.GetWorkflowsRequest{
-		Keyspace: "target_ks",
-	})
-	require.ErrorIs(t, err, context.Canceled)
-}
