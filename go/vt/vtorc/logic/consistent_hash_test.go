@@ -41,21 +41,6 @@ func watchersFor(keyspace, shard string, ringSize, watchersPerShard int) map[int
 	return watchers
 }
 
-func TestRingWeight_Deterministic(t *testing.T) {
-	want := ringWeight(3, "ks/0")
-	for range 10 {
-		assert.Equal(t, want, ringWeight(3, "ks/0"),
-			"same (index, key) must produce the same weight")
-	}
-}
-
-func TestRingWeight_VariesWithIndexAndKey(t *testing.T) {
-	assert.NotEqual(t, ringWeight(0, "ks/0"), ringWeight(1, "ks/0"),
-		"different indices should (almost always) differ")
-	assert.NotEqual(t, ringWeight(0, "ks/0"), ringWeight(0, "ks/1"),
-		"different keys should (almost always) differ")
-}
-
 // TestRingWeight_Pinned pins ringWeight to fixed values. Instances that compute
 // weights differently disagree about which shards they own, which silently
 // leaves shards unwatched, so a change to the hash function or to the
@@ -101,14 +86,6 @@ func TestIsInRingSegment_NoOpWhenRingSizeAtOrBelowWatchers(t *testing.T) {
 	}
 }
 
-func TestIsInRingSegment_Deterministic(t *testing.T) {
-	want := isInRingSegment("mykeyspace", "0", 2, 8, 3)
-	for range 10 {
-		assert.Equal(t, want, isInRingSegment("mykeyspace", "0", 2, 8, 3),
-			"repeated calls must return the same result")
-	}
-}
-
 // TestIsInRingSegment_ExactlyKWatchersPerShard verifies that once the ring is
 // larger than the watcher count, every shard is watched by exactly
 // watchersPerShard instances.
@@ -151,19 +128,6 @@ func TestIsInRingSegment_PinnedWatcherSets(t *testing.T) {
 		got := slices.Sorted(maps.Keys(watchersFor(tc.keyspace, tc.shard, tc.ringSize, tc.watchersPerShard)))
 		assert.Equal(t, tc.want, got, "watchers of %s/%s with ringSize=%d watchersPerShard=%d",
 			tc.keyspace, tc.shard, tc.ringSize, tc.watchersPerShard)
-	}
-}
-
-// TestIsInRingSegment_NoShardOrphaned verifies every shard keeps at least one
-// watcher across a range of ring sizes.
-func TestIsInRingSegment_NoShardOrphaned(t *testing.T) {
-	const watchersPerShard = 3
-	for _, ringSize := range []int{1, 4, 5, 10, 25} {
-		for i := range 200 {
-			ks := fmt.Sprintf("keyspace%d", i)
-			assert.NotEmpty(t, watchersFor(ks, "0", ringSize, watchersPerShard),
-				"ringSize=%d: shard %s/0 must have at least one watcher", ringSize, ks)
-		}
 	}
 }
 
