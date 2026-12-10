@@ -151,6 +151,36 @@ func TestSetOnClosedStoreIsIgnored(t *testing.T) {
 	assert.False(t, ok)
 }
 
+// TestEnsureOpenMarksOpenAfterReplacingWriteBuffer checks that EnsureOpen marks the
+// store open only after it holds writeMu and has replaced writebuf. If it marked the
+// store open first, a writer could pass the open checks, take the read lock and send
+// on the closed writebuf.
+func TestEnsureOpenMarksOpenAfterReplacingWriteBuffer(t *testing.T) {
+	store := NewStore[keyint, cachedint](2000, false)
+	t.Cleanup(store.Close)
+	store.Close()
+
+	store.writeMu.RLock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		store.EnsureOpen()
+	}()
+	assert.Never(t, store.open.Load, 100*time.Millisecond, time.Millisecond,
+		"EnsureOpen should not mark the store open while a writer holds writeMu")
+	store.writeMu.RUnlock()
+
+	assert.Eventually(t, func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}, 30*time.Second, 10*time.Millisecond, "EnsureOpen should return once writeMu is released")
+	assert.True(t, store.open.Load())
+}
+
 // TestOnRemovalCanCloseStore checks that an OnRemoval callback run by Set can close and
 // reopen the store. Set used to run the callback while holding writeMu, so Close deadlocked.
 func TestOnRemovalCanCloseStore(t *testing.T) {
