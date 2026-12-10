@@ -35,6 +35,7 @@ import (
 	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/vt/binlog/binlogplayer"
 	"vitess.io/vitess/go/vt/sqlparser"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/engine"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/schema"
 
@@ -1322,6 +1323,28 @@ func TestInitializeSnapshotPosition(t *testing.T) {
 		}
 		tvde.dbClient.Wait()
 	})
+}
+
+// TestInvalidSnapshotPositionErrorIsNonEphemeral verifies that a snapshot
+// position that does not parse fails the vdiff for good. retryVDiffs persists
+// last_error as a string and rebuilds it before classifying it, so the errno
+// must survive that round trip, also with wrapping context on the way up;
+// otherwise the engine retries the vdiff, and restarts the target workflow,
+// every 30 seconds.
+func TestInvalidSnapshotPositionErrorIsNonEphemeral(t *testing.T) {
+	tablet := &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "cell1", Uid: 100}}
+	_, origErr := decodeSnapshotPosition("MySQL56/not-a-gtid-set", tablet)
+	require.ErrorContains(t, origErr, "invalid snapshot position from tablet cell1-0000000100")
+	require.False(t, sqlerror.IsEphemeralError(origErr), "the original error must be non-ephemeral")
+
+	for _, persisted := range []string{
+		origErr.Error(),
+		vterrors.Wrapf(origErr, "table %s", "t1").Error(),
+	} {
+		reconstructed := sqlerror.NewSQLErrorFromError(errors.New(persisted))
+		require.False(t, sqlerror.IsEphemeralError(reconstructed),
+			"reconstructed error must be non-ephemeral so the engine does not auto-retry it forever: %q", persisted)
+	}
 }
 
 // TestSyncTargetStreamsStopPosWithQuote verifies that syncTargetStreams writes
