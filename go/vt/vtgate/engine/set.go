@@ -430,6 +430,13 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 // so a 1766 in the transaction doesn't clear the mark, and MySQL refuses the
 // value again until a corrective SET or the end of the transaction.
 func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VCursor, env *evalengine.ExpressionEnv, rss []*srvtopo.ResolvedShard, lock *srvtopo.ResolvedShard, storedValue string, needReservedConn bool) error {
+	// In a transaction, a connection that hasn't joined it yet opens it
+	// first, with the session's settings, as the set would carry a value
+	// stored before it into the connection's catch-up ahead of the new
+	// transaction, where MySQL may refuse it until the transaction ends.
+	if err := openTransactions(ctx, vcursor, rss); err != nil {
+		return err
+	}
 	restore := vcursor.Session().SetSysVarToSend(svs.Name, storedValue, rss, lock != nil)
 	if needReservedConn {
 		vcursor.Session().NeedsReservedConn()
@@ -480,6 +487,27 @@ func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VC
 		return shardErr
 	}
 	return vterrors.Aggregate([]error{shardErr, lockErr})
+}
+
+// openTransactions begins the session's transaction on each shard session on
+// rss that hasn't joined it yet.
+func openTransactions(ctx context.Context, vcursor VCursor, rss []*srvtopo.ResolvedShard) error {
+	if !vcursor.Session().InTransaction() {
+		return nil
+	}
+	var open []*srvtopo.ResolvedShard
+	var queries []*querypb.BoundQuery
+	for _, rs := range rss {
+		if !vcursor.Session().InTransactionOn([]*srvtopo.ResolvedShard{rs}) {
+			open = append(open, rs)
+			queries = append(queries, &querypb.BoundQuery{Sql: "select 1 from dual"})
+		}
+	}
+	if len(open) == 0 {
+		return nil
+	}
+	_, errs := vcursor.ExecuteMultiShard(ctx, nil /*primitive*/, open, queries, false /*rollbackOnError*/, false /*canAutocommit*/, false /*fetchLastInsertID*/)
+	return vterrors.Aggregate(errs)
 }
 
 // mayHaveApplied reports whether a set that failed with err may have applied

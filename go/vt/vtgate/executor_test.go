@@ -4630,11 +4630,10 @@ func TestTargetedSetOnReservedConnection(t *testing.T) {
 }
 
 // TestUntargetedSetBeforeTransaction: an untargeted SET in a transaction
-// reaches reserved connections that were behind in their catch-up, before
-// the transaction begins on them, and then fails inside the transaction.
-// The connections are marked under no transaction, so a 1766 under this one
-// doesn't clear the marks, and their next query fails instead of running on
-// a value the session doesn't store.
+// that reserved connections haven't joined yet opens the transaction on them
+// first, with the session's settings, so a connection that was behind
+// doesn't get the value in its catch-up. MySQL refuses the value in the
+// transaction, and the transaction carries on with the session's value.
 func TestUntargetedSetBeforeTransaction(t *testing.T) {
 	env := newSettingsEnv(t)
 	first := env.primaries["-20"]
@@ -4648,17 +4647,19 @@ func TestUntargetedSetBeforeTransaction(t *testing.T) {
 	for _, sbc := range []*sandboxconn.SandboxConn{first, env.primaries["40-60"]} {
 		failSQL(sbc, "set explicit_defaults_for_timestamp = 1", notSettableInTx)
 	}
-	require.Error(t, env.execErr(session, "set explicit_defaults_for_timestamp = 1"))
-	assert.Contains(t, sqls(sent(first)), "set default_week_format = 1, explicit_defaults_for_timestamp = 1", "the catch-up before the begin applied 1")
+	require.ErrorContains(t, env.execErr(session, "set explicit_defaults_for_timestamp = 1"), "within a transaction")
+	assert.Equal(t, []string{"set default_week_format = 1", "select 1 from dual", "set explicit_defaults_for_timestamp = 1"}, sqls(sent(first)), "the transaction opens with the session's value")
 	assert.Equal(t, "0", session.SystemVariables["explicit_defaults_for_timestamp"])
 	for _, shard := range []string{"-20", "40-60"} {
 		ss := shardSessionFor(t, session, shard, topodatapb.TabletType_PRIMARY)
 		require.NotZero(t, ss.TransactionId)
-		assert.Equal(t, map[string]int64{"explicit_defaults_for_timestamp": 0}, ss.UncertainSettings, shard)
+		assert.Empty(t, ss.UncertainSettings, shard)
 	}
 
-	failSQL(first, "set explicit_defaults_for_timestamp = 0", notSettableInTx)
-	require.ErrorContains(t, env.execErr(session, firstShard), "within a transaction")
+	env.exec(t, session, firstShard)
+	for _, query := range sqls(sent(first)) {
+		assert.NotContains(t, query, "explicit_defaults_for_timestamp", "the connection holds the session's value")
+	}
 }
 
 // TestTargetedSetInTransaction: a targeted SET in a transaction that hasn't
