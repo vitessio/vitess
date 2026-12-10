@@ -7471,3 +7471,33 @@ func TestNationalStringRequiresSingleQuote(t *testing.T) {
 		assert.Equal(t, "foo", ae.As.String(), in)
 	}
 }
+
+// TestParseScopedSysVarWithEmptyName checks that Parse does not panic on a
+// system variable with a scope prefix and nothing usable after the dot, and
+// that it rejects the unquoted forms, as MySQL does with ERROR 1064.
+func TestParseScopedSysVarWithEmptyName(t *testing.T) {
+	parser := NewTestParser()
+	for _, sql := range []string{
+		"select @@session.",
+		"select @@session.%",
+		"select @@global.%",
+		"select @@global.+",
+		"select @@local.%",
+		"select @@vitess_metadata.%",
+		"select 1 from t where a = @@global.%",
+		"set @@session.% = 1",
+		"set @@global. = 1",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			var err error
+			require.NotPanics(t, func() { _, err = parser.Parse(sql) })
+			require.Error(t, err)
+		})
+	}
+	// MySQL fails the first at resolution (ERROR 1193) and rejects the
+	// second (ERROR 1064). Vitess reads a backtick in an unquoted name as
+	// part of the name, so only check that neither panics.
+	for _, sql := range []string{"select @@`session.`", "select @@session.`"} {
+		assert.NotPanics(t, func() { _, _ = parser.Parse(sql) }, sql)
+	}
+}
