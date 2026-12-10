@@ -21,8 +21,6 @@ import (
 	"slices"
 	"sort"
 
-	"vitess.io/vitess/go/vt/vtgate/planbuilder/operators/predicates"
-
 	"vitess.io/vitess/go/slice"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -32,10 +30,16 @@ import (
 
 type (
 	queryBuilder struct {
-		ctx         *plancontext.PlanningContext
-		stmt        sqlparser.Statement
-		tableNames  []string
-		dmlOperator Operator
+		ctx                *plancontext.PlanningContext
+		stmt               sqlparser.Statement
+		tableNames         []string
+		dmlOperator        Operator
+		inJoin             bool
+		syntheticDualCount int
+		// materializedPlaceholder records that a 1-row placeholder was added for
+		// an outer-join side omitted from the SQL, so the built statement needs
+		// to be sent somewhere even when routing finds no destination.
+		materializedPlaceholder bool
 	}
 )
 
@@ -47,7 +51,10 @@ func (qb *queryBuilder) asOrderAndLimit() sqlparser.OrderAndLimit {
 	return qb.stmt.(sqlparser.OrderAndLimit)
 }
 
-func ToSQL(ctx *plancontext.PlanningContext, op Operator) (_ sqlparser.Statement, _ Operator, err error) {
+// ToSQL builds the statement for op. The boolean reports that the statement
+// holds a placeholder for an omitted outer-join side, which the engine route
+// must account for when routing yields no destination.
+func ToSQL(ctx *plancontext.PlanningContext, op Operator) (_ sqlparser.Statement, _ Operator, _ bool, err error) {
 	defer PanicHandler(&err)
 
 	q := &queryBuilder{ctx: ctx}
@@ -56,7 +63,7 @@ func ToSQL(ctx *plancontext.PlanningContext, op Operator) (_ sqlparser.Statement
 		q.sortTables()
 	}
 	sqlparser.RemoveKeyspaceIgnoreSysSchema(q.stmt)
-	return q.stmt, q.dmlOperator, nil
+	return q.stmt, q.dmlOperator, q.materializedPlaceholder, nil
 }
 
 // includeTable will return false if the table is a CTE, and it is not merged
@@ -119,11 +126,8 @@ func (qb *queryBuilder) addTableExpr(
 }
 
 func (qb *queryBuilder) addPredicate(expr sqlparser.Expr) {
-	if jp, ok := expr.(*predicates.JoinPredicate); ok {
-		// we have to strip out the join predicate containers,
-		// otherwise precedence calculations get messed up
-		expr = jp.Current()
-	}
+	// strip out any join predicate containers, otherwise precedence calculations get messed up
+	expr = unwrapJoinPredicate(expr)
 	if expr == nil {
 		return
 	}
@@ -567,6 +571,9 @@ func buildTable(op *Table, qb *queryBuilder) {
 	}
 
 	if !qb.includeTable(op) {
+		if !qb.inJoin && qb.stmt == nil {
+			qb.stmt = &sqlparser.Select{}
+		}
 		return
 	}
 
@@ -613,19 +620,110 @@ func buildProjection(op *Projection, qb *queryBuilder) {
 	}
 }
 
+// addSyntheticDualTable materializes a 1-row dual placeholder for an outer-join
+// side that was omitted from the generated SQL (an unmerged CTE). It is a
+// no-op when the side already has a FROM clause; an existing FROM-less select
+// is reused so that predicates pushed onto the omitted side are preserved.
+func (qb *queryBuilder) addSyntheticDualTable(others ...sqlparser.Statement) {
+	var sel *sqlparser.Select
+	switch stmt := qb.stmt.(type) {
+	case nil:
+		sel = &sqlparser.Select{}
+		qb.stmt = sel
+	case *sqlparser.Select:
+		if len(stmt.From) > 0 {
+			return
+		}
+		sel = stmt
+	default:
+		return
+	}
+	sel.From = append(sel.From, qb.syntheticDualTableExpr(others...))
+	qb.materializedPlaceholder = true
+}
+
+func (qb *queryBuilder) syntheticDualTableExpr(others ...sqlparser.Statement) sqlparser.TableExpr {
+	alias := qb.syntheticDualAlias(others...)
+	return &sqlparser.AliasedTableExpr{
+		Expr: &sqlparser.DerivedTable{
+			Select: &sqlparser.Select{
+				SelectExprs: &sqlparser.SelectExprs{
+					Exprs: []sqlparser.SelectExpr{
+						&sqlparser.AliasedExpr{Expr: sqlparser.NewIntLiteral("1")},
+					},
+				},
+			},
+		},
+		As: sqlparser.NewIdentifierCS(alias),
+	}
+}
+
+// syntheticDualAlias picks an alias that does not collide with any table name
+// or alias already present in this side or the sibling side of the join.
+func (qb *queryBuilder) syntheticDualAlias(others ...sqlparser.Statement) string {
+	used := make(map[string]struct{})
+	for _, stmt := range append([]sqlparser.Statement{qb.stmt}, others...) {
+		if stmt == nil {
+			continue
+		}
+		_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+			tbl, ok := node.(*sqlparser.AliasedTableExpr)
+			if !ok {
+				return true, nil
+			}
+			if name, isTable := tbl.Expr.(sqlparser.TableName); isTable {
+				used[name.Name.String()] = struct{}{}
+			}
+			if !tbl.As.IsEmpty() {
+				used[tbl.As.String()] = struct{}{}
+			}
+			return true, nil
+		}, stmt)
+	}
+
+	alias := "_vt_cte"
+	if qb.syntheticDualCount > 0 {
+		alias = fmt.Sprintf("_vt_cte_%d", qb.syntheticDualCount)
+	}
+	for {
+		if _, found := used[alias]; !found {
+			break
+		}
+		qb.syntheticDualCount++
+		alias = fmt.Sprintf("_vt_cte_%d", qb.syntheticDualCount)
+	}
+	qb.syntheticDualCount++
+	return alias
+}
+
 func buildApplyJoin(op *ApplyJoin, qb *queryBuilder) {
 	preds := slice.Map(op.JoinPredicates.columns, func(jc applyJoinColumn) sqlparser.Expr {
 		if jc.JoinPredicateID != nil {
 			qb.ctx.PredTracker.Skip(*jc.JoinPredicateID)
 		}
-		return jc.Original
+		return unwrapJoinPredicate(jc.Original)
 	})
 	pred := sqlparser.AndExpressions(preds...)
 
+	prevInJoin := qb.inJoin
+	qb.inJoin = true
 	buildQuery(op.LHS, qb)
 
-	qbR := &queryBuilder{ctx: qb.ctx}
+	qbR := &queryBuilder{ctx: qb.ctx, inJoin: true, syntheticDualCount: qb.syntheticDualCount}
 	buildQuery(op.RHS, qbR)
+	qb.syntheticDualCount = qbR.syntheticDualCount
+	qb.inJoin = prevInJoin
+
+	if !op.JoinType.IsInner() {
+		// An unmerged recursive CTE table is omitted when inJoin is true. For
+		// outer joins inside a merged Route, materialize a 1-row derived dual
+		// placeholder so both the ON predicate and null-extension survive.
+		qb.addSyntheticDualTable(qbR.stmt)
+		qbR.addSyntheticDualTable(qb.stmt)
+		qb.materializedPlaceholder = qb.materializedPlaceholder || qbR.materializedPlaceholder
+		qb.joinWith(qbR, pred, op.JoinType)
+		return
+	}
 
 	switch {
 	// if we have a recursive cte, we might be missing a statement from one of the sides
@@ -636,6 +734,7 @@ func buildApplyJoin(op *ApplyJoin, qb *queryBuilder) {
 	default:
 		qb.joinWith(qbR, pred, op.JoinType)
 	}
+	qb.materializedPlaceholder = qb.materializedPlaceholder || qbR.materializedPlaceholder
 }
 
 func buildUnion(op *Union, qb *queryBuilder) {
@@ -651,6 +750,7 @@ func buildUnion(op *Union, qb *queryBuilder) {
 		qbOther := &queryBuilder{ctx: qb.ctx}
 		buildQuery(src, qbOther)
 		qb.unionWith(qbOther, op.distinct)
+		qb.materializedPlaceholder = qb.materializedPlaceholder || qbOther.materializedPlaceholder
 	}
 }
 
@@ -721,6 +821,7 @@ func buildRecursiveCTE(op *RecurseCTE, qb *queryBuilder) {
 	buildQuery(op.Seed(), qb)
 	qbR := &queryBuilder{ctx: qb.ctx}
 	buildQuery(op.Term(), qbR)
+	qb.materializedPlaceholder = qb.materializedPlaceholder || qbR.materializedPlaceholder
 	infoFor, err := qb.ctx.SemTable.TableInfoFor(op.OuterID)
 	if err != nil {
 		panic(err)

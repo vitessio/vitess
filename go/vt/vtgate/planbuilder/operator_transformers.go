@@ -188,7 +188,7 @@ func transformInsertionSelection(ctx *plancontext.PlanningContext, op *operators
 		return nil, vterrors.VT13001(fmt.Sprintf("Incorrect type encountered: %T (transformInsertionSelection)", op.Insert))
 	}
 
-	stmt, dmlOp, err := operators.ToSQL(ctx, rb.Source)
+	stmt, dmlOp, _, err := operators.ToSQL(ctx, rb.Source)
 	if err != nil {
 		return nil, err
 	}
@@ -564,7 +564,7 @@ func transformApplyJoinPlan(ctx *plancontext.PlanningContext, n *operators.Apply
 	}, nil
 }
 
-func routeToEngineRoute(ctx *plancontext.PlanningContext, op *operators.Route, hints *queryHints) (*engine.Route, error) {
+func routeToEngineRoute(ctx *plancontext.PlanningContext, op *operators.Route, hints *queryHints, syntheticDual bool) (*engine.Route, error) {
 	rp := newRoutingParams(ctx, op.Routing.OpCode())
 	op.Routing.UpdateRoutingParams(ctx, rp)
 
@@ -572,6 +572,10 @@ func routeToEngineRoute(ctx *plancontext.PlanningContext, op *operators.Route, h
 		RoutingParameters:   rp,
 		TruncateColumnCount: op.ResultColumns,
 		FetchLastInsertID:   ctx.SemTable.ShouldFetchLastInsertID(),
+		// The SQL holds a placeholder for an outer-join side that was omitted,
+		// so a routing that finds no destination must still run somewhere to
+		// produce the NULL-extended row.
+		NoRoutesSpecialHandling: syntheticDual,
 	}
 	if hints != nil {
 		e.ScatterErrorsAsWarnings = hints.scatterErrorsAsWarnings
@@ -617,7 +621,7 @@ func getHints(cmt *sqlparser.ParsedComments) *queryHints {
 func transformRoutePlan(ctx *plancontext.PlanningContext, op *operators.Route) (engine.Primitive, error) {
 	ctx.CollectConditions(op.Conditions)
 
-	stmt, dmlOp, err := operators.ToSQL(ctx, op.Source)
+	stmt, dmlOp, syntheticDual, err := operators.ToSQL(ctx, op.Source)
 	if err != nil {
 		return nil, err
 	}
@@ -633,7 +637,7 @@ func transformRoutePlan(ctx *plancontext.PlanningContext, op *operators.Route) (
 		if op.Lock != sqlparser.NoLock {
 			stmt.SetLock(op.Lock)
 		}
-		return buildRoutePrimitive(ctx, op, stmt, hints)
+		return buildRoutePrimitive(ctx, op, stmt, hints, syntheticDual)
 	case *sqlparser.Update:
 		return buildUpdatePrimitive(ctx, op, dmlOp, stmt, hints)
 	case *sqlparser.Delete:
@@ -645,10 +649,10 @@ func transformRoutePlan(ctx *plancontext.PlanningContext, op *operators.Route) (
 	}
 }
 
-func buildRoutePrimitive(ctx *plancontext.PlanningContext, op *operators.Route, stmt sqlparser.SelectStatement, hints *queryHints) (engine.Primitive, error) {
+func buildRoutePrimitive(ctx *plancontext.PlanningContext, op *operators.Route, stmt sqlparser.SelectStatement, hints *queryHints, syntheticDual bool) (engine.Primitive, error) {
 	_ = updateSelectedVindexPredicate(op.Routing)
 
-	eroute, err := routeToEngineRoute(ctx, op, hints)
+	eroute, err := routeToEngineRoute(ctx, op, hints, syntheticDual)
 	if err != nil {
 		return nil, err
 	}

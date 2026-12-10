@@ -233,3 +233,43 @@ FROM employee_hierarchy h1
          LEFT JOIN
      employee_hierarchy h2 ON h1.manager_id = h2.id
 ORDER BY h1.level, h1.id;
+# Auxiliary tables for recursive-term LEFT JOIN shapes
+CREATE TABLE ref
+(
+    id  INT PRIMARY KEY,
+    col INT
+);
+
+CREATE TABLE user
+(
+    id  INT PRIMARY KEY,
+    col INT
+);
+
+INSERT INTO ref (id, col)
+VALUES (100, 1),
+       (200, 100);
+
+INSERT INTO user (id, col)
+VALUES (5, 1),
+       (6, 5);
+
+# Recursive CTE term LEFT JOINing a reference table keeps the CTE column in the ON clause
+WITH RECURSIVE w AS (SELECT 1 AS id
+                     UNION ALL
+                     SELECT e.id
+                     FROM w
+                              LEFT JOIN ref e ON e.col = w.id
+                     WHERE w.id < 100)
+SELECT *
+FROM w;
+
+# Recursive CTE term LEFT JOINing a sharded table with an extra equality keeps the CTE column in the ON clause
+WITH RECURSIVE w AS (SELECT 1 AS id
+                     UNION ALL
+                     SELECT e.id
+                     FROM w
+                              LEFT JOIN user e ON e.id = 5 AND e.col = w.id
+                     WHERE w.id < 5)
+SELECT *
+FROM w;

@@ -28,7 +28,6 @@ import (
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/engine"
 	"vitess.io/vitess/go/vt/vtgate/evalengine"
-	"vitess.io/vitess/go/vt/vtgate/planbuilder/operators/predicates"
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/plancontext"
 	"vitess.io/vitess/go/vt/vtgate/semantics"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
@@ -136,12 +135,8 @@ func UpdateRoutingLogic(ctx *plancontext.PlanningContext, in sqlparser.Expr, r R
 	}
 	nr := &NoneRouting{keyspace: ks, inferredKeyspace: inferred}
 
-	expr := in
 	// If we have a JoinPredicate, let's get the inner expression
-	pred, isJP := in.(*predicates.JoinPredicate)
-	if isJP {
-		expr = pred.Current()
-	}
+	expr := unwrapJoinPredicate(in)
 
 	if b := ctx.IsConstantBool(expr); b != nil && !*b {
 		return nr
