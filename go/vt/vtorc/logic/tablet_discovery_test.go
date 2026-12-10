@@ -132,6 +132,74 @@ func TestForgetTabletCleansMetricsWhenInstanceNotFound(t *testing.T) {
 	assert.False(t, ok, "the detected-problems series must be deleted even when ForgetInstance reports the instance not found")
 }
 
+// TestRefreshTabletsDeletesSeriesOfDeletedTablet covers the forget path end to
+// end through refreshTablets: a tablet deleted from the topo is forgotten on
+// the next refresh, which must delete its detected-problems series, while a
+// sibling tablet that is still present keeps its series.
+func TestRefreshTabletsDeletesSeriesOfDeletedTablet(t *testing.T) {
+	oldTs := ts
+	detectedProblems.ResetAll()
+	defer func() {
+		ts = oldTs
+		detectedProblems.ResetAll()
+	}()
+	defer func() {
+		db.ClearVTOrcDatabase()
+	}()
+
+	// Use Uids no other test in this package uses: ForgetInstance seeds the
+	// process-wide inst forget cache, which logic tests cannot reset.
+	forgottenTablet := &topodatapb.Tablet{
+		Alias:         &topodatapb.TabletAlias{Cell: cell1, Uid: 9001},
+		Hostname:      hostname,
+		Keyspace:      keyspace,
+		Shard:         shard,
+		Type:          topodatapb.TabletType_REPLICA,
+		MysqlHostname: hostname,
+		MysqlPort:     9001,
+	}
+	stayingTablet := &topodatapb.Tablet{
+		Alias:         &topodatapb.TabletAlias{Cell: cell1, Uid: 9002},
+		Hostname:      hostname,
+		Keyspace:      keyspace,
+		Shard:         shard,
+		Type:          topodatapb.TabletType_REPLICA,
+		MysqlHostname: hostname,
+		MysqlPort:     9002,
+	}
+	forgottenAlias := topoproto.TabletAliasString(forgottenTablet.Alias)
+	stayingAlias := topoproto.TabletAliasString(stayingTablet.Alias)
+
+	// Init forgetAliases cache in go/vt/vtorc/inst
+	inst.InitializeForgetAliasesCache()
+
+	// Create a memory topo-server and create the keyspace and shard records
+	ctx := t.Context()
+	ts = memorytopo.NewServer(ctx, cell1)
+	_, err := ts.GetOrCreateShard(ctx, keyspace, shard)
+	require.NoError(t, err)
+	for _, tablet := range []*topodatapb.Tablet{forgottenTablet, stayingTablet} {
+		require.NoError(t, ts.CreateTablet(ctx, tablet))
+	}
+
+	// Discover both tablets so they get vitess_tablet rows.
+	refreshTabletsInKeyspaceShard(ctx, keyspace, shard, func(*topodatapb.TabletAlias) {}, false, nil)
+
+	// Both tablets report a detected problem.
+	detectedProblems.Set([]string{string(inst.ReplicationStopped), forgottenAlias, keyspace, shard}, 1)
+	detectedProblems.Set([]string{string(inst.ReplicationStopped), stayingAlias, keyspace, shard}, 1)
+
+	// Delete one tablet from the topo and refresh again: the refresh must
+	// forget it and delete its series.
+	require.NoError(t, ts.DeleteTablet(ctx, forgottenTablet.Alias))
+	refreshTabletsInKeyspaceShard(ctx, keyspace, shard, func(*topodatapb.TabletAlias) {}, false, nil)
+
+	_, ok := detectedProblems.Counts()[detectedProblems.GetLabelName(string(inst.ReplicationStopped), forgottenAlias, keyspace, shard)]
+	assert.False(t, ok, "the deleted tablet's detected-problems series must be deleted by the refresh's forget path")
+	assert.EqualValues(t, 1, detectedProblems.Counts()[detectedProblems.GetLabelName(string(inst.ReplicationStopped), stayingAlias, keyspace, shard)],
+		"the sibling tablet's detected-problems series must survive the refresh")
+}
+
 func TestShouldWatchTablet(t *testing.T) {
 	oldClustersToWatch := clustersToWatch
 	defer func() {

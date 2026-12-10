@@ -1358,6 +1358,93 @@ func TestErrantGTIDCountGaugeNotRecreatedByInFlightPoll(t *testing.T) {
 	require.False(t, ok, "a poll that finishes after ForgetInstance must not recreate the primary's gauge series")
 }
 
+// TestErrantGTIDGaugeSerializesWithForgetDelete interleaves the two critical
+// sections that share errantGTIDGaugeMu, mirroring
+// TestUpdateDetectedProblemsGaugeSerializesWithForgetDelete in
+// go/vt/vtorc/logic. The sequential coverage in
+// TestErrantGTIDCountGaugeNotRecreatedByInFlightPoll passes even when either
+// lock is removed, so this test checks directly that both ForgetInstance and
+// setErrantGTIDCount wait for the shared mutex.
+func TestErrantGTIDGaugeSerializesWithForgetDelete(t *testing.T) {
+	InitializeForgetAliasesCache()
+
+	defer func() {
+		currentErrantGTIDCount.ResetAll()
+		db.ClearVTOrcDatabase()
+	}()
+	db.ClearVTOrcDatabase()
+	currentErrantGTIDCount.ResetAll()
+	for _, query := range initialSQL {
+		_, err := db.ExecVTOrc(query)
+		require.NoError(t, err)
+	}
+
+	// Unique Uids: ForgetInstance seeds the process-wide forget cache, which
+	// this test cleans up below so no forgotten state leaks into other tests.
+	forgottenTablet := &topodatapb.Tablet{
+		Alias:    &topodatapb.TabletAlias{Cell: "zone1", Uid: 997},
+		Keyspace: "ks",
+		Shard:    "0",
+	}
+	stayingTablet := &topodatapb.Tablet{
+		Alias:    &topodatapb.TabletAlias{Cell: "zone1", Uid: 998},
+		Keyspace: "ks",
+		Shard:    "0",
+	}
+	forgottenAlias := topoproto.TabletAliasString(forgottenTablet.Alias)
+	stayingAlias := topoproto.TabletAliasString(stayingTablet.Alias)
+	t.Cleanup(func() {
+		forgetAliases.Delete(forgottenAlias)
+		forgetAliases.Delete(stayingAlias)
+	})
+
+	// A forget that started while the shared mutex is held must wait for it.
+	// If ForgetInstance drops its lock, it completes without waiting. The
+	// forget cache and the gauge delete run before ForgetInstance touches the
+	// database, so the error from the absent tablet row is irrelevant here.
+	errantGTIDGaugeMu.Lock()
+	forgetDone := make(chan struct{})
+	go func() {
+		_ = ForgetInstance(forgottenTablet.Alias)
+		close(forgetDone)
+	}()
+	select {
+	case <-forgetDone:
+		errantGTIDGaugeMu.Unlock()
+		t.Fatal("ForgetInstance must not run while the test holds the shared mutex")
+	case <-time.After(50 * time.Millisecond):
+	}
+	errantGTIDGaugeMu.Unlock()
+	<-forgetDone
+
+	// The forget deleted the forgotten tablet's gauge series.
+	_, ok := currentErrantGTIDCount.Counts()[forgottenAlias]
+	require.False(t, ok, "the forget must delete the forgotten tablet's gauge series")
+
+	// The converse ordering: with the forget's critical section in flight, a
+	// publish must wait for the mutex instead of interleaving. If
+	// setErrantGTIDCount drops its lock, it completes without waiting.
+	errantGTIDGaugeMu.Lock()
+	setDone := make(chan struct{})
+	go func() {
+		setErrantGTIDCount(stayingTablet.Alias, 1)
+		close(setDone)
+	}()
+	select {
+	case <-setDone:
+		errantGTIDGaugeMu.Unlock()
+		t.Fatal("setErrantGTIDCount must not run while the test holds the shared mutex")
+	case <-time.After(50 * time.Millisecond):
+	}
+	errantGTIDGaugeMu.Unlock()
+	<-setDone
+
+	// The publish took the mutex and landed its Set once the test released it.
+	count, ok := currentErrantGTIDCount.Counts()[stayingAlias]
+	require.True(t, ok, "setErrantGTIDCount must publish the series once it acquires the mutex")
+	require.EqualValues(t, 1, count)
+}
+
 var logTestRuns atomic.Uint32
 
 // newRunUIDOffset returns a multiple of 1000 that no earlier call returned. A
