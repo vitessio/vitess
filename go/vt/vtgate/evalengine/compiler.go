@@ -61,6 +61,11 @@ type probedType struct {
 // errProbeUntyped fails the probe of an operand with an untyped leaf.
 var errProbeUntyped = vterrors.Errorf(vtrpc.Code_UNIMPLEMENTED, "untyped operand")
 
+// typeOnly reports whether the program is discarded once the type is known.
+func (c *compiler) typeOnly() bool {
+	return c.probe != nil || c.typeEnv != nil
+}
+
 // probeOnce compiles a comparison node the first time the probes of one
 // translation reach it, and stands in for compiling it afterwards.
 func (c *compiler) probeOnce(expr IR, compile func(*compiler) (ctype, error)) (ctype, error) {

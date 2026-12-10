@@ -159,6 +159,17 @@ func (ast *astCompiler) cardExpr(expr IR) error {
 			return ast.cardBinary(expr.Left, expr.Right)
 		}
 		return ast.cardComparison(expr.Left, expr.Right)
+	case *BetweenExpr:
+		if ast.cardChecked[expr] {
+			return nil
+		}
+		if err := ast.cardUnary(expr.Left); err != nil {
+			return err
+		}
+		if err := ast.cardBinary(expr.From, expr.To); err != nil {
+			return err
+		}
+		ast.setCardChecked(expr)
 	case *InExpr:
 		if ast.cardChecked[expr] {
 			return nil

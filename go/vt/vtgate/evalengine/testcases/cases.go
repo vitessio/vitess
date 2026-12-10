@@ -2105,6 +2105,8 @@ func JSONComparisonDomains(yield Query) {
 				}
 				yield(fmt.Sprintf("%s IN (%s, %s)", l, a, b), nil, false)
 				yield(fmt.Sprintf("%s NOT IN (%s, %s)", l, a, b), nil, false)
+				yield(fmt.Sprintf("%s BETWEEN %s AND %s", l, a, b), nil, false)
+				yield(fmt.Sprintf("%s NOT BETWEEN %s AND %s", l, a, b), nil, false)
 				yield(fmt.Sprintf("CASE %s WHEN %s THEN 1 WHEN %s THEN 2 ELSE 3 END", l, a, b), nil, false)
 			}
 		}
@@ -2114,10 +2116,50 @@ func JSONComparisonDomains(yield Query) {
 func JSONComparisonDomainsTemporal(yield Query) {
 	// Only constant operands here; JSONComparisonDomainsColumns covers the
 	// column-position rules with a schema.
+	dates := []string{
+		`CAST('2020-01-01' AS DATE)`,
+		`CAST('2020-01-01 12:00:00' AS DATETIME)`,
+	}
+	jsons := []string{`JSON_ARRAY()`, `JSON_OBJECT()`, `CAST('[]' AS JSON)`}
+
+	for _, l := range dates {
+		for _, j := range jsons {
+			yield(fmt.Sprintf("%s BETWEEN %s AND '2021-01-01'", l, j), nil, false)
+			yield(fmt.Sprintf("%s NOT BETWEEN %s AND '2021-01-01'", l, j), nil, false)
+			yield(fmt.Sprintf("%s BETWEEN '2019-01-01' AND %s", l, j), nil, false)
+			yield(fmt.Sprintf("'2020-01-01' BETWEEN %s AND %s", j, l), nil, false)
+		}
+
+		// A numeric operand moves the whole comparison off the DATETIME
+		// domain onto DOUBLE, in any position.
+		yield(l+" BETWEEN JSON_ARRAY() AND 99999999", nil, false)
+		yield(l+" NOT BETWEEN JSON_ARRAY() AND 99999999", nil, false)
+		yield(l+` BETWEEN 0 AND CAST('"2021-06-06"' AS JSON)`, nil, false)
+		yield(l+` BETWEEN CAST(NULL AS SIGNED) AND CAST('"2021-06-06"' AS JSON)`, nil, false)
+		yield(l+` BETWEEN 0.5 AND CAST('"2021-06-06"' AS JSON)`, nil, false)
+		yield(l+` BETWEEN 0e0 AND CAST('"2021-06-06"' AS JSON)`, nil, false)
+	}
+	yield(`1 BETWEEN CAST('"2"' AS JSON) AND 5`, nil, false)
+	yield(`0 BETWEEN CAST('true' AS JSON) AND 5`, nil, false)
+	yield(`2020 BETWEEN CAST(CAST('2020-01-01' AS DATE) AS JSON) AND 99999999`, nil, false)
+
+	// In the DATETIME domain a JSON operand converts from its serialized
+	// text, quotes included: JSON numbers parse, JSON strings and JSON date
+	// scalars fail to the zero date.
+	yield(`CAST('2020-01-01' AS DATE) BETWEEN JSON_ARRAY() AND CAST('20210101' AS JSON)`, nil, false)
+	yield(`CAST('2020-01-01' AS DATE) BETWEEN CAST('20200606' AS JSON) AND '2021-01-01'`, nil, false)
+	yield(`CAST('2020-01-01' AS DATE) BETWEEN JSON_ARRAY() AND CAST(CAST('2021-01-01' AS DATE) AS JSON)`, nil, false)
+	yield(`CAST('2020-01-01' AS DATE) BETWEEN JSON_ARRAY() AND CAST('"2021-06-06"' AS JSON)`, nil, false)
 
 	// A declared JSON type participates in domain selection even when the
-	// value is SQL NULL; an untyped NULL stays neutral.
+	// value is SQL NULL; an untyped NULL stays neutral. A DATE left operand
+	// with a NULL bound is absent here: 8.0.28 answers it differently from
+	// 8.0.34+, and TestJSONComparisonDomains pins the modern behavior.
 	yield(`0 IN (CAST(NULL AS JSON), '0')`, nil, false)
+	yield(`'a' BETWEEN CAST(NULL AS JSON) AND 'A'`, nil, false)
+	yield(`'a' BETWEEN NULL AND 'A'`, nil, false)
+	yield(`'a' BETWEEN CAST(NULL AS CHAR) AND 'A'`, nil, false)
+	yield(`CAST('2020-01-01' AS DATE) BETWEEN CAST(NULL AS JSON) AND 0`, nil, false)
 	yield(`CAST('2020-01-01' AS DATE) IN (CAST(NULL AS JSON), '2020-01-01')`, nil, false)
 
 	// The IN domain compares every pair with genuine JSON semantics.
@@ -2137,6 +2179,26 @@ func JSONComparisonDomainsTemporal(yield Query) {
 	yield(`CASE CAST('2020-01-01' AS DATE) WHEN CAST('"20200101"' AS JSON) THEN 1 ELSE 0 END`, nil, false)
 	yield(`CASE CAST('2020-01-01 00:00:00' AS DATETIME) WHEN CAST('20200101' AS JSON) THEN 1 ELSE 0 END`, nil, false)
 	yield(`CASE CAST('10:00:00' AS TIME) WHEN CAST('100000' AS JSON) THEN 1 ELSE 0 END`, nil, false)
+
+	// A DATE-typed composite operand selects the DATETIME domain. Only
+	// DATE_ADD is exercised here: 8.0.x constant-folds COALESCE/IF/CASE/
+	// GREATEST composites before selecting the domain while 8.4.x does not;
+	// TestJSONComparisonDomains pins those to the 8.4.x behavior.
+	yield(`DATE_ADD(CAST('2020-01-01' AS DATE), INTERVAL 0 DAY) BETWEEN JSON_ARRAY() AND '2021-01-01'`, nil, false)
+	yield(`DATE_ADD(CAST('2020-01-01' AS DATE), INTERVAL 0 DAY) NOT BETWEEN JSON_ARRAY() AND '2021-01-01'`, nil, false)
+
+	// A TIME expression does not select a temporal domain: with only JSON
+	// and textual participants left, the domain falls back to strings.
+	for _, j := range jsons {
+		yield(fmt.Sprintf("CAST('12:00:00' AS TIME) BETWEEN %s AND '13:00:00'", j), nil, false)
+		yield(fmt.Sprintf("CAST('12:00:00' AS TIME) NOT BETWEEN %s AND '13:00:00'", j), nil, false)
+	}
+
+	// TIME-typed composites do not select a temporal domain either.
+	yield(`COALESCE(CAST('12:00:00' AS TIME), NULL) BETWEEN JSON_ARRAY() AND '13:00:00'`, nil, false)
+	yield(`COALESCE(CAST('12:00:00' AS TIME), NULL) NOT BETWEEN JSON_ARRAY() AND '13:00:00'`, nil, false)
+	yield(`GREATEST(CAST('12:00:00' AS TIME), CAST('11:00:00' AS TIME)) BETWEEN JSON_ARRAY() AND '13:00:00'`, nil, false)
+	yield(`DATE_ADD(CAST('12:00:00' AS TIME), INTERVAL 0 SECOND) BETWEEN JSON_ARRAY() AND '13:00:00'`, nil, false)
 }
 
 // JSONComparisonDomainsColumns exercises the column-position rules of the
@@ -2151,6 +2213,36 @@ func JSONComparisonDomainsColumns(yield Query) {
 		sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`99999999`)),
 		sqltypes.MakeTrusted(sqltypes.Int64, []byte(`99999999`)),
 	}
+
+	// A convertible constant bound activates the TIME column's per-pair
+	// paths; without one the whole predicate compares as strings.
+	yield(`column0 BETWEEN column1 AND '13:00:00'`, row, false)
+	yield(`column0 NOT BETWEEN column1 AND '13:00:00'`, row, false)
+	yield(`column0 BETWEEN column1 AND '99999999'`, row, false)
+	yield(`column0 BETWEEN '11:00:00' AND column1`, row, false)
+	yield(`column0 BETWEEN column1 AND 130000`, row, false)
+	yield(`column0 BETWEEN 'zz' AND column1`, row, false)
+	yield(`column0 BETWEEN column3 AND column1`, row, false)
+
+	// A TIME column in a bound position gets no TIME treatment.
+	yield(`column3 BETWEEN column1 AND column0`, row, false)
+
+	// A DATE column selects the DATETIME domain for all pairs without a
+	// numeric operand, and the per-pair field path with one.
+	yield(`column2 BETWEEN column1 AND '2021-01-01'`, row, false)
+	yield(`column2 NOT BETWEEN column1 AND '2021-01-01'`, row, false)
+	yield(`column2 BETWEEN column1 AND 99999999`, row, false)
+	yield(`column2 BETWEEN column1 AND column4`, row, false)
+
+	// A temporal column with a row-dependent JSON bound and a numeric
+	// participant compares numerically: the field-store and TIME
+	// conversions apply only to bounds that are constant for one
+	// execution, never to column bounds.
+	yield(`column2 BETWEEN column5 AND 99999999`, row, false)
+	yield(`column2 BETWEEN column5 AND column6`, row, false)
+	yield(`column0 BETWEEN column1 AND 99999999`, row, false)
+	yield(`column0 BETWEEN column1 AND column6`, row, false)
+	yield(`column0 BETWEEN JSON_ARRAY() AND 18446744073709551615`, row, false)
 
 	// IN with a JSON column compares every pair with JSON semantics.
 	yield(`column4 IN (column1, '0')`, row, false)
@@ -2170,6 +2262,7 @@ func JSONComparisonDomainsColumns(yield Query) {
 	// A typed JSON SQL NULL keeps steering the domain when child folding
 	// erases the cast.
 	yield(`column0 IN (CAST(NULL AS JSON), '0')`, row, false)
+	yield(`column0 BETWEEN CAST(NULL AS JSON) AND 'A'`, row, false)
 }
 
 // JSONComparisonDomainsNullColumns exercises declared types of columns and
@@ -2179,7 +2272,10 @@ func JSONComparisonDomainsNullColumns(yield Query) {
 	row := []sqltypes.Value{sqltypes.NULL, sqltypes.NULL}
 
 	yield(`0 IN (column0, '0')`, row, false)
+	yield(`'a' BETWEEN column0 AND 'A'`, row, false)
 	yield(`0 IN (COALESCE(column0, NULL), '0')`, row, false)
+	yield(`'a' BETWEEN COALESCE(column0, NULL) AND 'A'`, row, false)
+	yield(`JSON_ARRAY() BETWEEN COALESCE(column1, NULL) AND '2021-01-01'`, row, false)
 }
 
 var JSONComparisonDomainsNullColumns_Schema = []*querypb.Field{
@@ -2198,6 +2294,7 @@ func JSONComparisonDomainsCompositeColumns(yield Query) {
 	}
 
 	yield(`0 IN (COALESCE(column0, column1), '0')`, row, false)
+	yield(`COALESCE(column2, column1) BETWEEN JSON_ARRAY() AND '2021-01-01'`, row, false)
 	yield(`0 IN (COALESCE(column0, JSON_CONTAINS_PATH(column0, column3, '$')), '0')`, row, false)
 }
 

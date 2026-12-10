@@ -272,19 +272,26 @@ func (ast *astCompiler) translateColOffset(col *sqlparser.Offset) (IR, error) {
 // into its input are to MySQL.
 func (ast *astCompiler) pushedConstant(el IR) bool {
 	col, ok := el.(*Column)
-	if !ok || col.Original == nil {
-		return false
-	}
-	if _, isColumn := col.Original.(*sqlparser.ColName); isColumn {
-		return false
+	return ok && ast.pushedExpr(col.Original) != nil
+}
+
+// pushedExpr translates the expression that a planner offset reads when it
+// is constant for one execution.
+func (ast *astCompiler) pushedExpr(original sqlparser.Expr) IR {
+	switch original.(type) {
+	case nil, *sqlparser.ColName:
+		return nil
 	}
 	sub := astCompiler{cfg: &Config{
 		Collation:   ast.cfg.Collation,
 		Environment: ast.cfg.Environment,
 		SQLMode:     ast.cfg.SQLMode,
 	}}
-	ir, err := sub.translateExpr(col.Original)
-	return err == nil && ir.constForExecution()
+	ir, err := sub.translateExpr(original)
+	if err != nil || !ir.constForExecution() {
+		return nil
+	}
+	return ir
 }
 
 func (ast *astCompiler) translateColName(colname *sqlparser.ColName) (IR, error) {
@@ -579,27 +586,141 @@ func (ast *astCompiler) staticCmpClass(op IR) cmpClass {
 	return classFromType(typ.Type)
 }
 
+// constantBound reports whether a BETWEEN bound is a constant to MySQL when
+// its bind variables are read as the literals they were normalized from;
+// NOW() and friends are not constant.
+func (ast *astCompiler) constantBound(bound sqlparser.Expr, ir IR) bool {
+	if ir.constant() {
+		return true
+	}
+	if !ir.constForExecution() {
+		return false
+	}
+	literals := sqlparser.CopyOnRewrite(bound, nil, func(cursor *sqlparser.CopyOnWriteCursor) {
+		if _, ok := cursor.Node().(*sqlparser.Argument); ok {
+			cursor.Replace(sqlparser.NewStrLiteral(""))
+		}
+	}, nil).(sqlparser.Expr)
+	sub := astCompiler{cfg: &Config{
+		Collation:   ast.cfg.Collation,
+		Environment: ast.cfg.Environment,
+		SQLMode:     ast.cfg.SQLMode,
+	}}
+	ir, err := sub.translateExpr(literals)
+	return err == nil && ir.constant()
+}
+
+// pushedBound reads a BETWEEN bound that is a planner offset over a pushed
+// constant as that constant, which is what MySQL compares when the predicate
+// is pushed down.
+func (ast *astCompiler) pushedBound(bound sqlparser.Expr, ir IR) (sqlparser.Expr, IR) {
+	if offset, ok := bound.(*sqlparser.Offset); ok {
+		if pushed := ast.pushedExpr(offset.Original); pushed != nil {
+			return offset.Original, pushed
+		}
+	}
+	return bound, ir
+}
+
+// literalBound reports whether a BETWEEN bound is a literal, or the bind
+// variable a literal was normalized into.
+func literalBound(bound sqlparser.Expr) bool {
+	if introduced, ok := bound.(*sqlparser.IntroducerExpr); ok {
+		bound = introduced.Expr
+	}
+	switch bound.(type) {
+	case *sqlparser.Literal, *sqlparser.Argument:
+		return true
+	}
+	return false
+}
+
 func (ast *astCompiler) translateBetweenExpr(node *sqlparser.BetweenExpr) (IR, error) {
-	// x BETWEEN a AND b => x >= a AND x <= b
-	from := &sqlparser.ComparisonExpr{
-		Operator: sqlparser.GreaterEqualOp,
-		Left:     node.Left,
-		Right:    node.From,
+	// BETWEEN is not lowered to `x >= a AND x <= b`: MySQL decides the
+	// comparison domain across all three operands when JSON participates.
+	var untyped [4]int
+	untyped[0] = len(ast.untyped)
+	left, err := ast.translateExpr(node.Left)
+	if err != nil {
+		return nil, err
 	}
-	to := &sqlparser.ComparisonExpr{
-		Operator: sqlparser.LessEqualOp,
-		Left:     node.Left,
-		Right:    node.To,
+	untyped[1] = len(ast.untyped)
+	from, err := ast.translateExpr(node.From)
+	if err != nil {
+		return nil, err
 	}
+	untyped[2] = len(ast.untyped)
+	// Like MySQL, rewrite BETWEEN with bounds that are the same constant
+	// into an equality before any domain is selected: the same expression,
+	// or two literals of the same kind and value however each is written. A
+	// bind variable counts as the literal it was normalized from, so a pair
+	// with one is compared on every execution; NOW() and friends are not
+	// constant. A row operand is left for the cardinality check to reject.
+	rewrite := node.IsBetween && ast.cardinality(left) == 1
+	fromBound, fromConst := ast.pushedBound(node.From, from)
+	toBound, _ := ast.pushedBound(node.To, nil)
+	if rewrite && sqlparser.Equals.Expr(fromBound, toBound) && ast.constantBound(fromBound, fromConst) {
+		return ast.translateComparisonExpr2(sqlparser.EqualOp, left, from)
+	}
+	to, err := ast.translateExpr(node.To)
+	if err != nil {
+		return nil, err
+	}
+	untyped[3] = len(ast.untyped)
+	var sameBounds bool
+	if rewrite && literalBound(fromBound) && literalBound(toBound) {
+		fromLit, fromOK := from.(*Literal)
+		toLit, toOK := to.(*Literal)
+		switch {
+		case !fromOK || !toOK:
+			sameBounds = true
+		case sameLiteral(fromLit.inner, toLit.inner):
+			return ast.translateComparisonExpr2(sqlparser.EqualOp, left, from)
+		}
+	}
+	between := ast.newBetweenExpr(left, from, to, !node.IsBetween)
+	between.SameBounds = sameBounds
+	// Only a composite operand needs its declared class resolved during
+	// evaluation, from the types of the untyped leaves under it.
+	var leaves []typedIR
+	var composite bool
+	for k := range between.cmpOperandCount() {
+		if between.lateOperand(k) && compositeIR(between.cmpOperand(k)) {
+			composite = true
+			leaves = append(leaves, ast.untyped[untyped[k]:untyped[k+1]]...)
+		}
+	}
+	if composite {
+		between.declared = &declaredClasses{leaves: leaves}
+	}
+	return between, nil
+}
 
-	if !node.IsBetween {
-		// x NOT BETWEEN a AND b  => x < a OR x > b
-		from.Operator = sqlparser.LessThanOp
-		to.Operator = sqlparser.GreaterThanOp
-		return ast.translateExpr(&sqlparser.OrExpr{Left: from, Right: to})
+// coercibleIntroducer makes an operand that is a character set introducer
+// over a bind variable as coercible as the literal that normalization took
+// it from, for a comparison that aggregates one collation across its
+// operands.
+func coercibleIntroducer(operand IR) {
+	if introduced, ok := operand.(*IntroducerExpr); ok {
+		introduced.TypedCollation.Coercibility = collations.CoerceCoercible
 	}
+}
 
-	return ast.translateExpr(sqlparser.AndExpressions(from, to))
+func (ast *astCompiler) newBetweenExpr(left, from, to IR, negate bool) *BetweenExpr {
+	coercibleIntroducer(left)
+	coercibleIntroducer(from)
+	coercibleIntroducer(to)
+	return &BetweenExpr{
+		Left:   left,
+		From:   from,
+		To:     to,
+		Negate: negate,
+		StaticClasses: [3]cmpClass{
+			ast.staticCmpClass(left),
+			ast.staticCmpClass(from),
+			ast.staticCmpClass(to),
+		},
+	}
 }
 
 func translateExprNotSupported(e sqlparser.Expr) error {

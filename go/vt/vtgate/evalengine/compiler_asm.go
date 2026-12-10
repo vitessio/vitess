@@ -176,6 +176,47 @@ func (asm *assembler) Add_uu() {
 	}, "ADD UINT64(SP-2), UINT64(SP-1)")
 }
 
+func (asm *assembler) Between(collationEnv *collations.Environment, negate, sameBounds bool, plan betweenPlan) {
+	asm.adjustStack(-2)
+	asm.emit(func(env *ExpressionEnv) int {
+		left := env.vm.stack[env.vm.sp-3]
+		from := env.vm.stack[env.vm.sp-2]
+		to := env.vm.stack[env.vm.sp-1]
+
+		var in boolean
+		in, env.vm.err = evalBetweenExpr(collationEnv, left, from, to, negate, sameBounds, plan, env.now)
+
+		if in == boolNULL {
+			env.vm.stack[env.vm.sp-3] = nil
+		} else {
+			env.vm.stack[env.vm.sp-3] = env.vm.arena.newEvalBool(in == boolTrue)
+		}
+		env.vm.sp -= 2
+		return 1
+	}, "BETWEEN (SP-3), (SP-2), (SP-1)")
+}
+
+func (asm *assembler) BetweenPerExecution(collationEnv *collations.Environment, negate, sameBounds bool, classes [3]cmpClass, leftIR, fromIR, toIR IR) {
+	asm.adjustStack(-2)
+	asm.emit(func(env *ExpressionEnv) int {
+		left := env.vm.stack[env.vm.sp-3]
+		from := env.vm.stack[env.vm.sp-2]
+		to := env.vm.stack[env.vm.sp-1]
+
+		plan := resolveBetweenPlan(classes, leftIR, fromIR, toIR, from, to)
+		var in boolean
+		in, env.vm.err = evalBetweenExpr(collationEnv, left, from, to, negate, sameBounds, plan, env.now)
+
+		if in == boolNULL {
+			env.vm.stack[env.vm.sp-3] = nil
+		} else {
+			env.vm.stack[env.vm.sp-3] = env.vm.arena.newEvalBool(in == boolTrue)
+		}
+		env.vm.sp -= 2
+		return 1
+	}, "BETWEEN (SP-3), (SP-2), (SP-1) PER-EXECUTION PLAN")
+}
+
 func (asm *assembler) BitCount_b() {
 	asm.emit(func(env *ExpressionEnv) int {
 		a := env.vm.stack[env.vm.sp-1].(*evalBytes)
