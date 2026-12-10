@@ -616,6 +616,27 @@ func TestTranslationFailures(t *testing.T) {
 		}, {
 			expression:  "cast('3.4' as FLOAT(3))",
 			expectedErr: "Unsupported type conversion: FLOAT(3)",
+		}, {
+			expression:  "CASE JSON_ARRAY() WHEN (TRUE, FALSE) THEN TRUE END",
+			expectedErr: "Operand should contain 1 column(s)",
+		}, {
+			expression:  "CASE (1, 2) WHEN (1, 2) THEN TRUE END",
+			expectedErr: "Operand should contain 1 column(s)",
+		}, {
+			expression:  "CASE WHEN (1, 2) = (1, 2, 3) THEN TRUE END",
+			expectedErr: "Operand should contain 2 column(s)",
+		}, {
+			expression:  "CASE WHEN TRUE THEN (1, 2) END",
+			expectedErr: "Operand should contain 1 column(s)",
+		}, {
+			expression:  "CASE WHEN TRUE THEN 1 ELSE (1, 2) END",
+			expectedErr: "Operand should contain 1 column(s)",
+		}, {
+			expression:  "0 IN (JSON_EXTRACT('{}', (1, 2, 3) = (1, 2)))",
+			expectedErr: "Operand should contain 3 column(s)",
+		}, {
+			expression:  "FALSE IN (REGEXP_LIKE(NULL, SPACE(TRUE), (TRUE, FALSE)))",
+			expectedErr: "Operand should contain 1 column(s)",
 		},
 	}
 
@@ -696,4 +717,178 @@ func TestBindVarType(t *testing.T) {
 		Environment: venv,
 	})
 	require.NoError(t, err)
+}
+
+// TestInExprJSONScanPrefix pins the translation-time IN type-scan prefix:
+// MySQL inspects RHS elements in order and stops after the first one that is
+// not constant for one execution, the stopper included. Bind parameters and
+// statement-stable functions continue the scan; columns and volatile
+// functions stop it.
+func TestInExprJSONScanPrefix(t *testing.T) {
+	testCases := []struct {
+		expression string
+		prefix     int
+		domain     inJSONDomain
+	}{
+		{`0 IN (1, '0', JSON_ARRAY())`, 3, inJSONYes},
+		{`0 IN (:v, '0', JSON_ARRAY())`, 3, inJSONYes},
+		{`0 IN (:v + 1, '0', JSON_ARRAY())`, 3, inJSONYes},
+		{`0 IN (NOW(), '0', JSON_ARRAY())`, 3, inJSONYes},
+		{`0 IN (CURDATE(), '0', JSON_ARRAY())`, 3, inJSONYes},
+		{`0 IN (USER(), '0', JSON_ARRAY())`, 3, inJSONYes},
+		{`0 IN (DATABASE(), '0', JSON_ARRAY())`, 3, inJSONYes},
+		{`0 IN (column0, '0', JSON_ARRAY())`, 1, inJSONUnknown},
+		{`0 IN (column0 + 1, '0', JSON_ARRAY())`, 1, inJSONUnknown},
+		{`0 IN (column0, JSON_ARRAY(), column0)`, 1, inJSONUnknown},
+		{`0 IN (SYSDATE(), '0', JSON_ARRAY())`, 1, inJSONNo},
+		{`0 IN (UUID(), '0', JSON_ARRAY())`, 1, inJSONNo},
+		{`0 IN (RANDOM_BYTES(8), '0', JSON_ARRAY())`, 1, inJSONNo},
+		{`0 IN ('0', 1)`, 2, inJSONNo},
+		{`JSON_ARRAY() IN (column0, '0')`, 1, inJSONYes},
+	}
+
+	venv := vtenv.NewTestEnv()
+	fields := []*querypb.Field{{Name: "column0", Type: sqltypes.Int64, ColumnType: "BIGINT"}}
+	for _, tc := range testCases {
+		t.Run(tc.expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.expression)
+			require.NoError(t, err)
+
+			translated, err := Translate(expr, &Config{
+				ResolveColumn:     FieldResolver(fields).Column,
+				Collation:         collations.CollationUtf8mb4ID,
+				Environment:       venv,
+				NoConstantFolding: true,
+				NoCompilation:     true,
+			})
+			require.NoError(t, err)
+
+			in, ok := translated.(*UntypedExpr).ir.(*InExpr)
+			require.True(t, ok, "expected an InExpr translation")
+			assert.Equal(t, tc.prefix, in.JSONScanRHS, "wrong type-scan prefix")
+			assert.Equal(t, tc.domain, in.PrefixJSON, "wrong declared-JSON tri-state")
+		})
+	}
+}
+
+// TestInExprJSONScanPrefixOffsets pins the type-scan prefix over planner
+// offsets: an aggregation pushes the constants of the expression it projects
+// into its input, and an offset reading such a constant continues the scan as
+// the constant itself does.
+func TestInExprJSONScanPrefixOffsets(t *testing.T) {
+	testCases := []struct {
+		expression string
+		prefix     int
+	}{
+		{`0 IN ('0', JSON_ARRAY(), column0)`, 3},
+		{`0 IN (:v, JSON_ARRAY(), column0)`, 3},
+		{`0 IN (column0, '0', JSON_ARRAY())`, 1},
+		{`0 IN (UUID(), '0', JSON_ARRAY())`, 1},
+	}
+
+	venv := vtenv.NewTestEnv()
+	for _, tc := range testCases {
+		t.Run(tc.expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.expression)
+			require.NoError(t, err)
+			cmp := expr.(*sqlparser.ComparisonExpr)
+			cmp.Left = sqlparser.NewOffset(0, cmp.Left)
+			tuple := cmp.Right.(sqlparser.ValTuple)
+			for idx, el := range tuple {
+				tuple[idx] = sqlparser.NewOffset(idx+1, el)
+			}
+
+			translated, err := Translate(expr, &Config{
+				Collation:         collations.CollationUtf8mb4ID,
+				Environment:       venv,
+				NoConstantFolding: true,
+				NoCompilation:     true,
+			})
+			require.NoError(t, err)
+
+			in, ok := translated.(*UntypedExpr).ir.(*InExpr)
+			require.True(t, ok, "expected an InExpr translation")
+			assert.Equal(t, tc.prefix, in.JSONScanRHS, "wrong type-scan prefix")
+		})
+	}
+}
+
+// countingOperand is an operand that counts how often translation visits,
+// compiles and simplifies it.
+type countingOperand struct {
+	CallExpr
+	visits, compiles, simplifies, constChecks int
+}
+
+func (c *countingOperand) callable() []IR {
+	c.visits++
+	return nil
+}
+
+func (c *countingOperand) compile(comp *compiler) (ctype, error) {
+	c.compiles++
+	comp.asm.adjustStack(1)
+	return ctype{Type: sqltypes.Int64, Col: collationNumeric}, nil
+}
+
+func (c *countingOperand) constant() bool {
+	return false
+}
+
+func (c *countingOperand) constForExecution() bool {
+	c.constChecks++
+	return true
+}
+
+func (c *countingOperand) simplify(*ExpressionEnv) error {
+	c.simplifies++
+	return nil
+}
+
+// TestNestedComparisonTranslation pins the translation cost of nested IN:
+// resolving the comparison classes and the type scan of every level must not
+// compile, validate, simplify or walk the innermost operand once per level.
+func TestNestedComparisonTranslation(t *testing.T) {
+	lit := func(i int64) IR { return NewLiteralInt(i) }
+
+	testCases := []struct {
+		name string
+		nest func(ast *astCompiler, inner IR) (IR, error)
+	}{
+		{"IN left operand", func(ast *astCompiler, inner IR) (IR, error) {
+			return ast.translateComparisonExpr2(sqlparser.InOp, inner, TupleExpr{lit(0), lit(1)})
+		}},
+		{"IN list element", func(ast *astCompiler, inner IR) (IR, error) {
+			return ast.translateComparisonExpr2(sqlparser.InOp, lit(1), TupleExpr{inner, lit(2)})
+		}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			venv := vtenv.NewTestEnv()
+			count := func(depth int) *countingOperand {
+				ast := astCompiler{cfg: &Config{
+					Collation:   collations.CollationUtf8mb4ID,
+					Environment: venv,
+				}}
+				operand := &countingOperand{}
+				var expr IR = operand
+				for range depth {
+					var err error
+					expr, err = tc.nest(&ast, expr)
+					require.NoError(t, err)
+				}
+				require.NoError(t, ast.cardExpr(expr))
+				_, err := simplifyExpr(EmptyExpressionEnv(venv), expr)
+				require.NoError(t, err)
+				return operand
+			}
+
+			shallow, deep := count(2), count(16)
+			assert.Equal(t, shallow.visits, deep.visits, "cardinality checks of the innermost operand")
+			assert.Equal(t, shallow.compiles, deep.compiles, "compiles of the innermost operand")
+			assert.Equal(t, shallow.simplifies, deep.simplifies, "simplifications of the innermost operand")
+			assert.Equal(t, shallow.constChecks, deep.constChecks, "constForExecution checks of the innermost operand")
+		})
+	}
 }

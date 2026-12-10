@@ -182,11 +182,13 @@ func (e *evalBytes) truncateInPlace(size int) {
 	}
 }
 
-func (e *evalBytes) toDateBestEffort() datetime.DateTime {
-	if t, _, _ := datetime.ParseDateTime(e.string(), -1); !t.IsZero() {
+// toDateBestEffort reads the text of a string, ENUM or SET value as a date.
+func toDateBestEffort(e eval) datetime.DateTime {
+	text := hack.String(e.ToRawBytes())
+	if t, _, _ := datetime.ParseDateTime(text, -1); !t.IsZero() {
 		return t
 	}
-	if t, _ := datetime.ParseDate(e.string()); !t.IsZero() {
+	if t, _ := datetime.ParseDate(text); !t.IsZero() {
 		return datetime.DateTime{Date: t}
 	}
 	return datetime.DateTime{}

@@ -152,3 +152,49 @@ func TestFilterStreaming(t *testing.T) {
 		})
 	}
 }
+
+func TestFilterFieldTypes(t *testing.T) {
+	// The predicate is not typed at plan time and a NULL carries no type of
+	// its own: only the input's fields declare j as JSON, which makes MySQL
+	// compare 0 and '0' as JSON values.
+	collationEnv := collations.MySQL8()
+	utf8mb4Bin := collationEnv.LookupByName("utf8mb4_bin")
+	fields := sqltypes.MakeTestFields("id|j", "int64|json")
+	predicate, err := sqlparser.NewTestParser().ParseExpr(`0 in (j, '0')`)
+	require.NoError(t, err)
+	pred, err := evalengine.Translate(predicate, &evalengine.Config{
+		Collation:     utf8mb4Bin,
+		ResolveColumn: evalengine.FieldResolver(fields).Column,
+		Environment:   vtenv.NewTestEnv(),
+	})
+	require.NoError(t, err)
+	expRes := `[[INT64(2) JSON("0")]]`
+
+	t.Run("execute", func(t *testing.T) {
+		filter := &Filter{
+			Predicate: pred,
+			Input:     &fakePrimitive{results: []*sqltypes.Result{sqltypes.MakeTestResult(fields, "1|null", "2|0", `3|"0"`)}},
+		}
+		qr, err := filter.TryExecute(t.Context(), &noopVCursor{}, nil, false)
+		require.NoError(t, err)
+		require.Equal(t, expRes, fmt.Sprintf("%v", qr.Rows))
+	})
+
+	t.Run("stream", func(t *testing.T) {
+		// Only the first chunk carries the fields.
+		filter := &Filter{
+			Predicate: pred,
+			Input: &fakePrimitive{
+				results:             sqltypes.MakeTestStreamingResults(fields, "2|0", `3|"0"`, "---", "1|null"),
+				allResultsInOneCall: true,
+			},
+		}
+		qr := &sqltypes.Result{}
+		err := filter.TryStreamExecute(t.Context(), &noopVCursor{}, nil, true, func(result *sqltypes.Result) error {
+			qr.Rows = append(qr.Rows, result.Rows...)
+			return nil
+		})
+		require.NoError(t, err)
+		require.NoError(t, sqltypes.RowsEqualsStr(expRes, qr.Rows))
+	})
+}

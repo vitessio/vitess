@@ -573,7 +573,7 @@ func (r *builtinRegexpInstr) compile(c *compiler) (ctype, error) {
 	c.asm.Fn_REGEXP_INSTR(icuregex.NewMatcher(p), colldata.Lookup(merged.Collation).Charset(), len(r.Arguments)-1)
 	c.asm.jumpDestination(skips...)
 
-	return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: input.Flag | pat.Flag | flagIsBoolean}, nil
+	return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: input.Flag | pat.Flag | pos.Flag | occ.Flag | returnOpt.Flag | matchType.Flag}, nil
 }
 
 var _ IR = (*builtinRegexpInstr)(nil)
