@@ -1271,3 +1271,36 @@ func TestSettingsPoolTransactionPartlyRefusedSet(t *testing.T) {
 		utils.Exec(t, other, "rollback")
 	}
 }
+
+// TestSetVarOnReservedAndLockConnections: on a vtgate that advertises MySQL
+// 8.0, a SET of a variable a SET_VAR hint carries goes to the reserved
+// connections and the lock connection. A value MySQL refuses fails the SET,
+// and the reserved and lock connections keep working. An accepted value
+// reaches a reserved connection.
+func TestSetVarOnReservedAndLockConnections(t *testing.T) {
+	connect := func(t *testing.T) *mysql.Conn {
+		conn, err := mysql.Connect(t.Context(), &vtParams80)
+		require.NoError(t, err)
+		t.Cleanup(conn.Close)
+		return conn
+	}
+	t.Run("refused with a lock connection", func(t *testing.T) {
+		conn := connect(t)
+		utils.AssertMatches(t, conn, "select get_lock('setvar_lock', 1) from dual", "[[INT64(1)]]")
+		_, err := utils.ExecAllowError(t, conn, "set optimizer_switch = 'bogus=on'")
+		require.ErrorContains(t, err, "can't be set to the value")
+		utils.AssertMatches(t, conn, "select release_lock('setvar_lock') from dual", "[[INT64(1)]]")
+	})
+	t.Run("reserved connection", func(t *testing.T) {
+		conn := connect(t)
+		utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+		utils.Exec(t, conn, "create temporary table setvar_temp(id bigint primary key)")
+		_, err := utils.ExecAllowError(t, conn, "set optimizer_switch = 'bogus=on'")
+		require.ErrorContains(t, err, "can't be set to the value")
+		utils.Exec(t, conn, "select id from setvar_temp")
+		utils.Exec(t, conn, "set optimizer_switch = 'index_merge=off'")
+		value, _ := connValue(t, conn, "optimizer_switch")
+		assert.Contains(t, value, "index_merge=off")
+		utils.Exec(t, conn, "select id from setvar_temp")
+	})
+}

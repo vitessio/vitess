@@ -20,6 +20,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path"
 	"testing"
 
 	"vitess.io/vitess/go/test/endtoend/utils"
@@ -100,6 +101,10 @@ CREATE TABLE test_vdx (
 	`
 )
 
+// vtParams80 is a vtgate that advertises MySQL 8.0, where a SET of a
+// variable a SET_VAR hint carries takes its own path.
+var vtParams80 mysql.ConnParams
+
 func TestMain(m *testing.M) {
 	flag.Parse()
 
@@ -135,6 +140,20 @@ func TestMain(m *testing.M) {
 		vtParams = mysql.ConnParams{
 			Host: clusterInstance.Hostname,
 			Port: clusterInstance.VtgateMySQLPort,
+		}
+
+		extraArgs, grpcPort, mysqlPort := clusterInstance.VtGateExtraArgs, clusterInstance.VtgateGrpcPort, clusterInstance.VtgateMySQLPort
+		clusterInstance.VtGateExtraArgs = []string{"--lock-heartbeat-time", "2s", "--mysql-server-version", "8.0.40"}
+		vtgate80 := clusterInstance.NewVtgateInstance()
+		clusterInstance.VtGateExtraArgs, clusterInstance.VtgateGrpcPort, clusterInstance.VtgateMySQLPort = extraArgs, grpcPort, mysqlPort
+		vtgate80.MySQLServerSocketPath = path.Join(clusterInstance.TmpDirectory, "mysql80.sock")
+		if err := vtgate80.Setup(); err != nil {
+			return 1
+		}
+		defer vtgate80.TearDown()
+		vtParams80 = mysql.ConnParams{
+			Host: clusterInstance.Hostname,
+			Port: vtgate80.MySQLServerPort,
 		}
 		return m.Run()
 	}()
