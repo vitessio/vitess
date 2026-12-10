@@ -79,10 +79,15 @@ func TestBackupExecutesBackupWithScopedParams(t *testing.T) {
 // which Backup would otherwise silently drop before they reach the backup engine.
 func TestBackupParamsCopy(t *testing.T) {
 	called := false
+	resetCalled := false
 	params := BackupParams{
 		IncludeBinlogs: true,
 		VerifyPosition: func(context.Context, replication.Position) error {
 			called = true
+			return nil
+		},
+		ResetSuperReadOnly: func(context.Context, ResetSuperReadOnlyFunc) error {
+			resetCalled = true
 			return nil
 		},
 	}
@@ -91,6 +96,9 @@ func TestBackupParamsCopy(t *testing.T) {
 	require.NotNil(t, copied.VerifyPosition)
 	require.NoError(t, copied.VerifyPosition(t.Context(), replication.Position{}))
 	assert.True(t, called)
+	require.NotNil(t, copied.ResetSuperReadOnly)
+	require.NoError(t, copied.ResetSuperReadOnly(t.Context(), nil))
+	assert.True(t, resetCalled)
 }
 
 // TestBackupRejectsIncludeBinlogsWithOtherEngine tests that Backup refuses
@@ -1116,6 +1124,45 @@ func TestExecuteBackupInitSQL(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, superReadOnlyDuringQueries, "super_read_only should be disabled during query execution")
 		assert.True(t, mysqld.SuperReadOnly.Load(), "super_read_only should be reset to true after queries complete")
+	})
+
+	// Test that ResetSuperReadOnly can skip restoring super_read_only and receives
+	// a non-canceled context even when the parent context is canceled.
+	t.Run("ResetSuperReadOnly can skip reset", func(t *testing.T) {
+		sqldb := fakesqldb.New(t)
+		defer sqldb.Close()
+		mysqld := NewFakeMysqlDaemon(sqldb)
+		defer mysqld.Close()
+
+		mysqld.SuperReadOnly.Store(true)
+		mysqld.ExpectedExecuteSuperQueryList = []string{"OPTIMIZE TABLE foo"}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		mysqld.ExecuteSuperQueryListCallback = cancel
+
+		hookCalled := false
+		var hookCtxErr error
+		params := &BackupParams{
+			TabletType: topodatapb.TabletType_REPLICA,
+			InitSQL: &tabletmanagerdatapb.BackupRequest_InitSQL{
+				Queries:     []string{"OPTIMIZE TABLE foo"},
+				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA},
+				Timeout:     protoutil.DurationToProto(30 * time.Second),
+			},
+			Mysqld: mysqld,
+			Logger: logutil.NewMemoryLogger(),
+			ResetSuperReadOnly: func(resetCtx context.Context, _ ResetSuperReadOnlyFunc) error {
+				hookCalled = true
+				hookCtxErr = resetCtx.Err()
+				return nil
+			},
+		}
+
+		err := ExecuteBackupInitSQL(ctx, params)
+		require.NoError(t, err)
+		assert.True(t, hookCalled, "ResetSuperReadOnly hook should be called")
+		require.NoError(t, hookCtxErr, "reset context should not be canceled when parent context is canceled")
+		assert.False(t, mysqld.SuperReadOnly.Load(), "super_read_only should remain false when reset is skipped")
 	})
 
 	// Test that super_read_only is not reset when it was already off.
