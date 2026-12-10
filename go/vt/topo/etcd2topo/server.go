@@ -113,38 +113,47 @@ func (s *Server) Close() {
 	s.cli = nil
 }
 
-func newTLSConfig(certPath, keyPath, caPath string) (*tls.Config, error) {
-	var tlscfg *tls.Config
-	// If TLS is enabled, attach TLS config info.
-	if certPath != "" && keyPath != "" {
-		var (
-			cert *tls.Certificate
-			cp   *x509.CertPool
-			err  error
-		)
+func newTLSConfig(endpoint, certPath, keyPath, caPath string) (*tls.Config, error) {
+	var (
+		tlscfg *tls.Config
+		cert   *tls.Certificate
+		cp     *x509.CertPool
+		err    error
+	)
 
+	if certPath != "" && keyPath != "" {
 		cert, err = tlsutil.NewCert(certPath, keyPath, nil)
 		if err != nil {
 			return nil, err
 		}
+	}
 
-		if caPath != "" {
-			cp, err = tlsutil.NewCertPool([]string{caPath})
-			if err != nil {
-				return nil, err
-			}
+	if caPath != "" && (cert != nil || requiresTLS(endpoint)) {
+		cp, err = tlsutil.NewCertPool([]string{caPath})
+		if err != nil {
+			return nil, err
 		}
+	}
 
+	if (certPath != "" && keyPath != "") || (caPath != "" && requiresTLS(endpoint)) {
 		tlscfg = &tls.Config{
 			MinVersion:         tls.VersionTLS12,
 			RootCAs:            cp,
 			InsecureSkipVerify: false,
 		}
+
 		if cert != nil {
 			tlscfg.Certificates = []tls.Certificate{*cert}
 		}
 	}
+
 	return tlscfg, nil
+}
+
+func requiresTLS(endpoint string) bool {
+	endpoint = strings.ToLower(endpoint)
+	return strings.HasPrefix(endpoint, "https://") ||
+		strings.HasPrefix(endpoint, "unixs:")
 }
 
 // NewServerWithOpts creates a new server with the provided TLS options
@@ -155,7 +164,7 @@ func NewServerWithOpts(serverAddr, root, certPath, keyPath, caPath string) (*Ser
 		DialTimeout: 5 * time.Second,
 	}
 
-	tlscfg, err := newTLSConfig(certPath, keyPath, caPath)
+	tlscfg, err := newTLSConfig(config.Endpoints[0], certPath, keyPath, caPath)
 	if err != nil {
 		return nil, err
 	}

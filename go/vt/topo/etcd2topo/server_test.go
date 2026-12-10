@@ -31,6 +31,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/client/pkg/v3/tlsutil"
 
 	"vitess.io/vitess/go/testfiles"
 	"vitess.io/vitess/go/vt/log"
@@ -100,7 +101,7 @@ func startEtcd(t *testing.T, clientPort, peerPort int) (string, *exec.Cmd) {
 }
 
 // startEtcdWithTLS starts an etcd subprocess with TLS setup, and waits for it to be ready.
-func startEtcdWithTLS(t *testing.T) (string, *tlstest.ClientServerKeyPairs) {
+func startEtcdWithTLS(t *testing.T, requireClientCert bool) (string, *tlstest.ClientServerKeyPairs) {
 	// Create a temporary directory.
 	dataDir := t.TempDir()
 
@@ -111,7 +112,7 @@ func startEtcdWithTLS(t *testing.T) (string, *tlstest.ClientServerKeyPairs) {
 
 	certs := tlstest.CreateClientServerCertPairs(dataDir)
 
-	cmd := exec.Command("etcd",
+	args := []string{
 		"-name", name,
 		"-advertise-client-urls", clientAddr,
 		"-initial-advertise-peer-urls", peerAddr,
@@ -120,19 +121,27 @@ func startEtcdWithTLS(t *testing.T) (string, *tlstest.ClientServerKeyPairs) {
 		"-initial-cluster", initialCluster,
 		"-cert-file", certs.ServerCert,
 		"-key-file", certs.ServerKey,
-		"-trusted-ca-file", certs.ClientCA,
 		"-peer-trusted-ca-file", certs.ClientCA,
 		"-peer-cert-file", certs.ServerCert,
 		"-peer-key-file", certs.ServerKey,
-		"-client-cert-auth",
-		"-data-dir", dataDir)
+		"-data-dir", dataDir,
+	}
+
+	if requireClientCert {
+		args = append(args,
+			"-trusted-ca-file", certs.ClientCA,
+			"-client-cert-auth",
+		)
+	}
+
+	cmd := exec.Command("etcd", args...)
 
 	cmd.Stderr = os.Stderr
 	cmd.Stdout = os.Stdout
 	err := cmd.Start()
 	require.NoError(t, err)
 
-	tlsConfig, err := newTLSConfig(certs.ClientCert, certs.ClientKey, certs.ServerCA)
+	tlsConfig, err := newTLSConfig("https://localhost:2379", certs.ClientCert, certs.ClientKey, certs.ServerCA)
 	require.NoError(t, err)
 
 	var cli *clientv3.Client
@@ -203,6 +212,48 @@ func TestNewServerAgainstUnreachableEtcd(t *testing.T) {
 	require.Error(t, err, "NewServer should fail when no etcd is reachable at the given address")
 }
 
+// TestNewTLSConfigWithCAOnly verifies that TLS configuration is created
+// when only a CA certificate is provided.
+func TestNewTLSConfigWithCAOnly(t *testing.T) {
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+
+	tlsConfig, err := newTLSConfig("https://localhost:2379", "", "", certs.ServerCA)
+	require.NoError(t, err)
+	require.NotNil(t, tlsConfig)
+	want, err := tlsutil.NewCertPool([]string{certs.ServerCA})
+	require.NoError(t, err)
+	require.True(t, want.Equal(tlsConfig.RootCAs))
+}
+
+// TestNewTLSConfigWithCAOnlyPlaintextEndpoint verifies that a CA-only
+// configuration does not enable TLS for a plaintext endpoint.
+func TestNewTLSConfigWithCAOnlyPlaintextEndpoint(t *testing.T) {
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+
+	tlsConfig, err := newTLSConfig("localhost:2379", "", "", certs.ServerCA)
+	require.NoError(t, err)
+	require.Nil(t, tlsConfig)
+}
+
+// TestNewTLSConfigWithClientCertAndCAOnBareEndpoint verifies that a
+// client certificate enables TLS and that the CA is loaded for a bare endpoint.
+func TestNewTLSConfigWithClientCertAndCAOnBareEndpoint(t *testing.T) {
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+
+	tlsConfig, err := newTLSConfig(
+		"localhost:2379",
+		certs.ClientCert,
+		certs.ClientKey,
+		certs.ServerCA,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, tlsConfig)
+
+	want, err := tlsutil.NewCertPool([]string{certs.ServerCA})
+	require.NoError(t, err)
+	require.True(t, want.Equal(tlsConfig.RootCAs))
+}
+
 // TestNewUniqueEphemeralKVLogsDeleteFailure cancels the lock node creation
 // against an etcd address nobody is listening on, so the cleanup delete
 // fails too.
@@ -235,7 +286,7 @@ func TestNewUniqueEphemeralKVLogsDeleteFailure(t *testing.T) {
 
 func TestEtcd2TLS(t *testing.T) {
 	// Start a single etcd in the background.
-	clientAddr, certs := startEtcdWithTLS(t)
+	clientAddr, certs := startEtcdWithTLS(t, true)
 
 	testIndex := 0
 	testRoot := fmt.Sprintf("/test-%v", testIndex)
@@ -253,6 +304,27 @@ func TestEtcd2TLS(t *testing.T) {
 	val, _, err := server.Get(testCtx, testKey)
 	require.NoError(t, err)
 	require.Equalf(t, testVal, string(val), "Value returned doesn't match %s, err: %v", testVal, err)
+}
+
+// TestEtcd2TLSWithCAOnly verifies that a CA-only client can connect to
+// an etcd server that does not require a client certificate.
+func TestEtcd2TLSWithCAOnly(t *testing.T) {
+	clientAddr, certs := startEtcdWithTLS(t, false)
+
+	server, err := NewServerWithOpts(clientAddr, "/test-ca-only", "", "", certs.ServerCA)
+	require.NoError(t, err)
+	defer server.Close()
+
+	testCtx := t.Context()
+	testKey := "ca-only-testkey"
+	testVal := "ca-only-testval"
+
+	_, err = server.Create(testCtx, testKey, []byte(testVal))
+	require.NoError(t, err)
+
+	val, _, err := server.Get(testCtx, testKey)
+	require.NoError(t, err)
+	require.Equal(t, testVal, string(val))
 }
 
 func TestEtcd2Topo(t *testing.T) {
