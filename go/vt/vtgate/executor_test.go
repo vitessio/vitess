@@ -4602,6 +4602,47 @@ func TestTargetedSetOnReservedConnection(t *testing.T) {
 	})
 }
 
+// TestTargetedSetInTransaction: a targeted SET in a transaction can reach
+// a reserved connection that was behind in its catch-up, before the
+// transaction begins on it, and then fail inside the transaction. The
+// connection is marked under no transaction, so a 1766 under this one
+// doesn't clear the mark, and its next query fails instead of running on a
+// value the session doesn't store.
+func TestTargetedSetInTransaction(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "connection that was behind", err: notSettableInTx},
+		{name: "connection that was behind, no known outcome", err: deadline()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newSettingsEnv(t)
+			first := env.primaries["-20"]
+			session := reservedSession(KsTestSharded + ":-20")
+			session.SetSystemVariable("explicit_defaults_for_timestamp", "0")
+			env.exec(t, session, "select 1 from user")
+			ss := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY)
+			session.SetSystemVariable("default_week_format", "1")
+			env.exec(t, session, "begin")
+			sent(first)
+
+			failSQL(first, "set explicit_defaults_for_timestamp = 1", tc.err)
+			require.Error(t, env.execErr(session, "set explicit_defaults_for_timestamp = 1"))
+			assert.Equal(t, []string{
+				"set default_week_format = 1, explicit_defaults_for_timestamp = 1",
+				"set explicit_defaults_for_timestamp = 1",
+			}, sqls(sent(first)), "the catch-up before the begin applied 1")
+			assert.Equal(t, "0", session.SystemVariables["explicit_defaults_for_timestamp"])
+			require.NotZero(t, ss.TransactionId)
+			assert.Equal(t, map[string]int64{"explicit_defaults_for_timestamp": 0}, ss.UncertainSettings)
+
+			failSQL(first, "set explicit_defaults_for_timestamp = 0", notSettableInTx)
+			require.ErrorContains(t, env.execErr(session, "select 1 from user"), "within a transaction")
+		})
+	}
+}
+
 // TestTargetedSetKeyRange is mattlord's point 5: a SET targeted at a key
 // range that resolves to several shards is evaluated on the first and runs
 // only there. The other shards' connections get the value in their next

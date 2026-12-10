@@ -1044,6 +1044,36 @@ func TestSetExplicitDefaultsInTransaction(t *testing.T) {
 	assert.Equal(t, strings.Replace(global, "index_merge=on", "index_merge=off", 1), session)
 }
 
+// TestTargetedSetBeforeTransaction: a targeted SET of
+// explicit_defaults_for_timestamp in a transaction reaches a reserved
+// connection that was behind in its catch-up, before the transaction begins
+// on it, and then fails with 1766. The session doesn't store the value, so
+// the connection's next query in the transaction fails instead of running
+// with it, and the connection gets the session's value after the rollback.
+func TestTargetedSetBeforeTransaction(t *testing.T) {
+	conn, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	utils.Exec(t, conn, "set explicit_defaults_for_timestamp = 0")
+	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+	utils.Exec(t, conn, "create temporary table before_tx(id bigint)")
+	// a SET on 80- leaves -80's reserved connection behind
+	utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
+	utils.Exec(t, conn, "set default_week_format = 1")
+
+	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+	utils.Exec(t, conn, "begin")
+	_, err = utils.ExecAllowError(t, conn, "set explicit_defaults_for_timestamp = 1")
+	require.ErrorContains(t, err, "(errno 1766)")
+	_, err = utils.ExecAllowError(t, conn, "select id from test where id = 1")
+	require.ErrorContains(t, err, "(errno 1766)", "the connection holds a value the session doesn't store")
+	utils.Exec(t, conn, "rollback")
+
+	value, _ := connValue(t, conn, "explicit_defaults_for_timestamp")
+	assert.Equal(t, "OFF", value)
+}
+
 // TestInvalidReservedConnValueRecovers is #21150: a fresh session stores a
 // value MySQL refuses, every query that reserves a connection fails with
 // MySQL's error, and a corrective SET gets through and fixes the session.

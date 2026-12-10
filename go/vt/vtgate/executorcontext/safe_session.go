@@ -731,7 +731,7 @@ func (session *SafeSession) MarkSystemVariableUncertain(target *querypb.Target, 
 	if ss == nil || ss.ReservedId == 0 {
 		return
 	}
-	markUncertainLocked(ss, name)
+	markUncertainLocked(ss, name, ss.TransactionId)
 }
 
 // MarkLockSystemVariableUncertain marks name on the lock session's reserved
@@ -742,14 +742,21 @@ func (session *SafeSession) MarkLockSystemVariableUncertain(name string) {
 	if session.LockSession == nil || session.LockSession.ReservedId == 0 {
 		return
 	}
-	markUncertainLocked(session.LockSession, name)
+	markUncertainLocked(session.LockSession, name, session.LockSession.TransactionId)
 }
 
-func markUncertainLocked(ss *vtgatepb.Session_ShardSession, name string) {
+// markUncertainLocked marks name on ss under the transaction transactionID.
+// A mark ss already has for name keeps its transaction: the value may have
+// reached the connection then, and a 1766 under a later transaction doesn't
+// show that it didn't.
+func markUncertainLocked(ss *vtgatepb.Session_ShardSession, name string, transactionID int64) {
 	if ss.UncertainSettings == nil {
 		ss.UncertainSettings = make(map[string]int64, 1)
 	}
-	ss.UncertainSettings[name] = ss.TransactionId
+	if _, marked := ss.UncertainSettings[name]; marked {
+		return
+	}
+	ss.UncertainSettings[name] = transactionID
 }
 
 // ReservedConnTargets returns the targets of the shard sessions that hold a
@@ -988,7 +995,9 @@ func (session *SafeSession) SetSystemVariable(name string, expr string) {
 // returns a func that restores the previous value and version, for a send
 // that failed. The restore also marks each of those reserved connections it
 // didn't move: the catch-up before the set may have applied the value there,
-// whatever error the send then met. It returns nil when nothing changed.
+// whatever error the send then met, and before the transaction it is in
+// began, so the mark carries the transaction the connection had before the
+// send. It returns nil when nothing changed.
 func (session *SafeSession) SetSystemVariableToSend(name string, expr string, targets []*querypb.Target, lock bool) (restore func()) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
@@ -1006,6 +1015,7 @@ func (session *SafeSession) SetSystemVariableToSend(name string, expr string, ta
 		sent = append(sent, session.LockSession)
 	}
 	var behind []*vtgatepb.Session_ShardSession
+	var behindTx []int64
 	for _, ss := range sent {
 		if ss == nil || ss.ReservedId == 0 {
 			continue
@@ -1014,6 +1024,7 @@ func (session *SafeSession) SetSystemVariableToSend(name string, expr string, ta
 			ss.SettingsVersion = session.SettingsVersion
 		} else {
 			behind = append(behind, ss)
+			behindTx = append(behindTx, ss.TransactionId)
 		}
 	}
 	return func() {
@@ -1029,8 +1040,8 @@ func (session *SafeSession) SetSystemVariableToSend(name string, expr string, ta
 		} else {
 			delete(session.SystemVariableVersions, name)
 		}
-		for _, ss := range behind {
-			markUncertainLocked(ss, name)
+		for i, ss := range behind {
+			markUncertainLocked(ss, name, behindTx[i])
 		}
 	}
 }
