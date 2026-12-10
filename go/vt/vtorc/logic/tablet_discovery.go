@@ -426,23 +426,10 @@ func refreshTablets(tablets []*topo.TabletInfo, query string, args []any, loader
 		log.Error("Failed to read tablets to forget", slog.Any("error", err))
 	}
 	for _, tabletAlias := range toForget {
-		forgetTablet(tabletAlias)
+		if err := inst.ForgetInstance(tabletAlias); err != nil {
+			log.Error("Failed to forget instance", slog.String("tablet", topoproto.TabletAliasString(tabletAlias)), slog.Any("error", err))
+		}
 	}
-}
-
-// forgetTablet forgets one tablet and deletes its detected-problems series.
-// The metric cleanup runs even when ForgetInstance reports the instance
-// already absent (not-found): the vitess_tablet row is gone at that point, so
-// no later refresh retries, and any leftover series would be exported forever.
-func forgetTablet(tabletAlias *topodatapb.TabletAlias) {
-	tabletAliasString := topoproto.TabletAliasString(tabletAlias)
-	if err := inst.ForgetInstance(tabletAlias); err != nil {
-		log.Error("Failed to forget instance", slog.String("tablet", tabletAliasString), slog.Any("error", err))
-	}
-	// ForgetInstance deletes the tablet's errant-GTID series, which lives
-	// in the inst package. Delete its detected-problems series too, which
-	// lives here, so a forgotten tablet leaves no series behind.
-	deleteDetectedProblemsForTablet(tabletAliasString)
 }
 
 // tabletUndoDemotePrimary calls the said RPC for the given tablet.

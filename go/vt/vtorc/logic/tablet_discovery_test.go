@@ -105,37 +105,11 @@ var (
 	}
 )
 
-// TestForgetTabletCleansMetricsWhenInstanceNotFound verifies that the
-// detected-problems series of a tablet with no database_instance row is
-// deleted even though ForgetInstance returns a not-found error: the tablet
-// row is gone, so no later refresh retries, and the series would otherwise be
-// exported forever.
-func TestForgetTabletCleansMetricsWhenInstanceNotFound(t *testing.T) {
-	// The VTOrc SQLite handle is a process-wide cached singleton
-	// (sqlutils.knownDBs) that Close() does not evict, so a test must not
-	// close it or every later test in the package sees "database is closed".
-	_, _, err := db.OpenVTOrcWithCache()
-	require.NoError(t, err)
-
-	// Use an alias no other test in this package uses: ForgetInstance seeds
-	// the inst-package forgetAliases cache, which logic tests cannot reset.
-	alias := &topodatapb.TabletAlias{Cell: "zone1", Uid: 9999}
-	aliasString := topoproto.TabletAliasString(alias)
-
-	detectedProblems.ResetAll()
-	defer detectedProblems.ResetAll()
-	detectedProblems.Set([]string{string(inst.ReplicationStopped), aliasString, "ks", "0"}, 1)
-
-	forgetTablet(alias)
-
-	_, ok := detectedProblems.Counts()[detectedProblems.GetLabelName(string(inst.ReplicationStopped), aliasString, "ks", "0")]
-	assert.False(t, ok, "the detected-problems series must be deleted even when ForgetInstance reports the instance not found")
-}
-
 // TestRefreshTabletsDeletesSeriesOfDeletedTablet covers the forget path end to
 // end through refreshTablets: a tablet deleted from the topo is forgotten on
-// the next refresh, which must delete its detected-problems series, while a
-// sibling tablet that is still present keeps its series.
+// the next refresh, and the reconcile step on the next CheckAndRecover tick
+// deletes the gauge series of tablets that no longer have a vitess_tablet row,
+// while a sibling tablet that is still present keeps its series.
 func TestRefreshTabletsDeletesSeriesOfDeletedTablet(t *testing.T) {
 	oldTs := ts
 	detectedProblems.ResetAll()
@@ -147,8 +121,6 @@ func TestRefreshTabletsDeletesSeriesOfDeletedTablet(t *testing.T) {
 		db.ClearVTOrcDatabase()
 	}()
 
-	// Use Uids no other test in this package uses: ForgetInstance seeds the
-	// process-wide inst forget cache, which logic tests cannot reset.
 	forgottenTablet := &topodatapb.Tablet{
 		Alias:         &topodatapb.TabletAlias{Cell: cell1, Uid: 9001},
 		Hostname:      hostname,
@@ -170,9 +142,6 @@ func TestRefreshTabletsDeletesSeriesOfDeletedTablet(t *testing.T) {
 	forgottenAlias := topoproto.TabletAliasString(forgottenTablet.Alias)
 	stayingAlias := topoproto.TabletAliasString(stayingTablet.Alias)
 
-	// Init forgetAliases cache in go/vt/vtorc/inst
-	inst.InitializeForgetAliasesCache()
-
 	// Create a memory topo-server and create the keyspace and shard records
 	ctx := t.Context()
 	ts = memorytopo.NewServer(ctx, cell1)
@@ -190,14 +159,18 @@ func TestRefreshTabletsDeletesSeriesOfDeletedTablet(t *testing.T) {
 	detectedProblems.Set([]string{string(inst.ReplicationStopped), stayingAlias, keyspace, shard}, 1)
 
 	// Delete one tablet from the topo and refresh again: the refresh must
-	// forget it and delete its series.
+	// forget it and remove its vitess_tablet row.
 	require.NoError(t, ts.DeleteTablet(ctx, forgottenTablet.Alias))
 	refreshTabletsInKeyspaceShard(ctx, keyspace, shard, func(*topodatapb.TabletAlias) {}, false, nil)
 
+	// The forget no longer deletes gauge series itself: the reconcile step
+	// that runs on every CheckAndRecover tick does.
+	reconcileGaugeSeries()
+
 	_, ok := detectedProblems.Counts()[detectedProblems.GetLabelName(string(inst.ReplicationStopped), forgottenAlias, keyspace, shard)]
-	assert.False(t, ok, "the deleted tablet's detected-problems series must be deleted by the refresh's forget path")
+	assert.False(t, ok, "the deleted tablet's detected-problems series must be deleted by the reconcile step")
 	assert.EqualValues(t, 1, detectedProblems.Counts()[detectedProblems.GetLabelName(string(inst.ReplicationStopped), stayingAlias, keyspace, shard)],
-		"the sibling tablet's detected-problems series must survive the refresh")
+		"the sibling tablet's detected-problems series must survive the reconcile step")
 }
 
 func TestShouldWatchTablet(t *testing.T) {
