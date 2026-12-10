@@ -139,6 +139,9 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 			return err
 		}
 		originalType = tablet.Type
+		if !req.AllowPrimary && originalType == topodatapb.TabletType_PRIMARY {
+			return errors.New("type PRIMARY cannot take backup. if you really need to do this, rerun the backup command with --allow-primary")
+		}
 		// No deferral starts while the backup holds the action lock, but the
 		// watcher can end one from a sample taken before the backup: decide the
 		// cleanup now.
@@ -296,7 +299,11 @@ func (tm *TabletManager) resetSuperReadOnlyAfterInitSQL(reset mysqlctl.ResetSupe
 	defer cancel()
 	readOnly, err := tm.MysqlDaemon.IsReadOnly(checkCtx)
 	if err != nil {
-		return err
+		if tm.Tablet().Type == topodatapb.TabletType_PRIMARY {
+			return err
+		}
+		l.Warn("Failed to read read_only after init SQL queries; restoring super_read_only for non-primary tablet", slog.Any("error", err))
+		return reset()
 	}
 	if !readOnly {
 		l.Info("Skipping super_read_only reset after init SQL queries because read_only is already off")
