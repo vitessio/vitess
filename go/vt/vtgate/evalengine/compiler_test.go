@@ -2168,6 +2168,36 @@ func TestCaseCoalesceFieldPrecision(t *testing.T) {
 	}
 }
 
+// TestCaseCoalesceBindPrecision checks that a compiled CASE or COALESCE keeps
+// the fractional seconds of a chosen temporal bind variable of another
+// temporal type: bind variables have no precision in their static type.
+func TestCaseCoalesceBindPrecision(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	bv := map[string]*querypb.BindVariable{
+		"c":  sqltypes.Int64BindVariable(1),
+		"ts": {Type: sqltypes.Timestamp, Value: []byte("2026-01-01 12:00:00.123456")},
+		"dt": {Type: sqltypes.Datetime, Value: []byte("2026-01-01 12:00:00")},
+	}
+	for _, e := range []string{"COALESCE(:ts, :dt)", "IFNULL(:ts, :dt)", "IF(:c, :ts, :dt)", "CASE WHEN :c THEN :ts ELSE :dt END"} {
+		t.Run(e, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(e + " + 0")
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				Collation:   collations.CollationUtf8mb4ID,
+				Environment: venv,
+			})
+			require.NoError(t, err)
+
+			env := evalengine.NewExpressionEnv(t.Context(), bv, evalengine.NewEmptyVCursor(venv, time.UTC))
+			compiled, err := translated.(*evalengine.UntypedExpr).Compile(env)
+			require.NoError(t, err)
+			res, err := env.Evaluate(compiled)
+			require.NoError(t, err)
+			assert.Equal(t, "DECIMAL(20260101120000.123456)", res.String())
+		})
+	}
+}
+
 // TestFromUnixtimeDecimalPrecision checks that FROM_UNIXTIME of a DECIMAL
 // column typed from its field has the column's scale as its precision, not
 // its total number of digits.

@@ -672,7 +672,11 @@ func coerceResult(e eval, ct ctype, now time.Time, allowZeroDate bool) (eval, er
 		}
 	case sqltypes.IsDateOrTime(ct.Type):
 		ct.Size = temporalPrecision(ct)
-		if e.SQLType() == ct.Type {
+		// keep the fractional seconds of the chosen value, also from another
+		// temporal type: a TIMESTAMP bind variable chosen over a DATETIME one
+		// has a precision that the static type does not know, and wider then
+		// leaves it to the interpreter
+		if _, ok := e.(*evalTemporal); ok && (e.SQLType() == ct.Type || ct.Size >= 0) {
 			ct.Size = max(ct.Size, e.Size())
 		}
 	case sqltypes.IsTextOrBinary(ct.Type):
