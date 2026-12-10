@@ -86,7 +86,7 @@ func (c *compiler) probeOnce(expr IR, compile func(*compiler) (ctype, error)) (c
 // are.
 func (c *compiler) comparisonType() ctype {
 	c.asm.adjustStack(1)
-	return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagIsBoolean | flagNullable}
+	return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagNullable}
 }
 
 // typeOnlyCollation is the numeric collation where only a type is wanted,
@@ -723,6 +723,15 @@ func (c *compiler) compileArgToJSON(expr IR, doct ctype, offset int) (ctype, err
 		return ctype{}, vterrors.Errorf(vtrpc.Code_UNIMPLEMENTED, "Unsupported type conversion: %s AS JSON", doct.Type)
 	}
 	return ctype{Type: sqltypes.TypeJSON, Col: collationJSON}, nil
+}
+
+// compileBoolean marks a boolean operand of a comparison that only learns
+// the types of its operands when it runs, which then compares it with a
+// JSON value the way the interpreter does.
+func (c *compiler) compileBoolean(expr IR, offset int) {
+	if isBoolean(expr) {
+		c.asm.Boolean(offset)
+	}
 }
 
 func (c *compiler) compileToJSONKey(key ctype) error {
