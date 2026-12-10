@@ -55,6 +55,28 @@ func start(t *testing.T) (utils.MySQLCompare, func()) {
 	}
 }
 
+// TestNestedNullableJoin22443 compares null extension and a caller's outer
+// filter against MySQL. The literal disjunction also exercises VTGate's query
+// normalization, which turns the literals into bind variables.
+func TestNestedNullableJoin22443(t *testing.T) {
+	mcmp, closer := start(t)
+	t.Cleanup(closer)
+	t.Cleanup(func() {
+		mcmp.Exec("delete from join_22443_extra")
+		mcmp.Exec("delete from join_22443_user")
+	})
+	mcmp.Exec("insert into join_22443_user(id) values (1), (2), (3)")
+	mcmp.Exec("insert into join_22443_extra(id, user_id) values (101, 1), (103, 3)")
+
+	const nested = "select u2.id, e.id, ue.id from join_22443_user u2 left join " +
+		"(join_22443_user e join join_22443_extra ue on ue.user_id = e.id"
+	const on = ") on e.id = u2.id"
+	const rows = "[[INT64(1) INT64(1) INT64(101)] [INT64(2) NULL NULL] [INT64(3) INT64(3) INT64(103)]]"
+	mcmp.AssertMatchesNoOrder(nested+on, rows)
+	mcmp.AssertMatchesNoOrder(nested+on+" where ue.user_id is null", "[[INT64(2) NULL NULL]]")
+	mcmp.AssertMatchesNoOrder(nested+" and (ue.id = 101 or e.id = 3)"+on, rows)
+}
+
 func TestBitVals(t *testing.T) {
 	mcmp, closer := start(t)
 	defer closer()
