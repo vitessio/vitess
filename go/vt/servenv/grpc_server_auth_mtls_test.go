@@ -39,7 +39,6 @@ import (
 	"google.golang.org/grpc/status"
 
 	"vitess.io/vitess/go/vt/log/logtest"
-	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/vterrors"
 
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
@@ -217,11 +216,13 @@ func TestMtlsAuthPluginNoVerifiedChains(t *testing.T) {
 }
 
 // TestMtlsAuthPluginLogsRejections checks that a rejected client is logged
-// with its certificate subject, and with the subject of a CA certificate in
-// its verified chain that would have matched, so that an operator can tell
-// why a client fails.
+// with the reason, its peer address and its certificate subject, and with the
+// subject of a CA certificate in its verified chain that would have matched,
+// so that an operator can tell why a client fails.
 func TestMtlsAuthPluginLogsRejections(t *testing.T) {
 	const (
+		notTLS          = "rejected a gRPC client that is not connected over TLS"
+		unverified      = "rejected a gRPC client without a verified client certificate; client certificates are only verified with --grpc-ca"
 		rejected        = "rejected a gRPC client whose certificate subject contains none of --grpc-auth-mtls-allowed-substrings"
 		rejectedCAMatch = rejected + "; a CA certificate in its chain matches, but only the client certificate's own subject is checked"
 	)
@@ -230,8 +231,23 @@ func TestMtlsAuthPluginLogsRejections(t *testing.T) {
 	newPlugin := func() *MtlsAuthPlugin {
 		return &MtlsAuthPlugin{
 			clientCertSubstrings: []string{"CN=allowed"},
-			rejectionLogger:      logutil.NewThrottledLogger("test", mtlsRejectionLogInterval),
+			rejectionLogs:        newMtlsRejectionLogs(),
 		}
+	}
+	peerAddr := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 4321}
+	// notTLSContext is the context of an RPC on a connection without TLS.
+	notTLSContext := func() context.Context {
+		return peer.NewContext(t.Context(), &peer.Peer{Addr: peerAddr})
+	}
+	// unverifiedContext is the context of an RPC on a TLS connection whose
+	// client certificate, with an allowed subject, was not verified.
+	unverifiedContext := func() context.Context {
+		return peer.NewContext(t.Context(), &peer.Peer{
+			Addr: peerAddr,
+			AuthInfo: credentials.TLSInfo{State: tls.ConnectionState{
+				PeerCertificates: []*x509.Certificate{{Subject: pkix.Name{CommonName: "allowed"}}},
+			}},
+		})
 	}
 
 	t.Run("unlisted subject", func(t *testing.T) {
@@ -260,14 +276,43 @@ func TestMtlsAuthPluginLogsRejections(t *testing.T) {
 
 	t.Run("no verified chain", func(t *testing.T) {
 		logs := logtest.Capture(t, slog.LevelInfo)
-		ctx := peer.NewContext(t.Context(), &peer.Peer{
-			AuthInfo: credentials.TLSInfo{State: tls.ConnectionState{
-				PeerCertificates: []*x509.Certificate{{Subject: pkix.Name{CommonName: "allowed"}}},
-			}},
-		})
-		_, err := newPlugin().Authenticate(ctx, "/test")
+		_, err := newPlugin().Authenticate(unverifiedContext(), "/test")
 		require.Equal(t, codes.Unauthenticated, status.Code(err))
-		logs.Record(t, "rejected a gRPC client without a verified client certificate")
+
+		record := logs.Record(t, unverified)
+		assert.Equal(t, "WARN", record["level"])
+		assert.Equal(t, "/test", record["method"])
+		assert.Equal(t, "192.0.2.1:4321", record["peer"])
+	})
+
+	t.Run("not connected over TLS", func(t *testing.T) {
+		logs := logtest.Capture(t, slog.LevelInfo)
+		_, err := newPlugin().Authenticate(notTLSContext(), "/test")
+		require.Equal(t, codes.Unauthenticated, status.Code(err))
+
+		record := logs.Record(t, notTLS)
+		assert.Equal(t, "WARN", record["level"])
+		assert.Equal(t, "/test", record["method"])
+		assert.Equal(t, "192.0.2.1:4321", record["peer"])
+	})
+
+	t.Run("each reason has its own rate limit", func(t *testing.T) {
+		// One plugin rejects a client for each reason in turn: a single
+		// rate limit would log only the first of them.
+		logs := logtest.Capture(t, slog.LevelInfo)
+		plugin := newPlugin()
+		for _, ctx := range []context.Context{
+			handshake(t, ca, newTestCert(t, "other", false, ca)),
+			handshake(t, ca, newTestCert(t, "other", false, intermediate), intermediate),
+			unverifiedContext(),
+			notTLSContext(),
+		} {
+			_, err := plugin.Authenticate(ctx, "/test")
+			require.Equal(t, codes.Unauthenticated, status.Code(err))
+		}
+		for _, msg := range []string{rejected, rejectedCAMatch, unverified, notTLS} {
+			logs.Record(t, msg)
+		}
 	})
 
 	t.Run("allowed subject", func(t *testing.T) {
@@ -308,7 +353,7 @@ func TestMtlsAuthPluginInitializer(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.substrings, plugin.(*MtlsAuthPlugin).clientCertSubstrings)
-			assert.NotNil(t, plugin.(*MtlsAuthPlugin).rejectionLogger, "the plugin must log rejected clients")
+			assert.NotNil(t, plugin.(*MtlsAuthPlugin).rejectionLogs, "the plugin must log rejected clients")
 		})
 	}
 }
