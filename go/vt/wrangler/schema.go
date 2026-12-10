@@ -243,10 +243,10 @@ func (wr *Wrangler) CopySchemaShard(ctx context.Context, sourceTabletAlias *topo
 	for _, createSQL := range createSQLstmts {
 		err = wr.applySQLShard(ctx, destTabletInfo, createSQL)
 		if err != nil {
-			return fmt.Errorf("creating a table failed."+
+			return vterrors.Wrapf(err, "creating a table failed."+
 				" Most likely some tables already exist on the destination and differ from the source."+
 				" Please remove all to be copied tables from the destination manually and run this command again."+
-				" Full error: %w", err)
+				" Full error")
 		}
 	}
 
