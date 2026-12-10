@@ -646,14 +646,14 @@ func (c *compiler) compileParseJSON(fn string, doct ctype, offset int) (ctype, e
 	return ctype{Type: sqltypes.TypeJSON, Flag: doct.Flag, Col: collationJSON}, nil
 }
 
-func (c *compiler) compileToJSON(doct ctype, offset int) (ctype, error) {
+func (c *compiler) compileToJSON(expr IR, doct ctype, offset int) (ctype, error) {
 	switch doct.Type {
 	case sqltypes.TypeJSON:
 		return doct, nil
 	case sqltypes.Float64:
 		c.asm.Convert_fj(offset)
 	case sqltypes.Int64:
-		c.asm.Convert_ij(offset, doct.Flag&flagIsBoolean != 0)
+		c.asm.Convert_ij(offset, isBoolean(expr))
 	case sqltypes.Uint64:
 		c.asm.Convert_uj(offset)
 	case sqltypes.Decimal:
@@ -672,14 +672,14 @@ func (c *compiler) compileToJSON(doct ctype, offset int) (ctype, error) {
 	return ctype{Type: sqltypes.TypeJSON, Col: collationJSON}, nil
 }
 
-func (c *compiler) compileArgToJSON(doct ctype, offset int) (ctype, error) {
+func (c *compiler) compileArgToJSON(expr IR, doct ctype, offset int) (ctype, error) {
 	switch doct.Type {
 	case sqltypes.TypeJSON:
 		return doct, nil
 	case sqltypes.Float64:
 		c.asm.Convert_fj(offset)
 	case sqltypes.Int64:
-		c.asm.Convert_ij(offset, doct.Flag&flagIsBoolean != 0)
+		c.asm.Convert_ij(offset, isBoolean(expr))
 	case sqltypes.Uint64:
 		c.asm.Convert_uj(offset)
 	case sqltypes.Decimal:
@@ -696,6 +696,15 @@ func (c *compiler) compileArgToJSON(doct ctype, offset int) (ctype, error) {
 		return ctype{}, vterrors.Errorf(vtrpc.Code_UNIMPLEMENTED, "Unsupported type conversion: %s AS JSON", doct.Type)
 	}
 	return ctype{Type: sqltypes.TypeJSON, Col: collationJSON}, nil
+}
+
+// compileBoolean marks a boolean operand of a comparison that only learns
+// the types of its operands when it runs, which then compares it with a
+// JSON value the way the interpreter does.
+func (c *compiler) compileBoolean(expr IR, offset int) {
+	if isBoolean(expr) {
+		c.asm.Boolean(offset)
+	}
 }
 
 func (c *compiler) compileToJSONKey(key ctype) error {
@@ -737,26 +746,13 @@ func (c *compiler) jsonExtractOneOrAll(fname string, expr IR) (jsonMatch, error)
 	return intoOneOrAll(fname, b.string())
 }
 
-// compileBooleanToJSON converts a boolean on the stack into a JSON boolean
-// while its type is known: the JSON comparison of an IN only sees an
-// integer.
-func (c *compiler) compileBooleanToJSON(ct ctype, offset int) {
-	if ct.Type != sqltypes.Int64 || ct.Flag&flagIsBoolean == 0 {
-		return
-	}
-	skip := c.asm.jumpFrom()
-	c.asm.NullCheckOffset(skip, offset)
-	c.asm.Convert_ij(offset, true)
-	c.asm.jumpDestination(skip)
-}
-
-func (c *compiler) compareAsJSON(lt ctype, rt ctype) error {
-	_, err := c.compileArgToJSON(lt, 2)
+func (c *compiler) compareAsJSON(expr *ComparisonExpr, lt ctype, rt ctype) error {
+	_, err := c.compileArgToJSON(expr.Left, lt, 2)
 	if err != nil {
 		return err
 	}
 
-	_, err = c.compileArgToJSON(rt, 1)
+	_, err = c.compileArgToJSON(expr.Right, rt, 1)
 	if err != nil {
 		return err
 	}

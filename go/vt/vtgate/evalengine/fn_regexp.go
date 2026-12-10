@@ -320,7 +320,7 @@ func (r *builtinRegexpLike) compileSlow(c *compiler, input, pat, fl ctype, merge
 
 	c.asm.Fn_REGEXP_LIKE_slow(r.Negate, colldata.Lookup(merged.Collation).Charset(), flags, len(r.Arguments)-1)
 	c.asm.jumpDestination(skips...)
-	return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: input.Flag | pat.Flag | fl.Flag | flagIsBoolean}, nil
+	return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: input.Flag | pat.Flag | fl.Flag}, nil
 }
 
 func (r *builtinRegexpLike) compile(c *compiler) (ctype, error) {
@@ -366,7 +366,7 @@ func (r *builtinRegexpLike) compile(c *compiler) (ctype, error) {
 	c.asm.Fn_REGEXP_LIKE(icuregex.NewMatcher(p), r.Negate, colldata.Lookup(merged.Collation).Charset(), len(r.Arguments)-1)
 	c.asm.jumpDestination(skips...)
 
-	return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: input.Flag | pat.Flag | f.Flag | flagIsBoolean}, nil
+	return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: input.Flag | pat.Flag | f.Flag}, nil
 }
 
 var _ IR = (*builtinRegexpLike)(nil)

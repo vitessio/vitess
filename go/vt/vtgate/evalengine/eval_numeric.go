@@ -111,6 +111,16 @@ func newEvalBool(b bool) *evalInt64 {
 	return evalBoolFalse
 }
 
+// evalBooleanToNumber returns the number a boolean stands for, and any other
+// value as it is. Only a predicate returns a boolean: a function that returns
+// one of its arguments must not hand a boolean on.
+func evalBooleanToNumber(e eval) eval {
+	if b, ok := e.(*evalInt64); ok && b.isBoolean {
+		return newEvalInt64(b.i)
+	}
+	return e
+}
+
 func newEvalYear(i int64) *evalYear {
 	return &evalYear{evalInt64{i: i}}
 }

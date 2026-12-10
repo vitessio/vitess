@@ -54,7 +54,7 @@ func (b *builtinCoalesce) eval(env *ExpressionEnv) (eval, error) {
 	}
 	for _, arg := range args {
 		if arg != nil {
-			return arg, nil
+			return evalBooleanToNumber(arg), nil
 		}
 	}
 	return nil, nil
@@ -361,7 +361,7 @@ func compareAllInteger_i(_ *ExpressionEnv, args []eval, cmp, _ int) (eval, error
 			x = y
 		}
 	}
-	return x, nil
+	return evalBooleanToNumber(x), nil
 }
 
 func compareAllFloat(_ *ExpressionEnv, args []eval, cmp, _ int) (eval, error) {

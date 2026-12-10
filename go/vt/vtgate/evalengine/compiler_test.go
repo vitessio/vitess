@@ -3010,9 +3010,76 @@ func runTest(t *testing.T, expr sqlparser.Expr, cfg *evalengine.Config, tc struc
 	}
 }
 
-// TestCompilerArenaBoolean checks that the boolean a compiled IN leaves in
-// the arena does not make a boolean of the integer that takes its place in
-// the next evaluation.
+// TestCompilerBoolean checks what a JSON comparison or conversion takes for
+// a boolean: a predicate and the literals TRUE and FALSE, as MySQL does, and
+// nothing that is computed from them.
+func TestCompilerBoolean(t *testing.T) {
+	values := []sqltypes.Value{
+		sqltypes.NewInt64(1),
+		sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`true`)),
+		sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`false`)),
+		sqltypes.NewVarChar("1.2.3.4"),
+	}
+	bindVars := map[string]*querypb.BindVariable{
+		"list": {Type: sqltypes.Tuple, Values: []*querypb.Value{sqltypes.ValueToProto(values[1]), sqltypes.ValueToProto(sqltypes.NewInt64(5))}},
+	}
+
+	testCases := []struct {
+		expression string
+		result     string
+	}{
+		{`(column1, column1, column1, column1, column1, column1, column1, column1, column1, column1, column1) = (column0 between 0 and 2, column0 = 1, column0 in (1, 2), column0 is not null, column3 like '1%', column0 and 1, not (column0 - 1), is_ipv4(column3), json_contains_path(column1, 'one', '$'), column3 regexp '^1', true)`, `INT64(1)`},
+		{`(column2, column2, column2, column2) = (is_ipv6(column3), is_ipv4_compat(inet6_aton(column3)), is_ipv4_mapped(inet6_aton(column3)), is_uuid(column3))`, `INT64(1)`},
+		{`(column0 = 1) in (column1, 5)`, `INT64(1)`},
+		{`(column0 = 1) in ::list`, `INT64(1)`},
+		{`(column0 + 0) in ::list`, `INT64(0)`},
+		{`column1 in (column3 not like '1%', 5)`, `INT64(0)`},
+		{`column1 in (column3 not like '2%', 5)`, `INT64(1)`},
+		{`(column1, 0) in ((column0 = 1, 0))`, `INT64(1)`},
+		{`(column1, 0) in ((column0 = 1, 0), (true, 0))`, `INT64(0)`},
+		{`(column0 = 1, column0) in ((cast('1' as json), column2), (cast('1' as json), column1))`, `INT64(1)`},
+		{`((column1, 0), 0) in (((column0 = 1, 0), 0), ((true, 0), 0))`, `INT64(0)`},
+		{`json_array(column1 = (column0 = 1), column1 = ceil(column0 = 1))`, `JSON("[true, false]")`},
+		{`json_array(cast(column0 = 1 as json), cast(ceil(column0 = 1) as json))`, `JSON("[true, 1]")`},
+		{`json_object('a', column0 = 1, 'b', ceil(column0 = 1))`, `JSON("{\"a\": true, \"b\": 1}")`},
+		{`json_array(column0 = 1, abs(column0 = 1), ceil(column0 = 1), floor(column0 = 1), cast(column0 = 1 as signed), coalesce(column0 = 1, 0), if(column0, column0 = 1, 0), least(column0 = 1, 1), hour(column0 = 1), regexp_instr(column3, '^1'))`, `JSON("[true, 1, 1, 1, 1, 1, 1, 1, 0, 1]")`},
+		{`column1 in ((column0 in (1, column0)) + 0, (column0 in (1, column0)) * 1, -(-(column0 in (1, column0))), abs(column0 in (1, column0)), coalesce(column0 in (1, column0), 0))`, `INT64(0)`},
+	}
+
+	venv := vtenv.NewTestEnv()
+	for _, tc := range testCases {
+		t.Run(tc.expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.expression)
+			require.NoError(t, err)
+
+			fields := evalengine.FieldResolver(makeFields(values))
+			cfg := &evalengine.Config{
+				ResolveColumn: fields.Column,
+				ResolveType:   fields.Type,
+				Collation:     collations.CollationUtf8mb4ID,
+				Environment:   venv,
+			}
+
+			converted, err := evalengine.Translate(expr, cfg)
+			require.NoError(t, err)
+
+			env := evalengine.NewExpressionEnv(t.Context(), bindVars, evalengine.NewEmptyVCursor(venv, nil))
+			env.Row = values
+
+			interpreted, err := env.EvaluateAST(converted)
+			require.NoError(t, err)
+			require.Equal(t, tc.result, interpreted.String())
+
+			res, err := env.Evaluate(converted)
+			require.NoError(t, err)
+			require.Equal(t, tc.result, res.String())
+		})
+	}
+}
+
+// TestCompilerArenaBoolean checks that the boolean a compiled comparison of
+// rows marks in the arena does not make a boolean of the integer that takes
+// its place in the next evaluation.
 func TestCompilerArenaBoolean(t *testing.T) {
 	values := []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`1`))}
 
@@ -3032,7 +3099,7 @@ func TestCompilerArenaBoolean(t *testing.T) {
 		expression string
 		result     string
 	}{
-		{`column0 in (1, column0)`, `INT64(1)`},
+		{`(column0 = 1, 1) = (cast('true' as json), 1)`, `INT64(1)`},
 		{`(column1, column1, column1, column1) = (column0, column0, column0, column0)`, `INT64(1)`},
 	} {
 		expr, err := venv.Parser().ParseExpr(tc.expression)

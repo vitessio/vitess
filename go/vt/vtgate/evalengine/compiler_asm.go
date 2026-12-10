@@ -445,6 +445,15 @@ func (asm *assembler) BitwiseNot_u() {
 	}, "BIT_NOT UINT64(SP-1)")
 }
 
+func (asm *assembler) Boolean(offset int) {
+	asm.emit(func(env *ExpressionEnv) int {
+		if arg, ok := env.vm.stack[env.vm.sp-offset].(*evalInt64); ok {
+			arg.isBoolean = true
+		}
+		return 1
+	}, "BOOL INT64(SP-%d)", offset)
+}
+
 func (asm *assembler) Cmp_eq() {
 	asm.adjustStack(1)
 	asm.emit(func(env *ExpressionEnv) int {
@@ -3263,24 +3272,6 @@ func (asm *assembler) Fn_WEIGHT_STRING(typ sqltypes.Type, length int) {
 		env.vm.stack[env.vm.sp-1] = env.vm.arena.newEvalRaw(w, typ, collationBinary)
 		return 1
 	}, "FN WEIGHT_STRING (SP-1)")
-}
-
-// In_boolean makes the boolean left operand of an IN a JSON boolean when the
-// expanded tuple holds a JSON element: every pair then compares as JSON,
-// which only sees an integer.
-func (asm *assembler) In_boolean() {
-	asm.emit(func(env *ExpressionEnv) int {
-		lhs, ok := env.vm.stack[env.vm.sp-2].(*evalInt64)
-		if ok && tupleHoldsJSON(env.vm.stack[env.vm.sp-1].(*evalTuple)) {
-			switch lhs.i {
-			case 0:
-				env.vm.stack[env.vm.sp-2] = json.ValueFalse
-			case 1:
-				env.vm.stack[env.vm.sp-2] = json.ValueTrue
-			}
-		}
-		return 1
-	}, "CONV BOOL(SP-2), JSON WHEN TUPLE(SP-1) HOLDS JSON")
 }
 
 func (asm *assembler) In_table(not bool, table map[vthash.Hash]struct{}) {

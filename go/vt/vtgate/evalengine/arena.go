@@ -109,9 +109,7 @@ func (a *Arena) newEvalBoolean(b boolean) eval {
 	if b == boolNULL {
 		return nil
 	}
-	val := a.newEvalBool(b == boolTrue)
-	val.isBoolean = true
-	return val
+	return a.newEvalBool(b == boolTrue)
 }
 
 func (a *Arena) newEvalInt64(i int64) *evalInt64 {

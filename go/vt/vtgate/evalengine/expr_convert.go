@@ -118,7 +118,7 @@ func (c *ConvertExpr) eval(env *ExpressionEnv) (eval, error) {
 		}
 		return nil, c.returnUnsupportedError()
 	case "SIGNED", "SIGNED INTEGER":
-		return evalToInt64(e), nil
+		return evalBooleanToNumber(evalToInt64(e)), nil
 	case "UNSIGNED", "UNSIGNED INTEGER":
 		return evalToInt64(e).toUint64(), nil
 	case "JSON":
@@ -217,7 +217,7 @@ func (conv *ConvertExpr) compile(c *compiler) (ctype, error) {
 
 	case "JSON":
 		// TODO: what does NULL map to?
-		convt, err = c.compileToJSON(arg, 1)
+		convt, err = c.compileToJSON(conv.Inner, arg, 1)
 		if err != nil {
 			return ctype{}, err
 		}
