@@ -2003,6 +2003,13 @@ func TestCaseCoalesceChosenValue(t *testing.T) {
 		// a field's ColumnLength is not a fractional second precision
 		{expr: "COALESCE(dt, NULL)", want: `DATETIME("2026-12-31 23:59:59")`},
 		{expr: "CASE WHEN c THEN dt END", want: `DATETIME("2026-12-31 23:59:59")`},
+		// arithmetic reads the precision from the size of the result
+		{expr: "COALESCE(dt, NULL) + 0", want: "INT64(20261231235959)"},
+		{expr: "CASE WHEN c THEN dt END + 0", want: "INT64(20261231235959)"},
+		{expr: "COALESCE(ts, NULL) + 0", want: "DECIMAL(20261231235959.999999)"},
+		{expr: "CASE WHEN c THEN ts END + 0", want: "DECIMAL(20261231235959.999999)"},
+		{expr: "IF(c, dt, NULL) + 0", want: "INT64(20261231235959)"},
+		{expr: "IFNULL(dt, NULL) + 0", want: "INT64(20261231235959)"},
 	}
 	for _, tc := range cases {
 		for _, withFields := range []bool{false, true} {
@@ -2105,6 +2112,59 @@ func TestCaseUncompiled(t *testing.T) {
 				assert.Equal(t, tc.want, res.String())
 			})
 		}
+	}
+}
+
+// TestCaseCoalesceFieldPrecision checks that a compiled CASE or COALESCE of
+// temporal columns typed from their fields gives the chosen value the largest
+// precision of the arguments. The interpreted CASE does the same; the
+// interpreted COALESCE keeps the chosen value's own type (#22410).
+func TestCaseCoalesceFieldPrecision(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	fields := []*querypb.Field{
+		{Name: "c", Type: sqltypes.Int64, ColumnLength: 20, Charset: collations.CollationBinaryID},
+		{Name: "dt", Type: sqltypes.Datetime, ColumnLength: 19, Charset: collations.CollationBinaryID},
+		{Name: "ts", Type: sqltypes.Timestamp, ColumnLength: 26, Decimals: 6, Charset: collations.CollationBinaryID},
+	}
+	row := []sqltypes.Value{
+		sqltypes.NewInt64(1),
+		sqltypes.MakeTrusted(sqltypes.Datetime, []byte("2026-12-31 23:59:59")),
+		sqltypes.MakeTrusted(sqltypes.Timestamp, []byte("2026-12-31 23:59:59.999999")),
+	}
+	const want = "DECIMAL(20261231235959.000000)"
+	for _, tc := range []struct {
+		expr   string
+		interp bool
+	}{
+		{"IF(c, dt, ts) + 0", true},
+		{"CASE WHEN c THEN dt ELSE ts END + 0", true},
+		{"COALESCE(dt, ts) + 0", false},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.expr)
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				Collation:     collations.CollationUtf8mb4ID,
+				Environment:   venv,
+				ResolveColumn: evalengine.FieldResolver(fields).Column,
+			})
+			require.NoError(t, err)
+
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, time.UTC))
+			env.Row = row
+			env.Fields = fields
+			if tc.interp {
+				res, err := env.Evaluate(translated)
+				require.NoError(t, err)
+				assert.Equal(t, want, res.String(), "interpreted")
+			}
+
+			compiled, err := translated.(*evalengine.UntypedExpr).Compile(env)
+			require.NoError(t, err)
+			res, err := env.Evaluate(compiled)
+			require.NoError(t, err)
+			assert.Equal(t, want, res.String(), "compiled")
+		})
 	}
 }
 

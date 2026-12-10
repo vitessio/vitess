@@ -71,6 +71,7 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 		ta   typeAggregation
 		ca   collationAggregation
 		done []*jump
+		prec int32
 	)
 
 	f := flagNullable
@@ -80,6 +81,9 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 			return ctype{}, err
 		}
 		tt = c.constantBranchType(arg, tt)
+		if sqltypes.IsDateOrTime(tt.Type) {
+			prec = max(prec, argTemporalPrecision(tt))
+		}
 		if !tt.nullable() {
 			f = 0
 		}
@@ -100,7 +104,7 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 	// the result has the type of all the arguments, whichever one it is
 	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result(), Size: ta.size, Scale: ta.scale}
 	c.asm.Coerce(ct, c.sqlmode.AllowZeroDate())
-	return ct, nil
+	return c.temporalResult(ct, prec), nil
 }
 
 func (call *builtinMultiComparison) getMultiComparisonFunc(args []eval) multiComparisonFunc {

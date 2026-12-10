@@ -552,6 +552,23 @@ func (asm *assembler) Coerce(ct ctype, allowZeroDate bool) {
 	}, "COERCE (SP-1) %s", ct.Type)
 }
 
+// TemporalPrecision gives a temporal value the fractional second precision prec
+// that the code after this op was compiled for. A value with less is widened,
+// which keeps it exact; one with more is left to the interpreter.
+func (asm *assembler) TemporalPrecision(prec int32) {
+	asm.emit(func(env *ExpressionEnv) int {
+		if t, ok := env.vm.stack[env.vm.sp-1].(*evalTemporal); ok {
+			switch {
+			case int32(t.prec) < prec:
+				env.vm.stack[env.vm.sp-1] = &evalTemporal{t: t.t, dt: t.dt, prec: uint8(prec)}
+			case int32(t.prec) > prec:
+				env.vm.err = errDeoptimize
+			}
+		}
+		return 1
+	}, "TEMPORAL PRECISION (SP-1), %d", prec)
+}
+
 // wider reports whether e, coerced to ct by coerceResult, does not fit the code
 // compiled for ct.
 func wider(e eval, ct ctype) bool {

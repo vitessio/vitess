@@ -716,6 +716,30 @@ func temporalPrecision(ct ctype) int32 {
 	return ct.Size
 }
 
+// argTemporalPrecision returns the fractional second precision of the
+// temporal type ct of an argument. A column typed from its field has the
+// display width as its size (19 for DATETIME) and the precision as its scale.
+func argTemporalPrecision(ct ctype) int32 {
+	if prec := temporalPrecision(ct); prec >= 0 {
+		return prec
+	}
+	return min(ct.Scale, maxTimePrec)
+}
+
+// temporalResult replaces the size of a temporal result type, when it is a
+// display width and not a precision, with prec, the largest precision of the
+// arguments. The code compiled for a consumer of the result reads the size as
+// the precision (e.g. + 0 picks INT64 or DECIMAL from it), so the value is
+// given that precision at run time too.
+func (c *compiler) temporalResult(ct ctype, prec int32) ctype {
+	if !sqltypes.IsDateOrTime(ct.Type) || temporalPrecision(ct) >= 0 {
+		return ct
+	}
+	c.asm.TemporalPrecision(prec)
+	ct.Size, ct.Scale = prec, 0
+	return ct
+}
+
 // widenType aggregates a numeric ct with the type of the numeric value e, so
 // that a value that is wider than its static type (a larger number or more
 // fractional digits) is not narrowed to it. Other types are kept: the static
@@ -766,6 +790,7 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 	var ca collationAggregation
 	var ta typeAggregation
 	var done []*jump
+	var prec int32
 
 	// Only the chosen branch runs: a false or NULL WHEN jumps over its THEN,
 	// and every THEN jumps to the end, where the result is coerced to the
@@ -787,6 +812,9 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 			return ctype{}, err
 		}
 		then = c.constantBranchType(wt.then, then)
+		if sqltypes.IsDateOrTime(then.Type) {
+			prec = max(prec, argTemporalPrecision(then))
+		}
 
 		ta.add(then.Type, then.Flag, then.Size, then.Scale)
 		if err := ca.add(then.Col, c.env.CollationEnv()); err != nil {
@@ -807,6 +835,9 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 			return ctype{}, err
 		}
 		els = c.constantBranchType(cs.Else, els)
+		if sqltypes.IsDateOrTime(els.Type) {
+			prec = max(prec, argTemporalPrecision(els))
+		}
 
 		ta.add(els.Type, els.Flag, els.Size, els.Scale)
 		if err := ca.add(els.Col, c.env.CollationEnv()); err != nil {
@@ -824,7 +855,7 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 	}
 	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result(), Scale: ta.scale, Size: ta.size}
 	c.asm.Coerce(ct, c.sqlmode.AllowZeroDate())
-	return ct, nil
+	return c.temporalResult(ct, prec), nil
 }
 
 // constantBranchType widens the type of a constant branch with its value. The
