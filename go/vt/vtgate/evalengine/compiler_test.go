@@ -438,6 +438,36 @@ func TestCompilerSingle(t *testing.T) {
 			result:     `NULL`,
 		},
 		{
+			expression: `json_extract(column0, '$.a') AND 1`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`{}`))},
+			result:     `NULL`,
+		},
+		{
+			expression: `1 AND json_extract(column0, '$.a')`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`{}`))},
+			result:     `NULL`,
+		},
+		{
+			expression: `json_extract(column0, '$.a') OR 0`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`{}`))},
+			result:     `NULL`,
+		},
+		{
+			expression: `0 OR json_extract(column0, '$.a')`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`{}`))},
+			result:     `NULL`,
+		},
+		{
+			expression: `json_extract(column0, '$.a') XOR 1`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`{}`))},
+			result:     `NULL`,
+		},
+		{
+			expression: `1 XOR json_extract(column0, '$.a')`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`{}`))},
+			result:     `NULL`,
+		},
+		{
 			expression: `CONV(-1.5e0, 1.5e0, 1.5e0)`,
 			result:     `VARCHAR("1111111111111111111111111111111111111111111111111111111111111111")`,
 		},
