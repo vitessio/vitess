@@ -1208,3 +1208,66 @@ func TestSettingsPoolTransactionBadSet(t *testing.T) {
 		}
 	}
 }
+
+// TestSettingsPoolTransactionPartlyRefusedSet: in a transaction with no
+// reserved connection, a SET that -80 accepts and 80- refuses fails, and the
+// session keeps the value, so -80's connection matches the session and 80-
+// refuses the value again on its next statement, until a corrective SET.
+// After the commit, the value doesn't reach another session through the
+// tablet's pool.
+func TestSettingsPoolTransactionPartlyRefusedSet(t *testing.T) {
+	// -80 knows the zone Test/Zone and 80- doesn't
+	direct, err := utils.GetMySQLConn(clusterInstance.Keyspaces[0].Shards[0].PrimaryTablet(), "")
+	require.NoError(t, err)
+	t.Cleanup(direct.Close)
+	for _, sql := range []string{
+		"set sql_log_bin = 0",
+		"insert into mysql.time_zone (Time_zone_id, Use_leap_seconds) values (9999, 'N')",
+		"insert into mysql.time_zone_name (Name, Time_zone_id) values ('Test/Zone', 9999)",
+		"insert into mysql.time_zone_transition_type (Time_zone_id, Transition_type_id, Offset, Is_DST, Abbreviation) values (9999, 0, 3600, 0, 'TST')",
+	} {
+		utils.Exec(t, direct, sql)
+	}
+	t.Cleanup(func() {
+		for _, table := range []string{"time_zone_transition_type", "time_zone_name", "time_zone"} {
+			utils.Exec(t, direct, "delete from mysql."+table+" where Time_zone_id = 9999")
+		}
+	})
+
+	conn, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	defer conn.Close()
+	utils.Exec(t, conn, "delete from test where id in (703, 707)")
+	utils.Exec(t, conn, "set sql_safe_updates = 0")
+	utils.Exec(t, conn, "begin")
+	// the hash vindex maps 703 to -80 and 707 to 80-
+	utils.Exec(t, conn, "insert into test(id) values (703), (707)")
+	_, err = utils.ExecAllowError(t, conn, "set time_zone = 'Test/Zone'")
+	require.ErrorContains(t, err, "Unknown or incorrect time zone")
+	utils.AssertMatches(t, conn, "select @@time_zone", `[[VARCHAR("Test/Zone")]]`)
+	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+	value, _ := connValue(t, conn, "time_zone")
+	assert.Equal(t, "Test/Zone", value, "-80's connection matches the session")
+	utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
+	_, err = utils.ExecAllowError(t, conn, "select id from test where id = 707")
+	require.ErrorContains(t, err, "Unknown or incorrect time zone")
+	utils.Exec(t, conn, "use "+keyspaceName)
+
+	utils.Exec(t, conn, "set time_zone = '+05:00'")
+	utils.AssertMatches(t, conn, "select count(*) from test where id in (703, 707)", "[[INT64(2)]]")
+	utils.Exec(t, conn, "commit")
+	utils.Exec(t, conn, "delete from test where id in (703, 707)")
+
+	other, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	defer other.Close()
+	utils.Exec(t, other, "set sql_safe_updates = 0")
+	utils.Exec(t, other, "use `"+keyspaceName+":-80`")
+	for range 10 {
+		utils.Exec(t, other, "begin")
+		value, _ := connValue(t, other, "time_zone")
+		assert.NotEqual(t, "Test/Zone", value)
+		assert.NotEqual(t, "+05:00", value)
+		utils.Exec(t, other, "rollback")
+	}
+}

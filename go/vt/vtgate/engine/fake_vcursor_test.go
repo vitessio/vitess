@@ -338,6 +338,10 @@ func (t *noopVCursor) ReservedConnShards() []*srvtopo.ResolvedShard {
 	return nil
 }
 
+func (t *noopVCursor) InTransactionWithoutReservedConn([]*srvtopo.ResolvedShard) bool {
+	return false
+}
+
 func (t *noopVCursor) LockSession() *srvtopo.ResolvedShard {
 	return nil
 }
@@ -623,6 +627,10 @@ func (f *loggingVCursor) SetSysVarToSend(name string, expr string, _ []*srvtopo.
 
 func (f *loggingVCursor) ReservedConnShards() []*srvtopo.ResolvedShard {
 	return f.shardSession
+}
+
+func (f *loggingVCursor) InTransactionWithoutReservedConn([]*srvtopo.ResolvedShard) bool {
+	return false
 }
 
 func (f *loggingVCursor) LockSession() *srvtopo.ResolvedShard {

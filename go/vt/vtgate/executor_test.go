@@ -4431,6 +4431,96 @@ func TestUntargetedSetOnSettingsPoolTransaction(t *testing.T) {
 	}
 }
 
+// TestUntargetedSetPartlyRefusedOnSettingsPoolTransaction: when one shard of
+// a transaction with no reserved connection accepts the SET and another
+// refuses it, the SET fails and the value stays stored, so the shard that
+// accepted it matches the session, and the other refuses it again on its
+// next query until a corrective SET. A reserved connection that refused it
+// is marked, so its next catch-up sends the value again. When every shard
+// refuses it, the SET stores nothing.
+func TestUntargetedSetPartlyRefusedOnSettingsPoolTransaction(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// reserved is the shard whose connection is reserved, if any
+		reserved string
+		refuser  string
+	}{
+		{name: "settings pool refuses", refuser: "40-60"},
+		{name: "reserved connection refuses", reserved: "-20", refuser: "-20"},
+		{name: "reserved connection accepts", reserved: "-20", refuser: "40-60"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newSettingsEnv(t)
+			for shard, sbc := range env.primaries {
+				sbc.SettingsPool = shard != tc.reserved
+			}
+			first, refuser := env.primaries["-20"], env.primaries[tc.refuser]
+			session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+			if tc.reserved != "" {
+				session.SetReservedConn(true)
+			}
+			env.exec(t, session, "begin")
+			env.exec(t, session, bothShards)
+			sent(first)
+			sent(env.primaries["40-60"])
+
+			first.SetResults([]*sqltypes.Result{evalResult("No/Such_Zone")})
+			failSQL(refuser, "set time_zone = 'No/Such_Zone'", noSuchZone, noSuchZone)
+			require.ErrorContains(t, env.execErr(session, "set time_zone = 'No/Such_Zone'"), "Unknown or incorrect time zone")
+			assert.Equal(t, "'No/Such_Zone'", session.SystemVariables["time_zone"])
+			for _, shard := range []string{"-20", "40-60"} {
+				ss := shardSessionFor(t, session, shard, topodatapb.TabletType_PRIMARY)
+				if ss.ReservedId != 0 {
+					assert.Equal(t, map[string]int64{"time_zone": ss.TransactionId}, ss.UncertainSettings, shard)
+				}
+			}
+			sent(first)
+			sent(env.primaries["40-60"])
+
+			// The shard that refused the value gets it again with its next
+			// query, in the pre-queries or the catch-up, where MySQL refuses
+			// it until a corrective SET.
+			failSQL(refuser, "set time_zone = 'No/Such_Zone'", noSuchZone)
+			_ = env.execErr(session, bothShards)
+			assert.Contains(t, sqls(sent(refuser)), "set time_zone = 'No/Such_Zone'")
+		})
+	}
+	t.Run("every shard refuses", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		for _, sbc := range env.primaries {
+			sbc.SettingsPool = true
+		}
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+		env.exec(t, session, "begin")
+		env.exec(t, session, bothShards)
+		env.primaries["-20"].SetResults([]*sqltypes.Result{evalResult("No/Such_Zone")})
+		for _, shard := range []string{"-20", "40-60"} {
+			failSQL(env.primaries[shard], "set time_zone = 'No/Such_Zone'", noSuchZone, noSuchZone)
+		}
+		require.ErrorContains(t, env.execErr(session, "set time_zone = 'No/Such_Zone'"), "Unknown or incorrect time zone")
+		assert.NotContains(t, session.SystemVariables, "time_zone")
+	})
+	t.Run("lock connection refuses", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		env.primaries["40-60"].SettingsPool = true
+		first := env.primaries["-20"]
+		session := reservedSession(KsTestSharded)
+		env.exec(t, session, "begin")
+		env.exec(t, session, bothShards)
+		env.exec(t, session, "select get_lock('l', 1) from dual")
+		require.Zero(t, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).ReservedId)
+		sent(first)
+		sent(env.primaries["40-60"])
+
+		first.SetResults([]*sqltypes.Result{evalResult("No/Such_Zone")})
+		// -20's reserved connection accepts, the lock connection refuses
+		failSQL(first, "set time_zone = 'No/Such_Zone'", nil, noSuchZone)
+		require.ErrorContains(t, env.execErr(session, "set time_zone = 'No/Such_Zone'"), "Unknown or incorrect time zone")
+		assert.Equal(t, "'No/Such_Zone'", session.SystemVariables["time_zone"])
+		assert.Equal(t, map[string]int64{"time_zone": 0}, session.LockSession.UncertainSettings, "the lock connection doesn't hold the value")
+	})
+}
+
 // TestTargetedSetOnReservedConnection: a targeted SET that runs on a
 // reserved connection the session has on the target stores the value, and
 // one that ends with no known outcome stores nothing and marks that

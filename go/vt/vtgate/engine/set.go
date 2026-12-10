@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"vitess.io/vitess/go/mysql/sqlmode"
@@ -345,7 +346,7 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		}
 		// The expression was evaluated on rss[0] only, so the set runs only
 		// there.
-		if err := svs.execSetStatement(ctx, vcursor, rss[:1], env, storedValue); err != nil {
+		if err := vterrors.Aggregate(svs.execSetStatement(ctx, vcursor, rss[:1], env, storedValue)); err != nil {
 			// The statement failed, so the session must not store its value.
 			restore()
 			// With no known outcome, the reserved connection may have applied
@@ -405,7 +406,16 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 // marks it. Any other connection may have applied the value unless its own
 // error shows MySQL refused it or the connection was lost, so it is marked.
 // The errors of several shard sessions don't say which shard each came from,
-// so then every shard session is marked.
+// so every shard session is marked, unless each one failed with an error
+// that shows it didn't apply the value.
+//
+// A transaction with no reserved connection can't be marked. The tablet
+// applies the session's settings to it with each query, and a restored value
+// that doesn't name the variable leaves it on the new one. So when such a
+// transaction may hold the new value, the value stays stored, as it does
+// when the send succeeds. The connections that accepted it hold it, and each
+// other one is marked, or gets it with its next query, where MySQL refuses
+// it again until a corrective SET.
 func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VCursor, env *evalengine.ExpressionEnv, rss []*srvtopo.ResolvedShard, lock *srvtopo.ResolvedShard, storedValue string, needReservedConn bool) error {
 	restore := vcursor.Session().SetSysVarToSend(svs.Name, storedValue, rss, lock != nil)
 	if needReservedConn {
@@ -414,9 +424,11 @@ func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VC
 	if restore == nil {
 		return nil
 	}
+	var shardErrs []error
 	var shardErr, lockErr error
 	if len(rss) > 0 {
-		shardErr = svs.execSetStatement(ctx, vcursor, rss, env, storedValue)
+		shardErrs = svs.execSetStatement(ctx, vcursor, rss, env, storedValue)
+		shardErr = vterrors.Aggregate(shardErrs)
 	}
 	if lock != nil {
 		query := &querypb.BoundQuery{Sql: fmt.Sprintf("set %s = %s", svs.Name, storedValue), BindVariables: env.BindVars}
@@ -425,13 +437,23 @@ func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VC
 	if shardErr == nil && lockErr == nil {
 		return nil
 	}
-	restore()
-	if shardErr == nil || len(rss) > 1 || mayHaveApplied(shardErr) {
+	shardsMayHold := len(shardErrs) < len(rss) || slices.ContainsFunc(shardErrs, mayHaveApplied)
+	kept := shardsMayHold && vcursor.Session().InTransactionWithoutReservedConn(rss)
+	if !kept {
+		restore()
+	}
+	if shardsMayHold {
 		for _, rs := range rss {
 			vcursor.Session().MarkSysVarUncertain(rs.Target, svs.Name)
 		}
 	}
-	if lock != nil && (lockErr == nil || mayHaveApplied(lockErr)) {
+	// The lock connection may not match the session: after a restore, it
+	// may hold the new value, and when the value stays, it may not.
+	lockMayDiffer := lockErr == nil || mayHaveApplied(lockErr)
+	if kept {
+		lockMayDiffer = lockErr != nil
+	}
+	if lock != nil && lockMayDiffer {
 		vcursor.Session().MarkLockSysVarUncertain(svs.Name)
 	}
 	if shardErr == nil {
@@ -449,7 +471,6 @@ func mayHaveApplied(err error) bool {
 	return !IsSettingRejection(err) && !wasConnectionClosed(err)
 }
 
-// execSetStatement executes `set <name> = <value>` on the given shard sessions.
 // evaluateOnShard evaluates a targeted SET's expression on the target shard and
 // returns the value the SET applies and the session stores. sql_mode gets the
 // judgment an untargeted SET's value gets, evaluated there.
@@ -472,7 +493,9 @@ func (svs *SysVarReservedConn) evaluateOnShard(ctx context.Context, vcursor VCur
 	return qr.Rows[0][0], nil
 }
 
-func (svs *SysVarReservedConn) execSetStatement(ctx context.Context, vcursor VCursor, rss []*srvtopo.ResolvedShard, env *evalengine.ExpressionEnv, value string) error {
+// execSetStatement executes `set <name> = <value>` on the given shard sessions,
+// and returns the error of each that failed.
+func (svs *SysVarReservedConn) execSetStatement(ctx context.Context, vcursor VCursor, rss []*srvtopo.ResolvedShard, env *evalengine.ExpressionEnv, value string) []error {
 	queries := make([]*querypb.BoundQuery, len(rss))
 	for i := range rss {
 		queries[i] = &querypb.BoundQuery{
@@ -481,7 +504,7 @@ func (svs *SysVarReservedConn) execSetStatement(ctx context.Context, vcursor VCu
 		}
 	}
 	_, errs := vcursor.ExecuteMultiShard(ctx, nil /*primitive*/, rss, queries, false /*rollbackOnError*/, false /*canAutocommit*/, false /*fetchLastInsertID*/)
-	return vterrors.Aggregate(errs)
+	return errs
 }
 
 // checkAndUpdateSysVar evaluates the assignment on a shard. It returns whether it
