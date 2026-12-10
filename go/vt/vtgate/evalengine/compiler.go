@@ -61,6 +61,11 @@ type probedType struct {
 // errProbeUntyped fails the probe of an operand with an untyped leaf.
 var errProbeUntyped = vterrors.Errorf(vtrpc.Code_UNIMPLEMENTED, "untyped operand")
 
+// typeOnly reports whether the program is discarded once the type is known.
+func (c *compiler) typeOnly() bool {
+	return c.probe != nil || c.typeEnv != nil
+}
+
 // probeOnce compiles a comparison node the first time the probes of one
 // translation reach it, and stands in for compiling it afterwards.
 func (c *compiler) probeOnce(expr IR, compile func(*compiler) (ctype, error)) (ctype, error) {
@@ -76,8 +81,9 @@ func (c *compiler) probeOnce(expr IR, compile func(*compiler) (ctype, error)) (c
 	return res.typ, res.err
 }
 
-// comparisonType stands in for compiling an IN or a simple CASE comparison
-// when only its type is wanted: an integer, whatever its operands are.
+// comparisonType stands in for compiling a BETWEEN, an IN or a simple CASE
+// comparison when only its type is wanted: an integer, whatever its operands
+// are.
 func (c *compiler) comparisonType() ctype {
 	c.asm.adjustStack(1)
 	return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagIsBoolean | flagNullable}

@@ -56,7 +56,7 @@ type (
 // computed from them.
 func isBoolean(expr IR) bool {
 	switch expr := expr.(type) {
-	case *ComparisonExpr, *InExpr, *IsExpr, *LikeExpr, *LogicalExpr, *NotExpr,
+	case *BetweenExpr, *ComparisonExpr, *InExpr, *IsExpr, *LikeExpr, *LogicalExpr, *NotExpr,
 		*builtinIsIPV4, *builtinIsIPV4Compat, *builtinIsIPV4Mapped, *builtinIsIPV6, *builtinIsUUID,
 		*builtinJSONContainsPath, *builtinRegexpLike:
 		return true
