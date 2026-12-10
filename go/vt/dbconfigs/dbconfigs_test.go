@@ -226,11 +226,17 @@ func TestInit(t *testing.T) {
 		socketOnly bool
 		// appUseTCP makes the app user connect over TCP to the port.
 		appUseTCP bool
+		// replUseSSL makes the repl user, which configures replication,
+		// use TLS too.
+		replUseSSL bool
 		// legacyFlags enables TLS with the CapabilityClientSSL flag
 		// instead of UseSSL and an SSL mode.
 		legacyFlags bool
 		wantErr     string
 		wantWarning bool
+		// wantReplicationWarning expects the warning that the setting
+		// doesn't cover replication.
+		wantReplicationWarning bool
 	}{{
 		name:          "a disallowed version with TLS in use",
 		sslMode:       vttls.Required,
@@ -251,6 +257,25 @@ func TestInit(t *testing.T) {
 		sslMode:       vttls.Required,
 		tlsMinVersion: "TLSv1.2",
 		wantWarning:   true,
+	}, {
+		name:                   "the deprecated version with TLS for replication",
+		sslMode:                vttls.Required,
+		tlsMinVersion:          "TLSv1.2",
+		replUseSSL:             true,
+		wantWarning:            true,
+		wantReplicationWarning: true,
+	}, {
+		// Replication over the socket doesn't use TLS in preferred mode.
+		name:          "the deprecated version with TLS preferred for replication over a socket",
+		sslMode:       vttls.Preferred,
+		socket:        "b",
+		tlsMinVersion: "TLSv1.2",
+		replUseSSL:    true,
+	}, {
+		name:          "the allowed version with TLS for replication",
+		sslMode:       vttls.Required,
+		tlsMinVersion: "TLSv1.3",
+		replUseSSL:    true,
 	}, {
 		name:          "the allowed version with TLS in use",
 		sslMode:       vttls.Required,
@@ -295,10 +320,12 @@ func TestInit(t *testing.T) {
 		tlsMinVersion: "TLSv1.1",
 		wantErr:       "for the app user: TLS version TLSv1.1 is no longer supported",
 	}, {
-		name:          "the deprecated version with TLS enabled by the legacy flag",
-		legacyFlags:   true,
-		tlsMinVersion: "TLSv1.2",
-		wantWarning:   true,
+		// The legacy flag enables TLS for every user, repl included.
+		name:                   "the deprecated version with TLS enabled by the legacy flag",
+		legacyFlags:            true,
+		tlsMinVersion:          "TLSv1.2",
+		wantWarning:            true,
+		wantReplicationWarning: true,
 	}}
 	for _, tc := range tlsCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -320,6 +347,7 @@ func TestInit(t *testing.T) {
 				dbConfigs.externalRepl.UseSSL = true
 			}
 			dbConfigs.App.UseTCP = tc.appUseTCP
+			dbConfigs.Repl.UseSSL = tc.replUseSSL
 			if tc.legacyFlags {
 				dbConfigs.Flags = mysql.CapabilityClientSSL
 				dbConfigs.Dba.UseSSL = false
@@ -334,11 +362,21 @@ func TestInit(t *testing.T) {
 			}
 			require.NoError(t, err)
 			var warnings []string
+			replicationWarnings := 0
 			for _, record := range logs.Records(t) {
-				if strings.Contains(record["msg"].(string), "minimal TLS version is deprecated") {
+				msg := record["msg"].(string)
+				if strings.Contains(msg, "minimal TLS version is deprecated") {
 					warnings = append(warnings, record["setting"].(string))
 				}
+				if strings.Contains(msg, "doesn't apply to MySQL replication") {
+					replicationWarnings++
+				}
 			}
+			wantReplicationWarnings := 0
+			if tc.wantReplicationWarning {
+				wantReplicationWarnings = 1
+			}
+			assert.Equal(t, wantReplicationWarnings, replicationWarnings)
 			if tc.wantWarning {
 				assert.Equal(t, []string{"--db-tls-min-version or tlsMinVersion"}, warnings)
 			} else {

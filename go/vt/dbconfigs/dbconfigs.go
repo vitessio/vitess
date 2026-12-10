@@ -405,6 +405,15 @@ func (dbcfgs *DBConfigs) Clone() *DBConfigs {
 	return &result
 }
 
+// replicationTLSMinVersionWarning is logged when the repl user uses TLS
+// with the deprecated TLSv1.2, because the setting doesn't change the TLS
+// version that Vitess asks the replica's mysqld for.
+const replicationTLSMinVersionWarning = "The deprecated TLSv1.2 minimal TLS version " +
+	"doesn't apply to MySQL replication: Vitess configures replication over TLS with " +
+	"SOURCE_TLS_VERSION = 'TLSv1.3' (MASTER_TLS_VERSION before MySQL 8.0.26), so " +
+	"replication fails when the source's or the replica's mysqld lacks TLS 1.3. " +
+	"MariaDB replication has no such setting."
+
 // InitWithSocket will initialize all the necessary connection parameters.
 // Precedence is as follows: if UserConfig settings are set,
 // they supersede all other settings.
@@ -419,6 +428,7 @@ func (dbcfgs *DBConfigs) InitWithSocket(
 	defaultSocketFile string, collationEnv *collations.Environment,
 ) error {
 	tlsDeprecated := false
+	replicationTLSDeprecated := false
 	for _, userKey := range All {
 		uc, cp := dbcfgs.getParams(userKey)
 		// TODO @rafael: For ExternalRepl we need to respect the provided host / port
@@ -484,12 +494,21 @@ func (dbcfgs *DBConfigs) InitWithSocket(
 			}
 			if tlsMinVersion < tls.VersionTLS13 {
 				tlsDeprecated = true
+				// The repl user's params decide whether replication uses
+				// TLS, but mysqld negotiates it with the SOURCE_TLS_VERSION
+				// that Vitess sets.
+				if userKey == Repl {
+					replicationTLSDeprecated = true
+				}
 			}
 		}
 	}
 	// The users share one setting, so it is named once.
 	if tlsDeprecated {
 		vttls.WarnDeprecatedTLSMinVersion("--db-tls-min-version or tlsMinVersion")
+	}
+	if replicationTLSDeprecated {
+		log.Warn(replicationTLSMinVersionWarning)
 	}
 
 	log.Info("DBConfigs", slog.String("db_configs", dbcfgs.String()))
