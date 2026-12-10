@@ -47,7 +47,7 @@ const (
 	sqlVDiffSummaryNoSamples = vdiffSummaryCols + `JSON_REMOVE(vdt.report, '$.MismatchedRowsSample', '$.ExtraRowsSourceSample', '$.ExtraRowsTargetSample') as report` + vdiffSummaryFrom
 	// sqlUpdateVDiffState has a penultimate placeholder for any additional columns you want to update, e.g. `, foo = 1`.
 	// It also truncates the error if needed to ensure that we can save the state when the error text is very long;
-	// updateState already truncates it to maxLastErrorLen, keeping its end.
+	// lastErrorText already truncates it to maxLastErrorLen, keeping the errno.
 	sqlUpdateVDiffState   = "update _vt.vdiff set state = %s, last_error = left(%s, 1024) %s where id = %d and db_name = %s"
 	sqlUpdateVDiffStopped = `update _vt.vdiff as vd, _vt.vdiff_table as vdt set vd.state = 'stopped', vdt.state = 'stopped', vd.last_error = ''
 							where vd.id = vdt.vdiff_id and vd.id = %a and vd.db_name = %a and vd.state != 'completed'`

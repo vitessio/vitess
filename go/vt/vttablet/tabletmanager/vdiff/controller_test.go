@@ -28,6 +28,7 @@ import (
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/binlog/binlogplayer"
 	"vitess.io/vitess/go/vt/sqlparser"
+	"vitess.io/vitess/go/vt/vterrors"
 
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 )
@@ -75,8 +76,9 @@ func persistedLastError(t *testing.T, query string) string {
 }
 
 // TestUpdateStateKeepsErrnoOfLongError verifies that an error whose text is
-// longer than the last_error column keeps its MySQL errno once persisted and
-// rebuilt the way retryVDiffs rebuilds it. Without that, the rebuilt error is
+// longer than the last_error column keeps its MySQL errno, and the start of its
+// text, once persisted and rebuilt the way retryVDiffs rebuilds it, also when
+// the errno is followed by a long query echo. Without that, the rebuilt error is
 // ERUnknownError, which counts as ephemeral, and the engine restarts the vdiff,
 // stopping and restarting the target workflow, every 30 seconds.
 func TestUpdateStateKeepsErrnoOfLongError(t *testing.T) {
@@ -95,16 +97,26 @@ func TestUpdateStateKeepsErrnoOfLongError(t *testing.T) {
 	filterErr := sqlerror.NewSQLError(sqlerror.ERNotSupportedYet, sqlerror.SSClientError,
 		"vdiff does not support this filter: select "+strings.Join(columns, ", ")+" from t1")
 
+	// A MySQL error from a statement the vdiff ran echoes the statement after
+	// its errno. Its message is longer than the head of the text that a middle
+	// truncation keeps, so the errno sits where that truncation cuts.
+	echoErr := sqlerror.NewSQLError(sqlerror.ERDupEntry, sqlerror.SSConstraintViolation,
+		"Duplicate entry '"+strings.Repeat("k", 560)+"' for key 't1.PRIMARY'")
+	echoErr.Query = "insert into t1 values ('" + strings.Repeat("v", 2048) + "')"
+	wrappedEchoErr := vterrors.Wrapf(echoErr, "failed to save diff report for table %s", "t1")
+
 	for _, tc := range []struct {
 		name string
 		err  error
 	}{
 		{"unparsable snapshot position", snapshotErr},
 		{"unsupported filter", filterErr},
+		{"query echo after a long message", echoErr},
+		{"wrapped query echo after a long message", wrappedEchoErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Greater(t, len(tc.err.Error()), maxLastErrorLen, "the error must not fit in last_error")
-			require.False(t, sqlerror.IsEphemeralError(tc.err))
+			require.False(t, sqlerror.IsEphemeralError(sqlerror.NewSQLErrorFromError(tc.err)))
 
 			dbClient := &recordingDBClient{}
 			ct := &controller{id: 1, vde: &Engine{ctx: t.Context(), dbName: vdiffDBName}}
@@ -115,6 +127,8 @@ func TestUpdateStateKeepsErrnoOfLongError(t *testing.T) {
 			rebuilt := sqlerror.NewSQLErrorFromError(errors.New(persisted))
 			require.False(t, sqlerror.IsEphemeralError(rebuilt),
 				"the persisted error must keep its errno so the engine does not auto-retry it: %q", persisted)
+			require.True(t, strings.HasPrefix(persisted, tc.err.Error()[:64]),
+				"the persisted error must keep the start of the text: %q", persisted)
 		})
 	}
 

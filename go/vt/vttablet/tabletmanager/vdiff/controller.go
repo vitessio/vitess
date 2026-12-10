@@ -27,6 +27,7 @@ import (
 	"google.golang.org/protobuf/encoding/prototext"
 
 	"vitess.io/vitess/go/mysql/replication"
+	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/vt/binlog/binlogplayer"
@@ -168,6 +169,27 @@ type migrationSource struct {
 	position replication.Position
 }
 
+// lastErrorText returns the text of err to store in last_error, which holds at
+// most maxLastErrorLen bytes. retryVDiffs rebuilds the error from this text, and
+// one rebuilt without its "(errno N) (sqlstate S)" suffix counts as ephemeral
+// and is retried, so a text that is too long must keep that suffix. A MySQL
+// error puts it after its message and before the echo of the failing query,
+// which stays at the end of the text when the error is wrapped with context.
+// So the echo is dropped first, and a text that is still too long is truncated
+// in the middle, which keeps its end.
+func lastErrorText(err error) string {
+	text := err.Error()
+	if len(text) <= maxLastErrorLen {
+		return text
+	}
+	// vterrors wrappers do not implement Unwrap, so errors.AsType alone would
+	// not find a MySQL error that has been wrapped with context.
+	if sqlErr, ok := errors.AsType[*sqlerror.SQLError](vterrors.UnwrapAll(err)); ok && sqlErr.Query != "" {
+		text = strings.TrimSuffix(text, " during query: "+sqlErr.Query)
+	}
+	return binlogplayer.LimitString(text, maxLastErrorLen)
+}
+
 func (ct *controller) updateState(dbClient binlogplayer.DBClient, state VDiffState, err error) error {
 	extraCols := ""
 	switch state {
@@ -181,14 +203,9 @@ func (ct *controller) updateState(dbClient binlogplayer.DBClient, state VDiffSta
 		// Clear out any previous error for the vdiff on this shard
 		err = errors.New("")
 	}
-	// last_error holds at most maxLastErrorLen bytes. Truncate in the middle so
-	// that the end of the text, where a MySQL error carries its
-	// "(errno N) (sqlstate S)" suffix, is kept: retryVDiffs rebuilds the error
-	// from this text, and one rebuilt without its errno counts as ephemeral and
-	// is retried.
 	query := sqlparser.BuildParsedQuery(sqlUpdateVDiffState,
 		encodeString(string(state)),
-		encodeString(binlogplayer.LimitString(err.Error(), maxLastErrorLen)),
+		encodeString(lastErrorText(err)),
 		extraCols,
 		ct.id,
 		encodeString(ct.vde.dbName),
