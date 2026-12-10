@@ -563,6 +563,8 @@ func resolveShards(
 	keyspace *vindexes.Keyspace,
 	vindexKeys []sqltypes.Value,
 ) ([]*srvtopo.ResolvedShard, [][]*querypb.Value, error) {
+	vindexKeys = vindexes.IntegralKeys(vindexKeys)
+
 	// Convert vindexKeys to []*querypb.Value
 	ids := make([]*querypb.Value, len(vindexKeys))
 	for i, vik := range vindexKeys {
@@ -580,6 +582,7 @@ func resolveShards(
 }
 
 func resolveShardsMultiCol(ctx context.Context, vcursor VCursor, vindex vindexes.MultiColumn, keyspace *vindexes.Keyspace, rowColValues [][]sqltypes.Value, shardIdsNeeded bool) ([]*srvtopo.ResolvedShard, [][][]*querypb.Value, error) {
+	rowColValues = vindexes.IntegralKeyRows(rowColValues)
 	destinations, err := vindex.Map(ctx, vcursor, rowColValues)
 	if err != nil {
 		return nil, nil, err
@@ -627,6 +630,8 @@ func buildMultiColumnVindexValues(shardsValues [][][]sqltypes.Value) [][][]*quer
 }
 
 func resolveShardsBetween(ctx context.Context, vcursor VCursor, vindex vindexes.Sequential, keyspace *vindexes.Keyspace, vindexKeys []sqltypes.Value) ([]*srvtopo.ResolvedShard, [][]*querypb.Value, error) {
+	vindexKeys = vindexes.IntegralKeys(vindexKeys)
+
 	// Convert vindexKeys to []*querypb.Value
 	ids := make([]*querypb.Value, len(vindexKeys))
 	for i, vik := range vindexKeys {

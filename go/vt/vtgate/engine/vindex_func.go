@@ -109,6 +109,7 @@ func (vf *VindexFunc) mapVindex(ctx context.Context, vcursor VCursor, bindVars m
 	} else {
 		values = append(values, value)
 	}
+	values = vindexes.IntegralKeys(values)
 	result := &sqltypes.Result{
 		Fields: vf.Fields,
 	}

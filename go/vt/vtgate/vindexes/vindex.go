@@ -19,9 +19,13 @@ package vindexes
 import (
 	"context"
 	"fmt"
+	"math"
+	"slices"
 	"sort"
+	"strconv"
 
 	"vitess.io/vitess/go/mysql/collations"
+	"vitess.io/vitess/go/mysql/decimal"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/key"
 	"vitess.io/vitess/go/vt/sqlparser"
@@ -219,7 +223,7 @@ func CreateVindex(vindexType, name string, params map[string]string) (vindex Vin
 func Map(ctx context.Context, vindex Vindex, vcursor VCursor, rowsColValues [][]sqltypes.Value) ([]key.ShardDestination, error) {
 	switch vindex := vindex.(type) {
 	case MultiColumn:
-		return vindex.Map(ctx, vcursor, rowsColValues)
+		return vindex.Map(ctx, vcursor, IntegralKeyRows(rowsColValues))
 	case SingleColumn:
 		return vindex.Map(ctx, vcursor, firstColsOnly(rowsColValues))
 	}
@@ -230,7 +234,7 @@ func Map(ctx context.Context, vindex Vindex, vcursor VCursor, rowsColValues [][]
 func Verify(ctx context.Context, vindex Vindex, vcursor VCursor, rowsColValues [][]sqltypes.Value, ksids [][]byte) ([]bool, error) {
 	switch vindex := vindex.(type) {
 	case MultiColumn:
-		return vindex.Verify(ctx, vcursor, rowsColValues, ksids)
+		return vindex.Verify(ctx, vcursor, IntegralKeyRows(rowsColValues), ksids)
 	case SingleColumn:
 		return vindex.Verify(ctx, vcursor, firstColsOnly(rowsColValues), ksids)
 	}
@@ -240,9 +244,74 @@ func Verify(ctx context.Context, vindex Vindex, vcursor VCursor, rowsColValues [
 func firstColsOnly(rowsColValues [][]sqltypes.Value) []sqltypes.Value {
 	firstCols := make([]sqltypes.Value, 0, len(rowsColValues))
 	for _, val := range rowsColValues {
-		firstCols = append(firstCols, val[0])
+		firstCols = append(firstCols, IntegralKey(val[0]))
 	}
 	return firstCols
+}
+
+// IntegralKey returns a DOUBLE or DECIMAL that holds an integer in the
+// BIGINT or BIGINT UNSIGNED range as that INT64 or UINT64, and any other
+// value unchanged. CASE and COALESCE can return an integer key as a DOUBLE,
+// which can be in exponent form (2e15), or as a DECIMAL with a scale
+// (13.00), and every vindex must see the same key as for the integer.
+func IntegralKey(v sqltypes.Value) sqltypes.Value {
+	switch {
+	case v.IsFloat():
+		// Use the float64 value: the shortest text of a DOUBLE, such as
+		// 1.152921504606847e18 for 2^60, is not the integer that it holds.
+		f, err := strconv.ParseFloat(v.RawStr(), 64)
+		if err != nil || f != math.Trunc(f) {
+			return v
+		}
+		// -2^63 is exact; 2^63 and 2^64 are the first values out of range.
+		switch {
+		case f >= math.MinInt64 && f < 1<<63:
+			return sqltypes.NewInt64(int64(f))
+		case f >= 0 && f < 1<<64:
+			return sqltypes.NewUint64(uint64(f))
+		}
+	case v.IsDecimal():
+		d, err := decimal.NewFromString(v.RawStr())
+		if err != nil || !d.Equal(d.Truncate(0)) {
+			return v
+		}
+		if i, ok := d.Int64(); ok {
+			return sqltypes.NewInt64(i)
+		}
+		if u, ok := d.Uint64(); ok && d.Sign() >= 0 {
+			return sqltypes.NewUint64(u)
+		}
+	}
+	return v
+}
+
+// IntegralKeys applies IntegralKey to each value. It copies the slice only
+// when a value changes.
+func IntegralKeys(values []sqltypes.Value) []sqltypes.Value {
+	var out []sqltypes.Value
+	for i, v := range values {
+		k := IntegralKey(v)
+		if k.Type() == v.Type() {
+			continue
+		}
+		if out == nil {
+			out = slices.Clone(values)
+		}
+		out[i] = k
+	}
+	if out == nil {
+		return values
+	}
+	return out
+}
+
+// IntegralKeyRows applies IntegralKey to each column of each row.
+func IntegralKeyRows(rows [][]sqltypes.Value) [][]sqltypes.Value {
+	out := make([][]sqltypes.Value, len(rows))
+	for i, row := range rows {
+		out[i] = IntegralKeys(row)
+	}
+	return out
 }
 
 // FindUnknownParams a sorted slice of keys in params that are not present in knownParams.

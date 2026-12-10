@@ -169,3 +169,45 @@ func TestCreateVindexWarnUnknownParams(t *testing.T) {
 	require.Len(t, unknownParams, 2)
 	require.Equal(t, []string{"option3", "option4"}, unknownParams)
 }
+
+func TestIntegralKey(t *testing.T) {
+	cases := []struct {
+		in   sqltypes.Value
+		want sqltypes.Value
+	}{
+		{sqltypes.NewFloat64(2e15), sqltypes.NewInt64(2000000000000000)},
+		{sqltypes.NewFloat64(-3e15), sqltypes.NewInt64(-3000000000000000)},
+		// 2^60 is 1.152921504606847e18 as text
+		{sqltypes.NewFloat64(1 << 60), sqltypes.NewInt64(1 << 60)},
+		{sqltypes.NewFloat64(-(1 << 63)), sqltypes.NewInt64(-(1 << 63))},
+		{sqltypes.NewFloat64(1 << 63), sqltypes.NewUint64(1 << 63)},
+		{sqltypes.NewDecimal("13.00"), sqltypes.NewInt64(13)},
+		{sqltypes.NewDecimal("-13.00"), sqltypes.NewInt64(-13)},
+		{sqltypes.NewDecimal("18446744073709551615"), sqltypes.NewUint64(18446744073709551615)},
+		// not integral or out of range: unchanged
+		{sqltypes.NewFloat64(1.5), sqltypes.NewFloat64(1.5)},
+		{sqltypes.NewFloat64(1 << 64), sqltypes.NewFloat64(1 << 64)},
+		{sqltypes.NewFloat64(-(1 << 64)), sqltypes.NewFloat64(-(1 << 64))},
+		{sqltypes.NewDecimal("13.5"), sqltypes.NewDecimal("13.5")},
+		{sqltypes.NewDecimal("18446744073709551616"), sqltypes.NewDecimal("18446744073709551616")},
+		{sqltypes.NewDecimal("-9223372036854775809"), sqltypes.NewDecimal("-9223372036854775809")},
+		{sqltypes.NewVarChar("2e15"), sqltypes.NewVarChar("2e15")},
+		{sqltypes.NewInt64(7), sqltypes.NewInt64(7)},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, tc.want, IntegralKey(tc.in), tc.in.String())
+	}
+}
+
+func TestVindexVerifyIntegralKey(t *testing.T) {
+	hash, err := CreateVindex("hash", "hash", nil)
+	require.NoError(t, err)
+	for _, k := range []sqltypes.Value{sqltypes.NewFloat64(2e15), sqltypes.NewDecimal("13.00")} {
+		dest, err := Map(t.Context(), hash, nil, [][]sqltypes.Value{{IntegralKey(k)}})
+		require.NoError(t, err)
+		ksid := []byte(dest[0].(key.DestinationKeyspaceID))
+		got, err := Verify(t.Context(), hash, nil, [][]sqltypes.Value{{k}}, [][]byte{ksid})
+		require.NoError(t, err)
+		assert.Equal(t, []bool{true}, got, k.String())
+	}
+}

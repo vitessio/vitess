@@ -1410,27 +1410,33 @@ func TestSelectEqualNegativeKeyFromCaseCoalesce(t *testing.T) {
 }
 
 func TestSelectEqualExponentKeyFromCoalesce(t *testing.T) {
-	// coalesce(n, 1e0) is a DOUBLE, which is in exponent form from 1e15 on.
-	// 2e15 is in the shard of sbc2 and -3e15 in the shard of sbc1.
+	// coalesce(n, 1e0) is a DOUBLE, which is in exponent form from 1e15 on,
+	// and 2^60 is 1.152921504606847e18 as text. Each must route like n, for
+	// the hash vindex of user and the numeric vindex of ksid_table.
 	executor, sbc1, sbc2, _, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
 	session := &vtgatepb.Session{TargetString: "@primary"}
 
-	for _, key := range []string{"2000000000000000", "-3000000000000000"} {
+	for _, tc := range []struct{ query, key string }{
+		{"select id from user where id = ", "2000000000000000"},
+		{"select id from user where id = ", "-3000000000000000"},
+		{"select id from user where id = ", "1152921504606846976"},
+		{"select * from ksid_table where keyspace_id = ", "2000000000000000"},
+	} {
 		sbc1.Queries, sbc2.Queries = nil, nil
-		_, err := executorExec(ctx, executor, session, "select id from user where id = "+key, nil)
+		_, err := executorExec(ctx, executor, session, tc.query+tc.key, nil)
 		require.NoError(t, err)
 		wantSbc1, wantSbc2 := len(sbc1.Queries), len(sbc2.Queries)
-		require.Equal(t, 1, wantSbc1+wantSbc2, key)
+		require.Equal(t, 1, wantSbc1+wantSbc2, tc.query+tc.key)
 
-		expr := "coalesce(" + key + ", 1e0)"
+		query := tc.query + "coalesce(" + tc.key + ", 1e0)"
 		sbc1.Queries, sbc2.Queries = nil, nil
-		_, err = executorExec(ctx, executor, session, "select id from user where id = "+expr, nil)
+		_, err = executorExec(ctx, executor, session, query, nil)
 		require.NoError(t, err)
-		require.Len(t, sbc1.Queries, wantSbc1, expr)
-		require.Len(t, sbc2.Queries, wantSbc2, expr)
+		require.Len(t, sbc1.Queries, wantSbc1, query)
+		require.Len(t, sbc2.Queries, wantSbc2, query)
 		// a key with no destination only asks for the fields, with "1 != 1"
 		for _, q := range append(sbc1.Queries, sbc2.Queries...) {
-			assert.NotContains(t, q.Sql, "1 != 1", expr)
+			assert.NotContains(t, q.Sql, "1 != 1", query)
 		}
 	}
 }
