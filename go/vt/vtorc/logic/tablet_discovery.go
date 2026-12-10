@@ -282,16 +282,20 @@ func logRingConfig() {
 		return
 	}
 	if ringSize <= ringWatchersPerShard {
-		log.Info(fmt.Sprintf("VTOrc ring: size %d, index %d, %d watchers/shard — no partitioning effect (ring-size <= watchers-per-shard), every instance watches every shard",
-			ringSize, ringIndex, ringWatchersPerShard))
+		log.Info("VTOrc ring: no partitioning effect (ring-size <= watchers-per-shard), every instance watches every shard",
+			slog.Int("ring_size", ringSize),
+			slog.Int("ring_index", ringIndex),
+			slog.Int("watchers_per_shard", ringWatchersPerShard))
 		return
 	}
 	if ringWatchersPerShard < 2 {
-		log.Warn(fmt.Sprintf("VTOrc ring: --vtorc-ring-watchers-per-shard=%d provides no redundancy; each shard is watched by a single instance, so any restart or failure of that instance leaves its shards unwatched until it is back, and a resize leaves the shards that change owner unwatched until their new watcher is running. Set it to >= 2 for high availability.",
-			ringWatchersPerShard))
+		log.Warn("VTOrc ring: --vtorc-ring-watchers-per-shard provides no redundancy; each shard is watched by a single instance, so any restart or failure of that instance leaves its shards unwatched until it is back, and a resize leaves the shards that change owner unwatched until their new watcher is running. Set it to >= 2 for high availability.",
+			slog.Int("watchers_per_shard", ringWatchersPerShard))
 	}
-	log.Info(fmt.Sprintf("VTOrc ring: size %d, index %d, %d watchers/shard — each instance watches ~%d/%d of the fleet",
-		ringSize, ringIndex, ringWatchersPerShard, ringWatchersPerShard, ringSize))
+	log.Info("VTOrc ring: each instance watches ~watchers_per_shard/ring_size of the fleet",
+		slog.Int("ring_size", ringSize),
+		slog.Int("ring_index", ringIndex),
+		slog.Int("watchers_per_shard", ringWatchersPerShard))
 }
 
 // OpenTabletDiscovery opens the vitess topo if enables and returns a ticker

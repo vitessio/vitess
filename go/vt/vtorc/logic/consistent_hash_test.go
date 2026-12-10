@@ -287,10 +287,18 @@ func TestLogRingConfig(t *testing.T) {
 		ringSize, ringIndex, ringWatchersPerShard = origSize, origIndex, origWatchers
 	})
 
-	// wantLog is a record's level and the substrings its message must contain.
+	const (
+		noPartitioningMsg = "VTOrc ring: no partitioning effect (ring-size <= watchers-per-shard), every instance watches every shard"
+		noRedundancyMsg   = "VTOrc ring: --vtorc-ring-watchers-per-shard provides no redundancy; each shard is watched by a single instance, so any restart or failure of that instance leaves its shards unwatched until it is back, and a resize leaves the shards that change owner unwatched until their new watcher is running. Set it to >= 2 for high availability."
+		partitionedMsg    = "VTOrc ring: each instance watches ~watchers_per_shard/ring_size of the fleet"
+	)
+
+	// wantLog is a record's level, message and attributes. The attributes are
+	// the integers JSON decodes as float64.
 	type wantLog struct {
 		level string
-		parts []string
+		msg   string
+		attrs map[string]any
 	}
 	tests := []struct {
 		name             string
@@ -304,17 +312,17 @@ func TestLogRingConfig(t *testing.T) {
 		},
 		{
 			name: "no partitioning effect", ringSize: 3, ringIndex: 0, watchersPerShard: 3,
-			want: []wantLog{{"INFO", []string{"size 3, index 0, 3 watchers/shard", "no partitioning effect"}}},
+			want: []wantLog{{"INFO", noPartitioningMsg, map[string]any{"ring_size": 3.0, "ring_index": 0.0, "watchers_per_shard": 3.0}}},
 		},
 		{
 			name: "partitioned", ringSize: 8, ringIndex: 1, watchersPerShard: 3,
-			want: []wantLog{{"INFO", []string{"size 8, index 1, 3 watchers/shard", "each instance watches ~3/8 of the fleet"}}},
+			want: []wantLog{{"INFO", partitionedMsg, map[string]any{"ring_size": 8.0, "ring_index": 1.0, "watchers_per_shard": 3.0}}},
 		},
 		{
 			name: "partitioned with a single watcher", ringSize: 8, ringIndex: 0, watchersPerShard: 1,
 			want: []wantLog{
-				{"WARN", []string{"--vtorc-ring-watchers-per-shard=1", "provides no redundancy"}},
-				{"INFO", []string{"size 8, index 0, 1 watchers/shard", "each instance watches ~1/8 of the fleet"}},
+				{"WARN", noRedundancyMsg, map[string]any{"watchers_per_shard": 1.0}},
+				{"INFO", partitionedMsg, map[string]any{"ring_size": 8.0, "ring_index": 0.0, "watchers_per_shard": 1.0}},
 			},
 		},
 	}
@@ -328,10 +336,10 @@ func TestLogRingConfig(t *testing.T) {
 			records := logs.Records(t)
 			require.Len(t, records, len(tc.want), "logs:\n%s", logs.String())
 			for i, want := range tc.want {
-				assert.Equal(t, want.level, records[i]["level"])
-				for _, part := range want.parts {
-					assert.Contains(t, records[i]["msg"], part)
-				}
+				wantRecord := map[string]any{"level": want.level, "msg": want.msg}
+				maps.Copy(wantRecord, want.attrs)
+				delete(records[i], "time")
+				assert.Equal(t, wantRecord, records[i])
 			}
 		})
 	}
