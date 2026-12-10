@@ -27,8 +27,10 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/schemadiff"
 	"vitess.io/vitess/go/vt/sqlparser"
+	"vitess.io/vitess/go/vt/vterrors"
 )
 
 var basicTable1 = &tabletmanagerdatapb.TableDefinition{
@@ -819,6 +821,9 @@ func TestFillDatabaseNamePlaceholder(t *testing.T) {
 			got, err := FillDatabaseNamePlaceholder(parser, tc.sql, tc.dbName)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
+				// The source's definition or the destination's database
+				// name must change before a retry can succeed.
+				assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
 				return
 			}
 			require.NoError(t, err)

@@ -3590,10 +3590,10 @@ func (s *Server) CopySchemaShard(ctx context.Context, sourceTabletAlias *topodat
 	for _, createSQL := range createSQLstmts {
 		err = s.applySQLShard(ctx, destTabletInfo, createSQL)
 		if err != nil {
-			return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "creating a table failed."+
+			return vterrors.Wrapf(err, "creating a table failed."+
 				" Most likely some tables already exist on the destination and differ from the source."+
 				" Please remove all to be copied tables from the destination manually and run this command again."+
-				" Full error: %v", err)
+				" Full error")
 		}
 	}
 
@@ -3643,7 +3643,7 @@ func (s *Server) CopySchemaShard(ctx context.Context, sourceTabletAlias *topodat
 func (s *Server) applySQLShard(ctx context.Context, tabletInfo *topo.TabletInfo, change string) error {
 	filledChange, err := tmutils.FillDatabaseNamePlaceholder(s.env.Parser(), change, tabletInfo.DbName())
 	if err != nil {
-		return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "failed to fill in the database name: %v", err)
+		return vterrors.Wrapf(err, "failed to fill in the database name")
 	}
 	ctx, cancel := context.WithTimeout(ctx, DefaultTimeout)
 	defer cancel()
