@@ -63,6 +63,7 @@
     - **[VTOrc](#minor-changes-vtorc)**
         - [VTOrc can require the last known primary position in an emergency reparent](#vtorc-emergency-reparent-require-primary-position)
         - [Routine VTOrc `Discovered` poll logs moved to `DEBUG`](#vtorc-routine-discovered-debug)
+        - [VTOrc keeps SQLite temporary storage in memory](#vtorc-sqlite-temp-store-memory)
     - **[VTTablet](#minor-changes-vttablet)**
         - [VTTablet rejects unsupported `sql_mode` values](#vttablet-reject-unsupported-sql-modes)
         - [Consolidator Reject on Waiter Cap](#vttablet-consolidator-reject-on-cap)
@@ -794,6 +795,12 @@ See [#21109](https://github.com/vitessio/vitess/issues/21109).
 Routine `DiscoverInstance` polls (`force_discovery=false`) now log `"Discovered"` at `DEBUG` rather than `INFO`. Forced discoveries during recovery (`force_discovery=true`) remain at `INFO`, discovery failures (`"Failed to discover"`) remain at `ERROR`, and nil-instance warnings (`"DiscoverInstance: instance is nil"`) remain at `WARN`.
 
 Operators who want routine `Discovered` records can pass `--log-level=debug`.
+
+#### <a id="vtorc-sqlite-temp-store-memory"/>VTOrc keeps SQLite temporary storage in memory</a>
+
+VTOrc now sets `PRAGMA temp_store = MEMORY` on its SQLite connections by default so temporary tables and large query sorters (such as `GetDetectionAnalysis`) do not spill to disk when they exceed SQLite's ~2 MiB default cache threshold. Because SQLite allocates this memory outside the Go heap, `GOMEMLIMIT` does not bound it.
+
+The footprint is small for typical topologies. Operators running very large topologies under tight memory limits who want file-backed SQLite temporary storage can opt out by setting `_pragma=temp_store(FILE)` in `--sqlite-data-file`.
 
 ### <a id="minor-changes-vttablet"/>VTTablet</a>
 
