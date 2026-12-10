@@ -1587,10 +1587,18 @@ func materializeProduct(t *testing.T) {
 			// stream which starts with a copy phase is throttled in both of its phases, then exempt vtgate-vstream:
 			// a VTGate VStream started from scratch must copy the whole table and then deliver binlog events, while
 			// the Materialize workflow, which checks as vstreamer and rowstreamer, stays throttled.
+			// The rules are removed at the end of this step, and by these cleanups if the step fails first:
+			// a leftover rowstreamer rule would block the copy phase of every later workflow.
 			err := throttler.ThrottleKeyspaceApp(vc.VtctldClient, defaultSourceKs, throttlerapp.RowStreamerName)
 			require.NoError(t, err)
+			t.Cleanup(func() {
+				require.NoError(t, throttler.UnthrottleKeyspaceApp(vc.VtctldClient, defaultSourceKs, throttlerapp.RowStreamerName))
+			})
 			err = throttler.ExemptKeyspaceApp(vc.VtctldClient, defaultSourceKs, throttlerapp.VTGateVStreamName)
 			require.NoError(t, err)
+			t.Cleanup(func() {
+				require.NoError(t, throttler.UnthrottleKeyspaceApp(vc.VtctldClient, defaultSourceKs, throttlerapp.VTGateVStreamName))
+			})
 			vtgateVStreamer := throttlerapp.VStreamerName.Concatenate(throttlerapp.VTGateVStreamName)
 			vtgateRowStreamer := throttlerapp.RowStreamerName.Concatenate(throttlerapp.VTGateVStreamName)
 			for _, tab := range productTablets {
@@ -1627,7 +1635,8 @@ func materializeProduct(t *testing.T) {
 				waitForRowCountInTablet(t, tab, keyspace, workflow, 5)
 			}
 
-			// Leave only the vstreamer rule, which the next step lifts.
+			// Leave only the vstreamer rule, which the next step lifts. The cleanups above repeat these removals,
+			// which is harmless; here they come before the checks that the exemption is gone.
 			err = throttler.UnthrottleKeyspaceApp(vc.VtctldClient, defaultSourceKs, throttlerapp.RowStreamerName)
 			require.NoError(t, err)
 			err = throttler.UnthrottleKeyspaceApp(vc.VtctldClient, defaultSourceKs, throttlerapp.VTGateVStreamName)
