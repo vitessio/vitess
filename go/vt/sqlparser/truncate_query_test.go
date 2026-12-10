@@ -19,6 +19,7 @@ package sqlparser
 import (
 	"fmt"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -60,4 +61,14 @@ func TestTruncateQuery(t *testing.T) {
 			assert.Equalf(t, tt.want, TruncateQuery(tt.query, tt.max), "TruncateQuery(%v, %v)", tt.query, tt.max)
 		})
 	}
+}
+
+func TestTruncateQueryUTF8(t *testing.T) {
+	query := "select 'éclair délicieux'"
+	for _, max := range []int{20, 21, 22, 23, 24} {
+		got := TruncateQuery(query, max)
+		assert.True(t, utf8.ValidString(got), "invalid UTF-8: %q", got)
+		assert.LessOrEqual(t, len(got), max)
+	}
+	assert.Equal(t, "select ' [TRUNCATED]", TruncateQuery(query, 21))
 }
