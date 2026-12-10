@@ -17,6 +17,8 @@ limitations under the License.
 package zk2topo
 
 import (
+	"context"
+	"crypto/tls"
 	"log/slog"
 	"net"
 	"os"
@@ -30,6 +32,7 @@ import (
 
 	"vitess.io/vitess/go/testfiles"
 	"vitess.io/vitess/go/vt/log/logtest"
+	"vitess.io/vitess/go/vt/tlstest"
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/zkctl"
 
@@ -235,4 +238,68 @@ func TestZkConnClosedOnDisconnect(t *testing.T) {
 	require.ErrorContains(t, err, "zookeeper is closing")
 
 	require.Equal(t, zk.StateDisconnected, oldConn.State(), "Connection is not in disconnected state")
+}
+
+// TestDialZkRequiresTLS13 checks that the ZooKeeper client offers only
+// TLS 1.3, so that a server limited to TLS 1.2, as ZooKeeper before 3.9 is
+// by default, refuses its handshake. The server records the handshake
+// result, so no ZooKeeper is needed.
+func TestDialZkRequiresTLS13(t *testing.T) {
+	root := t.TempDir()
+	tlstest.CreateCA(root)
+	tlstest.CreateSignedCert(root, tlstest.CA, "01", "server", "localhost")
+	tlstest.CreateSignedCert(root, tlstest.CA, "02", "client", "client")
+	serverCert, err := tls.LoadX509KeyPair(filepath.Join(root, "server-cert.pem"),
+		filepath.Join(root, "server-key.pem"))
+	require.NoError(t, err)
+	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{serverCert},
+		MinVersion:   tls.VersionTLS12,
+		MaxVersion:   tls.VersionTLS12,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, listener.Close()) })
+
+	oldCertPath, oldKeyPath, oldCAPath := certPath, keyPath, caPath
+	t.Cleanup(func() { certPath, keyPath, caPath = oldCertPath, oldKeyPath, oldCAPath })
+	certPath = filepath.Join(root, "client-cert.pem")
+	keyPath = filepath.Join(root, "client-key.pem")
+	caPath = filepath.Join(root, "ca-cert.pem")
+
+	// The goroutine records the first handshake and exits; closing the
+	// listener at cleanup ends a wait for a connection that never came.
+	handshakeErr := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			handshakeErr <- err
+			return
+		}
+		defer conn.Close()
+		handshakeErr <- conn.(*tls.Conn).Handshake()
+	}()
+
+	// dialZk retries until its context ends, so cancel it once the server
+	// has seen a handshake, and wait for it to return.
+	ctx, cancel := context.WithCancel(t.Context())
+	dialErr := make(chan error, 1)
+	go func() {
+		_, _, err := dialZk(ctx, listener.Addr().String())
+		dialErr <- err
+	}()
+	select {
+	case err := <-handshakeErr:
+		// 0x0304 is TLS 1.3, the only version that the client offers.
+		require.ErrorContains(t, err, "client offered only unsupported versions: [304]",
+			"the server must refuse the handshake, not accept TLS 1.2")
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "the ZooKeeper client never attempted a TLS handshake")
+	}
+	cancel()
+	select {
+	case err := <-dialErr:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "dialZk did not return after its context was canceled")
+	}
 }
