@@ -149,9 +149,9 @@ func waitForShardWatchers(t *testing.T, vtorcs []*cluster.VTOrcProcess, shardKey
 // cannot reuse a tablet whose MySQL has stopped.
 func killPrimary(t *testing.T, primary *cluster.Vttablet) {
 	t.Helper()
+	t.Cleanup(func() { utils.PermanentlyRemoveVttablet(clusterInfo, primary) })
 	require.NoError(t, primary.VttabletProcess.TearDown())
 	require.NoError(t, primary.MysqlctlProcess.Stop())
-	t.Cleanup(func() { utils.PermanentlyRemoveVttablet(clusterInfo, primary) })
 }
 
 // requireNoShardActivity requires that the given VTOrc, which is not a watcher
