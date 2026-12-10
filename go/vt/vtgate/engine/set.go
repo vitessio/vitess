@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"strings"
 
+	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/sqlmode"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/key"
@@ -69,10 +70,12 @@ type (
 
 	// SysVarCheckAndIgnore implements the SetOp interface to check underlying setting and ignore if same.
 	SysVarCheckAndIgnore struct {
-		Name              string
-		Keyspace          *vindexes.Keyspace
-		TargetDestination key.ShardDestination `json:",omitempty"`
-		Expr              string
+		Name                   string
+		Keyspace               *vindexes.Keyspace
+		TargetDestination      key.ShardDestination `json:",omitempty"`
+		Expr                   string
+		CheckConnectionCharset bool   `json:",omitempty"`
+		CharsetExpr            string `json:",omitempty"`
 	}
 
 	// SysVarReservedConn implements the SetOp interface and will write the changes variable into the session
@@ -110,6 +113,15 @@ func (s *Set) TryExecute(ctx context.Context, vcursor VCursor, bindVars map[stri
 	}
 	env := evalengine.NewExpressionEnv(ctx, bindVars, vcursor)
 	env.Row = input.Rows[0]
+	// The assignments that need judging once evaluated are judged before the first
+	// one takes effect, as MySQL changes nothing when a SET fails.
+	for _, setOp := range s.Ops {
+		if check, ok := setOp.(*SysVarCheckAndIgnore); ok && check.CheckConnectionCharset {
+			if err := check.validateConnectionCharset(ctx, vcursor, env); err != nil {
+				return nil, err
+			}
+		}
+	}
 	for _, setOp := range s.Ops {
 		err := setOp.Execute(ctx, vcursor, env)
 		if err != nil {
@@ -221,6 +233,10 @@ func (svci *SysVarCheckAndIgnore) VariableName() string {
 
 // Execute implements the SetOp interface method
 func (svci *SysVarCheckAndIgnore) Execute(ctx context.Context, vcursor VCursor, env *evalengine.ExpressionEnv) error {
+	if svci.CheckConnectionCharset {
+		// Judged before the first assignment of the SET, by Set.
+		return nil
+	}
 	rss, _, err := vcursor.ResolveDestinations(ctx, svci.Keyspace.Name, nil, []key.ShardDestination{svci.TargetDestination})
 	if err != nil {
 		return err
@@ -422,6 +438,58 @@ func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor
 		return true, storedValue, nil
 	}
 	return false, storedValue, nil
+}
+
+// validateConnectionCharset evaluates the assigned expression on a shard and judges the
+// value it resolves to.
+func (svci *SysVarCheckAndIgnore) validateConnectionCharset(ctx context.Context, vcursor VCursor, env *evalengine.ExpressionEnv) error {
+	rss, _, err := vcursor.ResolveDestinations(ctx, svci.Keyspace.Name, nil, []key.ShardDestination{svci.TargetDestination})
+	if err != nil {
+		return err
+	}
+	if len(rss) != 1 {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "Unexpected error, DestinationKeyspaceID mapping to multiple shards: %v", svci.TargetDestination)
+	}
+	query := fmt.Sprintf("select %s from dual", svci.Expr)
+	qr, err := execShard(ctx, nil, vcursor, query, env.BindVars, rss[0], false /* rollbackOnError */, false /* canAutocommit */, false)
+	if err != nil {
+		return err
+	}
+	if len(qr.Rows) != 1 || len(qr.Rows[0]) != 1 {
+		return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "unexpected result validating connection character set for %s", svci.Name)
+	}
+	value := qr.Rows[0][0]
+	return validateConnectionCharsetValue(value, svci.Name, svci.CharsetExpr, vcursor.Environment().CollationEnv())
+}
+
+func validateConnectionCharsetValue(value sqltypes.Value, name, expression string, env *collations.Environment) error {
+	if value.IsNull() && name == "character_set_results" {
+		return nil
+	}
+
+	safe := false
+	if value.IsIntegral() {
+		id, err := value.ToUint64()
+		if err == nil && id > 0 && id <= 65535 {
+			_, safe = env.ConnectionCharset(collations.ID(id))
+		}
+	} else {
+		safe = collations.IsConnectionCharsetName(value.ToString())
+	}
+	if safe {
+		return nil
+	}
+	resolved := "null"
+	if !value.IsNull() {
+		resolved = value.ToString()
+	}
+	if expression == "" || expression == resolved {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unsupported connection character set %s for %s: use utf8mb4", resolved, name)
+	}
+	if !value.IsNull() {
+		resolved = "'" + resolved + "'"
+	}
+	return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unsupported connection character set %s (from %s) for %s: use utf8mb4", resolved, expression, name)
 }
 
 // sqlModeJudgmentQuery selects the session's current sql_mode alongside the assigned

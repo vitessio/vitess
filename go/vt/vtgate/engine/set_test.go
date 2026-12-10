@@ -25,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/vt/vtgate/evalengine"
 
 	"vitess.io/vitess/go/sqltypes"
@@ -33,6 +34,30 @@ import (
 
 	querypb "vitess.io/vitess/go/vt/proto/query"
 )
+
+func TestValidateConnectionCharsetValue(t *testing.T) {
+	tests := []struct {
+		name      string
+		value     sqltypes.Value
+		variable  string
+		wantError string
+	}{
+		{name: "safe collation id", value: sqltypes.MakeTrusted(sqltypes.Int64, []byte("255")), variable: "collation_connection"},
+		{name: "unsafe collation id", value: sqltypes.MakeTrusted(sqltypes.Int64, []byte("28")), variable: "collation_connection", wantError: "unsupported connection character set 28 for collation_connection"},
+		{name: "results null", value: sqltypes.NULL, variable: "character_set_results"},
+		{name: "other variable null", value: sqltypes.NULL, variable: "character_set_client", wantError: "unsupported connection character set null for character_set_client"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateConnectionCharsetValue(tt.value, tt.variable, "", collations.MySQL8())
+			if tt.wantError == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.wantError)
+			}
+		})
+	}
+}
 
 func TestSetSystemVariableAsString(t *testing.T) {
 	setOp := SysVarReservedConn{
@@ -155,6 +180,99 @@ func TestSetTable(t *testing.T) {
 		expectedQueryLog: []string{
 			`ResolveDestinations ks [] Destinations:DestinationAnyShard()`,
 			`ExecuteMultiShard ks.-20: select 1 from dual where @@x = dummy_expr {} false false`,
+		},
+	}, {
+		testName: "sysvar check and ignore validates a resolved connection charset",
+		setOps: []SetOp{
+			&SysVarCheckAndIgnore{
+				Name:                   "character_set_client",
+				Keyspace:               ks,
+				TargetDestination:      key.DestinationAnyShard{},
+				Expr:                   "concat('utf8', 'mb4')",
+				CheckConnectionCharset: true,
+				CharsetExpr:            "concat('utf8', 'mb4')",
+			},
+		},
+		qr: []*sqltypes.Result{sqltypes.MakeTestResult(
+			sqltypes.MakeTestFields("charset", "varchar"),
+			"utf8mb4",
+		)},
+		expectedQueryLog: []string{
+			`ResolveDestinations ks [] Destinations:DestinationAnyShard()`,
+			`ExecuteMultiShard ks.-20: select concat('utf8', 'mb4') from dual {} false false`,
+		},
+	}, {
+		testName: "sysvar check and ignore rejects an unsafe resolved connection charset",
+		setOps: []SetOp{
+			&SysVarCheckAndIgnore{
+				Name:                   "character_set_client",
+				Keyspace:               ks,
+				TargetDestination:      key.DestinationAnyShard{},
+				Expr:                   "@@character_set_server",
+				CheckConnectionCharset: true,
+				CharsetExpr:            "@@character_set_server",
+			},
+		},
+		qr: []*sqltypes.Result{sqltypes.MakeTestResult(
+			sqltypes.MakeTestFields("charset", "varchar"),
+			"sjis",
+		)},
+		expectedError: "unsupported connection character set 'sjis' (from @@character_set_server) for character_set_client: use utf8mb4",
+		expectedQueryLog: []string{
+			`ResolveDestinations ks [] Destinations:DestinationAnyShard()`,
+			`ExecuteMultiShard ks.-20: select @@character_set_server from dual {} false false`,
+		},
+	}, {
+		// the value of a user variable is bound before the SET runs, as MySQL
+		// evaluates every expression of a SET before it assigns any: a NULL one is
+		// refused, whether or not the same SET assigns it
+		testName: "sysvar check and ignore rejects a NULL user variable",
+		setOps: []SetOp{
+			&SysVarCheckAndIgnore{
+				Name:                   "character_set_client",
+				Keyspace:               ks,
+				TargetDestination:      key.DestinationAnyShard{},
+				Expr:                   ":__vtudvv",
+				CheckConnectionCharset: true,
+				CharsetExpr:            "@v",
+			},
+		},
+		qr: []*sqltypes.Result{sqltypes.MakeTestResult(
+			sqltypes.MakeTestFields("charset", "varchar"),
+			"NULL",
+		)},
+		expectedError: "unsupported connection character set null (from @v) for character_set_client: use utf8mb4",
+		expectedQueryLog: []string{
+			`ResolveDestinations ks [] Destinations:DestinationAnyShard()`,
+			`ExecuteMultiShard ks.-20: select :__vtudvv from dual {} false false`,
+		},
+	}, {
+		// no assignment of the SET takes effect when a later one is refused
+		testName: "sysvar check and ignore judges before any assignment takes effect",
+		setOps: []SetOp{
+			&SysVarReservedConn{
+				Name:              "x",
+				Keyspace:          ks,
+				TargetDestination: key.DestinationAnyShard{},
+				Expr:              "dummy_expr",
+			},
+			&SysVarCheckAndIgnore{
+				Name:                   "character_set_client",
+				Keyspace:               ks,
+				TargetDestination:      key.DestinationAnyShard{},
+				Expr:                   "concat('sj', 'is')",
+				CheckConnectionCharset: true,
+				CharsetExpr:            "concat('sj', 'is')",
+			},
+		},
+		qr: []*sqltypes.Result{sqltypes.MakeTestResult(
+			sqltypes.MakeTestFields("charset", "varchar"),
+			"sjis",
+		)},
+		expectedError: "unsupported connection character set 'sjis' (from concat('sj', 'is')) for character_set_client: use utf8mb4",
+		expectedQueryLog: []string{
+			`ResolveDestinations ks [] Destinations:DestinationAnyShard()`,
+			`ExecuteMultiShard ks.-20: select concat('sj', 'is') from dual {} false false`,
 		},
 	}, {
 		testName: "sysvar check and error",
