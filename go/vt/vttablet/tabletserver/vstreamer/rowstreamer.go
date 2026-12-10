@@ -423,11 +423,14 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 		return fmt.Errorf("row stream send error: %w", err)
 	}
 
-	// streamQuery sends heartbeats as long as it operates
 	heartbeatCtx, stopHeartbeats := context.WithCancel(rs.ctx)
-	defer stopHeartbeats()
+	var heartbeatWG sync.WaitGroup
+	defer func() {
+		stopHeartbeats()
+		heartbeatWG.Wait()
+	}()
 	heartbeatInterval := rowStreamertHeartbeatInterval
-	go func() {
+	heartbeatWG.Go(func() {
 		heartbeatTicker := time.NewTicker(heartbeatInterval)
 		defer heartbeatTicker.Stop()
 
@@ -439,7 +442,7 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 				_ = safeSend(heartbeatCtx, &binlogdatapb.VStreamRowsResponse{Heartbeat: true})
 			}
 		}
-	}()
+	})
 
 	var (
 		response  binlogdatapb.VStreamRowsResponse
