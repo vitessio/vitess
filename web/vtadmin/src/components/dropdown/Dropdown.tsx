@@ -66,7 +66,7 @@ const Dropdown: React.FC<DropdownProps> = ({ children, dropdownButton, position,
                 <Menu.Items
                     className={`py-2 z-10 origin-top-right absolute ${
                         positions[position as string] || positions.default
-                    } mt-2 w-max rounded-lg shadow-lg bg-white ring-1 ring-black ring-opacity-5 divide-y divide-gray-100 focus:outline-none`}
+                    } mt-2 w-max rounded-lg shadow-lg bg-white ring-1 ring-black/5 divide-y divide-gray-100 focus:outline-none`}
                     aria-orientation="vertical"
                     aria-labelledby="menu-button"
                 >
