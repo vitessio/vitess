@@ -116,7 +116,6 @@ func (dml *DML) execMultiShard(ctx context.Context, primitive Primitive, vcursor
 func resolveKeyspaceID(ctx context.Context, vcursor VCursor, vindex vindexes.Vindex, vindexKey []sqltypes.Value) ([]byte, error) {
 	var destinations []key.ShardDestination
 	var err error
-	vindexKey = vindexes.IntegralKeys(vindexKey)
 	switch vdx := vindex.(type) {
 	case vindexes.MultiColumn:
 		destinations, err = vdx.Map(ctx, vcursor, [][]sqltypes.Value{vindexKey})

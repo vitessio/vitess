@@ -195,19 +195,56 @@ func TestIntegralKey(t *testing.T) {
 		{sqltypes.NewInt64(7), sqltypes.NewInt64(7)},
 	}
 	for _, tc := range cases {
-		assert.Equal(t, tc.want, IntegralKey(tc.in), tc.in.String())
+		assert.Equal(t, tc.want, integralKey(tc.in), tc.in.String())
 	}
 }
 
-func TestVindexVerifyIntegralKey(t *testing.T) {
-	hash, err := CreateVindex("hash", "hash", nil)
+func TestNumericVindexesIntegralKey(t *testing.T) {
+	// CASE and COALESCE can return an integer key as a DOUBLE or DECIMAL.
+	// The vindexes that read the key as a number must map and verify it
+	// like the integer.
+	nsm, err := CreateVindex("numeric_static_map", "nsm", map[string]string{"json_path": "testdata/numeric_static_map_test.json"})
 	require.NoError(t, err)
-	for _, k := range []sqltypes.Value{sqltypes.NewFloat64(2e15), sqltypes.NewDecimal("13.00")} {
-		dest, err := Map(t.Context(), hash, nil, [][]sqltypes.Value{{IntegralKey(k)}})
+	vindexes := map[string]Vindex{"numeric_static_map": nsm}
+	for _, name := range []string{"hash", "numeric", "reverse_bits"} {
+		v, err := CreateVindex(name, name, nil)
 		require.NoError(t, err)
-		ksid := []byte(dest[0].(key.DestinationKeyspaceID))
-		got, err := Verify(t.Context(), hash, nil, [][]sqltypes.Value{{k}}, [][]byte{ksid})
-		require.NoError(t, err)
-		assert.Equal(t, []bool{true}, got, k.String())
+		vindexes[name] = v
 	}
+	cases := []struct {
+		key, integer sqltypes.Value
+	}{
+		{sqltypes.NewFloat64(2e15), sqltypes.NewInt64(2000000000000000)},
+		{sqltypes.NewDecimal("13.00"), sqltypes.NewInt64(13)},
+		// 2^60 is 1.152921504606847e18 as text
+		{sqltypes.NewFloat64(1 << 60), sqltypes.NewInt64(1 << 60)},
+	}
+	for name, v := range vindexes {
+		for _, tc := range cases {
+			want, err := Map(t.Context(), v, nil, [][]sqltypes.Value{{tc.integer}})
+			require.NoError(t, err)
+			ksid, ok := want[0].(key.DestinationKeyspaceID)
+			require.True(t, ok, "%s: %v has no keyspace id", name, tc.integer)
+
+			got, err := Map(t.Context(), v, nil, [][]sqltypes.Value{{tc.key}})
+			require.NoError(t, err)
+			assert.Equal(t, want, got, "%s: Map(%v)", name, tc.key)
+
+			verified, err := Verify(t.Context(), v, nil, [][]sqltypes.Value{{tc.key}}, [][]byte{ksid})
+			require.NoError(t, err, "%s: Verify(%v)", name, tc.key)
+			assert.Equal(t, []bool{true}, verified, "%s: Verify(%v)", name, tc.key)
+		}
+	}
+}
+
+func TestBinaryVindexKeepsDecimalText(t *testing.T) {
+	// MySQL stores 13.00 in a VARCHAR column as '13.00', so a vindex that
+	// hashes the key's text must not see 13.
+	v, err := CreateVindex("binary_md5", "binary_md5", nil)
+	require.NoError(t, err)
+	keys := [][]sqltypes.Value{{sqltypes.NewDecimal("13.00")}, {sqltypes.NewVarChar("13.00")}, {sqltypes.NewInt64(13)}}
+	got, err := Map(t.Context(), v, nil, keys)
+	require.NoError(t, err)
+	assert.Equal(t, got[1], got[0])
+	assert.NotEqual(t, got[2], got[0])
 }

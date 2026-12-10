@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"slices"
 	"sort"
 	"strconv"
 
@@ -223,7 +222,7 @@ func CreateVindex(vindexType, name string, params map[string]string) (vindex Vin
 func Map(ctx context.Context, vindex Vindex, vcursor VCursor, rowsColValues [][]sqltypes.Value) ([]key.ShardDestination, error) {
 	switch vindex := vindex.(type) {
 	case MultiColumn:
-		return vindex.Map(ctx, vcursor, IntegralKeyRows(rowsColValues))
+		return vindex.Map(ctx, vcursor, rowsColValues)
 	case SingleColumn:
 		return vindex.Map(ctx, vcursor, firstColsOnly(rowsColValues))
 	}
@@ -234,7 +233,7 @@ func Map(ctx context.Context, vindex Vindex, vcursor VCursor, rowsColValues [][]
 func Verify(ctx context.Context, vindex Vindex, vcursor VCursor, rowsColValues [][]sqltypes.Value, ksids [][]byte) ([]bool, error) {
 	switch vindex := vindex.(type) {
 	case MultiColumn:
-		return vindex.Verify(ctx, vcursor, IntegralKeyRows(rowsColValues), ksids)
+		return vindex.Verify(ctx, vcursor, rowsColValues, ksids)
 	case SingleColumn:
 		return vindex.Verify(ctx, vcursor, firstColsOnly(rowsColValues), ksids)
 	}
@@ -244,17 +243,18 @@ func Verify(ctx context.Context, vindex Vindex, vcursor VCursor, rowsColValues [
 func firstColsOnly(rowsColValues [][]sqltypes.Value) []sqltypes.Value {
 	firstCols := make([]sqltypes.Value, 0, len(rowsColValues))
 	for _, val := range rowsColValues {
-		firstCols = append(firstCols, IntegralKey(val[0]))
+		firstCols = append(firstCols, val[0])
 	}
 	return firstCols
 }
 
-// IntegralKey returns a DOUBLE or DECIMAL that holds an integer in the
+// integralKey returns a DOUBLE or DECIMAL that holds an integer in the
 // BIGINT or BIGINT UNSIGNED range as that INT64 or UINT64, and any other
 // value unchanged. CASE and COALESCE can return an integer key as a DOUBLE,
 // which can be in exponent form (2e15), or as a DECIMAL with a scale
-// (13.00), and every vindex must see the same key as for the integer.
-func IntegralKey(v sqltypes.Value) sqltypes.Value {
+// (13.00). Only vindexes that read the key as a number use it: the others
+// hash the key's text, which MySQL stores as given.
+func integralKey(v sqltypes.Value) sqltypes.Value {
 	switch {
 	case v.IsFloat():
 		// Use the float64 value: the shortest text of a DOUBLE, such as
@@ -283,35 +283,6 @@ func IntegralKey(v sqltypes.Value) sqltypes.Value {
 		}
 	}
 	return v
-}
-
-// IntegralKeys applies IntegralKey to each value. It copies the slice only
-// when a value changes.
-func IntegralKeys(values []sqltypes.Value) []sqltypes.Value {
-	var out []sqltypes.Value
-	for i, v := range values {
-		k := IntegralKey(v)
-		if k.Type() == v.Type() {
-			continue
-		}
-		if out == nil {
-			out = slices.Clone(values)
-		}
-		out[i] = k
-	}
-	if out == nil {
-		return values
-	}
-	return out
-}
-
-// IntegralKeyRows applies IntegralKey to each column of each row.
-func IntegralKeyRows(rows [][]sqltypes.Value) [][]sqltypes.Value {
-	out := make([][]sqltypes.Value, len(rows))
-	for i, row := range rows {
-		out[i] = IntegralKeys(row)
-	}
-	return out
 }
 
 // FindUnknownParams a sorted slice of keys in params that are not present in knownParams.

@@ -94,11 +94,11 @@ func (vind *Hash) Map(ctx context.Context, vcursor VCursor, ids []sqltypes.Value
 func (vind *Hash) Verify(ctx context.Context, vcursor VCursor, ids []sqltypes.Value, ksids [][]byte) ([]bool, error) {
 	out := make([]bool, len(ids))
 	for i := range ids {
-		num, err := ids[i].ToCastUint64()
+		ksid, err := vind.Hash(ids[i])
 		if err != nil {
 			return nil, err
 		}
-		out[i] = bytes.Equal(vhash(num), ksids[i])
+		out[i] = bytes.Equal(ksid, ksids[i])
 	}
 	return out, nil
 }
@@ -119,6 +119,8 @@ func (vind *Hash) ReverseMap(_ VCursor, ksids [][]byte) ([]sqltypes.Value, error
 func (vind *Hash) Hash(id sqltypes.Value) ([]byte, error) {
 	var num uint64
 	var err error
+
+	id = integralKey(id)
 
 	// CASE and COALESCE can return a negative integer as a DECIMAL, a DOUBLE or
 	// text, which is the same signed key.
