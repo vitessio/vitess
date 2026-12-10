@@ -724,6 +724,31 @@ func TestCompilerSingle(t *testing.T) {
 			result:     `NULL`,
 		},
 		{
+			// The VM changes its left operand in place, so the result of an
+			// IN that is not a table lookup cannot be a value shared with
+			// other evaluations.
+			expression: `(column0 in (1, column0)) + 1`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1)},
+			result:     `INT64(2)`,
+		},
+		{
+			expression: `((column0 not in (1, column0)) or column0) + (column0 not in (1, column0))`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1)},
+			result:     `INT64(1)`,
+		},
+		{
+			// A JSON comparison still takes that result for a boolean, until
+			// arithmetic makes another number of it.
+			expression: `cast('true' as json) in ((column0 in (1, column0)), 5)`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1)},
+			result:     `INT64(1)`,
+		},
+		{
+			expression: `cast('2' as json) in ((column0 in (1, column0)) + 1, 5)`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1)},
+			result:     `INT64(1)`,
+		},
+		{
 			expression: `1 + 0b1001`,
 			result:     `INT64(10)`,
 		},
@@ -2982,6 +3007,43 @@ func runTest(t *testing.T, expr sqlparser.Expr, cfg *evalengine.Config, tc struc
 	} else {
 		require.NotNil(t, vc.lastInsertID)
 		require.Equal(t, tc.result, *vc.lastInsertID)
+	}
+}
+
+// TestCompilerArenaBoolean checks that the boolean a compiled IN leaves in
+// the arena does not make a boolean of the integer that takes its place in
+// the next evaluation.
+func TestCompilerArenaBoolean(t *testing.T) {
+	values := []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`1`))}
+
+	venv := vtenv.NewTestEnv()
+	fields := evalengine.FieldResolver(makeFields(values))
+	cfg := &evalengine.Config{
+		ResolveColumn: fields.Column,
+		ResolveType:   fields.Type,
+		Collation:     collations.CollationUtf8mb4ID,
+		Environment:   venv,
+	}
+
+	env := evalengine.EmptyExpressionEnv(venv)
+	env.Row = values
+
+	for _, tc := range []struct {
+		expression string
+		result     string
+	}{
+		{`column0 in (1, column0)`, `INT64(1)`},
+		{`(column1, column1, column1, column1) = (column0, column0, column0, column0)`, `INT64(1)`},
+	} {
+		expr, err := venv.Parser().ParseExpr(tc.expression)
+		require.NoError(t, err)
+
+		converted, err := evalengine.Translate(expr, cfg)
+		require.NoError(t, err)
+
+		res, err := env.Evaluate(converted)
+		require.NoError(t, err)
+		require.Equal(t, tc.result, res.String())
 	}
 }
 

@@ -93,14 +93,14 @@ func evalConvert_fj(e *evalFloat) (*evalJSON, error) {
 }
 
 func evalConvert_nj(e evalNumeric) *evalJSON {
-	if e == evalBoolTrue {
-		return json.ValueTrue
-	}
-	if e == evalBoolFalse {
-		return json.ValueFalse
-	}
 	switch e := e.(type) {
 	case *evalInt64:
+		switch {
+		case e.isBoolean && e.i == 0:
+			return json.ValueFalse
+		case e.isBoolean && e.i == 1:
+			return json.ValueTrue
+		}
 		return json.NewNumber(hack.String(e.ToRawBytes()), json.NumberTypeSigned)
 	case *evalUint64:
 		return json.NewNumber(hack.String(e.ToRawBytes()), json.NumberTypeUnsigned)
