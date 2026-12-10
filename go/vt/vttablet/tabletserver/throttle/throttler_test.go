@@ -1288,11 +1288,6 @@ func TestIsAppExempted(t *testing.T) {
 	})
 }
 
-// TestRefreshInventory tests the behavior of the throttler's RefreshInventory() function, which
-// is called periodically in actual throttler. For a given cluster name, it generates a list of probes
-// the throttler will use to check metrics.
-// On a replica tablet, that list is expect to probe the tablet itself.
-// On the PRIMARY, the list includes all shard tablets, including the PRIMARY itself.
 // TestVTGateVStreamAppRules checks how throttler rules apply to the app names that a source tablet checks
 // its throttler with: vstreamer and rowstreamer for VReplication workflows, vstreamer:vtgate-vstream and
 // rowstreamer:vtgate-vstream for VTGate VStreams. A rule for vtgate-vstream applies to VTGate VStreams only,
@@ -1358,6 +1353,11 @@ func TestVTGateVStreamAppRules(t *testing.T) {
 	})
 }
 
+// TestRefreshInventory tests the behavior of the throttler's RefreshInventory() function, which
+// is called periodically in actual throttler. For a given cluster name, it generates a list of probes
+// the throttler will use to check metrics.
+// On a replica tablet, that list is expect to probe the tablet itself.
+// On the PRIMARY, the list includes all shard tablets, including the PRIMARY itself.
 func TestRefreshInventory(t *testing.T) {
 	ctx := t.Context() // for development, replace with	ctx := utils.LeakCheckContext(t)
 	ctx, cancel := context.WithCancel(ctx)
