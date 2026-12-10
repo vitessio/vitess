@@ -166,7 +166,9 @@ func (gw *TabletGateway) setupBuffering(ctx context.Context) {
 	}
 	gw.buffer = buffer.New(cfg)
 
-	gw.kev = discovery.NewKeyspaceEventWatcher(ctx, gw.srvTopoServer, gw.hc, gw.localCell)
+	gw.kev = discovery.NewKeyspaceEventWatcher(
+		ctx, gw.srvTopoServer, gw.hc, gw.localCell, enableShardRouting,
+	)
 	ksChan := gw.kev.Subscribe()
 	bufferCtx, bufferCancel := context.WithCancel(ctx)
 
@@ -373,7 +375,7 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 		// b) no transaction was created yet.
 		if gw.buffer != nil && !bufferedOnce && !opts.InTransaction && target.TabletType == topodatapb.TabletType_PRIMARY {
 			// The next call blocks if we should buffer during a failover.
-			retryDone, switchCancelled, bufferErr := gw.buffer.WaitForFailoverEnd(ctx, target.Keyspace, target.Shard, gw.kev, err)
+			retryDone, bufferErr := gw.buffer.WaitForFailoverEnd(ctx, target.Keyspace, target.Shard, gw.kev, err)
 
 			// Request may have been buffered.
 			if retryDone != nil {
@@ -388,11 +390,6 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 					"failed to automatically buffer and retry failed request during failover. original err (type=%T): %v",
 					err, err)
 				break
-			}
-			if switchCancelled {
-				// The switch no longer denies the tables on the source
-				// primary, so the request can go back to it.
-				clear(invalidTablets)
 			}
 		}
 
@@ -451,14 +448,6 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 		canRetry, err = inner(ctx, target, th.Conn)
 		gw.updateStats(target, startTime, err)
 		if canRetry {
-			if target.TabletType == topodatapb.TabletType_PRIMARY &&
-				opts.OpenedDedicatedConn != nil && opts.OpenedDedicatedConn() &&
-				buffer.IsErrorDueToMoveTables(err) {
-				// Buffering it would hold its transaction or reserved
-				// connection open on the source primary until the switch
-				// ends.
-				break
-			}
 			invalidTablets[topoproto.TabletAliasString(tabletLastUsed.Alias)] = true
 			continue
 		}

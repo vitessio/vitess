@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"log/slog"
 	"maps"
 	"runtime"
 	"strconv"
@@ -2071,55 +2070,10 @@ func testSwitchWritesErrorHandling(t *testing.T, sourceTablets, targetTablets []
 		// after the timeout is reached -- as the vplayer query is blocking
 		// on the table lock in the MySQL layer.
 		wg := sync.WaitGroup{}
-		// The writer below must not outlive the test, even if it fails.
-		defer wg.Wait()
-		switchDone := make(chan struct{})
-		// Writes the switch denies are buffered until it is cancelled, and
-		// then succeed on the source. They autocommit: VTGate doesn't retry a
-		// statement in a transaction once its buffering ends.
-		moveTables := workflowType == binlogdatapb.VReplicationWorkflowType_MoveTables.String()
-		var stopsBefore map[string]int
-		var writeConn *mysql.Conn
-		if moveTables {
-			stopsBefore = bufferStops(t, sourceKs)
-			writeConn = getConnection(t, vc.ClusterConfig.hostname, vc.ClusterConfig.vtgateMySQLPort)
-			defer writeConn.Close()
-			_, err = writeConn.ExecuteFetch(fmt.Sprintf("use `%s`", sourceKs), 1, false)
-			require.NoError(t, err)
-		}
-		var writeErrs []error
-		var firstWrite, switchEnd time.Time
 		wg.Go(func() {
-			defer close(switchDone)
 			out, err = vc.VtctldClient.ExecuteCommandWithOutput(workflowType, "--workflow", workflow, "--target-keyspace", targetKs,
 				"SwitchTraffic", "--tablet-types=primary", "--timeout", timeout.String())
-			switchEnd = time.Now()
 		})
-		if moveTables {
-			// The writes start at least a second before the switch times
-			// out, so that the cancel and the source primary's next health
-			// update (the tablets send one every 5s) usually come within the
-			// buffer's maximum duration.
-			wg.Go(func() {
-				next := time.After(timeout - time.Second)
-				for i := numTestRows; i < numTestRows+600; i++ {
-					select {
-					case <-switchDone:
-						return
-					case <-next:
-					}
-					next = time.After(100 * time.Millisecond)
-					if firstWrite.IsZero() {
-						firstWrite = time.Now()
-					}
-					_, err := writeConn.ExecuteFetch(fmt.Sprintf("insert into customer (cid, name) values (%d, 'bufferedCustomer')",
-						startingTestRowID+i), 1, false)
-					if err != nil {
-						writeErrs = append(writeErrs, err)
-					}
-				}
-			})
-		}
 		time.Sleep(timeout)
 		// Now we can unblock things and let it continue.
 		unlockTargetTable()
@@ -2129,30 +2083,6 @@ func testSwitchWritesErrorHandling(t *testing.T, sourceTablets, targetTablets []
 		require.Error(t, err)
 		require.Contains(t, out, "failed to sync up replication between the source and target")
 		require.NotContains(t, out, "cancel migration failed")
-		if moveTables {
-			// The cancel, seen on the source primary's first health update
-			// after it, ended the buffering of the denied writes, not the
-			// buffer's maximum duration.
-			stops := bufferStops(t, sourceKs)
-			for reason, count := range stops {
-				stops[reason] = count - stopsBefore[reason]
-			}
-			// The cancel is seen up to a health update interval after the
-			// switch command returns. On a runner slow enough that the
-			// first write's buffering could reach its maximum duration
-			// before that, it ends there legitimately.
-			healthUpdateInterval := 5 * time.Second
-			slowRunner := switchEnd.Sub(firstWrite) > loadTestBufferingWindowDuration-healthUpdateInterval-time.Second
-			if slowRunner {
-				log.Info("the switch was too slow to cancel within the buffer's maximum duration",
-					slog.Duration("buffered_before_cancel", switchEnd.Sub(firstWrite)),
-					slog.Any("stops", stops), slog.Any("errors", writeErrs))
-			} else {
-				assert.Empty(t, writeErrs, "writes buffered during the cancelled switch failed")
-				assert.Positive(t, stops["MoveTablesSwitchCancelled"], "the cancel didn't end the buffering of %s's writes", sourceKs)
-				assert.Zero(t, stops["MaxDurationExceeded"]+stops["NewPrimarySeen"], "buffer stops: %v", stops)
-			}
-		}
 		// Confirm that queries still work fine.
 		_, err = execVtgateQuery(vtgateConn, sourceKs, "select * from customer limit 1")
 		require.NoError(t, err)

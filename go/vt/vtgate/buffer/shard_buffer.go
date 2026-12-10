@@ -75,11 +75,6 @@ type entry struct {
 	// err is set if the buffering failed e.g. when the entry was evicted.
 	err error
 
-	// switchCancelled is set when the buffering ended because the MoveTables
-	// switch that started it was cancelled. It is written before done is
-	// closed.
-	switchCancelled bool
-
 	// bufferCtx wraps the request ctx and is used to track the retry of a
 	// request during the drain phase. Once the retry is done, the caller
 	// must cancel this context (by calling bufferCancel).
@@ -112,12 +107,6 @@ type shardBuffer struct {
 	// state tracks the shard's buffering lifecycle (idle/buffering/draining).
 	// Read atomically on every query; written under mu during transitions.
 	state atomic.Int32
-	// moveTablesBuffering is set when the current or last buffering started
-	// for a write to a table a MoveTables SwitchTraffic denied, rather than
-	// for a failover. Such a buffering holds only the requests that hit a
-	// denied table: the source primary keeps serving every other one. It is
-	// written under mu before state, and read without mu after state.
-	moveTablesBuffering atomic.Bool
 
 	// mu guards the mutable fields below (queue, timers, timestamps).
 	mu sync.RWMutex
@@ -165,7 +154,7 @@ func (sb *shardBuffer) disabled() bool {
 	return sb.mode == bufferModeDisabled
 }
 
-func (sb *shardBuffer) waitForFailoverEnd(ctx context.Context, keyspace, shard string, kev *discovery.KeyspaceEventWatcher, err error) (RetryDoneFunc, bool, error) {
+func (sb *shardBuffer) waitForFailoverEnd(ctx context.Context, keyspace, shard string, kev *discovery.KeyspaceEventWatcher, err error) (RetryDoneFunc, error) {
 	// We assume if err != nil then it's always caused by a failover.
 	// Other errors must be filtered at higher layers.
 	failoverDetected := err != nil
@@ -173,7 +162,7 @@ func (sb *shardBuffer) waitForFailoverEnd(ctx context.Context, keyspace, shard s
 	// Lock-free fast path: an atomic state read determines whether buffering
 	// is possible. Most queries see idle state with no failover and return here.
 	if !sb.shouldBuffer(failoverDetected) {
-		return nil, false, nil
+		return nil, nil
 	}
 
 	// Slow path: acquire lock for state transitions or to enqueue a request.
@@ -181,13 +170,13 @@ func (sb *shardBuffer) waitForFailoverEnd(ctx context.Context, keyspace, shard s
 	// Do not start a new buffering cycle after Buffer.Shutdown() has begun.
 	if sb.buf.stopped.Load() {
 		sb.mu.Unlock()
-		return nil, false, nil
+		return nil, nil
 	}
 	// Re-check state because it could have changed in the meantime.
 	if !sb.shouldBufferLocked(failoverDetected) {
 		// Buffering no longer required. Return early.
 		sb.mu.Unlock()
-		return nil, false, nil
+		return nil, nil
 	}
 
 	// Start buffering if failover is not detected yet.
@@ -221,7 +210,7 @@ func (sb *shardBuffer) waitForFailoverEnd(ctx context.Context, keyspace, shard s
 
 			statsKeyWithReason := append(sb.statsKey, string(skippedLastFailoverTooRecent))
 			requestsSkipped.Add(statsKeyWithReason, 1)
-			return nil, false, nil
+			return nil, nil
 		}
 
 		// b) The PRIMARY was reparented recently (but we did not buffer it.)
@@ -248,13 +237,13 @@ func (sb *shardBuffer) waitForFailoverEnd(ctx context.Context, keyspace, shard s
 
 			statsKeyWithReason := append(sb.statsKey, string(skippedLastReparentTooRecent))
 			requestsSkipped.Add(statsKeyWithReason, 1)
-			return nil, false, nil
+			return nil, nil
 		}
 
 		// Try to start buffering. If we're unsuccessful, then we exit early.
 		if !sb.startBufferingLocked(ctx, kev, err) {
 			sb.mu.Unlock()
-			return nil, false, nil
+			return nil, nil
 		}
 	}
 
@@ -263,14 +252,14 @@ func (sb *shardBuffer) waitForFailoverEnd(ctx context.Context, keyspace, shard s
 		// Dry-run. Do not actually buffer the request and return early.
 		lastRequestsDryRunMax.Add(sb.statsKey, 1)
 		requestsBufferedDryRun.Add(sb.statsKey, 1)
-		return nil, false, nil
+		return nil, nil
 	}
 
 	// Buffer request.
 	entry, err := sb.bufferRequestLocked(ctx)
 	sb.mu.Unlock()
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	return sb.wait(ctx, entry)
 }
@@ -281,7 +270,7 @@ func (sb *shardBuffer) waitForFailoverEnd(ctx context.Context, keyspace, shard s
 func (sb *shardBuffer) shouldBuffer(failoverDetected bool) bool {
 	switch s := bufferState(sb.state.Load()); {
 	case s == stateBuffering:
-		return failoverDetected || !sb.moveTablesBuffering.Load()
+		return true
 	case s == stateIdle && failoverDetected:
 		return true
 	default:
@@ -300,9 +289,8 @@ func (sb *shardBuffer) shouldBufferLocked(failoverDetected bool) bool {
 		// Not buffering yet, but new failover detected.
 		return true
 	case s == stateBuffering:
-		// Failover in progress. A MoveTables switch holds only the
-		// requests that hit a table it denied.
-		return failoverDetected || !sb.moveTablesBuffering.Load()
+		// Failover in progress.
+		return true
 	case s == stateDraining && !failoverDetected:
 		// Draining. Non-failover related requests can pass through.
 		return false
@@ -315,26 +303,15 @@ func (sb *shardBuffer) shouldBufferLocked(failoverDetected bool) bool {
 }
 
 func (sb *shardBuffer) startBufferingLocked(ctx context.Context, kev *discovery.KeyspaceEventWatcher, err error) bool {
-	moveTables := IsErrorDueToMoveTables(err)
 	if kev != nil {
-		var marked bool
-		if moveTables {
-			// The source primary keeps serving through the switch, so its
-			// health updates must not end this buffering.
-			marked = kev.MarkShardMoveTablesSwitching(ctx, sb.keyspace, sb.shard,
-				sb.buf.config.MaxFailoverDuration)
-		} else {
-			marked = kev.MarkShardNotServing(ctx, sb.keyspace, sb.shard, isErrorDueToReparenting(err))
-		}
-		if !marked {
-			// We failed to mark the shard. Do not buffer the request.
+		if !kev.MarkShardNotServing(ctx, sb.keyspace, sb.shard, isErrorDueToReparenting(err)) {
+			// We failed to mark the shard as not serving. Do not buffer the request.
 			// This can happen if the keyspace has been deleted or if the keyspace even watcher
 			// hasn't yet seen the shard. Keyspace event watcher might not stop buffering for this
 			// request at all until it times out. It's better to not buffer this request.
 			return false
 		}
 	}
-	sb.moveTablesBuffering.Store(moveTables)
 	// Reset monitoring data from previous failover.
 	lastRequestsInFlightMax.Set(sb.statsKey, 0)
 	lastRequestsDryRunMax.Set(sb.statsKey, 0)
@@ -470,13 +447,13 @@ func (sb *shardBuffer) waitForRequestFinish(e *entry, releaseSlot, async bool) {
 
 // wait blocks while the request is buffered during the failover.
 // See Buffer.WaitForFailoverEnd() for the API contract of the return values.
-func (sb *shardBuffer) wait(ctx context.Context, e *entry) (RetryDoneFunc, bool, error) {
+func (sb *shardBuffer) wait(ctx context.Context, e *entry) (RetryDoneFunc, error) {
 	select {
 	case <-ctx.Done():
 		sb.remove(e)
-		return nil, false, vterrors.Errorf(vterrors.Code(contextCanceledError), "%v: %v", contextCanceledError, ctx.Err())
+		return nil, vterrors.Errorf(vterrors.Code(contextCanceledError), "%v: %v", contextCanceledError, ctx.Err())
 	case <-e.done:
-		return e.bufferCancel, e.switchCancelled, e.err
+		return e.bufferCancel, e.err
 	}
 }
 
@@ -582,15 +559,6 @@ func (sb *shardBuffer) recordKeyspaceEvent(alias *topodatapb.TabletAlias, stillS
 	case moveTablesSwitched:
 		reason = stopMoveTablesSwitchingTraffic
 		msg = stopMoveTablesSwitchingTrafficMessage
-	case sb.moveTablesBuffering.Load() && stillServing && keyspaceEvent.MoveTablesState.Typ == discovery.MoveTablesNone:
-		reason = stopMoveTablesSwitchCancelled
-		msg = stopMoveTablesSwitchCancelledMessage
-	case sb.moveTablesBuffering.Load() && stillServing && keyspaceEvent.MoveTablesState.State == discovery.MoveTablesSwitching:
-		// The keyspace event watcher stopped holding the switch at the
-		// maximum duration of the first buffering it held, which can have
-		// started before this one.
-		reason = stopMaxFailoverDurationExceeded
-		msg = "stopping buffering because the MoveTables switch did not finish in time"
 	case stillServing:
 		reason = stopFailoverEndDetected
 		msg = stopFailoverEndDetectedMessage
@@ -658,11 +626,9 @@ func (sb *shardBuffer) stopBufferingLocked(reason stopReason, details string) {
 		clientEntryError = ShardMissingError
 	}
 
-	switchCancelled := reason == stopMoveTablesSwitchCancelled
-
 	// Start the drain. (Use a new Go routine to release the lock.)
 	sb.wg.Add(1)
-	go sb.drain(q, clientEntryError, switchCancelled)
+	go sb.drain(q, clientEntryError)
 }
 
 // parallelRangeIndex uses counter to return a unique idx value up to the
@@ -677,7 +643,7 @@ func parallelRangeIndex(counter *atomic.Int64, max int) (idx int, ok bool) {
 	return int(next) - 1, true
 }
 
-func (sb *shardBuffer) drain(q []*entry, err error, switchCancelled bool) {
+func (sb *shardBuffer) drain(q []*entry, err error) {
 	defer sb.wg.Done()
 
 	// stop must be called outside of the lock because the thread may access
@@ -704,7 +670,6 @@ func (sb *shardBuffer) drain(q []*entry, err error, switchCancelled bool) {
 				// Shared access to the q slice is concurrency-safe because each goroutine receives
 				// a unique set of slice indices from parallelRangeIndex above and the slice remains
 				// immutable for the lifetime of this operation.
-				q[idx].switchCancelled = switchCancelled
 				sb.unblockAndWait(q[idx], err, true /* releaseSlot */, true /* blockingWait */)
 			}
 		}()

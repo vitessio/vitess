@@ -676,23 +676,32 @@ func getDebugVar(t *testing.T, port int, varPath []string) (string, error) {
 	return string(val), nil
 }
 
-// assertBufferStopsOnSwitch asserts that the vtgates ended the buffering of
-// the keyspace's writes when a MoveTables switch did, at least once, and never
-// on a health update from a primary or as a cancel. slowSwitch is set when a
-// switch command outlasted the buffer's maximum duration, which then also
-// ended a buffering legitimately.
-func assertBufferStopsOnSwitch(t *testing.T, keyspace string, slowSwitch bool) {
+// switchOutlastsBuffering reports whether a switch command took so long that
+// its buffering could reach the maximum duration legitimately: a buffering
+// ends only at the source primary's next health update after the switch, up
+// to one health check interval (5s in these clusters) later.
+func switchOutlastsBuffering(switchDuration time.Duration) bool {
+	return switchDuration > loadTestBufferingWindowDuration-5*time.Second
+}
+
+// assertBufferEndsBeforeMaxDuration asserts that the vtgates buffered the
+// keyspace's writes during its MoveTables switches and never kept a buffering
+// to its maximum duration, as a denied table no workflow owns (#22416) or a
+// shard-by-shard switch read backwards (#22417) did. slowSwitch is set when a
+// switch command took so long that a buffering could also reach its maximum
+// duration legitimately (switchOutlastsBuffering).
+func assertBufferEndsBeforeMaxDuration(t *testing.T, keyspace string, slowSwitch bool) {
 	t.Helper()
 	stops := bufferStops(t, keyspace)
-	for _, reason := range []string{"MaxDurationExceeded", "NewPrimarySeen", "MoveTablesSwitchCancelled"} {
-		if reason == "MaxDurationExceeded" && slowSwitch && stops[reason] > 0 {
-			log.Info("a slow MoveTables switch ended buffering at its maximum duration",
-				slog.Int("count", stops[reason]))
-			continue
-		}
-		assert.Zero(t, stops[reason], "MoveTables buffering of %s ended with %s", keyspace, reason)
+	if slowSwitch && stops["MaxDurationExceeded"] > 0 {
+		log.Info("a slow MoveTables switch ended buffering at its maximum duration",
+			slog.Int("count", stops["MaxDurationExceeded"]))
+	} else {
+		assert.Zero(t, stops["MaxDurationExceeded"],
+			"MoveTables buffering of %s ran to its maximum duration", keyspace)
 	}
-	assert.Positive(t, stops["MoveTablesSwitchedTraffic"], "no buffering of %s's writes ended on a MoveTables switch", keyspace)
+	assert.Positive(t, stops["NewPrimarySeen"]+stops["MoveTablesSwitchedTraffic"],
+		"no buffering of %s's writes ended during its MoveTables switches", keyspace)
 }
 
 // bufferStops returns the number of times the vtgates stopped buffering the

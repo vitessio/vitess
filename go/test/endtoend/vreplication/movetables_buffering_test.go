@@ -58,8 +58,8 @@ func TestMoveTablesBuffering(t *testing.T) {
 	vdiff(t, defaultTargetKs, defaultWorkflowName, "", nil)
 	waitForLowLag(t, defaultTargetKs, defaultWorkflowName)
 	// A table that no workflow owns, denied on the source, must not keep the
-	// buffering from ending on the switches (#22416). The denied tables are
-	// kept sorted, and this one sorts before the workflow's.
+	// buffering until its maximum duration (#22416). Denied before the
+	// switches, it stays listed before the workflow's tables.
 	err = vc.VtctldClient.ExecuteCommand("SetShardTabletControl", "--denied-tables=a_unowned_table",
 		defaultSourceKs+"/0", "primary")
 	require.NoError(t, err)
@@ -67,7 +67,7 @@ func TestMoveTablesBuffering(t *testing.T) {
 	timeSwitch := func(switchTraffic func(*testing.T)) {
 		start := time.Now()
 		switchTraffic(t)
-		slowSwitch = slowSwitch || time.Since(start) > loadTestBufferingWindowDuration
+		slowSwitch = slowSwitch || switchOutlastsBuffering(time.Since(start))
 	}
 	for range 10 {
 		timeSwitch(tstWorkflowSwitchReadsAndWrites)
@@ -77,8 +77,8 @@ func TestMoveTablesBuffering(t *testing.T) {
 	}
 	log.Info("SwitchWrites done")
 	lg.stop()
-	assertBufferStopsOnSwitch(t, defaultSourceKs, slowSwitch)
-	assertBufferStopsOnSwitch(t, defaultTargetKs, slowSwitch)
+	assertBufferEndsBeforeMaxDuration(t, defaultSourceKs, slowSwitch)
+	assertBufferEndsBeforeMaxDuration(t, defaultTargetKs, slowSwitch)
 
 	log.Info("TestMoveTablesBuffering: done")
 }

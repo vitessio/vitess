@@ -29,18 +29,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"vitess.io/vitess/go/stats"
-	"vitess.io/vitess/go/vt/discovery"
 	"vitess.io/vitess/go/vt/log/logtest"
-	"vitess.io/vitess/go/vt/logutil"
-	"vitess.io/vitess/go/vt/srvtopo"
-	"vitess.io/vitess/go/vt/topo"
-	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/topo/topoproto"
-	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vterrors"
 
-	querypb "vitess.io/vitess/go/vt/proto/query"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
@@ -55,10 +47,6 @@ const (
 var (
 	failoverErr = vterrors.New(vtrpcpb.Code_CLUSTER_EVENT,
 		"vttablet: rpc error: code = 17 desc = gRPCServerError: retry: operation not allowed in state SHUTTING_DOWN")
-	// moveTablesErr is what a source primary returns for a write to a table
-	// SwitchTraffic has denied.
-	moveTablesErr = vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
-		"vttablet: rpc error: code = FailedPrecondition desc = disallowed due to rule: enforce denied tables")
 	nonFailoverErr = vterrors.New(vtrpcpb.Code_FAILED_PRECONDITION,
 		"vttablet: rpc error: code = 9 desc = gRPCServerError: retry: TODO(mberlin): Insert here any realistic error not caused by a failover")
 
@@ -87,37 +75,28 @@ var (
 	}
 )
 
-func TestIsErrorDueToReparentingOrMoveTables(t *testing.T) {
+func TestIsErrorDueToReparenting(t *testing.T) {
 	testcases := []struct {
-		err            error
-		wantReparent   bool
-		wantMoveTables bool
+		err  error
+		want bool
 	}{
 		{
-			err: vterrors.Errorf(vtrpcpb.Code_CLUSTER_EVENT, ClusterEventReshardingInProgress),
+			err:  vterrors.Errorf(vtrpcpb.Code_CLUSTER_EVENT, ClusterEventReshardingInProgress),
+			want: false,
 		},
 		{
-			err:          vterrors.Errorf(vtrpcpb.Code_CLUSTER_EVENT, ClusterEventReparentInProgress),
-			wantReparent: true,
+			err:  vterrors.Errorf(vtrpcpb.Code_CLUSTER_EVENT, ClusterEventReparentInProgress),
+			want: true,
 		},
 		{
-			err:          vterrors.Errorf(vtrpcpb.Code_CLUSTER_EVENT, "The MySQL server is running with the --super-read-only option"),
-			wantReparent: true,
-		},
-		{
-			err:            moveTablesErr,
-			wantMoveTables: true,
-		},
-		{
-			// Only the code SwitchTraffic's denied tables use counts.
-			err:          vterrors.Errorf(vtrpcpb.Code_CLUSTER_EVENT, "disallowed due to rule: enforce denied tables"),
-			wantReparent: true,
+			err:  vterrors.Errorf(vtrpcpb.Code_CLUSTER_EVENT, "The MySQL server is running with the --super-read-only option"),
+			want: true,
 		},
 	}
 	for _, tt := range testcases {
 		t.Run(tt.err.Error(), func(t *testing.T) {
-			assert.Equal(t, tt.wantReparent, isErrorDueToReparenting(tt.err))
-			assert.Equal(t, tt.wantMoveTables, IsErrorDueToMoveTables(tt.err))
+			got := isErrorDueToReparenting(tt.err)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }
@@ -167,7 +146,7 @@ func testBuffering1WithOptions(t *testing.T, fail failover, concurrency int) {
 	require.Equalf(t, want, got, "buffering start was not tracked: got = %v, want = %v", got, want)
 
 	// Subsequent requests with errors not related to the failover are not buffered.
-	retryDone, _, err := b.WaitForFailoverEnd(t.Context(), keyspace, shard, nil, nonFailoverErr)
+	retryDone, err := b.WaitForFailoverEnd(t.Context(), keyspace, shard, nil, nonFailoverErr)
 	require.Truef(t, err == nil && retryDone == nil, "requests with non-failover errors must never be buffered. err: %v retryDone: %v", err, retryDone)
 
 	// Subsequent requests are buffered (if their error is nil or caused by the failover).
@@ -206,7 +185,7 @@ func testBuffering1WithOptions(t *testing.T, fail failover, concurrency int) {
 	require.NoError(t, waitForState(b, stateIdle))
 
 	// Second failover: Buffering is skipped because last failover is too recent.
-	retryDone, _, err = b.WaitForFailoverEnd(t.Context(), keyspace, shard, nil, failoverErr)
+	retryDone, err = b.WaitForFailoverEnd(t.Context(), keyspace, shard, nil, failoverErr)
 	require.Truef(t, err == nil && retryDone == nil, "subsequent failovers must be skipped due to -buffer-min-time-between-failovers setting. err: %v retryDone: %v", err, retryDone)
 	got, want = requestsSkipped.Counts()[statsKeyJoinedLastFailoverTooRecent], int64(1)
 	require.Equalf(t, want, got, "skipped request was not tracked: got = %v, want = %v", got, want)
@@ -252,7 +231,7 @@ func testDryRun1(t *testing.T, fail failover) {
 	b := New(cfg)
 
 	// Request does not get buffered.
-	retryDone, _, err := b.WaitForFailoverEnd(t.Context(), keyspace, shard, nil, failoverErr)
+	retryDone, err := b.WaitForFailoverEnd(t.Context(), keyspace, shard, nil, failoverErr)
 	require.Truef(t, err == nil && retryDone == nil, "requests must not be buffered during dry-run. err: %v retryDone: %v", err, retryDone)
 	// But the internal state changes though.
 	require.NoError(t, waitForState(b, stateBuffering))
@@ -287,9 +266,9 @@ func testPassthrough1(t *testing.T, fail failover) {
 
 	b := New(cfg)
 
-	retryDone, _, err := b.WaitForFailoverEnd(t.Context(), keyspace, shard, nil, nil)
+	retryDone, err := b.WaitForFailoverEnd(t.Context(), keyspace, shard, nil, nil)
 	require.Truef(t, err == nil && retryDone == nil, "requests with no error must never be buffered. err: %v retryDone: %v", err, retryDone)
-	retryDone, _, err = b.WaitForFailoverEnd(t.Context(), keyspace, shard, nil, nonFailoverErr)
+	retryDone, err = b.WaitForFailoverEnd(t.Context(), keyspace, shard, nil, nonFailoverErr)
 	require.Truef(t, err == nil && retryDone == nil, "requests with non-failover errors must never be buffered. err: %v retryDone: %v", err, retryDone)
 
 	require.NoError(t, waitForPoolSlots(b, cfg.Size))
@@ -322,7 +301,7 @@ func testLastReparentTooRecentBufferingSkipped1(t *testing.T, fail failover) {
 	now = now.Add(1 * time.Second)
 	fail(b, newPrimary, keyspace, shard, now)
 
-	retryDone, _, err := b.WaitForFailoverEnd(t.Context(), keyspace, shard, nil, failoverErr)
+	retryDone, err := b.WaitForFailoverEnd(t.Context(), keyspace, shard, nil, failoverErr)
 	require.Truef(t, err == nil && retryDone == nil, "requests where the failover end was recently detected before the start must not be buffered. err: %v retryDone: %v", err, retryDone)
 	require.NoError(t, waitForPoolSlots(b, cfg.Size))
 	got, want := requestsSkipped.Counts()[statsKeyJoinedLastReparentTooRecent], int64(1)
@@ -405,9 +384,9 @@ func testPassthroughDuringDrain1(t *testing.T, fail failover) {
 	require.Equalf(t, wantState, gotState, "wrong expected state. got = %v, want = %v", gotState, wantState)
 
 	// Requests during the drain will be passed through and not buffered.
-	retryDone, _, err := b.WaitForFailoverEnd(t.Context(), keyspace, shard, nil, nil)
+	retryDone, err := b.WaitForFailoverEnd(t.Context(), keyspace, shard, nil, nil)
 	require.Truef(t, err == nil && retryDone == nil, "requests with no error must not be buffered during a drain. err: %v retryDone: %v", err, retryDone)
-	retryDone, _, err = b.WaitForFailoverEnd(t.Context(), keyspace, shard, nil, failoverErr)
+	retryDone, err = b.WaitForFailoverEnd(t.Context(), keyspace, shard, nil, failoverErr)
 	require.Truef(t, err == nil && retryDone == nil, "requests with failover errors must not be buffered during a drain. err: %v retryDone: %v", err, retryDone)
 
 	// Finish draining by telling the buffer that the retry is done.
@@ -434,14 +413,14 @@ func testPassthroughIgnoredKeyspaceOrShard1(t *testing.T, fail failover) {
 	b := New(cfg)
 
 	ignoredKeyspace := "ignored_ks"
-	retryDone, _, err := b.WaitForFailoverEnd(t.Context(), ignoredKeyspace, shard, nil, failoverErr)
+	retryDone, err := b.WaitForFailoverEnd(t.Context(), ignoredKeyspace, shard, nil, failoverErr)
 	require.Truef(t, err == nil && retryDone == nil, "requests for ignored keyspaces must not be buffered. err: %v retryDone: %v", err, retryDone)
 	statsKeyJoined := strings.Join([]string{ignoredKeyspace, shard, skippedDisabled}, ".")
 	got, want := requestsSkipped.Counts()[statsKeyJoined], int64(1)
 	require.Equalf(t, want, got, "request was not skipped as disabled: got = %v, want = %v", got, want)
 
 	ignoredShard := "ff-"
-	retryDone, _, err = b.WaitForFailoverEnd(t.Context(), keyspace, ignoredShard, nil, failoverErr)
+	retryDone, err = b.WaitForFailoverEnd(t.Context(), keyspace, ignoredShard, nil, failoverErr)
 	require.Truef(t, err == nil && retryDone == nil, "requests for ignored shards must not be buffered. err: %v retryDone: %v", err, retryDone)
 	require.NoError(t, waitForPoolSlots(b, cfg.Size))
 	statsKeyJoined = strings.Join([]string{keyspace, ignoredShard, skippedDisabled}, ".")
@@ -592,7 +571,7 @@ func testEvictionNotPossible1(t *testing.T, fail failover) {
 
 	// Newer requests of the second failover cannot evict anything because
 	// they have no entries buffered.
-	retryDone, _, bufferErr := b.WaitForFailoverEnd(t.Context(), keyspace, shard2, nil, failoverErr)
+	retryDone, bufferErr := b.WaitForFailoverEnd(t.Context(), keyspace, shard2, nil, failoverErr)
 	require.Truef(t, bufferErr != nil && retryDone == nil, "buffer should have returned an error because it's full: err: %v retryDone: %v", bufferErr, retryDone)
 	gotCode, wantCode := vterrors.Code(bufferErr), vtrpcpb.Code_UNAVAILABLE
 	require.Equalf(t, wantCode, gotCode, "wrong error code for evicted buffered request. got = %v, want = %v", gotCode, wantCode)
@@ -734,7 +713,7 @@ func TestCreateBufferAfterConcurrentCreateKeepsStats(t *testing.T) {
 	// Buffering is disabled, so the request is counted as skipped.
 	b := New(NewDefaultConfig())
 	t.Cleanup(b.Shutdown)
-	retryDone, _, err := b.WaitForFailoverEnd(t.Context(), keyspace, shard, nil, nil)
+	retryDone, err := b.WaitForFailoverEnd(t.Context(), keyspace, shard, nil, nil)
 	require.NoError(t, err)
 	require.Nil(t, retryDone)
 	require.EqualValues(t, 1, requestsSkipped.Counts()[statsKeyJoinedDisabled])
@@ -769,7 +748,7 @@ func TestShutdown_WaitForFailoverEndAfterShutdownIsNoop(t *testing.T) {
 	t.Cleanup(cancel)
 
 	go func() {
-		rd, _, err := sb.waitForFailoverEnd(ctx, keyspace, shard, nil, failoverErr)
+		rd, err := sb.waitForFailoverEnd(ctx, keyspace, shard, nil, failoverErr)
 		resCh <- result{rd, err}
 	}()
 
@@ -871,7 +850,7 @@ func TestBufferingLogs(t *testing.T) {
 		// issueRequest buffers failoverErr whatever error it is given.
 		stopped := make(chan error)
 		go func() {
-			retryDone, _, err := b.WaitForFailoverEnd(t.Context(), keyspace, shard, nil, sqlErr)
+			retryDone, err := b.WaitForFailoverEnd(t.Context(), keyspace, shard, nil, sqlErr)
 			if err != nil {
 				stopped <- err
 			}
@@ -892,366 +871,4 @@ func TestBufferingLogs(t *testing.T) {
 		require.NoError(t, <-stopped)
 		require.Eventually(t, func() bool { return sb.testGetState() == stateIdle }, 30*time.Second, time.Millisecond)
 	})
-}
-
-// TestMoveTablesBufferingEndsOnSwitch buffers a write that hit a table
-// SwitchTraffic denied, through a real KeyspaceEventWatcher over a memorytopo
-// SrvVSchema, and checks what ends the buffering.
-func TestMoveTablesBufferingEndsOnSwitch(t *testing.T) {
-	t.Run("switch", func(t *testing.T) {
-		mb := newMoveTablesBuffering(t, enabledConfig())
-		released := mb.bufferWrite(t)
-		// The source primary keeps serving through the switch; its health
-		// updates must not end the buffering.
-		mb.hc.Broadcast(mb.primary)
-		mb.requireStillBuffering(t, "a health update from the source primary released the write")
-		mb.saveRules(t, switchedRules())
-		require.NoError(t, <-released)
-		mb.requireStop(t, stopMoveTablesSwitchingTraffic)
-	})
-
-	t.Run("cancel", func(t *testing.T) {
-		mb := newMoveTablesBuffering(t, enabledConfig())
-		released := mb.bufferWrite(t)
-		// cancelMigration allows the writes on the source again, with no
-		// SrvVSchema update: the source primary's next health update shows
-		// it.
-		mb.deny(t)
-		mb.hc.Broadcast(mb.primary)
-		require.NoError(t, <-released)
-		mb.requireStop(t, stopMoveTablesSwitchCancelled)
-	})
-
-	t.Run("only requests that hit a denied table are buffered", func(t *testing.T) {
-		mb := newMoveTablesBuffering(t, enabledConfig())
-		released := mb.bufferWrite(t)
-		// A request to a table the switch doesn't move goes to the source
-		// primary, which still serves it.
-		retryDone, _, err := mb.b.WaitForFailoverEnd(t.Context(), keyspace, shard, mb.kew, nil)
-		require.NoError(t, err)
-		assert.Nil(t, retryDone, "a request that didn't hit the denied table was buffered")
-		// One that hits the denied table is buffered with the first.
-		second := make(chan error, 1)
-		go func() {
-			retryDone, _, err := mb.b.WaitForFailoverEnd(t.Context(), keyspace, shard, mb.kew, moveTablesErr)
-			if retryDone != nil {
-				retryDone()
-			}
-			second <- err
-		}()
-		require.NoError(t, waitForRequestsInFlight(mb.b, 2))
-		mb.saveRules(t, switchedRules())
-		require.NoError(t, <-released)
-		require.NoError(t, <-second)
-		mb.requireStop(t, stopMoveTablesSwitchingTraffic)
-	})
-
-	t.Run("SrvVSchema update after a cancel", func(t *testing.T) {
-		mb := newMoveTablesBuffering(t, enabledConfig())
-		released := mb.bufferWrite(t)
-		mb.deny(t)
-		mb.saveRules(t, unswitchedRules())
-		require.NoError(t, <-released)
-		mb.requireStop(t, stopMoveTablesSwitchCancelled)
-	})
-
-	t.Run("reparent error waits for the new primary", func(t *testing.T) {
-		mb := newMoveTablesBuffering(t, enabledConfig())
-		mb.requireReparentBuffering(t, 1)
-		mb.requireStop(t, stopFailoverEndDetected)
-	})
-
-	t.Run("a reparent after a MoveTables buffering holds every request", func(t *testing.T) {
-		cfg := enabledConfig()
-		cfg.MinTimeBetweenFailovers = 0
-		mb := newMoveTablesBuffering(t, cfg)
-		released := mb.bufferWrite(t)
-		mb.saveRules(t, switchedRules())
-		require.NoError(t, <-released)
-		require.NoError(t, waitForState(mb.b, stateIdle))
-		resetVariables()
-		mb.requireReparentBuffering(t, 2)
-		mb.requireStop(t, stopFailoverEndDetected)
-	})
-
-	t.Run("dry run is released by the switch alone", func(t *testing.T) {
-		cfg := NewDefaultConfig()
-		cfg.DryRun = true
-		mb := newMoveTablesBuffering(t, cfg)
-		mb.deny(t, "t1")
-		retryDone, _, err := mb.b.WaitForFailoverEnd(t.Context(), keyspace, shard, mb.kew, moveTablesErr)
-		require.NoError(t, err)
-		require.Nil(t, retryDone, "a dry run doesn't buffer")
-		require.NoError(t, waitForState(mb.b, stateBuffering))
-		mb.saveRules(t, switchedRules())
-		require.NoError(t, waitForState(mb.b, stateIdle))
-		mb.requireStop(t, stopMoveTablesSwitchingTraffic)
-	})
-}
-
-// TestMoveTablesBufferingStopReason checks the stop reason a keyspace event
-// gives each kind of buffering.
-func TestMoveTablesBufferingStopReason(t *testing.T) {
-	testcases := []struct {
-		name    string
-		err     error
-		serving bool
-		state   discovery.MoveTablesState
-		want    stopReason
-	}{{
-		name:    "MoveTables switched",
-		err:     moveTablesErr,
-		serving: true,
-		state:   discovery.MoveTablesState{Typ: discovery.MoveTablesRegular, State: discovery.MoveTablesSwitched},
-		want:    stopMoveTablesSwitchingTraffic,
-	}, {
-		name:    "MoveTables cancelled",
-		err:     moveTablesErr,
-		serving: true,
-		state:   discovery.MoveTablesState{Typ: discovery.MoveTablesNone},
-		want:    stopMoveTablesSwitchCancelled,
-	}, {
-		// The watcher stopped holding the switch at its first mark's
-		// maximum duration.
-		name:    "MoveTables hold expired",
-		err:     moveTablesErr,
-		serving: true,
-		state:   discovery.MoveTablesState{Typ: discovery.MoveTablesRegular, State: discovery.MoveTablesSwitching},
-		want:    stopMaxFailoverDurationExceeded,
-	}, {
-		name:  "MoveTables shard resharded away",
-		err:   moveTablesErr,
-		state: discovery.MoveTablesState{Typ: discovery.MoveTablesNone},
-		want:  stopShardMissing,
-	}, {
-		name:    "failover ended",
-		err:     failoverErr,
-		serving: true,
-		want:    stopFailoverEndDetected,
-	}}
-	for _, tc := range testcases {
-		t.Run(tc.name, func(t *testing.T) {
-			resetVariables()
-			cfg := enabledConfig()
-			cfg.MinTimeBetweenFailovers = 0
-			b := New(cfg)
-			t.Cleanup(b.Shutdown)
-			// A MoveTables buffering first, so that a failover after it
-			// shows the cause of the last buffering doesn't stick.
-			type release struct {
-				switchCancelled bool
-				err             error
-			}
-			for _, err := range []error{moveTablesErr, tc.err} {
-				resetVariables()
-				released := make(chan release, 1)
-				go func() {
-					retryDone, switchCancelled, err := b.WaitForFailoverEnd(t.Context(), keyspace, shard, nil, err)
-					if retryDone != nil {
-						retryDone()
-					}
-					released <- release{switchCancelled: switchCancelled, err: err}
-				}()
-				require.NoError(t, waitForRequestsInFlight(b, 1))
-				state := tc.state
-				if err != tc.err {
-					state = discovery.MoveTablesState{Typ: discovery.MoveTablesNone}
-				}
-				b.HandleKeyspaceEvent(&discovery.KeyspaceEvent{
-					Keyspace: keyspace,
-					Shards: []discovery.ShardEvent{{
-						Tablet:  oldPrimary.Alias,
-						Target:  &querypb.Target{Keyspace: keyspace, Shard: shard, TabletType: topodatapb.TabletType_PRIMARY},
-						Serving: err != tc.err || tc.serving,
-					}},
-					MoveTablesState: state,
-				})
-				got := <-released
-				if err == tc.err && tc.want == stopShardMissing {
-					require.ErrorIs(t, got.err, ShardMissingError)
-				} else {
-					require.NoError(t, got.err)
-				}
-				// Only a cancel lets the request go back to the source
-				// primary: the first buffering of a failover's case ends
-				// as one.
-				wantCancelled := err != tc.err || tc.want == stopMoveTablesSwitchCancelled
-				assert.Equal(t, wantCancelled, got.switchCancelled)
-				require.NoError(t, waitForState(b, stateIdle))
-			}
-			assert.Equal(t, map[string]int64{statsKeyJoined + "." + string(tc.want): 1}, nonZero(stops.Counts()))
-		})
-	}
-}
-
-// moveTablesBuffering is the fixture of TestMoveTablesBufferingEndsOnSwitch:
-// a buffer whose keyspace events come from a KeyspaceEventWatcher over a
-// memorytopo keyspace with one shard, its serving primary, and MoveTables's
-// rules for t1 from Create.
-type moveTablesBuffering struct {
-	ts      *topo.Server
-	hc      *discovery.FakeHealthCheck
-	kew     *discovery.KeyspaceEventWatcher
-	b       *Buffer
-	primary *topodatapb.Tablet
-}
-
-func newMoveTablesBuffering(t *testing.T, cfg *Config) *moveTablesBuffering {
-	resetVariables()
-	ctx := t.Context()
-	ts := memorytopo.NewServer(ctx, "cell1")
-	t.Cleanup(ts.Close)
-	require.NoError(t, ts.CreateKeyspace(ctx, keyspace, &topodatapb.Keyspace{}))
-	require.NoError(t, ts.CreateShard(ctx, keyspace, shard))
-	require.NoError(t, topotools.RebuildKeyspace(ctx, logutil.NewMemoryLogger(), ts, keyspace,
-		[]string{"cell1"}, false))
-	mb := &moveTablesBuffering{ts: ts}
-	mb.saveRules(t, unswitchedRules())
-
-	mb.hc = discovery.NewFakeHealthCheck(make(chan *discovery.TabletHealth, 10))
-	conn := mb.hc.AddTestTablet("cell1", "primary", 1, keyspace, shard,
-		topodatapb.TabletType_PRIMARY, true, 10, nil)
-	mb.primary = conn.Tablet()
-	srvTopo := srvtopo.NewResilientServer(ctx, ts, stats.NewCountersWithSingleLabel("", "", "Resource"))
-	mb.kew = discovery.NewKeyspaceEventWatcher(ctx, srvTopo, mb.hc, "cell1")
-
-	mb.b = New(cfg)
-	t.Cleanup(mb.b.Shutdown)
-	mb.hc.Broadcast(mb.primary)
-	require.NoError(t, mb.kew.WaitForConsistentKeyspaces(ctx, []string{keyspace}))
-	// Subscribe once consistent: the event that made it so must not reach a
-	// buffering the test starts.
-	events := mb.kew.Subscribe()
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case ev := <-events:
-				mb.b.HandleKeyspaceEvent(ev)
-			}
-		}
-	}()
-	return mb
-}
-
-// requireStillBuffering requires the shard to keep buffering for a second.
-func (mb *moveTablesBuffering) requireStillBuffering(t *testing.T, msg string) {
-	t.Helper()
-	sb := mb.b.getOrCreateBuffer(keyspace, shard)
-	assert.Never(t, func() bool { return bufferState(sb.state.Load()) != stateBuffering },
-		time.Second, 10*time.Millisecond, msg)
-}
-
-// requireReparentBuffering buffers a request that hit a reparent and one with
-// no error, which a reparent buffering holds too, and releases both when the
-// new primary, the n-th, serves.
-func (mb *moveTablesBuffering) requireReparentBuffering(t *testing.T, n int32) {
-	t.Helper()
-	released := make(chan error, 2)
-	for i, err := range []error{failoverErr, nil} {
-		go func() {
-			retryDone, _, err := mb.b.WaitForFailoverEnd(t.Context(), keyspace, shard, mb.kew, err)
-			if retryDone != nil {
-				retryDone()
-			}
-			released <- err
-		}()
-		// The request with no error is buffered only once the first has
-		// started the buffering.
-		require.NoError(t, waitForRequestsInFlight(mb.b, i+1))
-	}
-	mb.requireStillBuffering(t, "a reparent buffering ended before the new primary served")
-	conn := mb.hc.AddTestTablet("cell1", "newprimary", n+1, keyspace, shard,
-		topodatapb.TabletType_PRIMARY, true, 10+10*int64(n), nil)
-	mb.hc.Broadcast(conn.Tablet())
-	require.NoError(t, <-released)
-	require.NoError(t, <-released)
-}
-
-// bufferWrite denies t1, as SwitchTraffic's stopSourceWrites does, and
-// buffers a write that hit it. The returned channel gets the buffering's
-// error, if any, and is closed when the write is released.
-func (mb *moveTablesBuffering) bufferWrite(t *testing.T) chan error {
-	t.Helper()
-	mb.deny(t, "t1")
-	released := make(chan error, 1)
-	go func() {
-		defer close(released)
-		retryDone, _, err := mb.b.WaitForFailoverEnd(t.Context(), keyspace, shard, mb.kew, moveTablesErr)
-		if err != nil {
-			released <- err
-			return
-		}
-		if retryDone != nil {
-			retryDone()
-		}
-	}()
-	require.NoError(t, waitForRequestsInFlight(mb.b, 1))
-	return released
-}
-
-// deny sets the PRIMARY denied tables of the shard without a SrvVSchema
-// rebuild.
-func (mb *moveTablesBuffering) deny(t *testing.T, tables ...string) {
-	t.Helper()
-	_, err := mb.ts.UpdateShardFields(t.Context(), keyspace, shard, func(si *topo.ShardInfo) error {
-		si.TabletControls = nil
-		if len(tables) > 0 {
-			si.TabletControls = []*topodatapb.Shard_TabletControl{{
-				TabletType:   topodatapb.TabletType_PRIMARY,
-				DeniedTables: tables,
-			}}
-		}
-		return nil
-	})
-	require.NoError(t, err)
-}
-
-// saveRules saves the routing rules and rebuilds the SrvVSchema.
-func (mb *moveTablesBuffering) saveRules(t *testing.T, rules map[string][]string) {
-	t.Helper()
-	require.NoError(t, topotools.SaveRoutingRules(t.Context(), mb.ts, rules))
-	require.NoError(t, mb.ts.RebuildSrvVSchema(t.Context(), []string{"cell1"}))
-}
-
-// requireStop requires the buffering to have stopped once, for reason.
-func (mb *moveTablesBuffering) requireStop(t *testing.T, reason stopReason) {
-	t.Helper()
-	assert.Equal(t, map[string]int64{statsKeyJoined + "." + string(reason): 1}, nonZero(stops.Counts()))
-}
-
-// nonZero returns the counts that aren't zero.
-func nonZero(counts map[string]int64) map[string]int64 {
-	got := make(map[string]int64)
-	for key, count := range counts {
-		if count != 0 {
-			got[key] = count
-		}
-	}
-	return got
-}
-
-// enabledConfig is the default buffer configuration with buffering enabled.
-func enabledConfig() *Config {
-	cfg := NewDefaultConfig()
-	cfg.Enabled = true
-	return cfg
-}
-
-// unswitchedRules and switchedRules are MoveTables's rules for t1 from the
-// keyspace under test to "target" before and after SwitchWrites.
-func unswitchedRules() map[string][]string {
-	return map[string][]string{
-		"t1":             {keyspace + ".t1"},
-		keyspace + ".t1": {keyspace + ".t1"},
-		"target.t1":      {keyspace + ".t1"},
-	}
-}
-
-func switchedRules() map[string][]string {
-	return map[string][]string{
-		"t1":             {"target.t1"},
-		keyspace + ".t1": {"target.t1"},
-	}
 }

@@ -41,11 +41,6 @@ type WrapOpts struct {
 	InTransaction bool
 
 	Session Session
-
-	// OpenedDedicatedConn, if set, reports whether the last call of inner
-	// left a transaction or reserved connection open on the tablet, as a
-	// BeginExecute does when its query fails after the begin.
-	OpenedDedicatedConn func() bool
 }
 
 // Wrap returns a wrapped version of the original QueryService implementation.
@@ -275,9 +270,7 @@ func (ws *wrappedService) StreamExecute(ctx context.Context, session Session, ta
 
 func (ws *wrappedService) BeginExecute(ctx context.Context, session Session, target *querypb.Target, preQueries []string, query string, bindVars map[string]*querypb.BindVariable, reservedID int64, options *querypb.ExecuteOptions) (state TransactionState, qr *sqltypes.Result, err error) {
 	inDedicatedConn := reservedID != 0
-	opts := WrapOpts{InTransaction: inDedicatedConn, Session: session, OpenedDedicatedConn: func() bool {
-		return state.TransactionID != 0
-	}}
+	opts := WrapOpts{InTransaction: inDedicatedConn, Session: session}
 	err = ws.wrapper(ctx, target, ws.impl, "BeginExecute", opts, func(ctx context.Context, target *querypb.Target, conn QueryService) (bool, error) {
 		var innerErr error
 		state, qr, innerErr = conn.BeginExecute(ctx, session, target, preQueries, query, bindVars, reservedID, options)
@@ -289,9 +282,7 @@ func (ws *wrappedService) BeginExecute(ctx context.Context, session Session, tar
 // BeginStreamExecute implements the QueryService interface
 func (ws *wrappedService) BeginStreamExecute(ctx context.Context, session Session, target *querypb.Target, preQueries []string, query string, bindVars map[string]*querypb.BindVariable, reservedID int64, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (state TransactionState, err error) {
 	inDedicatedConn := reservedID != 0
-	opts := WrapOpts{InTransaction: inDedicatedConn, Session: session, OpenedDedicatedConn: func() bool {
-		return state.TransactionID != 0
-	}}
+	opts := WrapOpts{InTransaction: inDedicatedConn, Session: session}
 	err = ws.wrapper(ctx, target, ws.impl, "BeginStreamExecute", opts, func(ctx context.Context, target *querypb.Target, conn QueryService) (bool, error) {
 		var innerErr error
 		state, innerErr = conn.BeginStreamExecute(ctx, session, target, preQueries, query, bindVars, reservedID, options, callback)
@@ -372,9 +363,7 @@ func (ws *wrappedService) HandlePanic(err *error) {
 
 // ReserveBeginExecute implements the QueryService interface
 func (ws *wrappedService) ReserveBeginExecute(ctx context.Context, session Session, target *querypb.Target, preQueries []string, postBeginQueries []string, sql string, bindVariables map[string]*querypb.BindVariable, options *querypb.ExecuteOptions) (state ReservedTransactionState, res *sqltypes.Result, err error) {
-	opts := WrapOpts{InTransaction: false, Session: session, OpenedDedicatedConn: func() bool {
-		return state.TransactionID != 0 || state.ReservedID != 0
-	}}
+	opts := WrapOpts{InTransaction: false, Session: session}
 	err = ws.wrapper(ctx, target, ws.impl, "ReserveBeginExecute", opts, func(ctx context.Context, target *querypb.Target, conn QueryService) (bool, error) {
 		var err error
 		state, res, err = conn.ReserveBeginExecute(ctx, session, target, preQueries, postBeginQueries, sql, bindVariables, options)
@@ -386,9 +375,7 @@ func (ws *wrappedService) ReserveBeginExecute(ctx context.Context, session Sessi
 
 // ReserveBeginStreamExecute implements the QueryService interface
 func (ws *wrappedService) ReserveBeginStreamExecute(ctx context.Context, session Session, target *querypb.Target, preQueries []string, postBeginQueries []string, sql string, bindVariables map[string]*querypb.BindVariable, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (state ReservedTransactionState, err error) {
-	opts := WrapOpts{InTransaction: false, Session: session, OpenedDedicatedConn: func() bool {
-		return state.TransactionID != 0 || state.ReservedID != 0
-	}}
+	opts := WrapOpts{InTransaction: false, Session: session}
 	err = ws.wrapper(ctx, target, ws.impl, "ReserveBeginStreamExecute", opts, func(ctx context.Context, target *querypb.Target, conn QueryService) (bool, error) {
 		var innerErr error
 		state, innerErr = conn.ReserveBeginStreamExecute(ctx, session, target, preQueries, postBeginQueries, sql, bindVariables, options, callback)
@@ -400,9 +387,7 @@ func (ws *wrappedService) ReserveBeginStreamExecute(ctx context.Context, session
 // ReserveExecute implements the QueryService interface
 func (ws *wrappedService) ReserveExecute(ctx context.Context, session Session, target *querypb.Target, preQueries []string, sql string, bindVariables map[string]*querypb.BindVariable, transactionID int64, options *querypb.ExecuteOptions) (state ReservedState, res *sqltypes.Result, err error) {
 	inDedicatedConn := transactionID != 0
-	opts := WrapOpts{InTransaction: inDedicatedConn, Session: session, OpenedDedicatedConn: func() bool {
-		return state.ReservedID != 0
-	}}
+	opts := WrapOpts{InTransaction: inDedicatedConn, Session: session}
 	err = ws.wrapper(ctx, target, ws.impl, "ReserveExecute", opts, func(ctx context.Context, target *querypb.Target, conn QueryService) (bool, error) {
 		var err error
 		state, res, err = conn.ReserveExecute(ctx, session, target, preQueries, sql, bindVariables, transactionID, options)
@@ -415,9 +400,7 @@ func (ws *wrappedService) ReserveExecute(ctx context.Context, session Session, t
 // ReserveStreamExecute implements the QueryService interface
 func (ws *wrappedService) ReserveStreamExecute(ctx context.Context, session Session, target *querypb.Target, preQueries []string, sql string, bindVariables map[string]*querypb.BindVariable, transactionID int64, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (state ReservedState, err error) {
 	inDedicatedConn := transactionID != 0
-	opts := WrapOpts{InTransaction: inDedicatedConn, Session: session, OpenedDedicatedConn: func() bool {
-		return state.ReservedID != 0
-	}}
+	opts := WrapOpts{InTransaction: inDedicatedConn, Session: session}
 	err = ws.wrapper(ctx, target, ws.impl, "ReserveStreamExecute", opts, func(ctx context.Context, target *querypb.Target, conn QueryService) (bool, error) {
 		var innerErr error
 		state, innerErr = conn.ReserveStreamExecute(ctx, session, target, preQueries, sql, bindVariables, transactionID, options, callback)
