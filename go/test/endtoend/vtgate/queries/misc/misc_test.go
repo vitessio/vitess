@@ -41,7 +41,7 @@ func start(t *testing.T) (utils.MySQLCompare, func()) {
 	require.NoError(t, err)
 
 	deleteAll := func() {
-		tables := []string{"t1", "tbl", "unq_idx", "nonunq_idx", "tbl_enum_set", "uks.unsharded", "all_types"}
+		tables := []string{"t1", "tbl", "unq_idx", "nonunq_idx", "tbl_enum_set", "tbl_vbin", "uks.unsharded", "all_types"}
 		for _, table := range tables {
 			_, _ = mcmp.ExecAndIgnore("delete from " + table)
 		}
@@ -65,6 +65,22 @@ func TestBitVals(t *testing.T) {
 	mcmp.AssertMatches(`select b'1001', 0x9, B'010011011010' from t1`, `[[VARBINARY("\t") VARBINARY("\t") VARBINARY("\x04\xda")]]`)
 	mcmp.AssertMatchesNoCompare(`select 1 + b'1001', 2 + 0x9, 3 + B'010011011010'`, `[[INT64(10) UINT64(11) INT64(1245)]]`, `[[INT64(10) UINT64(11) INT64(1245)]]`)
 	mcmp.AssertMatchesNoCompare(`select 1 + b'1001', 2 + 0x9, 3 + B'010011011010' from t1`, `[[INT64(10) UINT64(11) INT64(1245)]]`, `[[INT64(10) UINT64(11) INT64(1245)]]`)
+}
+
+// TestBitLiteralVindexColumn checks that VTGate stores and routes a bit literal
+// in a VARBINARY vindex column by the same bytes as MySQL: one byte per 8
+// digits, leading zeros included, so b'000000001' is 0x0001 and b'0' is 0x00.
+func TestBitLiteralVindexColumn(t *testing.T) {
+	mcmp, closer := start(t)
+	defer closer()
+
+	mcmp.Exec("insert into tbl_vbin(id, vb) values (1, b'000000001'), (2, b'0')")
+
+	mcmp.AssertMatches("select id, hex(vb) from tbl_vbin order by id", `[[INT64(1) VARCHAR("0001")] [INT64(2) VARCHAR("00")]]`)
+	mcmp.AssertMatches("select id from tbl_vbin where vb = b'000000001'", `[[INT64(1)]]`)
+	mcmp.AssertMatches("select id from tbl_vbin where vb = b'0'", `[[INT64(2)]]`)
+	mcmp.AssertMatches("select id from tbl_vbin where hex(vb) = '0001'", `[[INT64(1)]]`)
+	mcmp.AssertMatches("select id from tbl_vbin where hex(vb) = '00'", `[[INT64(2)]]`)
 }
 
 // TestTimeFunctionWithPrecision tests that inserting data with NOW(1) works as intended.
