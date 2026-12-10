@@ -40,6 +40,13 @@ create table aggr_test_dates
     primary key (id)
 ) Engine = InnoDB;
 
+create table aggr_test_doubles
+(
+    id   bigint,
+    val1 double,
+    primary key (id)
+) Engine = InnoDB;
+
 create table t7_xxhash
 (
     uid   varchar(50),

@@ -23,8 +23,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/sqltypes"
 	querypb "vitess.io/vitess/go/vt/proto/query"
+	"vitess.io/vitess/go/vt/vtgate/evalengine"
 )
 
 func TestCheckAllAggrOpCodes(t *testing.T) {
@@ -52,6 +54,10 @@ func TestType(t *testing.T) {
 		{AggregateCount, sqltypes.Int32, sqltypes.Int64},
 		{AggregateCountStar, sqltypes.Int64, sqltypes.Int64},
 		{AggregateGtid, sqltypes.VarChar, sqltypes.VarChar},
+		{AggregateJSONArrayAgg, sqltypes.Int64, sqltypes.TypeJSON},
+		{AggregateJSONObjectAgg, sqltypes.VarChar, sqltypes.TypeJSON},
+		{AggregateJSONArrayMerge, sqltypes.VarChar, sqltypes.TypeJSON},
+		{AggregateJSONObjectMerge, sqltypes.Unknown, sqltypes.TypeJSON},
 	}
 
 	for _, tc := range tt {
@@ -59,6 +65,18 @@ func TestType(t *testing.T) {
 			out := tc.opcode.SQLType(tc.typ)
 			assert.Equal(t, tc.out, out)
 		})
+	}
+}
+
+func TestResolveType_JSON(t *testing.T) {
+	env := collations.MySQL8()
+	// MAX(name) returns a value of the column, JSON_ARRAYAGG(name) a document.
+	name := evalengine.NewTypeEx(sqltypes.VarChar, env.DefaultConnectionCharset(), true, 16, 0, nil)
+	document := evalengine.NewType(sqltypes.TypeJSON, collations.CollationForType(sqltypes.TypeJSON, env.DefaultConnectionCharset()))
+
+	assert.Equal(t, name, AggregateMax.ResolveType(name, env))
+	for _, code := range []AggregateOpcode{AggregateJSONArrayAgg, AggregateJSONObjectAgg, AggregateJSONArrayMerge, AggregateJSONObjectMerge} {
+		assert.Equal(t, document, code.ResolveType(name, env), code)
 	}
 }
 
@@ -130,6 +148,10 @@ func TestAggregateOpcode_MarshalJSON(t *testing.T) {
 		{AggregateGroupConcat, "\"group_concat\""},
 		{AggregateAnyValue, "\"any_value\""},
 		{AggregateAvg, "\"avg\""},
+		{AggregateJSONArrayAgg, "\"json_arrayagg\""},
+		{AggregateJSONObjectAgg, "\"json_objectagg\""},
+		{AggregateJSONArrayMerge, "\"json_arrayagg_merge\""},
+		{AggregateJSONObjectMerge, "\"json_objectagg_merge\""},
 		{999, "\"ERROR\""},
 	}
 
