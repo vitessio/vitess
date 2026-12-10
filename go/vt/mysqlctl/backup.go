@@ -600,6 +600,10 @@ func ExecuteBackupInitSQL(ctx context.Context, params *BackupParams) error {
 			reset := resetFunc
 			if params.ResetSuperReadOnly != nil {
 				reset = func() error {
+					// resetCtx bounds hooks that honor ctx; TabletManager waits
+					// on its own lifetime context for the action lock and uses
+					// SuperReadOnlyResetTimeout for the MySQL read_only check
+					// and reset statement.
 					resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), SuperReadOnlyResetTimeout)
 					defer cancel()
 					return params.ResetSuperReadOnly(resetCtx, resetFunc)

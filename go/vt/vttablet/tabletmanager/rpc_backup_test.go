@@ -846,91 +846,93 @@ func TestBackupInitSQLWithAllowPrimaryDoesNotResetSuperReadOnlyAfterPromotion(t 
 	assert.False(t, fake.ReadOnly, "promoted primary must remain read-write")
 }
 
-type isReadOnlyNotifyDaemon struct {
-	*mysqlctl.FakeMysqlDaemon
-	onIsReadOnly func()
-}
-
-func (d *isReadOnlyNotifyDaemon) IsReadOnly(ctx context.Context) (bool, error) {
-	ro, err := d.FakeMysqlDaemon.IsReadOnly(ctx)
-	if d.onIsReadOnly != nil {
-		d.onIsReadOnly()
-	}
-	return ro, err
-}
-
-// TestBackupInitSQLReconcilesSuperReadOnlyAfterLockTimeout checks that if
-// acquiring the action lock times out, an unpromoted replica still restores
-// super_read_only asynchronously once the lock is released, while a tablet that
-// becomes writable before the fallback acquires the lock skips the reset.
-func TestBackupInitSQLReconcilesSuperReadOnlyAfterLockTimeout(t *testing.T) {
-	t.Run("restores super_read_only on replica after lock release", func(t *testing.T) {
-		ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
-		fake.SuperReadOnly.Store(false)
-		fake.ReadOnly = true
-
-		require.NoError(t, tm.lock(ctx))
-		expiredCtx, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
-		defer cancel()
-
-		memLogger := logutil.NewMemoryLogger()
-		resetDone := make(chan struct{})
-		err := tm.resetSuperReadOnlyAfterInitSQL(expiredCtx, func() error {
-			fake.SuperReadOnly.Store(true)
-			close(resetDone)
-			return nil
-		}, memLogger)
-		require.NoError(t, err)
-		require.NotEmpty(t, memLogger.Events)
-		assert.Contains(t, memLogger.Events[0].Value, "super_read_only reset will run once the lock is released")
-		assert.False(t, fake.SuperReadOnly.Load(), "super_read_only should not be reset before lock is released")
-
-		tm.unlock()
-		select {
-		case <-resetDone:
-		case <-ctx.Done():
-			t.Fatal("timed out waiting for asynchronous super_read_only reset")
-		}
-		assert.True(t, fake.SuperReadOnly.Load(), "super_read_only should be restored after lock release")
-	})
-
+// TestBackupInitSQLWaitForActionLock checks that when resetSuperReadOnlyAfterInitSQL
+// waits for the action lock, it skips the reset if the tablet becomes writable
+// before the lock is acquired, and unblocks if the tablet shuts down.
+func TestBackupInitSQLWaitForActionLock(t *testing.T) {
 	t.Run("skips reset when tablet becomes writable while waiting for lock", func(t *testing.T) {
 		ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
 		fake.SuperReadOnly.Store(false)
 		fake.ReadOnly = true
-		checked := make(chan struct{})
-		tm.MysqlDaemon = &isReadOnlyNotifyDaemon{
-			FakeMysqlDaemon: fake,
-			onIsReadOnly:    func() { close(checked) },
+
+		waitingForLock := make(chan struct{})
+		tm.beforeResetSuperReadOnlyLock = func() {
+			close(waitingForLock)
 		}
 
 		require.NoError(t, tm.lock(ctx))
-		expiredCtx, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
-		defer cancel()
 
 		resetCalled := false
-		err := tm.resetSuperReadOnlyAfterInitSQL(expiredCtx, func() error {
-			resetCalled = true
-			fake.SuperReadOnly.Store(true)
-			return nil
-		}, logutil.NewMemoryLogger())
-		require.NoError(t, err)
+		done := make(chan error, 1)
+		go func() {
+			done <- tm.resetSuperReadOnlyAfterInitSQL(func() error {
+				resetCalled = true
+				fake.SuperReadOnly.Store(true)
+				return nil
+			}, logutil.NewMemoryLogger())
+		}()
 
-		// Simulate the tablet becoming writable (e.g. promoted) while the
-		// fallback is waiting for the action lock.
+		select {
+		case <-waitingForLock:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for super_read_only reset to reach action lock")
+		}
+
+		// Simulate the tablet becoming writable (e.g. promoted) while Backup
+		// is waiting for the action lock.
 		require.NoError(t, fake.SetReadOnly(ctx, false))
 		tm.unlock()
 
 		select {
-		case <-checked:
+		case err := <-done:
+			require.NoError(t, err)
 		case <-ctx.Done():
-			t.Fatal("timed out waiting for asynchronous super_read_only check")
+			t.Fatal("timed out waiting for super_read_only reset to finish")
 		}
-		// Ensure the watcher releases the action lock before assertions.
-		require.NoError(t, tm.lock(ctx))
-		tm.unlock()
 
 		assert.False(t, resetCalled, "super_read_only reset must be skipped when tablet became writable")
+		assert.False(t, fake.SuperReadOnly.Load(), "super_read_only must remain off")
+	})
+
+	t.Run("unblocks when tablet stops while waiting for lock", func(t *testing.T) {
+		ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+		fake.SuperReadOnly.Store(false)
+		fake.ReadOnly = true
+
+		waitingForLock := make(chan struct{})
+		tm.beforeResetSuperReadOnlyLock = func() {
+			close(waitingForLock)
+		}
+
+		require.NoError(t, tm.lock(ctx))
+		defer tm.unlock()
+
+		resetCalled := false
+		done := make(chan error, 1)
+		go func() {
+			done <- tm.resetSuperReadOnlyAfterInitSQL(func() error {
+				resetCalled = true
+				fake.SuperReadOnly.Store(true)
+				return nil
+			}, logutil.NewMemoryLogger())
+		}()
+
+		select {
+		case <-waitingForLock:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for super_read_only reset to reach action lock")
+		}
+
+		tm.tmState.Close()
+
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for super_read_only reset to unblock on shutdown")
+		}
+
+		assert.False(t, resetCalled, "super_read_only reset must not run after shutdown")
 		assert.False(t, fake.SuperReadOnly.Load(), "super_read_only must remain off")
 	})
 }
@@ -1029,4 +1031,87 @@ func TestBackupInitSQLDoesNotResetSuperReadOnlyAfterUndoDemotePrimary(t *testing
 	assert.True(t, proto.Equal(initialTerm, termAfterUndo), "UndoDemotePrimary should keep PrimaryTermStartTime unchanged")
 	assert.False(t, fake.SuperReadOnly.Load(), "recovered primary must not have super_read_only re-enabled")
 	assert.False(t, fake.ReadOnly, "recovered primary must remain read-write")
+}
+
+type recordingDrainEngine struct {
+	*mysqlctl.FakeBackupEngine
+	onExecuteBackup func(context.Context, mysqlctl.BackupParams)
+}
+
+func (e *recordingDrainEngine) ExecuteBackup(ctx context.Context, params mysqlctl.BackupParams, bh backupstorage.BackupHandle) (mysqlctl.BackupResult, error) {
+	if e.onExecuteBackup != nil {
+		e.onExecuteBackup(ctx, params)
+	}
+	return e.FakeBackupEngine.ExecuteBackup(ctx, params, bh)
+}
+
+// TestBackupInitSQLRestoresSuperReadOnlyBeforeDrainingBackup checks that when
+// the action lock is held past SuperReadOnlyResetTimeout while init SQL runs,
+// Backup still finishes restoring super_read_only before taking the action lock
+// for a draining backup.
+func TestBackupInitSQLRestoresSuperReadOnlyBeforeDrainingBackup(t *testing.T) {
+	prevTimeout := mysqlctl.SuperReadOnlyResetTimeout
+	mysqlctl.SuperReadOnlyResetTimeout = 10 * time.Millisecond
+	t.Cleanup(func() { mysqlctl.SuperReadOnlyResetTimeout = prevTimeout })
+
+	ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+	useFakeBackupStorage(t)
+	fake.SuperReadOnly.Store(true)
+	fake.ReadOnly = true
+	fake.ExpectedExecuteSuperQueryList = []string{"OPTIMIZE TABLE foo"}
+
+	var superReadOnlyAtBackup bool
+	const engineName = "recording-drain"
+	mysqlctl.BackupRestoreEngineMap[engineName] = &recordingDrainEngine{
+		FakeBackupEngine: &mysqlctl.FakeBackupEngine{
+			ShouldDrainForBackupReturn: true,
+			ExecuteBackupReturn:        mysqlctl.FakeBackupEngineExecuteBackupReturn{Res: mysqlctl.BackupUsable},
+		},
+		onExecuteBackup: func(ctx context.Context, params mysqlctl.BackupParams) {
+			superReadOnlyAtBackup, _ = params.Mysqld.IsSuperReadOnly(ctx)
+		},
+	}
+	t.Cleanup(func() { delete(mysqlctl.BackupRestoreEngineMap, engineName) })
+
+	waitingForLock := make(chan struct{})
+	tm.beforeResetSuperReadOnlyLock = func() {
+		close(waitingForLock)
+	}
+	lockHeld := make(chan struct{})
+	fake.ExecuteSuperQueryListCallback = func() {
+		fake.ExecuteSuperQueryListCallback = nil
+		require.NoError(t, tm.lock(ctx))
+		close(lockHeld)
+	}
+
+	backupDone := make(chan error, 1)
+	go func() {
+		backupDone <- tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{
+			BackupEngine: new(engineName),
+			InitSql: &tabletmanagerdatapb.BackupRequest_InitSQL{
+				Queries:     []string{"OPTIMIZE TABLE foo"},
+				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA},
+				Timeout:     &vttime.Duration{Seconds: 30},
+				FailOnError: true,
+			},
+		})
+	}()
+
+	select {
+	case <-lockHeld:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for init SQL query to acquire action lock")
+	}
+	select {
+	case <-waitingForLock:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for super_read_only reset to reach action lock")
+	}
+
+	// Hold the action lock past SuperReadOnlyResetTimeout, then release it.
+	time.Sleep(25 * time.Millisecond)
+	tm.unlock()
+
+	require.NoError(t, <-backupDone)
+	assert.True(t, superReadOnlyAtBackup, "draining backup must see super_read_only=ON")
 }

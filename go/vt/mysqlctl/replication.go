@@ -46,11 +46,12 @@ import (
 const (
 	// Queries used for RPCs
 	getGlobalStatusQuery = "SELECT variable_name, variable_value FROM performance_schema.global_status"
-
-	// SuperReadOnlyResetTimeout bounds the reset function returned by
-	// SetSuperReadOnly and the read_only check before running it.
-	SuperReadOnlyResetTimeout = 1 * time.Minute
 )
+
+// SuperReadOnlyResetTimeout bounds the reset statement returned by
+// SetSuperReadOnly and the read_only check before running it; it does not
+// bound waiting for the tablet manager's action lock.
+var SuperReadOnlyResetTimeout = 1 * time.Minute
 
 type (
 	ResetSuperReadOnlyFunc func() error

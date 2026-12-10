@@ -101,8 +101,8 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 		BackupEngine:         backupEngine,
 		InitSQL:              req.InitSql.CloneVT(),
 		IncludeBinlogs:       req.IncludeBinlogs,
-		ResetSuperReadOnly: func(resetCtx context.Context, reset mysqlctl.ResetSuperReadOnlyFunc) error {
-			return tm.resetSuperReadOnlyAfterInitSQL(resetCtx, reset, l)
+		ResetSuperReadOnly: func(_ context.Context, reset mysqlctl.ResetSuperReadOnlyFunc) error {
+			return tm.resetSuperReadOnlyAfterInitSQL(reset, l)
 		},
 	}
 	// Refuse an invalid IncludeBinlogs request before the init SQL queries run.
@@ -278,49 +278,31 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 	return returnErr
 }
 
-// resetSuperReadOnlyAfterInitSQL restores super_read_only under the action
-// lock, skipping the reset if read_only is already off (which means another
-// operation such as PromoteReplica, InitPrimary, UndoDemotePrimary, or
-// SetReadWrite made MySQL writable while init SQL ran). If acquiring the action
-// lock times out, it logs and schedules an asynchronous reset once the lock is
-// free so an unpromoted replica does not remain super_read_only=OFF.
-func (tm *TabletManager) resetSuperReadOnlyAfterInitSQL(ctx context.Context, reset mysqlctl.ResetSuperReadOnlyFunc, l logutil.Logger) error {
-	resetIfReadOnly := func(baseCtx context.Context, log logutil.Logger) error {
-		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), mysqlctl.SuperReadOnlyResetTimeout)
-		defer cancel()
-		readOnly, err := tm.MysqlDaemon.IsReadOnly(checkCtx)
-		if err != nil {
-			return err
-		}
-		if !readOnly {
-			log.Info("Skipping super_read_only reset after init SQL queries because read_only is already off")
-			return nil
-		}
-		return reset()
-	}
-
+// resetSuperReadOnlyAfterInitSQL waits for the action lock (bounded by the
+// tablet's lifetime) and restores super_read_only unless read_only is already
+// off (meaning another operation such as PromoteReplica, InitPrimary,
+// UndoDemotePrimary, or SetReadWrite made MySQL writable while init SQL ran).
+func (tm *TabletManager) resetSuperReadOnlyAfterInitSQL(reset mysqlctl.ResetSuperReadOnlyFunc, l logutil.Logger) error {
 	if tm.beforeResetSuperReadOnlyLock != nil {
 		tm.beforeResetSuperReadOnlyLock()
 	}
-	if err := tm.lock(ctx); err != nil {
-		// Background reconciliation must not write to the RPC stream, which may
-		// still be in use by Backup or already closed.
-		bgLogger := logutil.NewConsoleLogger()
-		l.Info("Action lock busy after init SQL queries; super_read_only reset will run once the lock is released", slog.Any("error", err))
-		go tm.tmState.goWatch(func(watchCtx context.Context) {
-			if lockErr := tm.lock(watchCtx); lockErr != nil {
-				bgLogger.Error("Failed to acquire action lock to reset super_read_only after init SQL queries", slog.Any("error", lockErr))
-				return
-			}
-			defer tm.unlock()
-			if resetErr := resetIfReadOnly(watchCtx, bgLogger); resetErr != nil {
-				bgLogger.Error("Failed to reset super_read_only after init SQL queries", slog.Any("error", resetErr))
-			}
-		})
-		return nil
+	l.Info("Waiting for action lock to restore super_read_only after init SQL queries")
+	if err := tm.lock(tm.tmState.ctx); err != nil {
+		return err
 	}
 	defer tm.unlock()
-	return resetIfReadOnly(ctx, l)
+
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(tm.tmState.ctx), mysqlctl.SuperReadOnlyResetTimeout)
+	defer cancel()
+	readOnly, err := tm.MysqlDaemon.IsReadOnly(checkCtx)
+	if err != nil {
+		return err
+	}
+	if !readOnly {
+		l.Info("Skipping super_read_only reset after init SQL queries because read_only is already off")
+		return nil
+	}
+	return reset()
 }
 
 // primarySemiSyncAction returns the semi-sync action that the keyspace's
