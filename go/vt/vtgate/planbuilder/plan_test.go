@@ -107,6 +107,10 @@ func TestReferenceUnionByDestinationHandlesLookupMiss(t *testing.T) {
 		{"non-top-level-subquery", "select d.id from (select id from ref union all select id from music where id = 1) d where d.id = 5 or exists (select 1 from ref)", true},
 		// A merged recursive CTE must retain its reference UNION seed's fallback.
 		{"recursive-cte", "with recursive c as (select id from (select id from ref union all select id from music where id = 1) d union all select id + 1 from c where id < 3) select id from c", true},
+		// A recursive CTE's own reference seed must mark the merged lookup route.
+		{"recursive-cte-reference-seed", "with recursive c as (select id from ref union all select m.id from music m, c where m.id = 1 and m.user_id = c.id) select id from c", true},
+		// A top-level subquery merge must inherit the marker from its outer route.
+		{"top-level-subquery-outer", "select d.id from (select id from ref union all select id from music where id = 1) d where d.id in (select id from ref)", true},
 		// A later merge can make the route empty. Do not execute the remaining
 		// predicates on an arbitrary shard using an inherited UNION marker.
 		{"none-does-not-fallback", "select d.id from (select id from ref union all select id from music where id = 1) d left join (select id from music where 1 != 1) e on d.id = e.id where not exists (select 1 from music m2 where m2.id = 1)", false},
