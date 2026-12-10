@@ -24,6 +24,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"log/slog"
 	"math/big"
 	"net"
 	"strconv"
@@ -37,6 +38,8 @@ import (
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
+	"vitess.io/vitess/go/vt/log/logtest"
+	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/vterrors"
 
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
@@ -213,6 +216,69 @@ func TestMtlsAuthPluginNoVerifiedChains(t *testing.T) {
 	assert.Equal(t, codes.Unauthenticated, status.Code(err))
 }
 
+// TestMtlsAuthPluginLogsRejections checks that a rejected client is logged
+// with its certificate subject, and with the subject of a CA certificate in
+// its verified chain that would have matched, so that an operator can tell
+// why a client fails.
+func TestMtlsAuthPluginLogsRejections(t *testing.T) {
+	const (
+		rejected        = "rejected a gRPC client whose certificate subject contains none of --grpc-auth-mtls-allowed-substrings"
+		rejectedCAMatch = rejected + "; a CA certificate in its chain matches, but only the client certificate's own subject is checked"
+	)
+	ca := newTestCert(t, "test-ca", true, nil)
+	intermediate := newTestCert(t, "allowed-intermediate", true, ca)
+	newPlugin := func() *MtlsAuthPlugin {
+		return &MtlsAuthPlugin{
+			clientCertSubstrings: []string{"CN=allowed"},
+			rejectionLogger:      logutil.NewThrottledLogger("test", mtlsRejectionLogInterval),
+		}
+	}
+
+	t.Run("unlisted subject", func(t *testing.T) {
+		logs := logtest.Capture(t, slog.LevelInfo)
+		leaf := newTestCert(t, "other", false, ca)
+		_, err := newPlugin().Authenticate(handshake(t, ca, leaf), "/test")
+		require.Equal(t, codes.Unauthenticated, status.Code(err))
+
+		record := logs.Record(t, rejected)
+		assert.Equal(t, "WARN", record["level"])
+		assert.Equal(t, "CN=other", record["client_cert_subject"])
+		assert.Equal(t, "/test", record["method"])
+		assert.NotContains(t, record, "matching_ca_subject")
+	})
+
+	t.Run("unlisted subject issued by a matching CA", func(t *testing.T) {
+		logs := logtest.Capture(t, slog.LevelInfo)
+		leaf := newTestCert(t, "other", false, intermediate)
+		_, err := newPlugin().Authenticate(handshake(t, ca, leaf, intermediate), "/test")
+		require.Equal(t, codes.Unauthenticated, status.Code(err))
+
+		record := logs.Record(t, rejectedCAMatch)
+		assert.Equal(t, "CN=other", record["client_cert_subject"])
+		assert.Equal(t, "CN=allowed-intermediate", record["matching_ca_subject"])
+	})
+
+	t.Run("no verified chain", func(t *testing.T) {
+		logs := logtest.Capture(t, slog.LevelInfo)
+		ctx := peer.NewContext(t.Context(), &peer.Peer{
+			AuthInfo: credentials.TLSInfo{State: tls.ConnectionState{
+				PeerCertificates: []*x509.Certificate{{Subject: pkix.Name{CommonName: "allowed"}}},
+			}},
+		})
+		_, err := newPlugin().Authenticate(ctx, "/test")
+		require.Equal(t, codes.Unauthenticated, status.Code(err))
+		logs.Record(t, "rejected a gRPC client without a verified client certificate")
+	})
+
+	t.Run("allowed subject", func(t *testing.T) {
+		logs := logtest.Capture(t, slog.LevelInfo)
+		leaf := newTestCert(t, "allowed", false, intermediate)
+		_, err := newPlugin().Authenticate(handshake(t, ca, leaf, intermediate), "/test")
+		require.NoError(t, err)
+		assert.Empty(t, logs.String())
+	})
+}
+
 func TestMtlsAuthPluginInitializer(t *testing.T) {
 	old := clientCertSubstrings
 	t.Cleanup(func() { clientCertSubstrings = old })
@@ -242,6 +308,7 @@ func TestMtlsAuthPluginInitializer(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.substrings, plugin.(*MtlsAuthPlugin).clientCertSubstrings)
+			assert.NotNil(t, plugin.(*MtlsAuthPlugin).rejectionLogger, "the plugin must log rejected clients")
 		})
 	}
 }
