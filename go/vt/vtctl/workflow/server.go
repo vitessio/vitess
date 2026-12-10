@@ -1642,6 +1642,13 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 		if state.WritesSwitched {
 			return nil, ErrWorkflowDeleteWritesSwitched
 		}
+		partialWritesSwitched, err := s.partialWorkflowWritesSwitched(ctx, ts)
+		if err != nil {
+			return nil, err
+		}
+		if partialWritesSwitched {
+			return nil, ErrWorkflowDeleteWritesSwitched
+		}
 		// If only reads have been switched, then we can delete the
 		// workflow and its related artifacts.
 	}
@@ -1727,6 +1734,28 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 	})
 	response.Details = details
 	return response, nil
+}
+
+// partialWorkflowWritesSwitched reports whether write traffic for any shard of
+// a partial MoveTables workflow is currently routed to its target keyspace, so
+// deleting the workflow would drop live serving tables.
+func (s *Server) partialWorkflowWritesSwitched(ctx context.Context, ts *trafficSwitcher) (bool, error) {
+	if !ts.isPartialMigration {
+		return false, nil
+	}
+	srr, err := topotools.GetShardRoutingRules(ctx, s.ts)
+	if err != nil {
+		return false, err
+	}
+	// Check only this workflow's target shards (not all ShardsAlreadySwitched,
+	// which spans the whole keyspace) and match TargetShards so this still works
+	// when --ignore-source-keyspace leaves ts.sources empty.
+	for _, si := range ts.TargetShards() {
+		if srr[topotools.GetShardRoutingRuleKey(ts.SourceKeyspaceName(), si.ShardName())] == ts.TargetKeyspaceName() {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (s *Server) WorkflowStatus(ctx context.Context, req *vtctldatapb.WorkflowStatusRequest) (*vtctldatapb.WorkflowStatusResponse, error) {
