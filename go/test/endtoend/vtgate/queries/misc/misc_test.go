@@ -1277,6 +1277,36 @@ func TestRecursiveCTEUnionDistinctTypes(t *testing.T) {
 	}
 }
 
+// TestRecursiveCTETermRoutedOnCTEColumn runs a recursive CTE with a literal
+// seed whose term is routed by a comparison with a CTE column. The recursion
+// must run per iteration through the RecurseCTE primitive, since a single
+// route would evaluate the seed on every shard and leave the routing value
+// unbound.
+func TestRecursiveCTETermRoutedOnCTEColumn(t *testing.T) {
+	mcmp, closer := start(t)
+	t.Cleanup(closer)
+
+	// a chain of rows spanning both shards: each row's id2 is the next row's id1.
+	// the chain is one row longer than the filter allows, so a dropped filter
+	// changes the result instead of only changing how recursion ends
+	mcmp.Exec("insert into t1(id1, id2) values (1,2), (2,3), (3,4), (4,5), (5,6)")
+
+	mcmp.Exec("with recursive cte as (select 1 as id union all select t.id2 from cte, t1 t where t.id1 = cte.id and cte.id < 4) select id from cte")
+}
+
+// TestRecursiveCTEDeclaredColumnList runs an unmerged recursive CTE with a
+// declared column list over a seed that repeats an expression, referencing the
+// declared names in the term join, the term filter, and the projection; each
+// resolves to its own position in the seed.
+func TestRecursiveCTEDeclaredColumnList(t *testing.T) {
+	mcmp, closer := start(t)
+	t.Cleanup(closer)
+
+	mcmp.Exec("insert into t1(id1, id2) values (1,2), (2,3), (3,4), (4,5), (5,6)")
+
+	mcmp.Exec("with recursive chain(cur, nxt, depth, score) as (select id1, id2, 0, 0 from t1 where id1 = 1 union all select t.id1, t.id2, chain.depth + 1, chain.score + 2 from chain join t1 t on t.id1 = chain.nxt where chain.depth < 3) select cur, depth, score from chain order by depth")
+}
+
 // TestDistinctUnknownTypes checks that DISTINCT and UNION deduplicate the values of a column that
 // vtgate can't type like MySQL does: text by MySQL's weight_string(), and a DECIMAL, whose
 // weight_string() is NULL, as a number.

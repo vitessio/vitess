@@ -111,19 +111,12 @@ func (r *RecurseCTE) AddPredicate(_ *plancontext.PlanningContext, e sqlparser.Ex
 }
 
 func (r *RecurseCTE) AddColumn(ctx *plancontext.PlanningContext, _, _ bool, expr *sqlparser.AliasedExpr) int {
-	r.makeSureWeHaveTableInfo(ctx)
-	e := semantics.RewriteDerivedTableExpression(expr.Expr, r.MyTableInfo)
-	offset := r.Seed().FindCol(ctx, e, false)
-	if offset != -1 {
-		return offset
+	offset := r.FindCol(ctx, expr.Expr, false)
+	if offset == -1 {
+		// the seed may project an equal expression, but the term rows can hold other values there
+		panic(vterrors.VT12001("expression over recursive CTE columns: " + sqlparser.String(expr.Expr)))
 	}
-	// a UNION seed wrapped in a derived table has other dependencies, so find the CTE column by name
-	if col, ok := expr.Expr.(*sqlparser.ColName); ok {
-		if offset := r.columnOffset(ctx, col.Name); offset != -1 {
-			return offset
-		}
-	}
-	panic(vterrors.VT13001("CTE column not found"))
+	return offset
 }
 
 // columnOffset returns the offset of the CTE column with this name, as renamed by a column list
@@ -167,10 +160,14 @@ func (r *RecurseCTE) AddWSColumn(ctx *plancontext.PlanningContext, offset int, u
 	return seed
 }
 
-func (r *RecurseCTE) FindCol(ctx *plancontext.PlanningContext, expr sqlparser.Expr, underRoute bool) int {
-	r.makeSureWeHaveTableInfo(ctx)
-	expr = semantics.RewriteDerivedTableExpression(expr, r.MyTableInfo)
-	return r.Seed().FindCol(ctx, expr, underRoute)
+// FindCol resolves a column of the CTE by its position, since distinct
+// columns can share the same seed expression
+func (r *RecurseCTE) FindCol(ctx *plancontext.PlanningContext, expr sqlparser.Expr, _ bool) int {
+	col, ok := expr.(*sqlparser.ColName)
+	if !ok {
+		return -1
+	}
+	return r.columnOffset(ctx, col.Name)
 }
 
 func (r *RecurseCTE) GetColumns(ctx *plancontext.PlanningContext) []*sqlparser.AliasedExpr {
