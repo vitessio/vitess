@@ -57,11 +57,6 @@ var (
 var (
 	forgetAliases     *cache.Cache
 	forgetAliasesOnce sync.Once
-
-	// errantGTIDGaugeMu orders errant GTID gauge publication against
-	// ForgetInstance, so a poll already in flight cannot recreate a series
-	// that ForgetInstance just deleted.
-	errantGTIDGaugeMu sync.Mutex
 )
 
 var (
@@ -432,6 +427,7 @@ Cleanup:
 
 // detectErrantGTIDs detects the errant GTIDs on an instance.
 func detectErrantGTIDs(instance *Instance, tablet *topodatapb.Tablet) (err error) {
+	tabletAliasString := topoproto.TabletAliasString(instance.InstanceAlias)
 	// If the tablet is not replicating from anyone, then it could be the previous primary.
 	// We should check for errant GTIDs by finding the difference with the shard's current primary.
 	primaryAlias, _, err := ReadShardPrimaryInformation(tablet.Keyspace, tablet.Shard)
@@ -445,7 +441,7 @@ func detectErrantGTIDs(instance *Instance, tablet *topodatapb.Tablet) (err error
 		// A primary cannot have errant GTIDs relative to itself; clear any
 		// value left over from before this tablet was promoted.
 		instance.GtidErrant = ""
-		setErrantGTIDCount(instance.InstanceAlias, 0)
+		currentErrantGTIDCount.Reset(tabletAliasString)
 		return nil
 	}
 
@@ -506,29 +502,36 @@ func detectErrantGTIDs(instance *Instance, tablet *topodatapb.Tablet) (err error
 	}
 	// Always publish the result. Writing 0 / "" here is what allows the
 	// gauge and GtidErrant field to recover after errant GTIDs are
-	// reconciled or a transient race clears. Live polled tablets keep
-	// reporting 0 so `== 0` alerts keep working; forgotten tablets lose
-	// their series entirely via ForgetInstance, and an in-flight poll of a
-	// forgotten tablet must not bring the series back.
+	// reconciled or a transient race clears.
 	if errantGtidCount == 0 {
 		instance.GtidErrant = ""
 	}
-	setErrantGTIDCount(instance.InstanceAlias, errantGtidCount)
+	currentErrantGTIDCount.Set(tabletAliasString, errantGtidCount)
 	return err
 }
 
-// setErrantGTIDCount publishes the errant GTID count for a polled instance,
-// unless the instance has been forgotten. The lock is shared with
-// ForgetInstance: the poll either publishes before the forget's delete (and the
-// delete then removes the series) or sees the tablet as forgotten and skips the
-// Set, so a poll that started before the forget cannot leave a stale series.
-func setErrantGTIDCount(tabletAlias *topodatapb.TabletAlias, count int64) {
-	errantGTIDGaugeMu.Lock()
-	defer errantGTIDGaugeMu.Unlock()
-	if InstanceIsForgotten(tabletAlias) {
-		return
+// ReadTabletAliasesInBackend returns the set of tablet aliases that currently
+// have a row in the backend's vitess_tablet table.
+func ReadTabletAliasesInBackend() (map[string]bool, error) {
+	present := make(map[string]bool)
+	err := db.QueryVTOrc(`SELECT alias FROM vitess_tablet`, nil, func(m sqlutils.RowMap) error {
+		present[m.GetString("alias")] = true
+		return nil
+	})
+	return present, err
+}
+
+// ReconcileErrantGTIDGauge deletes errant-GTID gauge series of tablets that
+// no longer have a vitess_tablet row, so tablets that left the cluster don't
+// leave stale series behind. It runs on every CheckAndRecover tick, so a
+// series recreated by a poll that was in flight when a tablet was forgotten is
+// cleaned up on the next tick.
+func ReconcileErrantGTIDGauge(present map[string]bool) {
+	for alias := range currentErrantGTIDCount.Counts() {
+		if !present[alias] {
+			currentErrantGTIDCount.Delete(alias)
+		}
 	}
-	currentErrantGTIDCount.Set(topoproto.TabletAliasString(tabletAlias), count)
 }
 
 // sourceIsPrimary returns true if the instance's replication source is the given primary.
@@ -1200,17 +1203,11 @@ func ForgetInstance(tabletAlias *topodatapb.TabletAlias) error {
 	}
 	initForgetAliasesCache()
 	tabletAliasString := topoproto.TabletAliasString(tabletAlias)
-
-	// Mark the tablet forgotten and drop its errant GTID series in one critical
-	// section shared with setErrantGTIDCount. A poll that is already in flight
-	// therefore either publishes before this delete (and is cleaned up by it) or
-	// skips its Set, so it cannot leave a stale series behind.
-	errantGTIDGaugeMu.Lock()
 	forgetAliases.Set(tabletAliasString, true, cache.DefaultExpiration)
-	currentErrantGTIDCount.Delete(tabletAliasString)
-	errantGTIDGaugeMu.Unlock()
-
 	log.Info("Forgetting", slog.String("tablet", tabletAliasString))
+
+	// Remove this tablet from errant GTID count metric.
+	currentErrantGTIDCount.Reset(tabletAliasString)
 
 	// Drop any shard-peer health reports from this tablet so a deleted observer
 	// stops counting toward the quorum denominator immediately.

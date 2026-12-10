@@ -24,6 +24,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -124,8 +125,8 @@ var (
 	// detectedProblems is used to track the number of detected problems.
 	//
 	// When an issue is active it will be set to 1, when it is no longer active
-	// it will be reset back to 0. Series of forgotten tablets are deleted in
-	// the forget path so they don't accumulate.
+	// it will be reset back to 0. Series of tablets that leave the cluster are
+	// deleted by reconcileGaugeSeries so they don't accumulate.
 	detectedProblemsLabels = []string{"Analysis", "TabletAlias", "Keyspace", "Shard"}
 	detectedProblems       = stats.NewGaugesWithMultiLabels("DetectedProblems", "Count of the different detected problems", detectedProblemsLabels)
 
@@ -1445,6 +1446,7 @@ func CheckAndRecover() {
 	// issues, we use a map of labels and set a counter to `1` for each problem
 	// then we reset any counter that is not present in the current analysis.
 	updateDetectedProblemsGauge(analysisByShard)
+	reconcileGaugeSeries()
 
 	// Shuffle shard keys to ensure random processing order. Randomness helps reduce
 	// global shard lock contention when many VTOrcs watch the same shard(s). Within
@@ -1462,31 +1464,16 @@ func CheckAndRecover() {
 	}
 }
 
-// detectedProblemsGaugeMu serializes updateDetectedProblemsGauge against
-// deleteDetectedProblemsForTablet. Without it, a tick that passes
-// InstanceIsForgotten can Set a series that the forget-time deletion just
-// removed, leaving an orphan series at 0 forever.
-var detectedProblemsGaugeMu sync.Mutex
-
 // updateDetectedProblemsGauge publishes the detected-problems gauge: every
 // currently active problem is set to 1, and every other known series is reset
 // to 0 (not deleted, so dashboards matching `== 0` for a resolved problem keep
-// working). Problems of tablets that are being forgotten are skipped, so a
-// tick that started before the forget cannot recreate the series that the
-// forget path deletes. The whole publish runs under detectedProblemsGaugeMu,
-// so a publish that started before the forget-time deletion either lands
-// before it (and is deleted by it) or sees the tablet forgotten and skips.
+// working). Series of tablets that no longer exist in the backend are deleted
+// by reconcileGaugeSeries on every tick.
 func updateDetectedProblemsGauge(analysisByShard map[string][]*inst.DetectionAnalysis) {
-	detectedProblemsGaugeMu.Lock()
-	defer detectedProblemsGaugeMu.Unlock()
-
 	active := make(map[string]struct{})
 	for _, shardAnalyses := range analysisByShard {
 		for _, e := range shardAnalyses {
 			if e.Analysis != inst.NoProblem {
-				if inst.InstanceIsForgotten(e.AnalyzedInstanceAlias) {
-					continue
-				}
 				names := [...]string{
 					string(e.Analysis),
 					topoproto.TabletAliasString(e.AnalyzedInstanceAlias),
@@ -1509,17 +1496,27 @@ func updateDetectedProblemsGauge(analysisByShard map[string][]*inst.DetectionAna
 	}
 }
 
-// deleteDetectedProblemsForTablet deletes every detected-problems series that
-// belongs to the given tablet alias. It is called when a tablet is forgotten,
-// so series of tablets that leave the cluster don't accumulate. It shares
-// detectedProblemsGaugeMu with updateDetectedProblemsGauge, so it cannot run
-// concurrently with (and be undone by) an in-flight publish. It is idempotent
-// and deletes nothing when the tablet has no series.
-func deleteDetectedProblemsForTablet(tabletAliasString string) {
-	detectedProblemsGaugeMu.Lock()
-	defer detectedProblemsGaugeMu.Unlock()
+// reconcileGaugeSeries deletes gauge series of tablets that no longer have a
+// row in the backend's vitess_tablet table, so tablets that left the cluster
+// don't leave stale series behind. It runs on every CheckAndRecover tick, so a
+// series recreated by a late in-flight poll after a tablet was forgotten is
+// cleaned up on the next tick.
+func reconcileGaugeSeries() {
+	present, err := inst.ReadTabletAliasesInBackend()
+	if err != nil {
+		log.Error("Failed to read tablets for gauge series reconciliation", slog.Any("error", err))
+		return
+	}
 
-	detectedProblems.DeleteByLabel(slices.Index(detectedProblemsLabels, "TabletAlias"), tabletAliasString)
+	aliasIndex := slices.Index(detectedProblemsLabels, "TabletAlias")
+	for key := range detectedProblems.Counts() {
+		parts := strings.Split(key, ".")
+		if aliasIndex >= len(parts) || present[parts[aliasIndex]] {
+			continue
+		}
+		detectedProblems.DeleteByLabel(aliasIndex, parts[aliasIndex])
+	}
+	inst.ReconcileErrantGTIDGauge(present)
 }
 
 func postPrsCompletion(topologyRecovery *TopologyRecovery, analysisEntry *inst.DetectionAnalysis, promotedReplica *inst.Instance) {

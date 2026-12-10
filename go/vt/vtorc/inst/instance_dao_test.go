@@ -779,7 +779,6 @@ func TestForgetInstanceAndInstanceIsForgotten(t *testing.T) {
 	// Clear the database after the test. The easiest way to do that is to run all the initialization commands again.
 	defer func() {
 		forgetAliases = oldCache
-		currentErrantGTIDCount.ResetAll()
 		db.ClearVTOrcDatabase()
 	}()
 	forgetAliases = cache.New(time.Minute, time.Minute)
@@ -805,11 +804,6 @@ func TestForgetInstanceAndInstanceIsForgotten(t *testing.T) {
 			}
 			isForgotten := InstanceIsForgotten(tt.tabletAlias)
 			require.Equal(t, tt.instanceForgotten, isForgotten)
-
-			if tt.tabletAlias != nil {
-				_, ok := currentErrantGTIDCount.Counts()[alias]
-				require.False(t, ok, "forgetting a tablet should delete its errant GTID series")
-			}
 
 			instances, err := readInstancesByCondition("1=1", nil, "")
 			require.NoError(t, err)
@@ -1298,31 +1292,15 @@ func TestErrantGTIDCountGaugeIsResetWhenResolved(t *testing.T) {
 		"a promoted primary should report an errant GTID count of 0")
 }
 
-// TestErrantGTIDCountGaugeNotRecreatedByInFlightPoll covers the ordering where a
-// poll has already read a tablet when that tablet is forgotten: ForgetInstance
-// deletes the gauge series and the poll then publishes its result. Publishing
-// must not recreate the deleted series.
-func TestErrantGTIDCountGaugeNotRecreatedByInFlightPoll(t *testing.T) {
-	InitializeForgetAliasesCache()
-
-	replicaTablet := &topodatapb.Tablet{
-		Alias:    &topodatapb.TabletAlias{Cell: "zone1", Uid: 112},
-		Keyspace: "ks",
-		Shard:    "0",
-	}
-	primaryTablet := &topodatapb.Tablet{
-		Alias:    &topodatapb.TabletAlias{Cell: "zone1", Uid: 101},
-		Keyspace: "ks",
-		Shard:    "0",
-	}
-	replicaAlias := topoproto.TabletAliasString(replicaTablet.Alias)
-	primaryAlias := topoproto.TabletAliasString(primaryTablet.Alias)
-
+// TestReconcileErrantGTIDGaugeDeletesSeriesOfRemovedTablet verifies that the
+// per-tick reconcile deletes the errant-GTID gauge series of tablets that no
+// longer have a vitess_tablet row (e.g. a forgotten tablet whose series was
+// recreated by a poll that was in flight), while a tablet still in the backend
+// keeps its series.
+func TestReconcileErrantGTIDGaugeDeletesSeriesOfRemovedTablet(t *testing.T) {
 	defer func() {
-		forgetAliases.Delete(replicaAlias)
-		forgetAliases.Delete(primaryAlias)
-		currentErrantGTIDCount.ResetAll()
 		db.ClearVTOrcDatabase()
+		currentErrantGTIDCount.ResetAll()
 	}()
 	db.ClearVTOrcDatabase()
 	currentErrantGTIDCount.ResetAll()
@@ -1331,118 +1309,22 @@ func TestErrantGTIDCountGaugeNotRecreatedByInFlightPoll(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	primaryUUID := "230ea8ea-81e3-11e4-972a-e25ec4bd140a"
-	replicaUUID := "316d193c-70e5-11e5-adb2-ecf4bb2262ff"
-	replicaInstance := &Instance{
-		InstanceAlias:          replicaTablet.Alias,
-		ServerUUID:             replicaUUID,
-		SourceUUID:             primaryUUID,
-		AncestryUUID:           replicaUUID + "," + primaryUUID,
-		ExecutedGtidSet:        primaryUUID + ":1-100," + replicaUUID + ":1",
-		primaryExecutedGtidSet: primaryUUID + ":1-100",
-	}
+	// vitess_tablet rows come from initialSQL: zone1-0000000100 exists,
+	// zone1-0000000105 does not.
+	stayingAlias := "zone1-0000000100"
+	missingAlias := "zone1-0000000105"
+	currentErrantGTIDCount.Set(stayingAlias, 1)
+	currentErrantGTIDCount.Set(missingAlias, 1)
 
-	// The tablet is deleted from the topo and forgotten while the poll is in flight.
-	require.NoError(t, ForgetInstance(replicaTablet.Alias))
-	// The poll now publishes the count it computed.
-	require.NoError(t, detectErrantGTIDs(replicaInstance, replicaTablet))
-	_, ok := currentErrantGTIDCount.Counts()[replicaAlias]
-	require.False(t, ok, "a poll that finishes after ForgetInstance must not recreate the replica's gauge series")
+	present, err := ReadTabletAliasesInBackend()
+	require.NoError(t, err)
+	ReconcileErrantGTIDGauge(present)
 
-	// Same ordering for a tablet that is (or becomes) the shard primary, which
-	// takes the early-reset path and publishes 0 rather than a detected count.
-	primaryInstance := &Instance{InstanceAlias: primaryTablet.Alias}
-	require.NoError(t, ForgetInstance(primaryTablet.Alias))
-	require.NoError(t, detectErrantGTIDs(primaryInstance, primaryTablet))
-	_, ok = currentErrantGTIDCount.Counts()[primaryAlias]
-	require.False(t, ok, "a poll that finishes after ForgetInstance must not recreate the primary's gauge series")
-}
-
-// TestErrantGTIDGaugeSerializesWithForgetDelete interleaves the two critical
-// sections that share errantGTIDGaugeMu, mirroring
-// TestUpdateDetectedProblemsGaugeSerializesWithForgetDelete in
-// go/vt/vtorc/logic. The sequential coverage in
-// TestErrantGTIDCountGaugeNotRecreatedByInFlightPoll passes even when either
-// lock is removed, so this test checks directly that both ForgetInstance and
-// setErrantGTIDCount wait for the shared mutex.
-func TestErrantGTIDGaugeSerializesWithForgetDelete(t *testing.T) {
-	InitializeForgetAliasesCache()
-
-	defer func() {
-		currentErrantGTIDCount.ResetAll()
-		db.ClearVTOrcDatabase()
-	}()
-	db.ClearVTOrcDatabase()
-	currentErrantGTIDCount.ResetAll()
-	for _, query := range initialSQL {
-		_, err := db.ExecVTOrc(query)
-		require.NoError(t, err)
-	}
-
-	// Unique Uids: ForgetInstance seeds the process-wide forget cache, which
-	// this test cleans up below so no forgotten state leaks into other tests.
-	forgottenTablet := &topodatapb.Tablet{
-		Alias:    &topodatapb.TabletAlias{Cell: "zone1", Uid: 997},
-		Keyspace: "ks",
-		Shard:    "0",
-	}
-	stayingTablet := &topodatapb.Tablet{
-		Alias:    &topodatapb.TabletAlias{Cell: "zone1", Uid: 998},
-		Keyspace: "ks",
-		Shard:    "0",
-	}
-	forgottenAlias := topoproto.TabletAliasString(forgottenTablet.Alias)
-	stayingAlias := topoproto.TabletAliasString(stayingTablet.Alias)
-	t.Cleanup(func() {
-		forgetAliases.Delete(forgottenAlias)
-		forgetAliases.Delete(stayingAlias)
-	})
-
-	// A forget that started while the shared mutex is held must wait for it.
-	// If ForgetInstance drops its lock, it completes without waiting. The
-	// forget cache and the gauge delete run before ForgetInstance touches the
-	// database, so the error from the absent tablet row is irrelevant here.
-	errantGTIDGaugeMu.Lock()
-	forgetDone := make(chan struct{})
-	go func() {
-		_ = ForgetInstance(forgottenTablet.Alias)
-		close(forgetDone)
-	}()
-	select {
-	case <-forgetDone:
-		errantGTIDGaugeMu.Unlock()
-		t.Fatal("ForgetInstance must not run while the test holds the shared mutex")
-	case <-time.After(50 * time.Millisecond):
-	}
-	errantGTIDGaugeMu.Unlock()
-	<-forgetDone
-
-	// The forget deleted the forgotten tablet's gauge series.
-	_, ok := currentErrantGTIDCount.Counts()[forgottenAlias]
-	require.False(t, ok, "the forget must delete the forgotten tablet's gauge series")
-
-	// The converse ordering: with the forget's critical section in flight, a
-	// publish must wait for the mutex instead of interleaving. If
-	// setErrantGTIDCount drops its lock, it completes without waiting.
-	errantGTIDGaugeMu.Lock()
-	setDone := make(chan struct{})
-	go func() {
-		setErrantGTIDCount(stayingTablet.Alias, 1)
-		close(setDone)
-	}()
-	select {
-	case <-setDone:
-		errantGTIDGaugeMu.Unlock()
-		t.Fatal("setErrantGTIDCount must not run while the test holds the shared mutex")
-	case <-time.After(50 * time.Millisecond):
-	}
-	errantGTIDGaugeMu.Unlock()
-	<-setDone
-
-	// The publish took the mutex and landed its Set once the test released it.
 	count, ok := currentErrantGTIDCount.Counts()[stayingAlias]
-	require.True(t, ok, "setErrantGTIDCount must publish the series once it acquires the mutex")
+	require.True(t, ok, "a tablet still in the backend must keep its gauge series")
 	require.EqualValues(t, 1, count)
+	_, ok = currentErrantGTIDCount.Counts()[missingAlias]
+	require.False(t, ok, "a tablet missing from the backend must have its gauge series deleted")
 }
 
 var logTestRuns atomic.Uint32
