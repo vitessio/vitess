@@ -225,6 +225,11 @@ type (
 		// outcome.
 		MarkSysVarUncertain(target *querypb.Target, name string)
 
+		// MarkSysVarKept marks name on the reserved connection the session
+		// has on the target, where a failed set of a value the session keeps
+		// may not have reached it. A 1766 doesn't clear the mark.
+		MarkSysVarKept(target *querypb.Target, name string)
+
 		// MarkLockSysVarUncertain marks name on the lock connection, where a
 		// set of name ended with no known outcome.
 		MarkLockSysVarUncertain(name string)

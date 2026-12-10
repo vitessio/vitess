@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/mysql/sqlmode"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
@@ -501,7 +502,7 @@ func TestUncertainMarks(t *testing.T) {
 	session.MarkUncertain(alias, 5, []string{"time_zone", "sql_mode"}, 3)
 	session.MarkUncertain(alias, 5, []string{"time_zone"}, 4)
 	session.MarkUncertain(alias, 6, []string{"profiling"}, 4)
-	assert.Equal(t, map[string]int64{"time_zone": 4, "sql_mode": 3}, ss.UncertainSettings)
+	assert.Equal(t, map[string]int64{"time_zone": 3, "sql_mode": 3}, ss.UncertainSettings, "a mark keeps its transaction")
 
 	info, err := session.FindAndChangeSessionIfInSingleTxMode("ks", "-80", topodatapb.TabletType_UNKNOWN, vtgatepb.TransactionMode_MULTI)
 	require.NoError(t, err)
@@ -541,6 +542,35 @@ func TestUncertainMarks(t *testing.T) {
 	assert.True(t, session.LockSessionInfo().NeedsSettingsCatchUp)
 	session.ResetLock()
 	assert.Nil(t, session.LockSessionInfo().ShardSession)
+}
+
+// TestRefusedKeepsMarks checks that a 1766 in the transaction doesn't clear
+// a mark that a set of a kept value left, or a mark the restore left before
+// the transaction began, so the connection's catch-up keeps sending the
+// session's value.
+func TestRefusedKeepsMarks(t *testing.T) {
+	setting := Setting{Name: "explicit_defaults_for_timestamp"}
+	t.Run("a kept value", func(t *testing.T) {
+		alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
+		session, ss := settingsSession(alias)
+		ss.TransactionId = 7
+		require.NotNil(t, session.SetSystemVariableToSend(setting.Name, "1", []*querypb.Target{ss.Target}, false))
+		require.Equal(t, session.SettingsVersion, ss.SettingsVersion, "the set moved the connection to the new version")
+
+		session.MarkSystemVariableKept(ss.Target, setting.Name)
+		assert.False(t, session.Refused(alias, 5, 7, ss.SettingsVersion, setting, sqlerror.ERVariableNotSettableInTransaction))
+		assert.Equal(t, map[string]int64{setting.Name: 0}, ss.UncertainSettings)
+	})
+	t.Run("a timeout in the transaction after the restore's mark", func(t *testing.T) {
+		alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
+		session, ss := settingsSession(alias)
+		session.MarkUncertain(alias, 5, []string{setting.Name}, 0)
+		ss.TransactionId = 7
+
+		session.MarkUncertain(alias, 5, []string{setting.Name}, 7)
+		assert.False(t, session.Refused(alias, 5, 7, ss.SettingsVersion, setting, sqlerror.ERVariableNotSettableInTransaction))
+		assert.Equal(t, map[string]int64{setting.Name: 0}, ss.UncertainSettings)
+	})
 }
 
 // TestSettingsSinceNonConstantReset checks that a reset value that isn't a

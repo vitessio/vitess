@@ -685,11 +685,8 @@ func (session *SafeSession) MarkUncertain(alias *topodatapb.TabletAlias, reserve
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	session.reservedSessionsLocked(alias, reservedID, func(ss *vtgatepb.Session_ShardSession) {
-		if ss.UncertainSettings == nil {
-			ss.UncertainSettings = make(map[string]int64, len(names))
-		}
 		for _, name := range names {
-			ss.UncertainSettings[name] = transactionID
+			markUncertainLocked(ss, name, transactionID)
 		}
 	})
 }
@@ -734,6 +731,21 @@ func (session *SafeSession) MarkSystemVariableUncertain(target *querypb.Target, 
 	markUncertainLocked(ss, name, ss.TransactionId)
 }
 
+// MarkSystemVariableKept marks name on the reserved connection the session
+// has on the target: the session keeps a value of name that a failed send
+// may not have brought to the connection. The mark carries no transaction,
+// so a 1766 doesn't clear it, and the connection's catch-up sends the value
+// until it accepts it.
+func (session *SafeSession) MarkSystemVariableKept(target *querypb.Target, name string) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	ss := session.findSessionLocked(target.Keyspace, target.Shard, target.TabletType)
+	if ss == nil || ss.ReservedId == 0 {
+		return
+	}
+	markUncertainLocked(ss, name, 0)
+}
+
 // MarkLockSystemVariableUncertain marks name on the lock session's reserved
 // connection: a set of name on it ended with no known outcome.
 func (session *SafeSession) MarkLockSystemVariableUncertain(name string) {
@@ -748,12 +760,13 @@ func (session *SafeSession) MarkLockSystemVariableUncertain(name string) {
 // markUncertainLocked marks name on ss under the transaction transactionID.
 // A mark ss already has for name keeps its transaction: the value may have
 // reached the connection then, and a 1766 under a later transaction doesn't
-// show that it didn't.
+// show that it didn't. A mark under no transaction replaces it, as a 1766
+// never clears that one.
 func markUncertainLocked(ss *vtgatepb.Session_ShardSession, name string, transactionID int64) {
 	if ss.UncertainSettings == nil {
 		ss.UncertainSettings = make(map[string]int64, 1)
 	}
-	if _, marked := ss.UncertainSettings[name]; marked {
+	if _, marked := ss.UncertainSettings[name]; marked && transactionID != 0 {
 		return
 	}
 	ss.UncertainSettings[name] = transactionID

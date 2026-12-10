@@ -4471,7 +4471,7 @@ func TestUntargetedSetPartlyRefusedOnSettingsPoolTransaction(t *testing.T) {
 			for _, shard := range []string{"-20", "40-60"} {
 				ss := shardSessionFor(t, session, shard, topodatapb.TabletType_PRIMARY)
 				if ss.ReservedId != 0 {
-					assert.Equal(t, map[string]int64{"time_zone": ss.TransactionId}, ss.UncertainSettings, shard)
+					assert.Equal(t, map[string]int64{"time_zone": 0}, ss.UncertainSettings, shard)
 				}
 			}
 			sent(first)
@@ -4518,6 +4518,33 @@ func TestUntargetedSetPartlyRefusedOnSettingsPoolTransaction(t *testing.T) {
 		require.ErrorContains(t, env.execErr(session, "set time_zone = 'No/Such_Zone'"), "Unknown or incorrect time zone")
 		assert.Equal(t, "'No/Such_Zone'", session.SystemVariables["time_zone"])
 		assert.Equal(t, map[string]int64{"time_zone": 0}, session.LockSession.UncertainSettings, "the lock connection doesn't hold the value")
+	})
+	t.Run("refused in the transaction by a reserved connection", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		env.primaries["40-60"].SettingsPool = true
+		first := env.primaries["-20"]
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+		session.SetReservedConn(true)
+		env.exec(t, session, "begin")
+		env.exec(t, session, bothShards)
+		require.Zero(t, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).ReservedId)
+		sent(first)
+		sent(env.primaries["40-60"])
+
+		first.SetResults([]*sqltypes.Result{intResult("1")})
+		failSQL(first, "set explicit_defaults_for_timestamp = 1", notSettableInTx)
+		failSQL(env.primaries["40-60"], "set explicit_defaults_for_timestamp = 1", deadline())
+		require.Error(t, env.execErr(session, "set explicit_defaults_for_timestamp = 1"))
+		assert.Equal(t, "1", session.SystemVariables["explicit_defaults_for_timestamp"])
+
+		// -20 refused the value, and keeps refusing it in the transaction,
+		// so its queries fail until the transaction ends.
+		failSQL(first, "set explicit_defaults_for_timestamp = 1", notSettableInTx)
+		require.ErrorContains(t, env.execErr(session, firstShard), "can't be set within a transaction")
+		env.exec(t, session, "rollback")
+		sent(first)
+		env.exec(t, session, firstShard)
+		assert.Contains(t, sqls(sent(first)), "set explicit_defaults_for_timestamp = 1", "the value reaches -20 after the transaction")
 	})
 }
 

@@ -352,6 +352,9 @@ func (t *noopVCursor) MarkLockSysVarUncertain(string) {
 func (t *noopVCursor) MarkSysVarUncertain(*querypb.Target, string) {
 }
 
+func (t *noopVCursor) MarkSysVarKept(*querypb.Target, string) {
+}
+
 func (t *noopVCursor) InReservedConn() bool {
 	panic("implement me")
 }
@@ -643,6 +646,10 @@ func (f *loggingVCursor) MarkLockSysVarUncertain(name string) {
 
 func (f *loggingVCursor) MarkSysVarUncertain(target *querypb.Target, name string) {
 	f.log = append(f.log, fmt.Sprintf("SysVar uncertain (%s,%s)", target.Shard, name))
+}
+
+func (f *loggingVCursor) MarkSysVarKept(target *querypb.Target, name string) {
+	f.log = append(f.log, fmt.Sprintf("SysVar kept (%s,%s)", target.Shard, name))
 }
 
 func (f *loggingVCursor) NeedsReservedConn() {

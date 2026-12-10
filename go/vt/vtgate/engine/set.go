@@ -417,9 +417,10 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 // applies the session's settings to it with each query, and a restored value
 // that doesn't name the variable leaves it on the new one. So when such a
 // transaction may hold the new value, the value stays stored, as it does
-// when the send succeeds. The connections that accepted it hold it, and each
-// other one is marked, or gets it with its next query, where MySQL refuses
-// it again until a corrective SET.
+// when the send succeeds. The connections that accepted it hold it. Each
+// other one gets it with its next query, or is marked under no transaction,
+// so a 1766 in the transaction doesn't clear the mark, and MySQL refuses the
+// value again until a corrective SET or the end of the transaction.
 func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VCursor, env *evalengine.ExpressionEnv, rss []*srvtopo.ResolvedShard, lock *srvtopo.ResolvedShard, storedValue string, needReservedConn bool) error {
 	restore := vcursor.Session().SetSysVarToSend(svs.Name, storedValue, rss, lock != nil)
 	if needReservedConn {
@@ -448,7 +449,11 @@ func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VC
 	}
 	if shardsMayHold {
 		for _, rs := range rss {
-			vcursor.Session().MarkSysVarUncertain(rs.Target, svs.Name)
+			if kept {
+				vcursor.Session().MarkSysVarKept(rs.Target, svs.Name)
+			} else {
+				vcursor.Session().MarkSysVarUncertain(rs.Target, svs.Name)
+			}
 		}
 	}
 	// The lock connection may not match the session: after a restore, it

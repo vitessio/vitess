@@ -1209,6 +1209,11 @@ func (vc *VCursorImpl) MarkSysVarUncertain(target *querypb.Target, name string) 
 	vc.SafeSession.MarkSystemVariableUncertain(target, name)
 }
 
+// MarkSysVarKept implements the SessionActions interface
+func (vc *VCursorImpl) MarkSysVarKept(target *querypb.Target, name string) {
+	vc.SafeSession.MarkSystemVariableKept(target, name)
+}
+
 func (vc *VCursorImpl) CheckForReservedConnection(setVarComment string, stmt sqlparser.Statement) {
 	if setVarComment == "" {
 		return
