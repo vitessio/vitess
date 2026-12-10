@@ -3309,7 +3309,7 @@ func (asm *assembler) In_slow(collationsEnv *collations.Environment, expr *InExp
 			declared := declaredLookup{env: env, ops: expr, classes: classes, resolved: expr.declared}
 			in, env.vm.err = expr.compareList(collationsEnv, &declared, lhs, rhs, plan)
 
-			env.vm.stack[env.vm.sp-2] = in.not().eval()
+			env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalBoolean(in.not())
 			env.vm.sp -= 1
 			return 1
 		}, "NOT IN (SP-2), TUPLE(SP-1)")
@@ -3322,7 +3322,7 @@ func (asm *assembler) In_slow(collationsEnv *collations.Environment, expr *InExp
 			declared := declaredLookup{env: env, ops: expr, classes: classes, resolved: expr.declared}
 			in, env.vm.err = expr.compareList(collationsEnv, &declared, lhs, rhs, plan)
 
-			env.vm.stack[env.vm.sp-2] = in.eval()
+			env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalBoolean(in)
 			env.vm.sp -= 1
 			return 1
 		}, "IN (SP-2), TUPLE(SP-1)")
