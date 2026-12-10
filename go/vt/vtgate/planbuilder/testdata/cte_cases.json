@@ -2510,5 +2510,80 @@
         "Query": "select a from (select 1 from dual union all select 2 from dual) as dt(a) where exists (with recursive qn as (select a * 0 as b from dual union all select b + 1 from qn where b = 0) select 1 from qn where b = a)"
       }
     }
+  },
+  {
+    "comment": "recursive CTE on different multi column vindex keys is not merged",
+    "query": "with recursive c as (select cola, colb from multicol_tbl where cola = 1 and colb = 2 union all select m.cola, m.colb from c join multicol_tbl m on m.colb = 1 and m.cola = 2) select * from c",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive c as (select cola, colb from multicol_tbl where cola = 1 and colb = 2 union all select m.cola, m.colb from c join multicol_tbl m on m.colb = 1 and m.cola = 2) select * from c",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "JoinVars": {},
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select cola, colb from multicol_tbl where 1 != 1",
+            "Query": "select cola, colb from multicol_tbl where cola = 1 and colb = 2",
+            "Values": [
+              "1",
+              "2"
+            ],
+            "Vindex": "multicolIdx"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select m.cola, m.colb from multicol_tbl as m where 1 != 1",
+            "Query": "select m.cola, m.colb from multicol_tbl as m where m.colb = 1 and m.cola = 2",
+            "Values": [
+              "2",
+              "1"
+            ],
+            "Vindex": "multicolIdx"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
+  },
+  {
+    "comment": "recursive CTE on the same multi column vindex key is merged, regardless of predicate order",
+    "query": "with recursive c as (select cola, colb from multicol_tbl where cola = 1 and colb = 2 union all select m.cola, m.colb from c join multicol_tbl m on m.colb = 2 and m.cola = 1) select * from c",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "with recursive c as (select cola, colb from multicol_tbl where cola = 1 and colb = 2 union all select m.cola, m.colb from c join multicol_tbl m on m.colb = 2 and m.cola = 1) select * from c",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "with recursive c as (select cola, colb from multicol_tbl where 1 != 1 union all select m.cola, m.colb from c, multicol_tbl as m where 1 != 1) select cola, colb from c where 1 != 1",
+        "Query": "with recursive c as (select cola, colb from multicol_tbl where cola = 1 and colb = 2 union all select m.cola, m.colb from c, multicol_tbl as m where m.colb = 2 and m.cola = 1) select cola, colb from c",
+        "Values": [
+          "1",
+          "2"
+        ],
+        "Vindex": "multicolIdx"
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
   }
 ]
