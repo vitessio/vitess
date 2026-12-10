@@ -39,7 +39,7 @@ const TEST_PROCESS_ENV = {
 global.server = server
 beforeAll(() => {
   Object.assign(import.meta.env, TEST_PROCESS_ENV);
-  server.listen({ onUnhandledRequest: `error` })
+  server.listen({ onUnhandledFrame: `error` })
 });
 afterAll(() => {
   Object.assign(import.meta.env, ORIGINAL_PROCESS_ENV);
