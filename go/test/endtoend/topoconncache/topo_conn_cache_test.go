@@ -18,8 +18,11 @@ limitations under the License.
 package topoconncache
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -43,6 +46,7 @@ func TestVtctldListAllTablets(t *testing.T) {
 	testURL(t, vtctldHealthCheckURL(), "vtctld health check url")
 
 	testListAllTablets(t)
+	testRepointUnderVTGate(t)
 	testFailedRepoint(t)
 	deleteCell(t)
 	addCellback(t)
@@ -116,6 +120,86 @@ func globalTopoOps(tablet *cluster.Vttablet) (map[string]float64, bool) {
 
 func vtctldHealthCheckURL() string {
 	return fmt.Sprintf("http://%s:%d/debug/health", clusterInstance.Hostname, clusterInstance.VtctldHTTPPort)
+}
+
+// testRepointUnderVTGate re-points cell1 to another address of the same topo server, so that only vtgate's
+// connection to the cell is replaced, and checks that vtgate's SrvVSchema watch follows: a VSchema change applied
+// after the re-point reaches vtgate. Closing the replaced connection used to end etcd2 watches without an error, and
+// vtgate kept serving the VSchema it had until it was restarted.
+func testRepointUnderVTGate(t *testing.T) {
+	// vtgate's tablet watcher reads cell1 every second, which replaces the connection soon after the re-point.
+	extraArgs := clusterInstance.VtGateExtraArgs
+	clusterInstance.VtGateExtraArgs = append(slices.Clone(extraArgs), "--tablet-refresh-interval", "1s")
+	defer func() { clusterInstance.VtGateExtraArgs = extraArgs }()
+	require.NoError(t, clusterInstance.StartVtgate())
+	defer func() {
+		require.NoError(t, clusterInstance.VtgateProcess.TearDown())
+	}()
+
+	// closedWatches counts the srvtopo watches in vtgate that ended because their connection was closed. Only the
+	// replacement of vtgate's connection to the cell closes one while vtgate runs.
+	closedWatches := func() int {
+		logs, err := os.ReadFile(clusterInstance.VtgateProcess.ErrorLog)
+		if err != nil {
+			return 0
+		}
+		n := 0
+		for line := range strings.SplitSeq(string(logs), "\n") {
+			if strings.Contains(line, "ResilientWatch stream failed") && strings.Contains(line, "connection closed") {
+				n++
+			}
+		}
+		return n
+	}
+
+	vtctld := clusterInstance.VtctldClientProcess
+	out, err := vtctld.ExecuteCommandWithOutput("GetCellInfo", cell1)
+	require.NoError(t, err)
+	var cellInfo struct {
+		ServerAddress string `json:"server_address"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &cellInfo), out)
+	original := cellInfo.ServerAddress
+	var other string
+	switch {
+	case strings.HasPrefix(original, "localhost:"):
+		other = "127.0.0.1:" + strings.TrimPrefix(original, "localhost:")
+	case strings.HasPrefix(original, "127.0.0.1:"):
+		other = "localhost:" + strings.TrimPrefix(original, "127.0.0.1:")
+	default:
+		require.FailNow(t, "unexpected cell1 server address", original)
+	}
+
+	require.Zero(t, closedWatches(), "vtgate logged a closed watch before the re-point")
+	require.NoError(t, vtctld.ExecuteCommand("UpdateCellInfo", "--server-address", other, cell1))
+	defer func() {
+		require.NoError(t, vtctld.ExecuteCommand("UpdateCellInfo", "--server-address", original, cell1))
+	}()
+	// vtgate's tablet watcher reads the cell, which replaces vtgate's connection to it and closes the old one. The
+	// watches on the old connection then end with a connection-closed error, which srvtopo logs and retries on the
+	// new connection. Waiting for that makes sure that the VSchema change below can only reach vtgate through a watch
+	// on the new connection.
+	require.Eventually(t, func() bool {
+		return closedWatches() > 0
+	}, 30*time.Second, 200*time.Millisecond, "vtgate's srvtopo watches did not end with a closed-connection error when its connection to cell1 was replaced")
+
+	newTable := tableName + "_repoint"
+	require.NoError(t, vtctld.ApplyVSchema(keyspaceName, fmt.Sprintf(vSchemaTwoTables, tableName, newTable)))
+	// Restore the keyspace's VSchema for the steps that follow, also if this step fails.
+	defer func() {
+		require.NoError(t, vtctld.ApplyVSchema(keyspaceName, fmt.Sprintf(vSchema, tableName)))
+	}()
+	require.Eventually(t, func() bool {
+		vs, err := clusterInstance.VtgateProcess.ReadVSchema()
+		if err != nil {
+			return false
+		}
+		keyspaces, _ := (*vs).(map[string]any)["keyspaces"].(map[string]any)
+		keyspace, _ := keyspaces[keyspaceName].(map[string]any)
+		tables, _ := keyspace["tables"].(map[string]any)
+		_, ok := tables[newTable]
+		return ok
+	}, 30*time.Second, 500*time.Millisecond, "vtgate did not pick up a VSchema change made after cell1 was re-pointed")
 }
 
 // testFailedRepoint points cell2 at an address that refuses connections, as a typo in UpdateCellInfo would, and

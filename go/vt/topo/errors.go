@@ -36,6 +36,7 @@ const (
 	NoImplementation
 	NoReadOnlyImplementation
 	ResourceExhausted
+	ConnectionClosed
 )
 
 // Error represents a topo error.
@@ -70,6 +71,8 @@ func NewError(code ErrorCode, node string) error {
 		message = "no read-only topology implementation " + node
 	case ResourceExhausted:
 		message = "server resource exhausted: " + node
+	case ConnectionClosed:
+		message = "connection closed: " + node
 	default:
 		message = "unknown code: " + node
 	}

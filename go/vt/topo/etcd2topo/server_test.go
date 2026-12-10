@@ -440,36 +440,36 @@ func TestEtcd2TopoServerClosed(t *testing.T) {
 	// Test that operations return appropriate errors after closing
 	_, err = conn.Create(ctx, "another_key", testContents)
 	require.Error(t, err, "Create() after close should fail")
-	require.True(t, topo.IsErrType(err, topo.Interrupted), "Error should be topo.Interrupted, got: %v", err)
+	require.True(t, topo.IsErrType(err, topo.ConnectionClosed), "Error should be topo.ConnectionClosed, got: %v", err)
 
 	_, _, err = conn.Get(ctx, testPath)
 	require.Error(t, err, "Get() after close should fail")
-	require.True(t, topo.IsErrType(err, topo.Interrupted), "Error should be topo.Interrupted, got: %v", err)
+	require.True(t, topo.IsErrType(err, topo.ConnectionClosed), "Error should be topo.ConnectionClosed, got: %v", err)
 
 	_, err = conn.GetVersion(ctx, testPath, 1)
 	require.Error(t, err, "GetVersion() after close should fail")
-	require.True(t, topo.IsErrType(err, topo.Interrupted), "Error should be topo.Interrupted, got: %v", err)
+	require.True(t, topo.IsErrType(err, topo.ConnectionClosed), "Error should be topo.ConnectionClosed, got: %v", err)
 
 	err = conn.Delete(ctx, testPath, nil)
 	require.Error(t, err, "Delete() after close should fail")
-	require.True(t, topo.IsErrType(err, topo.Interrupted), "Error should be topo.Interrupted, got: %v", err)
+	require.True(t, topo.IsErrType(err, topo.ConnectionClosed), "Error should be topo.ConnectionClosed, got: %v", err)
 
 	_, err = conn.List(ctx, "/")
 	require.Error(t, err, "List() after close should fail")
-	require.True(t, topo.IsErrType(err, topo.Interrupted), "Error should be topo.Interrupted, got: %v", err)
+	require.True(t, topo.IsErrType(err, topo.ConnectionClosed), "Error should be topo.ConnectionClosed, got: %v", err)
 
 	_, err = conn.Update(ctx, testPath, testContents, nil)
 	require.Error(t, err, "Update() after close should fail")
-	require.True(t, topo.IsErrType(err, topo.Interrupted), "Error should be topo.Interrupted, got: %v", err)
+	require.True(t, topo.IsErrType(err, topo.ConnectionClosed), "Error should be topo.ConnectionClosed, got: %v", err)
 
 	// Test watch operations after close
 	_, _, err = conn.Watch(ctx, testPath)
 	require.Error(t, err, "Watch() after close should fail")
-	require.True(t, topo.IsErrType(err, topo.Interrupted), "Error should be topo.Interrupted, got: %v", err)
+	require.True(t, topo.IsErrType(err, topo.ConnectionClosed), "Error should be topo.ConnectionClosed, got: %v", err)
 
 	_, _, err = conn.WatchRecursive(ctx, "/")
 	require.Error(t, err, "WatchRecursive() after close should fail")
-	require.True(t, topo.IsErrType(err, topo.Interrupted), "Error should be topo.Interrupted, got: %v", err)
+	require.True(t, topo.IsErrType(err, topo.ConnectionClosed), "Error should be topo.ConnectionClosed, got: %v", err)
 }
 
 // leaselessKV clears the lease from Get responses. With keysOnly set, it
