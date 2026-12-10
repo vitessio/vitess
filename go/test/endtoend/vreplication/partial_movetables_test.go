@@ -313,6 +313,10 @@ func testPartialMoveTablesBasic(t *testing.T, flavor workflowFlavor) {
 	err = workflowExec(t, "", workflowName, "", targetKeyspace, "", workflowActionComplete, "", "", "", workflowExecOptsPartial80Dash)
 	require.Error(t, err)
 
+	// We also cannot Cancel a partial move tables once write traffic has been switched.
+	err = workflowExec(t, "", workflowName, "", targetKeyspace, "", workflowActionCancel, "", "", "", workflowExecOptsPartial80Dash)
+	require.ErrorContains(t, err, "already switched write traffic")
+
 	// Confirm global routing rules: -80 should still be be routed to customer
 	// while 80- should be routed to customer2.
 	require.Equal(t, halfCutoverShardRoutingRules, getShardRoutingRules(t))

@@ -25,6 +25,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1583,6 +1584,316 @@ func TestWorkflowDeleteAfterConcurrentSwitchTraffic(t *testing.T) {
 	rr, err := env.ts.GetRoutingRules(ctx)
 	require.NoError(t, err)
 	require.NotEmpty(t, rr.Rules)
+}
+
+type recordingTMClient struct {
+	*testTMClient
+	executeFetchAsDbaCalls atomic.Int64
+	updateWorkflowCalls    atomic.Int64
+	deleteWorkflowCalls    atomic.Int64
+}
+
+func (r *recordingTMClient) ExecuteFetchAsDba(ctx context.Context, tablet *topodatapb.Tablet, usePool bool, req *tabletmanagerdatapb.ExecuteFetchAsDbaRequest) (*querypb.QueryResult, error) {
+	r.executeFetchAsDbaCalls.Add(1)
+	return r.testTMClient.ExecuteFetchAsDba(ctx, tablet, usePool, req)
+}
+
+func (r *recordingTMClient) UpdateVReplicationWorkflow(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.UpdateVReplicationWorkflowRequest) (*tabletmanagerdatapb.UpdateVReplicationWorkflowResponse, error) {
+	r.updateWorkflowCalls.Add(1)
+	return r.testTMClient.UpdateVReplicationWorkflow(ctx, tablet, req)
+}
+
+func (r *recordingTMClient) DeleteVReplicationWorkflow(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.DeleteVReplicationWorkflowRequest) (*tabletmanagerdatapb.DeleteVReplicationWorkflowResponse, error) {
+	r.deleteWorkflowCalls.Add(1)
+	return r.testTMClient.DeleteVReplicationWorkflow(ctx, tablet, req)
+}
+
+func TestWorkflowDeletePartialMoveTables(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	tableName := "t1"
+	sourceKsName := "sourceks"
+	targetKsName := "targetks"
+	schema := map[string]*tabletmanagerdatapb.SchemaDefinition{
+		tableName: {
+			TableDefinitions: []*tabletmanagerdatapb.TableDefinition{
+				{
+					Name:   tableName,
+					Schema: fmt.Sprintf("CREATE TABLE %s (id BIGINT, name VARCHAR(64), PRIMARY KEY (id))", tableName),
+				},
+			},
+		},
+	}
+
+	mockPartialStreams := func(env *testEnv, reqKeyspace, streamSourceKeyspace, wfName string, activeShards ...string) {
+		for _, tablet := range env.tablets[reqKeyspace] {
+			var streams []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream
+			if slices.Contains(activeShards, tablet.Shard) {
+				streams = []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
+					{
+						Id: 1,
+						Bls: &binlogdatapb.BinlogSource{
+							Keyspace: streamSourceKeyspace,
+							Shard:    tablet.Shard,
+							Tables:   []string{tableName},
+							Filter: &binlogdatapb.Filter{
+								Rules: []*binlogdatapb.Rule{
+									{
+										Match:  tableName,
+										Filter: "select * from " + tableName,
+									},
+								},
+							},
+						},
+					},
+				}
+			}
+			env.tmc.expectReadVReplicationWorkflowRequest(tablet.Alias.Uid, &readVReplicationWorkflowRequestResponse{
+				req: &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{
+					Workflow: wfName,
+				},
+				res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
+					Workflow:        wfName,
+					WorkflowType:    binlogdatapb.VReplicationWorkflowType_MoveTables,
+					WorkflowSubType: binlogdatapb.VReplicationWorkflowSubType_Partial,
+					Streams:         streams,
+				},
+			})
+		}
+	}
+
+	tabletUIDForShard := func(env *testEnv, keyspace, shard string) int {
+		for uid, tablet := range env.tablets[keyspace] {
+			if tablet.Shard == shard {
+				return uid
+			}
+		}
+		t.Fatalf("no tablet found for %s/%s", keyspace, shard)
+		return 0
+	}
+
+	// assertRejectedWithoutCleanup seeds target VSchema, table routing rules,
+	// and shard denied tables, runs WorkflowDelete expecting refusal, and
+	// verifies that neither target tables nor topo artifacts were touched.
+	assertRejectedWithoutCleanup := func(t *testing.T, env *testEnv, req *vtctldatapb.WorkflowDeleteRequest,
+		vschemaKs, deniedKs, deniedShard string, initialRules map[string]string,
+	) {
+		t.Helper()
+		require.NoError(t, env.ts.SaveVSchema(ctx, &topo.KeyspaceVSchemaInfo{
+			Name: vschemaKs,
+			Keyspace: &vschemapb.Keyspace{
+				Sharded: true,
+				Tables:  map[string]*vschemapb.Table{tableName: {}},
+			},
+		}))
+		seededRoutingRules := map[string][]string{
+			sourceKsName + "." + tableName: {targetKsName + "." + tableName},
+			targetKsName + "." + tableName: {targetKsName + "." + tableName},
+		}
+		env.saveRoutingRules(t, seededRoutingRules)
+		lockCtx, unlockKs, err := env.ts.LockKeyspace(ctx, deniedKs, "test")
+		require.NoError(t, err)
+		_, err = env.ts.UpdateShardFields(lockCtx, deniedKs, deniedShard, func(si *topo.ShardInfo) error {
+			return si.UpdateDeniedTables(lockCtx, topo.UpdateDeniedTablesOpts{
+				AllowCreate: true,
+				Tables:      []string{tableName},
+				TabletType:  topodatapb.TabletType_PRIMARY,
+			})
+		})
+		unlockKs(&err)
+		require.NoError(t, err)
+		require.NoError(t, topotools.SaveShardRoutingRules(ctx, env.ts, initialRules))
+
+		recTMC := &recordingTMClient{testTMClient: env.tmc}
+		env.ws.tmc = recTMC
+		env.topoFactory.GetCallStats().ResetAll()
+
+		resp, err := env.ws.WorkflowDelete(ctx, req)
+		require.ErrorIs(t, err, ErrWorkflowDeleteWritesSwitched)
+		require.Nil(t, resp)
+
+		require.Zero(t, recTMC.executeFetchAsDbaCalls.Load(), "expected no drop table / DBA queries when delete is refused")
+		require.Zero(t, recTMC.updateWorkflowCalls.Load(), "expected no workflow state updates when delete is refused")
+		require.Zero(t, recTMC.deleteWorkflowCalls.Load(), "expected no workflow deletions when delete is refused")
+
+		topoCounts := env.topoFactory.GetCallStats().Counts()
+		require.Zero(t, topoCounts["Lock"], "expected no keyspace locks when delete is refused")
+		require.Zero(t, topoCounts["Update"], "expected no topo updates when delete is refused")
+		require.Zero(t, topoCounts["Delete"], "expected no topo deletes when delete is refused")
+		require.Zero(t, topoCounts["Create"], "expected no topo creates when delete is refused")
+
+		gotVSchema, err := env.ts.GetVSchema(ctx, vschemaKs)
+		require.NoError(t, err)
+		require.Contains(t, gotVSchema.Tables, tableName)
+
+		gotRoutingRules, err := topotools.GetRoutingRules(ctx, env.ts)
+		require.NoError(t, err)
+		require.Equal(t, seededRoutingRules, gotRoutingRules)
+
+		gotShardRules, err := topotools.GetShardRoutingRules(ctx, env.ts)
+		require.NoError(t, err)
+		require.Equal(t, initialRules, gotShardRules)
+
+		checkDenyList(t, env.ts, deniedKs, deniedShard, []string{tableName}, false)
+	}
+
+	t.Run("refuses delete when workflow shard has switched writes", func(t *testing.T) {
+		env := newTestEnv(t, ctx, defaultCellName,
+			&testKeyspace{KeyspaceName: sourceKsName, ShardNames: []string{"-80", "80-"}},
+			&testKeyspace{KeyspaceName: targetKsName, ShardNames: []string{"-80", "80-"}},
+		)
+		t.Cleanup(env.close)
+		env.tmc.schema = schema
+
+		wfName := "partial80Dash"
+		mockPartialStreams(env, targetKsName, sourceKsName, wfName, "80-")
+		initialRules := map[string]string{
+			targetKsName + ".-80": sourceKsName,
+			sourceKsName + ".80-": targetKsName,
+		}
+		assertRejectedWithoutCleanup(t, env, &vtctldatapb.WorkflowDeleteRequest{
+			Keyspace: targetKsName,
+			Workflow: wfName,
+		}, targetKsName, sourceKsName, "80-", initialRules)
+	})
+
+	t.Run("refuses delete when workflow owns two shards and only one has switched", func(t *testing.T) {
+		fourShards := []string{"-40", "40-80", "80-c0", "c0-"}
+		env := newTestEnv(t, ctx, defaultCellName,
+			&testKeyspace{KeyspaceName: sourceKsName, ShardNames: fourShards},
+			&testKeyspace{KeyspaceName: targetKsName, ShardNames: fourShards},
+		)
+		t.Cleanup(env.close)
+		env.tmc.schema = schema
+
+		wfName := "partialFirstHalf"
+		mockPartialStreams(env, targetKsName, sourceKsName, wfName, "-40", "40-80")
+		initialRules := map[string]string{
+			sourceKsName + ".-40":   targetKsName,
+			targetKsName + ".40-80": sourceKsName,
+			targetKsName + ".80-c0": sourceKsName,
+			targetKsName + ".c0-":   sourceKsName,
+		}
+		assertRejectedWithoutCleanup(t, env, &vtctldatapb.WorkflowDeleteRequest{
+			Keyspace: targetKsName,
+			Workflow: wfName,
+		}, targetKsName, sourceKsName, "-40", initialRules)
+	})
+
+	t.Run("refuses delete when workflow shard has switched writes with IgnoreSourceKeyspace", func(t *testing.T) {
+		env := newTestEnv(t, ctx, defaultCellName,
+			&testKeyspace{KeyspaceName: sourceKsName, ShardNames: []string{"-80", "80-"}},
+			&testKeyspace{KeyspaceName: targetKsName, ShardNames: []string{"-80", "80-"}},
+		)
+		t.Cleanup(env.close)
+		env.tmc.schema = schema
+
+		wfName := "partial80Dash"
+		mockPartialStreams(env, targetKsName, sourceKsName, wfName, "80-")
+		initialRules := map[string]string{
+			targetKsName + ".-80": sourceKsName,
+			sourceKsName + ".80-": targetKsName,
+		}
+		assertRejectedWithoutCleanup(t, env, &vtctldatapb.WorkflowDeleteRequest{
+			Keyspace:             targetKsName,
+			Workflow:             wfName,
+			IgnoreSourceKeyspace: true,
+		}, targetKsName, sourceKsName, "80-", initialRules)
+	})
+
+	t.Run("allows delete of unswitched workflow when sibling shard or unrelated keyspace is switched", func(t *testing.T) {
+		env := newTestEnv(t, ctx, defaultCellName,
+			&testKeyspace{KeyspaceName: sourceKsName, ShardNames: []string{"-80", "80-"}},
+			&testKeyspace{KeyspaceName: targetKsName, ShardNames: []string{"-80", "80-"}},
+		)
+		t.Cleanup(env.close)
+		env.tmc.schema = schema
+
+		wfName := "partialDash80"
+		mockPartialStreams(env, targetKsName, sourceKsName, wfName, "-80")
+		require.NoError(t, topotools.SaveShardRoutingRules(ctx, env.ts, map[string]string{
+			targetKsName + ".-80": sourceKsName,
+			sourceKsName + ".80-": targetKsName,
+			"otherks.-80":         targetKsName,
+		}))
+
+		sourceUID := tabletUIDForShard(env, sourceKsName, "-80")
+		targetUID := tabletUIDForShard(env, targetKsName, "-80")
+		env.tmc.expectVRQuery(sourceUID,
+			fmt.Sprintf("delete from _vt.vreplication where db_name = 'vt_%s' and workflow = '%s'", sourceKsName, ReverseWorkflowName(wfName)),
+			&sqltypes.Result{},
+		)
+		env.tmc.expectVRQuery(targetUID,
+			fmt.Sprintf("drop table `vt_%s`.`%s`", targetKsName, tableName),
+			&sqltypes.Result{},
+		)
+
+		resp, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+			Keyspace: targetKsName,
+			Workflow: wfName,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+
+		gotRules, err := topotools.GetShardRoutingRules(ctx, env.ts)
+		require.NoError(t, err)
+		require.Equal(t, map[string]string{
+			sourceKsName + ".80-": targetKsName,
+			"otherks.-80":         targetKsName,
+		}, gotRules)
+	})
+
+	t.Run("reverse partial workflow allows delete when traffic is on target and refuses when reversed back to source", func(t *testing.T) {
+		reverseWf := "partial80Dash_reverse"
+
+		// Case 1: Traffic switched back to sourceks -> sourceks:80- is serving live writes, so refuse.
+		envRefuse := newTestEnv(t, ctx, defaultCellName,
+			&testKeyspace{KeyspaceName: sourceKsName, ShardNames: []string{"-80", "80-"}},
+			&testKeyspace{KeyspaceName: targetKsName, ShardNames: []string{"-80", "80-"}},
+		)
+		t.Cleanup(envRefuse.close)
+		envRefuse.tmc.schema = schema
+		mockPartialStreams(envRefuse, sourceKsName, targetKsName, reverseWf, "80-")
+		assertRejectedWithoutCleanup(t, envRefuse, &vtctldatapb.WorkflowDeleteRequest{
+			Keyspace: sourceKsName,
+			Workflow: reverseWf,
+			KeepData: ptr.Of(false),
+		}, sourceKsName, targetKsName, "80-", map[string]string{
+			targetKsName + ".80-": sourceKsName,
+		})
+
+		// Case 2: Traffic is on targetks -> sourceks:80- is old source, so allow cleanup.
+		envAllow := newTestEnv(t, ctx, defaultCellName,
+			&testKeyspace{KeyspaceName: sourceKsName, ShardNames: []string{"-80", "80-"}},
+			&testKeyspace{KeyspaceName: targetKsName, ShardNames: []string{"-80", "80-"}},
+		)
+		t.Cleanup(envAllow.close)
+		envAllow.tmc.schema = schema
+		mockPartialStreams(envAllow, sourceKsName, targetKsName, reverseWf, "80-")
+		require.NoError(t, topotools.SaveShardRoutingRules(ctx, envAllow.ts, map[string]string{
+			sourceKsName + ".80-": targetKsName,
+		}))
+
+		targetUID := tabletUIDForShard(envAllow, targetKsName, "80-")
+		sourceUID := tabletUIDForShard(envAllow, sourceKsName, "80-")
+		envAllow.tmc.expectVRQuery(targetUID,
+			fmt.Sprintf("delete from _vt.vreplication where db_name = 'vt_%s' and workflow = '%s'", targetKsName, ReverseWorkflowName(reverseWf)),
+			&sqltypes.Result{},
+		)
+		envAllow.tmc.expectVRQuery(sourceUID,
+			fmt.Sprintf("drop table `vt_%s`.`%s`", sourceKsName, tableName),
+			&sqltypes.Result{},
+		)
+
+		resp, err := envAllow.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+			Keyspace: sourceKsName,
+			Workflow: reverseWf,
+			KeepData: ptr.Of(false),
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+	})
 }
 
 func TestMoveTablesTrafficSwitching(t *testing.T) {
