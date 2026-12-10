@@ -4572,16 +4572,18 @@ func TestTargetedSetOnReservedConnection(t *testing.T) {
 		sent(first)
 
 		env.exec(t, session, "use `"+KsTestSharded+":40-60`")
-		// the sandbox runs the new reservation's pre-query and ignores its
-		// error, where a tablet fails the reservation
-		failSQL(other, "set time_zone = 'No/Such_Zone'", noSuchZone, noSuchZone)
-		require.ErrorContains(t, env.execErr(session, "set time_zone = 'No/Such_Zone'"), "Unknown or incorrect time zone")
-		otherID := shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).ReservedId
+		// With no connection on 40-60, the tablet runs the set on its
+		// settings pool. It answers a set there with OK, without running
+		// it, so MySQL checks the value only on the next query on 40-60.
+		// That case is left to the change for a session with no reserved
+		// connection.
+		other.SettingsPool = true
+		env.exec(t, session, "set time_zone = 'No/Such_Zone'")
 		assert.Equal(t, []sentQuery{
 			{sql: "set time_zone = 'No/Such_Zone'"},
-			{sql: "set time_zone = 'No/Such_Zone'", reservedID: otherID},
-		}, sent(other))
-		assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+			{sql: "set time_zone = 'No/Such_Zone'"},
+		}, sent(other), "the set runs on the target")
+		assert.Equal(t, "'No/Such_Zone'", session.SystemVariables["time_zone"])
 	})
 	t.Run("not reserved", func(t *testing.T) {
 		env := newSettingsEnv(t)
@@ -4729,6 +4731,9 @@ func TestUntargetedSetVarSendsToReservedConnections(t *testing.T) {
 		assertSent(t, otherSbc, sentQuery{sql: "set optimizer_switch = 'bogus=on'", reservedID: other.ReservedId})
 		assert.NotContains(t, session.SystemVariables, "optimizer_switch")
 		assert.Empty(t, session.LockSession.UncertainSettings, "MySQL refused it")
+		// the shards accepted the value the session doesn't store
+		assert.Equal(t, map[string]int64{"optimizer_switch": 0}, first.UncertainSettings)
+		assert.Equal(t, map[string]int64{"optimizer_switch": 0}, other.UncertainSettings)
 
 		env.exec(t, session, "select release_lock('l') from dual")
 		assertSent(t, firstSbc, sentQuery{sql: "select release_lock('l') from dual", reservedID: lockID})

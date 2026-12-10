@@ -1752,6 +1752,34 @@ func TestCatchUpFallsBackToEachVariable(t *testing.T) {
 	assert.Equal(t, session.SettingsVersion, other.SettingsVersion)
 }
 
+// TestCatchUpFallbackClearsAcceptedMark: when MySQL refuses the combined set
+// and then accepts a marked variable alone, the mark clears, so the next
+// catch-up sends only the variable MySQL refused.
+func TestCatchUpFallbackClearsAcceptedMark(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, _, other := twoShardSession(t, env, false)
+	otherSbc := env.primaries["40-60"]
+	session.SetSystemVariable("sql_safe_updates", "1")
+	env.exec(t, session, otherShard)
+	sent(otherSbc)
+	// a set of sql_safe_updates ended with no known outcome
+	other.UncertainSettings = map[string]int64{"sql_safe_updates": 0}
+	session.SetSystemVariable("time_zone", "'No/Such_Zone'")
+	failSQL(otherSbc, "set sql_safe_updates = 1, time_zone = 'No/Such_Zone'", noSuchZone)
+	failSQL(otherSbc, "set time_zone = 'No/Such_Zone'", noSuchZone, noSuchZone)
+
+	require.ErrorContains(t, env.execErr(session, otherShard), "Unknown or incorrect time zone")
+	assertSent(t, otherSbc,
+		sentQuery{sql: "set sql_safe_updates = 1, time_zone = 'No/Such_Zone'", reservedID: other.ReservedId},
+		sentQuery{sql: "set sql_safe_updates = 1", reservedID: other.ReservedId},
+		sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: other.ReservedId},
+	)
+	assert.Empty(t, other.UncertainSettings)
+
+	require.ErrorContains(t, env.execErr(session, otherShard), "Unknown or incorrect time zone")
+	assertSent(t, otherSbc, sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: other.ReservedId})
+}
+
 // TestCatchUpTimeoutMarksEveryName: a catch-up that ends with no known
 // outcome marks the connection with each variable it sent, combined or
 // alone, and the next catch-up sends them again.
