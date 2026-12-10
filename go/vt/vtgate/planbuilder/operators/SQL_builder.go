@@ -297,7 +297,15 @@ func (qb *queryBuilder) joinWith(other *queryBuilder, onCondition sqlparser.Expr
 		}
 	}
 
-	qb.mergeWhereClauses(stmt, otherStmt)
+	// A WHERE accumulated while building the nullable input is evaluated
+	// before null extension. Putting it in the outer WHERE drops unmatched
+	// rows. Move only predicates proven to be local to the right input.
+	rhsWhere := otherStmt.GetWherePredicate()
+	if joinType == sqlparser.LeftJoinType && qb.canKeepNullableInputFilter(otherStmt, rhsWhere) {
+		onCondition = qb.ctx.SemTable.AndExpressions(onCondition, rhsWhere)
+	} else {
+		qb.mergeWhereClauses(stmt, otherStmt)
+	}
 
 	var newFromClause []sqlparser.TableExpr
 	switch joinType {
@@ -311,6 +319,79 @@ func (qb *queryBuilder) joinWith(other *queryBuilder, onCondition sqlparser.Expr
 	}
 
 	stmt.SetFrom(newFromClause)
+}
+
+// canKeepNullableInputFilter restricts the rewrite to known row-local expressions
+// on base tables. Unresolved dependencies and expressions with other evaluation
+// scopes (e.g. subqueries and bound arguments) keep the existing lowering.
+func (qb *queryBuilder) canKeepNullableInputFilter(rhs FromStatement, expr sqlparser.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	selectRHS, ok := rhs.(*sqlparser.Select)
+	if !ok || selectRHS.Distinct || selectRHS.With != nil || len(selectRHS.Windows) != 0 || selectRHS.Into != nil ||
+		selectRHS.GroupBy != nil || selectRHS.Having != nil || selectRHS.Limit != nil {
+		return false
+	}
+	var rhsTables semantics.TableSet
+	var addTable func(sqlparser.TableExpr) bool
+	addTable = func(table sqlparser.TableExpr) bool {
+		switch t := table.(type) {
+		case *sqlparser.AliasedTableExpr:
+			if _, ok := t.Expr.(sqlparser.TableName); !ok {
+				return false
+			}
+			set := qb.ctx.SemTable.TableSetFor(t)
+			if set.IsEmpty() {
+				return false
+			}
+			rhsTables = rhsTables.Merge(set)
+			return true
+		case *sqlparser.ParenTableExpr:
+			for _, item := range t.Exprs {
+				if !addTable(item) {
+					return false
+				}
+			}
+			return true
+		case *sqlparser.JoinTableExpr:
+			return addTable(t.LeftExpr) && addTable(t.RightExpr)
+		default:
+			return false
+		}
+	}
+	for _, table := range rhs.GetFrom() {
+		if !addTable(table) {
+			return false
+		}
+	}
+	if rhsTables.IsEmpty() || !qb.ctx.SemTable.DirectDeps(expr).IsSolvedBy(rhsTables) {
+		return false
+	}
+
+	var isLocal func(sqlparser.Expr) bool
+	isLocal = func(item sqlparser.Expr) bool {
+		switch p := item.(type) {
+		case *sqlparser.AndExpr:
+			return isLocal(p.Left) && isLocal(p.Right)
+		case *sqlparser.OrExpr:
+			return isLocal(p.Left) && isLocal(p.Right)
+		case *sqlparser.NotExpr:
+			return isLocal(p.Expr)
+		case *sqlparser.ComparisonExpr:
+			return p.Escape == nil && isLocal(p.Left) && isLocal(p.Right)
+		case *sqlparser.IsExpr:
+			return isLocal(p.Left)
+		case *sqlparser.ColName:
+			deps := qb.ctx.SemTable.DirectDeps(p)
+			return !deps.IsEmpty() && deps.IsSolvedBy(rhsTables)
+		case *sqlparser.Literal, *sqlparser.NullVal, sqlparser.BoolVal:
+			return true
+		default:
+			return false
+		}
+	}
+	return isLocal(expr)
 }
 
 func (qb *queryBuilder) mergeWhereClauses(stmt, otherStmt FromStatement) {
