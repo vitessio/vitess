@@ -2624,5 +2624,127 @@
         "user.user_extra"
       ]
     }
+  },
+  {
+    "comment": "merged left join on a reference table keeps the column reference",
+    "query": "WITH RECURSIVE w AS (SELECT 1 AS id UNION ALL SELECT e.id FROM w LEFT JOIN ref e ON e.col = w.id) SELECT * FROM w",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "WITH RECURSIVE w AS (SELECT 1 AS id UNION ALL SELECT e.id FROM w LEFT JOIN ref e ON e.col = w.id) SELECT * FROM w",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Reference",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "with recursive w as (select 1 as id from dual where 1 != 1 union all select e.id from w left join ref as e on e.col = w.id where 1 != 1) select id from w where 1 != 1",
+        "Query": "with recursive w as (select 1 as id from dual union all select e.id from w left join ref as e on e.col = w.id) select id from w"
+      },
+      "TablesUsed": [
+        "user.ref"
+      ]
+    }
+  },
+  {
+    "comment": "merged left join on a reference table with a reference seed keeps the column reference",
+    "query": "WITH RECURSIVE w AS (SELECT id FROM ref UNION ALL SELECT e.id FROM w LEFT JOIN ref e ON e.col = w.id) SELECT * FROM w",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "WITH RECURSIVE w AS (SELECT id FROM ref UNION ALL SELECT e.id FROM w LEFT JOIN ref e ON e.col = w.id) SELECT * FROM w",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Reference",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "with recursive w as (select id from ref where 1 != 1 union all select e.id from w left join ref as e on e.col = w.id where 1 != 1) select id from w where 1 != 1",
+        "Query": "with recursive w as (select id from ref union all select e.id from w left join ref as e on e.col = w.id) select id from w"
+      },
+      "TablesUsed": [
+        "user.ref"
+      ]
+    }
+  },
+  {
+    "comment": "merged left join with an extra predicate on a dual seed keeps the column reference",
+    "query": "WITH RECURSIVE w AS (SELECT 1 AS id UNION ALL SELECT e.id FROM w LEFT JOIN user e ON e.id = 5 AND e.col = w.id) SELECT * FROM w",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "WITH RECURSIVE w AS (SELECT 1 AS id UNION ALL SELECT e.id FROM w LEFT JOIN user e ON e.id = 5 AND e.col = w.id) SELECT * FROM w",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "with recursive w as (select 1 as id from dual where 1 != 1 union all select e.id from w left join `user` as e on e.id = 5 and e.col = w.id where 1 != 1) select id from w where 1 != 1",
+        "Query": "with recursive w as (select 1 as id from dual union all select e.id from w left join `user` as e on e.id = 5 and e.col = w.id) select id from w",
+        "Values": [
+          "5"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "merged left join with an extra predicate on a user seed keeps the column reference",
+    "query": "WITH RECURSIVE w AS (SELECT id FROM user WHERE id = 5 UNION ALL SELECT e.id FROM w LEFT JOIN user e ON e.id = 5 AND e.col = w.id) SELECT * FROM w",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "WITH RECURSIVE w AS (SELECT id FROM user WHERE id = 5 UNION ALL SELECT e.id FROM w LEFT JOIN user e ON e.id = 5 AND e.col = w.id) SELECT * FROM w",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "with recursive w as (select id from `user` where 1 != 1 union all select e.id from w left join `user` as e on e.id = 5 and e.col = w.id where 1 != 1) select id from w where 1 != 1",
+        "Query": "with recursive w as (select id from `user` where id = 5 union all select e.id from w left join `user` as e on e.id = 5 and e.col = w.id) select id from w",
+        "Values": [
+          "5"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "merged left join on a sharded table with a dual seed keeps the column reference",
+    "query": "WITH RECURSIVE w AS (SELECT 1 AS id UNION ALL SELECT e.id FROM w LEFT JOIN user e ON e.id = w.id) SELECT * FROM w",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "WITH RECURSIVE w AS (SELECT 1 AS id UNION ALL SELECT e.id FROM w LEFT JOIN user e ON e.id = w.id) SELECT * FROM w",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "with recursive w as (select 1 as id from dual where 1 != 1 union all select e.id from w left join `user` as e on e.id = w.id where 1 != 1) select id from w where 1 != 1",
+        "Query": "with recursive w as (select 1 as id from dual union all select e.id from w left join `user` as e on e.id = w.id) select id from w",
+        "Values": [
+          ":w_id"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
   }
 ]

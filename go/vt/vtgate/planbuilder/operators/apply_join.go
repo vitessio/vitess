@@ -157,6 +157,11 @@ func (aj *ApplyJoin) AddJoinPredicate(ctx *plancontext.PlanningContext, expr sql
 	for _, pred := range preds {
 		lhsID := TableID(aj.LHS)
 		col := breakExpressionInLHSandRHS(ctx, unwrapJoinPredicate(pred), lhsID)
+		// Keep the original (possibly wrapped) predicate so that, when an
+		// operator-planned CTE later merges into a single route, the ON clause
+		// is rendered from the predicate tracker's current expression instead
+		// of an early unwrapped snapshot.
+		col.Original = pred
 		if pushDown {
 			newPred := ctx.PredTracker.NewJoinPredicate(col.RHSExpr)
 			col.JoinPredicateID = &newPred.ID

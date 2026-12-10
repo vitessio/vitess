@@ -1,3 +1,19 @@
+/*
+Copyright 2026 The Vitess Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
 package planbuilder
 
 import (
@@ -154,6 +170,16 @@ func TestRecursiveCTELeftJoinUnmerged(t *testing.T) {
 			name:              "composite inner join then left join unwraps ON predicates",
 			query:             "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT e.id FROM w JOIN user u ON u.id = w.id LEFT JOIN user e ON e.id = u.id AND e.id = w.id) SELECT * FROM w",
 			expectedTermQuery: "select e.id from `user` as u left join `user` as e on e.id = u.id and e.id = :w_id where u.id = :w_id",
+			expectedOpcode:    engine.EqualUnique,
+		},
+		{
+			// The placeholder sits on the right side of the inner join inside the
+			// recursive term. The outer join is built first and lost its flag while
+			// the statement propagated through an additional join; without the
+			// propagation through buildApplyJoin this route's flag would be false.
+			name:              "placeholder on the right side of an inner join keeps its flag",
+			query:             "WITH RECURSIVE w AS (SELECT id FROM user UNION ALL SELECT e.id FROM user_extra ue JOIN (w LEFT JOIN user e ON e.id = w.id) ON ue.user_id = e.id) SELECT * FROM w",
+			expectedTermQuery: "select e.id from user_extra as ue, (select 1 from dual) as _vt_cte left join `user` as e on e.id = :w_id where ue.user_id = e.id",
 			expectedOpcode:    engine.EqualUnique,
 		},
 		{
