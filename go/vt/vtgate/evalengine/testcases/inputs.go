@@ -54,7 +54,7 @@ var inputJSONBinaryValues = []string{
 }
 
 // inputJSONComparisonDomainJSON are JSON values that force MySQL to aggregate
-// the comparison domain of IN and simple CASE;
+// the comparison domain of IN, BETWEEN and simple CASE;
 // inputJSONComparisonDomainScalars are the SQL scalars they coerce against.
 var inputJSONComparisonDomainJSON = []string{
 	`JSON_ARRAY()`, `JSON_OBJECT()`, `JSON_EXTRACT('[1]', '$')`, `CAST('[]' AS JSON)`,
