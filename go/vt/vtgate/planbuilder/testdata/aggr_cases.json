@@ -7520,5 +7520,221 @@
         "user.user"
       ]
     }
+  },
+  {
+    "comment": "grouping on every column of a multi-column vindex is done by the shards",
+    "query": "select cola, colb, count(*) from multicol_tbl group by cola, colb",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select cola, colb, count(*) from multicol_tbl group by cola, colb",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select cola, colb, count(*) from multicol_tbl where 1 != 1 group by cola, colb",
+        "Query": "select cola, colb, count(*) from multicol_tbl group by cola, colb"
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
+  },
+  {
+    "comment": "grouping on every column of a multi-column vindex in another order, with an extra column, is done by the shards",
+    "query": "select colb, name, cola, count(*) from multicol_tbl group by colb, name, cola",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select colb, name, cola, count(*) from multicol_tbl group by colb, name, cola",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select colb, `name`, cola, count(*) from multicol_tbl where 1 != 1 group by colb, `name`, cola",
+        "Query": "select colb, `name`, cola, count(*) from multicol_tbl group by colb, `name`, cola"
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
+  },
+  {
+    "comment": "grouping on every column of a multi-column vindex through a derived table is done by the shards",
+    "query": "select x, y, count(*) from (select cola as x, colb as y from multicol_tbl) as d group by x, y",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select x, y, count(*) from (select cola as x, colb as y from multicol_tbl) as d group by x, y",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select x, y, count(*) from (select cola as x, colb as y from multicol_tbl where 1 != 1) as d where 1 != 1 group by x, y",
+        "Query": "select x, y, count(*) from (select cola as x, colb as y from multicol_tbl) as d group by x, y"
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
+  },
+  {
+    "comment": "grouping on every column of a multi-column vindex of the preserved side of a left join is done by the shards",
+    "query": "select m1.cola, m1.colb, count(*) from multicol_tbl as m1 left join multicol_tbl as m2 on m1.colc = m2.colc group by m1.cola, m1.colb",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select m1.cola, m1.colb, count(*) from multicol_tbl as m1 left join multicol_tbl as m2 on m1.colc = m2.colc group by m1.cola, m1.colb",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select m1.cola, m1.colb, count(*) from multicol_tbl as m1 left join multicol_tbl as m2 on m1.colc = m2.colc where 1 != 1 group by m1.cola, m1.colb",
+        "Query": "select m1.cola, m1.colb, count(*) from multicol_tbl as m1 left join multicol_tbl as m2 on m1.colc = m2.colc group by m1.cola, m1.colb"
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
+  },
+  {
+    "comment": "grouping on a prefix of a multi-column vindex is done by vtgate",
+    "query": "select cola, count(*) from multicol_tbl group by cola",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select cola, count(*) from multicol_tbl group by cola",
+      "Instructions": {
+        "OperatorType": "Aggregate",
+        "Variant": "Ordered",
+        "Aggregates": "sum_count_star(1) AS count(*)",
+        "GroupBy": "(0|2)",
+        "ResultColumns": 2,
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select cola, count(*), weight_string(cola) from multicol_tbl where 1 != 1 group by cola, weight_string(cola)",
+            "OrderBy": "(0|2) ASC",
+            "Query": "select cola, count(*), weight_string(cola) from multicol_tbl group by cola, weight_string(cola) order by cola asc"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
+  },
+  {
+    "comment": "grouping on multi-column vindex columns of two tables is done by vtgate",
+    "query": "select m1.cola, m2.colb, count(*) from multicol_tbl as m1 join multicol_tbl as m2 on m1.colc = m2.colc group by m1.cola, m2.colb",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select m1.cola, m2.colb, count(*) from multicol_tbl as m1 join multicol_tbl as m2 on m1.colc = m2.colc group by m1.cola, m2.colb",
+      "Instructions": {
+        "OperatorType": "Aggregate",
+        "Variant": "Ordered",
+        "Aggregates": "sum_count_star(2) AS count(*)",
+        "GroupBy": "(0|3), (1|4)",
+        "ResultColumns": 3,
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select m1.cola, m2.colb, count(*), weight_string(m1.cola), weight_string(m2.colb) from multicol_tbl as m1, multicol_tbl as m2 where 1 != 1 group by m1.cola, m2.colb, weight_string(m1.cola), weight_string(m2.colb)",
+            "OrderBy": "(0|3) ASC, (1|4) ASC",
+            "Query": "select m1.cola, m2.colb, count(*), weight_string(m1.cola), weight_string(m2.colb) from multicol_tbl as m1, multicol_tbl as m2 where m1.colc = m2.colc group by m1.cola, m2.colb, weight_string(m1.cola), weight_string(m2.colb) order by m1.cola asc, m2.colb asc"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
+  },
+  {
+    "comment": "grouping on every column of a multi-column vindex of the NULL-extended side of a left join is done by vtgate",
+    "query": "select m2.cola, m2.colb, count(*) from multicol_tbl as m1 left join multicol_tbl as m2 on m1.colc = m2.colc group by m2.cola, m2.colb",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select m2.cola, m2.colb, count(*) from multicol_tbl as m1 left join multicol_tbl as m2 on m1.colc = m2.colc group by m2.cola, m2.colb",
+      "Instructions": {
+        "OperatorType": "Aggregate",
+        "Variant": "Ordered",
+        "Aggregates": "sum_count_star(2) AS count(*)",
+        "GroupBy": "(0|3), (1|4)",
+        "ResultColumns": 3,
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select m2.cola, m2.colb, count(*), weight_string(m2.cola), weight_string(m2.colb) from multicol_tbl as m1 left join multicol_tbl as m2 on m1.colc = m2.colc where 1 != 1 group by m2.cola, m2.colb, weight_string(m2.cola), weight_string(m2.colb)",
+            "OrderBy": "(0|3) ASC, (1|4) ASC",
+            "Query": "select m2.cola, m2.colb, count(*), weight_string(m2.cola), weight_string(m2.colb) from multicol_tbl as m1 left join multicol_tbl as m2 on m1.colc = m2.colc group by m2.cola, m2.colb, weight_string(m2.cola), weight_string(m2.colb) order by m2.cola asc, m2.colb asc"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
+  },
+  {
+    "comment": "grouping on derived table columns named like the multi-column vindex columns is done by vtgate",
+    "query": "select cola, colb, count(*) from (select colc as cola, colb from multicol_tbl) as d group by cola, colb",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select cola, colb, count(*) from (select colc as cola, colb from multicol_tbl) as d group by cola, colb",
+      "Instructions": {
+        "OperatorType": "Aggregate",
+        "Variant": "Ordered",
+        "Aggregates": "sum_count_star(2) AS count(*)",
+        "GroupBy": "(0|3), (1|4)",
+        "ResultColumns": 3,
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select cola, colb, count(*), weight_string(cola), weight_string(colb) from (select colc as cola, colb from multicol_tbl where 1 != 1) as d where 1 != 1 group by cola, colb, weight_string(cola), weight_string(colb)",
+            "OrderBy": "(0|3) ASC, (1|4) ASC",
+            "Query": "select cola, colb, count(*), weight_string(cola), weight_string(colb) from (select colc as cola, colb from multicol_tbl) as d group by cola, colb, weight_string(cola), weight_string(colb) order by cola asc, colb asc"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.multicol_tbl"
+      ]
+    }
   }
 ]
