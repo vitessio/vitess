@@ -163,7 +163,7 @@ func (rp *RoutingParameters) findRoute(ctx context.Context, vcursor VCursor, bin
 		case vindexes.MultiColumn:
 			return rp.inMultiCol(ctx, vcursor, bindVars)
 		default:
-			return rp.in(ctx, vcursor, bindVars)
+			return rp.in(ctx, vcursor, bindVars, false)
 		}
 	case Between:
 		switch rp.Vindex.(type) {
@@ -457,15 +457,30 @@ func (rp *RoutingParameters) equalMultiCol(ctx context.Context, vcursor VCursor,
 	return rss, multiBindVars, nil
 }
 
-func (rp *RoutingParameters) in(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable) ([]*srvtopo.ResolvedShard, []map[string]*querypb.BindVariable, error) {
+func (rp *RoutingParameters) in(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, fallback bool) ([]*srvtopo.ResolvedShard, []map[string]*querypb.BindVariable, error) {
 	env := evalengine.NewExpressionEnv(ctx, bindVars, vcursor)
 	value, err := env.Evaluate(rp.Values[0])
 	if err != nil {
 		return nil, nil, err
 	}
-	rss, values, err := resolveShards(ctx, vcursor, rp.Vindex.(vindexes.SingleColumn), rp.Keyspace, value.TupleValues())
+	tuple := value.TupleValues()
+	rss, values, err := resolveShards(ctx, vcursor, rp.Vindex.(vindexes.SingleColumn), rp.Keyspace, tuple)
 	if err != nil {
 		return nil, nil, err
+	}
+	if len(rss) == 0 && fallback {
+		rss, _, err = rp.anyShard(ctx, vcursor, bindVars)
+		if err != nil {
+			return nil, nil, err
+		}
+		protoValues := make([]*querypb.Value, len(tuple))
+		for i, value := range tuple {
+			protoValues[i] = sqltypes.ValueToProto(value)
+		}
+		values = make([][]*querypb.Value, len(rss))
+		for i := range values {
+			values[i] = protoValues
+		}
 	}
 	return rss, shardVars(bindVars, values), nil
 }
