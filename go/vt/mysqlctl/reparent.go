@@ -24,6 +24,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"vitess.io/vitess/go/constants/sidecar"
@@ -77,7 +78,7 @@ func (mysqld *Mysqld) WaitForReparentJournal(ctx context.Context, timeCreatedNS 
 	for {
 		qr, err := mysqld.FetchSuperQuery(ctx, queryReparentJournal(timeCreatedNS))
 		if err != nil {
-			log.Info(fmt.Sprintf("Error querying reparent journal: %v", err))
+			log.Info("Error querying reparent journal", slog.Any("error", err))
 		}
 		if err == nil && len(qr.Rows) == 1 {
 			// we have the row, we're done
@@ -167,5 +168,11 @@ func (mysqld *Mysqld) Promote(ctx context.Context, hookExtraEnv map[string]strin
 	if err := mysqld.executeSuperQueryListConn(ctx, conn, cmds); err != nil {
 		return replication.Position{}, err
 	}
-	return conn.Conn.PrimaryPosition()
+	var pos replication.Position
+	err = mysqld.executeWithContext(ctx, conn, "executed position", func() error {
+		var err error
+		pos, err = conn.Conn.PrimaryPosition()
+		return err
+	})
+	return pos, err
 }

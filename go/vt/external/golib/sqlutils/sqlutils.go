@@ -24,6 +24,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"sync"
 	"time"
@@ -143,29 +144,41 @@ func (rm *RowMap) GetTime(key string) time.Time {
 	return time.Time{}
 }
 
-// knownDBs is a DB cache by uri
+// sqliteCacheKey identifies a cached SQLite pool by driver name and DSN.
+type sqliteCacheKey struct {
+	driverName     string
+	dataSourceName string
+}
+
+// knownDBs is a DB cache by driver name and URI.
 var (
-	knownDBs      = make(map[string]*sql.DB)
+	knownDBs      = make(map[sqliteCacheKey]*sql.DB)
 	knownDBsMutex = &sync.Mutex{}
 )
 
 // GetSQLiteDB returns a SQLite DB instance based on DB file name.
 // bool result indicates whether the DB was returned from cache; err
 func GetSQLiteDB(dataSourceName string) (*sql.DB, bool, error) {
+	return GetSQLiteDBWithDriver("sqlite", dataSourceName)
+}
+
+// GetSQLiteDBWithDriver returns a cached SQLite DB instance opened with driverName.
+func GetSQLiteDBWithDriver(driverName, dataSourceName string) (*sql.DB, bool, error) {
 	knownDBsMutex.Lock()
 	defer func() {
 		knownDBsMutex.Unlock()
 	}()
 
+	key := sqliteCacheKey{driverName: driverName, dataSourceName: dataSourceName}
 	var exists bool
-	if _, exists = knownDBs[dataSourceName]; !exists {
-		if db, err := sql.Open("sqlite", dataSourceName); err == nil {
-			knownDBs[dataSourceName] = db
+	if _, exists = knownDBs[key]; !exists {
+		if db, err := sql.Open(driverName, dataSourceName); err == nil {
+			knownDBs[key] = db
 		} else {
 			return db, exists, err
 		}
 	}
-	return knownDBs[dataSourceName], exists, nil
+	return knownDBs[key], exists, nil
 }
 
 // RowToArray is a convenience function, typically not called directly, which maps a
@@ -235,7 +248,7 @@ func QueryRowsMap(db *sql.DB, query string, on_row func(RowMap) error, args ...a
 		defer rows.Close()
 	}
 	if err != nil && err != sql.ErrNoRows {
-		log.Error(fmt.Sprint(err))
+		log.Error("QueryRowsMap failed", slog.Any("error", err))
 		return err
 	}
 	err = ScanRowsToMaps(rows, on_row)
@@ -252,7 +265,7 @@ func ExecNoPrepare(db *sql.DB, query string, args ...any) (res sql.Result, err e
 
 	res, err = db.Exec(query, args...)
 	if err != nil {
-		log.Error(fmt.Sprint(err))
+		log.Error("ExecNoPrepare failed", slog.Any("error", err))
 	}
 	return res, err
 }

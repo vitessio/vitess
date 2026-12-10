@@ -813,6 +813,20 @@
         "consul"
       ]
     },
+    "tabletmanager_query_throttler": {
+      "File": "unused.go",
+      "Packages": [
+        "vitess.io/vitess/go/test/endtoend/tabletmanager/query_throttler"
+      ],
+      "Args": [],
+      "Command": [],
+      "Manual": false,
+      "Shard": "tabletmanager_query_throttler",
+      "Tags": [
+        "site_test"
+      ],
+      "Needs": []
+    },
     "tabletmanager_throttler_topo": {
       "File": "unused.go",
       "Packages": [
@@ -1807,6 +1821,20 @@
       "Tags": [],
       "Needs": []
     },
+    "topo_zk2_auth": {
+      "File": "unused.go",
+      "Packages": [
+        "vitess.io/vitess/go/test/endtoend/topotest/zk2auth"
+      ],
+      "Args": [
+        "--topo-flavor=zk2"
+      ],
+      "Command": [],
+      "Manual": false,
+      "Shard": "docker_cluster",
+      "Tags": [],
+      "Needs": []
+    },
     "topo_consul": {
       "File": "unused.go",
       "Packages": [
@@ -2160,6 +2188,25 @@
       "Args": [
         "-run",
         "TestVReplicationDDLHandling"
+      ],
+      "Command": [],
+      "Manual": false,
+      "Shard": "vreplication_cellalias",
+      "Tags": [],
+      "Needs": [
+        "larger-runner",
+        "limit-resources",
+        "binlog-compression"
+      ]
+    },
+    "vreplication_message_overwrite": {
+      "File": "unused.go",
+      "Packages": [
+        "vitess.io/vitess/go/test/endtoend/vreplication"
+      ],
+      "Args": [
+        "-run",
+        "TestVReplicationMessageOverwrite"
       ],
       "Command": [],
       "Manual": false,

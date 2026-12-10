@@ -434,6 +434,12 @@ func (vttablet *VttabletProcess) Kill() error {
 	return err
 }
 
+// Exited returns a channel that receives the exit result of the process that
+// Setup started last, and is then closed.
+func (vttablet *VttabletProcess) Exited() <-chan error {
+	return vttablet.exit
+}
+
 // TearDownWithTimeout shuts down the running vttablet service and fails once the given
 // duration has elapsed.
 func (vttablet *VttabletProcess) TearDownWithTimeout(timeout time.Duration) error {
@@ -501,6 +507,29 @@ func (vttablet *VttabletProcess) SemiSyncExtensionLoaded() (mysql.SemiSyncType, 
 	}
 	defer conn.Close()
 	return conn.SemiSyncExtensionLoaded()
+}
+
+// DisableSemiSyncCommand returns the command to disable semi-sync on both the
+// source and replica side, or an empty string when no semi-sync extension is
+// loaded.
+func (vttablet *VttabletProcess) DisableSemiSyncCommand() (string, error) {
+	conn, err := vttablet.TabletConn("", false)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	semiSyncType, err := conn.SemiSyncExtensionLoaded()
+	if err != nil {
+		return "", err
+	}
+	switch semiSyncType {
+	case mysql.SemiSyncTypeSource:
+		return "SET GLOBAL rpl_semi_sync_source_enabled = false, GLOBAL rpl_semi_sync_replica_enabled = false", nil
+	case mysql.SemiSyncTypeMaster:
+		return "SET GLOBAL rpl_semi_sync_master_enabled = false, GLOBAL rpl_semi_sync_slave_enabled = false", nil
+	default:
+		return "", nil
+	}
 }
 
 // ResetBinaryLogsCommand returns the commands to reset binary logs

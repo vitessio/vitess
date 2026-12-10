@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -33,6 +34,7 @@ import (
 	"vitess.io/vitess/go/pools/smartconnpool"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/dbconfigs"
+	"vitess.io/vitess/go/vt/log/logtest"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/vtenv"
@@ -256,6 +258,28 @@ func TestDBConnKill(t *testing.T) {
 	err = dbConn.Kill("test kill", 0)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "rejected")
+}
+
+// TestDBConnKillUnknownThread checks that Kill treats ER_NO_SUCH_THREAD from
+// the KILL statement as success: Kill closes the client side first, and an
+// idle session can be reaped by MySQL before the KILL reaches it, in which
+// case the connection is gone, which is what Kill was asked for.
+func TestDBConnKillUnknownThread(t *testing.T) {
+	db := fakesqldb.New(t)
+	t.Cleanup(db.Close)
+	connPool := newPool()
+	params := dbconfigs.New(db.ConnParams())
+	connPool.Open(params, params, params)
+	t.Cleanup(connPool.Close)
+	dbConn, err := newPooledConn(t.Context(), connPool, params)
+	require.NoError(t, err)
+	t.Cleanup(dbConn.Close)
+
+	query := fmt.Sprintf("kill %d", dbConn.ID())
+	db.AddRejectedQuery(query, sqlerror.NewSQLError(sqlerror.ERNoSuchThread, sqlerror.SSUnknownSQLState, fmt.Sprintf("Unknown thread id: %d", dbConn.ID())))
+	err = dbConn.Kill("test kill", 0)
+	require.NoError(t, err)
+	require.True(t, dbConn.IsClosed())
 }
 
 func TestDBKillWithContext(t *testing.T) {
@@ -768,6 +792,7 @@ func TestDBExecOnceNotInTxnFallsBackToConnKill(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
+	logs := logtest.Capture(t, slog.LevelInfo)
 
 	// The call must return (not hang) once ctx expires, and the connection
 	// kill must have been attempted.
@@ -782,6 +807,9 @@ func TestDBExecOnceNotInTxnFallsBackToConnKill(t *testing.T) {
 		require.FailNow(t, "ExecOnce hung after ctx expired despite the KILL QUERY failure")
 	}
 	assert.True(t, connKilled.Load(), "connection kill must be attempted when KILL QUERY fails")
+
+	record := logs.Record(t, "Killing query")
+	assert.Equal(t, "select :redacted1 /* INT64 */ from dual", record["query"])
 }
 
 // TestDBExecOnceNotInTxnEscalatesWhenKillQueryDoesNotUnblock verifies that a

@@ -19,6 +19,7 @@ package vtgate
 import (
 	"context"
 	"io"
+	"log/slog"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -229,16 +230,13 @@ func (stc *ScatterConn) executeMultiShard(
 		go stc.runLockQuery(ctx, session)
 	}
 
-	// Build a per-call copy of the execute options carrying the requested
-	// FetchLastInsertId. Mutating the shared session options in place races
-	// with concurrent sources marshalling them (e.g. a streamed UNION runs
-	// each source through its own StreamExecuteMulti against the same session).
-	var callOptions *querypb.ExecuteOptions
-	// The explicit session.Session selector spells out why the nil check
-	// on the embedded session is needed.
-	//nolint:staticcheck // QF1008
-	if session != nil && session.Session != nil && session.Session.Options != nil {
-		callOptions = session.Session.Options.CloneVT()
+	// Build a per-call copy of the execute options carrying the statement's
+	// options and the requested FetchLastInsertId. Mutating the shared session
+	// options in place races with concurrent sources marshalling them (e.g. a
+	// streamed UNION runs each source through its own StreamExecuteMulti
+	// against the same session).
+	callOptions := econtext.ExecuteOptions(ctx, session)
+	if callOptions != nil {
 		callOptions.FetchLastInsertId = fetchLastInsertID
 	}
 
@@ -367,7 +365,7 @@ func (stc *ScatterConn) runLockQuery(ctx context.Context, session *econtext.Safe
 	query := &querypb.BoundQuery{Sql: "select 1", BindVariables: nil}
 	_, lockErr := stc.ExecuteLock(ctx, rs, query, session, sqlparser.IsUsedLock)
 	if lockErr != nil {
-		log.Warn("Locking heartbeat failed, held locks might be released: " + lockErr.Error())
+		log.Warn("Locking heartbeat failed, held locks might be released", slog.Any("error", lockErr))
 	}
 }
 
@@ -434,8 +432,10 @@ func (stc *ScatterConn) processOneStreamingResult(mu *sync.Mutex, fieldSent *boo
 // StreamExecuteMulti is like StreamExecute,
 // but each shard gets its own bindVars. If len(shards) is not equal to
 // len(bindVars), the function panics.
-// Note we guarantee the callback will not be called concurrently
-// by multiple go routines, through processOneStreamingResult.
+// Unlike MessageStream, the callback is not serialized through
+// processOneStreamingResult: each shard's stream runs in its own goroutine
+// and invokes the callback directly, so the callback must synchronize any
+// shared state it touches.
 func (stc *ScatterConn) StreamExecuteMulti(
 	ctx context.Context,
 	primitive engine.Primitive,
@@ -459,16 +459,13 @@ func (stc *ScatterConn) StreamExecuteMulti(
 		return callback(reply)
 	}
 
-	// Build a per-call copy of the execute options carrying the requested
-	// FetchLastInsertId. Mutating the shared session options in place races
-	// with concurrent sources marshalling them (e.g. a streamed UNION runs
-	// each source through its own StreamExecuteMulti against the same session).
-	var callOptions *querypb.ExecuteOptions
-	// The explicit session.Session selector spells out why the nil check
-	// on the embedded session is needed.
-	//nolint:staticcheck // QF1008
-	if session != nil && session.Session != nil && session.Session.Options != nil {
-		callOptions = session.Session.Options.CloneVT()
+	// Build a per-call copy of the execute options carrying the statement's
+	// options and the requested FetchLastInsertId. Mutating the shared session
+	// options in place races with concurrent sources marshalling them (e.g. a
+	// streamed UNION runs each source through its own StreamExecuteMulti
+	// against the same session).
+	callOptions := econtext.ExecuteOptions(ctx, session)
+	if callOptions != nil {
 		callOptions.FetchLastInsertId = fetchLastInsertID
 	}
 
@@ -804,7 +801,7 @@ func (stc *ScatterConn) multiGoTransaction(
 		}
 		wg.Wait()
 		if pr, ok := panicRecord.Load().(*panicData); ok {
-			log.Error("caught a panic during parallel execution:\n" + string(pr.trace))
+			log.Error("caught a panic during parallel execution", slog.String("stack", string(pr.trace)))
 			panic(pr.p) // rethrow the captured panic in the main thread
 		}
 	}
@@ -838,7 +835,7 @@ func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedSha
 		return nil, vterrors.VT13001("session cannot be nil")
 	}
 
-	opts = session.Options
+	opts = econtext.ExecuteOptions(ctx, session)
 	info, err := lockInfo(rs.Target, session, lockFuncType)
 	// Lock session is created on alphabetic sorted keyspace.
 	// This error will occur if the existing session target does not match the current target.

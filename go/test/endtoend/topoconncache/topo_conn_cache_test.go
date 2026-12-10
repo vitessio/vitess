@@ -23,11 +23,16 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/test/endtoend/cluster"
+	"vitess.io/vitess/go/test/endtoend/throttler"
+	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle/throttlerapp"
 )
 
 /*
@@ -37,12 +42,113 @@ import (
 4. 'ListAllTablets' should return all the new tablets.
 */
 func TestVtctldListAllTablets(t *testing.T) {
-	healthCheckURL := fmt.Sprintf("http://%s:%d/debug/health", clusterInstance.Hostname, clusterInstance.VtctldHTTPPort)
-	testURL(t, healthCheckURL, "vtctld health check url")
+	testURL(t, vtctldHealthCheckURL(), "vtctld health check url")
 
 	testListAllTablets(t)
+	testFailedRepoint(t)
 	deleteCell(t)
 	addCellback(t)
+	testThrottlerInventoryReads(t)
+}
+
+// testThrottlerInventoryReads enables the tablet throttler and counts each
+// primary's topo operations on the global cell over three of its inventory
+// refreshes. It checks each primary first, so that the throttler is active and
+// refreshes every 10s rather than at the dormant pace. A refresh reads the shard's tablets with
+// one List of the cells and one Get of the shard record, whatever the
+// number of cells and tablets in the shard (here two cells and three
+// tablets): it reads each cell's CellInfo once, from the List, rather than
+// once per replication graph and tablet record through ConnForCell.
+func testThrottlerInventoryReads(t *testing.T) {
+	throttler.EnableLagThrottlerAndWaitForStatus(t, clusterInstance)
+
+	primaries := []*cluster.Vttablet{shard1Primary, shard2Primary}
+	start := make(map[string]map[string]float64, len(primaries))
+	now := make(map[string]map[string]float64, len(primaries))
+	for _, primary := range primaries {
+		ops, ok := globalTopoOps(primary)
+		require.True(t, ok, "reading %s's vars", primary.Alias)
+		start[primary.Alias] = ops
+	}
+	// An enabled throttler that nobody checks is dormant and refreshes its
+	// inventory once a minute. Empty CheckFlags request heartbeats, which ends
+	// dormancy: the throttler refreshes at once and then every 10 seconds, for a
+	// minute after the check, which is ample for the three refreshes counted below.
+	for _, primary := range primaries {
+		_, err := throttler.CheckThrottler(&clusterInstance.VtctldClientProcess, primary, throttlerapp.TestingName, &throttle.CheckFlags{})
+		require.NoError(t, err, "checking %s's throttler", primary.Alias)
+	}
+	require.Eventually(t, func() bool {
+		for _, primary := range primaries {
+			ops, ok := globalTopoOps(primary)
+			if !ok {
+				return false
+			}
+			now[primary.Alias] = ops
+			if ops["List"]-start[primary.Alias]["List"] < 3 {
+				return false
+			}
+		}
+		return true
+	}, time.Minute, time.Second, "waiting for three inventory refreshes on each primary: global topo operations at start %v, now %v", start, now)
+
+	for _, primary := range primaries {
+		t.Run(primary.Alias, func(t *testing.T) {
+			lists := now[primary.Alias]["List"] - start[primary.Alias]["List"]
+			assert.Zero(t, now[primary.Alias]["ListDir"]-start[primary.Alias]["ListDir"], "ListDir of the cells over %v refreshes", lists)
+			// One Get of the shard record per refresh, give or take a
+			// refresh in flight at either sample.
+			assert.InDelta(t, lists, now[primary.Alias]["Get"]-start[primary.Alias]["Get"], 1, "global Gets over %v refreshes", lists)
+		})
+	}
+}
+
+// globalTopoOps returns the tablet's count of topo operations on the global
+// cell, by operation, from its TopologyConnOperations vars.
+func globalTopoOps(tablet *cluster.Vttablet) (map[string]float64, bool) {
+	vars := tablet.VttabletProcess.GetVars()
+	if vars == nil {
+		return nil, false
+	}
+	ops, _ := vars["TopologyConnOperations"].(map[string]any)
+	histograms, _ := ops["Histograms"].(map[string]any)
+	counts := make(map[string]float64)
+	for key, histogram := range histograms {
+		// A key is <operation>.<cell>.
+		op, cell, found := strings.Cut(key, ".")
+		if !found || cell != topo.GlobalCell {
+			continue
+		}
+		h, _ := histogram.(map[string]any)
+		counts[op], _ = h["Count"].(float64)
+	}
+	return counts, true
+}
+
+func vtctldHealthCheckURL() string {
+	return fmt.Sprintf("http://%s:%d/debug/health", clusterInstance.Hostname, clusterInstance.VtctldHTTPPort)
+}
+
+// testFailedRepoint points cell2 at an address that refuses connections, as a typo in UpdateCellInfo would, and
+// checks that vtctld's reads of the cell fail rather than crash it, and that once the cell is pointed back,
+// vtctld serves it again. Before topo.Server.ConnForCell kept the cached connection when connecting to the new
+// address failed, the second read closed an already closed connection and vtctld panicked.
+func testFailedRepoint(t *testing.T) {
+	vtctld := clusterInstance.VtctldClientProcess
+	// Nothing listens on port 1, so the connection is refused, and etcd2topo's Create reports that.
+	err := vtctld.ExecuteCommand("UpdateCellInfo", "--server-address", "127.0.0.1:1", cell2)
+	require.NoError(t, err)
+
+	for range 2 {
+		_, err = vtctld.ExecuteCommandWithOutput("GetTablets", "--cell", cell2)
+		require.Error(t, err, "GetTablets found tablets in a cell whose topo server is unreachable")
+	}
+	// Stop here if vtctld died, rather than retry the commands below against it until the test times out.
+	require.Equal(t, 200, getStatusForURL(vtctldHealthCheckURL()), "vtctld did not answer its health check after the failed re-point")
+
+	err = vtctld.ExecuteCommand("UpdateCellInfo", "--server-address", vtctld.TopoServerAddress, cell2)
+	require.NoError(t, err)
+	testListAllTablets(t)
 }
 
 func testListAllTablets(t *testing.T) {
