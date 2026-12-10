@@ -118,7 +118,7 @@ func (cached *Target) CachedSize(alloc bool) int64 {
 	}
 	size := int64(0)
 	if alloc {
-		size += int64(96)
+		size += int64(128)
 	}
 	// field Keyspace string
 	size += hack.RuntimeAllocSize(int64(len(cached.Keyspace)))
@@ -126,6 +126,10 @@ func (cached *Target) CachedSize(alloc bool) int64 {
 	size += hack.RuntimeAllocSize(int64(len(cached.Shard)))
 	// field Cell string
 	size += hack.RuntimeAllocSize(int64(len(cached.Cell)))
+	// field TabletTypes []vitess.io/vitess/go/vt/proto/topodata.TabletType
+	{
+		size += hack.RuntimeAllocSize(int64(cap(cached.TabletTypes)) * int64(4))
+	}
 	// field unknownFields google.golang.org/protobuf/runtime/protoimpl.UnknownFields
 	{
 		size += hack.RuntimeAllocSize(int64(cap(cached.unknownFields)))

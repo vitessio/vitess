@@ -290,3 +290,26 @@ func TestTargetedSetEvaluatesLockFunctionOnReservedConn(t *testing.T) {
 	utils.AssertMatches(t, conn, `select is_free_lock('targeted set')`, `[[INT64(0)]]`)
 	utils.AssertMatches(t, conn, `select release_lock('targeted set')`, `[[INT64(1)]]`)
 }
+
+// TestLockNameUnderSessionTimeZone: a lock connection reserved before a SET
+// of time_zone catches up before its next lock query, so MySQL derives a lock
+// name from time_zone as vtgate does.
+func TestLockNameUnderSessionTimeZone(t *testing.T) {
+	conn, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	defer conn.Close()
+	other, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	defer other.Close()
+
+	utils.AssertMatches(t, conn, `select get_lock('time zone', 2)`, `[[INT64(1)]]`)
+	utils.Exec(t, conn, `set time_zone = '+01:00'`)
+	// a user variable keeps the planner from folding the name
+	utils.Exec(t, conn, `set @epoch = 0`)
+	utils.AssertMatches(t, conn, `select get_lock(from_unixtime(@epoch), 2)`, `[[INT64(1)]]`)
+
+	qr := utils.Exec(t, other, `select is_used_lock('1970-01-01 01:00:00')`)
+	require.Len(t, qr.Rows, 1)
+	assert.False(t, qr.Rows[0][0].IsNull(), "MySQL holds the lock under the name vtgate derived")
+	utils.Exec(t, conn, `select release_all_locks()`)
+}

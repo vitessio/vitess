@@ -18,9 +18,11 @@ package vtgate
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -136,7 +138,19 @@ const (
 	none reset = iota
 	shard
 	newQS
+	// otherShardSession means the shard session was reset, and another one
+	// still serves the target, so the action should use that one instead of
+	// reserving a new connection.
+	otherShardSession
 )
+
+// errOtherShardSession is returned by a shard's action when it reset the
+// shard session it used, and another one still serves the target. The action
+// is then run again with that shard session. A target that names a pool of
+// tablet types can match more than one shard session for a shard, and
+// reserving a new connection instead would leave two shard sessions with the
+// same target.
+var errOtherShardSession = vterrors.Errorf(vtrpcpb.Code_INTERNAL, "[BUG] shard session was reset, but another one serves the target")
 
 // ExecuteMultiShard is like Execute,
 // but each shard gets its own Sql Queries and BindVariables.
@@ -248,11 +262,13 @@ func (stc *ScatterConn) executeMultiShard(
 		autocommit,
 		func(rs *srvtopo.ResolvedShard, i int, info *shardActionInfo) (*shardActionInfo, error) {
 			var (
-				innerqr *sqltypes.Result
-				err     error
-				opts    *querypb.ExecuteOptions
-				alias   *topodatapb.TabletAlias
-				qs      queryservice.QueryService
+				innerqr    *sqltypes.Result
+				err        error
+				opts       *querypb.ExecuteOptions
+				alias      *topodatapb.TabletAlias
+				tabletType topodatapb.TabletType
+				qs         queryservice.QueryService
+				target     *querypb.Target
 			)
 			transactionID := info.transactionID
 			reservedID := info.reservedID
@@ -270,17 +286,20 @@ func (stc *ScatterConn) executeMultiShard(
 				}
 			}
 
-			qs, err = getQueryService(ctx, rs, info, session, false)
+			qs, target, err = getQueryService(ctx, rs, info, session, false)
 			if err != nil {
 				return nil, err
 			}
 
 			retryRequest := func(exec func()) {
-				retry := checkAndResetShardSession(info, err, session, rs.Target)
+				retry := checkAndResetShardSession(info, err, session, target, rs.Target)
 				switch retry {
+				case otherShardSession:
+					err = errOtherShardSession
 				case newQS:
 					// Current tablet is not available, try querying new tablet using gateway.
 					qs = rs.Gateway
+					target = rs.Target
 					fallthrough
 				case shard:
 					// if we need to reset a reserved connection, here is our chance to try executing again,
@@ -291,53 +310,64 @@ func (stc *ScatterConn) executeMultiShard(
 
 			switch info.actionNeeded {
 			case nothing:
-				innerqr, err = qs.Execute(ctx, session, rs.Target, queries[i].Sql, queries[i].BindVariables, info.transactionID, info.reservedID, opts)
+				err = catchUpSettings(ctx, primitive, qs, session, rs, target, info, opts)
+				if err == nil {
+					innerqr, err = qs.Execute(ctx, session, target, queries[i].Sql, queries[i].BindVariables, info.transactionID, info.reservedID, opts)
+				}
 				if err != nil {
 					retryRequest(func() {
 						// we seem to have lost our connection. it was a reserved connection, let's try to recreate it
 						info.actionNeeded = reserve
 						info.ignoreOldSession = true
 						var state queryservice.ReservedState
-						state, innerqr, err = qs.ReserveExecute(ctx, session, rs.Target, session.SetPreQueries(), queries[i].Sql, queries[i].BindVariables, 0 /*transactionId*/, opts)
+						state, innerqr, err = qs.ReserveExecute(ctx, session, target, session.SetPreQueries(), queries[i].Sql, queries[i].BindVariables, 0 /*transactionId*/, opts)
 						reservedID = state.ReservedID
 						alias = state.TabletAlias
+						tabletType = state.TabletType
 					})
 				}
 			case begin:
-				var state queryservice.TransactionState
-				state, innerqr, err = qs.BeginExecute(ctx, session, rs.Target, session.SavePoints(), queries[i].Sql, queries[i].BindVariables, reservedID, opts)
-				transactionID = state.TransactionID
-				alias = state.TabletAlias
+				err = catchUpSettings(ctx, primitive, qs, session, rs, target, info, opts)
+				if err == nil {
+					var state queryservice.TransactionState
+					state, innerqr, err = qs.BeginExecute(ctx, session, target, session.SavePoints(), queries[i].Sql, queries[i].BindVariables, reservedID, opts)
+					transactionID = state.TransactionID
+					alias = state.TabletAlias
+					tabletType = state.TabletType
+				}
 				if err != nil {
 					retryRequest(func() {
 						// we seem to have lost our connection. it was a reserved connection, let's try to recreate it
 						info.actionNeeded = reserveBegin
 						info.ignoreOldSession = true
 						var state queryservice.ReservedTransactionState
-						state, innerqr, err = qs.ReserveBeginExecute(ctx, session, rs.Target, session.SetPreQueries(), session.SavePoints(), queries[i].Sql, queries[i].BindVariables, opts)
+						state, innerqr, err = qs.ReserveBeginExecute(ctx, session, target, session.SetPreQueries(), session.SavePoints(), queries[i].Sql, queries[i].BindVariables, opts)
 						transactionID = state.TransactionID
 						reservedID = state.ReservedID
 						alias = state.TabletAlias
+						tabletType = state.TabletType
 					})
 				}
 			case reserve:
 				var state queryservice.ReservedState
-				state, innerqr, err = qs.ReserveExecute(ctx, session, rs.Target, session.SetPreQueries(), queries[i].Sql, queries[i].BindVariables, transactionID, opts)
+				state, innerqr, err = qs.ReserveExecute(ctx, session, target, session.SetPreQueries(), queries[i].Sql, queries[i].BindVariables, transactionID, opts)
 				reservedID = state.ReservedID
 				alias = state.TabletAlias
+				tabletType = state.TabletType
 			case reserveBegin:
 				var state queryservice.ReservedTransactionState
-				state, innerqr, err = qs.ReserveBeginExecute(ctx, session, rs.Target, session.SetPreQueries(), session.SavePoints(), queries[i].Sql, queries[i].BindVariables, opts)
+				state, innerqr, err = qs.ReserveBeginExecute(ctx, session, target, session.SetPreQueries(), session.SavePoints(), queries[i].Sql, queries[i].BindVariables, opts)
 				transactionID = state.TransactionID
 				reservedID = state.ReservedID
 				alias = state.TabletAlias
+				tabletType = state.TabletType
 			default:
 				return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "[BUG] unexpected actionNeeded on query execution: %v", info.actionNeeded)
 			}
 			session.Log(primitive, rs.Target, rs.Gateway, queries[i].Sql, info.actionNeeded == begin || info.actionNeeded == reserveBegin, queries[i].BindVariables)
 
 			// We need to new shard info irrespective of the error.
-			newInfo := info.updateTransactionAndReservedID(transactionID, reservedID, alias, innerqr)
+			newInfo := info.updateTransactionAndReservedID(transactionID, reservedID, alias, tabletType, innerqr)
 			if err != nil {
 				return newInfo, err
 			}
@@ -363,51 +393,107 @@ func triggerLockHeartBeat(session *econtext.SafeSession) bool {
 func (stc *ScatterConn) runLockQuery(ctx context.Context, session *econtext.SafeSession) {
 	rs := &srvtopo.ResolvedShard{Target: session.LockSession.Target, Gateway: stc.gateway}
 	query := &querypb.BoundQuery{Sql: "select 1", BindVariables: nil}
-	_, lockErr := stc.ExecuteLock(ctx, rs, query, session, sqlparser.IsUsedLock)
+	_, lockErr := stc.ExecuteLock(ctx, rs, query, session, sqlparser.IsUsedLock, true /* heartbeat */)
 	if lockErr != nil {
 		log.Warn("Locking heartbeat failed, held locks might be released", slog.Any("error", lockErr))
 	}
 }
 
-func checkAndResetShardSession(info *shardActionInfo, err error, session *econtext.SafeSession, target *querypb.Target) reset {
+// checkAndResetShardSession resets the shard session of a reserved
+// connection that failed with err on target, and returns how to retry.
+// queryTarget is the query's own target: if another shard session still
+// serves it, the retry should use that one.
+func checkAndResetShardSession(info *shardActionInfo, err error, session *econtext.SafeSession, target, queryTarget *querypb.Target) reset {
 	retry := none
 	if info.reservedID != 0 && info.transactionID == 0 {
 		if wasConnectionClosed(err) {
 			retry = shard
 		}
-		if requireNewQS(err, target) {
+		// A session pinned to a tablet alias can't move to another tablet,
+		// so it fails until the tablet is back.
+		if requireNewQS(err, target) && session.GetTargetTabletAlias() == nil {
 			retry = newQS
 		}
 	}
 	if retry != none {
-		_ = session.ResetShard(info.alias)
+		if session.ResetShard(info.alias, info.reservedID) == nil && session.HasShardSession(queryTarget) {
+			return otherShardSession
+		}
 	}
 	return retry
 }
 
-func getQueryService(ctx context.Context, rs *srvtopo.ResolvedShard, info *shardActionInfo, session *econtext.SafeSession, skipReset bool) (queryservice.QueryService, error) {
-	if info.alias == nil {
-		return rs.Gateway, nil
+// shardSessionTarget returns the target to store in a new shard session. For
+// a target that names a pool of tablet types, that is the tablet type the call
+// that made the shard session was sent with, which is the chosen tablet's own
+// type, with no pool: later calls reach the tablet by alias with it, as they
+// do for a single tablet type. If that type is unknown, it is the pool's first
+// type. Other targets are returned as they are.
+func shardSessionTarget(target *querypb.Target, tabletType topodatapb.TabletType) *querypb.Target {
+	if len(target.GetTabletTypes()) == 0 {
+		return target
 	}
-	qs, err := rs.Gateway.QueryServiceByAlias(ctx, info.alias, rs.Target)
+	if tabletType == topodatapb.TabletType_UNKNOWN {
+		tabletType = target.TabletType
+	}
+	return &querypb.Target{
+		Keyspace:   target.Keyspace,
+		Shard:      target.Shard,
+		TabletType: tabletType,
+		Cell:       target.Cell,
+	}
+}
+
+// tabletTypeAllowed reports whether this vtgate's --allowed-tablet-types
+// allows tabletType.
+func tabletTypeAllowed(tabletType topodatapb.TabletType) bool {
+	return len(discovery.AllowedTabletTypes) == 0 || slices.Contains(discovery.AllowedTabletTypes, tabletType)
+}
+
+// getQueryService returns the query service for the shard, and the target to
+// send it. A shard session's tablet is reached by alias with the shard
+// session's own target. Otherwise the gateway picks a tablet for rs.Target.
+func getQueryService(ctx context.Context, rs *srvtopo.ResolvedShard, info *shardActionInfo, session *econtext.SafeSession, skipReset bool) (queryservice.QueryService, *querypb.Target, error) {
+	if info.alias == nil {
+		return rs.Gateway, rs.Target, nil
+	}
+	target := info.sessionTarget
+	if target == nil {
+		target = rs.Target
+	}
+	// The gateway checks --allowed-tablet-types when it picks a tablet, but a
+	// call by alias doesn't go through that. A session can hold a shard
+	// session of a type this vtgate doesn't allow, such as one carried from
+	// another vtgate, so check it here.
+	if !tabletTypeAllowed(target.GetTabletType()) {
+		return nil, nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "tablet type %v of the session's tablet is not part of the allowed tablet types for this vtgate: %+v", target.GetTabletType(), discovery.AllowedTabletTypes)
+	}
+	qs, err := rs.Gateway.QueryServiceByAlias(ctx, info.alias, target)
 	if err != nil && info.transactionID != 0 {
 		err = vterrors.VT15001(vterrors.Code(err), err.Error())
 	}
 
 	if err == nil || skipReset {
-		return qs, err
+		return qs, target, err
 	}
 	// If the session info has only reserved connection and no transaction then we will route it through gateway
 	// Otherwise, we will fail.
-	if info.reservedID == 0 || info.transactionID != 0 {
-		return nil, err
+	// A session pinned to a tablet alias can't move to another tablet, so it
+	// fails until the tablet is back.
+	if info.reservedID == 0 || info.transactionID != 0 || session.GetTargetTabletAlias() != nil {
+		return nil, nil, err
 	}
-	err = session.ResetShard(info.alias)
+	err = session.ResetShard(info.alias, info.reservedID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	// Returning rs.Gateway will make the gateway to choose new healthy tablet for the targeted tablet type.
-	return rs.Gateway, nil
+	if session.HasShardSession(rs.Target) {
+		return nil, nil, errOtherShardSession
+	}
+	// The reserved connection is gone with its tablet, so reserve a new one
+	// on whichever healthy tablet the gateway picks for the target.
+	info.reserveAgain()
+	return rs.Gateway, rs.Target, nil
 }
 
 func (stc *ScatterConn) processOneStreamingResult(mu *sync.Mutex, fieldSent *bool, qr *sqltypes.Result, callback func(*sqltypes.Result) error) error {
@@ -477,10 +563,12 @@ func (stc *ScatterConn) StreamExecuteMulti(
 		autocommit,
 		func(rs *srvtopo.ResolvedShard, i int, info *shardActionInfo) (*shardActionInfo, error) {
 			var (
-				err   error
-				opts  *querypb.ExecuteOptions
-				alias *topodatapb.TabletAlias
-				qs    queryservice.QueryService
+				err        error
+				opts       *querypb.ExecuteOptions
+				alias      *topodatapb.TabletAlias
+				tabletType topodatapb.TabletType
+				qs         queryservice.QueryService
+				target     *querypb.Target
 			)
 			transactionID := info.transactionID
 			reservedID := info.reservedID
@@ -498,17 +586,20 @@ func (stc *ScatterConn) StreamExecuteMulti(
 				}
 			}
 
-			qs, err = getQueryService(ctx, rs, info, session, false)
+			qs, target, err = getQueryService(ctx, rs, info, session, false)
 			if err != nil {
 				return nil, err
 			}
 
 			retryRequest := func(exec func()) {
-				retry := checkAndResetShardSession(info, err, session, rs.Target)
+				retry := checkAndResetShardSession(info, err, session, target, rs.Target)
 				switch retry {
+				case otherShardSession:
+					err = errOtherShardSession
 				case newQS:
 					// Current tablet is not available, try querying new tablet using gateway.
 					qs = rs.Gateway
+					target = rs.Target
 					fallthrough
 				case shard:
 					// if we need to reset a reserved connection, here is our chance to try executing again,
@@ -519,51 +610,64 @@ func (stc *ScatterConn) StreamExecuteMulti(
 
 			switch info.actionNeeded {
 			case nothing:
-				err = qs.StreamExecute(ctx, session, rs.Target, query, bindVars[i], transactionID, reservedID, opts, observedCallback)
+				err = catchUpSettings(ctx, primitive, qs, session, rs, target, info, opts)
+				if err == nil {
+					err = qs.StreamExecute(ctx, session, target, query, bindVars[i], transactionID, reservedID, opts, observedCallback)
+				}
 				if err != nil {
 					retryRequest(func() {
 						// we seem to have lost our connection. it was a reserved connection, let's try to recreate it
 						info.actionNeeded = reserve
+						info.ignoreOldSession = true
 						var state queryservice.ReservedState
-						state, err = qs.ReserveStreamExecute(ctx, session, rs.Target, session.SetPreQueries(), query, bindVars[i], 0 /*transactionId*/, opts, observedCallback)
+						state, err = qs.ReserveStreamExecute(ctx, session, target, session.SetPreQueries(), query, bindVars[i], 0 /*transactionId*/, opts, observedCallback)
 						reservedID = state.ReservedID
 						alias = state.TabletAlias
+						tabletType = state.TabletType
 					})
 				}
 			case begin:
-				var state queryservice.TransactionState
-				state, err = qs.BeginStreamExecute(ctx, session, rs.Target, session.SavePoints(), query, bindVars[i], reservedID, opts, observedCallback)
-				transactionID = state.TransactionID
-				alias = state.TabletAlias
+				err = catchUpSettings(ctx, primitive, qs, session, rs, target, info, opts)
+				if err == nil {
+					var state queryservice.TransactionState
+					state, err = qs.BeginStreamExecute(ctx, session, target, session.SavePoints(), query, bindVars[i], reservedID, opts, observedCallback)
+					transactionID = state.TransactionID
+					alias = state.TabletAlias
+					tabletType = state.TabletType
+				}
 				if err != nil {
 					retryRequest(func() {
 						// we seem to have lost our connection. it was a reserved connection, let's try to recreate it
 						info.actionNeeded = reserveBegin
+						info.ignoreOldSession = true
 						var state queryservice.ReservedTransactionState
-						state, err = qs.ReserveBeginStreamExecute(ctx, session, rs.Target, session.SetPreQueries(), session.SavePoints(), query, bindVars[i], opts, observedCallback)
+						state, err = qs.ReserveBeginStreamExecute(ctx, session, target, session.SetPreQueries(), session.SavePoints(), query, bindVars[i], opts, observedCallback)
 						transactionID = state.TransactionID
 						reservedID = state.ReservedID
 						alias = state.TabletAlias
+						tabletType = state.TabletType
 					})
 				}
 			case reserve:
 				var state queryservice.ReservedState
-				state, err = qs.ReserveStreamExecute(ctx, session, rs.Target, session.SetPreQueries(), query, bindVars[i], transactionID, opts, observedCallback)
+				state, err = qs.ReserveStreamExecute(ctx, session, target, session.SetPreQueries(), query, bindVars[i], transactionID, opts, observedCallback)
 				reservedID = state.ReservedID
 				alias = state.TabletAlias
+				tabletType = state.TabletType
 			case reserveBegin:
 				var state queryservice.ReservedTransactionState
-				state, err = qs.ReserveBeginStreamExecute(ctx, session, rs.Target, session.SetPreQueries(), session.SavePoints(), query, bindVars[i], opts, observedCallback)
+				state, err = qs.ReserveBeginStreamExecute(ctx, session, target, session.SetPreQueries(), session.SavePoints(), query, bindVars[i], opts, observedCallback)
 				transactionID = state.TransactionID
 				reservedID = state.ReservedID
 				alias = state.TabletAlias
+				tabletType = state.TabletType
 			default:
 				return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "[BUG] unexpected actionNeeded on query execution: %v", info.actionNeeded)
 			}
 			session.Log(primitive, rs.Target, rs.Gateway, query, info.actionNeeded == begin || info.actionNeeded == reserveBegin, bindVars[i])
 
 			// We need the new shard info irrespective of the error.
-			newInfo := info.updateTransactionAndReservedID(transactionID, reservedID, alias, nil)
+			newInfo := info.updateTransactionAndReservedID(transactionID, reservedID, alias, tabletType, nil)
 			if err != nil {
 				return newInfo, err
 			}
@@ -752,11 +856,20 @@ func (stc *ScatterConn) multiGoTransaction(
 		startTime, statsKey := stc.startAction(name, rs.Target)
 		defer stc.endAction(startTime, allErrors, statsKey, &err, session)
 
-		info, shardSession, err := actionInfo(ctx, rs.Target, session, autocommit, stc.txConn.txMode.TransactionMode())
-		if err != nil {
-			return
+		var info *shardActionInfo
+		var shardSession *vtgatepb.Session_ShardSession
+		for {
+			info, shardSession, err = actionInfo(ctx, rs.Target, session, autocommit, stc.txConn.txMode.TransactionMode())
+			if err != nil {
+				return
+			}
+			info, err = action(rs, i, info)
+			// Each errOtherShardSession follows the removal of a shard
+			// session, so this ends.
+			if !errors.Is(err, errOtherShardSession) {
+				break
+			}
 		}
-		info, err = action(rs, i, info)
 		if info == nil {
 			return
 		}
@@ -769,7 +882,11 @@ func (stc *ScatterConn) multiGoTransaction(
 			shardSession.RowsAffected = info.rowsAffected
 		}
 		if info.actionNeeded != nothing && (info.transactionID != 0 || info.reservedID != 0) {
-			appendErr := session.AppendOrUpdate(rs.Target, info, shardSession, stc.txConn.txMode.TransactionMode())
+			target := rs.Target
+			if shardSession == nil {
+				target = shardSessionTarget(rs.Target, info.tabletType)
+			}
+			appendErr := session.AppendOrUpdate(target, info, shardSession, stc.txConn.txMode.TransactionMode())
 			if appendErr != nil {
 				err = appendErr
 			}
@@ -820,7 +937,7 @@ func (stc *ScatterConn) multiGoTransaction(
 // It returns an error recorder in which each shard error is recorded positionally,
 // i.e. if rss[2] had an error, then the error recorder will store that error
 // in the second position.
-func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedShard, query *querypb.BoundQuery, session *econtext.SafeSession, lockFuncType sqlparser.LockingFuncType) (*sqltypes.Result, error) {
+func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedShard, query *querypb.BoundQuery, session *econtext.SafeSession, lockFuncType sqlparser.LockingFuncType, heartbeat bool) (*sqltypes.Result, error) {
 	var (
 		qr    *sqltypes.Result
 		err   error
@@ -836,7 +953,7 @@ func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedSha
 	}
 
 	opts = econtext.ExecuteOptions(ctx, session)
-	info, err := lockInfo(rs.Target, session, lockFuncType)
+	info, err := lockInfo(rs.Target, session, lockFuncType, heartbeat)
 	// Lock session is created on alphabetic sorted keyspace.
 	// This error will occur if the existing session target does not match the current target.
 	// This will happen either due to re-sharding or a new keyspace which comes before the existing order.
@@ -845,7 +962,7 @@ func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedSha
 		_ = stc.txConn.ReleaseLock(ctx, session)
 		return nil, vterrors.Wrap(err, "Any previous held locks are released")
 	}
-	qs, err := getQueryService(ctx, rs, info, nil, true)
+	qs, target, err := getQueryService(ctx, rs, info, nil, true)
 	if err != nil {
 		return nil, err
 	}
@@ -853,7 +970,10 @@ func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedSha
 
 	switch info.actionNeeded {
 	case nothing:
-		qr, err = qs.Execute(ctx, session, rs.Target, query.Sql, query.BindVariables, 0 /* transactionID */, reservedID, opts)
+		err = catchUpSettings(ctx, nil, qs, session, rs, target, info, opts)
+		if err == nil {
+			qr, err = qs.Execute(ctx, session, target, query.Sql, query.BindVariables, 0 /* transactionID */, reservedID, opts)
+		}
 		if err != nil && wasConnectionClosed(err) {
 			// TODO: try to acquire lock again.
 			session.ResetLock()
@@ -864,7 +984,7 @@ func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedSha
 		}
 	case reserve:
 		var state queryservice.ReservedState
-		state, qr, err = qs.ReserveExecute(ctx, session, rs.Target, session.SetPreQueries(), query.Sql, query.BindVariables, 0 /* transactionID */, opts)
+		state, qr, err = qs.ReserveExecute(ctx, session, target, session.SetPreQueries(), query.Sql, query.BindVariables, 0 /* transactionID */, opts)
 		reservedID = state.ReservedID
 		alias = state.TabletAlias
 		if err != nil && reservedID != 0 {
@@ -873,7 +993,7 @@ func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedSha
 
 		if reservedID != 0 {
 			session.SetLockSession(&vtgatepb.Session_ShardSession{
-				Target:      rs.Target,
+				Target:      shardSessionTarget(rs.Target, state.TabletType),
 				ReservedId:  reservedID,
 				TabletAlias: alias,
 			})
@@ -941,10 +1061,11 @@ func actionInfo(ctx context.Context, target *querypb.Target, session *econtext.S
 	// Find and AppendOrUpdate. The higher level functions ensure that no
 	// duplicate (target) tuples can execute
 	// this at the same time.
-	shardSession, err := session.FindAndChangeSessionIfInSingleTxMode(target.Keyspace, target.Shard, target.TabletType, txMode)
+	sessionInfo, err := session.FindAndChangeSessionIfInSingleTxMode(target, txMode)
 	if err != nil {
 		return nil, nil, err
 	}
+	shardSession := sessionInfo.ShardSession
 
 	shouldReserve := session.InReservedConn() && (shardSession == nil || shardSession.ReservedId == 0)
 	shouldBegin := session.InTransaction() && (shardSession == nil || shardSession.TransactionId == 0) && !autocommit
@@ -967,6 +1088,8 @@ func actionInfo(ctx context.Context, target *querypb.Target, session *econtext.S
 		info.reservedID = shardSession.ReservedId
 		info.alias = shardSession.TabletAlias
 		info.rowsAffected = shardSession.RowsAffected
+		info.needsSettingsCatchUp = sessionInfo.NeedsSettingsCatchUp
+		info.sessionTarget = shardSession.Target
 	}
 	// Set tablet alias for routing if tablet-specific targeting is active
 	if targetAlias := session.GetTargetTabletAlias(); targetAlias != nil {
@@ -981,15 +1104,33 @@ func actionInfo(ctx context.Context, target *querypb.Target, session *econtext.S
 	return info, shardSession, nil
 }
 
+// lockSessionServesTarget reports whether the lock session, made for
+// lockTarget, serves target. A lock session stores the tablet type of the
+// tablet it was made on, so a target that names a pool of tablet types is
+// served by a lock session of any type in the pool.
+func lockSessionServesTarget(lockTarget, target *querypb.Target) bool {
+	if len(target.GetTabletTypes()) == 0 {
+		return proto.Equal(target, lockTarget)
+	}
+	return lockTarget.GetKeyspace() == target.GetKeyspace() &&
+		lockTarget.GetShard() == target.GetShard() &&
+		lockTarget.GetCell() == target.GetCell() &&
+		slices.Contains(target.GetTabletTypes(), lockTarget.GetTabletType())
+}
+
 // lockInfo looks at the current session, and returns information about what needs to be done for this tablet
-func lockInfo(target *querypb.Target, session *econtext.SafeSession, lockFuncType sqlparser.LockingFuncType) (*shardActionInfo, error) {
+func lockInfo(target *querypb.Target, session *econtext.SafeSession, lockFuncType sqlparser.LockingFuncType, heartbeat bool) (*shardActionInfo, error) {
 	info := &shardActionInfo{actionNeeded: nothing}
 	if session.LockSession != nil {
-		if !proto.Equal(target, session.LockSession.Target) {
+		if !lockSessionServesTarget(session.LockSession.Target, target) {
 			return nil, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "target does match the existing lock session target: (%v, %v)", target, session.LockSession.Target)
 		}
 		info.reservedID = session.LockSession.ReservedId
 		info.alias = session.LockSession.TabletAlias
+		// The heartbeat runs beside the session's statements, so it leaves the
+		// settings to the next lock query.
+		info.needsSettingsCatchUp = !heartbeat && session.LockSession.SettingsVersion != session.SettingsVersion
+		info.sessionTarget = session.LockSession.Target
 	}
 	// Only GetLock needs to start a reserved connection.
 	// Once in reserved connection, it will be used for other calls as well.
@@ -1008,10 +1149,37 @@ type shardActionInfo struct {
 	reservedID, transactionID int64
 	alias                     *topodatapb.TabletAlias
 
+	// tabletType is the tablet type of the target the call that made the
+	// transaction or reservation was sent with, which the tablet accepted.
+	tabletType topodatapb.TabletType
+
+	// sessionTarget is the target of the shard session the action uses, if
+	// any. It names the tablet type of the tablet the shard session was made
+	// on, even when the query's target names a pool of tablet types, so calls
+	// by alias send it.
+	sessionTarget *querypb.Target
+
 	// ignoreOldSession is used when there is a retry on the same shard due to connection loss for a reserved connection.
 	// The old reference should be ignored and new shard session should be added to the session.
-	ignoreOldSession bool
-	rowsAffected     bool
+	ignoreOldSession     bool
+	rowsAffected         bool
+	needsSettingsCatchUp bool
+}
+
+// reserveAgain makes the action reserve a new connection in place of the
+// lost one, and record it as a new shard session.
+func (sai *shardActionInfo) reserveAgain() {
+	switch sai.actionNeeded {
+	case nothing:
+		sai.actionNeeded = reserve
+	case begin:
+		sai.actionNeeded = reserveBegin
+	}
+	sai.reservedID = 0
+	sai.alias = nil
+	sai.tabletType = topodatapb.TabletType_UNKNOWN
+	sai.sessionTarget = nil
+	sai.ignoreOldSession = true
 }
 
 func (sai *shardActionInfo) TransactionID() int64 {
@@ -1030,7 +1198,7 @@ func (sai *shardActionInfo) Alias() *topodatapb.TabletAlias {
 	return sai.alias
 }
 
-func (sai *shardActionInfo) updateTransactionAndReservedID(txID int64, rID int64, alias *topodatapb.TabletAlias, qr *sqltypes.Result) *shardActionInfo {
+func (sai *shardActionInfo) updateTransactionAndReservedID(txID int64, rID int64, alias *topodatapb.TabletAlias, tabletType topodatapb.TabletType, qr *sqltypes.Result) *shardActionInfo {
 	firstTimeRowsAffected := false
 	if txID != 0 && qr != nil && !sai.rowsAffected {
 		firstTimeRowsAffected = qr.RowsAffected > 0
@@ -1043,8 +1211,33 @@ func (sai *shardActionInfo) updateTransactionAndReservedID(txID int64, rID int64
 	newInfo.reservedID = rID
 	newInfo.transactionID = txID
 	newInfo.alias = alias
+	newInfo.tabletType = tabletType
 	newInfo.rowsAffected = firstTimeRowsAffected
 	return &newInfo
+}
+
+// catchUpSettings sends the session's pre-queries to a reserved connection
+// that holds older settings, and records that it holds the session's. It runs
+// before a begin, so a stored transaction_isolation applies to the
+// transaction. Stored names are never removed, so the pre-queries reset every
+// variable an earlier failed catch-up left.
+func catchUpSettings(ctx context.Context, primitive engine.Primitive, qs queryservice.QueryService, session *econtext.SafeSession, rs *srvtopo.ResolvedShard, target *querypb.Target, info *shardActionInfo, opts *querypb.ExecuteOptions) error {
+	if !info.needsSettingsCatchUp {
+		return nil
+	}
+	if opts.GetFetchLastInsertId() {
+		// The tablet's LAST_INSERT_ID reset and fetch belong to the query.
+		opts = opts.CloneVT()
+		opts.FetchLastInsertId = false
+	}
+	for _, sql := range session.SetPreQueries() {
+		if _, err := qs.Execute(ctx, session, target, sql, nil, info.transactionID, info.reservedID, opts); err != nil {
+			return err
+		}
+		session.Log(primitive, target, rs.Gateway, sql, false, nil)
+	}
+	session.RecordSettingsVersion(info.alias, info.reservedID)
+	return nil
 }
 
 type actionNeeded int

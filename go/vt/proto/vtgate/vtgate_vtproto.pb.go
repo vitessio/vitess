@@ -36,6 +36,7 @@ func (m *Session_ShardSession) CloneVT() *Session_ShardSession {
 	r.ReservedId = m.ReservedId
 	r.ReadOnly = m.ReadOnly
 	r.RowsAffected = m.RowsAffected
+	r.SettingsVersion = m.SettingsVersion
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -70,6 +71,7 @@ func (m *Session) CloneVT() *Session {
 	r.QueryTimeout = m.QueryTimeout
 	r.MigrationContext = m.MigrationContext
 	r.ErrorUntilRollback = m.ErrorUntilRollback
+	r.SettingsVersion = m.SettingsVersion
 	if rhs := m.ShardSessions; rhs != nil {
 		tmpContainer := make([]*Session_ShardSession, len(rhs))
 		for k, v := range rhs {
@@ -654,6 +656,11 @@ func (m *Session_ShardSession) MarshalToSizedBufferVT(dAtA []byte) (int, error) 
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.SettingsVersion != 0 {
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.SettingsVersion))
+		i--
+		dAtA[i] = 0x38
+	}
 	if m.RowsAffected {
 		i--
 		if m.RowsAffected {
@@ -736,6 +743,13 @@ func (m *Session) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
+	}
+	if m.SettingsVersion != 0 {
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.SettingsVersion))
+		i--
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0xe8
 	}
 	if m.ErrorUntilRollback {
 		i--
@@ -2507,6 +2521,9 @@ func (m *Session_ShardSession) SizeVT() (n int) {
 	if m.RowsAffected {
 		n += 2
 	}
+	if m.SettingsVersion != 0 {
+		n += 1 + protohelpers.SizeOfVarint(uint64(m.SettingsVersion))
+	}
 	n += len(m.unknownFields)
 	return n
 }
@@ -2649,6 +2666,9 @@ func (m *Session) SizeVT() (n int) {
 	}
 	if m.ErrorUntilRollback {
 		n += 3
+	}
+	if m.SettingsVersion != 0 {
+		n += 2 + protohelpers.SizeOfVarint(uint64(m.SettingsVersion))
 	}
 	n += len(m.unknownFields)
 	return n
@@ -3360,6 +3380,25 @@ func (m *Session_ShardSession) UnmarshalVT(dAtA []byte) error {
 				}
 			}
 			m.RowsAffected = bool(v != 0)
+		case 7:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field SettingsVersion", wireType)
+			}
+			m.SettingsVersion = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.SettingsVersion |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -4527,6 +4566,25 @@ func (m *Session) UnmarshalVT(dAtA []byte) error {
 				}
 			}
 			m.ErrorUntilRollback = bool(v != 0)
+		case 29:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field SettingsVersion", wireType)
+			}
+			m.SettingsVersion = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.SettingsVersion |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
