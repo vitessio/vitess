@@ -19,6 +19,7 @@ package operators
 import (
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 
 	"vitess.io/vitess/go/slice"
@@ -349,20 +350,21 @@ func tryPushLimit(ctx *plancontext.PlanningContext, in *Limit) (Operator, *Apply
 
 		return src, Rewrote(fmt.Sprintf("push limit to %s of apply join", side))
 	case *Limit:
-		combinedLimit := mergeLimits(in.AST, src.AST)
+		combinedLimit, folded := mergeLimits(src, in)
 		if combinedLimit == nil {
 			debugNoRewrite("limit push blocked: cannot merge limits")
 			break
 		}
 		// we can remove the other LIMIT
 		in.AST = combinedLimit
+		in.foldedRowcount = folded
 		in.Source = src.Source
 		return in, Rewrote("merged two limits")
 	}
 	return setUpperLimit(in)
 }
 
-func mergeLimits(l1, l2 *sqlparser.Limit) *sqlparser.Limit {
+func mergeLimits(l1, l2 *Limit) (*sqlparser.Limit, bool) {
 	// To merge two relational LIMIT operators with LIMIT and OFFSET, we need to combine their
 	// LIMIT and OFFSET values appropriately.
 	// Let's denote the first LIMIT operator as LIMIT_1 with LIMIT_1 and OFFSET_1,
@@ -400,19 +402,35 @@ func mergeLimits(l1, l2 *sqlparser.Limit) *sqlparser.Limit {
 	// LIMIT 7 OFFSET 8
 
 	// This method ensures that the final combined LIMIT and OFFSET correctly reflect the sequential application of the two original operators.
-	combinedLimit, failed := mergeLimitExpressions(l1.Rowcount, l2.Rowcount, l2.Offset)
-	if failed {
-		return nil
+	if (l1.foldedRowcount && l1.AST.Rowcount != nil && isArgument(l2.AST.Rowcount)) ||
+		(l2.foldedRowcount && l2.AST.Rowcount != nil && isArgument(l1.AST.Rowcount)) {
+		return nil, false
 	}
-	combinedOffset, failed := mergeOffsetExpressions(l1.Offset, l2.Offset)
+	combinedLimit, failed := mergeLimitExpressions(l1.AST.Rowcount, l2.AST.Rowcount, l2.AST.Offset)
 	if failed {
-		return nil
+		return nil, false
+	}
+	combinedOffset, failed := mergeOffsetExpressions(l1.AST.Offset, l2.AST.Offset)
+	if failed {
+		return nil, false
+	}
+
+	var folded bool
+	switch {
+	case l1.AST.Rowcount == nil:
+		folded = l2.foldedRowcount
+	case l2.AST.Rowcount == nil:
+		folded = l1.foldedRowcount || l2.AST.Offset != nil
+	case isArgument(l1.AST.Rowcount), isArgument(l2.AST.Rowcount):
+		folded = false
+	default:
+		folded = true
 	}
 
 	return &sqlparser.Limit{
 		Offset:   combinedOffset,
 		Rowcount: combinedLimit,
-	}
+	}, folded
 }
 
 func mergeOffsetExpressions(e1, e2 sqlparser.Expr) (expr sqlparser.Expr, failed bool) {
@@ -424,17 +442,22 @@ func mergeOffsetExpressions(e1, e2 sqlparser.Expr) (expr sqlparser.Expr, failed 
 	case e2 == nil:
 		return e1, false
 	default:
-		v1str, ok := e1.(*sqlparser.Literal)
+		// Decline the merge unless both offsets are valid LIMIT literals, so
+		// the original values are still validated at execution
+		v1, ok := limitLiteral(e1)
 		if !ok {
 			return nil, true
 		}
-		v2str, ok := e2.(*sqlparser.Literal)
+		v2, ok := limitLiteral(e2)
 		if !ok {
 			return nil, true
 		}
-		v1, _ := strconv.Atoi(v1str.Val)
-		v2, _ := strconv.Atoi(v2str.Val)
-		return sqlparser.NewIntLiteral(strconv.Itoa(v1 + v2)), false
+		if v1 > math.MaxUint64-v2 {
+			// Saturate instead of overflowing: no result can hold this many rows,
+			// so both offsets skip every row
+			return sqlparser.NewIntLiteral(strconv.FormatUint(math.MaxUint64, 10)), false
+		}
+		return sqlparser.NewIntLiteral(strconv.FormatUint(v1+v2, 10)), false
 	}
 }
 
@@ -459,72 +482,103 @@ func mergeLimitExpressions(l1, l2, off2 sqlparser.Expr) (expr sqlparser.Expr, fa
 			// No offset, so the first limit is used directly.
 			return l1, false
 		}
-		off2, ok := off2.(*sqlparser.Literal)
-		if !ok {
-			// If the offset is not a literal, fail the merge.
+		v1, ok1 := limitLiteral(l1)
+		offset, ok2 := limitLiteral(off2)
+		if !ok1 || !ok2 {
 			return nil, true
 		}
-		lim1str, ok := l1.(*sqlparser.Literal)
-		if !ok {
-			// If the first limit is not a literal, return the first limit without failing.
-			return nil, false
-		}
-		// Calculate the remaining limit after the offset.
-		off2int, _ := strconv.Atoi(off2.Val)
-		l1int, _ := strconv.Atoi(lim1str.Val)
-		lim := max(l1int-off2int, 0)
-		return sqlparser.NewIntLiteral(strconv.Itoa(lim)), false
+		return sqlparser.NewIntLiteral(strconv.FormatUint(v1-min(v1, offset), 10)), false
 
 	default:
-		v1str, ok1 := l1.(*sqlparser.Literal)
-		if ok1 && v1str.Val == "1" {
-			// If the first limit is "1", it dominates, so return it.
-			return l1, false
-		}
-		v2str, ok2 := l2.(*sqlparser.Literal)
-		if ok2 && v2str.Val == "1" {
-			// If the second limit is "1", it dominates, so return it.
-			return l2, false
-		}
-		if !ok1 || !ok2 {
-			// If either limit is not a literal, fail the merge.
-			return nil, true
-		}
-
-		var off2int int
-		if off2 != nil {
-			off2, ok := off2.(*sqlparser.Literal)
-			if !ok {
-				// If the offset is not a literal, fail the merge.
-				return nil, true
+		// Validate literal row counts before either can be discarded by the merge.
+		v1, ok1 := limitLiteral(l1)
+		v2, ok2 := limitLiteral(l2)
+		if ok1 && ok2 {
+			var offset uint64
+			if off2 != nil {
+				var ok bool
+				offset, ok = limitLiteral(off2)
+				if !ok {
+					return nil, true
+				}
 			}
-			off2int, _ = strconv.Atoi(off2.Val)
+			lim := min(v2, v1-min(v1, offset))
+			return sqlparser.NewIntLiteral(strconv.FormatUint(lim, 10)), false
 		}
-
-		v1, _ := strconv.Atoi(v1str.Val)
-		v2, _ := strconv.Atoi(v2str.Val)
-		lim := max(min(v2, v1-off2int),
-			// If the combined limit is negative, set it to zero.
-			0)
-		return sqlparser.NewIntLiteral(strconv.Itoa(lim)), false
+		if off2 == nil {
+			if ok1 && l1.(*sqlparser.Literal).Val == "1" && isArgument(l2) {
+				// If the first limit is "1" and the other is a bind variable, it dominates.
+				return l1, false
+			}
+			if ok2 && l2.(*sqlparser.Literal).Val == "1" && isArgument(l1) {
+				// If the second limit is "1" and the other is a bind variable, it dominates.
+				return l2, false
+			}
+		}
+		return nil, true
 	}
+}
+
+func isArgument(expr sqlparser.Expr) bool {
+	_, ok := expr.(*sqlparser.Argument)
+	return ok
 }
 
 func createPushedLimit(ctx *plancontext.PlanningContext, src Operator, orig *Limit) Operator {
 	pushedLimit := sqlparser.Clone(orig.AST)
+	folded := orig.foldedRowcount
 	if pushedLimit.Offset != nil {
 		// we can't push down an offset, so we need to convert it to a rowcount
 		// by adding it to the already existing rowcount, and then let the LIMIT running on the vtgate do the rest
 		// this way we can still limit the number of rows that are returned
-		plus := &sqlparser.BinaryExpr{
-			Operator: sqlparser.PlusOp,
-			Left:     pushedLimit.Rowcount,
-			Right:    pushedLimit.Offset,
+		if upper, ok := literalUpperLimit(pushedLimit.Rowcount, pushedLimit.Offset); ok {
+			pushedLimit.Rowcount = upper
+			folded = true
+		} else {
+			plus := &sqlparser.BinaryExpr{
+				Operator: sqlparser.PlusOp,
+				Left:     pushedLimit.Rowcount,
+				Right:    pushedLimit.Offset,
+			}
+			pushedLimit.Rowcount = getLimitExpression(ctx, plus)
+			folded = false
 		}
-		pushedLimit.Rowcount = getLimitExpression(ctx, plus)
 		pushedLimit.Offset = nil
 	}
-	return newLimit(src, pushedLimit, false)
+	lim := newLimit(src, pushedLimit, false)
+	lim.foldedRowcount = folded
+	return lim
+}
+
+// literalUpperLimit adds integer rowcount and offset literals, saturating at
+// math.MaxUint64 on overflow, like the Limit primitive.
+func literalUpperLimit(rowcount, offset sqlparser.Expr) (sqlparser.Expr, bool) {
+	count, ok := limitLiteral(rowcount)
+	if !ok {
+		return nil, false
+	}
+	off, ok := limitLiteral(offset)
+	if !ok {
+		return nil, false
+	}
+	if count > math.MaxUint64-off {
+		return sqlparser.NewIntLiteral(strconv.FormatUint(math.MaxUint64, 10)), true
+	}
+	return sqlparser.NewIntLiteral(strconv.FormatUint(count+off, 10)), true
+}
+
+// limitLiteral returns the value of a non-negative integer literal used as a LIMIT
+// row count or offset. MySQL accepts values up to 18446744073709551615.
+func limitLiteral(expr sqlparser.Expr) (uint64, bool) {
+	lit, ok := expr.(*sqlparser.Literal)
+	if !ok || lit.Type != sqlparser.IntVal {
+		return 0, false
+	}
+	val, err := strconv.ParseUint(lit.Val, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return val, true
 }
 
 // getLimitExpression is a helper function to simplify an expression using the evalengine

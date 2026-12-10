@@ -2519,7 +2519,7 @@ func TestSelectScatterLimit(t *testing.T) {
 
 	wantQueries := []*querypb.BoundQuery{{
 		Sql:           "select col1, col2, weight_string(col2) from `user` order by `user`.col2 desc limit 3",
-		BindVariables: map[string]*querypb.BindVariable{"__upper_limit": sqltypes.Int64BindVariable(3)},
+		BindVariables: map[string]*querypb.BindVariable{"__upper_limit": sqltypes.Uint64BindVariable(3)},
 	}}
 	for _, conn := range conns {
 		utils.MustMatch(t, wantQueries, conn.Queries)
@@ -2591,7 +2591,7 @@ func TestStreamSelectScatterLimit(t *testing.T) {
 
 	wantQueries := []*querypb.BoundQuery{{
 		Sql:           "select col1, col2, weight_string(col2) from `user` order by `user`.col2 desc limit 3",
-		BindVariables: map[string]*querypb.BindVariable{"__upper_limit": sqltypes.Int64BindVariable(3)},
+		BindVariables: map[string]*querypb.BindVariable{"__upper_limit": sqltypes.Uint64BindVariable(3)},
 	}}
 	for _, conn := range conns {
 		utils.MustMatch(t, wantQueries, conn.Queries)
@@ -2618,6 +2618,66 @@ func TestStreamSelectScatterLimit(t *testing.T) {
 		})
 
 	utils.MustMatch(t, wantResult, gotResult)
+}
+
+// TestSelectScatterLimitAboveBigint runs LIMIT 18446744073709551615, which MySQL
+// accepts to return all rows, with an offset against a scatter route, through
+// Execute and StreamExecute, with and without normalization.
+func TestSelectScatterLimitAboveBigint(t *testing.T) {
+	for _, offset := range []int{0, 1} {
+		query := fmt.Sprintf("select col1 from user limit 18446744073709551615 offset %d", offset)
+		for _, normalize := range []bool{false, true} {
+			for _, stream := range []bool{false, true} {
+				t.Run(fmt.Sprintf("offset=%d normalize=%t stream=%t", offset, normalize, stream), func(t *testing.T) {
+					ctx := utils.LeakCheckContext(t)
+
+					cell := "aa"
+					hc := discovery.NewFakeHealthCheck(nil)
+					u := createSandbox(KsTestUnsharded)
+					s := createSandbox(KsTestSharded)
+					s.VSchema = executorVSchema
+					u.VSchema = unshardedVSchema
+					serv := newSandboxForCells(ctx, []string{cell})
+					resolver := newTestResolver(ctx, hc, serv, cell)
+					shards := []string{"-20", "20-40", "40-60", "60-80", "80-a0", "a0-c0", "c0-e0", "e0-"}
+					var conns []*sandboxconn.SandboxConn
+					for i, shard := range shards {
+						sbc := hc.AddTestTablet(cell, shard, 1, "TestExecutor", shard, topodatapb.TabletType_PRIMARY, true, 1, nil)
+						sbc.SetResults([]*sqltypes.Result{{
+							Fields: []*querypb.Field{
+								{Name: "col1", Type: sqltypes.Int32, Charset: collations.CollationBinaryID, Flags: uint32(querypb.MySqlFlag_NUM_FLAG)},
+							},
+							Rows: [][]sqltypes.Value{{sqltypes.NewInt32(int32(i))}},
+						}})
+						conns = append(conns, sbc)
+					}
+					executor := createExecutor(ctx, serv, cell, resolver)
+					defer executor.Close()
+					executor.config.Normalize = normalize
+
+					var result *sqltypes.Result
+					var err error
+					if stream {
+						result, err = executorStream(ctx, executor, query)
+					} else {
+						result, err = executorExec(ctx, executor, &vtgatepb.Session{TargetString: "@primary"}, query, nil)
+					}
+					require.NoError(t, err)
+					assert.Len(t, result.Rows, len(shards)-offset)
+
+					wantSQL := "select col1 from `user` limit 18446744073709551615"
+					if normalize {
+						wantSQL = "select col1 from `user` limit :__upper_limit"
+					}
+					for _, conn := range conns {
+						require.Len(t, conn.Queries, 1)
+						assert.Equal(t, wantSQL, conn.Queries[0].Sql)
+						utils.MustMatch(t, sqltypes.Uint64BindVariable(math.MaxUint64), conn.Queries[0].BindVariables["__upper_limit"])
+					}
+				})
+			}
+		}
+	}
 }
 
 // TODO(sougou): stream and non-stream testing are very similar.
@@ -3107,12 +3167,122 @@ func TestSubQueryAndQueryWithLimit(t *testing.T) {
 	require.Len(t, sbc2.Queries, 2)
 
 	// sub query is evaluated first, and sees a limit of 1
-	assert.Equal(t, sqltypes.Int64BindVariable(1), sbc1.Queries[0].BindVariables["__upper_limit"])
-	assert.Equal(t, sqltypes.Int64BindVariable(1), sbc2.Queries[0].BindVariables["__upper_limit"])
+	assert.Equal(t, sqltypes.Uint64BindVariable(1), sbc1.Queries[0].BindVariables["__upper_limit"])
+	assert.Equal(t, sqltypes.Uint64BindVariable(1), sbc2.Queries[0].BindVariables["__upper_limit"])
 
 	// outer limit is only applied to the outer query
-	assert.Equal(t, sqltypes.Int64BindVariable(100), sbc1.Queries[1].BindVariables["__upper_limit"])
-	assert.Equal(t, sqltypes.Int64BindVariable(100), sbc2.Queries[1].BindVariables["__upper_limit"])
+	assert.Equal(t, sqltypes.Uint64BindVariable(100), sbc1.Queries[1].BindVariables["__upper_limit"])
+	assert.Equal(t, sqltypes.Uint64BindVariable(100), sbc2.Queries[1].BindVariables["__upper_limit"])
+}
+
+// TestExistsLimitNormalize keeps the planner's LIMIT 1 directly above the subquery route.
+func TestExistsLimitNormalize(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		query   string
+		wantSQL string
+	}{
+		{
+			name:    "correlated",
+			query:   "select id from user where exists (select 1 from user_extra where user_extra.col = user.col limit 3)",
+			wantSQL: "select 1 from user_extra where user_extra.col = :user_col limit 1",
+		},
+		{
+			name:    "uncorrelated",
+			query:   "select id from user where exists (select 1 from user_extra limit 3)",
+			wantSQL: "select 1 from user_extra limit 1",
+		},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				executor, _, _, _, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
+				var err error
+				if stream {
+					_, err = executorStream(ctx, executor, tc.query)
+				} else {
+					_, err = executorExec(ctx, executor, &vtgatepb.Session{TargetString: "@primary"}, tc.query, nil)
+				}
+				require.NoError(t, err)
+
+				var plan *engine.Plan
+				executor.ForEachPlan(func(p *engine.Plan) bool {
+					plan = p
+					return false
+				})
+				require.NotNil(t, plan)
+				limit := engine.Find(func(p engine.Primitive) bool {
+					_, ok := p.(*engine.Limit)
+					return ok
+				}, plan.Instructions)
+				require.NotNil(t, limit)
+				route, ok := limit.(*engine.Limit).Input.(*engine.Route)
+				require.True(t, ok, "LIMIT 1 should apply directly to the subquery route")
+				assert.Equal(t, tc.wantSQL, route.Query)
+			})
+		}
+	}
+}
+
+func TestSubQueryLimitZeroBind(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		query string
+	}{
+		{
+			name:  "inner_01_outer_bind",
+			query: "select id from (select id from user limit 01) t limit :n",
+		},
+		{
+			name:  "inner_bind_outer_01",
+			query: "select id from (select id from user limit :n) t limit 01",
+		},
+		{
+			name:  "folded_inner_1_outer_bind",
+			query: "select id from (select id from (select id from user limit 2) t limit 2 offset 1) u limit :n",
+		},
+		{
+			name:  "inner_bind_folded_outer_1",
+			query: "select id from (select id from (select id from user limit :n) t limit 2) u limit 01",
+		},
+		{
+			name:  "left_join_pushed_folded_1_over_bind",
+			query: "select e.col from (select col from user_extra limit :n) e left join user u on u.id = e.col limit 1 offset 0",
+		},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				executor, _, _, _, ctx := createExecutorEnv(t)
+				run := func(bindVars map[string]*querypb.BindVariable) (*sqltypes.Result, error) {
+					if !stream {
+						return executorExec(ctx, executor, &vtgatepb.Session{TargetString: "@primary"}, tc.query, bindVars)
+					}
+					var qr *sqltypes.Result
+					err := executor.StreamExecute(ctx, nil, "TestSubQueryLimitZeroBind", econtext.NewSafeSession(nil), tc.query, bindVars, false, func(r *sqltypes.Result) error {
+						if qr == nil {
+							qr = &sqltypes.Result{Fields: r.Fields}
+						}
+						qr.Rows = append(qr.Rows, r.Rows...)
+						return nil
+					})
+					if err != nil {
+						return nil, err
+					}
+					return qr, nil
+				}
+
+				_, err := run(map[string]*querypb.BindVariable{"n": sqltypes.Int64BindVariable(-1)})
+				require.Error(t, err)
+
+				qr, err := run(map[string]*querypb.BindVariable{"n": sqltypes.Int64BindVariable(0)})
+				require.NoError(t, err)
+				assert.Empty(t, qr.Rows)
+
+				qr, err = run(map[string]*querypb.BindVariable{"n": sqltypes.Int64BindVariable(2)})
+				require.NoError(t, err)
+				assert.Len(t, qr.Rows, 1)
+			})
+		}
+	}
 }
 
 func TestSelectUsingMultiEqualOnLookupColumn(t *testing.T) {
