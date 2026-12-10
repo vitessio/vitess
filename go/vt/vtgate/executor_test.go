@@ -4607,7 +4607,9 @@ func TestTargetedSetOnReservedConnection(t *testing.T) {
 // transaction begins on it, and then fail inside the transaction. The
 // connection is marked under no transaction, so a 1766 under this one
 // doesn't clear the mark, and its next query fails instead of running on a
-// value the session doesn't store.
+// value the session doesn't store. A transaction with no reserved
+// connection can't be marked, so a SET with no known outcome there keeps
+// the value.
 func TestTargetedSetInTransaction(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -4641,6 +4643,24 @@ func TestTargetedSetInTransaction(t *testing.T) {
 			require.ErrorContains(t, env.execErr(session, "select 1 from user"), "within a transaction")
 		})
 	}
+	t.Run("transaction with no reserved connection", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first := env.primaries["-20"]
+		first.SettingsPool = true
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded + ":-20", EnableSystemSettings: true})
+		env.exec(t, session, "begin")
+		env.exec(t, session, "select 1 from user")
+		sent(first)
+
+		first.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+		// the pre-queries that reserve the transaction's connection apply it
+		failSQL(first, "set time_zone = '+01:00'", nil, deadline())
+		require.ErrorContains(t, env.execErr(session, "set time_zone = '+01:00'"), "deadline")
+		ss := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY)
+		require.NotZero(t, ss.TransactionId)
+		require.Zero(t, ss.ReservedId)
+		assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"], "the transaction may hold it")
+	})
 }
 
 // TestTargetedSetKeyRange is mattlord's point 5: a SET targeted at a key

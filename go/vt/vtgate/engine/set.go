@@ -347,8 +347,12 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		// The expression was evaluated on rss[0] only, so the set runs only
 		// there.
 		if err := vterrors.Aggregate(svs.execSetStatement(ctx, vcursor, rss[:1], env, storedValue)); err != nil {
-			// The statement failed, so the session must not store its value.
-			restore()
+			// The statement failed, so the session must not store its value,
+			// unless a transaction with no reserved connection may hold it:
+			// it can't be marked, as sendToConnections explains.
+			if !mayHaveApplied(err) || !vcursor.Session().InTransactionWithoutReservedConn(rss[:1]) {
+				restore()
+			}
 			// With no known outcome, the reserved connection may have applied
 			// it anyway, so its next catch-up sends the session's value.
 			if mayHaveApplied(err) {
