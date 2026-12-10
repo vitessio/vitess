@@ -122,6 +122,26 @@ func TestGetConnFailsOnUnreadableAuthFile(t *testing.T) {
 	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
 }
 
+// TestWithRetryDoesNotRetryUnusableAuthFile checks that withRetry returns an
+// unusable auth file's error on the first attempt: a retry cannot succeed
+// until the file is fixed, and would only add the retry backoff to every topo
+// call.
+func TestWithRetryDoesNotRetryUnusableAuthFile(t *testing.T) {
+	oldAuthFile := authFile
+	authFile = filepath.Join(t.TempDir(), "does-not-exist")
+	t.Cleanup(func() { authFile = oldAuthFile })
+
+	c := Connect("127.0.0.1:0")
+	retriesBefore := zkConnAcquisitionRetry.Get()
+	err := c.withRetry(t.Context(), func(conn *zk.Conn) error {
+		require.FailNow(t, "withRetry must not run the action without a session")
+		return nil
+	})
+	require.ErrorContains(t, err, "failed to read topo-zk-auth-file")
+	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+	assert.Equal(t, retriesBefore, zkConnAcquisitionRetry.Get(), "withRetry must not retry an unusable auth file")
+}
+
 // TestReadAuthFile checks the scheme and credential that readAuthFile returns
 // when no auth file is set, and for well-formed files: trailing line endings,
 // CRLF included, are dropped, so the identity matches
