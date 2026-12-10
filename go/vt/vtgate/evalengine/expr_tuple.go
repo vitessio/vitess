@@ -54,6 +54,7 @@ func (tuple TupleExpr) compile(c *compiler) (ctype, error) {
 			return ctype{}, err
 		}
 		f |= t.Flag & flagNullable
+		c.compileBoolean(arg, 1)
 	}
 	c.asm.PackTuple(len(tuple))
 	return ctype{Type: sqltypes.Tuple, Flag: f, Col: collationBinary}, nil

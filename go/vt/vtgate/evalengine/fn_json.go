@@ -490,14 +490,14 @@ func (call *builtinJSONContainsPath) compile(c *compiler) (ctype, error) {
 
 	if !call.Arguments[1].constant() {
 		if c.typeEnv != nil {
-			return c.typeOnlyCall(call.Arguments, 1, ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagIsBoolean | flagNullable})
+			return c.typeOnlyCall(call.Arguments, 1, ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagNullable})
 		}
 		return ctype{}, c.unsupported(call)
 	}
 
 	if !slice.All(call.Arguments[2:], func(expr IR) bool { return expr.constant() }) {
 		if c.typeEnv != nil {
-			return c.typeOnlyCall(call.Arguments, 1, ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagIsBoolean | flagNullable})
+			return c.typeOnlyCall(call.Arguments, 1, ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagNullable})
 		}
 		return ctype{}, c.unsupported(call)
 	}
@@ -528,7 +528,7 @@ func (call *builtinJSONContainsPath) compile(c *compiler) (ctype, error) {
 
 	c.asm.jumpDestination(skip)
 
-	return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagIsBoolean | flagNullable}, nil
+	return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagNullable}, nil
 }
 
 type jsonMatch int8

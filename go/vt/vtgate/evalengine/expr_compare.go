@@ -599,7 +599,7 @@ func (expr *ComparisonExpr) compileAsTuple(c *compiler) (ctype, error) {
 	switch expr.Op.(type) {
 	case compareNullSafeEQ:
 		c.asm.CmpTupleNullsafe(c.env.CollationEnv())
-		return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagIsBoolean}, nil
+		return ctype{Type: sqltypes.Int64, Col: collationNumeric}, nil
 	case compareEQ:
 		c.asm.CmpTuple(c.env.CollationEnv(), true)
 		c.asm.Cmp_eq_n()
@@ -621,7 +621,7 @@ func (expr *ComparisonExpr) compileAsTuple(c *compiler) (ctype, error) {
 	default:
 		panic("invalid comparison operator")
 	}
-	return ctype{Type: sqltypes.Int64, Flag: flagNullable | flagIsBoolean, Col: collationNumeric}, nil
+	return ctype{Type: sqltypes.Int64, Flag: flagNullable, Col: collationNumeric}, nil
 }
 
 func (expr *ComparisonExpr) compile(c *compiler) (ctype, error) {
@@ -718,7 +718,7 @@ func (expr *ComparisonExpr) compileComparison(c *compiler) (ctype, error) {
 		c.asm.CmpNum_ff()
 	}
 
-	cmptype := ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagIsBoolean}
+	cmptype := ctype{Type: sqltypes.Int64, Col: collationNumeric}
 	if nullable {
 		cmptype.Flag |= nullableFlags(lt.Flag | rt.Flag)
 	}
@@ -778,6 +778,9 @@ func (i *InExpr) compareList(collationEnv *collations.Environment, declared *dec
 	// whose element values carry the declared types of the expanded list.
 	asJSON := plan == inJSONYes || plan == inJSONUnknown && tupleHoldsJSON(rhs)
 	var lj *evalJSON
+	_, row := lhs.(*evalTuple)
+	severalRows := row && len(rhs.t) > 1
+
 	var foundNull, found bool
 	for idx, rtuple := range rhs.t {
 		var numeric int
@@ -799,6 +802,8 @@ func (i *InExpr) compareList(collationEnv *collations.Environment, declared *dec
 			}
 		case rtuple != nil && rtuple.SQLType() == sqltypes.TypeJSON:
 			numeric, err = evalCompareCaseJSON(lhs, rtuple, declared.valueClass(0, lhs), classJSON, compareCaseEQ{}, collationEnv)
+		case severalRows:
+			numeric, isNull, err = evalCompareRows(lhs, rtuple, collationEnv)
 		default:
 			numeric, isNull, err = evalCompareAll(lhs, rtuple, true, collationEnv)
 		}
@@ -863,6 +868,44 @@ func (i *InExpr) jsonOperand(declared *declaredLookup, k int, e eval) (*evalJSON
 		}
 	}
 	return argToJSON(e)
+}
+
+// evalCompareRows compares the row of an IN with one of the several rows in
+// its list. MySQL compares these column by column by the type of the left
+// element and never as JSON, so no element is a boolean: a predicate that
+// faces a JSON value is a number, and a JSON boolean that faces an integer
+// is 1 or 0.
+func evalCompareRows(l, r eval, collationEnv *collations.Environment) (int, bool, error) {
+	if l == nil || r == nil {
+		return 0, true, nil
+	}
+	if lrow, rrow, ok := compareAsTuples(l, r); ok {
+		var seenNull bool
+		for idx, lel := range lrow.t {
+			n, isNull, err := evalCompareRows(lel, rrow.t[idx], collationEnv)
+			switch {
+			case err != nil:
+				return 0, false, err
+			case isNull:
+				seenNull = true
+			case n != 0:
+				return n, false, nil
+			}
+		}
+		return 0, seenNull, nil
+	}
+	lj, _ := l.(*evalJSON)
+	rj, _ := r.(*evalJSON)
+	switch {
+	case rj != nil && rj.Type() == json.TypeBoolean && sqltypes.IsIntegral(l.SQLType()):
+		r = evalToInt64(rj)
+	case rj != nil:
+		l = evalBooleanToNumber(l)
+	case lj != nil:
+		r = evalBooleanToNumber(r)
+	}
+	n, err := evalCompare(l, r, collationEnv)
+	return n, false, err
 }
 
 // tupleHoldsJSON reports whether an expanded tuple has a JSON element.
@@ -1049,6 +1092,7 @@ func (expr *InExpr) compileIn(c *compiler) (ctype, error) {
 		if table := expr.compileTable(lhs, rhs); table != nil {
 			c.asm.In_table(expr.Negate, table)
 		} else {
+			c.compileBoolean(expr.Left, 1)
 			// Compile the elements individually instead of through
 			// TupleExpr.compile, which discards the element types and flags.
 			classes := make([]cmpClass, 1+len(rhs))
@@ -1063,6 +1107,7 @@ func (expr *InExpr) compileIn(c *compiler) (ctype, error) {
 				if plan == inJSONUnknown && idx < expr.JSONScanRHS && et.Type == sqltypes.TypeJSON {
 					plan = inJSONYes
 				}
+				c.compileBoolean(el, 1)
 			}
 			if plan == inJSONUnknown {
 				plan = inJSONNo
@@ -1071,7 +1116,7 @@ func (expr *InExpr) compileIn(c *compiler) (ctype, error) {
 			c.asm.In_slow(c.env.CollationEnv(), expr, plan, classes)
 		}
 
-		return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagIsBoolean | (nullableFlags(lhs.Flag) | (rt.Flag & flagNullable))}, nil
+		return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: nullableFlags(lhs.Flag) | (rt.Flag & flagNullable)}, nil
 	case *BindVariable:
 
 		if rhs.Type != sqltypes.Tuple {
@@ -1084,7 +1129,7 @@ func (expr *InExpr) compileIn(c *compiler) (ctype, error) {
 		}
 
 		c.asm.In_slow(c.env.CollationEnv(), expr, plan, []cmpClass{declaredClass(lhs)})
-		return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagIsBoolean | (nullableFlags(lhs.Flag) | (rt.Flag & flagNullable))}, nil
+		return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: nullableFlags(lhs.Flag) | (rt.Flag & flagNullable)}, nil
 	default:
 		panic("unreachable")
 	}
@@ -1822,12 +1867,12 @@ func (expr *BetweenExpr) compileBetween(c *compiler) (ctype, error) {
 		c.asm.Between(c.env.CollationEnv(), expr.Negate, expr.SameBounds, plan)
 	}
 	c.asm.jumpDestination(skip)
-	return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagIsBoolean | nullableFlags(lt.Flag|ft.Flag|tt.Flag)}, nil
+	return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: nullableFlags(lt.Flag | ft.Flag | tt.Flag)}, nil
 }
 
 func (l *LikeExpr) matchWildcard(left, right []byte, coll collations.ID) bool {
 	if l.Match != nil && l.MatchCollation == coll {
-		return l.Match.Match(left)
+		return l.Match.Match(left) == !l.Negate
 	}
 	fullColl := colldata.Lookup(coll)
 	wc := fullColl.Wildcard(right, 0, 0, 0)
@@ -1922,5 +1967,5 @@ func (expr *LikeExpr) compile(c *compiler) (ctype, error) {
 	}
 
 	c.asm.jumpDestination(skip1, skip2)
-	return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagIsBoolean | flagNullable}, nil
+	return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagNullable}, nil
 }

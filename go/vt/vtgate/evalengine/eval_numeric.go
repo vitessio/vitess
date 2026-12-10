@@ -115,7 +115,7 @@ func newEvalBool(b bool) *evalInt64 {
 // other value as it is: a function that returns one of its arguments does not
 // return a boolean.
 func evalBooleanToNumber(e eval) eval {
-	if b, ok := e.(*evalInt64); ok && (b == evalBoolTrue || b == evalBoolFalse) {
+	if b, ok := e.(*evalInt64); ok && b.isBoolean {
 		return newEvalInt64(b.i)
 	}
 	return e

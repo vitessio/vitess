@@ -445,6 +445,15 @@ func (asm *assembler) BitwiseNot_u() {
 	}, "BIT_NOT UINT64(SP-1)")
 }
 
+func (asm *assembler) Boolean(offset int) {
+	asm.emit(func(env *ExpressionEnv) int {
+		if arg, ok := env.vm.stack[env.vm.sp-offset].(*evalInt64); ok {
+			arg.isBoolean = true
+		}
+		return 1
+	}, "BOOL INT64(SP-%d)", offset)
+}
+
 func (asm *assembler) Cmp_eq() {
 	asm.adjustStack(1)
 	asm.emit(func(env *ExpressionEnv) int {

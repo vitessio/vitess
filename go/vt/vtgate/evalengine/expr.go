@@ -63,7 +63,8 @@ func isBoolean(expr IR) bool {
 	case *Column:
 		return expr.boolean
 	case *Literal:
-		return expr.inner == evalBoolTrue || expr.inner == evalBoolFalse
+		lit, ok := expr.inner.(*evalInt64)
+		return ok && lit.isBoolean
 	default:
 		return false
 	}
