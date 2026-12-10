@@ -55,6 +55,7 @@ import (
 
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
+	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtctldatapb "vitess.io/vitess/go/vt/proto/vtctldata"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	vttimepb "vitess.io/vitess/go/vt/proto/vttime"
@@ -68,6 +69,19 @@ type workflowFetcher struct {
 
 	logger logutil.Logger
 	parser *sqlparser.Parser
+}
+
+// shardWorkflows holds the shard metadata, primary tablet, and VReplication
+// workflows fetched for a single shard.
+type shardWorkflows struct {
+	// shard is the ShardInfo fetched from global topology.
+	shard *topo.ShardInfo
+
+	// tablet is the shard primary tablet that served the workflows response.
+	tablet *topo.TabletInfo
+
+	// workflows is the tablet's ReadVReplicationWorkflows response.
+	workflows *tabletmanagerdatapb.ReadVReplicationWorkflowsResponse
 }
 
 type workflowMetadata struct {
@@ -100,7 +114,7 @@ ORDER BY
 func (wf *workflowFetcher) fetchWorkflowsByShard(
 	ctx context.Context,
 	req *vtctldatapb.GetWorkflowsRequest,
-) (map[*topo.TabletInfo]*tabletmanagerdatapb.ReadVReplicationWorkflowsResponse, error) {
+) ([]*shardWorkflows, error) {
 	readReq := &tabletmanagerdatapb.ReadVReplicationWorkflowsRequest{}
 	if req.Workflow != "" {
 		readReq.IncludeWorkflows = []string{req.Workflow}
@@ -116,7 +130,7 @@ func (wf *workflowFetcher) fetchWorkflowsByShard(
 		return nil, err
 	}
 
-	results := make(map[*topo.TabletInfo]*tabletmanagerdatapb.ReadVReplicationWorkflowsResponse, len(shards))
+	results := make([]*shardWorkflows, 0, len(shards))
 
 	err = wf.forAllShards(ctx, req.Keyspace, shards, func(ctx context.Context, si *topo.ShardInfo) error {
 		primary, err := wf.ts.GetTablet(ctx, si.PrimaryAlias)
@@ -134,7 +148,11 @@ func (wf *workflowFetcher) fetchWorkflowsByShard(
 		}
 		m.Lock()
 		defer m.Unlock()
-		results[primary] = wres
+		results = append(results, &shardWorkflows{
+			shard:     si,
+			tablet:    primary,
+			workflows: wres,
+		})
 		return nil
 	})
 	if err != nil {
@@ -146,7 +164,7 @@ func (wf *workflowFetcher) fetchWorkflowsByShard(
 
 func (wf *workflowFetcher) fetchCopyStatesByShardStream(
 	ctx context.Context,
-	workflowsByShard map[*topo.TabletInfo]*tabletmanagerdatapb.ReadVReplicationWorkflowsResponse,
+	workflowsByShard []*shardWorkflows,
 ) (map[string][]*vtctldatapb.Workflow_Stream_CopyState, error) {
 	m := sync.Mutex{}
 
@@ -179,9 +197,10 @@ func (wf *workflowFetcher) fetchCopyStatesByShardStream(
 	}
 
 	fetchCopyStatesEg, fetchCopyStatesCtx := errgroup.WithContext(ctx)
-	for tablet, result := range workflowsByShard {
-		streamIds := make([]int32, 0, len(result.Workflows))
-		for _, wf := range result.Workflows {
+	for _, sw := range workflowsByShard {
+		workflows := sw.workflows.GetWorkflows()
+		streamIds := make([]int32, 0, len(workflows))
+		for _, wf := range workflows {
 			for _, stream := range wf.Streams {
 				streamIds = append(streamIds, stream.Id)
 			}
@@ -192,7 +211,7 @@ func (wf *workflowFetcher) fetchCopyStatesByShardStream(
 		}
 
 		fetchCopyStatesEg.Go(func() error {
-			return fetchCopyStates(fetchCopyStatesCtx, tablet, streamIds)
+			return fetchCopyStates(fetchCopyStatesCtx, sw.tablet, streamIds)
 		})
 	}
 	if err := fetchCopyStatesEg.Wait(); err != nil {
@@ -249,14 +268,14 @@ func (wf *workflowFetcher) getWorkflowCopyStates(ctx context.Context, tablet *to
 
 func (wf *workflowFetcher) buildWorkflows(
 	ctx context.Context,
-	results map[*topo.TabletInfo]*tabletmanagerdatapb.ReadVReplicationWorkflowsResponse,
+	results []*shardWorkflows,
 	copyStatesByShardStreamId map[string][]*vtctldatapb.Workflow_Stream_CopyState,
 	req *vtctldatapb.GetWorkflowsRequest,
 ) ([]*vtctldatapb.Workflow, error) {
 	workflowsMap := make(map[string]*vtctldatapb.Workflow, len(results))
 	workflowMetadataMap := make(map[string]*workflowMetadata, len(results))
 
-	for tablet, result := range results {
+	for _, sw := range results {
 		// In the old implementation, we knew we had at most one (0 <= N <= 1)
 		// workflow for each shard primary we queried. There might be multiple
 		// rows (streams) comprising that workflow, so we would aggregate the
@@ -268,7 +287,7 @@ func (wf *workflowFetcher) buildWorkflows(
 		// to a workflow we're already aggregating, or if it's a workflow we
 		// haven't seen yet for that shard primary. We use the workflow name to
 		// dedupe for this.
-		for _, wfres := range result.Workflows {
+		for _, wfres := range sw.workflows.GetWorkflows() {
 			workflowName := wfres.Workflow
 			workflow, ok := workflowsMap[workflowName]
 			if !ok {
@@ -285,7 +304,7 @@ func (wf *workflowFetcher) buildWorkflows(
 			}
 
 			metadata := workflowMetadataMap[workflowName]
-			err := wf.scanWorkflow(ctx, workflow, wfres, tablet, metadata, copyStatesByShardStreamId, req.Keyspace)
+			err := scanWorkflow(workflow, wfres, sw.tablet, sw.shard, metadata, copyStatesByShardStreamId)
 			if err != nil {
 				return nil, err
 			}
@@ -324,30 +343,34 @@ func (wf *workflowFetcher) buildWorkflows(
 	return maps.Values(workflowsMap), nil
 }
 
-func (wf *workflowFetcher) scanWorkflow(
-	ctx context.Context,
+// cloneTabletControls deep-copies a slice of shard tablet controls so workflows
+// sharing a ShardInfo snapshot do not alias mutable protobuf entries.
+func cloneTabletControls(controls []*topodatapb.Shard_TabletControl) []*topodatapb.Shard_TabletControl {
+	if controls == nil {
+		return nil
+	}
+	cloned := make([]*topodatapb.Shard_TabletControl, len(controls))
+	for i, tc := range controls {
+		cloned[i] = tc.CloneVT()
+	}
+	return cloned
+}
+
+func scanWorkflow(
 	workflow *vtctldatapb.Workflow,
 	res *tabletmanagerdatapb.ReadVReplicationWorkflowResponse,
 	tablet *topo.TabletInfo,
+	si *topo.ShardInfo,
 	meta *workflowMetadata,
 	copyStatesByShardStreamId map[string][]*vtctldatapb.Workflow_Stream_CopyState,
-	keyspace string,
 ) error {
 	shardStreamKey := fmt.Sprintf("%s/%s", tablet.Shard, tablet.AliasString())
 	shardStream, ok := workflow.ShardStreams[shardStreamKey]
 	if !ok {
-		ctx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
-		defer cancel()
-
-		si, err := wf.ts.GetShard(ctx, keyspace, tablet.Shard)
-		if err != nil {
-			return err
-		}
-
 		shardStream = &vtctldatapb.Workflow_ShardStream{
 			Streams:          nil,
-			TabletControls:   si.TabletControls,
-			IsPrimaryServing: si.IsPrimaryServing,
+			TabletControls:   cloneTabletControls(si.GetTabletControls()),
+			IsPrimaryServing: si.GetIsPrimaryServing(),
 		}
 
 		workflow.ShardStreams[shardStreamKey] = shardStream
