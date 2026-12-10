@@ -221,8 +221,16 @@ func TestInit(t *testing.T) {
 		sslMode       vttls.SslMode
 		socket        string
 		tlsMinVersion string
-		wantErr       string
-		wantWarning   bool
+		// socketOnly leaves the host and the default socket unset, as
+		// VTTablet does when only --db-socket is set.
+		socketOnly bool
+		// appUseTCP makes the app user connect over TCP to the port.
+		appUseTCP bool
+		// legacyFlags enables TLS with the CapabilityClientSSL flag
+		// instead of UseSSL and an SSL mode.
+		legacyFlags bool
+		wantErr     string
+		wantWarning bool
 	}{{
 		name:          "a disallowed version with TLS in use",
 		sslMode:       vttls.Required,
@@ -264,6 +272,33 @@ func TestInit(t *testing.T) {
 		sslMode:       vttls.Preferred,
 		socket:        "b",
 		tlsMinVersion: "TLSv1.1",
+	}, {
+		// erepl gets neither the global socket nor a default one, so
+		// preferred counts as TLS for it alone, and nothing connects as it.
+		name:          "a disallowed version with TLS preferred over only the global socket",
+		sslMode:       vttls.Preferred,
+		socket:        "b",
+		socketOnly:    true,
+		tlsMinVersion: "TLSv1.1",
+	}, {
+		// Without a host, the app user connects to localhost over TCP.
+		name:          "a disallowed version with TLS preferred over TCP to the global port",
+		sslMode:       vttls.Preferred,
+		socket:        "b",
+		socketOnly:    true,
+		appUseTCP:     true,
+		tlsMinVersion: "TLSv1.1",
+		wantErr:       "for the app user: TLS version TLSv1.1 is no longer supported",
+	}, {
+		name:          "a disallowed version with TLS enabled by the legacy flag",
+		legacyFlags:   true,
+		tlsMinVersion: "TLSv1.1",
+		wantErr:       "for the app user: TLS version TLSv1.1 is no longer supported",
+	}, {
+		name:          "the deprecated version with TLS enabled by the legacy flag",
+		legacyFlags:   true,
+		tlsMinVersion: "TLSv1.2",
+		wantWarning:   true,
 	}}
 	for _, tc := range tlsCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -277,8 +312,21 @@ func TestInit(t *testing.T) {
 				Dba: UserConfig{User: "dba", UseSSL: true},
 				App: UserConfig{User: "app", UseSSL: true},
 			}
+			defaultSocketFile := "default"
+			if tc.socketOnly {
+				dbConfigs.Host = ""
+				defaultSocketFile = ""
+				// As VTTablet's --db-erepl-use-ssl default does.
+				dbConfigs.externalRepl.UseSSL = true
+			}
+			dbConfigs.App.UseTCP = tc.appUseTCP
+			if tc.legacyFlags {
+				dbConfigs.Flags = mysql.CapabilityClientSSL
+				dbConfigs.Dba.UseSSL = false
+				dbConfigs.App.UseSSL = false
+			}
 			logs := logtest.Capture(t, slog.LevelWarn)
-			err := dbConfigs.InitWithSocket("default", collations.MySQL8())
+			err := dbConfigs.InitWithSocket(defaultSocketFile, collations.MySQL8())
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))

@@ -464,13 +464,20 @@ func (dbcfgs *DBConfigs) InitWithSocket(
 			cp.SslCaPath = dbcfgs.SslCaPath
 			cp.SslCert = dbcfgs.SslCert
 			cp.SslKey = dbcfgs.SslKey
-			cp.TLSMinVersion = dbcfgs.TLSMinVersion
 			cp.ServerName = dbcfgs.ServerName
 		}
+		// The legacy CapabilityClientSSL flag enables TLS without UseSSL,
+		// so the minimal TLS version applies to every user: it only takes
+		// effect when the connection uses TLS.
+		cp.TLSMinVersion = dbcfgs.TLSMinVersion
 		// A connection checks the minimal TLS version only when it starts
 		// its TLS handshake. Check it here too, so that a process whose
-		// connections can't succeed fails at startup instead.
-		if cp.SslEnabled() {
+		// connections can't succeed fails at startup instead. A user with
+		// no host, socket or port, such as erepl when only the global
+		// socket is set, has no connection to check. Without a host or a
+		// socket, a port still reaches localhost over TCP.
+		hasAddress := cp.Host != "" || cp.UnixSocket != "" || cp.Port != 0
+		if hasAddress && cp.SslEnabled() {
 			tlsMinVersion, err := vttls.TLSVersionToNumber(cp.TLSMinVersion)
 			if err != nil {
 				return vterrors.Wrapf(err, "invalid minimal TLS version for the %s user", userKey)
