@@ -50,6 +50,24 @@ type (
 	}
 )
 
+// isBoolean tells whether MySQL takes the result of expr for a boolean when
+// it compares it with a JSON value or converts it to one. It does so for a
+// predicate and for the literals TRUE and FALSE, and for nothing that is
+// computed from them.
+func isBoolean(expr IR) bool {
+	switch expr := expr.(type) {
+	case *BetweenExpr, *ComparisonExpr, *InExpr, *IsExpr, *LikeExpr, *LogicalExpr, *NotExpr,
+		*builtinIsIPV4, *builtinIsIPV4Compat, *builtinIsIPV4Mapped, *builtinIsIPV6, *builtinIsUUID,
+		*builtinJSONContainsPath, *builtinRegexpLike:
+		return true
+	case *Literal:
+		lit, ok := expr.inner.(*evalInt64)
+		return ok && lit.isBoolean
+	default:
+		return false
+	}
+}
+
 func (expr *BinaryExpr) arguments(env *ExpressionEnv) (eval, eval, error) {
 	left, err := expr.Left.eval(env)
 	if err != nil {

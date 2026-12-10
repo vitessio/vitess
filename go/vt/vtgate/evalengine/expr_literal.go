@@ -66,9 +66,6 @@ func (l *Literal) typeof(*ExpressionEnv) (ctype, error) {
 		if e.i == math.MinInt64 {
 			f |= flagIntegerUdf
 		}
-		if e.isBoolean {
-			f |= flagIsBoolean
-		}
 		if e.bitLiteral {
 			f |= flagBit
 		}
