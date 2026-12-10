@@ -536,7 +536,8 @@ func restoreForBackup(ctx context.Context, mysqlTermHandler *mySQLTermHandler, t
 		err := mysqlTermHandler.ignoreTermsFor(func() error {
 			var err error
 
-			restorePos, err = mysqlctl.CloneFromDonor(ctx, topoServer, mysqld, mycnf, initKeyspace, initShard)
+			restorePos, err = mysqlctl.CloneFromDonor(ctx, topoServer, mysqld, mycnf,
+				dbconfigs.GlobalDBConfigs.TLSMinVersion, initKeyspace, initShard)
 
 			return err
 		})

@@ -18,9 +18,12 @@ package mysqlctl
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -36,9 +39,11 @@ import (
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/test/utils"
 	"vitess.io/vitess/go/vt/dbconfigs"
+	"vitess.io/vitess/go/vt/log/logtest"
 	"vitess.io/vitess/go/vt/logutil"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	"vitess.io/vitess/go/vt/tlstest"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/vtenv"
@@ -512,6 +517,44 @@ func createCloneFromDonorTestEnv(t *testing.T, donorHost string, donorPort int) 
 	}
 }
 
+// useTLS12Donor points the donor tablet at a mock donor that offers TLS 1.2
+// at most, as a MySQL server built against OpenSSL older than 1.1.1 does,
+// and has the recipient clone from it over TLS. Closing the listener at
+// cleanup ends the goroutine that accepts its connections.
+func useTLS12Donor(t *testing.T, env *cloneFromDonorTestEnv) {
+	t.Helper()
+	authServer := mysql.NewAuthServerStatic("", `{"clone_user": [{"Password": "password"}]}`, 0)
+	listener, err := mysql.NewListener("tcp", "127.0.0.1:", authServer, &mockDonorHandler{t: t},
+		0, 0, false, false, 0, 0, false)
+	require.NoError(t, err)
+	t.Cleanup(listener.Close)
+
+	root := t.TempDir()
+	tlstest.CreateCA(root)
+	tlstest.CreateSignedCert(root, tlstest.CA, "01", "server", "localhost")
+	serverConfig, err := vttls.ServerConfig(filepath.Join(root, "server-cert.pem"),
+		filepath.Join(root, "server-key.pem"), "", "", "")
+	require.NoError(t, err)
+	serverConfig.MinVersion = tls.VersionTLS12
+	serverConfig.MaxVersion = tls.VersionTLS12
+	listener.TLSConfig.Store(serverConfig)
+	go listener.Accept()
+
+	env.donorPort = listener.Addr().(*net.TCPAddr).Port
+	setPort := func(tablet *topodatapb.Tablet) error {
+		tablet.MysqlPort = int32(env.donorPort)
+		return nil
+	}
+	_, err = env.ts.UpdateTabletFields(env.ctx, env.donorAlias, setPort)
+	require.NoError(t, err)
+	dbconfigs.GlobalDBConfigs.CloneUser.UseSSL = true
+	env.mysqld.ExpectedExecuteSuperQueryList = []string{
+		fmt.Sprintf("SET GLOBAL clone_valid_donor_list = '%s:%d'", env.donorHost, env.donorPort),
+		fmt.Sprintf("CLONE INSTANCE FROM 'clone_user'@'%s':%d IDENTIFIED BY 'password' REQUIRE SSL",
+			env.donorHost, env.donorPort),
+	}
+}
+
 // mockDonorHandler is used to create a minimal mysqld server that the recipient
 // can connect to to verify it's safe to CLONE from.
 type mockDonorHandler struct {
@@ -602,6 +645,8 @@ func TestCloneFromDonor(t *testing.T) {
 	donorHost := listener.Addr().(*net.TCPAddr).IP.String()
 	donorPort := listener.Addr().(*net.TCPAddr).Port
 
+	// donorLogs captures a case's warnings from its setup on.
+	var donorLogs *logtest.Logs
 	testCases := []struct {
 		name             string
 		cloneFromPrimary bool
@@ -611,9 +656,11 @@ func TestCloneFromDonor(t *testing.T) {
 		// restart after CLONE returns ERRestartServerFailed.
 		mycnf            *Mycnf
 		cancelCtxOnClone bool // cancel the ctx when the CLONE command executes
-		wantErr          bool
-		wantErrContains  string
-		assertResult     func(*testing.T, *cloneFromDonorTestEnv)
+		// tlsMinVersion is the minimal TLS version passed to CloneFromDonor.
+		tlsMinVersion   string
+		wantErr         bool
+		wantErrContains string
+		assertResult    func(*testing.T, *cloneFromDonorTestEnv)
 	}{
 		{
 			name:             "both cloneFromPrimary and cloneFromTablet specified",
@@ -697,6 +744,57 @@ func TestCloneFromDonor(t *testing.T) {
 			},
 			wantErr:         true,
 			wantErrContains: "failed to get position after clone",
+		},
+		{
+			// A donor without TLS 1.3 is reached with the deprecated TLSv1.2.
+			name:            "clone over TLS from a donor without TLS 1.3, with TLSv1.2",
+			cloneFromTablet: "cell1-100",
+			setup: func(t *testing.T, env *cloneFromDonorTestEnv) {
+				useTLS12Donor(t, env)
+				donorLogs = logtest.Capture(t, slog.LevelWarn)
+			},
+			tlsMinVersion: "TLSv1.2",
+			wantErr:       false,
+			assertResult: func(t *testing.T, env *cloneFromDonorTestEnv) {
+				// No local connection uses TLS here, so only the clone warns.
+				assert.Contains(t, donorLogs.String(), "minimal TLS version is deprecated")
+			},
+		},
+		{
+			name:            "clone over TLS from a donor without TLS 1.3, by default",
+			cloneFromTablet: "cell1-100",
+			setup: func(t *testing.T, env *cloneFromDonorTestEnv) {
+				useTLS12Donor(t, env)
+				// The donor check fails before either query runs.
+				env.mysqld.ExpectedExecuteSuperQueryList = []string{}
+			},
+			wantErr:         true,
+			wantErrContains: "protocol version not supported",
+		},
+		{
+			// The version is checked before anything runs on the recipient.
+			name:            "clone over TLS with a refused minimal TLS version",
+			cloneFromTablet: "cell1-100",
+			setup: func(t *testing.T, env *cloneFromDonorTestEnv) {
+				dbconfigs.GlobalDBConfigs.CloneUser.UseSSL = true
+				env.mysqld.ExpectedExecuteSuperQueryList = []string{}
+			},
+			tlsMinVersion:   "TLSv1.1",
+			wantErr:         true,
+			wantErrContains: "invalid minimal TLS version for the clone donor",
+		},
+		{
+			// The setting only matters, and only warns, with TLS.
+			name:            "clone without TLS with the deprecated minimal TLS version",
+			cloneFromTablet: "cell1-100",
+			setup: func(t *testing.T, env *cloneFromDonorTestEnv) {
+				donorLogs = logtest.Capture(t, slog.LevelWarn)
+			},
+			tlsMinVersion: "TLSv1.2",
+			wantErr:       false,
+			assertResult: func(t *testing.T, env *cloneFromDonorTestEnv) {
+				assert.NotContains(t, donorLogs.String(), "minimal TLS version is deprecated")
+			},
 		},
 		{
 			name:             "success with clone-from-primary",
@@ -942,7 +1040,8 @@ func TestCloneFromDonor(t *testing.T) {
 			}
 
 			// Execute CloneFromDonor
-			pos, err := CloneFromDonor(ctx, env.ts, env.mysqld, tc.mycnf, env.keyspace, env.shard)
+			pos, err := CloneFromDonor(ctx, env.ts, env.mysqld, tc.mycnf, tc.tlsMinVersion,
+				env.keyspace, env.shard)
 
 			// Verify results
 			if tc.wantErr {
