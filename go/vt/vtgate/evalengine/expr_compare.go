@@ -18,6 +18,8 @@ package evalengine
 
 import (
 	"bytes"
+	"slices"
+	"sync/atomic"
 
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/collations/colldata"
@@ -48,8 +50,88 @@ type (
 	InExpr struct {
 		BinaryExpr
 		Negate bool
+		// execConst remembers constForExecution once it was asked: every
+		// enclosing IN asks it of the INs nested in its list.
+		execConst, execConstKnown bool
+		// PrefixJSON aggregates the declared-JSON tri-state over the left
+		// operand and the RHS prefix MySQL's type scan inspects, proved at
+		// translation time before constant folding can erase a typed SQL
+		// NULL. Row elements never contribute.
+		PrefixJSON inJSONDomain
+		// JSONScanRHS counts the leading RHS elements of that scan:
+		// everything up to and including the first element that is not
+		// constant for one execution.
+		JSONScanRHS int
+		// JSONScanLate lists the operands of an unknown plan whose class
+		// resolves only during evaluation: 0 is the left operand and k the
+		// RHS element k-1.
+		JSONScanLate []int
+		// declared caches the declared classes an unknown plan resolves
+		// during evaluation.
+		declared *declaredClasses
 	}
 
+	// cmpOperands is a comparison whose operands select its comparison
+	// domain: the left operand first, then the scanned list elements of an
+	// IN.
+	cmpOperands interface {
+		cmpOperand(k int) IR
+		cmpOperandCount() int
+		// lateOperand reports whether the class of operand k resolves only
+		// during evaluation.
+		lateOperand(k int) bool
+		declaredClasses() *declaredClasses
+	}
+
+	// declaredClasses caches the declared comparison classes of the composite
+	// operands of one comparison, for every set of types that its late-typed
+	// leaves have resolved to.
+	declaredClasses struct {
+		// leaves are the untyped Column and BindVariable nodes under the
+		// operands.
+		leaves []typedIR
+		sets   atomic.Pointer[[]declaredClassSet]
+	}
+
+	// declaredClassSet holds the declared class of every composite operand
+	// under one set of leaf types; classUnknown when it does not resolve.
+	declaredClassSet struct {
+		sqlmode SQLMode
+		types   []ctype
+		classes []cmpClass
+	}
+
+	// cmpClass is the comparison result class of an operand's declared type,
+	// deciding the comparison domain of IN when a JSON operand participates.
+	cmpClass uint8
+
+	// inJSONDomain is the declared-JSON comparison plan of a scalar IN:
+	// definitely JSON, definitely not, or resolvable only from the element
+	// types of an execution-expanded tuple bind.
+	inJSONDomain uint8
+)
+
+// maxDeclaredClassSets bounds the leaf type sets cached per comparison; a
+// row outside them resolves its declared classes uncached.
+const maxDeclaredClassSets = 8
+
+const (
+	inJSONUnknown inJSONDomain = iota
+	inJSONNo
+	inJSONYes
+)
+
+const (
+	classUnknown cmpClass = iota
+	classNull             // untyped SQL NULL: neutral for domain selection
+	classJSON
+	classDateLike // DATE, DATETIME, TIMESTAMP
+	classTime
+	classString  // textual, binary, ENUM, SET
+	classNumeric // integral, decimal, float, YEAR, BIT
+)
+
+type (
 	ComparisonOp interface {
 		String() string
 		compare(collationEnv *collations.Environment, left, right eval) (boolean, error)
@@ -62,6 +144,15 @@ type (
 	compareGT         struct{}
 	compareGE         struct{}
 	compareNullSafeEQ struct{}
+
+	// compareCaseEQ is the equality between the base operand of a simple
+	// CASE and its WHEN operands: like MySQL, it never uses the JSON
+	// comparator.
+	compareCaseEQ struct {
+		// collatedBase and collatedWhen mark an operand written with a
+		// COLLATE clause, whose collation decides the comparison.
+		collatedBase, collatedWhen bool
+	}
 )
 
 var (
@@ -112,6 +203,12 @@ func (compareGE) compare(collationEnv *collations.Environment, left, right eval)
 func (compareNullSafeEQ) String() string { return "<=>" }
 func (compareNullSafeEQ) compare(collationEnv *collations.Environment, left, right eval) (boolean, error) {
 	cmp, err := evalCompareNullSafe(left, right, collationEnv)
+	return makeboolean(cmp == 0), err
+}
+
+func (compareCaseEQ) String() string { return "=" }
+func (op compareCaseEQ) compare(collationEnv *collations.Environment, left, right eval) (boolean, error) {
+	cmp, err := evalCompareCase(left, right, op, collationEnv)
 	return makeboolean(cmp == 0), err
 }
 
@@ -222,6 +319,19 @@ func evalCompareAll(lVal, rVal eval, fulleq bool, collationEnv *collations.Envir
 	}
 	n, err := evalCompare(lVal, rVal, collationEnv)
 	return n, false, err
+}
+
+// evalCompareCase compares the base operand of a simple CASE with a WHEN
+// operand, neither of which is a row or NULL: it matches evalCompare except
+// that JSON pairs go through evalCompareCaseJSON, as MySQL never uses the
+// JSON comparator here.
+func evalCompareCase(lVal, rVal eval, op compareCaseEQ, collationEnv *collations.Environment) (int, error) {
+	_, lIsJSON := lVal.(*evalJSON)
+	_, rIsJSON := rVal.(*evalJSON)
+	if lIsJSON || rIsJSON {
+		return evalCompareCaseJSON(lVal, rVal, op, collationEnv)
+	}
+	return evalCompare(lVal, rVal, collationEnv)
 }
 
 // For more details on comparison expression evaluation and type conversion:
@@ -422,7 +532,9 @@ func (expr *ComparisonExpr) compile(c *compiler) (ctype, error) {
 		}
 		swapped = c.compareNumericTypes(lt, rt)
 	case compareAsJSON(lt.Type, rt.Type):
-		if err := c.compareAsJSON(lt, rt); err != nil {
+		if op, ok := expr.Op.(compareCaseEQ); ok {
+			c.asm.CmpCaseJSON(op, c.env.CollationEnv())
+		} else if err := c.compareAsJSON(lt, rt); err != nil {
 			return ctype{}, err
 		}
 
@@ -438,7 +550,7 @@ func (expr *ComparisonExpr) compile(c *compiler) (ctype, error) {
 	}
 
 	switch expr.Op.(type) {
-	case compareEQ:
+	case compareEQ, compareCaseEQ:
 		c.asm.Cmp_eq()
 	case compareNE:
 		c.asm.Cmp_ne()
@@ -479,14 +591,32 @@ func (expr *ComparisonExpr) compile(c *compiler) (ctype, error) {
 	return cmptype, nil
 }
 
-func evalInExpr(collationEnv *collations.Environment, lhs eval, rhs *evalTuple) (boolean, error) {
+func evalInExpr(collationEnv *collations.Environment, lhs eval, rhs *evalTuple, plan inJSONDomain) (boolean, error) {
 	if lhs == nil {
 		return boolNULL, nil
 	}
 
+	// When a JSON operand participates in IN — by declared type, even when
+	// the value is SQL NULL — MySQL compares every pair as JSON, converting
+	// the non-JSON operands to JSON scalars (strings become string scalars,
+	// not parsed documents). Row (tuple) operands keep their per-column
+	// comparisons. An unresolved plan is the execution-expanded tuple bind,
+	// whose element values carry the declared types of the expanded list.
+	asJSON := plan == inJSONYes || plan == inJSONUnknown && tupleHoldsJSON(rhs)
+
 	var foundNull, found bool
 	for _, rtuple := range rhs.t {
-		numeric, isNull, err := evalCompareAll(lhs, rtuple, true, collationEnv)
+		var numeric int
+		var isNull bool
+		var err error
+		switch {
+		case asJSON && rtuple == nil:
+			isNull = true
+		case asJSON:
+			numeric, err = compareJSON(lhs, rtuple)
+		default:
+			numeric, isNull, err = evalCompareAll(lhs, rtuple, true, collationEnv)
+		}
 		if err != nil {
 			return boolNULL, err
 		}
@@ -510,6 +640,100 @@ func evalInExpr(collationEnv *collations.Environment, lhs eval, rhs *evalTuple) 
 	}
 }
 
+// tupleHoldsJSON reports whether an expanded tuple has a JSON element.
+func tupleHoldsJSON(tuple *evalTuple) bool {
+	for _, el := range tuple.t {
+		if el != nil && el.SQLType() == sqltypes.TypeJSON {
+			return true
+		}
+	}
+	return false
+}
+
+// resolvePrefixJSON resolves an unknown declared-JSON plan during
+// evaluation: the classes of the left operand and the scanned RHS prefix,
+// late-resolved from their declared types. An execution-expanded tuple bind
+// stays unresolved unless the left operand declares JSON: its element types
+// are inspected on the expanded values.
+func (i *InExpr) resolvePrefixJSON(env *ExpressionEnv, lhs eval, rtuple *evalTuple) inJSONDomain {
+	if _, ok := i.Right.(TupleExpr); !ok {
+		if class, _ := evalCmpClass(env, i, 0, lhs); class == classJSON {
+			return inJSONYes
+		}
+		return inJSONUnknown
+	}
+
+	val := func(k int) eval {
+		if k == 0 {
+			return lhs
+		}
+		if k <= len(rtuple.t) {
+			return rtuple.t[k-1]
+		}
+		return nil
+	}
+
+	var provisionalJSON bool
+	for _, k := range i.JSONScanLate {
+		v := val(k)
+		if v != nil && v.SQLType() != sqltypes.TypeJSON {
+			continue
+		}
+		class, provisional := evalCmpClass(env, i, k, v)
+		if class != classJSON {
+			continue
+		}
+		if !provisional {
+			return inJSONYes
+		}
+		provisionalJSON = true
+	}
+	if !provisionalJSON {
+		return inJSONNo
+	}
+
+	// Only composites hold a JSON value: their declarations win over the
+	// selected child's runtime representation.
+	for _, k := range i.JSONScanLate {
+		class, provisional := evalCmpClass(env, i, k, val(k))
+		if provisional {
+			if declared, ok := declaredOperandClass(env, i, k); ok {
+				class = declared
+			}
+		}
+		if class == classJSON {
+			return inJSONYes
+		}
+	}
+	return inJSONNo
+}
+
+func (i *InExpr) cmpOperand(k int) IR {
+	if k == 0 {
+		return i.Left
+	}
+	return i.Right.(TupleExpr)[k-1]
+}
+
+func (i *InExpr) cmpOperandCount() int {
+	tuple, ok := i.Right.(TupleExpr)
+	if !ok {
+		return 1
+	}
+	return 1 + min(i.JSONScanRHS, len(tuple))
+}
+
+func (i *InExpr) lateOperand(k int) bool {
+	if _, ok := i.Right.(TupleExpr); !ok {
+		return true
+	}
+	return slices.Contains(i.JSONScanLate, k)
+}
+
+func (i *InExpr) declaredClasses() *declaredClasses {
+	return i.declared
+}
+
 // eval implements the ComparisonOp interface
 func (i *InExpr) eval(env *ExpressionEnv) (eval, error) {
 	left, right, err := i.arguments(env)
@@ -520,7 +744,11 @@ func (i *InExpr) eval(env *ExpressionEnv) (eval, error) {
 	if !ok {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "rhs of an In operation should be a tuple")
 	}
-	in, err := evalInExpr(env.collationEnv, left, rtuple)
+	plan := i.PrefixJSON
+	if plan == inJSONUnknown && left != nil {
+		plan = i.resolvePrefixJSON(env, left, rtuple)
+	}
+	in, err := evalInExpr(env.collationEnv, left, rtuple, plan)
 	if err != nil {
 		return nil, err
 	}
@@ -562,9 +790,21 @@ func (i *InExpr) compileTable(lhs ctype, rhs TupleExpr) map[vthash.Hash]struct{}
 }
 
 func (expr *InExpr) compile(c *compiler) (ctype, error) {
+	if c.probe != nil {
+		return c.probeOnce(expr, expr.compileIn)
+	}
+	return expr.compileIn(c)
+}
+
+func (expr *InExpr) compileIn(c *compiler) (ctype, error) {
 	lhs, err := expr.Left.compile(c)
 	if err != nil {
-		return ctype{}, nil
+		return ctype{}, err
+	}
+
+	plan := expr.PrefixJSON
+	if plan == inJSONUnknown && lhs.Type == sqltypes.TypeJSON {
+		plan = inJSONYes
 	}
 
 	switch rhs := expr.Right.(type) {
@@ -573,11 +813,32 @@ func (expr *InExpr) compile(c *compiler) (ctype, error) {
 		if table := expr.compileTable(lhs, rhs); table != nil {
 			c.asm.In_table(expr.Negate, table)
 		} else {
-			rt, err = rhs.compile(c)
-			if err != nil {
-				return ctype{}, err
+			// Compile the elements individually instead of through
+			// TupleExpr.compile, which discards the element types and flags.
+			operands := append(make([]ctype, 0, 1+len(rhs)), lhs)
+			for idx, el := range rhs {
+				et, err := el.compile(c)
+				if err != nil {
+					return ctype{}, err
+				}
+				rt.Flag |= et.Flag
+				if plan == inJSONUnknown && idx < expr.JSONScanRHS && et.Type == sqltypes.TypeJSON {
+					plan = inJSONYes
+				}
+				operands = append(operands, et)
 			}
-			c.asm.In_slow(c.env.CollationEnv(), expr.Negate)
+			switch plan {
+			case inJSONUnknown:
+				plan = inJSONNo
+			case inJSONYes:
+				// A JSON element may come after the boolean operands
+				// that it makes JSON booleans of.
+				for idx, ct := range operands {
+					c.compileBooleanToJSON(ct, len(operands)-idx)
+				}
+			}
+			c.asm.PackTuple(len(rhs))
+			c.asm.In_slow(c.env.CollationEnv(), expr.Negate, plan)
 		}
 
 		return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagIsBoolean | (nullableFlags(lhs.Flag) | (rt.Flag & flagNullable))}, nil
@@ -592,11 +853,147 @@ func (expr *InExpr) compile(c *compiler) (ctype, error) {
 			return ctype{}, err
 		}
 
-		c.asm.In_slow(c.env.CollationEnv(), expr.Negate)
+		if plan == inJSONUnknown && lhs.Type == sqltypes.Int64 && lhs.Flag&flagIsBoolean != 0 {
+			c.asm.In_boolean()
+		}
+		c.asm.In_slow(c.env.CollationEnv(), expr.Negate, plan)
 		return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagIsBoolean | (nullableFlags(lhs.Flag) | (rt.Flag & flagNullable))}, nil
 	default:
 		panic("unreachable")
 	}
+}
+
+// classFromType maps a declared SQL type onto its comparison class.
+func classFromType(tt sqltypes.Type) cmpClass {
+	switch {
+	case tt == sqltypes.Null:
+		return classNull
+	case tt == sqltypes.TypeJSON:
+		return classJSON
+	case tt == sqltypes.Date, tt == sqltypes.Datetime, tt == sqltypes.Timestamp:
+		return classDateLike
+	case tt == sqltypes.Time:
+		return classTime
+	case sqltypes.IsNumber(tt), tt == sqltypes.Year, tt == sqltypes.Bit:
+		return classNumeric
+	case sqltypes.IsTextOrBinary(tt), tt == sqltypes.Enum, tt == sqltypes.Set:
+		return classString
+	default:
+		return classUnknown
+	}
+}
+
+// evalCmpClass resolves an operand's comparison class during evaluation:
+// the type of the evaluated value, or the type the operand declares in the
+// evaluation environment when the value is SQL NULL. provisional marks a
+// composite classified from its runtime value, whose declared type may still
+// disagree with the selected child's representation.
+func evalCmpClass(env *ExpressionEnv, ops cmpOperands, k int, val eval) (cmpClass, bool) {
+	op := ops.cmpOperand(k)
+	if val != nil {
+		return classFromType(val.SQLType()), compositeIR(op)
+	}
+	if typed, ok := op.(typedIR); ok {
+		if ct, err := typed.typeof(env); err == nil {
+			return classFromType(ct.Type), false
+		}
+		return classUnknown, false
+	}
+	if compositeIR(op) {
+		if class, ok := declaredOperandClass(env, ops, k); ok {
+			return class, false
+		}
+	}
+	return classUnknown, false
+}
+
+// compositeIR reports whether op is a composite whose runtime value may not
+// carry its declared result type: SQL NULL erases it, and an evaluator may
+// return a selected child's internal representation unchanged.
+func compositeIR(op IR) bool {
+	switch op.(type) {
+	case *Literal, *Column, *BindVariable, *TupleBindVariable, TupleExpr:
+		return false
+	}
+	return true
+}
+
+// declaredCmpClass derives a composite operand's declared comparison class
+// through the compiler's type aggregation, resolving untyped leaves from the
+// evaluation environment; the type-only program is discarded.
+func declaredCmpClass(env *ExpressionEnv, op IR) (cmpClass, bool) {
+	if env.vc == nil {
+		return classUnknown, false
+	}
+	venv := env.vc.Environment()
+	comp := compiler{
+		env:       venv,
+		collation: venv.CollationEnv().DefaultConnectionCharset(),
+		sqlmode:   env.sqlmode,
+		typeEnv:   env,
+	}
+	typ, err := op.compile(&comp)
+	if err != nil {
+		return classUnknown, false
+	}
+	if class := classFromType(typ.Type); class != classUnknown {
+		return class, true
+	}
+	return classUnknown, false
+}
+
+// declaredOperandClass returns the declared class of composite operand k,
+// compiling it once per set of types its late-typed leaves resolve to.
+func declaredOperandClass(env *ExpressionEnv, ops cmpOperands, k int) (cmpClass, bool) {
+	d := ops.declaredClasses()
+	if d == nil {
+		return declaredCmpClass(env, ops.cmpOperand(k))
+	}
+	var cached []declaredClassSet
+	sets := d.sets.Load()
+	if sets != nil {
+		cached = *sets
+	}
+	for idx := range cached {
+		set := &cached[idx]
+		if set.sqlmode == env.sqlmode && d.resolveTo(env, set.types) {
+			return set.classes[k], set.classes[k] != classUnknown
+		}
+	}
+
+	set := declaredClassSet{
+		sqlmode: env.sqlmode,
+		types:   make([]ctype, len(d.leaves)),
+		classes: make([]cmpClass, ops.cmpOperandCount()),
+	}
+	for idx, leaf := range d.leaves {
+		typ, err := leaf.typeof(env)
+		if err != nil {
+			return declaredCmpClass(env, ops.cmpOperand(k))
+		}
+		set.types[idx] = typ
+	}
+	for idx := range set.classes {
+		if op := ops.cmpOperand(idx); ops.lateOperand(idx) && compositeIR(op) {
+			set.classes[idx], _ = declaredCmpClass(env, op)
+		}
+	}
+	if len(cached) < maxDeclaredClassSets {
+		grown := append(slices.Clip(cached), set)
+		d.sets.CompareAndSwap(sets, &grown)
+	}
+	return set.classes[k], set.classes[k] != classUnknown
+}
+
+// resolveTo reports whether the late-typed leaves resolve to types in env.
+func (d *declaredClasses) resolveTo(env *ExpressionEnv, types []ctype) bool {
+	for idx, leaf := range d.leaves {
+		typ, err := leaf.typeof(env)
+		if err != nil || !typ.equal(types[idx]) {
+			return false
+		}
+	}
+	return true
 }
 
 func (l *LikeExpr) matchWildcard(left, right []byte, coll collations.ID) bool {

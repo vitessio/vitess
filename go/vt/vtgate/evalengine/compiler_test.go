@@ -237,6 +237,13 @@ func TestCompilerSingle(t *testing.T) {
 			result:     "INT64(7)",
 		},
 		{
+			// A NULL list element makes IN nullable, so the addition must not
+			// read its result as an integer.
+			expression: "(1 IN (2, column0)) + 1",
+			values:     []sqltypes.Value{sqltypes.NULL},
+			result:     "NULL",
+		},
+		{
 			// A NULL position must collapse all three LOCATE operands.
 			expression: "ifnull(locate('foo', 'foobar', column0), 7)",
 			values:     []sqltypes.Value{sqltypes.NULL},
@@ -627,6 +634,18 @@ func TestCompilerSingle(t *testing.T) {
 		{
 			expression: `REGEXP_REPLACE(1234, 12, 6, 1)`,
 			result:     `TEXT("634")`,
+		},
+		{
+			// REGEXP_INSTR returns a position, not a boolean.
+			expression: `CAST('true' AS JSON) = REGEXP_INSTR('a', 'a', column0)`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1)},
+			result:     `INT64(0)`,
+		},
+		{
+			// A NULL position makes REGEXP_INSTR nullable.
+			expression: `REGEXP_INSTR('a', 'a', column0) + 1`,
+			values:     []sqltypes.Value{sqltypes.NULL},
+			result:     `NULL`,
 		},
 		{
 			expression: `_latin1 0xFF`,
@@ -1054,6 +1073,640 @@ func TestCompilerSingle(t *testing.T) {
 				if tc.collation != collations.Unknown {
 					require.Equalf(t, tc.collation, res.Collation(), "bad collation evaluation from compiler: got %d, want %d", res.Collation(), tc.collation)
 				}
+			}
+		})
+	}
+}
+
+// TestJSONComparisonDomains checks that IN and simple CASE match MySQL's
+// comparison-domain coercion when a JSON value participates: IN compares
+// every pair as JSON, while simple CASE never uses the JSON comparator.
+// Non-JSON and NULL rows pin existing behavior.
+func TestJSONComparisonDomains(t *testing.T) {
+	testCases := []struct {
+		expression string
+		values     []sqltypes.Value
+		result     string
+	}{
+		// IN/NOT IN with a JSON value in the comparison domain.
+		{expression: `'[]' IN (JSON_ARRAY(), 0)`, result: `INT64(0)`},
+		{expression: `0 IN (JSON_ARRAY(), '0')`, result: `INT64(0)`},
+		{expression: `1 IN (JSON_ARRAY(), '1')`, result: `INT64(0)`},
+		{expression: `'[]' NOT IN (JSON_ARRAY(), 0)`, result: `INT64(1)`},
+		{expression: `JSON_ARRAY(1) IN ('[1]')`, result: `INT64(0)`},
+		{expression: `0 IN (JSON_EXTRACT('[1]', '$'), '0')`, result: `INT64(0)`},
+		{expression: `0 NOT IN (JSON_ARRAY(), '0')`, result: `INT64(1)`},
+		{expression: `1 NOT IN (JSON_ARRAY(), '1')`, result: `INT64(1)`},
+		{expression: `'[]' IN (JSON_ARRAY(), '0')`, result: `INT64(0)`},
+
+		// ENUM and SET values convert to JSON string scalars of their
+		// textual value when a JSON value participates in the IN domain.
+		{
+			expression: `column0 IN ('foo', JSON_ARRAY())`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte(`foo`))},
+			result:     `INT64(1)`,
+		},
+		{
+			expression: `column0 IN (JSON_ARRAY(), 'foo')`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte(`foo`))},
+			result:     `INT64(1)`,
+		},
+		{
+			expression: `column0 NOT IN ('foo', JSON_ARRAY())`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte(`foo`))},
+			result:     `INT64(0)`,
+		},
+		{
+			expression: `column0 NOT IN (JSON_ARRAY(), 'foo')`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte(`foo`))},
+			result:     `INT64(0)`,
+		},
+		{
+			expression: `column0 IN ('foo', JSON_ARRAY())`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Set, []byte(`foo`))},
+			result:     `INT64(1)`,
+		},
+		{
+			expression: `column0 IN (JSON_ARRAY(), 'foo')`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Set, []byte(`foo`))},
+			result:     `INT64(1)`,
+		},
+		{
+			expression: `column0 NOT IN ('foo', JSON_ARRAY())`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Set, []byte(`foo`))},
+			result:     `INT64(0)`,
+		},
+		{
+			expression: `column0 NOT IN (JSON_ARRAY(), 'foo')`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Set, []byte(`foo`))},
+			result:     `INT64(0)`,
+		},
+		{
+			// A YEAR value converts to a JSON number.
+			expression: `YEAR(column0) IN (JSON_ARRAY(), 2020)`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Date, []byte(`2020-01-01`))},
+			result:     `INT64(1)`,
+		},
+
+		// A declared JSON type participates in domain selection even when
+		// the value is SQL NULL; an untyped NULL stays neutral.
+		{expression: `0 IN (CAST(NULL AS JSON), '0')`, result: `NULL`},
+		{expression: `CAST('2020-01-01' AS DATE) IN (CAST(NULL AS JSON), '2020-01-01')`, result: `NULL`},
+
+		// The IN domain compares every pair with genuine JSON semantics:
+		// strings compare binary and never equal numbers or temporal
+		// scalars, and DATE does not equal DATETIME for the same instant.
+		{expression: `0 IN (JSON_ARRAY(), '0.0')`, result: `INT64(0)`},
+		{expression: `'2020-1-1' IN (CAST('"2020-1-1"' AS JSON))`, result: `INT64(1)`},
+		{expression: `'B' IN (JSON_ARRAY(), 'b')`, result: `INT64(0)`},
+		{expression: `CAST('2020-01-01' AS DATE) IN (JSON_ARRAY(), CAST('2020-01-01' AS DATETIME))`, result: `INT64(0)`},
+		{
+			// A boolean operand is a JSON boolean, not the integer the VM
+			// holds for it.
+			expression: `(column0 = 1) IN (CAST('true' AS JSON), 5)`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Int64, []byte(`1`))},
+			result:     `INT64(1)`,
+		},
+
+		// Row-valued IN keeps per-column comparisons: JSON inside a row does
+		// not pull the other columns into the JSON domain.
+		{expression: `(JSON_ARRAY(), 0) IN ((JSON_ARRAY(), '0'))`, result: `INT64(1)`},
+
+		// Simple CASE with a JSON value in a (base, WHEN) pair.
+		{expression: `case JSON_ARRAY() when '[]' then 1 else 0 end`, result: `INT64(1)`},
+		{expression: `case 0 when JSON_ARRAY() then 1 when '0' then 2 else 3 end`, result: `INT64(1)`},
+		{expression: `case '[]' when JSON_ARRAY() then 1 when 0 then 2 else 3 end`, result: `INT64(1)`},
+		{expression: `case JSON_ARRAY() when 0 then 1 when '[]' then 2 else 3 end`, result: `INT64(1)`},
+		{expression: `case when JSON_ARRAY() = '[]' then 1 else 0 end`, result: `INT64(0)`},
+		{expression: `case JSON_OBJECT() when JSON_ARRAY() then 1 else 0 end`, result: `INT64(0)`},
+		{expression: `case CAST(1 AS JSON) when CAST('1.0' AS JSON) then 1 else 0 end`, result: `INT64(0)`},
+		{expression: `case '[1]' when 3 then 1 when JSON_ARRAY(2) then 2 else 0 end`, result: `INT64(0)`},
+		{expression: `case CAST('"a"' AS JSON) when 'a' then 1 else 0 end`, result: `INT64(0)`},
+		{expression: `case CAST('"é"' AS JSON) when _latin1 X'22E922' then 1 else 0 end`, result: `INT64(1)`},
+		{expression: `case CAST('"A"' AS JSON) when '"a"' COLLATE utf8mb4_general_ci then 1 else 0 end`, result: `INT64(1)`},
+		{expression: `case '"a"' COLLATE utf8mb4_general_ci when CAST('"A"' AS JSON) then 1 else 0 end`, result: `INT64(1)`},
+
+		// The base selects the comparison: a JSON base compares as a string
+		// with a temporal WHEN, and a temporal base reads the JSON text as a
+		// value of its own type.
+		{expression: `case CAST('20200101' AS JSON) when CAST('2020-01-01' AS DATE) then 1 else 0 end`, result: `INT64(0)`},
+		{expression: `case CAST('2020-01-01' AS DATE) when CAST('"20200101"' AS JSON) then 1 else 0 end`, result: `INT64(0)`},
+		{expression: `case CAST('2020-01-01 00:00:00' AS DATETIME) when CAST('20200101' AS JSON) then 1 else 0 end`, result: `INT64(1)`},
+		{expression: `case CAST('10:00:00' AS TIME) when CAST('100000' AS JSON) then 1 else 0 end`, result: `INT64(1)`},
+		{expression: `case CAST('00:00:00' AS TIME) when CAST(CAST('00:00:00' AS TIME) AS JSON) then 1 else 0 end`, result: `INT64(0)`},
+
+		// A binary string wins over the JSON text: its bytes compare and are
+		// not converted.
+		{
+			expression: `case JSON_ARRAY() when column0 then 1 else 0 end`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.VarBinary, []byte{0xff})},
+			result:     `INT64(0)`,
+		},
+		{
+			expression: `case column0 when JSON_ARRAY() then 1 else 0 end`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.VarBinary, []byte{0xff})},
+			result:     `INT64(0)`,
+		},
+
+		// The WHEN operands behind a JSON one are still compared: a
+		// DATE_ADD that is NULL, and a date against an ENUM or SET base.
+		{
+			expression: `case JSON_ARRAY() when DATE_ADD('2020-01-01', INTERVAL NULLIF(column0, 1) DAY) then 1 else 0 end`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1)},
+			result:     `INT64(0)`,
+		},
+		{
+			expression: `case column0 when column1 then 1 when column2 then 2 else 3 end`,
+			values: []sqltypes.Value{
+				sqltypes.MakeTrusted(sqltypes.Enum, []byte(`a`)),
+				sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`[]`)),
+				sqltypes.MakeTrusted(sqltypes.Date, []byte(`2020-01-01`)),
+			},
+			result: `INT64(3)`,
+		},
+		{
+			expression: `case column0 when column1 then 1 when column2 then 2 else 3 end`,
+			values: []sqltypes.Value{
+				sqltypes.MakeTrusted(sqltypes.Set, []byte(`2020-01-01`)),
+				sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`[]`)),
+				sqltypes.MakeTrusted(sqltypes.Date, []byte(`2020-01-01`)),
+			},
+			result: `INT64(2)`,
+		},
+
+		// JSON-free domains are unchanged.
+		{expression: `0 IN ('0', 2)`, result: `INT64(1)`},
+		{
+			// A nested IN that an earlier probe typed still takes its slot
+			// on the stack of the probes around it.
+			expression: `(((column0 IN (1, 2)) + (column0 IN (3, 4))) IN (1, 2)) IN (0, 1)`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Int64, []byte(`1`))},
+			result:     `INT64(1)`,
+		},
+
+		// NULL semantics are unchanged, with or without JSON in the domain.
+		{expression: `NULL IN (JSON_ARRAY(), 1)`, result: `NULL`},
+		{expression: `1 IN (NULL, JSON_ARRAY())`, result: `NULL`},
+		{expression: `0 IN (NULL, '0')`, result: `INT64(1)`},
+
+		// The comparison domain is decided from runtime types.
+		{
+			expression: `0 IN (column0, '0')`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`[]`))},
+			result:     `INT64(0)`,
+		},
+		{
+			expression: `case column0 when '[]' then 1 else 0 end`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`[]`))},
+			result:     `INT64(1)`,
+		},
+
+		// MySQL's IN type scan stops after the first element that is not
+		// constant for one execution, the stopper included: a JSON element
+		// behind it never selects JSON comparison, while a constant element
+		// never stops the scan.
+		{
+			expression: `'12:00:00' IN (column0, JSON_ARRAY())`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Time, []byte(`12:00:00`))},
+			result:     `INT64(1)`,
+		},
+		{
+			expression: `'12:00:00' IN (column0, JSON_ARRAY(), column0)`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Time, []byte(`12:00:00`))},
+			result:     `INT64(1)`,
+		},
+		{
+			expression: `'12:00:00' IN (JSON_ARRAY(), column0)`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Time, []byte(`12:00:00`))},
+			result:     `INT64(0)`,
+		},
+		{
+			expression: `0 IN (column0, '0', JSON_ARRAY())`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Int64, []byte(`1`))},
+			result:     `INT64(1)`,
+		},
+		{expression: `'12:00:00' IN (CAST('12:00:00' AS TIME), JSON_ARRAY())`, result: `INT64(0)`},
+	}
+
+	venv := vtenv.NewTestEnv()
+	for _, tc := range testCases {
+		t.Run(tc.expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.expression)
+			require.NoError(t, err)
+
+			fields := evalengine.FieldResolver(makeFields(tc.values))
+			for _, folding := range []bool{false, true} {
+				cfg := &evalengine.Config{
+					ResolveColumn:     fields.Column,
+					ResolveType:       fields.Type,
+					Collation:         collations.CollationUtf8mb4ID,
+					Environment:       venv,
+					NoConstantFolding: !folding,
+				}
+
+				converted, err := evalengine.Translate(expr, cfg)
+				require.NoError(t, err)
+
+				env := evalengine.EmptyExpressionEnv(venv)
+				env.Row = tc.values
+
+				expected, err := env.EvaluateAST(converted)
+				require.NoError(t, err)
+				require.Equalf(t, tc.result, expected.String(), "bad evaluation from eval engine (folding=%t)", folding)
+
+				res, err := env.Evaluate(converted)
+				require.NoError(t, err)
+				assert.Equalf(t, tc.result, res.String(), "bad evaluation from compiler (folding=%t)", folding)
+			}
+		})
+	}
+}
+
+// TestJSONComparisonDomainsUntypedOperands checks that operand types
+// resolved only at evaluation time — from result fields or bind variable
+// values — select the same comparison domain as statically typed
+// translation, on both the AST and compiled paths.
+func TestJSONComparisonDomainsUntypedOperands(t *testing.T) {
+	type step struct {
+		row    []sqltypes.Value
+		binds  map[string]*querypb.BindVariable
+		result string
+	}
+	bind := func(tt sqltypes.Type, v string) map[string]*querypb.BindVariable {
+		return map[string]*querypb.BindVariable{
+			"v": sqltypes.ValueBindVariable(sqltypes.MakeTrusted(tt, []byte(v))),
+		}
+	}
+	field := func(name string, tt sqltypes.Type) *querypb.Field {
+		charset := uint32(collations.CollationBinaryID)
+		if sqltypes.IsText(tt) {
+			charset = uint32(collations.CollationUtf8mb4ID)
+		}
+		return &querypb.Field{Name: name, Type: tt, Charset: charset}
+	}
+
+	testCases := []struct {
+		expression string
+		fields     []*querypb.Field
+		steps      []step
+		// compileErr asserts that explicit compilation fails while AST
+		// evaluation still resolves the declared comparison plan.
+		compileErr string
+	}{
+		{
+			expression: `0 IN (column0, '0')`,
+			fields:     []*querypb.Field{field("column0", sqltypes.TypeJSON)},
+			steps: []step{
+				{row: []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`[]`))}, result: `INT64(0)`},
+				{row: []sqltypes.Value{sqltypes.NULL}, result: `NULL`},
+			},
+		},
+		{
+			expression: `0 IN (column0, '0')`,
+			fields:     []*querypb.Field{field("column0", sqltypes.VarChar)},
+			steps: []step{
+				{row: []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.VarChar, []byte(`0`))}, result: `INT64(1)`},
+			},
+		},
+		{
+			// A JSON left operand typed only by its field still makes a
+			// boolean element a JSON boolean.
+			expression: `column0 IN ((column1 = 1), 5)`,
+			fields:     []*querypb.Field{field("column0", sqltypes.TypeJSON), field("column1", sqltypes.Int64)},
+			steps: []step{
+				{row: []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`true`)), sqltypes.NewInt64(1)}, result: `INT64(1)`},
+				{row: []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`1`)), sqltypes.NewInt64(1)}, result: `INT64(0)`},
+			},
+		},
+		{
+			// A JSON element typed only by its field does the same for the
+			// boolean operands in front of it.
+			expression: `(column1 = 1) IN (column0, 5)`,
+			fields:     []*querypb.Field{field("column0", sqltypes.TypeJSON), field("column1", sqltypes.Int64)},
+			steps: []step{
+				{row: []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`true`)), sqltypes.NewInt64(1)}, result: `INT64(1)`},
+			},
+		},
+		{
+			expression: `1 IN (TRUE, :v)`,
+			steps: []step{
+				{binds: bind(sqltypes.TypeJSON, `[]`), result: `INT64(0)`},
+			},
+		},
+		{
+			// A left operand that the VM cannot emit fails the compilation
+			// with its own error.
+			expression: `JSON_CONTAINS_PATH(column0, column1, '$') IN (1, 2)`,
+			fields: []*querypb.Field{
+				field("column0", sqltypes.TypeJSON),
+				field("column1", sqltypes.VarChar),
+			},
+			steps: []step{
+				{row: []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`[1]`)), sqltypes.MakeTrusted(sqltypes.VarChar, []byte(`one`))}, result: `INT64(1)`},
+			},
+			compileErr: `unsupported compilation for IR 'JSON_CONTAINS_PATH`,
+		},
+
+		// A composite operand contributes its declared result type, not the
+		// selected child's runtime representation, including when the value
+		// is SQL NULL.
+		{
+			expression: `0 IN (COALESCE(column0, NULL), '0')`,
+			fields:     []*querypb.Field{field("column0", sqltypes.TypeJSON)},
+			steps: []step{
+				{row: []sqltypes.Value{sqltypes.NULL}, result: `NULL`},
+				{row: []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`[1]`))}, result: `INT64(0)`},
+			},
+		},
+		{
+			// COALESCE over JSON and VARCHAR declares a non-JSON result: the
+			// selected JSON child must not re-enable JSON comparison.
+			expression: `0 IN (COALESCE(column0, column1), '0')`,
+			fields: []*querypb.Field{
+				field("column0", sqltypes.TypeJSON),
+				field("column1", sqltypes.VarChar),
+			},
+			steps: []step{
+				{row: []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`[1]`)), sqltypes.NULL}, result: `INT64(1)`},
+			},
+		},
+		{
+			// The composite's declared type resolves even though this
+			// dynamic JSON_CONTAINS_PATH shape stays VM-unsupported.
+			expression: `0 IN (COALESCE(column0, JSON_CONTAINS_PATH(column0, column1, '$')), '0')`,
+			fields: []*querypb.Field{
+				field("column0", sqltypes.TypeJSON),
+				field("column1", sqltypes.VarChar),
+			},
+			steps: []step{
+				{row: []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`[1]`)), sqltypes.MakeTrusted(sqltypes.VarChar, []byte(`one`))}, result: `INT64(1)`},
+			},
+			compileErr: `unsupported compilation for IR 'JSON_CONTAINS_PATH`,
+		},
+		{
+			// Normalization moves a character set introducer onto a bind
+			// variable, which makes its collation explicit: next to a JSON
+			// value it still does not decide the comparison.
+			expression: `case column0 when _latin1 :v then 1 else 0 end`,
+			fields:     []*querypb.Field{field("column0", sqltypes.TypeJSON)},
+			steps: []step{
+				{row: []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`"a"`))}, binds: bind(sqltypes.VarChar, `"a"`), result: `INT64(1)`},
+			},
+		},
+		{
+			// A NULL composite declares the type of its bind variable: each
+			// evaluation resolves the domain from its own types, and the
+			// third one reuses the VARCHAR resolution of the first.
+			expression: `'0' IN (IF(column0, :v, NULL), 0)`,
+			fields:     []*querypb.Field{field("column0", sqltypes.Int64)},
+			steps: []step{
+				{row: []sqltypes.Value{sqltypes.NewInt64(0)}, binds: bind(sqltypes.VarChar, `x`), result: `INT64(1)`},
+				{row: []sqltypes.Value{sqltypes.NewInt64(0)}, binds: bind(sqltypes.TypeJSON, `"x"`), result: `NULL`},
+				{row: []sqltypes.Value{sqltypes.NewInt64(0)}, binds: bind(sqltypes.VarChar, `x`), result: `INT64(1)`},
+			},
+		},
+		{
+			// A composite that the compiler cannot type keeps the class of
+			// its value.
+			expression: `0 IN (GREATEST(column0, column0), '0')`,
+			fields:     []*querypb.Field{field("column0", sqltypes.Vector)},
+			steps: []step{
+				{row: []sqltypes.Value{sqltypes.NULL}, result: `INT64(1)`},
+			},
+			compileErr: `unsupported argument of VECTOR type for GREATEST/LEAST`,
+		},
+
+		// MySQL's IN type scan stops after the first element that is not
+		// constant for one execution: a JSON element behind the stopper
+		// never selects JSON comparison.
+		{
+			expression: `'12:00:00' IN (column0, JSON_ARRAY())`,
+			fields:     []*querypb.Field{field("column0", sqltypes.Time)},
+			steps: []step{
+				{row: []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Time, []byte(`12:00:00`))}, result: `INT64(1)`},
+			},
+		},
+		{
+			expression: `'12:00:00' IN (JSON_ARRAY(), column0)`,
+			fields:     []*querypb.Field{field("column0", sqltypes.Time)},
+			steps: []step{
+				{row: []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Time, []byte(`12:00:00`))}, result: `INT64(0)`},
+			},
+		},
+		{
+			// The stopper's own declared type still joins the scan: the
+			// left string converts to DATE for the first comparison.
+			expression: `'2020-1-1' IN (column0, JSON_ARRAY())`,
+			fields:     []*querypb.Field{field("column0", sqltypes.Date)},
+			steps: []step{
+				{row: []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Date, []byte(`2020-01-01`))}, result: `INT64(1)`},
+			},
+		},
+		{
+			expression: `'2020-01-01' IN (JSON_ARRAY(), column0)`,
+			fields:     []*querypb.Field{field("column0", sqltypes.Date)},
+			steps: []step{
+				{row: []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Date, []byte(`2020-01-01`))}, result: `INT64(0)`},
+			},
+		},
+		{
+			expression: `0 IN (column0, '0', JSON_ARRAY())`,
+			fields:     []*querypb.Field{field("column0", sqltypes.Int64)},
+			steps: []step{
+				{row: []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Int64, []byte(`1`))}, result: `INT64(1)`},
+			},
+		},
+		{
+			expression: `0 NOT IN (column0, '0', JSON_ARRAY())`,
+			fields:     []*querypb.Field{field("column0", sqltypes.Int64)},
+			steps: []step{
+				{row: []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Int64, []byte(`1`))}, result: `INT64(0)`},
+			},
+		},
+		{
+			// A bind parameter is constant for one execution: the scan
+			// continues past it and reaches the JSON element.
+			expression: `0 IN (:v, '0', JSON_ARRAY())`,
+			steps: []step{
+				{binds: bind(sqltypes.Int64, `1`), result: `INT64(0)`},
+			},
+		},
+	}
+
+	venv := vtenv.NewTestEnv()
+	for _, tc := range testCases {
+		t.Run(tc.expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.expression)
+			require.NoError(t, err)
+
+			for _, folding := range []bool{false, true} {
+				cfg := &evalengine.Config{
+					ResolveColumn:     evalengine.FieldResolver(tc.fields).Column,
+					Collation:         collations.CollationUtf8mb4ID,
+					Environment:       venv,
+					NoConstantFolding: !folding,
+				}
+				translated, err := evalengine.Translate(expr, cfg)
+				require.NoError(t, err)
+				untyped, ok := translated.(*evalengine.UntypedExpr)
+				require.True(t, ok, "expected an untyped translation")
+
+				env := evalengine.EmptyExpressionEnv(venv)
+				env.Fields = tc.fields
+				for i, s := range tc.steps {
+					env.Row = s.row
+					env.BindVars = s.binds
+
+					ast, err := env.EvaluateAST(untyped)
+					require.NoError(t, err)
+					assert.Equalf(t, s.result, ast.String(), "bad evaluation from eval engine (step %d, folding=%t)", i, folding)
+
+					compiled, err := untyped.Compile(env)
+					if tc.compileErr != "" {
+						require.ErrorContains(t, err, tc.compileErr)
+						continue
+					}
+					require.NoError(t, err)
+					vm, err := env.EvaluateVM(compiled)
+					require.NoError(t, err)
+					assert.Equalf(t, s.result, vm.String(), "bad evaluation from compiler (step %d, folding=%t)", i, folding)
+				}
+			}
+		})
+	}
+}
+
+// TestComparisonDomainResolutionAllocations pins the evaluation cost of an IN
+// whose comparison domain resolves during evaluation: without a JSON operand,
+// resolving it allocates nothing, even on a row in which a composite operand
+// is NULL.
+func TestComparisonDomainResolutionAllocations(t *testing.T) {
+	testCases := []string{
+		`column0 IN (1, 2, 3)`,
+		`column0 IN (IF(column1, 1, NULL), 2, 3)`,
+	}
+
+	venv := vtenv.NewTestEnv()
+	row := []sqltypes.Value{sqltypes.NewInt64(666), sqltypes.NewInt64(0)}
+	fields := evalengine.FieldResolver(makeFields(row))
+	for _, expression := range testCases {
+		t.Run(expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(expression)
+			require.NoError(t, err)
+
+			allocations := func(resolveType evalengine.TypeResolver) float64 {
+				translated, err := evalengine.Translate(expr, &evalengine.Config{
+					ResolveColumn: fields.Column,
+					ResolveType:   resolveType,
+					Collation:     collations.CollationUtf8mb4ID,
+					Environment:   venv,
+				})
+				require.NoError(t, err)
+
+				env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, time.UTC))
+				env.Row = row
+				return testing.AllocsPerRun(100, func() {
+					_, err := env.EvaluateAST(translated)
+					require.NoError(t, err)
+				})
+			}
+
+			// With typed columns the domain is resolved at translation.
+			assert.Equal(t, allocations(fields.Type), allocations(nil))
+		})
+	}
+}
+
+// TestComparisonDomainResolutionWithoutVCursor checks that an IN with a NULL
+// composite operand still evaluates in a zero-value environment, which has
+// nothing to derive the operand's declared type from.
+func TestComparisonDomainResolutionWithoutVCursor(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	expr, err := venv.Parser().ParseExpr(`column0 IN (IF(column1, 1, NULL), 2, 3)`)
+	require.NoError(t, err)
+
+	row := []sqltypes.Value{sqltypes.NewInt64(666), sqltypes.NewInt64(0)}
+	translated, err := evalengine.Translate(expr, &evalengine.Config{
+		ResolveColumn: evalengine.FieldResolver(makeFields(row)).Column,
+		Collation:     collations.CollationUtf8mb4ID,
+		Environment:   venv,
+	})
+	require.NoError(t, err)
+
+	var env evalengine.ExpressionEnv
+	env.Row = row
+	res, err := env.EvaluateAST(translated)
+	require.NoError(t, err)
+	assert.True(t, res.Value(collations.CollationUtf8mb4ID).IsNull())
+}
+
+// TestJSONComparisonDomainsTupleBind checks that one translated tuple bind,
+// re-executed with changing element declarations, selects the comparison
+// domain from the expanded list's declared element types on every execution.
+func TestJSONComparisonDomainsTupleBind(t *testing.T) {
+	tupleBind := func(vals ...sqltypes.Value) map[string]*querypb.BindVariable {
+		bv := &querypb.BindVariable{Type: querypb.Type_TUPLE}
+		for _, v := range vals {
+			bv.Values = append(bv.Values, sqltypes.ValueToProto(v))
+		}
+		return map[string]*querypb.BindVariable{"vals": bv}
+	}
+
+	type step struct {
+		binds  map[string]*querypb.BindVariable
+		result string
+	}
+	testCases := []struct {
+		expression string
+		steps      []step
+	}{
+		{
+			expression: `0 IN ::vals`,
+			steps: []step{
+				{binds: tupleBind(sqltypes.MakeTrusted(sqltypes.Int64, []byte(`1`)), sqltypes.MakeTrusted(sqltypes.VarChar, []byte(`0`))), result: `INT64(1)`},
+				{binds: tupleBind(sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`[]`)), sqltypes.MakeTrusted(sqltypes.VarChar, []byte(`0`))), result: `INT64(0)`},
+				{binds: tupleBind(sqltypes.MakeTrusted(sqltypes.Int64, []byte(`1`)), sqltypes.MakeTrusted(sqltypes.VarChar, []byte(`0`))), result: `INT64(1)`},
+			},
+		},
+		{
+			// A boolean left operand is a JSON boolean to a list that
+			// declares a JSON element.
+			expression: `TRUE IN ::vals`,
+			steps: []step{
+				{binds: tupleBind(sqltypes.MakeTrusted(sqltypes.VarChar, []byte(`x`)), sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`true`))), result: `INT64(1)`},
+				{binds: tupleBind(sqltypes.MakeTrusted(sqltypes.VarChar, []byte(`x`)), sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`1`))), result: `INT64(0)`},
+			},
+		},
+		{
+			expression: `FALSE IN ::vals`,
+			steps: []step{
+				{binds: tupleBind(sqltypes.MakeTrusted(sqltypes.VarChar, []byte(`x`)), sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`false`))), result: `INT64(1)`},
+			},
+		},
+	}
+
+	venv := vtenv.NewTestEnv()
+	for _, tc := range testCases {
+		t.Run(tc.expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.expression)
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				Collation:   collations.CollationUtf8mb4ID,
+				Environment: venv,
+			})
+			require.NoError(t, err)
+
+			env := evalengine.EmptyExpressionEnv(venv)
+			for i, s := range tc.steps {
+				env.BindVars = s.binds
+
+				ast, err := env.EvaluateAST(translated)
+				require.NoError(t, err)
+				assert.Equalf(t, s.result, ast.String(), "bad evaluation from eval engine (step %d)", i)
+
+				res, err := env.Evaluate(translated)
+				require.NoError(t, err)
+				assert.Equalf(t, s.result, res.String(), "bad evaluation from compiler (step %d)", i)
 			}
 		})
 	}
