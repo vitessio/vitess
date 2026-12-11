@@ -176,7 +176,6 @@ func (expr *IntroducerExpr) eval(env *ExpressionEnv) (eval, error) {
 	if err != nil {
 		return nil, err
 	}
-	b.flag |= flagExplicitCollation
 	return b, nil
 }
 
@@ -193,6 +192,5 @@ func (expr *IntroducerExpr) compile(c *compiler) (ctype, error) {
 	}
 	c.asm.Introduce(1, ct.Type, expr.TypedCollation)
 	ct.Col = expr.TypedCollation
-	ct.Flag = flagExplicitCollation
 	return ct, nil
 }
