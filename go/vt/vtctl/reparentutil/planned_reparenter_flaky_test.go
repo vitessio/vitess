@@ -2646,11 +2646,20 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 		tabletMap            map[string]*topo.TabletInfo
 		primaryElectExplicit bool
 
-		shouldErr bool
+		shouldErr        bool
+		errShouldContain string
 	}{
 		{
 			name: "success",
 			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {Position: &replicationdatapb.Status{Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10", RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10"}},
+					"zone1-0000000101": {Position: &replicationdatapb.Status{Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10", RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10"}},
+					"zone1-0000000102": {Position: &replicationdatapb.Status{Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5", RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5"}},
+				},
 				DemotePrimaryResults: map[string]struct {
 					Status *replicationdatapb.PrimaryStatus
 					Error  error
@@ -2902,6 +2911,64 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 			shouldErr: true,
 		},
 		{
+			// DemotePrimary reports the executed position, which leaves out transactions that a replica has received
+			// but not applied. Replica 101 holds transactions 11-12 that the primary-elect has not received, so
+			// promoting the primary-elect would discard them, although every executed position is the same.
+			name: "refuses: another replica has received transactions that the primary-elect has not",
+			tmc: &testutil.TabletManagerClient{
+				DemotePrimaryResults: restoreTestDemoteResults("zone1-0000000100", "zone1-0000000101", "zone1-0000000102"),
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {Position: &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: restoreTestDemotePosition}},
+					"zone1-0000000101": {Position: &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-12"}},
+					"zone1-0000000102": {Position: &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: restoreTestDemotePosition}},
+				},
+			},
+			keyspace: "testkeyspace",
+			shard:    "-",
+			primaryElect: &topodatapb.Tablet{
+				Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
+			},
+			tabletMap: map[string]*topo.TabletInfo{
+				"zone1-0000000100": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}}},
+				"zone1-0000000101": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 101}}},
+				"zone1-0000000102": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}}},
+			},
+			shouldErr:        true,
+			errShouldContain: "contains transactions not found in primary-elect",
+		},
+		{
+			// The primary-elect has received transactions 11-12 along with every other replica, but has not applied
+			// them. The primary-elect is compared by its executed position, which does not credit it with the
+			// transactions in its own relay log, so PRS refuses and leaves the failover to EmergencyReparentShard.
+			name: "refuses: the primary-elect has received transactions that it has not applied",
+			tmc: &testutil.TabletManagerClient{
+				DemotePrimaryResults: restoreTestDemoteResults("zone1-0000000100", "zone1-0000000101", "zone1-0000000102"),
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {Position: &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-12"}},
+					"zone1-0000000101": {Position: &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-12"}},
+					"zone1-0000000102": {Position: &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-12"}},
+				},
+			},
+			keyspace: "testkeyspace",
+			shard:    "-",
+			primaryElect: &topodatapb.Tablet{
+				Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
+			},
+			tabletMap: map[string]*topo.TabletInfo{
+				"zone1-0000000100": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}}},
+				"zone1-0000000101": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 101}}},
+				"zone1-0000000102": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}}},
+			},
+			shouldErr:        true,
+			errShouldContain: "contains transactions not found in primary-elect",
+		},
+		{
 			// DemotePrimary on a file-position tablet returns that tablet's own binlog
 			// coordinates, which are not comparable across tablets. The elect's
 			// coordinates (higher file/offset) would make AtLeast falsely report it as
@@ -2959,6 +3026,14 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 		{
 			name: "lost topology lock",
 			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {Position: &replicationdatapb.Status{Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10", RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10"}},
+					"zone1-0000000101": {Position: &replicationdatapb.Status{Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10", RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10"}},
+					"zone1-0000000102": {Position: &replicationdatapb.Status{Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10", RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10"}},
+				},
 				DemotePrimaryResults: map[string]struct {
 					Status *replicationdatapb.PrimaryStatus
 					Error  error
@@ -3018,11 +3093,19 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 					},
 				},
 			},
-			shouldErr: true,
+			shouldErr:        true,
+			errShouldContain: lostTopologyLockMsg,
 		},
 		{
 			name: "success - RESTORE tablets are skipped",
 			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {Position: &replicationdatapb.Status{Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10", RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10"}},
+					"zone1-0000000101": {Position: &replicationdatapb.Status{Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10", RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10"}},
+				},
 				DemotePrimaryResults: map[string]struct {
 					Status *replicationdatapb.PrimaryStatus
 					Error  error
@@ -3113,6 +3196,13 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 			// excluded from the comparison entirely, so the explicit choice is honored.
 			name: "file-position explicit primary is honored",
 			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {Position: &replicationdatapb.Status{Position: "FilePos/vt-bin.000002:100"}},
+					"zone1-0000000101": {Position: &replicationdatapb.Status{Position: "FilePos/vt-bin.000009:5000"}},
+				},
 				DemotePrimaryResults: map[string]struct {
 					Status *replicationdatapb.PrimaryStatus
 					Error  error
@@ -3174,6 +3264,9 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 			err := pr.performPotentialPromotion(ctx, tt.keyspace, tt.shard, tt.primaryElect, tt.tabletMap, tt.primaryElectExplicit)
 			if tt.shouldErr {
 				assert.Error(t, err)
+				if tt.errShouldContain != "" {
+					require.ErrorContains(t, err, tt.errShouldContain)
+				}
 
 				return
 			}
@@ -3307,6 +3400,26 @@ func restoreTestDemoteResults(aliases ...string) map[string]struct {
 	return results
 }
 
+// restoreTestReplicationStatusResults reports restoreTestDemotePosition as both the executed and the received
+// position of each tablet, so that a tablet has received nothing that it has not applied.
+func restoreTestReplicationStatusResults(aliases ...string) map[string]struct {
+	Position *replicationdatapb.Status
+	Error    error
+} {
+	results := make(map[string]struct {
+		Position *replicationdatapb.Status
+		Error    error
+	}, len(aliases))
+	for _, alias := range aliases {
+		results[alias] = struct {
+			Position *replicationdatapb.Status
+			Error    error
+		}{Position: &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: restoreTestDemotePosition}}
+	}
+
+	return results
+}
+
 func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 	t.Parallel()
 
@@ -3331,6 +3444,20 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 		{
 			name: "success: current primary cannot be determined", // "Case (1)"
 			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {Error: mysql.ErrNotReplica},
+					"zone1-0000000200": {Error: mysql.ErrNotReplica},
+				},
+				PrimaryStatusResults: map[string]struct {
+					Status *replicationdatapb.PrimaryStatus
+					Error  error
+				}{
+					"zone1-0000000100": {Status: &replicationdatapb.PrimaryStatus{Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10"}},
+					"zone1-0000000200": {Status: &replicationdatapb.PrimaryStatus{Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10"}},
+				},
 				DemotePrimaryResults: map[string]struct {
 					Status *replicationdatapb.PrimaryStatus
 					Error  error
@@ -4213,6 +4340,7 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 			// restore can take.
 			name: "success: a restoring replica is skipped when there is no clear primary",
 			tmc: newCallRecordingTMC(&testutil.TabletManagerClient{
+				ReplicationStatusResults:   restoreTestReplicationStatusResults("zone1-0000000100", "zone1-0000000200"),
 				GetGlobalStatusVarsResults: restoreTestStatusVars("zone1-0000000100", "zone1-0000000200"),
 				DemotePrimaryResults:       restoreTestDemoteResults("zone1-0000000100", "zone1-0000000200"),
 				PromoteReplicaResults: map[string]struct {
@@ -4243,6 +4371,7 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 			// is not a restore in progress, and PRS has always been able to recover from it.
 			name: "success: the tablet that the shard record names as primary was deleted",
 			tmc: newCallRecordingTMC(&testutil.TabletManagerClient{
+				ReplicationStatusResults:   restoreTestReplicationStatusResults("zone1-0000000200", "zone1-0000000300"),
 				GetGlobalStatusVarsResults: restoreTestStatusVars("zone1-0000000200", "zone1-0000000300"),
 				DemotePrimaryResults:       restoreTestDemoteResults("zone1-0000000200", "zone1-0000000300"),
 				PromoteReplicaResults: map[string]struct {
