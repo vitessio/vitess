@@ -100,13 +100,13 @@ func TestTableStreamerHeartbeatWaitsBeforeNextTable(t *testing.T) {
 	for range 12 {
 		stmts = append(stmts, "insert into t1(val) select val from t1 where id > 1")
 	}
-	execStatements(t, stmts)
 	t.Cleanup(func() {
 		execStatements(t, []string{
 			"drop table if exists t1",
 			"drop table if exists t2",
 		})
 	})
+	execStatements(t, stmts)
 
 	pinConn, err := env.Mysqld.GetDbaConnection(t.Context())
 	require.NoError(t, err)
