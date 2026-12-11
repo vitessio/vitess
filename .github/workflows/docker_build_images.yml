@@ -85,6 +85,10 @@ jobs:
           file: ${{ env.DOCKERFILE }}
           push: true
           tags: ${{ env.DOCKER_TAG }}
+          # The tree in the build context differs from the commit (.dockerignore), so
+          # the version from git would end in -dirty: name the release instead.
+          build-args: |
+            BUILD_VERSION=${{ env.TAG_NAME }}
 
   build_and_push_lite:
     name: Build and push lite
@@ -159,6 +163,10 @@ jobs:
           file: ${{ env.DOCKERFILE }}
           push: true
           tags: ${{ env.DOCKER_TAG }}
+          # The tree in the build context differs from the commit (.dockerignore), so
+          # the version from git would end in -dirty: name the release instead.
+          build-args: |
+            BUILD_VERSION=${{ env.TAG_NAME }}
 
   build_and_push_components:
     name: Build and push

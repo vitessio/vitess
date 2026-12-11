@@ -157,6 +157,13 @@ jobs:
               - '.github/**'
               - 'Makefile'
               - '.github/workflows/static_checks_etc.yml'
+            versions:
+              - 'tools/version.sh'
+              - 'tools/build_version_flags.sh'
+              - 'tools/check_versions.sh'
+              - 'go/vt/servenv/version.go'
+              - '.gitattributes'
+              - '.github/workflows/static_checks_etc.yml'
 
       - name: Set up Go
         if: (steps.changes.outputs.go_files == 'true' || steps.changes.outputs.parser_changes == 'true' || steps.changes.outputs.proto_changes == 'true' || steps.changes.outputs.logcheck == 'true')
@@ -195,6 +202,10 @@ jobs:
       - name: check_go_versions
         run:
           tools/check_go_versions.sh || exit 1
+
+      - name: Check the versions found from the release tags
+        if: steps.changes.outputs.versions == 'true'
+        run: tools/check_versions.sh
 
       - name: check_make_parser
         if: (steps.changes.outputs.parser_changes == 'true' || steps.changes.outputs.go_files == 'true')

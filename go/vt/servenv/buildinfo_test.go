@@ -17,6 +17,8 @@ limitations under the License.
 package servenv
 
 import (
+	"os"
+	"regexp"
 	"testing"
 	"time"
 
@@ -114,6 +116,40 @@ func TestParseBuildTime(t *testing.T) {
 }
 
 func TestBuildVersionStats(t *testing.T) {
-	buildVersion := statsBuildVersion.Get()
-	assert.Equal(t, versionName, buildVersion)
+	assert.Equal(t, AppVersion.version, statsBuildVersion.Get())
+}
+
+func TestResolveVersion(t *testing.T) {
+	tests := []struct {
+		name           string
+		ldflagsVersion string
+		moduleVersion  string
+		want           string
+	}{
+		{"the build script's version wins", "24.0.7", "v0.24.7", "24.0.7"},
+		{"a release", "", "v0.24.7", "24.0.7"},
+		{"a release candidate", "", "v0.24.0-rc1", "24.0.0-rc1"},
+		{"a commit after a release", "", "v0.24.8-0.20261210120000-0123456789ab", "24.0.8-0.20261210120000-0123456789ab"},
+		{"a commit after a release, changed", "", "v0.24.8-0.20261210120000-0123456789ab+dirty", "24.0.8-0.20261210120000-0123456789ab+dirty"},
+		{"main after the branch cut", "", "v0.25.0-dev.0.20261210120000-0123456789ab", "25.0.0-dev.0.20261210120000-0123456789ab"},
+		{"a checkout without tags", "", "v0.0.0-20261210120000-0123456789ab", branchVersion + ".0-SNAPSHOT"},
+		{"no version control", "", "(devel)", branchVersion + ".0-SNAPSHOT"},
+		{"no build info", "", "", branchVersion + ".0-SNAPSHOT"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, resolveVersion(tt.ldflagsVersion, tt.moduleVersion))
+		})
+	}
+}
+
+// TestBranchVersionMatchesJava checks that branchVersion and the default
+// version of the Java artifacts, which change together when a release branch
+// is cut, agree.
+func TestBranchVersionMatchesJava(t *testing.T) {
+	pom, err := os.ReadFile("../../../java/pom.xml")
+	require.NoError(t, err)
+	m := regexp.MustCompile(`<revision>([^<]*)</revision>`).FindSubmatch(pom)
+	require.NotNil(t, m, "java/pom.xml has no revision property")
+	assert.Equal(t, branchVersion+".0-SNAPSHOT", string(m[1]))
 }

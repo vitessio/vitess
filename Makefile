@@ -246,7 +246,7 @@ java_test:
 	# Into the bin/ the tests start it from, with the CGO_ENABLED=0 and
 	# -trimpath of "make build", whose compiled packages this then reuses.
 	CGO_ENABLED=0 go build -trimpath -o ${PWD}/bin/ ./go/cmd/vtgateclienttest
-	VTROOT=${PWD} mvn -f java/pom.xml -B clean verify
+	VTROOT=${PWD} mvn -f java/pom.xml -B -Drevision=$$(tools/version.sh maven) clean verify
 
 PROTO_SRCS = $(wildcard proto/*.proto)
 PROTO_SRC_NAMES = $(basename $(notdir $(PROTO_SRCS)))
@@ -344,12 +344,6 @@ docker_test:
 
 docker_unit_test:
 	go run test.go -flavor $(flavor) unit
-
-create_release:
-	./tools/create_release.sh
-
-back_to_dev_mode:
-	./tools/back_to_dev_mode.sh
 
 tools:
 	echo $$(date): Installing dependencies

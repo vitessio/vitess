@@ -36,8 +36,8 @@ jobs:
 
       - name: Assign Milestone
         run: |
-          # Ensure the content we sed from version.go is sanitized and match the correct format
-          VERSION=$(sed -n 's/.*versionName.*\"\([[:digit:]\.]*\).*\"/\1/p' ./go/vt/servenv/version.go)
+          # The release the base branch works towards, from its release tags.
+          VERSION=$(tools/version.sh next-release)
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Invalid version format: $VERSION"
             exit 1

@@ -15,7 +15,7 @@
 # limitations under the License.
 
 DIR=$( cd "$( dirname "${BASH_SOURCE[0]:-$0}" )" && pwd )
-source $DIR/shell_functions.inc
+source "$DIR"/shell_functions.inc
 
 # Normal builds run directly against the git repo, where the Go toolchain stamps
 # the revision, commit time, and dirty state into the binary automatically (read
@@ -23,8 +23,42 @@ source $DIR/shell_functions.inc
 # tar ball might be used, which prevents the git metadata from being available.
 # Should this be the case then allow environment variables to be used to source
 # the revision and branch instead.
-DEFAULT_BUILD_GIT_REV=$(git rev-parse HEAD)
-DEFAULT_BUILD_GIT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
+DEFAULT_BUILD_GIT_REV=$(git rev-parse HEAD 2>/dev/null)
+DEFAULT_BUILD_GIT_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+
+# BUILD_VERSION is the version the binaries report. It comes from one of three
+# places:
+#
+#   1. BUILD_VERSION, when it is set: builds without git, or without the tags,
+#      such as a shallow checkout in CI or a docker build, pass it in.
+#   2. A tree exported with 'git archive' (a GitHub source tarball): this file is
+#      marked export-subst in .gitattributes, so git has filled in the commit and
+#      the tags that point at it below.
+#   3. The tags in git. Rather than running 'git describe', we leave this to the
+#      Go toolchain, which stamps the module version of the commit into the binary
+#      from the Go module tags (v0.24.7 for release v24.0.7): a plain 'go build'
+#      then reports the same version as 'make build'. servenv reads it back.
+if [[ -z "${BUILD_VERSION}" ]]; then
+  # shellcheck disable=SC2016,SC2050
+  # Not expanded here: 'git archive' rewrites these strings in the file it exports.
+  if [[ '$Format:%%$' == "%" ]]; then
+    DEFAULT_BUILD_GIT_REV='$Format:%H$'
+    if [[ '$Format:%D$' =~ tag:\ (v[0-9][^ ,]*) ]]; then
+      BUILD_VERSION="${BASH_REMATCH[1]}"
+    fi
+  fi
+fi
+if [[ -n "${BUILD_VERSION}" ]]; then
+  # The Go module tag of a release, v0.24.7, names release v24.0.7.
+  if [[ "${BUILD_VERSION}" =~ ^v0\.([1-9][0-9]*)\.([0-9]+)(.*)$ ]]; then
+    BUILD_VERSION="v${BASH_REMATCH[1]}.0.${BASH_REMATCH[2]}${BASH_REMATCH[3]}"
+  fi
+  BUILD_VERSION=${BUILD_VERSION#v}
+  if [[ ! "${BUILD_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+    echo "BUILD_VERSION must be a semantic version such as 24.0.7, got '${BUILD_VERSION}'" >&2
+    exit 1
+  fi
+fi
 
 # Only inject a build time when BUILD_TIME is explicitly set. Normal builds leave
 # it unset and source the commit time from VCS metadata instead; injecting a value
@@ -40,6 +74,7 @@ echo "\
   -X 'vitess.io/vitess/go/vt/servenv.buildUser=$(whoami)' \
   -X 'vitess.io/vitess/go/vt/servenv.buildGitRev=${BUILD_GIT_REV:-$DEFAULT_BUILD_GIT_REV}' \
   -X 'vitess.io/vitess/go/vt/servenv.buildGitBranch=${BUILD_GIT_BRANCH:-$DEFAULT_BUILD_GIT_BRANCH}' \
+  -X 'vitess.io/vitess/go/vt/servenv.buildVersion=${BUILD_VERSION}' \
   ${BUILD_TIME_FLAG} \
   -X 'vitess.io/vitess/go/vt/servenv.buildNumberStr=${BUILD_NUMBER}' \
   -X 'vitess.io/vitess/go/vt/servenv.buildSystem=${BUILD_SYSTEM}' \

@@ -4,3 +4,5 @@ web/vtadmin/src/proto/*.ts -diff
 go/vt/proto/** linguist-generated=true
 go/vt/proto/*/*.pb.go -diff
 go/vt/sqlparser/sql.go linguist-generated=true -diff
+tools/build_version_flags.sh export-subst
+tools/version.sh export-subst
