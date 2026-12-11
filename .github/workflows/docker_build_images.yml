@@ -71,10 +71,17 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         run: echo "TAG_NAME=${GITHUB_REF#refs/tags/}" >> $GITHUB_ENV
 
+      # The latest release of a minor version is also pushed as vX.Y (see
+      # tools/version.sh minor-tag), which its release branch's examples use.
       - name: Set Docker tag name
         if: startsWith(github.ref, 'refs/tags/')
         run: |
-          echo "DOCKER_TAG=vitess/vttestserver:${TAG_NAME}-${{ matrix.branch }}" >> $GITHUB_ENV
+          tags="vitess/vttestserver:${TAG_NAME}-${{ matrix.branch }}"
+          minor=$(tools/version.sh minor-tag "${TAG_NAME}")
+          if [[ -n "${minor}" ]]; then
+            tags+=",vitess/vttestserver:${minor}-${{ matrix.branch }}"
+          fi
+          echo "DOCKER_TAG=${tags}" >> $GITHUB_ENV
 
       - name: Build and push on tags
         if: startsWith(github.ref, 'refs/tags/')
@@ -145,14 +152,21 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         run: echo "TAG_NAME=${GITHUB_REF#refs/tags/}" >> $GITHUB_ENV
 
+      # The latest release of a minor version is also pushed as vX.Y (see
+      # tools/version.sh minor-tag), which its release branch's examples use.
       - name: Set Docker tag name
         if: startsWith(github.ref, 'refs/tags/')
         run: |
-          if [[ "${{ matrix.branch }}" == "latest" ]]; then
-            echo "DOCKER_TAG=vitess/lite:${TAG_NAME}" >> $GITHUB_ENV
-          else
-            echo "DOCKER_TAG=vitess/lite:${TAG_NAME}-${{ matrix.branch }}" >> $GITHUB_ENV
+          suffix=""
+          if [[ "${{ matrix.branch }}" != "latest" ]]; then
+            suffix="-${{ matrix.branch }}"
           fi
+          tags="vitess/lite:${TAG_NAME}${suffix}"
+          minor=$(tools/version.sh minor-tag "${TAG_NAME}")
+          if [[ -n "${minor}" ]]; then
+            tags+=",vitess/lite:${minor}${suffix}"
+          fi
+          echo "DOCKER_TAG=${tags}" >> $GITHUB_ENV
 
       - name: Build and push on tags
         if: startsWith(github.ref, 'refs/tags/')
@@ -241,13 +255,22 @@ jobs:
       #
       #     vitess/${{ matrix.component }}:v19.0.0            (DOCKER_TAG_DEFAULT_DEBIAN)
       #     vitess/${{ matrix.component }}:v19.0.0-bookworm   (DOCKER_TAG)
-      #     vitess/${{ matrix.component }}:v19.0.0-bullseye   (DOCKER_TAG)
+      #     vitess/${{ matrix.component }}:v19.0.0-trixie     (DOCKER_TAG)
       #
+      # When v19.0.0 is the latest release of v19.0 (see tools/version.sh
+      # minor-tag), each is also pushed as v19.0, v19.0-bookworm and v19.0-trixie.
       - name: Set Docker tag name
         if: startsWith(github.ref, 'refs/tags/')
         run: |
-          echo "DOCKER_TAG_DEFAULT_DEBIAN=vitess/${{ matrix.component }}:${TAG_NAME}" >> $GITHUB_ENV
-          echo "DOCKER_TAG=vitess/${{ matrix.component }}:${TAG_NAME}-${{ matrix.debian }}" >> $GITHUB_ENV
+          default="vitess/${{ matrix.component }}:${TAG_NAME}"
+          tags="vitess/${{ matrix.component }}:${TAG_NAME}-${{ matrix.debian }}"
+          minor=$(tools/version.sh minor-tag "${TAG_NAME}")
+          if [[ -n "${minor}" ]]; then
+            default+=",vitess/${{ matrix.component }}:${minor}"
+            tags+=",vitess/${{ matrix.component }}:${minor}-${{ matrix.debian }}"
+          fi
+          echo "DOCKER_TAG_DEFAULT_DEBIAN=${default}" >> $GITHUB_ENV
+          echo "DOCKER_TAG=${tags}" >> $GITHUB_ENV
 
       # Build and Push component image to DOCKER_TAG, applies to both debian version
       - name: Build and push on tags using Debian extension

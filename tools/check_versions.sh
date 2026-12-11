@@ -81,6 +81,7 @@ git_ tag "v${major}.0.0-rc1"
 git_ tag "v0.${major}.0-rc1"
 publish
 mvn_at "at rc1" "${major}.0.0-rc1"
+expect "minor tag, rc1 before the release" "v${major}.0" "$(tools/version.sh minor-tag "v${major}.0.0-rc1")"
 git_ commit -q --allow-empty -m change
 mvn_at "after rc1" "${major}.0.0-SNAPSHOT"
 expect "next release, after rc1" "${major}.0.0" "$(tools/version.sh next-release)"
@@ -89,6 +90,8 @@ git_ tag "v${major}.0.0"
 git_ tag "v0.${major}.0"
 publish
 mvn_at "at the release" "${major}.0.0"
+expect "minor tag, the release" "v${major}.0" "$(tools/version.sh minor-tag "v${major}.0.0")"
+expect "minor tag, rc1 after the release" "" "$(tools/version.sh minor-tag "v${major}.0.0-rc1")"
 touch untracked
 mvn_at "at the release, with an untracked file" "${major}.0.0"
 rm untracked
@@ -106,6 +109,9 @@ publish
 git_ commit -q --allow-empty -m change
 mvn_at "after .10" "${major}.0.11-SNAPSHOT"
 expect "next release, after .10" "${major}.0.11" "$(tools/version.sh next-release)"
+expect "minor tag, .10" "v${major}.0" "$(tools/version.sh minor-tag "v${major}.0.10")"
+expect "minor tag, .9" "" "$(tools/version.sh minor-tag "v${major}.0.9")"
+expect "minor tag, a Go module tag" "" "$(tools/version.sh minor-tag "v0.${major}.10")"
 
 git_ tag "v$((major + 1)).0.0"
 git_ tag "v0.$((major + 1)).0"

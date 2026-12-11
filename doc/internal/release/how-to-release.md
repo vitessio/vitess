@@ -167,10 +167,10 @@ We must remove everything that is now done in this release and add new items bas
 2. Creation of the Release Pull Request.
    > This step will create the Release Pull Request that will then be reviewed ahead of the release day.
    > The merge commit of that Pull Request will be used during the release day to tag the release.
-   > It holds the release notes and the image tags of the examples: the version of every build comes
-   > from the release tags (see [Versions](#versions)), so the release needs no other change to the code.
-    1. Create a branch off `origin/release-15.0`, and set the image tags in `examples/` to the release:
-       `vitess/lite:v15.0.0` and `vitess/vtadmin:v15.0.0`.
+   > It holds the release notes only: the version of every build comes from the release tags
+   > (see [Versions](#versions)), and the examples use the images of the minor version, so the release
+   > needs no change to the code.
+    1. Create a branch off `origin/release-15.0`.
 
     2. Run the following command to generate the release notes. Note that you can omit the `--summary` flag if there are no summary.
         ```shell
@@ -187,9 +187,10 @@ We must remove everything that is now done in this release and add new items bas
        Please verify the generated release notes to make sure it is well-formatted and all the bookmarks are generated properly.
 
 
-3. Commit the changes, push the branch and open the Release Pull Request against `release-15.0`, with the labels `Type: Release` and `Component: General`.
+3. Commit the release notes, push the branch and open the Release Pull Request against `release-15.0`, with the labels `Type: Release` and `Component: General`.
 
 4. If we are doing an RC release it means we created a new branch from `main`:
+   - On the release branch, the examples must use the images of this minor version: `vitess/lite:v15.0` and `vitess/vtadmin:v15.0` instead of `latest`. Each release of `v15.0` (from `v15.0.0-rc1` on) also publishes its images as `v15.0`, so they need no change for later releases.
    - On `main`, the version moves to the next one: `branchVersion` in `go/vt/servenv/version.go` goes from `"15.0"` to `"16.0"`, and `revision` in `java/pom.xml` from `15.0.0-SNAPSHOT` to `16.0.0-SNAPSHOT`.
 
    Once that change merges, the `tag_go_module_dev_version` workflow tags its commit `v0.16.0-dev`. Go then gives the later `main` commits pseudo-versions such as `v0.16.0-dev.0.<timestamp>-<commit>`, which sort after the `v0.15.x` releases, instead of versions based on an old `v0.10.2` tag that sort before every release. Don't delete or move that tag. If the workflow fails, re-run it rather than pushing the tag by hand: it finds the commit that set the new `branchVersion`, so the tag can't land on the wrong commit.
@@ -374,5 +375,7 @@ The version of a build comes from the release tags, not from the code: a release
   `X.Y.0-SNAPSHOT`.
 - **Java artifacts** get their version from `tools/version.sh maven`, passed as `-Drevision`: `24.0.7` at the tag,
   `24.0.8-SNAPSHOT` after it, and the `revision` default in `java/pom.xml` without the tags.
+- **Docker images** of a release are tagged `vX.Y.Z`, and the latest release of a minor version is also tagged
+  `vX.Y` (see `tools/version.sh minor-tag`), which the examples on its release branch use.
 
 `branchVersion` and the `revision` default in `java/pom.xml` change only when a release branch is cut.

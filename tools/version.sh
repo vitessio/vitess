@@ -47,6 +47,13 @@
 #     major version on REMOTE (origin), whose tags it lists without fetching
 #     them. 25.0.0 on main after v0.25.0-dev; 24.0.8 on release-24.0 after
 #     v0.24.7; 25.0.0 on release-25.0 after v0.25.0-rc1.
+#
+#   tools/version.sh minor-tag TAG [REMOTE]
+#     The tag that names the latest release of a minor version, vX.Y, when TAG
+#     is the highest tag vX.Y.Z or vX.Y.Z-rcN on REMOTE (origin): from the first
+#     release candidate of a release branch on, its examples can use vX.Y.
+#     Nothing for an older tag, so that publishing it again does not move vX.Y
+#     back, and nothing for a release candidate once vX.Y.0 is out.
 
 set -euo pipefail
 
@@ -150,11 +157,27 @@ next_release() {
   echo "${next%-SNAPSHOT}"
 }
 
+minor_tag() {
+  local tag="$1" remote="${2:-origin}" minor highest
+  [[ "${tag}" =~ ^v([1-9][0-9]*\.[0-9]+)\.[0-9]+(-rc[0-9]+)?$ ]] || return 0
+  minor="v${BASH_REMATCH[1]}"
+  # versionsort.suffix sorts v25.0.0-rc2 before v25.0.0.
+  highest=$(git -C "${ROOT}" -c versionsort.suffix=- ls-remote --tags --refs --sort=-v:refname "${remote}" "refs/tags/${minor}.*" |
+    sed 's|.*refs/tags/||' | grep -E "^${minor//./\\.}\.[0-9]+(-rc[0-9]+)?$" | head -n 1 || true)
+  if [[ "${highest}" == "${tag}" ]]; then
+    echo "${minor}"
+  fi
+}
+
 case "${1:-}" in
   maven) maven_version ;;
   next-release) next_release "${2:-}" ;;
+  minor-tag)
+    [[ -n "${2:-}" ]] || { echo "usage: $0 minor-tag TAG [REMOTE]" >&2; exit 2; }
+    minor_tag "$2" "${3:-}"
+    ;;
   *)
-    echo "usage: $0 maven | next-release [REMOTE]" >&2
+    echo "usage: $0 maven | next-release [REMOTE] | minor-tag TAG [REMOTE]" >&2
     exit 2
     ;;
 esac

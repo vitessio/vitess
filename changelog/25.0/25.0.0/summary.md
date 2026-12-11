@@ -1166,6 +1166,8 @@ The version that binaries report in `--version`, in `/debug/vars` (`BuildVersion
 
 Builds without git history can set the version with the new `BUILD_VERSION` environment variable, such as `BUILD_VERSION=v25.0.1 make build`.
 
+Docker images of the latest release of a minor version are now also tagged with that minor version, such as `vitess/lite:v25.0`, which follows each new patch release.
+
 #### <a id="vttablet-s3-parallel-downloads"/>Parallel S3 downloads during restore</a>
 
 S3 backup restores can now use the AWS SDK v2 transfer manager for parallel downloads. Each file is fetched via concurrent byte-range GETs instead of a single sequential stream, which should reduce restore wall-clock time for large backups.
