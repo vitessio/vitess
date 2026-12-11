@@ -61,6 +61,9 @@ type ClusterProbes struct {
 	IgnoreHostsCount     int
 	IgnoreHostsThreshold float64
 	TabletProbes         Probes
+	// Generation is the inventory refresh that collected the probes. Refreshes collect in the background, so
+	// an earlier refresh's probes can be delivered after a later refresh's; the generation tells them apart.
+	Generation uint64
 }
 
 // NewProbes creates Probes

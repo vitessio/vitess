@@ -47,6 +47,8 @@ type Inventory struct {
 	IgnoreHostsCount     int
 	IgnoreHostsThreshold float64
 	TabletMetrics        TabletResultMap
+	// ProbesGeneration is the ClusterProbes.Generation of ClustersProbes: the refresh that collected them.
+	ProbesGeneration uint64
 }
 
 // NewInventory creates a Inventory

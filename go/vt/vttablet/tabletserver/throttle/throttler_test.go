@@ -1369,6 +1369,113 @@ func TestRefreshInventory(t *testing.T) {
 	})
 }
 
+// blockingTopoServer is a FakeTopoServer whose GetTabletsByShard waits until release is closed, standing in for a
+// slow topo read. It signals entered when a read starts.
+type blockingTopoServer struct {
+	FakeTopoServer
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (ts *blockingTopoServer) GetTabletsByShard(ctx context.Context, keyspace, shard string) ([]*topo.TabletInfo, error) {
+	select {
+	case ts.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-ts.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return ts.FakeTopoServer.GetTabletsByShard(ctx, keyspace, shard)
+}
+
+// TestUpdateClusterProbesGeneration checks that probes from an inventory refresh before the one applied last are
+// dropped, and that a later refresh's probes are applied.
+func TestUpdateClusterProbesGeneration(t *testing.T) {
+	throttler := &Throttler{inventory: base.NewInventory()}
+	probesOf := func(generation uint64, aliases ...string) *base.ClusterProbes {
+		probes := base.NewProbes()
+		for _, alias := range aliases {
+			probes[alias] = &base.Probe{Alias: alias}
+		}
+		return &base.ClusterProbes{Generation: generation, TabletProbes: probes}
+	}
+
+	require.NoError(t, throttler.updateClusterProbes(probesOf(2, "", "fakezone1-0000000101", "fakezone2-0000000102")))
+	assert.Len(t, throttler.inventory.ClustersProbes, 3)
+	assert.EqualValues(t, 2, throttler.inventory.ProbesGeneration)
+
+	// Collected before the probes above, delivered after them.
+	require.NoError(t, throttler.updateClusterProbes(probesOf(1, "")))
+	assert.Len(t, throttler.inventory.ClustersProbes, 3, "an earlier refresh's probes must not replace a later refresh's")
+	assert.EqualValues(t, 2, throttler.inventory.ProbesGeneration)
+
+	require.NoError(t, throttler.updateClusterProbes(probesOf(3, "")))
+	assert.Len(t, throttler.inventory.ClustersProbes, 1)
+	assert.EqualValues(t, 3, throttler.inventory.ProbesGeneration)
+}
+
+// TestRefreshInventoryDemotionDuringTopoRead has the leader's inventory refresh still reading the topo when the
+// tablet is demoted. The demotion's refresh clears the shard probes at once; the earlier read must not put them
+// back when it ends.
+func TestRefreshInventoryDemotionDuringTopoRead(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), waitForProbesTimeout)
+	defer cancel()
+
+	ts := &blockingTopoServer{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	throttler := &Throttler{
+		clusterProbesChan: make(chan *base.ClusterProbes),
+		metricThresholds:  cache.New(cache.NoExpiration, 0),
+		ts:                ts,
+		inventory:         base.NewInventory(),
+	}
+	lagSelfMetric := base.RegisteredSelfMetrics[base.LagMetricName].(*base.LagSelfMetric)
+	lagSelfMetric.SetQuery("select 1")
+	throttler.configSettings = config.NewConfigurationSettings()
+	throttler.initConfig()
+	throttler.initThrottleTabletTypes()
+
+	// As in TestRefreshInventory, the throttler is closed and Operate() doesn't run: the test reads the probes
+	// the refreshes send and applies them itself.
+	receive := func() *base.ClusterProbes {
+		select {
+		case probes := <-throttler.clusterProbesChan:
+			return probes
+		case <-ctx.Done():
+			require.FailNow(t, "waiting for cluster probes", ctx.Err().Error())
+			return nil
+		}
+	}
+
+	// The leader's refresh: its collection, in the background, blocks in GetTabletsByShard.
+	throttler.isLeader.Store(true)
+	require.NoError(t, throttler.refreshInventory(ctx))
+	select {
+	case <-ts.entered:
+	case <-ctx.Done():
+		require.FailNow(t, "waiting for the leader's refresh to read the topo", ctx.Err().Error())
+	}
+
+	// Demotion, and the refresh it forces: a non-leader collects the self probe without reading the topo, so its
+	// probes arrive first.
+	throttler.isLeader.Store(false)
+	require.NoError(t, throttler.refreshInventory(ctx))
+	probes := receive()
+	require.Len(t, probes.TabletProbes, 1)
+	require.NoError(t, throttler.updateClusterProbes(probes))
+	assert.Len(t, throttler.inventory.ClustersProbes, 1, "demotion clears the shard probes")
+
+	// The topo read ends: the probes collected under leadership arrive, late.
+	close(ts.release)
+	late := receive()
+	require.Len(t, late.TabletProbes, 3, "collected as leader, see FakeTopoServer.GetTabletsByShard")
+	require.NoError(t, throttler.updateClusterProbes(late))
+	assert.Len(t, throttler.inventory.ClustersProbes, 1,
+		"a demoted tablet must not get the shard probes a refresh started as leader read")
+	assert.Equal(t, probes.Generation, throttler.inventory.ProbesGeneration)
+}
+
 // runThrottler opens and enables the throttler, thereby making it run the Operate() function, for a given amount of time.
 // Optionally, running a given function halfway while the throttler is still open and running.
 func runThrottler(t *testing.T, ctx context.Context, throttler *Throttler, timeout time.Duration, f func(*testing.T, context.Context)) {
