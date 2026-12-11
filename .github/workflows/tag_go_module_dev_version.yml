@@ -63,7 +63,9 @@ jobs:
             echo "${tag} already exists"
             exit 0
           fi
-          sha=$(git log -1 --format=%H -S"\"${version}\"" -- go/vt/servenv/version.go)
+          # The last commit that added or removed the declaration itself: version.go
+          # also names versions in its comments.
+          sha=$(git log -1 --format=%H -G"^const branchVersion = \"${version//./\\.}\"\$" -- go/vt/servenv/version.go)
           if [[ -z "${sha}" ]]; then
             echo "Could not find the commit that set branchVersion to ${version}"
             exit 1

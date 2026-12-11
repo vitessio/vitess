@@ -73,6 +73,12 @@ endif
 # This is where Go will install binaries in response to `go build`.
 export VTROOTBIN=${VTROOT}/bin
 
+# The -ldflags that stamp the version into the Go binaries. make ignores the exit
+# status of $(shell), so a failure of the script (an invalid BUILD_VERSION) would
+# build the binaries without any of them: stop instead.
+build_version_flags = $(call checked_build_version_flags,$(shell tools/build_version_flags.sh || echo BUILD_VERSION_FLAGS_FAILED))
+checked_build_version_flags = $(if $(filter BUILD_VERSION_FLAGS_FAILED,$(1)),$(error tools/build_version_flags.sh failed),$(1))
+
 # build the vitess binaries with dynamic dependency on libc
 build-dyn:
 ifndef NOBANNER
@@ -80,7 +86,7 @@ ifndef NOBANNER
 endif
 	bash ./build.env
 	go build -trimpath $(EXTRA_BUILD_FLAGS) $(VT_GO_PARALLEL) \
-		-ldflags "$(EXTRA_BUILD_LDFLAGS) $(shell tools/build_version_flags.sh)"  \
+		-ldflags "$(EXTRA_BUILD_LDFLAGS) $(build_version_flags)"  \
 		-tags "$(EXTRA_BUILD_TAGS)" \
 		-o ${VTROOTBIN} ./go/...
 
@@ -94,7 +100,7 @@ endif
 	# Binaries will be placed in ${VTROOTBIN}.
 	CGO_ENABLED=0 go build \
 		    -trimpath $(EXTRA_BUILD_FLAGS) $(VT_GO_PARALLEL) \
-		    -ldflags "$(EXTRA_BUILD_LDFLAGS) $(shell tools/build_version_flags.sh)" \
+		    -ldflags "$(EXTRA_BUILD_LDFLAGS) $(build_version_flags)" \
 		    -tags "$(EXTRA_BUILD_TAGS)" \
 		    -o ${VTROOTBIN} ./go/...
 ifndef NOVTADMINBUILD
@@ -117,7 +123,7 @@ endif
 	mkdir -p ${VTROOTBIN}/${GOOS}_${GOARCH}
 	CGO_ENABLED=0 GOOS=${GOOS} GOARCH=${GOARCH} go build         \
 		    -trimpath $(EXTRA_BUILD_FLAGS) $(VT_GO_PARALLEL) \
-		    -ldflags "$(EXTRA_BUILD_LDFLAGS) $(shell tools/build_version_flags.sh)" \
+		    -ldflags "$(EXTRA_BUILD_LDFLAGS) $(build_version_flags)" \
 		    -tags "$(EXTRA_BUILD_TAGS)" \
 		    -o ${VTROOTBIN}/${GOOS}_${GOARCH} ./go/...
 
@@ -132,7 +138,7 @@ endif
 	bash ./build.env
 	go build -trimpath \
 		$(EXTRA_BUILD_FLAGS) $(VT_GO_PARALLEL) \
-		-ldflags "$(EXTRA_BUILD_LDFLAGS) $(shell tools/build_version_flags.sh)"  \
+		-ldflags "$(EXTRA_BUILD_LDFLAGS) $(build_version_flags)"  \
 		-tags "$(EXTRA_BUILD_TAGS)" \
 		-gcflags -'N -l' \
 		-o ${VTROOTBIN} ./go/...

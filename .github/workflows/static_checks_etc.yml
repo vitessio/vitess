@@ -158,6 +158,7 @@ jobs:
               - 'Makefile'
               - '.github/workflows/static_checks_etc.yml'
             versions:
+              - 'Makefile'
               - 'tools/version.sh'
               - 'tools/build_version_flags.sh'
               - 'tools/check_versions.sh'

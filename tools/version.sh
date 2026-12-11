@@ -143,11 +143,28 @@ maven_version() {
   echo "$(branch_version).0-SNAPSHOT"
 }
 
+# Prints the tags on REMOTE that match PATTERN, highest version first, and
+# fails if it cannot list them: an empty list has to mean there are none.
+remote_tags() {
+  local remote="$1" pattern="$2" refs
+  # versionsort.suffix sorts v25.0.0-rc2 before v25.0.0.
+  refs=$(git -C "${ROOT}" -c versionsort.suffix=- ls-remote --tags --refs --sort=-v:refname "${remote}" "${pattern}") || {
+    echo "could not list the tags of ${remote}" >&2
+    return 1
+  }
+  [[ -n "${refs}" ]] || return 0
+  local ref
+  while read -r _ ref; do
+    echo "${ref#refs/tags/}"
+  done <<<"${refs}"
+}
+
 next_release() {
-  local remote="${1:-origin}" branch tag
+  local remote="${1:-origin}" branch tags tag
   branch=$(branch_version)
-  tag=$(git -C "${ROOT}" -c versionsort.suffix=- ls-remote --tags --refs --sort=-v:refname \
-    "${remote}" "refs/tags/v0.${branch%%.*}.*" | sed 's|.*refs/tags/||' | grep -E "${go_tag_re}" | head -n 1 || true)
+  tags=$(remote_tags "${remote}" "refs/tags/v0.${branch%%.*}.*")
+  # grep finds nothing before the first release candidate of the branch.
+  tag=$(grep -E "${go_tag_re}" <<<"${tags}" | head -n 1 || true)
   if [[ -z "${tag}" ]]; then
     echo "${branch}.0"
     return 0
@@ -158,12 +175,11 @@ next_release() {
 }
 
 minor_tag() {
-  local tag="$1" remote="${2:-origin}" minor highest
+  local tag="$1" remote="${2:-origin}" minor tags highest
   [[ "${tag}" =~ ^v([1-9][0-9]*\.[0-9]+)\.[0-9]+(-rc[0-9]+)?$ ]] || return 0
   minor="v${BASH_REMATCH[1]}"
-  # versionsort.suffix sorts v25.0.0-rc2 before v25.0.0.
-  highest=$(git -C "${ROOT}" -c versionsort.suffix=- ls-remote --tags --refs --sort=-v:refname "${remote}" "refs/tags/${minor}.*" |
-    sed 's|.*refs/tags/||' | grep -E "^${minor//./\\.}\.[0-9]+(-rc[0-9]+)?$" | head -n 1 || true)
+  tags=$(remote_tags "${remote}" "refs/tags/${minor}.*")
+  highest=$(grep -E "^${minor//./\\.}\.[0-9]+(-rc[0-9]+)?$" <<<"${tags}" | head -n 1 || true)
   if [[ "${highest}" == "${tag}" ]]; then
     echo "${minor}"
   fi

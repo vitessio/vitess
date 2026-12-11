@@ -113,6 +113,17 @@ expect "minor tag, .10" "v${major}.0" "$(tools/version.sh minor-tag "v${major}.0
 expect "minor tag, .9" "" "$(tools/version.sh minor-tag "v${major}.0.9")"
 expect "minor tag, a Go module tag" "" "$(tools/version.sh minor-tag "v0.${major}.10")"
 
+# A remote whose tags cannot be listed has to fail: no tags would give the first
+# release of the branch, and no minor tag.
+for args in "next-release" "minor-tag v${major}.0.10"; do
+  checks=$((checks + 1))
+  # shellcheck disable=SC2086 # args holds the subcommand and its arguments.
+  if tools/version.sh ${args} "${work}/no-such-remote.git" >/dev/null 2>&1; then
+    echo "FAIL: ${args} succeeded without the tags of the remote"
+    failures=$((failures + 1))
+  fi
+done
+
 git_ tag "v$((major + 1)).0.0"
 git_ tag "v0.$((major + 1)).0"
 mvn_at "only the Go module tag counts" "$((major + 1)).0.0"
@@ -153,6 +164,20 @@ for ref in "v${major}.0.10" HEAD; do
   fi
   cd "${repo}"
 done
+
+# make ignores the exit status of $(shell): the Makefile has to stop the build
+# when the version flags fail, rather than build the binaries without them.
+cd "${ROOT}"
+makefile="${work}/version.mk"
+# shellcheck disable=SC2016 # make expands it.
+printf 'include Makefile\nversion-flags:\n\t@echo "$(build_version_flags)"\n' >"${makefile}"
+checks=$((checks + 1))
+if BUILD_VERSION=foo make -s -f "${makefile}" version-flags >/dev/null 2>&1; then
+  echo "FAIL: make built with BUILD_VERSION=foo"
+  failures=$((failures + 1))
+fi
+expect "make, BUILD_VERSION=v0.${major}.3" "${major}.0.3" \
+  "$(BUILD_VERSION="v0.${major}.3" make -s -f "${makefile}" version-flags | sed -n "s/.*servenv.buildVersion=\([^']*\)'.*/\1/p")"
 
 if [[ "${failures}" -ne 0 ]]; then
   echo "${failures} of ${checks} version checks failed"
