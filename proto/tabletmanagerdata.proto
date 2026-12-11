@@ -1046,3 +1046,25 @@ message GetMaxValueForSequencesResponse {
   // Max used sequence value mapped with the backing sequence table.
   map<string, int64> max_values_by_sequence_table = 1;
 }
+
+message MaintainedCaptureRequest {
+  // Key names the maintained-state instance, as kind/table or kind/table/id
+  // (for example checksum/t1).
+  string key = 1;
+  // Position, if set, asks for the value at the first GTID position of the
+  // instance that contains it. Empty means the instance's current position.
+  string position = 2;
+  // Timeout bounds the wait for the instance to reach position. Zero means
+  // the tablet's default.
+  vttime.Duration timeout = 3;
+}
+
+message MaintainedCaptureResponse {
+  string key = 1;
+  // Position is the GTID position the value reflects. It may contain more
+  // than the requested position, as when the tablet has transactions the
+  // requester lacks.
+  string position = 2;
+  // Value is the instance's value as JSON, in the maintainer's format.
+  bytes value = 3;
+}

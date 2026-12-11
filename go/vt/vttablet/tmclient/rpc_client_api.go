@@ -297,6 +297,10 @@ type TabletManagerClient interface {
 	CheckThrottler(ctx context.Context, tablet *topodatapb.Tablet, request *tabletmanagerdatapb.CheckThrottlerRequest) (*tabletmanagerdatapb.CheckThrottlerResponse, error)
 	GetThrottlerStatus(ctx context.Context, tablet *topodatapb.Tablet, request *tabletmanagerdatapb.GetThrottlerStatusRequest) (*tabletmanagerdatapb.GetThrottlerStatusResponse, error)
 
+	// MaintainedCapture returns a maintained-state instance's value at a GTID
+	// position, such as a table checksum.
+	MaintainedCapture(ctx context.Context, tablet *topodatapb.Tablet, request *tabletmanagerdatapb.MaintainedCaptureRequest) (*tabletmanagerdatapb.MaintainedCaptureResponse, error)
+
 	//
 	// Management methods
 	//

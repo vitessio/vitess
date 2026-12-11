@@ -1115,6 +1115,10 @@ func (itmc *internalTabletManagerClient) GetThrottlerStatus(context.Context, *to
 	return nil, errors.New("not implemented in vtcombo")
 }
 
+func (itmc *internalTabletManagerClient) MaintainedCapture(context.Context, *topodatapb.Tablet, *tabletmanagerdatapb.MaintainedCaptureRequest) (*tabletmanagerdatapb.MaintainedCaptureResponse, error) {
+	return nil, errors.New("not implemented in vtcombo")
+}
+
 func (itmc *internalTabletManagerClient) Close() {
 }
 

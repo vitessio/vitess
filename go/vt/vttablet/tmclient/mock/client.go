@@ -491,6 +491,21 @@ func (mr *MockTabletManagerClientMockRecorder) LockTables(ctx, tablet any) *gomo
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LockTables", reflect.TypeOf((*MockTabletManagerClient)(nil).LockTables), ctx, tablet)
 }
 
+// MaintainedCapture mocks base method.
+func (m *MockTabletManagerClient) MaintainedCapture(ctx context.Context, tablet *topodata.Tablet, request *tabletmanagerdata.MaintainedCaptureRequest) (*tabletmanagerdata.MaintainedCaptureResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "MaintainedCapture", ctx, tablet, request)
+	ret0, _ := ret[0].(*tabletmanagerdata.MaintainedCaptureResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// MaintainedCapture indicates an expected call of MaintainedCapture.
+func (mr *MockTabletManagerClientMockRecorder) MaintainedCapture(ctx, tablet, request any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MaintainedCapture", reflect.TypeOf((*MockTabletManagerClient)(nil).MaintainedCapture), ctx, tablet, request)
+}
+
 // MysqlHostMetrics mocks base method.
 func (m *MockTabletManagerClient) MysqlHostMetrics(ctx context.Context, tablet *topodata.Tablet, req *tabletmanagerdata.MysqlHostMetricsRequest) (*tabletmanagerdata.MysqlHostMetricsResponse, error) {
 	m.ctrl.T.Helper()

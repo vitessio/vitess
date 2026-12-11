@@ -95,6 +95,10 @@ type Controller interface {
 	CheckThrottler(ctx context.Context, appName string, flags *throttle.CheckFlags, throttlerType tabletmanagerdata.ThrottlerType) *throttle.CheckResult
 	GetThrottlerStatus(ctx context.Context, throttlerType tabletmanagerdata.ThrottlerType) *throttle.ThrottlerStatus
 
+	// MaintainedCapture returns a maintained-state instance's value at a GTID
+	// position. It fails if maintained state is off.
+	MaintainedCapture(ctx context.Context, req *tabletmanagerdata.MaintainedCaptureRequest) (*tabletmanagerdata.MaintainedCaptureResponse, error)
+
 	// RedoPreparedTransactions recreates the transactions with stored prepared transaction log.
 	RedoPreparedTransactions()
 

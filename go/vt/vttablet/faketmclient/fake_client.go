@@ -432,6 +432,11 @@ func (client *FakeTabletManagerClient) GetThrottlerStatus(ctx context.Context, t
 	return &tabletmanagerdatapb.GetThrottlerStatusResponse{}, nil
 }
 
+// MaintainedCapture is part of the tmclient.TabletManagerClient interface.
+func (client *FakeTabletManagerClient) MaintainedCapture(ctx context.Context, tablet *topodatapb.Tablet, request *tabletmanagerdatapb.MaintainedCaptureRequest) (*tabletmanagerdatapb.MaintainedCaptureResponse, error) {
+	return &tabletmanagerdatapb.MaintainedCaptureResponse{}, nil
+}
+
 //
 // Management related methods
 //

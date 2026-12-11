@@ -1672,3 +1672,17 @@ func (client *Client) RestoreFromBackup(ctx context.Context, tablet *topodatapb.
 func (client *Client) Close() {
 	client.dialer.Close()
 }
+
+// MaintainedCapture is part of the tmclient.TabletManagerClient interface.
+func (client *Client) MaintainedCapture(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.MaintainedCaptureRequest) (*tabletmanagerdatapb.MaintainedCaptureResponse, error) {
+	c, closer, err := client.dialer.dial(ctx, tablet)
+	if err != nil {
+		return nil, err
+	}
+	defer closer.Close()
+	response, err := c.MaintainedCapture(ctx, req)
+	if err != nil {
+		return nil, vterrors.FromGRPC(err)
+	}
+	return response, nil
+}

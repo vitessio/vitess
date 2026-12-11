@@ -728,6 +728,12 @@ func (s *server) GetThrottlerStatus(ctx context.Context, request *tabletmanagerd
 	return response, err
 }
 
+func (s *server) MaintainedCapture(ctx context.Context, request *tabletmanagerdatapb.MaintainedCaptureRequest) (response *tabletmanagerdatapb.MaintainedCaptureResponse, err error) {
+	defer s.tm.HandleRPCPanic(ctx, "MaintainedCapture", request, response, false /*verbose*/, &err)
+	ctx = callinfo.GRPCCallInfo(ctx)
+	return s.tm.MaintainedCapture(ctx, request)
+}
+
 // registration glue
 
 func init() {

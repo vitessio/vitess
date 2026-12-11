@@ -223,4 +223,8 @@ service TabletManager {
 
   // GetThrottlerStatus gets the status of a tablet throttler
   rpc GetThrottlerStatus(tabletmanagerdata.GetThrottlerStatusRequest) returns (tabletmanagerdata.GetThrottlerStatusResponse) {};
+
+  // MaintainedCapture returns a maintained-state instance's value at a GTID
+  // position, such as a table checksum to compare with another tablet's.
+  rpc MaintainedCapture(tabletmanagerdata.MaintainedCaptureRequest) returns (tabletmanagerdata.MaintainedCaptureResponse) {};
 }

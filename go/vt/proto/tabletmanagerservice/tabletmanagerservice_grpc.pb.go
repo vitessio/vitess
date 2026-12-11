@@ -108,6 +108,7 @@ const (
 	TabletManager_RestoreFromBackup_FullMethodName               = "/tabletmanagerservice.TabletManager/RestoreFromBackup"
 	TabletManager_CheckThrottler_FullMethodName                  = "/tabletmanagerservice.TabletManager/CheckThrottler"
 	TabletManager_GetThrottlerStatus_FullMethodName              = "/tabletmanagerservice.TabletManager/GetThrottlerStatus"
+	TabletManager_MaintainedCapture_FullMethodName               = "/tabletmanagerservice.TabletManager/MaintainedCapture"
 )
 
 // TabletManagerClient is the client API for TabletManager service.
@@ -228,6 +229,9 @@ type TabletManagerClient interface {
 	CheckThrottler(ctx context.Context, in *tabletmanagerdata.CheckThrottlerRequest, opts ...grpc.CallOption) (*tabletmanagerdata.CheckThrottlerResponse, error)
 	// GetThrottlerStatus gets the status of a tablet throttler
 	GetThrottlerStatus(ctx context.Context, in *tabletmanagerdata.GetThrottlerStatusRequest, opts ...grpc.CallOption) (*tabletmanagerdata.GetThrottlerStatusResponse, error)
+	// MaintainedCapture returns a maintained-state instance's value at a GTID
+	// position, such as a table checksum to compare with another tablet's.
+	MaintainedCapture(ctx context.Context, in *tabletmanagerdata.MaintainedCaptureRequest, opts ...grpc.CallOption) (*tabletmanagerdata.MaintainedCaptureResponse, error)
 }
 
 type tabletManagerClient struct {
@@ -956,6 +960,16 @@ func (c *tabletManagerClient) GetThrottlerStatus(ctx context.Context, in *tablet
 	return out, nil
 }
 
+func (c *tabletManagerClient) MaintainedCapture(ctx context.Context, in *tabletmanagerdata.MaintainedCaptureRequest, opts ...grpc.CallOption) (*tabletmanagerdata.MaintainedCaptureResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(tabletmanagerdata.MaintainedCaptureResponse)
+	err := c.cc.Invoke(ctx, TabletManager_MaintainedCapture_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // TabletManagerServer is the server API for TabletManager service.
 // All implementations must embed UnimplementedTabletManagerServer
 // for forward compatibility.
@@ -1074,6 +1088,9 @@ type TabletManagerServer interface {
 	CheckThrottler(context.Context, *tabletmanagerdata.CheckThrottlerRequest) (*tabletmanagerdata.CheckThrottlerResponse, error)
 	// GetThrottlerStatus gets the status of a tablet throttler
 	GetThrottlerStatus(context.Context, *tabletmanagerdata.GetThrottlerStatusRequest) (*tabletmanagerdata.GetThrottlerStatusResponse, error)
+	// MaintainedCapture returns a maintained-state instance's value at a GTID
+	// position, such as a table checksum to compare with another tablet's.
+	MaintainedCapture(context.Context, *tabletmanagerdata.MaintainedCaptureRequest) (*tabletmanagerdata.MaintainedCaptureResponse, error)
 	mustEmbedUnimplementedTabletManagerServer()
 }
 
@@ -1293,6 +1310,9 @@ func (UnimplementedTabletManagerServer) CheckThrottler(context.Context, *tabletm
 }
 func (UnimplementedTabletManagerServer) GetThrottlerStatus(context.Context, *tabletmanagerdata.GetThrottlerStatusRequest) (*tabletmanagerdata.GetThrottlerStatusResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetThrottlerStatus not implemented")
+}
+func (UnimplementedTabletManagerServer) MaintainedCapture(context.Context, *tabletmanagerdata.MaintainedCaptureRequest) (*tabletmanagerdata.MaintainedCaptureResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method MaintainedCapture not implemented")
 }
 func (UnimplementedTabletManagerServer) mustEmbedUnimplementedTabletManagerServer() {}
 func (UnimplementedTabletManagerServer) testEmbeddedByValue()                       {}
@@ -2561,6 +2581,24 @@ func _TabletManager_GetThrottlerStatus_Handler(srv interface{}, ctx context.Cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _TabletManager_MaintainedCapture_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(tabletmanagerdata.MaintainedCaptureRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TabletManagerServer).MaintainedCapture(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TabletManager_MaintainedCapture_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TabletManagerServer).MaintainedCapture(ctx, req.(*tabletmanagerdata.MaintainedCaptureRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // TabletManager_ServiceDesc is the grpc.ServiceDesc for TabletManager service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -2839,6 +2877,10 @@ var TabletManager_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetThrottlerStatus",
 			Handler:    _TabletManager_GetThrottlerStatus_Handler,
+		},
+		{
+			MethodName: "MaintainedCapture",
+			Handler:    _TabletManager_MaintainedCapture_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

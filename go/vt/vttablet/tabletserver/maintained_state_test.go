@@ -26,9 +26,13 @@ import (
 
 	"vitess.io/vitess/go/mysql/fakesqldb"
 	"vitess.io/vitess/go/stats"
+	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
+	vttimepb "vitess.io/vitess/go/vt/proto/vttime"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/maintained"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/maintained/checksum"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/tabletenv"
@@ -151,6 +155,29 @@ func TestInitMaintainedState(t *testing.T) {
 		assert.Equal(t, http.StatusOK, w.Code)
 		assert.JSONEq(t, "[]", w.Body.String())
 	})
+}
+
+func TestTabletServerMaintainedCapture(t *testing.T) {
+	tsv := newMaintainedTestServer(t)
+	require.NoError(t, tsv.initMaintainedState(maintainedStateFlags{cfg: maintained.DefaultConfig()}))
+	_, err := tsv.MaintainedCapture(t.Context(), &tabletmanagerdatapb.MaintainedCaptureRequest{Key: "checksum/t1"})
+	require.ErrorContains(t, err, "maintained state is off")
+	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+
+	tsv = newMaintainedTestServer(t)
+	require.NoError(t, tsv.initMaintainedState(maintainedStateFlags{enabled: true, cfg: maintained.DefaultConfig(), checksumTables: []string{"t1"}}))
+	for _, tc := range []struct {
+		req  *tabletmanagerdatapb.MaintainedCaptureRequest
+		code vtrpcpb.Code
+	}{
+		{&tabletmanagerdatapb.MaintainedCaptureRequest{Key: "checksum"}, vtrpcpb.Code_INVALID_ARGUMENT},
+		{&tabletmanagerdatapb.MaintainedCaptureRequest{Key: "checksum/t1", Position: "bogus"}, vtrpcpb.Code_INVALID_ARGUMENT},
+		{&tabletmanagerdatapb.MaintainedCaptureRequest{Key: "checksum/t1", Timeout: &vttimepb.Duration{Nanos: -1}}, vtrpcpb.Code_INVALID_ARGUMENT},
+		{&tabletmanagerdatapb.MaintainedCaptureRequest{Key: "checksum/nope"}, vtrpcpb.Code_NOT_FOUND},
+	} {
+		_, err := tsv.MaintainedCapture(t.Context(), tc.req)
+		assert.Equal(t, tc.code, vterrors.Code(err), "%v: %v", tc.req, err)
+	}
 }
 
 func TestParseChecksumTable(t *testing.T) {

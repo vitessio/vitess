@@ -17,11 +17,15 @@ limitations under the License.
 package tabletserver
 
 import (
+	"context"
+	"encoding/json"
 	"strconv"
 	"strings"
 
 	"github.com/spf13/pflag"
 
+	"vitess.io/vitess/go/protoutil"
+	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/servenv"
@@ -130,4 +134,28 @@ func (tsv *TabletServer) initMaintainedState(flags maintainedStateFlags) error {
 	tsv.exporter.HandleFunc("/debug/maintained", e.ServeStatus)
 	tsv.exporter.HandleFunc("/debug/maintained/capture", e.ServeCapture)
 	return nil
+}
+
+// MaintainedCapture is part of the Controller interface: it returns a
+// maintained-state instance's value at a GTID position, as JSON.
+func (tsv *TabletServer) MaintainedCapture(ctx context.Context, req *tabletmanagerdatapb.MaintainedCaptureRequest) (*tabletmanagerdatapb.MaintainedCaptureResponse, error) {
+	if tsv.maintained == nil {
+		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "maintained state is off on this tablet (--maintained-state)")
+	}
+	timeout, _, err := protoutil.DurationFromProto(req.Timeout)
+	if err == nil && timeout < 0 {
+		err = vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "%v is negative", timeout)
+	}
+	if err != nil {
+		return nil, vterrors.Wrap(vterrors.New(vtrpcpb.Code_INVALID_ARGUMENT, err.Error()), "timeout")
+	}
+	c, err := tsv.maintained.Capture(ctx, req.Key, req.Position, timeout)
+	if err != nil {
+		return nil, err
+	}
+	value, err := json.Marshal(c.Value)
+	if err != nil {
+		return nil, vterrors.Wrapf(err, "instance %s", c.Key)
+	}
+	return &tabletmanagerdatapb.MaintainedCaptureResponse{Key: c.Key, Position: c.Position, Value: value}, nil
 }

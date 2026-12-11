@@ -50,46 +50,56 @@ func (e *Engine) ServeStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, e.Status())
 }
 
-// ServeCapture writes an instance's value at a GTID position, as a
-// CaptureResponse: at the first position that contains ?position=, waiting
-// up to ?timeout= (DefaultCaptureTimeout by default) for the instance to get
-// there, or at its current position if none is given. The instance is named
-// by ?key=, as kind/table or kind/table/id. It needs the DEBUGGING ACL.
+// Capture returns the value of the instance named by key (kind/table or
+// kind/table/id) at the first of its positions that contains position,
+// waiting up to timeout (DefaultCaptureTimeout if zero) for it to get there.
+// An empty position means the instance's current one.
+func (e *Engine) Capture(ctx context.Context, key, position string, timeout time.Duration) (CaptureResponse, error) {
+	k, err := parseKey(key)
+	if err != nil {
+		return CaptureResponse{}, err
+	}
+	if timeout <= 0 {
+		timeout = DefaultCaptureTimeout
+	}
+	var pos replication.Position
+	if position != "" {
+		if pos, err = replication.DecodePosition(position); err != nil {
+			return CaptureResponse{}, vterrors.Wrapf(vterrors.New(vtrpcpb.Code_INVALID_ARGUMENT, err.Error()), "position %q", position)
+		}
+	} else if pos, err = e.AppliedPosition(k); err != nil {
+		return CaptureResponse{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	c, err := e.CaptureAt(ctx, k, pos)
+	if err != nil {
+		return CaptureResponse{}, err
+	}
+	return CaptureResponse{Key: k.String(), Position: replication.EncodePosition(c.Position), Value: c.Value}, nil
+}
+
+// ServeCapture writes Capture's result as JSON for ?key=, ?position= and
+// ?timeout= (a duration). It needs the DEBUGGING ACL.
 func (e *Engine) ServeCapture(w http.ResponseWriter, r *http.Request) {
 	if err := acl.CheckAccessHTTP(r, acl.DEBUGGING); err != nil {
 		acl.SendError(w, err)
 		return
 	}
-	key, err := parseKey(r.FormValue("key"))
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	timeout := DefaultCaptureTimeout
+	var timeout time.Duration
 	if s := r.FormValue("timeout"); s != "" {
+		var err error
 		if timeout, err = time.ParseDuration(s); err != nil || timeout <= 0 {
 			http.Error(w, "invalid timeout", http.StatusBadRequest)
 			return
 		}
 	}
-	var pos replication.Position
-	if s := r.FormValue("position"); s != "" {
-		if pos, err = replication.DecodePosition(s); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-	} else if pos, err = e.AppliedPosition(key); err != nil {
-		http.Error(w, err.Error(), httpStatus(err))
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), timeout)
-	defer cancel()
-	c, err := e.CaptureAt(ctx, key, pos)
+	c, err := e.Capture(r.Context(), r.FormValue("key"), r.FormValue("position"), timeout)
 	if err != nil {
 		http.Error(w, err.Error(), httpStatus(err))
 		return
 	}
-	writeJSON(w, CaptureResponse{Key: key.String(), Position: replication.EncodePosition(c.Position), Value: c.Value})
+	writeJSON(w, c)
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

@@ -19,6 +19,7 @@ package tabletservermock
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -228,6 +229,11 @@ func (tqsc *Controller) CheckThrottler(ctx context.Context, appName string, flag
 // GetThrottlerStatus is part of the tabletserver.Controller interface
 func (tqsc *Controller) GetThrottlerStatus(ctx context.Context, throttlerType tabletmanagerdata.ThrottlerType) *throttle.ThrottlerStatus {
 	return nil
+}
+
+// MaintainedCapture is part of the tabletserver.Controller interface
+func (tqsc *Controller) MaintainedCapture(ctx context.Context, req *tabletmanagerdata.MaintainedCaptureRequest) (*tabletmanagerdata.MaintainedCaptureResponse, error) {
+	return nil, errors.New("maintained state is off")
 }
 
 // RedoPreparedTransactions is part of the tabletserver.Controller interface

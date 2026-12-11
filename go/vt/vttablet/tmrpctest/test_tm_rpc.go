@@ -1245,6 +1245,28 @@ func tmRPCTestPopulateReparentJournalPanic(ctx context.Context, t *testing.T, cl
 	expectHandleRPCPanic(t, "PopulateReparentJournal", true /*verbose*/, err)
 }
 
+var testMaintainedCaptureRequest = &tabletmanagerdatapb.MaintainedCaptureRequest{Key: "checksum/t1", Position: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5"}
+
+var testMaintainedCaptureResponse = &tabletmanagerdatapb.MaintainedCaptureResponse{Key: "checksum/t1", Position: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5", Value: []byte(`{"sum":"00","rows":0}`)}
+
+func (fra *fakeRPCTM) MaintainedCapture(ctx context.Context, req *tabletmanagerdatapb.MaintainedCaptureRequest) (*tabletmanagerdatapb.MaintainedCaptureResponse, error) {
+	if fra.panics {
+		panic(errors.New("test-triggered panic"))
+	}
+	compare(fra.t, "MaintainedCapture request", req, testMaintainedCaptureRequest)
+	return testMaintainedCaptureResponse, nil
+}
+
+func tmRPCTestMaintainedCapture(ctx context.Context, t *testing.T, client tmclient.TabletManagerClient, tablet *topodatapb.Tablet) {
+	resp, err := client.MaintainedCapture(ctx, tablet, testMaintainedCaptureRequest)
+	compareError(t, "MaintainedCapture", err, resp, testMaintainedCaptureResponse)
+}
+
+func tmRPCTestMaintainedCapturePanic(ctx context.Context, t *testing.T, client tmclient.TabletManagerClient, tablet *topodatapb.Tablet) {
+	_, err := client.MaintainedCapture(ctx, tablet, testMaintainedCaptureRequest)
+	expectHandleRPCPanic(t, "MaintainedCapture", false /*verbose*/, err)
+}
+
 func tmRPCTestReadReparentJournalInfo(ctx context.Context, t *testing.T, client tmclient.TabletManagerClient, tablet *topodatapb.Tablet) {
 	length, err := client.ReadReparentJournalInfo(ctx, tablet)
 	compareError(t, "ReadReparentJournalInfo", err, length, testReparentJournalLen)
@@ -1635,6 +1657,7 @@ func Run(t *testing.T, client tmclient.TabletManagerClient, tablet *topodatapb.T
 	tmRPCTestInitPrimary(ctx, t, client, tablet)
 	tmRPCTestPopulateReparentJournal(ctx, t, client, tablet)
 	tmRPCTestReadReparentJournalInfo(ctx, t, client, tablet)
+	tmRPCTestMaintainedCapture(ctx, t, client, tablet)
 	tmRPCTestDemotePrimary(ctx, t, client, tablet)
 	tmRPCTestUndoDemotePrimary(ctx, t, client, tablet)
 	tmRPCTestSetReplicationSource(ctx, t, client, tablet)
@@ -1697,6 +1720,7 @@ func Run(t *testing.T, client tmclient.TabletManagerClient, tablet *topodatapb.T
 	tmRPCTestInitPrimaryPanic(ctx, t, client, tablet)
 	tmRPCTestPopulateReparentJournalPanic(ctx, t, client, tablet)
 	tmRPCTestReadReparentJournalInfoPanic(ctx, t, client, tablet)
+	tmRPCTestMaintainedCapturePanic(ctx, t, client, tablet)
 	tmRPCTestWaitForPositionPanic(ctx, t, client, tablet)
 	tmRPCTestDemotePrimaryPanic(ctx, t, client, tablet)
 	tmRPCTestUndoDemotePrimaryPanic(ctx, t, client, tablet)
