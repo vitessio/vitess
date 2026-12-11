@@ -222,9 +222,8 @@ func (s *Server) GetCellsWithShardReadsSwitched(
 
 		// Checking one shard is enough.
 		var (
-			shardServedTypes []string
-			found            bool
-			noControls       bool
+			found                bool
+			queryServiceDisabled bool
 		)
 
 		for _, partition := range srvks.GetPartitions() {
@@ -243,24 +242,19 @@ func (s *Server) GetCellsWithShardReadsSwitched(
 
 			// It is possible that there are no tablet controls if the target
 			// shards are not yet serving, or once reads and writes are both
-			// switched.
-			if len(partition.GetShardTabletControls()) == 0 {
-				noControls = true
-				break
-			}
-
+			// switched. It is also possible that there are tablet controls
+			// for other shards only, if another workflow in the keyspace has
+			// switched its reads. In both cases the query service is not
+			// disabled for this shard.
 			for _, tabletControl := range partition.GetShardTabletControls() {
 				if key.KeyRangeEqual(tabletControl.GetKeyRange(), si.GetKeyRange()) {
-					if !tabletControl.GetQueryServiceDisabled() {
-						shardServedTypes = append(shardServedTypes, si.ShardName())
-					}
-
+					queryServiceDisabled = tabletControl.GetQueryServiceDisabled()
 					break
 				}
 			}
 		}
 
-		if found && (len(shardServedTypes) > 0 || noControls) {
+		if found && !queryServiceDisabled {
 			cellsNotSwitched = append(cellsNotSwitched, cell)
 		} else {
 			cellsSwitched = append(cellsSwitched, cell)
