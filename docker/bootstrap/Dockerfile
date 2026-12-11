@@ -25,7 +25,7 @@ ARG base_image=common
 # none, and bootstrap.sh downloads every tool.
 FROM scratch AS download-cache
 
-FROM --platform=linux/amd64 golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS common
+FROM --platform=linux/amd64 golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS common
 
 # Install Vitess build dependencies
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
