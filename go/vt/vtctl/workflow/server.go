@@ -3865,6 +3865,11 @@ func (s *Server) mirrorTraffic(ctx context.Context, req *vtctldatapb.WorkflowMir
 		return handleError("workflow validation failed", err)
 	}
 
+	// Only the target keyspace is locked for MirrorTraffic.
+	if err := checkKeyspaceLocksHeld(ctx, ts, true, false); err != nil {
+		return handleError("locks were lost", err)
+	}
+
 	if err := sw.mirrorTableTraffic(ctx, req.TabletTypes, req.Percent); err != nil {
 		return handleError("failed to mirror traffic for the tables", err)
 	}
