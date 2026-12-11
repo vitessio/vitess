@@ -1464,7 +1464,13 @@ func (vs *vstreamer) getValues(plan *streamerPlan, data []byte,
 			partialJSON = jsonPartialValues.Bit(jsonIndex)
 			jsonIndex++
 		}
-		value, l, err := mysqlbinlog.CellValue(data, pos, plan.TableMap.Types[colNum], plan.TableMap.Metadata[colNum], plan.Table.Fields[colNum], partialJSON)
+		typ := plan.TableMap.Types[colNum]
+		if partialJSON && vs.config.ExperimentalFlags /**/ & /**/ vttablet.VReplicationExperimentalFlagRawPartialJSON != 0 {
+			// Read the diff as the blob it is stored as, so the consumer
+			// gets its bytes rather than an SQL expression built from it.
+			typ, partialJSON = mysqlbinlog.TypeBlob, false
+		}
+		value, l, err := mysqlbinlog.CellValue(data, pos, typ, plan.TableMap.Metadata[colNum], plan.Table.Fields[colNum], partialJSON)
 		if err != nil {
 			log.Error("failed to extract column value from binlog event",
 				slog.String("table", plan.Table.Name),

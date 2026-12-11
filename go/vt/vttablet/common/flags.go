@@ -33,6 +33,12 @@ const (
 	VReplicationExperimentalFlagOptimizeInserts           = int64(1)
 	VReplicationExperimentalFlagAllowNoBlobBinlogRowImage = int64(2)
 	VReplicationExperimentalFlagVPlayerBatching           = int64(4)
+	// VReplicationExperimentalFlagRawPartialJSON makes a vstreamer send a
+	// PARTIAL_JSON column's after value as the binary JSON diff MySQL logged
+	// (see binlog.DecodeBinaryJSONDiff), rather than as an SQL expression.
+	// It is for consumers that apply the diff themselves, and is never on
+	// by default.
+	VReplicationExperimentalFlagRawPartialJSON = int64(8)
 )
 
 type (
