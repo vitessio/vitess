@@ -1239,7 +1239,7 @@ func (ts *trafficSwitcher) cancelMigration(ctx context.Context, sm *StreamMigrat
 	if err := stopIfLocksLost(); err != nil {
 		return err
 	}
-	if err := sm.CancelStreamMigrations(cmCtx); err != nil {
+	if err := sm.cancelStreamMigrations(cmCtx, func() error { return checkKeyspaceLocksHeld(cmCtx, ts, false, false) }); err != nil {
 		cancelErrs.RecordError(fmt.Errorf("could not cancel stream migrations: %v", err))
 		ts.Logger().Errorf("Cancel migration failed (%v): could not cancel stream migrations: %v", ts.WorkflowName(), err)
 	}

@@ -1295,9 +1295,10 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 	// have been created, then we clean up the workflow's artifacts.
 	defer func() {
 		if err != nil {
+			validateLocks := func() error { return checkKeyspaceLocksHeld(ctx, ts, true, false) }
 			// Skip the cleanup if the target keyspace lock was lost: another
 			// vtctld may have taken the lock and be working on this workflow.
-			if cerr := checkKeyspaceLocksHeld(ctx, ts, true, false); cerr != nil {
+			if cerr := validateLocks(); cerr != nil {
 				err = vterrors.Wrapf(err, "skipped cleanup of workflow artifacts: %v", cerr)
 				return
 			}
@@ -1306,11 +1307,15 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 					err = vterrors.Wrapf(err, "failed to cleanup denied table entries: %v", cerr)
 				}
 			}
-			if cerr := s.dropArtifacts(ctx, false, &switcher{s: s, ts: ts}); cerr != nil {
+			if cerr := s.dropArtifacts(ctx, false, &switcher{s: s, ts: ts}, validateLocks); cerr != nil {
 				err = vterrors.Wrapf(err, "failed to cleanup workflow artifacts: %v", cerr)
 			}
 			if vschema.Sharded || origVSchema == nil {
 				// We don't modify the vschema for sharded keyspaces, so there's nothing to restore.
+				return
+			}
+			if cerr := validateLocks(); cerr != nil {
+				err = vterrors.Wrapf(err, "skipped restore of original target vschema: %v", cerr)
 				return
 			}
 			if cerr := s.ts.SaveVSchema(ctx, origVSchema); cerr != nil {
@@ -2230,6 +2235,9 @@ func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData,
 		sourceUnlock, targetUnlock func(*error)
 	)
 	ts.keepRoutingRules = keepRoutingRules
+	validateLocks := func() error {
+		return checkKeyspaceLocksHeld(ctx, ts, wopts.ignoreSourceKeyspace, dryRun)
+	}
 	if dryRun {
 		sw = &switcherDryRun{ts: ts, drLog: NewLogRecorder()}
 	} else {
@@ -2317,7 +2325,7 @@ func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData,
 	if err := checkKeyspaceLocksHeld(ctx, ts, wopts.ignoreSourceKeyspace, dryRun); err != nil {
 		return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 	}
-	if err := s.dropRelatedArtifacts(ctx, keepRoutingRules, sw, opts...); err != nil {
+	if err := s.dropRelatedArtifacts(ctx, keepRoutingRules, sw, validateLocks, opts...); err != nil {
 		return nil, err
 	}
 	if err := ts.TopoServer().RebuildSrvVSchema(ctx, nil); err != nil {
@@ -2508,7 +2516,7 @@ func (s *Server) buildTrafficSwitcher(ctx context.Context, targetKeyspace, workf
 	return ts, nil
 }
 
-func (s *Server) dropRelatedArtifacts(ctx context.Context, keepRoutingRules bool, sw iswitcher, opts ...WorkflowActionOption) error {
+func (s *Server) dropRelatedArtifacts(ctx context.Context, keepRoutingRules bool, sw iswitcher, validateLocks func() error, opts ...WorkflowActionOption) error {
 	wopts := processWorkflowActionOptions(opts)
 	if !wopts.ignoreSourceKeyspace {
 		if err := sw.dropSourceReverseVReplicationStreams(ctx); err != nil {
@@ -2516,10 +2524,19 @@ func (s *Server) dropRelatedArtifacts(ctx context.Context, keepRoutingRules bool
 		}
 	}
 	if !keepRoutingRules {
+		if err := validateLocks(); err != nil {
+			return err
+		}
 		if err := sw.deleteRoutingRules(ctx); err != nil {
 			return err
 		}
+		if err := validateLocks(); err != nil {
+			return err
+		}
 		if err := sw.deleteShardRoutingRules(ctx); err != nil {
+			return err
+		}
+		if err := validateLocks(); err != nil {
 			return err
 		}
 		if err := sw.deleteKeyspaceRoutingRules(ctx); err != nil {
@@ -2543,6 +2560,9 @@ func (s *Server) dropSources(ctx context.Context, ts *trafficSwitcher, removalTy
 		sw = &switcherDryRun{ts: ts, drLog: NewLogRecorder()}
 	} else {
 		sw = &switcher{ts: ts, s: s}
+	}
+	validateLocks := func() error {
+		return checkKeyspaceLocksHeld(ctx, ts, wopts.ignoreSourceKeyspace, dryRun)
 	}
 
 	if wopts.ignoreSourceKeyspace {
@@ -2605,7 +2625,7 @@ func (s *Server) dropSources(ctx context.Context, ts *trafficSwitcher, removalTy
 	if err := checkKeyspaceLocksHeld(ctx, ts, wopts.ignoreSourceKeyspace, dryRun); err != nil {
 		return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 	}
-	if err := s.dropArtifacts(ctx, keepRoutingRules, sw); err != nil {
+	if err := s.dropArtifacts(ctx, keepRoutingRules, sw, validateLocks); err != nil {
 		return nil, err
 	}
 	if err := ts.TopoServer().RebuildSrvVSchema(ctx, nil); err != nil {
@@ -2615,7 +2635,7 @@ func (s *Server) dropSources(ctx context.Context, ts *trafficSwitcher, removalTy
 	return sw.logs(), nil
 }
 
-func (s *Server) dropArtifacts(ctx context.Context, keepRoutingRules bool, sw iswitcher, opts ...WorkflowActionOption) error {
+func (s *Server) dropArtifacts(ctx context.Context, keepRoutingRules bool, sw iswitcher, validateLocks func() error, opts ...WorkflowActionOption) error {
 	wopts := processWorkflowActionOptions(opts)
 
 	if !wopts.ignoreSourceKeyspace {
@@ -2623,14 +2643,26 @@ func (s *Server) dropArtifacts(ctx context.Context, keepRoutingRules bool, sw is
 			return err
 		}
 	}
+	if err := validateLocks(); err != nil {
+		return err
+	}
 	if err := sw.dropTargetVReplicationStreams(ctx); err != nil {
 		return err
 	}
 	if !keepRoutingRules {
+		if err := validateLocks(); err != nil {
+			return err
+		}
 		if err := sw.deleteRoutingRules(ctx); err != nil {
 			return err
 		}
+		if err := validateLocks(); err != nil {
+			return err
+		}
 		if err := sw.deleteShardRoutingRules(ctx); err != nil {
+			return err
+		}
+		if err := validateLocks(); err != nil {
 			return err
 		}
 		if err := sw.deleteKeyspaceRoutingRules(ctx); err != nil {
@@ -3143,25 +3175,9 @@ func (s *Server) switchReads(ctx context.Context, req *vtctldatapb.WorkflowSwitc
 		defer targetUnlock(&err)
 	}
 
-	confirmKeyspaceLocksHeld := func() error {
-		if req.DryRun { // We don't actually take locks
-			return nil
-		}
-		if err := topo.CheckKeyspaceLocked(ctx, ts.SourceKeyspaceName()); err != nil {
-			return vterrors.Wrapf(err, "%s keyspace lock was lost", ts.SourceKeyspaceName())
-		}
-		// Only check target keyspace lock if it's different from source (not a reshard).
-		if ts.TargetKeyspaceName() != ts.SourceKeyspaceName() {
-			if err := topo.CheckKeyspaceLocked(ctx, ts.TargetKeyspaceName()); err != nil {
-				return vterrors.Wrapf(err, "%s keyspace lock was lost", ts.TargetKeyspaceName())
-			}
-		}
-		return nil
-	}
-
 	// Remove mirror rules for the specified tablet types.
 	if state.ReadsMirrored {
-		if err := confirmKeyspaceLocksHeld(); err != nil {
+		if err := checkKeyspaceLocksHeld(ctx, ts, false, req.DryRun); err != nil {
 			return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 		}
 		if err := sw.mirrorTableTraffic(ctx, roTabletTypes, 0); err != nil {
@@ -3171,7 +3187,7 @@ func (s *Server) switchReads(ctx context.Context, req *vtctldatapb.WorkflowSwitc
 	}
 
 	if ts.MigrationType() == binlogdatapb.MigrationType_TABLES {
-		if err := confirmKeyspaceLocksHeld(); err != nil {
+		if err := checkKeyspaceLocksHeld(ctx, ts, false, req.DryRun); err != nil {
 			return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 		}
 		switch {
@@ -3192,7 +3208,7 @@ func (s *Server) switchReads(ctx context.Context, req *vtctldatapb.WorkflowSwitc
 		return sw.logs(), nil
 	}
 
-	if err := confirmKeyspaceLocksHeld(); err != nil {
+	if err := checkKeyspaceLocksHeld(ctx, ts, false, req.DryRun); err != nil {
 		return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 	}
 	ts.Logger().Infof("About to switchShardReads: cells: %s, tablet types: %s, direction: %d", cellsStr, roTypesToSwitchStr, direction)
@@ -3200,7 +3216,7 @@ func (s *Server) switchReads(ctx context.Context, req *vtctldatapb.WorkflowSwitc
 		return defaultErrorHandler(ts.Logger(), "failed to switch read traffic for the shards", err)
 	}
 
-	if err := confirmKeyspaceLocksHeld(); err != nil {
+	if err := checkKeyspaceLocksHeld(ctx, ts, false, req.DryRun); err != nil {
 		return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 	}
 	ts.Logger().Infof("switchShardReads Completed: cells: %s, tablet types: %s, direction: %d", cellsStr, roTypesToSwitchStr, direction)
@@ -3278,18 +3294,6 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 		}
 		ctx = lockCtx
 		defer targetUnlock(&err)
-	}
-	confirmKeyspaceLocksHeld := func() error {
-		if req.DryRun { // We don't actually take locks
-			return nil
-		}
-		if err := topo.CheckKeyspaceLocked(ctx, ts.SourceKeyspaceName()); err != nil {
-			return vterrors.Wrapf(err, "%s keyspace lock was lost", ts.SourceKeyspaceName())
-		}
-		if err := topo.CheckKeyspaceLocked(ctx, ts.TargetKeyspaceName()); err != nil {
-			return vterrors.Wrapf(err, "%s keyspace lock was lost", ts.TargetKeyspaceName())
-		}
-		return nil
 	}
 
 	// Remove mirror rules for the primary tablet type.
@@ -3401,7 +3405,7 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 			return handleError("failed to gather replication positions on migration sources", err)
 		}
 
-		if err := confirmKeyspaceLocksHeld(); err != nil {
+		if err := checkKeyspaceLocksHeld(ctx, ts, false, req.DryRun); err != nil {
 			return handleError("locks were lost", err)
 		}
 		ts.Logger().Infof("Waiting for streams to catchup")
@@ -3412,7 +3416,7 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 			return handleError("failed to sync up replication between the source and target", err)
 		}
 
-		if err := confirmKeyspaceLocksHeld(); err != nil {
+		if err := checkKeyspaceLocksHeld(ctx, ts, false, req.DryRun); err != nil {
 			return handleError("locks were lost", err)
 		}
 		ts.Logger().Infof("Migrating streams")
@@ -3423,7 +3427,7 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 			return handleError("failed to migrate the workflow streams", err)
 		}
 
-		if err := confirmKeyspaceLocksHeld(); err != nil {
+		if err := checkKeyspaceLocksHeld(ctx, ts, false, req.DryRun); err != nil {
 			return handleError("locks were lost", err)
 		}
 		ts.Logger().Infof("Resetting sequences")
@@ -3434,7 +3438,7 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 			return handleError("failed to reset the sequences", err)
 		}
 
-		if err := confirmKeyspaceLocksHeld(); err != nil {
+		if err := checkKeyspaceLocksHeld(ctx, ts, false, req.DryRun); err != nil {
 			return handleError("locks were lost", err)
 		}
 		ts.Logger().Infof("Creating reverse streams")
@@ -3445,7 +3449,7 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 			return handleError("failed to create the reverse vreplication streams", err)
 		}
 
-		if err := confirmKeyspaceLocksHeld(); err != nil {
+		if err := checkKeyspaceLocksHeld(ctx, ts, false, req.DryRun); err != nil {
 			return handleError("locks were lost", err)
 		}
 		// Initialize any target sequences, if there are any, before allowing new writes.
@@ -3465,7 +3469,7 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 
 		// This is the point of no return. Once a journal is created,
 		// traffic can be redirected to target shards.
-		if err := confirmKeyspaceLocksHeld(); err != nil {
+		if err := checkKeyspaceLocksHeld(ctx, ts, false, req.DryRun); err != nil {
 			return handleError("locks were lost", err)
 		}
 		postJournalCtx, postJournalCancel := startPostJournalCtx(ctx)
@@ -3483,7 +3487,7 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 		if err := ts.gatherPositions(ctx); err != nil {
 			return handleError("failed to gather replication positions", err)
 		}
-		if err := confirmKeyspaceLocksHeld(); err != nil {
+		if err := checkKeyspaceLocksHeld(ctx, ts, false, req.DryRun); err != nil {
 			return handleError("locks were lost", err)
 		}
 	}
