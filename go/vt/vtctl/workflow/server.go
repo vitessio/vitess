@@ -1306,6 +1306,11 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 				if cerr := ts.dropTargetDeniedTables(ctx); cerr != nil {
 					err = vterrors.Wrapf(err, "failed to cleanup denied table entries: %v", cerr)
 				}
+				// The tablet refreshes can outlast the lock's lease.
+				if cerr := validateLocks(); cerr != nil {
+					err = vterrors.Wrapf(err, "skipped cleanup of workflow artifacts: %v", cerr)
+					return
+				}
 			}
 			if cerr := s.dropArtifacts(ctx, false, &switcher{s: s, ts: ts}, validateLocks); cerr != nil {
 				err = vterrors.Wrapf(err, "failed to cleanup workflow artifacts: %v", cerr)

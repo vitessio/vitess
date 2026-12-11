@@ -239,6 +239,18 @@ type testMaterializerTMClient struct {
 
 	// Responses to GetSchema RPCs for individual tablets.
 	getSchemaResponses map[uint32]*tabletmanagerdatapb.SchemaDefinition
+
+	// Called, when set, at the start of each RefreshState call.
+	refreshStateHook func()
+}
+
+func (tmc *testMaterializerTMClient) RefreshState(ctx context.Context, tablet *topodatapb.Tablet) error {
+	tmc.mu.Lock()
+	defer tmc.mu.Unlock()
+	if tmc.refreshStateHook != nil {
+		tmc.refreshStateHook()
+	}
+	return nil
 }
 
 func newTestMaterializerTMClient(keyspace string, sourceShards []string, tableSettings []*vtctldatapb.TableMaterializeSettings) *testMaterializerTMClient {

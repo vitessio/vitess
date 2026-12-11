@@ -397,14 +397,12 @@ func TestDropArtifactsStopsWhenKeyspaceLockIsLost(t *testing.T) {
 		},
 	}
 	for _, tc := range testCases {
-		// Lose the locks before each step in turn.
+		// Lose the locks during each step in turn, but the last.
 		for lostBefore := 1; lostBefore < len(tc.steps); lostBefore++ {
-			t.Run(fmt.Sprintf("%s/before %s", tc.name, tc.steps[lostBefore]), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/during %s", tc.name, tc.steps[lostBefore-1]), func(t *testing.T) {
 				sw := &recordingSwitcher{}
-				checks := 0
 				validateLocks := func() error {
-					checks++
-					if checks >= lostBefore {
+					if len(sw.steps) >= lostBefore {
 						return errors.New("keyspace lock was lost")
 					}
 					return nil
@@ -748,4 +746,157 @@ func TestMoveTablesCreateSkipsVSchemaRestoreWhenKeyspaceLockIsLost(t *testing.T)
 	require.NoError(t, vsErr)
 	assert.Equal(t, vschemaBeforeCleanup, vs.String(), "the target VSchema was restored after the keyspace lock was lost")
 	require.ErrorContains(t, err, "skipped restore of original target vschema")
+}
+
+// TestMoveTablesKeepDataStopsWhenKeyspaceLockIsLostDeletingReverseStreams
+// confirms that cancelling or completing a MoveTables workflow with
+// --keep-data deletes nothing more once its keyspace locks are lost while its
+// reverse streams are being deleted.
+func TestMoveTablesKeepDataStopsWhenKeyspaceLockIsLostDeletingReverseStreams(t *testing.T) {
+	testCases := []struct {
+		name       string
+		complete   bool // Complete, rather than cancel, the workflow.
+		rulesTo    string
+		dropTarget bool // Whether the operation deletes the target streams.
+	}{
+		{name: "cancel", rulesTo: "sourceks"},
+		{name: "complete", complete: true, rulesTo: "targetks", dropTarget: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			sourceKs := &testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}}
+			targetKs := &testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"-80", "80-"}}
+			env := newLockLostTestEnv(t, ctx, sourceKs, targetKs)
+			env.tmc.frozen.Store(tc.complete)
+			env.updateTableRoutingRules(t, ctx, nil, []string{"t1"},
+				sourceKs.KeyspaceName, targetKs.KeyspaceName, tc.rulesTo)
+			env.tmc.expectVRQueryResultOnKeyspaceTablets(sourceKs.KeyspaceName, &queryResult{
+				query:  "delete from _vt.vreplication where db_name = 'vt_sourceks' and workflow = 'wf1_reverse'",
+				result: &querypb.QueryResult{},
+				beforeReturnHook: func(context.Context, *topodatapb.Tablet, string) {
+					loseKeyspaceLocks(env.topoFactory)
+				},
+			})
+			var targetDeleted atomic.Bool
+			if tc.dropTarget {
+				env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKs.KeyspaceName, &queryResult{
+					query:  "delete from _vt.vreplication where db_name = 'vt_targetks' and workflow = 'wf1'",
+					result: &querypb.QueryResult{},
+					beforeReturnHook: func(context.Context, *topodatapb.Tablet, string) {
+						targetDeleted.Store(true)
+					},
+				})
+			}
+			rrBefore, err := env.ts.GetRoutingRules(ctx)
+			require.NoError(t, err)
+			require.NotEmpty(t, rrBefore.Rules)
+
+			if tc.complete {
+				_, err = env.ws.MoveTablesComplete(ctx, &vtctldatapb.MoveTablesCompleteRequest{
+					TargetKeyspace: targetKs.KeyspaceName,
+					Workflow:       "wf1",
+					KeepData:       ptr.Of(true),
+				})
+			} else {
+				_, err = env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+					Keyspace: targetKs.KeyspaceName,
+					Workflow: "wf1",
+					KeepData: ptr.Of(true),
+				})
+			}
+
+			assert.False(t, targetDeleted.Load(), "the target streams were deleted after the keyspace locks were lost")
+			rrAfter, rrErr := env.ts.GetRoutingRules(ctx)
+			require.NoError(t, rrErr)
+			assert.Equal(t, rrBefore.String(), rrAfter.String(),
+				"the routing rules changed after the keyspace locks were lost")
+			require.ErrorContains(t, err, "lock was lost")
+		})
+	}
+}
+
+// TestMoveTablesCreateSkipsCleanupWhenKeyspaceLockIsLostRefreshingTablets
+// confirms that a failed MoveTables create does not go on to delete the
+// workflow's artifacts once its target keyspace lock is lost while the
+// cleanup refreshes the target tablets after removing the denied tables.
+func TestMoveTablesCreateSkipsCleanupWhenKeyspaceLockIsLostRefreshingTablets(t *testing.T) {
+	ctx := t.Context()
+	ms := &vtctldatapb.MaterializeSettings{
+		Workflow:       "workflow",
+		SourceKeyspace: "sourceks",
+		TargetKeyspace: "targetks",
+		TableSettings: []*vtctldatapb.TableMaterializeSettings{{
+			TargetTable:      "t1",
+			SourceExpression: "select * from t1",
+		}},
+	}
+	env := newTestMaterializerEnv(t, ctx, ms, []string{"-"}, []string{"-"})
+	defer env.close()
+	// The tablet refresh skips tablets with no hostname.
+	for _, tablet := range env.tablets {
+		if tablet.Keyspace == ms.TargetKeyspace {
+			_, err := env.ws.ts.UpdateTabletFields(ctx, tablet.Alias, func(tablet *topodatapb.Tablet) error {
+				tablet.Hostname = "localhost"
+				return nil
+			})
+			require.NoError(t, err)
+		}
+	}
+	env.tmc.expectFetchAsAllPrivsQuery(startingTargetTabletUID, getNonEmptyTable, &sqltypes.Result{})
+	var reverseDeleted, deleted atomic.Bool
+	env.tmc.vrQueries[startingSourceTabletUID] = append(env.tmc.vrQueries[startingSourceTabletUID], &queryResult{
+		query:  fmt.Sprintf(sqlDeleteWorkflow, encodeString("vt_sourceks"), encodeString(ReverseWorkflowName(ms.Workflow))),
+		result: &querypb.QueryResult{},
+		beforeReturnHook: func(context.Context, *topodatapb.Tablet, string) {
+			reverseDeleted.Store(true)
+		},
+	})
+	env.tmc.vrQueries[startingTargetTabletUID] = append(env.tmc.vrQueries[startingTargetTabletUID], &queryResult{
+		query:  fmt.Sprintf(sqlDeleteWorkflow, encodeString("vt_targetks"), encodeString(ms.Workflow)),
+		result: &querypb.QueryResult{},
+		beforeReturnHook: func(context.Context, *topodatapb.Tablet, string) {
+			deleted.Store(true)
+		},
+	})
+	// The first read finds the streams that the create made. The second one
+	// fails, which makes the create clean up, and the lock is then lost
+	// while the cleanup refreshes the target tablets.
+	var reads, refreshes atomic.Int32
+	env.tmc.readVReplicationWorkflow = func(_ context.Context, _ *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
+		if reads.Add(1) == 1 {
+			return &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
+				Workflow:     req.Workflow,
+				WorkflowType: binlogdatapb.VReplicationWorkflowType_MoveTables,
+				Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{{
+					Id: 1,
+					Bls: &binlogdatapb.BinlogSource{
+						Keyspace: ms.SourceKeyspace,
+						Shard:    "-",
+						Filter: &binlogdatapb.Filter{
+							Rules: []*binlogdatapb.Rule{{Match: "t1", Filter: "select * from t1"}},
+						},
+					},
+				}},
+			}, nil
+		}
+		env.tmc.refreshStateHook = func() {
+			refreshes.Add(1)
+			loseKeyspaceLocks(env.topoFactory)
+		}
+		return nil, errors.New("read vreplication failed")
+	}
+
+	_, err := env.ws.MoveTablesCreate(ctx, &vtctldatapb.MoveTablesCreateRequest{
+		Workflow:       ms.Workflow,
+		SourceKeyspace: ms.SourceKeyspace,
+		TargetKeyspace: ms.TargetKeyspace,
+		IncludeTables:  []string{"t1"},
+	})
+
+	require.Positive(t, refreshes.Load(), "the cleanup did not refresh the target tablets")
+	assert.False(t, reverseDeleted.Load(), "the reverse streams were deleted after the keyspace lock was lost")
+	assert.False(t, deleted.Load(), "the streams were deleted after the keyspace lock was lost")
+	require.ErrorContains(t, err, "skipped cleanup of workflow artifacts")
+	require.ErrorContains(t, err, "lock was lost")
 }
