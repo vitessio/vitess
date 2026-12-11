@@ -31,7 +31,7 @@ import (
 )
 
 // startRingVTOrc starts a single VTOrc with the given extra args (including its
-// own --vtorc-ring-index) and registers it with the cluster so the shared
+// own --ring-index) and registers it with the cluster so the shared
 // teardown stops it.
 func startRingVTOrc(t *testing.T, config cluster.VTOrcConfiguration, cell string, extraArgs []string) *cluster.VTOrcProcess {
 	t.Helper()
@@ -80,9 +80,9 @@ func startRingVTOrcs(t *testing.T, config cluster.VTOrcConfiguration, size, watc
 	for index := range size {
 		// Small reparent timeouts keep the dead-primary recovery quick.
 		vtorcs = append(vtorcs, startRingVTOrc(t, config, cluster.DefaultCell, []string{
-			fmt.Sprintf("--vtorc-ring-size=%d", size),
-			fmt.Sprintf("--vtorc-ring-index=%d", index),
-			fmt.Sprintf("--vtorc-ring-watchers-per-shard=%d", watchersPerShard),
+			fmt.Sprintf("--ring-size=%d", size),
+			fmt.Sprintf("--ring-index=%d", index),
+			fmt.Sprintf("--ring-watchers-per-shard=%d", watchersPerShard),
 			"--remote-operation-timeout=10s",
 			"--wait-replicas-timeout=5s",
 		}))
@@ -93,12 +93,12 @@ func startRingVTOrcs(t *testing.T, config cluster.VTOrcConfiguration, size, watc
 			return code != 200
 		})
 		require.Equal(t, 200, status)
-		utils.CheckVarExists(t, vtorc, "VtorcRingSize")
-		utils.CheckVarExists(t, vtorc, "VtorcRingIndex")
-		utils.CheckVarExists(t, vtorc, "VtorcRingWatchersPerShard")
-		require.Equal(t, size, utils.GetIntFromValue(vtorc.GetVars()["VtorcRingSize"]))
-		require.Equal(t, index, utils.GetIntFromValue(vtorc.GetVars()["VtorcRingIndex"]))
-		require.Equal(t, watchersPerShard, utils.GetIntFromValue(vtorc.GetVars()["VtorcRingWatchersPerShard"]))
+		utils.CheckVarExists(t, vtorc, "RingSize")
+		utils.CheckVarExists(t, vtorc, "RingIndex")
+		utils.CheckVarExists(t, vtorc, "RingWatchersPerShard")
+		require.Equal(t, size, utils.GetIntFromValue(vtorc.GetVars()["RingSize"]))
+		require.Equal(t, index, utils.GetIntFromValue(vtorc.GetVars()["RingIndex"]))
+		require.Equal(t, watchersPerShard, utils.GetIntFromValue(vtorc.GetVars()["RingWatchersPerShard"]))
 	}
 	return vtorcs
 }

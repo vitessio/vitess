@@ -220,14 +220,14 @@ func TestValidateRingConfig(t *testing.T) {
 		{name: "valid disabled", ringSize: 1, ringIndex: 0, watchersPerShard: 3},
 		{name: "valid disabled with the index unset", ringSize: 1, ringIndex: -1, watchersPerShard: 3},
 		{name: "valid partitioned", ringSize: 8, ringIndex: 7, watchersPerShard: 3},
-		{name: "ring size zero", ringSize: 0, ringIndex: 0, watchersPerShard: 3, wantErr: "--vtorc-ring-size must be >= 1"},
-		{name: "ring size negative", ringSize: -1, ringIndex: 0, watchersPerShard: 3, wantErr: "--vtorc-ring-size must be >= 1"},
-		{name: "index unset with the ring enabled", ringSize: 4, ringIndex: -1, watchersPerShard: 3, wantErr: "--vtorc-ring-index must be set when --vtorc-ring-size is greater than 1"},
+		{name: "ring size zero", ringSize: 0, ringIndex: 0, watchersPerShard: 3, wantErr: "--ring-size must be >= 1"},
+		{name: "ring size negative", ringSize: -1, ringIndex: 0, watchersPerShard: 3, wantErr: "--ring-size must be >= 1"},
+		{name: "index unset with the ring enabled", ringSize: 4, ringIndex: -1, watchersPerShard: 3, wantErr: "--ring-index must be set when --ring-size is greater than 1"},
 		{name: "index negative", ringSize: 4, ringIndex: -2, watchersPerShard: 3, wantErr: "out of range"},
 		{name: "index too large", ringSize: 4, ringIndex: 4, watchersPerShard: 3, wantErr: "out of range"},
 		{name: "index too large with the ring disabled", ringSize: 1, ringIndex: 1, watchersPerShard: 3, wantErr: "out of range"},
-		{name: "watchers zero", ringSize: 4, ringIndex: 0, watchersPerShard: 0, wantErr: "--vtorc-ring-watchers-per-shard must be >= 1"},
-		{name: "watchers negative", ringSize: 4, ringIndex: 0, watchersPerShard: -1, wantErr: "--vtorc-ring-watchers-per-shard must be >= 1"},
+		{name: "watchers zero", ringSize: 4, ringIndex: 0, watchersPerShard: 0, wantErr: "--ring-watchers-per-shard must be >= 1"},
+		{name: "watchers negative", ringSize: 4, ringIndex: 0, watchersPerShard: -1, wantErr: "--ring-watchers-per-shard must be >= 1"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -255,7 +255,7 @@ func TestLogRingConfig(t *testing.T) {
 
 	const (
 		noPartitioningMsg = "VTOrc ring: no partitioning effect (ring-size <= watchers-per-shard), every instance watches every shard"
-		noRedundancyMsg   = "VTOrc ring: --vtorc-ring-watchers-per-shard provides no redundancy; each shard is watched by a single instance, so any restart or failure of that instance leaves its shards unwatched until it is back, and a resize leaves the shards that change owner unwatched until their new watcher is running. Set it to >= 2 for high availability."
+		noRedundancyMsg   = "VTOrc ring: --ring-watchers-per-shard provides no redundancy; each shard is watched by a single instance, so any restart or failure of that instance leaves its shards unwatched until it is back, and a resize leaves the shards that change owner unwatched until their new watcher is running. Set it to >= 2 for high availability."
 		partitionedMsg    = "VTOrc ring: each instance watches ~watchers_per_shard/ring_size of the fleet"
 	)
 
