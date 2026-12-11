@@ -1939,6 +1939,43 @@ func TestBuildTxnWritesetIdentityTypeMismatch(t *testing.T) {
 		assert.False(t, tplan.HasUnsupportedWritesetMapping)
 		assert.Contains(t, tplan.WritesetTypeMismatchColumns, "val")
 	})
+	t.Run("integer and year display widths are ignored", func(t *testing.T) {
+		// MySQL 5.7 reports bigint(20) and year(4) where 8.0 reports bigint
+		// and year.
+		tplan := buildPlan(t,
+			[]*ColumnInfo{
+				{Name: "id", IsPK: true, ColumnType: "bigint"},
+				{Name: "val", ColumnType: "int unsigned"},
+				{Name: "yr", ColumnType: "year"},
+			},
+			[]*querypb.Field{
+				{Name: "id", Type: querypb.Type_INT64, ColumnType: "BIGINT(20)"},
+				{Name: "val", Type: querypb.Type_UINT32, ColumnType: "int(10) unsigned"},
+				{Name: "yr", Type: querypb.Type_YEAR, ColumnType: "year(4)"},
+			},
+		)
+		assert.False(t, tplan.HasUnsupportedWritesetMapping)
+		assert.Empty(t, tplan.WritesetTypeMismatchColumns)
+	})
+	t.Run("differences other than a display width are still recorded", func(t *testing.T) {
+		// A different integer type, signedness, or a string length.
+		tplan := buildPlan(t,
+			[]*ColumnInfo{
+				{Name: "id", IsPK: true, ColumnType: "bigint"},
+				{Name: "val", ColumnType: "int unsigned"},
+				{Name: "name", ColumnType: "varchar(32)"},
+			},
+			[]*querypb.Field{
+				{Name: "id", Type: querypb.Type_INT32, ColumnType: "int(11)"},
+				{Name: "val", Type: querypb.Type_INT32, ColumnType: "int(11)"},
+				{Name: "name", Type: querypb.Type_VARCHAR, ColumnType: "varchar(64)"},
+			},
+		)
+		assert.True(t, tplan.HasUnsupportedWritesetMapping)
+		assert.Contains(t, tplan.WritesetTypeMismatchColumns, "id")
+		assert.Contains(t, tplan.WritesetTypeMismatchColumns, "val")
+		assert.Contains(t, tplan.WritesetTypeMismatchColumns, "name")
+	})
 	t.Run("missing type info is not judged", func(t *testing.T) {
 		tplan := buildPlan(t,
 			[]*ColumnInfo{{Name: "id", IsPK: true, ColumnType: "decimal(10,2)"}},

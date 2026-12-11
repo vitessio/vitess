@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -226,6 +227,8 @@ func writesetCollationMismatchColumns(streamedFields []*querypb.Field, colInfos 
 // recorded here force serialization wherever they participate in a writeset
 // key, at the same sites as WritesetCollationMismatchColumns. A column with
 // no type recorded on either side cannot be judged and is left alone.
+// Integer and YEAR display widths are ignored: MySQL 5.7 reports bigint(20)
+// and year(4) where 8.0 reports bigint and year, for the same values.
 func writesetTypeMismatchColumns(streamedFields []*querypb.Field, colInfos []*ColumnInfo) map[string]struct{} {
 	if len(streamedFields) == 0 || len(colInfos) == 0 {
 		return nil
@@ -246,7 +249,7 @@ func writesetTypeMismatchColumns(streamedFields []*querypb.Field, colInfos []*Co
 		if !ok || colInfo.ColumnType == "" {
 			continue
 		}
-		if !strings.EqualFold(field.ColumnType, colInfo.ColumnType) {
+		if withoutDisplayWidth(field.ColumnType) != withoutDisplayWidth(colInfo.ColumnType) {
 			if mismatched == nil {
 				mismatched = make(map[string]struct{})
 			}
@@ -254,6 +257,18 @@ func writesetTypeMismatchColumns(streamedFields []*querypb.Field, colInfos []*Co
 		}
 	}
 	return mismatched
+}
+
+// displayWidth matches the display width of an integer or YEAR column type,
+// such as the (20) of bigint(20) unsigned.
+var displayWidth = regexp.MustCompile(`^(tinyint|smallint|mediumint|int|bigint|year)\(\d+\)`)
+
+// withoutDisplayWidth returns the lowered column type without an integer or
+// YEAR display width, which changes how a client displays the value but not
+// the values the column stores. Attributes such as unsigned and zerofill are
+// kept, so a difference in them still counts.
+func withoutDisplayWidth(columnType string) string {
+	return displayWidth.ReplaceAllString(strings.ToLower(columnType), "$1")
 }
 
 // buildFromFields builds a full TablePlan, but uses the field info as the
