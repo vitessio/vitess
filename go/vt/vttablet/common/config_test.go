@@ -18,6 +18,7 @@ package vttablet
 
 import (
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -239,6 +240,54 @@ func TestVReplicationConfigSourceOverridesIncludeSourceConsumedWorkflowKeys(t *t
 		"vstream-dynamic-packet-size":       "false",
 		"vstream_binlog_rotation_threshold": "2048",
 	}, config.SourceOverrides())
+
+	// Every key in Map(), the allowlist that vtctldclient validates
+	// --config-overrides against, must be classified here as either
+	// source-side (forwarded to the source tablets) or target-only. A key added
+	// later fails this check until it is classified, so a source-side key can't
+	// be accepted and stored but never reach the vstreamer.
+	sourceKeys := map[string]string{ // accepted key -> key sent to the source
+		"vreplication-experimental-flags":   "vreplication-experimental-flags",
+		"vreplication-net-read-timeout":     "vreplication-net-read-timeout",
+		"vreplication-net-write-timeout":    "vreplication-net-write-timeout",
+		"vreplication-copy-phase-duration":  "vreplication-copy-phase-duration",
+		"vstream-packet-size":               "vstream-packet-size",
+		"vstream_packet_size":               "vstream-packet-size",
+		"vstream-dynamic-packet-size":       "vstream-dynamic-packet-size",
+		"vstream_dynamic_packet_size":       "vstream-dynamic-packet-size",
+		"vstream_binlog_rotation_threshold": "vstream_binlog_rotation_threshold",
+	}
+	targetOnlyKeys := []string{
+		"vreplication-retry-delay",
+		"vreplication-max-time-to-retry-on-error",
+		"relay-log-max-size",
+		"relay_log_max_size",
+		"relay-log-max-items",
+		"relay_log_max_items",
+		"vreplication-replica-lag-tolerance",
+		"vreplication-heartbeat-update-interval",
+		"vreplication-store-compressed-gtid",
+		"vreplication-parallel-insert-workers",
+		"vreplication-parallel-replication-workers",
+		"max-row-json-bytes",
+	}
+	defaultConfig, err := NewVReplicationConfig(nil)
+	require.NoError(t, err)
+	defaults := defaultConfig.Map()
+	for key, value := range defaults {
+		keyConfig, err := NewVReplicationConfig(map[string]string{key: value})
+		require.NoError(t, err, key)
+		sentKey, isSourceKey := sourceKeys[key]
+		isTargetOnlyKey := slices.Contains(targetOnlyKeys, key)
+		require.NotEqual(t, isSourceKey, isTargetOnlyKey,
+			"override key %q must be classified as exactly one of source-side or target-only", key)
+		if isSourceKey {
+			require.Equal(t, map[string]string{sentKey: value}, keyConfig.SourceOverrides(), key)
+		} else {
+			require.Empty(t, keyConfig.SourceOverrides(), key)
+		}
+	}
+	require.Len(t, defaults, len(sourceKeys)+len(targetOnlyKeys), "a classified key is no longer accepted")
 }
 
 func TestMaxRowJSONBytesOverride(t *testing.T) {
