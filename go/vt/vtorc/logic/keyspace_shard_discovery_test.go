@@ -364,3 +364,67 @@ func TestRefreshAllShards(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"-40", "40-80"}, shardNames)
 }
+
+// TestRefreshAllShards_Ring tests that the consistent hash ring gates which
+// shards are saved, that shards an instance does not watch are dropped from its
+// database, and that the ring composes with `--clusters-to-watch` as an
+// intersection.
+//
+// With a ring of 2 and one watcher per shard, ring index 1 is the only watcher
+// of ks1's -40 and 40-80 shards and ring index 0 is the only watcher of its
+// 80-c0 and c0- shards.
+//
+// With a ring of 3 and two watchers per shard, ring index 2 ranks second for
+// ks1's -40 and c0- shards and last for its 40-80 and 80-c0 shards, so it is a
+// watcher of -40 and c0- only. That ring distinguishes a second-ranked watcher
+// from a non-watcher, which a ring with one watcher per shard cannot.
+//
+// These owners and ranks were computed with an independent xxhash64
+// implementation.
+func TestRefreshAllShards_Ring(t *testing.T) {
+	oldClustersToWatch := clustersToWatch
+	oldTs := ts
+	t.Cleanup(func() {
+		clustersToWatch = oldClustersToWatch
+		ts = oldTs
+		shardsToWatch = nil
+		db.ClearVTOrcDatabase()
+	})
+
+	ctx := t.Context()
+	ts = memorytopo.NewServer(ctx, "zone1")
+	require.NoError(t, ts.CreateKeyspace(ctx, "ks1", keyspaceDurabilityNone))
+	for _, shard := range []string{"-40", "40-80", "80-c0", "c0-"} {
+		require.NoError(t, ts.CreateShard(ctx, "ks1", shard))
+	}
+
+	testCases := []struct {
+		name             string
+		ringSize         int
+		ringIndex        int
+		watchersPerShard int
+		clusters         []string
+		expectedSaved    []string
+	}{
+		{name: "ring disabled saves every shard", ringSize: 1, ringIndex: 0, watchersPerShard: 1, expectedSaved: []string{"-40", "40-80", "80-c0", "c0-"}},
+		{name: "ring index 0 saves the shards it watches", ringSize: 2, ringIndex: 0, watchersPerShard: 1, expectedSaved: []string{"80-c0", "c0-"}},
+		{name: "ring index 1 saves the shards it watches", ringSize: 2, ringIndex: 1, watchersPerShard: 1, expectedSaved: []string{"-40", "40-80"}},
+		{name: "two watchers per shard saves where it ranks second and skips where it ranks last", ringSize: 3, ringIndex: 2, watchersPerShard: 2, expectedSaved: []string{"-40", "c0-"}},
+		{name: "ring and clusters intersect", ringSize: 2, ringIndex: 0, watchersPerShard: 1, clusters: []string{"ks1/-80", "ks1/c0-"}, expectedSaved: []string{"c0-"}},
+	}
+
+	// The cases run in order against one database: every refresh deletes the
+	// shards it does not save, so each case also checks that shards saved by
+	// the previous configuration are dropped.
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			setRingConfig(t, tc.ringSize, tc.ringIndex, tc.watchersPerShard)
+			clustersToWatch = tc.clusters
+			require.NoError(t, initializeShardsToWatch())
+			require.NoError(t, refreshAllShards(ctx, "ks1"))
+			shardNames, err := inst.ReadShardNames("ks1")
+			require.NoError(t, err)
+			require.Equal(t, tc.expectedSaved, shardNames)
+		})
+	}
+}
