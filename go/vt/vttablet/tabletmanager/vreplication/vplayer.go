@@ -687,10 +687,16 @@ func (vp *vplayer) updatePosWithoutStop(ctx context.Context, pos replication.Pos
 
 // recordPositionSave updates the in-memory bookkeeping that follows a
 // successful position write (clear unsaved-event state, refresh the
-// idle-flush timer, advance the lag gauge). Split out of updatePos so
+// idle-flush timer, advance the lag gauge, and in the replicate phase stop
+// keeping a retry's error, which the write cleared). Split out of updatePos so
 // the parallel commitLoop can record the save after committing the
 // worker's transaction instead of during apply.
 func (vp *vplayer) recordPositionSave(pos replication.Position, clearUnsavedEvent bool) {
+	// A position save of the replicate phase clears the message kept from a
+	// failed run (see generateUpdatePosQuery): this run has got past it.
+	if vp.phase == replicatePhase {
+		vp.vr.preserveMessage.Store(false)
+	}
 	vp.numAccumulatedHeartbeats = 0
 	refreshIdleTimer := clearUnsavedEvent || vp.unsavedEvent == nil || !vp.pos.AtLeast(pos) || vp.pos.Equal(pos)
 	if clearUnsavedEvent {
@@ -737,9 +743,6 @@ func (vp *vplayer) updatePos(ctx context.Context, ts int64) (posReached bool, er
 	posReached, err = vp.updatePosWithoutStop(ctx, vp.pos, ts, vp.query)
 	if err != nil {
 		return false, err
-	}
-	if vp.phase == replicatePhase {
-		vp.vr.preserveMessage.Store(false)
 	}
 	vp.recordPositionSave(vp.pos, true)
 	if posReached {

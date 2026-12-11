@@ -2030,6 +2030,9 @@ func TestScheduleItemsHeartbeatRefreshWaitsForPendingWork(t *testing.T) {
 // and the write would hide that from max_v_replication_lag. The serial
 // applier gets this for free (it only sees heartbeats between fully
 // committed transactions); the parallel scheduler must check explicitly.
+// The same goes for clearing the error that a retry keeps from the failed
+// run: like the serial applier, an idle heartbeat of the replicate phase
+// clears it, and no other heartbeat does.
 func TestScheduleItemsHeartbeatEventWaitsForPendingWork(t *testing.T) {
 	vp, _ := testVPlayer(t)
 	ctx := testCtx(t)
@@ -2050,6 +2053,10 @@ func TestScheduleItemsHeartbeatEventWaitsForPendingWork(t *testing.T) {
 	// Ensure the accumulated-heartbeats threshold never gates the write in
 	// this test; only the pending-work checks should.
 	vp.numAccumulatedHeartbeats = 1000
+	// The stream is a retry that keeps the previous run's error, which an
+	// idle heartbeat clears, as in the serial applier, and only then.
+	vp.vr.preserveMessage.Store(true)
+	clearKeptError := fmt.Sprintf("update _vt.vreplication set message='' where id=%d", vp.vr.id)
 
 	heartbeat := func() []*binlogdatapb.VEvent {
 		now := time.Now()
@@ -2060,13 +2067,22 @@ func TestScheduleItemsHeartbeatEventWaitsForPendingWork(t *testing.T) {
 		}}
 	}
 
+	// In the copy phase, only the copy itself shows that a retry recovered.
+	vp.phase = "catchup"
+	err := vp.scheduleItems(ctx, scheduler, state, [][]*binlogdatapb.VEvent{heartbeat()})
+	require.NoError(t, err)
+	assert.NotContains(t, recording.queries, clearKeptError)
+	recording.queries = nil
+	vp.numAccumulatedHeartbeats = 1000
+	vp.phase = replicatePhase
+
 	// While an ordered row transaction is dispatched but uncommitted, a
 	// heartbeat must not write time_updated/time_heartbeat. It is still
 	// recorded in the stats, as the serial applier records every heartbeat
 	// between transactions.
 	inflight := dispatchUncommittedRowTxn(t, ctx, scheduler)
 	start := time.Now()
-	err := vp.scheduleItems(ctx, scheduler, state, [][]*binlogdatapb.VEvent{heartbeat()})
+	err = vp.scheduleItems(ctx, scheduler, state, [][]*binlogdatapb.VEvent{heartbeat()})
 	require.NoError(t, err)
 	assert.Zero(t, countHeartbeatWrites(recording),
 		"heartbeat must not report caught-up while an ordered transaction is uncommitted")
@@ -2090,6 +2106,9 @@ func TestScheduleItemsHeartbeatEventWaitsForPendingWork(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, countHeartbeatWrites(recording),
 		"heartbeat must not report caught-up while row events are accumulated awaiting COMMIT")
+	assert.NotContains(t, recording.queries, clearKeptError,
+		"the kept error must stay while work is uncommitted")
+	assert.True(t, vp.vr.preserveMessage.Load())
 
 	// Complete the accumulated transaction and drain it so the pipeline is
 	// fully idle again.
@@ -2106,6 +2125,9 @@ func TestScheduleItemsHeartbeatEventWaitsForPendingWork(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, countHeartbeatWrites(recording),
 		"heartbeat write must resume once the pipeline is idle")
+	assert.Contains(t, recording.queries, clearKeptError,
+		"an idle heartbeat must clear the kept error")
+	assert.False(t, vp.vr.preserveMessage.Load())
 }
 
 func TestScheduleLoopCanceledContext(t *testing.T) {
@@ -8094,12 +8116,18 @@ func TestCommitLoop_WorkerTxnCommitProtocol(t *testing.T) {
 	vp.timeLastSaved = oldSavedAt
 	vp.numAccumulatedHeartbeats = 3
 	vp.serialMu.Unlock()
+	// A retry keeps the previous run's error until it makes progress.
+	vp.phase = replicatePhase
+	vp.vr.preserveMessage.Store(true)
 
 	require.NoError(t, vp.commitLoop(ctx, scheduler, commitCh))
 
 	// The commit counts as a position save: the stream's last position is
-	// published, and the heartbeat count and idle timer are reset.
+	// published, and the heartbeat count and idle timer are reset. Like the
+	// serial applier's, the save clears the kept error, and the stream no
+	// longer keeps the message on later state writes.
 	assert.Equal(t, pos, vp.vr.stats.LastPosition())
+	assert.False(t, vp.vr.preserveMessage.Load())
 	vp.serialMu.Lock()
 	assert.Zero(t, vp.numAccumulatedHeartbeats)
 	assert.True(t, vp.timeLastSaved.After(oldSavedAt))
@@ -8136,10 +8164,13 @@ func TestCommitLoop_WorkerTxnCommitProtocol(t *testing.T) {
 		}
 		close(commitCh)
 
+		vp.vr.preserveMessage.Store(true)
 		require.NoError(t, vp.commitLoop(ctx, scheduler, commitCh))
 		require.Len(t, recording.queries, 1)
 		assert.Contains(t, recording.queries[0], "update _vt.vreplication set pos=")
+		assert.Contains(t, recording.queries[0], "message=''")
 		assert.False(t, workerClient.InTransaction)
+		assert.False(t, vp.vr.preserveMessage.Load())
 	})
 }
 

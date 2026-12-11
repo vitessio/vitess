@@ -2150,7 +2150,8 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 				//
 				// Probe scheduler.idle() (which takes the scheduler mutex the
 				// worker dispatch path is hot on) only when a write is due
-				// anyway per mustUpdateHeartbeat, keeping this branch's cost
+				// anyway per mustUpdateHeartbeat, or while a retry keeps the
+				// previous run's error, keeping this branch's cost
 				// off the hot path: throttled heartbeats can arrive hundreds
 				// of times per second. Taking the scheduler mutex while
 				// holding serialMu follows the lock order the commitLoop's
@@ -2159,6 +2160,13 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 				vp.numAccumulatedHeartbeats++
 				var err error
 				if !txnOpen {
+					// As in the serial applier, an idle source shows that a
+					// retry has recovered: clear the error kept from the failed
+					// run once every event sent so far has committed.
+					keepsError := vp.phase == replicatePhase && vp.vr.preserveMessage.Load()
+					if keepsError && scheduler.idle() {
+						vp.vr.clearPreservedMessageOnIdle()
+					}
 					if vp.mustUpdateHeartbeat() && scheduler.idle() {
 						err = vp.recordHeartbeat()
 					} else {
