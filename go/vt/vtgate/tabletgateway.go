@@ -166,7 +166,9 @@ func (gw *TabletGateway) setupBuffering(ctx context.Context) {
 	}
 	gw.buffer = buffer.New(cfg)
 
-	gw.kev = discovery.NewKeyspaceEventWatcher(ctx, gw.srvTopoServer, gw.hc, gw.localCell)
+	gw.kev = discovery.NewKeyspaceEventWatcher(
+		ctx, gw.srvTopoServer, gw.hc, gw.localCell, enableShardRouting,
+	)
 	ksChan := gw.kev.Subscribe()
 	bufferCtx, bufferCancel := context.WithCancel(ctx)
 
