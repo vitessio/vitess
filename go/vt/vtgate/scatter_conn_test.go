@@ -1956,6 +1956,67 @@ func TestMarkedResendOnlyName(t *testing.T) {
 	env.exec(t, session, "commit")
 }
 
+// TestRestoreMarksBehindConnectionInTransaction: inside a transaction, a SET
+// that every connection refuses marks the connection that was behind under
+// its transaction, since its catch-up ran before the refusal. Its next
+// catch-up meets 1766 under the same transaction, so the mark drops and the
+// query runs.
+func TestRestoreMarksBehindConnectionInTransaction(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, _, other := twoShardSession(t, env, true)
+	firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+	txID := other.TransactionId
+	require.NotZero(t, txID)
+	session.TargetString = KsTestSharded + ":-20"
+	firstSbc.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+	env.exec(t, session, "set time_zone = '+01:00'")
+	session.TargetString = KsTestSharded
+	sent(firstSbc)
+	sent(otherSbc)
+
+	firstSbc.SetResults([]*sqltypes.Result{intResult("1")})
+	failSQL(firstSbc, "set explicit_defaults_for_timestamp = 1", notSettableInTx)
+	failSQL(otherSbc, "set time_zone = '+01:00'", notSettableInTx)
+	require.Error(t, env.execErr(session, "set explicit_defaults_for_timestamp = 1"))
+	require.NotContains(t, session.SystemVariables, "explicit_defaults_for_timestamp")
+	assert.Equal(t, map[string]int64{"explicit_defaults_for_timestamp": txID}, other.UncertainSettings)
+	sent(otherSbc)
+
+	failSQL(otherSbc, "set explicit_defaults_for_timestamp = default", notSettableInTx)
+	env.exec(t, session, otherShard)
+	assert.Empty(t, other.UncertainSettings)
+	env.exec(t, session, "commit")
+}
+
+// TestRestoreMarksMarkedConnection: a connection with marks isn't moved to
+// the SET's version, since its catch-up runs before the set. Here the catch-up
+// applies the new time_zone alone and is refused on the other marked name,
+// and every connection refuses, so the SET restores the old value. The
+// restore marks the connection, so it doesn't keep the new value unmarked.
+func TestRestoreMarksMarkedConnection(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, _, other := twoShardSession(t, env, false)
+	firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+	session.SetSystemVariable("time_zone", "'+00:00'")
+	env.exec(t, session, bothShards)
+	sent(firstSbc)
+	sent(otherSbc)
+	other.UncertainSettings = map[string]int64{"time_zone": 0, "sql_safe_updates": 0}
+
+	safeUpdates := refusal(sqlerror.ERWrongValueForVar, "Variable 'sql_safe_updates' can't be set to the value of 'default'")
+	failSQL(firstSbc, "set time_zone = '+01:00'", noSuchZone)
+	failSQL(otherSbc, "set sql_safe_updates = default, time_zone = '+01:00'", safeUpdates)
+	failSQL(otherSbc, "set sql_safe_updates = default", safeUpdates)
+	require.Error(t, env.execErr(session, "set time_zone = '+01:00'"))
+	assertSent(t, otherSbc,
+		sentQuery{sql: "set sql_safe_updates = default, time_zone = '+01:00'", reservedID: other.ReservedId},
+		sentQuery{sql: "set sql_safe_updates = default", reservedID: other.ReservedId},
+		sentQuery{sql: "set time_zone = '+01:00'", reservedID: other.ReservedId},
+	)
+	assert.Equal(t, "'+00:00'", session.SystemVariables["time_zone"])
+	assert.Equal(t, map[string]int64{"time_zone": 0, "sql_safe_updates": 0}, other.UncertainSettings)
+}
+
 // TestMarkedResendOwedChange: a marked name whose version is above the
 // connection's settings version is a change the connection still owes. 1766
 // drops the mark, but the query fails and the connection keeps its settings
