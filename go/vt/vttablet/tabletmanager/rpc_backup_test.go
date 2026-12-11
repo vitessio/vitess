@@ -738,3 +738,16 @@ func TestBackupRejectsZeroConcurrencyIncremental(t *testing.T) {
 	assert.Equal(t, topodatapb.TabletType_REPLICA, tm.Tablet().Type)
 	assert.True(t, qsc.IsServing())
 }
+
+// TestBackupAllowsNegativeConcurrency checks that a negative concurrency, which
+// the builtin engine treats as no limit, gets past the concurrency check.
+func TestBackupAllowsNegativeConcurrency(t *testing.T) {
+	ctx, tm, _, _, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+	err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{
+		BackupEngine: new("builtin"),
+		Concurrency:  -1,
+	})
+	if err != nil {
+		assert.NotContains(t, err.Error(), "concurrency")
+	}
+}

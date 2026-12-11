@@ -596,6 +596,22 @@ func TestExecuteRestoreWithTimedOutContext(t *testing.T) {
 	require.Equal(t, 4, sourceOpenStats)
 	require.Equal(t, 4, sourceReadStats)
 
+	// A negative concurrency means no limit on the copy, as errgroup treats a
+	// negative limit, so the restore must still succeed. A vttablet started
+	// with --restore-concurrency -1 depends on this for its startup restore.
+	fakedb = fakesqldb.New(t)
+	defer fakedb.Close()
+	mysqld = mysqlctl.NewFakeMysqlDaemon(fakedb)
+	defer mysqld.Close()
+	mysqld.ExpectedExecuteSuperQueryList = []string{"STOP REPLICA", "START REPLICA"}
+	unlimitedParams := restoreParams
+	unlimitedParams.Mysqld = mysqld
+	unlimitedParams.Concurrency = -1
+	unlimitedParams.Stats = backupstats.NewFakeStats()
+	bm, err = be.ExecuteRestore(ctx, unlimitedParams, bh)
+	require.NoError(t, err)
+	assert.NotNil(t, bm)
+
 	// Restore using timed-out context
 	fakedb = fakesqldb.New(t)
 	defer fakedb.Close()
