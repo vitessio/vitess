@@ -3153,6 +3153,100 @@
     }
   },
   {
+    "comment": "Merge CTE with its predicate pushed into a derived union whose legs pin the seed's shard",
+    "query": "with recursive cte as (select id, 0 as depth from user where id = 5 union all select refs.user_id, cte.depth + 1 from cte join (select user_id from music where user_id = 5 union all select user_id from user_extra where user_id = 5) as refs on refs.user_id = cte.id where cte.depth < 1) select id, depth from cte order by depth, id",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select id, 0 as depth from user where id = 5 union all select refs.user_id, cte.depth + 1 from cte join (select user_id from music where user_id = 5 union all select user_id from user_extra where user_id = 5) as refs on refs.user_id = cte.id where cte.depth < 1) select id, depth from cte order by depth, id",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "with recursive cte as (select id, 0 as depth from `user` where 1 != 1 union all select refs.user_id, cte.depth + 1 from cte, (select user_id from music where 1 != 1 union all select user_id from user_extra where 1 != 1) as refs where 1 != 1) select id, depth from cte where 1 != 1",
+        "Query": "with recursive cte as (select id, 0 as depth from `user` where id = 5 union all select refs.user_id, cte.depth + 1 from cte, (select user_id from music where user_id = 5 union all select user_id from user_extra where user_id = 5) as refs where cte.depth < 1 and refs.user_id = cte.id) select id, depth from cte order by cte.depth asc, cte.id asc",
+        "Values": [
+          "5"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE that left joins its own table to a derived union whose legs pin one shard keeps the join",
+    "query": "with recursive cte as (select id as n from user union all select s.n from cte left join (select col as n from music where user_id = 5 union all select col from user_extra where user_id = 5) as s on s.n = cte.n where cte.n < 3) select n from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select id as n from user union all select s.n from cte left join (select col as n from music where user_id = 5 union all select col from user_extra where user_id = 5) as s on s.n = cte.n where cte.n < 3) select n from cte",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "JoinVars": {
+          "cte_n": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select id as n from `user` where 1 != 1",
+            "Query": "select id as n from `user`"
+          },
+          {
+            "OperatorType": "Join",
+            "Variant": "LeftJoin",
+            "JoinColumnIndexes": "R:0",
+            "JoinVars": {
+              "cte_n": 0
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Reference",
+                "Keyspace": {
+                  "Name": "main",
+                  "Sharded": false
+                },
+                "FieldQuery": "select cte.n from dual where 1 != 1",
+                "Query": "select cte.n from dual where :cte_n < 3"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "EqualUnique",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select s.n from (select col as n from music where 1 != 1 union all select col from user_extra where 1 != 1) as s where 1 != 1",
+                "Query": "select s.n from (select col as n from music where user_id = 5 and col = :cte_n union all select col from user_extra where user_id = 5 and col = :cte_n) as s",
+                "Values": [
+                  "5"
+                ],
+                "Vindex": "user_index"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
     "comment": "Merged recursive CTE with DISTINCT",
     "query": "WITH RECURSIVE hierarchy AS (SELECT id, name, manager_id FROM user UNION ALL SELECT id, name, manager_id FROM user UNION DISTINCT SELECT id*2, name, manager_id from hierarchy WHERE id < 10 ) SELECT * FROM hierarchy",
     "plan": {
@@ -3868,13 +3962,17 @@
             "Inputs": [
               {
                 "OperatorType": "Route",
-                "Variant": "Scatter",
+                "Variant": "IN",
                 "Keyspace": {
                   "Name": "user",
                   "Sharded": true
                 },
                 "FieldQuery": "select costly, keyspace_id from costly_map where 1 != 1",
-                "Query": "select costly, keyspace_id from costly_map where costly in ::costly"
+                "Query": "select costly, keyspace_id from costly_map where costly in ::__vals",
+                "Values": [
+                  "::costly"
+                ],
+                "Vindex": "user_md5_index"
               },
               {
                 "OperatorType": "Route",
