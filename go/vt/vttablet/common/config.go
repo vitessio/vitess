@@ -340,6 +340,9 @@ func (c VReplicationConfig) SourceOverrides() map[string]string {
 	if c.VStreamBinlogRotationThresholdOverride {
 		sourceOverrides["vstream_binlog_rotation_threshold"] = strconv.FormatInt(c.VStreamBinlogRotationThreshold, 10)
 	}
+	if c.VStreamMemoryBoundsOverride {
+		sourceOverrides["vstream-memory-bounds"] = strconv.FormatBool(c.VStreamMemoryBounds)
+	}
 	return sourceOverrides
 }
 

@@ -235,6 +235,7 @@ func TestVReplicationConfigSourceOverridesIncludeSourceConsumedWorkflowKeys(t *t
 		"vstream-packet-size":                       "1024",
 		"vstream_dynamic_packet_size":               "false",
 		"vstream_binlog_rotation_threshold":         "2048",
+		"vstream_memory_bounds":                     "false",
 	})
 	require.NoError(t, err)
 
@@ -246,6 +247,7 @@ func TestVReplicationConfigSourceOverridesIncludeSourceConsumedWorkflowKeys(t *t
 		"vstream-packet-size":               "1024",
 		"vstream-dynamic-packet-size":       "false",
 		"vstream_binlog_rotation_threshold": "2048",
+		"vstream-memory-bounds":             "false",
 	}, config.SourceOverrides())
 
 	// Every key in Map(), the allowlist that vtctldclient validates
@@ -263,6 +265,8 @@ func TestVReplicationConfigSourceOverridesIncludeSourceConsumedWorkflowKeys(t *t
 		"vstream-dynamic-packet-size":       "vstream-dynamic-packet-size",
 		"vstream_dynamic_packet_size":       "vstream-dynamic-packet-size",
 		"vstream_binlog_rotation_threshold": "vstream_binlog_rotation_threshold",
+		"vstream-memory-bounds":             "vstream-memory-bounds",
+		"vstream_memory_bounds":             "vstream-memory-bounds",
 	}
 	targetOnlyKeys := []string{
 		"vreplication-retry-delay",
