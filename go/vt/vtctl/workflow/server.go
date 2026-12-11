@@ -1295,6 +1295,12 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 	// have been created, then we clean up the workflow's artifacts.
 	defer func() {
 		if err != nil {
+			// Skip the cleanup if the target keyspace lock was lost: another
+			// vtctld may have taken the lock and be working on this workflow.
+			if cerr := checkKeyspaceLocksHeld(ctx, ts, true, false); cerr != nil {
+				err = vterrors.Wrapf(err, "skipped cleanup of workflow artifacts: %v", cerr)
+				return
+			}
 			if isStandardMoveTables() { // Non-standard ones do not use shard scoped mechanisms
 				if cerr := ts.dropTargetDeniedTables(ctx); cerr != nil {
 					err = vterrors.Wrapf(err, "failed to cleanup denied table entries: %v", cerr)
