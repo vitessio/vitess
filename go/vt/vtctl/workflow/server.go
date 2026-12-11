@@ -3112,6 +3112,9 @@ func (s *Server) switchReads(ctx context.Context, req *vtctldatapb.WorkflowSwitc
 
 	// Remove mirror rules for the specified tablet types.
 	if state.ReadsMirrored {
+		if err := confirmKeyspaceLocksHeld(); err != nil {
+			return defaultErrorHandler(ts.Logger(), "locks were lost", err)
+		}
 		if err := sw.mirrorTableTraffic(ctx, roTabletTypes, 0); err != nil {
 			return defaultErrorHandler(ts.Logger(), fmt.Sprintf("failed to remove mirror rules from source keyspace %s to target keyspace %s, workflow %s, for read-only tablet types",
 				ts.SourceKeyspaceName(), ts.TargetKeyspaceName(), ts.WorkflowName()), err)
@@ -3119,6 +3122,9 @@ func (s *Server) switchReads(ctx context.Context, req *vtctldatapb.WorkflowSwitc
 	}
 
 	if ts.MigrationType() == binlogdatapb.MigrationType_TABLES {
+		if err := confirmKeyspaceLocksHeld(); err != nil {
+			return defaultErrorHandler(ts.Logger(), "locks were lost", err)
+		}
 		switch {
 		case ts.IsMultiTenantMigration():
 			err := sw.switchKeyspaceReads(ctx, roTabletTypes)
