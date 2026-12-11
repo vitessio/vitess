@@ -39,6 +39,7 @@ func TestMergeFlags(t *testing.T) {
 		{"not a flag variable", "sql_mode", "'ANSI_QUOTES'", "'NO_ZERO_DATE'", "'NO_ZERO_DATE'"},
 		{"an escaped literal", "optimizer_switch", "'index_merge=off'", `'mrr=off\''`, `'mrr=off\''`},
 		{"an empty list changes nothing", "optimizer_switch", "'index_merge=off'", "''", "'index_merge=off'"},
+		{"an empty list keeps a binary string", "optimizer_switch", "_binary'index_merge=off'", "''", "_binary'index_merge=off'"},
 		{"over an empty list", "optimizer_switch", "''", "'mrr=off'", "'mrr=off'"},
 		{"a binary string", "optimizer_switch", "'index_merge=off'", "_binary'mrr=off'", "'index_merge=off,mrr=off'"},
 		{"over a binary string", "optimizer_switch", "_binary'index_merge=off'", "'mrr=off'", "'index_merge=off,mrr=off'"},
