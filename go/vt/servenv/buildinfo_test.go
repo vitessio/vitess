@@ -126,7 +126,7 @@ func TestResolveVersion(t *testing.T) {
 		moduleVersion  string
 		want           string
 	}{
-		{"the build script's version wins", "24.0.7", "v0.24.7", "24.0.7"},
+		{"the build script's version wins", "24.0.7", "v0.24.8-0.20261210120000-0123456789ab", "24.0.7"},
 		{"a release", "", "v0.24.7", "24.0.7"},
 		{"a release candidate", "", "v0.24.0-rc1", "24.0.0-rc1"},
 		{"a commit after a release", "", "v0.24.8-0.20261210120000-0123456789ab", "24.0.8-0.20261210120000-0123456789ab"},
