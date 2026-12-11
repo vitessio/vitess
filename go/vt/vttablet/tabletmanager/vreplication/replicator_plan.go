@@ -376,7 +376,8 @@ type TablePlan struct {
 	PKIndices []bool
 	// HasExtraUniqueSecondary means the table has uniqueness the writeset
 	// hasher cannot reason about (prefix/expression unique indexes, PK/identity
-	// mismatch); transactions touching it force-serialize.
+	// mismatch), or neither a PK nor a PK equivalent; transactions touching it
+	// force-serialize.
 	HasExtraUniqueSecondary bool
 	// UniqueKeyColumns holds, per hashable unique secondary index, the ordered
 	// column names whose values get extra writeset keys (MySQL-WRITESET-style)

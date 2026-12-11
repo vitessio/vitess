@@ -219,6 +219,52 @@ func TestWritesetUniqueKeysFromSpec(t *testing.T) {
 			wantMustSerialize: true,
 		},
 		{
+			// With neither a PK nor a PK equivalent the identity is every
+			// column, which no unique index covers, so the target may scan
+			// to find each row: serialize, as MySQL's WRITESET tracking
+			// does.
+			name:              "no primary key or equivalent serializes",
+			ddl:               "create table t1 (a int, b int, key k_a(a))",
+			identityCols:      []string{"a", "b"},
+			wantMustSerialize: true,
+		},
+		{
+			// A nullable unique key is not a PK equivalent, so the identity
+			// is still every column.
+			name:              "no primary key with a nullable unique key serializes",
+			ddl:               "create table t1 (a int, b int, unique key uk_a(a))",
+			identityCols:      []string{"a", "b"},
+			wantMustSerialize: true,
+		},
+		{
+			// A prefix unique key over the identity doesn't cover it.
+			name:              "no primary key with a prefix unique key over the identity serializes",
+			ddl:               "create table t1 (a varchar(64) not null, unique key uk_a(a(8)))",
+			identityCols:      []string{"a"},
+			wantMustSerialize: true,
+		},
+		{
+			// A PK equivalent (a unique NOT NULL index) is the identity, and
+			// rows are found by it: no serialization.
+			name:         "primary key equivalent does not serialize",
+			ddl:          "create table t1 (a int not null, b int, unique key uk_a(a))",
+			identityCols: []string{"a"},
+		},
+		{
+			// The identity leaves out a generated column of the PK
+			// equivalent, as for a primary key.
+			name:         "primary key equivalent with a generated column does not serialize",
+			ddl:          "create table t1 (a int not null, g int as (a + 1) stored not null, b int, unique key uk_ag(a, g))",
+			identityCols: []string{"a"},
+		},
+		{
+			// A nullable unique key over exactly the identity still finds
+			// each row by an index, so it doesn't serialize.
+			name:         "nullable unique key over the identity does not serialize",
+			ddl:          "create table t1 (a int, b int, unique key uk_ab(b, a))",
+			identityCols: []string{"a", "b"},
+		},
+		{
 			// A non-unique secondary index adds no writeset key.
 			name:         "non-unique secondary index adds no key",
 			ddl:          "create table t1 (id int not null, email varchar(64) not null, primary key(id), key k_email(email))",

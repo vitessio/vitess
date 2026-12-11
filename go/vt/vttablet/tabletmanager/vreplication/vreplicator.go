@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -1114,7 +1115,8 @@ func (vr *vreplicator) writesetUniqueKeys(ctx context.Context, tableName string,
 //   - mustSerialize: true when the table carries uniqueness the hasher cannot
 //     reason about — prefix or expression index columns, a PK that does not
 //     match the replication identity, or unique secondaries with no usable
-//     identity — in which case the table's transactions force-serialize.
+//     identity — or when it has neither a PK nor a PK equivalent, in which
+//     case the table's transactions force-serialize.
 func writesetUniqueKeysFromSpec(plan *TablePlan, tableSpec *sqlparser.TableSpec) (uniqueKeys [][]string, mustSerialize bool) {
 	if plan == nil || tableSpec == nil {
 		return nil, false
@@ -1168,10 +1170,12 @@ func writesetUniqueKeysFromSpec(plan *TablePlan, tableSpec *sqlparser.TableSpec)
 	primaryKeyMatchesIdentity := true
 	primaryKeyMatchesIdentitySet := len(identityColSet) == len(identityCols)
 	primaryKeyColumnCount := 0
+	hasPrimaryKey := false
 	for _, index := range tableSpec.Indexes {
 		if index == nil || index.Info == nil || index.Info.Type != sqlparser.IndexTypePrimary {
 			continue
 		}
+		hasPrimaryKey = true
 		var primaryKeyColumns []string
 		for _, idxCol := range index.Columns {
 			if idxCol.Expression != nil || idxCol.Length != nil {
@@ -1199,6 +1203,15 @@ func writesetUniqueKeysFromSpec(plan *TablePlan, tableSpec *sqlparser.TableSpec)
 		break
 	}
 	if primaryKeyColumnCount > 0 && !primaryKeyMatchesIdentity && !primaryKeyMatchesIdentitySet {
+		return nil, true
+	}
+	if !hasPrimaryKey && !hasUniqueIndexOnColumns(secondaryKeys, identityColSet, generatedColumns) {
+		// With neither a primary key nor a PK equivalent, the identity is
+		// every non-generated column, which no unique index covers, so the
+		// target may have to scan the table to find the row of each UPDATE
+		// and DELETE. Applied in parallel, such transactions get in each
+		// other's way far beyond their writesets. MySQL's own replica
+		// doesn't parallelize them by writeset either.
 		return nil, true
 	}
 
@@ -1265,6 +1278,35 @@ func writesetUniqueKeysFromSpec(plan *TablePlan, tableSpec *sqlparser.TableSpec)
 		uniqueKeys = append(uniqueKeys, indexColNames)
 	}
 	return uniqueKeys, false
+}
+
+// hasUniqueIndexOnColumns reports whether one of indexes is a unique index
+// whose column set, without the generated columns, is exactly columns. The
+// replication identity leaves out generated columns, as for the primary key
+// in writesetUniqueKeysFromSpec. A prefix or expression index counts here;
+// writesetUniqueKeysFromSpec serializes its table anyway.
+func hasUniqueIndexOnColumns(
+	indexes []*sqlparser.IndexDefinition, columns, generatedColumns map[string]struct{},
+) bool {
+	for _, index := range indexes {
+		if index == nil || index.Info == nil || !index.Info.IsUnique() {
+			continue
+		}
+		indexColumns := make(map[string]struct{}, len(index.Columns))
+		for _, idxCol := range index.Columns {
+			if idxCol == nil {
+				continue
+			}
+			colName := idxCol.Column.Lowered()
+			if _, generated := generatedColumns[colName]; !generated {
+				indexColumns[colName] = struct{}{}
+			}
+		}
+		if maps.Equal(indexColumns, columns) {
+			return true
+		}
+	}
+	return false
 }
 
 // killActionsConnectionTimeout bounds the single attempt to kill the
