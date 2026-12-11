@@ -249,9 +249,7 @@ func tryMergeUnionShardedRouting(
 		if aVdx == bVdx {
 			equal, conditions := gen4ValuesEqual(ctx, aExpr, bExpr)
 			if equal {
-				allCond := append(routeA.Conditions, routeB.Conditions...)
-				allCond = append(allCond, conditions...)
-				return createMergedUnion(ctx, routeA, routeB, exprsA, exprsB, distinct, tblA, allCond)
+				return createMergedUnion(ctx, routeA, routeB, exprsA, exprsB, distinct, tblA, conditions)
 			}
 		}
 	}
@@ -317,7 +315,7 @@ func createMergedUnion(
 		unaryOperator: newUnaryOp(union),
 		MergedWith:    []*Route{rhsRoute},
 		Routing:       routing,
-		Conditions:    conditions,
+		Conditions:    slices.Concat(lhsRoute.Conditions, rhsRoute.Conditions, conditions),
 	}, selectExprs
 }
 
