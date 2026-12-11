@@ -4331,18 +4331,28 @@ func TestUntargetedSetStartsNoLockHeartbeat(t *testing.T) {
 			env := newSettingsEnv(t)
 			session, _, _ := twoShardSession(t, env, false)
 			firstSbc := env.primaries["-20"]
+			// A heartbeat records its query from its own goroutine.
+			firstSbc.RequireQueriesLocking()
 			env.exec(t, session, "select get_lock('l', 1) from dual")
 			lockID := session.LockSession.ReservedId
 			session.LastLockHeartbeat = 0
 			firstSbc.ExecDelayResponse = 100 * time.Millisecond
-			t.Cleanup(func() { firstSbc.ExecDelayResponse = 0 })
 			sent(firstSbc)
 
 			firstSbc.SetResults(tc.results)
 			env.exec(t, session, tc.query)
 			// A heartbeat runs in its own goroutine, so give one time to arrive.
 			time.Sleep(300 * time.Millisecond)
-			assert.NotContains(t, sent(firstSbc), sentQuery{sql: "select 1", reservedID: lockID})
+			// No heartbeat starts before the SET's own queries end, so the set
+			// is the first query on the lock connection.
+			lockQueries := []string{}
+			for _, q := range sent(firstSbc) {
+				if q.reservedID == lockID {
+					lockQueries = append(lockQueries, q.sql)
+				}
+			}
+			require.NotEmpty(t, lockQueries)
+			assert.Equal(t, "set time_zone = '+01:00'", lockQueries[0])
 			assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
 		})
 	}
@@ -4358,6 +4368,8 @@ func TestUntargetedSetKeepsLockHeartbeat(t *testing.T) {
 	env := newSettingsEnv(t)
 	session, _, _ := twoShardSession(t, env, false)
 	firstSbc := env.primaries["-20"]
+	// A heartbeat records its query from its own goroutine.
+	firstSbc.RequireQueriesLocking()
 	session.SetSystemVariable("time_zone", "'+01:00'")
 	env.exec(t, session, "select get_lock('l', 1) from dual")
 	lockID := session.LockSession.ReservedId
@@ -4371,6 +4383,45 @@ func TestUntargetedSetKeepsLockHeartbeat(t *testing.T) {
 	// A heartbeat runs in its own goroutine, so give the last one time to arrive.
 	time.Sleep(200 * time.Millisecond)
 	assert.Contains(t, sent(firstSbc), sentQuery{sql: "select 1", reservedID: lockID})
+}
+
+// TestSetKeepsLockHeartbeat: a session that holds a lock and sends only SET
+// statements still gets heartbeats on the lock connection, whether a SET
+// queries a shard, runs on a target, or changes nothing.
+func TestSetKeepsLockHeartbeat(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		target string
+		query  string
+	}{
+		{name: "checked variable", query: "set @@session.character_set_results = 'utf8mb4'"},
+		{name: "targeted", target: KsTestSharded + ":40-60", query: "set time_zone = '+01:00'"},
+		{name: "unchanged", query: "set time_zone = '+01:00'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func(old time.Duration) { lockHeartbeatTime = old }(lockHeartbeatTime)
+			lockHeartbeatTime = time.Second
+			env := newSettingsEnv(t)
+			session, _, _ := twoShardSession(t, env, false)
+			firstSbc := env.primaries["-20"]
+			// A heartbeat records its query from its own goroutine.
+			firstSbc.RequireQueriesLocking()
+			session.SetSystemVariable("time_zone", "'+01:00'")
+			env.exec(t, session, "select get_lock('l', 1) from dual")
+			lockID := session.LockSession.ReservedId
+			sent(firstSbc)
+
+			session.TargetString = tc.target
+			for end := time.Now().Add(3 * time.Second); time.Now().Before(end); {
+				env.exec(t, session, tc.query)
+				time.Sleep(100 * time.Millisecond)
+			}
+			session.TargetString = KsTestSharded
+			// A heartbeat runs in its own goroutine, so give the last one time to arrive.
+			time.Sleep(200 * time.Millisecond)
+			assert.Contains(t, sent(firstSbc), sentQuery{sql: "select 1", reservedID: lockID})
+		})
+	}
 }
 
 // TestUntargetedSetSendFails: when MySQL refuses the SET's send on one shard

@@ -110,10 +110,16 @@ func (s *Set) TryExecute(ctx context.Context, vcursor VCursor, bindVars map[stri
 	// when one is due, and the heartbeat runs beside the query. The tablet
 	// refuses a second query on a connection while one runs, so a set on the
 	// lock connection would collide with it. A SET may send to the lock
-	// connection, so none of the statement's queries start a heartbeat. The
-	// heartbeat time is left as it is, so the next query starts one when it
-	// is due.
+	// connection, so none of the statement's queries start a heartbeat.
+	// Instead, a query on no shards starts one after the statement's queries,
+	// if one is still due, so a session that only sends SETs keeps its lock.
+	// The heartbeat outlives the statement, so it doesn't use the statement's
+	// cancellation.
 	if vcursor.Session().LockSession() != nil {
+		heartbeatCtx := context.WithoutCancel(ctx)
+		defer func() {
+			_, _ = vcursor.ExecuteMultiShard(heartbeatCtx, s, nil, nil, false, false, false)
+		}()
 		ctx = context.WithValue(ctx, SkipLockHeartbeat, true)
 	}
 	input, err := vcursor.ExecutePrimitive(ctx, s.Input, bindVars, false)
