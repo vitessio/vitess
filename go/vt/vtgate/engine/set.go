@@ -303,6 +303,8 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		if local && svs.changesStored(vcursor, localValue) && vcursor.Session().InTransaction() && !vcursor.Session().InTransactionOn(rss[:1]) {
 			local = false
 		}
+		// A SET doesn't reach the lock connection, so with one the target
+		// checks the value.
 		if local && len(vcursor.Session().ShardSession()) == 0 && vcursor.Session().LockSession() == nil {
 			// With no connection, the value reaches the connection the next
 			// query reserves in its pre-queries, so it needs no RPC.

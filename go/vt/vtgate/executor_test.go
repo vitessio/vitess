@@ -4942,6 +4942,26 @@ func TestTargetedSetInTransaction(t *testing.T) {
 	})
 }
 
+// TestTargetedSetWithOnlyALock: a targeted SET of a stored variable's literal,
+// in a session that holds only a lock connection, runs on the target, since
+// the lock connection doesn't get the SET and can't check the value.
+func TestTargetedSetWithOnlyALock(t *testing.T) {
+	env := newSettingsEnv(t)
+	other := env.primaries["40-60"]
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+	env.exec(t, session, "select get_lock('l', 1) from dual")
+	require.NotNil(t, session.LockSession)
+	require.Empty(t, session.ShardSessions)
+	session.SetSystemVariable("time_zone", "'+00:00'")
+	session.TargetString = KsTestSharded + ":40-60"
+	sent(other)
+
+	other.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+	env.exec(t, session, "set time_zone = '+01:00'")
+	assert.Contains(t, sqls(sent(other)), "set time_zone = '+01:00'")
+	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+}
+
 // TestTargetedSetKeyRange: a SET targeted at a key
 // range that resolves to several shards is evaluated on the first and runs
 // only there. The other shards' connections get the value in their next
@@ -5139,6 +5159,35 @@ func TestLockConnectionCatchesUpAfterSet(t *testing.T) {
 		env.exec(t, session, "select release_lock('l') from dual")
 		assertSent(t, first,
 			sentQuery{sql: "set time_zone = '+00:00'", reservedID: lockID},
+			sentQuery{sql: "select release_lock('l') from dual", reservedID: lockID},
+		)
+	})
+	t.Run("settings pool transaction", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first := env.primaries["-20"]
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+		env.exec(t, session, "select get_lock('l', 1) from dual")
+		lockID := session.LockSession.ReservedId
+		first.SettingsPool = true
+		env.exec(t, session, "begin")
+		env.exec(t, session, "select 1 from user where id = 1")
+		require.Zero(t, shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY).ReservedId)
+		sent(first)
+
+		// no reserved shard connection checks a value SET_VAR carries
+		first.SetResults([]*sqltypes.Result{evalResult("bogus=on")})
+		env.exec(t, session, "set optimizer_switch = 'bogus=on'")
+		assert.Equal(t, "'bogus=on'", session.SystemVariables["optimizer_switch"])
+
+		bogus := refusal(sqlerror.ERWrongValueForVar, "Variable 'optimizer_switch' can't be set to the value of 'bogus=on'")
+		failSQL(first, "set optimizer_switch = 'bogus=on'", bogus)
+		require.ErrorContains(t, env.execErr(session, "select release_lock('l') from dual"), "can't be set to the value of 'bogus=on'")
+
+		env.exec(t, session, "set optimizer_switch = 'default'")
+		sent(first)
+		env.exec(t, session, "select release_lock('l') from dual")
+		assertSent(t, first,
+			sentQuery{sql: "set optimizer_switch = 'default'", reservedID: lockID},
 			sentQuery{sql: "select release_lock('l') from dual", reservedID: lockID},
 		)
 	})
