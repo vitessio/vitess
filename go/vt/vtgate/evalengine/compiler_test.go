@@ -1705,3 +1705,58 @@ func TestJSONColumnDecimals(t *testing.T) {
 		})
 	}
 }
+
+// TestCompiledDateMathNullTemporal checks that compiled DATE_ADD/DATE_SUB
+// return NULL for a NULL temporal argument instead of panicking on the
+// *evalTemporal type assertion in the VM.
+func TestCompiledDateMathNullTemporal(t *testing.T) {
+	expressions := []string{
+		`DATE_ADD(column0, INTERVAL 1 DAY)`,
+		`DATE_SUB(column0, INTERVAL 1 DAY)`,
+		`DATE_ADD(NULLIF(column0, 1), INTERVAL 1 DAY)`,
+		`DATE_ADD(IF(column2 > 0, column1, NULL), INTERVAL 1 DAY)`,
+	}
+
+	venv := vtenv.NewTestEnv()
+	values := []sqltypes.Value{
+		sqltypes.NULL,
+		sqltypes.MakeTrusted(sqltypes.Datetime, []byte("2020-01-02 03:04:05")),
+		sqltypes.NewInt64(-7),
+	}
+	fields := []*querypb.Field{
+		{Name: "column0", Type: sqltypes.Datetime, Charset: uint32(collations.CollationBinaryID)},
+		{Name: "column1", Type: sqltypes.Datetime, Charset: uint32(collations.CollationBinaryID)},
+		{Name: "column2", Type: sqltypes.Int64, Charset: uint32(collations.CollationBinaryID)},
+	}
+	for _, expression := range expressions {
+		t.Run(expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(expression)
+			require.NoError(t, err)
+
+			resolver := evalengine.FieldResolver(fields)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				ResolveColumn:     resolver.Column,
+				Collation:         collations.CollationUtf8mb4ID,
+				Environment:       venv,
+				NoConstantFolding: true,
+			})
+			require.NoError(t, err)
+			untyped, ok := translated.(*evalengine.UntypedExpr)
+			require.True(t, ok)
+
+			env := evalengine.EmptyExpressionEnv(venv)
+			env.Row = values
+			env.Fields = fields
+
+			interpreted, err := env.EvaluateAST(untyped)
+			require.NoError(t, err)
+			assert.Equal(t, "NULL", interpreted.String())
+
+			compiled, err := untyped.Compile(env)
+			require.NoError(t, err)
+			res, err := env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			assert.Equal(t, "NULL", res.String())
+		})
+	}
+}

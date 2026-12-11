@@ -4842,7 +4842,12 @@ func (asm *assembler) Fn_DATEADD_D(unit datetime.IntervalType, sub bool) {
 			return 1
 		}
 
-		tmp := env.vm.stack[env.vm.sp-2].(*evalTemporal)
+		tmp, ok := env.vm.stack[env.vm.sp-2].(*evalTemporal)
+		if !ok {
+			env.vm.stack[env.vm.sp-2] = nil
+			env.vm.sp--
+			return 1
+		}
 		env.vm.stack[env.vm.sp-2] = tmp.addInterval(interval, collations.Unknown, env.now)
 		env.vm.sp--
 		return 1
