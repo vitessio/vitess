@@ -97,6 +97,7 @@
         - [vtadmin-web updated to node v24.21.0 (LTS)](#vtadmin-updated-node)
     - **[General](#minor-changes-general)**
         - [Build version metadata now sourced from VCS stamping](#build-info-from-vcs)
+        - [The version of a build comes from the release tags](#build-version-from-tags)
         - [Connections whose certificate revocation cannot be checked against a configured CRL are rejected](#vttls-crl-fail-closed)
         - [Optional gRPC TLS: connections are counted by transport](#grpc-optional-tls-connections)
         - [ORCA metrics now report QPS and EPS](#grpc-orca-qps)
@@ -1158,6 +1159,14 @@ User-visible consequences:
 - Binaries built from a dirty working tree report their Git revision with a `-dirty` suffix.
 
 The `BUILD_GIT_REV`, `BUILD_GIT_BRANCH`, and `BUILD_TIME` environment-variable overrides still work for builds without VCS metadata (e.g. from a release tarball). When `BUILD_TIME` is set, it takes precedence over the commit time.
+
+#### <a id="build-version-from-tags"/>The version of a build comes from the release tags</a>
+
+The version that binaries report in `--version`, in `/debug/vars` (`BuildVersion`) and in the `version` tablet tag, and the version of the Java artifacts, are no longer set by a commit for each release: they come from the release tags. A release reports the same version as before, such as `25.0.1`. A build between two releases reports the version Go gives the commit, such as `25.0.2-0.20261211162242-0e9f2ca7b17e` (the next patch release, the commit time and the commit) where it used to report `25.0.2-SNAPSHOT`; its Java artifacts are still `25.0.2-SNAPSHOT`. A build that cannot see the tags, such as one from a shallow clone, reports `25.0.0-SNAPSHOT`.
+
+Builds without git history can set the version with the new `BUILD_VERSION` environment variable, such as `BUILD_VERSION=v25.0.1 make build`.
+
+Docker images of the latest release of a minor version are now also tagged with that minor version, such as `vitess/lite:v25.0`, which follows each new patch release. Until `v25.0.0` is out, `v25.0` is the latest release candidate.
 
 #### <a id="vttablet-s3-parallel-downloads"/>Parallel S3 downloads during restore</a>
 

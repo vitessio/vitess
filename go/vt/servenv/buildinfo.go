@@ -19,6 +19,7 @@ package servenv
 import (
 	"fmt"
 	"log/slog"
+	"regexp"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -36,6 +37,8 @@ var (
 	buildTimeOverride = ""
 	buildGitRev       = ""
 	buildGitBranch    = ""
+	// buildVersion is set by tools/build_version_flags.sh, see resolveVersion.
+	buildVersion      = ""
 	statsBuildVersion *stats.String
 	buildNumberStr    = ""
 	buildSystem       = ""
@@ -126,14 +129,16 @@ func (v *versionInfo) MySQLVersion() string {
 	return mySQLServerVersion
 }
 
-// readVCSInfo returns the VCS revision, commit time, and dirty state that the Go
-// toolchain stamps into the binary. The values are empty/false when the binary
-// was built without VCS metadata (for example from a release tarball).
-func readVCSInfo() (revision, revisionTime string, modified bool) {
+// readVCSInfo returns the module version, VCS revision, commit time, and dirty
+// state that the Go toolchain stamps into the binary. The values are
+// empty/false when the binary was built without VCS metadata (for example from
+// a release tarball).
+func readVCSInfo() (moduleVersion, revision, revisionTime string, modified bool) {
 	bi, ok := debug.ReadBuildInfo()
 	if !ok {
-		return "", "", false
+		return "", "", "", false
 	}
+	moduleVersion = bi.Main.Version
 	for _, setting := range bi.Settings {
 		switch setting.Key {
 		case "vcs.revision":
@@ -144,7 +149,44 @@ func readVCSInfo() (revision, revisionTime string, modified bool) {
 			modified = setting.Value == "true"
 		}
 	}
-	return revision, revisionTime, modified
+	return moduleVersion, revision, revisionTime, modified
+}
+
+// resolveVersion returns the version a binary reports:
+//
+//  1. the one tools/build_version_flags.sh passed in with -ldflags, from
+//     BUILD_VERSION or a git archive;
+//  2. else the one Go stamped into the binary from the Go module tags (v0.24.7 for
+//     release 24.0.7), by make build, go build in a checkout with the tags, and
+//     `go install vitess.io/vitess/go/cmd/vtctldclient@v0.24.7`;
+//  3. else branchVersion, as X.Y.0-SNAPSHOT (the version of the Java artifacts
+//     too, see tools/version.sh), so that tools reading the major version keep
+//     working.
+func resolveVersion(ldflagsVersion, moduleVersion string) string {
+	if ldflagsVersion != "" {
+		return ldflagsVersion
+	}
+	if v, ok := fromModuleVersion(moduleVersion); ok {
+		return v
+	}
+	return branchVersion + ".0-SNAPSHOT"
+}
+
+// moduleVersionRE matches a Go module version of vitess.io/vitess. Release X.0.Z
+// is tagged vX.0.Z and, for Go, v0.X.Z: the module path has no /vN suffix, so Go
+// ignores tags with a major version above 1.
+var moduleVersionRE = regexp.MustCompile(`^v0\.([1-9][0-9]*)\.([0-9]+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
+
+// fromModuleVersion turns the Go module version of vitess.io/vitess into the
+// Vitess version: v0.24.7 -> 24.0.7, v0.24.0-rc1 -> 24.0.0-rc1, and a
+// pseudo-version after v0.24.7, v0.24.8-0.<time>-<commit>, -> 24.0.8-0.<time>-<commit>.
+// It refuses "(devel)" and the v0.0.0 pseudo-versions of builds without tags.
+func fromModuleVersion(v string) (string, bool) {
+	m := moduleVersionRE.FindStringSubmatch(v)
+	if m == nil {
+		return "", false
+	}
+	return m[1] + ".0." + m[2] + m[3] + m[4], true
 }
 
 // resolveGitRev prefers the VCS-stamped revision, falling back to the value
@@ -186,7 +228,7 @@ func parseBuildTime(override, vcsTime string) (pretty string, unix int64) {
 }
 
 func init() {
-	revision, revisionTime, modified := readVCSInfo()
+	moduleVersion, revision, revisionTime, modified := readVCSInfo()
 	gitRev := resolveGitRev(revision, modified, buildGitRev)
 	buildTimePretty, buildTime := parseBuildTime(buildTimeOverride, revisionTime)
 
@@ -207,7 +249,7 @@ func init() {
 		goVersion:       runtime.Version(),
 		goOS:            runtime.GOOS,
 		goArch:          runtime.GOARCH,
-		version:         versionName,
+		version:         resolveVersion(buildVersion, moduleVersion),
 	}
 	stats.NewString("BuildHost").Set(AppVersion.buildHost)
 	stats.NewString("BuildUser").Set(AppVersion.buildUser)

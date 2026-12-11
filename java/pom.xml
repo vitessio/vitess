@@ -11,7 +11,7 @@
 
   <groupId>io.vitess</groupId>
   <artifactId>vitess-parent</artifactId>
-  <version>25.0.0-SNAPSHOT</version>
+  <version>${revision}</version>
   <packaging>pom</packaging>
 
   <name>Vitess Java Client libraries [Parent]</name>
@@ -64,6 +64,11 @@
   </mailingLists>
 
   <properties>
+    <!-- The version of the artifacts. Builds set it from the release tags with
+      -Drevision=$(tools/version.sh maven); this default is for builds that do
+      not, and it changes only when a release branch is cut, together with
+      branchVersion in go/vt/servenv/version.go. -->
+    <revision>25.0.0-SNAPSHOT</revision>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <!-- Define versions which are also used by grpc-client/pom.xml. -->
     <grpc.version>1.86.0</grpc.version>
@@ -229,6 +234,37 @@
 
   <build>
     <plugins>
+      <!-- Writes the POMs that are installed and published with ${revision}
+        resolved, so that they name the version they were built as. -->
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>flatten-maven-plugin</artifactId>
+        <version>1.10.1</version>
+        <configuration>
+          <!-- Next to pom.xml, not in target/: the flattened POM becomes the
+            project's file, and plugins such as checkstyle look for files
+            relative to it. -->
+          <outputDirectory>${project.basedir}</outputDirectory>
+          <updatePomFile>true</updatePomFile>
+          <flattenMode>resolveCiFriendliesOnly</flattenMode>
+        </configuration>
+        <executions>
+          <execution>
+            <id>flatten</id>
+            <phase>process-resources</phase>
+            <goals>
+              <goal>flatten</goal>
+            </goals>
+          </execution>
+          <execution>
+            <id>flatten-clean</id>
+            <phase>clean</phase>
+            <goals>
+              <goal>clean</goal>
+            </goals>
+          </execution>
+        </executions>
+      </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-compiler-plugin</artifactId>

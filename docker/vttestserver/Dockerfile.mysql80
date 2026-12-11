@@ -17,6 +17,9 @@ FROM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e13857
 # Allows docker builds to set the BUILD_NUMBER
 ARG BUILD_NUMBER
 
+# Allows docker builds to set the BUILD_VERSION, see tools/build_version_flags.sh
+ARG BUILD_VERSION
+
 WORKDIR /vt/src/vitess.io/vitess
 
 # Create vitess user

@@ -12,6 +12,7 @@ In this section we describe our current release process. Below is a summary of t
 - [**How To Code Freeze**](#how-to-code-freeze)
 - [**How To Merge During Code Freeze**](#how-to-merge-during-code-freeze)
 - [**Java Packages: Deploy & Release**](#java-packages-deploy--release)
+- [**Versions**](#versions)
 
 
 -----
@@ -126,8 +127,6 @@ On the release day, there are several things to do:
   > - After a while, those elements will finish their execution and their status will be green.
   > - This step is even more important for GA releases as we often include a link to _arewefastyet_ in the blog post.
   > - The benchmarks need to complete before announcing the blog posts or before they get cross-posted.
-- **Go back to dev mode on the release branch.**
-  > - The version constants across the codebase must be updated to `SNAPSHOT`.
 - **Ensure the k8s images are available on DockerHub.**
 - **Close the current GitHub Milestone**
   > - Once we are done releasing the current version, we must close its corresponding GitHub Milestone as the development cycle for it is over.
@@ -168,17 +167,14 @@ We must remove everything that is now done in this release and add new items bas
 2. Creation of the Release Pull Request.
    > This step will create the Release Pull Request that will then be reviewed ahead of the release day.
    > The merge commit of that Pull Request will be used during the release day to tag the release.
-    1. Run the `create_release` script using the Makefile:
-        1. Release Candidate:
-            ```shell
-            make BASE_BRANCH="release-15.0" BASE_REMOTE="origin" RELEASE_VERSION="15.0.0-rc1" VTOP_VERSION="2.8.0-rc1" create_release
-            ```
-        2. General Availability:
-           ```shell
-           make BASE_BRANCH="release-15.0" BASE_REMOTE="origin" RELEASE_VERSION="15.0.0" VTOP_VERSION="2.8.0" create_release
-           ```
-
-       The script will prompt you `Pausing so release notes can be added. Press enter to continue`. We are now going to generate the release notes, continue to the next sub-step.
+   > It holds the release notes and, for a GA or patch release, the end of the code freeze: the version of
+   > every build comes from the release tags (see [Versions](#versions)), and the examples use the images of
+   > the minor version, so the release needs no other change to the code.
+    1. Create a branch off `origin/release-15.0`. For a GA or patch release, lift the code freeze on it
+       (a release candidate leaves the branch frozen, see [RFC #15586](https://github.com/vitessio/vitess/issues/15586)):
+        ```shell
+        sed -i.bak -E 's/exit (.*)/exit 0/g' .github/workflows/code_freeze.yml && rm .github/workflows/code_freeze.yml.bak
+        ```
 
     2. Run the following command to generate the release notes. Note that you can omit the `--summary` flag if there are no summary.
         ```shell
@@ -195,11 +191,13 @@ We must remove everything that is now done in this release and add new items bas
        Please verify the generated release notes to make sure it is well-formatted and all the bookmarks are generated properly.
 
 
-3. Follow the instruction prompted by the `create_release` Makefile command's output in order to push the newly created branch and create the Release Pull Request on GitHub.
+3. Commit the release notes (and the end of the code freeze), push the branch and open the Release Pull Request against `release-15.0`, with the labels `Type: Release` and `Component: General`.
 
-4. If we are doing an RC release it means we created a new branch from `main`. We need to update `main` with the next SNAPSHOT version. If `main` was on `15.0.0-SNAPSHOT`, we need to update it to `16.0.0-SNAPSHOT`. A simple find and replace in the IDE is sufficient, there only a handful of files that must be changed: `version.go` and several java files.
+4. If we are doing an RC release it means we created a new branch from `main`:
+   - On the release branch, the examples must use the images of this minor version: `vitess/lite:v15.0` and `vitess/vtadmin:v15.0` instead of `latest`. Each release of `v15.0` (from `v15.0.0-rc1` on) also publishes its images as `v15.0`, so they need no change for later releases.
+   - On `main`, the version moves to the next one: `branchVersion` in `go/vt/servenv/version.go` goes from `"15.0"` to `"16.0"`, and `revision` in `java/pom.xml` from `15.0.0-SNAPSHOT` to `16.0.0-SNAPSHOT`.
 
-   Once that change merges, the `tag_go_module_dev_version` workflow tags its commit `v0.16.0-dev`. Go then gives the later `main` commits pseudo-versions such as `v0.16.0-dev.0.<timestamp>-<commit>`, which sort after the `v0.15.x` releases, instead of versions based on an old `v0.10.2` tag that sort before every release. Don't delete or move that tag. If the workflow fails, re-run it rather than pushing the tag by hand: it finds the commit that set the new `X.0.0-SNAPSHOT` version, so the tag can't land on the wrong commit.
+   Once that change merges, the `tag_go_module_dev_version` workflow tags its commit `v0.16.0-dev`. Go then gives the later `main` commits pseudo-versions such as `v0.16.0-dev.0.<timestamp>-<commit>`, which sort after the `v0.15.x` releases, instead of versions based on an old `v0.10.2` tag that sort before every release. Don't delete or move that tag. If the workflow fails, re-run it rather than pushing the tag by hand: it finds the commit that set the new `branchVersion`, so the tag can't land on the wrong commit. Until the tag exists, `main` built in a clone with the tags reports the previous version (`15.0.0-dev.0.<timestamp>-<commit>`), since Go takes the version from the tags.
 
 -----
 
@@ -238,13 +236,7 @@ This section is divided into two parts:
 
 4. Create a Pull Request against the `main` branch with the release notes found in `./changelog/15.0/15.0.0/15_0_0_*.md`.
 
-5. Run the back to dev mode tool.
-   ```shell
-   make BASE_BRANCH="release-15.0" BASE_REMOTE="origin" RELEASE_VERSION="15.0.0-rc1" DEV_VERSION="15.0.0-SNAPSHOT" back_to_dev_mode
-   ```
-   > You will then need to follow the instructions given by the output of the back_to_dev_mode Makefile command. You will need to push the newly created branch and open a Pull Request.
-
-6. Release the tag on GitHub UI as explained in the following section.
+5. Release the tag on GitHub UI as explained in the following section.
 
 ### Creating Release or Release Candidate on the GitHub UI
 
@@ -365,9 +357,32 @@ You will need administrator privileges on the vitess repository to be able to ma
 
     ```bash
     cd ./java/
-    # For <= v21.0, we must use -DskipTests in the mvn command below
-    mvn clean deploy -P release
+    # For <= v21.0, we must use -DskipTests in the mvn command below.
+    # From v25.0 on, the version comes from the tag checked out: 12.0.0 here.
+    mvn clean deploy -P release -Drevision=$(../tools/version.sh maven)
     cd ..
     ```
 
 5. It will take some time for artifacts to appear on [maven directory](https://mvnrepository.com/artifact/io.vitess/vitess-client)
+
+-----
+
+## Versions
+
+The version of a build comes from the release tags, not from the code: a release is its tags, `vX.0.Z` and
+`v0.X.Z` on the same commit, and needs no version commit.
+
+- **Go binaries** report the version of the Go module tag (`v0.X.Z`) that Go stamps into them: `24.0.7` at
+  `v24.0.7`, and `24.0.8-0.<time>-<commit>` for a commit after it. `make build` gets it from the same place, or
+  from `BUILD_VERSION` or a `git archive` tarball when there is no git history (see
+  `tools/build_version_flags.sh`). Without either, they report `branchVersion` (`go/vt/servenv/version.go`) as
+  `X.Y.0-SNAPSHOT`.
+- **Java artifacts** get their version from `tools/version.sh maven`, passed as `-Drevision`: `24.0.7` at the tag,
+  `24.0.8-SNAPSHOT` after it, and the `revision` default in `java/pom.xml` without the tags.
+- **Docker images** of a release are tagged `vX.Y.Z`, and the latest release of a minor version, a release candidate
+  until `vX.Y.0` is out, is also tagged `vX.Y`, which the examples on its release branch use. The
+  `tag_minor_version` job of `docker_build_images.yml` sets `vX.Y` once the images of a release are pushed, with
+  `tools/docker_minor_tags.sh`, which works the latest release out from the tags: if a run fails, running it again
+  or the next release puts it right. `DRY_RUN=1 tools/docker_minor_tags.sh v15.0` shows what it would change.
+
+`branchVersion` and the `revision` default in `java/pom.xml` change only when a release branch is cut.
