@@ -226,7 +226,7 @@ func (stc *ScatterConn) executeMultiShard(
 	// mu serializes the results observer and the collect callback across shards.
 	var mu sync.Mutex
 
-	if session.InLockSession() && ctx.Value(engine.SkipLockHeartbeat) == nil && triggerLockHeartBeat(session) {
+	if session.InLockSession() && triggerLockHeartBeat(session) {
 		go stc.runLockQuery(ctx, session)
 	}
 
@@ -454,7 +454,7 @@ func (stc *ScatterConn) StreamExecuteMulti(
 	resultsObserver econtext.ResultsObserver,
 	fetchLastInsertID bool,
 ) []error {
-	if session.InLockSession() && ctx.Value(engine.SkipLockHeartbeat) == nil && triggerLockHeartBeat(session) {
+	if session.InLockSession() && triggerLockHeartBeat(session) {
 		go stc.runLockQuery(ctx, session)
 	}
 

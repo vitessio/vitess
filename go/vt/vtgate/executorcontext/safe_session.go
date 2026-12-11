@@ -746,17 +746,6 @@ func (session *SafeSession) MarkSystemVariableKept(target *querypb.Target, name 
 	markUncertainLocked(ss, name, 0)
 }
 
-// MarkLockSystemVariableUncertain marks name on the lock session's reserved
-// connection: a set of name on it ended with no known outcome.
-func (session *SafeSession) MarkLockSystemVariableUncertain(name string) {
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	if session.LockSession == nil || session.LockSession.ReservedId == 0 {
-		return
-	}
-	markUncertainLocked(session.LockSession, name, session.LockSession.TransactionId)
-}
-
 // markUncertainLocked marks name on ss under the transaction transactionID.
 // A mark ss already has for name keeps its transaction: the value may have
 // reached the connection then, and a 1766 under a later transaction doesn't
@@ -1014,8 +1003,7 @@ func (session *SafeSession) SetSystemVariable(name string, expr string) {
 }
 
 // SetSystemVariableToSend stores the system variable ahead of a set the
-// caller sends to the shard sessions on targets, and to the lock session when
-// lock is set, so a connection that the call reserves, or a transaction with
+// caller sends to the shard sessions on targets, so a connection that the call reserves, or a transaction with
 // no reserved connection, gets it in its pre-queries. Each of those reserved
 // connections already at the session's settings version moves to the new
 // version, as the set brings it the value. When the value changes, it
@@ -1023,7 +1011,7 @@ func (session *SafeSession) SetSystemVariable(name string, expr string) {
 // that failed. The restore also marks each of those reserved connections it
 // didn't move: the catch-up before the set may have applied the value there,
 // whatever error the send then met. It returns nil when nothing changed.
-func (session *SafeSession) SetSystemVariableToSend(name string, expr string, targets []*querypb.Target, lock bool) (restore func()) {
+func (session *SafeSession) SetSystemVariableToSend(name string, expr string, targets []*querypb.Target) (restore func()) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	before := session.SettingsVersion
@@ -1032,12 +1020,9 @@ func (session *SafeSession) SetSystemVariableToSend(name string, expr string, ta
 	if !session.setSystemVariableLocked(name, expr) {
 		return nil
 	}
-	sent := make([]*vtgatepb.Session_ShardSession, 0, len(targets)+1)
+	sent := make([]*vtgatepb.Session_ShardSession, 0, len(targets))
 	for _, target := range targets {
 		sent = append(sent, session.findSessionLocked(target.Keyspace, target.Shard, target.TabletType))
-	}
-	if lock {
-		sent = append(sent, session.LockSession)
 	}
 	var behind []*vtgatepb.Session_ShardSession
 	for _, ss := range sent {

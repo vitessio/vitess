@@ -143,9 +143,6 @@ type cxtKey int
 
 const (
 	IgnoreReserveTxn cxtKey = iota
-	// SkipLockHeartbeat keeps a query from starting a heartbeat on the
-	// session's lock connection.
-	SkipLockHeartbeat
 )
 
 func (route *Route) executeShards(

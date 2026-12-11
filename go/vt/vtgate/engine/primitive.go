@@ -203,10 +203,9 @@ type (
 		GetSysVar(name string) (string, bool)
 
 		// SetSysVarToSend stores the system variable ahead of a set sent to
-		// the shard sessions on rss, and to the lock connection when lock is
-		// set. It returns a func that restores the previous value for a send
-		// that failed, or nil when nothing changed.
-		SetSysVarToSend(name string, expr string, rss []*srvtopo.ResolvedShard, lock bool) (restore func())
+		// the shard sessions on rss. It returns a func that restores the
+		// previous value for a send that failed, or nil when nothing changed.
+		SetSysVarToSend(name string, expr string, rss []*srvtopo.ResolvedShard) (restore func())
 
 		// ReservedConnShards returns the shards of the shard sessions that
 		// hold a reserved connection.
@@ -237,10 +236,6 @@ type (
 		// has on the target, where a failed set of a value the session keeps
 		// may not have reached it. A 1766 doesn't clear the mark.
 		MarkSysVarKept(target *querypb.Target, name string)
-
-		// MarkLockSysVarUncertain marks name on the lock connection, where a
-		// set of name ended with no known outcome.
-		MarkLockSysVarUncertain(name string)
 
 		// NeedsReservedConn marks this session as needing a dedicated connection to underlying database
 		NeedsReservedConn()

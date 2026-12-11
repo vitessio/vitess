@@ -462,20 +462,20 @@ func TestSetSystemVariableToSend(t *testing.T) {
 	session.RecordSettingsVersion(alias, 7, 1)
 	targets := []*querypb.Target{ss.Target, behind.Target}
 
-	restore := session.SetSystemVariableToSend("time_zone", "'+02:00'", targets, false)
+	restore := session.SetSystemVariableToSend("time_zone", "'+02:00'", targets)
 	require.NotNil(t, restore)
 	assert.EqualValues(t, 2, session.SettingsVersion)
 	assert.EqualValues(t, 2, ss.SettingsVersion, "a current connection gets the value from the set")
 	assert.Zero(t, behind.SettingsVersion, "a connection behind still catches up")
 	assert.EqualValues(t, 1, notSent.SettingsVersion, "a connection the set doesn't reach")
-	assert.Nil(t, session.SetSystemVariableToSend("time_zone", "'+02:00'", targets, false), "an unchanged value")
+	assert.Nil(t, session.SetSystemVariableToSend("time_zone", "'+02:00'", targets), "an unchanged value")
 
 	restore()
 	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
 	assert.EqualValues(t, 1, session.SystemVariableVersions["time_zone"])
 	assert.EqualValues(t, 2, session.SettingsVersion, "the counter never goes back")
 
-	restore = session.SetSystemVariableToSend("sql_safe_updates", "1", targets, false)
+	restore = session.SetSystemVariableToSend("sql_safe_updates", "1", targets)
 	restore()
 	assert.NotContains(t, session.SystemVariables, "sql_safe_updates")
 	assert.NotContains(t, session.SystemVariableVersions, "sql_safe_updates")
@@ -554,7 +554,7 @@ func TestRefusedKeepsMarks(t *testing.T) {
 		alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
 		session, ss := settingsSession(alias)
 		ss.TransactionId = 7
-		require.NotNil(t, session.SetSystemVariableToSend(setting.Name, "1", []*querypb.Target{ss.Target}, false))
+		require.NotNil(t, session.SetSystemVariableToSend(setting.Name, "1", []*querypb.Target{ss.Target}))
 		require.Equal(t, session.SettingsVersion, ss.SettingsVersion, "the set moved the connection to the new version")
 
 		session.MarkSystemVariableKept(ss.Target, setting.Name)

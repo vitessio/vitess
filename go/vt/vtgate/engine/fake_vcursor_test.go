@@ -330,7 +330,7 @@ func (t *noopVCursor) GetSysVar(name string) (string, bool) {
 	return "", false
 }
 
-func (t *noopVCursor) SetSysVarToSend(string, string, []*srvtopo.ResolvedShard, bool) func() {
+func (t *noopVCursor) SetSysVarToSend(string, string, []*srvtopo.ResolvedShard) func() {
 	return nil
 }
 
@@ -351,9 +351,6 @@ func (t *noopVCursor) SetExecReadQuery(bool) {
 
 func (t *noopVCursor) LockSession() *srvtopo.ResolvedShard {
 	return nil
-}
-
-func (t *noopVCursor) MarkLockSysVarUncertain(string) {
 }
 
 func (t *noopVCursor) MarkSysVarUncertain(*querypb.Target, string) {
@@ -621,7 +618,7 @@ func (f *loggingVCursor) GetSysVar(name string) (string, bool) {
 	return value, ok
 }
 
-func (f *loggingVCursor) SetSysVarToSend(name string, expr string, _ []*srvtopo.ResolvedShard, _ bool) func() {
+func (f *loggingVCursor) SetSysVarToSend(name string, expr string, _ []*srvtopo.ResolvedShard) func() {
 	if old, ok := f.sysVars[name]; ok && old == expr {
 		return nil
 	}
@@ -649,10 +646,6 @@ func (f *loggingVCursor) InTransactionOn([]*srvtopo.ResolvedShard) bool {
 
 func (f *loggingVCursor) LockSession() *srvtopo.ResolvedShard {
 	return nil
-}
-
-func (f *loggingVCursor) MarkLockSysVarUncertain(name string) {
-	f.log = append(f.log, fmt.Sprintf("SysVar lock uncertain (%s)", name))
 }
 
 func (f *loggingVCursor) MarkSysVarUncertain(target *querypb.Target, name string) {

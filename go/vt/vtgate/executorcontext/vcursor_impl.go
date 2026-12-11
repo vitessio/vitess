@@ -1163,12 +1163,12 @@ func (vc *VCursorImpl) GetSysVar(name string) (string, bool) {
 }
 
 // SetSysVarToSend implements the SessionActions interface
-func (vc *VCursorImpl) SetSysVarToSend(name string, expr string, rss []*srvtopo.ResolvedShard, lock bool) func() {
+func (vc *VCursorImpl) SetSysVarToSend(name string, expr string, rss []*srvtopo.ResolvedShard) func() {
 	targets := make([]*querypb.Target, len(rss))
 	for i, rs := range rss {
 		targets[i] = rs.Target
 	}
-	return vc.SafeSession.SetSystemVariableToSend(name, expr, targets, lock)
+	return vc.SafeSession.SetSystemVariableToSend(name, expr, targets)
 }
 
 // ReservedConnShards implements the SessionActions interface
@@ -1211,11 +1211,6 @@ func (vc *VCursorImpl) LockSession() *srvtopo.ResolvedShard {
 		return nil
 	}
 	return &srvtopo.ResolvedShard{Target: target, Gateway: vc.resolver.GetGateway()}
-}
-
-// MarkLockSysVarUncertain implements the SessionActions interface
-func (vc *VCursorImpl) MarkLockSysVarUncertain(name string) {
-	vc.SafeSession.MarkLockSystemVariableUncertain(name)
 }
 
 // MarkSysVarUncertain implements the SessionActions interface
