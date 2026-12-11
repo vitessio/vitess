@@ -36,6 +36,7 @@ import (
 // fails or ctx is cancelled.
 func (e *Engine) stream(ctx context.Context, start replication.Position, members []member) error {
 	d := newDispatcher(e.dbName, e.parser, members)
+	d.last = start
 	for _, m := range members {
 		m.in.streamRestarted(m.epoch)
 	}
@@ -69,6 +70,9 @@ type dispatcher struct {
 	// which precedes its COMMIT, DDL or OTHER event.
 	pos     replication.Position
 	havePos bool
+	// last is the position of the last transaction seen, or the stream's
+	// start position before the first.
+	last replication.Position
 }
 
 func newDispatcher(dbName string, parser *sqlparser.Parser, members []member) *dispatcher {
@@ -134,14 +138,24 @@ func (d *dispatcher) dispatch(ev *binlogdatapb.VEvent, positions vstreamer.GTIDP
 			}
 		}
 		d.pos, d.havePos = pos, true
+		d.last = pos
 	case binlogdatapb.VEventType_COMMIT:
 		if !d.havePos {
-			return vterrors.New(vtrpcpb.Code_INTERNAL, "COMMIT event without a GTID event")
+			// MySQL logs a transaction that changed no rows, such as an
+			// empty one committed to skip a GTID, as GTID, BEGIN and COMMIT
+			// query events, and vstreamer sends no GTID event for a COMMIT
+			// query. The COMMIT carries its GTID, which extends the last
+			// position.
+			pos, err := d.emptyTransactionPosition(ev)
+			if err != nil {
+				return err
+			}
+			d.pos = pos
 		}
 		for _, m := range d.members {
 			m.in.commit(m.epoch, d.pos)
 		}
-		d.havePos = false
+		d.last, d.havePos = d.pos, false
 	case binlogdatapb.VEventType_DDL:
 		if !d.havePos {
 			return vterrors.New(vtrpcpb.Code_INTERNAL, "DDL event without a GTID event")
@@ -154,7 +168,7 @@ func (d *dispatcher) dispatch(ev *binlogdatapb.VEvent, positions vstreamer.GTIDP
 			action, reason := classifyDDL(stmt, m.in.target)
 			m.in.ddl(m.epoch, d.pos, action, reason)
 		}
-		d.havePos = false
+		d.last, d.havePos = d.pos, false
 	case binlogdatapb.VEventType_OTHER:
 		// A DDL on a table no member watches, or a statement such as GRANT or
 		// REPAIR that changes no rows.
@@ -183,4 +197,17 @@ func journalAffects(j *binlogdatapb.Journal, table string) bool {
 		return slices.Contains(j.Tables, table)
 	}
 	return true
+}
+
+// emptyTransactionPosition returns the position of a COMMIT that came
+// without a GTID event: the last position plus the COMMIT's own GTID.
+func (d *dispatcher) emptyTransactionPosition(ev *binlogdatapb.VEvent) (replication.Position, error) {
+	if ev.EventGtid == "" || d.last.IsZero() {
+		return replication.Position{}, vterrors.New(vtrpcpb.Code_INTERNAL, "COMMIT event without a GTID event")
+	}
+	gtid, err := replication.ParseGTID(d.last.GTIDSet.Flavor(), ev.EventGtid)
+	if err != nil {
+		return replication.Position{}, vterrors.Wrapf(err, "COMMIT event GTID %q", ev.EventGtid)
+	}
+	return replication.AppendGTID(d.last, gtid), nil
 }

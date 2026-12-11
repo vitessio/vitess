@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -617,4 +619,53 @@ func TestEngineStats(t *testing.T) {
 	e.Remove(key)
 	assert.Equal(t, map[string]int64{string(ReasonRemoved): 1}, e.stats.invalidations.Counts())
 	assert.Empty(t, e.countByState())
+}
+
+// TestEngineEmptyTransaction checks that a transaction that changes no rows,
+// as one committed to skip a GTID is, advances the instance's position
+// without breaking the stream: MySQL logs it as GTID, BEGIN and COMMIT query
+// events, and vstreamer sends no GTID event for it.
+func TestEngineEmptyTransaction(t *testing.T) {
+	exec(t, "create table met (id bigint primary key)", "insert into met values (1), (2)")
+	t.Cleanup(func() { exec(t, "drop table if exists met") })
+
+	e := newTestEngine(t, &rowCountMaintainer{})
+	key := rowCountSpec{table: "met"}.Key()
+	require.NoError(t, e.Add(rowCountSpec{table: "met"}))
+	waitServing(t, e, key)
+
+	// The next GTID of this server, committed empty.
+	conn, err := appConnect(context.Background())
+	require.NoError(t, err)
+	defer conn.Close()
+	qr, err := conn.ExecuteFetch("select @@server_uuid", 1, false)
+	require.NoError(t, err)
+	sid := qr.Rows[0][0].ToString()
+	before := currentPosition(t)
+	var last int64
+	for part := range strings.SplitSeq(before.GTIDSet.String(), ",") {
+		if part = strings.TrimSpace(part); strings.HasPrefix(part, sid+":") {
+			n, err := strconv.ParseInt(part[strings.LastIndexAny(part, ":-")+1:], 10, 64)
+			require.NoError(t, err)
+			last = n
+		}
+	}
+	gtid := fmt.Sprintf("%s:%d", sid, last+1)
+	exec(t, "set gtid_next = '"+gtid+"'", "begin", "commit", "set gtid_next = 'automatic'")
+	empty := currentPosition(t)
+	require.False(t, empty.Equal(before), "the empty transaction wasn't logged")
+
+	// Nothing else is written, so the instance reaches exactly that position
+	// only by applying the empty transaction.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	c, err := e.CaptureAt(ctx, key, empty)
+	require.NoError(t, err)
+	assert.True(t, c.Position.Equal(empty), "captured at %v, want %v", c.Position, empty)
+	assert.EqualValues(t, 2, c.Value)
+
+	// And the stream carries on.
+	exec(t, "insert into met values (3)")
+	waitCaughtUp(t, e, key, currentPosition(t))
+	waitFor(t, e, key, func(s Status) bool { return s.Value == int64(3) })
 }
