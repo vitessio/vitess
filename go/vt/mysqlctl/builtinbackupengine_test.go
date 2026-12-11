@@ -633,7 +633,7 @@ func TestExecuteBackupRejectsUnalignedChunkSize(t *testing.T) {
 func TestExecuteBackupRejectsZeroConcurrency(t *testing.T) {
 	be := &BuiltinBackupEngine{}
 	_, err := be.ExecuteBackup(t.Context(), BackupParams{Logger: logutil.NewMemoryLogger()}, nil)
-	require.ErrorContains(t, err, "backup concurrency must be at least 1")
+	require.ErrorContains(t, err, "backup concurrency must not be 0")
 }
 
 // TestExecuteRestoreRejectsZeroConcurrency checks the same for restores, whose
@@ -641,7 +641,7 @@ func TestExecuteBackupRejectsZeroConcurrency(t *testing.T) {
 func TestExecuteRestoreRejectsZeroConcurrency(t *testing.T) {
 	be := &BuiltinBackupEngine{}
 	_, err := be.ExecuteRestore(t.Context(), RestoreParams{Logger: logutil.NewMemoryLogger()}, nil)
-	require.ErrorContains(t, err, "restore concurrency must be at least 1")
+	require.ErrorContains(t, err, "restore concurrency must not be 0")
 }
 
 func TestShouldDrainForBackupBuiltIn(t *testing.T) {

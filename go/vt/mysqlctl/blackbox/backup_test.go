@@ -202,6 +202,31 @@ func TestExecuteBackup(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, mysqlctl.BackupUsable, backupResult)
 
+	// A negative concurrency means no limit on the copy, as errgroup treats a
+	// negative limit, so the backup must still succeed.
+	mysqld.ExpectedExecuteSuperQueryCurrent = 0 // resest the index of what queries we've run
+	mysqld.ShutdownTime = 0
+
+	backupResult, err = be.ExecuteBackup(ctx, mysqlctl.BackupParams{
+		Logger: logutil.NewConsoleLogger(),
+		Mysqld: mysqld,
+		Cnf: &mysqlctl.Mycnf{
+			InnodbDataHomeDir:     path.Join(backupRoot, "innodb"),
+			InnodbLogGroupHomeDir: path.Join(backupRoot, "log"),
+			DataDir:               path.Join(backupRoot, "datadir"),
+		},
+		Concurrency:          -1,
+		HookExtraEnv:         map[string]string{},
+		TopoServer:           ts,
+		Keyspace:             keyspace,
+		Shard:                shard,
+		Stats:                backupstats.NewFakeStats(),
+		MysqlShutdownTimeout: MysqlShutdownTimeout,
+	}, filebackupstorage.NewBackupHandle(nil, "", "", false))
+
+	require.NoError(t, err)
+	assert.Equal(t, mysqlctl.BackupUsable, backupResult)
+
 	mysqld.ExpectedExecuteSuperQueryCurrent = 0 // resest the index of what queries we've run
 	mysqld.ShutdownTime = time.Minute           // longer than the shutdown deadline below
 

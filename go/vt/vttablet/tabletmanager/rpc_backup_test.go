@@ -718,7 +718,7 @@ func TestBackupBeginsBeforeInitSQL(t *testing.T) {
 func TestBackupRejectsZeroConcurrency(t *testing.T) {
 	ctx, tm, _, qsc, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
 	err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{BackupEngine: new("builtin")})
-	require.ErrorContains(t, err, "backup concurrency must be at least 1, got 0")
+	require.ErrorContains(t, err, "backup concurrency must not be 0")
 	assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
 	assert.Equal(t, topodatapb.TabletType_REPLICA, tm.Tablet().Type)
 	assert.True(t, qsc.IsServing())
@@ -733,7 +733,7 @@ func TestBackupRejectsZeroConcurrencyIncremental(t *testing.T) {
 		BackupEngine:       new("xtrabackup"),
 		IncrementalFromPos: "auto",
 	})
-	require.ErrorContains(t, err, "backup concurrency must be at least 1, got 0")
+	require.ErrorContains(t, err, "backup concurrency must not be 0")
 	assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
 	assert.Equal(t, topodatapb.TabletType_REPLICA, tm.Tablet().Type)
 	assert.True(t, qsc.IsServing())

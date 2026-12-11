@@ -73,12 +73,13 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 		return vterrors.Wrap(err, "failed to find backup engine")
 	}
 	// The builtin engine copies files through an errgroup limited to
-	// req.Concurrency, and a limit of zero blocks forever, so reject it before
-	// taking the action lock or changing the tablet type. Incremental backups
-	// always use the builtin engine, whatever engine is requested.
+	// req.Concurrency. A limit of zero blocks forever (a negative one means no
+	// limit), so reject zero before taking the action lock or changing the
+	// tablet type. Incremental backups always use the builtin engine, whatever
+	// engine is requested.
 	_, builtin := engine.(*mysqlctl.BuiltinBackupEngine)
-	if (builtin || req.IncrementalFromPos != "") && req.Concurrency < 1 {
-		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "backup concurrency must be at least 1, got %d", req.Concurrency)
+	if (builtin || req.IncrementalFromPos != "") && req.Concurrency == 0 {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "backup concurrency must not be 0")
 	}
 	// Get Tablet info from topo so that it is up to date
 	tablet, err := tm.TopoServer.GetTablet(ctx, tm.tabletAlias)
