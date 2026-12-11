@@ -43,6 +43,85 @@ func TestCounters(t *testing.T) {
 	assert.Equalf(t, int64(2), counts["c2"], "counts[c2]")
 }
 
+func TestGaugesWithSingleLabelDelete(t *testing.T) {
+	clearStats()
+	c := NewGaugesWithSingleLabel("gauges_single_label_delete", "help", "label")
+	c.Set("c1", 5)
+	assert.Equal(t, int64(5), c.Counts()["c1"])
+
+	// Delete removes the series entirely instead of exporting it at 0.
+	c.Delete("c1")
+	_, ok := c.Counts()["c1"]
+	assert.False(t, ok, "series should be gone after Delete")
+
+	// The label value can be re-created afterwards.
+	c.Set("c1", 7)
+	assert.Equal(t, int64(7), c.Counts()["c1"])
+}
+
+func TestGaugesWithMultiLabelsDeleteKey(t *testing.T) {
+	clearStats()
+	c := NewGaugesWithMultiLabels("gauges_multi_labels_delete_key", "help", []string{"a", "b", "c"})
+	c.Set([]string{"x", "t1", "k"}, 1)
+	c.Set([]string{"y", "t1", "k"}, 2)
+	c.Set([]string{"x", "t2", "k"}, 3)
+
+	// DeleteKey removes exactly the given key, leaving the others alone.
+	c.DeleteKey("x.t1.k")
+	_, ok := c.Counts()["x.t1.k"]
+	assert.False(t, ok, "deleted series should be gone")
+	assert.Equal(t, int64(2), c.Counts()["y.t1.k"])
+	assert.Equal(t, int64(3), c.Counts()["x.t2.k"])
+
+	// An unknown key deletes nothing and does not panic.
+	c.DeleteKey("x.t1.k")
+	assert.Len(t, c.Counts(), 2)
+}
+
+// TestGaugesDeleteConcurrentWithCounts verifies that Delete and DeleteKey
+// are safe to call concurrently with Counts(), which the Prometheus backend
+// does on every scrape.
+func TestGaugesDeleteConcurrentWithCounts(t *testing.T) {
+	clearStats()
+
+	const goroutines = 8
+	const iterations = 1000
+	const numKeys = 16
+
+	gs := NewGaugesWithSingleLabel("gauges_single_label_delete_race", "help", "label")
+	gm := NewGaugesWithMultiLabels("gauges_multi_labels_delete_race", "help", []string{"a"})
+	for i := range numKeys {
+		key := fmt.Sprintf("k%d", i)
+		gs.Set(key, 1)
+		gm.Set([]string{key}, 1)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for g := range goroutines {
+		go func(id int) {
+			defer wg.Done()
+			for i := range iterations {
+				key := fmt.Sprintf("k%d", (id+i)%numKeys)
+				gs.Delete(key)
+				gs.Set(key, int64(i))
+				gm.DeleteKey(key)
+				gm.Set([]string{key}, int64(i))
+
+				// Counts() returns a snapshot under the lock: its length
+				// can vary between 0 and numKeys, but must never exceed
+				// the number of distinct keys.
+				assert.LessOrEqual(t, len(gs.Counts()), numKeys)
+				assert.LessOrEqual(t, len(gm.Counts()), numKeys)
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	assert.Len(t, gs.Counts(), numKeys)
+	assert.Len(t, gm.Counts(), numKeys)
+}
+
 func TestCountersTags(t *testing.T) {
 	clearStats()
 	c := NewCountersWithSingleLabel("counterTag1", "help", "label")
