@@ -132,6 +132,8 @@ type stateManager struct {
 	throttler    lagThrottler
 	qThrottler   queryThrottler
 	tableGC      tableGarbageCollector
+	// maintained is nil unless the maintained-state engine is enabled.
+	maintained maintainedEngine
 
 	// hcticks starts on initialization and runs forever.
 	hcticks *timer.Timer
@@ -506,6 +508,7 @@ func (sm *stateManager) servePrimary() error {
 	sm.qThrottler.Open()
 	sm.tableGC.Open()
 	sm.ddle.Open()
+	sm.openMaintained(topodatapb.TabletType_PRIMARY)
 	sm.setState(topodatapb.TabletType_PRIMARY, StateServing)
 	return nil
 }
@@ -545,6 +548,7 @@ func (sm *stateManager) serveNonPrimary(wantTabletType topodatapb.TabletType) er
 	sm.rt.MakeNonPrimary()
 	sm.throttler.Open()
 	sm.qThrottler.Open()
+	sm.openMaintained(wantTabletType)
 	sm.setState(wantTabletType, StateServing)
 	return nil
 }
@@ -590,6 +594,7 @@ func (sm *stateManager) unserveCommon() {
 	log.Info("Finished execution of terminateAllQueries")
 	defer cancel()
 
+	sm.closeMaintained()
 	log.Info("Started online ddl executor close")
 	sm.ddle.Close()
 	log.Info("Finished online ddl executor close. Started table garbage collector close")
@@ -658,6 +663,22 @@ func (sm *stateManager) terminateAllQueries(wg *sync.WaitGroup) (cancel func()) 
 		log.Info("Rollbacked all prepared transactions")
 	}()
 	return cancel
+}
+
+// openMaintained opens the maintained-state engine, if there is one, for
+// tabletType. Opening it for a new tablet type reseeds every instance.
+func (sm *stateManager) openMaintained(tabletType topodatapb.TabletType) {
+	if sm.maintained != nil {
+		sm.maintained.Open(tabletType)
+	}
+}
+
+// closeMaintained closes the maintained-state engine, if there is one. It
+// must close before the vstreamer it streams from.
+func (sm *stateManager) closeMaintained() {
+	if sm.maintained != nil {
+		sm.maintained.Close()
+	}
 }
 
 func (sm *stateManager) closeAll() {

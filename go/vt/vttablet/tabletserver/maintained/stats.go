@@ -1,0 +1,81 @@
+/*
+Copyright 2026 The Vitess Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package maintained
+
+import (
+	"vitess.io/vitess/go/stats"
+	"vitess.io/vitess/go/vt/servenv"
+)
+
+// engineStats are the engine's metrics. A nil *engineStats counts nothing, so
+// an engine whose stats were never exported needs no checks.
+type engineStats struct {
+	seeds          *stats.Counter
+	seedFailures   *stats.Counter
+	streamRestarts *stats.Counter
+	invalidations  *stats.CountersWithSingleLabel
+}
+
+// ExportStats publishes the engine's metrics on exp. Call it once, before Add
+// and Open; nothing is published until it is called. Labels are states and
+// Reason values only, never table names or values.
+func (e *Engine) ExportStats(exp *servenv.Exporter) {
+	st := &engineStats{
+		seeds:          exp.NewCounter("MaintainedStateSeeds", "Maintained-state seeds that installed a value"),
+		seedFailures:   exp.NewCounter("MaintainedStateSeedFailures", "Maintained-state seeds that failed"),
+		streamRestarts: exp.NewCounter("MaintainedStateStreamRestarts", "Maintained-state streams that ended and were restarted"),
+		invalidations:  exp.NewCountersWithSingleLabel("MaintainedStateInvalidations", "Serving maintained-state instances that lost their value, by reason", "Reason"),
+	}
+	exp.NewGaugesFuncWithMultiLabels("MaintainedStateInstances", "Maintained-state instances by state", []string{"State"}, e.countByState)
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.stats = st
+}
+
+// countByState counts the instances in each state.
+func (e *Engine) countByState() map[string]int64 {
+	out := make(map[string]int64)
+	for _, s := range e.Status() {
+		out[s.State]++
+	}
+	return out
+}
+
+func (s *engineStats) seeded() {
+	if s != nil {
+		s.seeds.Add(1)
+	}
+}
+
+func (s *engineStats) seedFailed() {
+	if s != nil {
+		s.seedFailures.Add(1)
+	}
+}
+
+func (s *engineStats) streamRestarted() {
+	if s != nil {
+		s.streamRestarts.Add(1)
+	}
+}
+
+func (s *engineStats) invalidated(r Reason) {
+	if s != nil {
+		s.invalidations.Add(string(r), 1)
+	}
+}

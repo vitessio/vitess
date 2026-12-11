@@ -223,6 +223,9 @@ Flags:
       --log-level string                                                              minimum log level (debug, info, warn, error) (default "info")
       --log-queries[=true|false]                                                      Enable query logging to syslog.
       --log-queries-to-file string                                                    Enable query logging to the specified file
+      --maintained-state[=true|false]                                                 Keep maintained-state instances (such as table checksums) current from the binlog stream. Experimental.
+      --maintained-state-lock-wait-timeout duration                                   How long a maintained-state seed waits for its table lock. At least 1s. (default 2s)
+      --maintained-state-max-concurrent-seeds int                                     How many maintained-state seeds may run at once. At least 1. (default 1)
       --manifest-external-decompressor string                                         command with arguments to store in the backup manifest when compressing a backup with an external compression engine.
       --max-concurrent-online-ddl int                                                 Maximum number of online DDL changes that may run concurrently (default 256)
       --max-stack-size int                                                            configure the maximum stack size in bytes (default 67108864)

@@ -18,6 +18,7 @@ package maintained
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -33,6 +34,7 @@ import (
 	"vitess.io/vitess/go/mysql/replication"
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	"vitess.io/vitess/go/vt/servenv"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle/throttlerapp"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/vstreamer"
@@ -506,4 +508,112 @@ func TestConfigValidate(t *testing.T) {
 		mutate(&c)
 		require.Error(t, c.Validate())
 	}
+}
+
+// TestEngineRowImages writes from sessions whose binlog_row_image leaves
+// values out. The stream reports those row changes as partial, and a value
+// that reads no columns, such as a row count, stays exact.
+func TestEngineRowImages(t *testing.T) {
+	for _, image := range []string{"noblob", "minimal"} {
+		t.Run(image, func(t *testing.T) {
+			table := "mt_image_" + image
+			exec(t, fmt.Sprintf("create table %s (id bigint primary key, v varchar(10), b blob)", table),
+				fmt.Sprintf("insert into %s values (1, 'a', 'x'), (2, 'b', 'y')", table))
+			t.Cleanup(func() { exec(t, "drop table if exists "+table) })
+
+			var partial atomic.Int64
+			e := newTestEngine(t, &rowCountMaintainer{rowHook: func(rc *binlogdatapb.RowChange) {
+				if Partial(rc) {
+					partial.Add(1)
+				}
+			}})
+			key := rowCountSpec{table: table}.Key()
+			require.NoError(t, e.Add(rowCountSpec{table: table}))
+			waitServing(t, e, key)
+
+			exec(t, "set @@session.binlog_row_image = "+image,
+				fmt.Sprintf("insert into %s values (3, 'c', 'z')", table),
+				fmt.Sprintf("update %s set v = 'B' where id = 2", table),
+				fmt.Sprintf("delete from %s where id = 1", table),
+				"set @@session.binlog_row_image = full")
+
+			want, pos := snapshotCount(t, table)
+			waitCaughtUp(t, e, key, pos)
+			c, err := e.CaptureAt(t.Context(), key, pos)
+			require.NoError(t, err)
+			assert.Equal(t, want, c.Value)
+			assert.EqualValues(t, 2, want)
+			// The update and the delete lack values in either image.
+			assert.GreaterOrEqual(t, partial.Load(), int64(2))
+		})
+	}
+}
+
+// TestEngineReopenForTabletType reopens the engine for a new tablet type:
+// every instance is reseeded, and one whose maintainer doesn't run on the new
+// type waits without a value.
+func TestEngineReopenForTabletType(t *testing.T) {
+	exec(t, "create table mt7 (id bigint primary key)", "insert into mt7 values (1)")
+	t.Cleanup(func() { exec(t, "drop table if exists mt7") })
+
+	e, err := NewEngine(testConfig(), vse, env.TabletEnv.Config().DB.FilteredWithDB(), testenv.DBName, sqlparser.NewTestParser())
+	require.NoError(t, err)
+	e.ExportStats(servenv.NewExporter("MaintainedReopenTest", "Tablet"))
+	e.Register(&rowCountMaintainer{})
+	key := rowCountSpec{table: "mt7"}.Key()
+	require.NoError(t, e.Add(rowCountSpec{table: "mt7"}))
+	e.Open(topodatapb.TabletType_PRIMARY)
+	t.Cleanup(e.Close)
+	waitServing(t, e, key)
+	require.EqualValues(t, 1, e.stats.seeds.Get())
+
+	// Opening again for the same type changes nothing.
+	e.Open(topodatapb.TabletType_PRIMARY)
+	waitServing(t, e, key)
+	assert.EqualValues(t, 1, e.stats.seeds.Get())
+
+	e.Open(topodatapb.TabletType_REPLICA)
+	waitServing(t, e, key)
+	assert.EqualValues(t, 2, e.stats.seeds.Get())
+	assert.EqualValues(t, 1, e.stats.invalidations.Counts()[string(ReasonClosed)])
+
+	e.Open(topodatapb.TabletType_RDONLY)
+	waitReason(t, e, key, ReasonSeeding)
+	time.Sleep(100 * time.Millisecond)
+	assert.EqualValues(t, 2, e.stats.seeds.Get())
+	assert.Equal(t, map[string]int64{StateSeeding.String(): 1}, e.countByState())
+}
+
+// TestEngineStats counts seeds, seed failures and invalidations.
+func TestEngineStats(t *testing.T) {
+	exec(t, "create table mt8 (id bigint primary key)")
+	t.Cleanup(func() { exec(t, "drop table if exists mt8") })
+
+	var fail atomic.Bool
+	fail.Store(true)
+	e, err := NewEngine(testConfig(), vse, env.TabletEnv.Config().DB.FilteredWithDB(), testenv.DBName, sqlparser.NewTestParser())
+	require.NoError(t, err)
+	e.ExportStats(servenv.NewExporter("MaintainedStatsTest", "Tablet"))
+	e.Register(&rowCountMaintainer{seedHook: func(context.Context, *SeedSource) error {
+		if fail.Load() {
+			return errors.New("seed refused")
+		}
+		return nil
+	}})
+	e.Open(topodatapb.TabletType_PRIMARY)
+	t.Cleanup(e.Close)
+	key := rowCountSpec{table: "mt8"}.Key()
+	require.NoError(t, e.Add(rowCountSpec{table: "mt8"}))
+	waitReason(t, e, key, ReasonSeedFailed)
+	assert.Positive(t, e.stats.seedFailures.Get())
+	assert.Equal(t, map[string]int64{StateInvalid.String(): 1}, e.countByState())
+
+	fail.Store(false)
+	waitServing(t, e, key)
+	assert.EqualValues(t, 1, e.stats.seeds.Get())
+	assert.Equal(t, map[string]int64{StateServing.String(): 1}, e.countByState())
+
+	e.Remove(key)
+	assert.Equal(t, map[string]int64{string(ReasonRemoved): 1}, e.stats.invalidations.Counts())
+	assert.Empty(t, e.countByState())
 }

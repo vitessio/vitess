@@ -86,6 +86,8 @@ type instance struct {
 	spec   Spec
 	maint  Maintainer
 	target ddlTarget
+	// stats counts the instance's invalidations. It may be nil.
+	stats *engineStats
 
 	mu     sync.Mutex
 	state  State
@@ -142,6 +144,9 @@ func (in *instance) broadcastLocked() {
 func (in *instance) invalidateLocked(r Reason) {
 	if in.state == StateStopped {
 		return
+	}
+	if in.state == StateServing {
+		in.stats.invalidated(r)
 	}
 	if in.value != nil && in.pending {
 		in.value.DiscardPending()

@@ -40,6 +40,8 @@ type rowCount struct {
 	count   int64
 	delta   int64
 	failRow bool // OnRow fails, to test invalidation
+	// rowHook, if set, sees each row change.
+	rowHook func(rc *binlogdatapb.RowChange)
 }
 
 func (v *rowCount) Bind([]*querypb.Field) error { return nil }
@@ -47,6 +49,9 @@ func (v *rowCount) Bind([]*querypb.Field) error { return nil }
 func (v *rowCount) OnRow(rc *binlogdatapb.RowChange) error {
 	if v.failRow {
 		return errors.New("row failed")
+	}
+	if v.rowHook != nil {
+		v.rowHook(rc)
 	}
 	if rc.Before != nil {
 		v.delta--
@@ -77,6 +82,8 @@ type rowCountMaintainer struct {
 	// seedHook, if set, runs inside Seed before the count, with the
 	// snapshot already taken.
 	seedHook func(ctx context.Context, src *SeedSource) error
+	// rowHook is given to every value seeded.
+	rowHook func(rc *binlogdatapb.RowChange)
 }
 
 func (m *rowCountMaintainer) Kind() string { return rowCountKind }
@@ -99,5 +106,5 @@ func (m *rowCountMaintainer) Seed(ctx context.Context, spec Spec, src *SeedSourc
 	if err != nil {
 		return nil, err
 	}
-	return &rowCount{count: n}, nil
+	return &rowCount{count: n, rowHook: m.rowHook}, nil
 }

@@ -104,6 +104,7 @@ type Engine struct {
 	wake        chan struct{}
 	seedSem     chan struct{}
 	wg          sync.WaitGroup
+	stats       *engineStats
 }
 
 // NewEngine returns a closed engine. cp connects to the tablet's database,
@@ -133,8 +134,21 @@ func (e *Engine) Register(m Maintainer) {
 }
 
 // Open starts the engine for a tablet of type tabletType. Instances whose
-// maintainer runs on that type are seeded and kept.
+// maintainer runs on that type are seeded and kept. If the engine is already
+// open for another tablet type, Open closes it first, so every instance is
+// reseeded for the new type.
 func (e *Engine) Open(tabletType topodatapb.TabletType) {
+	e.mu.Lock()
+	if e.open && e.tabletType == tabletType {
+		e.mu.Unlock()
+		return
+	}
+	reopen := e.open
+	e.mu.Unlock()
+	if reopen {
+		e.Close()
+	}
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.open {
@@ -190,7 +204,9 @@ func (e *Engine) Add(spec Spec) error {
 	if _, ok := e.instances[key]; ok {
 		return vterrors.Errorf(vtrpcpb.Code_ALREADY_EXISTS, "instance %s already exists", key)
 	}
-	e.instances[key] = newInstance(spec, m, e.dbName, e.signal)
+	in := newInstance(spec, m, e.dbName, e.signal)
+	in.stats = e.stats
+	e.instances[key] = in
 	e.signal()
 	return nil
 }
@@ -346,6 +362,7 @@ func (e *Engine) run() {
 			if ctx.Err() != nil {
 				return
 			}
+			e.stats.streamRestarted()
 			applied := false
 			for _, m := range stopped {
 				m.in.streamRestarted(m.epoch)
@@ -491,7 +508,9 @@ func (e *Engine) seed(ctx context.Context, cancel context.CancelFunc, in *instan
 	in.seeding, in.seedCancel = false, nil
 	if err == nil {
 		in.failures, in.lastErr = 0, ""
-		in.installLocked(v, pos)
+		if in.installLocked(v, pos) {
+			e.stats.seeded()
+		}
 	} else {
 		in.failures++
 		in.lastErr = err.Error()
@@ -503,6 +522,7 @@ func (e *Engine) seed(ctx context.Context, cancel context.CancelFunc, in *instan
 	in.mu.Unlock()
 
 	if err != nil && !errors.Is(err, context.Canceled) {
+		e.stats.seedFailed()
 		log.Warn("Maintained-state seed failed", slog.String("instance", in.spec.Key().String()), slog.Any("error", err))
 	}
 	e.signal()

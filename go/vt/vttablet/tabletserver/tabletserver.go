@@ -65,6 +65,7 @@ import (
 	"vitess.io/vitess/go/vt/vttablet/onlineddl"
 	"vitess.io/vitess/go/vt/vttablet/queryservice"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/gc"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/maintained"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/messager"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/planbuilder"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/querythrottler"
@@ -126,6 +127,8 @@ type TabletServer struct {
 	lagThrottler *throttle.Throttler
 	qThrottler   *throttle.Throttler
 	tableGC      *gc.TableGC
+	// maintained is nil unless --maintained-state is set.
+	maintained *maintained.Engine
 
 	// sm manages state transitions.
 	sm                *stateManager
@@ -319,6 +322,9 @@ func (tsv *TabletServer) InitDBConfig(target *querypb.Target, dbcfgs *dbconfigs.
 	tsv.sm.Init(tsv, target)
 	tsv.sm.target = target.CloneVT()
 	tsv.config.DB = dbcfgs
+	if err := tsv.initMaintainedState(maintainedState); err != nil {
+		return err
+	}
 
 	tsv.se.InitDBConfig(tsv.config.DB.DbaWithDB())
 	tsv.rt.InitDBConfig(target, mysqld)
