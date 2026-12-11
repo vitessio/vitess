@@ -18,9 +18,17 @@ package evalengine
 
 import (
 	"bytes"
+	"math"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"time"
 
 	"vitess.io/vitess/go/mysql/collations"
+	"vitess.io/vitess/go/mysql/collations/charset"
 	"vitess.io/vitess/go/mysql/collations/colldata"
+	"vitess.io/vitess/go/mysql/datetime"
+	"vitess.io/vitess/go/mysql/json"
 	"vitess.io/vitess/go/sqltypes"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -48,8 +56,147 @@ type (
 	InExpr struct {
 		BinaryExpr
 		Negate bool
+		// execConst remembers constForExecution once it was asked: every
+		// enclosing IN asks it of the INs nested in its list.
+		execConst, execConstKnown bool
+		// PrefixJSON aggregates the declared-JSON tri-state over the left
+		// operand and the RHS prefix MySQL's type scan inspects, proved at
+		// translation time before constant folding can erase a typed SQL
+		// NULL. Row elements never contribute.
+		PrefixJSON inJSONDomain
+		// JSONScanRHS counts the leading RHS elements of that scan:
+		// everything up to and including the first element that is not
+		// constant for one execution.
+		JSONScanRHS int
+		// JSONScanLate lists the operands of an unknown plan whose class
+		// resolves only during evaluation: 0 is the left operand and k the
+		// RHS element k-1.
+		JSONScanLate []int
+		// declared caches the declared classes an unknown plan resolves
+		// during evaluation.
+		declared *declaredClasses
 	}
 
+	BetweenExpr struct {
+		Left   IR
+		From   IR
+		To     IR
+		Negate bool
+		// SameBounds marks literal bounds of which one is a bind variable or
+		// is read back through a planner offset: when both hold the same
+		// constant in an execution, the BETWEEN is an equality.
+		SameBounds bool
+		// StaticClasses are the comparison classes of (Left, From, To) proved
+		// at translation time, before constant folding can erase a typed SQL
+		// NULL; classUnknown when the type resolves only at evaluation time.
+		StaticClasses [3]cmpClass
+		// declared caches the declared classes resolved during evaluation.
+		declared *declaredClasses
+	}
+
+	// cmpOperands is an IN or BETWEEN whose operands select its comparison
+	// domain: the left operand first, then the scanned list elements or the
+	// two bounds.
+	cmpOperands interface {
+		cmpOperand(k int) IR
+		cmpOperandCount() int
+		// lateOperand reports whether the class of operand k resolves only
+		// during evaluation.
+		lateOperand(k int) bool
+		declaredClasses() *declaredClasses
+	}
+
+	// declaredClasses caches the declared comparison classes of the composite
+	// operands of one IN or BETWEEN, for every set of types that its
+	// late-typed leaves have resolved to.
+	declaredClasses struct {
+		// leaves are the untyped Column and BindVariable nodes under the
+		// operands.
+		leaves []typedIR
+		sets   atomic.Pointer[[]declaredClassSet]
+	}
+
+	// declaredClassSet holds the declared class of every composite operand
+	// under one set of leaf types; classUnknown when it does not resolve.
+	declaredClassSet struct {
+		sqlmode SQLMode
+		types   []ctype
+		classes []cmpClass
+	}
+
+	// cmpClass is the comparison result class of an operand's declared type,
+	// deciding the comparison domain of IN and BETWEEN when a JSON operand
+	// participates.
+	cmpClass uint8
+
+	// inJSONDomain is the declared-JSON comparison plan of a scalar IN:
+	// definitely JSON, definitely not, or resolvable only from the element
+	// types of an execution-expanded tuple bind.
+	inJSONDomain uint8
+
+	// betweenPair is the comparator selected for one bound pair of a
+	// JSON-participating BETWEEN.
+	betweenPair uint8
+
+	// betweenPlan is the comparison plan of a BETWEEN: the legacy pairwise
+	// comparison without a JSON operand, or one comparator per bound pair.
+	// Plans are captured by value, never stored on shared IR.
+	betweenPlan struct {
+		legacy bool
+		// numeric reports a numeric operand in the legacy plan, which makes
+		// MySQL compare ENUM and SET by member rather than as strings.
+		numeric bool
+		// collation is the comparison collation aggregated across three
+		// string operands at compilation; unknown during interpretation,
+		// which aggregates it from the operand values.
+		collation collations.ID
+		pairs     [2]betweenPair
+	}
+)
+
+// maxDeclaredClassSets bounds the leaf type sets cached per comparison; a
+// row outside them resolves its declared classes uncached.
+const maxDeclaredClassSets = 8
+
+const (
+	inJSONUnknown inJSONDomain = iota
+	inJSONNo
+	inJSONYes
+)
+
+const (
+	classUnknown cmpClass = iota
+	classNull             // untyped SQL NULL: neutral for domain selection
+	classJSON
+	classDateLike // DATE, DATETIME, TIMESTAMP
+	classTime
+	classString  // textual, binary, ENUM, SET
+	classNumeric // integral, decimal, float, YEAR, BIT
+)
+
+const (
+	// pairString compares the serialized text forms under the collation
+	// aggregated across all three operands; only ever set for both pairs.
+	pairString betweenPair = iota
+	// pairNumeric compares as DOUBLE; it is also the integer fallback of the
+	// TIME column branch.
+	pairNumeric
+	// pairDatetimeText compares as DATETIME, converting operands from their
+	// text forms: a JSON operand converts from its serialized text, quotes
+	// included, so JSON strings and temporal scalars fail to the zero date.
+	pairDatetimeText
+	// pairDatetimeField compares as DATETIME through the field-store
+	// conversion MySQL applies to a constant bound of a DATE-family column:
+	// JSON strings unquote and JSON date scalars convert natively, while
+	// other JSON values fail to the zero date.
+	pairDatetimeField
+	// pairTime compares as packed TIME against a bare TIME column: a JSON
+	// string unquotes and a JSON TIME scalar converts natively, while other
+	// JSON values fail to the zero time.
+	pairTime
+)
+
+type (
 	ComparisonOp interface {
 		String() string
 		compare(collationEnv *collations.Environment, left, right eval) (boolean, error)
@@ -62,11 +209,21 @@ type (
 	compareGT         struct{}
 	compareGE         struct{}
 	compareNullSafeEQ struct{}
+
+	// compareCaseEQ is the equality between the base operand of a simple
+	// CASE and its WHEN operands: like MySQL, it never uses the JSON
+	// comparator.
+	compareCaseEQ struct {
+		// collatedBase and collatedWhen mark an operand written with a
+		// COLLATE clause, whose collation decides the comparison.
+		collatedBase, collatedWhen bool
+	}
 )
 
 var (
 	_ IR = (*ComparisonExpr)(nil)
 	_ IR = (*InExpr)(nil)
+	_ IR = (*BetweenExpr)(nil)
 	_ IR = (*LikeExpr)(nil)
 )
 
@@ -112,6 +269,12 @@ func (compareGE) compare(collationEnv *collations.Environment, left, right eval)
 func (compareNullSafeEQ) String() string { return "<=>" }
 func (compareNullSafeEQ) compare(collationEnv *collations.Environment, left, right eval) (boolean, error) {
 	cmp, err := evalCompareNullSafe(left, right, collationEnv)
+	return makeboolean(cmp == 0), err
+}
+
+func (compareCaseEQ) String() string { return "=" }
+func (op compareCaseEQ) compare(collationEnv *collations.Environment, left, right eval) (boolean, error) {
+	cmp, err := evalCompareCase(left, right, op, collationEnv)
 	return makeboolean(cmp == 0), err
 }
 
@@ -224,6 +387,19 @@ func evalCompareAll(lVal, rVal eval, fulleq bool, collationEnv *collations.Envir
 	return n, false, err
 }
 
+// evalCompareCase compares the base operand of a simple CASE with a WHEN
+// operand, neither of which is a row or NULL: it matches evalCompare except
+// that JSON pairs go through evalCompareCaseJSON, as MySQL never uses the
+// JSON comparator here.
+func evalCompareCase(lVal, rVal eval, op compareCaseEQ, collationEnv *collations.Environment) (int, error) {
+	_, lIsJSON := lVal.(*evalJSON)
+	_, rIsJSON := rVal.(*evalJSON)
+	if lIsJSON || rIsJSON {
+		return evalCompareCaseJSON(lVal, rVal, op, collationEnv)
+	}
+	return evalCompare(lVal, rVal, collationEnv)
+}
+
 // For more details on comparison expression evaluation and type conversion:
 //   - https://dev.mysql.com/doc/refman/8.0/en/type-conversion.html
 func evalCompare(left, right eval, collationEnv *collations.Environment) (comp int, err error) {
@@ -327,7 +503,7 @@ func (expr *ComparisonExpr) compileAsTuple(c *compiler) (ctype, error) {
 	switch expr.Op.(type) {
 	case compareNullSafeEQ:
 		c.asm.CmpTupleNullsafe(c.env.CollationEnv())
-		return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagIsBoolean}, nil
+		return ctype{Type: sqltypes.Int64, Col: collationNumeric}, nil
 	case compareEQ:
 		c.asm.CmpTuple(c.env.CollationEnv(), true)
 		c.asm.Cmp_eq_n()
@@ -349,7 +525,7 @@ func (expr *ComparisonExpr) compileAsTuple(c *compiler) (ctype, error) {
 	default:
 		panic("invalid comparison operator")
 	}
-	return ctype{Type: sqltypes.Int64, Flag: flagNullable | flagIsBoolean, Col: collationNumeric}, nil
+	return ctype{Type: sqltypes.Int64, Flag: flagNullable, Col: collationNumeric}, nil
 }
 
 func (expr *ComparisonExpr) compile(c *compiler) (ctype, error) {
@@ -422,7 +598,9 @@ func (expr *ComparisonExpr) compile(c *compiler) (ctype, error) {
 		}
 		swapped = c.compareNumericTypes(lt, rt)
 	case compareAsJSON(lt.Type, rt.Type):
-		if err := c.compareAsJSON(lt, rt); err != nil {
+		if op, ok := expr.Op.(compareCaseEQ); ok {
+			c.asm.CmpCaseJSON(op, c.env.CollationEnv())
+		} else if err := c.compareAsJSON(expr, lt, rt); err != nil {
 			return ctype{}, err
 		}
 
@@ -432,13 +610,13 @@ func (expr *ComparisonExpr) compile(c *compiler) (ctype, error) {
 		c.asm.CmpNum_ff()
 	}
 
-	cmptype := ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagIsBoolean}
+	cmptype := ctype{Type: sqltypes.Int64, Col: collationNumeric}
 	if nullable {
 		cmptype.Flag |= nullableFlags(lt.Flag | rt.Flag)
 	}
 
 	switch expr.Op.(type) {
-	case compareEQ:
+	case compareEQ, compareCaseEQ:
 		c.asm.Cmp_eq()
 	case compareNE:
 		c.asm.Cmp_ne()
@@ -479,14 +657,36 @@ func (expr *ComparisonExpr) compile(c *compiler) (ctype, error) {
 	return cmptype, nil
 }
 
-func evalInExpr(collationEnv *collations.Environment, lhs eval, rhs *evalTuple) (boolean, error) {
+func evalInExpr(collationEnv *collations.Environment, lhs eval, rhs *evalTuple, plan inJSONDomain) (boolean, error) {
 	if lhs == nil {
 		return boolNULL, nil
 	}
 
+	// When a JSON operand participates in IN — by declared type, even when
+	// the value is SQL NULL — MySQL compares every pair as JSON, converting
+	// the non-JSON operands to JSON scalars (strings become string scalars,
+	// not parsed documents). Row (tuple) operands keep their per-column
+	// comparisons. An unresolved plan is the execution-expanded tuple bind,
+	// whose element values carry the declared types of the expanded list.
+	asJSON := plan == inJSONYes || plan == inJSONUnknown && tupleHoldsJSON(rhs)
+	_, row := lhs.(*evalTuple)
+	severalRows := row && len(rhs.t) > 1
+
 	var foundNull, found bool
 	for _, rtuple := range rhs.t {
-		numeric, isNull, err := evalCompareAll(lhs, rtuple, true, collationEnv)
+		var numeric int
+		var isNull bool
+		var err error
+		switch {
+		case asJSON && rtuple == nil:
+			isNull = true
+		case asJSON:
+			numeric, err = compareJSON(lhs, rtuple)
+		case severalRows:
+			numeric, isNull, err = evalCompareRows(lhs, rtuple, collationEnv)
+		default:
+			numeric, isNull, err = evalCompareAll(lhs, rtuple, true, collationEnv)
+		}
 		if err != nil {
 			return boolNULL, err
 		}
@@ -510,6 +710,138 @@ func evalInExpr(collationEnv *collations.Environment, lhs eval, rhs *evalTuple) 
 	}
 }
 
+// evalCompareRows compares the row of an IN with one of the several rows in
+// its list. MySQL compares these column by column by the type of the left
+// element and never as JSON, so no element is a boolean: a predicate that
+// faces a JSON value is a number, and a JSON boolean that faces an integer
+// is 1 or 0.
+func evalCompareRows(l, r eval, collationEnv *collations.Environment) (int, bool, error) {
+	if l == nil || r == nil {
+		return 0, true, nil
+	}
+	if lrow, rrow, ok := compareAsTuples(l, r); ok {
+		var seenNull bool
+		for idx, lel := range lrow.t {
+			n, isNull, err := evalCompareRows(lel, rrow.t[idx], collationEnv)
+			switch {
+			case err != nil:
+				return 0, false, err
+			case isNull:
+				seenNull = true
+			case n != 0:
+				return n, false, nil
+			}
+		}
+		return 0, seenNull, nil
+	}
+	lj, _ := l.(*evalJSON)
+	rj, _ := r.(*evalJSON)
+	switch {
+	case rj != nil && rj.Type() == json.TypeBoolean && sqltypes.IsIntegral(l.SQLType()):
+		r = evalToInt64(rj)
+	case rj != nil:
+		l = evalBooleanToNumber(l)
+	case lj != nil:
+		r = evalBooleanToNumber(r)
+	}
+	n, err := evalCompare(l, r, collationEnv)
+	return n, false, err
+}
+
+// tupleHoldsJSON reports whether an expanded tuple has a JSON element.
+func tupleHoldsJSON(tuple *evalTuple) bool {
+	for _, el := range tuple.t {
+		if el != nil && el.SQLType() == sqltypes.TypeJSON {
+			return true
+		}
+	}
+	return false
+}
+
+// resolvePrefixJSON resolves an unknown declared-JSON plan during
+// evaluation: the classes of the left operand and the scanned RHS prefix,
+// late-resolved from their declared types. An execution-expanded tuple bind
+// stays unresolved unless the left operand declares JSON: its element types
+// are inspected on the expanded values.
+func (i *InExpr) resolvePrefixJSON(env *ExpressionEnv, lhs eval, rtuple *evalTuple) inJSONDomain {
+	if _, ok := i.Right.(TupleExpr); !ok {
+		if class, _ := evalCmpClass(env, classUnknown, i, 0, lhs); class == classJSON {
+			return inJSONYes
+		}
+		return inJSONUnknown
+	}
+
+	val := func(k int) eval {
+		if k == 0 {
+			return lhs
+		}
+		if k <= len(rtuple.t) {
+			return rtuple.t[k-1]
+		}
+		return nil
+	}
+
+	var provisionalJSON bool
+	for _, k := range i.JSONScanLate {
+		v := val(k)
+		if v != nil && v.SQLType() != sqltypes.TypeJSON {
+			continue
+		}
+		class, provisional := evalCmpClass(env, classUnknown, i, k, v)
+		if class != classJSON {
+			continue
+		}
+		if !provisional {
+			return inJSONYes
+		}
+		provisionalJSON = true
+	}
+	if !provisionalJSON {
+		return inJSONNo
+	}
+
+	// Only composites hold a JSON value: their declarations win over the
+	// selected child's runtime representation.
+	for _, k := range i.JSONScanLate {
+		class, provisional := evalCmpClass(env, classUnknown, i, k, val(k))
+		if provisional {
+			if declared, ok := declaredOperandClass(env, i, k); ok {
+				class = declared
+			}
+		}
+		if class == classJSON {
+			return inJSONYes
+		}
+	}
+	return inJSONNo
+}
+
+func (i *InExpr) cmpOperand(k int) IR {
+	if k == 0 {
+		return i.Left
+	}
+	return i.Right.(TupleExpr)[k-1]
+}
+
+func (i *InExpr) cmpOperandCount() int {
+	tuple, ok := i.Right.(TupleExpr)
+	if !ok {
+		return 1
+	}
+	return 1 + min(i.JSONScanRHS, len(tuple))
+}
+
+func (i *InExpr) lateOperand(k int) bool {
+	if _, ok := i.Right.(TupleExpr); !ok {
+		return true
+	}
+	return slices.Contains(i.JSONScanLate, k)
+}
+
+func (i *InExpr) declaredClasses() *declaredClasses {
+	return i.declared
+}
+
 // eval implements the ComparisonOp interface
 func (i *InExpr) eval(env *ExpressionEnv) (eval, error) {
 	left, right, err := i.arguments(env)
@@ -520,7 +852,11 @@ func (i *InExpr) eval(env *ExpressionEnv) (eval, error) {
 	if !ok {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "rhs of an In operation should be a tuple")
 	}
-	in, err := evalInExpr(env.collationEnv, left, rtuple)
+	plan := i.PrefixJSON
+	if plan == inJSONUnknown && left != nil {
+		plan = i.resolvePrefixJSON(env, left, rtuple)
+	}
+	in, err := evalInExpr(env.collationEnv, left, rtuple, plan)
 	if err != nil {
 		return nil, err
 	}
@@ -562,9 +898,21 @@ func (i *InExpr) compileTable(lhs ctype, rhs TupleExpr) map[vthash.Hash]struct{}
 }
 
 func (expr *InExpr) compile(c *compiler) (ctype, error) {
+	if c.probe != nil {
+		return c.probeOnce(expr, expr.compileIn)
+	}
+	return expr.compileIn(c)
+}
+
+func (expr *InExpr) compileIn(c *compiler) (ctype, error) {
 	lhs, err := expr.Left.compile(c)
 	if err != nil {
-		return ctype{}, nil
+		return ctype{}, err
+	}
+
+	plan := expr.PrefixJSON
+	if plan == inJSONUnknown && lhs.Type == sqltypes.TypeJSON {
+		plan = inJSONYes
 	}
 
 	switch rhs := expr.Right.(type) {
@@ -573,35 +921,707 @@ func (expr *InExpr) compile(c *compiler) (ctype, error) {
 		if table := expr.compileTable(lhs, rhs); table != nil {
 			c.asm.In_table(expr.Negate, table)
 		} else {
-			rt, err = rhs.compile(c)
-			if err != nil {
-				return ctype{}, err
+			c.compileBoolean(expr.Left, 1)
+			// Compile the elements individually instead of through
+			// TupleExpr.compile, which discards the element types and flags.
+			for idx, el := range rhs {
+				et, err := el.compile(c)
+				if err != nil {
+					return ctype{}, err
+				}
+				rt.Flag |= et.Flag
+				if plan == inJSONUnknown && idx < expr.JSONScanRHS && et.Type == sqltypes.TypeJSON {
+					plan = inJSONYes
+				}
+				c.compileBoolean(el, 1)
 			}
-			c.asm.In_slow(c.env.CollationEnv(), expr.Negate)
+			if plan == inJSONUnknown {
+				plan = inJSONNo
+			}
+			c.asm.PackTuple(len(rhs))
+			c.asm.In_slow(c.env.CollationEnv(), expr.Negate, plan)
 		}
 
-		return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagIsBoolean | (nullableFlags(lhs.Flag) | (rt.Flag & flagNullable))}, nil
+		return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: nullableFlags(lhs.Flag) | (rt.Flag & flagNullable)}, nil
 	case *BindVariable:
 
 		if rhs.Type != sqltypes.Tuple {
 			return ctype{}, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "rhs of an In operation should be a tuple")
 		}
 
+		c.compileBoolean(expr.Left, 1)
 		rt, err := rhs.compile(c)
 		if err != nil {
 			return ctype{}, err
 		}
 
-		c.asm.In_slow(c.env.CollationEnv(), expr.Negate)
-		return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagIsBoolean | (nullableFlags(lhs.Flag) | (rt.Flag & flagNullable))}, nil
+		c.asm.In_slow(c.env.CollationEnv(), expr.Negate, plan)
+		return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: nullableFlags(lhs.Flag) | (rt.Flag & flagNullable)}, nil
 	default:
 		panic("unreachable")
 	}
 }
 
+// classFromType maps a declared SQL type onto its comparison class.
+func classFromType(tt sqltypes.Type) cmpClass {
+	switch {
+	case tt == sqltypes.Null:
+		return classNull
+	case tt == sqltypes.TypeJSON:
+		return classJSON
+	case tt == sqltypes.Date, tt == sqltypes.Datetime, tt == sqltypes.Timestamp:
+		return classDateLike
+	case tt == sqltypes.Time:
+		return classTime
+	case sqltypes.IsNumber(tt), tt == sqltypes.Year, tt == sqltypes.Bit:
+		return classNumeric
+	case sqltypes.IsTextOrBinary(tt), tt == sqltypes.Enum, tt == sqltypes.Set:
+		return classString
+	default:
+		return classUnknown
+	}
+}
+
+// mergeCmpClass merges the translation-time class with the operand's
+// late-resolved type. The static class wins: constant folding erases typed
+// SQL NULLs.
+func mergeCmpClass(static cmpClass, tt sqltypes.Type) cmpClass {
+	if static != classUnknown && static != classNull {
+		return static
+	}
+	if c := classFromType(tt); c != classUnknown {
+		return c
+	}
+	return static
+}
+
+// evalCmpClass resolves an operand's comparison class during evaluation:
+// the translation-time class, the type of the evaluated value, or the type
+// the operand declares in the evaluation environment when the value is SQL
+// NULL. provisional marks a composite classified from its runtime value,
+// whose declared type may still disagree with the selected child's
+// representation.
+func evalCmpClass(env *ExpressionEnv, static cmpClass, ops cmpOperands, k int, val eval) (cmpClass, bool) {
+	if static != classUnknown && static != classNull {
+		return static, false
+	}
+	op := ops.cmpOperand(k)
+	if val != nil {
+		return mergeCmpClass(static, val.SQLType()), compositeIR(op)
+	}
+	if typed, ok := op.(typedIR); ok {
+		if ct, err := typed.typeof(env); err == nil {
+			return mergeCmpClass(static, ct.Type), false
+		}
+		return static, false
+	}
+	if compositeIR(op) {
+		if class, ok := declaredOperandClass(env, ops, k); ok {
+			return class, false
+		}
+	}
+	return static, false
+}
+
+// compositeIR reports whether op is a composite whose runtime value may not
+// carry its declared result type: SQL NULL erases it, and an evaluator may
+// return a selected child's internal representation unchanged.
+func compositeIR(op IR) bool {
+	switch op.(type) {
+	case *Literal, *Column, *BindVariable, *TupleBindVariable, TupleExpr:
+		return false
+	}
+	return true
+}
+
+// declaredCmpClass derives a composite operand's declared comparison class
+// through the compiler's type aggregation, resolving untyped leaves from the
+// evaluation environment; the type-only program is discarded.
+func declaredCmpClass(env *ExpressionEnv, op IR) (cmpClass, bool) {
+	if env.vc == nil {
+		return classUnknown, false
+	}
+	venv := env.vc.Environment()
+	comp := compiler{
+		env:       venv,
+		collation: venv.CollationEnv().DefaultConnectionCharset(),
+		sqlmode:   env.sqlmode,
+		typeEnv:   env,
+	}
+	typ, err := op.compile(&comp)
+	if err != nil {
+		return classUnknown, false
+	}
+	if class := classFromType(typ.Type); class != classUnknown {
+		return class, true
+	}
+	return classUnknown, false
+}
+
+// declaredOperandClass returns the declared class of composite operand k,
+// compiling it once per set of types its late-typed leaves resolve to.
+func declaredOperandClass(env *ExpressionEnv, ops cmpOperands, k int) (cmpClass, bool) {
+	d := ops.declaredClasses()
+	if d == nil {
+		return declaredCmpClass(env, ops.cmpOperand(k))
+	}
+	var cached []declaredClassSet
+	sets := d.sets.Load()
+	if sets != nil {
+		cached = *sets
+	}
+	for idx := range cached {
+		set := &cached[idx]
+		if set.sqlmode == env.sqlmode && d.resolveTo(env, set.types) {
+			return set.classes[k], set.classes[k] != classUnknown
+		}
+	}
+
+	set := declaredClassSet{
+		sqlmode: env.sqlmode,
+		types:   make([]ctype, len(d.leaves)),
+		classes: make([]cmpClass, ops.cmpOperandCount()),
+	}
+	for idx, leaf := range d.leaves {
+		typ, err := leaf.typeof(env)
+		if err != nil {
+			return declaredCmpClass(env, ops.cmpOperand(k))
+		}
+		set.types[idx] = typ
+	}
+	for idx := range set.classes {
+		if op := ops.cmpOperand(idx); ops.lateOperand(idx) && compositeIR(op) {
+			set.classes[idx], _ = declaredCmpClass(env, op)
+		}
+	}
+	if len(cached) < maxDeclaredClassSets {
+		grown := append(slices.Clip(cached), set)
+		d.sets.CompareAndSwap(sets, &grown)
+	}
+	return set.classes[k], set.classes[k] != classUnknown
+}
+
+// resolveTo reports whether the late-typed leaves resolve to types in env.
+func (d *declaredClasses) resolveTo(env *ExpressionEnv, types []ctype) bool {
+	for idx, leaf := range d.leaves {
+		typ, err := leaf.typeof(env)
+		if err != nil || !typ.equal(types[idx]) {
+			return false
+		}
+	}
+	return true
+}
+
+// betweenToDateTime coerces a datetime-domain BETWEEN operand from its text
+// form, quotes included for JSON, so JSON strings and temporal scalars fail
+// while JSON numbers parse; failures truncate to the zero DATETIME, never
+// NULL or an error.
+func betweenToDateTime(e eval, now time.Time) datetime.DateTime {
+	if t := evalToDateTime(evalJSONToText(e), -1, now, true); t != nil {
+		return t.dt
+	}
+	return datetime.DateTime{}
+}
+
+// betweenFieldToDateTime coerces a constant bound of a DATE-family column
+// pair through MySQL's field-store conversion: a JSON date-carrying scalar
+// converts natively and a JSON string unquotes, while other JSON values
+// fail; failures truncate to the zero DATETIME.
+func betweenFieldToDateTime(e eval, now time.Time) datetime.DateTime {
+	j, ok := e.(*evalJSON)
+	if !ok {
+		return betweenToDateTime(e, now)
+	}
+	switch j.Type() {
+	case json.TypeDate, json.TypeDateTime:
+		if dt, ok := j.DateTime(); ok {
+			return dt
+		}
+	case json.TypeString:
+		if t := evalToDateTime(newEvalText([]byte(j.Raw()), collationJSON), -1, now, true); t != nil {
+			return t.dt
+		}
+	}
+	return datetime.DateTime{}
+}
+
+// betweenToTime coerces a bound of a TIME-column pair: a JSON TIME scalar
+// converts natively and a JSON string unquotes, while other JSON values
+// fail; failures truncate to the zero TIME.
+func betweenToTime(e eval) datetime.Time {
+	if j, ok := e.(*evalJSON); ok {
+		switch j.Type() {
+		case json.TypeTime:
+			if t, ok := j.Time(); ok {
+				return t
+			}
+		case json.TypeString:
+			if t, ok := parseTimeConstant(j.Raw()); ok {
+				return t
+			}
+		}
+		return datetime.Time{}
+	}
+	if t := evalToTime(e, -1); t != nil {
+		return t.dt.Time
+	}
+	return datetime.Time{}
+}
+
+// parseTimeConstant parses a string as a TIME under MySQL's constant
+// conversion: overflow does not clamp and a date-only string does not
+// convert, but a full datetime literal contributes its time part.
+func parseTimeConstant(s string) (datetime.Time, bool) {
+	if t, _, state := datetime.ParseTime(s, -1); state == datetime.TimeOK {
+		return t, true
+	}
+	if strings.Contains(s, " ") {
+		if dt, _, ok := datetime.ParseDateTime(s, -1); ok {
+			return dt.Time, true
+		}
+	}
+	return datetime.Time{}, false
+}
+
+// betweenTimeConvertible reports whether a constant bound converts to TIME
+// under MySQL's strict constant conversion.
+func betweenTimeConvertible(e eval) bool {
+	switch e := e.(type) {
+	case *evalTemporal:
+		return true
+	case *evalBytes:
+		_, ok := parseTimeConstant(e.string())
+		return ok
+	case *evalInt64:
+		return timeConvertibleInt64(e.i)
+	case *evalUint64:
+		return e.u <= math.MaxInt64 && timeConvertibleInt64(int64(e.u))
+	case *evalFloat:
+		_, _, ok := datetime.ParseTimeFloat(e.f, -1)
+		return ok
+	case *evalDecimal:
+		_, _, ok := datetime.ParseTimeDecimal(e.dec, e.length, -1)
+		return ok
+	}
+	return false
+}
+
+func timeConvertibleInt64(i int64) bool {
+	if _, ok := datetime.ParseTimeInt64(i); ok {
+		return true
+	}
+	_, ok := datetime.ParseDateTimeInt64(i)
+	return ok
+}
+
+// resolveBetweenPlan selects the comparison plan of a BETWEEN. MySQL never
+// compares BETWEEN operands as JSON: numerics win over the temporal domains,
+// a DATE-family operand selects DATETIME in any position, only a bare TIME
+// column on the left selects TIME, and strings otherwise. fromVal and toVal
+// carry the bound values when known: always during evaluation and inside a
+// per-execution compiled plan, constants during compilation.
+func resolveBetweenPlan(classes [3]cmpClass, left, from, to IR, fromVal, toVal eval) betweenPlan {
+	hasNumeric := classes[0] == classNumeric || classes[1] == classNumeric || classes[2] == classNumeric
+	if classes[0] != classJSON && classes[1] != classJSON && classes[2] != classJSON {
+		return betweenPlan{legacy: true, numeric: hasNumeric}
+	}
+
+	hasDateLike := classes[0] == classDateLike || classes[1] == classDateLike || classes[2] == classDateLike
+	_, leftIsColumn := left.(*Column)
+
+	if hasNumeric && !(leftIsColumn && (classes[0] == classDateLike || classes[0] == classTime)) {
+		return betweenPlan{pairs: [2]betweenPair{pairNumeric, pairNumeric}}
+	}
+	if leftIsColumn && classes[0] == classDateLike && hasNumeric {
+		pair := func(class cmpClass, op IR) betweenPair {
+			switch {
+			case class == classNumeric:
+				return pairNumeric
+			case class == classJSON && op.constForExecution():
+				return pairDatetimeField
+			case class == classJSON:
+				// The field-store conversion applies only to bounds that
+				// are constant for one execution: a row-dependent JSON
+				// bound stays numeric.
+				return pairNumeric
+			default:
+				return pairDatetimeText
+			}
+		}
+		return betweenPlan{pairs: [2]betweenPair{pair(classes[1], from), pair(classes[2], to)}}
+	}
+	if hasDateLike {
+		return betweenPlan{pairs: [2]betweenPair{pairDatetimeText, pairDatetimeText}}
+	}
+	if leftIsColumn && classes[0] == classTime {
+		// A bound that is constant for one execution replays the constant
+		// conversion rule from its per-execution value: normalization
+		// rewrites literal bounds into bind variables, so this keeps
+		// normalized queries matching MySQL's literal behavior. For a bound
+		// that does not convert, this deliberately diverges from MySQL's
+		// prepared-parameter semantics (NULL through a failed field
+		// conversion) and keeps the literal rule's numeric fallback.
+		fromConv := from.constForExecution() && fromVal != nil && betweenTimeConvertible(fromVal)
+		toConv := to.constForExecution() && toVal != nil && betweenTimeConvertible(toVal)
+		// A typed-NULL JSON constant does not activate the per-pair paths:
+		// the predicate stays on the whole-string fallback, unless a numeric
+		// participant keeps the aggregate domain numeric.
+		fromJSONConst := classes[1] == classJSON && from.constForExecution() && fromVal != nil
+		toJSONConst := classes[2] == classJSON && to.constForExecution() && toVal != nil
+		if !fromConv && !toConv && !fromJSONConst && !toJSONConst {
+			if hasNumeric {
+				return betweenPlan{pairs: [2]betweenPair{pairNumeric, pairNumeric}}
+			}
+			return betweenPlan{pairs: [2]betweenPair{pairString, pairString}}
+		}
+		pair := func(class cmpClass, jsonConst, conv bool) betweenPair {
+			if jsonConst || conv || class == classTime {
+				return pairTime
+			}
+			// Unconvertible constants and non-TIME columns compare on their
+			// numeric forms.
+			return pairNumeric
+		}
+		return betweenPlan{pairs: [2]betweenPair{
+			pair(classes[1], fromJSONConst, fromConv),
+			pair(classes[2], toJSONConst, toConv),
+		}}
+	}
+	return betweenPlan{pairs: [2]betweenPair{pairString, pairString}}
+}
+
+// betweenPlanPerExecution reports whether the comparison plan depends on the
+// per-execution value of a bound that is constant for one execution: only
+// the TIME column branch of resolveBetweenPlan consults bound values, so a
+// compiled BETWEEN with such a bound re-resolves its plan on every execution
+// instead of baking one value into the type-keyed program.
+func betweenPlanPerExecution(classes [3]cmpClass, left, from, to IR) bool {
+	if classes[0] != classJSON && classes[1] != classJSON && classes[2] != classJSON {
+		return false
+	}
+	if classes[0] == classDateLike || classes[1] == classDateLike || classes[2] == classDateLike {
+		return false
+	}
+	if _, leftIsColumn := left.(*Column); !leftIsColumn || classes[0] != classTime {
+		return false
+	}
+	perExecution := func(op IR) bool {
+		return op.constForExecution() && !op.constant()
+	}
+	return perExecution(from) || perExecution(to)
+}
+
+// sameLiteral reports whether two literal values are the same constant to
+// MySQL: the same kind of literal holding the same value, however each was
+// written.
+func sameLiteral(l, r eval) bool {
+	switch l := l.(type) {
+	case *evalInt64:
+		r, ok := r.(*evalInt64)
+		return ok && l.i == r.i
+	case *evalUint64:
+		r, ok := r.(*evalUint64)
+		return ok && l.u == r.u
+	case *evalDecimal:
+		r, ok := r.(*evalDecimal)
+		return ok && l.dec.Equal(r.dec)
+	case *evalFloat:
+		r, ok := r.(*evalFloat)
+		return ok && l.f == r.f
+	case *evalBytes:
+		r, ok := r.(*evalBytes)
+		return ok && l.isHexOrBitLiteral() == r.isHexOrBitLiteral() && bytes.Equal(l.bytes, r.bytes)
+	case *evalTemporal:
+		r, ok := r.(*evalTemporal)
+		return ok && l.t == r.t && l.dt.Compare(r.dt) == 0
+	}
+	return false
+}
+
+// betweenStringType reports whether an operand of a BETWEEN without a JSON
+// operand takes part in a string comparison: textual, or an untyped SQL NULL.
+func betweenStringType(tt sqltypes.Type) bool {
+	return sqltypes.IsTextOrBinary(tt) || tt == sqltypes.Null
+}
+
+// betweenStrings reports whether a BETWEEN compares as strings: the string
+// plan of a JSON operand, or every non-NULL operand value is textual.
+func betweenStrings(plan betweenPlan, left, from, to eval) bool {
+	if !plan.legacy {
+		return plan.pairs[0] == pairString
+	}
+	for _, e := range [3]eval{left, from, to} {
+		if e != nil && !sqltypes.IsTextOrBinary(e.SQLType()) {
+			return false
+		}
+	}
+	return true
+}
+
+// betweenCollation resolves the single collation MySQL aggregates across the
+// whole operand set of a string BETWEEN, so an illegal mix fails whatever the
+// values and both bounds compare under one collation.
+func betweenCollation(collationEnv *collations.Environment, plan betweenPlan, left, from, to eval) (colldata.Collation, error) {
+	if plan.collation != collations.Unknown {
+		return colldata.Lookup(plan.collation), nil
+	}
+	var ca collationAggregation
+	if !plan.legacy {
+		// The JSON operands make utf8mb4_bin win. Seeding it unconditionally
+		// keeps a declared JSON operand whose value is SQL NULL in the
+		// aggregation.
+		ca.cur = collationJSON
+	}
+	for _, e := range [3]eval{left, from, to} {
+		if e == nil {
+			continue
+		}
+		if err := ca.add(evalCollation(e), collationEnv); err != nil {
+			return nil, err
+		}
+	}
+	return colldata.Lookup(ca.result().Collation), nil
+}
+
+// evalBetweenExpr evaluates `left [NOT] BETWEEN from AND to` under the
+// resolved comparison plan, or as an equality when sameBounds marks bounds
+// that hold the same constant in this execution.
+func evalBetweenExpr(collationEnv *collations.Environment, left, from, to eval, negate, sameBounds bool, plan betweenPlan, now time.Time) (boolean, error) {
+	if left == nil {
+		return boolNULL, nil
+	}
+	if plan.legacy {
+		// No operand is declared JSON: a JSON value was selected by a
+		// composite declared as a string, and compares as its text.
+		left, from, to = evalJSONToText(left), evalJSONToText(from), evalJSONToText(to)
+	}
+	if sameBounds && sameLiteral(from, to) {
+		return compareEQ{}.compare(collationEnv, left, from)
+	}
+
+	var cmp func(pair betweenPair, r eval) (int, bool, error)
+	switch {
+	case betweenStrings(plan, left, from, to):
+		col, err := betweenCollation(collationEnv, plan, left, from, to)
+		if err != nil {
+			return boolNULL, err
+		}
+		toMerged := func(e eval) ([]byte, error) {
+			return charset.Convert(nil, col.Charset(), e.ToRawBytes(), colldata.Lookup(evalCollation(e).Collation).Charset())
+		}
+		leftBytes, err := toMerged(left)
+		if err != nil {
+			return boolNULL, err
+		}
+		cmp = func(_ betweenPair, r eval) (int, bool, error) {
+			if r == nil {
+				return 0, true, nil
+			}
+			rightBytes, err := toMerged(r)
+			if err != nil {
+				return 0, false, err
+			}
+			return col.Collate(leftBytes, rightBytes, false), false, nil
+		}
+	case plan.legacy:
+		cmp = func(_ betweenPair, r eval) (int, bool, error) {
+			// Like MySQL, compare ENUM and SET pairs as strings unless a
+			// numeric operand moves the whole BETWEEN to member order.
+			if !plan.numeric && r != nil && (compareAsEnums(left.SQLType(), r.SQLType()) || compareAsSets(left.SQLType(), r.SQLType())) {
+				n, err := compareStrings(left, r, collationEnv)
+				return n, false, err
+			}
+			return evalCompareAll(left, r, false, collationEnv)
+		}
+	default:
+		cmp = func(pair betweenPair, r eval) (int, bool, error) {
+			if r == nil {
+				return 0, true, nil
+			}
+			switch pair {
+			case pairNumeric:
+				lf, _ := evalToFloat(left)
+				rf, _ := evalToFloat(r)
+				n, err := compareNumeric(lf, rf)
+				return n, false, err
+			case pairDatetimeText:
+				return betweenToDateTime(left, now).Compare(betweenToDateTime(r, now)), false, nil
+			case pairDatetimeField:
+				return betweenToDateTime(left, now).Compare(betweenFieldToDateTime(r, now)), false, nil
+			default: // pairTime
+				return betweenToTime(left).Compare(betweenToTime(r)), false, nil
+			}
+		}
+	}
+
+	n, isNull, err := cmp(plan.pairs[0], from)
+	if err != nil {
+		return boolNULL, err
+	}
+	cmpFrom := makeboolean2(n >= 0, isNull)
+	if cmpFrom == boolFalse {
+		// The result is decided: skip the upper-bound comparison, like the
+		// equivalent `left >= from AND left <= to` conjunction would.
+		return makeboolean(negate), nil
+	}
+	n, isNull, err = cmp(plan.pairs[1], to)
+	if err != nil {
+		return boolNULL, err
+	}
+	cmpTo := makeboolean2(n <= 0, isNull)
+
+	// Combine both comparisons like the AND operator would; cmpFrom is either
+	// true or NULL here.
+	var result boolean
+	switch {
+	case cmpTo == boolFalse:
+		result = boolFalse
+	case cmpFrom == boolTrue && cmpTo == boolTrue:
+		result = boolTrue
+	default:
+		result = boolNULL
+	}
+	if negate {
+		result = result.not()
+	}
+	return result, nil
+}
+
+// eval implements the expression interface
+func (b *BetweenExpr) eval(env *ExpressionEnv) (eval, error) {
+	left, err := b.Left.eval(env)
+	if err != nil || left == nil {
+		return nil, err
+	}
+	from, err := b.From.eval(env)
+	if err != nil {
+		return nil, err
+	}
+	to, err := b.To.eval(env)
+	if err != nil {
+		return nil, err
+	}
+	vals := [3]eval{left, from, to}
+	var classes [3]cmpClass
+	var provisional [3]bool
+	for k := range vals {
+		classes[k], provisional[k] = evalCmpClass(env, b.StaticClasses[k], b, k, vals[k])
+	}
+	if classes[0] == classJSON || classes[1] == classJSON || classes[2] == classJSON {
+		// A JSON operand participates: the declaration of a composite wins
+		// over the selected child's runtime representation.
+		for k, prov := range provisional {
+			if !prov {
+				continue
+			}
+			if class, ok := declaredOperandClass(env, b, k); ok {
+				classes[k] = class
+			}
+		}
+	}
+	plan := resolveBetweenPlan(classes, b.Left, b.From, b.To, from, to)
+	in, err := evalBetweenExpr(env.collationEnv, left, from, to, b.Negate, b.SameBounds, plan, env.now)
+	if err != nil {
+		return nil, err
+	}
+	return in.eval(), nil
+}
+
+func (b *BetweenExpr) cmpOperand(k int) IR {
+	switch k {
+	case 0:
+		return b.Left
+	case 1:
+		return b.From
+	default:
+		return b.To
+	}
+}
+
+func (b *BetweenExpr) cmpOperandCount() int {
+	return 3
+}
+
+func (b *BetweenExpr) lateOperand(k int) bool {
+	return b.StaticClasses[k] == classUnknown || b.StaticClasses[k] == classNull
+}
+
+func (b *BetweenExpr) declaredClasses() *declaredClasses {
+	return b.declared
+}
+
+// compileBoundVal evaluates a constant bound so the plan resolver can test
+// its TIME convertibility, exactly like constant folding would.
+func compileBoundVal(c *compiler, op IR) eval {
+	if lit, ok := op.(*Literal); ok {
+		return lit.inner
+	}
+	if !op.constant() {
+		return nil
+	}
+	v, err := op.eval(EmptyExpressionEnv(c.env))
+	if err != nil {
+		return nil
+	}
+	return v
+}
+
+func (expr *BetweenExpr) compile(c *compiler) (ctype, error) {
+	if c.probe != nil {
+		return c.probeOnce(expr, expr.compileBetween)
+	}
+	return expr.compileBetween(c)
+}
+
+func (expr *BetweenExpr) compileBetween(c *compiler) (ctype, error) {
+	lt, err := expr.Left.compile(c)
+	if err != nil {
+		return ctype{}, err
+	}
+
+	skip := c.compileNullCheck1(lt)
+
+	ft, err := expr.From.compile(c)
+	if err != nil {
+		return ctype{}, err
+	}
+	tt, err := expr.To.compile(c)
+	if err != nil {
+		return ctype{}, err
+	}
+
+	classes := [3]cmpClass{
+		mergeCmpClass(expr.StaticClasses[0], lt.Type),
+		mergeCmpClass(expr.StaticClasses[1], ft.Type),
+		mergeCmpClass(expr.StaticClasses[2], tt.Type),
+	}
+	if c.typeOnly() {
+		// The plan, and the bound values it is resolved from, only matter
+		// to a program that runs.
+		c.asm.adjustStack(-2)
+	} else if betweenPlanPerExecution(classes, expr.Left, expr.From, expr.To) {
+		c.asm.BetweenPerExecution(c.env.CollationEnv(), expr.Negate, expr.SameBounds, classes, expr.Left, expr.From, expr.To)
+	} else {
+		plan := resolveBetweenPlan(classes, expr.Left, expr.From, expr.To,
+			compileBoundVal(c, expr.From), compileBoundVal(c, expr.To))
+		if plan.legacy && betweenStringType(lt.Type) && betweenStringType(ft.Type) && betweenStringType(tt.Type) {
+			var ca collationAggregation
+			for _, ct := range [3]ctype{lt, ft, tt} {
+				if err := ca.add(ct.Col, c.env.CollationEnv()); err != nil {
+					return ctype{}, err
+				}
+			}
+			plan.collation = ca.result().Collation
+		}
+		c.asm.Between(c.env.CollationEnv(), expr.Negate, expr.SameBounds, plan)
+	}
+	c.asm.jumpDestination(skip)
+	return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: nullableFlags(lt.Flag | ft.Flag | tt.Flag)}, nil
+}
+
 func (l *LikeExpr) matchWildcard(left, right []byte, coll collations.ID) bool {
 	if l.Match != nil && l.MatchCollation == coll {
-		return l.Match.Match(left)
+		return l.Match.Match(left) == !l.Negate
 	}
 	fullColl := colldata.Lookup(coll)
 	wc := fullColl.Wildcard(right, 0, 0, 0)
@@ -643,7 +1663,7 @@ func (expr *LikeExpr) compile(c *compiler) (ctype, error) {
 		return ctype{}, err
 	}
 
-	skip2 := c.compileNullCheck1(rt)
+	skip2 := c.compileNullCheck1r(rt)
 
 	if !lt.isTextual() {
 		c.asm.Convert_xc(2, sqltypes.VarChar, c.collation, nil)
@@ -696,5 +1716,5 @@ func (expr *LikeExpr) compile(c *compiler) (ctype, error) {
 	}
 
 	c.asm.jumpDestination(skip1, skip2)
-	return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagIsBoolean | flagNullable}, nil
+	return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagNullable}, nil
 }

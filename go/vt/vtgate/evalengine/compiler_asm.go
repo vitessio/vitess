@@ -176,6 +176,47 @@ func (asm *assembler) Add_uu() {
 	}, "ADD UINT64(SP-2), UINT64(SP-1)")
 }
 
+func (asm *assembler) Between(collationEnv *collations.Environment, negate, sameBounds bool, plan betweenPlan) {
+	asm.adjustStack(-2)
+	asm.emit(func(env *ExpressionEnv) int {
+		left := env.vm.stack[env.vm.sp-3]
+		from := env.vm.stack[env.vm.sp-2]
+		to := env.vm.stack[env.vm.sp-1]
+
+		var in boolean
+		in, env.vm.err = evalBetweenExpr(collationEnv, left, from, to, negate, sameBounds, plan, env.now)
+
+		if in == boolNULL {
+			env.vm.stack[env.vm.sp-3] = nil
+		} else {
+			env.vm.stack[env.vm.sp-3] = env.vm.arena.newEvalBool(in == boolTrue)
+		}
+		env.vm.sp -= 2
+		return 1
+	}, "BETWEEN (SP-3), (SP-2), (SP-1)")
+}
+
+func (asm *assembler) BetweenPerExecution(collationEnv *collations.Environment, negate, sameBounds bool, classes [3]cmpClass, leftIR, fromIR, toIR IR) {
+	asm.adjustStack(-2)
+	asm.emit(func(env *ExpressionEnv) int {
+		left := env.vm.stack[env.vm.sp-3]
+		from := env.vm.stack[env.vm.sp-2]
+		to := env.vm.stack[env.vm.sp-1]
+
+		plan := resolveBetweenPlan(classes, leftIR, fromIR, toIR, from, to)
+		var in boolean
+		in, env.vm.err = evalBetweenExpr(collationEnv, left, from, to, negate, sameBounds, plan, env.now)
+
+		if in == boolNULL {
+			env.vm.stack[env.vm.sp-3] = nil
+		} else {
+			env.vm.stack[env.vm.sp-3] = env.vm.arena.newEvalBool(in == boolTrue)
+		}
+		env.vm.sp -= 2
+		return 1
+	}, "BETWEEN (SP-3), (SP-2), (SP-1) PER-EXECUTION PLAN")
+}
+
 func (asm *assembler) BitCount_b() {
 	asm.emit(func(env *ExpressionEnv) int {
 		a := env.vm.stack[env.vm.sp-1].(*evalBytes)
@@ -402,6 +443,15 @@ func (asm *assembler) BitwiseNot_u() {
 		a.u = ^a.u
 		return 1
 	}, "BIT_NOT UINT64(SP-1)")
+}
+
+func (asm *assembler) Boolean(offset int) {
+	asm.emit(func(env *ExpressionEnv) int {
+		if arg, ok := env.vm.stack[env.vm.sp-offset].(*evalInt64); ok {
+			arg.isBoolean = true
+		}
+		return 1
+	}, "BOOL INT64(SP-%d)", offset)
 }
 
 func (asm *assembler) Cmp_eq() {
@@ -735,6 +785,17 @@ func (asm *assembler) CmpJSON() {
 		env.vm.flags.cmp, env.vm.err = compareJSONValue(l, r)
 		return 1
 	}, "CMP JSON(SP-2), JSON(SP-1)")
+}
+
+func (asm *assembler) CmpCaseJSON(op compareCaseEQ, collationEnv *collations.Environment) {
+	asm.adjustStack(-2)
+	asm.emit(func(env *ExpressionEnv) int {
+		l := env.vm.stack[env.vm.sp-2]
+		r := env.vm.stack[env.vm.sp-1]
+		env.vm.sp -= 2
+		env.vm.flags.cmp, env.vm.err = evalCompareCaseJSON(l, r, op, collationEnv)
+		return 1
+	}, "CMP CASE (SP-2), (SP-1)")
 }
 
 func (asm *assembler) CmpTuple(collationEnv *collations.Environment, fullEquality bool) {
@@ -3239,7 +3300,7 @@ func (asm *assembler) In_table(not bool, table map[vthash.Hash]struct{}) {
 	}
 }
 
-func (asm *assembler) In_slow(collationsEnv *collations.Environment, not bool) {
+func (asm *assembler) In_slow(collationsEnv *collations.Environment, not bool, plan inJSONDomain) {
 	asm.adjustStack(-1)
 
 	if not {
@@ -3248,9 +3309,9 @@ func (asm *assembler) In_slow(collationsEnv *collations.Environment, not bool) {
 			rhs := env.vm.stack[env.vm.sp-1].(*evalTuple)
 
 			var in boolean
-			in, env.vm.err = evalInExpr(collationsEnv, lhs, rhs)
+			in, env.vm.err = evalInExpr(collationsEnv, lhs, rhs, plan)
 
-			env.vm.stack[env.vm.sp-2] = in.not().eval()
+			env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalBoolean(in.not())
 			env.vm.sp -= 1
 			return 1
 		}, "NOT IN (SP-2), TUPLE(SP-1)")
@@ -3260,9 +3321,9 @@ func (asm *assembler) In_slow(collationsEnv *collations.Environment, not bool) {
 			rhs := env.vm.stack[env.vm.sp-1].(*evalTuple)
 
 			var in boolean
-			in, env.vm.err = evalInExpr(collationsEnv, lhs, rhs)
+			in, env.vm.err = evalInExpr(collationsEnv, lhs, rhs, plan)
 
-			env.vm.stack[env.vm.sp-2] = in.eval()
+			env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalBoolean(in)
 			env.vm.sp -= 1
 			return 1
 		}, "IN (SP-2), TUPLE(SP-1)")

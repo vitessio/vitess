@@ -93,14 +93,14 @@ func evalConvert_fj(e *evalFloat) (*evalJSON, error) {
 }
 
 func evalConvert_nj(e evalNumeric) *evalJSON {
-	if e == evalBoolTrue {
-		return json.ValueTrue
-	}
-	if e == evalBoolFalse {
-		return json.ValueFalse
-	}
 	switch e := e.(type) {
 	case *evalInt64:
+		switch {
+		case e.isBoolean && e.i == 0:
+			return json.ValueFalse
+		case e.isBoolean && e.i == 1:
+			return json.ValueTrue
+		}
 		return json.NewNumber(hack.String(e.ToRawBytes()), json.NumberTypeSigned)
 	case *evalUint64:
 		return json.NewNumber(hack.String(e.ToRawBytes()), json.NumberTypeUnsigned)
@@ -157,6 +157,9 @@ func argToJSON(e eval) (*evalJSON, error) {
 		return e, nil
 	case *evalFloat:
 		return evalConvert_fj(e)
+	case *evalYear:
+		// A YEAR converts to an unsigned JSON integer, as in MySQL.
+		return json.NewNumber(hack.String(e.ToRawBytes()), json.NumberTypeUnsigned), nil
 	case evalNumeric:
 		return evalConvert_nj(e), nil
 	case *evalBytes:
@@ -164,6 +167,12 @@ func argToJSON(e eval) (*evalJSON, error) {
 			return evalConvert_bj(e), nil
 		}
 		return evalConvertArg_cj(e)
+	case *evalEnum:
+		// An ENUM converts to a JSON string of its textual value, not its ordinal.
+		return json.NewString(e.string), nil
+	case *evalSet:
+		// A SET converts to a JSON string of its textual value, not its bitmask.
+		return json.NewString(e.string), nil
 	case *evalTemporal:
 		return e.toJSON(), nil
 	default:

@@ -54,7 +54,7 @@ func (b *builtinCoalesce) eval(env *ExpressionEnv) (eval, error) {
 	}
 	for _, arg := range args {
 		if arg != nil {
-			return arg, nil
+			return evalBooleanToNumber(arg), nil
 		}
 	}
 	return nil, nil
@@ -361,7 +361,7 @@ func compareAllInteger_i(_ *ExpressionEnv, args []eval, cmp, _ int) (eval, error
 			x = y
 		}
 	}
-	return x, nil
+	return evalBooleanToNumber(x), nil
 }
 
 func compareAllFloat(_ *ExpressionEnv, args []eval, cmp, _ int) (eval, error) {
@@ -577,7 +577,7 @@ func (call *builtinMultiComparison) compile(c *compiler) (ctype, error) {
 		case sqltypes.Null:
 			nullable = true
 		default:
-			panic("unexpected argument type")
+			return ctype{}, vterrors.Errorf(vtrpc.Code_INTERNAL, "unsupported argument of %s type for GREATEST/LEAST", tt.Type)
 		}
 	}
 

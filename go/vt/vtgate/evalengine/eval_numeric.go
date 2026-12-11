@@ -43,6 +43,7 @@ type (
 	evalInt64 struct {
 		i          int64
 		bitLiteral bool
+		isBoolean  bool
 	}
 
 	evalUint64 struct {
@@ -72,8 +73,8 @@ var (
 )
 
 var (
-	evalBoolTrue  = &evalInt64{i: 1}
-	evalBoolFalse = &evalInt64{i: 0}
+	evalBoolTrue  = &evalInt64{i: 1, isBoolean: true}
+	evalBoolFalse = &evalInt64{i: 0, isBoolean: true}
 )
 
 func newEvalUint64(u uint64) *evalUint64 {
@@ -108,6 +109,16 @@ func newEvalBool(b bool) *evalInt64 {
 		return evalBoolTrue
 	}
 	return evalBoolFalse
+}
+
+// evalBooleanToNumber returns the number a boolean stands for, and any other
+// value as it is. Only a predicate returns a boolean: a function that returns
+// one of its arguments must not hand a boolean on.
+func evalBooleanToNumber(e eval) eval {
+	if b, ok := e.(*evalInt64); ok && b.isBoolean {
+		return newEvalInt64(b.i)
+	}
+	return e
 }
 
 func newEvalYear(i int64) *evalYear {
