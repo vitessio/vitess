@@ -22,10 +22,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"regexp"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -523,20 +521,14 @@ func ReadTabletAliasesInBackend() (map[string]bool, error) {
 	return present, err
 }
 
-// ReconcileErrantGTIDGauge deletes errant-GTID gauge series of tablets that
-// no longer have a vitess_tablet row, so tablets that left the cluster don't
-// leave stale series behind. It runs on every CheckAndRecover tick, so a
-// series recreated by a poll that was in flight when a tablet was forgotten is
-// cleaned up on the next tick.
-func ReconcileErrantGTIDGauge() {
-	// Snapshot the series keys before reading the backend, so a series
-	// created while we read is not deleted by mistake.
-	keys := slices.Collect(maps.Keys(currentErrantGTIDCount.Counts()))
-	present, err := ReadTabletAliasesInBackend()
-	if err != nil {
-		log.Error("Failed to read tablets for errant GTID gauge reconciliation", slog.Any("error", err))
-		return
-	}
+// ReconcileErrantGTIDGauge deletes the errant-GTID gauge series in keys that no
+// longer have a vitess_tablet row. keys must be snapshotted before present is
+// read, so a series created while reading is not deleted by mistake; present is
+// the alias set the caller already read from the backend, so a tick needs only
+// one backend read to reconcile every gauge. It runs on every CheckAndRecover
+// tick, so a series recreated by a poll that was in flight when a tablet was
+// forgotten is cleaned up on the next tick.
+func ReconcileErrantGTIDGauge(keys []string, present map[string]bool) {
 	for _, alias := range keys {
 		if !present[alias] {
 			currentErrantGTIDCount.Delete(alias)
@@ -551,8 +543,8 @@ func SetErrantGTIDCountForTest(alias string, value int64) {
 	currentErrantGTIDCount.Set(alias, value)
 }
 
-// ErrantGTIDCountsForTest returns the CurrentErrantGTIDCount gauge's series.
-func ErrantGTIDCountsForTest() map[string]int64 {
+// ErrantGTIDGaugeCounts returns the CurrentErrantGTIDCount gauge's series.
+func ErrantGTIDGaugeCounts() map[string]int64 {
 	return currentErrantGTIDCount.Counts()
 }
 
