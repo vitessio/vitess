@@ -202,6 +202,31 @@ func TestExecuteBackup(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, mysqlctl.BackupUsable, backupResult)
 
+	// A negative concurrency means no limit on the copy, as errgroup treats a
+	// negative limit, so the backup must still succeed.
+	mysqld.ExpectedExecuteSuperQueryCurrent = 0 // resest the index of what queries we've run
+	mysqld.ShutdownTime = 0
+
+	backupResult, err = be.ExecuteBackup(ctx, mysqlctl.BackupParams{
+		Logger: logutil.NewConsoleLogger(),
+		Mysqld: mysqld,
+		Cnf: &mysqlctl.Mycnf{
+			InnodbDataHomeDir:     path.Join(backupRoot, "innodb"),
+			InnodbLogGroupHomeDir: path.Join(backupRoot, "log"),
+			DataDir:               path.Join(backupRoot, "datadir"),
+		},
+		Concurrency:          -1,
+		HookExtraEnv:         map[string]string{},
+		TopoServer:           ts,
+		Keyspace:             keyspace,
+		Shard:                shard,
+		Stats:                backupstats.NewFakeStats(),
+		MysqlShutdownTimeout: MysqlShutdownTimeout,
+	}, filebackupstorage.NewBackupHandle(nil, "", "", false))
+
+	require.NoError(t, err)
+	assert.Equal(t, mysqlctl.BackupUsable, backupResult)
+
 	mysqld.ExpectedExecuteSuperQueryCurrent = 0 // resest the index of what queries we've run
 	mysqld.ShutdownTime = time.Minute           // longer than the shutdown deadline below
 
@@ -220,6 +245,7 @@ func TestExecuteBackup(t *testing.T) {
 			InnodbLogGroupHomeDir: path.Join(backupRoot, "log"),
 			DataDir:               path.Join(backupRoot, "datadir"),
 		},
+		Concurrency:          2,
 		HookExtraEnv:         map[string]string{},
 		TopoServer:           ts,
 		Keyspace:             keyspace,
@@ -227,7 +253,7 @@ func TestExecuteBackup(t *testing.T) {
 		MysqlShutdownTimeout: time.Second,
 	}, bh)
 
-	require.Error(t, err)
+	require.ErrorContains(t, err, "can't shutdown mysqld")
 	assert.Equal(t, mysqlctl.BackupUnusable, backupResult)
 }
 
@@ -569,6 +595,22 @@ func TestExecuteRestoreWithTimedOutContext(t *testing.T) {
 	require.Equal(t, 4, sourceCloseStats)
 	require.Equal(t, 4, sourceOpenStats)
 	require.Equal(t, 4, sourceReadStats)
+
+	// A negative concurrency means no limit on the copy, as errgroup treats a
+	// negative limit, so the restore must still succeed. A vttablet started
+	// with --restore-concurrency -1 depends on this for its startup restore.
+	fakedb = fakesqldb.New(t)
+	defer fakedb.Close()
+	mysqld = mysqlctl.NewFakeMysqlDaemon(fakedb)
+	defer mysqld.Close()
+	mysqld.ExpectedExecuteSuperQueryList = []string{"STOP REPLICA", "START REPLICA"}
+	unlimitedParams := restoreParams
+	unlimitedParams.Mysqld = mysqld
+	unlimitedParams.Concurrency = -1
+	unlimitedParams.Stats = backupstats.NewFakeStats()
+	bm, err = be.ExecuteRestore(ctx, unlimitedParams, bh)
+	require.NoError(t, err)
+	assert.NotNil(t, bm)
 
 	// Restore using timed-out context
 	fakedb = fakesqldb.New(t)

@@ -394,6 +394,11 @@ func (be *BuiltinBackupEngine) ExecuteBackup(ctx context.Context, params BackupP
 	if backupFileChunkThreshold > 0 && backupFileChunkThreshold < backupFileChunkSize {
 		return BackupUnusable, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "builtinbackup-file-chunk-threshold (%d) must be >= builtinbackup-file-chunk-size (%d)", backupFileChunkThreshold, backupFileChunkSize)
 	}
+	// backupFiles limits its errgroup to params.Concurrency; a limit of zero
+	// makes errgroup.Go block forever, while a negative limit means no limit.
+	if params.Concurrency == 0 {
+		return BackupUnusable, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "backup concurrency must not be 0")
+	}
 
 	if isIncrementalBackup(params) {
 		return be.executeIncrementalBackup(ctx, params, bh)
@@ -1472,6 +1477,12 @@ func (be *BuiltinBackupEngine) executeRestoreIncrementalBackup(ctx context.Conte
 // we return the position from which replication should start
 // otherwise an error is returned
 func (be *BuiltinBackupEngine) ExecuteRestore(ctx context.Context, params RestoreParams, bh backupstorage.BackupHandle) (*BackupManifest, error) {
+	// restoreFiles limits its errgroup to params.Concurrency; a limit of zero
+	// makes errgroup.Go block forever, while a negative limit means no limit.
+	if params.Concurrency == 0 {
+		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "restore concurrency must not be 0")
+	}
+
 	bm, err := be.restoreManifest(ctx, params, bh)
 	if err != nil {
 		return nil, err
