@@ -1488,6 +1488,9 @@ func (s *Server) MoveTablesComplete(ctx context.Context, req *vtctldatapb.MoveTa
 	if err != nil {
 		return nil, err
 	}
+	if err := validateMigrationWorkflowType(ts, "Complete"); err != nil {
+		return nil, err
+	}
 
 	// Lock the workflow while we complete it.
 	lockName := fmt.Sprintf("%s/%s", ts.TargetKeyspaceName(), ts.WorkflowName())
@@ -2780,6 +2783,22 @@ func (s *Server) finalizeMigrateWorkflow(ctx context.Context, ts *trafficSwitche
 	return sw.logs(), nil
 }
 
+// validateMigrationWorkflowType allows only the workflow types that have
+// traffic to switch: MoveTables, Reshard and Migrate (whose SwitchTraffic and
+// Complete are handled separately by the callers). Other types, such as
+// Materialize, CreateLookupIndex and OnlineDDL, replicate into tables that are
+// not a migration target: switching or completing them would route the
+// table's traffic onto the copy and freeze the streams, and the denied tables
+// that the switch sets would outlive a later Materialize cancel. An
+// allow-list also refuses any workflow type added later by default.
+func validateMigrationWorkflowType(ts *trafficSwitcher, action string) error {
+	switch ts.workflowType {
+	case binlogdatapb.VReplicationWorkflowType_MoveTables, binlogdatapb.VReplicationWorkflowType_Reshard, binlogdatapb.VReplicationWorkflowType_Migrate:
+		return nil
+	}
+	return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid action for %s workflow: %s", ts.workflowType.String(), action)
+}
+
 // WorkflowSwitchTraffic switches traffic in the direction passed for specified tablet types.
 func (s *Server) WorkflowSwitchTraffic(ctx context.Context, req *vtctldatapb.WorkflowSwitchTrafficRequest) (*vtctldatapb.WorkflowSwitchTrafficResponse, error) {
 	span, ctx := trace.NewSpan(ctx, "workflow.Server.WorkflowSwitchTraffic")
@@ -2831,6 +2850,15 @@ func (s *Server) WorkflowSwitchTraffic(ctx context.Context, req *vtctldatapb.Wor
 	}
 	if err := validateMoveTablesSourceKeyspace(ts); err != nil {
 		return nil, err
+	}
+	// Allow only an explicit backward request: a workflow whose traffic an
+	// older release already switched must still be able to reverse it. Any
+	// other direction value, including one that is neither forward nor
+	// backward, would reach the forward switch, so it is checked.
+	if direction != DirectionBackward {
+		if err := validateMigrationWorkflowType(ts, "SwitchTraffic"); err != nil {
+			return nil, err
+		}
 	}
 
 	if startState.WorkflowType == TypeMigrate {
@@ -3718,6 +3746,13 @@ func (s *Server) WorkflowMirrorTraffic(ctx context.Context, req *vtctldatapb.Wor
 	// arises, reject everything but basic MoveTables.
 	if startState.WorkflowType != TypeMoveTables {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid action for %s workflow: MirrorTraffic", string(startState.WorkflowType))
+	}
+	// getWorkflowState reports every MigrationType_TABLES workflow as
+	// MoveTables, Materialize included, so check the stored type as well. A
+	// zero percent stays allowed, as it removes mirror rules that an older
+	// release let such a workflow write.
+	if ts.workflowType != binlogdatapb.VReplicationWorkflowType_MoveTables && req.Percent != 0 {
+		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid action for %s workflow: MirrorTraffic", ts.workflowType.String())
 	}
 	if startState.IsReverse {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid action for reverse workflow: MirrorTraffic")

@@ -296,6 +296,9 @@ type testTMClient struct {
 	env     *testEnv    // For access to the env config from tmc methods.
 	reverse atomic.Bool // Are we reversing traffic?
 	frozen  atomic.Bool // Are the workflows frozen?
+	// workflowType, when set, is the type that ReadVReplicationWorkflow
+	// reports instead of the default.
+	workflowType *binlogdatapb.VReplicationWorkflowType
 
 	// Can be used to return an error if an unexpected request is made or
 	// an expected request is NOT made.
@@ -357,6 +360,9 @@ func (tmc *testTMClient) ReadVReplicationWorkflow(ctx context.Context, tablet *t
 	workflowType := binlogdatapb.VReplicationWorkflowType_MoveTables
 	if strings.Contains(req.Workflow, "lookup") {
 		workflowType = binlogdatapb.VReplicationWorkflowType_CreateLookupIndex
+	}
+	if tmc.workflowType != nil {
+		workflowType = *tmc.workflowType
 	}
 	res := &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
 		Workflow:     req.Workflow,
