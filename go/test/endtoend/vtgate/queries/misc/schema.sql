@@ -91,7 +91,8 @@ create table all_types
 ) Engine = InnoDB;
 
 CREATE TABLE join_22443_user (
-    id BIGINT PRIMARY KEY
+    id BIGINT PRIMARY KEY,
+    mark BIGINT NOT NULL DEFAULT 0
 ) ENGINE=InnoDB;
 
 CREATE TABLE join_22443_extra (

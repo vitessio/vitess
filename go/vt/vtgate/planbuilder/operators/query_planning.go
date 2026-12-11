@@ -189,13 +189,18 @@ func tryMergeApplyJoin(in *ApplyJoin, ctx *plancontext.PlanningContext) (_ Opera
 		return in, NoRewrite
 	}
 
-	// Special case: If LHS is a DualRouting AND the join isn't INNER or targeting a single shard,
-	// we cannot safely perform this rewrite.
-	if _, isDual := rb.Routing.(*DualRouting); isDual &&
-		(!jm.joinType.IsInner() && !r.Routing.OpCode().IsSingleShard()) {
+	// With a replicated left input, recheck the target after rewriting
+	// routing. A sharded vindex route can resolve to zero destinations.
+	_, isDual := rb.Routing.(*DualRouting)
+	_, isAnyShard := rb.Routing.(*AnyShardRouting)
+	_, isSharded := r.Routing.(*ShardedRouting)
+	_, isSelect := ctx.Statement.(sqlparser.SelectStatement)
+	nonInner := !jm.joinType.IsInner()
+	if isDual && nonInner && !r.Routing.OpCode().IsSingleShard() ||
+		isSelect && isAnyShard && jm.joinType == sqlparser.LeftJoinType && (isSharded || !r.Routing.OpCode().IsSingleShard()) {
 		// to check the resulting opcode, we've used the original predicates.
 		// Since we are not using them, we need to restore the argument versions of the predicates
-		debugNoRewrite("apply join merge blocked: dual routing with non-inner join and multi-shard target")
+		debugNoRewrite("apply join merge blocked: replicated left input with non-inner join and target without a guaranteed single shard")
 		return in, NoRewrite
 	}
 

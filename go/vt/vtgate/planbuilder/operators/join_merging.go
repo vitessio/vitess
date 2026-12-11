@@ -35,6 +35,7 @@ func (jm *joinMerger) mergeJoinInputs(ctx *plancontext.PlanningContext, lhs, rhs
 		return nil
 	}
 
+	_, isSelect := ctx.Statement.(sqlparser.SelectStatement)
 	switch {
 	// We clone the right hand side and try and push all the join predicates that are solved entirely by that side.
 	// If a dual is on the left side, and it is a left join (all right joins are changed to left joins), then we can only merge if the right side is a single sharded routing.
@@ -63,8 +64,18 @@ func (jm *joinMerger) mergeJoinInputs(ctx *plancontext.PlanningContext, lhs, rhs
 		newrouting := mergeAnyShardRoutings(ctx, routingA.(*AnyShardRouting), routingB.(*AnyShardRouting), jm.predicates, jm.joinType)
 		return jm.merge(ctx, lhsRoute, rhsRoute, newrouting)
 
+	// An empty nullable input does not eliminate rows from the preserved input.
+	case isSelect && b == none && sameKeyspace && jm.joinType == sqlparser.LeftJoinType:
+		return jm.merge(ctx, lhsRoute, rhsRoute, routingA)
+
 	// an unsharded/reference route can be merged with anything going to that keyspace
 	case a == anyShard && sameKeyspace:
+		// A replicated row exists on every shard. Scattering can duplicate
+		// it, and a vindex route can resolve to zero shards even if marked single-shard.
+		if isSelect && jm.joinType == sqlparser.LeftJoinType && (b == sharded || !routingB.OpCode().IsSingleShard()) {
+			debugNoRewrite("apply join merge blocked: reference routing with non-inner join type %s and routing %s without a guaranteed single shard", jm.joinType.ToString(), routingB.OpCode().String())
+			return nil
+		}
 		return jm.merge(ctx, lhsRoute, rhsRoute, routingB)
 	case b == anyShard && sameKeyspace:
 		return jm.merge(ctx, lhsRoute, rhsRoute, routingA)
@@ -236,6 +247,11 @@ func newJoinMerge(predicates []sqlparser.Expr, joinType sqlparser.JoinType) *joi
 }
 
 func (jm *joinMerger) mergeShardedRouting(ctx *plancontext.PlanningContext, r1, r2 *ShardedRouting, op1, op2 *Route, conditions ...engine.Condition) *Route {
+	if jm.joinType == sqlparser.LeftJoinType {
+		// The nullable input can restrict matches, but cannot exclude shards
+		// of the preserved input, even when routing predicates are replayed.
+		return jm.merge(ctx, op1, op2, r1.Clone(), conditions...)
+	}
 	return jm.merge(ctx, op1, op2, mergeShardedRouting(r1, r2), conditions...)
 }
 

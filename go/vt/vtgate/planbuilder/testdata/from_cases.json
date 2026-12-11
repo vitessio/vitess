@@ -1486,6 +1486,193 @@
     }
   },
   {
+    "comment": "reference rows are preserved once in a multi-shard left join",
+    "query": "select u.id, e.id from ref u left join (user e join user_extra ue on ue.user_id = e.id) on e.col = u.col",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "select u.id, e.id from ref u left join (user e join user_extra ue on ue.user_id = e.id) on e.col = u.col",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "LeftJoin",
+        "JoinColumnIndexes": "L:0,R:0",
+        "JoinVars": {
+          "u_col": 1
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Reference",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select u.id, u.col from ref as u where 1 != 1",
+            "Query": "select u.id, u.col from ref as u"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select e.id from `user` as e, user_extra as ue where 1 != 1",
+            "Query": "select e.id from `user` as e, user_extra as ue where e.col = :u_col and ue.user_id = e.id"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.ref",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "reference rows remain preserved with a nullable bind vindex route",
+    "query": "select r.id, u.id from ref r left join (select id from user where id = :id) u on r.id = u.id",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "select r.id, u.id from ref r left join (select id from user where id = :id) u on r.id = u.id",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "LeftJoin",
+        "JoinColumnIndexes": "L:0,R:0",
+        "JoinVars": {
+          "r_id": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Reference",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select r.id from ref as r where 1 != 1",
+            "Query": "select r.id from ref as r"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select u.id from (select id from `user` where 1 != 1) as u where 1 != 1",
+            "Query": "select u.id from (select id from `user` where id = :id and id = :r_id) as u",
+            "Values": [
+              ":id"
+            ],
+            "Vindex": "user_index"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.ref",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "reference inner join still merges into a single-shard route",
+    "query": "select r.col from ref r join (select id from user where id = 1) u on r.id = u.id",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "select r.col from ref r join (select id from user where id = 1) u on r.id = u.id",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select r.col from (select id from `user` where 1 != 1) as u, ref as r where 1 != 1",
+        "Query": "select r.col from (select id from `user` where id = 1) as u, ref as r where r.id = u.id",
+        "Values": [
+          "1"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.ref",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "reference left join reference still merges",
+    "query": "select r1.id, r2.id from ref r1 left join ref r2 on r1.id = r2.id",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "select r1.id, r2.id from ref r1 left join ref r2 on r1.id = r2.id",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Reference",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select r1.id, r2.id from ref as r1 left join ref as r2 on r1.id = r2.id where 1 != 1",
+        "Query": "select r1.id, r2.id from ref as r1 left join ref as r2 on r1.id = r2.id"
+      },
+      "TablesUsed": [
+        "user.ref"
+      ]
+    }
+  },
+  {
+    "comment": "reference rows remain preserved with a literal vindex route",
+    "query": "select r.col from ref r left join (select id from user where id = 1) u on r.id = u.id",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "select r.col from ref r left join (select id from user where id = 1) u on r.id = u.id",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "LeftJoin",
+        "JoinColumnIndexes": "L:0",
+        "JoinVars": {
+          "r_id": 1
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Reference",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select r.col, r.id from ref as r where 1 != 1",
+            "Query": "select r.col, r.id from ref as r"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select 1 from (select id from `user` where 1 != 1) as u where 1 != 1",
+            "Query": "select 1 from (select id from `user` where id = 1 and id = :r_id) as u",
+            "Values": [
+              "1"
+            ],
+            "Vindex": "user_index"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.ref",
+        "user.user"
+      ]
+    }
+  },
+  {
     "comment": "reference table self-join",
     "query": "select r1.col from ref r1 join ref",
     "plan": {
@@ -4975,6 +5162,248 @@
         },
         "FieldQuery": "select * from `user` as u2 left join (`user` as e, user_extra as ue) on e.id = u2.id and ue.user_id = e.id where 1 != 1",
         "Query": "select * from `user` as u2 left join (`user` as e, user_extra as ue) on e.id = u2.id and ue.user_id = e.id"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "Nullable-side vindex does not narrow LEFT JOIN SELECT",
+    "query": "select u2.id from user u2 left join (user e join user_extra ue on ue.user_id = e.id and e.id = 5) on e.id = u2.id",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u2.id from user u2 left join (user e join user_extra ue on ue.user_id = e.id and e.id = 5) on e.id = u2.id",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u2.id from `user` as u2 left join (`user` as e, user_extra as ue) on e.id = u2.id and (e.id = 5 and ue.user_id = e.id) where 1 != 1",
+        "Query": "select u2.id from `user` as u2 left join (`user` as e, user_extra as ue) on e.id = u2.id and (e.id = 5 and ue.user_id = e.id)"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "Nullable-side vindex does not narrow LEFT JOIN UPDATE",
+    "query": "update user u2 left join (user e join user_extra ue on ue.user_id = e.id and e.id = 5) on e.id = u2.id set u2.col = 1",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "UPDATE",
+      "Original": "update user u2 left join (user e join user_extra ue on ue.user_id = e.id and e.id = 5) on e.id = u2.id set u2.col = 1",
+      "Instructions": {
+        "OperatorType": "Update",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "Query": "update `user` as u2 left join (`user` as e, user_extra as ue) on e.id = u2.id and (e.id = 5 and ue.user_id = e.id) set u2.col = 1"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "Preserved-side outer vindex still selects one shard",
+    "query": "select u2.id from user u2 left join (user e join user_extra ue on ue.user_id = e.id and e.id = 5) on e.id = u2.id where u2.id = 7",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "select u2.id from user u2 left join (user e join user_extra ue on ue.user_id = e.id and e.id = 5) on e.id = u2.id where u2.id = 7",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u2.id from `user` as u2 left join (`user` as e, user_extra as ue) on e.id = u2.id and (e.id = 5 and ue.user_id = e.id) where 1 != 1",
+        "Query": "select u2.id from `user` as u2 left join (`user` as e, user_extra as ue) on e.id = u2.id and (e.id = 5 and ue.user_id = e.id) where u2.id = 7",
+        "Values": [
+          "7"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "Nullable-side vindex does not narrow normalized RIGHT JOIN",
+    "query": "select u2.id from (user e join user_extra ue on ue.user_id = e.id and e.id = 5) right join user u2 on e.id = u2.id",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u2.id from (user e join user_extra ue on ue.user_id = e.id and e.id = 5) right join user u2 on e.id = u2.id",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u2.id from `user` as u2 left join (`user` as e, user_extra as ue) on e.id = u2.id and (e.id = 5 and ue.user_id = e.id) where 1 != 1",
+        "Query": "select u2.id from `user` as u2 left join (`user` as e, user_extra as ue) on e.id = u2.id and (e.id = 5 and ue.user_id = e.id)"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "INNER JOIN can still use the right-side vindex",
+    "query": "select u2.id from user u2 join (user e join user_extra ue on ue.user_id = e.id and e.id = 5) on e.id = u2.id",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "select u2.id from user u2 join (user e join user_extra ue on ue.user_id = e.id and e.id = 5) on e.id = u2.id",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u2.id from `user` as u2, `user` as e, user_extra as ue where 1 != 1",
+        "Query": "select u2.id from `user` as u2, `user` as e, user_extra as ue where e.id = 5 and e.id = u2.id and ue.user_id = e.id",
+        "Values": [
+          "5"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "Empty nullable inner input preserves scatter LEFT JOIN",
+    "query": "select u.id, e.id from user u left join (user e join user_extra ue on ue.user_id = e.id and 1 = 0) on e.id = u.id",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id, e.id from user u left join (user e join user_extra ue on ue.user_id = e.id and 1 = 0) on e.id = u.id",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id, e.id from `user` as u left join (`user` as e, user_extra as ue) on e.id = u.id and (1 = 0 and ue.user_id = e.id) where 1 != 1",
+        "Query": "select u.id, e.id from `user` as u left join (`user` as e, user_extra as ue) on e.id = u.id and (1 = 0 and ue.user_id = e.id)"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "NULL nullable inner input preserves scatter LEFT JOIN",
+    "query": "select u.id, e.id from user u left join (user e join user_extra ue on ue.user_id = e.id and ue.col = null) on e.id = u.id",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id, e.id from user u left join (user e join user_extra ue on ue.user_id = e.id and ue.col = null) on e.id = u.id",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id, e.id from `user` as u left join (`user` as e, user_extra as ue) on e.id = u.id and (ue.col = null and ue.user_id = e.id) where 1 != 1",
+        "Query": "select u.id, e.id from `user` as u left join (`user` as e, user_extra as ue) on e.id = u.id and (ue.col = null and ue.user_id = e.id)"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "Empty nullable inner input preserves targeted LEFT JOIN",
+    "query": "select u.id, e.id from user u left join (user e join user_extra ue on ue.user_id = e.id and 1 = 0) on e.id = u.id where u.id = 7",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "select u.id, e.id from user u left join (user e join user_extra ue on ue.user_id = e.id and 1 = 0) on e.id = u.id where u.id = 7",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id, e.id from `user` as u left join (`user` as e, user_extra as ue) on e.id = u.id and (1 = 0 and ue.user_id = e.id) where 1 != 1",
+        "Query": "select u.id, e.id from `user` as u left join (`user` as e, user_extra as ue) on e.id = u.id and (1 = 0 and ue.user_id = e.id) where u.id = 7",
+        "Values": [
+          "7"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "Empty nullable inner input preserves reference LEFT JOIN",
+    "query": "select u.id, e.id from ref u left join (user e join user_extra ue on ue.user_id = e.id and 1 = 0) on e.col = u.col",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "select u.id, e.id from ref u left join (user e join user_extra ue on ue.user_id = e.id and 1 = 0) on e.col = u.col",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Reference",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id, e.id from ref as u left join (`user` as e, user_extra as ue) on e.col = u.col and (1 = 0 and ue.user_id = e.id) where 1 != 1",
+        "Query": "select u.id, e.id from ref as u left join (`user` as e, user_extra as ue) on e.col = u.col and (1 = 0 and ue.user_id = e.id)"
+      },
+      "TablesUsed": [
+        "user.ref",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "Empty inner input still eliminates INNER JOIN",
+    "query": "select u.id, e.id from user u join (user e join user_extra ue on ue.user_id = e.id and 1 = 0) on e.id = u.id",
+    "plan": {
+      "Type": "Local",
+      "QueryType": "SELECT",
+      "Original": "select u.id, e.id from user u join (user e join user_extra ue on ue.user_id = e.id and 1 = 0) on e.id = u.id",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "None",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id, e.id from `user` as u, `user` as e, user_extra as ue where 1 != 1",
+        "Query": "select u.id, e.id from `user` as u, `user` as e, user_extra as ue where 1 = 0 and e.id = u.id and ue.user_id = e.id"
       },
       "TablesUsed": [
         "user.user",

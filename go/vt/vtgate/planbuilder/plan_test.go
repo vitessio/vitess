@@ -914,3 +914,15 @@ func benchmarkPlanner(b *testing.B, version plancontext.PlannerVersion, testCase
 		}
 	}
 }
+
+func TestReferenceLeftJoinDeleteWithTrackedPrimaryKey(t *testing.T) {
+	vschema := loadSchema(t, "vschemas/schema.json", true)
+	require.NoError(t, vschema.AddPrimaryKey("user", "sales", []string{"oid"}))
+	require.NoError(t, vschema.AddPrimaryKey("ordering", "ref_with_sharded_source", []string{"id"}))
+	vw, err := vschemawrapper.NewVschemaWrapper(vtenv.NewTestEnv(), vschema, TestBuilder)
+	require.NoError(t, err)
+
+	const sql = "delete r from ref_with_sharded_source r left join order_event e on r.col = e.col where e.oid is null"
+	_, err = TestBuilder(sql, vw, vw.CurrentDb())
+	require.EqualError(t, err, "VT12001: unsupported: DML on reference table through a sharded route")
+}
