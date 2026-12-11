@@ -4701,6 +4701,38 @@ func TestUnchangedSetInTransaction(t *testing.T) {
 	}
 }
 
+// TestSetVarInTransaction: in a transaction, a SET of a variable a SET_VAR
+// hint carries goes only to the reserved connections already in it. A
+// reserved connection outside the transaction catches up before its next
+// query instead, so the SET doesn't join it to the transaction, which in
+// SINGLE mode would abort it.
+func TestSetVarInTransaction(t *testing.T) {
+	for _, mode := range []vtgatepb.TransactionMode{vtgatepb.TransactionMode_MULTI, vtgatepb.TransactionMode_SINGLE} {
+		t.Run(mode.String(), func(t *testing.T) {
+			env := newSettingsEnv(t)
+			first, other := env.primaries["-20"], env.primaries["40-60"]
+			session := reservedSession(KsTestSharded)
+			session.TransactionMode = mode
+			session.SetSystemVariable("time_zone", "'+01:00'")
+			session.SetSystemVariable("foreign_key_checks", "1")
+			env.exec(t, session, bothShards)
+			env.exec(t, session, "begin")
+			env.exec(t, session, "update user set a = 2 where id = 1")
+			sent(first)
+			sent(other)
+
+			env.exec(t, session, "set foreign_key_checks = 0")
+			assert.Equal(t, []string{"set foreign_key_checks = 0"}, sqls(sent(first)))
+			assert.Empty(t, sqls(sent(other)), "the connection doesn't join the transaction")
+			assert.Zero(t, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).TransactionId)
+
+			env.exec(t, session, "commit")
+			env.exec(t, session, otherShard)
+			assert.Equal(t, []string{"set foreign_key_checks = 0", "select /*+ SET_VAR(foreign_key_checks=Off) */ 1 from `user` where id = 3"}, sqls(sent(other)))
+		})
+	}
+}
+
 // TestTargetedSetInTransaction: a targeted SET in a transaction that hasn't
 // reached the target yet evaluates the value on the target first, which
 // opens the transaction there with the session's settings, so a value MySQL

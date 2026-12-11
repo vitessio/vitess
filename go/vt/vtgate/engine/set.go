@@ -392,8 +392,16 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		// A SET_VAR hint carries the value to a query with no reserved
 		// connection. The reserved connections and the lock connection get
 		// the set, so MySQL checks the value. A transaction with no reserved
-		// connection isn't reserved for it.
+		// connection isn't reserved for it. In a transaction, only the
+		// reserved connections already in it get the set. The others catch
+		// up before their next query, so the set doesn't join them to the
+		// transaction.
 		rss = vcursor.Session().ReservedConnShards()
+		if vcursor.Session().InTransaction() {
+			rss = slices.DeleteFunc(rss, func(rs *srvtopo.ResolvedShard) bool {
+				return !vcursor.Session().InTransactionOn([]*srvtopo.ResolvedShard{rs})
+			})
+		}
 		if len(rss) == 0 && lock == nil {
 			vcursor.Session().SetSysVar(svs.Name, storedValue)
 			return nil
