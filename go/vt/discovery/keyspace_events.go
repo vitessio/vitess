@@ -826,13 +826,17 @@ func moveTablesStatusFromShards(
 			mtState.State = MoveTablesSwitched
 		}
 	}
-	msg := "getMoveTablesStatus: declaring regular move tables"
-	if mtState.Typ == MoveTablesShardByShard {
-		msg = "getMoveTablesStatus: declaring partial move tables"
-	}
-	log.Info(msg, slog.String("keyspace", keyspace), slog.String("state", mtState.String()),
+	attrs := []slog.Attr{
+		slog.String("keyspace", keyspace),
+		slog.String("state", mtState.String()),
 		slog.String("switching_shard", switchingShard),
-		slog.String("switching_table", switchingTable))
+		slog.String("switching_table", switchingTable),
+	}
+	if mtState.Typ == MoveTablesShardByShard {
+		log.Info("getMoveTablesStatus: declaring partial move tables", attrs...)
+	} else {
+		log.Info("getMoveTablesStatus: declaring regular move tables", attrs...)
+	}
 	return mtState
 }
 
