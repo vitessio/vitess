@@ -190,6 +190,11 @@ func (client *localVtctldClient) CleanupSchemaMigration(ctx context.Context, in 
 	return client.s.CleanupSchemaMigration(ctx, in)
 }
 
+// CompareTableChecksums is part of the vtctlservicepb.VtctldClient interface.
+func (client *localVtctldClient) CompareTableChecksums(ctx context.Context, in *vtctldatapb.CompareTableChecksumsRequest, opts ...grpc.CallOption) (*vtctldatapb.CompareTableChecksumsResponse, error) {
+	return client.s.CompareTableChecksums(ctx, in)
+}
+
 // CompleteSchemaMigration is part of the vtctlservicepb.VtctldClient interface.
 func (client *localVtctldClient) CompleteSchemaMigration(ctx context.Context, in *vtctldatapb.CompleteSchemaMigrationRequest, opts ...grpc.CallOption) (*vtctldatapb.CompleteSchemaMigrationResponse, error) {
 	return client.s.CompleteSchemaMigration(ctx, in)

@@ -590,6 +590,74 @@ message CleanupSchemaMigrationResponse {
   map<string, uint64> rows_affected_by_shard = 1;
 }
 
+message CompareTableChecksumsRequest {
+  string keyspace = 1;
+  string shard = 2;
+  // Table must be admitted on each tablet with --maintained-checksum-tables.
+  string table = 3;
+  // WaitTimeout bounds how long each replica may take to reach the
+  // primary's position. Zero means 10s.
+  vttime.Duration wait_timeout = 4;
+}
+
+// TableChecksum is a table's maintained checksum on one tablet.
+message TableChecksum {
+  topodata.TabletAlias tablet_alias = 1;
+  // Position is the GTID position the checksum reflects.
+  string position = 2;
+  // Sum is the sum of the row hashes modulo 2^128, as 32 hex digits.
+  string sum = 3;
+  int64 rows = 4;
+  // Coverage is "full", or "partial" when excluded_columns aren't hashed.
+  string coverage = 5;
+  repeated string excluded_columns = 6;
+  // BucketColumn and BucketWidth say how the table's buckets split it, if
+  // it has them.
+  string bucket_column = 7;
+  uint64 bucket_width = 8;
+}
+
+// TableChecksumBucketDiff is a range of the leading primary key column whose
+// checksum differs between the primary and a replica.
+message TableChecksumBucketDiff {
+  string lo = 1;
+  string hi = 2;
+  string primary_sum = 3;
+  int64 primary_rows = 4;
+  string replica_sum = 5;
+  int64 replica_rows = 6;
+}
+
+message TableChecksumComparison {
+  enum Result {
+    UNKNOWN = 0;
+    // MATCH means the checksums are equal at the same position.
+    MATCH = 1;
+    // MISMATCH means they differ at the same position: the copies differ.
+    MISMATCH = 2;
+    // INCOMPARABLE means they can't be compared, for instance because the
+    // replica's position differs from the primary's (it has transactions the
+    // primary lacks), or their coverage or buckets differ. It is never a
+    // claim that the copies differ.
+    INCOMPARABLE = 3;
+    // ERROR means the replica's checksum couldn't be read.
+    ERROR = 4;
+  }
+  topodata.TabletAlias tablet_alias = 1;
+  Result result = 2;
+  // Reason explains an INCOMPARABLE or ERROR result.
+  string reason = 3;
+  TableChecksum checksum = 4;
+  // BucketDiffs lists the ranges that differ, for a MISMATCH of tables with
+  // buckets.
+  repeated TableChecksumBucketDiff bucket_diffs = 5;
+}
+
+message CompareTableChecksumsResponse {
+  TableChecksum primary = 1;
+  repeated TableChecksumComparison replicas = 2;
+}
+
 message CompleteSchemaMigrationRequest {
   string keyspace = 1;
   string uuid = 2;

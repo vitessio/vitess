@@ -162,6 +162,7 @@ const (
 	Vtctld_CheckThrottler_FullMethodName              = "/vtctlservice.Vtctld/CheckThrottler"
 	Vtctld_CleanupSchemaMigration_FullMethodName      = "/vtctlservice.Vtctld/CleanupSchemaMigration"
 	Vtctld_CompleteSchemaMigration_FullMethodName     = "/vtctlservice.Vtctld/CompleteSchemaMigration"
+	Vtctld_CompareTableChecksums_FullMethodName       = "/vtctlservice.Vtctld/CompareTableChecksums"
 	Vtctld_ConcludeTransaction_FullMethodName         = "/vtctlservice.Vtctld/ConcludeTransaction"
 	Vtctld_CopySchemaShard_FullMethodName             = "/vtctlservice.Vtctld/CopySchemaShard"
 	Vtctld_CreateKeyspace_FullMethodName              = "/vtctlservice.Vtctld/CreateKeyspace"
@@ -327,6 +328,9 @@ type VtctldClient interface {
 	CleanupSchemaMigration(ctx context.Context, in *vtctldata.CleanupSchemaMigrationRequest, opts ...grpc.CallOption) (*vtctldata.CleanupSchemaMigrationResponse, error)
 	// CompleteSchemaMigration completes one or all migrations executed with --postpone-completion.
 	CompleteSchemaMigration(ctx context.Context, in *vtctldata.CompleteSchemaMigrationRequest, opts ...grpc.CallOption) (*vtctldata.CompleteSchemaMigrationResponse, error)
+	// CompareTableChecksums compares a table's maintained checksum on a shard's
+	// primary with its replicas', each taken at the primary's GTID position.
+	CompareTableChecksums(ctx context.Context, in *vtctldata.CompareTableChecksumsRequest, opts ...grpc.CallOption) (*vtctldata.CompareTableChecksumsResponse, error)
 	// CompleteSchemaMigration completes one or all migrations executed with --postpone-completion.
 	ConcludeTransaction(ctx context.Context, in *vtctldata.ConcludeTransactionRequest, opts ...grpc.CallOption) (*vtctldata.ConcludeTransactionResponse, error)
 	// CopySchemaShard copies the schema from a source tablet to all tablets in a keyspace/shard.
@@ -817,6 +821,16 @@ func (c *vtctldClient) CompleteSchemaMigration(ctx context.Context, in *vtctldat
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(vtctldata.CompleteSchemaMigrationResponse)
 	err := c.cc.Invoke(ctx, Vtctld_CompleteSchemaMigration_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *vtctldClient) CompareTableChecksums(ctx context.Context, in *vtctldata.CompareTableChecksumsRequest, opts ...grpc.CallOption) (*vtctldata.CompareTableChecksumsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(vtctldata.CompareTableChecksumsResponse)
+	err := c.cc.Invoke(ctx, Vtctld_CompareTableChecksums_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -2039,6 +2053,9 @@ type VtctldServer interface {
 	CleanupSchemaMigration(context.Context, *vtctldata.CleanupSchemaMigrationRequest) (*vtctldata.CleanupSchemaMigrationResponse, error)
 	// CompleteSchemaMigration completes one or all migrations executed with --postpone-completion.
 	CompleteSchemaMigration(context.Context, *vtctldata.CompleteSchemaMigrationRequest) (*vtctldata.CompleteSchemaMigrationResponse, error)
+	// CompareTableChecksums compares a table's maintained checksum on a shard's
+	// primary with its replicas', each taken at the primary's GTID position.
+	CompareTableChecksums(context.Context, *vtctldata.CompareTableChecksumsRequest) (*vtctldata.CompareTableChecksumsResponse, error)
 	// CompleteSchemaMigration completes one or all migrations executed with --postpone-completion.
 	ConcludeTransaction(context.Context, *vtctldata.ConcludeTransactionRequest) (*vtctldata.ConcludeTransactionResponse, error)
 	// CopySchemaShard copies the schema from a source tablet to all tablets in a keyspace/shard.
@@ -2411,6 +2428,9 @@ func (UnimplementedVtctldServer) CleanupSchemaMigration(context.Context, *vtctld
 }
 func (UnimplementedVtctldServer) CompleteSchemaMigration(context.Context, *vtctldata.CompleteSchemaMigrationRequest) (*vtctldata.CompleteSchemaMigrationResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CompleteSchemaMigration not implemented")
+}
+func (UnimplementedVtctldServer) CompareTableChecksums(context.Context, *vtctldata.CompareTableChecksumsRequest) (*vtctldata.CompareTableChecksumsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CompareTableChecksums not implemented")
 }
 func (UnimplementedVtctldServer) ConcludeTransaction(context.Context, *vtctldata.ConcludeTransactionRequest) (*vtctldata.ConcludeTransactionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ConcludeTransaction not implemented")
@@ -3033,6 +3053,24 @@ func _Vtctld_CompleteSchemaMigration_Handler(srv interface{}, ctx context.Contex
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(VtctldServer).CompleteSchemaMigration(ctx, req.(*vtctldata.CompleteSchemaMigrationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Vtctld_CompareTableChecksums_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(vtctldata.CompareTableChecksumsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(VtctldServer).CompareTableChecksums(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Vtctld_CompareTableChecksums_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(VtctldServer).CompareTableChecksums(ctx, req.(*vtctldata.CompareTableChecksumsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -5176,6 +5214,10 @@ var Vtctld_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CompleteSchemaMigration",
 			Handler:    _Vtctld_CompleteSchemaMigration_Handler,
+		},
+		{
+			MethodName: "CompareTableChecksums",
+			Handler:    _Vtctld_CompareTableChecksums_Handler,
 		},
 		{
 			MethodName: "ConcludeTransaction",

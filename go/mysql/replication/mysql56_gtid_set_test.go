@@ -17,6 +17,7 @@ limitations under the License.
 package replication
 
 import (
+	"fmt"
 	"maps"
 	"reflect"
 	"strings"
@@ -901,4 +902,38 @@ func TestSIDs(t *testing.T) {
 	assert.NotNil(t, sids)
 	require.Len(t, sids, 1)
 	assert.Equal(t, "8bc65cca-3fe4-11ed-bbfb-091034d48b3e", sids[0].String())
+}
+
+func TestMysql56GTIDSetAddNextGTIDs(t *testing.T) {
+	sid1 := "00010203-0405-0607-0809-0a0b0c0d0e0f"
+	sid2 := "00010203-0405-0607-0809-0a0b0c0d0eff"
+	for _, tc := range []struct {
+		in   string
+		n    int64
+		want string
+	}{
+		{"", 3, sid1 + ":1-3"},
+		{sid1 + ":1-10", 0, sid1 + ":1-10"},
+		{sid1 + ":1-10", 5, sid1 + ":1-15"},
+		{sid1 + ":1-10," + sid2 + ":1-4", 2, sid1 + ":1-12," + sid2 + ":1-4"},
+		{sid2 + ":1-4", 2, sid1 + ":1-2," + sid2 + ":1-4"},
+		// Gaps fill first, lowest first, as MySQL assigns automatic GTIDs.
+		{sid1 + ":3-5:9-10", 1, sid1 + ":1:3-5:9-10"},
+		{sid1 + ":3-5:9-10", 2, sid1 + ":1-5:9-10"},
+		{sid1 + ":3-5:9-10", 4, sid1 + ":1-7:9-10"},
+		{sid1 + ":3-5:9-10", 6, sid1 + ":1-11"},
+		{sid1 + ":3-5:9-10", 8, sid1 + ":1-13"},
+	} {
+		t.Run(fmt.Sprintf("%s+%d", tc.in, tc.n), func(t *testing.T) {
+			in, err := ParseMysql56GTIDSet(tc.in)
+			require.NoError(t, err)
+			before := in.String()
+			sid, err := ParseSID(sid1)
+			require.NoError(t, err)
+			got := in.AddNextGTIDs(sid, tc.n)
+			assert.Equal(t, tc.want, got.String())
+			assert.Equal(t, in.Count()+tc.n, got.Count())
+			assert.Equal(t, before, in.String(), "the receiver is unchanged")
+		})
+	}
 }

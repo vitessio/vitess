@@ -762,6 +762,46 @@ func (set Mysql56GTIDSet) Count() (count int64) {
 	return count
 }
 
+// AddNextGTIDs returns a copy of the set with the next n sequence numbers of
+// sid that the set lacks added, lowest first. That is the order in which
+// MySQL assigns automatic GTIDs, so on a server whose executed set is set,
+// the result is its executed set after its next n transactions.
+func (set Mysql56GTIDSet) AddNextGTIDs(sid SID, n int64) Mysql56GTIDSet {
+	out := make(Mysql56GTIDSet, len(set)+1)
+	for s, ivs := range set {
+		if s != sid {
+			out[s] = ivs
+		}
+	}
+	var ivs []interval
+	next := int64(1)
+	for _, iv := range set[sid] {
+		if n > 0 && next < iv.start {
+			add := min(n, iv.start-next)
+			ivs = append(ivs, interval{start: next, end: next + add - 1})
+			n -= add
+		}
+		ivs = append(ivs, iv)
+		next = iv.end + 1
+	}
+	if n > 0 {
+		ivs = append(ivs, interval{start: next, end: next + n - 1})
+	}
+	// Merge the intervals that now touch.
+	merged := ivs[:0:0]
+	for _, iv := range ivs {
+		if last := len(merged) - 1; last >= 0 && merged[last].end+1 >= iv.start {
+			merged[last].end = max(merged[last].end, iv.end)
+			continue
+		}
+		merged = append(merged, iv)
+	}
+	if len(merged) > 0 {
+		out[sid] = merged
+	}
+	return out
+}
+
 // NewMysql56GTIDSetFromSIDBlock builds a Mysql56GTIDSet from parsing a SID Block.
 // This is the reverse of the SIDBlock method.
 //
