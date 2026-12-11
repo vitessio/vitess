@@ -34,7 +34,9 @@ var errSchedulerAbandonedPendingWork = errors.New("parallel apply scheduler clos
 // the relay log) of the transactions a parallel applier stream has scheduled
 // but not yet committed. It matches the default of MySQL's
 // replica_pending_jobs_size_max, which bounds the same queue for MySQL's
-// multithreaded replica.
+// multithreaded replica. It also caps, separately, the row data that a stream
+// holds for a transaction that is still arriving: past it, the transaction is
+// applied as it arrives (see applyOverBudgetEvents).
 const maxOutstandingTxnBytes = 128 * 1024 * 1024
 
 type applyTxn struct {
@@ -133,9 +135,10 @@ type applyScheduler struct {
 	// of durable commit progress. Zero disables the cap.
 	maxOutstandingOrders int64
 	// maxOutstandingBytes caps outstandingBytes, the bytes of the enqueued
-	// transactions that have not committed yet. A transaction that alone
-	// exceeds it is still enqueued once nothing else is outstanding, so it
-	// cannot stall the pipeline. Zero disables the cap.
+	// transactions that have not committed yet. scheduleItems does not
+	// enqueue a transaction larger than the cap, but applies it as it arrives
+	// instead; one would still be enqueued once nothing else is outstanding,
+	// so that it cannot stall the pipeline. Zero disables the cap.
 	maxOutstandingBytes int64
 	outstandingBytes    int64
 

@@ -1765,6 +1765,192 @@ func TestScheduleItemsBackpressuresOutstandingOrderedTransactions(t *testing.T) 
 	}
 }
 
+// TestScheduleItemsAppliesOverBudgetTransactionAsItArrives tests that a
+// transaction whose row data passes the stream's byte budget while it is
+// still arriving is not held in memory whole until its COMMIT: once the
+// earlier transactions have committed, it is applied as it arrives, on the
+// main connection, and committed there with its position. This is a scaled
+// down version of one DELETE of 65,536 rows of 8KB, which the parallel
+// applier used to buffer whole (about 830MB of heap with four workers, against
+// 25MB for the serial applier). The transaction arrives over several fetches,
+// as a large one does, with a heartbeat-only fetch in the middle, and the
+// stream either goes on or reaches its stop position at the COMMIT.
+func TestScheduleItemsAppliesOverBudgetTransactionAsItArrives(t *testing.T) {
+	const gtidPrefix = "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:"
+	testCases := []struct {
+		name         string
+		stopAtCommit bool
+	}{
+		{name: "stream goes on"},
+		{name: "stop position reached at the commit", stopAtCommit: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := testCtx(t)
+			vp, _ := testVPlayer(t)
+			recording := &recordingDBClient{}
+			vp.vr.dbClient = newVDBClient(recording, vp.vr.stats, vp.vr.workflowConfig.RelayLogMaxItems)
+			vp.dbClient = vp.vr.dbClient
+			vp.query = func(ctx context.Context, sql string) (*sqltypes.Result, error) {
+				return vp.vr.dbClient.ExecuteFetch(sql, 1)
+			}
+			commits := 0
+			vp.commit = func() error {
+				commits++
+				return vp.vr.dbClient.Commit()
+			}
+			if tc.stopAtCommit {
+				stopPos, err := binlogplayer.DecodePosition(gtidPrefix + "1-5")
+				require.NoError(t, err)
+				vp.stopPos = stopPos
+				vp.saveStop = true
+			}
+			// Let the heartbeat in the middle of the transaction write if it
+			// wrongly takes the stream for caught up.
+			vp.numAccumulatedHeartbeats = 1000
+
+			testEnv := vtenv.NewTestEnv()
+			plan, err := (&vreplicator{workflowConfig: vp.vr.workflowConfig}).buildReplicatorPlan(
+				getSource(&binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: "t1"}}}),
+				map[string][]*ColumnInfo{"t1": {{Name: "id", IsPK: true}, {Name: "val"}}},
+				nil,
+				vp.vr.stats,
+				testEnv.CollationEnv(),
+				testEnv.Parser(),
+			)
+			require.NoError(t, err)
+			vp.replicatorPlan = plan
+			tablePlan, err := plan.buildExecutionPlan(&binlogdatapb.FieldEvent{
+				TableName: "t1",
+				Fields: []*querypb.Field{
+					{Name: "id", Type: querypb.Type_INT64},
+					{Name: "val", Type: querypb.Type_VARBINARY},
+				},
+			})
+			require.NoError(t, err)
+			vp.tablePlans["t1"] = tablePlan
+			vp.tablePlansVersion.Store(1)
+
+			// Each deleted row has 9 bytes of row data, so the transaction
+			// passes the budget at its second row.
+			const budget = 16
+			scheduler := newApplyScheduler(ctx)
+			scheduler.maxOutstandingBytes = budget
+			state := &parallelScheduleState{
+				lastFlushTime:        time.Now(),
+				lastHeartbeatRefresh: time.Now(),
+				maxBatchedCommits:    8,
+			}
+			// The rows are decades old, so the lag they report is large.
+			deleteRow := func(id int) *binlogdatapb.VEvent {
+				value := strconv.Itoa(id) + "abcdefgh"
+				return &binlogdatapb.VEvent{Type: binlogdatapb.VEventType_ROW, RowEvent: &binlogdatapb.RowEvent{
+					TableName: "t1",
+					RowChanges: []*binlogdatapb.RowChange{{
+						Before: &querypb.Row{Values: []byte(value), Lengths: []int64{1, 8}},
+					}},
+				}, Timestamp: 100}
+			}
+			deletes := func() []string {
+				var got []string
+				for _, query := range recording.queries {
+					if strings.HasPrefix(query, "delete from t1") {
+						got = append(got, query)
+					}
+				}
+				return got
+			}
+			heartbeat := &binlogdatapb.VEvent{
+				Type:        binlogdatapb.VEventType_HEARTBEAT,
+				Timestamp:   time.Now().Unix(),
+				CurrentTime: time.Now().UnixNano(),
+			}
+			fetches := [][]*binlogdatapb.VEvent{
+				{{Type: binlogdatapb.VEventType_GTID, Gtid: gtidPrefix + "1-5"}, deleteRow(1), deleteRow(2)},
+				{deleteRow(3)},
+				{heartbeat},
+				{deleteRow(4), deleteRow(5)},
+				{deleteRow(6), {Type: binlogdatapb.VEventType_COMMIT, Timestamp: 101}},
+			}
+
+			// The transaction passes the budget while an earlier transaction
+			// is uncommitted: it waits for that one to commit before applying
+			// anything.
+			inflight := dispatchUncommittedRowTxn(t, ctx, scheduler)
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- vp.scheduleItems(ctx, scheduler, state, fetches[:1])
+			}()
+			assert.Never(t, func() bool {
+				return len(errCh) > 0
+			}, 100*time.Millisecond, 5*time.Millisecond)
+			require.NoError(t, scheduler.markCommitted(inflight))
+			require.NoError(t, <-errCh)
+			assert.Len(t, deletes(), 2, "the rows received so far are applied")
+
+			for i, fetch := range fetches[1:] {
+				err := vp.scheduleItems(ctx, scheduler, state, [][]*binlogdatapb.VEvent{fetch})
+				if tc.stopAtCommit && i == len(fetches)-2 {
+					require.ErrorIs(t, err, io.EOF)
+				} else {
+					require.NoError(t, err)
+				}
+				assert.LessOrEqual(t, state.curBytes, int64(budget), "fetch %d", i+1)
+				assert.LessOrEqual(t, eventsSize(state.curEvents), budget, "fetch %d", i+1)
+				if fetch[0] == heartbeat {
+					// The rows applied so far are uncommitted, so the
+					// heartbeat must not report the stream caught up.
+					assert.Greater(t, vp.vr.stats.ReplicationLagSeconds.Load(), int64(3600),
+						"a heartbeat must not report the lag while the transaction is uncommitted")
+				}
+			}
+
+			assert.Len(t, deletes(), 6, "every row is applied")
+			assert.Equal(t, 1, commits, "the transaction commits once, at its COMMIT")
+			var positionSaves []string
+			for _, query := range recording.queries {
+				if strings.HasPrefix(query, "update _vt.vreplication set pos=") {
+					positionSaves = append(positionSaves, query)
+				}
+			}
+			require.Len(t, positionSaves, 1, "the position is saved with the transaction")
+			assert.Contains(t, positionSaves[0], "1-5")
+			stoppedStateWrites := 0
+			for _, query := range recording.queries {
+				if strings.Contains(query, "set state='Stopped'") {
+					stoppedStateWrites++
+				}
+			}
+			if tc.stopAtCommit {
+				assert.Equal(t, 1, stoppedStateWrites, "the stream is stopped with the transaction")
+			} else {
+				assert.Zero(t, stoppedStateWrites)
+			}
+			assert.Zero(t, countHeartbeatWrites(recording),
+				"a heartbeat must not report caught-up while the transaction is uncommitted")
+			assert.False(t, state.streaming)
+			assert.Zero(t, vp.parallelOrder.Load(), "nothing is scheduled for the transaction")
+			assert.True(t, scheduler.idle())
+			if tc.stopAtCommit {
+				return
+			}
+
+			// The next transaction, within the budget, is scheduled as usual.
+			require.NoError(t, vp.scheduleItems(ctx, scheduler, state, [][]*binlogdatapb.VEvent{{
+				{Type: binlogdatapb.VEventType_GTID, Gtid: gtidPrefix + "1-6"},
+				deleteRow(7),
+				{Type: binlogdatapb.VEventType_COMMIT, Timestamp: 102},
+			}}))
+			assert.Len(t, deletes(), 6)
+			require.Equal(t, int64(1), vp.parallelOrder.Load(), "the transaction is scheduled")
+			got, err := scheduler.nextReady(ctx)
+			require.NoError(t, err)
+			assert.Len(t, got.payload.events, 1)
+			require.NoError(t, scheduler.markCommitted(got))
+		})
+	}
+}
+
 // dispatchUncommittedRowTxn puts the scheduler into a busy state: one ordered
 // row transaction dispatched to a worker but not yet committed. The caller
 // gets it back so it can markCommitted it to return the scheduler to idle.

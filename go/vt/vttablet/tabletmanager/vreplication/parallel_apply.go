@@ -1257,6 +1257,12 @@ type parallelScheduleState struct {
 	// curEvents accumulates VEvents for the current transaction being built.
 	// Reset after each flush (COMMIT or DDL boundary).
 	curEvents []*binlogdatapb.VEvent
+	// curBytes is the row data of curEvents, as eventsSize measures it.
+	curBytes int64
+	// streaming is set while the open transaction is applied as it arrives,
+	// on the main connection, because its row data passed the stream's byte
+	// budget (see applyOverBudgetEvents). It is cleared when it commits.
+	streaming bool
 	// curRowOnly tracks whether the current transaction contains only ROW
 	// events. Set to true on the first ROW event, false on FIELD/DDL/OTHER/
 	// JOURNAL events. Only meaningful when curRowOnlySet is true.
@@ -1362,6 +1368,27 @@ type parallelScheduleState struct {
 	// postDDLBarrierLogged is whether the entry into the post-DDL barrier
 	// was logged, so entering and leaving it are each logged once.
 	postDDLBarrierLogged bool
+}
+
+// resetTxn starts the next transaction after the current one was scheduled
+// or committed.
+func (state *parallelScheduleState) resetTxn() {
+	// Pre-allocate with capacity 16 to avoid the nil→1→2→4→8 growth
+	// pattern on the hot path. We can't reuse the old slice via [:0]
+	// because the payload still references the backing array.
+	state.curEvents = make([]*binlogdatapb.VEvent, 0, 16)
+	state.curBytes = 0
+	state.curRowOnly = false
+	state.curRowOnlySet = false
+	state.curMustSave = false
+	state.curTimestamp = 0
+	state.curCommitParent = 0
+	state.curSequence = 0
+	state.curHasCommitMeta = false
+	state.curHasFieldEvent = false
+	state.batchMissingCommitMeta = false
+	state.batchedCommitCount = 0
+	state.lastFlushTime = time.Now()
 }
 
 // logPostDDLBarrierChange logs when the stream enters or leaves the post-DDL
@@ -1541,7 +1568,7 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 		// set them to its own connection before sending to commitCh.
 		txn := acquireApplyTxn()
 		txn.order = order
-		txn.bytes = int64(eventsSize(state.curEvents))
+		txn.bytes = state.curBytes
 		if !state.batchMissingCommitMeta {
 			txn.sequenceNumber = state.curSequence
 			txn.commitParent = state.curCommitParent
@@ -1664,21 +1691,7 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 			releaseApplyTxn(txn)
 			return err
 		}
-		// Pre-allocate with capacity 16 to avoid the nil→1→2→4→8 growth
-		// pattern on the hot path. We can't reuse the old slice via [:0]
-		// because the payload still references the backing array.
-		state.curEvents = make([]*binlogdatapb.VEvent, 0, 16)
-		state.curRowOnly = false
-		state.curRowOnlySet = false
-		state.curMustSave = false
-		state.curTimestamp = 0
-		state.curCommitParent = 0
-		state.curSequence = 0
-		state.curHasCommitMeta = false
-		state.curHasFieldEvent = false
-		state.batchMissingCommitMeta = false
-		state.batchedCommitCount = 0
-		state.lastFlushTime = time.Now()
+		state.resetTxn()
 		return nil
 	}
 
@@ -1704,6 +1717,7 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 				vp.serialMu.Unlock()
 			case binlogdatapb.VEventType_ROW:
 				state.curEvents = append(state.curEvents, event)
+				state.curBytes += int64(eventsSize(state.curEvents[len(state.curEvents)-1:]))
 				if !state.curRowOnlySet {
 					state.curRowOnly = true
 					state.curRowOnlySet = true
@@ -1712,6 +1726,12 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 				posReached := stopPosReached(state.curPos)
 				// Keep a save that a heartbeat forced (see HEARTBEAT below).
 				state.curMustSave = state.curMustSave || posReached
+				if state.streaming {
+					if err := vp.commitStreamedTxn(ctx, state, event); err != nil {
+						return err
+					}
+					continue
+				}
 				if !txnNeedsWorker(state.curEvents) {
 					if posReached {
 						eventCopy := event
@@ -1775,6 +1795,7 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 						vp.serialMu.Unlock()
 					}
 					state.curEvents = make([]*binlogdatapb.VEvent, 0, 16)
+					state.curBytes = 0
 					state.curRowOnly = false
 					state.curRowOnlySet = false
 					state.curHasFieldEvent = false
@@ -1882,6 +1903,13 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 				state.curRowOnly = false
 				state.curRowOnlySet = true
 			case binlogdatapb.VEventType_DDL, binlogdatapb.VEventType_OTHER, binlogdatapb.VEventType_JOURNAL:
+				// The commitLoop applies these on the main connection, which
+				// a streamed transaction holds open until its COMMIT.
+				if state.streaming {
+					return vterrors.Errorf(vtrpcpb.Code_INTERNAL,
+						"parallel apply: %v event inside a transaction applied as it arrives",
+						event.Type)
+				}
 				if err := flush(false, nil); err != nil {
 					return err
 				}
@@ -1964,7 +1992,10 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 				// starving time_updated refreshes and causing max_v_replication_lag
 				// to stay high indefinitely. Heartbeats arrive regularly from the
 				// source (~1/sec), providing a natural bound on batch size.
-				if len(state.curEvents) > 0 {
+				// A streamed transaction has applied its events, but holds
+				// them uncommitted on the main connection.
+				txnOpen := len(state.curEvents) > 0 || state.streaming
+				if txnOpen {
 					state.curMustSave = true
 				}
 				//
@@ -2000,7 +2031,7 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 				vp.serialMu.Lock()
 				vp.numAccumulatedHeartbeats++
 				var err error
-				if len(state.curEvents) == 0 {
+				if !txnOpen {
 					if vp.mustUpdateHeartbeat() && scheduler.idle() {
 						err = vp.recordHeartbeat()
 					} else {
@@ -2021,7 +2052,7 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 				// Only unthrottled heartbeats, about one a second, probe
 				// scheduler.idle().
 				if event.Timestamp != 0 && !event.Throttled &&
-					len(state.curEvents) == 0 && scheduler.idle() {
+					!txnOpen && scheduler.idle() {
 					tsNs := event.Timestamp * 1e9
 					now := time.Now().UnixNano()
 					offset := now - event.CurrentTime
@@ -2060,9 +2091,97 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 			if event.Timestamp != 0 {
 				state.curTimestamp = event.Timestamp
 			}
+			if state.streaming || (scheduler.maxOutstandingBytes > 0 &&
+				state.curBytes > scheduler.maxOutstandingBytes) {
+				if err := vp.applyOverBudgetEvents(ctx, scheduler, state); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	vp.updateLagBetweenCommits(scheduler, items)
+	return nil
+}
+
+// applyOverBudgetEvents applies the events of the open transaction once its
+// row data passes the stream's byte budget, so that a transaction of any size
+// is not held in memory whole until its COMMIT arrives. Once the earlier
+// transactions have committed, it applies the events received so far on the
+// main connection, as the serial applier does, and then each event as it
+// arrives, until commitStreamedTxn commits the transaction. Only the SQL that
+// the connection records for a retry is kept, as by the serial applier.
+func (vp *vplayer) applyOverBudgetEvents(
+	ctx context.Context, scheduler *applyScheduler, state *parallelScheduleState,
+) error {
+	if !state.streaming {
+		// Nothing else uses the main connection while the scheduler is idle:
+		// the commitLoop only uses it for scheduled transactions, and only
+		// this goroutine schedules them.
+		if err := scheduler.waitForIdle(ctx); err != nil {
+			return err
+		}
+		// commitOnlyTxn marks its transaction committed while it still holds
+		// serialMu: wait for it to let go of the main connection.
+		vp.serialMu.Lock()
+		inTransaction := vp.vr.dbClient.InTransaction
+		vp.serialMu.Unlock()
+		if inTransaction {
+			return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "parallel apply: main connection "+
+				"in a transaction before applying a transaction as it arrives")
+		}
+		state.streaming = true
+		log.Info("Parallel apply: applying a transaction as it arrives, past the byte budget",
+			vp.vr.logAttrs(slog.Int64("bytes", state.curBytes),
+				slog.Int64("budget", scheduler.maxOutstandingBytes))...)
+	}
+	for _, event := range state.curEvents {
+		if err := vp.applyEvent(ctx, event, false); err != nil {
+			return vp.applyEventError(err, event, state.curPos, !state.curPos.IsZero())
+		}
+	}
+	clear(state.curEvents)
+	state.curEvents = state.curEvents[:0]
+	state.curBytes = 0
+	return nil
+}
+
+// commitStreamedTxn commits a transaction that applyOverBudgetEvents applied
+// as it arrived: like the serial applier, it saves the position with the
+// transaction and commits it on the main connection, at the transaction's
+// COMMIT. It returns io.EOF when the stream reached its stop position.
+func (vp *vplayer) commitStreamedTxn(
+	ctx context.Context, state *parallelScheduleState, commit *binlogdatapb.VEvent,
+) error {
+	if len(state.curEvents) != 0 {
+		return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "parallel apply: %d events of a "+
+			"transaction applied as it arrives were not applied", len(state.curEvents))
+	}
+	// The COMMIT saves the position (vp.pos, set by the transaction's GTID)
+	// and refreshes the idle timer, which the commitLoop reads under
+	// serialMu.
+	vp.serialMu.Lock()
+	err := vp.applyEvent(ctx, commit, state.curMustSave)
+	vp.serialMu.Unlock()
+	pos := state.curPos
+	state.streaming = false
+	state.resetTxn()
+	if err == io.EOF {
+		return err
+	}
+	if err != nil {
+		return vp.applyEventError(err, commit, pos, !pos.IsZero())
+	}
+	if commit.Timestamp != 0 {
+		tsNs := commit.Timestamp * 1e9
+		now := time.Now().UnixNano()
+		offset := now - commit.CurrentTime
+		vp.storeLagSnapshot(tsNs, offset)
+		if lag := now - tsNs - offset; lag >= 0 {
+			lagSecs := lag / 1e9
+			vp.vr.stats.ReplicationLagSeconds.Store(lagSecs)
+			vp.vr.stats.VReplicationLagGauges.Set(vp.idStr, lagSecs)
+		}
+	}
 	return nil
 }
 
