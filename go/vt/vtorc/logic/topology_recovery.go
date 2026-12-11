@@ -1502,21 +1502,31 @@ func updateDetectedProblemsGauge(analysisByShard map[string][]*inst.DetectionAna
 // series recreated by a late in-flight poll after a tablet was forgotten is
 // cleaned up on the next tick.
 func reconcileGaugeSeries() {
+	// Snapshot the series keys before reading the backend, so a series
+	// created while we read is not deleted by mistake.
+	keys := slices.Collect(maps.Keys(detectedProblems.Counts()))
 	present, err := inst.ReadTabletAliasesInBackend()
 	if err != nil {
 		log.Error("Failed to read tablets for gauge series reconciliation", slog.Any("error", err))
 		return
 	}
 
+	// The gauge's keys hold escaped aliases ("." is stored as "_"), while
+	// vitess_tablet stores raw aliases, so compare against the escaped form.
+	escaped := make(map[string]bool, len(present))
+	for alias := range present {
+		escaped[stats.SafeLabel(alias)] = true
+	}
+
 	aliasIndex := slices.Index(detectedProblemsLabels, "TabletAlias")
-	for key := range detectedProblems.Counts() {
+	for _, key := range keys {
 		parts := strings.Split(key, ".")
-		if aliasIndex >= len(parts) || present[parts[aliasIndex]] {
+		if aliasIndex >= len(parts) || escaped[parts[aliasIndex]] {
 			continue
 		}
-		detectedProblems.DeleteByLabel(aliasIndex, parts[aliasIndex])
+		detectedProblems.DeleteKey(key)
 	}
-	inst.ReconcileErrantGTIDGauge(present)
+	inst.ReconcileErrantGTIDGauge()
 }
 
 func postPrsCompletion(topologyRecovery *TopologyRecovery, analysisEntry *inst.DetectionAnalysis, promotedReplica *inst.Instance) {

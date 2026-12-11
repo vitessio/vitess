@@ -59,43 +59,26 @@ func TestGaugesWithSingleLabelDelete(t *testing.T) {
 	assert.Equal(t, int64(7), c.Counts()["c1"])
 }
 
-func TestGaugesWithMultiLabelsDeleteByLabel(t *testing.T) {
+func TestGaugesWithMultiLabelsDeleteKey(t *testing.T) {
 	clearStats()
-	c := NewGaugesWithMultiLabels("gauges_multi_labels_delete_by_label", "help", []string{"a", "b", "c"})
+	c := NewGaugesWithMultiLabels("gauges_multi_labels_delete_key", "help", []string{"a", "b", "c"})
 	c.Set([]string{"x", "t1", "k"}, 1)
 	c.Set([]string{"y", "t1", "k"}, 2)
 	c.Set([]string{"x", "t2", "k"}, 3)
 
-	// DeleteByLabel removes every series matching one label value, leaving
-	// the others alone.
-	c.DeleteByLabel(1, "t1")
+	// DeleteKey removes exactly the given key, leaving the others alone.
+	c.DeleteKey("x.t1.k")
 	_, ok := c.Counts()["x.t1.k"]
-	assert.False(t, ok, "series with label value t1 should be gone")
-	_, ok = c.Counts()["y.t1.k"]
-	assert.False(t, ok, "series with label value t1 should be gone")
+	assert.False(t, ok, "deleted series should be gone")
+	assert.Equal(t, int64(2), c.Counts()["y.t1.k"])
 	assert.Equal(t, int64(3), c.Counts()["x.t2.k"])
 
-	// An exact label match is required, not a substring match.
-	c.DeleteByLabel(1, "t")
-	assert.Equal(t, int64(3), c.Counts()["x.t2.k"])
-
-	// An out-of-range index deletes nothing.
-	c.DeleteByLabel(3, "k")
-	assert.Equal(t, int64(3), c.Counts()["x.t2.k"])
-
-	// A negative index is treated as no match and deletes nothing.
-	c.DeleteByLabel(-1, "t1")
-	assert.Equal(t, int64(3), c.Counts()["x.t2.k"])
-
-	// Label values are escaped like the stored keys, so dots match too.
-	c.Set([]string{"x", "t.3", "k"}, 4)
-	c.DeleteByLabel(1, "t.3")
-	_, ok = c.Counts()["x.t_3.k"]
-	assert.False(t, ok, "series with a dot in the label value should be matched escaped")
-	assert.Equal(t, int64(3), c.Counts()["x.t2.k"])
+	// An unknown key deletes nothing and does not panic.
+	c.DeleteKey("x.t1.k")
+	assert.Len(t, c.Counts(), 2)
 }
 
-// TestGaugesDeleteConcurrentWithCounts verifies that Delete and DeleteByLabel
+// TestGaugesDeleteConcurrentWithCounts verifies that Delete and DeleteKey
 // are safe to call concurrently with Counts(), which the Prometheus backend
 // does on every scrape.
 func TestGaugesDeleteConcurrentWithCounts(t *testing.T) {
@@ -122,7 +105,7 @@ func TestGaugesDeleteConcurrentWithCounts(t *testing.T) {
 				key := fmt.Sprintf("k%d", (id+i)%numKeys)
 				gs.Delete(key)
 				gs.Set(key, int64(i))
-				gm.DeleteByLabel(0, key)
+				gm.DeleteKey(key)
 				gm.Set([]string{key}, int64(i))
 
 				// Counts() returns a snapshot under the lock: its length
