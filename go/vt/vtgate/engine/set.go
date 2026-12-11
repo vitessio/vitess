@@ -106,6 +106,16 @@ var _ Primitive = (*Set)(nil)
 
 // TryExecute implements the Primitive interface method.
 func (s *Set) TryExecute(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, wantfields bool) (*sqltypes.Result, error) {
+	// A query on the shard sessions starts a heartbeat on the lock connection
+	// when one is due, and the heartbeat runs beside the query. The tablet
+	// refuses a second query on a connection while one runs, so a set on the
+	// lock connection would collide with it. A SET may send to the lock
+	// connection, so none of the statement's queries start a heartbeat. The
+	// heartbeat time is left as it is, so the next query starts one when it
+	// is due.
+	if vcursor.Session().LockSession() != nil {
+		ctx = context.WithValue(ctx, SkipLockHeartbeat, true)
+	}
 	input, err := vcursor.ExecutePrimitive(ctx, s.Input, bindVars, false)
 	if err != nil {
 		return nil, err
@@ -370,15 +380,6 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 			return err
 		}
 		return nil
-	}
-	// A query on the shard sessions starts a heartbeat on the lock connection
-	// when one is due, and the heartbeat runs beside the query. The tablet
-	// refuses a second query on a connection while one runs, so a set on the
-	// lock connection would collide with it. This SET may send to the lock
-	// connection, so its queries don't start a heartbeat. The heartbeat time
-	// is left as it is, so the next query starts one when it is due.
-	if vcursor.Session().LockSession() != nil {
-		ctx = context.WithValue(ctx, SkipLockHeartbeat, true)
 	}
 	storedValue, ok, err := svs.evaluateLocally(vcursor, env)
 	if err != nil {

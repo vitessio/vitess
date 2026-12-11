@@ -4309,15 +4309,25 @@ func TestUntargetedSetSendsToConnections(t *testing.T) {
 }
 
 // TestUntargetedSetStartsNoLockHeartbeat: an untargeted SET sends the set to
-// the lock connection, so its queries on the shard sessions don't start a
-// heartbeat there, which the tablet would refuse while the set runs. This
-// holds when a heartbeat is due on every query, with a heartbeat time under a
-// second.
+// the lock connection, so none of the statement's queries on the shard
+// sessions start a heartbeat there, which the tablet would refuse while the
+// set runs. That includes a subquery and another variable's check before the
+// set, and a heartbeat time under a second, when one is due on every query.
 func TestUntargetedSetStartsNoLockHeartbeat(t *testing.T) {
-	for _, heartbeat := range []time.Duration{lockHeartbeatTime, 500 * time.Millisecond} {
-		t.Run(heartbeat.String(), func(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		heartbeat time.Duration
+		query     string
+		results   []*sqltypes.Result
+	}{
+		{name: "default", heartbeat: lockHeartbeatTime, query: "set time_zone = '+01:00'", results: []*sqltypes.Result{evalResult("+01:00")}},
+		{name: "500ms", heartbeat: 500 * time.Millisecond, query: "set time_zone = '+01:00'", results: []*sqltypes.Result{evalResult("+01:00")}},
+		{name: "subquery", heartbeat: lockHeartbeatTime, query: "set @a = (select id from user where id = 1), time_zone = '+01:00'", results: []*sqltypes.Result{evalResult("1"), evalResult("+01:00")}},
+		{name: "checked variable", heartbeat: lockHeartbeatTime, query: "set @@session.character_set_results = 'utf8mb4', time_zone = '+01:00'", results: []*sqltypes.Result{evalResult("1"), evalResult("+01:00")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			defer func(old time.Duration) { lockHeartbeatTime = old }(lockHeartbeatTime)
-			lockHeartbeatTime = heartbeat
+			lockHeartbeatTime = tc.heartbeat
 			env := newSettingsEnv(t)
 			session, _, _ := twoShardSession(t, env, false)
 			firstSbc := env.primaries["-20"]
@@ -4328,8 +4338,8 @@ func TestUntargetedSetStartsNoLockHeartbeat(t *testing.T) {
 			t.Cleanup(func() { firstSbc.ExecDelayResponse = 0 })
 			sent(firstSbc)
 
-			firstSbc.SetResults([]*sqltypes.Result{evalResult("+01:00")})
-			env.exec(t, session, "set time_zone = '+01:00'")
+			firstSbc.SetResults(tc.results)
+			env.exec(t, session, tc.query)
 			// A heartbeat runs in its own goroutine, so give one time to arrive.
 			time.Sleep(300 * time.Millisecond)
 			assert.NotContains(t, sent(firstSbc), sentQuery{sql: "select 1", reservedID: lockID})
