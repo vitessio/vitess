@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: format('{0}-{1}', ${{ github.ref }}, 'Build Docker Images')
+  group: ${{ format('{0}-{1}', github.ref, 'Build Docker Images') }}
   cancel-in-progress: true
 
 permissions:
@@ -90,20 +90,6 @@ jobs:
           build-args: |
             BUILD_VERSION=${{ env.TAG_NAME }}
 
-      # The latest release of a minor version is also published as vX.Y (see
-      # tools/version.sh minor-tag), which its release branch's examples use.
-      # This is checked once the images are pushed: a release that finishes
-      # building after a newer one must not move vX.Y back.
-      - name: Tag the latest release of the minor version
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          minor=$(tools/version.sh minor-tag "${TAG_NAME}")
-          if [[ -z "${minor}" ]]; then
-            echo "${TAG_NAME} is not the latest release of its minor version"
-            exit 0
-          fi
-          docker buildx imagetools create -t "vitess/vttestserver:${minor}-${{ matrix.branch }}" "${DOCKER_TAG}"
-
   build_and_push_lite:
     name: Build and push lite
     runs-on: ubuntu-24.04
@@ -162,12 +148,11 @@ jobs:
       - name: Set Docker tag name
         if: startsWith(github.ref, 'refs/tags/')
         run: |
-          suffix=""
-          if [[ "${{ matrix.branch }}" != "latest" ]]; then
-            suffix="-${{ matrix.branch }}"
+          if [[ "${{ matrix.branch }}" == "latest" ]]; then
+            echo "DOCKER_TAG=vitess/lite:${TAG_NAME}" >> $GITHUB_ENV
+          else
+            echo "DOCKER_TAG=vitess/lite:${TAG_NAME}-${{ matrix.branch }}" >> $GITHUB_ENV
           fi
-          echo "DOCKER_TAG_SUFFIX=${suffix}" >> $GITHUB_ENV
-          echo "DOCKER_TAG=vitess/lite:${TAG_NAME}${suffix}" >> $GITHUB_ENV
 
       - name: Build and push on tags
         if: startsWith(github.ref, 'refs/tags/')
@@ -182,20 +167,6 @@ jobs:
           # the version from git would end in -dirty: name the release instead.
           build-args: |
             BUILD_VERSION=${{ env.TAG_NAME }}
-
-      # The latest release of a minor version is also published as vX.Y (see
-      # tools/version.sh minor-tag), which its release branch's examples use.
-      # This is checked once the images are pushed: a release that finishes
-      # building after a newer one must not move vX.Y back.
-      - name: Tag the latest release of the minor version
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          minor=$(tools/version.sh minor-tag "${TAG_NAME}")
-          if [[ -z "${minor}" ]]; then
-            echo "${TAG_NAME} is not the latest release of its minor version"
-            exit 0
-          fi
-          docker buildx imagetools create -t "vitess/lite:${minor}${DOCKER_TAG_SUFFIX}" "${DOCKER_TAG}"
 
   build_and_push_components:
     name: Build and push
@@ -272,8 +243,8 @@ jobs:
       #     vitess/${{ matrix.component }}:v19.0.0-bookworm   (DOCKER_TAG)
       #     vitess/${{ matrix.component }}:v19.0.0-trixie     (DOCKER_TAG)
       #
-      # When v19.0.0 is the latest release of v19.0 (see tools/version.sh
-      # minor-tag), each is also tagged v19.0, v19.0-bookworm and v19.0-trixie.
+      # The tag_minor_version job also tags the latest release of v19.0 as
+      # v19.0, v19.0-bookworm and v19.0-trixie.
       - name: Set Docker tag name
         if: startsWith(github.ref, 'refs/tags/')
         run: |
@@ -307,22 +278,77 @@ jobs:
             VT_BASE_VER=${{ env.TAG_NAME }}
             DEBIAN_VER=${{ matrix.debian }}-slim
 
-      # The latest release of a minor version is also published as vX.Y (see
-      # tools/version.sh minor-tag), which its release branch's examples use.
-      # This is checked once the images are pushed: a release that finishes
-      # building after a newer one must not move vX.Y back.
-      - name: Tag the latest release of the minor version
-        if: startsWith(github.ref, 'refs/tags/')
+  # The minor version of a release tag, vX.Y, for the concurrency group of
+  # tag_minor_version.
+  minor_version:
+    name: Find the minor version
+    runs-on: ubuntu-24.04
+    if: github.repository == 'vitessio/vitess' && startsWith(github.ref, 'refs/tags/')
+    outputs:
+      minor: ${{ steps.minor.outputs.minor }}
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - name: Find the minor version
+        id: minor
+        env:
+          TAG_NAME: ${{ github.ref_name }}
         run: |
-          minor=$(tools/version.sh minor-tag "${TAG_NAME}")
-          if [[ -z "${minor}" ]]; then
-            echo "${TAG_NAME} is not the latest release of its minor version"
-            exit 0
+          if [[ "${TAG_NAME}" =~ ^(v[1-9][0-9]*\.[0-9]+)\.[0-9]+(-rc[0-9]+)?$ ]]; then
+            echo "minor=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
           fi
-          docker buildx imagetools create -t "vitess/${{ matrix.component }}:${minor}-${{ matrix.debian }}" "${DOCKER_TAG}"
-          if [[ "${{ matrix.debian }}" == "bookworm" ]]; then
-            docker buildx imagetools create -t "vitess/${{ matrix.component }}:${minor}" "${DOCKER_TAG_DEFAULT_DEBIAN}"
-          fi
+
+  # Tags the images of the latest release of the minor version as vX.Y (see
+  # tools/docker_minor_tags.sh), which the examples on its release branch use.
+  # It works the latest release out from the tags rather than taking the one
+  # this run built, and the runs of one minor version take turns, so the
+  # order in which releases finish building does not matter. A pending run
+  # replaces an older pending one of the same minor version, which is fine:
+  # both would set the same tags.
+  tag_minor_version:
+    name: Tag the latest release of the minor version
+    runs-on: ubuntu-24.04
+    environment:
+      name: dockerhub
+      deployment: false
+    permissions:
+      contents: read
+      # Signs in to Docker Hub through its OIDC connection, without a stored token.
+      id-token: write
+    needs:
+      - minor_version
+      - build_and_push_vttestserver
+      - build_and_push_lite
+      - build_and_push_components
+    if: needs.minor_version.outputs.minor != ''
+    concurrency:
+      group: docker-minor-tags-${{ needs.minor_version.outputs.minor }}
+      cancel-in-progress: false
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: 'false'
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
+        with:
+          username: vitess
+
+      - name: Tag the latest release of the minor version
+        env:
+          MINOR: ${{ needs.minor_version.outputs.minor }}
+        run: tools/docker_minor_tags.sh "${MINOR}"
 
   slack_notification:
     name: Slack Notification if failed
@@ -336,6 +362,7 @@ jobs:
       - build_and_push_vttestserver
       - build_and_push_lite
       - build_and_push_components
+      - tag_minor_version
     if: ${{ failure() }}
     steps:
     - name: Slack Workflow Notification

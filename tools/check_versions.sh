@@ -69,6 +69,15 @@ mvn_at() { expect "maven, $1" "$2" "$(tools/version.sh maven)"; }
 mvn_at "no tags" "${branch}.0-SNAPSHOT"
 expect "go, no tags" "" "$(ldflags_version)"
 expect "next release, no tags" "${branch}.0" "$(tools/version.sh next-release)"
+# expect_failure DESCRIPTION COMMAND...
+expect_failure() {
+  checks=$((checks + 1))
+  if "${@:2}" >/dev/null 2>&1; then
+    echo "FAIL: $1: succeeded"
+    failures=$((failures + 1))
+  fi
+}
+expect_failure "latest release, no tags" tools/version.sh latest-release "v${major}.0"
 
 git_ tag "v0.${major}.0-dev"
 publish
@@ -81,7 +90,7 @@ git_ tag "v${major}.0.0-rc1"
 git_ tag "v0.${major}.0-rc1"
 publish
 mvn_at "at rc1" "${major}.0.0-rc1"
-expect "minor tag, rc1 before the release" "v${major}.0" "$(tools/version.sh minor-tag "v${major}.0.0-rc1")"
+expect "latest release, rc1" "v${major}.0.0-rc1" "$(tools/version.sh latest-release "v${major}.0")"
 git_ commit -q --allow-empty -m change
 mvn_at "after rc1" "${major}.0.0-SNAPSHOT"
 expect "next release, after rc1" "${major}.0.0" "$(tools/version.sh next-release)"
@@ -90,8 +99,7 @@ git_ tag "v${major}.0.0"
 git_ tag "v0.${major}.0"
 publish
 mvn_at "at the release" "${major}.0.0"
-expect "minor tag, the release" "v${major}.0" "$(tools/version.sh minor-tag "v${major}.0.0")"
-expect "minor tag, rc1 after the release" "" "$(tools/version.sh minor-tag "v${major}.0.0-rc1")"
+expect "latest release, the release after rc1" "v${major}.0.0" "$(tools/version.sh latest-release "v${major}.0")"
 touch untracked
 mvn_at "at the release, with an untracked file" "${major}.0.0"
 rm untracked
@@ -109,20 +117,23 @@ publish
 git_ commit -q --allow-empty -m change
 mvn_at "after .10" "${major}.0.11-SNAPSHOT"
 expect "next release, after .10" "${major}.0.11" "$(tools/version.sh next-release)"
-expect "minor tag, .10" "v${major}.0" "$(tools/version.sh minor-tag "v${major}.0.10")"
-expect "minor tag, .9" "" "$(tools/version.sh minor-tag "v${major}.0.9")"
-expect "minor tag, a Go module tag" "" "$(tools/version.sh minor-tag "v0.${major}.10")"
+expect "latest release, .10" "v${major}.0.10" "$(tools/version.sh latest-release "v${major}.0")"
+expect_failure "latest release, not a minor version" tools/version.sh latest-release "v${major}"
 
 # A remote whose tags cannot be listed has to fail: no tags would give the first
-# release of the branch, and no minor tag.
-for args in "next-release" "minor-tag v${major}.0.10"; do
-  checks=$((checks + 1))
-  # shellcheck disable=SC2086 # args holds the subcommand and its arguments.
-  if tools/version.sh ${args} "${work}/no-such-remote.git" >/dev/null 2>&1; then
-    echo "FAIL: ${args} succeeded without the tags of the remote"
-    failures=$((failures + 1))
-  fi
-done
+# release of the branch, and no latest release.
+expect_failure "next release, unreachable remote" tools/version.sh next-release "${work}/no-such-remote.git"
+expect_failure "latest release, unreachable remote" tools/version.sh latest-release "v${major}.0" "${work}/no-such-remote.git"
+
+# Release candidates count until the release, in version order.
+next=$((major + 2))
+git_ tag "v${next}.0.0-rc9"
+git_ tag "v${next}.0.0-rc10"
+publish
+expect "latest release, rc10 after rc9" "v${next}.0.0-rc10" "$(tools/version.sh latest-release "v${next}.0")"
+git_ tag "v${next}.0.0"
+publish
+expect "latest release, the release after rc10" "v${next}.0.0" "$(tools/version.sh latest-release "v${next}.0")"
 
 git_ tag "v$((major + 1)).0.0"
 git_ tag "v0.$((major + 1)).0"
@@ -164,6 +175,62 @@ for ref in "v${major}.0.10" HEAD; do
   fi
   cd "${repo}"
 done
+
+# tools/docker_minor_tags.sh against a fake registry: a release image has a
+# digest made from its name unless it is MISSING, and imagetools create records
+# the digest a tag points at.
+cd "${repo}"
+mkdir -p .github/workflows "${work}/bin" "${work}/registry"
+cp "${ROOT}/.github/workflows/docker_build_images.yml" .github/workflows/
+cp "${ROOT}/tools/docker_minor_tags.sh" tools/
+cat >"${work}/bin/docker" <<'FAKE'
+#!/bin/bash
+set -euo pipefail
+[[ "$1 $2" == "buildx imagetools" ]] || exit 2
+stored() { echo "${REGISTRY}/${1//\//_}"; }
+case "$3" in
+  inspect)
+    if [[ -f "$(stored "$4")" ]]; then
+      printf '"%s"' "$(cat "$(stored "$4")")"
+    elif [[ "$4" =~ :v[0-9]+\.[0-9]+\.[0-9] && "$4" != "${MISSING:-}" ]]; then
+      printf '"sha256:%s"' "$(printf '%s' "$4" | sha256sum | cut -c1-64)"
+    else
+      echo "ERROR: $4: not found" >&2
+      exit 1
+    fi
+    ;;
+  create)
+    [[ "$4" == --tag ]] || exit 2
+    printf '%s' "${6#*@}" >"$(stored "$5")"
+    echo "$5" >>"${REGISTRY}.log"
+    ;;
+  *) exit 2 ;;
+esac
+FAKE
+chmod +x "${work}/bin/docker"
+export REGISTRY="${work}/registry"
+minor_tags() { PATH="${work}/bin:${PATH}" tools/docker_minor_tags.sh "$@" >/dev/null 2>&1; }
+digest() { PATH="${work}/bin:${PATH}" docker buildx imagetools inspect "$1" --format x; }
+created() { [[ -f "${REGISTRY}.log" ]] && wc -l <"${REGISTRY}.log" | tr -d ' ' || echo 0; }
+
+expect "docker minor tags, first run succeeds" 0 "$(minor_tags "v${major}.0"; echo $?)"
+# 2 vttestserver, 5 lite, and 14 components on 2 Debian versions plus the default.
+expect "docker minor tags, every image and variant" 49 "$(created)"
+expect "docker minor tags, lite" "$(digest "vitess/lite:v${major}.0.10")" "$(digest "vitess/lite:v${major}.0")"
+expect "docker minor tags, lite flavor" "$(digest "vitess/lite:v${major}.0.10-mysql84")" "$(digest "vitess/lite:v${major}.0-mysql84")"
+expect "docker minor tags, component" "$(digest "vitess/vtgate:v${major}.0.10-trixie")" "$(digest "vitess/vtgate:v${major}.0-trixie")"
+expect "docker minor tags, default Debian" "$(digest "vitess/vtgate:v${major}.0.10")" "$(digest "vitess/vtgate:v${major}.0")"
+minor_tags "v${major}.0"
+expect "docker minor tags, a second run changes nothing" 49 "$(created)"
+# A newer release whose images are not all pushed (its build failed or is still
+# running) is an error, not a reason to keep or pick another release.
+git_ tag "v${major}.0.11"
+publish
+expect "docker minor tags, missing image fails" 1 \
+  "$(MISSING="vitess/vtgate:v${major}.0.11-trixie" minor_tags "v${major}.0"; echo $?)"
+minor_tags "v${major}.0"
+expect "docker minor tags, moved to the newer release" "$(digest "vitess/vtgate:v${major}.0.11")" "$(digest "vitess/vtgate:v${major}.0")"
+expect_failure "docker minor tags, not a minor version" tools/docker_minor_tags.sh "v${major}"
 
 # make ignores the exit status of $(shell): the Makefile has to stop the build
 # when the version flags fail, rather than build the binaries without them.

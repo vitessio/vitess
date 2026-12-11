@@ -48,12 +48,12 @@
 #     them. 25.0.0 on main after v0.25.0-dev; 24.0.8 on release-24.0 after
 #     v0.24.7; 25.0.0 on release-25.0 after v0.25.0-rc1.
 #
-#   tools/version.sh minor-tag TAG [REMOTE]
-#     The tag that names the latest release of a minor version, vX.Y, when TAG
-#     is the highest tag vX.Y.Z or vX.Y.Z-rcN on REMOTE (origin): from the first
-#     release candidate of a release branch on, its examples can use vX.Y.
-#     Nothing for an older tag, so that publishing it again does not move vX.Y
-#     back, and nothing for a release candidate once vX.Y.0 is out.
+#   tools/version.sh latest-release vX.Y [REMOTE]
+#     The latest release of minor version vX.Y: the highest tag vX.Y.Z or
+#     vX.Y.Z-rcN on REMOTE (origin), a release candidate until vX.Y.0 is out.
+#     Its Docker images are also tagged vX.Y (tools/docker_minor_tags.sh), which
+#     the examples on the release branch use from its first release candidate
+#     on. Fails if vX.Y has no release.
 
 set -euo pipefail
 
@@ -174,26 +174,30 @@ next_release() {
   echo "${next%-SNAPSHOT}"
 }
 
-minor_tag() {
-  local tag="$1" remote="${2:-origin}" minor tags highest
-  [[ "${tag}" =~ ^v([1-9][0-9]*\.[0-9]+)\.[0-9]+(-rc[0-9]+)?$ ]] || return 0
-  minor="v${BASH_REMATCH[1]}"
+latest_release() {
+  local minor="$1" remote="${2:-origin}" tags latest
+  [[ "${minor}" =~ ^v[1-9][0-9]*\.[0-9]+$ ]] || {
+    echo "not a minor version such as v25.0: '${minor}'" >&2
+    return 1
+  }
   tags=$(remote_tags "${remote}" "refs/tags/${minor}.*")
-  highest=$(grep -E "^${minor//./\\.}\.[0-9]+(-rc[0-9]+)?$" <<<"${tags}" | head -n 1 || true)
-  if [[ "${highest}" == "${tag}" ]]; then
-    echo "${minor}"
-  fi
+  latest=$(grep -E "^${minor//./\\.}\.[0-9]+(-rc[0-9]+)?$" <<<"${tags}" | head -n 1 || true)
+  [[ -n "${latest}" ]] || {
+    echo "${minor} has no release on ${remote}" >&2
+    return 1
+  }
+  echo "${latest}"
 }
 
 case "${1:-}" in
   maven) maven_version ;;
   next-release) next_release "${2:-}" ;;
-  minor-tag)
-    [[ -n "${2:-}" ]] || { echo "usage: $0 minor-tag TAG [REMOTE]" >&2; exit 2; }
-    minor_tag "$2" "${3:-}"
+  latest-release)
+    [[ -n "${2:-}" ]] || { echo "usage: $0 latest-release vX.Y [REMOTE]" >&2; exit 2; }
+    latest_release "$2" "${3:-}"
     ;;
   *)
-    echo "usage: $0 maven | next-release [REMOTE] | minor-tag TAG [REMOTE]" >&2
+    echo "usage: $0 maven | next-release [REMOTE] | latest-release vX.Y [REMOTE]" >&2
     exit 2
     ;;
 esac

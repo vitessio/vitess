@@ -379,7 +379,10 @@ The version of a build comes from the release tags, not from the code: a release
   `X.Y.0-SNAPSHOT`.
 - **Java artifacts** get their version from `tools/version.sh maven`, passed as `-Drevision`: `24.0.7` at the tag,
   `24.0.8-SNAPSHOT` after it, and the `revision` default in `java/pom.xml` without the tags.
-- **Docker images** of a release are tagged `vX.Y.Z`, and the latest release of a minor version is also tagged
-  `vX.Y` (see `tools/version.sh minor-tag`), which the examples on its release branch use.
+- **Docker images** of a release are tagged `vX.Y.Z`, and the latest release of a minor version, a release candidate
+  until `vX.Y.0` is out, is also tagged `vX.Y`, which the examples on its release branch use. The
+  `tag_minor_version` job of `docker_build_images.yml` sets `vX.Y` once the images of a release are pushed, with
+  `tools/docker_minor_tags.sh`, which works the latest release out from the tags: if a run fails, running it again
+  or the next release puts it right. `DRY_RUN=1 tools/docker_minor_tags.sh v15.0` shows what it would change.
 
 `branchVersion` and the `revision` default in `java/pom.xml` change only when a release branch is cut.

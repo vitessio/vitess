@@ -1166,7 +1166,7 @@ The version that binaries report in `--version`, in `/debug/vars` (`BuildVersion
 
 Builds without git history can set the version with the new `BUILD_VERSION` environment variable, such as `BUILD_VERSION=v25.0.1 make build`.
 
-Docker images of the latest release of a minor version are now also tagged with that minor version, such as `vitess/lite:v25.0`, which follows each new patch release.
+Docker images of the latest release of a minor version are now also tagged with that minor version, such as `vitess/lite:v25.0`, which follows each new patch release. Until `v25.0.0` is out, `v25.0` is the latest release candidate.
 
 #### <a id="vttablet-s3-parallel-downloads"/>Parallel S3 downloads during restore</a>
 

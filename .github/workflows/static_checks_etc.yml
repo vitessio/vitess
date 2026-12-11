@@ -162,6 +162,8 @@ jobs:
               - 'tools/version.sh'
               - 'tools/build_version_flags.sh'
               - 'tools/check_versions.sh'
+              - 'tools/docker_minor_tags.sh'
+              - '.github/workflows/docker_build_images.yml'
               - 'go/vt/servenv/version.go'
               - '.gitattributes'
               - '.github/workflows/static_checks_etc.yml'
