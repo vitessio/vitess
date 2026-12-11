@@ -577,7 +577,7 @@ func (call *builtinMultiComparison) compile(c *compiler) (ctype, error) {
 		case sqltypes.Null:
 			nullable = true
 		default:
-			panic("unexpected argument type")
+			return ctype{}, vterrors.Errorf(vtrpc.Code_INTERNAL, "unsupported argument of %s type for GREATEST/LEAST", tt.Type)
 		}
 	}
 

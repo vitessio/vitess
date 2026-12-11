@@ -47,6 +47,7 @@ func (p *Projection) TryExecute(ctx context.Context, vcursor VCursor, bindVars m
 	}
 
 	env := evalengine.NewExpressionEnv(ctx, bindVars, vcursor)
+	env.Fields = result.Fields
 	var resultRows []sqltypes.Row
 	for _, row := range result.Rows {
 		resultRow := make(sqltypes.Row, 0, len(p.Exprs))
@@ -80,6 +81,9 @@ func (p *Projection) TryStreamExecute(ctx context.Context, vcursor VCursor, bind
 		var err error
 		mu.Lock()
 		defer mu.Unlock()
+		if env.Fields == nil {
+			env.Fields = qr.Fields
+		}
 		if wantfields {
 			once.Do(func() {
 				fields, err = p.evalFields(env, qr.Fields, vcursor.ConnCollation())

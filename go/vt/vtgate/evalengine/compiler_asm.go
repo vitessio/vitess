@@ -176,6 +176,47 @@ func (asm *assembler) Add_uu() {
 	}, "ADD UINT64(SP-2), UINT64(SP-1)")
 }
 
+func (asm *assembler) Between(collationEnv *collations.Environment, negate, sameBounds bool, plan betweenPlan) {
+	asm.adjustStack(-2)
+	asm.emit(func(env *ExpressionEnv) int {
+		left := env.vm.stack[env.vm.sp-3]
+		from := env.vm.stack[env.vm.sp-2]
+		to := env.vm.stack[env.vm.sp-1]
+
+		var in boolean
+		in, env.vm.err = evalBetweenExpr(collationEnv, left, from, to, negate, sameBounds, plan, env.now)
+
+		if in == boolNULL {
+			env.vm.stack[env.vm.sp-3] = nil
+		} else {
+			env.vm.stack[env.vm.sp-3] = env.vm.arena.newEvalBool(in == boolTrue)
+		}
+		env.vm.sp -= 2
+		return 1
+	}, "BETWEEN (SP-3), (SP-2), (SP-1)")
+}
+
+func (asm *assembler) BetweenPerExecution(collationEnv *collations.Environment, negate, sameBounds bool, classes [3]cmpClass, leftIR, fromIR, toIR IR) {
+	asm.adjustStack(-2)
+	asm.emit(func(env *ExpressionEnv) int {
+		left := env.vm.stack[env.vm.sp-3]
+		from := env.vm.stack[env.vm.sp-2]
+		to := env.vm.stack[env.vm.sp-1]
+
+		plan := resolveBetweenPlan(classes, leftIR, fromIR, toIR, from, to)
+		var in boolean
+		in, env.vm.err = evalBetweenExpr(collationEnv, left, from, to, negate, sameBounds, plan, env.now)
+
+		if in == boolNULL {
+			env.vm.stack[env.vm.sp-3] = nil
+		} else {
+			env.vm.stack[env.vm.sp-3] = env.vm.arena.newEvalBool(in == boolTrue)
+		}
+		env.vm.sp -= 2
+		return 1
+	}, "BETWEEN (SP-3), (SP-2), (SP-1) PER-EXECUTION PLAN")
+}
+
 func (asm *assembler) BitCount_b() {
 	asm.emit(func(env *ExpressionEnv) int {
 		a := env.vm.stack[env.vm.sp-1].(*evalBytes)
@@ -735,6 +776,17 @@ func (asm *assembler) CmpJSON() {
 		env.vm.flags.cmp, env.vm.err = compareJSONValue(l, r)
 		return 1
 	}, "CMP JSON(SP-2), JSON(SP-1)")
+}
+
+func (asm *assembler) CmpCaseJSON(op compareCaseEQ, collationEnv *collations.Environment) {
+	asm.adjustStack(-2)
+	asm.emit(func(env *ExpressionEnv) int {
+		l := env.vm.stack[env.vm.sp-2]
+		r := env.vm.stack[env.vm.sp-1]
+		env.vm.sp -= 2
+		env.vm.flags.cmp, env.vm.err = evalCompareCaseJSON(l, r, op, collationEnv)
+		return 1
+	}, "CMP CASE (SP-2), (SP-1)")
 }
 
 func (asm *assembler) CmpTuple(collationEnv *collations.Environment, fullEquality bool) {
@@ -3213,6 +3265,24 @@ func (asm *assembler) Fn_WEIGHT_STRING(typ sqltypes.Type, length int) {
 	}, "FN WEIGHT_STRING (SP-1)")
 }
 
+// In_boolean makes the boolean left operand of an IN a JSON boolean when the
+// expanded tuple holds a JSON element: every pair then compares as JSON,
+// which only sees an integer.
+func (asm *assembler) In_boolean() {
+	asm.emit(func(env *ExpressionEnv) int {
+		lhs, ok := env.vm.stack[env.vm.sp-2].(*evalInt64)
+		if ok && tupleHoldsJSON(env.vm.stack[env.vm.sp-1].(*evalTuple)) {
+			switch lhs.i {
+			case 0:
+				env.vm.stack[env.vm.sp-2] = json.ValueFalse
+			case 1:
+				env.vm.stack[env.vm.sp-2] = json.ValueTrue
+			}
+		}
+		return 1
+	}, "CONV BOOL(SP-2), JSON WHEN TUPLE(SP-1) HOLDS JSON")
+}
+
 func (asm *assembler) In_table(not bool, table map[vthash.Hash]struct{}) {
 	if not {
 		asm.emit(func(env *ExpressionEnv) int {
@@ -3239,7 +3309,7 @@ func (asm *assembler) In_table(not bool, table map[vthash.Hash]struct{}) {
 	}
 }
 
-func (asm *assembler) In_slow(collationsEnv *collations.Environment, not bool) {
+func (asm *assembler) In_slow(collationsEnv *collations.Environment, not bool, plan inJSONDomain) {
 	asm.adjustStack(-1)
 
 	if not {
@@ -3248,7 +3318,7 @@ func (asm *assembler) In_slow(collationsEnv *collations.Environment, not bool) {
 			rhs := env.vm.stack[env.vm.sp-1].(*evalTuple)
 
 			var in boolean
-			in, env.vm.err = evalInExpr(collationsEnv, lhs, rhs)
+			in, env.vm.err = evalInExpr(collationsEnv, lhs, rhs, plan)
 
 			env.vm.stack[env.vm.sp-2] = in.not().eval()
 			env.vm.sp -= 1
@@ -3260,7 +3330,7 @@ func (asm *assembler) In_slow(collationsEnv *collations.Environment, not bool) {
 			rhs := env.vm.stack[env.vm.sp-1].(*evalTuple)
 
 			var in boolean
-			in, env.vm.err = evalInExpr(collationsEnv, lhs, rhs)
+			in, env.vm.err = evalInExpr(collationsEnv, lhs, rhs, plan)
 
 			env.vm.stack[env.vm.sp-2] = in.eval()
 			env.vm.sp -= 1
