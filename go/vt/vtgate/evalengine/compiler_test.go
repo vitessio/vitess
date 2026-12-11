@@ -1065,6 +1065,7 @@ func TestBindVarLiteral(t *testing.T) {
 		bindType   func(expr sqlparser.Expr)
 		bindVar    *querypb.BindVariable
 		result     string
+		collation  collations.ID
 	}{
 		{
 			expression: `_latin1 :vtg1 /* HEXNUM */`,
@@ -1073,6 +1074,31 @@ func TestBindVarLiteral(t *testing.T) {
 			},
 			bindVar: sqltypes.HexNumBindVariable([]byte("0xFF")),
 			result:  `VARCHAR("ÿ")`,
+		},
+		{
+			expression: `_utf8mb4 :vtg1 /* VARCHAR */ = 'a' collate utf8mb4_bin`,
+			bindType: func(expr sqlparser.Expr) {
+				expr.(*sqlparser.ComparisonExpr).Left.(*sqlparser.IntroducerExpr).Expr.(*sqlparser.Argument).Type = sqltypes.VarChar
+			},
+			bindVar: sqltypes.StringBindVariable("A"),
+			result:  `INT64(0)`,
+		},
+		{
+			expression: `case when true then _utf8mb4 :vtg1 /* VARCHAR */ else _binary 'a' end`,
+			bindType: func(expr sqlparser.Expr) {
+				expr.(*sqlparser.CaseExpr).Whens[0].Val.(*sqlparser.IntroducerExpr).Expr.(*sqlparser.Argument).Type = sqltypes.VarChar
+			},
+			bindVar: sqltypes.StringBindVariable("A"),
+			result:  `VARBINARY("A")`,
+		},
+		{
+			expression: `concat(_latin1 :vtg1 /* HEXNUM */, convert('a' using utf8mb4))`,
+			bindType: func(expr sqlparser.Expr) {
+				expr.(*sqlparser.FuncExpr).Exprs[0].(*sqlparser.IntroducerExpr).Expr.(*sqlparser.Argument).Type = sqltypes.HexNum
+			},
+			bindVar:   sqltypes.HexNumBindVariable([]byte("0xFF")),
+			result:    `VARCHAR("ÿa")`,
+			collation: collations.CollationUtf8mb4ID,
 		},
 		{
 			expression: `cast(:vtg1 /* HEXVAL */ as char character set latin1)`,
@@ -1104,8 +1130,6 @@ func TestBindVarLiteral(t *testing.T) {
 			converted, err := evalengine.Translate(expr, cfg)
 			require.NoError(t, err)
 
-			result := `VARCHAR("ÿ")`
-
 			env := evalengine.EmptyExpressionEnv(venv)
 			env.BindVars = map[string]*querypb.BindVariable{
 				"vtg1": tc.bindVar,
@@ -1113,13 +1137,19 @@ func TestBindVarLiteral(t *testing.T) {
 
 			expected, err := env.EvaluateAST(converted)
 			require.NoError(t, err)
-			require.Equalf(t, result, expected.String(), "bad evaluation from eval engine: got %s, want %s", expected.String(), result)
+			require.Equalf(t, tc.result, expected.String(), "bad evaluation from eval engine: got %s, want %s", expected.String(), tc.result)
+			if tc.collation != collations.Unknown {
+				require.Equalf(t, tc.collation, expected.Collation(), "bad collation evaluation from eval engine: got %d, want %d", expected.Collation(), tc.collation)
+			}
 
 			// re-run the same evaluation multiple times to ensure results are always consistent
 			for i := range 8 {
 				res, err := env.EvaluateVM(converted.(*evalengine.CompiledExpr))
 				require.NoError(t, err)
-				assert.Equalf(t, result, res.String(), "bad evaluation from compiler: got %s, want %s (iteration %d)", res, result, i)
+				assert.Equalf(t, tc.result, res.String(), "bad evaluation from compiler: got %s, want %s (iteration %d)", res, tc.result, i)
+				if tc.collation != collations.Unknown {
+					require.Equalf(t, tc.collation, res.Collation(), "bad collation evaluation from compiler: got %d, want %d", res.Collation(), tc.collation)
+				}
 			}
 		})
 	}
