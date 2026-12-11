@@ -1,0 +1,184 @@
+/*
+Copyright 2026 The Vitess Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package maintained
+
+import (
+	"context"
+	"slices"
+	"sort"
+	"strconv"
+
+	"vitess.io/vitess/go/mysql/replication"
+	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
+	"vitess.io/vitess/go/vt/sqlparser"
+	"vitess.io/vitess/go/vt/vterrors"
+	vttablet "vitess.io/vitess/go/vt/vttablet/common"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle/throttlerapp"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/vstreamer"
+)
+
+// stream runs one in-process binlog stream from start for members, until it
+// fails or ctx is cancelled.
+func (e *Engine) stream(ctx context.Context, start replication.Position, members []member) error {
+	d := newDispatcher(e.dbName, e.parser, members)
+	for _, m := range members {
+		m.in.streamRestarted(m.epoch)
+	}
+	return e.streamer.StreamInProcess(ctx, start, d.filter(), throttlerapp.VStreamerName, d.send, streamOptions())
+}
+
+// streamOptions asks the stream to report partial row images (NOBLOB, or a
+// session's MINIMAL) rather than fail on them, so each maintainer can decide
+// what they mean for its values.
+func streamOptions() *binlogdatapb.VStreamOptions {
+	flags := vttablet.GetDefaultVReplicationConfig().ExperimentalFlags | vttablet.VReplicationExperimentalFlagAllowNoBlobBinlogRowImage
+	return &binlogdatapb.VStreamOptions{
+		ConfigOverrides: map[string]string{
+			"vreplication-experimental-flags": strconv.FormatInt(flags, 10),
+		},
+	}
+}
+
+// dispatcher routes one stream's events to its members. Every member sees
+// every transaction boundary, so all their positions advance together; row
+// and FIELD events go only to the members of their table.
+type dispatcher struct {
+	dbName  string
+	parser  *sqlparser.Parser
+	members []member
+	byTable map[string][]member
+
+	// pos is the position of the current transaction, from its GTID event,
+	// which precedes its COMMIT, DDL or OTHER event.
+	pos     replication.Position
+	havePos bool
+}
+
+func newDispatcher(dbName string, parser *sqlparser.Parser, members []member) *dispatcher {
+	d := &dispatcher{dbName: dbName, parser: parser, members: members, byTable: make(map[string][]member)}
+	for _, m := range members {
+		t := m.in.spec.Key().Table
+		d.byTable[t] = append(d.byTable[t], m)
+	}
+	return d
+}
+
+// filter streams every column of every member table.
+func (d *dispatcher) filter() *binlogdatapb.Filter {
+	tables := make([]string, 0, len(d.byTable))
+	for t := range d.byTable {
+		tables = append(tables, t)
+	}
+	sort.Strings(tables)
+	f := &binlogdatapb.Filter{}
+	for _, t := range tables {
+		f.Rules = append(f.Rules, &binlogdatapb.Rule{
+			Match:  t,
+			Filter: "select * from " + sqlparser.String(sqlparser.NewIdentifierCS(t)),
+		})
+	}
+	return f
+}
+
+func (d *dispatcher) send(events []*binlogdatapb.VEvent, positions vstreamer.GTIDPositions) error {
+	for _, ev := range events {
+		if err := d.dispatch(ev, positions); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *dispatcher) dispatch(ev *binlogdatapb.VEvent, positions vstreamer.GTIDPositions) error {
+	switch ev.Type {
+	case binlogdatapb.VEventType_BEGIN:
+		for _, m := range d.members {
+			m.in.begin(m.epoch)
+		}
+	case binlogdatapb.VEventType_FIELD:
+		for _, m := range d.byTable[ev.FieldEvent.GetTableName()] {
+			m.in.fields(m.epoch, ev.FieldEvent.Fields)
+		}
+	case binlogdatapb.VEventType_ROW:
+		for _, m := range d.byTable[ev.RowEvent.GetTableName()] {
+			for _, rc := range ev.RowEvent.RowChanges {
+				m.in.row(m.epoch, rc)
+			}
+		}
+	case binlogdatapb.VEventType_GTID:
+		pos, ok := positions[ev]
+		if !ok {
+			if ev.Gtid == "" {
+				return vterrors.New(vtrpcpb.Code_INTERNAL, "GTID event without a position")
+			}
+			var err error
+			if pos, err = replication.DecodePosition(ev.Gtid); err != nil {
+				return err
+			}
+		}
+		d.pos, d.havePos = pos, true
+	case binlogdatapb.VEventType_COMMIT:
+		if !d.havePos {
+			return vterrors.New(vtrpcpb.Code_INTERNAL, "COMMIT event without a GTID event")
+		}
+		for _, m := range d.members {
+			m.in.commit(m.epoch, d.pos)
+		}
+		d.havePos = false
+	case binlogdatapb.VEventType_DDL:
+		if !d.havePos {
+			return vterrors.New(vtrpcpb.Code_INTERNAL, "DDL event without a GTID event")
+		}
+		stmt, err := d.parser.Parse(ev.Statement)
+		if err != nil {
+			stmt = nil
+		}
+		for _, m := range d.members {
+			action, reason := classifyDDL(stmt, m.in.target)
+			m.in.ddl(m.epoch, d.pos, action, reason)
+		}
+		d.havePos = false
+	case binlogdatapb.VEventType_OTHER:
+		// A DDL on a table no member watches, or a statement such as GRANT or
+		// REPAIR that changes no rows.
+		if d.havePos {
+			for _, m := range d.members {
+				m.in.other(m.epoch, d.pos)
+			}
+			d.havePos = false
+		}
+	case binlogdatapb.VEventType_JOURNAL:
+		for _, m := range d.members {
+			if journalAffects(ev.Journal, m.in.spec.Key().Table) {
+				m.in.invalidateAt(m.epoch, ReasonJournal)
+			}
+		}
+	}
+	return nil
+}
+
+// journalAffects reports whether a VReplication journal moves table's traffic.
+func journalAffects(j *binlogdatapb.Journal, table string) bool {
+	if j == nil {
+		return true
+	}
+	if j.MigrationType == binlogdatapb.MigrationType_TABLES {
+		return slices.Contains(j.Tables, table)
+	}
+	return true
+}

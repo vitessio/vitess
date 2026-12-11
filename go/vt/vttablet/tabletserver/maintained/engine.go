@@ -1,0 +1,509 @@
+/*
+Copyright 2026 The Vitess Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package maintained
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"slices"
+	"sort"
+	"sync"
+	"time"
+
+	"vitess.io/vitess/go/mysql/replication"
+	"vitess.io/vitess/go/vt/dbconfigs"
+	"vitess.io/vitess/go/vt/log"
+	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
+	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
+	"vitess.io/vitess/go/vt/sqlparser"
+	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle/throttlerapp"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/vstreamer"
+)
+
+// Streamer is the part of the vstreamer engine the maintained-state engine
+// uses.
+type Streamer interface {
+	StreamInProcess(ctx context.Context, startPos replication.Position, filter *binlogdatapb.Filter,
+		throttlerApp throttlerapp.Name, send vstreamer.InProcessSendFunc, options *binlogdatapb.VStreamOptions) error
+}
+
+// Config holds the engine's settings. Validate checks them.
+type Config struct {
+	// LockWaitTimeout bounds how long a seed waits for its table lock.
+	LockWaitTimeout time.Duration
+	// MaxConcurrentSeeds bounds how many seeds run at once.
+	MaxConcurrentSeeds int
+	// MinRetryDelay and MaxRetryDelay bound the backoff between failed seeds
+	// and between failed stream attempts.
+	MinRetryDelay time.Duration
+	MaxRetryDelay time.Duration
+	// MaxStreamFailures is how many stream attempts in a row may fail
+	// without applying anything before every instance is reseeded, in case
+	// the stream can't continue from their position (purged binlogs, say).
+	MaxStreamFailures int
+}
+
+// DefaultConfig returns the default settings.
+func DefaultConfig() Config {
+	return Config{
+		LockWaitTimeout:    2 * time.Second,
+		MaxConcurrentSeeds: 1,
+		MinRetryDelay:      time.Second,
+		MaxRetryDelay:      5 * time.Minute,
+		MaxStreamFailures:  5,
+	}
+}
+
+// Validate reports the first invalid setting.
+func (c Config) Validate() error {
+	switch {
+	case c.LockWaitTimeout < time.Second:
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "lock wait timeout %v is below 1s", c.LockWaitTimeout)
+	case c.MaxConcurrentSeeds < 1:
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "max concurrent seeds %d is below 1", c.MaxConcurrentSeeds)
+	case c.MinRetryDelay <= 0 || c.MaxRetryDelay < c.MinRetryDelay:
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "retry delays %v..%v are invalid", c.MinRetryDelay, c.MaxRetryDelay)
+	case c.MaxStreamFailures < 1:
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "max stream failures %d is below 1", c.MaxStreamFailures)
+	}
+	return nil
+}
+
+// Engine keeps maintained-state instances on one tablet.
+type Engine struct {
+	cfg      Config
+	streamer Streamer
+	cp       dbconfigs.Connector
+	dbName   string
+	parser   *sqlparser.Parser
+
+	mu          sync.Mutex
+	maintainers map[string]Maintainer
+	instances   map[Key]*instance
+	open        bool
+	tabletType  topodatapb.TabletType
+	ctx         context.Context
+	cancel      context.CancelFunc
+	wake        chan struct{}
+	seedSem     chan struct{}
+	wg          sync.WaitGroup
+}
+
+// NewEngine returns a closed engine. cp connects to the tablet's database,
+// named dbName, for seeds.
+func NewEngine(cfg Config, streamer Streamer, cp dbconfigs.Connector, dbName string, parser *sqlparser.Parser) (*Engine, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return &Engine{
+		cfg:         cfg,
+		streamer:    streamer,
+		cp:          cp,
+		dbName:      dbName,
+		parser:      parser,
+		maintainers: make(map[string]Maintainer),
+		instances:   make(map[Key]*instance),
+		wake:        make(chan struct{}, 1),
+		seedSem:     make(chan struct{}, cfg.MaxConcurrentSeeds),
+	}, nil
+}
+
+// Register adds a maintainer. Register it before adding its instances.
+func (e *Engine) Register(m Maintainer) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.maintainers[m.Kind()] = m
+}
+
+// Open starts the engine for a tablet of type tabletType. Instances whose
+// maintainer runs on that type are seeded and kept.
+func (e *Engine) Open(tabletType topodatapb.TabletType) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.open {
+		return
+	}
+	e.open = true
+	e.tabletType = tabletType
+	e.ctx, e.cancel = context.WithCancel(context.Background())
+	for _, in := range e.instances {
+		in.mu.Lock()
+		in.state, in.reason = StateSeeding, ReasonSeeding
+		in.failures, in.nextAttempt = 0, time.Time{}
+		in.mu.Unlock()
+	}
+	e.wg.Go(e.run)
+	e.signal()
+}
+
+// Close stops the engine: it cancels seeds and the stream, and waits for them.
+// Instances are kept, without values, for the next Open.
+func (e *Engine) Close() {
+	e.mu.Lock()
+	if !e.open {
+		e.mu.Unlock()
+		return
+	}
+	e.open = false
+	e.cancel()
+	e.mu.Unlock()
+	e.wg.Wait()
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, in := range e.instances {
+		in.mu.Lock()
+		in.invalidateLocked(ReasonClosed)
+		in.mu.Unlock()
+	}
+}
+
+// Add admits an instance. It is seeded in the background.
+func (e *Engine) Add(spec Spec) error {
+	key := spec.Key()
+	if key.Kind == "" || key.Table == "" {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "instance key %q needs a kind and a table", key)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m, ok := e.maintainers[key.Kind]
+	if !ok {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "no maintainer of kind %q", key.Kind)
+	}
+	if _, ok := e.instances[key]; ok {
+		return vterrors.Errorf(vtrpcpb.Code_ALREADY_EXISTS, "instance %s already exists", key)
+	}
+	e.instances[key] = newInstance(spec, m, e.dbName, e.signal)
+	e.signal()
+	return nil
+}
+
+// Remove drops an instance, cancelling its seed if one is running.
+func (e *Engine) Remove(key Key) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	in, ok := e.instances[key]
+	if !ok {
+		return
+	}
+	delete(e.instances, key)
+	in.mu.Lock()
+	cancel := in.seedCancel
+	in.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	in.stop(ReasonRemoved)
+	e.signal()
+}
+
+func (e *Engine) get(key Key) (*instance, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	in, ok := e.instances[key]
+	if !ok {
+		return nil, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "no instance %s", key)
+	}
+	return in, nil
+}
+
+// AppliedPosition returns the position an instance's value reflects.
+func (e *Engine) AppliedPosition(key Key) (replication.Position, error) {
+	in, err := e.get(key)
+	if err != nil {
+		return replication.Position{}, err
+	}
+	return in.appliedPosition()
+}
+
+// WaitPosition returns once an instance's value reflects pos. It returns an
+// error if the instance stops serving or ctx is done first.
+func (e *Engine) WaitPosition(ctx context.Context, key Key, pos replication.Position) error {
+	in, err := e.get(key)
+	if err != nil {
+		return err
+	}
+	return in.waitPosition(ctx, pos)
+}
+
+// CaptureAt returns an instance's value at the first position that contains
+// pos, waiting for it if need be. If the value is already past pos, it returns
+// the current value and position: two captures are comparable only if their
+// positions are equal.
+func (e *Engine) CaptureAt(ctx context.Context, key Key, pos replication.Position) (Capture, error) {
+	in, err := e.get(key)
+	if err != nil {
+		return Capture{}, err
+	}
+	return in.captureAt(ctx, pos)
+}
+
+// Status describes every instance, sorted by key.
+func (e *Engine) Status() []Status {
+	e.mu.Lock()
+	ins := make([]*instance, 0, len(e.instances))
+	for _, in := range e.instances {
+		ins = append(ins, in)
+	}
+	e.mu.Unlock()
+	out := make([]Status, 0, len(ins))
+	for _, in := range ins {
+		out = append(out, in.status())
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out
+}
+
+// signal wakes the run loop. Callers may hold e.mu.
+func (e *Engine) signal() {
+	select {
+	case e.wake <- struct{}{}:
+	default:
+	}
+}
+
+// run is the engine's loop. It starts seeds that are due, and keeps one
+// stream running for the serving instances, restarting it whenever their set
+// changes.
+func (e *Engine) run() {
+	ctx := e.ctx
+	var (
+		streamCancel context.CancelFunc
+		streamDone   chan error
+		streaming    []member
+		failures     int
+		retryAt      time.Time
+	)
+	stopStream := func() {
+		if streamCancel != nil {
+			streamCancel()
+			<-streamDone
+			streamCancel, streamDone, streaming = nil, nil, nil
+		}
+	}
+	defer stopStream()
+
+	timer := time.NewTimer(time.Hour)
+	defer timer.Stop()
+	for {
+		next := e.startDueSeeds(ctx)
+
+		members := e.servingMembers()
+		switch {
+		case len(members) == 0:
+			stopStream()
+		case joined(members, streaming) && !time.Now().Before(retryAt):
+			// A member the stream doesn't have yet: restart from the least
+			// position, which is at most the newcomer's. A member that left
+			// needs no restart; it ignores the stream.
+			stopStream()
+			if start, ok := e.startPosition(instances(members)); ok {
+				streamCtx, cancel := context.WithCancel(ctx)
+				done := make(chan error, 1)
+				go func() { done <- e.stream(streamCtx, start, members) }()
+				streamCancel, streamDone, streaming = cancel, done, members
+			} else {
+				// startPosition invalidated members; look again.
+				e.signal()
+			}
+		}
+
+		if !retryAt.IsZero() && (next.IsZero() || retryAt.Before(next)) {
+			next = retryAt
+		}
+		wait := time.Hour
+		if !next.IsZero() {
+			wait = max(time.Until(next), time.Millisecond)
+		}
+		timer.Reset(wait)
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-e.wake:
+		case <-timer.C:
+		case err := <-streamDone:
+			streamCancel, streamDone = nil, nil
+			stopped := streaming
+			streaming = nil
+			if ctx.Err() != nil {
+				return
+			}
+			applied := false
+			for _, m := range stopped {
+				m.in.streamRestarted(m.epoch)
+				applied = applied || m.in.takeApplied()
+			}
+			if applied {
+				failures = 0
+			}
+			failures++
+			log.Warn("Maintained-state stream ended", slog.Any("error", err), slog.Int("failures", failures))
+			if failures >= e.cfg.MaxStreamFailures {
+				for _, m := range stopped {
+					m.in.invalidateAt(m.epoch, ReasonStreamError)
+				}
+				failures = 0
+			}
+			retryAt = time.Now().Add(e.backoff(failures))
+		}
+	}
+}
+
+// member is a serving instance as of one install.
+type member struct {
+	in    *instance
+	epoch uint64
+}
+
+// servingMembers returns the serving instances, sorted by key.
+func (e *Engine) servingMembers() []member {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out []member
+	for _, in := range e.instances {
+		in.mu.Lock()
+		if in.servingLocked() {
+			out = append(out, member{in: in, epoch: in.epoch})
+		}
+		in.mu.Unlock()
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].in.spec.Key().String() < out[j].in.spec.Key().String() })
+	return out
+}
+
+func instances(ms []member) []*instance {
+	out := make([]*instance, len(ms))
+	for i, m := range ms {
+		out[i] = m.in
+	}
+	return out
+}
+
+// joined reports whether members has an instance, or an install of one, that
+// streaming lacks.
+func joined(members, streaming []member) bool {
+	for _, in := range members {
+		if !slices.Contains(streaming, in) {
+			return true
+		}
+	}
+	return false
+}
+
+// startPosition returns the position to stream from: the least of the
+// members' positions, so that no member misses a transaction. Members ahead of
+// it skip what they already have. A member whose position is not comparable
+// with the least is invalidated, since no single stream can continue both.
+func (e *Engine) startPosition(members []*instance) (replication.Position, bool) {
+	positions := make([]replication.Position, len(members))
+	for i, in := range members {
+		in.mu.Lock()
+		positions[i] = in.pos
+		in.mu.Unlock()
+	}
+	least := -1
+	for i, p := range positions {
+		if p.IsZero() {
+			// Never stream from an empty position: that would be a full
+			// copy, not a continuation.
+			members[i].invalidate(ReasonPositionGap)
+			return replication.Position{}, false
+		}
+		if least < 0 || positions[least].AtLeast(p) {
+			least = i
+		}
+	}
+	ok := true
+	for i, p := range positions {
+		if !p.AtLeast(positions[least]) {
+			members[i].invalidate(ReasonPositionGap)
+			ok = false
+		}
+	}
+	return positions[least], ok
+}
+
+func (e *Engine) backoff(failures int) time.Duration {
+	d := e.cfg.MinRetryDelay
+	for i := 1; i < failures && d < e.cfg.MaxRetryDelay; i++ {
+		d *= 2
+	}
+	return min(d, e.cfg.MaxRetryDelay)
+}
+
+// startDueSeeds starts a seed for each instance that needs one and whose
+// backoff has passed. It returns when the next seed falls due, or zero.
+func (e *Engine) startDueSeeds(ctx context.Context) time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var next time.Time
+	now := time.Now()
+	for _, in := range e.instances {
+		in.mu.Lock()
+		due := (in.state == StateSeeding || in.state == StateInvalid) && !in.seeding
+		if due && !slices.Contains(in.maint.TabletTypes(), e.tabletType) {
+			due = false
+		}
+		if due && now.Before(in.nextAttempt) {
+			if next.IsZero() || in.nextAttempt.Before(next) {
+				next = in.nextAttempt
+			}
+			due = false
+		}
+		if due {
+			seedCtx, cancel := context.WithCancel(ctx)
+			in.seeding, in.seedCancel = true, cancel
+			e.wg.Go(func() { e.seed(seedCtx, cancel, in) })
+		}
+		in.mu.Unlock()
+	}
+	return next
+}
+
+// seed seeds one instance, then wakes the loop so the stream picks it up.
+func (e *Engine) seed(ctx context.Context, cancel context.CancelFunc, in *instance) {
+	defer cancel()
+	v, pos, err := e.seedValue(ctx, in)
+
+	// Clear the seeding mark and install in one critical section: in
+	// between, the loop would see an instance that is neither seeding nor
+	// serving, and start a second seed whose older value could replace one
+	// the stream has moved past.
+	in.mu.Lock()
+	in.seeding, in.seedCancel = false, nil
+	if err == nil {
+		in.failures, in.lastErr = 0, ""
+		in.installLocked(v, pos)
+	} else {
+		in.failures++
+		in.lastErr = err.Error()
+		in.nextAttempt = time.Now().Add(e.backoff(in.failures))
+		if in.state != StateStopped {
+			in.state, in.reason = StateInvalid, ReasonSeedFailed
+		}
+	}
+	in.mu.Unlock()
+
+	if err != nil && !errors.Is(err, context.Canceled) {
+		log.Warn("Maintained-state seed failed", slog.String("instance", in.spec.Key().String()), slog.Any("error", err))
+	}
+	e.signal()
+}
