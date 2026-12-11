@@ -46,6 +46,7 @@ import (
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
 	"vitess.io/vitess/go/vt/vttablet/tabletmanager/vreplication"
 	"vitess.io/vitess/go/vt/vttablet/tmclient"
@@ -56,6 +57,7 @@ import (
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vschemapb "vitess.io/vitess/go/vt/proto/vschema"
 	vtctldatapb "vitess.io/vitess/go/vt/proto/vtctldata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 var (
@@ -2598,6 +2600,7 @@ func TestWorkflowSwitchTrafficRejectsNonMigrationWorkflows(t *testing.T) {
 	for _, workflowType := range []binlogdatapb.VReplicationWorkflowType{
 		binlogdatapb.VReplicationWorkflowType_Materialize,
 		binlogdatapb.VReplicationWorkflowType_CreateLookupIndex,
+		binlogdatapb.VReplicationWorkflowType_OnlineDDL,
 	} {
 		t.Run(workflowType.String(), func(t *testing.T) {
 			ctx := t.Context()
@@ -2657,9 +2660,23 @@ func TestWorkflowSwitchTrafficRejectsNonMigrationWorkflows(t *testing.T) {
 				Workflow:       workflowName,
 			})
 			require.EqualError(t, err, fmt.Sprintf("invalid action for %s workflow: Complete", workflowType))
+
+			expectRead()
+			_, err = env.ws.WorkflowMirrorTraffic(ctx, &vtctldatapb.WorkflowMirrorTrafficRequest{
+				Keyspace:    targetKeyspaceName,
+				Workflow:    workflowName,
+				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
+				Percent:     50,
+			})
+			require.ErrorContains(t, err, "workflow: MirrorTraffic")
+			require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+
 			rr, err := env.ts.GetRoutingRules(ctx)
 			require.NoError(t, err)
 			require.Empty(t, rr.Rules, "no routing rules may be written for a rejected workflow")
+			mr, err := env.ts.GetMirrorRules(ctx)
+			require.NoError(t, err)
+			require.Empty(t, mr.Rules, "no mirror rules may be written for a rejected workflow")
 		})
 	}
 }
