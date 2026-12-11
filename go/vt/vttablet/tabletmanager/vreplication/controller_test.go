@@ -885,6 +885,91 @@ func TestControllerSetStateErrorLogs(t *testing.T) {
 	assert.Equal(t, "UNKNOWN", errorTextRecord["error_code"])
 }
 
+// TestControllerAtomicCopyRestartFailsOnCopyPhaseError checks that an
+// --atomic-copy workflow that resumes its copy with tables left to copy fails
+// on an error rather than retrying, and that any other workflow in the copy
+// phase still retries. A vreplicator that resumes a copy never records the
+// Copying state, so only the _vt.copy_state rows show it is in the copy phase.
+func TestControllerAtomicCopyRestartFailsOnCopyPhaseError(t *testing.T) {
+	savedDelay := vttablet.DefaultVReplicationConfig.RetryDelay
+	t.Cleanup(func() { vttablet.DefaultVReplicationConfig.RetryDelay = savedDelay })
+	vttablet.DefaultVReplicationConfig.RetryDelay = time.Hour
+
+	tests := []struct {
+		name       string
+		subType    binlogdatapb.VReplicationWorkflowSubType
+		wantLogMsg string
+	}{
+		{
+			name:       "atomic copy fails",
+			subType:    binlogdatapb.VReplicationWorkflowSubType_AtomicCopy,
+			wantLogMsg: "going into error state",
+		},
+		{
+			name:       "other copy retries",
+			subType:    binlogdatapb.VReplicationWorkflowSubType_None,
+			wantLogMsg: "error, will retry",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tablet := addTablet(100)
+			t.Cleanup(func() { deleteTablet(tablet) })
+
+			params := map[string]string{
+				"id":           "1",
+				"workflow":     "test_workflow",
+				"state":        binlogdatapb.VReplicationWorkflowState_Copying.String(),
+				"source":       fmt.Sprintf(`keyspace:"%s" shard:"0" filter:{rules:{match:"t1"}}`, env.KeyspaceName),
+				"cell":         "",
+				"tablet_types": "replica",
+				"options":      "{}",
+			}
+
+			logs := logtest.Capture(t, slog.LevelInfo)
+
+			settings := testSettingsResponse.Copy()
+			settings.Rows[0][4] = sqltypes.NewVarBinary(binlogdatapb.VReplicationWorkflowState_Copying.String())
+			settings.Rows[0][7] = sqltypes.NewInt64(int64(tc.subType))
+
+			dbClient := binlogplayer.NewMockDBClient(t)
+			dbClient.AddInvariant("update _vt.vreplication set message=", testDMLResponse)
+			dbClient.AddInvariant("update _vt.vreplication set state='Error'", testDMLResponse)
+			dbClient.AddInvariant("_vt.vreplication_log", testDMLResponse)
+			dbClient.AddInvariant("select pos", settings)
+			dbClient.AddInvariant("set @@session.", testDMLResponse)
+			dbClient.AddInvariant("set names", testDMLResponse)
+			dbClient.AddInvariant("select rows_copied",
+				sqltypes.MakeTestResult(sqltypes.MakeTestFields("rows_copied", "int64"), "0"))
+			// A table is left to copy, and the next query fails with an
+			// error that is retryable for any workflow but an atomic copy.
+			dbClient.AddInvariant("from _vt.copy_state",
+				sqltypes.MakeTestResult(sqltypes.MakeTestFields("count", "int64"), "1"))
+			dbClient.AddInvariant("select @@foreign_key_checks",
+				sqltypes.MakeTestResult(sqltypes.MakeTestFields("@@foreign_key_checks", "int64"), "1"))
+			dbClient.ExpectRequestRE("select @@binlog_row_image", nil, errors.New("zq7copyphaseerror"))
+
+			dbClientFactory := func() binlogplayer.DBClient { return dbClient }
+			mysqld := &mysqlctl.FakeMysqlDaemon{Schema: &tabletmanagerdatapb.SchemaDefinition{}}
+			mysqld.MysqlPort.Store(3306)
+			vre := NewTestEngine(nil, env.Cells[0], mysqld, dbClientFactory, dbClientFactory, dbClient.DBName(), nil)
+
+			t.Cleanup(setTabletTypesStr("replica"))
+
+			ct, err := newController(t.Context(), params, dbClientFactory, mysqld, env.TopoServ, env.Cells[0], nil, vre,
+				defaultTabletPickerOptions)
+			require.NoError(t, err)
+			t.Cleanup(func() { ct.Stop(true) })
+
+			record := logs.Wait(t, tc.wantLogMsg)
+			assert.Contains(t, record["error"], "zq7copyphaseerror")
+			if tc.subType == binlogdatapb.VReplicationWorkflowSubType_AtomicCopy {
+				assert.Contains(t, record["error"], UnrecoverableErrorIndicator)
+			}
+		})
+	}
+}
+
 // TestControllerParallelApplyConflictFallsBackToSerialApply checks that a
 // duplicate-key error from the parallel applier makes the controller retry
 // with the serial applier instead of going into the Error state, that the
