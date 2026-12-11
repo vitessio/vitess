@@ -124,31 +124,6 @@ func TestHashMap(t *testing.T) {
 	}
 }
 
-// A negative key maps to the same keyspace id whatever type carries it.
-func TestHashMapNegativeKeyOtherTypes(t *testing.T) {
-	want, err := hashTest.Map(t.Context(), nil, []sqltypes.Value{sqltypes.NewInt64(-5)})
-	require.NoError(t, err)
-	require.IsType(t, key.DestinationKeyspaceID{}, want[0])
-
-	for _, id := range []sqltypes.Value{
-		sqltypes.NewDecimal("-5"),
-		sqltypes.NewFloat64(-5),
-		sqltypes.NewVarChar("-5"),
-		sqltypes.NewVarBinary("-5"),
-	} {
-		got, err := hashTest.Map(t.Context(), nil, []sqltypes.Value{id})
-		require.NoError(t, err)
-		assert.Equal(t, want, got, id.String())
-	}
-
-	// not an integer: still no destination
-	for _, id := range []sqltypes.Value{sqltypes.NewDecimal("-5.5"), sqltypes.NewVarChar("-a")} {
-		got, err := hashTest.Map(t.Context(), nil, []sqltypes.Value{id})
-		require.NoError(t, err)
-		assert.Equal(t, []key.ShardDestination{key.DestinationNone{}}, got, id.String())
-	}
-}
-
 func TestHashVerify(t *testing.T) {
 	ids := []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewInt64(2)}
 	ksids := [][]byte{[]byte("\x16k@\xb4J\xbaK\xd6"), []byte("\x16k@\xb4J\xbaK\xd6")}

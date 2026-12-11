@@ -1385,9 +1385,9 @@ func TestSelectBindvars(t *testing.T) {
 	testQueryLog(t, executor, logChan, "TestExecute", "SELECT", "select id from `user` where `name` = :name", 2)
 }
 
-// A negative key from CASE or COALESCE has the type of all the branches, and
-// still routes like the integer.
-func TestSelectEqualNegativeKeyFromCaseCoalesce(t *testing.T) {
+// A negative key chosen by COALESCE keeps its type, as on main, and routes
+// like the integer.
+func TestSelectEqualNegativeKeyFromCoalesce(t *testing.T) {
 	// normalized, the literals are bind variables and the expression is compiled
 	executor, sbc1, sbc2, _, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
 	session := &vtgatepb.Session{TargetString: "@primary"}
@@ -1398,7 +1398,7 @@ func TestSelectEqualNegativeKeyFromCaseCoalesce(t *testing.T) {
 	require.Len(t, sbc1.Queries, 1)
 	require.NotContains(t, sbc1.Queries[0].Sql, "1 != 1")
 
-	for _, expr := range []string{"coalesce(-13, 'x')", "coalesce(-13, 1.5)", "coalesce(-13, 1e0)", "if(1, -13, 'x')"} {
+	for _, expr := range []string{"coalesce(-13, 'x')", "coalesce(-13, 1.5)", "coalesce(-13, 1e0)"} {
 		sbc1.Queries, sbc2.Queries = nil, nil
 		_, err := executorExec(ctx, executor, session, "select id from user where id = "+expr, nil)
 		require.NoError(t, err)

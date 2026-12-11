@@ -160,8 +160,6 @@ func (vind *NumericStaticMap) Map(ctx context.Context, vcursor VCursor, ids []sq
 }
 
 func (vind *NumericStaticMap) Hash(id sqltypes.Value) ([]byte, error) {
-	// CASE and COALESCE can return an integer key as a DOUBLE or DECIMAL.
-	id = integralKey(id)
 	num, err := id.ToCastUint64()
 	if err != nil {
 		return nil, err

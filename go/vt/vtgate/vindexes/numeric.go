@@ -129,8 +129,6 @@ func (vind *Numeric) UnknownParams() []string {
 }
 
 func (*Numeric) Hash(id sqltypes.Value) ([]byte, error) {
-	// CASE and COALESCE can return an integer key as a DOUBLE or DECIMAL.
-	id = integralKey(id)
 	num, err := id.ToCastUint64()
 	if err != nil {
 		return nil, err
