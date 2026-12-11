@@ -471,6 +471,11 @@ func (ts *trafficSwitcher) deleteKeyspaceRoutingRules(ctx context.Context) error
 	reason := "Deleting rules for " + ts.SourceKeyspaceName()
 	return topotools.UpdateKeyspaceRoutingRules(ctx, ts.TopoServer(), reason,
 		func(ctx context.Context, rules *map[string]string) error {
+			// The routing rules lock can take long enough to get for the
+			// keyspace lock's lease to expire.
+			if err := checkKeyspaceLock(ctx, ts.TargetKeyspaceName()); err != nil {
+				return err
+			}
 			for _, suffix := range tabletTypeSuffixes {
 				delete(*rules, ts.SourceKeyspaceName()+suffix)
 			}
@@ -565,12 +570,26 @@ func (ts *trafficSwitcher) dropParticipatingTablesFromKeyspace(ctx context.Conte
 	for _, tableName := range ts.Tables() {
 		delete(vschema.Tables, tableName)
 	}
+	if err := checkKeyspaceLock(ctx, keyspace); err != nil {
+		return err
+	}
 	return ts.TopoServer().SaveVSchema(ctx, vschema)
+}
+
+// checkKeyspaceLock returns an error if the lock on the keyspace has been lost.
+func checkKeyspaceLock(ctx context.Context, keyspace string) error {
+	if err := topo.CheckKeyspaceLocked(ctx, keyspace); err != nil {
+		return vterrors.Wrapf(err, "%s keyspace lock was lost", keyspace)
+	}
+	return nil
 }
 
 func (ts *trafficSwitcher) removeSourceTables(ctx context.Context, removalType TableRemovalType) error {
 	err := ts.ForAllSources(func(source *MigrationSource) error {
 		for _, tableName := range ts.Tables() {
+			if err := checkKeyspaceLock(ctx, ts.SourceKeyspaceName()); err != nil {
+				return err
+			}
 			primaryDbName, err := sqlescape.EnsureEscaped(source.GetPrimary().DbName())
 			if err != nil {
 				return err
@@ -1383,6 +1402,9 @@ func (ts *trafficSwitcher) removeTargetTables(ctx context.Context) error {
 		err := ts.ForAllTargets(func(target *MigrationTarget) error {
 			ts.Logger().Infof("ForAllTargets: %+v", target)
 			for _, tableName := range ts.Tables() {
+				if err := checkKeyspaceLock(ctx, ts.TargetKeyspaceName()); err != nil {
+					return err
+				}
 				primaryDbName, err := sqlescape.EnsureEscaped(target.GetPrimary().DbName())
 				if err != nil {
 					return err
@@ -1447,6 +1469,9 @@ func (ts *trafficSwitcher) removeTargetTables(ctx context.Context) error {
 			for _, td := range sd.TableDefinitions {
 				if schema.IsInternalOperationTableName(td.Name) {
 					continue
+				}
+				if err := checkKeyspaceLock(ctx, ts.TargetKeyspaceName()); err != nil {
+					return err
 				}
 
 				tableName, err := sqlescape.EnsureEscaped(td.Name)

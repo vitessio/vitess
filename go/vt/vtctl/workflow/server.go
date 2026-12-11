@@ -2218,13 +2218,13 @@ func checkKeyspaceLocksHeld(ctx context.Context, ts *trafficSwitcher, ignoreSour
 		return nil
 	}
 	if !ignoreSourceKeyspace {
-		if err := topo.CheckKeyspaceLocked(ctx, ts.SourceKeyspaceName()); err != nil {
-			return vterrors.Wrapf(err, "%s keyspace lock was lost", ts.SourceKeyspaceName())
+		if err := checkKeyspaceLock(ctx, ts.SourceKeyspaceName()); err != nil {
+			return err
 		}
 	}
 	if ignoreSourceKeyspace || ts.TargetKeyspaceName() != ts.SourceKeyspaceName() {
-		if err := topo.CheckKeyspaceLocked(ctx, ts.TargetKeyspaceName()); err != nil {
-			return vterrors.Wrapf(err, "%s keyspace lock was lost", ts.TargetKeyspaceName())
+		if err := checkKeyspaceLock(ctx, ts.TargetKeyspaceName()); err != nil {
+			return err
 		}
 	}
 	return nil

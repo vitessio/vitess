@@ -735,7 +735,11 @@ func TestDeleteKeyspaceRoutingRulesPreservesUnrelated(t *testing.T) {
 		return nil
 	}))
 
-	err = ts.deleteKeyspaceRoutingRules(ctx)
+	// The workflow actions hold the target keyspace lock when deleting the rules.
+	lockCtx, unlock, err := env.ts.LockKeyspace(ctx, targetKeyspaceName, "test")
+	require.NoError(t, err)
+	defer unlock(&err)
+	err = ts.deleteKeyspaceRoutingRules(lockCtx)
 	require.NoError(t, err)
 
 	got, err := topotools.GetKeyspaceRoutingRules(ctx, env.ts)
