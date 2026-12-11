@@ -143,7 +143,7 @@ func TestMain(m *testing.M) {
 		}
 
 		extraArgs, grpcPort, mysqlPort := clusterInstance.VtGateExtraArgs, clusterInstance.VtgateGrpcPort, clusterInstance.VtgateMySQLPort
-		clusterInstance.VtGateExtraArgs = []string{"--lock-heartbeat-time", "2s", "--mysql-server-version", "8.0.40"}
+		clusterInstance.VtGateExtraArgs = []string{"--mysql-server-version", "8.0.40"}
 		vtgate80 := clusterInstance.NewVtgateInstance()
 		clusterInstance.VtGateExtraArgs, clusterInstance.VtgateGrpcPort, clusterInstance.VtgateMySQLPort = extraArgs, grpcPort, mysqlPort
 		vtgate80.MySQLServerSocketPath = path.Join(clusterInstance.TmpDirectory, "mysql80.sock")

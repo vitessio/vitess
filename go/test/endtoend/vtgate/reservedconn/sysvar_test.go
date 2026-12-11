@@ -1371,14 +1371,14 @@ func TestCorrectiveSetInTransaction(t *testing.T) {
 	}
 }
 
-// TestSetVarOnReservedAndLockConnections: on a vtgate that advertises MySQL
+// TestSetVarOnReservedConnections: on a vtgate that advertises MySQL
 // 8.0, a SET of a variable a SET_VAR hint carries goes to the reserved
 // connections. A value MySQL refuses fails the SET, and the reserved
 // connection keeps working. An accepted value reaches a reserved connection.
 // The lock connection doesn't get the SET, and catches up before its next
 // lock function, so with only a lock connection a refused value fails that
 // function until a corrective SET.
-func TestSetVarOnReservedAndLockConnections(t *testing.T) {
+func TestSetVarOnReservedConnections(t *testing.T) {
 	connect := func(t *testing.T) *mysql.Conn {
 		conn, err := mysql.Connect(t.Context(), &vtParams80)
 		require.NoError(t, err)

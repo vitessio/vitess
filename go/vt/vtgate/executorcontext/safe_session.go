@@ -1003,14 +1003,15 @@ func (session *SafeSession) SetSystemVariable(name string, expr string) {
 }
 
 // SetSystemVariableToSend stores the system variable ahead of a set the
-// caller sends to the shard sessions on targets, so a connection that the call reserves, or a transaction with
-// no reserved connection, gets it in its pre-queries. Each of those reserved
-// connections already at the session's settings version moves to the new
-// version, as the set brings it the value. When the value changes, it
-// returns a func that restores the previous value and version, for a send
-// that failed. The restore also marks each of those reserved connections it
-// didn't move: the catch-up before the set may have applied the value there,
-// whatever error the send then met. It returns nil when nothing changed.
+// caller sends to the shard sessions on targets, so a connection that the
+// call reserves, or a transaction with no reserved connection, gets it in
+// its pre-queries. Each of those reserved connections already at the
+// session's settings version moves to the new version, as the set brings it
+// the value. When the value changes, it returns a func that restores the
+// previous value and version, for a send that failed. The restore also marks
+// each of those reserved connections it didn't move: the catch-up before the
+// set may have applied the value there, whatever error the send then met. It
+// returns nil when nothing changed.
 func (session *SafeSession) SetSystemVariableToSend(name string, expr string, targets []*querypb.Target) (restore func()) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
