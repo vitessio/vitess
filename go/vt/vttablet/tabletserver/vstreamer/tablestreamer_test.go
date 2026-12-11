@@ -83,68 +83,54 @@ func TestTableStreamer(t *testing.T) {
 // or stale heartbeats when tableStreamer transitions to the next table.
 func TestTableStreamerHeartbeatWaitsBeforeNextTable(t *testing.T) {
 	originalInterval := rowStreamertHeartbeatInterval
+	originalHook := rowStreamerBeforeReturn
 	beforeNumTables := engine.tableStreamerNumTables.Get()
 	t.Cleanup(func() {
 		rowStreamertHeartbeatInterval = originalInterval
+		rowStreamerBeforeReturn = originalHook
 		engine.tableStreamerNumTables.Set(beforeNumTables)
 	})
 	rowStreamertHeartbeatInterval = 500 * time.Microsecond
 
-	stmts := []string{
-		"create table t1(id int auto_increment primary key, val mediumtext)",
-		"create table t2(id int primary key, val varchar(128))",
-		"insert into t2 values (1, 'hello')",
-		"insert into t1(val) values (repeat('a', 32768))",
-		"insert into t1(val) values (repeat('x', 500)), (repeat('x', 500)), (repeat('x', 500)), (repeat('x', 500)), (repeat('x', 500)), (repeat('x', 500)), (repeat('x', 500)), (repeat('x', 500)), (repeat('x', 500)), (repeat('x', 500))",
-	}
-	for range 12 {
-		stmts = append(stmts, "insert into t1(val) select val from t1 where id > 1")
-	}
 	t.Cleanup(func() {
 		execStatements(t, []string{
 			"drop table if exists t1",
 			"drop table if exists t2",
 		})
 	})
-	execStatements(t, stmts)
-
-	pinConn, err := env.Mysqld.GetDbaConnection(t.Context())
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_, _ = pinConn.ExecuteFetch("rollback", 1, false)
-		pinConn.Close()
+	execStatements(t, []string{
+		"create table t1(id int primary key, val varchar(128))",
+		"create table t2(id int primary key, val varchar(128))",
+		"insert into t1 values (1, 'a')",
+		"insert into t2 values (1, 'hello')",
 	})
-	_, err = pinConn.ExecuteFetch("use vttest", 1, false)
-	require.NoError(t, err)
-	_, err = pinConn.ExecuteFetch("begin", 1, false)
-	require.NoError(t, err)
-	_, err = pinConn.ExecuteFetch("select count(*) from t1", 1, false)
-	require.NoError(t, err)
-
-	execStatements(t, []string{"delete from t1 where id > 1"})
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
 	var (
-		activeSends      atomic.Int32
-		concurrentSend   atomic.Bool
-		t1RowsSeen       atomic.Int32
-		t1HeartbeatCount atomic.Int32
-		t2Started        atomic.Bool
-		staleHeartbeat   atomic.Bool
-		t2Entered        = make(chan struct{})
-		closeT2Entered   sync.Once
+		activeSends             atomic.Int32
+		concurrentSend          atomic.Bool
+		t1RowsSeen              atomic.Int32
+		t1HeartbeatCount        atomic.Int32
+		t2Started               atomic.Bool
+		staleHeartbeat          atomic.Bool
+		t1HeartbeatStarted      = make(chan struct{})
+		closeT1HeartbeatStarted sync.Once
+		t2Entered               = make(chan struct{})
+		closeT2Entered          sync.Once
+		waitT1Heartbeat         sync.Once
 	)
-
-	options := &binlogdatapb.VStreamOptions{
-		ConfigOverrides: map[string]string{
-			"vstream-dynamic-packet-size": "false",
-			"vstream-packet-size":         "1",
-		},
+	rowStreamerBeforeReturn = func() {
+		waitT1Heartbeat.Do(func() {
+			select {
+			case <-t1HeartbeatStarted:
+			case <-ctx.Done():
+			}
+		})
 	}
 
-	err = engine.StreamTables(ctx, func(resp *binlogdatapb.VStreamTablesResponse) error {
+	err := engine.StreamTables(ctx, func(resp *binlogdatapb.VStreamTablesResponse) error {
 		if activeSends.Add(1) > 1 {
 			concurrentSend.Store(true)
 		}
@@ -161,9 +147,12 @@ func TestTableStreamerHeartbeatWaitsBeforeNextTable(t *testing.T) {
 					staleHeartbeat.Store(true)
 				}
 				t1HeartbeatCount.Add(1)
+				closeT1HeartbeatStarted.Do(func() {
+					close(t1HeartbeatStarted)
+				})
 				select {
 				case <-t2Entered:
-				case <-time.After(300 * time.Millisecond):
+				case <-time.After(100 * time.Millisecond):
 				}
 			}
 		case "t2":
@@ -173,7 +162,7 @@ func TestTableStreamerHeartbeatWaitsBeforeNextTable(t *testing.T) {
 			})
 		}
 		return nil
-	}, options)
+	}, nil)
 
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, t1HeartbeatCount.Load(), int32(1), "expected at least one heartbeat while streaming t1")

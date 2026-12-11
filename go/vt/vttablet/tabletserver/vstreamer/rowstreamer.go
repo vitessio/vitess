@@ -44,7 +44,12 @@ import (
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
-var rowStreamertHeartbeatInterval = 10 * time.Second
+var (
+	rowStreamertHeartbeatInterval = 10 * time.Second
+
+	// rowStreamerBeforeReturn is an optional test hook called before streamQuery returns nil.
+	rowStreamerBeforeReturn func()
+)
 
 type RowStreamerMode int32
 
@@ -538,6 +543,10 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 		if err != nil {
 			return err
 		}
+	}
+
+	if rowStreamerBeforeReturn != nil {
+		rowStreamerBeforeReturn()
 	}
 
 	return nil
