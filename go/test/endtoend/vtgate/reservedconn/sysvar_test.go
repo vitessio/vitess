@@ -905,7 +905,7 @@ func connValue(t *testing.T, conn *mysql.Conn, variable string) (value, connID s
 func TestTargetedSetReachesOtherConnections(t *testing.T) {
 	conn, err := mysql.Connect(t.Context(), &vtParams)
 	require.NoError(t, err)
-	defer conn.Close()
+	t.Cleanup(conn.Close)
 
 	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
 	utils.Exec(t, conn, "create temporary table catchup_temp(id bigint primary key)")
@@ -929,7 +929,7 @@ func TestTargetedSetReachesOtherConnections(t *testing.T) {
 func TestCatchUpInsideTransaction(t *testing.T) {
 	conn, err := mysql.Connect(t.Context(), &vtParams)
 	require.NoError(t, err)
-	defer conn.Close()
+	t.Cleanup(conn.Close)
 	utils.Exec(t, conn, "delete from test where id in (701, 705)")
 
 	// A temporary table reserves a connection on each shard. Without one, the
@@ -973,7 +973,7 @@ func TestCatchUpInsideTransaction(t *testing.T) {
 func TestFlagVariableCatchUp(t *testing.T) {
 	conn, err := mysql.Connect(t.Context(), &vtParams)
 	require.NoError(t, err)
-	defer conn.Close()
+	t.Cleanup(conn.Close)
 
 	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
 	utils.Exec(t, conn, "create temporary table catchup_flags(id bigint)")
@@ -996,7 +996,7 @@ func TestFlagVariableCatchUp(t *testing.T) {
 func TestSetExplicitDefaultsInTransaction(t *testing.T) {
 	conn, err := mysql.Connect(t.Context(), &vtParams)
 	require.NoError(t, err)
-	defer conn.Close()
+	t.Cleanup(conn.Close)
 	utils.Exec(t, conn, "delete from test where id in (702, 706)")
 
 	before := map[string]string{}
@@ -1055,7 +1055,7 @@ func TestSetBeforeTransaction(t *testing.T) {
 		t.Run(fmt.Sprintf("targeted=%v", targeted), func(t *testing.T) {
 			conn, err := mysql.Connect(t.Context(), &vtParams)
 			require.NoError(t, err)
-			defer conn.Close()
+			t.Cleanup(conn.Close)
 
 			utils.Exec(t, conn, "set explicit_defaults_for_timestamp = 0")
 			utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
@@ -1091,7 +1091,7 @@ func TestSetBeforeTransaction(t *testing.T) {
 func TestTargetedSetOpensTransaction(t *testing.T) {
 	conn, err := mysql.Connect(t.Context(), &vtParams)
 	require.NoError(t, err)
-	defer conn.Close()
+	t.Cleanup(conn.Close)
 
 	utils.Exec(t, conn, "set explicit_defaults_for_timestamp = 0")
 	utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
@@ -1112,7 +1112,7 @@ func TestTargetedSetOpensTransaction(t *testing.T) {
 func TestInvalidReservedConnValueRecovers(t *testing.T) {
 	conn, err := mysql.Connect(t.Context(), &vtParams)
 	require.NoError(t, err)
-	defer conn.Close()
+	t.Cleanup(conn.Close)
 
 	utils.Exec(t, conn, "set @@default_week_format = '1x'")
 	_, err = utils.ExecAllowError(t, conn, "select id from test where id = 1")
@@ -1220,7 +1220,7 @@ func TestFailedSetMarksBehindConnection(t *testing.T) {
 func TestStreamingCatchUp(t *testing.T) {
 	conn, err := mysql.Connect(t.Context(), &vtParams)
 	require.NoError(t, err)
-	defer conn.Close()
+	t.Cleanup(conn.Close)
 
 	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
 	utils.Exec(t, conn, "create temporary table stream_temp(id bigint)")
@@ -1241,7 +1241,7 @@ func TestStreamingCatchUp(t *testing.T) {
 func TestSettingsPoolTransactionBadSet(t *testing.T) {
 	conn, err := mysql.Connect(t.Context(), &vtParams)
 	require.NoError(t, err)
-	defer conn.Close()
+	t.Cleanup(conn.Close)
 	utils.Exec(t, conn, "delete from test where id in (703, 707)")
 
 	utils.Exec(t, conn, "set sql_safe_updates = 0")
@@ -1278,7 +1278,7 @@ func TestSettingsPoolTransactionPartlyRefusedSet(t *testing.T) {
 	addTestZone(t)
 	conn, err := mysql.Connect(t.Context(), &vtParams)
 	require.NoError(t, err)
-	defer conn.Close()
+	t.Cleanup(conn.Close)
 	utils.Exec(t, conn, "delete from test where id in (703, 707)")
 	utils.Exec(t, conn, "set sql_safe_updates = 0")
 	utils.Exec(t, conn, "begin")
@@ -1344,7 +1344,7 @@ func TestCorrectiveSetInTransaction(t *testing.T) {
 	addTestZone(t)
 	conn, err := mysql.Connect(t.Context(), &vtParams)
 	require.NoError(t, err)
-	defer conn.Close()
+	t.Cleanup(conn.Close)
 	utils.Exec(t, conn, "set time_zone = '+00:00'")
 	for _, shard := range []string{"-80", "80-"} {
 		utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")

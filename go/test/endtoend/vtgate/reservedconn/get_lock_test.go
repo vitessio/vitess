@@ -297,7 +297,7 @@ func TestTargetedSetEvaluatesLockFunctionOnReservedConn(t *testing.T) {
 func TestLockNameUnderSessionTimeZone(t *testing.T) {
 	conn, err := mysql.Connect(t.Context(), &vtParams)
 	require.NoError(t, err)
-	defer conn.Close()
+	t.Cleanup(conn.Close)
 	other, err := mysql.Connect(t.Context(), &vtParams)
 	require.NoError(t, err)
 	defer other.Close()
