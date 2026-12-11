@@ -4813,6 +4813,33 @@ func TestSetVarInSingleTransaction(t *testing.T) {
 	})
 }
 
+// TestSetInSingleTransactionFailsAtProbe: a SET of a variable a SET_VAR hint
+// can't carry, in a SINGLE transaction that wrote to another shard, fails at
+// the probe as on main. Nothing is sent to the write shard, the session isn't
+// reserved, and the next transaction is unaffected.
+func TestSetInSingleTransactionFailsAtProbe(t *testing.T) {
+	env := newSettingsEnv(t)
+	other := env.primaries["40-60"]
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{
+		TargetString:         KsTestSharded,
+		EnableSystemSettings: true,
+		TransactionMode:      vtgatepb.TransactionMode_SINGLE,
+	})
+	env.exec(t, session, "begin")
+	env.exec(t, session, "update user set a = 2 where id = 3")
+	sent(other)
+
+	err := env.execErr(session, "set time_zone = '+01:00'")
+	require.ErrorContains(t, err, "multi-db transaction attempted")
+	assert.Empty(t, sqls(sent(other)), "the write shard gets nothing from the set")
+	assert.False(t, session.InReservedConn(), "the session isn't reserved")
+
+	env.exec(t, session, "rollback")
+	env.exec(t, session, "begin")
+	env.exec(t, session, "update user set a = 2 where id = 1")
+	env.exec(t, session, "commit")
+}
+
 // TestSetVarRefusedInTransaction: in a transaction no reserved connection is
 // in yet, a SET of a variable a SET_VAR hint carries joins one reserved
 // connection to the transaction to check the value, so a value MySQL refuses

@@ -593,9 +593,15 @@ func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor
 	if err != nil {
 		return false, "", err
 	}
-	// The probe writes no data, so it counts as a read for a SINGLE transaction.
-	vcursor.Session().SetExecReadQuery(true)
-	defer vcursor.Session().SetExecReadQuery(false)
+	// The probe writes no data. When the value goes through a SET_VAR hint,
+	// the set that follows counts as a read, so the probe counts as a read
+	// for a SINGLE transaction too. Otherwise the set counts as a write, and
+	// the probe stays a write, so a SINGLE transaction the set would make
+	// cross-shard fails here, before anything is reserved or sent, as on main.
+	if svs.SupportSetVar && vcursor.CanUseSetVar() && sysvars.IsSafeSetVarValue(svs.Expr) {
+		vcursor.Session().SetExecReadQuery(true)
+		defer vcursor.Session().SetExecReadQuery(false)
+	}
 	qr, err := execShard(ctx, nil /*primitive*/, vcursor, sysVarExprValidationQuery, res.BindVars, rss[0], false /* rollbackOnError */, false /* canAutocommit */, false /*fetchLastInsertID*/)
 	if err != nil {
 		return false, "", err
