@@ -18,6 +18,7 @@ package maintained
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -117,6 +118,18 @@ type instance struct {
 	failures    int
 	nextAttempt time.Time
 	lastErr     string
+	// throttled is set while the instance's seed waits for the throttler.
+	throttled bool
+
+	// installedAt is when the current value was installed. invalidatedAt
+	// and servedFor record an invalidation of a serving value for the engine
+	// to schedule the reseed (see Engine.scheduleReseedLocked), which clears
+	// them; quickInvalidations counts invalidations in a row that came within
+	// Config.StableAfter of their install.
+	installedAt        time.Time
+	invalidatedAt      time.Time
+	servedFor          time.Duration
+	quickInvalidations int
 }
 
 func newInstance(spec Spec, maint Maintainer, dbName string, notify func()) *instance {
@@ -147,6 +160,8 @@ func (in *instance) invalidateLocked(r Reason) {
 	}
 	if in.state == StateServing {
 		in.stats.invalidated(r)
+		now := time.Now()
+		in.invalidatedAt, in.servedFor = now, now.Sub(in.installedAt)
 	}
 	if in.value != nil && in.pending {
 		in.value.DiscardPending()
@@ -200,6 +215,7 @@ func (in *instance) installLocked(v Value, pos replication.Position) bool {
 	}
 	in.value = v
 	in.pos = pos
+	in.installedAt = time.Now()
 	in.state = StateServing
 	in.reason = ReasonNone
 	in.epoch++
@@ -301,7 +317,11 @@ func (in *instance) row(epoch uint64, rc *binlogdatapb.RowChange) {
 		return
 	}
 	if err := in.value.OnRow(rc); err != nil {
-		in.invalidateLocked(ReasonRow)
+		if errors.As(err, new(*rowImageError)) {
+			in.invalidateLocked(ReasonRowImage)
+		} else {
+			in.invalidateLocked(ReasonRow)
+		}
 		return
 	}
 	in.pending = true
@@ -511,6 +531,20 @@ type Status struct {
 	Value    any    `json:"value,omitempty"`
 	Failures int    `json:"seed_failures,omitempty"`
 	LastErr  string `json:"last_seed_error,omitempty"`
+	// QuickInvalidations counts the invalidations in a row that came within
+	// Config.StableAfter of their seed.
+	QuickInvalidations int `json:"quick_invalidations,omitempty"`
+	// NextSeed is when the next seed may start, if that is in the future.
+	NextSeed string `json:"next_seed,omitempty"`
+	// Throttled is set while the instance's seed waits for the tablet
+	// throttler.
+	Throttled bool `json:"throttled,omitempty"`
+}
+
+func (in *instance) setThrottled(t bool) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.throttled = t
 }
 
 func (in *instance) status() Status {
@@ -522,6 +556,12 @@ func (in *instance) status() Status {
 		Reason:   in.reason,
 		Failures: in.failures,
 		LastErr:  in.lastErr,
+
+		QuickInvalidations: in.quickInvalidations,
+		Throttled:          in.throttled,
+	}
+	if !in.servingLocked() && in.nextAttempt.After(time.Now()) {
+		s.NextSeed = in.nextAttempt.UTC().Format(time.RFC3339)
 	}
 	if in.servingLocked() {
 		s.Position = replication.EncodePosition(in.pos)

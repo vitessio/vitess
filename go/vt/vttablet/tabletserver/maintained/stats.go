@@ -28,6 +28,8 @@ type engineStats struct {
 	seedFailures   *stats.Counter
 	streamRestarts *stats.Counter
 	invalidations  *stats.CountersWithSingleLabel
+	reseedsDelayed *stats.Counter
+	seedsThrottled *stats.Counter
 }
 
 // ExportStats publishes the engine's metrics on exp. Call it once, before Add
@@ -39,6 +41,8 @@ func (e *Engine) ExportStats(exp *servenv.Exporter) {
 		seedFailures:   exp.NewCounter("MaintainedStateSeedFailures", "Maintained-state seeds that failed"),
 		streamRestarts: exp.NewCounter("MaintainedStateStreamRestarts", "Maintained-state streams that ended and were restarted"),
 		invalidations:  exp.NewCountersWithSingleLabel("MaintainedStateInvalidations", "Serving maintained-state instances that lost their value, by reason", "Reason"),
+		reseedsDelayed: exp.NewCounter("MaintainedStateReseedsDelayed", "Maintained-state reseeds held back because the value was invalidated soon after its seed"),
+		seedsThrottled: exp.NewCounter("MaintainedStateSeedsThrottled", "Maintained-state seeds that waited for the tablet throttler before starting"),
 	}
 	exp.NewGaugesFuncWithMultiLabels("MaintainedStateInstances", "Maintained-state instances by state", []string{"State"}, e.countByState)
 
@@ -77,5 +81,17 @@ func (s *engineStats) streamRestarted() {
 func (s *engineStats) invalidated(r Reason) {
 	if s != nil {
 		s.invalidations.Add(string(r), 1)
+	}
+}
+
+func (s *engineStats) reseedDelayed() {
+	if s != nil {
+		s.reseedsDelayed.Add(1)
+	}
+}
+
+func (s *engineStats) seedThrottled() {
+	if s != nil {
+		s.seedsThrottled.Add(1)
 	}
 }

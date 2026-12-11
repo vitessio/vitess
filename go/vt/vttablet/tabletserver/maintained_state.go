@@ -27,6 +27,9 @@ import (
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/maintained"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/maintained/checksum"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle/base"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle/throttlerapp"
 )
 
 // maintainedStateFlags are the maintained-state engine's settings. The engine
@@ -77,6 +80,7 @@ func (tsv *TabletServer) initMaintainedState(flags maintainedStateFlags) error {
 		return vterrors.Wrap(err, "maintained-state")
 	}
 	e.ExportStats(tsv.exporter)
+	e.SetThrottler(throttle.NewBackgroundClient(tsv.lagThrottler, throttlerapp.MaintainedStateName, base.UndefinedScope))
 	e.Register(checksum.NewMaintainer())
 	for _, table := range flags.checksumTables {
 		if table = strings.TrimSpace(table); table == "" {

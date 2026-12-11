@@ -18,6 +18,23 @@ package maintained
 
 import binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 
+// RowImageError marks err, returned by Value.OnRow, as caused by a row
+// change that lacks column values the value needs, such as a MINIMAL row
+// image. The instance is invalidated with ReasonRowImage rather than
+// ReasonRow, and reseeded with the usual backoff after a quick invalidation,
+// so a session that keeps logging such images can't keep reseeding it.
+func RowImageError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &rowImageError{err}
+}
+
+type rowImageError struct{ err error }
+
+func (e *rowImageError) Error() string { return e.err.Error() }
+func (e *rowImageError) Unwrap() error { return e.err }
+
 // Partial reports whether a row change lacks some column values: when
 // binlog_row_image=NOBLOB left out BLOB/TEXT/JSON columns, when a session's
 // binlog_row_image=MINIMAL logged only the key in the before image or only the

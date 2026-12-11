@@ -132,7 +132,7 @@ func (m *Maintainer) Seed(ctx context.Context, spec maintained.Spec, src *mainta
 			covered: true,
 		}
 		if !rowhash.Supported(f.Type) {
-			return nil, vterrors.Errorf(vtrpcpb.Code_UNIMPLEMENTED, "table %s: column %s has type %v, which a checksum can't hash", src.Table, f.Name, f.Type)
+			return nil, maintained.UnsupportedError(vterrors.Errorf(vtrpcpb.Code_UNIMPLEMENTED, "table %s: column %s has type %v, which a checksum can't hash", src.Table, f.Name, f.Type))
 		}
 		blobs = blobs || (noBlobOmits(f.Type) && !cols[i].pk)
 	}
@@ -380,8 +380,8 @@ func (v *value) hash(im, base *image) (rowhash.Sum, error) {
 			// partially, leaving those columns out.
 			v.sawNoBlob()
 		}
-		return rowhash.Sum{}, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
-			"table %s: a row image lacks the values of %s", v.table, strings.Join(missing, ", "))
+		return rowhash.Sum{}, maintained.RowImageError(vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"table %s: a row image lacks the values of %s", v.table, strings.Join(missing, ", ")))
 	}
 	return v.hasher.Hash(v.scratch)
 }

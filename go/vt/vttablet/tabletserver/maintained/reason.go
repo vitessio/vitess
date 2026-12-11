@@ -28,6 +28,17 @@ const (
 	ReasonSeeding Reason = "seeding"
 	// ReasonSeedFailed means the last seed failed.
 	ReasonSeedFailed Reason = "seed_failed"
+	// ReasonTableMissing means the table doesn't exist. The engine keeps
+	// looking for it, with a backoff of at most 30s, but counts and logs
+	// only the first look as a failed seed.
+	ReasonTableMissing Reason = "table_missing"
+	// ReasonUnsupported means the table, its data or the instance's settings
+	// don't allow a value, as a seed reported with UnsupportedError: a
+	// column type the maintainer can't read, say, or more buckets than it
+	// keeps. Retrying won't help until one of them changes, so the engine
+	// retries only every Config.MaxReseedDelay, without counting or logging
+	// each retry as a failed seed.
+	ReasonUnsupported Reason = "unsupported"
 	// ReasonDDL means a DDL changed the table or a column the instance reads.
 	ReasonDDL Reason = "ddl"
 	// ReasonUnparseableDDL means a DDL on a watched table couldn't be parsed.
@@ -40,6 +51,9 @@ const (
 	ReasonBind Reason = "bind"
 	// ReasonRow means the value couldn't apply a row change.
 	ReasonRow Reason = "row"
+	// ReasonRowImage means a row change lacked column values the value
+	// needs, as under binlog_row_image=MINIMAL. See RowImageError.
+	ReasonRowImage Reason = "row_image"
 	// ReasonNoFields means a row change arrived before the table's columns.
 	ReasonNoFields Reason = "no_fields"
 	// ReasonProtocol means the stream's events were out of the expected order.
@@ -50,6 +64,9 @@ const (
 	// ReasonStreamError means the stream failed in a way that may have lost
 	// events.
 	ReasonStreamError Reason = "stream_error"
+	// ReasonBinlogsPurged means the server no longer has the binary logs the
+	// stream needed to continue from the instance's position.
+	ReasonBinlogsPurged Reason = "binlogs_purged"
 	// ReasonRemoved means the instance was removed.
 	ReasonRemoved Reason = "removed"
 	// ReasonClosed means the engine closed.

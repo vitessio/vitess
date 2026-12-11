@@ -122,6 +122,7 @@ func testConfig() maintained.Config {
 	cfg := maintained.DefaultConfig()
 	cfg.MinRetryDelay = 50 * time.Millisecond
 	cfg.MaxRetryDelay = time.Second
+	cfg.MaxReseedDelay = time.Second
 	return cfg
 }
 
@@ -519,6 +520,47 @@ func TestChecksumMinimal(t *testing.T) {
 	finalCheck(t, e, m.Maintainer, "cmin")
 }
 
+// TestChecksumMinimalLoop checks that a session that keeps logging MINIMAL
+// row images can't keep reseeding the checksum: each quick invalidation
+// doubles the wait for the next seed, and once the writes stop, the checksum
+// serves again and follows the table exactly.
+func TestChecksumMinimalLoop(t *testing.T) {
+	exec(t, "create table cml (id bigint primary key, v int)", "insert into cml values (1, 0), (2, 0), (3, 0)")
+	t.Cleanup(func() { exec(t, "drop table if exists cml") })
+
+	cfg := testConfig()
+	cfg.StableAfter = time.Minute
+	cfg.MaxReseedDelay = 400 * time.Millisecond
+	m := &countingMaintainer{Maintainer: NewMaintainer()}
+	e, err := maintained.NewEngine(cfg, vse, env.TabletEnv.Config().DB.FilteredWithDB(), testenv.DBName, sqlparser.NewTestParser())
+	require.NoError(t, err)
+	e.Register(m)
+	e.Open(topodatapb.TabletType_PRIMARY)
+	t.Cleanup(e.Close)
+	key := Spec{Table: "cml"}.Key()
+	require.NoError(t, e.Add(Spec{Table: "cml"}))
+	waitServing(t, e, key)
+
+	w := startWriters(t, 1, []string{"set @@session.binlog_row_image = 'minimal'"}, func(rng *rand.Rand, _ int, conn *mysql.Conn) error {
+		_, err := conn.ExecuteFetch(fmt.Sprintf("update cml set v = v + 1 where id = %d", 1+rng.IntN(3)), 0, false)
+		return err
+	})
+	waitFor(t, e, key, func(s maintained.Status) bool { return s.Reason == maintained.ReasonRowImage })
+	time.Sleep(3 * time.Second)
+	st, _ := status(e, key)
+	w.stop()
+	seeds := m.seeds.Load()
+	t.Logf("%d writes, %d seeds; status %+v", w.n.Load(), seeds, st)
+	// The delays run 50ms, 100ms, 200ms, then 400ms: about ten seeds in 3s,
+	// where every write would otherwise reseed.
+	assert.LessOrEqual(t, seeds, int64(16), "the checksum kept reseeding")
+	assert.Greater(t, w.n.Load(), 4*seeds, "too few writes to tell")
+	assert.Greater(t, st.QuickInvalidations, 2)
+
+	waitServing(t, e, key)
+	finalCheck(t, e, m.Maintainer, "cml")
+}
+
 // countingMaintainer counts the seeds of a Maintainer.
 type countingMaintainer struct {
 	*Maintainer
@@ -539,6 +581,6 @@ func TestChecksumRefusesGeometry(t *testing.T) {
 	e := newEngine(t, m, vse)
 	key := Spec{Table: "cg"}.Key()
 	require.NoError(t, e.Add(Spec{Table: "cg"}))
-	st := waitFor(t, e, key, func(s maintained.Status) bool { return s.Reason == maintained.ReasonSeedFailed })
+	st := waitFor(t, e, key, func(s maintained.Status) bool { return s.Reason == maintained.ReasonUnsupported })
 	assert.Contains(t, st.LastErr, "column g")
 }

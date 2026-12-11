@@ -18,15 +18,62 @@ package maintained
 
 import (
 	"context"
+	"errors"
 
 	"vitess.io/vitess/go/mysql"
 	"vitess.io/vitess/go/mysql/replication"
+	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/sqltypes"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/vstreamer"
 )
+
+// UnsupportedError marks err, returned by Maintainer.Seed, as one that
+// retrying won't fix until the table's schema or data, or the instance's
+// settings, change: a column type the maintainer can't read, say. The
+// instance is invalid with ReasonUnsupported, and retried only every
+// Config.MaxReseedDelay.
+func UnsupportedError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &unsupportedError{err}
+}
+
+type unsupportedError struct{ err error }
+
+func (e *unsupportedError) Error() string { return e.err.Error() }
+func (e *unsupportedError) Unwrap() error { return e.err }
+
+// seedFailureReason classifies a failed seed's error.
+func seedFailureReason(err error) Reason {
+	if _, ok := asError[*unsupportedError](err); ok {
+		return ReasonUnsupported
+	}
+	if sqlErr, ok := asError[*sqlerror.SQLError](err); ok && sqlErr.Number() == sqlerror.ERNoSuchTable {
+		return ReasonTableMissing
+	}
+	return ReasonSeedFailed
+}
+
+// asError is errors.AsType that also follows the causes of vterrors.Wrap,
+// which don't implement Unwrap.
+func asError[T error](err error) (T, bool) {
+	for err != nil {
+		if t, ok := errors.AsType[T](err); ok {
+			return t, true
+		}
+		wrapped, cause := vterrors.Unwrap(err)
+		if !wrapped {
+			break
+		}
+		err = cause
+	}
+	var zero T
+	return zero, false
+}
 
 // seedSessionQueries make a seed connection read values the way row images
 // carry them: in each column's own character set. The snapshot already reads
@@ -42,9 +89,13 @@ const cascadingFKQuery = "select constraint_name from information_schema.referen
 	"limit 1"
 
 // seedValue takes a consistent snapshot of the instance's table and has its
-// maintainer seed a value from it. Only one seed per Config.MaxConcurrentSeeds
-// runs at a time; cancelling ctx kills the seed's statements.
+// maintainer seed a value from it. It waits for the throttler first, if the
+// engine has one. Only one seed per Config.MaxConcurrentSeeds runs at a time;
+// cancelling ctx kills the seed's statements.
 func (e *Engine) seedValue(ctx context.Context, in *instance) (Value, replication.Position, error) {
+	if err := e.waitThrottler(ctx, in); err != nil {
+		return nil, replication.Position{}, err
+	}
 	select {
 	case e.seedSem <- struct{}{}:
 		defer func() { <-e.seedSem }()
@@ -93,8 +144,8 @@ func checkNoCascadingFK(conn *mysql.Conn, dbName, table string) error {
 		return err
 	}
 	if len(qr.Rows) > 0 {
-		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
-			"table %s has a cascading foreign key (%s), whose changes the binlog doesn't carry", table, qr.Rows[0][0].ToString())
+		return UnsupportedError(vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"table %s has a cascading foreign key (%s), whose changes the binlog doesn't carry", table, qr.Rows[0][0].ToString()))
 	}
 	return nil
 }

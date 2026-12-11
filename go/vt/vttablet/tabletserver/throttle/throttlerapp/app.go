@@ -80,6 +80,9 @@ const (
 	// source tablet through the same VStream RPC.
 	VTGateVStreamName Name = "vtgate-vstream"
 
+	// MaintainedStateName is checked before each maintained-state seed.
+	MaintainedStateName Name = "maintained-state"
+
 	BinlogWatcherName Name = "binlog-watcher"
 	MessagerName      Name = "messager"
 	SchemaTrackerName Name = "schema-tracker"

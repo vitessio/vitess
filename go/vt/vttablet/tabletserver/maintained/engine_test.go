@@ -81,6 +81,7 @@ func testConfig() Config {
 	cfg := DefaultConfig()
 	cfg.MinRetryDelay = 50 * time.Millisecond
 	cfg.MaxRetryDelay = time.Second
+	cfg.MaxReseedDelay = time.Second
 	return cfg
 }
 
@@ -429,7 +430,7 @@ func TestEngineDropTable(t *testing.T) {
 	waitServing(t, e, key)
 	exec(t, "drop table mt4")
 	// The reseed that follows fails, since the table is gone.
-	waitReason(t, e, key, ReasonSeedFailed)
+	waitReason(t, e, key, ReasonTableMissing)
 	_, err := e.AppliedPosition(key)
 	require.Error(t, err)
 }
@@ -444,7 +445,7 @@ func TestEngineRefusesCascadingFK(t *testing.T) {
 	e := newTestEngine(t, &rowCountMaintainer{})
 	key := rowCountSpec{table: "mt5c"}.Key()
 	require.NoError(t, e.Add(rowCountSpec{table: "mt5c"}))
-	waitReason(t, e, key, ReasonSeedFailed)
+	waitReason(t, e, key, ReasonUnsupported)
 	for _, s := range e.Status() {
 		if s.Key == key.String() {
 			assert.Contains(t, s.LastErr, "cascading foreign key")

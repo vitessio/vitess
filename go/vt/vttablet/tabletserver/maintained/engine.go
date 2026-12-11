@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"vitess.io/vitess/go/mysql/replication"
+	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/vt/dbconfigs"
 	"vitess.io/vitess/go/vt/log"
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
@@ -33,6 +34,7 @@ import (
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle/throttlerapp"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/vstreamer"
 )
@@ -58,6 +60,16 @@ type Config struct {
 	// without applying anything before every instance is reseeded, in case
 	// the stream can't continue from their position (purged binlogs, say).
 	MaxStreamFailures int
+	// StableAfter is how long a seeded value must keep serving for its
+	// invalidation to be reseeded at once. A value invalidated sooner is a
+	// quick invalidation: its next seed waits MinRetryDelay, doubling with
+	// each quick invalidation in a row, up to MaxReseedDelay. Each seed locks
+	// the table briefly and scans it, so a workload that keeps invalidating a
+	// value (say, a session that logs MINIMAL row images) must not keep
+	// reseeding it.
+	StableAfter time.Duration
+	// MaxReseedDelay bounds the wait after a quick invalidation.
+	MaxReseedDelay time.Duration
 }
 
 // DefaultConfig returns the default settings.
@@ -68,6 +80,8 @@ func DefaultConfig() Config {
 		MinRetryDelay:      time.Second,
 		MaxRetryDelay:      5 * time.Minute,
 		MaxStreamFailures:  5,
+		StableAfter:        10 * time.Minute,
+		MaxReseedDelay:     time.Hour,
 	}
 }
 
@@ -82,6 +96,10 @@ func (c Config) Validate() error {
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "retry delays %v..%v are invalid", c.MinRetryDelay, c.MaxRetryDelay)
 	case c.MaxStreamFailures < 1:
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "max stream failures %d is below 1", c.MaxStreamFailures)
+	case c.StableAfter <= 0:
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "stable-after %v is not positive", c.StableAfter)
+	case c.MaxReseedDelay < c.MinRetryDelay:
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "max reseed delay %v is below the min retry delay %v", c.MaxReseedDelay, c.MinRetryDelay)
 	}
 	return nil
 }
@@ -105,6 +123,10 @@ type Engine struct {
 	seedSem     chan struct{}
 	wg          sync.WaitGroup
 	stats       *engineStats
+
+	// throttler, if set, is checked before each seed, as throttleApp.
+	throttler   *throttle.Client
+	throttleApp throttlerapp.Name
 }
 
 // NewEngine returns a closed engine. cp connects to the tablet's database,
@@ -123,7 +145,44 @@ func NewEngine(cfg Config, streamer Streamer, cp dbconfigs.Connector, dbName str
 		instances:   make(map[Key]*instance),
 		wake:        make(chan struct{}, 1),
 		seedSem:     make(chan struct{}, cfg.MaxConcurrentSeeds),
+		throttleApp: throttlerapp.MaintainedStateName,
 	}, nil
+}
+
+// SetThrottler makes every seed wait until c's throttler lets it start, as
+// Online DDL and VReplication do: a seed holds a consistent snapshot, which
+// holds back InnoDB purge, and reads its table in full. Call it before Open.
+func (e *Engine) SetThrottler(c *throttle.Client) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.throttler = c
+}
+
+// waitThrottler returns once the throttler lets a seed of in start, or ctx
+// is done. While it waits, in's status says so.
+func (e *Engine) waitThrottler(ctx context.Context, in *instance) error {
+	for waited := false; ; waited = true {
+		e.mu.Lock()
+		c, app := e.throttler, e.throttleApp
+		e.mu.Unlock()
+		if c == nil {
+			return nil
+		}
+		if _, ok := c.ThrottleCheckOKOrWaitAppName(ctx, app); ok {
+			if waited {
+				in.setThrottled(false)
+			}
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			in.setThrottled(false)
+			return err
+		}
+		if !waited {
+			in.setThrottled(true)
+			e.stats.seedThrottled()
+		}
+	}
 }
 
 // Register adds a maintainer. Register it before adding its instances.
@@ -161,6 +220,7 @@ func (e *Engine) Open(tabletType topodatapb.TabletType) {
 		in.mu.Lock()
 		in.state, in.reason = StateSeeding, ReasonSeeding
 		in.failures, in.nextAttempt = 0, time.Time{}
+		in.invalidatedAt = time.Time{}
 		in.mu.Unlock()
 	}
 	e.wg.Go(e.run)
@@ -373,7 +433,15 @@ func (e *Engine) run() {
 			}
 			failures++
 			log.Warn("Maintained-state stream ended", slog.Any("error", err), slog.Int("failures", failures))
-			if failures >= e.cfg.MaxStreamFailures {
+			switch {
+			case binlogsPurged(err):
+				// No retry can continue from the members' position: reseed
+				// them now, rather than after MaxStreamFailures attempts.
+				for _, m := range stopped {
+					m.in.invalidateAt(m.epoch, ReasonBinlogsPurged)
+				}
+				failures = 0
+			case failures >= e.cfg.MaxStreamFailures:
 				for _, m := range stopped {
 					m.in.invalidateAt(m.epoch, ReasonStreamError)
 				}
@@ -382,6 +450,19 @@ func (e *Engine) run() {
 			retryAt = time.Now().Add(e.backoff(failures))
 		}
 	}
+}
+
+// missingTableRecheck bounds the wait between looks for a missing table.
+const missingTableRecheck = 30 * time.Second
+
+// binlogsPurged reports whether a stream failed because the server can't
+// send the binary logs from the stream's start position: MySQL error 1236,
+// which it returns when they were purged, or when the position has
+// transactions the server lacks. Either way no retry from that position can
+// succeed.
+func binlogsPurged(err error) bool {
+	sqlErr, ok := asError[*sqlerror.SQLError](err)
+	return ok && sqlErr.Number() == sqlerror.ERMasterFatalReadingBinlog
 }
 
 // member is a serving instance as of one install.
@@ -459,11 +540,37 @@ func (e *Engine) startPosition(members []*instance) (replication.Position, bool)
 }
 
 func (e *Engine) backoff(failures int) time.Duration {
-	d := e.cfg.MinRetryDelay
-	for i := 1; i < failures && d < e.cfg.MaxRetryDelay; i++ {
+	return doubling(e.cfg.MinRetryDelay, e.cfg.MaxRetryDelay, failures)
+}
+
+// doubling returns lo doubled n-1 times, at most hi.
+func doubling(lo, hi time.Duration, n int) time.Duration {
+	d := lo
+	for i := 1; i < n && d < hi; i++ {
 		d *= 2
 	}
-	return min(d, e.cfg.MaxRetryDelay)
+	return min(d, hi)
+}
+
+// scheduleReseedLocked decides when an instance invalidated while serving is
+// next seeded: at once if its value had served StableAfter, else after a
+// delay that doubles with each quick invalidation in a row.
+func (e *Engine) scheduleReseedLocked(in *instance) {
+	if in.invalidatedAt.IsZero() {
+		return
+	}
+	at, served := in.invalidatedAt, in.servedFor
+	in.invalidatedAt, in.servedFor = time.Time{}, 0
+	if served >= e.cfg.StableAfter {
+		in.quickInvalidations = 0
+		return
+	}
+	in.quickInvalidations++
+	next := at.Add(doubling(e.cfg.MinRetryDelay, e.cfg.MaxReseedDelay, in.quickInvalidations))
+	if next.After(in.nextAttempt) {
+		in.nextAttempt = next
+	}
+	e.stats.reseedDelayed()
 }
 
 // startDueSeeds starts a seed for each instance that needs one and whose
@@ -475,6 +582,7 @@ func (e *Engine) startDueSeeds(ctx context.Context) time.Time {
 	now := time.Now()
 	for _, in := range e.instances {
 		in.mu.Lock()
+		e.scheduleReseedLocked(in)
 		due := (in.state == StateSeeding || in.state == StateInvalid) && !in.seeding
 		if due && !slices.Contains(in.maint.TabletTypes(), e.tabletType) {
 			due = false
@@ -511,17 +619,32 @@ func (e *Engine) seed(ctx context.Context, cancel context.CancelFunc, in *instan
 		if in.installLocked(v, pos) {
 			e.stats.seeded()
 		}
-	} else {
+	}
+	quiet := false
+	if err != nil {
+		reason, delay := seedFailureReason(err), e.backoff(in.failures+1)
+		switch reason {
+		case ReasonTableMissing:
+			// Looking is cheap: the table lock fails at once. Look often
+			// enough to pick up a table soon after it is created, as
+			// MoveTables and Reshard create theirs.
+			delay = doubling(e.cfg.MinRetryDelay, min(e.cfg.MaxRetryDelay, missingTableRecheck), in.failures+1)
+		case ReasonUnsupported:
+			delay = e.cfg.MaxReseedDelay
+		}
+		// A missing table or an unsupported one fails the same way until
+		// something changes: count and log only its first failure.
+		quiet = reason != ReasonSeedFailed && in.reason == reason && in.lastErr == err.Error()
 		in.failures++
 		in.lastErr = err.Error()
-		in.nextAttempt = time.Now().Add(e.backoff(in.failures))
+		in.nextAttempt = time.Now().Add(delay)
 		if in.state != StateStopped {
-			in.state, in.reason = StateInvalid, ReasonSeedFailed
+			in.state, in.reason = StateInvalid, reason
 		}
 	}
 	in.mu.Unlock()
 
-	if err != nil && !errors.Is(err, context.Canceled) {
+	if err != nil && !quiet && !errors.Is(err, context.Canceled) {
 		e.stats.seedFailed()
 		log.Warn("Maintained-state seed failed", slog.String("instance", in.spec.Key().String()), slog.Any("error", err))
 	}
