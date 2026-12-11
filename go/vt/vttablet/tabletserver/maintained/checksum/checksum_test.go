@@ -169,16 +169,16 @@ func waitServing(t *testing.T, e *maintained.Engine, key maintained.Key) maintai
 
 // freshSeed seeds a checksum of table from a new consistent snapshot, as the
 // engine would, and returns it with the snapshot's position.
-func freshSeed(t *testing.T, m *Maintainer, table string) (Snapshot, replication.Position) {
+func freshSeed(t *testing.T, m *Maintainer, spec Spec) (Snapshot, replication.Position) {
 	t.Helper()
-	snap, err := vstreamer.StartSnapshot(t.Context(), env.TabletEnv.Config().DB.FilteredWithDB(), vstreamer.SnapshotOptions{Tables: []string{table}})
+	snap, err := vstreamer.StartSnapshot(t.Context(), env.TabletEnv.Config().DB.FilteredWithDB(), vstreamer.SnapshotOptions{Tables: []string{spec.Table}})
 	require.NoError(t, err)
 	defer snap.Close()
 	for _, q := range rowhash.SessionQueries {
 		_, err := snap.Conns[0].ExecuteFetch(q, 0, false)
 		require.NoError(t, err)
 	}
-	v, err := m.Seed(t.Context(), Spec{Table: table}, &maintained.SeedSource{Table: table, Position: snap.Position, Conn: snap.Conns[0]})
+	v, err := m.Seed(t.Context(), spec, &maintained.SeedSource{Table: spec.Table, Position: snap.Position, Conn: snap.Conns[0]})
 	require.NoError(t, err)
 	return v.Snapshot().(Snapshot), snap.Position
 }
@@ -187,13 +187,13 @@ func freshSeed(t *testing.T, m *Maintainer, table string) (Snapshot, replication
 // seeds at the same positions, while writes run. It holds the stream back
 // while it takes each snapshot, so the capture lands on the snapshot's
 // position.
-func checkOracle(t *testing.T, e *maintained.Engine, m *Maintainer, ts *tapStreamer, table string, samples int) {
+func checkOracle(t *testing.T, e *maintained.Engine, m *Maintainer, ts *tapStreamer, spec Spec, samples int) {
 	t.Helper()
-	key := Spec{Table: table}.Key()
+	key := spec.Key()
 	exact := 0
 	for range samples {
 		ts.gate.Lock()
-		want, pos := freshSeed(t, m, table)
+		want, pos := freshSeed(t, m, spec)
 		captured := make(chan maintained.Capture, 1)
 		go func() {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -215,10 +215,10 @@ func checkOracle(t *testing.T, e *maintained.Engine, m *Maintainer, ts *tapStrea
 
 // finalCheck waits for the stream to catch up once writes stop, and compares
 // it with a fresh seed.
-func finalCheck(t *testing.T, e *maintained.Engine, m *Maintainer, table string) Snapshot {
+func finalCheck(t *testing.T, e *maintained.Engine, m *Maintainer, spec Spec) Snapshot {
 	t.Helper()
-	key := Spec{Table: table}.Key()
-	want, pos := freshSeed(t, m, table)
+	key := spec.Key()
+	want, pos := freshSeed(t, m, spec)
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -230,7 +230,7 @@ func finalCheck(t *testing.T, e *maintained.Engine, m *Maintainer, table string)
 				return want
 			}
 			// Past pos already: take a newer seed to compare with.
-			want, pos = freshSeed(t, m, table)
+			want, pos = freshSeed(t, m, spec)
 		}
 		require.True(t, time.Now().Before(deadline), "never caught up: %+v", e.Status())
 		time.Sleep(10 * time.Millisecond)
@@ -341,10 +341,10 @@ func TestChecksumMatrix(t *testing.T) {
 			fmt.Sprintf("delete from cm where id = %d", id()),
 		)
 	})
-	checkOracle(t, e, m, ts, "cm", 20)
+	checkOracle(t, e, m, ts, Spec{Table: "cm"}, 20)
 	w.stop()
 	assert.Positive(t, w.n.Load())
-	final := finalCheck(t, e, m, "cm")
+	final := finalCheck(t, e, m, Spec{Table: "cm"})
 	assert.EqualValues(t, 1, cm.seeds.Load(), "the checksum was reseeded")
 	t.Logf("%d writer transactions, %d row changes; final %+v", w.n.Load(), ts.rows.Load(), final)
 }
@@ -450,9 +450,9 @@ func TestChecksumPartialJSON(t *testing.T) {
 			}
 			return execTxn(conn, qs...)
 		})
-	checkOracle(t, e, m, ts, "cj", 20)
+	checkOracle(t, e, m, ts, Spec{Table: "cj"}, 20)
 	w.stop()
-	final := finalCheck(t, e, m, "cj")
+	final := finalCheck(t, e, m, Spec{Table: "cj"})
 	// A diff that failed to apply would have reseeded.
 	assert.EqualValues(t, 1, cm.seeds.Load(), "the checksum was reseeded")
 	assert.Positive(t, ts.partialJSON.Load(), "no row change carried a partial JSON value")
@@ -493,9 +493,9 @@ func TestChecksumNoBlob(t *testing.T) {
 			fmt.Sprintf("delete from cn where id = %d", 100+rng.IntN(20)*workers+worker),
 		)
 	})
-	checkOracle(t, e, m, ts, "cn", 10)
+	checkOracle(t, e, m, ts, Spec{Table: "cn"}, 10)
 	w.stop()
-	finalCheck(t, e, m, "cn")
+	finalCheck(t, e, m, Spec{Table: "cn"})
 	assert.Positive(t, ts.partial.Load())
 }
 
@@ -517,7 +517,7 @@ func TestChecksumMinimal(t *testing.T) {
 		return m.seeds.Load() >= 2 && s.State == maintained.StateServing.String()
 	})
 	assert.Equal(t, CoverageFull, st.Value.(Snapshot).Coverage, "MINIMAL must not switch to partial coverage")
-	finalCheck(t, e, m.Maintainer, "cmin")
+	finalCheck(t, e, m.Maintainer, Spec{Table: "cmin"})
 }
 
 // TestChecksumMinimalLoop checks that a session that keeps logging MINIMAL
@@ -558,7 +558,7 @@ func TestChecksumMinimalLoop(t *testing.T) {
 	assert.Greater(t, st.QuickInvalidations, 2)
 
 	waitServing(t, e, key)
-	finalCheck(t, e, m.Maintainer, "cml")
+	finalCheck(t, e, m.Maintainer, Spec{Table: "cml"})
 }
 
 // countingMaintainer counts the seeds of a Maintainer.

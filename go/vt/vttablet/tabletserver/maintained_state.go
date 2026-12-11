@@ -17,6 +17,7 @@ limitations under the License.
 package tabletserver
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/spf13/pflag"
@@ -40,6 +41,9 @@ type maintainedStateFlags struct {
 	cfg     maintained.Config
 	// checksumTables are the tables whose checksums are kept.
 	checksumTables []string
+	// keyspace is the tablet's keyspace: a checksum table qualified with
+	// another keyspace is not kept.
+	keyspace string
 }
 
 var maintainedState = maintainedStateFlags{cfg: maintained.DefaultConfig()}
@@ -52,7 +56,31 @@ func registerMaintainedStateFlags(fs *pflag.FlagSet) {
 	fs.BoolVar(&maintainedState.enabled, "maintained-state", maintainedState.enabled, "Keep maintained-state instances (such as table checksums) current from the binlog stream. Experimental.")
 	fs.DurationVar(&maintainedState.cfg.LockWaitTimeout, "maintained-state-lock-wait-timeout", maintainedState.cfg.LockWaitTimeout, "How long a maintained-state seed waits for its table lock. At least 1s.")
 	fs.IntVar(&maintainedState.cfg.MaxConcurrentSeeds, "maintained-state-max-concurrent-seeds", maintainedState.cfg.MaxConcurrentSeeds, "How many maintained-state seeds may run at once. At least 1.")
-	fs.StringSliceVar(&maintainedState.checksumTables, "maintained-checksum-tables", maintainedState.checksumTables, "Tables of the tablet's database whose row checksums are kept current, comparable between a primary and its replicas at one GTID position. Requires --maintained-state.")
+	fs.StringSliceVar(&maintainedState.checksumTables, "maintained-checksum-tables", maintainedState.checksumTables, "Tables of the tablet's database whose row checksums are kept current, comparable between a primary and its replicas at one GTID position. Write keyspace.table to keep a table's checksum only on the tablets of that keyspace; a table without a keyspace is kept on every tablet. Write table:width to also keep a checksum per range of width values of the table's leading primary key column, which must be an integer column. Requires --maintained-state.")
+}
+
+// parseChecksumTable parses a --maintained-checksum-tables entry: a table
+// name, optionally qualified as keyspace.table and followed by :width to
+// keep buckets of that width. It returns the entry's keyspace, or "" if it
+// names none.
+func parseChecksumTable(entry string) (checksum.Spec, string, error) {
+	name, width, ok := strings.Cut(entry, ":")
+	keyspace, table, qualified := strings.Cut(strings.TrimSpace(name), ".")
+	if !qualified {
+		keyspace, table = "", keyspace
+	}
+	spec := checksum.Spec{Table: strings.TrimSpace(table)}
+	if spec.Table == "" || (qualified && strings.TrimSpace(keyspace) == "") {
+		return spec, "", vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--maintained-checksum-tables: %q has no table name, or an empty keyspace", entry)
+	}
+	if ok {
+		w, err := strconv.ParseUint(strings.TrimSpace(width), 10, 64)
+		if err != nil || w == 0 {
+			return spec, "", vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--maintained-checksum-tables: %q: the bucket width must be a positive integer", entry)
+		}
+		spec.BucketWidth = w
+	}
+	return spec, strings.TrimSpace(keyspace), nil
 }
 
 // maintainedEngine is the part of the maintained-state engine the state
@@ -82,12 +110,19 @@ func (tsv *TabletServer) initMaintainedState(flags maintainedStateFlags) error {
 	e.ExportStats(tsv.exporter)
 	e.SetThrottler(throttle.NewBackgroundClient(tsv.lagThrottler, throttlerapp.MaintainedStateName, base.UndefinedScope))
 	e.Register(checksum.NewMaintainer())
-	for _, table := range flags.checksumTables {
-		if table = strings.TrimSpace(table); table == "" {
+	for _, entry := range flags.checksumTables {
+		if entry = strings.TrimSpace(entry); entry == "" {
 			continue
 		}
-		if err := e.Add(checksum.Spec{Table: table}); err != nil {
-			return vterrors.Wrapf(err, "maintained-state: checksum of %s", table)
+		spec, ks, err := parseChecksumTable(entry)
+		if err != nil {
+			return err
+		}
+		if ks != "" && ks != flags.keyspace {
+			continue
+		}
+		if err := e.Add(spec); err != nil {
+			return vterrors.Wrapf(err, "maintained-state: checksum of %s", spec.Table)
 		}
 	}
 	tsv.maintained = e

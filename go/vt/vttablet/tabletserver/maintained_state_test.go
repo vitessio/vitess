@@ -30,6 +30,7 @@ import (
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/vtenv"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/maintained"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/maintained/checksum"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/tabletenv"
 )
 
@@ -107,7 +108,36 @@ func TestInitMaintainedState(t *testing.T) {
 		}
 		assert.Equal(t, []string{"checksum/t1", "checksum/t2"}, keys)
 
+		tsv = newMaintainedTestServer(t)
+		require.NoError(t, tsv.initMaintainedState(maintainedStateFlags{enabled: true, cfg: maintained.DefaultConfig(), checksumTables: []string{"t1:1000"}}))
+		for _, bad := range []string{"t1:", "t1:0", "t1:x", ":10"} {
+			err := newMaintainedTestServer(t).initMaintainedState(maintainedStateFlags{enabled: true, cfg: maintained.DefaultConfig(), checksumTables: []string{bad}})
+			require.Error(t, err, bad)
+		}
+
 		err := newMaintainedTestServer(t).initMaintainedState(maintainedStateFlags{enabled: true, cfg: maintained.DefaultConfig(), checksumTables: []string{"t1", "t1"}})
+		require.Error(t, err)
+	})
+	t.Run("checksum tables of a keyspace", func(t *testing.T) {
+		// A tablet keeps the tables of its own keyspace and the unqualified
+		// ones, and not another keyspace's.
+		tsv := newMaintainedTestServer(t)
+		flags := maintainedStateFlags{
+			enabled:        true,
+			cfg:            maintained.DefaultConfig(),
+			checksumTables: []string{"commerce.product", "customer.customer:1000", "customer.corder", "audit"},
+			keyspace:       "customer",
+		}
+		require.NoError(t, tsv.initMaintainedState(flags))
+		var keys []string
+		for _, s := range tsv.maintained.Status() {
+			keys = append(keys, s.Key)
+		}
+		assert.Equal(t, []string{"checksum/audit", "checksum/corder", "checksum/customer"}, keys)
+
+		// The same table, qualified and not, is one instance twice.
+		flags.checksumTables = []string{"customer.t1", "t1"}
+		err := newMaintainedTestServer(t).initMaintainedState(flags)
 		require.Error(t, err)
 	})
 	t.Run("on", func(t *testing.T) {
@@ -121,6 +151,28 @@ func TestInitMaintainedState(t *testing.T) {
 		assert.Equal(t, http.StatusOK, w.Code)
 		assert.JSONEq(t, "[]", w.Body.String())
 	})
+}
+
+func TestParseChecksumTable(t *testing.T) {
+	for _, tc := range []struct {
+		entry    string
+		spec     checksum.Spec
+		keyspace string
+	}{
+		{"t1", checksum.Spec{Table: "t1"}, ""},
+		{"t1 : 1000", checksum.Spec{Table: "t1", BucketWidth: 1000}, ""},
+		{"commerce.t1", checksum.Spec{Table: "t1"}, "commerce"},
+		{" commerce . t1:10", checksum.Spec{Table: "t1", BucketWidth: 10}, "commerce"},
+	} {
+		spec, keyspace, err := parseChecksumTable(tc.entry)
+		require.NoError(t, err, tc.entry)
+		assert.Equal(t, tc.spec, spec, tc.entry)
+		assert.Equal(t, tc.keyspace, keyspace, tc.entry)
+	}
+	for _, bad := range []string{".t1", "ks.", "ks.:10"} {
+		_, _, err := parseChecksumTable(bad)
+		assert.Error(t, err, bad)
+	}
 }
 
 func TestMaintainedCaptureHandler(t *testing.T) {

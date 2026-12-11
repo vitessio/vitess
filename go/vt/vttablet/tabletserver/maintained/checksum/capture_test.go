@@ -82,7 +82,7 @@ func TestCaptureEndpoint(t *testing.T) {
 	waitServing(t, e, key)
 
 	exec(t, "insert into cc values (4, 'd', '{}')")
-	want, pos := freshSeed(t, m, "cc")
+	want, pos := freshSeed(t, m, Spec{Table: "cc"})
 	require.EqualValues(t, 4, want.Rows)
 
 	t.Run("at a position", func(t *testing.T) {
@@ -103,7 +103,7 @@ func TestCaptureEndpoint(t *testing.T) {
 		// update's position when the request arrives.
 		ts.gate.Lock()
 		exec(t, "update cc set v = 'bb', j = '{\"k\": 2}' where id = 2")
-		want2, pos2 := freshSeed(t, m, "cc")
+		want2, pos2 := freshSeed(t, m, Spec{Table: "cc"})
 		require.NotEqual(t, want.Sum, want2.Sum)
 		done := make(chan *httptest.ResponseRecorder, 1)
 		go func() {

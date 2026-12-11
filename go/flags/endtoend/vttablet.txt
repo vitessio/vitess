@@ -223,7 +223,7 @@ Flags:
       --log-level string                                                              minimum log level (debug, info, warn, error) (default "info")
       --log-queries[=true|false]                                                      Enable query logging to syslog.
       --log-queries-to-file string                                                    Enable query logging to the specified file
-      --maintained-checksum-tables strings                                            Tables of the tablet's database whose row checksums are kept current, comparable between a primary and its replicas at one GTID position. Requires --maintained-state.
+      --maintained-checksum-tables strings                                            Tables of the tablet's database whose row checksums are kept current, comparable between a primary and its replicas at one GTID position. Write keyspace.table to keep a table's checksum only on the tablets of that keyspace; a table without a keyspace is kept on every tablet. Write table:width to also keep a checksum per range of width values of the table's leading primary key column, which must be an integer column. Requires --maintained-state.
       --maintained-state[=true|false]                                                 Keep maintained-state instances (such as table checksums) current from the binlog stream. Experimental.
       --maintained-state-lock-wait-timeout duration                                   How long a maintained-state seed waits for its table lock. At least 1s. (default 2s)
       --maintained-state-max-concurrent-seeds int                                     How many maintained-state seeds may run at once. At least 1. (default 1)

@@ -29,6 +29,7 @@ package checksum
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -62,6 +63,12 @@ const (
 // Spec is the checksum of one table.
 type Spec struct {
 	Table string
+	// BucketWidth, if set, also keeps a checksum per range of the table's
+	// leading primary key column, which must be an integer column: one per
+	// [k*BucketWidth, (k+1)*BucketWidth) that holds rows, up to MaxBuckets.
+	// Two checksums that differ then differ in the ranges that hold the
+	// differing rows.
+	BucketWidth uint64
 }
 
 // Key identifies the table's checksum.
@@ -159,10 +166,35 @@ func (m *Maintainer) Seed(ctx context.Context, spec maintained.Spec, src *mainta
 	if err != nil {
 		return nil, err
 	}
+	if cs, ok := spec.(Spec); ok && cs.BucketWidth > 0 {
+		name, err := leadingKeyColumn(src)
+		if err != nil {
+			return nil, err
+		}
+		if v.bk, err = newBucketer(src.Table, cols, name, cs.BucketWidth); err != nil {
+			return nil, maintained.UnsupportedError(err)
+		}
+		v.buckets = make(map[uint64]*bucket)
+		v.pendingBuckets = make(map[uint64]*bucket)
+	}
 	if err := v.scan(ctx, src); err != nil {
 		return nil, err
 	}
 	return v, nil
+}
+
+// leadingKeyColumn returns the name of the first column of the table's
+// primary key, as the field flags tell key membership but not key order.
+func leadingKeyColumn(src *maintained.SeedSource) (string, error) {
+	qr, err := src.Conn.ExecuteFetch("select column_name from information_schema.statistics where table_schema = database() and table_name = "+
+		sqltypes.EncodeStringSQL(src.Table)+" and index_name = 'PRIMARY' and seq_in_index = 1", 1, false)
+	if err != nil {
+		return "", err
+	}
+	if len(qr.Rows) != 1 {
+		return "", maintained.UnsupportedError(vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "table %s: buckets need a primary key", src.Table))
+	}
+	return qr.Rows[0][0].ToString(), nil
 }
 
 // noBlobOmits reports whether binlog_row_image=NOBLOB leaves columns of type
@@ -187,6 +219,13 @@ type value struct {
 
 	pendingSum  rowhash.Sum
 	pendingRows int64
+
+	// bk is nil unless the checksum keeps buckets. buckets holds the
+	// non-empty ones by key, pendingBuckets the current transaction's
+	// changes to them.
+	bk             *bucketer
+	buckets        map[uint64]*bucket
+	pendingBuckets map[uint64]*bucket
 
 	// Set by Bind, from the stream's fields.
 	fields []*querypb.Field
@@ -240,6 +279,23 @@ func (v *value) scan(ctx context.Context, src *maintained.SeedSource) error {
 		}
 		v.sum = v.sum.Add(h)
 		v.rows++
+		if v.bk != nil {
+			k, err := v.bk.key(row[v.hashedIndex(v.bk.col)])
+			if err != nil {
+				return vterrors.Wrapf(err, "table %s: bucket column %s", v.table, v.bk.name)
+			}
+			b := v.buckets[k]
+			if b == nil {
+				if len(v.buckets) == MaxBuckets {
+					// InnoDB scans a table in primary key order, so
+					// this stops after about MaxBuckets*width rows.
+					return maintained.UnsupportedError(v.tooManyBuckets())
+				}
+				b = &bucket{}
+				v.buckets[k] = b
+			}
+			b.sum, b.rows = b.sum.Add(h), b.rows+1
+		}
 		if v.rows%1024 == 0 && ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -292,6 +348,9 @@ func (v *value) OnRow(rc *binlogdatapb.RowChange) error {
 		}
 		v.pendingSum = v.pendingSum.Sub(h)
 		v.pendingRows--
+		if err := v.pendBucket(before, nil, h, -1); err != nil {
+			return err
+		}
 	}
 	if rc.After != nil {
 		after = &image{row: sqltypes.MakeRowTrusted(v.fields, rc.After), present: rc.AfterDataColumns, partialJSON: rc.JsonPartialValues}
@@ -301,7 +360,58 @@ func (v *value) OnRow(rc *binlogdatapb.RowChange) error {
 		}
 		v.pendingSum = v.pendingSum.Add(h)
 		v.pendingRows++
+		if err := v.pendBucket(after, before, h, 1); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+// hashedIndex returns the index of column i among the covered columns, as
+// the hasher reads them.
+func (v *value) hashedIndex(i int) int {
+	n := 0
+	for _, c := range v.cols[:i] {
+		if c.covered {
+			n++
+		}
+	}
+	return n
+}
+
+func (v *value) tooManyBuckets() error {
+	return vterrors.Errorf(vtrpcpb.Code_RESOURCE_EXHAUSTED, "table %s: more than %d buckets of width %d; use a wider bucket width", v.table, MaxBuckets, v.bk.width)
+}
+
+// pendBucket adds h, with sign, to the pending change of the bucket that
+// holds im's row. A column the after image im leaves out is base's.
+func (v *value) pendBucket(im, base *image, h rowhash.Sum, sign int64) error {
+	if v.bk == nil {
+		return nil
+	}
+	j := v.streamIdx[v.bk.col]
+	val := im.row[j]
+	if !im.has(j) {
+		if base == nil || !base.has(j) {
+			return maintained.RowImageError(vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "table %s: a row image lacks the bucket column %s", v.table, v.bk.name))
+		}
+		val = base.row[j]
+	}
+	k, err := v.bk.key(val)
+	if err != nil {
+		return vterrors.Wrapf(err, "table %s: bucket column %s", v.table, v.bk.name)
+	}
+	b := v.pendingBuckets[k]
+	if b == nil {
+		b = &bucket{}
+		v.pendingBuckets[k] = b
+	}
+	if sign > 0 {
+		b.sum = b.sum.Add(h)
+	} else {
+		b.sum = b.sum.Sub(h)
+	}
+	b.rows += sign
 	return nil
 }
 
@@ -389,16 +499,32 @@ func (v *value) hash(im, base *image) (rowhash.Sum, error) {
 func (v *value) CommitPending() error {
 	v.sum = v.sum.Add(v.pendingSum)
 	v.rows += v.pendingRows
+	for k, d := range v.pendingBuckets {
+		b := v.buckets[k]
+		if b == nil {
+			b = &bucket{}
+			v.buckets[k] = b
+		}
+		b.sum, b.rows = b.sum.Add(d.sum), b.rows+d.rows
+		if b.empty() {
+			delete(v.buckets, k)
+		}
+	}
 	v.DiscardPending()
+	if v.bk != nil && len(v.buckets) > MaxBuckets {
+		return v.tooManyBuckets()
+	}
 	return nil
 }
 
 func (v *value) DiscardPending() {
 	v.pendingSum, v.pendingRows = rowhash.Sum{}, 0
+	clear(v.pendingBuckets)
 }
 
 func (v *value) Truncate() error {
 	v.sum, v.rows = rowhash.Sum{}, 0
+	clear(v.buckets)
 	v.DiscardPending()
 	return nil
 }
@@ -413,6 +539,12 @@ type Snapshot struct {
 	Coverage Coverage `json:"coverage"`
 	// ExcludedColumns names the columns a partial checksum leaves out.
 	ExcludedColumns []string `json:"excluded_columns,omitempty"`
+	// BucketColumn and BucketWidth say how Buckets split the rows, if the
+	// checksum keeps buckets. Buckets lists those that hold rows, in key
+	// order.
+	BucketColumn string   `json:"bucket_column,omitempty"`
+	BucketWidth  uint64   `json:"bucket_width,omitempty"`
+	Buckets      []Bucket `json:"buckets,omitempty"`
 }
 
 func (v *value) Snapshot() any {
@@ -420,6 +552,16 @@ func (v *value) Snapshot() any {
 	for _, c := range v.cols {
 		if !c.covered {
 			s.ExcludedColumns = append(s.ExcludedColumns, c.Name)
+		}
+	}
+	if v.bk != nil {
+		s.BucketColumn, s.BucketWidth = v.bk.name, v.bk.width
+		keys := slices.Sorted(maps.Keys(v.buckets))
+		s.Buckets = make([]Bucket, len(keys))
+		for i, k := range keys {
+			lo, hi := v.bk.bounds(k)
+			b := v.buckets[k]
+			s.Buckets[i] = Bucket{Lo: lo, Hi: hi, Sum: b.sum.String(), Rows: b.rows}
 		}
 	}
 	return s

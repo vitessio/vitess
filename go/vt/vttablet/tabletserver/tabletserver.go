@@ -322,7 +322,9 @@ func (tsv *TabletServer) InitDBConfig(target *querypb.Target, dbcfgs *dbconfigs.
 	tsv.sm.Init(tsv, target)
 	tsv.sm.target = target.CloneVT()
 	tsv.config.DB = dbcfgs
-	if err := tsv.initMaintainedState(maintainedState); err != nil {
+	flags := maintainedState
+	flags.keyspace = target.GetKeyspace()
+	if err := tsv.initMaintainedState(flags); err != nil {
 		return err
 	}
 
