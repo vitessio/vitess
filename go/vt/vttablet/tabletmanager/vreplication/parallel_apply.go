@@ -2062,7 +2062,62 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 			}
 		}
 	}
+	vp.updateLagBetweenCommits(scheduler, items)
 	return nil
+}
+
+// updateLagBetweenCommits updates the lag after a fetch, as the serial
+// applier does after each fetch, for the cases that commits and heartbeats
+// don't cover. When nothing is scheduled or in flight, the lag comes from the
+// fetch's last event, such as a row of a transaction that is still arriving,
+// which can be much older than the last commit. Heartbeats are left out: they
+// update the lag themselves, and only when nothing is uncommitted, including
+// a transaction still arriving. A fetch with no such event, such as an empty
+// one, which likely means a network problem, or one with only heartbeats,
+// estimates the lag from the last known timestamp, so it keeps growing while
+// the source is silent or throttled.
+func (vp *vplayer) updateLagBetweenCommits(
+	scheduler *applyScheduler, items [][]*binlogdatapb.VEvent,
+) {
+	timestamp, currentTime := lastNonHeartbeatTimestamp(items)
+	if timestamp != 0 {
+		if !scheduler.idle() {
+			// The commits of the older transactions report the lag.
+			return
+		}
+		tsNs := timestamp * 1e9
+		now := time.Now().UnixNano()
+		offset := now - currentTime
+		vp.storeLagSnapshot(tsNs, offset)
+		if lag := now - tsNs - offset; lag >= 0 {
+			lagSecs := lag / 1e9
+			vp.vr.stats.ReplicationLagSeconds.Store(lagSecs)
+			vp.vr.stats.VReplicationLagGauges.Set(vp.idStr, lagSecs)
+		}
+		return
+	}
+	snap := vp.loadLagSnapshot()
+	if snap.timestampNs == 0 {
+		return
+	}
+	if behind := time.Now().UnixNano() - snap.timestampNs - snap.offsetNs; behind >= 0 {
+		behindSecs := behind / 1e9
+		vp.vr.stats.ReplicationLagSeconds.Store(behindSecs)
+		vp.vr.stats.VReplicationLagGauges.Set(vp.idStr, behindSecs)
+	}
+}
+
+// lastNonHeartbeatTimestamp returns the timestamp and current time of the
+// last event in items that has a timestamp and isn't a heartbeat, or zeros.
+func lastNonHeartbeatTimestamp(items [][]*binlogdatapb.VEvent) (timestamp, currentTime int64) {
+	for _, events := range slices.Backward(items) {
+		for _, event := range slices.Backward(events) {
+			if event.Timestamp != 0 && event.Type != binlogdatapb.VEventType_HEARTBEAT {
+				return event.Timestamp, event.CurrentTime
+			}
+		}
+	}
+	return 0, 0
 }
 
 // enqueueCommitOnly creates a commitOnly transaction and enqueues it into the

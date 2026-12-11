@@ -6166,6 +6166,12 @@ func TestScheduleItems_HeartbeatUpdatesLag(t *testing.T) {
 
 	vp.numAccumulatedHeartbeats = 1
 
+	// Before any timestamp is known, a fetch with no events can't estimate
+	// the lag, and leaves it alone.
+	vp.vr.stats.ReplicationLagSeconds.Store(0)
+	require.NoError(t, vp.scheduleItems(ctx, scheduler, state, nil))
+	assert.Zero(t, vp.vr.stats.ReplicationLagSeconds.Load())
+
 	hbEvent := &binlogdatapb.VEvent{
 		Type:        binlogdatapb.VEventType_HEARTBEAT,
 		Timestamp:   100,
@@ -6202,8 +6208,51 @@ func TestScheduleItems_HeartbeatUpdatesLag(t *testing.T) {
 		Timestamp:   300,
 		CurrentTime: time.Now().UnixNano(),
 	}
+	vp.vr.stats.ReplicationLagSeconds.Store(0)
 	require.NoError(t, vp.scheduleItems(ctx, scheduler, state, [][]*binlogdatapb.VEvent{{hbEvent}}))
 	assert.Equal(t, int64(100*1e9), vp.loadLagSnapshot().timestampNs)
+	// The lag is estimated from the last known timestamp instead, the first
+	// heartbeat's, 100 seconds after the epoch, so it keeps growing.
+	assert.Greater(t, vp.vr.stats.ReplicationLagSeconds.Load(), int64(time.Hour/time.Second))
+	// Nor do the events of a newer transaction still arriving.
+	now := time.Now()
+	require.NoError(t, vp.scheduleItems(ctx, scheduler, state, [][]*binlogdatapb.VEvent{{
+		{Type: binlogdatapb.VEventType_BEGIN, Timestamp: 400, CurrentTime: now.UnixNano()},
+		{
+			Type: binlogdatapb.VEventType_ROW, Timestamp: 400, CurrentTime: now.UnixNano(),
+			RowEvent: &binlogdatapb.RowEvent{TableName: "t1"},
+		},
+	}}))
+	require.NotEmpty(t, state.curEvents)
+	assert.Equal(t, int64(100*1e9), vp.loadLagSnapshot().timestampNs)
+	// But a fetch with no events estimates the lag from the last known
+	// timestamp, the first heartbeat's, 100 seconds after the epoch.
+	vp.vr.stats.ReplicationLagSeconds.Store(0)
+	require.NoError(t, vp.scheduleItems(ctx, scheduler, state, nil))
+	assert.Greater(t, vp.vr.stats.ReplicationLagSeconds.Load(), int64(time.Hour/time.Second))
+
+	// With nothing uncommitted, a transaction still arriving reports the
+	// lag of its own events, here a minute old.
+	scheduler = newApplyScheduler(ctx)
+	state = &parallelScheduleState{lastFlushTime: time.Now(), lastHeartbeatRefresh: time.Now()}
+	vp.vr.stats.ReplicationLagSeconds.Store(0)
+	minuteAgo := now.Add(-time.Minute).Unix()
+	require.NoError(t, vp.scheduleItems(ctx, scheduler, state, [][]*binlogdatapb.VEvent{{
+		{Type: binlogdatapb.VEventType_BEGIN, Timestamp: minuteAgo, CurrentTime: now.UnixNano()},
+		{
+			Type: binlogdatapb.VEventType_ROW, Timestamp: minuteAgo, CurrentTime: now.UnixNano(),
+			RowEvent: &binlogdatapb.RowEvent{TableName: "t1"},
+		},
+	}}))
+	require.NotEmpty(t, state.curEvents)
+	assert.GreaterOrEqual(t, vp.vr.stats.ReplicationLagSeconds.Load(), int64(59))
+
+	// A fetch that returns no events, while the transaction is still
+	// arriving, estimates the lag from that transaction's events, so it
+	// keeps growing while the source is silent.
+	vp.vr.stats.ReplicationLagSeconds.Store(0)
+	require.NoError(t, vp.scheduleItems(ctx, scheduler, state, nil))
+	assert.GreaterOrEqual(t, vp.vr.stats.ReplicationLagSeconds.Load(), int64(59))
 }
 
 func TestScheduleItems_ThrottledHeartbeatEstimatesLag(t *testing.T) {
