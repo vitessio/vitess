@@ -22,8 +22,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -526,12 +528,32 @@ func ReadTabletAliasesInBackend() (map[string]bool, error) {
 // leave stale series behind. It runs on every CheckAndRecover tick, so a
 // series recreated by a poll that was in flight when a tablet was forgotten is
 // cleaned up on the next tick.
-func ReconcileErrantGTIDGauge(present map[string]bool) {
-	for alias := range currentErrantGTIDCount.Counts() {
+func ReconcileErrantGTIDGauge() {
+	// Snapshot the series keys before reading the backend, so a series
+	// created while we read is not deleted by mistake.
+	keys := slices.Collect(maps.Keys(currentErrantGTIDCount.Counts()))
+	present, err := ReadTabletAliasesInBackend()
+	if err != nil {
+		log.Error("Failed to read tablets for errant GTID gauge reconciliation", slog.Any("error", err))
+		return
+	}
+	for _, alias := range keys {
 		if !present[alias] {
 			currentErrantGTIDCount.Delete(alias)
 		}
 	}
+}
+
+// SetErrantGTIDCountForTest sets the CurrentErrantGTIDCount gauge for an
+// alias directly. Tests in other packages use it to seed the gauge, which
+// production code only writes while polling a tablet.
+func SetErrantGTIDCountForTest(alias string, value int64) {
+	currentErrantGTIDCount.Set(alias, value)
+}
+
+// ErrantGTIDCountsForTest returns the CurrentErrantGTIDCount gauge's series.
+func ErrantGTIDCountsForTest() map[string]int64 {
+	return currentErrantGTIDCount.Counts()
 }
 
 // sourceIsPrimary returns true if the instance's replication source is the given primary.

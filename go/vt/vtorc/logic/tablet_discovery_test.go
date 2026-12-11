@@ -105,11 +105,12 @@ var (
 	}
 )
 
-// TestRefreshTabletsDeletesSeriesOfDeletedTablet covers the forget path end to
-// end through refreshTablets: a tablet deleted from the topo is forgotten on
-// the next refresh, and the reconcile step on the next CheckAndRecover tick
-// deletes the gauge series of tablets that no longer have a vitess_tablet row,
-// while a sibling tablet that is still present keeps its series.
+// TestRefreshTabletsDeletesSeriesOfDeletedTablet covers the reconcile path end
+// to end through CheckAndRecover: a tablet whose cell name contains a dot (the
+// multi-label gauge's key holds the escaped alias, while vitess_tablet stores
+// the raw alias) keeps its gauge series while its vitess_tablet row exists,
+// and both gauges drop its series on the tick after the row is removed, while
+// a sibling tablet keeps its series.
 func TestRefreshTabletsDeletesSeriesOfDeletedTablet(t *testing.T) {
 	oldTs := ts
 	detectedProblems.ResetAll()
@@ -120,9 +121,13 @@ func TestRefreshTabletsDeletesSeriesOfDeletedTablet(t *testing.T) {
 	defer func() {
 		db.ClearVTOrcDatabase()
 	}()
+	db.ClearVTOrcDatabase()
 
+	// The forgotten tablet's cell contains a dot, so its escaped alias in the
+	// gauge key ("zone_1-0000000901") differs from the raw alias stored in
+	// vitess_tablet ("zone.1-0000000901").
 	forgottenTablet := &topodatapb.Tablet{
-		Alias:         &topodatapb.TabletAlias{Cell: cell1, Uid: 9001},
+		Alias:         &topodatapb.TabletAlias{Cell: "zone.1", Uid: 9001},
 		Hostname:      hostname,
 		Keyspace:      keyspace,
 		Shard:         shard,
@@ -144,7 +149,7 @@ func TestRefreshTabletsDeletesSeriesOfDeletedTablet(t *testing.T) {
 
 	// Create a memory topo-server and create the keyspace and shard records
 	ctx := t.Context()
-	ts = memorytopo.NewServer(ctx, cell1)
+	ts = memorytopo.NewServer(ctx, cell1, "zone.1")
 	_, err := ts.GetOrCreateShard(ctx, keyspace, shard)
 	require.NoError(t, err)
 	for _, tablet := range []*topodatapb.Tablet{forgottenTablet, stayingTablet} {
@@ -154,23 +159,49 @@ func TestRefreshTabletsDeletesSeriesOfDeletedTablet(t *testing.T) {
 	// Discover both tablets so they get vitess_tablet rows.
 	refreshTabletsInKeyspaceShard(ctx, keyspace, shard, func(*topodatapb.TabletAlias) {}, false, nil)
 
-	// Both tablets report a detected problem.
+	// Seed both gauges. The detected-problems key holds the escaped alias;
+	// the errant-GTID gauge's key holds the raw alias.
 	detectedProblems.Set([]string{string(inst.ReplicationStopped), forgottenAlias, keyspace, shard}, 1)
 	detectedProblems.Set([]string{string(inst.ReplicationStopped), stayingAlias, keyspace, shard}, 1)
+	inst.SetErrantGTIDCountForTest(forgottenAlias, 1)
+	inst.SetErrantGTIDCountForTest(stayingAlias, 1)
 
-	// Delete one tablet from the topo and refresh again: the refresh must
-	// forget it and remove its vitess_tablet row.
+	// First tick through CheckAndRecover: both tablets still have
+	// vitess_tablet rows, so every series must survive the reconcile. (A bug
+	// comparing the escaped alias in the gauge key against the raw backend
+	// alias deleted the dotted-cell tablet's series on every tick.) The
+	// detected-problems series are reset to 0 by the gauge update, because no
+	// analysis is active in this test; only the series' existence matters.
+	CheckAndRecover()
+
+	forgottenKey := detectedProblems.GetLabelName(string(inst.ReplicationStopped), forgottenAlias, keyspace, shard)
+	stayingKey := detectedProblems.GetLabelName(string(inst.ReplicationStopped), stayingAlias, keyspace, shard)
+	_, ok := detectedProblems.Counts()[forgottenKey]
+	assert.True(t, ok, "the dotted-cell tablet's detected-problems series must survive the tick while its vitess_tablet row exists")
+	_, ok = detectedProblems.Counts()[stayingKey]
+	assert.True(t, ok, "the sibling tablet's detected-problems series must survive the tick")
+	_, ok = inst.ErrantGTIDCountsForTest()[forgottenAlias]
+	assert.True(t, ok, "the dotted-cell tablet's errant-GTID series must survive the tick while its vitess_tablet row exists")
+	assert.EqualValues(t, 1, inst.ErrantGTIDCountsForTest()[stayingAlias],
+		"the sibling tablet's errant-GTID series must survive the tick")
+
+	// Delete the dotted-cell tablet from the topo and refresh again: the
+	// refresh forgets it and removes its vitess_tablet row.
 	require.NoError(t, ts.DeleteTablet(ctx, forgottenTablet.Alias))
 	refreshTabletsInKeyspaceShard(ctx, keyspace, shard, func(*topodatapb.TabletAlias) {}, false, nil)
 
-	// The forget no longer deletes gauge series itself: the reconcile step
-	// that runs on every CheckAndRecover tick does.
-	reconcileGaugeSeries()
+	// Second tick: the reconcile step inside CheckAndRecover must delete the
+	// removed tablet's series from both gauges.
+	CheckAndRecover()
 
-	_, ok := detectedProblems.Counts()[detectedProblems.GetLabelName(string(inst.ReplicationStopped), forgottenAlias, keyspace, shard)]
+	_, ok = detectedProblems.Counts()[forgottenKey]
 	assert.False(t, ok, "the deleted tablet's detected-problems series must be deleted by the reconcile step")
-	assert.EqualValues(t, 1, detectedProblems.Counts()[detectedProblems.GetLabelName(string(inst.ReplicationStopped), stayingAlias, keyspace, shard)],
-		"the sibling tablet's detected-problems series must survive the reconcile step")
+	_, ok = detectedProblems.Counts()[stayingKey]
+	assert.True(t, ok, "the sibling tablet's detected-problems series must survive the reconcile step")
+	_, ok = inst.ErrantGTIDCountsForTest()[forgottenAlias]
+	assert.False(t, ok, "the deleted tablet's errant-GTID series must be deleted by the reconcile step")
+	assert.EqualValues(t, 1, inst.ErrantGTIDCountsForTest()[stayingAlias],
+		"the sibling tablet's errant-GTID series must survive the reconcile step")
 }
 
 func TestShouldWatchTablet(t *testing.T) {

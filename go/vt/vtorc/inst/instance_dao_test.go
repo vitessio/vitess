@@ -790,12 +790,6 @@ func TestForgetInstanceAndInstanceIsForgotten(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var alias string
-			if tt.tabletAlias != nil {
-				alias = topoproto.TabletAliasString(tt.tabletAlias)
-				// Seed the gauge so we can tell a delete apart from never having been set.
-				currentErrantGTIDCount.Set(alias, 1)
-			}
 			err := ForgetInstance(tt.tabletAlias)
 			if tt.errExpected != "" {
 				require.EqualError(t, err, tt.errExpected)
@@ -1316,9 +1310,7 @@ func TestReconcileErrantGTIDGaugeDeletesSeriesOfRemovedTablet(t *testing.T) {
 	currentErrantGTIDCount.Set(stayingAlias, 1)
 	currentErrantGTIDCount.Set(missingAlias, 1)
 
-	present, err := ReadTabletAliasesInBackend()
-	require.NoError(t, err)
-	ReconcileErrantGTIDGauge(present)
+	ReconcileErrantGTIDGauge()
 
 	count, ok := currentErrantGTIDCount.Counts()[stayingAlias]
 	require.True(t, ok, "a tablet still in the backend must keep its gauge series")

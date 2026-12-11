@@ -477,6 +477,14 @@ func safeLabel(label string) string {
 	return strings.ReplaceAll(label, ".", "_")
 }
 
+// SafeLabel returns the escaped form of a label value as it appears in the
+// keys of label-based stats: "." is replaced with "_". Use it to compare a
+// raw label value (e.g. a tablet alias read from the backend) against a key
+// read from a multi-label stat's Counts().
+func SafeLabel(label string) string {
+	return safeLabel(label)
+}
+
 func isVarDropped(name string) bool {
 	varsMu.Lock()
 	defer varsMu.Unlock()
