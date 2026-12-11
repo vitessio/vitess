@@ -59,9 +59,11 @@ type testMaterializerEnv struct {
 	targets  []string
 	tablets  map[int]*topodatapb.Tablet
 	topoServ *topo.Server
-	cell     string
-	tmc      *testMaterializerTMClient
-	venv     *vtenv.Environment
+	// topoFactory lets tests inject topo operation errors.
+	topoFactory *memorytopo.Factory
+	cell        string
+	tmc         *testMaterializerTMClient
+	venv        *vtenv.Environment
 }
 
 // ----------------------------------------------
@@ -71,18 +73,19 @@ func newTestMaterializerEnv(t *testing.T, ctx context.Context, ms *vtctldatapb.M
 	t.Helper()
 
 	tmc := newTestMaterializerTMClient(ms.SourceKeyspace, sourceShards, ms.TableSettings)
-	topoServ := memorytopo.NewServer(ctx, "cell")
+	topoServ, topoFactory := memorytopo.NewServerAndFactory(ctx, "cell")
 	venv := vtenv.NewTestEnv()
 	env := &testMaterializerEnv{
-		ms:       ms,
-		sources:  sourceShards,
-		targets:  targetShards,
-		tablets:  make(map[int]*topodatapb.Tablet),
-		topoServ: topoServ,
-		cell:     "cell",
-		tmc:      tmc,
-		ws:       NewServer(venv, topoServ, tmc),
-		venv:     venv,
+		ms:          ms,
+		sources:     sourceShards,
+		targets:     targetShards,
+		tablets:     make(map[int]*topodatapb.Tablet),
+		topoServ:    topoServ,
+		topoFactory: topoFactory,
+		cell:        "cell",
+		tmc:         tmc,
+		ws:          NewServer(venv, topoServ, tmc),
+		venv:        venv,
 	}
 
 	require.NoError(t, topoServ.CreateKeyspace(ctx, ms.SourceKeyspace, &topodatapb.Keyspace{}))
