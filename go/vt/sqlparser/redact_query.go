@@ -20,7 +20,6 @@ import querypb "vitess.io/vitess/go/vt/proto/query"
 
 // RedactSQLQuery returns a sql string with the params stripped out for display
 func (p *Parser) RedactSQLQuery(sql string) (string, error) {
-	bv := map[string]*querypb.BindVariable{}
 	sqlStripped, comments := p.SplitMarginComments(sql)
 
 	stmt, reservedVars, err := p.Parse2(sqlStripped)
@@ -28,7 +27,9 @@ func (p *Parser) RedactSQLQuery(sql string) (string, error) {
 		return "", err
 	}
 
-	out, err := Normalize(stmt, NewReservedVars("redacted", reservedVars), bv, true, "ks", 0, "", map[string]string{}, nil, nil)
+	nz := newNormalizer(NewReservedVars("redacted", reservedVars), make(map[string]*querypb.BindVariable), "ks", 0, "", nil, nil, nil, true)
+	nz.redact = true
+	out, err := nz.normalize(stmt)
 	if err != nil {
 		return "", err
 	}

@@ -1487,6 +1487,84 @@ func TestSelectDual(t *testing.T) {
 	utils.MustMatch(t, wantQueries, sbc1.Queries)
 }
 
+// TestSelectNormalizedRoundingPrecision verifies normalization preserves literal
+// ROUND and TRUNCATE digit arguments instead of treating them as dynamic.
+func TestSelectNormalizedRoundingPrecision(t *testing.T) {
+	executor, _, _, _, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
+	session := &vtgatepb.Session{
+		TargetString:    "@primary",
+		SystemVariables: map[string]string{"time_zone": "'+00:00'"},
+	}
+	_, err := executorExec(ctx, executor, session, "set @digits = 2", nil)
+	require.NoError(t, err)
+
+	const input = "cast(20200102030405.123456 as decimal(21,6))"
+	for _, tc := range []struct {
+		expr  string
+		typ   sqltypes.Type
+		scale uint32
+		value string
+	}{
+		{"round(" + input + ", 2)", sqltypes.Decimal, 2, "20200102030405.12"},
+		{"truncate(" + input + ", 0)", sqltypes.Decimal, 0, "20200102030405"},
+		{"truncate(" + input + ", 2)", sqltypes.Decimal, 2, "20200102030405.12"},
+		{"round(cast(12.55 as decimal(12,2)), -1)", sqltypes.Decimal, 0, "10"},
+		{"truncate(cast(12.55 as decimal(12,2)), -1)", sqltypes.Decimal, 0, "10"},
+		{"unix_timestamp(round(" + input + ", 2))", sqltypes.Decimal, 2, "1577934245.12"},
+		{"unix_timestamp(round(" + input + ", -1))", sqltypes.Int64, 0, "1577934250"},
+		{"unix_timestamp(truncate(" + input + ", 0))", sqltypes.Int64, 0, "1577934245"},
+		{"unix_timestamp(truncate(" + input + ", 2))", sqltypes.Decimal, 2, "1577934245.12"},
+		{"round(12.55, 1)", sqltypes.Decimal, 1, "12.6"},
+		{"truncate(12.55, 1)", sqltypes.Decimal, 1, "12.5"},
+		{"round(0.05, 1)", sqltypes.Decimal, 1, "0.1"},
+		{"truncate(1.999, 2)", sqltypes.Decimal, 2, "1.99"},
+		{"round(12.55, -1)", sqltypes.Decimal, 0, "10"},
+		{"truncate(12.55, -1)", sqltypes.Decimal, 0, "10"},
+		{"unix_timestamp(20200102030405.12)", sqltypes.Decimal, 2, "1577934245.12"},
+		{"unix_timestamp('2020-01-02 03:04:05')", sqltypes.Int64, 0, "1577934245"},
+		{"unix_timestamp('2020-01-02 03:04:05.123')", sqltypes.Decimal, 3, "1577934245.123"},
+		{"unix_timestamp('2020-01-02 03:04:06 ')", sqltypes.Int64, 0, "1577934246"},
+		{"unix_timestamp('20200102030407.120')", sqltypes.Decimal, 3, "1577934247.120"},
+		{"unix_timestamp('0000-00-00 00:00:00.000 ')", sqltypes.Decimal, 3, "0.000"},
+		{"round(12.55, '1')", sqltypes.Decimal, 1, "12.6"},
+		{"round(12.55, 1.0)", sqltypes.Decimal, 1, "12.6"},
+		{"round(12.56, 1.5)", sqltypes.Decimal, 2, "12.56"},
+		{"truncate(12.56, 1.5)", sqltypes.Decimal, 2, "12.56"},
+		{"round(12.56, '1.5')", sqltypes.Decimal, 1, "12.6"},
+		{"truncate(12.56, '1.5')", sqltypes.Decimal, 1, "12.5"},
+		{"round(" + input + ", @digits)", sqltypes.Decimal, 6, "20200102030405.120000"},
+		{"truncate(" + input + ", @digits)", sqltypes.Decimal, 6, "20200102030405.120000"},
+		{"unix_timestamp(round(" + input + ", @digits))", sqltypes.Decimal, 6, "1577934245.120000"},
+		{"unix_timestamp(truncate(" + input + ", @digits))", sqltypes.Decimal, 6, "1577934245.120000"},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			result, err := executorExec(ctx, executor, session, "select "+tc.expr+" as result", nil)
+			require.NoError(t, err)
+			require.Len(t, result.Fields, 1)
+			assert.Equal(t, tc.typ, result.Fields[0].Type)
+			assert.Equal(t, tc.scale, result.Fields[0].Decimals)
+			if tc.value != "" {
+				require.Len(t, result.Rows, 1)
+				require.Len(t, result.Rows[0], 1)
+				assert.Equal(t, tc.value, result.Rows[0][0].ToString())
+			}
+		})
+	}
+}
+
+// TestSelectNormalizedRoundingColumnNames checks that equivalent digits do not
+// merge cached projections whose implicit column names are different.
+func TestSelectNormalizedRoundingColumnNames(t *testing.T) {
+	executor, _, _, _, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
+	session := &vtgatepb.Session{TargetString: "@primary"}
+	for _, digits := range []string{"'1'", "1.0"} {
+		result, err := executorExec(ctx, executor, session, "select round(12.56, "+digits+")", nil)
+		require.NoError(t, err)
+		require.Len(t, result.Fields, 1)
+		assert.Contains(t, result.Fields[0].Name, ", "+digits+")")
+	}
+}
+
 func TestSelectComments(t *testing.T) {
 	executor, sbc1, sbc2, _, ctx := createExecutorEnv(t)
 

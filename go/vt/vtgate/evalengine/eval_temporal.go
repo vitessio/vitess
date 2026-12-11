@@ -196,9 +196,10 @@ func (e *evalTemporal) addInterval(interval *datetime.Interval, coll collations.
 	case tt == sqltypes.Time && !interval.Unit().HasDateParts():
 		tmp = &evalTemporal{t: e.t}
 		tmp.dt.Time, tmp.prec, ok = e.dt.Time.AddInterval(interval, coll != collations.Unknown)
+		tmp.prec = max(e.prec, tmp.prec)
 	case tt == sqltypes.Datetime || tt == sqltypes.Timestamp || (tt == sqltypes.Date && interval.Unit().HasTimeParts()) || (tt == sqltypes.Time && interval.Unit().HasDateParts()):
 		tmp = e.toDateTime(int(e.prec), now)
-		tmp.dt, tmp.prec, ok = e.dt.AddInterval(interval, tmp.prec, coll != collations.Unknown)
+		tmp.dt, tmp.prec, ok = tmp.dt.AddInterval(interval, tmp.prec, coll != collations.Unknown)
 	}
 	if !ok {
 		return nil
@@ -213,6 +214,7 @@ func newEvalDateTime(dt datetime.DateTime, l int, allowZero bool) *evalTemporal 
 	if !allowZero && dt.IsZero() {
 		return nil
 	}
+	l = clampTemporalPrecision(l)
 	return &evalTemporal{t: sqltypes.Datetime, dt: dt.Round(l), prec: uint8(l)}
 }
 
@@ -220,6 +222,7 @@ func newEvalTimestamp(dt datetime.DateTime, l int, allowZero bool) *evalTemporal
 	if !allowZero && dt.IsZero() {
 		return nil
 	}
+	l = clampTemporalPrecision(l)
 	return &evalTemporal{t: sqltypes.Timestamp, dt: dt.Round(l), prec: uint8(l)}
 }
 
@@ -231,7 +234,12 @@ func newEvalDate(d datetime.Date, allowZero bool) *evalTemporal {
 }
 
 func newEvalTime(time datetime.Time, l int) *evalTemporal {
+	l = clampTemporalPrecision(l)
 	return &evalTemporal{t: sqltypes.Time, dt: datetime.DateTime{Time: time.Round(l)}, prec: uint8(l)}
+}
+
+func clampTemporalPrecision(precision int) int {
+	return min(max(precision, 0), maxTimePrec)
 }
 
 func errIncorrectTemporal(date string, in []byte) error {
@@ -346,6 +354,9 @@ func evalToTemporal(e eval, allowZero bool) *evalTemporal {
 }
 
 func evalToTime(e eval, l int) *evalTemporal {
+	if l >= 0 {
+		l = clampTemporalPrecision(l)
+	}
 	switch e := e.(type) {
 	case *evalTemporal:
 		return e.toTime(precision(l, int(e.prec)))
@@ -393,6 +404,9 @@ func evalToTime(e eval, l int) *evalTemporal {
 }
 
 func evalToDateTime(e eval, l int, now time.Time, allowZero bool) *evalTemporal {
+	if l >= 0 {
+		l = clampTemporalPrecision(l)
+	}
 	switch e := e.(type) {
 	case *evalTemporal:
 		return e.toDateTime(precision(l, int(e.prec)), now)
@@ -440,6 +454,9 @@ func evalToDateTime(e eval, l int, now time.Time, allowZero bool) *evalTemporal 
 }
 
 func evalToTimestamp(e eval, l int, now time.Time, allowZero bool) *evalTemporal {
+	if l >= 0 {
+		l = clampTemporalPrecision(l)
+	}
 	switch e := e.(type) {
 	case *evalTemporal:
 		return e.toTimestamp(precision(l, int(e.prec)), now)

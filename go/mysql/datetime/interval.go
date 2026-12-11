@@ -408,6 +408,31 @@ func ParseIntervalFloat(f float64, unit IntervalType, negate bool) *Interval {
 }
 
 func ParseIntervalDecimal(dec decimal.Decimal, mysqlPrec int32, unit IntervalType, negate bool) *Interval {
+	if unit == IntervalSecond {
+		prec := min(max(mysqlPrec, 0), DefaultPrecision)
+		if prec == 0 {
+			dec = dec.Round(0)
+		}
+		whole, fraction := dec.QuoRem(decimal.New(1, 0), 0)
+		sec, ok := whole.Int64()
+		if !ok || sec/86400 > maxDay || sec/86400 < -maxDay {
+			return nil
+		}
+		microseconds, _ := fraction.Truncate(prec).Mul(decimal.New(1, DefaultPrecision)).Int64()
+		interval := &Interval{
+			timeparts{
+				sec:  int(sec),
+				nsec: int(microseconds) * 1000,
+				prec: uint8(prec),
+			},
+			unit,
+		}
+		if negate {
+			interval.negate()
+		}
+		return interval
+	}
+
 	prec := uint8(mysqlPrec)
 	if unit.NeedsPrecision() {
 		prec = DefaultPrecision

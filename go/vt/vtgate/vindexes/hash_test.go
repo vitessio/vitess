@@ -17,6 +17,7 @@ limitations under the License.
 package vindexes
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -124,6 +125,49 @@ func TestHashMap(t *testing.T) {
 	}
 }
 
+// TestHashIntegralDecimals checks that exact integral DECIMAL values hash like
+// the equivalent signed or unsigned integer.
+func TestHashIntegralDecimals(t *testing.T) {
+	for _, tc := range []struct {
+		decimal string
+		integer sqltypes.Value
+		number  uint64
+	}{
+		{"12.0", sqltypes.NewInt64(12), 12},
+		{"-1.000", sqltypes.NewInt64(-1), ^uint64(0)},
+		{"-.0", sqltypes.NewInt64(0), 0},
+		{"18446744073709551615.0", sqltypes.NewUint64(^uint64(0)), ^uint64(0)},
+	} {
+		t.Run(tc.decimal, func(t *testing.T) {
+			decimalValue := sqltypes.NewDecimal(tc.decimal)
+			got, err := hashTest.Map(t.Context(), nil, []sqltypes.Value{decimalValue})
+			require.NoError(t, err)
+			want, err := hashTest.Map(t.Context(), nil, []sqltypes.Value{tc.integer})
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+
+			verified, err := hashTest.Verify(t.Context(), nil, []sqltypes.Value{decimalValue}, [][]byte{vhash(tc.number)})
+			require.NoError(t, err)
+			assert.Equal(t, []bool{true}, verified)
+		})
+	}
+
+	for _, invalid := range []string{
+		"12.5", "12." + strings.Repeat("0", 80) + "1", // The decimal parser can discard the nonzero tail.
+		"18446744073709551616.0",
+		"-9223372036854775809.0",
+	} {
+		t.Run(invalid, func(t *testing.T) {
+			value := sqltypes.NewDecimal(invalid)
+			mapped, err := hashTest.Map(t.Context(), nil, []sqltypes.Value{value})
+			require.NoError(t, err)
+			assert.Equal(t, []key.ShardDestination{key.DestinationNone{}}, mapped)
+			_, err = hashTest.Verify(t.Context(), nil, []sqltypes.Value{value}, [][]byte{vhash(12)})
+			require.Error(t, err)
+		})
+	}
+}
+
 func TestHashVerify(t *testing.T) {
 	ids := []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewInt64(2)}
 	ksids := [][]byte{[]byte("\x16k@\xb4J\xbaK\xd6"), []byte("\x16k@\xb4J\xbaK\xd6")}
@@ -134,6 +178,8 @@ func TestHashVerify(t *testing.T) {
 	// Failure test
 	_, err = hashTest.Verify(t.Context(), nil, []sqltypes.Value{sqltypes.NewVarBinary("aa")}, [][]byte{nil})
 	require.EqualError(t, err, "cannot parse uint64 from \"aa\"")
+	_, err = hashTest.Verify(t.Context(), nil, []sqltypes.Value{sqltypes.NewInt64(-1)}, [][]byte{nil})
+	require.EqualError(t, err, "cannot parse uint64 from \"-1\"")
 }
 
 func TestHashReverseMap(t *testing.T) {

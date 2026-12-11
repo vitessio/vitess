@@ -156,6 +156,7 @@ func (expr *builtinAbs) compile(c *compiler) (ctype, error) {
 	case sqltypes.Float64:
 		c.asm.Fn_ABS_f()
 	case sqltypes.Decimal:
+		convt.Size, convt.Scale = arg.Size, arg.Scale
 		// We assume here the most common case here is that
 		// the decimal fits into an integer.
 		c.asm.Fn_ABS_d()
@@ -938,21 +939,16 @@ func (call *builtinRound) eval(env *ExpressionEnv) (eval, error) {
 	case *evalUint64:
 		return newEvalUint64(roundUnsigned(arg.u, round)), nil
 	case *evalDecimal:
+		resultScale := int32(0)
+		if len(call.Arguments) > 1 {
+			resultScale = decimalRoundingScale(arg.length, call.Arguments[1])
+		}
 		if arg.dec.IsZero() {
-			return arg, nil
+			return newEvalDecimalWithPrec(decimal.Zero, resultScale), nil
 		}
 
-		if round == 0 {
-			return newEvalDecimalWithPrec(arg.dec.Round(0), 0), nil
-		}
-
-		round = clampRounding(round)
-		digit := min(max(int32(round), 0), arg.length)
-		rounded := arg.dec.Round(int32(round))
-		if rounded.IsZero() {
-			return newEvalDecimalWithPrec(decimal.Zero, 0), nil
-		}
-		return newEvalDecimalWithPrec(rounded, digit), nil
+		rounded := normalizeRoundedZero(arg.dec.Round(int32(clampRounding(round))))
+		return newEvalDecimalWithPrec(rounded, resultScale), nil
 	case *evalFloat:
 		// MySQL rounds floating point values half to even (my_double_round
 		// uses rint), unlike the half away from zero rule it applies to
@@ -989,6 +985,82 @@ func (call *builtinRound) eval(env *ExpressionEnv) (eval, error) {
 	}
 }
 
+func normalizeRoundedZero(d decimal.Decimal) decimal.Decimal {
+	// A positive exponent can print zero as "000". Keep fractional exponents
+	// intact: constant folding uses them to determine a literal's scale.
+	if d.Exponent() > 0 && d.IsZero() {
+		return decimal.Zero
+	}
+	return d
+}
+
+func decimalRoundingScale(scale int32, digits IR) int32 {
+	scale = max(scale, 0)
+	digit, ok := constantRoundingDigits(digits)
+	if !ok {
+		return scale
+	}
+	return int32(min(int64(scale), max(0, digit)))
+}
+
+// constantRoundingDigits resolves a literal digits argument, including a
+// negated literal such as the -1 in ROUND(x, -1), which is translated as a
+// NegateExpr until constant folding has run.
+func constantRoundingDigits(digits IR) (int64, bool) {
+	switch d := digits.(type) {
+	case *Literal:
+		return decimalRoundingDigits(d), true
+	case *NegateExpr:
+		if lit, ok := d.Inner.(*Literal); ok && lit.inner != nil {
+			return -decimalRoundingDigits(lit), true
+		}
+	}
+	return 0, false
+}
+
+func decimalRoundingDigits(lit *Literal) int64 {
+	switch d := lit.inner.(type) {
+	case nil:
+		return 0
+	case *evalUint64:
+		return int64(min(d.u, math.MaxInt64))
+	default:
+		return evalToInt64(d).i
+	}
+}
+
+func decimalRoundingSize(size, scale, resultScale int32, digits IR, implicitDigits, round bool) int32 {
+	if size <= 0 || scale < 0 || size < scale+boolToInt32(scale > 0) {
+		return size
+	}
+
+	integralWidth := size - scale - boolToInt32(scale > 0)
+	if round {
+		increasePrecision := implicitDigits
+		if !implicitDigits {
+			if digit, ok := constantRoundingDigits(digits); ok {
+				increasePrecision = digit <= 0 || digit < int64(scale)
+			} else {
+				increasePrecision = scale == 0
+			}
+		}
+		if increasePrecision {
+			integralWidth++
+		}
+	}
+	if resultScale > 0 {
+		integralWidth += resultScale + 1
+	}
+	return max(integralWidth, 0)
+}
+
+func boolToInt32(value bool) int32 {
+	if value {
+		return 1
+	}
+	return 0
+}
+
 func (expr *builtinRound) compile(c *compiler) (ctype, error) {
 	arg, err := expr.Arguments[0].compile(c)
 	if err != nil {
@@ -1008,6 +1080,8 @@ func (expr *builtinRound) compile(c *compiler) (ctype, error) {
 		case sqltypes.Float64:
 			c.asm.Fn_ROUND1_f()
 		case sqltypes.Decimal:
+			convt.Scale = 0
+			convt.Size = decimalRoundingSize(arg.Size, arg.Scale, convt.Scale, nil, true, true)
 			// We assume here the most common case here is that
 			// the decimal fits into an integer.
 			c.asm.Fn_ROUND1_d()
@@ -1044,9 +1118,11 @@ func (expr *builtinRound) compile(c *compiler) (ctype, error) {
 		case sqltypes.Float64:
 			c.asm.Fn_ROUND2_f()
 		case sqltypes.Decimal:
+			convt.Scale = decimalRoundingScale(arg.Scale, expr.Arguments[1])
+			convt.Size = decimalRoundingSize(arg.Size, arg.Scale, convt.Scale, expr.Arguments[1], false, true)
 			// We assume here the most common case here is that
 			// the decimal fits into an integer.
-			c.asm.Fn_ROUND2_d()
+			c.asm.Fn_ROUND2_d(convt.Scale)
 		default:
 			convt.Type = sqltypes.Float64
 			convt.Size, convt.Scale = 0, 0
@@ -1145,17 +1221,12 @@ func (call *builtinTruncate) eval(env *ExpressionEnv) (eval, error) {
 	case *evalUint64:
 		return newEvalUint64(truncateUnsigned(arg.u, round)), nil
 	case *evalDecimal:
+		resultScale := decimalRoundingScale(arg.length, call.Arguments[1])
 		if arg.dec.IsZero() {
-			return arg, nil
+			return newEvalDecimalWithPrec(decimal.Zero, resultScale), nil
 		}
-		round = clampRounding(round)
-		digit := min(max(int32(round), 0), arg.length)
-
-		truncated := arg.dec.Truncate(int32(round))
-		if truncated.IsZero() {
-			return newEvalDecimalWithPrec(decimal.Zero, 0), nil
-		}
-		return newEvalDecimalWithPrec(truncated, digit), nil
+		truncated := normalizeRoundedZero(arg.dec.Truncate(int32(clampRounding(round))))
+		return newEvalDecimalWithPrec(truncated, resultScale), nil
 	case *evalFloat:
 		if arg.f == 0.0 {
 			return arg, nil
@@ -1222,9 +1293,11 @@ func (expr *builtinTruncate) compile(c *compiler) (ctype, error) {
 	case sqltypes.Float64:
 		c.asm.Fn_TRUNCATE_f()
 	case sqltypes.Decimal:
+		convt.Scale = decimalRoundingScale(arg.Scale, expr.Arguments[1])
+		convt.Size = decimalRoundingSize(arg.Size, arg.Scale, convt.Scale, expr.Arguments[1], false, false)
 		// We assume here the most common case here is that
 		// the decimal fits into an integer.
-		c.asm.Fn_TRUNCATE_d()
+		c.asm.Fn_TRUNCATE_d(convt.Scale)
 	default:
 		convt.Type = sqltypes.Float64
 		convt.Size, convt.Scale = 0, 0

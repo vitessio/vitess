@@ -17,7 +17,11 @@ limitations under the License.
 package evalengine
 
 import (
+	"bytes"
+
 	"vitess.io/vitess/go/mysql/collations"
+	"vitess.io/vitess/go/mysql/datetime"
+	"vitess.io/vitess/go/mysql/decimal"
 	"vitess.io/vitess/go/sqltypes"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
@@ -29,6 +33,9 @@ type (
 		Key       string
 		Type      sqltypes.Type
 		Collation collations.ID
+		// Size and Scale carry the declared precision of the bind variable
+		// e.g. DECIMAL scale or temporal fractional digits.
+		Size, Scale int32
 
 		// dynamicTypeOffset is set when the type of this bind variable cannot be calculated
 		// at translation time. Since expressions with dynamic types cannot be compiled ahead of time,
@@ -85,13 +92,18 @@ func (bv *BindVariable) eval(env *ExpressionEnv) (eval, error) {
 			return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "query argument '%s' cannot be a tuple", bv.Key)
 		}
 		typ := bvar.Type
-		return valueToEval(sqltypes.MakeTrusted(typ, bvar.Value), typedCoercionCollation(typ, collations.CollationForType(typ, bv.Collation)), nil)
+		value, err := valueToEval(sqltypes.MakeTrusted(typ, bvar.Value), typedCoercionCollation(typ, collations.CollationForType(typ, bv.Collation)), nil)
+		if d, ok := value.(*evalDecimal); ok && err == nil && !bv.typed() {
+			d.length = untypedDecimalBindScale(bvar.Value)
+		}
+		return value, err
 	}
 }
 
 // typeof implements the expression interface
 func (bv *BindVariable) typeof(env *ExpressionEnv) (ctype, error) {
 	var tt sqltypes.Type
+	size, scale := bv.Size, bv.Scale
 	if bv.typed() {
 		tt = bv.Type
 	} else {
@@ -100,6 +112,7 @@ func (bv *BindVariable) typeof(env *ExpressionEnv) (ctype, error) {
 			return ctype{}, err
 		}
 		tt = bvar.Type
+		size, scale = bindVarSizeScale(bvar)
 	}
 	switch tt {
 	case sqltypes.Null:
@@ -109,8 +122,33 @@ func (bv *BindVariable) typeof(env *ExpressionEnv) (ctype, error) {
 	case sqltypes.BitNum:
 		return ctype{Type: sqltypes.VarBinary, Flag: flagBit | flagNullable, Col: collationNumeric}, nil
 	default:
-		return ctype{Type: tt, Flag: flagNullable, Col: typedCoercionCollation(tt, collations.CollationForType(tt, bv.Collation))}, nil
+		return ctype{Type: tt, Flag: flagNullable, Size: size, Scale: scale, Col: typedCoercionCollation(tt, collations.CollationForType(tt, bv.Collation))}, nil
 	}
+}
+
+// bindVarSizeScale infers precision metadata for an untyped bind variable
+func bindVarSizeScale(bvar *querypb.BindVariable) (int32, int32) {
+	if len(bvar.Value) == 0 {
+		return 0, 0
+	}
+	switch tt := bvar.Type; {
+	case sqltypes.IsDecimal(tt):
+		// Leave width unknown so values with the same scale share a compiled variant.
+		return 0, untypedDecimalBindScale(bvar.Value)
+	case tt == sqltypes.Datetime || tt == sqltypes.Timestamp || tt == sqltypes.Time:
+		prec := min(datetime.SizeFromString(string(bvar.Value)), datetime.DefaultPrecision)
+		return prec, prec
+	}
+	return 0, 0
+}
+
+// untypedDecimalBindScale caps the inferred type and display scale without
+// changing the parsed decimal's precision for arithmetic
+func untypedDecimalBindScale(raw []byte) int32 {
+	if dot := bytes.IndexByte(raw, '.'); dot >= 0 {
+		return int32(min(len(raw)-dot-1, decimal.MyMaxScale))
+	}
+	return 0
 }
 
 func (bvar *BindVariable) compile(c *compiler) (ctype, error) {
@@ -119,6 +157,8 @@ func (bvar *BindVariable) compile(c *compiler) (ctype, error) {
 	if bvar.typed() {
 		typ.Type = bvar.Type
 		typ.Col = typedCoercionCollation(bvar.Type, collations.CollationForType(bvar.Type, bvar.Collation))
+		typ.Size = bvar.Size
+		typ.Scale = bvar.Scale
 	} else if c.dynamicTypes != nil {
 		typ = c.dynamicTypes[bvar.dynamicTypeOffset]
 	} else {
@@ -136,7 +176,7 @@ func (bvar *BindVariable) compile(c *compiler) (ctype, error) {
 		typ.Type = sqltypes.Float64
 		c.asm.PushBVar_f(bvar.Key)
 	case sqltypes.IsDecimal(tt):
-		c.asm.PushBVar_d(bvar.Key)
+		c.asm.PushBVar_d(bvar.Key, !bvar.typed())
 	case sqltypes.IsText(tt):
 		switch tt {
 		case sqltypes.HexNum:

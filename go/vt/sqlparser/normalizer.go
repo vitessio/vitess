@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"vitess.io/vitess/go/mysql/datetime"
+	"vitess.io/vitess/go/mysql/decimal"
 	"vitess.io/vitess/go/sqltypes"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
@@ -50,6 +51,8 @@ type (
 		inSelect  int
 		inUnion   int
 
+		keepRoundingDigitSpelling *Select
+
 		bindVarNeeds              *BindVarNeeds
 		shouldRewriteDatabaseFunc bool
 		hasStarInSelect           bool
@@ -63,6 +66,7 @@ type (
 
 		onLeave      map[*AliasedExpr]func(*AliasedExpr)
 		parameterize bool
+		redact       bool
 		useASTQuery  bool
 	}
 	// RewriteASTResult holds the result of rewriting the AST, including bind variable needs.
@@ -116,6 +120,10 @@ func Normalize(
 	views VSchemaViews,
 ) (*RewriteASTResult, error) {
 	nz := newNormalizer(reservedVars, bindVars, keyspace, selectLimit, setVarComment, sysVars, fkChecksState, views, parameterize)
+	return nz.normalize(in)
+}
+
+func (nz *normalizer) normalize(in Statement) (*RewriteASTResult, error) {
 	nz.shouldRewriteDatabaseFunc = shouldRewriteDatabaseFunc(in)
 	nz.determineQueryRewriteStrategy(in)
 
@@ -173,7 +181,7 @@ func (nz *normalizer) determineQueryRewriteStrategy(in Statement) {
 
 // walkDown processes nodes when traversing down the AST.
 // It handles normalization logic based on node types.
-func (nz *normalizer) walkDown(node, _ SQLNode) bool {
+func (nz *normalizer) walkDown(node, parent SQLNode) bool {
 	switch node := node.(type) {
 	case *Begin, *Commit, *Rollback, *Savepoint, *SRollback, *Release, *OtherAdmin, *Analyze,
 		*PrepareStmt, *ExecuteStmt, *FramePoint, *ColName, TableName, *ConvertType, *CreateProcedure:
@@ -188,6 +196,9 @@ func (nz *normalizer) walkDown(node, _ SQLNode) bool {
 		nz.inUnion++
 	case *Select:
 		nz.inSelect++
+		if nz.parameterize && !nz.redact && nz.keepRoundingDigitSpelling == nil && hasUnaliasedExpression(node) {
+			nz.keepRoundingDigitSpelling = node
+		}
 		// Only the statement-level SELECT gets sql_select_limit. A SELECT that is a
 		// UNION branch must not be limited: the limit belongs to the UNION as a whole
 		// (see rewriteUnion), and limiting branches before DISTINCT / ORDER BY changes results.
@@ -200,6 +211,15 @@ func (nz *normalizer) walkDown(node, _ SQLNode) bool {
 		nz.convertComparison(node)
 	case *UpdateExpr:
 		nz.convertUpdateExpr(node)
+	case *UnaryExpr:
+		if lit, ok := node.Expr.(*Literal); ok && node.Operator == UMinusOp && nz.shouldParameterize() && nz.preserveRoundingDigits(node, parent) {
+			if value, ok := nz.canonicalRoundingDigits(lit); ok {
+				node.Expr = NewIntLiteral(value)
+			} else {
+				nz.err = validateLiteral(lit)
+			}
+			return false
+		}
 	case *StarExpr:
 		nz.hasStarInSelect = true
 		// No rewriting needed for prepare or execute statements.
@@ -261,6 +281,9 @@ func (nz *normalizer) walkUp(cursor *Cursor) bool {
 		nz.inDerived--
 	case *Select:
 		nz.inSelect--
+		if nz.keepRoundingDigitSpelling == node {
+			nz.keepRoundingDigitSpelling = nil
+		}
 	case *AliasedExpr:
 		// if we are tracking this node for changes, this is the time to add the alias if needed
 		if onLeave, ok := nz.onLeave[node]; ok {
@@ -292,8 +315,85 @@ func (nz *normalizer) walkUp(cursor *Cursor) bool {
 	return nz.err == nil
 }
 
+// ROUND and TRUNCATE infer the result scale from constant digits after coercion.
+// Canonicalize coercions that are warning-free to an integer literal or equivalent
+// spellings share a plan key; preserve literals whose coercion has distinct behaviour.
+func (nz *normalizer) preserveRoundingDigits(digits Expr, parent SQLNode) bool {
+	if nz.redact {
+		return false
+	}
+	fn, ok := parent.(*FuncExpr)
+	if !ok || fn.Qualifier.NotEmpty() || len(fn.Exprs) != 2 || fn.Exprs[1] != digits {
+		return false
+	}
+	switch fn.Name.Lowered() {
+	case "round", "truncate":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasUnaliasedExpression(sel *Select) bool {
+	if sel.SelectExprs != nil {
+		for _, expr := range sel.SelectExprs.Exprs {
+			if ae, ok := expr.(*AliasedExpr); ok && ae.As.IsEmpty() {
+				if _, col := ae.Expr.(*ColName); !col {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (nz *normalizer) canonicalRoundingDigits(lit *Literal) (string, bool) {
+	// Preserve implicit labels without adding aliases that contain literals.
+	// Skip the whole SELECT so its GROUP BY and ORDER BY expressions still match.
+	if nz.keepRoundingDigitSpelling != nil {
+		return "", false
+	}
+	switch lit.Type {
+	case StrVal:
+		// MySQL warns when truncating a fractional string to the integer digits
+		// argument, so only canonicalize strings that are already integral.
+		digits := strings.Trim(lit.Val, " \t")
+		value, err := strconv.ParseInt(digits, 10, 64)
+		if err != nil {
+			return "", false
+		}
+		return strconv.FormatInt(value, 10), true
+	case DecimalVal:
+		// Exact DECIMAL digits are rounded to an integer before ROUND/TRUNCATE
+		// computes its result scale. Outside the supported precision, the
+		// parser can silently discard digits, so leave the literal unchanged.
+		if len(lit.Val) > decimal.MyMaxPrecision {
+			return "", false
+		}
+		value, err := decimal.NewFromMySQL(lit.Bytes())
+		if err != nil {
+			return "", false
+		}
+		integer, ok := value.Round(0).Int64()
+		if !ok {
+			return "", false
+		}
+		return strconv.FormatInt(integer, 10), true
+	default:
+		return "", false
+	}
+}
+
 func (nz *normalizer) visitLiteral(cursor *Cursor, node *Literal) {
 	if !nz.shouldParameterize() {
+		return
+	}
+	if nz.preserveRoundingDigits(node, cursor.Parent()) {
+		if value, ok := nz.canonicalRoundingDigits(node); ok {
+			cursor.Replace(NewIntLiteral(value))
+		} else {
+			nz.err = validateLiteral(node)
+		}
 		return
 	}
 	if nz.inSelect == 0 {
@@ -354,12 +454,34 @@ func (nz *normalizer) convertLiteralDedup(node *Literal, cursor *Cursor) {
 		nz.bindVars[bvname] = bval
 	}
 
-	arg, err := NewTypedArgumentFromLiteral(bvname, node)
+	arg, err := nz.typedArgumentFromLiteral(bvname, node, cursor.Parent())
 	if err != nil {
 		nz.err = err
 		return
 	}
 	cursor.Replace(arg)
+}
+
+func (nz *normalizer) typedArgumentFromLiteral(name string, lit *Literal, parent SQLNode) (*Argument, error) {
+	arg, err := NewTypedArgumentFromLiteral(name, lit)
+	if err != nil {
+		return nil, err
+	}
+
+	fn, ok := parent.(*FuncExpr)
+	if nz.redact || lit.Type != StrVal || !ok || fn.Qualifier.NotEmpty() || fn.Name.Lowered() != "unix_timestamp" || len(fn.Exprs) != 1 || fn.Exprs[0] != lit {
+		return arg, nil
+	}
+	if _, precision, ok := datetime.ParseUnixTimestampString(lit.Val); ok {
+		// A nonzero canonical width marks a known scale (including scale 0)
+		// without making the cache key depend on the spelling of the date.
+		arg.Size = int32(len("2006-01-02 15:04:05"))
+		arg.Scale = int32(precision)
+		if precision > 0 {
+			arg.Size += 1 + arg.Scale
+		}
+	}
+	return arg, nil
 }
 
 // convertLiteral converts a Literal node to a bind variable without deduplication.
@@ -376,7 +498,7 @@ func (nz *normalizer) convertLiteral(node *Literal, cursor *Cursor) {
 
 	bvname := nz.reserved.nextUnusedVar()
 	nz.bindVars[bvname] = bval
-	arg, err := NewTypedArgumentFromLiteral(bvname, node)
+	arg, err := nz.typedArgumentFromLiteral(bvname, node, cursor.Parent())
 	if err != nil {
 		nz.err = err
 		return

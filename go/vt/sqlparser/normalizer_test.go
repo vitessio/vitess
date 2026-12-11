@@ -66,6 +66,14 @@ func TestNormalize(t *testing.T) {
 			"bv1": sqltypes.StringBindVariable("aa"),
 		},
 	}, {
+		// Negative ROUND/TRUNCATE digits must remain literals,
+		// while unrelated negative literals should still be parameterized.
+		in:      "select round(d, -1), truncate(d, -3), -1 from t",
+		outstmt: "select round(d, -1), truncate(d, -3), -:bv1 /* INT64 */ from t",
+		outbv: map[string]*querypb.BindVariable{
+			"bv1": sqltypes.Int64BindVariable(1),
+		},
+	}, {
 		// int val
 		in:      "select * from t where foobar = 1",
 		outstmt: "select * from t where foobar = :foobar /* INT64 */",
@@ -465,6 +473,83 @@ func TestNormalize(t *testing.T) {
 			assert.Equal(t, tc.outbv, bv)
 		})
 	}
+}
+
+// TestNoTimestampLiteralPrecision ensures equivalent literals at
+// the same precision share a plan key, while fractional precision stays distinct.
+func TestNormalizeUnixTimestampLiteralPrecision(t *testing.T) {
+	parser := NewTestParser()
+	normalize := func(s string) string {
+		t.Helper()
+		stmt, err := parser.Parse("select unix_timestamp('" + s + "') as ts")
+		require.NoError(t, err)
+		binds := make(map[string]*querypb.BindVariable)
+		out, err := Normalize(stmt, NewReservedVars("bv", nil), binds, true, "ks", 0, "", nil, nil, nil)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]*querypb.BindVariable{"bv1": sqltypes.StringBindVariable(s)}, binds)
+		return String(out.AST)
+	}
+	whole := normalize("2020-01-02 03:04:05")
+	assert.Equal(t, whole, normalize("20200102030406 "))
+	fractional := normalize("2020-01-02 03:04:05.123")
+	assert.Equal(t, fractional, normalize("20200102030406.456 "))
+	assert.NotEqual(t, whole, fractional, "different result scales need different plan keys")
+
+	redacted, err := parser.RedactSQLQuery("select unix_timestamp('2020-01-02 03:04:05.123') as ts")
+	require.NoError(t, err)
+	assert.Equal(t, "select unix_timestamp(:redacted1 /* VARCHAR */) as ts from dual", redacted)
+}
+
+// TestNormalizeRoundingDigitLiterals checks that equivalent digit constants
+// share a plan key without parameterizing them or changing their coercion.
+func TestNormalizeRoundingDigitLiterals(t *testing.T) {
+	parser := NewTestParser()
+	// The bounded decimal parser can discard the .5 after a long integral part.
+	longDecimal := strings.Repeat("0", 80) + "1.5"
+	for _, tc := range []struct {
+		digits string
+		want   string
+	}{
+		{"1", "1"},
+		{"-1", "-1"},
+		{"'1'", "1"},
+		{"1.0", "1"},
+		{"1.5", "2"},
+		{"-1.5", "-2"},
+		{"'1.5'", "'1.5'"},
+		{longDecimal, longDecimal},
+		{"-" + longDecimal, "-" + longDecimal},
+	} {
+		t.Run(tc.digits, func(t *testing.T) {
+			stmt, err := parser.Parse("select round(:d, " + tc.digits + ") as r")
+			require.NoError(t, err)
+			binds := make(map[string]*querypb.BindVariable)
+			out, err := Normalize(stmt, NewReservedVars("bv", getBindvars(stmt)), binds, true, "ks", 0, "", nil, nil, nil)
+			require.NoError(t, err)
+			assert.Empty(t, binds, "constant rounding digits must not become runtime binds")
+			assert.Equal(t, "select round(:d, "+tc.want+") as r from dual", String(out.AST))
+		})
+	}
+
+	redacted, err := parser.RedactSQLQuery("select round(d, '1'), round(d, 1.0)")
+	require.NoError(t, err)
+	assert.NotContains(t, redacted, "'1'")
+	assert.NotContains(t, redacted, "1.0")
+	assert.Contains(t, redacted, ":redacted1")
+	assert.Contains(t, redacted, ":redacted2")
+}
+
+// TestNormalizeUnaliasedRoundingGroupBy ensures normalization preserves an
+// unaliased ROUND expression used in both the SELECT list and GROUP BY clause.
+func TestNormalizeUnaliasedRoundingGroupBy(t *testing.T) {
+	const query = "select round(d, 1.0) from t group by round(d, 1.0)"
+	stmt, err := NewTestParser().Parse(query)
+	require.NoError(t, err)
+	binds := make(map[string]*querypb.BindVariable)
+	out, err := Normalize(stmt, NewReservedVars("bv", nil), binds, true, "ks", 0, "", nil, nil, nil)
+	require.NoError(t, err)
+	assert.Empty(t, binds)
+	assert.Equal(t, query, String(out.AST))
 }
 
 func TestNormalizeInvalidDates(t *testing.T) {

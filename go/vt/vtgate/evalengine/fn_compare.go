@@ -47,6 +47,17 @@ var (
 	_ IR = (*builtinMultiComparison)(nil)
 )
 
+func temporalTypePrecision(tt ctype) int32 {
+	if tt.Type == sqltypes.Date {
+		return 0
+	}
+	prec := tt.Size
+	if prec > datetime2.DefaultPrecision {
+		prec = tt.Scale
+	}
+	return min(max(prec, 0), datetime2.DefaultPrecision)
+}
+
 func (b *builtinCoalesce) eval(env *ExpressionEnv) (eval, error) {
 	args, err := b.args(env)
 	if err != nil {
@@ -62,8 +73,9 @@ func (b *builtinCoalesce) eval(env *ExpressionEnv) (eval, error) {
 
 func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 	var (
-		ta typeAggregation
-		ca collationAggregation
+		ta           typeAggregation
+		ca           collationAggregation
+		temporalPrec int32
 	)
 
 	f := flagNullable
@@ -76,17 +88,50 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 			f = 0
 		}
 		ta.add(tt.Type, tt.Flag, tt.Size, tt.Scale)
+		switch tt.Type {
+		case sqltypes.Datetime, sqltypes.Timestamp, sqltypes.Time:
+			temporalPrec = max(temporalPrec, temporalTypePrecision(tt))
+		}
 		if err := ca.add(tt.Col, c.env.CollationEnv()); err != nil {
 			return ctype{}, err
 		}
+	}
+
+	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result(), Size: ta.size, Scale: ta.scale}
+
+	switch ct.Type {
+	case sqltypes.Date:
+		ct.Size = 0 // DATE has no fractional-second precision; Size represents display width.
+	case sqltypes.Datetime, sqltypes.Timestamp, sqltypes.Time:
+		ct.Size = min(temporalPrec, datetime2.DefaultPrecision)
 	}
 
 	args := len(b.Arguments)
 	c.asm.adjustStack(-(args - 1))
 	c.asm.emit(func(env *ExpressionEnv) int {
 		for sp := env.vm.sp - args; sp < env.vm.sp; sp++ {
-			if env.vm.stack[sp] != nil {
-				env.vm.stack[env.vm.sp-args] = env.vm.stack[sp]
+			if arg := env.vm.stack[sp]; arg != nil {
+				switch ct.Type {
+				case sqltypes.Datetime, sqltypes.Timestamp, sqltypes.Time:
+					if t, ok := arg.(*evalTemporal); ok {
+						prec := uint8(ct.Size)
+						if ct.Type == sqltypes.Datetime && t.t != ct.Type {
+							arg = t.toDateTime(int(prec), env.now)
+						} else if t.prec < prec {
+							arg = &evalTemporal{t: t.t, dt: t.dt, prec: prec}
+						}
+					}
+				case sqltypes.Decimal:
+					switch d := arg.(type) {
+					case *evalDecimal:
+						if d.length < ct.Scale {
+							arg = env.vm.arena.newEvalDecimalWithPrec(d.dec, ct.Scale)
+						}
+					case *evalInt64, *evalUint64:
+						arg = evalToDecimal(d, 0, ct.Scale)
+					}
+				}
+				env.vm.stack[env.vm.sp-args] = arg
 				break
 			}
 		}
@@ -94,7 +139,7 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 		return 1
 	}, "COALESCE (SP-%d) ... (SP-1)", args)
 
-	return ctype{Type: ta.result(), Flag: f, Col: ca.result()}, nil
+	return ct, nil
 }
 
 func (call *builtinMultiComparison) getMultiComparisonFunc(args []eval) multiComparisonFunc {
@@ -555,19 +600,19 @@ func (call *builtinMultiComparison) compile(c *compiler) (ctype, error) {
 		case sqltypes.Date:
 			temporal++
 			date++
-			prec = max(prec, int(tt.Size))
+			prec = max(prec, int(temporalTypePrecision(tt)))
 		case sqltypes.Datetime:
 			temporal++
 			datetime++
-			prec = max(prec, int(tt.Size))
+			prec = max(prec, int(temporalTypePrecision(tt)))
 		case sqltypes.Timestamp:
 			temporal++
 			timestamp++
-			prec = max(prec, int(tt.Size))
+			prec = max(prec, int(temporalTypePrecision(tt)))
 		case sqltypes.Time:
 			temporal++
 			time++
-			prec = max(prec, int(tt.Size))
+			prec = max(prec, int(temporalTypePrecision(tt)))
 		case sqltypes.Set, sqltypes.Enum:
 			text++
 		case sqltypes.TypeJSON:
@@ -610,7 +655,7 @@ func (call *builtinMultiComparison) compile(c *compiler) (ctype, error) {
 		}
 		c.asm.Fn_MULTICMP_temporal(len(args), call.cmp < 0)
 		c.asm.jumpDestination(jumps...)
-		return ctype{Type: typ, Flag: f, Col: collationBinary}, nil
+		return ctype{Type: typ, Flag: f, Col: collationBinary, Size: int32(prec)}, nil
 	} else if temporal > 0 {
 		var ca collationAggregation
 		for _, arg := range args {

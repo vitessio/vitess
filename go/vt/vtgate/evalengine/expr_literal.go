@@ -85,7 +85,7 @@ func (l *Literal) typeof(*ExpressionEnv) (ctype, error) {
 	case *evalTemporal:
 		return ctype{Type: e.t, Col: collationNumeric, Size: int32(e.prec)}, nil
 	case *evalDecimal:
-		return ctype{Type: sqltypes.Decimal, Col: collationNumeric, Size: e.length, Scale: -e.dec.Exponent()}, nil
+		return ctype{Type: sqltypes.Decimal, Col: collationNumeric, Size: e.length, Scale: max(-e.dec.Exponent(), 0)}, nil
 	}
 	return ctype{Type: l.inner.SQLType(), Flag: f, Col: evalCollation(l.inner)}, nil
 }

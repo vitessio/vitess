@@ -1361,6 +1361,1060 @@ func TestCompilerNonConstant(t *testing.T) {
 	}
 }
 
+// TestCompiledDecimalMetadata checks that ABS and COALESCE preserve decimal
+// precision and scale, including when TIME uses the scale as a fractional precision.
+func TestCompiledDecimalMetadata(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	fields := evalengine.FieldResolver{{
+		Name:         "d",
+		Type:         sqltypes.Decimal,
+		Charset:      uint32(collations.CollationBinaryID),
+		ColumnLength: 10,
+		Decimals:     2,
+	}}
+	cfg := &evalengine.Config{
+		ResolveColumn: fields.Column,
+		ResolveType: func(expr sqlparser.Expr) (evalengine.Type, bool) {
+			return evalengine.NewTypeFromField(fields[0]), true
+		},
+		Collation:   collations.CollationUtf8mb4ID,
+		Environment: venv,
+	}
+	for _, query := range []string{"abs(d)", "coalesce(d, d)"} {
+		t.Run(query, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(query)
+			require.NoError(t, err)
+			converted, err := evalengine.Translate(expr, cfg)
+			require.NoError(t, err)
+			require.IsType(t, &evalengine.CompiledExpr{}, converted)
+
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, time.Local))
+			typ, err := env.TypeOf(converted)
+			require.NoError(t, err)
+			require.Equal(t, sqltypes.Decimal, typ.Type())
+			require.EqualValues(t, 10, typ.Size())
+			require.EqualValues(t, 2, typ.Scale())
+		})
+	}
+	for _, query := range []string{
+		"case when 1 then time(d) else time'00:00:00' end",
+		"case when 1 then time(abs(d)) else time'00:00:00' end",
+		"case when 1 then time(coalesce(d, d)) else time'00:00:00' end",
+	} {
+		t.Run(query, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(query)
+			require.NoError(t, err)
+			converted, err := evalengine.Translate(expr, cfg)
+			require.NoError(t, err)
+			require.IsType(t, &evalengine.CompiledExpr{}, converted)
+
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, time.Local))
+			env.Row = []sqltypes.Value{sqltypes.NewDecimal("12.55")}
+			interpreted, err := env.EvaluateAST(converted)
+			require.NoError(t, err)
+			compiled, err := env.Evaluate(converted)
+			require.NoError(t, err)
+			require.Equal(t, `TIME("00:00:12.55")`, interpreted.String())
+			require.Equal(t, `TIME("00:00:12.55")`, compiled.String())
+		})
+	}
+}
+
+// TestCompiledCoalesceDecimalScale checks that TIME sees the aggregated scale
+// even when COALESCE selects a decimal with no fractional digits.
+func TestCompiledCoalesceDecimalScale(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	fields := evalengine.FieldResolver{
+		{Name: "d0", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: 10},
+		{Name: "d2", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: 10, Decimals: 2},
+	}
+	expr, err := venv.Parser().ParseExpr("time(coalesce(d0, d2)) + 0")
+	require.NoError(t, err)
+	translated, err := evalengine.Translate(expr, &evalengine.Config{
+		ResolveColumn: fields.Column,
+		Collation:     collations.CollationUtf8mb4ID,
+		Environment:   venv,
+	})
+	require.NoError(t, err)
+	untyped, ok := translated.(*evalengine.UntypedExpr)
+	require.True(t, ok)
+
+	env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, nil))
+	env.Fields = fields
+	env.Row = []sqltypes.Value{sqltypes.NewDecimal("12"), sqltypes.NewDecimal("12.34")}
+	compiled, err := untyped.Compile(env)
+	require.NoError(t, err)
+	result, err := env.EvaluateVM(compiled)
+	require.NoError(t, err)
+	assert.Equal(t, "DECIMAL(12.00)", result.String())
+}
+
+// TestCompiledTimeUsesRuntimeDecimalScale checks that TIME preserves the
+// fraction when a decimal expression reports less scale than its runtime value.
+func TestCompiledTimeUsesRuntimeDecimalScale(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	fields := evalengine.FieldResolver{
+		{Name: "d", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: 12, Decimals: 2},
+	}
+	expr, err := venv.Parser().ParseExpr("time(mod(d, 100))")
+	require.NoError(t, err)
+	translated, err := evalengine.Translate(expr, &evalengine.Config{
+		ResolveColumn: fields.Column,
+		Collation:     collations.CollationUtf8mb4ID,
+		Environment:   venv,
+	})
+	require.NoError(t, err)
+	untyped, ok := translated.(*evalengine.UntypedExpr)
+	require.True(t, ok)
+
+	env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, nil))
+	env.Fields = fields
+	env.Row = []sqltypes.Value{sqltypes.NewDecimal("12.55")}
+	interpreted, err := env.EvaluateAST(untyped)
+	require.NoError(t, err)
+	require.Equal(t, `TIME("00:00:12.55")`, interpreted.String())
+
+	compiled, err := untyped.Compile(env)
+	require.NoError(t, err)
+	result, err := env.EvaluateVM(compiled)
+	require.NoError(t, err)
+	require.Equal(t, interpreted.String(), result.String())
+}
+
+// TestCompiledCoalesceDecimalDivision checks that COALESCE widens the result
+// scale without changing the selected value's exponent for division.
+func TestCompiledCoalesceDecimalDivision(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	fields := evalengine.FieldResolver{
+		{Name: "d0", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: 11},
+		{Name: "d6", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: 12, Decimals: 6},
+		{Name: "i", Type: sqltypes.Int64, Charset: uint32(collations.CollationBinaryID), ColumnLength: 20},
+	}
+	for _, query := range []string{"coalesce(d0, d6) / 7", "coalesce(i, d6) / 7"} {
+		t.Run(query, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(query)
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				ResolveColumn: fields.Column,
+				Collation:     collations.CollationUtf8mb4ID,
+				Environment:   venv,
+			})
+			require.NoError(t, err)
+			untyped, ok := translated.(*evalengine.UntypedExpr)
+			require.True(t, ok)
+
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, nil))
+			env.Fields = fields
+			env.Row = []sqltypes.Value{sqltypes.NewDecimal("1"), sqltypes.NewDecimal("0.123456"), sqltypes.NewInt64(1)}
+			compiled, err := untyped.Compile(env)
+			require.NoError(t, err)
+			result, err := env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			require.Equal(t, "DECIMAL(0.1428571420)", result.String())
+		})
+	}
+}
+
+// TestCompiledTimeCapsModPrecision checks that TIME rounds a MOD result
+// with more than six fractional digits to microsecond precision.
+func TestCompiledTimeCapsModPrecision(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	fields := evalengine.FieldResolver{
+		{Name: "d", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: 20, Decimals: 10},
+	}
+	expr, err := venv.Parser().ParseExpr("time(mod(d, 100))")
+	require.NoError(t, err)
+	translated, err := evalengine.Translate(expr, &evalengine.Config{
+		ResolveColumn: fields.Column,
+		Collation:     collations.CollationUtf8mb4ID,
+		Environment:   venv,
+	})
+	require.NoError(t, err)
+	untyped, ok := translated.(*evalengine.UntypedExpr)
+	require.True(t, ok)
+
+	env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, nil))
+	env.Fields = fields
+	env.Row = []sqltypes.Value{sqltypes.NewDecimal("12.1234559000")}
+	interpreted, err := env.EvaluateAST(untyped)
+	require.NoError(t, err)
+	require.Equal(t, `TIME("00:00:12.123456")`, interpreted.String())
+
+	compiled, err := untyped.Compile(env)
+	require.NoError(t, err)
+	typ, err := env.TypeOf(compiled)
+	require.NoError(t, err)
+	require.Equal(t, sqltypes.Time, typ.Type())
+	require.EqualValues(t, 6, typ.Size())
+	result, err := env.EvaluateVM(compiled)
+	require.NoError(t, err)
+	require.Equal(t, interpreted.String(), result.String())
+}
+
+// TestCompiledTemporalDecimalScale checks the value and metadata of temporal
+// functions on DECIMAL inputs, both directly and inside CASE.
+func TestCompiledTemporalDecimalScale(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	for _, tc := range []struct {
+		query, value, want string
+		width, scale       uint32
+		typ                sqltypes.Type
+		precision          int32
+	}{
+		{"time(d)", "10.1234559000", `TIME("00:00:10.123456")`, 32, 10, sqltypes.Time, 6},
+		{"unix_timestamp(d)", "1.1234559000", "DECIMAL(0.000000)", 32, 10, sqltypes.Decimal, 6},
+		{"unix_timestamp(d) + 1", "0", "INT64(1)", 11, 0, sqltypes.Int64, 0},
+		{"unix_timestamp(d) + 1", "1", "INT64(1)", 11, 0, sqltypes.Int64, 0},
+		{"case when 1 then time(coalesce(d, i)) end", "10.1234559000", `TIME("00:00:10.123456")`, 32, 10, sqltypes.Time, 6},
+		{"case when 1 then from_unixtime(abs(d)) end", "1", `DATETIME("1970-01-01 00:00:01")`, 11, 0, sqltypes.Datetime, 0},
+		{"case when 1 then from_unixtime(abs(d)) end", "1.25", `DATETIME("1970-01-01 00:00:01.25")`, 12, 2, sqltypes.Datetime, 2},
+		{"case when 1 then from_unixtime(abs(d)) end", "1.1234559000", `DATETIME("1970-01-01 00:00:01.123456")`, 32, 10, sqltypes.Datetime, 6},
+		{"case when 1 then unix_timestamp(coalesce(d, d)) end", "20200102030405", "INT64(1577934245)", 15, 0, sqltypes.Int64, 0},
+		{"case when 1 then unix_timestamp(coalesce(d, d)) end", "20200102030405.25", "DECIMAL(1577934245.25)", 18, 2, sqltypes.Decimal, 2},
+		{"case when 1 then unix_timestamp(coalesce(d, d)) end", "20200102030405.1234559000", "DECIMAL(1577934245.123456)", 32, 10, sqltypes.Decimal, 6},
+	} {
+		t.Run(tc.query+"/"+tc.value, func(t *testing.T) {
+			fields := evalengine.FieldResolver{
+				{Name: "d", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: tc.width, Decimals: tc.scale},
+				{Name: "i", Type: sqltypes.Int64, Charset: uint32(collations.CollationBinaryID), ColumnLength: 20},
+			}
+			expr, err := venv.Parser().ParseExpr(tc.query)
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				ResolveColumn: fields.Column,
+				Collation:     collations.CollationUtf8mb4ID,
+				Environment:   venv,
+			})
+			require.NoError(t, err)
+			untyped, ok := translated.(*evalengine.UntypedExpr)
+			require.True(t, ok)
+
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, time.UTC))
+			env.Fields = fields
+			env.Row = []sqltypes.Value{sqltypes.NewDecimal(tc.value), sqltypes.NewInt64(0)}
+			interpreted, err := env.EvaluateAST(untyped)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, interpreted.String())
+
+			compiled, err := untyped.Compile(env)
+			require.NoError(t, err)
+			result, err := env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, result.String())
+
+			typ, err := env.TypeOf(compiled)
+			require.NoError(t, err)
+			require.Equal(t, tc.typ, typ.Type())
+			if tc.typ == sqltypes.Time || tc.typ == sqltypes.Datetime {
+				require.Equal(t, tc.precision, typ.Size())
+			} else {
+				require.Equal(t, tc.precision, typ.Scale())
+			}
+		})
+	}
+}
+
+// TestCompiledUnixTimestampDeclaredScale checks that compiled UNIX_TIMESTAMP
+// results preserve the expression's declared scale when runtime values have less precision.
+func TestCompiledUnixTimestampDeclaredScale(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	fields := evalengine.FieldResolver{
+		{Name: "i", Type: sqltypes.Int64, Charset: uint32(collations.CollationBinaryID), ColumnLength: 20},
+		{Name: "d0", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: 21},
+		{Name: "d6", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: 23, Decimals: 6},
+	}
+	for _, tc := range []struct {
+		arg, d0, d6, want, wantPlusOne string
+	}{
+		{"if(i, d0, d6)", "0", "20200102030405.123456", "0.000000", "1.000000"},
+		{"case when i then d0 else d6 end", "0", "20200102030405.123456", "0.000000", "1.000000"},
+		{"if(i, d0, d6)", "20200102030405", "20200102030405.123456", "1577934245.000000", "1577934246.000000"},
+		{"if(i, d0, d6)", "19691231235959", "20200102030405.123456", "0.000000", "1.000000"},
+	} {
+		t.Run(tc.arg+"/"+tc.d0+"/"+tc.d6, func(t *testing.T) {
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, time.UTC))
+			env.Fields = fields
+			env.Row = []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewDecimal(tc.d0), sqltypes.NewDecimal(tc.d6)}
+			query := "unix_timestamp(" + tc.arg + ")"
+			for _, check := range []struct{ query, want string }{
+				{query, tc.want},
+				{query + " + 1", tc.wantPlusOne},
+			} {
+				t.Run(check.query, func(t *testing.T) {
+					expr, err := venv.Parser().ParseExpr(check.query)
+					require.NoError(t, err)
+					translated, err := evalengine.Translate(expr, &evalengine.Config{
+						ResolveColumn: fields.Column,
+						Collation:     collations.CollationUtf8mb4ID,
+						Environment:   venv,
+					})
+					require.NoError(t, err)
+					untyped, ok := translated.(*evalengine.UntypedExpr)
+					require.True(t, ok)
+					compiled, err := untyped.Compile(env)
+					require.NoError(t, err)
+					typ, err := env.TypeOf(compiled)
+					require.NoError(t, err)
+					require.Equal(t, sqltypes.Decimal, typ.Type())
+					require.EqualValues(t, 6, typ.Scale())
+					result, err := env.EvaluateVM(compiled)
+					require.NoError(t, err)
+					require.Equal(t, "DECIMAL("+check.want+")", result.String())
+				})
+			}
+		})
+	}
+}
+
+// TestCompiledUnixTimestampVindexKey explicitly compiles an untyped routing
+// expression, since ordinary evaluation of an UntypedExpr uses the interpreter.
+func TestCompiledUnixTimestampVindexKey(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	for _, tc := range []struct{ query, want string }{
+		{"unix_timestamp(:v)", "INT64(1577934245)"},
+		// A parent VM instruction still needs the declared decimal type.
+		{"unix_timestamp(:v) + 1", "DECIMAL(1577934246.000000)"},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			env := evalengine.NewExpressionEnv(t.Context(), map[string]*querypb.BindVariable{
+				"v": sqltypes.StringBindVariable("2020-01-02 03:04:05"),
+			}, evalengine.NewEmptyVCursor(venv, time.UTC))
+			expr, err := venv.Parser().ParseExpr(tc.query)
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				Collation:   collations.CollationUtf8mb4ID,
+				Environment: venv,
+				ForVindex:   true,
+			})
+			require.NoError(t, err)
+			untyped, ok := translated.(*evalengine.UntypedExpr)
+			require.True(t, ok)
+			compiled, err := untyped.Compile(env)
+			require.NoError(t, err)
+			result, err := env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, result.String())
+		})
+	}
+}
+
+// TestCompiledUnixTimestampStringBindVariableScale keeps runtime string
+// arguments at MySQL's prepared-parameter scale, distinct from normalized
+// string literals whose precision is known at translation time.
+func TestCompiledUnixTimestampStringBindVariableScale(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	env := evalengine.NewExpressionEnv(t.Context(), map[string]*querypb.BindVariable{
+		"v": sqltypes.StringBindVariable("2020-01-02 03:04:05"),
+	}, evalengine.NewEmptyVCursor(venv, time.UTC))
+
+	expr, err := venv.Parser().ParseExpr("unix_timestamp(:v)")
+	require.NoError(t, err)
+
+	translated, err := evalengine.Translate(expr, &evalengine.Config{
+		Collation:   collations.CollationUtf8mb4ID,
+		Environment: venv,
+	})
+	require.NoError(t, err)
+
+	untyped, ok := translated.(*evalengine.UntypedExpr)
+	require.True(t, ok)
+
+	compiled, err := untyped.Compile(env)
+	require.NoError(t, err)
+
+	typ, err := env.TypeOf(compiled)
+	require.NoError(t, err)
+	require.Equal(t, sqltypes.Decimal, typ.Type())
+	require.EqualValues(t, 6, typ.Scale())
+
+	// The compiled expression retains scale 6 for an untyped bind variable,
+	// while the interpreter infers precision from the current runtime value.
+	result, err := env.EvaluateVM(compiled)
+	require.NoError(t, err)
+	require.Equal(t, "DECIMAL(1577934245.000000)", result.String())
+
+	interpreted, err := env.EvaluateAST(untyped)
+	require.NoError(t, err)
+	assert.Equal(t, "INT64(1577934245)", interpreted.String(), "interpreter infers scale from runtime value")
+}
+
+// TestCompiledUntypedBindVariablePrecision checks that untyped bind variables
+// infer the scale or fractional precision of their value in both evaluators
+func TestCompiledUntypedBindVariablePrecision(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	const overscale = "0.12345678901234567890123456789091"
+	for _, tc := range []struct {
+		query string
+		bv    *querypb.BindVariable
+		want  string
+	}{
+		{"round(:v, 1)", sqltypes.DecimalBindVariable("12.55"), "DECIMAL(12.6)"},
+		{"truncate(:v, 1)", sqltypes.DecimalBindVariable("12.55"), "DECIMAL(12.5)"},
+		{"round(:v, 1)", sqltypes.DecimalBindVariable("0.05"), "DECIMAL(0.1)"},
+		{"truncate(:v, 40)", sqltypes.DecimalBindVariable(overscale), "DECIMAL(0.123456789012345678901234567890)"},
+		{"coalesce(:v, 0.1)", sqltypes.DecimalBindVariable(overscale), "DECIMAL(0.123456789012345678901234567891)"},
+		{"round(:v, 1)", sqltypes.DecimalBindVariable("0.0499999999999999999999999999999"), "DECIMAL(0.0)"},
+		{"unix_timestamp(:v)", sqltypes.ValueBindVariable(sqltypes.MakeTrusted(sqltypes.Datetime, []byte("2020-01-02 03:04:05.123"))), "DECIMAL(1577934245.123)"},
+		{"date_add(:v, interval 1 second) + 0", sqltypes.ValueBindVariable(sqltypes.MakeTrusted(sqltypes.Time, []byte("10:11:12.123"))), "DECIMAL(101113.123)"},
+	} {
+		t.Run(tc.query+"/"+string(tc.bv.Value), func(t *testing.T) {
+			env := evalengine.NewExpressionEnv(t.Context(), map[string]*querypb.BindVariable{"v": tc.bv}, evalengine.NewEmptyVCursor(venv, time.UTC))
+			expr, err := venv.Parser().ParseExpr(tc.query)
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				Collation:   collations.CollationUtf8mb4ID,
+				Environment: venv,
+			})
+			require.NoError(t, err)
+			untyped, ok := translated.(*evalengine.UntypedExpr)
+			require.True(t, ok)
+			compiled, err := untyped.Compile(env)
+			require.NoError(t, err)
+			vm, err := env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			ast, err := env.EvaluateAST(compiled)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, vm.String())
+			require.Equal(t, tc.want, ast.String())
+		})
+	}
+}
+
+// TestCompiledUntypedDecimalBindVariableCache checks that the inferred scale,
+// capped at 30, distinguishes compiled variants while decimal width does not.
+func TestCompiledUntypedDecimalBindVariableCache(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	expr, err := venv.Parser().ParseExpr("round(:v, 40)")
+	require.NoError(t, err)
+	translated, err := evalengine.Translate(expr, &evalengine.Config{
+		Collation:   collations.CollationUtf8mb4ID,
+		Environment: venv,
+	})
+	require.NoError(t, err)
+	untyped, ok := translated.(*evalengine.UntypedExpr)
+	require.True(t, ok)
+	bindVars := map[string]*querypb.BindVariable{}
+	env := evalengine.NewExpressionEnv(t.Context(), bindVars, evalengine.NewEmptyVCursor(venv, time.UTC))
+	variants := map[int32]*evalengine.CompiledExpr{}
+	const scale30 = "0.123456789012345678901234567890"
+	for _, tc := range []struct {
+		value sqltypes.DecimalString
+		scale int32
+		want  string
+	}{
+		{"9.5", 1, "9.5"},
+		{"99.5", 1, "99.5"},
+		{"12", 0, "12"},
+		{"999.5", 1, "999.5"},
+		{"0.12345678901234567890123456789", 29, "0.12345678901234567890123456789"},
+		{scale30, 30, scale30},
+		{scale30 + "9", 30, "0.123456789012345678901234567891"},
+		{"-0.99999999999999999999999999999950000000000000000000", 30, "-1.000000000000000000000000000000"},
+	} {
+		t.Run(string(tc.value), func(t *testing.T) {
+			bindVars["v"] = sqltypes.DecimalBindVariable(tc.value)
+			compiled, err := untyped.Compile(env)
+			require.NoError(t, err)
+			if previous, ok := variants[tc.scale]; ok {
+				assert.Same(t, previous, compiled, "values with scale %d should reuse the compiled variant", tc.scale)
+			} else {
+				for scale, previous := range variants {
+					assert.NotSame(t, previous, compiled, "scales %d and %d need different variants", scale, tc.scale)
+				}
+				variants[tc.scale] = compiled
+			}
+			typ, err := env.TypeOf(compiled)
+			require.NoError(t, err)
+			assert.Equal(t, tc.scale, typ.Scale())
+			vm, err := env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			ast, err := env.EvaluateAST(untyped)
+			require.NoError(t, err)
+			want := "DECIMAL(" + tc.want + ")"
+			assert.Equal(t, want, vm.String(), "VM")
+			assert.Equal(t, want, ast.String(), "interpreter")
+		})
+	}
+}
+
+// TestCompiledTypedBindVariablePrecision checks that the size and scale
+// declared by a normalized literal Argument reach the compiled expression.
+func TestCompiledTypedBindVariablePrecision(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	for _, tc := range []struct {
+		query string
+		arg   *sqlparser.Argument
+		bv    *querypb.BindVariable
+		want  string
+	}{
+		{"round(:v, 1)", &sqlparser.Argument{Name: "v", Type: sqltypes.Decimal, Size: 4, Scale: 2}, sqltypes.DecimalBindVariable("12.55"), "DECIMAL(12.6)"},
+		{"unix_timestamp(:v)", &sqlparser.Argument{Name: "v", Type: sqltypes.VarChar, Size: 19}, sqltypes.StringBindVariable("2020-01-02 03:04:05"), "INT64(1577934245)"},
+		{"unix_timestamp(:v)", &sqlparser.Argument{Name: "v", Type: sqltypes.VarChar, Size: 23, Scale: 3}, sqltypes.StringBindVariable("2020-01-02 03:04:05.123"), "DECIMAL(1577934245.123)"},
+		// Even when parsing returns no datetime, the normalized literal's scale
+		// determines the result type in both the compiled and interpreted paths.
+		{"unix_timestamp(:v)", &sqlparser.Argument{Name: "v", Type: sqltypes.VarChar, Size: 19}, sqltypes.StringBindVariable("0000-00-00 00:00:00"), "INT64(0)"},
+		{"unix_timestamp(:v)", &sqlparser.Argument{Name: "v", Type: sqltypes.VarChar, Size: 23, Scale: 3}, sqltypes.StringBindVariable("0000-00-00 00:00:00.123"), "DECIMAL(0.000)"},
+	} {
+		t.Run(tc.query+"/"+string(tc.bv.Value), func(t *testing.T) {
+			env := evalengine.NewExpressionEnv(t.Context(), map[string]*querypb.BindVariable{"v": tc.bv}, evalengine.NewEmptyVCursor(venv, time.UTC))
+			expr, err := venv.Parser().ParseExpr(tc.query)
+			require.NoError(t, err)
+			expr = sqlparser.CopyOnRewrite(expr, nil, func(cursor *sqlparser.CopyOnWriteCursor) {
+				if arg, ok := cursor.Node().(*sqlparser.Argument); ok && arg.Name == tc.arg.Name {
+					cursor.Replace(tc.arg)
+				}
+			}, nil).(sqlparser.Expr)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				Collation:   collations.CollationUtf8mb4ID,
+				Environment: venv,
+			})
+			require.NoError(t, err)
+			untyped, ok := translated.(*evalengine.UntypedExpr)
+			if ok {
+				compiled, err := untyped.Compile(env)
+				require.NoError(t, err)
+				result, err := env.EvaluateVM(compiled)
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, result.String(), "VM")
+				interpreted, err := env.EvaluateAST(untyped)
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, interpreted.String(), "interpreter")
+				return
+			}
+			typed := translated
+			result, err := env.Evaluate(typed)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, result.String(), "VM")
+			interpreted, err := env.EvaluateAST(typed)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, interpreted.String(), "interpreter")
+		})
+	}
+}
+
+// TestConstantNegativeRoundingDigits checks that constant folding of
+// ROUND/TRUNCATE with a negative literal digits argument yields scale 0.
+func TestConstantNegativeRoundingDigits(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	for _, tc := range []struct{ query, want string }{
+		{"round(12.55, -1)", "DECIMAL(10)"},
+		{"truncate(12.55, -1)", "DECIMAL(10)"},
+		{"round(12.55, -2)", "DECIMAL(0)"},
+		{"truncate(12.55, -2)", "DECIMAL(0)"},
+		{"round(4.4, -1)", "DECIMAL(0)"},
+		{"round(-12.55, -2)", "DECIMAL(0)"},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.query)
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				Collation:   collations.CollationUtf8mb4ID,
+				Environment: venv,
+			})
+			require.NoError(t, err)
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, time.UTC))
+			result, err := env.Evaluate(translated)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, result.String())
+			typ, err := env.TypeOf(translated)
+			require.NoError(t, err)
+			require.EqualValues(t, 0, typ.Scale())
+		})
+	}
+}
+
+// TestCompiledPrecisionProducers checks that consumers retain the precision
+// declared by their numeric and temporal arguments.
+func TestCompiledPrecisionProducers(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	fields := evalengine.FieldResolver{
+		{Name: "d2", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: 14, Decimals: 2},
+		{Name: "dm", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: 22, Decimals: 2},
+		{Name: "d6", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: 23, Decimals: 6},
+		{Name: "dt0", Type: sqltypes.Datetime, Charset: uint32(collations.CollationBinaryID), ColumnLength: 19},
+		{Name: "dt3", Type: sqltypes.Datetime, Charset: uint32(collations.CollationBinaryID), ColumnLength: 23, Decimals: 3},
+		{Name: "digits", Type: sqltypes.Int64, Charset: uint32(collations.CollationBinaryID), ColumnLength: 20},
+		{Name: "d10", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: 20, Decimals: 10},
+		{Name: "dts10", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: 22, Decimals: 10},
+		{Name: "uts10", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: 22, Decimals: 10},
+		{Name: "dt_text", Type: sqltypes.VarChar, Charset: uint32(collations.CollationUtf8mb4ID), ColumnLength: 26},
+		{Name: "t3", Type: sqltypes.Time, Charset: uint32(collations.CollationBinaryID), ColumnLength: 14, Decimals: 3},
+		{Name: "i", Type: sqltypes.Int64, Charset: uint32(collations.CollationBinaryID), ColumnLength: 20},
+	}
+	cfg := &evalengine.Config{
+		ResolveColumn: fields.Column,
+		Collation:     collations.CollationUtf8mb4ID,
+		Environment:   venv,
+	}
+
+	for _, tc := range []struct {
+		query, want string
+		typ         sqltypes.Type
+		prec        int32
+	}{
+		{"unix_timestamp(mod(dm, 100000000000000))", "DECIMAL(1577934245.25)", sqltypes.Decimal, 2},
+		{"coalesce(mod(dm, 100000000000000), 0)", "DECIMAL(20200102030405.25)", sqltypes.Decimal, 2},
+		{"coalesce(mod(dm, 100000000000000.000), 0)", "DECIMAL(20200102030405.250)", sqltypes.Decimal, 3},
+		{"unix_timestamp(sec_to_time(d2))", "DECIMAL(1577923212.55)", sqltypes.Decimal, 2},
+		{"time(coalesce(sec_to_time(d2), dt0))", `TIME("00:00:12.55")`, sqltypes.Time, 2},
+		{"unix_timestamp(maketime(1, 2, d2))", "DECIMAL(1577926932.55)", sqltypes.Decimal, 2},
+		{"time(coalesce(maketime(1, 2, d2), dt0))", `TIME("01:02:12.55")`, sqltypes.Time, 2},
+		{"maketime(1, 2, d10)", `TIME("01:02:12.123456")`, sqltypes.Time, 6},
+		{"sec_to_time(d10)", `TIME("00:00:12.123456")`, sqltypes.Time, 6},
+		{"unix_timestamp(sec_to_time(d10))", "DECIMAL(1577923212.123456)", sqltypes.Decimal, 6},
+		{"unix_timestamp(date_add(dt0, interval d2 second))", "DECIMAL(1577934257.55)", sqltypes.Decimal, 2},
+		{"unix_timestamp(date_add(dt0, interval d10 second))", "DECIMAL(1577934257.123455)", sqltypes.Decimal, 6},
+		{"unix_timestamp(date_add(dt0, interval (d10 - 12.12) second))", "DECIMAL(1577934245.003455)", sqltypes.Decimal, 6},
+		{"unix_timestamp(date_sub(dt0, interval (-d10) second))", "DECIMAL(1577934257.123455)", sqltypes.Decimal, 6},
+		{"coalesce(date_add(dt0, interval d2 second), dt0)", `DATETIME("2020-01-02 03:04:17.55")`, sqltypes.Datetime, 2},
+		{"unix_timestamp(date_sub(dt0, interval d2 second))", "DECIMAL(1577934232.45)", sqltypes.Decimal, 2},
+		{"coalesce(date_sub(dt0, interval d2 second), dt0)", `DATETIME("2020-01-02 03:03:52.45")`, sqltypes.Datetime, 2},
+		{"unix_timestamp(date_add(dt3, interval 1 day))", "DECIMAL(1578020645.123)", sqltypes.Decimal, 3},
+		{"unix_timestamp(date_add(dt3, interval 1 microsecond))", "DECIMAL(1577934245.123001)", sqltypes.Decimal, 6},
+		{"date_add(t3, interval 1 second)", `TIME("10:11:13.123")`, sqltypes.Time, 3},
+		{"date_add(t3, interval 1 minute)", `TIME("10:12:12.123")`, sqltypes.Time, 3},
+		{"date_add(t3, interval i second)", `TIME("10:11:24.123")`, sqltypes.Time, 3},
+		{"date_add(t3, interval 1 second) + 0", `DECIMAL(101113.123)`, sqltypes.Decimal, 3},
+		{"date_sub(t3, interval 1 second) + 0", `DECIMAL(101111.123)`, sqltypes.Decimal, 3},
+		{"date_add(t3, interval 1 microsecond)", `TIME("10:11:12.123001")`, sqltypes.Time, 6},
+		{"date_add(t3, interval '1 02:03:04' day_second)", `DATETIME("2020-01-03 12:14:16.123")`, sqltypes.Datetime, 3},
+		{"unix_timestamp(convert_tz(dt3, '+00:00', '+00:00'))", "DECIMAL(1577934245.123)", sqltypes.Decimal, 3},
+		{"coalesce(convert_tz(dt3, '+00:00', '+00:00'), dt0)", `DATETIME("2020-01-02 03:04:05.123")`, sqltypes.Datetime, 3},
+		{"unix_timestamp(convert_tz(dts10, '+00:00', '+00:00'))", "DECIMAL(1577934245.123457)", sqltypes.Decimal, 6},
+		{"unix_timestamp(convert_tz(dt_text, '+00:00', '+00:00'))", "DECIMAL(1577934245.123000)", sqltypes.Decimal, 6},
+		{"from_unixtime(uts10)", `DATETIME("2020-01-02 03:04:05.123456")`, sqltypes.Datetime, 6},
+		{"unix_timestamp(round(d6)) + 1", "INT64(1577934246)", sqltypes.Int64, 0},
+		{"round(d6)", "DECIMAL(20200102030405)", sqltypes.Decimal, 0},
+		{"coalesce(round(d6), 0)", "DECIMAL(20200102030405)", sqltypes.Decimal, 0},
+		{"round(d6, 2)", "DECIMAL(20200102030405.12)", sqltypes.Decimal, 2},
+		{"unix_timestamp(round(d6, 2))", "DECIMAL(1577934245.12)", sqltypes.Decimal, 2},
+		{"round(d6, digits)", "DECIMAL(20200102030405.120000)", sqltypes.Decimal, 6},
+		{"round(d6, 18446744073709551615)", "DECIMAL(20200102030405.123456)", sqltypes.Decimal, 6},
+		{"unix_timestamp(round(d6, digits))", "DECIMAL(1577934245.120000)", sqltypes.Decimal, 6},
+		{"truncate(d6, 0)", "DECIMAL(20200102030405)", sqltypes.Decimal, 0},
+		{"truncate(d6, 2)", "DECIMAL(20200102030405.12)", sqltypes.Decimal, 2},
+		{"truncate(d6, digits)", "DECIMAL(20200102030405.120000)", sqltypes.Decimal, 6},
+		{"unix_timestamp(truncate(d6, digits))", "DECIMAL(1577934245.120000)", sqltypes.Decimal, 6},
+		{"coalesce(truncate(d6, -1), 0)", "DECIMAL(20200102030400)", sqltypes.Decimal, 0},
+		{"unix_timestamp(truncate(d6, 0)) + 1", "INT64(1577934246)", sqltypes.Int64, 0},
+		{"coalesce(truncate(d6, 0), 0)", "DECIMAL(20200102030405)", sqltypes.Decimal, 0},
+		{"unix_timestamp(truncate(d6, 2))", "DECIMAL(1577934245.12)", sqltypes.Decimal, 2},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.query)
+			require.NoError(t, err)
+
+			translated, err := evalengine.Translate(expr, cfg)
+			require.NoError(t, err)
+
+			untyped, ok := translated.(*evalengine.UntypedExpr)
+			require.True(t, ok)
+
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, time.UTC))
+			env.SetTime(time.Date(2020, time.January, 2, 0, 0, 0, 0, time.UTC))
+			env.Fields = fields
+			env.Row = []sqltypes.Value{
+				sqltypes.NewDecimal("12.55"),
+				sqltypes.NewDecimal("20200102030405.25"),
+				sqltypes.NewDecimal("20200102030405.123456"),
+				sqltypes.NewDatetime("2020-01-02 03:04:05"),
+				sqltypes.NewDatetime("2020-01-02 03:04:05.123"),
+				sqltypes.NewInt64(2),
+				sqltypes.NewDecimal("12.1234559000"),
+				sqltypes.NewDecimal("20200102030405.1234567890"),
+				sqltypes.NewDecimal("1577934245.1234559000"),
+				sqltypes.NewVarChar("2020-01-02 03:04:05.123"),
+				sqltypes.NewTime("10:11:12.123"),
+				sqltypes.NewInt64(12),
+			}
+
+			compiled, err := untyped.Compile(env)
+			require.NoError(t, err)
+
+			typ, err := env.TypeOf(compiled)
+			require.NoError(t, err)
+			require.Equal(t, tc.typ, typ.Type())
+
+			if sqltypes.IsDateOrTime(tc.typ) {
+				require.Equal(t, tc.prec, typ.Size())
+			} else {
+				require.Equal(t, tc.prec, typ.Scale())
+			}
+
+			switch tc.query {
+			case "round(d6)":
+				require.EqualValues(t, 17, typ.Size())
+			case "round(d6, 2)":
+				require.EqualValues(t, 20, typ.Size())
+			case "round(d6, digits)", "round(d6, 18446744073709551615)":
+				require.EqualValues(t, 23, typ.Size())
+			case "truncate(d6, 0)":
+				require.EqualValues(t, 16, typ.Size())
+			case "truncate(d6, 2)":
+				require.EqualValues(t, 19, typ.Size())
+			}
+
+			result, err := env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, result.String())
+		})
+	}
+}
+
+func TestConstantDecimalRoundingZeroScale(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, time.UTC))
+	for _, query := range []string{"round(0.004, 2)", "truncate(0.009, 2)"} {
+		t.Run(query, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(query)
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				Collation:   collations.CollationUtf8mb4ID,
+				Environment: venv,
+			})
+			require.NoError(t, err)
+			typ, err := env.TypeOf(translated)
+			require.NoError(t, err)
+			assert.Equal(t, sqltypes.Decimal, typ.Type())
+			assert.EqualValues(t, 2, typ.Scale(), "the folded literal must retain its scale")
+			result, err := env.Evaluate(translated)
+			require.NoError(t, err)
+			assert.Equal(t, "DECIMAL(0.00)", result.String())
+		})
+	}
+}
+
+// TestCompiledDecimalRoundingPreservesResultScale checks both evaluators retain
+// the declared result scale for dynamic digits and zero-valued results.
+func TestCompiledDecimalRoundingPreservesResultScale(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	fields := evalengine.FieldResolver{
+		{Name: "d", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: 23, Decimals: 6},
+		{Name: "digits", Type: sqltypes.Int64, Charset: uint32(collations.CollationBinaryID), ColumnLength: 20},
+	}
+	cfg := &evalengine.Config{
+		ResolveColumn: fields.Column,
+		Collation:     collations.CollationUtf8mb4ID,
+		Environment:   venv,
+	}
+
+	for _, tc := range []struct {
+		query, value, want string
+		digits             int64
+		scale              int32
+	}{
+		{"round(d, digits)", "12.123456", "DECIMAL(12.120000)", 2, 6},
+		{"truncate(d, digits)", "12.123456", "DECIMAL(12.120000)", 2, 6},
+		{"round(d, digits)", "12.123456", "DECIMAL(12.000000)", 0, 6},
+		{"truncate(d, digits)", "12.123456", "DECIMAL(12.000000)", 0, 6},
+		{"round(d, digits)", "0.000000", "DECIMAL(0.000000)", 2, 6},
+		{"truncate(d, digits)", "0.000000", "DECIMAL(0.000000)", 2, 6},
+		{"round(d, -2)", "12.123456", "DECIMAL(0)", -2, 0},
+		{"truncate(d, -2)", "-12.123456", "DECIMAL(0)", -2, 0},
+		{"round(d, digits)", "12.123456", "DECIMAL(0.000000)", -3, 6},
+		{"truncate(d, digits)", "-12.123456", "DECIMAL(0.000000)", -3, 6},
+		{"round(d, 2)", "0.000000", "DECIMAL(0.00)", 2, 2},
+		{"truncate(d, 2)", "0.000000", "DECIMAL(0.00)", 2, 2},
+		{"round(d)", "0.000000", "DECIMAL(0)", 2, 0},
+	} {
+		t.Run(tc.query+"/"+tc.value+"/"+tc.want, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.query)
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, cfg)
+			require.NoError(t, err)
+			untyped, ok := translated.(*evalengine.UntypedExpr)
+			require.True(t, ok)
+
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, time.UTC))
+			env.Fields = fields
+			env.Row = []sqltypes.Value{sqltypes.NewDecimal(tc.value), sqltypes.NewInt64(tc.digits)}
+
+			interpreted, err := env.EvaluateAST(untyped)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, interpreted.String())
+
+			compiled, err := untyped.Compile(env)
+			require.NoError(t, err)
+			typ, err := env.TypeOf(compiled)
+			require.NoError(t, err)
+			require.Equal(t, sqltypes.Decimal, typ.Type())
+			require.Equal(t, tc.scale, typ.Scale())
+
+			result, err := env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, result.String())
+		})
+	}
+}
+
+// TestCompiledTemporalFunctionFieldPrecision checks that temporal display
+// width is not used as fractional precision by date and time functions.
+func TestCompiledTemporalFunctionFieldPrecision(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	for _, tc := range []struct {
+		query string
+		value sqltypes.Value
+		width uint32
+		prec  uint32
+		typ   sqltypes.Type
+		want  string
+	}{
+		{"unix_timestamp(d)", sqltypes.NewDatetime("2020-01-02 03:04:05.123456"), 26, 6, sqltypes.Decimal, "DECIMAL(1577934245.123456)"},
+		{"unix_timestamp(d) + 1", sqltypes.NewTimestamp("2020-01-02 03:04:05.123"), 23, 3, sqltypes.Decimal, "DECIMAL(1577934246.123)"},
+		{"unix_timestamp(d) + 1", sqltypes.NewDatetime("2020-01-02 03:04:05"), 19, 0, sqltypes.Int64, "INT64(1577934246)"},
+		{"unix_timestamp(d)", sqltypes.NewTime("03:04:05.12"), 13, 2, sqltypes.Decimal, "DECIMAL(1577934245.12)"},
+		{"time(d)", sqltypes.NewDatetime("2020-01-02 03:04:05.123"), 23, 3, sqltypes.Time, `TIME("03:04:05.123")`},
+		{"time(d)", sqltypes.NewDate("2020-01-02"), 10, 0, sqltypes.Time, `TIME("00:00:00")`},
+		{"from_unixtime(d)", sqltypes.NewTime("00:00:01.25"), 13, 2, sqltypes.Datetime, `DATETIME("1970-01-01 00:00:01.25")`},
+	} {
+		t.Run(tc.query+"/"+tc.value.String(), func(t *testing.T) {
+			fields := evalengine.FieldResolver{{
+				Name:         "d",
+				Type:         tc.value.Type(),
+				Charset:      uint32(collations.CollationBinaryID),
+				ColumnLength: tc.width, Decimals: tc.prec,
+			}}
+			expr, err := venv.Parser().ParseExpr(tc.query)
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				ResolveColumn: fields.Column,
+				Collation:     collations.CollationUtf8mb4ID,
+				Environment:   venv,
+			})
+			require.NoError(t, err)
+			untyped, ok := translated.(*evalengine.UntypedExpr)
+			require.True(t, ok)
+
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, time.UTC))
+			env.SetTime(time.Date(2020, time.January, 2, 0, 0, 0, 0, time.UTC))
+			env.Fields = fields
+			env.Row = []sqltypes.Value{tc.value}
+			compiled, err := untyped.Compile(env)
+			require.NoError(t, err)
+			typ, err := env.TypeOf(compiled)
+			require.NoError(t, err)
+			require.Equal(t, tc.typ, typ.Type())
+			if tc.typ == sqltypes.Time || tc.typ == sqltypes.Datetime {
+				require.EqualValues(t, tc.prec, typ.Size())
+			} else {
+				require.EqualValues(t, tc.prec, typ.Scale())
+			}
+			result, err := env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, result.String())
+
+			env.Row[0] = sqltypes.NULL
+			result, err = env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			require.True(t, result.Value(collations.CollationBinaryID).IsNull())
+		})
+	}
+}
+
+// TestCompiledCoalesceIntegerToDecimal checks that a selected integer is
+// converted to the aggregated decimal scale.
+func TestCompiledCoalesceIntegerToDecimal(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	fields := evalengine.FieldResolver{
+		{Name: "i", Type: sqltypes.Int64, Charset: uint32(collations.CollationBinaryID), ColumnLength: 20},
+		{Name: "u", Type: sqltypes.Uint64, Charset: uint32(collations.CollationBinaryID), ColumnLength: 20},
+		{Name: "d2", Type: sqltypes.Decimal, Charset: uint32(collations.CollationBinaryID), ColumnLength: 20, Decimals: 2},
+	}
+	for _, query := range []string{
+		"coalesce(i, d2)",
+		"time(coalesce(i, d2)) + 0",
+		"coalesce(u, d2)",
+		"time(coalesce(u, d2)) + 0",
+	} {
+		t.Run(query, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(query)
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				ResolveColumn: fields.Column,
+				Collation:     collations.CollationBinaryID,
+				Environment:   venv,
+			})
+			require.NoError(t, err)
+			untyped, ok := translated.(*evalengine.UntypedExpr)
+			require.True(t, ok)
+
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, nil))
+			env.Fields = fields
+			env.Row = []sqltypes.Value{
+				sqltypes.NewInt64(7),
+				sqltypes.NewUint64(7),
+				sqltypes.NewDecimal("7.00"),
+			}
+			compiled, err := untyped.Compile(env)
+			require.NoError(t, err)
+			result, err := env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			require.Equal(t, "DECIMAL(7.00)", result.String())
+		})
+	}
+}
+
+// TestCompiledCoalesceDatetimePrecision checks that COALESCE preserves fractional
+// precision across temporal arguments with different types or precisions.
+func TestCompiledCoalesceDatetimePrecision(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	fields := evalengine.FieldResolver{
+		{Name: "dt3", Type: sqltypes.Datetime, Charset: uint32(collations.CollationBinaryID)},
+		{Name: "dt6", Type: sqltypes.Datetime, Charset: uint32(collations.CollationBinaryID)},
+		{Name: "dt0", Type: sqltypes.Datetime, Charset: uint32(collations.CollationBinaryID)},
+		{Name: "ts6", Type: sqltypes.Timestamp, Charset: uint32(collations.CollationBinaryID)},
+		{Name: "t3", Type: sqltypes.Time, Charset: uint32(collations.CollationBinaryID)},
+		{Name: "t6", Type: sqltypes.Time, Charset: uint32(collations.CollationBinaryID)},
+	}
+	cfg := &evalengine.Config{
+		ResolveColumn: fields.Column,
+		ResolveType: func(expr sqlparser.Expr) (evalengine.Type, bool) {
+			col, ok := expr.(*sqlparser.ColName)
+			if !ok {
+				return evalengine.Type{}, false
+			}
+			switch col.Name.String() {
+			case "dt3":
+				return evalengine.NewTypeEx(sqltypes.Datetime, collations.CollationBinaryID, true, 3, 0, nil), true
+			case "dt6":
+				return evalengine.NewTypeEx(sqltypes.Datetime, collations.CollationBinaryID, true, 6, 0, nil), true
+			case "dt0":
+				return evalengine.NewTypeEx(sqltypes.Datetime, collations.CollationBinaryID, true, 0, 0, nil), true
+			case "ts6":
+				return evalengine.NewTypeEx(sqltypes.Timestamp, collations.CollationBinaryID, true, 6, 0, nil), true
+			case "t3":
+				return evalengine.NewTypeEx(sqltypes.Time, collations.CollationBinaryID, true, 3, 0, nil), true
+			case "t6":
+				return evalengine.NewTypeEx(sqltypes.Time, collations.CollationBinaryID, true, 6, 0, nil), true
+			}
+			return evalengine.Type{}, false
+		},
+		Collation:   collations.CollationUtf8mb4ID,
+		Environment: venv,
+	}
+	for _, tc := range []struct {
+		query        string
+		want         string
+		compiledOnly bool
+	}{
+		{query: "coalesce(dt3, dt6) = 20200102030405", want: "INT64(0)"},
+		// The interpreter keeps the first argument's precision (.123)
+		{query: "case when 1 then coalesce(dt3, dt6) end", want: `DATETIME("2020-01-02 03:04:05.123000")`, compiledOnly: true},
+		{query: "coalesce(null, dt3, dt6)", want: `DATETIME("2020-01-02 03:04:05.123000")`, compiledOnly: true},
+		{query: "least(coalesce(dt3, dt6), dt6)", want: `DATETIME("2020-01-02 03:04:05.123000")`},
+		{query: "coalesce(dt0, ts6) + 0", want: `DECIMAL(20200102030405.000000)`, compiledOnly: true},
+		{query: "least(coalesce(dt3, ts6), dt6)", want: `DATETIME("2020-01-02 03:04:05.123000")`},
+		{query: "coalesce(ts6, dt0)", want: `DATETIME("2020-01-02 03:04:05.123456")`, compiledOnly: true},
+		{query: "coalesce(t3, t6)", want: `TIME("10:11:12.123000")`, compiledOnly: true},
+		{query: "time(coalesce(t3, dt6))", want: `TIME("10:11:12.123000")`, compiledOnly: true},
+		{query: "time(coalesce(time(t6), dt0))", want: `TIME("10:11:12.123456")`, compiledOnly: true},
+		{query: "coalesce(least(ts6, ts6), dt0)", want: `DATETIME("2020-01-02 03:04:05.123456")`, compiledOnly: true},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.query)
+			require.NoError(t, err)
+			converted, err := evalengine.Translate(expr, cfg)
+			require.NoError(t, err)
+			require.IsType(t, &evalengine.CompiledExpr{}, converted)
+
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, time.Local))
+			env.Row = []sqltypes.Value{
+				sqltypes.NewDatetime("2020-01-02 03:04:05.123"),
+				sqltypes.NewDatetime("2020-01-02 03:04:05.123456"),
+				sqltypes.NewDatetime("2020-01-02 03:04:05"),
+				sqltypes.MakeTrusted(sqltypes.Timestamp, []byte("2020-01-02 03:04:05.123456")),
+				sqltypes.NewTime("10:11:12.123"),
+				sqltypes.NewTime("10:11:12.123456"),
+			}
+			compiled, err := env.Evaluate(converted)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, compiled.String())
+
+			if !tc.compiledOnly {
+				interpreted, err := env.EvaluateAST(converted)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, interpreted.String())
+			}
+		})
+	}
+}
+
+// TestCompiledCoalesceFieldPrecision checks that COALESCE takes fractional
+// precision from field Decimals, not display width and caps it at six.
+func TestCompiledCoalesceFieldPrecision(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	for _, tc := range []struct {
+		name     string
+		width    uint32
+		decimals uint32
+		want     string
+	}{
+		{name: "DATETIME(3)", width: 23, decimals: 3, want: `DATETIME("2020-01-02 03:04:05.123")`},
+		{name: "DATETIME(6)", width: 26, decimals: 6, want: `DATETIME("2020-01-02 03:04:05.123000")`},
+		{name: "out-of-range decimals", width: 29, decimals: 9, want: `DATETIME("2020-01-02 03:04:05.123000")`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := evalengine.FieldResolver{{
+				Name:         "dt",
+				Type:         sqltypes.Datetime,
+				Charset:      uint32(collations.CollationBinaryID),
+				ColumnLength: tc.width,
+				Decimals:     tc.decimals,
+			}}
+			expr, err := venv.Parser().ParseExpr("coalesce(dt, dt)")
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				ResolveColumn: fields.Column,
+				Collation:     collations.CollationUtf8mb4ID,
+				Environment:   venv,
+			})
+			require.NoError(t, err)
+			untyped, ok := translated.(*evalengine.UntypedExpr)
+			require.True(t, ok)
+
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, nil))
+			env.Fields = fields
+			env.Row = []sqltypes.Value{sqltypes.NewDatetime("2020-01-02 03:04:05.123")}
+			compiled, err := untyped.Compile(env)
+			require.NoError(t, err)
+			result, err := env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, result.String())
+		})
+	}
+}
+
+// TestCompiledCoalesceDateNumericConversion checks that DATE display width is
+// not treated as temporal precision when converting a compiled COALESCE result.
+func TestCompiledCoalesceDateNumericConversion(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	fields := evalengine.FieldResolver{{
+		Name:         "d",
+		Type:         sqltypes.Date,
+		Charset:      uint32(collations.CollationBinaryID),
+		ColumnLength: 10,
+	}}
+	expr, err := venv.Parser().ParseExpr("coalesce(d, d) + 0")
+	require.NoError(t, err)
+	translated, err := evalengine.Translate(expr, &evalengine.Config{
+		ResolveColumn: fields.Column,
+		Collation:     collations.CollationBinaryID,
+		Environment:   venv,
+	})
+	require.NoError(t, err)
+	untyped, ok := translated.(*evalengine.UntypedExpr)
+	require.True(t, ok)
+
+	env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, nil))
+	env.Fields = fields
+	env.Row = []sqltypes.Value{sqltypes.NewDate("2020-01-02")}
+	compiled, err := untyped.Compile(env)
+	require.NoError(t, err)
+	result, err := env.EvaluateVM(compiled)
+	require.NoError(t, err)
+	assert.Equal(t, "INT64(20200102)", result.String())
+}
+
 // TestCompiledJSONInList checks that a compiled IN over a list of JSON literals
 // agrees with the interpreter. The compiled form builds a static hash table and
 // treats a hash hit as equality without comparing the candidate, so documents

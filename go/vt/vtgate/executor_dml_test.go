@@ -2495,6 +2495,72 @@ func TestUpdateEqualWithPrepare(t *testing.T) {
 	assertQueries(t, sbc1, nil)
 }
 
+// TestNormalizedUnixTimestampRoutesPrimaryVindex verifies normalized string
+// datetime literals keep UNIX_TIMESTAMP's integer result type for routing.
+func TestNormalizedUnixTimestampRoutesPrimaryVindex(t *testing.T) {
+	shards := make(map[string]*sandboxconn.SandboxConn)
+	executor, ctx := createExecutorEnvCallback(t, createExecutorConfigWithNormalizer(), func(shard, ks string, tabletType topodatapb.TabletType, conn *sandboxconn.SandboxConn) {
+		if ks == KsTestSharded && tabletType == topodatapb.TabletType_PRIMARY {
+			shards[shard] = conn
+		}
+	})
+	session := &vtgatepb.Session{
+		TargetString:    "@primary",
+		SystemVariables: map[string]string{"time_zone": "'+00:00'"},
+	}
+	run := func(t *testing.T, query string) string {
+		t.Helper()
+		for _, conn := range shards {
+			conn.Queries = nil
+		}
+		_, err := executorExec(ctx, executor, session, query, nil)
+		require.NoError(t, err)
+
+		var routed []string
+		for shard, conn := range shards {
+			for _, boundQuery := range conn.Queries {
+				if strings.HasPrefix(strings.ToLower(boundQuery.Sql), "savepoint ") {
+					continue
+				}
+				require.NotContains(t, boundQuery.Sql, "1 != 1", "normalized predicate must not be rewritten as impossible")
+				routed = append(routed, shard)
+				break
+			}
+		}
+		require.Len(t, routed, 1, "query should route to exactly one shard")
+		return routed[0]
+	}
+
+	timestampShard := run(t, "select id from user where id = 1577934245")
+	const timestamp = "unix_timestamp('2020-01-02 03:04:05')"
+	for _, tc := range []struct {
+		query string
+	}{
+		{"select id from user where id = " + timestamp},
+		{"update user set a = 2 where id = " + timestamp},
+		{"delete from user where id = " + timestamp},
+		{"insert into user(id, name) values (" + timestamp + ", 'normalized')"},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			require.Equal(t, timestampShard, run(t, tc.query))
+		})
+	}
+
+	// Integral DECIMAL results are valid integer IDs for the hash vindex.
+	coalesceShard := run(t, "select id from user where id = 12")
+	require.Equal(t, coalesceShard, run(t, "select id from user where id = coalesce(12, 1.5)"))
+
+	// Unlike Hash, Numeric does not accept decimal input. A computed string
+	// must still yield an integer when UNIX_TIMESTAMP is the routing key.
+	numericShard := run(t, "select keyspace_id from ksid_table where keyspace_id = 1577934245")
+	const computed = "unix_timestamp(concat('2020-01-02 03:', '04:05'))"
+	const nextSecond = "unix_timestamp(concat('2020-01-02 03:', '04:06'))"
+	require.Equal(t, numericShard, run(t, "select keyspace_id from ksid_table where keyspace_id = "+computed))
+	require.Equal(t, numericShard, run(t, "insert into ksid_table(keyspace_id) values ("+computed+")"))
+	require.Equal(t, numericShard, run(t, "select keyspace_id from ksid_table where keyspace_id in ("+computed+", "+nextSecond+")"))
+	require.Equal(t, numericShard, run(t, "select keyspace_id from ksid_table where keyspace_id between "+computed+" and "+nextSecond))
+}
+
 func TestInsertShardedWithPrepare(t *testing.T) {
 	executor, sbc1, sbc2, sbclookup, ctx := createExecutorEnv(t)
 
