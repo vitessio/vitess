@@ -196,10 +196,11 @@ func ParseBinaryJSONDiff(data []byte) (sqltypes.Value, error) {
 		outer = true
 
 		// Read the JSON document path that we want to operate on.
-		pathLen, readTo := readVariableLength(data, pos)
+		path, readTo, err := readJSONDiffString(data, pos)
+		if err != nil {
+			return sqltypes.Value{}, vterrors.Wrap(err, "cannot read JSON diff path")
+		}
 		pos = readTo
-		path := data[pos : pos+pathLen]
-		pos += pathLen
 		// We have to specify the unicode character set for the path we
 		// use in the expression as the connection can be using a different
 		// character set (e.g. vreplication always uses set names binary).
@@ -213,16 +214,19 @@ func ParseBinaryJSONDiff(data []byte) (sqltypes.Value, error) {
 
 		diff.WriteString(", ")
 		// Read the value that we want to set.
-		valueLen, readTo := readVariableLength(data, pos)
-		pos = readTo
-		// Parse the native JSON type and its value that we want to set
-		// (string, number, object, array, null).
-		value, err := ParseBinaryJSON(data[pos : pos+valueLen])
+		rawValue, readTo, err := readJSONDiffString(data, pos)
 		if err != nil {
 			return sqltypes.Value{}, vterrors.Wrapf(err,
 				"cannot read JSON diff value for path %q", path)
 		}
-		pos += valueLen
+		pos = readTo
+		// Parse the native JSON type and its value that we want to set
+		// (string, number, object, array, null).
+		value, err := ParseBinaryJSON(rawValue)
+		if err != nil {
+			return sqltypes.Value{}, vterrors.Wrapf(err,
+				"cannot read JSON diff value for path %q", path)
+		}
 		// Generate the SQL clause for the JSON value. For example:
 		// CAST(JSON_QUOTE(_utf8mb4'manager') as JSON)
 		diff.Write(value.MarshalSQLTo(nil))
@@ -230,6 +234,46 @@ func ParseBinaryJSONDiff(data []byte) (sqltypes.Value, error) {
 	}
 
 	return sqltypes.MakeTrusted(sqltypes.Expression, diff.Bytes()), nil
+}
+
+// readJSONDiffString reads a string at pos that is prefixed by its length in
+// net_field_length() format, as MySQL writes a JSON diff's path and value
+// (net_store_length in sql-common/json_diff.cc). It returns the string and
+// the position after it. This is not the variable-length integer of the JSON
+// binary format that readVariableLength reads: the two agree only for lengths
+// below 128. Here a length below 251 takes one byte, and a longer one takes a
+// marker byte (0xfc, 0xfd or 0xfe) followed by 2, 3 or 8 little-endian bytes.
+func readJSONDiffString(data []byte, pos int) ([]byte, int, error) {
+	if pos >= len(data) {
+		return nil, 0, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "JSON diff length missing at position %d", pos)
+	}
+	var length uint64
+	size := 0
+	switch b := data[pos]; {
+	case b < 0xfb:
+		length = uint64(b)
+	case b == 0xfc:
+		size = 2
+	case b == 0xfd:
+		size = 3
+	case b == 0xfe:
+		size = 8
+	default:
+		return nil, 0, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid JSON diff length marker 0x%x at position %d", b, pos)
+	}
+	pos++
+	if size > len(data)-pos {
+		return nil, 0, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "JSON diff length truncated at position %d", pos)
+	}
+	for i := size - 1; i >= 0; i-- {
+		length = length<<8 | uint64(data[pos+i])
+	}
+	pos += size
+	if length > uint64(len(data)-pos) {
+		return nil, 0, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "JSON diff length %d exceeds the %d bytes left", length, len(data)-pos)
+	}
+	end := pos + int(length)
+	return data[pos:end], end, nil
 }
 
 // jsonDataType has the values used in the mysql json binary representation to denote types.

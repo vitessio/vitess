@@ -17,6 +17,7 @@ limitations under the License.
 package binlog
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -557,6 +558,76 @@ func TestMarshalJSONToSQL(t *testing.T) {
 			buf := val.MarshalSQLTo(nil)
 			require.NoError(t, err)
 			require.Equal(t, tc.expected, string(buf))
+		})
+	}
+}
+
+// TestParseBinaryJSONDiffLengths checks that a diff's path and value lengths
+// are read in net_field_length() format, as MySQL writes them: one byte below
+// 251, and a 0xfc marker and two bytes above. Read as variable-length
+// integers, lengths of 128 and more would be misread.
+func TestParseBinaryJSONDiffLengths(t *testing.T) {
+	// A binary JSON string of n bytes. Its own length, inside the JSON
+	// value, is a variable-length integer.
+	binString := func(n int) []byte {
+		b := []byte{jsonString, byte(n&0x7f | 0x80), byte(n >> 7)}
+		return append(b, strings.Repeat("x", n)...)
+	}
+	netFieldLength := func(n int) []byte {
+		if n < 251 {
+			return []byte{byte(n)}
+		}
+		return []byte{0xfc, byte(n), byte(n >> 8)}
+	}
+	diff := func(path string, value []byte) []byte {
+		data := append([]byte{byte(jsonDiffOpReplace)}, netFieldLength(len(path))...)
+		data = append(data, path...)
+		data = append(data, netFieldLength(len(value))...)
+		return append(data, value...)
+	}
+	longPath := "$.k" + strings.Repeat("y", 140)
+
+	testcases := []struct {
+		name     string
+		data     []byte
+		expected string
+	}{
+		{
+			name:     "path of 143 bytes",
+			data:     diff(longPath, []byte{jsonInt16, 2, 0}),
+			expected: "JSON_REPLACE(%s, _utf8mb4'" + longPath + "', CAST(2 as JSON))",
+		},
+		{
+			name:     "value of 203 bytes, a one-byte length",
+			data:     diff("$.a", binString(200)),
+			expected: "JSON_REPLACE(%s, _utf8mb4'$.a', CAST(JSON_QUOTE(_utf8mb4'" + strings.Repeat("x", 200) + "') as JSON))",
+		},
+		{
+			name:     "value of 303 bytes, a three-byte length",
+			data:     diff("$.a", binString(300)),
+			expected: "JSON_REPLACE(%s, _utf8mb4'$.a', CAST(JSON_QUOTE(_utf8mb4'" + strings.Repeat("x", 300) + "') as JSON))",
+		},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			val, err := ParseBinaryJSONDiff(tc.data)
+			require.NoError(t, err)
+			require.Equal(t, tc.expected, val.RawStr())
+		})
+	}
+
+	// Truncated and invalid lengths return errors rather than panicking.
+	for name, data := range map[string][]byte{
+		"missing path length":   {byte(jsonDiffOpRemove)},
+		"path overruns":         {byte(jsonDiffOpRemove), 5, '$'},
+		"missing value length":  append([]byte{byte(jsonDiffOpReplace), 3}, "$.a"...),
+		"value overruns":        append([]byte{byte(jsonDiffOpReplace), 3}, "$.a\xc8\x00"...),
+		"truncated long length": append([]byte{byte(jsonDiffOpReplace), 3}, "$.a\xfc\x01"...),
+		"invalid length marker": append([]byte{byte(jsonDiffOpReplace), 3}, "$.a\xff"...),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := ParseBinaryJSONDiff(data)
+			require.Error(t, err)
 		})
 	}
 }
