@@ -117,6 +117,13 @@ func (ast *astCompiler) cardUnary(inner IR) error {
 	return ast.ensureCardinality(inner, 1)
 }
 
+func (ast *astCompiler) setCardChecked(expr IR) {
+	if ast.cardChecked == nil {
+		ast.cardChecked = make(map[IR]bool)
+	}
+	ast.cardChecked[expr] = true
+}
+
 func (ast *astCompiler) cardExpr(expr IR) error {
 	if expr == nil {
 		return nil
@@ -148,8 +155,14 @@ func (ast *astCompiler) cardExpr(expr IR) error {
 	case *LikeExpr:
 		return ast.cardBinary(expr.Left, expr.Right)
 	case *ComparisonExpr:
+		if _, ok := expr.Op.(compareCaseEQ); ok {
+			return ast.cardBinary(expr.Left, expr.Right)
+		}
 		return ast.cardComparison(expr.Left, expr.Right)
 	case *InExpr:
+		if ast.cardChecked[expr] {
+			return nil
+		}
 		if err := ast.cardExpr(expr.Left); err != nil {
 			return err
 		}
@@ -176,6 +189,7 @@ func (ast *astCompiler) cardExpr(expr IR) error {
 		default:
 			return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "rhs of an In operation should be a tuple, was %T", expr.Right)
 		}
+		ast.setCardChecked(expr)
 
 	case TupleExpr:
 		for _, subexpr := range expr {
@@ -183,9 +197,25 @@ func (ast *astCompiler) cardExpr(expr IR) error {
 				return err
 			}
 		}
+	case *CaseExpr:
+		for _, whenThen := range expr.cases {
+			if err := ast.cardUnary(whenThen.when); err != nil {
+				return err
+			}
+			if err := ast.cardUnary(whenThen.then); err != nil {
+				return err
+			}
+		}
+		if expr.Else != nil {
+			return ast.cardUnary(expr.Else)
+		}
 	case callable:
-		return ast.cardExpr(TupleExpr(expr.callable()))
-	case *Literal, *Column, *BindVariable, *CaseExpr: // noop
+		for _, arg := range expr.callable() {
+			if err := ast.cardUnary(arg); err != nil {
+				return err
+			}
+		}
+	case *Literal, *Column, *BindVariable: // noop
 	default:
 		panic(fmt.Sprintf("unhandled cardinality: %T", expr))
 	}
