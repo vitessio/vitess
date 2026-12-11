@@ -228,6 +228,10 @@ type (
 		// nil when the session holds none.
 		LockSession() *srvtopo.ResolvedShard
 
+		// UpdateLockHeartbeat records a heartbeat on the lock connection now,
+		// so the queries that follow don't start one.
+		UpdateLockHeartbeat()
+
 		// MarkSysVarUncertain marks name on the reserved connection the
 		// session has on the target, where a set of name ended with no known
 		// outcome.

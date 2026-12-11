@@ -371,6 +371,14 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		}
 		return nil
 	}
+	// A query on the shard sessions starts a heartbeat on the lock connection
+	// when one is due, and the heartbeat runs beside the query. The tablet
+	// refuses a second query on a connection while one runs, so a set on the
+	// lock connection would collide with it. This SET may send to the lock
+	// connection, so its queries don't start a heartbeat.
+	if vcursor.Session().LockSession() != nil {
+		vcursor.Session().UpdateLockHeartbeat()
+	}
 	storedValue, ok, err := svs.evaluateLocally(vcursor, env)
 	if err != nil {
 		return err

@@ -1213,6 +1213,11 @@ func (vc *VCursorImpl) LockSession() *srvtopo.ResolvedShard {
 	return &srvtopo.ResolvedShard{Target: target, Gateway: vc.resolver.GetGateway()}
 }
 
+// UpdateLockHeartbeat implements the SessionActions interface
+func (vc *VCursorImpl) UpdateLockHeartbeat() {
+	vc.SafeSession.UpdateLockHeartbeat()
+}
+
 // MarkLockSysVarUncertain implements the SessionActions interface
 func (vc *VCursorImpl) MarkLockSysVarUncertain(name string) {
 	vc.SafeSession.MarkLockSystemVariableUncertain(name)

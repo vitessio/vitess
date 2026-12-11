@@ -353,6 +353,9 @@ func (t *noopVCursor) LockSession() *srvtopo.ResolvedShard {
 	return nil
 }
 
+func (t *noopVCursor) UpdateLockHeartbeat() {
+}
+
 func (t *noopVCursor) MarkLockSysVarUncertain(string) {
 }
 

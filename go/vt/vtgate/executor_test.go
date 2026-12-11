@@ -4308,6 +4308,28 @@ func TestUntargetedSetSendsToConnections(t *testing.T) {
 	assert.Equal(t, []string{bothSelect, "select release_lock('l') from dual"}, sqls(sent(firstSbc)))
 }
 
+// TestUntargetedSetStartsNoLockHeartbeat: an untargeted SET sends the set to
+// the lock connection, so its queries on the shard sessions don't start a
+// heartbeat there, which the tablet would refuse while the set runs.
+func TestUntargetedSetStartsNoLockHeartbeat(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, _, _ := twoShardSession(t, env, false)
+	firstSbc := env.primaries["-20"]
+	env.exec(t, session, "select get_lock('l', 1) from dual")
+	lockID := session.LockSession.ReservedId
+	session.LastLockHeartbeat = 0
+	firstSbc.ExecDelayResponse = 100 * time.Millisecond
+	t.Cleanup(func() { firstSbc.ExecDelayResponse = 0 })
+	sent(firstSbc)
+
+	firstSbc.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+	env.exec(t, session, "set time_zone = '+01:00'")
+	// A heartbeat runs in its own goroutine, so give one time to arrive.
+	time.Sleep(300 * time.Millisecond)
+	assert.NotContains(t, sent(firstSbc), sentQuery{sql: "select 1", reservedID: lockID})
+	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+}
+
 // TestUntargetedSetSendFails: when MySQL refuses the SET's send on one shard
 // and the outcome on another is unknown, the SET fails and stores nothing,
 // and each connection that may have applied the value catches up on the
