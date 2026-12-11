@@ -382,8 +382,8 @@ func (pr *PlannedReparenter) performInitialPromotion(
 
 // checkPrimaryElectContainsAllPositions verifies that the primary-elect's
 // replication position is at least as advanced as every other reachable tablet's,
-// so that promoting it (via InitPrimary, with no catch-up) cannot discard
-// transactions another tablet holds. It returns an error if any tablet has a
+// so that promoting it, without catching it up to another tablet first, cannot
+// discard transactions another tablet holds. It returns an error if any tablet has a
 // position the elect does not contain, including a position that is incomparable
 // with the elect's (divergent GTID history). It also fails closed on file-position
 // (non-GTID) tablets, whose per-tablet binlog coordinates cannot be compared across
@@ -403,9 +403,9 @@ func (pr *PlannedReparenter) checkPrimaryElectContainsAllPositions(
 	// calls run in parallel, so each RPC gets the full RemoteOperationTimeout to
 	// respond rather than draining a single budget sequentially — a slow-but-healthy
 	// tablet, or a shard with many tablets, must not make later lookups inherit an
-	// already-expired deadline. Unlike performPotentialPromotion, this reads the
-	// position without demoting: on this path no primary has ever existed, so
-	// nothing is accepting writes and there is no "stop the world" to perform.
+	// already-expired deadline. This reads the positions without demoting any
+	// tablet: performInitialPromotion has no primary that could be accepting
+	// writes, and performPotentialPromotion has already demoted every tablet.
 	posCtx, posCancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
 	defer posCancel()
 
@@ -456,14 +456,17 @@ func (pr *PlannedReparenter) checkPrimaryElectContainsAllPositions(
 				return
 			}
 
-			// The elect is promoted here via InitPrimary, which does NOT apply the
+			// InitPrimary, which performInitialPromotion uses, does NOT apply the
 			// relay log: any received-but-unapplied transactions the elect holds are
 			// discarded at promotion, so the history that actually survives is its
 			// executed position. Key the elect on Position (executed) and every peer
 			// on RelayLogPosition (Combined = received), so the dominance check proves
 			// what the elect will truly retain contains everything a peer could lose —
 			// elect.Executed >= peer.Combined — rather than crediting the elect with
-			// transactions InitPrimary is about to drop.
+			// transactions InitPrimary is about to drop. performPotentialPromotion
+			// promotes with PromoteReplica, which may apply the relay log, so for it
+			// this is conservative: an elect that has not applied what it received is
+			// refused, and EmergencyReparentShard is the way out.
 			encoded := status.RelayLogPosition
 			if encoded == "" {
 				// MariaDB reports no relay-log GTID position (ParseMariadbReplicationStatus

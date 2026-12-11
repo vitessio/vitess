@@ -2940,6 +2940,35 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 			errShouldContain: "contains transactions not found in primary-elect",
 		},
 		{
+			// The primary-elect has received transactions 11-12 along with every other replica, but has not applied
+			// them. The primary-elect is compared by its executed position, which does not credit it with the
+			// transactions in its own relay log, so PRS refuses and leaves the failover to EmergencyReparentShard.
+			name: "refuses: the primary-elect has received transactions that it has not applied",
+			tmc: &testutil.TabletManagerClient{
+				DemotePrimaryResults: restoreTestDemoteResults("zone1-0000000100", "zone1-0000000101", "zone1-0000000102"),
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {Position: &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-12"}},
+					"zone1-0000000101": {Position: &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-12"}},
+					"zone1-0000000102": {Position: &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-12"}},
+				},
+			},
+			keyspace: "testkeyspace",
+			shard:    "-",
+			primaryElect: &topodatapb.Tablet{
+				Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
+			},
+			tabletMap: map[string]*topo.TabletInfo{
+				"zone1-0000000100": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}}},
+				"zone1-0000000101": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 101}}},
+				"zone1-0000000102": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}}},
+			},
+			shouldErr:        true,
+			errShouldContain: "contains transactions not found in primary-elect",
+		},
+		{
 			// DemotePrimary on a file-position tablet returns that tablet's own binlog
 			// coordinates, which are not comparable across tablets. The elect's
 			// coordinates (higher file/offset) would make AtLeast falsely report it as
