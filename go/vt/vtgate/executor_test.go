@@ -4733,6 +4733,56 @@ func TestSetVarInTransaction(t *testing.T) {
 	}
 }
 
+// TestSetVarRefusedInTransaction: in a transaction no reserved connection is
+// in yet, a SET of a variable a SET_VAR hint carries joins one reserved
+// connection to the transaction to check the value, so a value MySQL refuses
+// fails the SET instead of every later query. The other reserved connection
+// stays out of the transaction.
+func TestSetVarRefusedInTransaction(t *testing.T) {
+	for _, mode := range []vtgatepb.TransactionMode{vtgatepb.TransactionMode_MULTI, vtgatepb.TransactionMode_SINGLE} {
+		t.Run(mode.String(), func(t *testing.T) {
+			env := newSettingsEnv(t)
+			first, other := env.primaries["-20"], env.primaries["40-60"]
+			session := reservedSession(KsTestSharded)
+			session.TransactionMode = mode
+			session.SetSystemVariable("time_zone", "'+01:00'")
+			session.SetSystemVariable("foreign_key_checks", "1")
+			env.exec(t, session, bothShards)
+			env.exec(t, session, "begin")
+			sent(first)
+			sent(other)
+
+			refused := refusal(sqlerror.ERWrongValueForVar, "Variable 'foreign_key_checks' can't be set to the value of 'abc'")
+			failSQL(first, "set foreign_key_checks = 'abc'", refused)
+			failSQL(other, "set foreign_key_checks = 'abc'", refused)
+			require.ErrorContains(t, env.execErr(session, "set foreign_key_checks = 'abc'"), "can't be set to the value")
+			checked, untouched := sqls(sent(first)), sqls(sent(other))
+			if len(checked) == 0 {
+				checked, untouched = untouched, checked
+			}
+			assert.Equal(t, []string{"select 1 from dual", "set foreign_key_checks = 'abc'"}, checked, "one connection joins the transaction to check the value")
+			assert.Empty(t, untouched, "the other connection doesn't join the transaction")
+			assert.Equal(t, "1", session.SystemVariables["foreign_key_checks"])
+
+			env.exec(t, session, firstShard)
+			env.exec(t, session, otherShard)
+			assert.Equal(t, []string{"select /*+ SET_VAR(foreign_key_checks=On) */ 1 from `user` where id = 1"}, sqls(sent(first)))
+			assert.Equal(t, []string{"select /*+ SET_VAR(foreign_key_checks=On) */ 1 from `user` where id = 3"}, sqls(sent(other)))
+
+			env.exec(t, session, "rollback")
+			env.exec(t, session, "begin")
+			env.exec(t, session, "set foreign_key_checks = 0")
+			checked, untouched = sqls(sent(first)), sqls(sent(other))
+			if len(checked) == 0 {
+				checked, untouched = untouched, checked
+			}
+			assert.Equal(t, []string{"select 1 from dual", "set foreign_key_checks = 0"}, checked)
+			assert.Empty(t, untouched, "an accepted value doesn't join the other connection either")
+			assert.Equal(t, "0", session.SystemVariables["foreign_key_checks"])
+		})
+	}
+}
+
 // TestTargetedSetInTransaction: a targeted SET in a transaction that hasn't
 // reached the target yet evaluates the value on the target first, which
 // opens the transaction there with the session's settings, so a value MySQL

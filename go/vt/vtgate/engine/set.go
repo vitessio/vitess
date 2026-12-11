@@ -395,12 +395,19 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		// connection isn't reserved for it. In a transaction, only the
 		// reserved connections already in it get the set. The others catch
 		// up before their next query, so the set doesn't join them to the
-		// transaction.
+		// transaction. When none is in it and there is no lock connection,
+		// the first one joins it to check the value, as the probe's shard
+		// joined it on main.
 		rss = vcursor.Session().ReservedConnShards()
 		if vcursor.Session().InTransaction() {
-			rss = slices.DeleteFunc(rss, func(rs *srvtopo.ResolvedShard) bool {
+			inTransaction := slices.DeleteFunc(slices.Clone(rss), func(rs *srvtopo.ResolvedShard) bool {
 				return !vcursor.Session().InTransactionOn([]*srvtopo.ResolvedShard{rs})
 			})
+			if len(inTransaction) > 0 || lock != nil {
+				rss = inTransaction
+			} else if len(rss) > 0 {
+				rss = rss[:1]
+			}
 		}
 		if len(rss) == 0 && lock == nil {
 			vcursor.Session().SetSysVar(svs.Name, storedValue)
