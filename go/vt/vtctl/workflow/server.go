@@ -2193,6 +2193,27 @@ func (s *Server) optimizeCopyStateTable(tablet *topodatapb.Tablet) {
 	}()
 }
 
+// checkKeyspaceLocksHeld returns an error if a keyspace lock that was taken
+// for the workflow action has since been lost, e.g. because its lease expired.
+// The source keyspace is not locked when ignoreSourceKeyspace is set, so it is
+// not checked then.
+func checkKeyspaceLocksHeld(ctx context.Context, ts *trafficSwitcher, ignoreSourceKeyspace, dryRun bool) error {
+	if dryRun { // We don't actually take locks
+		return nil
+	}
+	if !ignoreSourceKeyspace {
+		if err := topo.CheckKeyspaceLocked(ctx, ts.SourceKeyspaceName()); err != nil {
+			return vterrors.Wrapf(err, "%s keyspace lock was lost", ts.SourceKeyspaceName())
+		}
+	}
+	if ignoreSourceKeyspace || ts.TargetKeyspaceName() != ts.SourceKeyspaceName() {
+		if err := topo.CheckKeyspaceLocked(ctx, ts.TargetKeyspaceName()); err != nil {
+			return vterrors.Wrapf(err, "%s keyspace lock was lost", ts.TargetKeyspaceName())
+		}
+	}
+	return nil
+}
+
 // dropTargets cleans up target tables, shards and denied tables if a MoveTables/Reshard
 // is canceled.
 func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData, keepRoutingRules, dryRun bool, opts ...WorkflowActionOption) (*[]string, error) {
@@ -2539,6 +2560,9 @@ func (s *Server) dropSources(ctx context.Context, ts *trafficSwitcher, removalTy
 		case binlogdatapb.MigrationType_TABLES:
 			if !wopts.ignoreSourceKeyspace {
 				s.Logger().Infof("Deleting tables")
+				if err := checkKeyspaceLocksHeld(ctx, ts, wopts.ignoreSourceKeyspace, dryRun); err != nil {
+					return defaultErrorHandler(ts.Logger(), "locks were lost", err)
+				}
 				if err := sw.removeSourceTables(ctx, removalType); err != nil {
 					return nil, err
 				}
@@ -2551,10 +2575,16 @@ func (s *Server) dropSources(ctx context.Context, ts *trafficSwitcher, removalTy
 			}
 		case binlogdatapb.MigrationType_SHARDS:
 			s.Logger().Infof("Removing shards")
+			if err := checkKeyspaceLocksHeld(ctx, ts, wopts.ignoreSourceKeyspace, dryRun); err != nil {
+				return defaultErrorHandler(ts.Logger(), "locks were lost", err)
+			}
 			if err := sw.dropSourceShards(ctx); err != nil {
 				return nil, err
 			}
 		}
+	}
+	if err := checkKeyspaceLocksHeld(ctx, ts, wopts.ignoreSourceKeyspace, dryRun); err != nil {
+		return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 	}
 	if err := s.dropArtifacts(ctx, keepRoutingRules, sw); err != nil {
 		return nil, err
