@@ -115,6 +115,12 @@ type vstreamer struct {
 	// until the next GTID event. setEventGTID sets and clears it together with eventGTID.
 	gtid replication.GTID
 
+	// structuredGTID is set for streams started by Engine.StreamInProcess. GTID
+	// VEvents then leave Gtid empty, and their positions are recorded in gtidPos
+	// instead, which saves an EncodePosition per transaction.
+	structuredGTID bool
+	gtidPos        map[*binlogdatapb.VEvent]replication.Position
+
 	phase   string
 	vse     *Engine
 	options *binlogdatapb.VStreamOptions
@@ -219,6 +225,59 @@ func (vs *vstreamer) setEventGTID(gtid replication.GTID) {
 // Cancel stops the streaming.
 func (vs *vstreamer) Cancel() {
 	vs.cancel()
+}
+
+// appendGTIDEvent appends a GTID VEvent for vs.pos. When structuredGTID is set,
+// the position is stored by value in gtidPos rather than encoded into the event.
+// AppendGTID returns a new Position, so storing vs.pos by value is safe.
+func (vs *vstreamer) appendGTIDEvent(vevents []*binlogdatapb.VEvent) []*binlogdatapb.VEvent {
+	ev := &binlogdatapb.VEvent{Type: binlogdatapb.VEventType_GTID}
+	if vs.structuredGTID {
+		if vs.gtidPos == nil {
+			vs.gtidPos = make(map[*binlogdatapb.VEvent]replication.Position)
+		}
+		vs.gtidPos[ev] = vs.pos
+	} else {
+		ev.Gtid = replication.EncodePosition(vs.pos)
+	}
+	return append(vevents, ev)
+}
+
+// takeGTIDPositions returns the recorded positions of the GTID events in
+// events, and forgets them. It keeps the position of a GTID event that is
+// still buffered: a compressed transaction's events are all parsed, its GTID
+// event included, before its rows are sent, and a large one is sent in more
+// than one batch. It forgets any older position, of an event that never made
+// it into a batch.
+func (vs *vstreamer) takeGTIDPositions(events []*binlogdatapb.VEvent) GTIDPositions {
+	if len(vs.gtidPos) == 0 {
+		return nil
+	}
+	var out GTIDPositions
+	var latest replication.Position
+	for _, ev := range events {
+		if ev.Type != binlogdatapb.VEventType_GTID {
+			continue
+		}
+		pos, ok := vs.gtidPos[ev]
+		if !ok {
+			continue
+		}
+		delete(vs.gtidPos, ev)
+		if out == nil {
+			out = make(GTIDPositions, 1)
+		}
+		out[ev] = pos
+		latest = pos
+	}
+	if !latest.IsZero() {
+		for ev, pos := range vs.gtidPos {
+			if latest.AtLeast(pos) {
+				delete(vs.gtidPos, ev)
+			}
+		}
+	}
+	return out
 }
 
 // Stream streams binlog events.
@@ -628,10 +687,7 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 		vs.setEventGTID(gtid)
 	case ev.IsXID():
 		if shouldSend(binlogdatapb.VEventType_GTID) {
-			vevents = append(vevents, &binlogdatapb.VEvent{
-				Type: binlogdatapb.VEventType_GTID,
-				Gtid: replication.EncodePosition(vs.pos),
-			})
+			vevents = vs.appendGTIDEvent(vevents)
 		}
 		// Always emit the terminal COMMIT marker internally so parseEvents can
 		// flush any buffered requested events even when COMMIT itself is filtered
@@ -707,10 +763,7 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 			})
 		case sqlparser.StmtDDL:
 			if shouldSend(binlogdatapb.VEventType_GTID) {
-				vevents = append(vevents, &binlogdatapb.VEvent{
-					Type: binlogdatapb.VEventType_GTID,
-					Gtid: replication.EncodePosition(vs.pos),
-				})
+				vevents = vs.appendGTIDEvent(vevents)
 			}
 			if mustSendDDL(q, vs.cp.DBName(), vs.filter, vs.vse.env.Environment().Parser()) {
 				vevents = append(vevents, &binlogdatapb.VEvent{
@@ -749,10 +802,7 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 			// 2) Privilege-altering statements like GRANT/REVOKE
 			//    that we want to keep out of the stream for now.
 			if shouldSend(binlogdatapb.VEventType_GTID) {
-				vevents = append(vevents, &binlogdatapb.VEvent{
-					Type: binlogdatapb.VEventType_GTID,
-					Gtid: replication.EncodePosition(vs.pos),
-				})
+				vevents = vs.appendGTIDEvent(vevents)
 			}
 			// OTHER is the terminal marker for these statements. It must still be
 			// present internally so parseEvents flushes buffered requested events

@@ -94,6 +94,10 @@ type uvstreamer struct {
 	vs                           *vstreamer // last vstreamer created in uvstreamer
 	options                      *binlogdatapb.VStreamOptions
 	historianRefreshedForStartup bool
+
+	// sendInProcess is set by Engine.StreamInProcess. Its streams have no copy
+	// phase, and send passes each batch's GTID positions to sendInProcess.
+	sendInProcess InProcessSendFunc
 }
 
 type uvstreamerConfig struct {
@@ -110,23 +114,10 @@ func newUVStreamer(ctx context.Context, vse *Engine, cp dbconfigs.Connector, se 
 		MaxReplicationLag: 1 * time.Nanosecond,
 		CatchupRetryTime:  1 * time.Second,
 	}
-	send2 := func(evs []*binlogdatapb.VEvent) error {
-		vse.vstreamerEventsStreamed.Add(int64(len(evs)))
-		for _, ev := range evs {
-			ev.Keyspace = vse.keyspace
-			ev.Shard = vse.shard
-		}
-		err := send(evs)
-		if err != nil {
-			log.Info("uvstreamer replicate send() returned error", slog.Any("error", err))
-		}
-		return err
-	}
 	uvs := &uvstreamer{
 		ctx:          ctx,
 		cancel:       cancel,
 		vse:          vse,
-		send:         send2,
 		cp:           cp,
 		se:           se,
 		startPos:     startPos,
@@ -136,6 +127,29 @@ func newUVStreamer(ctx context.Context, vse *Engine, cp dbconfigs.Connector, se 
 		inTablePKs:   tablePKs,
 		throttlerApp: throttlerApp,
 		options:      options,
+	}
+	// Assigned after construction so that the closure sees sendInProcess, which
+	// Engine.StreamInProcess sets before Stream runs.
+	uvs.send = func(evs []*binlogdatapb.VEvent) error {
+		vse.vstreamerEventsStreamed.Add(int64(len(evs)))
+		for _, ev := range evs {
+			ev.Keyspace = vse.keyspace
+			ev.Shard = vse.shard
+		}
+		var err error
+		if uvs.sendInProcess != nil {
+			var positions GTIDPositions
+			if uvs.vs != nil {
+				positions = uvs.vs.takeGTIDPositions(evs)
+			}
+			err = uvs.sendInProcess(evs, positions)
+		} else {
+			err = send(evs)
+		}
+		if err != nil {
+			log.Info("uvstreamer replicate send() returned error", slog.Any("error", err))
+		}
+		return err
 	}
 
 	return uvs
@@ -480,6 +494,7 @@ func (uvs *uvstreamer) newStartupVStreamer(ctx context.Context, startPos, stopPo
 	if err != nil {
 		return nil, err
 	}
+	vs.structuredGTID = uvs.sendInProcess != nil
 	vs.historianRefreshedForStartup = uvs.historianRefreshedForStartup
 	vs.isHistorianRefreshedForStartup = func() bool {
 		return uvs.historianRefreshedForStartup

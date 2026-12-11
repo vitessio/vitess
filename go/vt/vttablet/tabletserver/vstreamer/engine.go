@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"vitess.io/vitess/go/acl"
+	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/vt/dbconfigs"
@@ -292,6 +293,66 @@ func (vse *Engine) Stream(ctx context.Context, startPos string, tablePKs []*binl
 	}()
 
 	// No lock is held while streaming, but wg is incremented.
+	return streamer.Stream()
+}
+
+// GTIDPositions maps each GTID VEvent of a batch sent by StreamInProcess to the
+// position it represents.
+type GTIDPositions map[*binlogdatapb.VEvent]replication.Position
+
+// InProcessSendFunc receives a batch of events from StreamInProcess, together
+// with the positions of the batch's GTID events.
+type InProcessSendFunc func(events []*binlogdatapb.VEvent, positions GTIDPositions) error
+
+// StreamInProcess is Stream for consumers inside the tablet process. It differs
+// from Stream in two ways:
+//   - GTID VEvents carry an empty Gtid. Their positions are passed to send in
+//     positions instead, which avoids an EncodePosition per transaction.
+//   - The stream starts at startPos, which must not be empty. There is no copy
+//     phase and no "current" start.
+func (vse *Engine) StreamInProcess(ctx context.Context, startPos replication.Position,
+	filter *binlogdatapb.Filter, throttlerApp throttlerapp.Name,
+	send InProcessSendFunc, options *binlogdatapb.VStreamOptions,
+) error {
+	if startPos.IsZero() {
+		return vterrors.New(vtrpcpb.Code_INVALID_ARGUMENT, "in-process stream needs a start position")
+	}
+	if err := vse.validateBinlogRowImage(ctx, vse.se.GetDBConnector()); err != nil {
+		return err
+	}
+
+	vse.watcherOnce.Do(vse.setWatch)
+
+	streamer, idx, err := func() (*uvstreamer, int, error) {
+		if atomic.LoadInt32(&vse.isOpen) == 0 {
+			return nil, 0, errors.New("VStreamer is not open")
+		}
+		vse.mu.Lock()
+		defer vse.mu.Unlock()
+		// The one-argument send is never called once sendInProcess is set.
+		streamer := newUVStreamer(ctx, vse, vse.env.Config().DB.FilteredWithDB(), vse.se,
+			replication.EncodePosition(startPos), nil, filter, vse.lvschema, throttlerApp,
+			func([]*binlogdatapb.VEvent) error {
+				return errors.New("unexpected send on an in-process stream")
+			}, options)
+		streamer.sendInProcess = send
+		idx := vse.streamIdx
+		vse.streamers[idx] = streamer
+		vse.streamIdx++
+		vse.wg.Add(1)
+		return streamer, idx, nil
+	}()
+	if err != nil {
+		return err
+	}
+
+	defer func() {
+		vse.mu.Lock()
+		defer vse.mu.Unlock()
+		delete(vse.streamers, idx)
+		vse.wg.Done()
+	}()
+
 	return streamer.Stream()
 }
 
