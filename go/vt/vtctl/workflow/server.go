@@ -2851,8 +2851,12 @@ func (s *Server) WorkflowSwitchTraffic(ctx context.Context, req *vtctldatapb.Wor
 	if err := validateMoveTablesSourceKeyspace(ts); err != nil {
 		return nil, err
 	}
-	if err := validateMigrationWorkflowType(ts, "SwitchTraffic"); err != nil {
-		return nil, err
+	// Refuse only the forward direction: a workflow whose traffic an older
+	// release already switched must still be able to reverse it.
+	if direction == DirectionForward {
+		if err := validateMigrationWorkflowType(ts, "SwitchTraffic"); err != nil {
+			return nil, err
+		}
 	}
 
 	if startState.WorkflowType == TypeMigrate {
@@ -3742,8 +3746,10 @@ func (s *Server) WorkflowMirrorTraffic(ctx context.Context, req *vtctldatapb.Wor
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid action for %s workflow: MirrorTraffic", string(startState.WorkflowType))
 	}
 	// getWorkflowState reports every MigrationType_TABLES workflow as
-	// MoveTables, Materialize included, so check the stored type as well.
-	if ts.workflowType != binlogdatapb.VReplicationWorkflowType_MoveTables {
+	// MoveTables, Materialize included, so check the stored type as well. A
+	// zero percent stays allowed, as it removes mirror rules that an older
+	// release let such a workflow write.
+	if ts.workflowType != binlogdatapb.VReplicationWorkflowType_MoveTables && req.Percent != 0 {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid action for %s workflow: MirrorTraffic", ts.workflowType.String())
 	}
 	if startState.IsReverse {

@@ -2008,6 +2008,34 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 			},
 		},
 		{
+			// An older release let SwitchTraffic switch a Materialize
+			// workflow; reversing it must still work after an upgrade.
+			name: "backward for a Materialize workflow whose traffic was switched",
+			sourceKeyspace: &testKeyspace{
+				KeyspaceName: sourceKeyspaceName,
+				ShardNames:   []string{"0"},
+			},
+			targetKeyspace: &testKeyspace{
+				KeyspaceName: targetKeyspaceName,
+				ShardNames:   []string{"-80", "80-"},
+			},
+			req: &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:    targetKeyspaceName,
+				Workflow:    workflowName,
+				Direction:   int32(DirectionBackward),
+				TabletTypes: allTabletTypes,
+			},
+			preFunc: func(env *testEnv) {
+				workflowType := binlogdatapb.VReplicationWorkflowType_Materialize
+				env.tmc.workflowType = &workflowType
+			},
+			want: &vtctldatapb.WorkflowSwitchTrafficResponse{
+				Summary:      fmt.Sprintf("ReverseTraffic was successful for workflow %s.%s", targetKeyspaceName, workflowName),
+				StartState:   "All Reads Switched. Writes Switched",
+				CurrentState: "Reads Not Switched. Writes Not Switched",
+			},
+		},
+		{
 			name: "backward for read-only tablets",
 			sourceKeyspace: &testKeyspace{
 				KeyspaceName: sourceKeyspaceName,
@@ -3080,6 +3108,44 @@ func TestMirrorTraffic(t *testing.T) {
 			},
 			wantMirrorTrafficErr: "invalid action for Reshard workflow: MirrorTraffic",
 			wantMirrorRules:      make(map[string]map[string]float32),
+		},
+		{
+			name: "cannot mirror traffic for materialize workflows",
+			req: &vtctldatapb.WorkflowMirrorTrafficRequest{
+				Keyspace:    targetKs,
+				Workflow:    workflow,
+				TabletTypes: tabletTypes,
+				Percent:     50.0,
+			},
+			setup: func(t *testing.T, ctx context.Context, te *testMaterializerEnv) {
+				te.tmc.readVReplicationWorkflow = createReadVReplicationWorkflowFunc(t, binlogdatapb.VReplicationWorkflowType_Materialize, nil, te.tmc.keyspace, sourceShards, []string{table1, table2})
+			},
+			wantMirrorTrafficErr: "invalid action for Materialize workflow: MirrorTraffic",
+			wantMirrorRules:      make(map[string]map[string]float32),
+		},
+		{
+			// An older release let MirrorTraffic write mirror rules for a
+			// Materialize workflow; a zero percent must still remove them.
+			name: "percent zero removes the mirror rules of a materialize workflow",
+			mirrorRules: map[string]map[string]float32{
+				fmt.Sprintf("%s.%s", sourceKs, table1): {
+					fmt.Sprintf("%s.%s", targetKs, table1): 50.0,
+				},
+				fmt.Sprintf("%s.%s", sourceKs, table2): {
+					fmt.Sprintf("%s.%s", targetKs, table2): 50.0,
+				},
+			},
+			req: &vtctldatapb.WorkflowMirrorTrafficRequest{
+				Keyspace:    targetKs,
+				Workflow:    workflow,
+				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
+				Percent:     0.0,
+			},
+			routingRules: initialRoutingRules,
+			setup: func(t *testing.T, ctx context.Context, te *testMaterializerEnv) {
+				te.tmc.readVReplicationWorkflow = createReadVReplicationWorkflowFunc(t, binlogdatapb.VReplicationWorkflowType_Materialize, nil, te.tmc.keyspace, sourceShards, []string{table1, table2})
+			},
+			wantMirrorRules: make(map[string]map[string]float32),
 		},
 		{
 			name: "cannot mirror rdonly traffic after switch rdonly traffic",
