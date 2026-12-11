@@ -4733,11 +4733,6 @@ func TestSetVarInTransaction(t *testing.T) {
 	}
 }
 
-// TestSetVarRefusedInTransaction: in a transaction no reserved connection is
-// in yet, a SET of a variable a SET_VAR hint carries joins one reserved
-// connection to the transaction to check the value, so a value MySQL refuses
-// fails the SET instead of every later query. The other reserved connection
-// stays out of the transaction.
 // TestSetVarInSingleTransaction: a SET of a SET_VAR variable writes no data,
 // so it counts as a read for a SINGLE transaction. It neither turns a shard
 // the transaction only read into a write shard, nor takes the one write shard
@@ -4787,8 +4782,42 @@ func TestSetVarInSingleTransaction(t *testing.T) {
 		env.exec(t, session, "update user set a = 3 where id = 1")
 		env.exec(t, session, "commit")
 	})
+
+	// A variable the session doesn't store goes to the probe on the shard of
+	// keyspace ID 0, -20 here, which counts as a read too.
+	t.Run("the probe before a write on another shard", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		session := reservedSession(KsTestSharded)
+		session.TransactionMode = vtgatepb.TransactionMode_SINGLE
+		session.SetSystemVariable("time_zone", "'+01:00'")
+		env.exec(t, session, bothShards)
+		env.exec(t, session, "begin")
+
+		env.exec(t, session, "set foreign_key_checks = 0")
+		env.exec(t, session, "update user set a = 2 where id = 3")
+		env.exec(t, session, "commit")
+	})
+
+	t.Run("the probe after a write on another shard", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		session := reservedSession(KsTestSharded)
+		session.TransactionMode = vtgatepb.TransactionMode_SINGLE
+		session.SetSystemVariable("time_zone", "'+01:00'")
+		env.exec(t, session, bothShards)
+		env.exec(t, session, "begin")
+		env.exec(t, session, "update user set a = 2 where id = 3")
+
+		env.exec(t, session, "set foreign_key_checks = 0")
+		env.exec(t, session, "update user set a = 3 where id = 3")
+		env.exec(t, session, "commit")
+	})
 }
 
+// TestSetVarRefusedInTransaction: in a transaction no reserved connection is
+// in yet, a SET of a variable a SET_VAR hint carries joins one reserved
+// connection to the transaction to check the value, so a value MySQL refuses
+// fails the SET instead of every later query. The other reserved connection
+// stays out of the transaction.
 func TestSetVarRefusedInTransaction(t *testing.T) {
 	for _, mode := range []vtgatepb.TransactionMode{vtgatepb.TransactionMode_MULTI, vtgatepb.TransactionMode_SINGLE} {
 		t.Run(mode.String(), func(t *testing.T) {
