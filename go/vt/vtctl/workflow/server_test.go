@@ -2682,6 +2682,17 @@ func TestWorkflowSwitchTrafficRejectsNonMigrationWorkflows(t *testing.T) {
 			})
 			require.EqualError(t, err, fmt.Sprintf("invalid action for %s workflow: SwitchTraffic", workflowType))
 
+			// A direction that is neither forward nor backward skips the
+			// backward redirect and would switch writes forward.
+			expectRead()
+			_, err = env.ws.WorkflowSwitchTraffic(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:    targetKeyspaceName,
+				Workflow:    workflowName,
+				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
+				Direction:   int32(DirectionBackward) + 1,
+			})
+			require.EqualError(t, err, fmt.Sprintf("invalid action for %s workflow: SwitchTraffic", workflowType))
+
 			expectRead()
 			_, err = env.ws.MoveTablesComplete(ctx, &vtctldatapb.MoveTablesCompleteRequest{
 				TargetKeyspace: targetKeyspaceName,

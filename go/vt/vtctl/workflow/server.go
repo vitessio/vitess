@@ -2851,9 +2851,11 @@ func (s *Server) WorkflowSwitchTraffic(ctx context.Context, req *vtctldatapb.Wor
 	if err := validateMoveTablesSourceKeyspace(ts); err != nil {
 		return nil, err
 	}
-	// Refuse only the forward direction: a workflow whose traffic an older
-	// release already switched must still be able to reverse it.
-	if direction == DirectionForward {
+	// Allow only an explicit backward request: a workflow whose traffic an
+	// older release already switched must still be able to reverse it. Any
+	// other direction value, including one that is neither forward nor
+	// backward, would reach the forward switch, so it is checked.
+	if direction != DirectionBackward {
 		if err := validateMigrationWorkflowType(ts, "SwitchTraffic"); err != nil {
 			return nil, err
 		}
