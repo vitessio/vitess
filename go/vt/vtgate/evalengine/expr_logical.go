@@ -17,7 +17,6 @@ limitations under the License.
 package evalengine
 
 import (
-	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/sqlparser"
 )
@@ -680,42 +679,34 @@ func (c *CaseExpr) simplify(env *ExpressionEnv) error {
 func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 	var ca collationAggregation
 	var ta typeAggregation
-	var done []*jump
 	// the largest fractional second precision of the temporal branches
 	var prec int32
 	// a branch typed NULL from a NULL value of an untyped column is not
 	// flagged nullable, but makes the CASE NULL when it is chosen
 	var null bool
-	// the WHENs and branches whose code can fall back to the interpreter, at
-	// position 2k for WHEN k, 2k+1 for THEN k and 2n for the ELSE
-	branches := new([]*branch)
-	addBranch := func(b *branch) {
-		if b != nil {
-			*branches = append(*branches, b)
-		}
-	}
 
-	// Only the chosen branch runs: a false or NULL WHEN jumps over its THEN,
-	// and every THEN jumps to the end, where the result is coerced to the
-	// type of the whole expression.
-	for i, wt := range cs.cases {
-		when, b, err := c.compileBranch(wt.when, 2*i)
-		if err != nil {
+	// As on main, every WHEN and branch is evaluated, and CaseSelect picks
+	// the result. An error in one of them leaves the expression to the
+	// interpreter, which returns it only if MySQL evaluates that WHEN or
+	// branch.
+	for _, wt := range cs.cases {
+		if err := c.compileBranch(func() error {
+			when, err := wt.when.compile(c)
+			if err != nil {
+				return err
+			}
+			return c.compileCheckTrue(when, 1)
+		}); err != nil {
 			return ctype{}, err
 		}
-		addBranch(b)
 
-		if err := c.compileCheckTrue(when, 1); err != nil {
+		var then ctype
+		if err := c.compileBranch(func() (err error) {
+			then, err = wt.then.compile(c)
+			return err
+		}); err != nil {
 			return ctype{}, err
 		}
-		next := c.asm.jumpFrom()
-		c.asm.JumpFalse(next)
-
-		then, b, err := c.compileBranch(wt.then, 2*i+1)
-		if err != nil {
-			return ctype{}, err
-		}
-		addBranch(b)
 		null = null || then.Type == sqltypes.Null
 		prec = max(prec, temporalPrecision(then))
 
@@ -723,28 +714,16 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 		if err := ca.add(then.Col, c.env.CollationEnv()); err != nil {
 			return ctype{}, err
 		}
-
-		// the program on main runs every WHEN and branch, and falls back to
-		// the interpreter if one of them does: check the ones skipped when
-		// this THEN is chosen, which are the other THENs, the later WHENs and
-		// the ELSE
-		c.asm.DeoptSkipped(branches, func(pos int) bool {
-			return pos != 2*i+1 && (pos%2 == 1 || pos > 2*i)
-		})
-		j := c.asm.jumpFrom()
-		c.asm.Jump(j)
-		done = append(done, j)
-		// the next WHEN starts without this THEN's result on the stack
-		c.asm.adjustStack(-1)
-		c.asm.jumpDestination(next)
 	}
 
 	if cs.Else != nil {
-		els, b, err := c.compileBranch(cs.Else, 2*len(cs.cases))
-		if err != nil {
+		var els ctype
+		if err := c.compileBranch(func() (err error) {
+			els, err = cs.Else.compile(c)
+			return err
+		}); err != nil {
 			return ctype{}, err
 		}
-		addBranch(b)
 		null = null || els.Type == sqltypes.Null
 		prec = max(prec, temporalPrecision(els))
 
@@ -752,12 +731,7 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 		if err := ca.add(els.Col, c.env.CollationEnv()); err != nil {
 			return ctype{}, err
 		}
-	} else {
-		c.asm.PushNull()
 	}
-	// no WHEN is true: every THEN was skipped
-	c.asm.DeoptSkipped(branches, func(pos int) bool { return pos%2 == 1 })
-	c.asm.jumpDestination(done...)
 
 	var f typeFlag
 	// without an ELSE, no matching WHEN returns NULL
@@ -765,13 +739,7 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 		f |= flagNullable
 	}
 	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result(), Scale: ta.scale, Size: ta.size}
-	conv := ct
-	// a type without a collation (e.g. that of SEC_TO_TIME) is not text, and
-	// evalCoerce needs one
-	if conv.Col.Collation == collations.Unknown {
-		conv.Col.Collation = collations.CollationBinaryID
-	}
-	c.asm.Coerce(conv, prec, c.sqlmode.AllowZeroDate())
+	c.asm.CaseSelect(len(cs.cases), cs.Else != nil, ct, prec, c.sqlmode.AllowZeroDate())
 	return ct, nil
 }
 

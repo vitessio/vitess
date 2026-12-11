@@ -70,8 +70,9 @@ type assembler struct {
 		cur int
 		max int
 	}
-	// deopts counts the instructions that can fall back to the interpreter
-	deopts int
+	// branches is where the code of the WHENs, branches and arguments of
+	// CASE and COALESCE expressions is
+	branches []branch
 }
 
 func (asm *assembler) jumpFrom() *jump {
@@ -538,120 +539,87 @@ func (asm *assembler) Cmp_ne_n() {
 	}, "CMPFLAG NE [NULL]")
 }
 
-// Coerce converts the value at SP-1, the result of a CASE, to ct, as the
-// CASE on main does after evaluating every branch. A temporal ct typed from a
-// field has the display width as its size (e.g. 26 for DATETIME(6)), which is
-// not a precision: a value with fractional seconds is rounded to prec, the
-// precision of the branches, instead.
-func (asm *assembler) Coerce(ct ctype, prec int32, allowZeroDate bool) {
+// CaseSelect returns the chosen branch of a CASE, converted to the type of
+// the whole expression as main's CmpCase does, from the WHENs and branches
+// on the stack. A temporal type typed from a field has the display width as
+// its size (e.g. 26 for DATETIME(6)), which is not a precision: a value with
+// fractional seconds is rounded to prec, the precision of the branches.
+func (asm *assembler) CaseSelect(cases int, hasElse bool, ct ctype, prec int32, allowZeroDate bool) {
+	elseOffset := 0
+	if hasElse {
+		elseOffset = 1
+	}
+	stackDepth := 2*cases + elseOffset
+	asm.adjustStack(-(stackDepth - 1))
+
 	asm.emit(func(env *ExpressionEnv) int {
-		e, size := env.vm.stack[env.vm.sp-1], ct.Size
-		// evalCoerce has no conversion to JSON, which a JSON value needs none of
-		if _, ok := e.(*evalJSON); ok && ct.Type == sqltypes.TypeJSON {
-			return 1
+		base := env.vm.sp - stackDepth
+		var chosen eval
+		for sp := base; sp < env.vm.sp-elseOffset; sp += 2 {
+			if when := env.vm.stack[sp]; when != nil && when.(*evalInt64).i != 0 {
+				chosen = env.vm.stack[sp+1]
+				goto done
+			}
 		}
-		if t, ok := e.(*evalTemporal); ok && size > maxTimePrec && t.dt.Time.Nanosecond() != 0 {
-			size = prec
+		if elseOffset != 0 {
+			chosen = env.vm.stack[env.vm.sp-1]
 		}
-		env.vm.stack[env.vm.sp-1], env.vm.err = evalCoerce(e, ct.Type, size, ct.Scale, ct.Col.Collation, env.now, allowZeroDate)
+	done:
+		env.vm.sp = base + 1
+		env.vm.stack[base], env.vm.err = caseResult(chosen, ct, prec, env.now, allowZeroDate)
 		return 1
-	}, "COERCE (SP-1) %s", ct.Type)
+	}, "CASE SELECT [%d cases, else = %v]", cases, hasElse)
 }
 
-// DeoptSkipped falls back to the interpreter, as the program on main does,
-// when a branch of a CASE or COALESCE that this program did not run would have
-// fallen back in it: e.g. -u for a BIGINT UNSIGNED u larger than 2^63 is a
-// DECIMAL, not the BIGINT it was compiled as. branches are the branches whose
-// code can fall back, filled in once the expression is compiled, and skipped
-// tells which of them were not run on this path.
-func (asm *assembler) DeoptSkipped(branches *[]*branch, skipped func(pos int) bool) {
-	ins := &asm.ins
-	stack := &asm.stack.max
+// caseResult converts e, the chosen branch of a compiled CASE, to ct as
+// evalCoerce does on main, except where that panics or fails although the
+// interpreter returns the value.
+func caseResult(e eval, ct ctype, prec int32, now time.Time, allowZeroDate bool) (eval, error) {
+	switch e := e.(type) {
+	case nil:
+		return nil, nil
+	case *evalJSON:
+		// evalCoerce has no conversion to JSON, which a JSON value needs none of
+		if ct.Type == sqltypes.TypeJSON {
+			return e, nil
+		}
+	case *evalBytes:
+		// the type does not count a VECTOR, and a VECTOR has no temporal
+		// value, as in CaseExpr.eval
+		if e.SQLType() == sqltypes.Vector && sqltypes.IsDateOrTime(ct.Type) {
+			return e, nil
+		}
+	case *evalTemporal:
+		if ct.Size > maxTimePrec && e.dt.Time.Nanosecond() != 0 {
+			ct.Size = prec
+		}
+	}
+	col := ct.Col.Collation
+	// a type without a collation (e.g. that of SEC_TO_TIME) is not text, and
+	// evalCoerce needs one
+	if col == collations.Unknown {
+		col = collations.CollationBinaryID
+	}
+	return evalCoerce(e, ct.Type, ct.Size, ct.Scale, col, now, allowZeroDate)
+}
+
+// CoalesceSelect returns the first argument of a COALESCE on the stack that
+// is not NULL, as it is, as on main.
+func (asm *assembler) CoalesceSelect(args int) {
+	asm.adjustStack(-(args - 1))
 	asm.emit(func(env *ExpressionEnv) int {
-		for _, b := range *branches {
-			if skipped(b.pos) && deoptimizes(env, (*ins)[b.start:b.end], *stack) {
-				env.vm.err = errDeoptimize
+		base := env.vm.sp - args
+		var chosen eval
+		for sp := base; sp < env.vm.sp; sp++ {
+			if e := env.vm.stack[sp]; e != nil {
+				chosen = e
 				break
 			}
 		}
+		env.vm.sp = base + 1
+		env.vm.stack[base] = chosen
 		return 1
-	}, "DEOPT SKIPPED")
-}
-
-// sideEffectFree is the VCursor of a branch run only to check it: the branch
-// was not chosen, so it does not change the session.
-type sideEffectFree struct {
-	VCursor
-}
-
-func (sideEffectFree) SetLastInsertID(uint64) {}
-
-// probeEnv is env for a branch that is run or evaluated only to check it.
-func probeEnv(env *ExpressionEnv) *ExpressionEnv {
-	sub := *env
-	sub.vm = vmstate{}
-	sub.vc = sideEffectFree{env.vc}
-	return &sub
-}
-
-// deoptimizes runs code, the code of one branch, on its own and reports
-// whether it falls back to the interpreter. Any other error is ignored: a
-// branch that is not chosen does not fail the expression.
-func deoptimizes(env *ExpressionEnv, code []frame, stack int) bool {
-	sub := probeEnv(env)
-	sub.vm.stack = make([]eval, stack)
-	for ip := 0; ip < len(code); {
-		ip += code[ip](sub)
-		if sub.vm.err != nil {
-			return sub.vm.err == errDeoptimize
-		}
-	}
-	return false
-}
-
-// CoalesceSkipped runs after a compiled COALESCE chose the argument at SP-1
-// without evaluating the arguments after it. The value is returned as it is,
-// as on main, which evaluates every argument first. When the value is not of
-// the kind the code after this op was compiled for, main reaches that code only
-// when none of the skipped arguments fails, and that code is not ready for the
-// value; when one of them fails, main fails, so leave it to the interpreter,
-// which takes the chosen value as it is.
-func (asm *assembler) CoalesceSkipped(ct ctype, skipped []IR) {
-	asm.emit(func(env *ExpressionEnv) int {
-		if fits(env.vm.stack[env.vm.sp-1], ct.Type) {
-			return 1
-		}
-		sub := probeEnv(env)
-		for _, arg := range skipped {
-			if _, err := arg.eval(sub); err != nil {
-				env.vm.err = errDeoptimize
-				return 1
-			}
-		}
-		return 1
-	}, "COALESCE SKIPPED (SP-1) %s, %d", ct.Type, len(skipped))
-}
-
-// fits reports whether e is of the kind that the code compiled for a value of
-// type t expects.
-func fits(e eval, t sqltypes.Type) bool {
-	switch {
-	case e == nil:
-		return true
-	case sqltypes.IsNumber(t):
-		return e.SQLType() == t
-	case sqltypes.IsDateOrTime(t):
-		_, ok := e.(*evalTemporal)
-		return ok
-	case sqltypes.IsTextOrBinary(t):
-		_, ok := e.(*evalBytes)
-		return ok
-	case t == sqltypes.TypeJSON:
-		_, ok := e.(*evalJSON)
-		return ok
-	default:
-		return true
-	}
+	}, "COALESCE SELECT (SP-%d) ... (SP-1)", args)
 }
 
 func (asm *assembler) CmpNum_dd() {
@@ -989,7 +957,6 @@ func (asm *assembler) Convert_fj(offset int) {
 }
 
 func (asm *assembler) Convert_hex(offset int) {
-	asm.deopts++
 	asm.emit(func(env *ExpressionEnv) int {
 		var ok bool
 		env.vm.stack[env.vm.sp-offset], ok = env.vm.stack[env.vm.sp-offset].(*evalBytes).toNumericHex()
@@ -1001,7 +968,6 @@ func (asm *assembler) Convert_hex(offset int) {
 }
 
 func (asm *assembler) Convert_bit(offset int) {
-	asm.deopts++
 	asm.emit(func(env *ExpressionEnv) int {
 		var ok bool
 		env.vm.stack[env.vm.sp-offset], ok = env.vm.stack[env.vm.sp-offset].(*evalBytes).toNumericBit()
@@ -1591,7 +1557,6 @@ func (asm *assembler) Fn_ORD(col collations.ID) {
 }
 
 func (asm *assembler) Fn_CEIL_d() {
-	asm.deopts++
 	asm.emit(func(env *ExpressionEnv) int {
 		d := env.vm.stack[env.vm.sp-1].(*evalDecimal)
 		c := d.dec.Ceil()
@@ -1614,7 +1579,6 @@ func (asm *assembler) Fn_CEIL_f() {
 }
 
 func (asm *assembler) Fn_FLOOR_d() {
-	asm.deopts++
 	asm.emit(func(env *ExpressionEnv) int {
 		d := env.vm.stack[env.vm.sp-1].(*evalDecimal)
 		c := d.dec.Floor()
@@ -3605,7 +3569,6 @@ func (asm *assembler) Neg_bit() {
 }
 
 func (asm *assembler) Neg_i() {
-	asm.deopts++
 	asm.emit(func(env *ExpressionEnv) int {
 		arg := env.vm.stack[env.vm.sp-1].(*evalInt64)
 		if arg.i == math.MinInt64 {
@@ -3618,7 +3581,6 @@ func (asm *assembler) Neg_i() {
 }
 
 func (asm *assembler) Neg_u() {
-	asm.deopts++
 	asm.emit(func(env *ExpressionEnv) int {
 		arg := env.vm.stack[env.vm.sp-1].(*evalUint64)
 		if arg.u > math.MaxInt64+1 {
@@ -3628,38 +3590,6 @@ func (asm *assembler) Neg_u() {
 		}
 		return 1
 	}, "NEG UINT64(SP-1)")
-}
-
-// JumpFalse pops the boolean at SP-1 and jumps to j unless it is true.
-func (asm *assembler) JumpFalse(j *jump) {
-	asm.adjustStack(-1)
-	asm.emit(func(env *ExpressionEnv) int {
-		v := env.vm.stack[env.vm.sp-1]
-		env.vm.sp--
-		if v == nil || v.(*evalInt64).i == 0 {
-			return j.offset()
-		}
-		return 1
-	}, "JUMP IF NOT TRUE (SP-1)")
-}
-
-// Jump jumps to j.
-func (asm *assembler) Jump(j *jump) {
-	asm.emit(func(env *ExpressionEnv) int {
-		return j.offset()
-	}, "JUMP")
-}
-
-// JumpNotNull jumps to j, keeping the value at SP-1, if it is not NULL;
-// otherwise it pops it.
-func (asm *assembler) JumpNotNull(j *jump) {
-	asm.emit(func(env *ExpressionEnv) int {
-		if env.vm.stack[env.vm.sp-1] != nil {
-			return j.offset()
-		}
-		env.vm.sp--
-		return 1
-	}, "JUMP IF NOT NULL (SP-1) ELSE POP")
 }
 
 func (asm *assembler) NullCheck1(j *jump) {
@@ -5457,6 +5387,7 @@ func (asm *assembler) Introduce(offset int, t sqltypes.Type, col collations.Type
 
 func (asm *assembler) Fn_LAST_INSERT_ID() {
 	asm.emit(func(env *ExpressionEnv) int {
+		env.vm.setInsertID = true
 		arg := env.vm.stack[env.vm.sp-1]
 		if arg == nil {
 			env.VCursor().SetLastInsertID(0)

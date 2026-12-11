@@ -208,23 +208,15 @@ func (c *compiler) unsupported(expr IR) error {
 	return vterrors.Errorf(vtrpc.Code_UNIMPLEMENTED, "unsupported compilation for IR '%s'", buf.String())
 }
 
-// branch is where the code of a branch of a CASE or COALESCE is in the
-// program, and pos the place of the branch in the expression.
-type branch struct {
-	start, end int
-	pos        int
-}
-
-// compileBranch compiles expr, a branch of a CASE or COALESCE at pos, and
-// returns where its code is when that code can fall back to the interpreter,
-// so that the branch can be checked for it when it is not taken.
-func (c *compiler) compileBranch(expr IR, pos int) (ctype, *branch, error) {
-	start, before := len(c.asm.ins), c.asm.deopts
-	ct, err := expr.compile(c)
-	if err != nil || c.asm.deopts == before {
-		return ct, nil, err
+// compileBranch compiles a WHEN, branch or argument of a CASE or COALESCE with
+// compile, and records where its code is.
+func (c *compiler) compileBranch(compile func() error) error {
+	start := len(c.asm.ins)
+	if err := compile(); err != nil {
+		return err
 	}
-	return ct, &branch{start: start, end: len(c.asm.ins), pos: pos}, nil
+	c.asm.branches = append(c.asm.branches, branch{start: start, end: len(c.asm.ins)})
+	return nil
 }
 
 func (c *compiler) compile(expr IR) (*CompiledExpr, error) {
@@ -239,7 +231,7 @@ func (c *compiler) compile(expr IR) (*CompiledExpr, error) {
 			"bad compilation: stack pointer at %d after compilation (expr: %s)",
 			c.asm.stack.cur, sql.String())
 	}
-	return &CompiledExpr{code: c.asm.ins, ir: expr, stack: c.asm.stack.max, typed: ct}, nil
+	return &CompiledExpr{code: c.asm.ins, ir: expr, stack: c.asm.stack.max, typed: ct, branches: c.asm.branches}, nil
 }
 
 func (c *compiler) compileToNumeric(ct ctype, offset int, fallback sqltypes.Type, preciseDatetime bool) ctype {
