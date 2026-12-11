@@ -1094,9 +1094,10 @@ func (sai *shardActionInfo) updateTransactionAndReservedID(txID int64, rID int64
 // other variables in one combined set. When MySQL refuses the combined set,
 // it applies none of it, and each of its variables is sent alone, once. The
 // query fails with a refusal until the client sends a corrective SET. A SET
-// is checked on the connections the session holds when it runs, so a
-// refusal here comes from a value stored while the session held no
-// connection, or one that shards disagree about. A set with no known outcome
+// is checked on some of the connections the session holds when it runs, not
+// always on this one, so a refusal here comes from a value stored while the
+// session held no connection, one another connection accepted, or one that
+// shards disagree about. A set with no known outcome
 // marks the connection with each variable it sent, and its next catch-up
 // sends them again.
 func catchUpSettings(ctx context.Context, primitive engine.Primitive, qs queryservice.QueryService, session *econtext.SafeSession, rs *srvtopo.ResolvedShard, info *shardActionInfo, opts *querypb.ExecuteOptions) error {

@@ -1669,7 +1669,7 @@ func twoShardSession(t *testing.T, env *settingsEnv, begin bool) (*econtext.Safe
 	return session, first, other
 }
 
-// TestCatchUpSendsChangedVariables is mattlord's point 1: a catch-up inside
+// TestCatchUpSendsChangedVariables: a catch-up inside
 // a transaction sends only the variables changed since the connection's
 // settings version, so a stored explicit_defaults_for_timestamp, which MySQL
 // refuses inside a transaction, isn't sent again.

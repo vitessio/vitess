@@ -314,7 +314,7 @@ func TestLockNameUnderSessionTimeZone(t *testing.T) {
 	utils.Exec(t, conn, `select release_all_locks()`)
 }
 
-// TestBadSetRecovers is mattlord's case: a SET of a time zone MySQL refuses,
+// TestBadSetRecovers: a SET of a time zone MySQL refuses,
 // with a lock connection held, fails with MySQL's error and stores nothing,
 // so a corrective SET and release_lock() work.
 func TestBadSetRecovers(t *testing.T) {

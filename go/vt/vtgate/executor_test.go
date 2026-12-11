@@ -4230,7 +4230,7 @@ func assertNothingSent(t *testing.T, env *settingsEnv) {
 
 const noSuchZoneProbe = "select 'No/Such_Zone' from dual where @@time_zone != 'No/Such_Zone'"
 
-// TestUntargetedSetRejectedValue is mattlord's case: an untargeted SET of a
+// TestUntargetedSetRejectedValue: an untargeted SET of a
 // value MySQL refuses on a connection the session holds fails with MySQL's
 // error, stores nothing, and leaves the session working.
 func TestUntargetedSetRejectedValue(t *testing.T) {
@@ -4723,6 +4723,58 @@ func TestUnchangedSetInTransaction(t *testing.T) {
 	}
 }
 
+// TestUnchangedFlagSetInTransaction: in a transaction, a SET of a list of
+// flags that merges to the stored value changes nothing, so it sends nothing
+// to a reserved connection outside the transaction.
+func TestUnchangedFlagSetInTransaction(t *testing.T) {
+	env := newSettingsEnv(t)
+	first, other := env.primaries["-20"], env.primaries["40-60"]
+	session := reservedSession(KsTestSharded)
+	session.SetSystemVariable("optimizer_trace", "'enabled=on,one_line=off'")
+	env.exec(t, session, bothShards)
+	env.exec(t, session, "begin")
+	env.exec(t, session, firstShard)
+	sent(first)
+	sent(other)
+
+	first.SetResults([]*sqltypes.Result{evalResult("one_line=off")})
+	env.exec(t, session, "set optimizer_trace = 'one_line=off'")
+	assert.Len(t, sent(first), 1, "only the probe")
+	assert.Empty(t, sqls(sent(other)), "the connection doesn't join the transaction")
+	assert.Zero(t, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).TransactionId)
+	assert.Equal(t, "'enabled=on,one_line=off'", session.SystemVariables["optimizer_trace"])
+
+	env.exec(t, session, "commit")
+}
+
+// TestSetVarInTransactionWithLock: in a transaction no reserved connection
+// is in yet, a SET of a variable a SET_VAR hint carries goes only to the lock
+// connection, which checks the value, so no reserved connection joins the
+// transaction.
+func TestSetVarInTransactionWithLock(t *testing.T) {
+	env := newSettingsEnv(t)
+	first, other := env.primaries["-20"], env.primaries["40-60"]
+	session := reservedSession(KsTestSharded)
+	session.SetSystemVariable("time_zone", "'+01:00'")
+	session.SetSystemVariable("foreign_key_checks", "1")
+	env.exec(t, session, bothShards)
+	env.exec(t, session, "select get_lock('l', 1) from dual")
+	lockID := session.LockSession.ReservedId
+	env.exec(t, session, "begin")
+	sent(first)
+	sent(other)
+
+	env.exec(t, session, "set foreign_key_checks = 0")
+	assert.Equal(t, []sentQuery{{sql: "set foreign_key_checks = 0", reservedID: lockID}}, sent(first))
+	assert.Empty(t, sqls(sent(other)))
+	for _, shard := range []string{"-20", "40-60"} {
+		assert.Zero(t, shardSessionFor(t, session, shard, topodatapb.TabletType_PRIMARY).TransactionId, shard)
+	}
+	assert.Equal(t, "0", session.SystemVariables["foreign_key_checks"])
+
+	env.exec(t, session, "commit")
+}
+
 // TestSetVarInTransaction: in a transaction, a SET of a variable a SET_VAR
 // hint carries goes only to the reserved connections already in it. A
 // reserved connection outside the transaction catches up before its next
@@ -4975,7 +5027,7 @@ func TestTargetedSetInTransaction(t *testing.T) {
 	})
 }
 
-// TestTargetedSetKeyRange is mattlord's point 5: a SET targeted at a key
+// TestTargetedSetKeyRange: a SET targeted at a key
 // range that resolves to several shards is evaluated on the first and runs
 // only there. The other shards' connections get the value in their next
 // catch-up.

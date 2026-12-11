@@ -1022,9 +1022,8 @@ func (session *SafeSession) SetSystemVariable(name string, expr string) {
 // returns a func that restores the previous value and version, for a send
 // that failed. The restore also marks each of those reserved connections it
 // didn't move: the catch-up before the set may have applied the value there,
-// whatever error the send then met, and before the transaction it is in
-// began, so the mark carries the transaction the connection had before the
-// send. It returns nil when nothing changed.
+// whatever error the send then met, so the mark carries the transaction the
+// connection had before the send. It returns nil when nothing changed.
 func (session *SafeSession) SetSystemVariableToSend(name string, expr string, targets []*querypb.Target, lock bool) (restore func()) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
