@@ -2061,8 +2061,10 @@ type Session_ShardSession struct {
 	SettingsVersion uint64 `protobuf:"varint,7,opt,name=settings_version,json=settingsVersion,proto3" json:"settings_version,omitempty"`
 	// uncertain_settings maps each variable whose last set on this
 	// connection ended with no known outcome to the transaction ID it was
-	// sent under, 0 outside a transaction. vtgate sends the session's value
-	// of each before the connection runs another query.
+	// sent under, 0 outside a transaction. A mark for a value the session
+	// kept after a failed set carries 0 inside a transaction too. vtgate
+	// sends the session's value of each before the connection runs another
+	// query.
 	UncertainSettings map[string]int64 `protobuf:"bytes,8,rep,name=uncertain_settings,json=uncertainSettings,proto3" json:"uncertain_settings,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache

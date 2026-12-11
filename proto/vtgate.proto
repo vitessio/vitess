@@ -87,8 +87,10 @@ message Session {
     uint64 settings_version = 7;
     // uncertain_settings maps each variable whose last set on this
     // connection ended with no known outcome to the transaction ID it was
-    // sent under, 0 outside a transaction. vtgate sends the session's value
-    // of each before the connection runs another query.
+    // sent under, 0 outside a transaction. A mark for a value the session
+    // kept after a failed set carries 0 inside a transaction too. vtgate
+    // sends the session's value of each before the connection runs another
+    // query.
     map<string, int64> uncertain_settings = 8;
   }
   // shard_sessions keep track of per-shard transaction info.
