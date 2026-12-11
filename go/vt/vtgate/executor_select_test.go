@@ -3379,7 +3379,11 @@ func TestOptimizedPlan(t *testing.T) {
 
 	twoTableJoin := "select count(*) from `user` u1 join user u2 where u1.id = ? and u2.id = ?"
 	threeTableJoin := "select count(*) from `user` u1, `user` u2, `user` u3 where u1.id = ? and u2.id = ? and u3.id = ?"
+	referenceJoin := "select count(*) from `user` u1 join `user` u2 on u1.col = u2.col join zip_detail z on z.id = u2.col join `user` u3 where u1.id = ? and u2.id = ? and u3.id = ?"
 	unionQuery := "select col, count(*) from (select col from `user` where id = ? union select foo from `user` where id = ?) x group by col"
+	dualUnion := "select id from `user` where id = ? union select user_id from user_extra where user_id = ? union select 0 from dual union select id from `user` where id = ?"
+	unionJoinQuery := "select refs.seg from user_extra as ue join (select music.user_id, music.id as seg from music where music.user_id = ? union select ue2.user_id, ue2.id from user_extra as ue2 where ue2.user_id = ? union select 5, 42 from dual) as refs on refs.user_id = ue.col where ue.user_id = ?"
+	recursiveCTE := "with recursive cte as (select id from `user` where id = ? union all select u2.id from cte join `user` u1 on u1.col = cte.id join `user` u2 on u2.col = u1.col where u1.id = ? and u2.id = ?) select id from cte"
 	queryWithSubQ := "select col from `user` where id = ? and exists (select 1 from `user` where id = ?)"
 
 	type testCase struct {
@@ -3444,6 +3448,20 @@ func TestOptimizedPlan(t *testing.T) {
 		v3:             1,
 		expectedShards: 3,
 	}, {
+		name:           "Same values - pass-through - join with reference table",
+		query:          referenceJoin,
+		v1:             1,
+		v2:             1,
+		v3:             1,
+		expectedShards: 1,
+	}, {
+		name:           "Different values - baseline plan - join with reference table",
+		query:          referenceJoin,
+		v1:             1,
+		v2:             3,
+		v3:             1,
+		expectedShards: 3,
+	}, {
 		name:           "Same values - pass-through - union",
 		query:          unionQuery,
 		v1:             1,
@@ -3460,6 +3478,41 @@ func TestOptimizedPlan(t *testing.T) {
 		query:          unionQuery,
 		v1:             54,
 		v2:             54,
+		expectedShards: 1,
+	}, {
+		name:           "Same values - pass-through - union with dual",
+		query:          dualUnion,
+		v1:             1,
+		v2:             1,
+		v3:             1,
+		expectedShards: 1,
+	}, {
+		name:           "Different values - baseline plan - union with dual",
+		query:          dualUnion,
+		v1:             1,
+		v2:             3,
+		v3:             1,
+		expectedShards: 3,
+	}, {
+		name:           "Same values - pass-through - join to union with dual",
+		query:          unionJoinQuery,
+		v1:             1,
+		v2:             1,
+		v3:             1,
+		expectedShards: 1,
+	}, {
+		name:           "Different values - baseline plan - join to union with dual",
+		query:          unionJoinQuery,
+		v1:             54,
+		v2:             22,
+		v3:             54,
+		expectedShards: 2,
+	}, {
+		name:           "Same values - pass-through - recursive CTE",
+		query:          recursiveCTE,
+		v1:             1,
+		v2:             1,
+		v3:             1,
 		expectedShards: 1,
 	}, {
 		name:           "Same values - pass-through - sub query",
@@ -3496,6 +3549,9 @@ func TestOptimizedPlan(t *testing.T) {
 	}
 	assertOptimizedPlanCondition(t, executor, twoTableJoin, engine.Condition{A: "v1", B: "v2"})
 	assertOptimizedPlanCondition(t, executor, threeTableJoin, engine.Condition{A: "v1", B: "v2"}, engine.Condition{A: "v3", B: "v1"})
+	assertOptimizedPlanCondition(t, executor, referenceJoin, engine.Condition{A: "v1", B: "v2"}, engine.Condition{A: "v3", B: "v1"})
+	assertOptimizedPlanCondition(t, executor, dualUnion, engine.Condition{A: "v1", B: "v2"}, engine.Condition{A: "v1", B: "v3"})
+	assertOptimizedPlanCondition(t, executor, recursiveCTE, engine.Condition{A: "v2", B: "v3"}, engine.Condition{A: "v1", B: "v2"})
 }
 
 // TestOnlyOptimizedPlan tests that a query errors on generic planning but succeeds on specialized planning.

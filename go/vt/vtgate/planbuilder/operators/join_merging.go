@@ -18,6 +18,7 @@ package operators
 
 import (
 	"fmt"
+	"slices"
 
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vtgate/engine"
@@ -270,8 +271,8 @@ func (jm *joinMerger) merge(ctx *plancontext.PlanningContext, op1, op2 *Route, r
 	}
 	return &Route{
 		unaryOperator: newUnaryOp(aj),
-		MergedWith:    []*Route{op2},
+		MergedWith:    append([]*Route{op2}, op1.MergedWith...),
 		Routing:       r,
-		Conditions:    conditions,
+		Conditions:    slices.Concat(op1.Conditions, op2.Conditions, conditions),
 	}
 }
