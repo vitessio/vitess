@@ -711,3 +711,15 @@ func TestBackupBeginsBeforeInitSQL(t *testing.T) {
 	assert.False(t, tm.IsBackupRunning())
 	assert.Zero(t, statsBackupIsRunning.Counts()[backupModeOffline])
 }
+
+// TestBackupRejectsZeroConcurrency checks that a builtin-engine BackupRequest
+// without a concurrency is refused before the tablet changes type or takes the
+// action lock; the builtin engine's errgroup would otherwise never start a copy.
+func TestBackupRejectsZeroConcurrency(t *testing.T) {
+	ctx, tm, _, qsc, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+	err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{BackupEngine: new("builtin")})
+	require.ErrorContains(t, err, "backup concurrency must be at least 1, got 0")
+	assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+	assert.Equal(t, topodatapb.TabletType_REPLICA, tm.Tablet().Type)
+	assert.True(t, qsc.IsServing())
+}

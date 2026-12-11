@@ -40,6 +40,7 @@ import (
 
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 const (
@@ -70,6 +71,12 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 	engine, err := mysqlctl.GetBackupEngine(backupEngine)
 	if err != nil {
 		return vterrors.Wrap(err, "failed to find backup engine")
+	}
+	// The builtin engine copies files through an errgroup limited to
+	// req.Concurrency, and a limit of zero blocks forever, so reject it before
+	// taking the action lock or changing the tablet type.
+	if _, ok := engine.(*mysqlctl.BuiltinBackupEngine); ok && req.Concurrency < 1 {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "backup concurrency must be at least 1, got %d", req.Concurrency)
 	}
 	// Get Tablet info from topo so that it is up to date
 	tablet, err := tm.TopoServer.GetTablet(ctx, tm.tabletAlias)

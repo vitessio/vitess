@@ -628,6 +628,22 @@ func TestExecuteBackupRejectsUnalignedChunkSize(t *testing.T) {
 	}
 }
 
+// TestExecuteBackupRejectsZeroConcurrency checks that a backup with no
+// concurrency fails up front instead of blocking forever on the errgroup limit.
+func TestExecuteBackupRejectsZeroConcurrency(t *testing.T) {
+	be := &BuiltinBackupEngine{}
+	_, err := be.ExecuteBackup(t.Context(), BackupParams{Logger: logutil.NewMemoryLogger()}, nil)
+	require.ErrorContains(t, err, "backup concurrency must be at least 1")
+}
+
+// TestExecuteRestoreRejectsZeroConcurrency checks the same for restores, whose
+// concurrency comes from the --restore-concurrency vttablet flag.
+func TestExecuteRestoreRejectsZeroConcurrency(t *testing.T) {
+	be := &BuiltinBackupEngine{}
+	_, err := be.ExecuteRestore(t.Context(), RestoreParams{Logger: logutil.NewMemoryLogger()}, nil)
+	require.ErrorContains(t, err, "restore concurrency must be at least 1")
+}
+
 func TestShouldDrainForBackupBuiltIn(t *testing.T) {
 	be := &BuiltinBackupEngine{}
 
