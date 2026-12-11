@@ -70,6 +70,9 @@ type assembler struct {
 		cur int
 		max int
 	}
+	// branches is where the code of the WHENs, branches and arguments of
+	// CASE and COALESCE expressions is
+	branches []branch
 }
 
 func (asm *assembler) jumpFrom() *jump {
@@ -536,32 +539,87 @@ func (asm *assembler) Cmp_ne_n() {
 	}, "CMPFLAG NE [NULL]")
 }
 
-func (asm *assembler) CmpCase(cases int, hasElse bool, tt sqltypes.Type, size, scale int32, cc collations.TypedCollation, allowZeroDate bool) {
+// CaseSelect returns the chosen branch of a CASE, converted to the type of
+// the whole expression as main's CmpCase does, from the WHENs and branches
+// on the stack. A temporal type typed from a field has the display width as
+// its size (e.g. 26 for DATETIME(6)), which is not a precision: a value with
+// fractional seconds is rounded to prec, the precision of the branches.
+func (asm *assembler) CaseSelect(cases int, hasElse bool, ct ctype, prec int32, allowZeroDate bool) {
 	elseOffset := 0
 	if hasElse {
 		elseOffset = 1
 	}
-
 	stackDepth := 2*cases + elseOffset
 	asm.adjustStack(-(stackDepth - 1))
 
 	asm.emit(func(env *ExpressionEnv) int {
-		end := env.vm.sp - elseOffset
-		for sp := env.vm.sp - stackDepth; sp < end; sp += 2 {
-			if env.vm.stack[sp] != nil && env.vm.stack[sp].(*evalInt64).i != 0 {
-				env.vm.stack[env.vm.sp-stackDepth], env.vm.err = evalCoerce(env.vm.stack[sp+1], tt, size, scale, cc.Collation, env.now, allowZeroDate)
+		base := env.vm.sp - stackDepth
+		var chosen eval
+		for sp := base; sp < env.vm.sp-elseOffset; sp += 2 {
+			if when := env.vm.stack[sp]; when != nil && when.(*evalInt64).i != 0 {
+				chosen = env.vm.stack[sp+1]
 				goto done
 			}
 		}
 		if elseOffset != 0 {
-			env.vm.stack[env.vm.sp-stackDepth], env.vm.err = evalCoerce(env.vm.stack[env.vm.sp-1], tt, size, scale, cc.Collation, env.now, allowZeroDate)
-		} else {
-			env.vm.stack[env.vm.sp-stackDepth] = nil
+			chosen = env.vm.stack[env.vm.sp-1]
 		}
 	done:
-		env.vm.sp -= stackDepth - 1
+		env.vm.sp = base + 1
+		env.vm.stack[base], env.vm.err = caseResult(chosen, ct, prec, env.now, allowZeroDate)
 		return 1
-	}, "CASE [%d cases, else = %v]", cases, hasElse)
+	}, "CASE SELECT [%d cases, else = %v]", cases, hasElse)
+}
+
+// caseResult converts e, the chosen branch of a compiled CASE, to ct as
+// evalCoerce does on main, except where that panics or fails although the
+// interpreter returns the value.
+func caseResult(e eval, ct ctype, prec int32, now time.Time, allowZeroDate bool) (eval, error) {
+	switch e := e.(type) {
+	case nil:
+		return nil, nil
+	case *evalJSON:
+		// evalCoerce has no conversion to JSON, which a JSON value needs none of
+		if ct.Type == sqltypes.TypeJSON {
+			return e, nil
+		}
+	case *evalBytes:
+		// the type does not count a VECTOR, and a VECTOR has no temporal
+		// value, as in CaseExpr.eval
+		if e.SQLType() == sqltypes.Vector && sqltypes.IsDateOrTime(ct.Type) {
+			return e, nil
+		}
+	case *evalTemporal:
+		if ct.Size > maxTimePrec && e.dt.Time.Nanosecond() != 0 {
+			ct.Size = prec
+		}
+	}
+	col := ct.Col.Collation
+	// a type without a collation (e.g. that of SEC_TO_TIME) is not text, and
+	// evalCoerce needs one
+	if col == collations.Unknown {
+		col = collations.CollationBinaryID
+	}
+	return evalCoerce(e, ct.Type, ct.Size, ct.Scale, col, now, allowZeroDate)
+}
+
+// CoalesceSelect returns the first argument of a COALESCE on the stack that
+// is not NULL, as it is, as on main.
+func (asm *assembler) CoalesceSelect(args int) {
+	asm.adjustStack(-(args - 1))
+	asm.emit(func(env *ExpressionEnv) int {
+		base := env.vm.sp - args
+		var chosen eval
+		for sp := base; sp < env.vm.sp; sp++ {
+			if e := env.vm.stack[sp]; e != nil {
+				chosen = e
+				break
+			}
+		}
+		env.vm.sp = base + 1
+		env.vm.stack[base] = chosen
+		return 1
+	}, "COALESCE SELECT (SP-%d) ... (SP-1)", args)
 }
 
 func (asm *assembler) CmpNum_dd() {
@@ -5329,6 +5387,7 @@ func (asm *assembler) Introduce(offset int, t sqltypes.Type, col collations.Type
 
 func (asm *assembler) Fn_LAST_INSERT_ID() {
 	asm.emit(func(env *ExpressionEnv) int {
+		env.vm.setInsertID = true
 		arg := env.vm.stack[env.vm.sp-1]
 		if arg == nil {
 			env.VCursor().SetLastInsertID(0)

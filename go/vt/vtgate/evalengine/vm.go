@@ -37,6 +37,14 @@ type vmstate struct {
 		cmp  int
 		null bool
 	}
+
+	// setInsertID is set once the program has set the last insert ID
+	setInsertID bool
+}
+
+// branch is the code of a WHEN, branch or argument of a CASE or COALESCE.
+type branch struct {
+	start, end int
 }
 
 type CompiledExpr struct {
@@ -44,6 +52,9 @@ type CompiledExpr struct {
 	typed ctype
 	stack int
 	ir    IR
+	// branches is where the code of the WHENs, branches and arguments of
+	// CASE and COALESCE expressions is
+	branches []branch
 }
 
 func (c *CompiledExpr) IR() IR {
@@ -74,6 +85,7 @@ func (env *ExpressionEnv) EvaluateVM(p *CompiledExpr) (EvalResult, error) {
 	env.vm.arena.reset()
 	env.vm.sp = 0
 	env.vm.err = nil
+	env.vm.setInsertID = false
 	if len(env.vm.stack) < p.stack {
 		env.vm.stack = make([]eval, p.stack)
 	}
@@ -82,8 +94,18 @@ func (env *ExpressionEnv) EvaluateVM(p *CompiledExpr) (EvalResult, error) {
 	ip := 0
 
 	for ip < len(code) {
+		at := ip
 		ip += code[ip](env)
 		if env.vm.err != nil {
+			// MySQL evaluates the branches of CASE and COALESCE only up to the
+			// one it returns, so a branch that fails here may not be one that
+			// MySQL evaluates. Leave the expression to the interpreter, which
+			// returns the error only if it is. The interpreter evaluates the
+			// expression again, so not once the program has set the last
+			// insert ID: that would set it twice, and main fails here too.
+			if env.vm.err != errDeoptimize && p.inBranch(at) && !env.vm.setInsertID {
+				env.vm.err = errDeoptimize
+			}
 			goto err
 		}
 	}
@@ -95,4 +117,15 @@ err:
 		return EvalResult{v: e, collationEnv: env.collationEnv}, err
 	}
 	return EvalResult{collationEnv: env.collationEnv}, env.vm.err
+}
+
+// inBranch reports whether the instruction at ip is in a branch of a CASE or
+// COALESCE.
+func (p *CompiledExpr) inBranch(ip int) bool {
+	for _, b := range p.branches {
+		if ip >= b.start && ip < b.end {
+			return true
+		}
+	}
+	return false
 }

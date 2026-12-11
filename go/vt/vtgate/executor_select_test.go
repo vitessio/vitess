@@ -1385,6 +1385,62 @@ func TestSelectBindvars(t *testing.T) {
 	testQueryLog(t, executor, logChan, "TestExecute", "SELECT", "select id from `user` where `name` = :name", 2)
 }
 
+// A negative key chosen by COALESCE keeps its type, as on main, and routes
+// like the integer.
+func TestSelectEqualNegativeKeyFromCoalesce(t *testing.T) {
+	// normalized, the literals are bind variables and the expression is compiled
+	executor, sbc1, sbc2, _, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
+	session := &vtgatepb.Session{TargetString: "@primary"}
+
+	_, err := executorExec(ctx, executor, session, "select id from user where id = -13", nil)
+	require.NoError(t, err)
+	// the key -13 is in the shard of sbc1
+	require.Len(t, sbc1.Queries, 1)
+	require.NotContains(t, sbc1.Queries[0].Sql, "1 != 1")
+
+	for _, expr := range []string{"coalesce(-13, 'x')", "coalesce(-13, 1.5)", "coalesce(-13, 1e0)"} {
+		sbc1.Queries, sbc2.Queries = nil, nil
+		_, err := executorExec(ctx, executor, session, "select id from user where id = "+expr, nil)
+		require.NoError(t, err)
+		require.Len(t, sbc1.Queries, 1, expr)
+		// a key with no destination only asks for the fields, with "1 != 1"
+		assert.NotContains(t, sbc1.Queries[0].Sql, "1 != 1", expr)
+		assert.Empty(t, sbc2.Queries, expr)
+	}
+}
+
+func TestSelectEqualExponentKeyFromCoalesce(t *testing.T) {
+	// coalesce(n, 1e0) is a DOUBLE, which is in exponent form from 1e15 on,
+	// and 2^60 is 1.152921504606847e18 as text. Each must route like n, for
+	// the hash vindex of user and the numeric vindex of ksid_table.
+	executor, sbc1, sbc2, _, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
+	session := &vtgatepb.Session{TargetString: "@primary"}
+
+	for _, tc := range []struct{ query, key string }{
+		{"select id from user where id = ", "2000000000000000"},
+		{"select id from user where id = ", "-3000000000000000"},
+		{"select id from user where id = ", "1152921504606846976"},
+		{"select * from ksid_table where keyspace_id = ", "2000000000000000"},
+	} {
+		sbc1.Queries, sbc2.Queries = nil, nil
+		_, err := executorExec(ctx, executor, session, tc.query+tc.key, nil)
+		require.NoError(t, err)
+		wantSbc1, wantSbc2 := len(sbc1.Queries), len(sbc2.Queries)
+		require.Equal(t, 1, wantSbc1+wantSbc2, tc.query+tc.key)
+
+		query := tc.query + "coalesce(" + tc.key + ", 1e0)"
+		sbc1.Queries, sbc2.Queries = nil, nil
+		_, err = executorExec(ctx, executor, session, query, nil)
+		require.NoError(t, err)
+		require.Len(t, sbc1.Queries, wantSbc1, query)
+		require.Len(t, sbc2.Queries, wantSbc2, query)
+		// a key with no destination only asks for the fields, with "1 != 1"
+		for _, q := range append(sbc1.Queries, sbc2.Queries...) {
+			assert.NotContains(t, q.Sql, "1 != 1", query)
+		}
+	}
+}
+
 func TestSelectEqual(t *testing.T) {
 	executor, sbc1, sbc2, sbclookup, ctx := createExecutorEnv(t)
 

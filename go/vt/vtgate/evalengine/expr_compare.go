@@ -564,7 +564,7 @@ func (i *InExpr) compileTable(lhs ctype, rhs TupleExpr) map[vthash.Hash]struct{}
 func (expr *InExpr) compile(c *compiler) (ctype, error) {
 	lhs, err := expr.Left.compile(c)
 	if err != nil {
-		return ctype{}, nil
+		return ctype{}, err
 	}
 
 	switch rhs := expr.Right.(type) {

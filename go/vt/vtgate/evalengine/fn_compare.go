@@ -37,8 +37,7 @@ type (
 
 	builtinMultiComparison struct {
 		CallExpr
-		cmp  int
-		prec int
+		cmp int
 	}
 )
 
@@ -48,16 +47,22 @@ var (
 )
 
 func (b *builtinCoalesce) eval(env *ExpressionEnv) (eval, error) {
-	args, err := b.args(env)
-	if err != nil {
-		return nil, err
-	}
-	for _, arg := range args {
-		if arg != nil {
-			return arg, nil
+	// Like MySQL, stop at the first non-NULL argument without evaluating the
+	// rest, so that an error in one of them does not fail the expression.
+	for _, arg := range b.Arguments {
+		e, err := arg.eval(env)
+		if err != nil || e != nil {
+			return e, err
 		}
 	}
 	return nil, nil
+}
+
+func (b *builtinCoalesce) simplify(env *ExpressionEnv) error {
+	for i, arg := range b.Arguments {
+		b.Arguments[i] = simplifyBranch(env, arg)
+	}
+	return nil
 }
 
 func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
@@ -66,10 +71,16 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 		ca collationAggregation
 	)
 
+	// As on main, every argument is evaluated, and CoalesceSelect picks the
+	// result. An error in one of them leaves the expression to the
+	// interpreter, which returns it only if MySQL evaluates that argument.
 	f := flagNullable
 	for _, arg := range b.Arguments {
-		tt, err := arg.compile(c)
-		if err != nil {
+		var tt ctype
+		if err := c.compileBranch(func() (err error) {
+			tt, err = arg.compile(c)
+			return err
+		}); err != nil {
 			return ctype{}, err
 		}
 		if !tt.nullable() {
@@ -81,23 +92,15 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 		}
 	}
 
-	args := len(b.Arguments)
-	c.asm.adjustStack(-(args - 1))
-	c.asm.emit(func(env *ExpressionEnv) int {
-		for sp := env.vm.sp - args; sp < env.vm.sp; sp++ {
-			if env.vm.stack[sp] != nil {
-				env.vm.stack[env.vm.sp-args] = env.vm.stack[sp]
-				break
-			}
-		}
-		env.vm.sp -= args - 1
-		return 1
-	}, "COALESCE (SP-%d) ... (SP-1)", args)
-
-	return ctype{Type: ta.result(), Flag: f, Col: ca.result()}, nil
+	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result()}
+	c.asm.CoalesceSelect(len(b.Arguments))
+	return ct, nil
 }
 
-func (call *builtinMultiComparison) getMultiComparisonFunc(args []eval) multiComparisonFunc {
+// getMultiComparisonFunc returns the comparison for args, and sets *prec to
+// the fractional second precision of a temporal result. The precision is kept
+// per evaluation, not in call, which evaluations of a cached expression share.
+func (call *builtinMultiComparison) getMultiComparisonFunc(args []eval, prec *int) multiComparisonFunc {
 	var (
 		integersI int
 		integersU int
@@ -136,19 +139,19 @@ func (call *builtinMultiComparison) getMultiComparisonFunc(args []eval) multiCom
 			integersU++
 		case *evalFloat:
 			floats++
-			call.prec = datetime2.DefaultPrecision
+			*prec = datetime2.DefaultPrecision
 		case *evalDecimal:
 			decimals++
-			call.prec = max(call.prec, int(arg.length))
+			*prec = max(*prec, int(arg.length))
 		case *evalBytes:
 			switch arg.SQLType() {
 			case sqltypes.Text, sqltypes.VarChar:
 				text++
-				call.prec = max(call.prec, datetime2.DefaultPrecision)
+				*prec = max(*prec, datetime2.DefaultPrecision)
 			case sqltypes.Blob, sqltypes.Binary, sqltypes.VarBinary:
 				binary++
 				if !arg.isHexOrBitLiteral() {
-					call.prec = max(call.prec, datetime2.DefaultPrecision)
+					*prec = max(*prec, datetime2.DefaultPrecision)
 				}
 			case sqltypes.Geometry:
 				return func(_ *ExpressionEnv, _ []eval, _, _ int) (eval, error) {
@@ -161,7 +164,7 @@ func (call *builtinMultiComparison) getMultiComparisonFunc(args []eval) multiCom
 			text++
 		case *evalTemporal:
 			temporal++
-			call.prec = max(call.prec, int(arg.prec))
+			*prec = max(*prec, int(arg.prec))
 			switch arg.SQLType() {
 			case sqltypes.Datetime:
 				datetime++
@@ -457,7 +460,8 @@ func (call *builtinMultiComparison) eval(env *ExpressionEnv) (eval, error) {
 	if err != nil {
 		return nil, err
 	}
-	return call.getMultiComparisonFunc(args)(env, args, call.cmp, call.prec)
+	var prec int
+	return call.getMultiComparisonFunc(args, &prec)(env, args, call.cmp, prec)
 }
 
 func (call *builtinMultiComparison) compile_c(c *compiler, args []ctype, jumps []*jump) (ctype, error) {

@@ -208,6 +208,17 @@ func (c *compiler) unsupported(expr IR) error {
 	return vterrors.Errorf(vtrpc.Code_UNIMPLEMENTED, "unsupported compilation for IR '%s'", buf.String())
 }
 
+// compileBranch compiles a WHEN, branch or argument of a CASE or COALESCE with
+// compile, and records where its code is.
+func (c *compiler) compileBranch(compile func() error) error {
+	start := len(c.asm.ins)
+	if err := compile(); err != nil {
+		return err
+	}
+	c.asm.branches = append(c.asm.branches, branch{start: start, end: len(c.asm.ins)})
+	return nil
+}
+
 func (c *compiler) compile(expr IR) (*CompiledExpr, error) {
 	ct, err := expr.compile(c)
 	if err != nil {
@@ -220,7 +231,7 @@ func (c *compiler) compile(expr IR) (*CompiledExpr, error) {
 			"bad compilation: stack pointer at %d after compilation (expr: %s)",
 			c.asm.stack.cur, sql.String())
 	}
-	return &CompiledExpr{code: c.asm.ins, ir: expr, stack: c.asm.stack.max, typed: ct}, nil
+	return &CompiledExpr{code: c.asm.ins, ir: expr, stack: c.asm.stack.max, typed: ct, branches: c.asm.branches}, nil
 }
 
 func (c *compiler) compileToNumeric(ct ctype, offset int, fallback sqltypes.Type, preciseDatetime bool) ctype {

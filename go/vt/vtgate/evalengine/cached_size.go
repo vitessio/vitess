@@ -222,7 +222,7 @@ func (cached *CompiledExpr) CachedSize(alloc bool) int64 {
 	}
 	size := int64(0)
 	if alloc {
-		size += int64(80)
+		size += int64(112)
 	}
 	// field code []vitess.io/vitess/go/vt/vtgate/evalengine.frame
 	{
@@ -233,6 +233,10 @@ func (cached *CompiledExpr) CachedSize(alloc bool) int64 {
 	// field ir vitess.io/vitess/go/vt/vtgate/evalengine.IR
 	if cc, ok := cached.ir.(cachedObject); ok {
 		size += cc.CachedSize(true)
+	}
+	// field branches []vitess.io/vitess/go/vt/vtgate/evalengine.branch
+	{
+		size += hack.RuntimeAllocSize(int64(cap(cached.branches)) * int64(16))
 	}
 	return size
 }
@@ -1533,7 +1537,7 @@ func (cached *builtinMultiComparison) CachedSize(alloc bool) int64 {
 	}
 	size := int64(0)
 	if alloc {
-		size += int64(64)
+		size += int64(48)
 	}
 	// field CallExpr vitess.io/vitess/go/vt/vtgate/evalengine.CallExpr
 	size += cached.CallExpr.CachedSize(false)
