@@ -711,6 +711,11 @@ func (client *localVtctldClient) UpdateCellsAlias(ctx context.Context, in *vtctl
 	return client.s.UpdateCellsAlias(ctx, in)
 }
 
+// UpdateQueryThrottlerConfig is part of the vtctlservicepb.VtctldClient interface.
+func (client *localVtctldClient) UpdateQueryThrottlerConfig(ctx context.Context, in *vtctldatapb.UpdateQueryThrottlerConfigRequest, opts ...grpc.CallOption) (*vtctldatapb.UpdateQueryThrottlerConfigResponse, error) {
+	return client.s.UpdateQueryThrottlerConfig(ctx, in)
+}
+
 // UpdateThrottlerConfig is part of the vtctlservicepb.VtctldClient interface.
 func (client *localVtctldClient) UpdateThrottlerConfig(ctx context.Context, in *vtctldatapb.UpdateThrottlerConfigRequest, opts ...grpc.CallOption) (*vtctldatapb.UpdateThrottlerConfigResponse, error) {
 	return client.s.UpdateThrottlerConfig(ctx, in)
@@ -739,6 +744,11 @@ func (client *localVtctldClient) VDiffShow(ctx context.Context, in *vtctldatapb.
 // VDiffStop is part of the vtctlservicepb.VtctldClient interface.
 func (client *localVtctldClient) VDiffStop(ctx context.Context, in *vtctldatapb.VDiffStopRequest, opts ...grpc.CallOption) (*vtctldatapb.VDiffStopResponse, error) {
 	return client.s.VDiffStop(ctx, in)
+}
+
+// VDiffUpdate is part of the vtctlservicepb.VtctldClient interface.
+func (client *localVtctldClient) VDiffUpdate(ctx context.Context, in *vtctldatapb.VDiffUpdateRequest, opts ...grpc.CallOption) (*vtctldatapb.VDiffUpdateResponse, error) {
+	return client.s.VDiffUpdate(ctx, in)
 }
 
 // Validate is part of the vtctlservicepb.VtctldClient interface.

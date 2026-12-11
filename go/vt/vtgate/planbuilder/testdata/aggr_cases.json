@@ -3167,6 +3167,44 @@
     }
   },
   {
+    "comment": "having predicate with a constant-folded json value is evaluated at the vtgate level",
+    "query": "select foo, count(*) from user group by foo having min(textcol1) = json_array(1)",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select foo, count(*) from user group by foo having min(textcol1) = json_array(1)",
+      "Instructions": {
+        "OperatorType": "Filter",
+        "Predicate": "min(textcol1) = json_array(1)",
+        "ResultColumns": 2,
+        "Inputs": [
+          {
+            "OperatorType": "Aggregate",
+            "Variant": "Ordered",
+            "Aggregates": "sum_count_star(1) AS count(*), min(2 COLLATE latin1_swedish_ci) AS min(textcol1)",
+            "GroupBy": "(0|3)",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select foo, count(*), min(textcol1), weight_string(foo) from `user` where 1 != 1 group by foo, weight_string(foo)",
+                "OrderBy": "(0|3) ASC",
+                "Query": "select foo, count(*), min(textcol1), weight_string(foo) from `user` group by foo, weight_string(foo) order by foo asc"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
     "comment": "find aggregation expression and use column offset in filter times two",
     "query": "select foo, sum(foo), sum(bar) from user group by foo having sum(foo)+sum(bar) = 42",
     "plan": {
@@ -7399,6 +7437,80 @@
                 "FieldQuery": "select col, intcol from `user` where 1 != 1 group by col, intcol",
                 "OrderBy": "0 ASC, 1 ASC",
                 "Query": "select col, intcol from `user` group by col, intcol order by col asc, intcol asc"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "vtgate-evaluated aggregate compared against a literal IN value list keeps the tuple structure",
+    "query": "select count(foo) in (1, 2) from user",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select count(foo) in (1, 2) from user",
+      "Instructions": {
+        "OperatorType": "Projection",
+        "Expressions": [
+          "count(foo) in (1, 2) as count(foo) in (1, 2)"
+        ],
+        "Inputs": [
+          {
+            "OperatorType": "Aggregate",
+            "Variant": "Scalar",
+            "Aggregates": "sum_count(0) AS count(foo), constant_aggr(1) AS 1, constant_aggr(2) AS 2",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select count(foo), 1, 2 from `user` where 1 != 1",
+                "Query": "select count(foo), 1, 2 from `user`"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "vtgate-evaluated aggregate compared against a list bind variable keeps the tuple structure",
+    "query": "select count(foo) in ::vals from user",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select count(foo) in ::vals from user",
+      "Instructions": {
+        "OperatorType": "Projection",
+        "Expressions": [
+          "count(foo) in ::vals as count(foo) in ::vals"
+        ],
+        "Inputs": [
+          {
+            "OperatorType": "Aggregate",
+            "Variant": "Scalar",
+            "Aggregates": "sum_count(0) AS count(foo)",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select count(foo) from `user` where 1 != 1",
+                "Query": "select count(foo) from `user`"
               }
             ]
           }

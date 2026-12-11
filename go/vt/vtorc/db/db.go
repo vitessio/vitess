@@ -17,14 +17,28 @@
 package db
 
 import (
+	"context"
 	"database/sql"
-	"fmt"
+	"database/sql/driver"
+	"log/slog"
 	"os"
+
+	"modernc.org/sqlite"
 
 	"vitess.io/vitess/go/vt/external/golib/sqlutils"
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/vtorc/config"
 )
+
+// vtorcSQLiteDriverName is the database/sql driver registered for VTOrc's
+// SQLite connections with an in-memory temporary storage default.
+const vtorcSQLiteDriverName = "vtorc-sqlite"
+
+func init() {
+	drv := &sqlite.Driver{}
+	drv.RegisterConnectionHook(setDefaultTempStoreMemory)
+	sql.Register(vtorcSQLiteDriverName, drv)
+}
 
 var Db DB = (*vtorcDB)(nil)
 
@@ -48,14 +62,44 @@ func OpenVTOrc() (db *sql.DB, err error) {
 
 // OpenVTOrcWithCache returns the DB instance and whether it came from cache.
 func OpenVTOrcWithCache() (db *sql.DB, fromCache bool, err error) {
-	db, fromCache, err = sqlutils.GetSQLiteDB(config.GetSQLiteDataFile())
+	dataFile := config.GetSQLiteDataFile()
+	db, fromCache, err = openSQLiteDB(dataFile)
 	if err == nil && !fromCache {
-		log.Info(fmt.Sprintf("Connected to vtorc backend: sqlite on %v", config.GetSQLiteDataFile()))
+		log.Info("Connected to vtorc backend: sqlite", slog.String("path", dataFile))
 		if err := initVTOrcDB(db); err != nil {
-			log.Error(fmt.Sprintf("Cannot initiate vtorc: %+v", err))
+			log.Error("Cannot initiate vtorc", slog.Any("error", err))
 			os.Exit(1)
 		}
 	}
+	return db, fromCache, err
+}
+
+// setDefaultTempStoreMemory sets PRAGMA temp_store = MEMORY when the DSN has
+// not already configured a non-default temp_store value.
+func setDefaultTempStoreMemory(conn sqlite.ExecQuerierContext, _ string) error {
+	rows, err := conn.QueryContext(context.Background(), "PRAGMA temp_store", nil)
+	if err != nil {
+		return err
+	}
+	var vals [1]driver.Value
+	err = rows.Next(vals[:])
+	closeErr := rows.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if tempStore, ok := vals[0].(int64); ok && tempStore == 0 {
+		_, err = conn.ExecContext(context.Background(), "PRAGMA temp_store = MEMORY", nil)
+		return err
+	}
+	return nil
+}
+
+// openSQLiteDB returns the cached single-connection SQLite pool for dataFile.
+func openSQLiteDB(dataFile string) (*sql.DB, bool, error) {
+	db, fromCache, err := sqlutils.GetSQLiteDBWithDriver(vtorcSQLiteDriverName, dataFile)
 	if db != nil {
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
@@ -73,7 +117,7 @@ func registerVTOrcDeployment(db *sql.DB) error {
 		DATETIME('now')
 	)`
 	if _, err := execInternal(db, query, ""); err != nil {
-		log.Error(fmt.Sprintf("Unable to write to vtorc_db_deployments: %+v", err))
+		log.Error("Unable to write to vtorc_db_deployments", slog.Any("error", err))
 		os.Exit(1)
 	}
 	return nil
@@ -97,10 +141,10 @@ func deployStatements(db *sql.DB, queries []string) error {
 // ClearVTOrcDatabase is used to clear the VTOrc database. This function is meant to be used by tests to clear the
 // database to get a clean slate without starting a new one.
 func ClearVTOrcDatabase() {
-	db, _, _ := sqlutils.GetSQLiteDB(config.GetSQLiteDataFile())
+	db, _, _ := openSQLiteDB(config.GetSQLiteDataFile())
 	if db != nil {
 		if err := initVTOrcDB(db); err != nil {
-			log.Error(fmt.Sprintf("Cannot re-initiate vtorc: %+v", err))
+			log.Error("Cannot re-initiate vtorc", slog.Any("error", err))
 			os.Exit(1)
 		}
 	}
@@ -117,10 +161,10 @@ func initVTOrcDB(db *sql.DB) error {
 	if err := registerVTOrcDeployment(db); err != nil {
 		return err
 	}
-	if _, err := ExecVTOrc(`PRAGMA journal_mode = WAL`); err != nil {
+	if _, err := execInternal(db, `PRAGMA journal_mode = WAL`); err != nil {
 		return err
 	}
-	if _, err := ExecVTOrc(`PRAGMA synchronous = NORMAL`); err != nil {
+	if _, err := execInternal(db, `PRAGMA synchronous = NORMAL`); err != nil {
 		return err
 	}
 	return nil
@@ -158,7 +202,7 @@ func QueryVTOrc(query string, argsArray []any, onRow func(sqlutils.RowMap) error
 	}
 
 	if err = sqlutils.QueryRowsMap(db, query, onRow, argsArray...); err != nil {
-		log.Warn(err.Error())
+		log.Warn("Failed to query vtorc backend", slog.Any("error", err))
 	}
 
 	return err

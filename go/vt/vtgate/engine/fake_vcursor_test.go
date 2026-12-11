@@ -371,19 +371,7 @@ func (t *noopVCursor) SetWorkload(querypb.ExecuteOptions_Workload) {
 	panic("implement me")
 }
 
-func (t *noopVCursor) SetWorkloadName(string) {
-	panic("implement me")
-}
-
 func (t *noopVCursor) SetPlannerVersion(querypb.ExecuteOptions_PlannerVersion) {
-	panic("implement me")
-}
-
-func (t *noopVCursor) SetPriority(string) {
-	panic("implement me")
-}
-
-func (t *noopVCursor) SetConsolidator(querypb.ExecuteOptions_Consolidator) {
 	panic("implement me")
 }
 
@@ -716,13 +704,17 @@ func (f *loggingVCursor) ExecuteStandalone(ctx context.Context, _ Primitive, que
 }
 
 func (f *loggingVCursor) StreamExecuteMulti(ctx context.Context, primitive Primitive, query string, rss []*srvtopo.ResolvedShard, bindVars []map[string]*querypb.BindVariable, rollbackOnError, autocommit, fetchLastInsertID bool, callback func(reply *sqltypes.Result) error) []error {
-	f.mu.Lock()
-	f.log = append(f.log, fmt.Sprintf("StreamExecuteMulti %s %s", query, printResolvedShardsBindVars(rss, bindVars)))
-	if f.onStreamExecuteMultiFn != nil {
-		f.onStreamExecuteMultiFn(ctx, primitive, query, rss, bindVars, rollbackOnError, autocommit, callback)
-	}
-	r, err := f.nextResult()
-	f.mu.Unlock()
+	// The lock is released before callback runs: a streaming callback can
+	// call back into the vcursor, as INSERT ... SELECT does.
+	r, err := func() (*sqltypes.Result, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.log = append(f.log, fmt.Sprintf("StreamExecuteMulti %s %s", query, printResolvedShardsBindVars(rss, bindVars)))
+		if f.onStreamExecuteMultiFn != nil {
+			f.onStreamExecuteMultiFn(ctx, primitive, query, rss, bindVars, rollbackOnError, autocommit, callback)
+		}
+		return f.nextResult()
+	}()
 	if err != nil {
 		return []error{err}
 	}
@@ -935,15 +927,7 @@ func (f *loggingVCursor) SetWorkload(querypb.ExecuteOptions_Workload) {
 	panic("implement me")
 }
 
-func (f *loggingVCursor) SetWorkloadName(string) {
-	panic("implement me")
-}
-
 func (f *loggingVCursor) SetPlannerVersion(querypb.ExecuteOptions_PlannerVersion) {
-	panic("implement me")
-}
-
-func (f *loggingVCursor) SetPriority(string) {
 	panic("implement me")
 }
 

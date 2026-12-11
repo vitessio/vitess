@@ -45,6 +45,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"math/rand/v2"
 	"strings"
@@ -78,21 +79,37 @@ import (
 
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 const (
-	leaderCheckInterval            = 5 * time.Second
-	activeCollectInterval          = 250 * time.Millisecond // PRIMARY polls replicas
-	dormantCollectInterval         = 5 * time.Second        // PRIMARY polls replicas when dormant (no recent checks)
-	inventoryRefreshInterval       = 10 * time.Second       // Refreshing tablet inventory
-	metricsAggregateInterval       = 125 * time.Millisecond
-	throttledAppsSnapshotInterval  = 5 * time.Second
-	recentCheckRateLimiterInterval = 1 * time.Second // Ticker assisting in determining when the throttler was last checked
+	leaderCheckInterval      = 5 * time.Second
+	activeCollectInterval    = 250 * time.Millisecond // PRIMARY polls replicas
+	dormantCollectInterval   = 5 * time.Second        // PRIMARY polls replicas when dormant (no recent checks)
+	inventoryRefreshInterval = 10 * time.Second       // Refreshing tablet inventory
+	// dormantInventoryRefreshInterval paces the inventory refresh while the throttler is dormant (no recent checks).
+	// Nobody reads the aggregates then, so the topo reads that feed them slow down with the probes; the first
+	// check after a quiet period forces a refresh (see Operate). Only checks that request heartbeats end
+	// dormancy, so a check that skips them (CheckThrottler without --request-heartbeats, /throttler/check?s=true,
+	// the "vitess" app) may read a shard inventory up to this old on a dormant primary. Operate evaluates the
+	// pace on inventoryRefreshInterval ticks with half a tick of slack, so the pace holds at this interval.
+	dormantInventoryRefreshInterval = time.Minute
+	metricsAggregateInterval        = 125 * time.Millisecond
+	throttledAppsSnapshotInterval   = 5 * time.Second
+	recentCheckRateLimiterInterval  = 1 * time.Second // Ticker assisting in determining when the throttler was last checked
 	// cachedPrimaryTTL is how long a non-primary reuses the primary tablet record it stimulates, before reading it
 	// from the topo again. A primary restarted on another host or port fails the check, which drops the record at
 	// once. A demoted primary still answers it, so after a reparent this bounds how long the tablet keeps
 	// stimulating the old primary.
 	cachedPrimaryTTL = 15 * time.Second
+	// queryThrottlerHeartbeatLeaseInterval is how often the dedicated query throttler renews the heartbeat lease:
+	// half of the shortest lease, as for the tablets that the primary does not probe.
+	queryThrottlerHeartbeatLeaseInterval = heartbeat.MinimalOnDemandDuration / 2
+	// queryThrottlerLeaderCheckInterval is how often the dedicated query throttler checks whether its tablet is the
+	// primary. A promoted tablet's throttler is already open, so it learns of the promotion from this check alone, and
+	// only then renews the heartbeat lease. With the default heartbeat flags, the primary writes heartbeats only while a
+	// throttler renews the lease, so until then the lag that every tablet in the shard reads can keep growing.
+	queryThrottlerLeaderCheckInterval = time.Second
 
 	aggregatedMetricsExpiration = 5 * time.Second
 	recentAppsExpiration        = time.Hour
@@ -109,9 +126,18 @@ const (
 
 var throttleTabletTypes = "replica"
 
+const (
+	// lagThrottlerMetricsPrefix prefixes the lag throttler's metrics.
+	lagThrottlerMetricsPrefix = "Throttler"
+	// queryThrottlerMetricsPrefix prefixes the dedicated query throttler's metrics, so its
+	// probes and checks don't mix into the lag throttler's.
+	queryThrottlerMetricsPrefix = "QueryThrottlerDedicated"
+)
+
 var (
-	statsThrottlerHeartbeatRequests    = stats.NewCounter("ThrottlerHeartbeatRequests", "heartbeat requests")
-	statsThrottlerProbeRecentlyChecked = stats.NewCounter("ThrottlerProbeRecentlyChecked", "probe recently checked")
+	statsThrottlerHeartbeatRequests    = stats.NewCounter(lagThrottlerMetricsPrefix+"HeartbeatRequests", "heartbeat requests")
+	statsThrottlerProbeRecentlyChecked = stats.NewCounter(lagThrottlerMetricsPrefix+"ProbeRecentlyChecked", "probe recently checked")
+	statsThrottlerInventoryRefreshes   = stats.NewCounter(lagThrottlerMetricsPrefix+"InventoryRefreshes", "tablet inventory refreshes (topo reads)")
 
 	// stimulationErrorLogger logs failed stimulations of the primary at most once a minute: a tablet that the primary
 	// does not probe stimulates it every few seconds, including while the primary is unreachable.
@@ -134,30 +160,36 @@ var ErrThrottlerNotOpen = errors.New("throttler not open")
 type throttlerTopoService interface {
 	GetTablet(ctx context.Context, alias *topodatapb.TabletAlias) (*topo.TabletInfo, error)
 	GetShard(ctx context.Context, keyspace, shard string) (*topo.ShardInfo, error)
-	FindAllTabletAliasesInShard(ctx context.Context, keyspace, shard string) ([]*topodatapb.TabletAlias, error)
+	GetTabletsByShard(ctx context.Context, keyspace, shard string) ([]*topo.TabletInfo, error)
 	GetSrvKeyspace(ctx context.Context, cell, keyspace string) (*topodatapb.SrvKeyspace, error)
 }
 
 // Throttler is the main entity in the throttling mechanism. This service runs, probes, collects data,
 // aggregates, reads inventory, provides information, etc.
 type Throttler struct {
-	keyspace    string
-	shard       string
-	tabletAlias *topodatapb.TabletAlias
-	tabletInfo  atomic.Pointer[topo.TabletInfo]
+	keyspace      string
+	shard         string
+	tabletAlias   *topodatapb.TabletAlias
+	throttlerType ThrottlerType
+	configLoader  configLoader
+	tabletInfo    atomic.Pointer[topo.TabletInfo]
 
 	check     *ThrottlerCheck
 	isEnabled atomic.Bool
 	isLeader  atomic.Bool
 	isOpen    atomic.Bool
 
-	leaderCheckInterval           time.Duration
-	activeCollectInterval         time.Duration
-	dormantCollectInterval        time.Duration
-	inventoryRefreshInterval      time.Duration
-	metricsAggregateInterval      time.Duration
-	throttledAppsSnapshotInterval time.Duration
-	dormantPeriod                 time.Duration
+	leaderCheckInterval             time.Duration
+	activeCollectInterval           time.Duration
+	dormantCollectInterval          time.Duration
+	inventoryRefreshInterval        time.Duration
+	dormantInventoryRefreshInterval time.Duration
+	metricsAggregateInterval        time.Duration
+	throttledAppsSnapshotInterval   time.Duration
+	dormantPeriod                   time.Duration
+
+	// inventoryRefreshes counts the inventory refreshes that read the topo (leader only); tests use it to observe the pacing.
+	inventoryRefreshes atomic.Int64
 
 	configSettings   *config.ConfigurationSettings
 	env              tabletenv.Env
@@ -168,7 +200,14 @@ type Throttler struct {
 	heartbeatWriter  heartbeat.HeartbeatWriter
 	overrideTmClient tmclient.TabletManagerClient
 
-	recentCheckRateLimiter *timer.RateLimiter
+	// recentCheckRateLimiter is nil until the first Operate. Enable marks the throttler enabled before Operate
+	// creates it, so a check can run while it is nil.
+	recentCheckRateLimiter atomic.Pointer[timer.RateLimiter]
+	// operateDone is closed once the last Operate started has exited. Disable doesn't wait for Operate to exit, so a
+	// Disable and an Enable in quick succession start an Operate while the previous one still runs. The new one waits
+	// for this before it starts its loop: the loops share the throttler's channels and inventory, and the previous
+	// one's cleanup clears inventory.TabletMetrics, a plain map, which the new one writes to.
+	operateDone            atomic.Pointer[chan struct{}]
 	recentCheckDormantDiff int64
 	recentCheckDiff        int64
 
@@ -230,15 +269,28 @@ type ThrottlerStatus struct {
 }
 
 // NewThrottler creates a Throttler
-func NewThrottler(env tabletenv.Env, srvTopoServer srvtopo.Server, ts *topo.Server, tabletAlias *topodatapb.TabletAlias, heartbeatWriter heartbeat.HeartbeatWriter, tabletTypeFunc func() topodatapb.TabletType, connectionPoolName string) *Throttler {
+func NewThrottler(env tabletenv.Env, srvTopoServer srvtopo.Server, ts *topo.Server, tabletAlias *topodatapb.TabletAlias, heartbeatWriter heartbeat.HeartbeatWriter, tabletTypeFunc func() topodatapb.TabletType, throttlerType ThrottlerType) *Throttler {
+	var poolName string
+	var cfgLoader configLoader
+	switch throttlerType {
+	case QueryTabletThrottler:
+		poolName = "QueryThrottlerPool"
+		cfgLoader = &queryConfigLoader{}
+	default:
+		poolName = "ThrottlerPool"
+		cfgLoader = &defaultConfigLoader{}
+	}
+
 	throttler := &Throttler{
 		tabletAlias:     tabletAlias,
+		throttlerType:   throttlerType,
+		configLoader:    cfgLoader,
 		env:             env,
 		tabletTypeFunc:  tabletTypeFunc,
 		srvTopoServer:   srvTopoServer,
 		ts:              ts,
 		heartbeatWriter: heartbeatWriter,
-		pool: connpool.NewPool(env, connectionPoolName, tabletenv.ConnPoolConfig{
+		pool: connpool.NewPool(env, poolName, tabletenv.ConnPoolConfig{
 			Size:        2,
 			IdleTimeout: env.Config().OltpReadPool.IdleTimeout,
 		}),
@@ -261,9 +313,13 @@ func NewThrottler(env tabletenv.Env, srvTopoServer srvtopo.Server, ts *topo.Serv
 	throttler.check = NewThrottlerCheck(throttler)
 
 	throttler.leaderCheckInterval = leaderCheckInterval
+	if throttlerType == QueryTabletThrottler {
+		throttler.leaderCheckInterval = queryThrottlerLeaderCheckInterval
+	}
 	throttler.activeCollectInterval = activeCollectInterval
 	throttler.dormantCollectInterval = dormantCollectInterval
 	throttler.inventoryRefreshInterval = inventoryRefreshInterval
+	throttler.dormantInventoryRefreshInterval = dormantInventoryRefreshInterval
 	throttler.metricsAggregateInterval = metricsAggregateInterval
 	throttler.throttledAppsSnapshotInterval = throttledAppsSnapshotInterval
 	throttler.dormantPeriod = dormantPeriod
@@ -332,6 +388,14 @@ func (throttler *Throttler) InitDBConfig(keyspace, shard string) {
 	throttler.shard = shard
 }
 
+// getConfigLoader returns the configLoader, defaulting to defaultConfigLoader if not set.
+func (throttler *Throttler) getConfigLoader() configLoader {
+	if throttler.configLoader != nil {
+		return throttler.configLoader
+	}
+	return &defaultConfigLoader{}
+}
+
 func (throttler *Throttler) GetMetricsQuery() string {
 	if customQuery := throttler.GetCustomMetricsQuery(); customQuery != "" {
 		return customQuery
@@ -373,7 +437,11 @@ func (throttler *Throttler) readThrottlerConfig(ctx context.Context) (*topodatap
 		if ti, err := throttler.ts.GetTablet(ctx, throttler.tabletAlias); err == nil {
 			throttler.tabletInfo.Store(ti)
 		} else {
-			log.Error(fmt.Sprintf("Throttler: error reading tablet info: %v", err))
+			log.Error("Throttler: error reading tablet info",
+				slog.String("tablet", topoproto.TabletAliasString(throttler.tabletAlias)),
+				slog.Any("error", err),
+				slog.String("error_code", vterrors.Code(err).String()),
+			)
 		}
 	}
 
@@ -381,7 +449,7 @@ func (throttler *Throttler) readThrottlerConfig(ctx context.Context) (*topodatap
 	if err != nil {
 		return nil, err
 	}
-	return throttler.normalizeThrottlerConfig(srvks.ThrottlerConfig), nil
+	return throttler.normalizeThrottlerConfig(throttler.getConfigLoader().loadConfig(srvks)), nil
 }
 
 // normalizeThrottlerConfig normalizes missing throttler config information, as needed.
@@ -410,11 +478,15 @@ func (throttler *Throttler) normalizeThrottlerConfig(throttlerConfig *topodatapb
 func (throttler *Throttler) WatchSrvKeyspaceCallback(srvks *topodatapb.SrvKeyspace, err error) bool {
 	if err != nil {
 		if !topo.IsErrType(err, topo.Interrupted) && !errors.Is(err, context.Canceled) {
-			log.Error(fmt.Sprintf("WatchSrvKeyspaceCallback error: %v", err))
+			log.Error("WatchSrvKeyspaceCallback error",
+				slog.String("keyspace", throttler.keyspace),
+				slog.Any("error", err),
+				slog.String("error_code", vterrors.Code(err).String()),
+			)
 		}
 		return true
 	}
-	throttlerConfig := throttler.normalizeThrottlerConfig(srvks.ThrottlerConfig)
+	throttlerConfig := throttler.normalizeThrottlerConfig(throttler.getConfigLoader().loadConfig(srvks))
 
 	if throttler.IsEnabled() {
 		// Throttler is enabled and we should apply the config change
@@ -430,6 +502,24 @@ func (throttler *Throttler) WatchSrvKeyspaceCallback(srvks *topodatapb.SrvKeyspa
 	}
 
 	return true
+}
+
+// applyInventoryThresholds derives the inventory default threshold of every metric, including the legacy
+// single threshold and custom query, and converges them with the throttler config. It runs on every inventory
+// refresh and whenever a config is applied, so a threshold change takes effect at once rather than at the next
+// refresh, which a dormant throttler paces at dormantInventoryRefreshInterval.
+func (throttler *Throttler) applyInventoryThresholds() {
+	metricNameUsedAsDefault := throttler.metricNameUsedAsDefault()
+	metricsThreshold := throttler.GetMetricsThreshold()
+	for metricName, selfMetric := range base.RegisteredSelfMetrics {
+		threshold := selfMetric.DefaultThreshold()
+		if (metricName == metricNameUsedAsDefault || metricName == base.DefaultMetricName) && metricsThreshold != 0 {
+			// backwards compatibility to v20:
+			threshold = metricsThreshold
+		}
+		throttler.metricThresholds.Set(inventoryPrefix+metricName.String(), threshold, cache.DefaultExpiration)
+	}
+	throttler.convergeMetricThresholds()
 }
 
 // convergeMetricThresholds looks at metric thresholds as defined by:
@@ -454,7 +544,7 @@ func (throttler *Throttler) convergeMetricThresholds() {
 // This may cause the throttler to be enabled/disabled, and of course it affects the throttling query/threshold.
 // Note: you should be holding the initMutex when calling this function.
 func (throttler *Throttler) applyThrottlerConfig(ctx context.Context, throttlerConfig *topodatapb.ThrottlerConfig) {
-	log.Info(fmt.Sprintf("Throttler: applying topo config: %+v", throttlerConfig))
+	log.Info("Throttler: applying topo config", slog.String("throttler_config", fmt.Sprintf("%+v", throttlerConfig)))
 	throttler.customMetricsQuery.Store(throttlerConfig.CustomQuery)
 	if throttlerConfig.Threshold > 0 || throttlerConfig.CustomQuery != "" {
 		// We do not allow Threshold=0, unless there is a custom query.
@@ -517,7 +607,9 @@ func (throttler *Throttler) applyThrottlerConfig(ctx context.Context, throttlerC
 				throttler.metricThresholds.Delete(throttlerConfigPrefix + metricName.String())
 			}
 		}
-		throttler.convergeMetricThresholds()
+		// Also re-derive the inventory defaults from the legacy threshold and custom query stored above, so the
+		// change is effective now and does not wait for the next inventory refresh.
+		throttler.applyInventoryThresholds()
 	}
 	if throttlerConfig.Enabled {
 		go throttler.Enable()
@@ -612,7 +704,7 @@ func (throttler *Throttler) retryReadAndApplyThrottlerConfig(ctx context.Context
 		defer requestCancel()
 		throttlerConfig, err := throttler.readThrottlerConfig(requestCtx)
 		if err == nil {
-			log.Info(fmt.Sprintf("Throttler.retryReadAndApplyThrottlerConfig(): success reading throttler config: %+v", throttlerConfig))
+			log.Info("Throttler.retryReadAndApplyThrottlerConfig(): success reading throttler config", slog.String("throttler_config", fmt.Sprintf("%+v", throttlerConfig)))
 			// It's possible that during a retry-sleep, the throttler is closed and opened again, leading
 			// to two (or more) instances of this goroutine. That's not a big problem; it's fine if all
 			// attempt to read the throttler config; but we just want to ensure they don't step on each other
@@ -627,7 +719,11 @@ func (throttler *Throttler) retryReadAndApplyThrottlerConfig(ctx context.Context
 			})
 			return
 		}
-		log.Error(fmt.Sprintf("Throttler.retryReadAndApplyThrottlerConfig(): error reading throttler config. Will retry in %v. Err=%+v", retryInterval, err))
+		log.Error("Throttler.retryReadAndApplyThrottlerConfig(): error reading throttler config. Will retry",
+			slog.Duration("retry_delay", retryInterval),
+			slog.Any("error", err),
+			slog.String("error_code", vterrors.Code(err).String()),
+		)
 		select {
 		case <-ctx.Done():
 			// Throttler is not open so no need to keep retrying.
@@ -697,7 +793,26 @@ func (throttler *Throttler) requestHeartbeats() {
 		return
 	}
 	go throttler.heartbeatWriter.RequestHeartbeats()
-	statsThrottlerHeartbeatRequests.Add(1)
+	throttler.counter(statsThrottlerHeartbeatRequests, "HeartbeatRequests", "heartbeat requests").Add(1)
+}
+
+// metricsPrefix returns the prefix of this throttler's metrics.
+func (throttler *Throttler) metricsPrefix() string {
+	if throttler.throttlerType == QueryTabletThrottler {
+		return queryThrottlerMetricsPrefix
+	}
+	return lagThrottlerMetricsPrefix
+}
+
+// counter returns this throttler's counter for name, which excludes the prefix. The lag
+// throttler uses lagCounter, registered at init, so its metrics are unchanged. The
+// dedicated query throttler registers its own on first use, so a tablet that never
+// enables the query throttler exports none of them.
+func (throttler *Throttler) counter(lagCounter *stats.Counter, name, help string) *stats.Counter {
+	if throttler.throttlerType != QueryTabletThrottler {
+		return lagCounter
+	}
+	return stats.GetOrNewCounter(queryThrottlerMetricsPrefix+name, help)
 }
 
 // stimulatePrimaryThrottler sends a check request to the primary tablet in the shard, to stimulate
@@ -709,18 +824,25 @@ func (throttler *Throttler) stimulatePrimaryThrottler(ctx context.Context, tmCli
 
 	primary, err := throttler.primaryTablet(ctx)
 	if err != nil {
-		stimulationErrorLogger.Errorf("stimulatePrimaryThrottler failed to find the primary: %v", err)
+		stimulationErrorLogger.Error("stimulatePrimaryThrottler failed to find the primary", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		return err
 	}
 	if primary == nil {
 		return nil
 	}
-	req := &tabletmanagerdatapb.CheckThrottlerRequest{AppName: throttlerapp.ThrottlerStimulatorName.String()}
+	req := &tabletmanagerdatapb.CheckThrottlerRequest{
+		AppName:       throttlerapp.ThrottlerStimulatorName.String(),
+		ThrottlerType: throttler.throttlerType.ToProto(),
+	}
 	_, err = tmClient.CheckThrottler(ctx, primary, req)
 	if err != nil {
 		// The primary may have moved: read it from the topo on the next stimulation.
 		throttler.cachedPrimary.Store(nil)
-		stimulationErrorLogger.Errorf("stimulatePrimaryThrottler failed to check %v: %v", topoproto.TabletAliasString(primary.Alias), err)
+		stimulationErrorLogger.Error("stimulatePrimaryThrottler failed to check the primary",
+			slog.String("primary_tablet", topoproto.TabletAliasString(primary.Alias)),
+			slog.Any("error", err),
+			slog.String("error_code", vterrors.Code(err).String()),
+		)
 	}
 	return err
 }
@@ -772,18 +894,20 @@ func (throttler *Throttler) ThrottledApps() (result []base.AppThrottle) {
 // Instead of measuring actual time, we use the fact recentCheckRateLimiter ticks every second, and take
 // a logical diff, counting the number of ticks since the last check. This is a good enough approximation.
 func (throttler *Throttler) isDormant() bool {
-	if throttler.recentCheckRateLimiter == nil {
+	rateLimiter := throttler.recentCheckRateLimiter.Load()
+	if rateLimiter == nil {
 		return false
 	}
-	return throttler.recentCheckRateLimiter.Diff() > throttler.recentCheckDormantDiff
+	return rateLimiter.Diff() > throttler.recentCheckDormantDiff
 }
 
 // recentlyChecked returns true when this throttler was checked "just now" (whereabouts of once second or two)
 func (throttler *Throttler) recentlyChecked() bool {
-	if throttler.recentCheckRateLimiter == nil {
+	rateLimiter := throttler.recentCheckRateLimiter.Load()
+	if rateLimiter == nil {
 		return false
 	}
-	return throttler.recentCheckRateLimiter.Diff() <= throttler.recentCheckDiff
+	return rateLimiter.Diff() <= throttler.recentCheckDiff
 }
 
 // Operate is the main entry point for the throttler operation and logic. It will
@@ -801,12 +925,32 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 	inventoryRefreshTicker := addTicker(throttler.inventoryRefreshInterval)
 	metricsAggregateTicker := addTicker(throttler.metricsAggregateInterval)
 	throttledAppsTicker := addTicker(throttler.throttledAppsSnapshotInterval)
+	// The query throttler's strategy checks the dedicated query throttler only once per
+	// --query-throttler-cache-update-interval, which can outlast an on-demand heartbeat lease. The lag it read would
+	// then include the time that heartbeats were paused, so the dedicated query throttler keeps the lease for as long
+	// as it runs, whatever metrics the rules use: a lag rule added later would otherwise read the age of the last
+	// heartbeat as lag. requestHeartbeats does nothing unless this tablet is the primary. Other throttlers leave the
+	// channel nil, so this case never fires for them.
+	var heartbeatLeaseC <-chan time.Time
+	if throttler.throttlerType == QueryTabletThrottler {
+		heartbeatLeaseC = addTicker(queryThrottlerHeartbeatLeaseInterval).C
+	}
 	var lastPrimaryStimulation time.Time
-	throttler.recentCheckRateLimiter = timer.NewRateLimiter(recentCheckRateLimiterInterval)
+	recentCheckRateLimiter := timer.NewRateLimiter(recentCheckRateLimiterInterval)
+	throttler.recentCheckRateLimiter.Store(recentCheckRateLimiter)
+	done := make(chan struct{})
+	previousDone := throttler.operateDone.Swap(&done)
 
 	wg.Go(func() {
+		defer close(done)
+		if previousDone != nil {
+			// Whoever starts an Operate cancels the previous one first, so it exits promptly. This goroutine holds no
+			// lock, so the previous Operate can still take initMutex on its way out.
+			<-*previousDone
+		}
 		defer func() {
-			throttler.recentCheckRateLimiter.Stop()
+			// Stop this Operate's rate limiter, not the field's, which a later Enable may have replaced.
+			recentCheckRateLimiter.Stop()
 			throttler.aggregatedMetrics.Flush()
 			throttler.recentApps.Flush()
 			clear(throttler.inventory.TabletMetrics)
@@ -831,6 +975,12 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 		var stimulations sync.WaitGroup
 		defer stimulations.Wait()
 
+		// The inventory refresh follows dormancy like metric collection does: every inventoryRefreshInterval while
+		// checks arrive, every dormantInventoryRefreshInterval while dormant. lastInventoryRefresh paces the dormant
+		// case; a zero value forces the next tick to refresh, which the transitions below use.
+		var lastInventoryRefresh time.Time
+		wasDormant := false
+
 		for {
 			select {
 			case <-ctx.Done():
@@ -851,10 +1001,16 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 					}
 					if !shouldBeLeader && isLeader {
 						log.Info("Throttler: transition out of leadership")
+						// Drop the shard probes now rather than at the next dormant-paced refresh: a demoted dormant
+						// primary would otherwise keep probing its former replicas for up to dormantInventoryRefreshInterval.
+						lastInventoryRefresh = time.Time{}
+						go inventoryRefreshTicker.TickNow()
 					}
 
 					if transitionedIntoLeader {
-						// transitioned into leadership, let's speed up the next 'refresh' and 'collect' ticks
+						// transitioned into leadership, let's speed up the next 'refresh' and 'collect' ticks.
+						// A new leader is usually dormant; the zero timestamp makes the forced tick refresh anyway.
+						lastInventoryRefresh = time.Time{}
 						go inventoryRefreshTicker.TickNow()
 						throttler.requestHeartbeats()
 					}
@@ -864,9 +1020,15 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 					// frequent
 					// Always collect self metrics:
 					throttler.collectSelfMetrics(ctx, tmClient)
-					if !throttler.isDormant() {
+					dormant := throttler.isDormant()
+					if !dormant {
 						throttler.collectShardMetrics(ctx, tmClient)
 					}
+					if wasDormant && !dormant {
+						// Checks resumed after a quiet period: refresh the inventory now, not at the dormant pace.
+						go inventoryRefreshTicker.TickNow()
+					}
+					wasDormant = dormant
 					//
 					if throttler.recentlyChecked() {
 						if !throttler.isLeader.Load() {
@@ -909,7 +1071,15 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 			case <-inventoryRefreshTicker.C:
 				// sparse
 				if throttler.IsOpen() {
-					throttler.refreshInventory(ctx)
+					// The dormant gate is evaluated on inventoryRefreshInterval ticks, which keep their own schedule,
+					// so the elapsed time at the tick a dormantInventoryRefreshInterval after the last refresh can
+					// fall a hair short of it and the refresh would slip a whole tick. Half a tick of slack keeps
+					// the dormant pace at the interval rather than at the interval plus one tick.
+					dormantPaceDue := time.Since(lastInventoryRefresh) >= throttler.dormantInventoryRefreshInterval-throttler.inventoryRefreshInterval/2
+					if !throttler.isDormant() || dormantPaceDue {
+						lastInventoryRefresh = time.Now()
+						throttler.refreshInventory(ctx)
+					}
 				}
 			case probes := <-throttler.clusterProbesChan:
 				// incoming structural update, sparse, as result of refreshInventory()
@@ -921,6 +1091,10 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 			case <-throttledAppsTicker.C:
 				if throttler.IsOpen() {
 					go throttler.expireThrottledApps()
+				}
+			case <-heartbeatLeaseC:
+				if throttler.IsOpen() {
+					throttler.requestHeartbeats()
 				}
 			case throttlerConfig := <-throttler.throttlerConfigChan:
 				throttler.applyThrottlerConfig(ctx, throttlerConfig)
@@ -961,7 +1135,9 @@ func (throttler *Throttler) generateTabletProbeFunction(scope base.Scope, probe 
 		}
 		metrics := make(base.ThrottleMetrics)
 
-		req := &tabletmanagerdatapb.CheckThrottlerRequest{} // We leave AppName empty; it will default to VitessName anyway, and we can save some proto space
+		req := &tabletmanagerdatapb.CheckThrottlerRequest{
+			ThrottlerType: throttler.throttlerType.ToProto(),
+		} // We leave AppName empty; it will default to VitessName anyway, and we can save some proto space
 		resp, err := tmClient.CheckThrottler(ctx, probe.Tablet, req)
 		if err != nil {
 			err = vterrors.Wrapf(err, "gRPC error accessing tablet %v", probe.Alias)
@@ -975,7 +1151,7 @@ func (throttler *Throttler) generateTabletProbeFunction(scope base.Scope, probe 
 			// We have just probed a tablet, and it reported back that someone just recently "check"ed it.
 			// We therefore renew the heartbeats lease.
 			throttler.requestHeartbeats()
-			statsThrottlerProbeRecentlyChecked.Add(1)
+			throttler.counter(statsThrottlerProbeRecentlyChecked, "ProbeRecentlyChecked", "probe recently checked").Add(1)
 		}
 		for name, metric := range resp.Metrics {
 			metricName := base.MetricName(name)
@@ -993,6 +1169,22 @@ func (throttler *Throttler) generateTabletProbeFunction(scope base.Scope, probe 
 			// Backwards compatibility to v20. v20 does not report multi metrics.
 			throttleMetric.Name = throttler.metricNameUsedAsDefault()
 			metrics[throttleMetric.Name] = throttleMetric
+		}
+		if throttler.throttlerType == QueryTabletThrottler {
+			// The "vitess" app checks every known metric, so a tablet leaves metrics out when its throttler isn't
+			// running, for example while the tablet isn't serving: it then answers OK with only the "default" metric.
+			// Unset, they would make every shard metric read as not collected yet, which the query throttler can't
+			// throttle on. As errors, they leave the tablet out, like a tablet that can't be probed.
+			for _, metricName := range base.KnownMetricNames {
+				if _, ok := metrics[metricName]; !ok {
+					metrics[metricName] = &base.ThrottleMetric{
+						Name:  metricName,
+						Scope: scope,
+						Alias: probe.Alias,
+						Err:   vterrors.Errorf(vtrpcpb.Code_UNAVAILABLE, "tablet %v did not report %v", probe.Alias, metricName),
+					}
+				}
+			}
 		}
 
 		return metrics
@@ -1056,7 +1248,7 @@ func (throttler *Throttler) collectSelfMetrics(ctx context.Context, tmClient tmc
 		defer atomic.StoreInt64(&probe.QueryInProgress, 0)
 
 		// Throttler is probing its own tablet's metrics:
-		_ = base.ReadThrottleMetrics(ctx, probe, tmClient, throttler.readSelfThrottleMetrics)
+		_ = base.ReadThrottleMetrics(ctx, throttler.metricsPrefix(), probe, tmClient, throttler.readSelfThrottleMetrics)
 	}()
 }
 
@@ -1079,7 +1271,7 @@ func (throttler *Throttler) collectShardMetrics(ctx context.Context, tmClient tm
 			// Throttler probing other tablets:
 			throttleMetricFunc := throttler.generateTabletProbeFunction(base.ShardScope, probe)
 
-			throttleMetrics := base.ReadThrottleMetrics(ctx, probe, tmClient, throttleMetricFunc)
+			throttleMetrics := base.ReadThrottleMetrics(ctx, throttler.metricsPrefix(), probe, tmClient, throttleMetricFunc)
 			for _, metric := range throttleMetrics {
 				select {
 				case <-ctx.Done():
@@ -1097,17 +1289,17 @@ func (throttler *Throttler) refreshInventory(ctx context.Context) error {
 	addProbe := func(alias string, tablet *topodatapb.Tablet, scope base.Scope, mysqlSettings *config.MySQLConfigurationSettings, probes base.Probes) bool {
 		for _, ignore := range mysqlSettings.IgnoreHosts {
 			if strings.Contains(alias, ignore) {
-				log.Info(fmt.Sprintf("Throttler: tablet ignored: %+v", alias))
+				log.Info("Throttler: tablet ignored", slog.String("probe_tablet", alias))
 				return false
 			}
 		}
 		if scope != base.SelfScope {
 			if alias == "" {
-				log.Error(fmt.Sprintf("Throttler: got empty alias for scope: %+v", scope))
+				log.Error("Throttler: got empty alias for scope", slog.String("scope", scope.String()))
 				return false
 			}
 			if tablet == nil {
-				log.Error(fmt.Sprintf("Throttler: got nil tablet for alias: %v in scope: %+v", alias, scope))
+				log.Error("Throttler: got nil tablet for alias in scope", slog.String("probe_tablet", alias), slog.String("scope", scope.String()))
 				return false
 			}
 		}
@@ -1130,17 +1322,7 @@ func (throttler *Throttler) refreshInventory(ctx context.Context) error {
 		}
 	}
 
-	metricNameUsedAsDefault := throttler.metricNameUsedAsDefault()
-	metricsThreshold := throttler.GetMetricsThreshold()
-	for metricName, selfMetric := range base.RegisteredSelfMetrics {
-		threshold := selfMetric.DefaultThreshold()
-		if (metricName == metricNameUsedAsDefault || metricName == base.DefaultMetricName) && metricsThreshold != 0 {
-			// backwards compatibility to v20:
-			threshold = metricsThreshold
-		}
-		throttler.metricThresholds.Set(inventoryPrefix+metricName.String(), threshold, cache.DefaultExpiration)
-	}
-	throttler.convergeMetricThresholds()
+	throttler.applyInventoryThresholds()
 
 	clusterSettingsCopy := throttler.configSettings.MySQLStore
 	// config may dynamically change, but internal structure (config.Settings().MySQLStore.Clusters in our case)
@@ -1162,21 +1344,22 @@ func (throttler *Throttler) refreshInventory(ctx context.Context) error {
 			return attemptWriteProbes(clusterProbes)
 			// not the leader (primary tablet)? Then no more work for us.
 		}
+		// Only the leader reads the topo below; a replica's refresh is just the self probe, so it is not counted.
+		throttler.inventoryRefreshes.Add(1)
+		throttler.counter(statsThrottlerInventoryRefreshes, "InventoryRefreshes", "tablet inventory refreshes (topo reads)").Add(1)
 		// The primary tablet is also in charge of collecting the shard's metrics
 		ctx, cancel := context.WithTimeout(ctx, inventoryRefreshInterval)
 		defer cancel()
 
-		tabletAliases, err := throttler.ts.FindAllTabletAliasesInShard(ctx, throttler.keyspace, throttler.shard)
+		// One read of the shard's tablets: it reads each cell's CellInfo
+		// once, rather than once per tablet record as GetTablet does.
+		tablets, err := throttler.ts.GetTabletsByShard(ctx, throttler.keyspace, throttler.shard)
 		if err != nil {
 			return err
 		}
-		for _, tabletAlias := range tabletAliases {
-			tablet, err := throttler.ts.GetTablet(ctx, tabletAlias)
-			if err != nil {
-				return err
-			}
+		for _, tablet := range tablets {
 			if throttler.throttleTabletTypesMap[tablet.Type] {
-				addProbe(topoproto.TabletAliasString(tabletAlias), tablet.Tablet, base.ShardScope, &clusterSettingsCopy, clusterProbes.TabletProbes)
+				addProbe(topoproto.TabletAliasString(tablet.Alias), tablet.Tablet, base.ShardScope, &clusterSettingsCopy, clusterProbes.TabletProbes)
 			}
 		}
 
@@ -1184,7 +1367,7 @@ func (throttler *Throttler) refreshInventory(ctx context.Context) error {
 	}
 	go func() {
 		if err := collect(); err != nil {
-			log.Error(fmt.Sprintf("refreshInventory: %+v", err))
+			log.Error("refreshInventory failed", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		}
 	}()
 	return nil
@@ -1573,7 +1756,9 @@ func (throttler *Throttler) checkScope(ctx context.Context, appName string, scop
 
 	if shouldRequestHeartbeats {
 		throttler.requestHeartbeats()
-		throttler.recentCheckRateLimiter.DoEmpty()
+		if rateLimiter := throttler.recentCheckRateLimiter.Load(); rateLimiter != nil {
+			rateLimiter.DoEmpty()
+		}
 		// This check was made by someone other than the throttler itself, i.e. this came from online-ddl or vreplication or other.
 		// We mark the fact that someone just made a check. If this is a REPLICA or RDONLY tables, this will be reported back
 		// to the PRIMARY so that it knows it must renew the heartbeat lease.

@@ -46,6 +46,10 @@ import (
 
 const failedToRecordHeartbeatMsg = "failed to record heartbeat"
 
+// replicatePhase is the phase of the vplayer that runs once the copy phase is
+// done, as opposed to the catch-up and fast-forward of the copy phase.
+const replicatePhase = "replicate"
+
 var (
 	// At what point should we consider the vplayer to be stalled and return an error.
 	// 5 minutes is well beyond a reasonable amount of time for a transaction to be
@@ -220,7 +224,7 @@ func newVPlayer(vr *vreplicator, settings binlogplayer.VRSettings, copyState map
 			slog.String("start_position", replication.EncodePosition(settings.StartPos)),
 			slog.String("stop_position", replication.EncodePosition(settings.StopPos)),
 		)...)
-	log.V(2).Info("Starting VReplication player", vr.logAttrs(slog.String("filter", fmt.Sprintf("%+v", vr.source.Filter)))...)
+	log.Debug("Starting VReplication player", vr.logAttrs(slog.String("filter", fmt.Sprintf("%+v", vr.source.Filter)))...)
 	queryFunc := func(ctx context.Context, sql string) (*sqltypes.Result, error) {
 		return vr.dbClient.ExecuteWithRetry(ctx, sql)
 	}
@@ -663,7 +667,10 @@ func (vp *vplayer) applyRowEvent(ctx context.Context, rowEvent *binlogdatapb.Row
 
 // updatePos should get called at a minimum of vreplicationMinimumHeartbeatUpdateInterval.
 func (vp *vplayer) generateUpdatePosQuery(pos replication.Position, ts int64) string {
-	return binlogplayer.GenerateUpdatePos(vp.vr.id, pos, time.Now().Unix(), ts, vp.vr.stats.CopyRowCount.Get(), vp.vr.workflowConfig.StoreCompressedGTID)
+	// In the copy phase (catch-up and fast-forward), keep an error kept from
+	// a failed run: replaying the binlog does not show that this run got
+	// past it. The first save of the replicate phase clears it.
+	return vp.vr.generateUpdatePos(pos, ts, vp.phase != replicatePhase)
 }
 
 // updatePosWithoutStop writes the position update through the supplied
@@ -730,6 +737,9 @@ func (vp *vplayer) updatePos(ctx context.Context, ts int64) (posReached bool, er
 	posReached, err = vp.updatePosWithoutStop(ctx, vp.pos, ts, vp.query)
 	if err != nil {
 		return false, err
+	}
+	if vp.phase == replicatePhase {
+		vp.vr.preserveMessage.Store(false)
 	}
 	vp.recordPositionSave(vp.pos, true)
 	if posReached {
@@ -1227,6 +1237,12 @@ func (vp *vplayer) applyEvent(ctx context.Context, event *binlogdatapb.VEvent, m
 			}
 		}
 		if !vp.activeDBClient().InTransaction {
+			// In the copy phase, the copy itself has to make progress (see
+			// clearPreservedMessageOnCopyProgress). A throttled heartbeat
+			// has already cleared the kept error in updateTimeThrottled.
+			if vp.phase == replicatePhase {
+				vp.vr.clearPreservedMessageOnIdle()
+			}
 			vp.numAccumulatedHeartbeats++
 			if err := vp.recordHeartbeat(); err != nil {
 				return err

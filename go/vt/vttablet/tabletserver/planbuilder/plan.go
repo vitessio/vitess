@@ -188,10 +188,12 @@ type Plan struct {
 	Permissions []Permission
 	// TablesUndetermined is set for a statement whose tables the parser
 	// discards or leaves opaque (DO, CALL, REPAIR, OPTIMIZE, LOAD DATA, a
-	// partially parsed CREATE TABLE): Permissions does not cover everything
-	// the statement touches, whether it is empty or names the tables the
-	// parser did keep. Under strict table ACL the executor denies such a
-	// statement rather than skip the check.
+	// partially parsed CREATE TABLE, ALTER TABLE or CREATE INDEX, and a
+	// CREATE or ALTER TABLE that sets a CONNECTION string):
+	// Permissions does not cover everything the statement touches, whether
+	// it is empty or names the tables the parser did keep. Under strict
+	// table ACL the executor denies such a statement rather than skip the
+	// check.
 	TablesUndetermined bool
 
 	// FullQuery will be set for all plans.
@@ -224,6 +226,18 @@ type Plan struct {
 	// applied value and validate it with sqlmode.Validate. Such a plan has sql_mode as
 	// its only assignment (see validateSetStatementSQLMode).
 	VerifySQLMode bool
+
+	// stmtType is a sqlparser.StatementType; see StatementType. It is unexported so that
+	// /debug/query_plans doesn't show it, and a uint8 so that it fits in the padding after
+	// the bools above and doesn't grow every cached plan.
+	stmtType uint8
+}
+
+// StatementType returns the statement type derived from the parsed AST. Unlike a textual
+// scan (sqlparser.Preview), it classifies CTE queries (WITH ... SELECT/DML) by their real
+// plan type. It reports REPLACE separately from INSERT.
+func (plan *Plan) StatementType() sqlparser.StatementType {
+	return sqlparser.StatementType(plan.stmtType)
 }
 
 // TableName returns the table name for the plan.
@@ -340,6 +354,7 @@ func BuildStreaming(env *vtenv.Environment, statement sqlparser.Statement, table
 	if err != nil {
 		return nil, err
 	}
+	plan.stmtType = uint8(sqlparser.ASTToStatementType(statement))
 	// A lock function reached through DML mutates or acquires connection-
 	// scoped lock state exactly as it does in a SELECT predicate; the plan
 	// type stays DML (dispatch is unchanged) but the timeout and reservation
@@ -420,20 +435,21 @@ func BuildSettingQuery(settings []string, parser *sqlparser.Parser, rejectSubque
 	var setExprs sqlparser.SetExprs
 	var resetSetExprs sqlparser.SetExprs
 	defaultValue := &sqlparser.Default{}
-	for _, setting := range settings {
+	for i, setting := range settings {
 		stmt, err := parser.Parse(setting)
 		if err != nil {
-			return "", "", vterrors.Wrapf(err, "[BUG]: failed to parse system setting: %s", setting)
+			// Parser errors can include the token near the failure, so do not wrap them.
+			return "", "", vterrors.NewErrorf(vterrors.Code(err), vterrors.ErrState(err), "[BUG]: failed to parse system setting at position %d", i+1)
 		}
 		set, ok := stmt.(*sqlparser.Set)
 		if !ok {
-			return "", "", vterrors.Errorf(vtrpcpb.Code_INTERNAL, "[BUG]: invalid set statement: %s", setting)
+			return "", "", vterrors.Errorf(vtrpcpb.Code_INTERNAL, "[BUG]: invalid set statement at position %d", i+1)
 		}
 		// settings are applied with no verification and no table ACL check, so a
 		// subquery is refused where the ACL is enforced, and sql_mode values must
 		// be constants that can be judged here
 		if rejectSubqueries {
-			if err := rejectSettingSubqueries(set, setting); err != nil {
+			if err := rejectSettingSubqueries(set); err != nil {
 				return "", "", err
 			}
 		}

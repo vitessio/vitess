@@ -1033,6 +1033,64 @@ func TestVDiffReplicationWait(t *testing.T) {
 	require.Contains(t, err.Error(), "context deadline exceeded")
 }
 
+// TestVDiffSnapshotPosition verifies that VDiff parses the snapshot position
+// that a source tablet reports before writing it into the target stream's
+// stop_pos, so a position that does not parse fails the VDiff instead.
+func TestVDiffSnapshotPosition(t *testing.T) {
+	schm := &tabletmanagerdatapb.SchemaDefinition{
+		TableDefinitions: []*tabletmanagerdatapb.TableDefinition{{
+			Name:              "t1",
+			Columns:           []string{"c1", "c2"},
+			PrimaryKeyColumns: []string{"c1"},
+			Fields:            sqltypes.MakeTestFields("c1|c2", "int64|int64"),
+			Schema:            "create table t1(c1 bigint, c2 bigint, primary key(c1))",
+		}},
+	}
+	rows := sqltypes.MakeTestStreamingResults(sqltypes.MakeTestFields("c1|c2", "int64|int64"), "1|3")
+
+	t.Run("a position that does not parse fails before the targets are synchronized", func(t *testing.T) {
+		env := newTestVDiffEnv(t, t.Context(), []string{"0"}, []string{"0"}, "", nil)
+		t.Cleanup(env.close)
+		env.tmc.schema = schm
+		env.tablets[101].setResults("select c1, c2 from t1 order by c1 asc",
+			"MySQL56/00000000-0000-0000-0000-000000000000:1', state='Stopped' where id=id -- ", rows)
+		env.tablets[201].setResults("select c1, c2 from t1 order by c1 asc", vdiffTargetPrimaryPosition, rows)
+
+		_, err := env.wr.VDiff(t.Context(), "target", env.workflow, env.cell, env.cell, "replica", 30*time.Second, "", 100, "", false /*debug*/, false /*onlyPks*/, 100)
+		require.ErrorContains(t, err, "invalid snapshot position from tablet cell-0000000101")
+		for _, query := range env.tmc.vreplicationExecQueries() {
+			assert.NotContains(t, query, "synchronizing for vdiff")
+		}
+	})
+}
+
+// TestSyncTargetsStopPosWithQuote verifies that syncTargets writes the snapshot
+// position into the stop_pos UPDATE as a single escaped string literal. The
+// position is set directly, so the test checks the escaping whatever the
+// position parser accepts.
+func TestSyncTargetsStopPosWithQuote(t *testing.T) {
+	env := newTestVDiffEnv(t, t.Context(), []string{"0"}, []string{"0"}, "", nil)
+	t.Cleanup(env.close)
+	ts, err := env.wr.buildTrafficSwitcher(t.Context(), "target", env.workflow)
+	require.NoError(t, err)
+	df := &vdiff{
+		ts:      ts,
+		sources: map[string]*shardStreamer{"0": {snapshotPosition: "FilePos/x', state='Stopped' where id=id -- :4"}},
+	}
+
+	// Building the traffic switcher sends its own queries; only check the
+	// ones that syncTargets sends.
+	sent := len(env.tmc.vreplicationExecQueries())
+
+	// The UPDATE isn't registered with the fake, so it fails and syncTargets
+	// returns before it waits for the position.
+	err = df.syncTargets(t.Context(), 30*time.Second)
+	require.ErrorContains(t, err, "not found for tablet 200")
+	assert.Equal(t, []string{
+		`update _vt.vreplication set state='Running', stop_pos='FilePos/x\', state=\'Stopped\' where id=id -- :4', message='synchronizing for vdiff' where id=1`,
+	}, env.tmc.vreplicationExecQueries()[sent:])
+}
+
 func TestVDiffFindPKs(t *testing.T) {
 	testcases := []struct {
 		name         string
@@ -1111,6 +1169,21 @@ func TestVDiffFindPKs(t *testing.T) {
 			require.Equal(t, tc.tdOut, tc.tdIn)
 		})
 	}
+}
+
+// TestVDiffGenRowDiffDebugQuery confirms that the table name is copied into
+// a mismatched row's debug query as is, and is not used as a format, as it
+// can contain '%'.
+func TestVDiffGenRowDiffDebugQuery(t *testing.T) {
+	td := &tableDiffer{
+		selectPks: []int{0},
+		env:       vtenv.NewTestEnv(),
+	}
+	row := []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewInt64(2)}
+
+	got, err := td.genRowDiff("select c1, c2 from `t%v`", row, true, false)
+	require.NoError(t, err)
+	require.Equal(t, "select c1, c2 from `t%v` where c1=1;", got.Query)
 }
 
 func TestVDiffPlanInclude(t *testing.T) {
