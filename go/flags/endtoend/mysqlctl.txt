@@ -56,7 +56,7 @@ Flags:
       --db-ssl-cert string                                          connection ssl certificate
       --db-ssl-key string                                           connection ssl key
       --db-ssl-mode SslMode                                         SSL mode to connect with. One of disabled, preferred, required, verify_ca & verify_identity.
-      --db-tls-min-version string                                   Configures the minimal TLS version negotiated when SSL is enabled. Defaults to TLSv1.2. Options: TLSv1.0, TLSv1.1, TLSv1.2, TLSv1.3.
+      --db-tls-min-version string                                   Configures the minimal TLS version negotiated when SSL is enabled. Defaults to TLSv1.3. Options: TLSv1.3, and TLSv1.2, which is deprecated and removed in v26.
       --dba-idle-timeout duration                                   Idle timeout for dba connections (default 1m0s)
       --dba-pool-size int                                           Size of the connection pool for dba connections (default 20)
   -h, --help[=true|false]                                           help for mysqlctl

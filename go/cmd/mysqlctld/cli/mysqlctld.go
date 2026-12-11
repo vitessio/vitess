@@ -122,7 +122,7 @@ func run(cmd *cobra.Command, args []string) error {
 		mysqld, cnf, err = mysqlctl.CreateMysqldAndMycnf(tabletUID, mysqlSocket, mysqlPort, collationEnv)
 		if err != nil {
 			cancel()
-			return fmt.Errorf("failed to initialize mysql config: %w", err)
+			return fmt.Errorf("failed to initialize mysql config or connection settings: %w", err)
 		}
 		mysqld.OnTerm(onTermFunc)
 
@@ -138,7 +138,7 @@ func run(cmd *cobra.Command, args []string) error {
 		mysqld, cnf, err = mysqlctl.OpenMysqldAndMycnf(tabletUID, collationEnv)
 		if err != nil {
 			cancel()
-			return fmt.Errorf("failed to find mysql config: %w", err)
+			return fmt.Errorf("failed to load mysql config or connection settings: %w", err)
 		}
 		mysqld.OnTerm(onTermFunc)
 

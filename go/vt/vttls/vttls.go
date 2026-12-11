@@ -20,10 +20,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"log/slog"
 	"os"
 	"strings"
 	"sync"
 
+	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/vterrors"
 )
@@ -83,30 +85,55 @@ func (mode *SslMode) Set(value string) error {
 	return vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "Invalid SSL mode specified: %s. Allowed options are disabled, preferred, required, verify_ca, verify_identity", value)
 }
 
-// TLSVersionToNumber converts a text description of the TLS protocol
-// to the internal Go number representation.
-func TLSVersionToNumber(tlsVersion string) (uint16, error) {
-	switch strings.ToLower(tlsVersion) {
-	case "tlsv1.3":
+// TLSVersionToNumber converts a configured minimal TLS version to Go's
+// number for it. An empty value means the default, TLS 1.3, which the
+// post-quantum key exchange that Go offers by default needs. TLSv1.2 is
+// deprecated: the MySQL protocol and LDAP settings accept it so that peers
+// without TLS 1.3 can still connect, and v26 removes it. Those callers
+// lower the MinVersion of the config that ClientConfig or ServerConfig
+// returns, and call WarnDeprecatedTLSMinVersion when the setting loads.
+// On an error it also returns TLS 1.3, so that a caller that ignores the
+// error fails closed.
+func TLSVersionToNumber(version string) (uint16, error) {
+	switch strings.ToLower(version) {
+	case "", "tlsv1.3":
 		return tls.VersionTLS13, nil
-	case "", "tlsv1.2":
+	case "tlsv1.2":
 		return tls.VersionTLS12, nil
-	case "tlsv1.1":
-		return tls.VersionTLS11, nil
-	case "tlsv1.0":
-		return tls.VersionTLS10, nil
+	case "tlsv1.0", "tlsv1.1":
+		return tls.VersionTLS13, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT,
+			"TLS version %s is no longer supported: the minimum is TLSv1.3, "+
+				"or the deprecated TLSv1.2 until v26", version)
 	default:
-		return tls.VersionTLS12, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "Invalid TLS version specified: %s. Allowed options are TLSv1.0, TLSv1.1, TLSv1.2 & TLSv1.3", tlsVersion)
+		return tls.VersionTLS13, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT,
+			"Invalid TLS version specified: %s. Allowed options are TLSv1.3 "+
+				"and, until v26, the deprecated TLSv1.2", version)
 	}
+}
+
+// deprecatedTLSMinVersionWarning is the warning that
+// WarnDeprecatedTLSMinVersion logs.
+const deprecatedTLSMinVersionWarning = "TLSv1.2 as the minimal TLS version is " +
+	"deprecated, and v26 removes it. Peers that support TLS 1.3 still negotiate " +
+	"TLS 1.3, but peers without it use classical key exchange. Set it to TLSv1.3, " +
+	"or unset it, once every peer supports TLS 1.3."
+
+// WarnDeprecatedTLSMinVersion logs that setting asks for the deprecated
+// minimal TLS version TLSv1.2. It is called when the setting loads, at
+// startup, rather than on each connection.
+func WarnDeprecatedTLSMinVersion(setting string) {
+	log.Warn(deprecatedTLSMinVersionWarning, slog.String("setting", setting))
 }
 
 var onceByKeys = sync.Map{}
 
 // ClientConfig returns the TLS config to use for a client to
-// connect to a server with the provided parameters.
-func ClientConfig(mode SslMode, cert, key, ca, crl, name string, minTLSVersion uint16) (*tls.Config, error) {
+// connect to a server with the provided parameters. It requires TLS 1.3:
+// only a caller whose setting asks for the deprecated TLSv1.2, see
+// TLSVersionToNumber, lowers its MinVersion.
+func ClientConfig(mode SslMode, cert, key, ca, crl, name string) (*tls.Config, error) {
 	config := &tls.Config{
-		MinVersion: minTLSVersion,
+		MinVersion: tls.VersionTLS13,
 	}
 
 	// Load the client-side cert & key if any.
@@ -239,10 +266,12 @@ func ServerTLSEnabled(cert, key, crl string) (bool, error) {
 }
 
 // ServerConfig returns the TLS config to use for a server to
-// accept client connections.
-func ServerConfig(cert, key, ca, crl, serverCA string, minTLSVersion uint16) (*tls.Config, error) {
+// accept client connections. It requires TLS 1.3: only a caller whose
+// setting asks for the deprecated TLSv1.2, see TLSVersionToNumber, lowers
+// its MinVersion.
+func ServerConfig(cert, key, ca, crl, serverCA string) (*tls.Config, error) {
 	config := &tls.Config{
-		MinVersion: minTLSVersion,
+		MinVersion: tls.VersionTLS13,
 	}
 
 	var certificates *[]tls.Certificate

@@ -23,6 +23,7 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -39,9 +40,12 @@ import (
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/log/logtest"
 	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vttls"
 	"vitess.io/vitess/go/yaml2"
 
 	querypb "vitess.io/vitess/go/vt/proto/query"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 func TestInit(t *testing.T) {
@@ -50,7 +54,7 @@ func TestInit(t *testing.T) {
 		dbaParams: mysql.ConnParams{Host: "host"},
 		Charset:   "utf8",
 	}
-	dbConfigs.InitWithSocket("default", collations.MySQL8())
+	require.NoError(t, dbConfigs.InitWithSocket("default", collations.MySQL8()))
 	assert.Equal(t, mysql.ConnParams{UnixSocket: "socket", Charset: collations.CollationUtf8mb3ID}, dbConfigs.appParams)
 	assert.Equal(t, mysql.ConnParams{Host: "host", Charset: collations.CollationUtf8mb3ID}, dbConfigs.dbaParams)
 	assert.Equal(t, mysql.ConnParams{UnixSocket: "default", Charset: collations.CollationUtf8mb3ID}, dbConfigs.appdebugParams)
@@ -87,7 +91,7 @@ func TestInit(t *testing.T) {
 		},
 	}
 	logs := logtest.Capture(t, slog.LevelInfo)
-	dbConfigs.InitWithSocket("default", collations.MySQL8())
+	require.NoError(t, dbConfigs.InitWithSocket("default", collations.MySQL8()))
 
 	record := logs.Record(t, "DBConfigs")
 	assert.Equal(t, "INFO", record["level"])
@@ -172,7 +176,7 @@ func TestInit(t *testing.T) {
 			Flags: 2,
 		},
 	}
-	dbConfigs.InitWithSocket("default", collations.MySQL8())
+	require.NoError(t, dbConfigs.InitWithSocket("default", collations.MySQL8()))
 	want = mysql.ConnParams{
 		Host:       "a",
 		Port:       1,
@@ -207,6 +211,179 @@ func TestInit(t *testing.T) {
 		Charset:    collations.CollationUtf8mb3ID,
 	}
 	assert.Equal(t, want, dbConfigs.dbaParams)
+
+	// A minimal TLS version that the TLS handshake would reject stops
+	// the initialization, but only for users whose connections use TLS.
+	// The deprecated TLSv1.2 is accepted with one warning, however many
+	// users use it.
+	tlsCases := []struct {
+		name          string
+		sslMode       vttls.SslMode
+		socket        string
+		tlsMinVersion string
+		// socketOnly leaves the host and the default socket unset, as
+		// VTTablet does when only --db-socket is set.
+		socketOnly bool
+		// appUseTCP makes the app user connect over TCP to the port.
+		appUseTCP bool
+		// replUseSSL makes the repl user, which configures replication,
+		// use TLS too.
+		replUseSSL bool
+		// legacyFlags enables TLS with the CapabilityClientSSL flag
+		// instead of UseSSL and an SSL mode.
+		legacyFlags bool
+		wantErr     string
+		wantWarning bool
+		// wantReplicationWarning expects the warning that the setting
+		// doesn't cover replication.
+		wantReplicationWarning bool
+	}{{
+		name:          "a disallowed version with TLS in use",
+		sslMode:       vttls.Required,
+		tlsMinVersion: "TLSv1.1",
+		wantErr:       "for the app user: TLS version TLSv1.1 is no longer supported",
+	}, {
+		name:          "a disallowed version with TLS preferred over TCP",
+		sslMode:       vttls.Preferred,
+		tlsMinVersion: "TLSv1.0",
+		wantErr:       "for the app user: TLS version TLSv1.0 is no longer supported",
+	}, {
+		name:          "an unknown version with TLS in use",
+		sslMode:       vttls.VerifyIdentity,
+		tlsMinVersion: "TLSv9",
+		wantErr:       "for the app user: Invalid TLS version specified: TLSv9",
+	}, {
+		name:          "the deprecated version with TLS in use",
+		sslMode:       vttls.Required,
+		tlsMinVersion: "TLSv1.2",
+		wantWarning:   true,
+	}, {
+		name:                   "the deprecated version with TLS for replication",
+		sslMode:                vttls.Required,
+		tlsMinVersion:          "TLSv1.2",
+		replUseSSL:             true,
+		wantWarning:            true,
+		wantReplicationWarning: true,
+	}, {
+		// Replication over the socket doesn't use TLS in preferred mode.
+		name:          "the deprecated version with TLS preferred for replication over a socket",
+		sslMode:       vttls.Preferred,
+		socket:        "b",
+		tlsMinVersion: "TLSv1.2",
+		replUseSSL:    true,
+	}, {
+		name:          "the allowed version with TLS for replication",
+		sslMode:       vttls.Required,
+		tlsMinVersion: "TLSv1.3",
+		replUseSSL:    true,
+	}, {
+		name:          "the allowed version with TLS in use",
+		sslMode:       vttls.Required,
+		tlsMinVersion: "TLSv1.3",
+	}, {
+		name:          "the default version with TLS in use",
+		sslMode:       vttls.Required,
+		tlsMinVersion: "",
+	}, {
+		name:          "a disallowed version with TLS disabled",
+		sslMode:       vttls.Disabled,
+		tlsMinVersion: "TLSv1.1",
+	}, {
+		name:          "the deprecated version with TLS disabled",
+		sslMode:       vttls.Disabled,
+		tlsMinVersion: "TLSv1.2",
+	}, {
+		name:          "a disallowed version with TLS preferred over a unix socket",
+		sslMode:       vttls.Preferred,
+		socket:        "b",
+		tlsMinVersion: "TLSv1.1",
+	}, {
+		// erepl gets neither the global socket nor a default one, so
+		// preferred counts as TLS for it alone, and nothing connects as it.
+		name:          "a disallowed version with TLS preferred over only the global socket",
+		sslMode:       vttls.Preferred,
+		socket:        "b",
+		socketOnly:    true,
+		tlsMinVersion: "TLSv1.1",
+	}, {
+		// Without a host, the app user connects to localhost over TCP.
+		name:          "a disallowed version with TLS preferred over TCP to the global port",
+		sslMode:       vttls.Preferred,
+		socket:        "b",
+		socketOnly:    true,
+		appUseTCP:     true,
+		tlsMinVersion: "TLSv1.1",
+		wantErr:       "for the app user: TLS version TLSv1.1 is no longer supported",
+	}, {
+		name:          "a disallowed version with TLS enabled by the legacy flag",
+		legacyFlags:   true,
+		tlsMinVersion: "TLSv1.1",
+		wantErr:       "for the app user: TLS version TLSv1.1 is no longer supported",
+	}, {
+		// The legacy flag enables TLS for every user, repl included.
+		name:                   "the deprecated version with TLS enabled by the legacy flag",
+		legacyFlags:            true,
+		tlsMinVersion:          "TLSv1.2",
+		wantWarning:            true,
+		wantReplicationWarning: true,
+	}}
+	for _, tc := range tlsCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dbConfigs := DBConfigs{
+				Host:          "a",
+				Port:          1,
+				Socket:        tc.socket,
+				SslMode:       tc.sslMode,
+				TLSMinVersion: tc.tlsMinVersion,
+				// The dba and app users connect with TLS.
+				Dba: UserConfig{User: "dba", UseSSL: true},
+				App: UserConfig{User: "app", UseSSL: true},
+			}
+			defaultSocketFile := "default"
+			if tc.socketOnly {
+				dbConfigs.Host = ""
+				defaultSocketFile = ""
+				// As VTTablet's --db-erepl-use-ssl default does.
+				dbConfigs.externalRepl.UseSSL = true
+			}
+			dbConfigs.App.UseTCP = tc.appUseTCP
+			dbConfigs.Repl.UseSSL = tc.replUseSSL
+			if tc.legacyFlags {
+				dbConfigs.Flags = mysql.CapabilityClientSSL
+				dbConfigs.Dba.UseSSL = false
+				dbConfigs.App.UseSSL = false
+			}
+			logs := logtest.Capture(t, slog.LevelWarn)
+			err := dbConfigs.InitWithSocket(defaultSocketFile, collations.MySQL8())
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+				return
+			}
+			require.NoError(t, err)
+			var warnings []string
+			replicationWarnings := 0
+			for _, record := range logs.Records(t) {
+				msg := record["msg"].(string)
+				if strings.Contains(msg, "minimal TLS version is deprecated") {
+					warnings = append(warnings, record["setting"].(string))
+				}
+				if strings.Contains(msg, "doesn't apply to MySQL replication") {
+					replicationWarnings++
+				}
+			}
+			wantReplicationWarnings := 0
+			if tc.wantReplicationWarning {
+				wantReplicationWarnings = 1
+			}
+			assert.Equal(t, wantReplicationWarnings, replicationWarnings)
+			if tc.wantWarning {
+				assert.Equal(t, []string{"--db-tls-min-version or tlsMinVersion"}, warnings)
+			} else {
+				assert.Empty(t, warnings)
+			}
+		})
+	}
 }
 
 func TestUseTCP(t *testing.T) {
@@ -223,7 +400,7 @@ func TestUseTCP(t *testing.T) {
 		},
 		Charset: "utf8",
 	}
-	dbConfigs.InitWithSocket("default", collations.MySQL8())
+	require.NoError(t, dbConfigs.InitWithSocket("default", collations.MySQL8()))
 
 	want := mysql.ConnParams{
 		Host:    "a",
@@ -256,7 +433,7 @@ func TestMultiStatementsAreNotNegotiated(t *testing.T) {
 		App:     UserConfig{User: "app"},
 		Dba:     UserConfig{User: "dba"},
 	}
-	dbConfigs.InitWithSocket("default", collations.MySQL8())
+	require.NoError(t, dbConfigs.InitWithSocket("default", collations.MySQL8()))
 
 	// Walk the connectors off the type rather than off a list kept by hand, so
 	// that a connector added later cannot be quietly left out.

@@ -142,7 +142,7 @@ func startMysqld(ctx context.Context, uid uint32) (mysqld *mysqlctl.Mysqld, cnf 
 	if _, statErr := os.Stat(mycnfFile); os.IsNotExist(statErr) {
 		mysqld, cnf, err = mysqlctl.CreateMysqldAndMycnf(uid, "", mysqlPort, env.CollationEnv())
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to initialize mysql config :%w", err)
+			return nil, nil, fmt.Errorf("failed to initialize mysql config or connection settings: %w", err)
 		}
 		if err := mysqld.Init(ctx, cnf, ""); err != nil {
 			return nil, nil, fmt.Errorf("failed to initialize mysql :%w", err)
@@ -150,7 +150,7 @@ func startMysqld(ctx context.Context, uid uint32) (mysqld *mysqlctl.Mysqld, cnf 
 	} else {
 		mysqld, cnf, err = mysqlctl.OpenMysqldAndMycnf(uid, env.CollationEnv())
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to find mysql config: %w", err)
+			return nil, nil, fmt.Errorf("failed to load mysql config or connection settings: %w", err)
 		}
 		err = mysqld.RefreshConfig(ctx, cnf)
 		if err != nil {
@@ -231,7 +231,9 @@ func run(cmd *cobra.Command, args []string) (err error) {
 		// We want to ensure we can write to this database
 		mysqld.SetReadOnly(ctx, false)
 	} else {
-		dbconfigs.GlobalDBConfigs.InitWithSocket("", env.CollationEnv())
+		if err := dbconfigs.GlobalDBConfigs.InitWithSocket("", env.CollationEnv()); err != nil {
+			return err
+		}
 		mysqld.Mysqld = mysqlctl.NewMysqld(&dbconfigs.GlobalDBConfigs)
 		servenv.OnClose(mysqld.Mysqld.Close)
 	}

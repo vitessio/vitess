@@ -1121,8 +1121,7 @@ func TestTLSServer(t *testing.T) {
 		path.Join(root, "server-key.pem"),
 		path.Join(root, "ca-cert.pem"),
 		"",
-		"",
-		tls.VersionTLS12)
+		"")
 	require.NoError(t, err)
 	l.TLSConfig.Store(serverConfig)
 	go l.Accept()
@@ -1189,8 +1188,7 @@ func TestTLSRequired(t *testing.T) {
 		path.Join(root, "server-key.pem"),
 		path.Join(root, "ca-cert.pem"),
 		path.Join(root, "ca-crl.pem"),
-		"",
-		tls.VersionTLS12)
+		"")
 	require.NoError(t, err)
 
 	authServer := NewAuthServerStatic("", "", 0)
@@ -1301,8 +1299,7 @@ func TestCachingSha2PasswordAuthWithTLS(t *testing.T) {
 		path.Join(root, "server-key.pem"),
 		path.Join(root, "ca-cert.pem"),
 		"",
-		"",
-		tls.VersionTLS12)
+		"")
 	require.NoError(t, err, "TLSServerConfig failed: %v", err)
 	// Setup the right parameters.
 	params := &ConnParams{
@@ -1387,8 +1384,7 @@ func TestCachingSha2PasswordAuthWithMoreData(t *testing.T) {
 		path.Join(root, "server-key.pem"),
 		path.Join(root, "ca-cert.pem"),
 		"",
-		"",
-		tls.VersionTLS12)
+		"")
 	require.NoError(t, err, "TLSServerConfig failed: %v", err)
 	// Setup the right parameters.
 	params := &ConnParams{

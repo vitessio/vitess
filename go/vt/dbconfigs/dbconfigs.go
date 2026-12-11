@@ -22,6 +22,7 @@ package dbconfigs
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"log/slog"
 	"os"
@@ -150,7 +151,7 @@ func registerBaseFlags(fs *pflag.FlagSet) {
 	utils.SetFlagStringVar(fs, &GlobalDBConfigs.SslCaPath, "db-ssl-ca-path", "", "connection ssl ca path")
 	utils.SetFlagStringVar(fs, &GlobalDBConfigs.SslCert, "db-ssl-cert", "", "connection ssl certificate")
 	utils.SetFlagStringVar(fs, &GlobalDBConfigs.SslKey, "db-ssl-key", "", "connection ssl key")
-	utils.SetFlagStringVar(fs, &GlobalDBConfigs.TLSMinVersion, "db-tls-min-version", "", "Configures the minimal TLS version negotiated when SSL is enabled. Defaults to TLSv1.2. Options: TLSv1.0, TLSv1.1, TLSv1.2, TLSv1.3.")
+	utils.SetFlagStringVar(fs, &GlobalDBConfigs.TLSMinVersion, "db-tls-min-version", "", "Configures the minimal TLS version negotiated when SSL is enabled. Defaults to TLSv1.3. Options: TLSv1.3, and TLSv1.2, which is deprecated and removed in v26.")
 	utils.SetFlagStringVar(fs, &GlobalDBConfigs.ServerName, "db-server-name", "", "server name of the DB we are connecting to.")
 	utils.SetFlagIntVar(fs, &GlobalDBConfigs.ConnectTimeoutMilliseconds, "db-connect-timeout-ms", 0, "connection timeout to mysqld in milliseconds (0 for no timeout)")
 	utils.SetFlagBoolVar(fs, &GlobalDBConfigs.EnableQueryInfo, "db-conn-query-info", false, "enable parsing and processing of QUERY_OK info fields")
@@ -404,6 +405,15 @@ func (dbcfgs *DBConfigs) Clone() *DBConfigs {
 	return &result
 }
 
+// replicationTLSMinVersionWarning is logged when the repl user uses TLS
+// with the deprecated TLSv1.2, because the setting doesn't change the TLS
+// version that Vitess asks the replica's mysqld for.
+const replicationTLSMinVersionWarning = "The deprecated TLSv1.2 minimal TLS version " +
+	"doesn't apply to MySQL replication: Vitess configures replication over TLS with " +
+	"SOURCE_TLS_VERSION = 'TLSv1.3' (MASTER_TLS_VERSION before MySQL 8.0.26), so " +
+	"replication fails when the source's or the replica's mysqld lacks TLS 1.3. " +
+	"MariaDB replication has no such setting."
+
 // InitWithSocket will initialize all the necessary connection parameters.
 // Precedence is as follows: if UserConfig settings are set,
 // they supersede all other settings.
@@ -411,7 +421,14 @@ func (dbcfgs *DBConfigs) Clone() *DBConfigs {
 // parameters. This is only for legacy support.
 // If no per-user parameters are supplied, then the defaultSocketFile
 // is used to initialize the per-user conn params.
-func (dbcfgs *DBConfigs) InitWithSocket(defaultSocketFile string, collationEnv *collations.Environment) {
+// It returns an error when a user's connections use TLS and the
+// configured minimal TLS version is not allowed, and logs a deprecation
+// warning when they use TLS with the deprecated TLSv1.2.
+func (dbcfgs *DBConfigs) InitWithSocket(
+	defaultSocketFile string, collationEnv *collations.Environment,
+) error {
+	tlsDeprecated := false
+	replicationTLSDeprecated := false
 	for _, userKey := range All {
 		uc, cp := dbcfgs.getParams(userKey)
 		// TODO @rafael: For ExternalRepl we need to respect the provided host / port
@@ -457,12 +474,45 @@ func (dbcfgs *DBConfigs) InitWithSocket(defaultSocketFile string, collationEnv *
 			cp.SslCaPath = dbcfgs.SslCaPath
 			cp.SslCert = dbcfgs.SslCert
 			cp.SslKey = dbcfgs.SslKey
-			cp.TLSMinVersion = dbcfgs.TLSMinVersion
 			cp.ServerName = dbcfgs.ServerName
 		}
+		// The legacy CapabilityClientSSL flag enables TLS without UseSSL,
+		// so the minimal TLS version applies to every user: it only takes
+		// effect when the connection uses TLS.
+		cp.TLSMinVersion = dbcfgs.TLSMinVersion
+		// A connection checks the minimal TLS version only when it starts
+		// its TLS handshake. Check it here too, so that a process whose
+		// connections can't succeed fails at startup instead. A user with
+		// no host, socket or port, such as erepl when only the global
+		// socket is set, has no connection to check. Without a host or a
+		// socket, a port still reaches localhost over TCP.
+		hasAddress := cp.Host != "" || cp.UnixSocket != "" || cp.Port != 0
+		if hasAddress && cp.SslEnabled() {
+			tlsMinVersion, err := vttls.TLSVersionToNumber(cp.TLSMinVersion)
+			if err != nil {
+				return vterrors.Wrapf(err, "invalid minimal TLS version for the %s user", userKey)
+			}
+			if tlsMinVersion < tls.VersionTLS13 {
+				tlsDeprecated = true
+				// The repl user's params decide whether replication uses
+				// TLS, but mysqld negotiates it with the SOURCE_TLS_VERSION
+				// that Vitess sets.
+				if userKey == Repl {
+					replicationTLSDeprecated = true
+				}
+			}
+		}
+	}
+	// The users share one setting, so it is named once.
+	if tlsDeprecated {
+		vttls.WarnDeprecatedTLSMinVersion("--db-tls-min-version or tlsMinVersion")
+	}
+	if replicationTLSDeprecated {
+		log.Warn(replicationTLSMinVersionWarning)
 	}
 
 	log.Info("DBConfigs", slog.String("db_configs", dbcfgs.String()))
+	return nil
 }
 
 func (dbcfgs *DBConfigs) getParams(userKey string) (*UserConfig, *mysql.ConnParams) {
