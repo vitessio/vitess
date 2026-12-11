@@ -22,7 +22,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1310,7 +1312,10 @@ func TestReconcileErrantGTIDGaugeDeletesSeriesOfRemovedTablet(t *testing.T) {
 	currentErrantGTIDCount.Set(stayingAlias, 1)
 	currentErrantGTIDCount.Set(missingAlias, 1)
 
-	ReconcileErrantGTIDGauge()
+	keys := slices.Collect(maps.Keys(currentErrantGTIDCount.Counts()))
+	present, err := ReadTabletAliasesInBackend()
+	require.NoError(t, err)
+	ReconcileErrantGTIDGauge(keys, present)
 
 	count, ok := currentErrantGTIDCount.Counts()[stayingAlias]
 	require.True(t, ok, "a tablet still in the backend must keep its gauge series")

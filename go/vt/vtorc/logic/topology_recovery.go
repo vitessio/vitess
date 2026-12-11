@@ -1502,9 +1502,11 @@ func updateDetectedProblemsGauge(analysisByShard map[string][]*inst.DetectionAna
 // series recreated by a late in-flight poll after a tablet was forgotten is
 // cleaned up on the next tick.
 func reconcileGaugeSeries() {
-	// Snapshot the series keys before reading the backend, so a series
-	// created while we read is not deleted by mistake.
-	keys := slices.Collect(maps.Keys(detectedProblems.Counts()))
+	// Snapshot both gauges' series keys before reading the backend, so a series
+	// created while we read is not deleted by mistake. Then read the tablet
+	// aliases once and reconcile both gauges against that one result.
+	problemKeys := slices.Collect(maps.Keys(detectedProblems.Counts()))
+	errantKeys := slices.Collect(maps.Keys(inst.ErrantGTIDGaugeCounts()))
 	present, err := inst.ReadTabletAliasesInBackend()
 	if err != nil {
 		log.Error("Failed to read tablets for gauge series reconciliation", slog.Any("error", err))
@@ -1519,14 +1521,15 @@ func reconcileGaugeSeries() {
 	}
 
 	aliasIndex := slices.Index(detectedProblemsLabels, "TabletAlias")
-	for _, key := range keys {
+	for _, key := range problemKeys {
 		parts := strings.Split(key, ".")
 		if aliasIndex >= len(parts) || escaped[parts[aliasIndex]] {
 			continue
 		}
 		detectedProblems.DeleteKey(key)
 	}
-	inst.ReconcileErrantGTIDGauge()
+	// The errant-GTID gauge is single-label, so its keys are the raw aliases.
+	inst.ReconcileErrantGTIDGauge(errantKeys, present)
 }
 
 func postPrsCompletion(topologyRecovery *TopologyRecovery, analysisEntry *inst.DetectionAnalysis, promotedReplica *inst.Instance) {

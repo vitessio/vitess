@@ -180,9 +180,9 @@ func TestRefreshTabletsDeletesSeriesOfDeletedTablet(t *testing.T) {
 	assert.True(t, ok, "the dotted-cell tablet's detected-problems series must survive the tick while its vitess_tablet row exists")
 	_, ok = detectedProblems.Counts()[stayingKey]
 	assert.True(t, ok, "the sibling tablet's detected-problems series must survive the tick")
-	_, ok = inst.ErrantGTIDCountsForTest()[forgottenAlias]
+	_, ok = inst.ErrantGTIDGaugeCounts()[forgottenAlias]
 	assert.True(t, ok, "the dotted-cell tablet's errant-GTID series must survive the tick while its vitess_tablet row exists")
-	assert.EqualValues(t, 1, inst.ErrantGTIDCountsForTest()[stayingAlias],
+	assert.EqualValues(t, 1, inst.ErrantGTIDGaugeCounts()[stayingAlias],
 		"the sibling tablet's errant-GTID series must survive the tick")
 
 	// Delete the dotted-cell tablet from the topo and refresh again: the
@@ -198,9 +198,9 @@ func TestRefreshTabletsDeletesSeriesOfDeletedTablet(t *testing.T) {
 	assert.False(t, ok, "the deleted tablet's detected-problems series must be deleted by the reconcile step")
 	_, ok = detectedProblems.Counts()[stayingKey]
 	assert.True(t, ok, "the sibling tablet's detected-problems series must survive the reconcile step")
-	_, ok = inst.ErrantGTIDCountsForTest()[forgottenAlias]
+	_, ok = inst.ErrantGTIDGaugeCounts()[forgottenAlias]
 	assert.False(t, ok, "the deleted tablet's errant-GTID series must be deleted by the reconcile step")
-	assert.EqualValues(t, 1, inst.ErrantGTIDCountsForTest()[stayingAlias],
+	assert.EqualValues(t, 1, inst.ErrantGTIDGaugeCounts()[stayingAlias],
 		"the sibling tablet's errant-GTID series must survive the reconcile step")
 }
 
