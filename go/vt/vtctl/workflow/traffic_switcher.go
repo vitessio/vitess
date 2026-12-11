@@ -1205,6 +1205,21 @@ func (ts *trafficSwitcher) cancelMigration(ctx context.Context, sm *StreamMigrat
 	cmCtx, cmCancel := context.WithTimeout(wcCtx, cmTimeout)
 	defer cmCancel()
 
+	// Once the keyspace locks are lost another vtctld may own the workflow, and
+	// reverting any further could undo its work, so we stop instead.
+	stopIfLocksLost := func() error {
+		if err := checkKeyspaceLocksHeld(cmCtx, ts, false, false); err != nil {
+			cancelErrs.RecordError(err)
+			ts.Logger().Errorf("Cancel migration stopped (%v): %v", ts.WorkflowName(), err)
+			return vterrors.Wrap(cancelErrs.AggrError(vterrors.Aggregate), "cancel migration stopped, manual cleanup work may be necessary")
+		}
+		return nil
+	}
+
+	if err := stopIfLocksLost(); err != nil {
+		return err
+	}
+
 	if ts.MigrationType() == binlogdatapb.MigrationType_TABLES {
 		if !ts.IsMultiTenantMigration() {
 			ts.Logger().Infof("cancelMigration (%v): adding denied tables to target", ts.WorkflowName())
@@ -1221,11 +1236,17 @@ func (ts *trafficSwitcher) cancelMigration(ctx context.Context, sm *StreamMigrat
 		ts.Logger().Errorf("Cancel migration failed (%v): could not revert denied tables / shard access: %v", ts.WorkflowName(), err)
 	}
 
+	if err := stopIfLocksLost(); err != nil {
+		return err
+	}
 	if err := sm.CancelStreamMigrations(cmCtx); err != nil {
 		cancelErrs.RecordError(fmt.Errorf("could not cancel stream migrations: %v", err))
 		ts.Logger().Errorf("Cancel migration failed (%v): could not cancel stream migrations: %v", ts.WorkflowName(), err)
 	}
 
+	if err := stopIfLocksLost(); err != nil {
+		return err
+	}
 	ts.Logger().Infof("cancelMigration (%v): restarting vreplication workflows", ts.WorkflowName())
 	err = ts.ForAllTargets(func(target *MigrationTarget) error {
 		query := fmt.Sprintf("update _vt.vreplication set state='Running', message='' where db_name=%s and workflow=%s",
@@ -1238,6 +1259,9 @@ func (ts *trafficSwitcher) cancelMigration(ctx context.Context, sm *StreamMigrat
 		ts.Logger().Errorf("Cancel migration failed (%v): could not restart vreplication: %v", ts.WorkflowName(), err)
 	}
 
+	if err := stopIfLocksLost(); err != nil {
+		return err
+	}
 	if strings.HasSuffix(ts.WorkflowName(), reverseSuffix) {
 		// We are canceling a ReverseTraffic, so the reverse workflow is the
 		// original one: put it back as it was before the switch, frozen,
