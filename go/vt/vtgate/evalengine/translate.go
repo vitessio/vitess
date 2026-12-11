@@ -572,6 +572,9 @@ type Config struct {
 	NoCompilation     bool
 	SQLMode           SQLMode
 	Environment       *vtenv.Environment
+	// ForVindex permits runtime typing for a direct routing-key expression,
+	// whose result is used as a value and has no field metadata.
+	ForVindex bool
 }
 
 func Translate(e sqlparser.Expr, cfg *Config) (Expr, error) {
@@ -600,6 +603,9 @@ func Translate(e sqlparser.Expr, cfg *Config) (Expr, error) {
 
 	if len(ast.untyped) == 0 && !cfg.NoCompilation {
 		comp := compiler{collation: cfg.Collation, env: cfg.Environment, sqlmode: cfg.SQLMode}
+		if cfg.ForVindex {
+			comp.vindexKey = expr
+		}
 		return comp.compile(expr)
 	}
 
@@ -608,6 +614,7 @@ func Translate(e sqlparser.Expr, cfg *Config) (Expr, error) {
 		ir:        expr,
 		collation: cfg.Collation,
 		needTypes: ast.untyped,
+		forVindex: cfg.ForVindex,
 	}, nil
 }
 
@@ -623,15 +630,18 @@ type typedExpr struct {
 	err      error
 }
 
-func (typed *typedExpr) compile(env *vtenv.Environment, expr IR, collation collations.ID, sqlmode SQLMode) (*CompiledExpr, error) {
+func (typed *typedExpr) compile(u *UntypedExpr, sqlmode SQLMode) (*CompiledExpr, error) {
 	typed.once.Do(func() {
 		comp := compiler{
-			env:          env,
-			collation:    collation,
+			env:          u.env,
+			collation:    u.collation,
 			dynamicTypes: typed.types,
 			sqlmode:      sqlmode,
 		}
-		typed.compiled, typed.err = comp.compile(expr)
+		if u.forVindex {
+			comp.vindexKey = u.ir
+		}
+		typed.compiled, typed.err = comp.compile(u.ir)
 	})
 	return typed.compiled, typed.err
 }
@@ -649,6 +659,7 @@ type UntypedExpr struct {
 	ir IR
 	// collation is the default collation for the translated expression
 	collation collations.ID
+	forVindex bool
 	// needTypes are the IR nodes in ir that could not be typed ahead of time: these must
 	// necessarily be either Column or BindVariable nodes, as all other nodes can always
 	// be statically typed. The dynamicTypeOffset field on each node is the offset of
@@ -700,7 +711,7 @@ func (u *UntypedExpr) Compile(env *ExpressionEnv) (*CompiledExpr, error) {
 	if err != nil {
 		return nil, err
 	}
-	return typed.compile(u.env, u.ir, u.collation, env.sqlmode)
+	return typed.compile(u, env.sqlmode)
 }
 
 func (u *UntypedExpr) typeof(env *ExpressionEnv) (ctype, error) {

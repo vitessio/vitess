@@ -1677,6 +1677,13 @@ func dateTimeUnixTimestamp(env *ExpressionEnv, date eval, scale int32) evalNumer
 	switch e := date.(type) {
 	case *evalTemporal:
 		dt = e.toDateTime(int(e.prec), env.now)
+	case *evalBytes:
+		if parsed, prec, ok := datetime.ParseUnixTimestampString(e.string()); ok {
+			if scale < 0 {
+				scale = int32(prec)
+			}
+			dt = newEvalDateTime(parsed, prec, false)
+		}
 	default:
 		prec := -1
 		if d, ok := date.(*evalDecimal); ok && d.length > maxTimePrec {
@@ -1730,7 +1737,15 @@ func unixTimestampZero(scale int32) evalNumeric {
 	if scale <= 0 {
 		return newEvalInt64(0)
 	}
-	return newEvalDecimalWithPrec(decimal.Zero, scale)
+	return newEvalDecimalWithPrec(decimal.New(0, -scale), scale)
+}
+
+func normalizedUnixTimestampScale(arg IR) (int32, bool) {
+	bv, ok := arg.(*BindVariable)
+	if ok && bv.Type == sqltypes.VarChar && bv.Size > 0 {
+		return cappedTemporalPrecision(bv.Scale), true
+	}
+	return 0, false
 }
 
 func (b *builtinUnixTimestamp) eval(env *ExpressionEnv) (eval, error) {
@@ -1747,7 +1762,11 @@ func (b *builtinUnixTimestamp) eval(env *ExpressionEnv) (eval, error) {
 		return nil, nil
 	}
 
-	return dateTimeUnixTimestamp(env, date, -1), nil
+	scale, ok := normalizedUnixTimestampScale(b.Arguments[0])
+	if !ok {
+		scale = -1
+	}
+	return dateTimeUnixTimestamp(env, date, scale), nil
 }
 
 func (call *builtinUnixTimestamp) constant() bool {
@@ -1769,8 +1788,15 @@ func (call *builtinUnixTimestamp) compile(c *compiler) (ctype, error) {
 	}
 	skip := c.compileNullCheck1(arg)
 
-	scale := call.resultScale(c, arg)
-	c.asm.Fn_UNIX_TIMESTAMP1(scale)
+	valueScale := call.resultScale(arg)
+	scale := valueScale
+	if scale < 0 {
+		scale = maxTimePrec
+		if c.vindexKey != call {
+			valueScale = scale
+		}
+	}
+	c.asm.Fn_UNIX_TIMESTAMP1(valueScale)
 	c.asm.jumpDestination(skip)
 
 	if scale == 0 {
@@ -1779,7 +1805,7 @@ func (call *builtinUnixTimestamp) compile(c *compiler) (ctype, error) {
 	return ctype{Type: sqltypes.Decimal, Size: decimalSizeBase + scale, Scale: scale, Col: collationNumeric, Flag: arg.Flag}, nil
 }
 
-func (call *builtinUnixTimestamp) resultScale(c *compiler, arg ctype) int32 {
+func (call *builtinUnixTimestamp) resultScale(arg ctype) int32 {
 	switch arg.Type {
 	case sqltypes.Decimal:
 		return min(max(arg.Scale, 0), maxTimePrec)
@@ -1791,11 +1817,17 @@ func (call *builtinUnixTimestamp) resultScale(c *compiler, arg ctype) int32 {
 		if arg.isHexOrBitLiteral() {
 			return 0
 		}
+		if scale, ok := normalizedUnixTimestampScale(call.Arguments[0]); ok {
+			return scale
+		}
 		if lit, ok := call.Arguments[0].(*Literal); ok {
-			if dt := evalToDateTime(lit.inner, -1, time.Now(), c.sqlmode.AllowZeroDate()); dt != nil {
-				return int32(dt.prec)
+			if str, ok := lit.inner.(*evalBytes); ok {
+				if _, precision, ok := datetime.ParseUnixTimestampString(str.string()); ok {
+					return int32(precision)
+				}
 			}
 		}
+		return -1
 	}
 	return maxTimePrec
 }

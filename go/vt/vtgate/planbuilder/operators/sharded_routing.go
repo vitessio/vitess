@@ -734,6 +734,7 @@ func makeEvalEngineExpr(ctx *plancontext.PlanningContext, n sqlparser.Expr) eval
 		Collation:   ctx.SemTable.Collation,
 		ResolveType: ctx.TypeForExpr,
 		Environment: ctx.VSchema.Environment(),
+		ForVindex:   true,
 	}
 
 	_ = ctx.SemTable.ForeachExprEquality(n, func(expr sqlparser.Expr) error {

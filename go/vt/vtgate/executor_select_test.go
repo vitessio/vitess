@@ -1521,6 +1521,17 @@ func TestSelectNormalizedRoundingPrecision(t *testing.T) {
 		{"round(12.55, -1)", sqltypes.Decimal, 0, "10"},
 		{"truncate(12.55, -1)", sqltypes.Decimal, 0, "10"},
 		{"unix_timestamp(20200102030405.12)", sqltypes.Decimal, 2, "1577934245.12"},
+		{"unix_timestamp('2020-01-02 03:04:05')", sqltypes.Int64, 0, "1577934245"},
+		{"unix_timestamp('2020-01-02 03:04:05.123')", sqltypes.Decimal, 3, "1577934245.123"},
+		{"unix_timestamp('2020-01-02 03:04:06 ')", sqltypes.Int64, 0, "1577934246"},
+		{"unix_timestamp('20200102030407.120')", sqltypes.Decimal, 3, "1577934247.120"},
+		{"unix_timestamp('0000-00-00 00:00:00.000 ')", sqltypes.Decimal, 3, "0.000"},
+		{"round(12.55, '1')", sqltypes.Decimal, 1, "12.6"},
+		{"round(12.55, 1.0)", sqltypes.Decimal, 1, "12.6"},
+		{"round(12.56, 1.5)", sqltypes.Decimal, 2, "12.56"},
+		{"truncate(12.56, 1.5)", sqltypes.Decimal, 2, "12.56"},
+		{"round(12.56, '1.5')", sqltypes.Decimal, 1, "12.6"},
+		{"truncate(12.56, '1.5')", sqltypes.Decimal, 1, "12.5"},
 		{"round(" + input + ", @digits)", sqltypes.Decimal, 6, "20200102030405.120000"},
 		{"truncate(" + input + ", @digits)", sqltypes.Decimal, 6, "20200102030405.120000"},
 		{"unix_timestamp(round(" + input + ", @digits))", sqltypes.Decimal, 6, "1577934245.120000"},
@@ -1538,6 +1549,19 @@ func TestSelectNormalizedRoundingPrecision(t *testing.T) {
 				assert.Equal(t, tc.value, result.Rows[0][0].ToString())
 			}
 		})
+	}
+}
+
+// TestSelectNormalizedRoundingColumnNames checks that equivalent digits do not
+// merge cached projections whose implicit column names are different.
+func TestSelectNormalizedRoundingColumnNames(t *testing.T) {
+	executor, _, _, _, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
+	session := &vtgatepb.Session{TargetString: "@primary"}
+	for _, digits := range []string{"'1'", "1.0"} {
+		result, err := executorExec(ctx, executor, session, "select round(12.56, "+digits+")", nil)
+		require.NoError(t, err)
+		require.Len(t, result.Fields, 1)
+		assert.Contains(t, result.Fields[0].Name, ", "+digits+")")
 	}
 }
 

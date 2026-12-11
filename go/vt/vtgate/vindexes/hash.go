@@ -25,6 +25,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/key"
@@ -40,6 +41,8 @@ var (
 // Hash defines vindex that hashes an int64 to a KeyspaceId
 // by using null-key DES hash. It's Unique, Reversible and
 // Functional.
+// Exact integral DECIMAL values are mapped as their equivalent integer;
+// fractional DECIMAL values cannot be mapped.
 // Note that at once stage we used a 3DES-based hash here,
 // but for a null key as in our case, they are completely equivalent.
 type Hash struct {
@@ -92,8 +95,14 @@ func (vind *Hash) Map(ctx context.Context, vcursor VCursor, ids []sqltypes.Value
 // Verify returns true if ids maps to ksids.
 func (vind *Hash) Verify(ctx context.Context, vcursor VCursor, ids []sqltypes.Value, ksids [][]byte) ([]bool, error) {
 	out := make([]bool, len(ids))
-	for i := range ids {
-		num, err := ids[i].ToCastUint64()
+	for i, id := range ids {
+		var num uint64
+		var err error
+		if id.IsDecimal() {
+			num, err = hashDecimalUint64(id.RawStr())
+		} else {
+			num, err = id.ToCastUint64()
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -119,13 +128,15 @@ func (vind *Hash) Hash(id sqltypes.Value) ([]byte, error) {
 	var num uint64
 	var err error
 
-	if id.IsSigned() {
+	switch {
+	case id.IsSigned():
 		// This is ToUint64 with no check on negative values.
-		str := id.ToString()
 		var ival int64
-		ival, err = strconv.ParseInt(str, 10, 64)
+		ival, err = strconv.ParseInt(id.ToString(), 10, 64)
 		num = uint64(ival)
-	} else {
+	case id.IsDecimal():
+		num, err = hashDecimalUint64(id.RawStr())
+	default:
 		num, err = id.ToCastUint64()
 	}
 
@@ -133,6 +144,23 @@ func (vind *Hash) Hash(id sqltypes.Value) ([]byte, error) {
 		return nil, err
 	}
 	return vhash(num), nil
+}
+
+func hashDecimalUint64(raw string) (uint64, error) {
+	// Check the full fractional part: DECIMAL arithmetic parsing can discard
+	// digits beyond its precision limit and make a fractional value look integral.
+	integral, fractional, _ := strings.Cut(strings.Trim(raw, " \t"), ".")
+	if strings.Trim(fractional, "0") != "" {
+		return 0, sqltypes.ErrIncompatibleTypeCast
+	}
+	if fractional != "" && (integral == "" || integral == "-" || integral == "+") {
+		return 0, nil // e.g. -.00
+	}
+	if strings.HasPrefix(integral, "-") {
+		n, err := strconv.ParseInt(integral, 10, 64)
+		return uint64(n), err
+	}
+	return strconv.ParseUint(strings.TrimPrefix(integral, "+"), 10, 64)
 }
 
 // UnknownParams implements the ParamValidating interface.

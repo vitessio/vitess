@@ -283,6 +283,29 @@ func ParseDateTime(s string, l int) (DateTime, int, bool) {
 	return DateTime{}, 0, false
 }
 
+// ParseUnixTimestampString is shared by literal type inference and evaluation
+// A recognized zero date has a precision even though UNIX_TIMESTAMP returns zero.
+func ParseUnixTimestampString(s string) (DateTime, int, bool) {
+	s = strings.Trim(s, " \t\n\r\v\f")
+	dt, prec, ok := ParseDateTime(s, -1)
+	if ok && !dt.IsZero() {
+		return dt, min(prec, DefaultPrecision), true
+	}
+	// The general datetime parser drops precision on all-zero datetime and
+	// can reject one with nonzero fractional digits. Recognize its whole-second
+	// form before using the fractional suffix
+	if whole, frac, found := strings.CutLast(s, "."); found && frac != "" && strings.Trim(frac, "0123456789") == "" {
+		if base, _, parsed := ParseDateTime(whole, -1); parsed && base.IsZero() {
+			return DateTime{}, min(len(frac), DefaultPrecision), true
+		}
+	}
+	if ok {
+		return dt, min(prec, DefaultPrecision), true
+	}
+	date, ok := ParseDate(s)
+	return DateTime{Date: date}, 0, ok || !date.IsZero()
+}
+
 func ParseDateInt64(i int64) (d Date, ok bool) {
 	if i == 0 {
 		return d, true

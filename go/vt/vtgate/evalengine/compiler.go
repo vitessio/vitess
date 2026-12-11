@@ -36,6 +36,7 @@ type frame func(env *ExpressionEnv) int
 type compiler struct {
 	collation    collations.ID
 	dynamicTypes []ctype
+	vindexKey    IR
 	asm          assembler
 	sqlmode      SQLMode
 	env          *vtenv.Environment

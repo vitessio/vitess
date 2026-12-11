@@ -1902,15 +1902,7 @@ func (asm *assembler) Fn_ROUND2_d(resultScale int32) {
 			return 1
 		}
 
-		if r.i == 0 {
-			rounded := d.dec.Round(0)
-			env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalDecimalWithPrec(rounded, resultScale)
-			env.vm.sp--
-			return 1
-		}
-
-		r.i = clampRounding(r.i)
-		rounded := d.dec.Round(int32(r.i))
+		rounded := normalizeRoundedZero(d.dec.Round(int32(clampRounding(r.i))))
 		env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalDecimalWithPrec(rounded, resultScale)
 		env.vm.sp--
 		return 1
@@ -1977,16 +1969,8 @@ func (asm *assembler) Fn_TRUNCATE_d(resultScale int32) {
 			return 1
 		}
 
-		if r.i == 0 {
-			truncated := d.dec.Truncate(0)
-			env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalDecimalWithPrec(truncated, resultScale)
-			env.vm.sp--
-			return 1
-		}
-
-		r.i = clampRounding(r.i)
-		rounded := d.dec.Truncate(int32(r.i))
-		env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalDecimalWithPrec(rounded, resultScale)
+		truncated := normalizeRoundedZero(d.dec.Truncate(int32(clampRounding(r.i))))
+		env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalDecimalWithPrec(truncated, resultScale)
 		env.vm.sp--
 		return 1
 	}, "FN TRUNCATE DECIMAL(SP-2) INT64(SP-1)")

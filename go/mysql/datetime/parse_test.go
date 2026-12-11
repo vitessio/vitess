@@ -286,6 +286,63 @@ func TestParseDateTime(t *testing.T) {
 	}
 }
 
+func TestParseUnixTimestampString(t *testing.T) {
+	tests := []struct {
+		input         string
+		wantPrecision int
+		wantZero      bool
+		wantOK        bool
+	}{
+		{
+			input:  "2020-01-02 03:04:05",
+			wantOK: true,
+		},
+		{
+			input:         "2020-01-02 03:04:05.123",
+			wantPrecision: 3,
+			wantOK:        true,
+		},
+		{
+			input:         "20200102030405.123456",
+			wantPrecision: 6,
+			wantOK:        true,
+		},
+		{
+			input:  "2020-01-02 03:04:05 ",
+			wantOK: true,
+		},
+		{
+			input:    "0000-00-00 00:00:00",
+			wantZero: true,
+			wantOK:   true,
+		},
+		{
+			input:         "0000-00-00 00:00:00.123",
+			wantPrecision: 3,
+			wantZero:      true,
+			wantOK:        true,
+		},
+		{
+			input:  "not-a-date",
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.input, func(t *testing.T) {
+			got, precision, ok := ParseUnixTimestampString(tc.input)
+
+			assert.Equal(t, tc.wantOK, ok)
+			if !tc.wantOK {
+				return
+			}
+
+			assert.Equal(t, tc.wantPrecision, precision)
+			assert.Equal(t, tc.wantZero, got.IsZero())
+		})
+	}
+}
+
 func TestParseDateTimeInt64(t *testing.T) {
 	type datetime struct {
 		year       int

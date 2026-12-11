@@ -947,12 +947,7 @@ func (call *builtinRound) eval(env *ExpressionEnv) (eval, error) {
 			return newEvalDecimalWithPrec(decimal.Zero, resultScale), nil
 		}
 
-		if round == 0 {
-			return newEvalDecimalWithPrec(arg.dec.Round(0), resultScale), nil
-		}
-
-		round = clampRounding(round)
-		rounded := arg.dec.Round(int32(round))
+		rounded := normalizeRoundedZero(arg.dec.Round(int32(clampRounding(round))))
 		return newEvalDecimalWithPrec(rounded, resultScale), nil
 	case *evalFloat:
 		// MySQL rounds floating point values half to even (my_double_round
@@ -988,6 +983,15 @@ func (call *builtinRound) eval(env *ExpressionEnv) (eval, error) {
 		}
 		return newEvalFloat(math.RoundToEven(v.f*f) / f), nil
 	}
+}
+
+func normalizeRoundedZero(d decimal.Decimal) decimal.Decimal {
+	// A positive exponent can print zero as "000". Keep fractional exponents
+	// intact: constant folding uses them to determine a literal's scale.
+	if d.Exponent() > 0 && d.IsZero() {
+		return decimal.Zero
+	}
+	return d
 }
 
 func decimalRoundingScale(scale int32, digits IR) int32 {
@@ -1221,8 +1225,7 @@ func (call *builtinTruncate) eval(env *ExpressionEnv) (eval, error) {
 		if arg.dec.IsZero() {
 			return newEvalDecimalWithPrec(decimal.Zero, resultScale), nil
 		}
-		round = clampRounding(round)
-		truncated := arg.dec.Truncate(int32(round))
+		truncated := normalizeRoundedZero(arg.dec.Truncate(int32(clampRounding(round))))
 		return newEvalDecimalWithPrec(truncated, resultScale), nil
 	case *evalFloat:
 		if arg.f == 0.0 {

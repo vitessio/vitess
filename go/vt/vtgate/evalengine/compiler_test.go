@@ -1637,6 +1637,78 @@ func TestCompiledUnixTimestampDeclaredScale(t *testing.T) {
 	}
 }
 
+// TestCompiledUnixTimestampVindexKey explicitly compiles an untyped routing
+// expression, since ordinary evaluation of an UntypedExpr uses the interpreter.
+func TestCompiledUnixTimestampVindexKey(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	for _, tc := range []struct{ query, want string }{
+		{"unix_timestamp(:v)", "INT64(1577934245)"},
+		// A parent VM instruction still needs the declared decimal type.
+		{"unix_timestamp(:v) + 1", "DECIMAL(1577934246.000000)"},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			env := evalengine.NewExpressionEnv(t.Context(), map[string]*querypb.BindVariable{
+				"v": sqltypes.StringBindVariable("2020-01-02 03:04:05"),
+			}, evalengine.NewEmptyVCursor(venv, time.UTC))
+			expr, err := venv.Parser().ParseExpr(tc.query)
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				Collation:   collations.CollationUtf8mb4ID,
+				Environment: venv,
+				ForVindex:   true,
+			})
+			require.NoError(t, err)
+			untyped, ok := translated.(*evalengine.UntypedExpr)
+			require.True(t, ok)
+			compiled, err := untyped.Compile(env)
+			require.NoError(t, err)
+			result, err := env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, result.String())
+		})
+	}
+}
+
+// TestCompiledUnixTimestampStringBindVariableScale keeps runtime string
+// arguments at MySQL's prepared-parameter scale, distinct from normalized
+// string literals whose precision is known at translation time.
+func TestCompiledUnixTimestampStringBindVariableScale(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	env := evalengine.NewExpressionEnv(t.Context(), map[string]*querypb.BindVariable{
+		"v": sqltypes.StringBindVariable("2020-01-02 03:04:05"),
+	}, evalengine.NewEmptyVCursor(venv, time.UTC))
+
+	expr, err := venv.Parser().ParseExpr("unix_timestamp(:v)")
+	require.NoError(t, err)
+
+	translated, err := evalengine.Translate(expr, &evalengine.Config{
+		Collation:   collations.CollationUtf8mb4ID,
+		Environment: venv,
+	})
+	require.NoError(t, err)
+
+	untyped, ok := translated.(*evalengine.UntypedExpr)
+	require.True(t, ok)
+
+	compiled, err := untyped.Compile(env)
+	require.NoError(t, err)
+
+	typ, err := env.TypeOf(compiled)
+	require.NoError(t, err)
+	require.Equal(t, sqltypes.Decimal, typ.Type())
+	require.EqualValues(t, 6, typ.Scale())
+
+	// The compiled expression retains scale 6 for an untyped bind variable,
+	// while the interpreter infers precision from the current runtime value.
+	result, err := env.EvaluateVM(compiled)
+	require.NoError(t, err)
+	require.Equal(t, "DECIMAL(1577934245.000000)", result.String())
+
+	interpreted, err := env.EvaluateAST(untyped)
+	require.NoError(t, err)
+	assert.Equal(t, "INT64(1577934245)", interpreted.String(), "interpreter infers scale from runtime value")
+}
+
 // TestCompiledUntypedBindVariablePrecision checks that untyped bind variables
 // infer the scale or fractional precision of their value in both evaluators
 func TestCompiledUntypedBindVariablePrecision(t *testing.T) {
@@ -1747,8 +1819,14 @@ func TestCompiledTypedBindVariablePrecision(t *testing.T) {
 		want  string
 	}{
 		{"round(:v, 1)", &sqlparser.Argument{Name: "v", Type: sqltypes.Decimal, Size: 4, Scale: 2}, sqltypes.DecimalBindVariable("12.55"), "DECIMAL(12.6)"},
+		{"unix_timestamp(:v)", &sqlparser.Argument{Name: "v", Type: sqltypes.VarChar, Size: 19}, sqltypes.StringBindVariable("2020-01-02 03:04:05"), "INT64(1577934245)"},
+		{"unix_timestamp(:v)", &sqlparser.Argument{Name: "v", Type: sqltypes.VarChar, Size: 23, Scale: 3}, sqltypes.StringBindVariable("2020-01-02 03:04:05.123"), "DECIMAL(1577934245.123)"},
+		// Even when parsing returns no datetime, the normalized literal's scale
+		// determines the result type in both the compiled and interpreted paths.
+		{"unix_timestamp(:v)", &sqlparser.Argument{Name: "v", Type: sqltypes.VarChar, Size: 19}, sqltypes.StringBindVariable("0000-00-00 00:00:00"), "INT64(0)"},
+		{"unix_timestamp(:v)", &sqlparser.Argument{Name: "v", Type: sqltypes.VarChar, Size: 23, Scale: 3}, sqltypes.StringBindVariable("0000-00-00 00:00:00.123"), "DECIMAL(0.000)"},
 	} {
-		t.Run(tc.query, func(t *testing.T) {
+		t.Run(tc.query+"/"+string(tc.bv.Value), func(t *testing.T) {
 			env := evalengine.NewExpressionEnv(t.Context(), map[string]*querypb.BindVariable{"v": tc.bv}, evalengine.NewEmptyVCursor(venv, time.UTC))
 			expr, err := venv.Parser().ParseExpr(tc.query)
 			require.NoError(t, err)
@@ -1768,12 +1846,19 @@ func TestCompiledTypedBindVariablePrecision(t *testing.T) {
 				require.NoError(t, err)
 				result, err := env.EvaluateVM(compiled)
 				require.NoError(t, err)
-				require.Equal(t, tc.want, result.String())
+				assert.Equal(t, tc.want, result.String(), "VM")
+				interpreted, err := env.EvaluateAST(untyped)
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, interpreted.String(), "interpreter")
 				return
 			}
-			result, err := env.Evaluate(translated)
+			typed := translated
+			result, err := env.Evaluate(typed)
 			require.NoError(t, err)
-			require.Equal(t, tc.want, result.String())
+			assert.Equal(t, tc.want, result.String(), "VM")
+			interpreted, err := env.EvaluateAST(typed)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, interpreted.String(), "interpreter")
 		})
 	}
 }
@@ -1785,6 +1870,10 @@ func TestConstantNegativeRoundingDigits(t *testing.T) {
 	for _, tc := range []struct{ query, want string }{
 		{"round(12.55, -1)", "DECIMAL(10)"},
 		{"truncate(12.55, -1)", "DECIMAL(10)"},
+		{"round(12.55, -2)", "DECIMAL(0)"},
+		{"truncate(12.55, -2)", "DECIMAL(0)"},
+		{"round(4.4, -1)", "DECIMAL(0)"},
+		{"round(-12.55, -2)", "DECIMAL(0)"},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
 			expr, err := venv.Parser().ParseExpr(tc.query)
@@ -1943,8 +2032,31 @@ func TestCompiledPrecisionProducers(t *testing.T) {
 	}
 }
 
+func TestConstantDecimalRoundingZeroScale(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, time.UTC))
+	for _, query := range []string{"round(0.004, 2)", "truncate(0.009, 2)"} {
+		t.Run(query, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(query)
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				Collation:   collations.CollationUtf8mb4ID,
+				Environment: venv,
+			})
+			require.NoError(t, err)
+			typ, err := env.TypeOf(translated)
+			require.NoError(t, err)
+			assert.Equal(t, sqltypes.Decimal, typ.Type())
+			assert.EqualValues(t, 2, typ.Scale(), "the folded literal must retain its scale")
+			result, err := env.Evaluate(translated)
+			require.NoError(t, err)
+			assert.Equal(t, "DECIMAL(0.00)", result.String())
+		})
+	}
+}
+
 // TestCompiledDecimalRoundingPreservesResultScale checks both evaluators retain
-// the declared result scale for dynamic digits and zero-valued decimal results.
+// the declared result scale for dynamic digits and zero-valued results.
 func TestCompiledDecimalRoundingPreservesResultScale(t *testing.T) {
 	venv := vtenv.NewTestEnv()
 	fields := evalengine.FieldResolver{
@@ -1968,6 +2080,10 @@ func TestCompiledDecimalRoundingPreservesResultScale(t *testing.T) {
 		{"truncate(d, digits)", "12.123456", "DECIMAL(12.000000)", 0, 6},
 		{"round(d, digits)", "0.000000", "DECIMAL(0.000000)", 2, 6},
 		{"truncate(d, digits)", "0.000000", "DECIMAL(0.000000)", 2, 6},
+		{"round(d, -2)", "12.123456", "DECIMAL(0)", -2, 0},
+		{"truncate(d, -2)", "-12.123456", "DECIMAL(0)", -2, 0},
+		{"round(d, digits)", "12.123456", "DECIMAL(0.000000)", -3, 6},
+		{"truncate(d, digits)", "-12.123456", "DECIMAL(0.000000)", -3, 6},
 		{"round(d, 2)", "0.000000", "DECIMAL(0.00)", 2, 2},
 		{"truncate(d, 2)", "0.000000", "DECIMAL(0.00)", 2, 2},
 		{"round(d)", "0.000000", "DECIMAL(0)", 2, 0},
