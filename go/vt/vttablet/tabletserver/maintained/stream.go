@@ -44,9 +44,11 @@ func (e *Engine) stream(ctx context.Context, start replication.Position, members
 
 // streamOptions asks the stream to report partial row images (NOBLOB, or a
 // session's MINIMAL) rather than fail on them, so each maintainer can decide
-// what they mean for its values.
+// what they mean for its values, and to send PARTIAL_JSON updates as the
+// binary diffs MySQL logged, so a maintainer can apply them exactly.
 func streamOptions() *binlogdatapb.VStreamOptions {
-	flags := vttablet.GetDefaultVReplicationConfig().ExperimentalFlags | vttablet.VReplicationExperimentalFlagAllowNoBlobBinlogRowImage
+	flags := vttablet.GetDefaultVReplicationConfig().ExperimentalFlags | vttablet.VReplicationExperimentalFlagAllowNoBlobBinlogRowImage |
+		vttablet.VReplicationExperimentalFlagRawPartialJSON
 	return &binlogdatapb.VStreamOptions{
 		ConfigOverrides: map[string]string{
 			"vreplication-experimental-flags": strconv.FormatInt(flags, 10),

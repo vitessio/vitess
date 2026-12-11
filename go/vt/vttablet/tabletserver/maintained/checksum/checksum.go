@@ -1,0 +1,426 @@
+/*
+Copyright 2026 The Vitess Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package checksum keeps an order-independent checksum of each admitted
+// table: the sum, modulo 2^128, of the canonical hash of every row (see
+// rowhash). It is seeded by a scan of a consistent snapshot and kept current
+// from the binlog by subtracting each changed row's old hash and adding its
+// new one, so two copies of a table can be compared at one GTID position
+// without reading them again.
+//
+// Under binlog_row_image=NOBLOB the before image of a row lacks its
+// BLOB/TEXT/JSON columns, so those can't be kept. A table that has them is
+// then covered partially: its checksum hashes the primary key and every other
+// column, and its status names the columns left out.
+package checksum
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"sync"
+
+	"vitess.io/vitess/go/sqltypes"
+	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
+	querypb "vitess.io/vitess/go/vt/proto/query"
+	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
+	"vitess.io/vitess/go/vt/sqlparser"
+	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vttablet/rowhash"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/maintained"
+)
+
+// Kind is the maintained-state kind of table checksums.
+const Kind = "checksum"
+
+// Coverage says which columns a checksum hashes.
+type Coverage string
+
+const (
+	// CoverageFull means every column is hashed.
+	CoverageFull Coverage = "full"
+	// CoveragePartial means BLOB/TEXT/JSON columns outside the primary key
+	// are left out, because binlog_row_image=NOBLOB doesn't log their old
+	// values. Such a checksum can't verify those columns.
+	CoveragePartial Coverage = "partial"
+)
+
+// Spec is the checksum of one table.
+type Spec struct {
+	Table string
+}
+
+// Key identifies the table's checksum.
+func (s Spec) Key() maintained.Key { return maintained.Key{Kind: Kind, Table: s.Table} }
+
+// ReferencedColumns says the checksum reads every column.
+func (s Spec) ReferencedColumns() ([]string, bool) { return nil, true }
+
+// Maintainer seeds table checksums.
+type Maintainer struct {
+	mu sync.Mutex
+	// noBlob holds the tables whose stream has shown NOBLOB row images, so
+	// their next seed covers them partially whatever the server's default.
+	noBlob map[string]bool
+}
+
+// NewMaintainer returns a checksum maintainer.
+func NewMaintainer() *Maintainer {
+	return &Maintainer{noBlob: make(map[string]bool)}
+}
+
+// Kind returns Kind.
+func (m *Maintainer) Kind() string { return Kind }
+
+// TabletTypes are every serving type: a checksum is most useful to compare a
+// primary with its replicas.
+func (m *Maintainer) TabletTypes() []topodatapb.TabletType {
+	return []topodatapb.TabletType{topodatapb.TabletType_PRIMARY, topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY}
+}
+
+func (m *Maintainer) sawNoBlob(table string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.noBlob[table] = true
+}
+
+func (m *Maintainer) wantsPartial(table string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.noBlob[table]
+}
+
+// column is one column of the table, as the seed read it.
+type column struct {
+	rowhash.Column
+	pk bool
+	// covered is whether the checksum hashes the column.
+	covered bool
+}
+
+// Seed scans the snapshot and sums the hash of every row.
+func (m *Maintainer) Seed(ctx context.Context, spec maintained.Spec, src *maintained.SeedSource) (maintained.Value, error) {
+	table := sqlparser.String(sqlparser.NewIdentifierCS(src.Table))
+	qr, err := src.Conn.ExecuteFetch("select * from "+table+" where 1 != 1", 0, true)
+	if err != nil {
+		return nil, err
+	}
+	cols := make([]column, len(qr.Fields))
+	blobs := false
+	for i, f := range qr.Fields {
+		// The fields of a SELECT made with character_set_results=binary
+		// carry the binary collation, so text may read as binary; ModeExact
+		// hashes both by their bytes, and Bind checks the stream agrees.
+		cols[i] = column{
+			Name:    f.Name,
+			Type:    f.Type,
+			pk:      f.Flags&uint32(querypb.MySqlFlag_PRI_KEY_FLAG) != 0,
+			covered: true,
+		}
+		if !rowhash.Supported(f.Type) {
+			return nil, vterrors.Errorf(vtrpcpb.Code_UNIMPLEMENTED, "table %s: column %s has type %v, which a checksum can't hash", src.Table, f.Name, f.Type)
+		}
+		blobs = blobs || (noBlobOmits(f.Type) && !cols[i].pk)
+	}
+
+	coverage := CoverageFull
+	if blobs {
+		partial := m.wantsPartial(src.Table)
+		if !partial {
+			qr, err := src.Conn.ExecuteFetch("select @@global.binlog_row_image", 1, false)
+			if err != nil {
+				return nil, err
+			}
+			partial = strings.EqualFold(qr.Rows[0][0].ToString(), "noblob")
+		}
+		if partial {
+			coverage = CoveragePartial
+			for i := range cols {
+				cols[i].covered = !noBlobOmits(cols[i].Type) || cols[i].pk
+			}
+		}
+	}
+
+	v, err := newValue(src.Table, cols, coverage, func() { m.sawNoBlob(src.Table) })
+	if err != nil {
+		return nil, err
+	}
+	if err := v.scan(ctx, src); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+// noBlobOmits reports whether binlog_row_image=NOBLOB leaves columns of type
+// typ out of row images when they aren't in the primary key and didn't change.
+func noBlobOmits(typ querypb.Type) bool {
+	return typ == sqltypes.Blob || typ == sqltypes.Text || typ == sqltypes.TypeJSON
+}
+
+// value is one table's checksum.
+type value struct {
+	table    string
+	cols     []column
+	coverage Coverage
+	// hasher hashes the covered columns, in table order.
+	hasher *rowhash.Hasher
+	// sawNoBlob records that the stream left out a column this value
+	// covers, so the next seed covers the table partially.
+	sawNoBlob func()
+
+	sum  rowhash.Sum
+	rows int64
+
+	pendingSum  rowhash.Sum
+	pendingRows int64
+
+	// Set by Bind, from the stream's fields.
+	fields []*querypb.Field
+	// streamIdx is, for each column, its index in the stream's rows.
+	streamIdx []int
+	// scratch holds the covered values of one row, in table order.
+	scratch []sqltypes.Value
+}
+
+func newValue(table string, cols []column, coverage Coverage, sawNoBlob func()) (*value, error) {
+	var hashed []rowhash.Column
+	for _, c := range cols {
+		if c.covered {
+			hashed = append(hashed, c.Column)
+		}
+	}
+	h, err := rowhash.New(hashed, rowhash.ModeExact)
+	if err != nil {
+		return nil, vterrors.Wrapf(err, "table %s", table)
+	}
+	return &value{
+		table:     table,
+		cols:      cols,
+		coverage:  coverage,
+		hasher:    h,
+		sawNoBlob: sawNoBlob,
+		scratch:   make([]sqltypes.Value, len(hashed)),
+	}, nil
+}
+
+// scan sums the hashes of the snapshot's rows.
+func (v *value) scan(ctx context.Context, src *maintained.SeedSource) error {
+	query := "select " + strings.Join(v.hasher.SelectExprs(), ", ") + " from " + sqlparser.String(sqlparser.NewIdentifierCS(src.Table))
+	if err := src.Conn.ExecuteStreamFetch(query); err != nil {
+		return err
+	}
+	defer src.Conn.CloseResult()
+	var row []sqltypes.Value
+	for {
+		var err error
+		row, err = src.Conn.FetchNext(row[:0])
+		if err != nil {
+			return err
+		}
+		if row == nil {
+			return nil
+		}
+		h, err := v.hasher.Hash(row)
+		if err != nil {
+			return err
+		}
+		v.sum = v.sum.Add(h)
+		v.rows++
+		if v.rows%1024 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+}
+
+// hashClass groups types that ModeExact hashes alike. The seed reads its
+// types from a SELECT and the stream from the schema, which disagree on text
+// and binary types but must agree on everything else.
+func hashClass(typ querypb.Type) string {
+	switch {
+	case sqltypes.IsText(typ), sqltypes.IsBinary(typ), typ == sqltypes.Enum, typ == sqltypes.Set, typ == sqltypes.Bit:
+		return "bytes"
+	}
+	return typ.String()
+}
+
+// Bind maps the stream's columns to the seed's by name, and checks that each
+// hashes alike from both.
+func (v *value) Bind(fields []*querypb.Field) error {
+	if len(fields) != len(v.cols) {
+		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "table %s: the stream has %d columns, the seed had %d", v.table, len(fields), len(v.cols))
+	}
+	idx := make([]int, len(v.cols))
+	for i, c := range v.cols {
+		j := slices.IndexFunc(fields, func(f *querypb.Field) bool { return strings.EqualFold(f.Name, c.Name) })
+		if j < 0 {
+			return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "table %s: column %s is not in the stream", v.table, c.Name)
+		}
+		if c.covered && hashClass(fields[j].Type) != hashClass(c.Type) {
+			return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "table %s: column %s is %v in the stream but %v in the seed", v.table, c.Name, fields[j].Type, c.Type)
+		}
+		idx[i] = j
+	}
+	v.fields, v.streamIdx = fields, idx
+	return nil
+}
+
+// OnRow subtracts the old row's hash and adds the new one's.
+func (v *value) OnRow(rc *binlogdatapb.RowChange) error {
+	if v.fields == nil {
+		return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "table %s: a row change before Bind", v.table)
+	}
+	var before, after *image
+	if rc.Before != nil {
+		before = &image{row: sqltypes.MakeRowTrusted(v.fields, rc.Before), present: rc.BeforeDataColumns}
+		h, err := v.hash(before, nil)
+		if err != nil {
+			return err
+		}
+		v.pendingSum = v.pendingSum.Sub(h)
+		v.pendingRows--
+	}
+	if rc.After != nil {
+		after = &image{row: sqltypes.MakeRowTrusted(v.fields, rc.After), present: rc.AfterDataColumns, partialJSON: rc.JsonPartialValues}
+		h, err := v.hash(after, before)
+		if err != nil {
+			return err
+		}
+		v.pendingSum = v.pendingSum.Add(h)
+		v.pendingRows++
+	}
+	return nil
+}
+
+// image is one row image of a row change.
+type image struct {
+	row []sqltypes.Value
+	// present has a bit set for each column the image holds, in stream
+	// order. Nil means every column.
+	present *binlogdatapb.RowChange_Bitmap
+	// partialJSON has a bit set for each JSON column of the image whose
+	// value is a diff (see binlog.DecodeBinaryJSONDiff) rather than a
+	// document. Its bits count only the JSON columns the image holds.
+	partialJSON *binlogdatapb.RowChange_Bitmap
+}
+
+func (im *image) has(j int) bool {
+	return im.present == nil || bitSet(im.present, j)
+}
+
+func bitSet(b *binlogdatapb.RowChange_Bitmap, i int) bool {
+	return i/8 < len(b.Cols) && b.Cols[i/8]&(1<<(uint(i)&7)) != 0
+}
+
+// hash hashes the covered columns of im. For an after image, base is the
+// before image: a column the after image leaves out didn't change, and a
+// partial JSON value is a diff to apply to the column's old document.
+func (v *value) hash(im, base *image) (rowhash.Sum, error) {
+	var partialJSON []bool
+	if im.partialJSON != nil {
+		partialJSON = make([]bool, len(v.fields))
+		k := 0
+		for j, f := range v.fields {
+			if f.Type == sqltypes.TypeJSON && im.has(j) {
+				partialJSON[j] = bitSet(im.partialJSON, k)
+				k++
+			}
+		}
+	}
+
+	var missing []string
+	allBlobs := true
+	n := 0
+	for i, c := range v.cols {
+		if !c.covered {
+			continue
+		}
+		j := v.streamIdx[i]
+		var val sqltypes.Value
+		switch {
+		case !im.has(j):
+			if base == nil || !base.has(j) {
+				missing = append(missing, c.Name)
+				allBlobs = allBlobs && noBlobOmits(v.fields[j].Type)
+				continue
+			}
+			val = base.row[j]
+		case partialJSON != nil && partialJSON[j]:
+			if base == nil || !base.has(j) || base.row[j].IsNull() {
+				return rowhash.Sum{}, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+					"table %s: column %s has a partial JSON update without the document it updates", v.table, c.Name)
+			}
+			doc, err := applyJSONDiff(base.row[j].Raw(), im.row[j].Raw())
+			if err != nil {
+				return rowhash.Sum{}, vterrors.Wrapf(err, "table %s: column %s", v.table, c.Name)
+			}
+			val = sqltypes.MakeTrusted(sqltypes.TypeJSON, doc)
+		default:
+			val = im.row[j]
+		}
+		v.scratch[n] = val
+		n++
+	}
+	if len(missing) > 0 {
+		if allBlobs && v.coverage == CoverageFull {
+			// binlog_row_image=NOBLOB: the next seed covers the table
+			// partially, leaving those columns out.
+			v.sawNoBlob()
+		}
+		return rowhash.Sum{}, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"table %s: a row image lacks the values of %s", v.table, strings.Join(missing, ", "))
+	}
+	return v.hasher.Hash(v.scratch)
+}
+
+func (v *value) CommitPending() error {
+	v.sum = v.sum.Add(v.pendingSum)
+	v.rows += v.pendingRows
+	v.DiscardPending()
+	return nil
+}
+
+func (v *value) DiscardPending() {
+	v.pendingSum, v.pendingRows = rowhash.Sum{}, 0
+}
+
+func (v *value) Truncate() error {
+	v.sum, v.rows = rowhash.Sum{}, 0
+	v.DiscardPending()
+	return nil
+}
+
+// Snapshot is a checksum as captured and displayed.
+type Snapshot struct {
+	// Sum is the sum of the covered columns' row hashes, as 32 hex digits.
+	Sum string `json:"sum"`
+	// Rows is the table's row count.
+	Rows int64 `json:"rows"`
+	// Coverage says whether every column is hashed.
+	Coverage Coverage `json:"coverage"`
+	// ExcludedColumns names the columns a partial checksum leaves out.
+	ExcludedColumns []string `json:"excluded_columns,omitempty"`
+}
+
+func (v *value) Snapshot() any {
+	s := Snapshot{Sum: v.sum.String(), Rows: v.rows, Coverage: v.coverage}
+	for _, c := range v.cols {
+		if !c.covered {
+			s.ExcludedColumns = append(s.ExcludedColumns, c.Name)
+		}
+	}
+	return s
+}

@@ -92,6 +92,24 @@ func TestInitMaintainedState(t *testing.T) {
 		assert.Nil(t, tsv.maintained)
 		assert.Nil(t, tsv.sm.maintained)
 	})
+	t.Run("checksum tables without the engine", func(t *testing.T) {
+		tsv := newMaintainedTestServer(t)
+		err := tsv.initMaintainedState(maintainedStateFlags{cfg: maintained.DefaultConfig(), checksumTables: []string{"t1"}})
+		require.ErrorContains(t, err, "requires --maintained-state")
+		assert.Nil(t, tsv.maintained)
+	})
+	t.Run("checksum tables", func(t *testing.T) {
+		tsv := newMaintainedTestServer(t)
+		require.NoError(t, tsv.initMaintainedState(maintainedStateFlags{enabled: true, cfg: maintained.DefaultConfig(), checksumTables: []string{"t1", " t2", ""}}))
+		var keys []string
+		for _, s := range tsv.maintained.Status() {
+			keys = append(keys, s.Key)
+		}
+		assert.Equal(t, []string{"checksum/t1", "checksum/t2"}, keys)
+
+		err := newMaintainedTestServer(t).initMaintainedState(maintainedStateFlags{enabled: true, cfg: maintained.DefaultConfig(), checksumTables: []string{"t1", "t1"}})
+		require.Error(t, err)
+	})
 	t.Run("on", func(t *testing.T) {
 		tsv := newMaintainedTestServer(t)
 		require.NoError(t, tsv.initMaintainedState(maintainedStateFlags{enabled: true, cfg: maintained.DefaultConfig()}))
@@ -103,4 +121,42 @@ func TestInitMaintainedState(t *testing.T) {
 		assert.Equal(t, http.StatusOK, w.Code)
 		assert.JSONEq(t, "[]", w.Body.String())
 	})
+}
+
+func TestMaintainedCaptureHandler(t *testing.T) {
+	tsv := newMaintainedTestServer(t)
+	require.NoError(t, tsv.initMaintainedState(maintainedStateFlags{enabled: true, cfg: maintained.DefaultConfig(), checksumTables: []string{"t1"}}))
+	for _, tc := range []struct {
+		query string
+		code  int
+	}{
+		{"", http.StatusBadRequest},
+		{"key=checksum", http.StatusBadRequest},
+		{"key=checksum/t1/x/y", http.StatusBadRequest},
+		{"key=checksum/t1&timeout=bogus", http.StatusBadRequest},
+		{"key=checksum/t1&position=bogus", http.StatusBadRequest},
+		{"key=checksum/nope", http.StatusNotFound},
+		// The engine was never opened, so t1 isn't serving.
+		{"key=checksum/t1", http.StatusServiceUnavailable},
+		{"key=checksum/t1&timeout=10ms&position=MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5", http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			maintainedCaptureHandler(tsv.maintained, w, httptest.NewRequest(http.MethodGet, "/debug/maintained/capture?"+tc.query, nil))
+			assert.Equal(t, tc.code, w.Code, w.Body.String())
+		})
+	}
+}
+
+func TestParseMaintainedKey(t *testing.T) {
+	k, err := parseMaintainedKey("checksum/t1")
+	require.NoError(t, err)
+	assert.Equal(t, maintained.Key{Kind: "checksum", Table: "t1"}, k)
+	k, err = parseMaintainedKey("kind/t1/id")
+	require.NoError(t, err)
+	assert.Equal(t, maintained.Key{Kind: "kind", Table: "t1", ID: "id"}, k)
+	for _, bad := range []string{"", "checksum", "checksum/", "/t1", "a/b/c/d"} {
+		_, err := parseMaintainedKey(bad)
+		assert.Error(t, err, bad)
+	}
 }
