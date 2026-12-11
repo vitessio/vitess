@@ -251,12 +251,36 @@ func TestNewFromStringErrs(t *testing.T) {
 		"51,850.00":      "51",
 		"20_000_000.00":  "20",
 		"$20_000_000.00": "0",
+		"+":              "0",
+		"++5":            "0",
+		"+-5":            "0",
+		"+ 5":            "0",
+		"1e3-":           "1000",
 	}
 
 	for s, o := range tests {
 		out, err := NewFromString(s)
 		require.Error(t, err)
 		assert.Equal(t, o, out.String())
+	}
+}
+
+// TestNewFromStringSign checks that a sign can follow leading spaces, and that a '+' is
+// accepted, as MySQL does.
+func TestNewFromStringSign(t *testing.T) {
+	tests := map[string]string{
+		"+5":                       "5",
+		"+.5":                      "0.5",
+		"1e+3":                     "1000",
+		" -5":                      "-5",
+		" +7 ":                     "7",
+		"-1e-1":                    "-0.1",
+		" +12345678901234567890.5": "12345678901234567890.5",
+	}
+	for s, want := range tests {
+		d, err := NewFromString(s)
+		require.NoError(t, err, s)
+		assert.Equal(t, want, d.String(), s)
 	}
 }
 
