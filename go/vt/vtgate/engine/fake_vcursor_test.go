@@ -346,6 +346,9 @@ func (t *noopVCursor) InTransactionOn([]*srvtopo.ResolvedShard) bool {
 	return false
 }
 
+func (t *noopVCursor) SetExecReadQuery(bool) {
+}
+
 func (t *noopVCursor) LockSession() *srvtopo.ResolvedShard {
 	return nil
 }

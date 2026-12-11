@@ -1199,6 +1199,11 @@ func (vc *VCursorImpl) InTransactionOn(rss []*srvtopo.ResolvedShard) bool {
 	return vc.SafeSession.InTransactionOn(targets)
 }
 
+// SetExecReadQuery implements the SessionActions interface
+func (vc *VCursorImpl) SetExecReadQuery(value bool) {
+	vc.SafeSession.SetExecReadQuery(value)
+}
+
 // LockSession implements the SessionActions interface
 func (vc *VCursorImpl) LockSession() *srvtopo.ResolvedShard {
 	target := vc.SafeSession.LockSessionTarget()

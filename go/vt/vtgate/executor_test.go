@@ -4738,6 +4738,57 @@ func TestSetVarInTransaction(t *testing.T) {
 // connection to the transaction to check the value, so a value MySQL refuses
 // fails the SET instead of every later query. The other reserved connection
 // stays out of the transaction.
+// TestSetVarInSingleTransaction: a SET of a SET_VAR variable writes no data,
+// so it counts as a read for a SINGLE transaction. It neither turns a shard
+// the transaction only read into a write shard, nor takes the one write shard
+// when it joins a connection to check the value.
+func TestSetVarInSingleTransaction(t *testing.T) {
+	t.Run("a shard the transaction read", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first, other := env.primaries["-20"], env.primaries["40-60"]
+		session := reservedSession(KsTestSharded)
+		session.TransactionMode = vtgatepb.TransactionMode_SINGLE
+		session.SetSystemVariable("time_zone", "'+01:00'")
+		session.SetSystemVariable("foreign_key_checks", "1")
+		env.exec(t, session, bothShards)
+		env.exec(t, session, "begin")
+		env.exec(t, session, "update user set a = 2 where id = 1")
+		env.exec(t, session, otherShard)
+		sent(first)
+		sent(other)
+
+		env.exec(t, session, "set foreign_key_checks = 0")
+		assert.Equal(t, []string{"set foreign_key_checks = 0"}, sqls(sent(first)))
+		assert.Equal(t, []string{"set foreign_key_checks = 0"}, sqls(sent(other)))
+		assert.True(t, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).ReadOnly, "the shard stays a read shard")
+
+		env.exec(t, session, "update user set a = 3 where id = 1")
+		env.exec(t, session, "commit")
+	})
+
+	t.Run("the connection that checks the value", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first, other := env.primaries["-20"], env.primaries["40-60"]
+		session := reservedSession(KsTestSharded)
+		session.TransactionMode = vtgatepb.TransactionMode_SINGLE
+		session.SetSystemVariable("time_zone", "'+01:00'")
+		session.SetSystemVariable("foreign_key_checks", "1")
+		env.exec(t, session, otherShard)
+		env.exec(t, session, firstShard)
+		env.exec(t, session, "begin")
+		sent(first)
+		sent(other)
+
+		env.exec(t, session, "set foreign_key_checks = 0")
+		assert.Empty(t, sqls(sent(first)))
+		assert.Equal(t, []string{"select 1 from dual", "set foreign_key_checks = 0"}, sqls(sent(other)), "the first reserved connection joins the transaction to check the value")
+		assert.True(t, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).ReadOnly, "the check doesn't take the write shard")
+
+		env.exec(t, session, "update user set a = 3 where id = 1")
+		env.exec(t, session, "commit")
+	})
+}
+
 func TestSetVarRefusedInTransaction(t *testing.T) {
 	for _, mode := range []vtgatepb.TransactionMode{vtgatepb.TransactionMode_MULTI, vtgatepb.TransactionMode_SINGLE} {
 		t.Run(mode.String(), func(t *testing.T) {

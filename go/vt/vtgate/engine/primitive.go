@@ -220,6 +220,10 @@ type (
 		// transaction open.
 		InTransactionOn(rss []*srvtopo.ResolvedShard) bool
 
+		// SetExecReadQuery sets whether the queries that follow count as
+		// reads for a SINGLE transaction's shard limit.
+		SetExecReadQuery(bool)
+
 		// LockSession returns the shard of the session's lock connection, or
 		// nil when the session holds none.
 		LockSession() *srvtopo.ResolvedShard

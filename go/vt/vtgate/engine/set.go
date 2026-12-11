@@ -397,7 +397,8 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		// up before their next query, so the set doesn't join them to the
 		// transaction. When none is in it and there is no lock connection,
 		// the first one joins it to check the value, as the probe's shard
-		// joined it on main.
+		// joined it on main. The set writes no data, so it counts as a read
+		// for a SINGLE transaction, as the probe did on main.
 		rss = vcursor.Session().ReservedConnShards()
 		if vcursor.Session().InTransaction() {
 			inTransaction := slices.DeleteFunc(slices.Clone(rss), func(rs *srvtopo.ResolvedShard) bool {
@@ -413,6 +414,8 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 			vcursor.Session().SetSysVar(svs.Name, storedValue)
 			return nil
 		}
+		vcursor.Session().SetExecReadQuery(true)
+		defer vcursor.Session().SetExecReadQuery(false)
 		return svs.sendToConnections(ctx, vcursor, env, rss, lock, storedValue, false)
 	}
 	return svs.sendToConnections(ctx, vcursor, env, rss, lock, storedValue, true)
