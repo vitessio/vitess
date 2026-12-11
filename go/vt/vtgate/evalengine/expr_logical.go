@@ -686,18 +686,24 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 	// a branch typed NULL from a NULL value of an untyped column is not
 	// flagged nullable, but makes the CASE NULL when it is chosen
 	var null bool
-	// the WHENs and branches that can fall back to the interpreter
-	var progs []*CompiledExpr
+	// the WHENs and branches whose code can fall back to the interpreter, at
+	// position 2k for WHEN k, 2k+1 for THEN k and 2n for the ELSE
+	branches := new([]*branch)
+	addBranch := func(b *branch) {
+		if b != nil {
+			*branches = append(*branches, b)
+		}
+	}
 
 	// Only the chosen branch runs: a false or NULL WHEN jumps over its THEN,
 	// and every THEN jumps to the end, where the result is coerced to the
 	// type of the whole expression.
-	for _, wt := range cs.cases {
-		when, p, err := c.compileBranch(wt.when)
+	for i, wt := range cs.cases {
+		when, b, err := c.compileBranch(wt.when, 2*i)
 		if err != nil {
 			return ctype{}, err
 		}
-		progs = append(progs, p)
+		addBranch(b)
 
 		if err := c.compileCheckTrue(when, 1); err != nil {
 			return ctype{}, err
@@ -705,11 +711,11 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 		next := c.asm.jumpFrom()
 		c.asm.JumpFalse(next)
 
-		then, p, err := c.compileBranch(wt.then)
+		then, b, err := c.compileBranch(wt.then, 2*i+1)
 		if err != nil {
 			return ctype{}, err
 		}
-		progs = append(progs, p)
+		addBranch(b)
 		null = null || then.Type == sqltypes.Null
 		prec = max(prec, temporalPrecision(then))
 
@@ -718,6 +724,13 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 			return ctype{}, err
 		}
 
+		// the program on main runs every WHEN and branch, and falls back to
+		// the interpreter if one of them does: check the ones skipped when
+		// this THEN is chosen, which are the other THENs, the later WHENs and
+		// the ELSE
+		c.asm.DeoptSkipped(branches, func(pos int) bool {
+			return pos != 2*i+1 && (pos%2 == 1 || pos > 2*i)
+		})
 		j := c.asm.jumpFrom()
 		c.asm.Jump(j)
 		done = append(done, j)
@@ -727,11 +740,11 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 	}
 
 	if cs.Else != nil {
-		els, p, err := c.compileBranch(cs.Else)
+		els, b, err := c.compileBranch(cs.Else, 2*len(cs.cases))
 		if err != nil {
 			return ctype{}, err
 		}
-		progs = append(progs, p)
+		addBranch(b)
 		null = null || els.Type == sqltypes.Null
 		prec = max(prec, temporalPrecision(els))
 
@@ -742,12 +755,9 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 	} else {
 		c.asm.PushNull()
 	}
+	// no WHEN is true: every THEN was skipped
+	c.asm.DeoptSkipped(branches, func(pos int) bool { return pos%2 == 1 })
 	c.asm.jumpDestination(done...)
-	// the program on main runs every WHEN and branch, and falls back to the
-	// interpreter if one of them does
-	if deopt := nonNil(progs); len(deopt) > 0 {
-		c.asm.DeoptSkipped(deopt)
-	}
 
 	var f typeFlag
 	// without an ELSE, no matching WHEN returns NULL
@@ -755,19 +765,13 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 		f |= flagNullable
 	}
 	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result(), Scale: ta.scale, Size: ta.size}
-	// a temporal column typed from its field has its display width (e.g. 26
-	// for DATETIME(6)) as its size, not its precision; the scale keeps the
-	// precision, as the field's Decimals do
-	if sqltypes.IsDateOrTime(ct.Type) && ct.Size > maxTimePrec {
-		ct.Size, ct.Scale = prec, prec
-	}
 	conv := ct
 	// a type without a collation (e.g. that of SEC_TO_TIME) is not text, and
 	// evalCoerce needs one
 	if conv.Col.Collation == collations.Unknown {
 		conv.Col.Collation = collations.CollationBinaryID
 	}
-	c.asm.Coerce(conv, c.sqlmode.AllowZeroDate())
+	c.asm.Coerce(conv, prec, c.sqlmode.AllowZeroDate())
 	return ct, nil
 }
 
@@ -784,18 +788,6 @@ func temporalPrecision(ct ctype) int32 {
 	return min(ct.Scale, maxTimePrec)
 }
 
-func nonNil(progs []*CompiledExpr) []*CompiledExpr {
-	var out []*CompiledExpr
-	for _, p := range progs {
-		if p != nil {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-// simplifyBranch folds a branch that is only evaluated when it is chosen. A
-// branch that fails to fold is kept as is, so that it fails only if chosen.
 // simplifyBranch folds a branch that is only evaluated when it is chosen. A
 // branch that fails to fold is kept as is, so that it fails only if chosen.
 func simplifyBranch(env *ExpressionEnv, e IR) IR {

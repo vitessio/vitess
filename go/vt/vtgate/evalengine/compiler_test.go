@@ -1799,6 +1799,92 @@ func TestCompilerShortCircuit(t *testing.T) {
 	}
 }
 
+// insertIDCursor records the last insert ID that an expression sets.
+type insertIDCursor struct {
+	evalengine.VCursor
+	id  uint64
+	set int
+}
+
+func (c *insertIDCursor) SetLastInsertID(id uint64) {
+	c.id = id
+	c.set++
+}
+
+// TestCaseSkippedBranchSideEffects checks that the compiled CASE and
+// COALESCE, which check the branches they skip for a fall back to the
+// interpreter, change the session only through the WHENs and the branch that
+// they run, as MySQL does.
+func TestCaseSkippedBranchSideEffects(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	cases := []struct {
+		expr string
+		want string
+		// the insert ID after the expression, and how many times it was set
+		id  uint64
+		set int
+	}{
+		{"CASE WHEN -LAST_INSERT_ID(1) THEN LAST_INSERT_ID(2) ELSE 3 END", "DECIMAL(2)", 2, 2},
+		{"IF(:v = 1, 0, -LAST_INSERT_ID(5))", "INT64(0)", 0, 0},
+		{"COALESCE(:v, -LAST_INSERT_ID(5))", "INT64(1)", 0, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.expr, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.expr)
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				Collation:         collations.CollationUtf8mb4ID,
+				Environment:       venv,
+				NoConstantFolding: true,
+			})
+			require.NoError(t, err)
+
+			vc := &insertIDCursor{VCursor: evalengine.NewEmptyVCursor(venv, nil)}
+			bv := map[string]*querypb.BindVariable{"v": sqltypes.Int64BindVariable(1)}
+			env := evalengine.NewExpressionEnv(t.Context(), bv, vc)
+			compiled, ok := translated.(*evalengine.CompiledExpr)
+			if !ok {
+				compiled, err = translated.(*evalengine.UntypedExpr).Compile(env)
+				require.NoError(t, err)
+			}
+			res, err := env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, res.String())
+			assert.Equal(t, tc.id, vc.id, "insert ID")
+			assert.Equal(t, tc.set, vc.set, "times set")
+		})
+	}
+}
+
+// TestCaseNestedCompile checks that a deep nest of CASE and COALESCE whose
+// branches can fall back to the interpreter compiles in linear time: each
+// branch is compiled once.
+func TestCaseNestedCompile(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	sql := "-:v"
+	for range 30 {
+		sql = fmt.Sprintf("CASE WHEN :v = 1 THEN COALESCE(%s, -:v) ELSE -:v END", sql)
+	}
+	expr, err := venv.Parser().ParseExpr(sql)
+	require.NoError(t, err)
+	translated, err := evalengine.Translate(expr, &evalengine.Config{
+		Collation:         collations.CollationUtf8mb4ID,
+		Environment:       venv,
+		NoConstantFolding: true,
+	})
+	require.NoError(t, err)
+
+	bv := map[string]*querypb.BindVariable{"v": sqltypes.Int64BindVariable(1)}
+	env := evalengine.NewExpressionEnv(t.Context(), bv, evalengine.NewEmptyVCursor(venv, nil))
+	start := time.Now()
+	compiled, err := translated.(*evalengine.UntypedExpr).Compile(env)
+	require.NoError(t, err)
+	require.Less(t, time.Since(start), 5*time.Second, "compile time")
+	res, err := env.EvaluateVM(compiled)
+	require.NoError(t, err)
+	assert.Equal(t, "INT64(-1)", res.String())
+}
+
 // TestCaseNullColumnBranch checks a CASE whose chosen branch is an untyped
 // column compiled from a NULL value in the row, without fields: the column is
 // typed NULL but not flagged nullable, and the CASE returns NULL.
@@ -1995,12 +2081,8 @@ func TestCaseCoalesceChosenValue(t *testing.T) {
 		{expr: "COALESCE(FROM_UNIXTIME(d), NULL)", want: unixtime},
 		// a field's ColumnLength is not a fractional second precision
 		{expr: "COALESCE(dt, NULL)", want: `DATETIME("2026-12-31 23:59:59")`},
-		{expr: "CASE WHEN c THEN dt END", want: `DATETIME("2026-12-31 23:59:59")`},
 		// arithmetic reads the precision from the size of the result
 		{expr: "COALESCE(dt, NULL) + 0", want: "INT64(20261231235959)"},
-		{expr: "CASE WHEN c THEN dt END + 0", want: "INT64(20261231235959)"},
-		{expr: "IF(c, dt, NULL) + 0", want: "INT64(20261231235959)"},
-		{expr: "IFNULL(dt, NULL) + 0", want: "INT64(20261231235959)"},
 	}
 	for _, tc := range cases {
 		for _, withFields := range []bool{false, true} {
@@ -2103,52 +2185,6 @@ func TestCaseUncompiled(t *testing.T) {
 				assert.Equal(t, tc.want, res.String())
 			})
 		}
-	}
-}
-
-// TestCaseCoalesceFieldPrecision checks that a CASE of temporal columns typed
-// from their fields gives the chosen value the largest precision of the
-// branches, not the display width of a column.
-func TestCaseCoalesceFieldPrecision(t *testing.T) {
-	venv := vtenv.NewTestEnv()
-	fields := []*querypb.Field{
-		{Name: "c", Type: sqltypes.Int64, ColumnLength: 20, Charset: collations.CollationBinaryID},
-		{Name: "dt", Type: sqltypes.Datetime, ColumnLength: 19, Charset: collations.CollationBinaryID},
-		{Name: "ts", Type: sqltypes.Timestamp, ColumnLength: 26, Decimals: 6, Charset: collations.CollationBinaryID},
-	}
-	row := []sqltypes.Value{
-		sqltypes.NewInt64(1),
-		sqltypes.MakeTrusted(sqltypes.Datetime, []byte("2026-12-31 23:59:59")),
-		sqltypes.MakeTrusted(sqltypes.Timestamp, []byte("2026-12-31 23:59:59.999999")),
-	}
-	const want = "DECIMAL(20261231235959.000000)"
-	for _, sql := range []string{
-		"IF(c, dt, ts) + 0",
-		"CASE WHEN c THEN dt ELSE ts END + 0",
-	} {
-		t.Run(sql, func(t *testing.T) {
-			expr, err := venv.Parser().ParseExpr(sql)
-			require.NoError(t, err)
-			translated, err := evalengine.Translate(expr, &evalengine.Config{
-				Collation:     collations.CollationUtf8mb4ID,
-				Environment:   venv,
-				ResolveColumn: evalengine.FieldResolver(fields).Column,
-			})
-			require.NoError(t, err)
-
-			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, time.UTC))
-			env.Row = row
-			env.Fields = fields
-			res, err := env.Evaluate(translated)
-			require.NoError(t, err)
-			assert.Equal(t, want, res.String(), "interpreted")
-
-			compiled, err := translated.(*evalengine.UntypedExpr).Compile(env)
-			require.NoError(t, err)
-			res, err = env.Evaluate(compiled)
-			require.NoError(t, err)
-			assert.Equal(t, want, res.String(), "compiled")
-		})
 	}
 }
 

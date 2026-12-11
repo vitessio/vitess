@@ -208,21 +208,23 @@ func (c *compiler) unsupported(expr IR) error {
 	return vterrors.Errorf(vtrpc.Code_UNIMPLEMENTED, "unsupported compilation for IR '%s'", buf.String())
 }
 
-// compileBranch compiles expr, a branch of a CASE or COALESCE, in place, and
-// also on its own when its code can fall back to the interpreter, so that the
-// branch can be checked for it when it is not taken.
-func (c *compiler) compileBranch(expr IR) (ctype, *CompiledExpr, error) {
-	before := c.asm.deopts
+// branch is where the code of a branch of a CASE or COALESCE is in the
+// program, and pos the place of the branch in the expression.
+type branch struct {
+	start, end int
+	pos        int
+}
+
+// compileBranch compiles expr, a branch of a CASE or COALESCE at pos, and
+// returns where its code is when that code can fall back to the interpreter,
+// so that the branch can be checked for it when it is not taken.
+func (c *compiler) compileBranch(expr IR, pos int) (ctype, *branch, error) {
+	start, before := len(c.asm.ins), c.asm.deopts
 	ct, err := expr.compile(c)
 	if err != nil || c.asm.deopts == before {
 		return ct, nil, err
 	}
-	sub := &compiler{collation: c.collation, dynamicTypes: c.dynamicTypes, sqlmode: c.sqlmode, env: c.env}
-	p, err := sub.compile(expr)
-	if err != nil {
-		return ctype{}, nil, err
-	}
-	return ct, p, nil
+	return ct, &branch{start: start, end: len(c.asm.ins), pos: pos}, nil
 }
 
 func (c *compiler) compile(expr IR) (*CompiledExpr, error) {

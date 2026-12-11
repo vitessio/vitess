@@ -539,43 +539,69 @@ func (asm *assembler) Cmp_ne_n() {
 }
 
 // Coerce converts the value at SP-1, the result of a CASE, to ct, as the
-// CASE on main does after evaluating every branch.
-func (asm *assembler) Coerce(ct ctype, allowZeroDate bool) {
+// CASE on main does after evaluating every branch. A temporal ct typed from a
+// field has the display width as its size (e.g. 26 for DATETIME(6)), which is
+// not a precision: a value with fractional seconds is rounded to prec, the
+// precision of the branches, instead.
+func (asm *assembler) Coerce(ct ctype, prec int32, allowZeroDate bool) {
 	asm.emit(func(env *ExpressionEnv) int {
-		e := env.vm.stack[env.vm.sp-1]
+		e, size := env.vm.stack[env.vm.sp-1], ct.Size
 		// evalCoerce has no conversion to JSON, which a JSON value needs none of
 		if _, ok := e.(*evalJSON); ok && ct.Type == sqltypes.TypeJSON {
 			return 1
 		}
-		env.vm.stack[env.vm.sp-1], env.vm.err = evalCoerce(e, ct.Type, ct.Size, ct.Scale, ct.Col.Collation, env.now, allowZeroDate)
+		if t, ok := e.(*evalTemporal); ok && size > maxTimePrec && t.dt.Time.Nanosecond() != 0 {
+			size = prec
+		}
+		env.vm.stack[env.vm.sp-1], env.vm.err = evalCoerce(e, ct.Type, size, ct.Scale, ct.Col.Collation, env.now, allowZeroDate)
 		return 1
 	}, "COERCE (SP-1) %s", ct.Type)
 }
 
 // DeoptSkipped falls back to the interpreter, as the program on main does,
-// when one of the branches of a CASE or COALESCE that this program did not
-// evaluate would have fallen back in it: e.g. -u for a BIGINT UNSIGNED u that
-// is larger than 2^63 is a DECIMAL, not the BIGINT it was compiled as.
-func (asm *assembler) DeoptSkipped(skipped []*CompiledExpr) {
+// when a branch of a CASE or COALESCE that this program did not run would have
+// fallen back in it: e.g. -u for a BIGINT UNSIGNED u larger than 2^63 is a
+// DECIMAL, not the BIGINT it was compiled as. branches are the branches whose
+// code can fall back, filled in once the expression is compiled, and skipped
+// tells which of them were not run on this path.
+func (asm *assembler) DeoptSkipped(branches *[]*branch, skipped func(pos int) bool) {
+	ins := &asm.ins
+	stack := &asm.stack.max
 	asm.emit(func(env *ExpressionEnv) int {
-		for _, p := range skipped {
-			if deoptimizes(env, p) {
+		for _, b := range *branches {
+			if skipped(b.pos) && deoptimizes(env, (*ins)[b.start:b.end], *stack) {
 				env.vm.err = errDeoptimize
 				break
 			}
 		}
 		return 1
-	}, "DEOPT SKIPPED %d", len(skipped))
+	}, "DEOPT SKIPPED")
 }
 
-// deoptimizes runs p on its own VM and reports whether it falls back to the
-// interpreter. Any other error is ignored: a branch that is not chosen does
-// not fail the expression.
-func deoptimizes(env *ExpressionEnv, p *CompiledExpr) bool {
+// sideEffectFree is the VCursor of a branch run only to check it: the branch
+// was not chosen, so it does not change the session.
+type sideEffectFree struct {
+	VCursor
+}
+
+func (sideEffectFree) SetLastInsertID(uint64) {}
+
+// probeEnv is env for a branch that is run or evaluated only to check it.
+func probeEnv(env *ExpressionEnv) *ExpressionEnv {
 	sub := *env
-	sub.vm = vmstate{stack: make([]eval, p.stack)}
-	for ip := 0; ip < len(p.code); {
-		ip += p.code[ip](&sub)
+	sub.vm = vmstate{}
+	sub.vc = sideEffectFree{env.vc}
+	return &sub
+}
+
+// deoptimizes runs code, the code of one branch, on its own and reports
+// whether it falls back to the interpreter. Any other error is ignored: a
+// branch that is not chosen does not fail the expression.
+func deoptimizes(env *ExpressionEnv, code []frame, stack int) bool {
+	sub := probeEnv(env)
+	sub.vm.stack = make([]eval, stack)
+	for ip := 0; ip < len(code); {
+		ip += code[ip](sub)
 		if sub.vm.err != nil {
 			return sub.vm.err == errDeoptimize
 		}
@@ -595,8 +621,9 @@ func (asm *assembler) CoalesceSkipped(ct ctype, skipped []IR) {
 		if fits(env.vm.stack[env.vm.sp-1], ct.Type) {
 			return 1
 		}
+		sub := probeEnv(env)
 		for _, arg := range skipped {
-			if _, err := arg.eval(env); err != nil {
+			if _, err := arg.eval(sub); err != nil {
 				env.vm.err = errDeoptimize
 				return 1
 			}
