@@ -135,6 +135,14 @@ func tryMergeApplyJoin(in *ApplyJoin, ctx *plancontext.PlanningContext) (_ Opera
 		return col.Original
 	})
 
+	// The copies of a predicate pushed into a UNION cannot be restored, so the join that binds them is kept.
+	for _, col := range in.JoinPredicates.columns {
+		if col.JoinPredicateID != nil && len(col.LHSExprs) > 0 && ctx.PredTracker.HasCopies(*col.JoinPredicateID) {
+			debugNoRewrite("apply join merge blocked: join predicate was copied into a UNION")
+			return in, NoRewrite
+		}
+	}
+
 	jm := newJoinMerge(preds, in.JoinType)
 	r := jm.mergeJoinInputs(ctx, in.LHS, in.RHS)
 	if r == nil {
@@ -798,7 +806,7 @@ func pushOrderingUnderAggr(ctx *plancontext.PlanningContext, order *Ordering, ag
 func canPushLeft(ctx *plancontext.PlanningContext, aj *ApplyJoin, order []OrderBy) bool {
 	lhs := TableID(aj.LHS)
 	for _, order := range order {
-		deps := ctx.SemTable.RecursiveDeps(order.Inner.Expr)
+		deps := joinSideDeps(ctx, order.Inner.Expr)
 		if !deps.IsSolvedBy(lhs) {
 			return false
 		}

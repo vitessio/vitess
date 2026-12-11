@@ -128,8 +128,15 @@ func (r *RecurseCTE) AddColumn(ctx *plancontext.PlanningContext, _, _ bool, expr
 
 // columnOffset returns the offset of the CTE column with this name, as renamed by a column list
 func (r *RecurseCTE) columnOffset(ctx *plancontext.PlanningContext, name sqlparser.IdentifierCI) int {
+	// a seed that is a join has lost its aliases, so the CTE's own select expressions name its columns
+	selectExprs := r.Def.Query.GetColumns()
 	for offset, column := range r.Seed().GetColumns(ctx) {
 		columnName := column.ColumnName()
+		if offset < len(selectExprs) {
+			if ae, ok := selectExprs[offset].(*sqlparser.AliasedExpr); ok {
+				columnName = ae.ColumnName()
+			}
+		}
 		if offset < len(r.Def.Columns) {
 			columnName = r.Def.Columns[offset].String()
 		}

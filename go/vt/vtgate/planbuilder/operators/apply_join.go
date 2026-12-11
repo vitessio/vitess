@@ -205,7 +205,7 @@ func (aj *ApplyJoin) getJoinColumnFor(ctx *plancontext.PlanningContext, orig *sq
 	lhs := TableID(aj.LHS)
 	rhs := TableID(aj.RHS)
 	both := lhs.Merge(rhs)
-	deps := ctx.SemTable.RecursiveDeps(e)
+	deps := joinSideDeps(ctx, e)
 	switch {
 	case deps.IsSolvedBy(lhs):
 		col.LHSExprs = []BindVarExpr{{Expr: e}}

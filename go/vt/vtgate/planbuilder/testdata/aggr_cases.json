@@ -3836,6 +3836,132 @@
     }
   },
   {
+    "comment": "grouping on a literal column of a derived table on the RHS of a join",
+    "query": "select t.c, count(*) from user u join (select 42 as c, user_id from music) t on u.col = t.user_id group by t.c",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select t.c, count(*) from user u join (select 42 as c, user_id from music) t on u.col = t.user_id group by t.c",
+      "Instructions": {
+        "OperatorType": "Aggregate",
+        "Variant": "Ordered",
+        "Aggregates": "sum_count_star(1) AS count(*)",
+        "GroupBy": "0",
+        "Inputs": [
+          {
+            "OperatorType": "Projection",
+            "Expressions": [
+              ":2 as c",
+              "count(*) * count(*) as count(*)"
+            ],
+            "Inputs": [
+              {
+                "OperatorType": "Sort",
+                "Variant": "Memory",
+                "OrderBy": "2 ASC",
+                "Inputs": [
+                  {
+                    "OperatorType": "Join",
+                    "Variant": "Join",
+                    "JoinColumnIndexes": "L:0,R:0,R:1",
+                    "JoinVars": {
+                      "u_col": 1
+                    },
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select count(*), u.col from `user` as u where 1 != 1 group by u.col",
+                        "Query": "select count(*), u.col from `user` as u group by u.col"
+                      },
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select count(*), t.c from (select 42 as c, user_id from music where 1 != 1) as t where 1 != 1 group by t.c",
+                        "Query": "select count(*), t.c from (select 42 as c, user_id from music where user_id = :u_col /* INT16 */) as t group by t.c"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "aggregations on a literal column of a derived table on the RHS of a join",
+    "query": "select max(t.c), sum(t.c) from user u join (select 42 as c, user_id from music) t on u.col = t.user_id",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select max(t.c), sum(t.c) from user u join (select 42 as c, user_id from music) t on u.col = t.user_id",
+      "Instructions": {
+        "OperatorType": "Aggregate",
+        "Variant": "Scalar",
+        "Aggregates": "max(0) AS max(t.c), sum(1) AS sum(t.c)",
+        "Inputs": [
+          {
+            "OperatorType": "Projection",
+            "Expressions": [
+              ":0 as max(t.c)",
+              "count(*) * sum(t.c) as sum(t.c)"
+            ],
+            "Inputs": [
+              {
+                "OperatorType": "Join",
+                "Variant": "Join",
+                "JoinColumnIndexes": "R:0,R:1,L:0",
+                "JoinVars": {
+                  "u_col": 1
+                },
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select count(*), u.col from `user` as u where 1 != 1 group by u.col",
+                    "Query": "select count(*), u.col from `user` as u group by u.col"
+                  },
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select max(t.c), sum(t.c) from (select 42 as c, user_id from music where 1 != 1) as t where 1 != 1 group by .0",
+                    "Query": "select max(t.c), sum(t.c) from (select 42 as c, user_id from music where user_id = :u_col /* INT16 */) as t group by .0"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user"
+      ]
+    }
+  },
+  {
     "comment": "Can't inline derived table when it has HAVING with aggregation function",
     "query": "select * from (select id from user having count(*) = 1) s",
     "plan": {
@@ -6788,6 +6914,130 @@
       "TablesUsed": [
         "user.user",
         "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "grouping on a literal column of a derived table through a hash join",
+    "query": "select t.c, count(*) from (select id, col from user order by id limit 10) a join (select 42 as c, user_id from music order by user_id limit 10) t on a.id = t.user_id group by t.c",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select t.c, count(*) from (select id, col from user order by id limit 10) a join (select 42 as c, user_id from music order by user_id limit 10) t on a.id = t.user_id group by t.c",
+      "Instructions": {
+        "OperatorType": "Aggregate",
+        "Variant": "Ordered",
+        "Aggregates": "sum_count_star(1) AS count(*)",
+        "GroupBy": "0",
+        "Inputs": [
+          {
+            "OperatorType": "Projection",
+            "Expressions": [
+              ":4 as c",
+              "count(*) * count(*) as count(*)"
+            ],
+            "Inputs": [
+              {
+                "OperatorType": "Sort",
+                "Variant": "Memory",
+                "OrderBy": "4 ASC",
+                "Inputs": [
+                  {
+                    "OperatorType": "Join",
+                    "Variant": "HashJoin",
+                    "ComparisonType": "-1",
+                    "JoinColumnIndexes": "-1,1,-2,2,3,3,3",
+                    "Predicate": "a.id = t.user_id",
+                    "Inputs": [
+                      {
+                        "OperatorType": "Aggregate",
+                        "Variant": "Ordered",
+                        "Aggregates": "count_star(0)",
+                        "GroupBy": "(1|2)",
+                        "Inputs": [
+                          {
+                            "OperatorType": "Projection",
+                            "Expressions": [
+                              "1 as 1",
+                              ":0 as id",
+                              ":2 as weight_string(a.id)"
+                            ],
+                            "Inputs": [
+                              {
+                                "OperatorType": "Limit",
+                                "Count": "10",
+                                "Inputs": [
+                                  {
+                                    "OperatorType": "Route",
+                                    "Variant": "Scatter",
+                                    "Keyspace": {
+                                      "Name": "user",
+                                      "Sharded": true
+                                    },
+                                    "FieldQuery": "select a.id, a.col, weight_string(a.id) from (select id, col from `user` where 1 != 1) as a where 1 != 1",
+                                    "OrderBy": "(0|2) ASC",
+                                    "Query": "select a.id, a.col, weight_string(a.id) from (select id, col from `user`) as a order by a.id asc limit 10"
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      },
+                      {
+                        "OperatorType": "Aggregate",
+                        "Variant": "Ordered",
+                        "Aggregates": "count_star(0)",
+                        "GroupBy": "(1|3), 2",
+                        "Inputs": [
+                          {
+                            "OperatorType": "Projection",
+                            "Expressions": [
+                              "1 as 1",
+                              ":1 as user_id",
+                              ":0 as c",
+                              ":2 as weight_string(t.user_id)"
+                            ],
+                            "Inputs": [
+                              {
+                                "OperatorType": "Sort",
+                                "Variant": "Memory",
+                                "OrderBy": "(1|2) ASC, 0 ASC",
+                                "Inputs": [
+                                  {
+                                    "OperatorType": "Limit",
+                                    "Count": "10",
+                                    "Inputs": [
+                                      {
+                                        "OperatorType": "Route",
+                                        "Variant": "Scatter",
+                                        "Keyspace": {
+                                          "Name": "user",
+                                          "Sharded": true
+                                        },
+                                        "FieldQuery": "select t.c, t.user_id, weight_string(t.user_id) from (select 42 as c, user_id from music where 1 != 1) as t where 1 != 1",
+                                        "OrderBy": "(1|2) ASC",
+                                        "Query": "select t.c, t.user_id, weight_string(t.user_id) from (select 42 as c, user_id from music) as t order by t.user_id asc limit 10"
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user"
       ]
     }
   },
