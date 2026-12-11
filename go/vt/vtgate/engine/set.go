@@ -298,8 +298,9 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		// the target opens the transaction first, with the session's
 		// settings, as the set would carry a value stored before it to the
 		// new transaction, where MySQL may refuse it until the transaction
-		// ends.
-		if local && vcursor.Session().InTransaction() && !vcursor.Session().InTransactionOn(rss[:1]) {
+		// ends. A value the session already holds sends nothing, so the
+		// target doesn't join the transaction for it.
+		if local && svs.changesStored(vcursor, localValue) && vcursor.Session().InTransaction() && !vcursor.Session().InTransactionOn(rss[:1]) {
 			local = false
 		}
 		if local && len(vcursor.Session().ShardSession()) == 0 && vcursor.Session().LockSession() == nil {
@@ -433,9 +434,13 @@ func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VC
 	// In a transaction, a connection that hasn't joined it yet opens it
 	// first, with the session's settings, as the set would carry a value
 	// stored before it into the connection's catch-up ahead of the new
-	// transaction, where MySQL may refuse it until the transaction ends.
-	if err := openTransactions(ctx, vcursor, rss); err != nil {
-		return err
+	// transaction, where MySQL may refuse it until the transaction ends. A
+	// value the session already holds sends nothing, so no connection joins
+	// the transaction for it.
+	if svs.changesStored(vcursor, storedValue) {
+		if err := openTransactions(ctx, vcursor, rss); err != nil {
+			return err
+		}
 	}
 	restore := vcursor.Session().SetSysVarToSend(svs.Name, storedValue, rss, lock != nil)
 	if needReservedConn {
@@ -487,6 +492,13 @@ func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VC
 		return shardErr
 	}
 	return vterrors.Aggregate([]error{shardErr, lockErr})
+}
+
+// changesStored reports whether storing value changes the session's value of
+// the variable.
+func (svs *SysVarReservedConn) changesStored(vcursor VCursor, value string) bool {
+	old, ok := vcursor.Session().GetSysVar(svs.Name)
+	return !ok || sysvars.MergeFlags(svs.Name, old, value) != old
 }
 
 // openTransactions begins the session's transaction on each shard session on

@@ -4662,6 +4662,45 @@ func TestUntargetedSetBeforeTransaction(t *testing.T) {
 	}
 }
 
+// TestUnchangedSetInTransaction: a SET of the value the session already
+// holds sends nothing, so a connection that hasn't joined the session's
+// transaction doesn't join it, and a single-shard transaction carries on.
+func TestUnchangedSetInTransaction(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mode   vtgatepb.TransactionMode
+		target string
+	}{
+		{name: "untargeted", mode: vtgatepb.TransactionMode_MULTI},
+		{name: "untargeted single", mode: vtgatepb.TransactionMode_SINGLE},
+		{name: "targeted", mode: vtgatepb.TransactionMode_MULTI, target: KsTestSharded + ":40-60"},
+		{name: "targeted single", mode: vtgatepb.TransactionMode_SINGLE, target: KsTestSharded + ":40-60"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newSettingsEnv(t)
+			first, other := env.primaries["-20"], env.primaries["40-60"]
+			session := reservedSession(KsTestSharded)
+			session.SetSystemVariable("time_zone", "'+01:00'")
+			env.exec(t, session, bothShards)
+			session.TransactionMode = tc.mode
+			env.exec(t, session, "begin")
+			env.exec(t, session, firstShard)
+			sent(first)
+			sent(other)
+
+			session.TargetString = tc.target
+			env.exec(t, session, "set time_zone = '+01:00'")
+			session.TargetString = KsTestSharded
+			assert.Empty(t, sqls(sent(first)))
+			assert.Empty(t, sqls(sent(other)), "the connection doesn't join the transaction")
+			assert.Zero(t, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).TransactionId)
+
+			env.exec(t, session, firstShard)
+			env.exec(t, session, "commit")
+		})
+	}
+}
+
 // TestTargetedSetInTransaction: a targeted SET in a transaction that hasn't
 // reached the target yet evaluates the value on the target first, which
 // opens the transaction there with the session's settings, so a value MySQL
