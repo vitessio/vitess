@@ -39,6 +39,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/fileutil"
+	"vitess.io/vitess/go/mysql"
 	"vitess.io/vitess/go/mysql/fakesqldb"
 	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/os2"
@@ -820,6 +821,95 @@ func TestExecuteFullBackupReportsBackupError(t *testing.T) {
 		require.EqualError(t, err, "not writing the backup MANIFEST: errant GTIDs; restoring mysqld's state afterwards also failed: can't restart mysqld: fake mysql daemon already running")
 		assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
 		assert.Equal(t, BackupUnusable, backupResult)
+	})
+}
+
+// TestExecuteFullBackupRestoresReadOnly verifies that a full builtin backup
+// restores both super_read_only and read_only to their pre-backup values,
+// including on a primary (--allow-primary) where turning super_read_only back
+// off leaves read_only enabled unless read_only is also explicitly restored.
+func TestExecuteFullBackupRestoresReadOnly(t *testing.T) {
+	setupBackup := func(t *testing.T, configureMysqld func(*FakeMysqlDaemon)) (*FakeMysqlDaemon, BackupResult, error) {
+		backupRoot := t.TempDir()
+		filebackupstorage.FileBackupStorageRoot = backupRoot
+		require.NoError(t, os.MkdirAll(path.Join(backupRoot, "innodb"), 0o755))
+		require.NoError(t, os.MkdirAll(path.Join(backupRoot, "log"), 0o755))
+		dataDir := path.Join(backupRoot, "datadir", "test1")
+		require.NoError(t, os.MkdirAll(dataDir, 0o755))
+		require.NoError(t, os.WriteFile(path.Join(dataDir, "0.ibd"), []byte("test data for backup"), 0o644))
+
+		ts, keyspace, shard := newBackupTestTopo(t)
+		mysqld := newBackupTestMysqld(t)
+		configureMysqld(mysqld)
+
+		be := &BuiltinBackupEngine{}
+		bh := filebackupstorage.NewBackupHandle(nil, "", "", false)
+		res, err := be.ExecuteBackup(t.Context(), BackupParams{
+			Logger: logutil.NewMemoryLogger(),
+			Mysqld: mysqld,
+			Cnf: &Mycnf{
+				InnodbDataHomeDir:     path.Join(backupRoot, "innodb"),
+				InnodbLogGroupHomeDir: path.Join(backupRoot, "log"),
+				DataDir:               path.Join(backupRoot, "datadir"),
+			},
+			Stats:                backupstats.NoStats(),
+			Concurrency:          1,
+			HookExtraEnv:         map[string]string{},
+			TopoServer:           ts,
+			Keyspace:             keyspace,
+			Shard:                shard,
+			MysqlShutdownTimeout: time.Minute,
+		}, bh)
+		return mysqld, res, err
+	}
+
+	t.Run("primary restores read_only and super_read_only to false", func(t *testing.T) {
+		mysqld, res, err := setupBackup(t, func(m *FakeMysqlDaemon) {
+			m.ReplicationStatusError = mysql.ErrNotReplica
+			m.ExpectedExecuteSuperQueryList = nil
+			m.ReadOnly = false
+			m.SuperReadOnly.Store(false)
+		})
+		require.NoError(t, err)
+		assert.Equal(t, BackupUsable, res)
+		assert.False(t, mysqld.SuperReadOnly.Load(), "super_read_only should be restored to false")
+		assert.False(t, mysqld.ReadOnly, "read_only should be restored to false")
+	})
+
+	t.Run("primary restores read_only and super_read_only on early failure", func(t *testing.T) {
+		mysqld, res, err := setupBackup(t, func(m *FakeMysqlDaemon) {
+			m.ReplicationStatusError = mysql.ErrNotReplica
+			m.ExpectedExecuteSuperQueryList = nil
+			m.PrimaryPositionError = errors.New("primary position failed")
+			m.ReadOnly = false
+			m.SuperReadOnly.Store(false)
+		})
+		require.ErrorContains(t, err, "primary position failed")
+		assert.Equal(t, BackupUnusable, res)
+		assert.False(t, mysqld.SuperReadOnly.Load(), "super_read_only should be restored to false")
+		assert.False(t, mysqld.ReadOnly, "read_only should be restored to false")
+	})
+
+	t.Run("replica with read_only=true and super_read_only=false preserves both", func(t *testing.T) {
+		mysqld, res, err := setupBackup(t, func(m *FakeMysqlDaemon) {
+			m.ReadOnly = true
+			m.SuperReadOnly.Store(false)
+		})
+		require.NoError(t, err)
+		assert.Equal(t, BackupUsable, res)
+		assert.False(t, mysqld.SuperReadOnly.Load(), "super_read_only should remain false")
+		assert.True(t, mysqld.ReadOnly, "read_only should remain true")
+	})
+
+	t.Run("replica with read_only=true and super_read_only=true preserves both", func(t *testing.T) {
+		mysqld, res, err := setupBackup(t, func(m *FakeMysqlDaemon) {
+			m.ReadOnly = true
+			m.SuperReadOnly.Store(true)
+		})
+		require.NoError(t, err)
+		assert.Equal(t, BackupUsable, res)
+		assert.True(t, mysqld.SuperReadOnly.Load(), "super_read_only should remain true")
+		assert.True(t, mysqld.ReadOnly, "read_only should remain true")
 	})
 }
 
