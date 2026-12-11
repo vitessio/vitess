@@ -70,6 +70,8 @@ type assembler struct {
 		cur int
 		max int
 	}
+	// deopts counts the instructions that can fall back to the interpreter
+	deopts int
 }
 
 func (asm *assembler) jumpFrom() *jump {
@@ -536,57 +538,92 @@ func (asm *assembler) Cmp_ne_n() {
 	}, "CMPFLAG NE [NULL]")
 }
 
-// Coerce converts the value at SP-1, the result of a CASE or COALESCE, to
-// ct, leaving NULL as is.
+// Coerce converts the value at SP-1, the result of a CASE, to ct, as the
+// CASE on main does after evaluating every branch.
 func (asm *assembler) Coerce(ct ctype, allowZeroDate bool) {
 	asm.emit(func(env *ExpressionEnv) int {
-		e, err := coerceResult(env.vm.stack[env.vm.sp-1], ct, env.now, allowZeroDate)
-		// the code after this op was compiled for ct: a value that is wider
-		// (another numeric type, more temporal precision) is left to the
-		// interpreter
-		if err == nil && e != nil && wider(e, ct) {
-			err = errDeoptimize
+		e := env.vm.stack[env.vm.sp-1]
+		// evalCoerce has no conversion to JSON, which a JSON value needs none of
+		if _, ok := e.(*evalJSON); ok && ct.Type == sqltypes.TypeJSON {
+			return 1
 		}
-		env.vm.stack[env.vm.sp-1], env.vm.err = e, err
+		env.vm.stack[env.vm.sp-1], env.vm.err = evalCoerce(e, ct.Type, ct.Size, ct.Scale, ct.Col.Collation, env.now, allowZeroDate)
 		return 1
 	}, "COERCE (SP-1) %s", ct.Type)
 }
 
-// TemporalPrecision gives a temporal value the fractional second precision prec
-// that the code after this op was compiled for. A value with less is widened,
-// which keeps it exact; one with more is left to the interpreter.
-func (asm *assembler) TemporalPrecision(prec int32) {
+// DeoptSkipped falls back to the interpreter, as the program on main does,
+// when one of the branches of a CASE or COALESCE that this program did not
+// evaluate would have fallen back in it: e.g. -u for a BIGINT UNSIGNED u that
+// is larger than 2^63 is a DECIMAL, not the BIGINT it was compiled as.
+func (asm *assembler) DeoptSkipped(skipped []*CompiledExpr) {
 	asm.emit(func(env *ExpressionEnv) int {
-		if t, ok := env.vm.stack[env.vm.sp-1].(*evalTemporal); ok {
-			switch {
-			case int32(t.prec) < prec:
-				env.vm.stack[env.vm.sp-1] = &evalTemporal{t: t.t, dt: t.dt, prec: uint8(prec)}
-			case int32(t.prec) > prec:
+		for _, p := range skipped {
+			if deoptimizes(env, p) {
 				env.vm.err = errDeoptimize
+				break
 			}
 		}
 		return 1
-	}, "TEMPORAL PRECISION (SP-1), %d", prec)
+	}, "DEOPT SKIPPED %d", len(skipped))
 }
 
-// wider reports whether e, coerced to ct by coerceResult, does not fit the code
-// compiled for ct.
-func wider(e eval, ct ctype) bool {
-	switch {
-	case sqltypes.IsNumber(ct.Type):
-		return e.SQLType() != ct.Type
-	case sqltypes.IsDateOrTime(ct.Type):
-		// a kept VECTOR is not a temporal value
-		if _, ok := e.(*evalTemporal); !ok {
-			return true
+// deoptimizes runs p on its own VM and reports whether it falls back to the
+// interpreter. Any other error is ignored: a branch that is not chosen does
+// not fail the expression.
+func deoptimizes(env *ExpressionEnv, p *CompiledExpr) bool {
+	sub := *env
+	sub.vm = vmstate{stack: make([]eval, p.stack)}
+	for ip := 0; ip < len(p.code); {
+		ip += p.code[ip](&sub)
+		if sub.vm.err != nil {
+			return sub.vm.err == errDeoptimize
 		}
-		prec := temporalPrecision(ct)
-		return prec >= 0 && e.Size() > prec
-	case sqltypes.IsTextOrBinary(ct.Type):
+	}
+	return false
+}
+
+// CoalesceSkipped runs after a compiled COALESCE chose the argument at SP-1
+// without evaluating the arguments after it. The value is returned as it is,
+// as on main, which evaluates every argument first. When the value is not of
+// the kind the code after this op was compiled for, main reaches that code only
+// when none of the skipped arguments fails, and that code is not ready for the
+// value; when one of them fails, main fails, so leave it to the interpreter,
+// which takes the chosen value as it is.
+func (asm *assembler) CoalesceSkipped(ct ctype, skipped []IR) {
+	asm.emit(func(env *ExpressionEnv) int {
+		if fits(env.vm.stack[env.vm.sp-1], ct.Type) {
+			return 1
+		}
+		for _, arg := range skipped {
+			if _, err := arg.eval(env); err != nil {
+				env.vm.err = errDeoptimize
+				return 1
+			}
+		}
+		return 1
+	}, "COALESCE SKIPPED (SP-1) %s, %d", ct.Type, len(skipped))
+}
+
+// fits reports whether e is of the kind that the code compiled for a value of
+// type t expects.
+func fits(e eval, t sqltypes.Type) bool {
+	switch {
+	case e == nil:
+		return true
+	case sqltypes.IsNumber(t):
+		return e.SQLType() == t
+	case sqltypes.IsDateOrTime(t):
+		_, ok := e.(*evalTemporal)
+		return ok
+	case sqltypes.IsTextOrBinary(t):
 		_, ok := e.(*evalBytes)
-		return !ok
+		return ok
+	case t == sqltypes.TypeJSON:
+		_, ok := e.(*evalJSON)
+		return ok
 	default:
-		return e.SQLType() != ct.Type
+		return true
 	}
 }
 
@@ -925,6 +962,7 @@ func (asm *assembler) Convert_fj(offset int) {
 }
 
 func (asm *assembler) Convert_hex(offset int) {
+	asm.deopts++
 	asm.emit(func(env *ExpressionEnv) int {
 		var ok bool
 		env.vm.stack[env.vm.sp-offset], ok = env.vm.stack[env.vm.sp-offset].(*evalBytes).toNumericHex()
@@ -936,6 +974,7 @@ func (asm *assembler) Convert_hex(offset int) {
 }
 
 func (asm *assembler) Convert_bit(offset int) {
+	asm.deopts++
 	asm.emit(func(env *ExpressionEnv) int {
 		var ok bool
 		env.vm.stack[env.vm.sp-offset], ok = env.vm.stack[env.vm.sp-offset].(*evalBytes).toNumericBit()
@@ -1525,6 +1564,7 @@ func (asm *assembler) Fn_ORD(col collations.ID) {
 }
 
 func (asm *assembler) Fn_CEIL_d() {
+	asm.deopts++
 	asm.emit(func(env *ExpressionEnv) int {
 		d := env.vm.stack[env.vm.sp-1].(*evalDecimal)
 		c := d.dec.Ceil()
@@ -1547,6 +1587,7 @@ func (asm *assembler) Fn_CEIL_f() {
 }
 
 func (asm *assembler) Fn_FLOOR_d() {
+	asm.deopts++
 	asm.emit(func(env *ExpressionEnv) int {
 		d := env.vm.stack[env.vm.sp-1].(*evalDecimal)
 		c := d.dec.Floor()
@@ -3537,6 +3578,7 @@ func (asm *assembler) Neg_bit() {
 }
 
 func (asm *assembler) Neg_i() {
+	asm.deopts++
 	asm.emit(func(env *ExpressionEnv) int {
 		arg := env.vm.stack[env.vm.sp-1].(*evalInt64)
 		if arg.i == math.MinInt64 {
@@ -3549,6 +3591,7 @@ func (asm *assembler) Neg_i() {
 }
 
 func (asm *assembler) Neg_u() {
+	asm.deopts++
 	asm.emit(func(env *ExpressionEnv) int {
 		arg := env.vm.stack[env.vm.sp-1].(*evalUint64)
 		if arg.u > math.MaxInt64+1 {

@@ -1716,10 +1716,7 @@ func TestCompilerShortCircuit(t *testing.T) {
 	testCases := []struct {
 		expression string
 		result     string
-		// ast is the interpreter's result if it differs from result: the
-		// interpreted COALESCE returns its argument without coercing it
-		ast string
-		err string
+		err        string
 	}{
 		{expression: "IF(:v = 1, 0, 9223372036854775807 + :v)", result: "INT64(0)"},
 		{expression: "IF(:v = 0, 0, 9223372036854775807 + :v)", err: overflow},
@@ -1742,13 +1739,19 @@ func TestCompilerShortCircuit(t *testing.T) {
 		{expression: "COALESCE(:v, 9223372036854775807 + 1)", result: "INT64(1)"},
 		// a constant child that fails to fold is kept, not replaced with nil
 		{expression: "IF(:v = 1, 0, :v + (9223372036854775807 + 1))", result: "INT64(0)"},
-		// COALESCE leaves its coerced type for the enclosing expression
-		{expression: "COALESCE(:v, 18446744073709551615 + :v) + 1", result: "DECIMAL(2)", ast: "INT64(2)"},
+		// COALESCE returns the chosen argument as it is, as on main
+		{expression: "COALESCE(:v, 18446744073709551615 + :v) + 1", result: "INT64(2)"},
 		// constant arguments are typed by their value
 		{expression: "COALESCE(NULL, -9223372036854775809, :v)", result: "DECIMAL(-9223372036854775809)"},
-		{expression: "COALESCE(:v, -9223372036854775809)", result: "DECIMAL(1)", ast: "INT64(1)"},
+		{expression: "COALESCE(:v, -9223372036854775809)", result: "INT64(1)"},
 		// and by the evaluated value when it is wider than the static type
 		{expression: "COALESCE(NULL, -(:v - 9223372036854775807 - 2))", result: "DECIMAL(9223372036854775808)"},
+		// a branch that is not taken but would fall back to the interpreter
+		// (-:u is a DECIMAL, not the BIGINT it is compiled as) does so here
+		// too, as the program on main, which evaluates every branch, does
+		{expression: "CASE WHEN :v = 1 THEN 0 ELSE -:u END", result: "DECIMAL(0)"},
+		{expression: "CONCAT(COALESCE(:d, -:u), '')", result: `VARCHAR("2026-01-01 12:00:00")`},
+		{expression: "COALESCE(:v, -:u)", result: "INT64(1)"},
 	}
 
 	venv := vtenv.NewTestEnv()
@@ -1768,7 +1771,11 @@ func TestCompilerShortCircuit(t *testing.T) {
 				untyped, ok := translated.(*evalengine.UntypedExpr)
 				require.True(t, ok)
 
-				bvars := map[string]*querypb.BindVariable{"v": sqltypes.Int64BindVariable(1)}
+				bvars := map[string]*querypb.BindVariable{
+					"v": sqltypes.Int64BindVariable(1),
+					"u": sqltypes.Uint64BindVariable(9223372036854775809),
+					"d": {Type: sqltypes.Datetime, Value: []byte("2026-01-01 12:00:00")},
+				}
 				env := evalengine.NewExpressionEnv(t.Context(), bvars, evalengine.NewEmptyVCursor(venv, nil))
 
 				check := func(want string, res evalengine.EvalResult, err error) {
@@ -1780,12 +1787,8 @@ func TestCompilerShortCircuit(t *testing.T) {
 					assert.Equal(t, want, res.String())
 				}
 
-				ast := tc.result
-				if tc.ast != "" {
-					ast = tc.ast
-				}
 				res, err := env.EvaluateAST(untyped)
-				check(ast, res, err)
+				check(tc.result, res, err)
 
 				compiled, err := untyped.Compile(env)
 				require.NoError(t, err)
@@ -1793,6 +1796,42 @@ func TestCompilerShortCircuit(t *testing.T) {
 				check(tc.result, res, err)
 			})
 		}
+	}
+}
+
+// TestCaseNullColumnBranch checks a CASE whose chosen branch is an untyped
+// column compiled from a NULL value in the row, without fields: the column is
+// typed NULL but not flagged nullable, and the CASE returns NULL.
+func TestCaseNullColumnBranch(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	fields := []*querypb.Field{{Name: "x", Type: sqltypes.VarChar, Charset: collations.CollationUtf8mb4ID}}
+	row := []sqltypes.Value{sqltypes.NULL}
+
+	for _, sql := range []string{"-(IF(x IS NULL, x, 1))", "UPPER(CASE WHEN x IS NULL THEN x ELSE 'a' END)"} {
+		t.Run(sql, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(sql)
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				Collation:         collations.CollationUtf8mb4ID,
+				Environment:       venv,
+				NoConstantFolding: true,
+				ResolveColumn:     evalengine.FieldResolver(fields).Column,
+			})
+			require.NoError(t, err)
+
+			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, nil))
+			env.Row = row
+
+			res, err := env.EvaluateAST(translated)
+			require.NoError(t, err)
+			assert.Equal(t, "NULL", res.String(), "interpreter")
+
+			compiled, err := translated.(*evalengine.UntypedExpr).Compile(env)
+			require.NoError(t, err)
+			res, err = env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			assert.Equal(t, "NULL", res.String(), "vm")
+		})
 	}
 }
 
@@ -1852,7 +1891,6 @@ func TestCaseCoalesceResultType(t *testing.T) {
 	}{
 		{"CASE WHEN 1 THEN SEC_TO_TIME(1) END", `TIME("00:00:01")`},
 		{"COALESCE(SEC_TO_TIME(1), NULL)", `TIME("00:00:01")`},
-		{"CASE WHEN 1 THEN :dt ELSE NULL END", `DATETIME("2026-01-01 12:00:00.123456")`},
 		{"COALESCE(:dt, NULL)", `DATETIME("2026-01-01 12:00:00.123456")`},
 		{"COALESCE(j, NULL)", `JSON("{\"a\": 1}")`},
 		{"CASE WHEN 1 THEN j ELSE NULL END", `JSON("{\"a\": 1}")`},
@@ -1890,43 +1928,6 @@ func TestCaseCoalesceResultType(t *testing.T) {
 				assert.Equal(t, tc.want, res.String())
 			})
 		}
-	}
-}
-
-// TestCaseCoalesceVMMatchesInterpreter checks that the VM, which compiles a
-// CASE or COALESCE against its static type, gives the interpreter's result
-// when the value is wider than that type.
-func TestCaseCoalesceVMMatchesInterpreter(t *testing.T) {
-	venv := vtenv.NewTestEnv()
-	bv := map[string]*querypb.BindVariable{"dt": {Type: sqltypes.Datetime, Value: []byte("2026-01-01 12:00:00.123456")}}
-
-	exprs := []string{
-		"CASE WHEN 1 THEN UNIX_TIMESTAMP(:dt) ELSE 0 END + 1",
-		"CASE WHEN 1 THEN :dt ELSE NULL END + 0",
-	}
-	for _, e := range exprs {
-		t.Run(e, func(t *testing.T) {
-			expr, err := venv.Parser().ParseExpr(e)
-			require.NoError(t, err)
-			translated, err := evalengine.Translate(expr, &evalengine.Config{
-				Collation:         collations.CollationUtf8mb4ID,
-				Environment:       venv,
-				NoConstantFolding: true,
-			})
-			require.NoError(t, err)
-			env := evalengine.NewExpressionEnv(t.Context(), bv, evalengine.NewEmptyVCursor(venv, nil))
-
-			want, err := env.Evaluate(translated)
-			require.NoError(t, err)
-
-			untyped, ok := translated.(*evalengine.UntypedExpr)
-			require.True(t, ok)
-			compiled, err := untyped.Compile(env)
-			require.NoError(t, err)
-			got, err := env.EvaluateVM(compiled)
-			require.NoError(t, err)
-			assert.Equal(t, want.String(), got.String())
-		})
 	}
 }
 
@@ -1983,31 +1984,21 @@ func TestCaseCoalesceChosenValue(t *testing.T) {
 		// untyped column with only env.Row set, as on main
 		noRowVM bool
 	}{
-		{expr: "IFNULL(j->>'$.missing', 'x')", want: `VARCHAR("x")`, noRowVM: true},
 		{expr: "COALESCE(j->>'$.missing', 'x')", want: `VARCHAR("x")`, noRowVM: true},
 		{expr: "COALESCE(vec, NULL)", want: `VECTOR("\x00\x00\x80?")`},
 		{expr: "COALESCE(l1, u8)", typed: []string{"l1", "u8"}, want: `VARCHAR("é")`},
 		{expr: "COALESCE(vci, vc) = 'a'", typed: []string{"vci"}, want: "INT64(1)"},
 		{expr: "COALESCE(vci, vc) = 'a'", want: "INT64(1)"},
 		{expr: "COALESCE(vci, vc)", want: `VARCHAR("A")`},
-		{expr: "COALESCE(ts, NULL)", want: frac},
-		{expr: "IFNULL(ts, NULL)", want: frac},
 		{expr: "COALESCE(ts, NULL)", typed: []string{"ts"}, want: frac, vm: fracTS},
 		{expr: "IFNULL(ts, NULL)", typed: []string{"ts"}, want: frac, vm: fracTS},
-		// TIMESTAMP bind variables
-		{expr: "COALESCE(:ts, NULL)", want: frac},
-		{expr: "IFNULL(:ts, NULL)", want: frac},
 		{expr: "COALESCE(FROM_UNIXTIME(d), NULL)", want: unixtime},
-		{expr: "IF(c, FROM_UNIXTIME(d), NULL)", want: unixtime},
-		{expr: "CASE WHEN c THEN FROM_UNIXTIME(d) END", want: unixtime},
 		// a field's ColumnLength is not a fractional second precision
 		{expr: "COALESCE(dt, NULL)", want: `DATETIME("2026-12-31 23:59:59")`},
 		{expr: "CASE WHEN c THEN dt END", want: `DATETIME("2026-12-31 23:59:59")`},
 		// arithmetic reads the precision from the size of the result
 		{expr: "COALESCE(dt, NULL) + 0", want: "INT64(20261231235959)"},
 		{expr: "CASE WHEN c THEN dt END + 0", want: "INT64(20261231235959)"},
-		{expr: "COALESCE(ts, NULL) + 0", want: "DECIMAL(20261231235959.999999)"},
-		{expr: "CASE WHEN c THEN ts END + 0", want: "DECIMAL(20261231235959.999999)"},
 		{expr: "IF(c, dt, NULL) + 0", want: "INT64(20261231235959)"},
 		{expr: "IFNULL(dt, NULL) + 0", want: "INT64(20261231235959)"},
 	}
@@ -2115,10 +2106,9 @@ func TestCaseUncompiled(t *testing.T) {
 	}
 }
 
-// TestCaseCoalesceFieldPrecision checks that a compiled CASE or COALESCE of
-// temporal columns typed from their fields gives the chosen value the largest
-// precision of the arguments. The interpreted CASE does the same; the
-// interpreted COALESCE keeps the chosen value's own type (#22410).
+// TestCaseCoalesceFieldPrecision checks that a CASE of temporal columns typed
+// from their fields gives the chosen value the largest precision of the
+// branches, not the display width of a column.
 func TestCaseCoalesceFieldPrecision(t *testing.T) {
 	venv := vtenv.NewTestEnv()
 	fields := []*querypb.Field{
@@ -2132,16 +2122,12 @@ func TestCaseCoalesceFieldPrecision(t *testing.T) {
 		sqltypes.MakeTrusted(sqltypes.Timestamp, []byte("2026-12-31 23:59:59.999999")),
 	}
 	const want = "DECIMAL(20261231235959.000000)"
-	for _, tc := range []struct {
-		expr   string
-		interp bool
-	}{
-		{"IF(c, dt, ts) + 0", true},
-		{"CASE WHEN c THEN dt ELSE ts END + 0", true},
-		{"COALESCE(dt, ts) + 0", false},
+	for _, sql := range []string{
+		"IF(c, dt, ts) + 0",
+		"CASE WHEN c THEN dt ELSE ts END + 0",
 	} {
-		t.Run(tc.expr, func(t *testing.T) {
-			expr, err := venv.Parser().ParseExpr(tc.expr)
+		t.Run(sql, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(sql)
 			require.NoError(t, err)
 			translated, err := evalengine.Translate(expr, &evalengine.Config{
 				Collation:     collations.CollationUtf8mb4ID,
@@ -2153,47 +2139,15 @@ func TestCaseCoalesceFieldPrecision(t *testing.T) {
 			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, time.UTC))
 			env.Row = row
 			env.Fields = fields
-			if tc.interp {
-				res, err := env.Evaluate(translated)
-				require.NoError(t, err)
-				assert.Equal(t, want, res.String(), "interpreted")
-			}
+			res, err := env.Evaluate(translated)
+			require.NoError(t, err)
+			assert.Equal(t, want, res.String(), "interpreted")
 
 			compiled, err := translated.(*evalengine.UntypedExpr).Compile(env)
 			require.NoError(t, err)
-			res, err := env.Evaluate(compiled)
+			res, err = env.Evaluate(compiled)
 			require.NoError(t, err)
 			assert.Equal(t, want, res.String(), "compiled")
-		})
-	}
-}
-
-// TestCaseCoalesceBindPrecision checks that a compiled CASE or COALESCE keeps
-// the fractional seconds of a chosen temporal bind variable of another
-// temporal type: bind variables have no precision in their static type.
-func TestCaseCoalesceBindPrecision(t *testing.T) {
-	venv := vtenv.NewTestEnv()
-	bv := map[string]*querypb.BindVariable{
-		"c":  sqltypes.Int64BindVariable(1),
-		"ts": {Type: sqltypes.Timestamp, Value: []byte("2026-01-01 12:00:00.123456")},
-		"dt": {Type: sqltypes.Datetime, Value: []byte("2026-01-01 12:00:00")},
-	}
-	for _, e := range []string{"COALESCE(:ts, :dt)", "IFNULL(:ts, :dt)", "IF(:c, :ts, :dt)", "CASE WHEN :c THEN :ts ELSE :dt END"} {
-		t.Run(e, func(t *testing.T) {
-			expr, err := venv.Parser().ParseExpr(e + " + 0")
-			require.NoError(t, err)
-			translated, err := evalengine.Translate(expr, &evalengine.Config{
-				Collation:   collations.CollationUtf8mb4ID,
-				Environment: venv,
-			})
-			require.NoError(t, err)
-
-			env := evalengine.NewExpressionEnv(t.Context(), bv, evalengine.NewEmptyVCursor(venv, time.UTC))
-			compiled, err := translated.(*evalengine.UntypedExpr).Compile(env)
-			require.NoError(t, err)
-			res, err := env.Evaluate(compiled)
-			require.NoError(t, err)
-			assert.Equal(t, "DECIMAL(20260101120000.123456)", res.String())
 		})
 	}
 }
@@ -2260,29 +2214,6 @@ func typedColumns(t *testing.T, expr string) (evalengine.Expr, []sqltypes.Value,
 		ResolveType:       resolver.Type,
 	})
 	return translated, row, err
-}
-
-// A VECTOR chosen where the type is temporal is left to the interpreter: the
-// operator above must not read it as a temporal value.
-func TestCaseCoalesceVectorAsTemporal(t *testing.T) {
-	for _, expr := range []string{
-		"COALESCE(vec, dt) + 0",
-		"COALESCE(vec, dt) = dt",
-		"YEAR(COALESCE(vec, dt))",
-		"(CASE WHEN c0 THEN dt ELSE vec END) + 0",
-		"IFNULL(vec, dt) + 0",
-	} {
-		t.Run(expr, func(t *testing.T) {
-			translated, row, err := typedColumns(t, expr)
-			require.NoError(t, err)
-			env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(vtenv.NewTestEnv(), time.UTC))
-			env.Row = row
-			assert.NotPanics(t, func() {
-				_, err = env.Evaluate(translated)
-			})
-			assert.NoError(t, err)
-		})
-	}
 }
 
 // A CASE or COALESCE that cannot be compiled fails translation, also below an

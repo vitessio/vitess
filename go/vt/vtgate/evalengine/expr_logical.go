@@ -17,8 +17,6 @@ limitations under the License.
 package evalengine
 
 import (
-	"time"
-
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/sqlparser"
@@ -649,117 +647,6 @@ func (c *CaseExpr) eval(env *ExpressionEnv) (eval, error) {
 	return evalCoerce(result, ta.result(), ta.size, ta.scale, ca.result().Collation, env.now, env.sqlmode.AllowZeroDate())
 }
 
-// coerceResult converts e, the argument that a compiled CASE or COALESCE
-// returns, to the type ct of the whole expression. It never fails where the
-// interpreter returns the value: a value that has no conversion to ct is kept
-// as is. The static type can also be narrower than the value: the compiler
-// types some expressions optimistically and widens them when they run (e.g.
-// -:x for x = -9223372036854775808 is a DECIMAL), and a bind variable has no
-// temporal precision. The value keeps what converting to ct would lose.
-func coerceResult(e eval, ct ctype, now time.Time, allowZeroDate bool) (eval, error) {
-	if e == nil {
-		return nil, nil
-	}
-	// the type of the expression does not count a VECTOR argument
-	if e.SQLType() == sqltypes.Vector {
-		return e, nil
-	}
-	ct = widenType(ct, e)
-	switch {
-	case sqltypes.IsNumber(ct.Type):
-		if e.SQLType() == ct.Type {
-			return e, nil
-		}
-	case sqltypes.IsDateOrTime(ct.Type):
-		ct.Size = temporalPrecision(ct)
-		// keep the fractional seconds of the chosen value, also from another
-		// temporal type: a TIMESTAMP bind variable chosen over a DATETIME one
-		// has a precision that the static type does not know, and wider then
-		// leaves it to the interpreter
-		if _, ok := e.(*evalTemporal); ok && (e.SQLType() == ct.Type || ct.Size >= 0) {
-			ct.Size = max(ct.Size, e.Size())
-		}
-	case sqltypes.IsTextOrBinary(ct.Type):
-		switch col := ct.Col; {
-		case col.Collation == collations.Unknown:
-			return e, nil
-		case ct.Type == sqltypes.VarBinary || ct.Type == sqltypes.Binary:
-			// evalToBinary drops the numeric flag of a bit literal
-			if b, ok := e.(*evalBytes); ok && b.isBinary() {
-				return e, nil
-			}
-			return evalToBinary(e), nil
-		default:
-			// a VARCHAR, or a TEXT or BLOB, which evalCoerce has no
-			// conversion to. Text in another character set is converted,
-			// not just relabeled; binary bytes are relabeled, as in MySQL.
-			if b, ok := e.(*evalBytes); ok && b.col.Collation != collations.CollationBinaryID {
-				if v, err := evalToVarchar(e, col.Collation, true); err == nil {
-					return v, nil
-				}
-			}
-			return evalToVarchar(e, col.Collation, false)
-		}
-	default:
-		// no conversion to this type (e.g. JSON, VECTOR, ENUM): keep the value
-		return e, nil
-	}
-	if ct.Col.Collation == collations.Unknown {
-		ct.Col.Collation = collations.CollationBinaryID
-	}
-	return evalCoerce(e, ct.Type, ct.Size, ct.Scale, ct.Col.Collation, now, allowZeroDate)
-}
-
-// temporalPrecision returns the fractional second precision of the temporal
-// type ct, or -1 if it is unknown: a column typed from its field has the
-// display width (e.g. 26 for DATETIME(6)) as its size.
-func temporalPrecision(ct ctype) int32 {
-	if ct.Size > maxTimePrec {
-		return -1
-	}
-	return ct.Size
-}
-
-// argTemporalPrecision returns the fractional second precision of the
-// temporal type ct of an argument. A column typed from its field has the
-// display width as its size (19 for DATETIME) and the precision as its scale.
-func argTemporalPrecision(ct ctype) int32 {
-	if prec := temporalPrecision(ct); prec >= 0 {
-		return prec
-	}
-	return min(ct.Scale, maxTimePrec)
-}
-
-// temporalResult replaces the size of a temporal result type, when it is a
-// display width and not a precision, with prec, the largest precision of the
-// arguments. The code compiled for a consumer of the result reads the size as
-// the precision (e.g. + 0 picks INT64 or DECIMAL from it), so the value is
-// given that precision at run time too.
-func (c *compiler) temporalResult(ct ctype, prec int32) ctype {
-	if !sqltypes.IsDateOrTime(ct.Type) || temporalPrecision(ct) >= 0 {
-		return ct
-	}
-	c.asm.TemporalPrecision(prec)
-	ct.Size, ct.Scale = prec, 0
-	return ct
-}
-
-// widenType aggregates a numeric ct with the type of the numeric value e, so
-// that a value that is wider than its static type (a larger number or more
-// fractional digits) is not narrowed to it. Other types are kept: the static
-// type of a string or temporal result already decides its collation and
-// precision.
-func widenType(ct ctype, e eval) ctype {
-	if e == nil || !sqltypes.IsNumber(ct.Type) || !sqltypes.IsNumber(e.SQLType()) {
-		return ct
-	}
-	var ta typeAggregation
-	ta.add(ct.Type, ct.Flag, ct.Size, ct.Scale)
-	ta.addEval(e)
-	ct.Type, ct.Size, ct.Scale = ta.result(), ta.size, ta.scale
-	return ct
-}
-
 func (c *CaseExpr) constant() bool {
 	// TODO we should be able to simplify more cases than constant/simplify allows us to today
 	// example: case when true then col end
@@ -794,16 +681,23 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 	var ca collationAggregation
 	var ta typeAggregation
 	var done []*jump
+	// the largest fractional second precision of the temporal branches
 	var prec int32
+	// a branch typed NULL from a NULL value of an untyped column is not
+	// flagged nullable, but makes the CASE NULL when it is chosen
+	var null bool
+	// the WHENs and branches that can fall back to the interpreter
+	var progs []*CompiledExpr
 
 	// Only the chosen branch runs: a false or NULL WHEN jumps over its THEN,
 	// and every THEN jumps to the end, where the result is coerced to the
 	// type of the whole expression.
 	for _, wt := range cs.cases {
-		when, err := wt.when.compile(c)
+		when, p, err := c.compileBranch(wt.when)
 		if err != nil {
 			return ctype{}, err
 		}
+		progs = append(progs, p)
 
 		if err := c.compileCheckTrue(when, 1); err != nil {
 			return ctype{}, err
@@ -811,14 +705,13 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 		next := c.asm.jumpFrom()
 		c.asm.JumpFalse(next)
 
-		then, err := wt.then.compile(c)
+		then, p, err := c.compileBranch(wt.then)
 		if err != nil {
 			return ctype{}, err
 		}
-		then = c.constantBranchType(wt.then, then)
-		if sqltypes.IsDateOrTime(then.Type) {
-			prec = max(prec, argTemporalPrecision(then))
-		}
+		progs = append(progs, p)
+		null = null || then.Type == sqltypes.Null
+		prec = max(prec, temporalPrecision(then))
 
 		ta.add(then.Type, then.Flag, then.Size, then.Scale)
 		if err := ca.add(then.Col, c.env.CollationEnv()); err != nil {
@@ -834,14 +727,13 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 	}
 
 	if cs.Else != nil {
-		els, err := cs.Else.compile(c)
+		els, p, err := c.compileBranch(cs.Else)
 		if err != nil {
 			return ctype{}, err
 		}
-		els = c.constantBranchType(cs.Else, els)
-		if sqltypes.IsDateOrTime(els.Type) {
-			prec = max(prec, argTemporalPrecision(els))
-		}
+		progs = append(progs, p)
+		null = null || els.Type == sqltypes.Null
+		prec = max(prec, temporalPrecision(els))
 
 		ta.add(els.Type, els.Flag, els.Size, els.Scale)
 		if err := ca.add(els.Col, c.env.CollationEnv()); err != nil {
@@ -851,33 +743,59 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 		c.asm.PushNull()
 	}
 	c.asm.jumpDestination(done...)
+	// the program on main runs every WHEN and branch, and falls back to the
+	// interpreter if one of them does
+	if deopt := nonNil(progs); len(deopt) > 0 {
+		c.asm.DeoptSkipped(deopt)
+	}
 
 	var f typeFlag
 	// without an ELSE, no matching WHEN returns NULL
-	if ta.nullable || cs.Else == nil {
+	if ta.nullable || cs.Else == nil || null {
 		f |= flagNullable
 	}
 	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result(), Scale: ta.scale, Size: ta.size}
-	c.asm.Coerce(ct, c.sqlmode.AllowZeroDate())
-	return c.temporalResult(ct, prec), nil
+	// a temporal column typed from its field has its display width (e.g. 26
+	// for DATETIME(6)) as its size, not its precision; the scale keeps the
+	// precision, as the field's Decimals do
+	if sqltypes.IsDateOrTime(ct.Type) && ct.Size > maxTimePrec {
+		ct.Size, ct.Scale = prec, prec
+	}
+	conv := ct
+	// a type without a collation (e.g. that of SEC_TO_TIME) is not text, and
+	// evalCoerce needs one
+	if conv.Col.Collation == collations.Unknown {
+		conv.Col.Collation = collations.CollationBinaryID
+	}
+	c.asm.Coerce(conv, c.sqlmode.AllowZeroDate())
+	return ct, nil
 }
 
-// constantBranchType widens the type of a constant branch with its value. The
-// compiler types some constants optimistically and widens them at run time
-// (e.g. -9223372036854775809 is compiled as a BIGINT negation that deoptimizes
-// into a DECIMAL), which never happens for a branch that is not taken. A branch
-// that fails to evaluate keeps its compiled type.
-func (c *compiler) constantBranchType(expr IR, ct ctype) ctype {
-	if !expr.constant() {
-		return ct
+// temporalPrecision returns the fractional second precision of ct if it is a
+// temporal type: its size, or for a column typed from its field, whose size is
+// the display width, its scale.
+func temporalPrecision(ct ctype) int32 {
+	if !sqltypes.IsDateOrTime(ct.Type) {
+		return 0
 	}
-	v, err := expr.eval(EmptyExpressionEnv(c.env))
-	if err != nil {
-		return ct
+	if ct.Size <= maxTimePrec {
+		return ct.Size
 	}
-	return widenType(ct, v)
+	return min(ct.Scale, maxTimePrec)
 }
 
+func nonNil(progs []*CompiledExpr) []*CompiledExpr {
+	var out []*CompiledExpr
+	for _, p := range progs {
+		if p != nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// simplifyBranch folds a branch that is only evaluated when it is chosen. A
+// branch that fails to fold is kept as is, so that it fails only if chosen.
 // simplifyBranch folds a branch that is only evaluated when it is chosen. A
 // branch that fails to fold is kept as is, so that it fails only if chosen.
 func simplifyBranch(env *ExpressionEnv, e IR) IR {

@@ -71,19 +71,17 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 		ta   typeAggregation
 		ca   collationAggregation
 		done []*jump
-		prec int32
+		// the arguments that can fall back to the interpreter
+		progs = make([]*CompiledExpr, len(b.Arguments))
 	)
 
 	f := flagNullable
 	for i, arg := range b.Arguments {
-		tt, err := arg.compile(c)
+		tt, p, err := c.compileBranch(arg)
 		if err != nil {
 			return ctype{}, err
 		}
-		tt = c.constantBranchType(arg, tt)
-		if sqltypes.IsDateOrTime(tt.Type) {
-			prec = max(prec, argTemporalPrecision(tt))
-		}
+		progs[i] = p
 		if !tt.nullable() {
 			f = 0
 		}
@@ -99,12 +97,27 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 			c.asm.adjustStack(-1)
 		}
 	}
-	c.asm.jumpDestination(done...)
 
-	// the result has the type of all the arguments, whichever one it is
-	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result(), Size: ta.size, Scale: ta.scale}
-	c.asm.Coerce(ct, c.sqlmode.AllowZeroDate())
-	return c.temporalResult(ct, prec), nil
+	// as on main, the chosen argument is returned as it is
+	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result()}
+	if len(done) > 0 {
+		end := []*jump{c.asm.jumpFrom()}
+		c.asm.Jump(end[0])
+		for i, j := range done {
+			c.asm.jumpDestination(j)
+			if skipped := nonNil(progs[i+1:]); len(skipped) > 0 {
+				c.asm.DeoptSkipped(skipped)
+			}
+			c.asm.CoalesceSkipped(ct, b.Arguments[i+1:])
+			if i < len(done)-1 {
+				e := c.asm.jumpFrom()
+				c.asm.Jump(e)
+				end = append(end, e)
+			}
+		}
+		c.asm.jumpDestination(end...)
+	}
+	return ct, nil
 }
 
 func (call *builtinMultiComparison) getMultiComparisonFunc(args []eval) multiComparisonFunc {

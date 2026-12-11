@@ -208,6 +208,23 @@ func (c *compiler) unsupported(expr IR) error {
 	return vterrors.Errorf(vtrpc.Code_UNIMPLEMENTED, "unsupported compilation for IR '%s'", buf.String())
 }
 
+// compileBranch compiles expr, a branch of a CASE or COALESCE, in place, and
+// also on its own when its code can fall back to the interpreter, so that the
+// branch can be checked for it when it is not taken.
+func (c *compiler) compileBranch(expr IR) (ctype, *CompiledExpr, error) {
+	before := c.asm.deopts
+	ct, err := expr.compile(c)
+	if err != nil || c.asm.deopts == before {
+		return ct, nil, err
+	}
+	sub := &compiler{collation: c.collation, dynamicTypes: c.dynamicTypes, sqlmode: c.sqlmode, env: c.env}
+	p, err := sub.compile(expr)
+	if err != nil {
+		return ctype{}, nil, err
+	}
+	return ct, p, nil
+}
+
 func (c *compiler) compile(expr IR) (*CompiledExpr, error) {
 	ct, err := expr.compile(c)
 	if err != nil {
