@@ -4940,6 +4940,23 @@ func TestTargetedSetInTransaction(t *testing.T) {
 		require.Zero(t, ss.ReservedId)
 		assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"], "the transaction may hold it")
 	})
+	t.Run("corrective set on a target in the transaction", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first := env.primaries["-20"]
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded + ":-20", EnableSystemSettings: true})
+		session.SetReservedConn(true)
+		env.exec(t, session, "begin")
+		env.exec(t, session, "select 1 from user")
+		session.SetSystemVariable("time_zone", "'No/Such_Zone'")
+		failSQL(first, "set time_zone = 'No/Such_Zone'", noSuchZone)
+		sent(first)
+
+		// the literal is evaluated in vtgate and stored first, so the
+		// target's catch-up sends it and not the refused value
+		env.exec(t, session, "set time_zone = '+01:00'")
+		assert.Equal(t, []string{"set time_zone = '+01:00'", "set time_zone = '+01:00'"}, sqls(sent(first)))
+		assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+	})
 }
 
 // TestTargetedSetWithOnlyALock: a targeted SET of a stored variable's literal,

@@ -1976,7 +1976,8 @@ func TestRestoreMarksBehindConnectionInTransaction(t *testing.T) {
 
 	firstSbc.SetResults([]*sqltypes.Result{intResult("1")})
 	failSQL(firstSbc, "set explicit_defaults_for_timestamp = 1", notSettableInTx)
-	failSQL(otherSbc, "set time_zone = '+01:00'", notSettableInTx)
+	failSQL(otherSbc, "set explicit_defaults_for_timestamp = 1, time_zone = '+01:00'", notSettableInTx)
+	failSQL(otherSbc, "set explicit_defaults_for_timestamp = 1", notSettableInTx)
 	require.Error(t, env.execErr(session, "set explicit_defaults_for_timestamp = 1"))
 	require.NotContains(t, session.SystemVariables, "explicit_defaults_for_timestamp")
 	assert.Equal(t, map[string]int64{"explicit_defaults_for_timestamp": txID}, other.UncertainSettings)

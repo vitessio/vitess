@@ -434,6 +434,7 @@ func (s *lateStream) StreamExecute(ctx context.Context, _ VCursor, _ map[string]
 		return errors.New("shard failed")
 	}
 	<-ctx.Done()
+	// a late write after the cancel, which a merge that doesn't wait misses
 	time.Sleep(10 * time.Millisecond)
 	s.wrote = true
 	return ctx.Err()

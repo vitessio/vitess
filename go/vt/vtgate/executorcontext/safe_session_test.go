@@ -561,6 +561,17 @@ func TestRefusedKeepsMarks(t *testing.T) {
 		assert.False(t, session.Refused(alias, 5, 7, ss.SettingsVersion, setting, sqlerror.ERVariableNotSettableInTransaction))
 		assert.Equal(t, map[string]int64{setting.Name: 0}, ss.UncertainSettings)
 	})
+	t.Run("a kept value over a mark in the transaction", func(t *testing.T) {
+		alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
+		session, ss := settingsSession(alias)
+		ss.TransactionId = 7
+		session.MarkUncertain(alias, 5, []string{setting.Name}, 7)
+
+		session.MarkSystemVariableKept(ss.Target, setting.Name)
+		assert.Equal(t, map[string]int64{setting.Name: 0}, ss.UncertainSettings)
+		assert.False(t, session.Refused(alias, 5, 7, ss.SettingsVersion, setting, sqlerror.ERVariableNotSettableInTransaction))
+		assert.Equal(t, map[string]int64{setting.Name: 0}, ss.UncertainSettings)
+	})
 	t.Run("a timeout in the transaction after the restore's mark", func(t *testing.T) {
 		alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
 		session, ss := settingsSession(alias)

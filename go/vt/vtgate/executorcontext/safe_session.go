@@ -505,7 +505,7 @@ func (session *SafeSession) ShardSessionsForReleaseAll() []*vtgatepb.Session_Sha
 // - txMode: The transaction mode (e.g., Single, Multi).
 //
 // Returns:
-// - The matching ShardSession, if found and valid for the operation.
+// - The matching ShardSession and its settings state, if found and valid for the operation.
 // - An error if a Single-mode transaction attempts to span multiple shards.
 func (session *SafeSession) FindAndChangeSessionIfInSingleTxMode(keyspace, shard string, tabletType topodatapb.TabletType, txMode vtgatepb.TransactionMode) (ShardSessionInfo, error) {
 	session.mu.Lock()
