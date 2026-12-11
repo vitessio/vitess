@@ -162,6 +162,27 @@ func TestMustSendDDL(t *testing.T) {
 		sql:    "create table t1a(id int)",
 		db:     "mydb",
 		output: true,
+	}, {
+		// The streamed table is the one exchanged into a partition.
+		sql:    "alter table foo exchange partition p0 with table t2",
+		output: true,
+	}, {
+		sql:    "alter table foo exchange partition p0 with table mydb.t1a without validation",
+		output: true,
+	}, {
+		// The streamed table is the partitioned one.
+		sql:    "alter table t2 exchange partition p0 with table foo",
+		output: true,
+	}, {
+		sql:    "alter table foo exchange partition p0 with table bar",
+		output: false,
+	}, {
+		sql:    "alter table foo exchange partition p0 with table db.t2",
+		output: false,
+	}, {
+		// Other partition actions name no second table.
+		sql:    "alter table foo truncate partition p0",
+		output: false,
 	}}
 	for _, tcase := range testcases {
 		q := mysql.Query{SQL: tcase.sql, Database: tcase.db}

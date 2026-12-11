@@ -455,6 +455,13 @@ func mustSendDDL(query mysql.Query, dbname string, filter *binlogdatapb.Filter, 
 	case sqlparser.DBDDLStatement:
 		return false
 	case sqlparser.DDLStatement:
+		// ALTER TABLE p EXCHANGE PARTITION x WITH TABLE t swaps the rows of t
+		// with those of a partition of p, so it changes both tables.
+		if alter, ok := stmt.(*sqlparser.AlterTable); ok && alter.PartitionSpec != nil &&
+			alter.PartitionSpec.Action == sqlparser.ExchangeAction &&
+			tableMatches(alter.PartitionSpec.TableName, dbname, filter) {
+			return true
+		}
 		if !stmt.GetTable().IsEmpty() {
 			return tableMatches(stmt.GetTable(), dbname, filter)
 		}
