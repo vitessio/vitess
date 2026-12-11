@@ -126,27 +126,30 @@ func ParseBinaryJSONDiff(data []byte) (sqltypes.Value, error) {
 		// the AFTER image when it was not updated in the row event.
 		return sqltypes.MakeTrusted(sqltypes.Expression, data), nil
 	}
+	diffs, null, err := DecodeBinaryJSONDiff(data)
+	if err != nil {
+		return sqltypes.Value{}, err
+	}
+	if null {
+		return sqltypes.MakeTrusted(sqltypes.Expression, json.ValueNull.MarshalSQLTo(nil)), nil
+	}
 
 	diff := bytes.Buffer{}
 	// Reasonable estimate of the space we'll need to build the SQL
 	// expression in order to try and avoid reallocations w/o
 	// overallocating too much.
 	diff.Grow(len(data) + 80)
-	pos := 0
-	outer := false
 	innerStr := ""
 
-	// Create the SQL expression from the data which will consist of
-	// a sequence of JSON_X(col/json, path[, value]) clauses where X
-	// is REPLACE, INSERT, or REMOVE. The data can also be a JSON
-	// null, which is a special case we handle here as well. We take
-	// a binary representation of a vector of JSON diffs, for example:
+	// Create the SQL expression from the diffs, as a sequence of
+	// JSON_X(col/json, path[, value]) clauses where X is REPLACE, INSERT,
+	// or REMOVE. For example, from these diffs:
 	// (REPLACE, '$.a', '7')
 	// (REMOVE, '$.d[0]')
 	// (INSERT, '$.e', '"ee"')
 	// (INSERT, '$.f[1]', '"ff"')
 	// (INSERT, '$.g', '"gg"')
-	// And build an SQL expression from it:
+	// we build this SQL expression:
 	// JSON_INSERT(
 	//   JSON_INSERT(
 	//     JSON_INSERT(
@@ -157,11 +160,10 @@ func ParseBinaryJSONDiff(data []byte) (sqltypes.Value, error) {
 	//     '$.e', 'ee'),
 	//   '$.f[3]', 'ff'),
 	// '$.g', 'gg')
-	for pos < len(data) {
-		opType := jsonDiffOp(data[pos])
-		pos++
+	for i, d := range diffs {
+		outer := i > 0
 		if outer {
-			// We process the bytes sequentially but build the SQL
+			// We process the diffs sequentially but build the SQL
 			// expression from the inner most function to the outer most
 			// and thus need to wrap any subsequent functions around the
 			// previous one(s). For example:
@@ -170,21 +172,13 @@ func ParseBinaryJSONDiff(data []byte) (sqltypes.Value, error) {
 			innerStr = diff.String()
 			diff.Reset()
 		}
-		switch opType {
-		case jsonDiffOpReplace:
+		switch d.Op {
+		case JSONDiffReplace:
 			diff.WriteString("JSON_REPLACE(")
-		case jsonDiffOpInsert:
+		case JSONDiffInsert:
 			diff.WriteString("JSON_INSERT(")
-		case jsonDiffOpRemove:
+		case JSONDiffRemove:
 			diff.WriteString("JSON_REMOVE(")
-		default:
-			// Can be a JSON null.
-			js, err := ParseBinaryJSON(data)
-			if err == nil && js.Type() == json.TypeNull {
-				return sqltypes.MakeTrusted(sqltypes.Expression, js.MarshalSQLTo(nil)), nil
-			}
-			return sqltypes.Value{}, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
-				"invalid JSON diff operation: %d", opType)
 		}
 		if outer {
 			// Wrap this outer function around the previous inner one(s).
@@ -193,43 +187,134 @@ func ParseBinaryJSONDiff(data []byte) (sqltypes.Value, error) {
 		} else { // Only the inner most function has the field name
 			diff.WriteString("%s, ") // This will later be replaced by the field name
 		}
-		outer = true
 
-		// Read the JSON document path that we want to operate on.
-		pathLen, readTo := readVariableLength(data, pos)
-		pos = readTo
-		path := data[pos : pos+pathLen]
-		pos += pathLen
 		// We have to specify the unicode character set for the path we
 		// use in the expression as the connection can be using a different
 		// character set (e.g. vreplication always uses set names binary).
 		// The generated path will look like this: _utf8mb4'$.role'
 		diff.WriteString(sqlparser.Utf8mb4Str)
-		diff.WriteString(sqltypes.EncodeStringSQL(string(path)))
-		if opType == jsonDiffOpRemove { // No value for remove
+		diff.WriteString(sqltypes.EncodeStringSQL(string(d.Path)))
+		if d.Op == JSONDiffRemove { // No value for remove
 			diff.WriteByte(')') // Close the JSON function
 			continue
 		}
 
 		diff.WriteString(", ")
-		// Read the value that we want to set.
-		valueLen, readTo := readVariableLength(data, pos)
-		pos = readTo
-		// Parse the native JSON type and its value that we want to set
-		// (string, number, object, array, null).
-		value, err := ParseBinaryJSON(data[pos : pos+valueLen])
-		if err != nil {
-			return sqltypes.Value{}, vterrors.Wrapf(err,
-				"cannot read JSON diff value for path %q", path)
-		}
-		pos += valueLen
 		// Generate the SQL clause for the JSON value. For example:
 		// CAST(JSON_QUOTE(_utf8mb4'manager') as JSON)
-		diff.Write(value.MarshalSQLTo(nil))
+		diff.Write(d.Value.MarshalSQLTo(nil))
 		diff.WriteByte(')') // Close the JSON function
 	}
 
 	return sqltypes.MakeTrusted(sqltypes.Expression, diff.Bytes()), nil
+}
+
+// JSONDiffOp is the operation of one JSON diff, as enum_json_diff_operation
+// defines it.
+type JSONDiffOp uint8
+
+const (
+	// JSONDiffReplace replaces the value at an existing path.
+	JSONDiffReplace = JSONDiffOp(jsonDiffOpReplace)
+	// JSONDiffInsert inserts a value at a path that doesn't exist yet: a new
+	// object member, or an array element.
+	JSONDiffInsert = JSONDiffOp(jsonDiffOpInsert)
+	// JSONDiffRemove removes the value at an existing path.
+	JSONDiffRemove = JSONDiffOp(jsonDiffOpRemove)
+)
+
+// JSONDiff is one decoded JSON diff of a partial JSON update.
+type JSONDiff struct {
+	Op JSONDiffOp
+	// Path is the JSON path the diff applies to, such as $.a[1].
+	Path []byte
+	// Value is the value to put at Path. It is nil for JSONDiffRemove.
+	Value *json.Value
+}
+
+// DecodeBinaryJSONDiff decodes the binary JSON diff of a partial JSON update
+// (see ParseBinaryJSONDiff for the format) into its diffs, in the order they
+// apply. null is true, and diffs is empty, when data is instead a JSON null
+// document. An empty data has no diffs: the column was not updated.
+func DecodeBinaryJSONDiff(data []byte) (diffs []JSONDiff, null bool, err error) {
+	pos := 0
+	for pos < len(data) {
+		op := jsonDiffOp(data[pos])
+		switch op {
+		case jsonDiffOpReplace, jsonDiffOpInsert, jsonDiffOpRemove:
+		default:
+			if pos == 0 && len(data) >= 2 && data[0] == jsonLiteral && data[1] == jsonNullLiteral {
+				// A JSON null document.
+				return nil, true, nil
+			}
+			return nil, false, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+				"invalid JSON diff operation: %d", op)
+		}
+		pos++
+
+		// Read the JSON document path that we want to operate on.
+		path, next, err := readJSONDiffBytes(data, pos)
+		if err != nil {
+			return nil, false, vterrors.Wrap(err, "cannot read JSON diff path")
+		}
+		pos = next
+		d := JSONDiff{Op: JSONDiffOp(op), Path: path}
+		if op != jsonDiffOpRemove { // No value for remove
+			// Read the value that we want to set, and parse its native
+			// JSON type (string, number, object, array, null).
+			raw, next, err := readJSONDiffBytes(data, pos)
+			if err != nil {
+				return nil, false, vterrors.Wrapf(err, "cannot read JSON diff value for path %q", path)
+			}
+			pos = next
+			d.Value, err = ParseBinaryJSON(raw)
+			if err != nil {
+				return nil, false, vterrors.Wrapf(err,
+					"cannot read JSON diff value for path %q", path)
+			}
+		}
+		diffs = append(diffs, d)
+	}
+	return diffs, false, nil
+}
+
+// readJSONDiffBytes reads a string at pos prefixed by its length in
+// net_field_length() format, and returns it and the position after it. That
+// format is not the variable-length integer of the JSON binary format:
+// lengths below 251 take one byte, and longer ones a marker byte (0xfc, 0xfd
+// or 0xfe) and then 2, 3 or 8 little-endian bytes.
+func readJSONDiffBytes(data []byte, pos int) ([]byte, int, error) {
+	if pos >= len(data) {
+		return nil, 0, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "truncated JSON diff length")
+	}
+	var length uint64
+	size := 0
+	switch b := data[pos]; {
+	case b < 0xfb:
+		length = uint64(b)
+	case b == 0xfc:
+		size = 2
+	case b == 0xfd:
+		size = 3
+	case b == 0xfe:
+		size = 8
+	default:
+		return nil, 0, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid JSON diff length marker 0x%x", b)
+	}
+	pos++
+	if size > 0 {
+		if size > len(data)-pos {
+			return nil, 0, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "truncated JSON diff length")
+		}
+		for i := size - 1; i >= 0; i-- {
+			length = length<<8 | uint64(data[pos+i])
+		}
+		pos += size
+	}
+	if length > uint64(len(data)-pos) {
+		return nil, 0, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "JSON diff length %d overruns its data", length)
+	}
+	return data[pos : pos+int(length)], pos + int(length), nil
 }
 
 // jsonDataType has the values used in the mysql json binary representation to denote types.

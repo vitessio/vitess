@@ -17,11 +17,13 @@ limitations under the License.
 package binlog
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/mysql/json"
+	"vitess.io/vitess/go/sqltypes"
 )
 
 func jsonObject(entries map[string]*json.Value) *json.Value {
@@ -558,5 +560,131 @@ func TestMarshalJSONToSQL(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.expected, string(buf))
 		})
+	}
+}
+
+// jsonDiffBytes builds a binary JSON diff from its parts.
+func jsonDiffBytes(parts ...[]byte) []byte {
+	var b []byte
+	for _, p := range parts {
+		b = append(b, p...)
+	}
+	return b
+}
+
+// lengthPrefixed prefixes s with its one-byte net_field_length().
+func lengthPrefixed(s []byte) []byte { return append([]byte{byte(len(s))}, s...) }
+
+var (
+	binJSONInt7   = []byte{jsonInt16, 7, 0}
+	binJSONStrEE  = []byte{jsonString, 2, 'e', 'e'}
+	binJSONObjAB  = []byte{0, 1, 0, 14, 0, 11, 0, 1, 0, 12, 12, 0, 97, 1, 98}
+	binJSONArr12  = []byte{2, 2, 0, 10, 0, 5, 1, 0, 5, 2, 0}
+	compoundDiffs = jsonDiffBytes(
+		[]byte{byte(jsonDiffOpReplace)}, lengthPrefixed([]byte("$.a")), lengthPrefixed(binJSONInt7),
+		[]byte{byte(jsonDiffOpRemove)}, lengthPrefixed([]byte("$.d[0]")),
+		[]byte{byte(jsonDiffOpInsert)}, lengthPrefixed([]byte("$.e")), lengthPrefixed(binJSONStrEE),
+		[]byte{byte(jsonDiffOpInsert)}, lengthPrefixed([]byte("$.f[1]")), lengthPrefixed(binJSONObjAB),
+		[]byte{byte(jsonDiffOpReplace)}, lengthPrefixed([]byte("$")), lengthPrefixed(binJSONArr12),
+	)
+)
+
+func TestParseBinaryJSONDiffCompound(t *testing.T) {
+	val, err := ParseBinaryJSONDiff(compoundDiffs)
+	require.NoError(t, err)
+	require.Equal(t, sqltypes.Expression, val.Type())
+	require.Equal(t, "JSON_REPLACE(JSON_INSERT(JSON_INSERT(JSON_REMOVE(JSON_REPLACE(%s, _utf8mb4'$.a', CAST(7 as JSON)), "+
+		"_utf8mb4'$.d[0]'), _utf8mb4'$.e', CAST(JSON_QUOTE(_utf8mb4'ee') as JSON)), _utf8mb4'$.f[1]', "+
+		"JSON_OBJECT(_utf8mb4'a', _utf8mb4'b')), _utf8mb4'$', JSON_ARRAY(1, 2))", val.RawStr())
+
+	val, err = ParseBinaryJSONDiff([]byte{jsonLiteral, jsonNullLiteral})
+	require.NoError(t, err)
+	require.Equal(t, "CAST(_utf8mb4'null' as JSON)", val.RawStr())
+}
+
+func TestDecodeBinaryJSONDiff(t *testing.T) {
+	diffs, null, err := DecodeBinaryJSONDiff(compoundDiffs)
+	require.NoError(t, err)
+	require.False(t, null)
+	type op struct {
+		op    JSONDiffOp
+		path  string
+		value string
+	}
+	var got []op
+	for _, d := range diffs {
+		o := op{op: d.Op, path: string(d.Path)}
+		if d.Value != nil {
+			o.value = string(d.Value.MarshalTo(nil))
+		}
+		got = append(got, o)
+	}
+	require.Equal(t, []op{
+		{JSONDiffReplace, "$.a", "7"},
+		{JSONDiffRemove, "$.d[0]", ""},
+		{JSONDiffInsert, "$.e", `"ee"`},
+		{JSONDiffInsert, "$.f[1]", `{"a": "b"}`},
+		{JSONDiffReplace, "$", "[1, 2]"},
+	}, got)
+
+	diffs, null, err = DecodeBinaryJSONDiff(nil)
+	require.NoError(t, err)
+	require.False(t, null)
+	require.Empty(t, diffs)
+
+	diffs, null, err = DecodeBinaryJSONDiff([]byte{jsonLiteral, jsonNullLiteral})
+	require.NoError(t, err)
+	require.True(t, null)
+	require.Empty(t, diffs)
+
+	for name, data := range map[string][]byte{
+		"unknown operation":     {7},
+		"truncated path":        {byte(jsonDiffOpRemove), 5, '$'},
+		"missing path length":   {byte(jsonDiffOpRemove)},
+		"truncated value":       jsonDiffBytes([]byte{byte(jsonDiffOpReplace)}, lengthPrefixed([]byte("$.a")), []byte{40, 5}),
+		"missing value":         jsonDiffBytes([]byte{byte(jsonDiffOpInsert)}, lengthPrefixed([]byte("$.a"))),
+		"unterminated length":   {byte(jsonDiffOpRemove), 0x80, 0x80},
+		"second op is unknown":  jsonDiffBytes([]byte{byte(jsonDiffOpRemove)}, lengthPrefixed([]byte("$.a")), []byte{jsonLiteral, jsonNullLiteral}),
+		"operation then length": {byte(jsonDiffOpReplace), 3, '$', '.', 'a', 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := DecodeBinaryJSONDiff(data)
+			require.Error(t, err)
+		})
+	}
+}
+
+// TestDecodeBinaryJSONDiffLongLengths checks that path and value lengths are
+// read in net_field_length() format: one byte below 251, and a 0xfc marker
+// and two bytes above. A variable-length integer would misread both.
+func TestDecodeBinaryJSONDiffLongLengths(t *testing.T) {
+	binString := func(n int) []byte {
+		// A JSON string's own length is a variable-length integer.
+		b := []byte{jsonString, byte(n&0x7f | 0x80), byte(n >> 7)}
+		for range n {
+			b = append(b, 'x')
+		}
+		return b
+	}
+	longPath := "$.k" + strings.Repeat("y", 140)
+	for _, n := range []int{200, 300} {
+		value := binString(n)
+		var valueLen []byte
+		if len(value) < 251 {
+			valueLen = []byte{byte(len(value))}
+		} else {
+			valueLen = []byte{0xfc, byte(len(value)), byte(len(value) >> 8)}
+		}
+		data := jsonDiffBytes([]byte{byte(jsonDiffOpReplace)}, lengthPrefixed([]byte(longPath)), valueLen, value)
+		diffs, null, err := DecodeBinaryJSONDiff(data)
+		require.NoError(t, err)
+		require.False(t, null)
+		require.Len(t, diffs, 1)
+		require.Equal(t, longPath, string(diffs[0].Path))
+		require.Equal(t, `"`+strings.Repeat("x", n)+`"`, string(diffs[0].Value.MarshalTo(nil)))
+
+		sql, err := ParseBinaryJSONDiff(data)
+		require.NoError(t, err)
+		require.Contains(t, sql.RawStr(), strings.Repeat("x", n))
 	}
 }
