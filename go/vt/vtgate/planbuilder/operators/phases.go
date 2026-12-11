@@ -25,6 +25,7 @@ import (
 	"vitess.io/vitess/go/vt/vtgate/engine"
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/plancontext"
 	"vitess.io/vitess/go/vt/vtgate/semantics"
+	"vitess.io/vitess/go/vt/vtgate/vindexes"
 )
 
 type (
@@ -145,6 +146,14 @@ func findDMLAboveRoute(ctx *plancontext.PlanningContext, root Operator) Operator
 }
 
 func createDMLWithInput(ctx *plancontext.PlanningContext, op, src Operator, in *DMLCommon) (Operator, *ApplyResult) {
+	tblInfo, err := ctx.SemTable.TableInfoFor(in.Target.ID)
+	if err != nil {
+		panic(err)
+	}
+	// The rows read through the input would be written to the copy of the reference table on one shard.
+	if vTbl := tblInfo.GetVindexTable(); vTbl.Type == vindexes.TypeReference && vTbl.Keyspace.Sharded {
+		panic(vterrors.VT12001("DML on reference table through a sharded route"))
+	}
 	if len(in.Target.VTable.PrimaryKey) == 0 {
 		panic(vterrors.VT09015())
 	}

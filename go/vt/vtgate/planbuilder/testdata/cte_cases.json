@@ -2178,6 +2178,116 @@
     }
   },
   {
+    "comment": "Recursive CTE with a join as its seed and an aliased column",
+    "query": "with recursive cte as (select u.id as n from user u join music m on m.col = u.col union all select s.id from cte join music s on s.user_id = cte.n) select n from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select u.id as n from user u join music m on m.col = u.col union all select s.id from cte join music s on s.user_id = cte.n) select n from cte",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "JoinVars": {
+          "cte_n": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Join",
+            "Variant": "Join",
+            "JoinColumnIndexes": "L:0",
+            "JoinVars": {
+              "u_col": 1
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select u.id as n, u.col from `user` as u where 1 != 1",
+                "Query": "select u.id as n, u.col from `user` as u"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select 1 from music as m where 1 != 1",
+                "Query": "select 1 from music as m where m.col = :u_col /* INT16 */"
+              }
+            ]
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select s.id from music as s where 1 != 1",
+            "Query": "select s.id from music as s where s.user_id = :cte_n",
+            "Values": [
+              ":cte_n"
+            ],
+            "Vindex": "user_index"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, routed by its predicate pushed into a derived union",
+    "query": "with recursive cte as (select 1 as n from dual union all select s.m from cte join (select user_id as n, col as m from music union all select user_id, col from user_extra) s on s.n = cte.n) select n from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select 1 as n from dual union all select s.m from cte join (select user_id as n, col as m from music union all select user_id, col from user_extra) s on s.n = cte.n) select n from cte",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "JoinVars": {
+          "cte_n": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Reference",
+            "Keyspace": {
+              "Name": "main",
+              "Sharded": false
+            },
+            "FieldQuery": "select 1 as n from dual where 1 != 1",
+            "Query": "select 1 as n from dual"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select s.m from (select user_id as n, col as m from music where 1 != 1 union all select user_id, col from user_extra where 1 != 1) as s where 1 != 1",
+            "Query": "select s.m from (select user_id as n, col as m from music where user_id = :cte_n union all select user_id, col from user_extra where user_id = :cte_n) as s",
+            "Values": [
+              ":cte_n"
+            ],
+            "Vindex": "user_index"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
     "comment": "Recursive CTE with UNION DISTINCT that cannot be merged",
     "query": "with recursive cte as (select name, id from user where manager_id is null union select e.name, e.id from user e inner join cte on e.manager_id = cte.id) select name from cte",
     "plan": {
@@ -2953,6 +3063,92 @@
         "user.ref_with_source",
         "user.user",
         "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with its predicate pushed into a derived union is not merged",
+    "query": "with recursive cte as (select 1 as n from dual union all select s.n from cte join (select id as n from user.ref_with_source union all select id from user.ref_with_source) s on s.n = cte.n + 1) select n from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select 1 as n from dual union all select s.n from cte join (select id as n from user.ref_with_source union all select id from user.ref_with_source) s on s.n = cte.n + 1) select n from cte",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "JoinVars": {
+          "cte_n": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Reference",
+            "Keyspace": {
+              "Name": "main",
+              "Sharded": false
+            },
+            "FieldQuery": "select 1 as n from dual where 1 != 1",
+            "Query": "select 1 as n from dual"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Reference",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select s.n from (select id as n from ref_with_source where 1 != 1 union all select id from ref_with_source where 1 != 1) as s where 1 != 1",
+            "Query": "select s.n from (select id as n from ref_with_source where id = :cte_n + 1 union all select id from ref_with_source where id = :cte_n + 1) as s"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.ref_with_source"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with UNION DISTINCT and its predicate pushed into a derived union is not merged",
+    "query": "with recursive cte as (select 1 as n from dual union distinct select s.n from cte join (select id as n from user.ref_with_source union all select id from user.ref_with_source) s on s.n = cte.n + 1) select n from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select 1 as n from dual union distinct select s.n from cte join (select id as n from user.ref_with_source union all select id from user.ref_with_source) s on s.n = cte.n + 1) select n from cte",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "Collations": [
+          "0"
+        ],
+        "JoinVars": {
+          "cte_n": 0
+        },
+        "TermCollations": [
+          "0"
+        ],
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Reference",
+            "Keyspace": {
+              "Name": "main",
+              "Sharded": false
+            },
+            "FieldQuery": "select 1 as n from dual where 1 != 1",
+            "Query": "select 1 as n from dual"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Reference",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select s.n from (select id as n from ref_with_source where 1 != 1 union all select id from ref_with_source where 1 != 1) as s where 1 != 1",
+            "Query": "select s.n from (select id as n from ref_with_source where id = :cte_n + 1 union all select id from ref_with_source where id = :cte_n + 1) as s"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.ref_with_source"
       ]
     }
   },
