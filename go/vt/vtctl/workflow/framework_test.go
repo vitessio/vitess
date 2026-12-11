@@ -300,6 +300,10 @@ type testTMClient struct {
 	// Can be used to return an error if an unexpected request is made or
 	// an expected request is NOT made.
 	strict bool
+
+	// Called, when set, at the start of each UpdateVReplicationWorkflow and
+	// RefreshState call with the RPC's name. Set it before use.
+	rpcHook func(rpc string)
 }
 
 func newTestTMClient(env *testEnv) *testTMClient {
@@ -794,6 +798,9 @@ func (tmc *testTMClient) ReadVReplicationWorkflows(ctx context.Context, tablet *
 func (tmc *testTMClient) UpdateVReplicationWorkflow(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.UpdateVReplicationWorkflowRequest) (*tabletmanagerdatapb.UpdateVReplicationWorkflowResponse, error) {
 	tmc.mu.Lock()
 	defer tmc.mu.Unlock()
+	if tmc.rpcHook != nil {
+		tmc.rpcHook("UpdateVReplicationWorkflow")
+	}
 	if requests := tmc.updateVReplicationWorklowRequests[tablet.Alias.Uid]; len(requests) > 0 {
 		expect := requests[0]
 		if !proto.Equal(expect.req, req) {
@@ -893,6 +900,9 @@ func (tmc *testTMClient) RefreshState(ctx context.Context, tablet *topodatapb.Ta
 	}
 	tmc.mu.Lock()
 	defer tmc.mu.Unlock()
+	if tmc.rpcHook != nil {
+		tmc.rpcHook("RefreshState")
+	}
 
 	if tmc.refreshStateErrors == nil {
 		tmc.refreshStateErrors = make(map[uint32]error)

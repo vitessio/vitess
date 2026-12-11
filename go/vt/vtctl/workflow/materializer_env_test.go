@@ -430,6 +430,9 @@ func (tmc *testMaterializerTMClient) VReplicationExec(ctx context.Context, table
 	if !matched {
 		return nil, fmt.Errorf("tablet %v:\nunexpected query\n%s\nwant:\n%s", tablet, query, qrs[0].query)
 	}
+	if qrs[0].beforeReturnHook != nil {
+		qrs[0].beforeReturnHook(ctx, tablet, query)
+	}
 	tmc.vrQueries[int(tablet.Alias.Uid)] = qrs[1:]
 	return qrs[0].result, nil
 }
