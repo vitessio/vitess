@@ -2256,6 +2256,10 @@ func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData,
 		}
 	}
 
+	if err := checkKeyspaceLocksHeld(ctx, ts, wopts.ignoreSourceKeyspace, dryRun); err != nil {
+		return defaultErrorHandler(ts.Logger(), "locks were lost", err)
+	}
+
 	// Stop the workflow before we delete the artifacts so that it doesn't try and
 	// continue doing work, and producing errors, as we delete the related artifacts.
 	if err = ts.ForAllTargets(func(target *MigrationTarget) error {
@@ -2279,6 +2283,9 @@ func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData,
 	if !keepData {
 		switch ts.MigrationType() {
 		case binlogdatapb.MigrationType_TABLES:
+			if err := checkKeyspaceLocksHeld(ctx, ts, wopts.ignoreSourceKeyspace, dryRun); err != nil {
+				return defaultErrorHandler(ts.Logger(), "locks were lost", err)
+			}
 			if !ts.IsMultiTenantMigration() {
 				if err := sw.removeTargetTables(ctx); err != nil {
 					return nil, err
@@ -2293,10 +2300,16 @@ func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData,
 				return nil, err
 			}
 		case binlogdatapb.MigrationType_SHARDS:
+			if err := checkKeyspaceLocksHeld(ctx, ts, wopts.ignoreSourceKeyspace, dryRun); err != nil {
+				return defaultErrorHandler(ts.Logger(), "locks were lost", err)
+			}
 			if err := sw.removeTargetTables(ctx); err != nil {
 				return nil, err
 			}
 		}
+	}
+	if err := checkKeyspaceLocksHeld(ctx, ts, wopts.ignoreSourceKeyspace, dryRun); err != nil {
+		return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 	}
 	if err := s.dropRelatedArtifacts(ctx, keepRoutingRules, sw, opts...); err != nil {
 		return nil, err
