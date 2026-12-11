@@ -117,7 +117,7 @@ func TestInitMaintainedState(t *testing.T) {
 		assert.Equal(t, maintainedEngine(tsv.maintained), tsv.sm.maintained)
 
 		w := httptest.NewRecorder()
-		maintainedStatusHandler(tsv.maintained, w, httptest.NewRequest(http.MethodGet, "/debug/maintained", nil))
+		tsv.maintained.ServeStatus(w, httptest.NewRequest(http.MethodGet, "/debug/maintained", nil))
 		assert.Equal(t, http.StatusOK, w.Code)
 		assert.JSONEq(t, "[]", w.Body.String())
 	})
@@ -142,21 +142,8 @@ func TestMaintainedCaptureHandler(t *testing.T) {
 	} {
 		t.Run(tc.query, func(t *testing.T) {
 			w := httptest.NewRecorder()
-			maintainedCaptureHandler(tsv.maintained, w, httptest.NewRequest(http.MethodGet, "/debug/maintained/capture?"+tc.query, nil))
+			tsv.maintained.ServeCapture(w, httptest.NewRequest(http.MethodGet, "/debug/maintained/capture?"+tc.query, nil))
 			assert.Equal(t, tc.code, w.Code, w.Body.String())
 		})
-	}
-}
-
-func TestParseMaintainedKey(t *testing.T) {
-	k, err := parseMaintainedKey("checksum/t1")
-	require.NoError(t, err)
-	assert.Equal(t, maintained.Key{Kind: "checksum", Table: "t1"}, k)
-	k, err = parseMaintainedKey("kind/t1/id")
-	require.NoError(t, err)
-	assert.Equal(t, maintained.Key{Kind: "kind", Table: "t1", ID: "id"}, k)
-	for _, bad := range []string{"", "checksum", "checksum/", "/t1", "a/b/c/d"} {
-		_, err := parseMaintainedKey(bad)
-		assert.Error(t, err, bad)
 	}
 }
