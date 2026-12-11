@@ -19,6 +19,7 @@ package operators
 import (
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 
 	"vitess.io/vitess/go/slice"
@@ -135,6 +136,27 @@ func tryMergeApplyJoin(in *ApplyJoin, ctx *plancontext.PlanningContext) (_ Opera
 		return col.Original
 	})
 
+	// The copies of a predicate pushed into a UNION cannot be restored, so the join that binds them is kept,
+	// unless every source of the UNION is pinned to one shard without them: there the copies are dropped.
+	// The recursion table of a CTE is a table only once the whole CTE merges, so its join is kept too, and so
+	// is the join of a DELETE or UPDATE with its target: VTTablet adds a LIMIT to the merged statement.
+	for _, col := range in.JoinPredicates.columns {
+		if !bindsCopies(ctx, col) {
+			continue
+		}
+		if readsRecursionTable(ctx, col) || TableID(in).IsOverlapping(ctx.SemTable.DMLTargets) || !pinnedWithoutJoinPredicates(in.RHS) {
+			debugNoRewrite("apply join merge blocked: join predicate was copied into a UNION")
+			return in, NoRewrite
+		}
+	}
+
+	// The merged query takes the WHERE clause of the right side as its own, where the predicates of the joins
+	// inside it reject rows that an outer join preserves. A join is inside it only because it dropped its copies.
+	if !in.JoinType.IsInner() && droppedCopies(ctx, in.RHS) {
+		debugNoRewrite("apply join merge blocked: outer join over a join that dropped the copies of its predicate")
+		return in, NoRewrite
+	}
+
 	jm := newJoinMerge(preds, in.JoinType)
 	r := jm.mergeJoinInputs(ctx, in.LHS, in.RHS)
 	if r == nil {
@@ -162,6 +184,17 @@ func tryMergeApplyJoin(in *ApplyJoin, ctx *plancontext.PlanningContext) (_ Opera
 			}
 			original[id] = oldExpr
 			ctx.PredTracker.Set(id, col.Original)
+			if !bindsCopies(ctx, col) {
+				continue
+			}
+			for _, copied := range ctx.PredTracker.Copies(id) {
+				oldExpr, err := ctx.PredTracker.Get(copied)
+				if err != nil {
+					panic(err)
+				}
+				original[copied] = oldExpr
+				ctx.PredTracker.Skip(copied)
+			}
 		}
 	}
 
@@ -200,6 +233,45 @@ func tryMergeApplyJoin(in *ApplyJoin, ctx *plancontext.PlanningContext) (_ Opera
 	}
 
 	return r, Rewrote(success)
+}
+
+// bindsCopies reports whether the join binds an argument of the predicate that was copied into the sources of a UNION.
+func bindsCopies(ctx *plancontext.PlanningContext, col applyJoinColumn) bool {
+	return col.JoinPredicateID != nil && len(col.LHSExprs) > 0 && ctx.PredTracker.HasCopies(*col.JoinPredicateID)
+}
+
+func readsRecursionTable(ctx *plancontext.PlanningContext, col applyJoinColumn) bool {
+	return slices.ContainsFunc(col.LHSExprs, func(lhs BindVarExpr) bool {
+		for _, ts := range ctx.SemTable.RecursiveDeps(lhs.Expr).Constituents() {
+			if _, ok := ctx.SemTable.Tables[ts.TableOffset()].(*semantics.CTETable); ok {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// droppedCopies reports whether a join under the operator was merged into its route by dropping copies.
+func droppedCopies(ctx *plancontext.PlanningContext, op Operator) bool {
+	if aj, ok := op.(*ApplyJoin); ok && slices.ContainsFunc(aj.JoinPredicates.columns, func(col applyJoinColumn) bool {
+		return bindsCopies(ctx, col)
+	}) {
+		return true
+	}
+	return slices.ContainsFunc(op.Inputs(), func(input Operator) bool {
+		return droppedCopies(ctx, input)
+	})
+}
+
+// pinnedWithoutJoinPredicates reports whether the operator is a route pinned to one shard by a routing that
+// has seen no join predicate, so that it reaches that shard with or without the copies under it.
+func pinnedWithoutJoinPredicates(op Operator) bool {
+	route, ok := op.(*Route)
+	if !ok {
+		return false
+	}
+	tr, ok := route.Routing.(*ShardedRouting)
+	return ok && tr.RouteOpCode == engine.EqualUnique && !tr.hasJoinPredicates()
 }
 
 func tryPushDelete(in *Delete) (Operator, *ApplyResult) {
@@ -595,6 +667,11 @@ func setUpperLimit(in *Limit) (Operator, *ApplyResult) {
 				// we can't push limits down if we have a group by
 				return SkipChildren
 			}
+		case *RecurseCTE:
+			if op.Distinct {
+				// a route could spend its limit on duplicates and lose rows that the CTE needs
+				return SkipChildren
+			}
 		case *Route:
 			ast := &sqlparser.Limit{Rowcount: sqlparser.NewArgument(engine.UpperLimitStr)}
 			src := op.Source
@@ -793,7 +870,7 @@ func pushOrderingUnderAggr(ctx *plancontext.PlanningContext, order *Ordering, ag
 func canPushLeft(ctx *plancontext.PlanningContext, aj *ApplyJoin, order []OrderBy) bool {
 	lhs := TableID(aj.LHS)
 	for _, order := range order {
-		deps := ctx.SemTable.RecursiveDeps(order.Inner.Expr)
+		deps := joinSideDeps(ctx, order.Inner.Expr)
 		if !deps.IsSolvedBy(lhs) {
 			return false
 		}

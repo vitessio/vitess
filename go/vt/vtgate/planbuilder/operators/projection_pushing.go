@@ -473,7 +473,7 @@ func rewriteColumnsForJoin(
 				return true
 			}
 
-			deps := ctx.SemTable.RecursiveDeps(col)
+			deps := joinSideDeps(ctx, col)
 
 			switch {
 			case deps.IsSolvedBy(lhsIDs):

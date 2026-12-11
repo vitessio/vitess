@@ -17,6 +17,8 @@ limitations under the License.
 package operators
 
 import (
+	"slices"
+
 	"vitess.io/vitess/go/vt/vtgate/engine"
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/plancontext"
 )
@@ -78,13 +80,30 @@ func tryMergeCTESharded(ctx *plancontext.PlanningContext, seed, term *Route, in 
 }
 
 func mergeCTE(ctx *plancontext.PlanningContext, seed, term *Route, r Routing, in *RecurseCTE, conditions []engine.Condition) *Route {
+	// The copies of a predicate pushed into a UNION cannot be restored, so the RecurseCTE that binds them is kept,
+	// unless every source of the UNION is pinned to one shard without them: there the copies are dropped,
+	// and the predicate, which the term holds only as those copies, goes back on the term.
+	src := term.Source
+	for _, predicate := range in.Predicates {
+		if predicate.JoinPredicateID == nil || !ctx.PredTracker.HasCopies(*predicate.JoinPredicateID) {
+			continue
+		}
+		if !pinnedWithoutJoinPredicates(term) {
+			return nil
+		}
+		src = newFilter(src, predicate.Original)
+	}
+
 	in.Def.Merged = true
 	hz := in.Horizon
-	hz.Source = term.Source
+	hz.Source = src
 	newTerm, _ := expandHorizon(ctx, hz)
 	for _, predicate := range in.Predicates {
 		if predicate.JoinPredicateID != nil {
 			ctx.PredTracker.Set(*predicate.JoinPredicateID, predicate.Original)
+			for _, copied := range ctx.PredTracker.Copies(*predicate.JoinPredicateID) {
+				ctx.PredTracker.Skip(copied)
+			}
 		}
 	}
 
@@ -100,6 +119,6 @@ func mergeCTE(ctx *plancontext.PlanningContext, seed, term *Route, r Routing, in
 		Routing:       r,
 		unaryOperator: newUnaryOp(cte),
 		MergedWith:    []*Route{term},
-		Conditions:    conditions,
+		Conditions:    slices.Concat(seed.Conditions, term.Conditions, conditions),
 	}
 }

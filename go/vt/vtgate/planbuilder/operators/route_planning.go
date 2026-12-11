@@ -617,7 +617,7 @@ func findColumnVindex(ctx *plancontext.PlanningContext, a Operator, exp sqlparse
 		if !isCol {
 			return nil
 		}
-		deps := ctx.SemTable.RecursiveDeps(expr)
+		deps := joinSideDeps(ctx, expr)
 		_ = Visit(a, func(rel Operator) error {
 			to, isTableOp := rel.(tableIDIntroducer)
 			if !isTableOp {
