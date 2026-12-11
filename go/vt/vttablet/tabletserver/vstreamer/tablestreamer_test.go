@@ -177,6 +177,7 @@ func TestTableStreamerHeartbeatWaitsBeforeNextTable(t *testing.T) {
 
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, t1HeartbeatCount.Load(), int32(1), "expected at least one heartbeat while streaming t1")
+	require.True(t, t2Started.Load(), "expected table t2 to be streamed")
 	require.False(t, concurrentSend.Load(), "send must not be called concurrently across tables")
 	require.False(t, staleHeartbeat.Load(), "heartbeat from t1 must not arrive after t2 starts")
 }
