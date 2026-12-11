@@ -52,8 +52,8 @@ import (
 
 // TestWritesetUniqueKeysFromSpec pins the spec-analysis rules the parallel
 // applier relies on. Plain-column unique secondaries that aren't covered by
-// the identity now emit writeset unique keys (uniqueKeys set, mustSerialize
-// false) instead of force-serializing; only uniqueness the hasher cannot
+// the identity now emit writeset unique keys (uniqueKeys set, no serialize
+// reason) instead of force-serializing; only uniqueness the hasher cannot
 // reason about (prefix/expression indexes, PK/identity mismatch, no usable
 // identity) still forces serialization.
 func TestWritesetUniqueKeysFromSpec(t *testing.T) {
@@ -70,34 +70,34 @@ func TestWritesetUniqueKeysFromSpec(t *testing.T) {
 	}
 
 	tests := []struct {
-		name              string
-		ddl               string
-		identityCols      []string
-		mismatchCols      []string
-		typeMismatchCols  []string
-		wantUniqueKeys    [][]string
-		wantMustSerialize bool
+		name             string
+		ddl              string
+		identityCols     []string
+		mismatchCols     []string
+		typeMismatchCols []string
+		wantUniqueKeys   [][]string
+		wantReason       string
 	}{
 		{
 			// A unique-key column whose streamed and target collations
 			// differ: the hash equality no longer matches the uniqueness the
 			// target enforces, force serialization.
-			name:              "collation-mismatched unique secondary serializes",
-			ddl:               "create table t1 (id int not null, email varchar(64) not null, primary key(id), unique key uk_email(email))",
-			identityCols:      []string{"id"},
-			mismatchCols:      []string{"email"},
-			wantMustSerialize: true,
+			name:         "collation-mismatched unique secondary serializes",
+			ddl:          "create table t1 (id int not null, email varchar(64) not null, primary key(id), unique key uk_email(email))",
+			identityCols: []string{"id"},
+			mismatchCols: []string{"email"},
+			wantReason:   writesetReasonUniqueKeyCollation,
 		},
 		{
 			// A unique-key column whose streamed and target column types
 			// differ: the target can normalize streamed-distinct values to
 			// the same stored value, so the hash equality no longer matches
 			// the uniqueness the target enforces, force serialization.
-			name:              "type-mismatched unique secondary serializes",
-			ddl:               "create table t1 (id int not null, amount decimal(10,2) not null, primary key(id), unique key uk_amount(amount))",
-			identityCols:      []string{"id"},
-			typeMismatchCols:  []string{"amount"},
-			wantMustSerialize: true,
+			name:             "type-mismatched unique secondary serializes",
+			ddl:              "create table t1 (id int not null, amount decimal(10,2) not null, primary key(id), unique key uk_amount(amount))",
+			identityCols:     []string{"id"},
+			typeMismatchCols: []string{"amount"},
+			wantReason:       writesetReasonUniqueKeyType,
 		},
 		{
 			// A collation mismatch on a column outside every hashable unique
@@ -112,10 +112,10 @@ func TestWritesetUniqueKeysFromSpec(t *testing.T) {
 		{
 			// No usable identity but a unique-not-null secondary the
 			// PK-based writeset can't reason about: force serialization.
-			name:              "no identity with unique secondary",
-			ddl:               "create table t1 (id int, email varchar(64) not null, unique key uk_email(email))",
-			identityCols:      nil,
-			wantMustSerialize: true,
+			name:         "no identity with unique secondary",
+			ddl:          "create table t1 (id int, email varchar(64) not null, unique key uk_email(email))",
+			identityCols: nil,
+			wantReason:   writesetReasonUniqueWithoutIdentity,
 		},
 		{
 			// Plain single-column unique secondary not covered by the
@@ -142,25 +142,25 @@ func TestWritesetUniqueKeysFromSpec(t *testing.T) {
 		{
 			// Prefix index on the unique secondary: uniqueness is over a
 			// derived value, force serialization.
-			name:              "prefix unique secondary serializes",
-			ddl:               "create table t1 (id int not null, email varchar(64) not null, primary key(id), unique key uk_email(email(8)))",
-			identityCols:      []string{"id"},
-			wantMustSerialize: true,
+			name:         "prefix unique secondary serializes",
+			ddl:          "create table t1 (id int not null, email varchar(64) not null, primary key(id), unique key uk_email(email(8)))",
+			identityCols: []string{"id"},
+			wantReason:   writesetReasonDerivedUniqueKey,
 		},
 		{
 			// Expression/functional unique index: force serialization.
-			name:              "expression unique secondary serializes",
-			ddl:               "create table t1 (id int not null, email varchar(64) not null, primary key(id), unique key uk_email((lower(email))))",
-			identityCols:      []string{"id"},
-			wantMustSerialize: true,
+			name:         "expression unique secondary serializes",
+			ddl:          "create table t1 (id int not null, email varchar(64) not null, primary key(id), unique key uk_email((lower(email))))",
+			identityCols: []string{"id"},
+			wantReason:   writesetReasonDerivedUniqueKey,
 		},
 		{
 			// PK does not match the chosen replication identity: the
 			// PK-based writeset key is unreliable, force serialization.
-			name:              "pk identity mismatch serializes",
-			ddl:               "create table t1 (id int not null, email varchar(64) not null, primary key(id), unique key uk_email(email))",
-			identityCols:      []string{"email"},
-			wantMustSerialize: true,
+			name:         "pk identity mismatch serializes",
+			ddl:          "create table t1 (id int not null, email varchar(64) not null, primary key(id), unique key uk_email(email))",
+			identityCols: []string{"email"},
+			wantReason:   writesetReasonPrimaryKeyIdentity,
 		},
 		{
 			// A mix: one hashable key plus one covered-by-identity key.
@@ -182,17 +182,17 @@ func TestWritesetUniqueKeysFromSpec(t *testing.T) {
 			// A prefix primary key enforces uniqueness on the prefix while
 			// the writeset hashes the full value, even when the table has no
 			// secondary index at all.
-			name:              "prefix primary key without secondary indexes serializes",
-			ddl:               "create table t1 (name varchar(64) not null, primary key(name(10)))",
-			identityCols:      []string{"name"},
-			wantMustSerialize: true,
+			name:         "prefix primary key without secondary indexes serializes",
+			ddl:          "create table t1 (name varchar(64) not null, primary key(name(10)))",
+			identityCols: []string{"name"},
+			wantReason:   writesetReasonDerivedPrimaryKey,
 		},
 		{
 			// Same for an expression primary key.
-			name:              "expression primary key without secondary indexes serializes",
-			ddl:               "create table t1 (name varchar(64) not null, primary key((lower(name))))",
-			identityCols:      []string{"name"},
-			wantMustSerialize: true,
+			name:         "expression primary key without secondary indexes serializes",
+			ddl:          "create table t1 (name varchar(64) not null, primary key((lower(name))))",
+			identityCols: []string{"name"},
+			wantReason:   writesetReasonDerivedPrimaryKey,
 		},
 		{
 			// The replication identity leaves out generated primary key
@@ -213,35 +213,35 @@ func TestWritesetUniqueKeysFromSpec(t *testing.T) {
 			// A prefix unique index over a foreign key's column cannot back
 			// the FK, and its uniqueness is over a derived value, so the
 			// table serializes.
-			name:              "prefix unique index next to a foreign key serializes",
-			ddl:               "create table t1 (id int not null, name varchar(64) not null, primary key(id), unique key uk_name(name(10)), constraint fk_name foreign key (name) references p(name))",
-			identityCols:      []string{"id"},
-			wantMustSerialize: true,
+			name:         "prefix unique index next to a foreign key serializes",
+			ddl:          "create table t1 (id int not null, name varchar(64) not null, primary key(id), unique key uk_name(name(10)), constraint fk_name foreign key (name) references p(name))",
+			identityCols: []string{"id"},
+			wantReason:   writesetReasonDerivedUniqueKey,
 		},
 		{
 			// With neither a PK nor a PK equivalent the identity is every
 			// column, which no unique index covers, so the target may scan
 			// to find each row: serialize, as MySQL's WRITESET tracking
 			// does.
-			name:              "no primary key or equivalent serializes",
-			ddl:               "create table t1 (a int, b int, key k_a(a))",
-			identityCols:      []string{"a", "b"},
-			wantMustSerialize: true,
+			name:         "no primary key or equivalent serializes",
+			ddl:          "create table t1 (a int, b int, key k_a(a))",
+			identityCols: []string{"a", "b"},
+			wantReason:   writesetReasonNoPrimaryKey,
 		},
 		{
 			// A nullable unique key is not a PK equivalent, so the identity
 			// is still every column.
-			name:              "no primary key with a nullable unique key serializes",
-			ddl:               "create table t1 (a int, b int, unique key uk_a(a))",
-			identityCols:      []string{"a", "b"},
-			wantMustSerialize: true,
+			name:         "no primary key with a nullable unique key serializes",
+			ddl:          "create table t1 (a int, b int, unique key uk_a(a))",
+			identityCols: []string{"a", "b"},
+			wantReason:   writesetReasonNoPrimaryKey,
 		},
 		{
 			// A prefix unique key over the identity doesn't cover it.
-			name:              "no primary key with a prefix unique key over the identity serializes",
-			ddl:               "create table t1 (a varchar(64) not null, unique key uk_a(a(8)))",
-			identityCols:      []string{"a"},
-			wantMustSerialize: true,
+			name:         "no primary key with a prefix unique key over the identity serializes",
+			ddl:          "create table t1 (a varchar(64) not null, unique key uk_a(a(8)))",
+			identityCols: []string{"a"},
+			wantReason:   writesetReasonDerivedUniqueKey,
 		},
 		{
 			// A PK equivalent (a unique NOT NULL index) is the identity, and
@@ -291,8 +291,8 @@ func TestWritesetUniqueKeysFromSpec(t *testing.T) {
 					plan.WritesetTypeMismatchColumns[col] = struct{}{}
 				}
 			}
-			uniqueKeys, mustSerialize := writesetUniqueKeysFromSpec(plan, tableSpec)
-			assert.Equal(t, tc.wantMustSerialize, mustSerialize)
+			uniqueKeys, serializeReason := writesetUniqueKeysFromSpec(plan, tableSpec)
+			assert.Equal(t, tc.wantReason, serializeReason)
 			assert.Equal(t, tc.wantUniqueKeys, uniqueKeys)
 		})
 	}

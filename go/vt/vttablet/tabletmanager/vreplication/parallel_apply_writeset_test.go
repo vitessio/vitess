@@ -1651,6 +1651,7 @@ func TestBuildTxnWritesetExpressionPlanIsMarkedUnsupported(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.True(t, tplan.HasUnsupportedWritesetMapping)
+	assert.Equal(t, writesetReasonColumnMapping, tplan.UnsupportedWritesetMappingReason)
 }
 
 func TestBuildTxnWritesetAliasedFKColumnPlanIsMarkedUnsupported(t *testing.T) {
@@ -1678,6 +1679,7 @@ func TestBuildTxnWritesetAliasedFKColumnPlanIsMarkedUnsupported(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.True(t, tplan.HasUnsupportedWritesetMapping)
+	assert.Equal(t, writesetReasonColumnMapping, tplan.UnsupportedWritesetMappingReason)
 }
 
 func TestBuildTxnWritesetMatchingAliasExpressionPlanIsMarkedUnsupported(t *testing.T) {
@@ -1722,6 +1724,7 @@ func TestBuildTxnWritesetMatchingAliasExpressionPlanIsMarkedUnsupported(t *testi
 			})
 			require.NoError(t, err)
 			assert.True(t, tplan.HasUnsupportedWritesetMapping)
+			assert.Equal(t, writesetReasonColumnMapping, tplan.UnsupportedWritesetMappingReason)
 		})
 	}
 }
@@ -1751,6 +1754,7 @@ func TestBuildTxnWritesetBacktickedDirectColumnPlanStaysSupported(t *testing.T) 
 	})
 	require.NoError(t, err)
 	assert.False(t, tplan.HasUnsupportedWritesetMapping)
+	assert.Empty(t, tplan.UnsupportedWritesetMappingReason)
 	require.Len(t, tplan.Fields, 2)
 	assert.Equal(t, "id", tplan.Fields[0].Name)
 	assert.Equal(t, "email", tplan.Fields[1].Name)
@@ -1789,6 +1793,7 @@ func TestBuildTxnWritesetSelectStarGeneratedColumnIsMarkedUnsupported(t *testing
 	})
 	require.NoError(t, err)
 	assert.True(t, tplan.HasUnsupportedWritesetMapping)
+	assert.Equal(t, writesetReasonGeneratedColumn, tplan.UnsupportedWritesetMappingReason)
 }
 
 // TestBuildTxnWritesetSelectStarPlanStaysSupported guards the flip side: a
@@ -1821,6 +1826,7 @@ func TestBuildTxnWritesetSelectStarPlanStaysSupported(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.False(t, tplan.HasUnsupportedWritesetMapping)
+	assert.Empty(t, tplan.UnsupportedWritesetMappingReason)
 }
 
 // TestBuildTxnWritesetIdentityCollationMismatch covers a text identity column
@@ -1857,6 +1863,7 @@ func TestBuildTxnWritesetIdentityCollationMismatch(t *testing.T) {
 			[]*querypb.Field{{Name: "id", Type: querypb.Type_VARCHAR, Charset: generalCI}},
 		)
 		assert.True(t, tplan.HasUnsupportedWritesetMapping)
+		assert.Equal(t, writesetReasonIdentityCollation, tplan.UnsupportedWritesetMappingReason)
 	})
 	t.Run("matching collation stays supported", func(t *testing.T) {
 		tplan := buildPlan(t,
@@ -1915,6 +1922,7 @@ func TestBuildTxnWritesetIdentityTypeMismatch(t *testing.T) {
 			[]*querypb.Field{{Name: "id", Type: querypb.Type_DECIMAL, ColumnType: "decimal(10,3)"}},
 		)
 		assert.True(t, tplan.HasUnsupportedWritesetMapping)
+		assert.Equal(t, writesetReasonIdentityType, tplan.UnsupportedWritesetMappingReason)
 		assert.Contains(t, tplan.WritesetTypeMismatchColumns, "id")
 	})
 	t.Run("matching type stays supported", func(t *testing.T) {
@@ -1972,6 +1980,7 @@ func TestBuildTxnWritesetIdentityTypeMismatch(t *testing.T) {
 			},
 		)
 		assert.True(t, tplan.HasUnsupportedWritesetMapping)
+		assert.Equal(t, writesetReasonIdentityType, tplan.UnsupportedWritesetMappingReason)
 		assert.Contains(t, tplan.WritesetTypeMismatchColumns, "id")
 		assert.Contains(t, tplan.WritesetTypeMismatchColumns, "val")
 		assert.Contains(t, tplan.WritesetTypeMismatchColumns, "name")

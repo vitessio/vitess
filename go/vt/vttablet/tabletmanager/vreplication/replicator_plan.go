@@ -92,7 +92,9 @@ func (rp *ReplicatorPlan) buildExecutionPlan(fieldEvent *binlogdatapb.FieldEvent
 		}
 		tplanv.WritesetCollationMismatchColumns = writesetCollationMismatchColumns(tplanv.Fields, rp.ColInfoMap[prelim.TargetName], rp.collationEnv)
 		tplanv.WritesetTypeMismatchColumns = writesetTypeMismatchColumns(tplanv.Fields, rp.ColInfoMap[prelim.TargetName])
-		tplanv.HasUnsupportedWritesetMapping = hasUnsupportedWritesetMapping(&tplanv, tplanv.Fields)
+		tplanv.UnsupportedWritesetMappingReason = unsupportedWritesetMappingReason(
+			&tplanv, tplanv.Fields)
+		tplanv.HasUnsupportedWritesetMapping = tplanv.UnsupportedWritesetMappingReason != ""
 		return &tplanv, nil
 	}
 	// select * construct was used. We need to use the field names.
@@ -103,43 +105,56 @@ func (rp *ReplicatorPlan) buildExecutionPlan(fieldEvent *binlogdatapb.FieldEvent
 	tplan.Fields = fieldEvent.Fields
 	tplan.WritesetCollationMismatchColumns = writesetCollationMismatchColumns(tplan.Fields, rp.ColInfoMap[prelim.TargetName], rp.collationEnv)
 	tplan.WritesetTypeMismatchColumns = writesetTypeMismatchColumns(tplan.Fields, rp.ColInfoMap[prelim.TargetName])
-	tplan.HasUnsupportedWritesetMapping = hasUnsupportedWritesetMapping(tplan, tplan.Fields)
+	tplan.UnsupportedWritesetMappingReason = unsupportedWritesetMappingReason(tplan, tplan.Fields)
+	tplan.HasUnsupportedWritesetMapping = tplan.UnsupportedWritesetMappingReason != ""
 	return tplan, nil
 }
 
-// hasUnsupportedWritesetMapping reports whether the plan's source→target
+// The reasons that unsupportedWritesetMappingReason returns.
+const (
+	writesetReasonColumnMapping = "a column is not copied as is " +
+		"(expression, aggregate, rename or projection)"
+	writesetReasonGeneratedColumn   = "a target column is generated"
+	writesetReasonIdentityCollation = "the replication identity's collation " +
+		"differs between source and target"
+	writesetReasonIdentityType = "the replication identity's column type " +
+		"differs between source and target"
+)
+
+// unsupportedWritesetMappingReason says why the plan's source→target
 // column mapping is something the parallel applier's writeset hasher
-// cannot reason about safely. Plans that rewrite, project, or reorder
-// columns produce hash inputs that do not correspond 1:1 with the row
-// image bytes, so the scheduler falls back to serialization rather
-// than compute a misleading writeset that could miss conflicts.
-func hasUnsupportedWritesetMapping(plan *TablePlan, streamedFields []*querypb.Field) bool {
+// cannot reason about safely, or returns "" when it can. Plans that
+// rewrite, project, or reorder columns produce hash inputs that do not
+// correspond 1:1 with the row image bytes, so the scheduler falls back to
+// serialization rather than compute a misleading writeset that could miss
+// conflicts.
+func unsupportedWritesetMappingReason(plan *TablePlan, streamedFields []*querypb.Field) string {
 	if plan == nil || len(streamedFields) == 0 || len(plan.PKIndices) == 0 {
-		return false
+		return ""
 	}
 	if len(streamedFields) != len(plan.PKIndices) {
-		return true
+		return writesetReasonColumnMapping
 	}
 	for i, field := range streamedFields {
 		if field == nil || i >= len(plan.TablePlanBuilder.colExprs) {
-			return true
+			return writesetReasonColumnMapping
 		}
 		cexpr := plan.TablePlanBuilder.colExprs[i]
 		// An aggregate's expr is its argument column (a for sum(a)), but
 		// the streamed value only adds to the target's stored total.
 		if cexpr == nil || cexpr.operation != opExpr || !cexpr.colName.Equal(sqlparser.NewIdentifierCI(field.Name)) {
-			return true
+			return writesetReasonColumnMapping
 		}
 		if cexpr.isGenerated {
 			// The target recomputes generated columns and the DML builders
 			// skip them, so the streamed slot's values are not what the
 			// target enforces: hashing them for a generated unique or FK
 			// member would produce misleading writeset keys.
-			return true
+			return writesetReasonGeneratedColumn
 		}
 		sourceCol, ok := cexpr.expr.(*sqlparser.ColName)
 		if !ok || !sourceCol.Name.Equal(sqlparser.NewIdentifierCI(field.Name)) || !sourceCol.Qualifier.IsEmpty() {
-			return true
+			return writesetReasonColumnMapping
 		}
 	}
 	for i, isPK := range plan.PKIndices {
@@ -151,13 +166,13 @@ func hasUnsupportedWritesetMapping(plan *TablePlan, streamedFields []*querypb.Fi
 		// target-equal values apart, so the table serializes.
 		name := strings.ToLower(strings.Trim(streamedFields[i].Name, "`"))
 		if _, ok := plan.WritesetCollationMismatchColumns[name]; ok {
-			return true
+			return writesetReasonIdentityCollation
 		}
 		if _, ok := plan.WritesetTypeMismatchColumns[name]; ok {
-			return true
+			return writesetReasonIdentityType
 		}
 	}
-	return false
+	return ""
 }
 
 // writesetCollationMismatchColumns returns the lowered names of streamed
@@ -170,7 +185,7 @@ func hasUnsupportedWritesetMapping(plan *TablePlan, streamedFields []*querypb.Fi
 // target-conflicting transactions could receive disjoint writesets and
 // execute out of order. Columns recorded here force serialization wherever
 // they participate in a writeset key: identity columns in
-// hasUnsupportedWritesetMapping, unique keys in writesetUniqueKeysFromSpec,
+// unsupportedWritesetMappingReason, unique keys in writesetUniqueKeysFromSpec,
 // and FK-joined columns in validateFKStreamedFieldCompatibility.
 func writesetCollationMismatchColumns(streamedFields []*querypb.Field, colInfos []*ColumnInfo, collationEnv *collations.Environment) map[string]struct{} {
 	if len(streamedFields) == 0 || len(colInfos) == 0 || collationEnv == nil {
@@ -394,6 +409,9 @@ type TablePlan struct {
 	// mismatch), or neither a PK nor a PK equivalent; transactions touching it
 	// force-serialize.
 	HasExtraUniqueSecondary bool
+	// ExtraUniqueSecondaryReason says why HasExtraUniqueSecondary is set, for
+	// the log (see writesetUniqueKeysFromSpec).
+	ExtraUniqueSecondaryReason string
 	// UniqueKeyColumns holds, per hashable unique secondary index, the ordered
 	// column names whose values get extra writeset keys (MySQL-WRITESET-style)
 	// so cross-row unique-value conflicts serialize against each other.
@@ -401,6 +419,9 @@ type TablePlan struct {
 	// HasUnsupportedWritesetMapping means the streamed FIELD layout cannot be
 	// mapped positionally back to target PK/FK columns for safe writeset hashing.
 	HasUnsupportedWritesetMapping bool
+	// UnsupportedWritesetMappingReason says why HasUnsupportedWritesetMapping
+	// is set, for the log (see unsupportedWritesetMappingReason).
+	UnsupportedWritesetMappingReason string
 	// WritesetCollationMismatchColumns holds the lowered names of streamed
 	// columns whose hashing collation diverges from the collation the target
 	// enforces (see writesetCollationMismatchColumns). Any writeset key that

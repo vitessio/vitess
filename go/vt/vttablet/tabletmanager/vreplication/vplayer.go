@@ -1061,14 +1061,17 @@ func (vp *vplayer) applyEvent(ctx context.Context, event *binlogdatapb.VEvent, m
 			// key columns hash.
 			if cachedPlan != nil && cachedPlan.TargetName == tplan.TargetName && !cacheInvalidatedByDDL && writesetFieldsMatch(cachedPlan.Fields, tplan.Fields) {
 				tplan.HasExtraUniqueSecondary = cachedPlan.HasExtraUniqueSecondary
+				tplan.ExtraUniqueSecondaryReason = cachedPlan.ExtraUniqueSecondaryReason
 				tplan.UniqueKeyColumns = cachedPlan.UniqueKeyColumns
 			} else {
-				uniqueKeys, mustSerialize, err := vp.vr.writesetUniqueKeys(ctx, tplan.TargetName, tplan)
+				uniqueKeys, serializeReason, err := vp.vr.writesetUniqueKeys(
+					ctx, tplan.TargetName, tplan)
 				if err != nil {
 					return err
 				}
 				tplan.UniqueKeyColumns = uniqueKeys
-				tplan.HasExtraUniqueSecondary = mustSerialize
+				tplan.HasExtraUniqueSecondary = serializeReason != ""
+				tplan.ExtraUniqueSecondaryReason = serializeReason
 			}
 		}
 		fieldTableName := event.FieldEvent.TableName

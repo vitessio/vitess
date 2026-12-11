@@ -557,21 +557,23 @@ func shouldPublishExecIgnoreDDLBarrier(ctx context.Context, vp *vplayer, stateme
 			if option.IndexDefinition == nil || option.IndexDefinition.Info == nil || !option.IndexDefinition.Info.IsUnique() {
 				continue
 			}
-			uniqueKeys, mustSerialize, err := vp.vr.writesetUniqueKeys(ctx, cachedPlan.TargetName, cachedPlan)
+			uniqueKeys, serializeReason, err := vp.vr.writesetUniqueKeys(
+				ctx, cachedPlan.TargetName, cachedPlan)
 			if err != nil {
 				return false, err
 			}
-			return mustSerialize != cachedPlan.HasExtraUniqueSecondary ||
+			return (serializeReason != "") != cachedPlan.HasExtraUniqueSecondary ||
 				!uniqueKeyColumnsEqual(uniqueKeys, cachedPlan.UniqueKeyColumns), nil
 		case *sqlparser.DropKey:
 			if option.Type != sqlparser.NormalKeyType && option.Type != sqlparser.ConstraintType {
 				continue
 			}
-			uniqueKeys, mustSerialize, err := vp.vr.writesetUniqueKeys(ctx, cachedPlan.TargetName, cachedPlan)
+			uniqueKeys, serializeReason, err := vp.vr.writesetUniqueKeys(
+				ctx, cachedPlan.TargetName, cachedPlan)
 			if err != nil {
 				return false, err
 			}
-			return mustSerialize != cachedPlan.HasExtraUniqueSecondary ||
+			return (serializeReason != "") != cachedPlan.HasExtraUniqueSecondary ||
 				!uniqueKeyColumnsEqual(uniqueKeys, cachedPlan.UniqueKeyColumns), nil
 		}
 	}
@@ -621,14 +623,16 @@ func (vp *vplayer) rebuildPostDDLTablePlans(ctx context.Context) {
 			continue
 		}
 		rebuilt := *plan
-		uniqueKeys, mustSerialize, err := vp.vr.writesetUniqueKeys(ctx, rebuilt.TargetName, &rebuilt)
+		uniqueKeys, serializeReason, err := vp.vr.writesetUniqueKeys(
+			ctx, rebuilt.TargetName, &rebuilt)
 		if err != nil {
 			log.Warn("Parallel apply could not rebuild a table plan after a DDL, so it waits for the table's next FIELD event",
 				vp.vr.logAttrs(slog.String("table", name), slog.Any("error", err))...)
 			continue
 		}
 		rebuilt.UniqueKeyColumns = uniqueKeys
-		rebuilt.HasExtraUniqueSecondary = mustSerialize
+		rebuilt.HasExtraUniqueSecondary = serializeReason != ""
+		rebuilt.ExtraUniqueSecondaryReason = serializeReason
 		vp.tablePlansMu.Lock()
 		replaced := vp.tablePlans[name] == plan
 		if replaced {
@@ -1368,6 +1372,127 @@ type parallelScheduleState struct {
 	// postDDLBarrierLogged is whether the entry into the post-DDL barrier
 	// was logged, so entering and leaving it are each logged once.
 	postDDLBarrierLogged bool
+	// serializedTables records, per table, what logSerializedTables last
+	// saw, and serializedTablesVersion and serializedTablesCascade the
+	// tablePlansVersion and the cascade-unsafe table set it saw them with.
+	serializedTables        map[string]serializedTableLog
+	serializedTablesVersion int64
+	serializedTablesCascade map[string]struct{}
+	// writesetErrorsLoggedAt records when each writeset error that
+	// serializes transactions was last logged, by its text.
+	writesetErrorsLoggedAt map[string]time.Time
+}
+
+// serializedTableLogInterval is how often, at most, a stream run logs that a
+// table's transactions serialize for a reason it already logged. The state
+// that enforces it lives as long as the vplayer, so a restart logs again.
+const serializedTableLogInterval = time.Hour
+
+// serializedTableLog is what logSerializedTables last saw for a table.
+type serializedTableLog struct {
+	// plan is the table's plan when last checked: a new one, built from a
+	// FIELD event or after a DDL, is checked again.
+	plan *TablePlan
+	// reason is why the plan serializes the table's transactions, or "".
+	reason string
+	// loggedAt is when the table was last logged.
+	loggedAt time.Time
+}
+
+// logSerializedTables logs each table whose transactions the parallel
+// applier serializes, with the reason, when the table's plan is built: else
+// the only symptom would be that the extra workers don't help. A table is
+// logged again for a new plan, or after a DDL changes which foreign keys
+// cascade, only once its reason changes or serializedTableLogInterval has
+// passed.
+func (vp *vplayer) logSerializedTables(
+	state *parallelScheduleState, cascadeUnsafeTables map[string]struct{},
+) {
+	planSnapshot := snapshotTablePlans(vp.tablePlansMu, vp.tablePlans, vp.tablePlansVersion,
+		&state.cachedPlanVersion, state.cachedPlanSnapshot)
+	state.cachedPlanSnapshot = planSnapshot
+	// A DDL can make a table cascade-unsafe without a new plan for it, as
+	// adding a cascading foreign key to a child does to its parent.
+	cascadeChanged := !maps.Equal(state.serializedTablesCascade, cascadeUnsafeTables)
+	if state.serializedTables != nil && !cascadeChanged &&
+		state.serializedTablesVersion == state.cachedPlanVersion {
+		return
+	}
+	if state.serializedTables == nil {
+		state.serializedTables = make(map[string]serializedTableLog, len(planSnapshot))
+	}
+	state.serializedTablesVersion = state.cachedPlanVersion
+	state.serializedTablesCascade = cascadeUnsafeTables
+	cascadeUnsafe := resolveCascadeUnsafeTableSet(cascadeUnsafeTables, planSnapshot)
+	now := time.Now()
+	for table, plan := range planSnapshot {
+		seen := state.serializedTables[table]
+		if plan == nil || (seen.plan == plan && !cascadeChanged) {
+			continue
+		}
+		reason := tablePlanSerializeReason(plan, cascadeUnsafe)
+		intervalPassed := now.Sub(seen.loggedAt) >= serializedTableLogInterval
+		if reason != "" && (reason != seen.reason || intervalPassed) {
+			log.Info("Parallel apply: transactions on this table will serialize",
+				vp.vr.logAttrs(slog.String("table", plan.TargetName),
+					slog.String("reason", reason))...)
+			seen.loggedAt = now
+		}
+		seen.plan = plan
+		seen.reason = reason
+		state.serializedTables[table] = seen
+	}
+	// Let go of the plans of dropped and renamed tables, but keep when they
+	// were logged, for a table that is created again.
+	for table, seen := range state.serializedTables {
+		if _, ok := planSnapshot[table]; !ok && seen.plan != nil {
+			seen.plan = nil
+			state.serializedTables[table] = seen
+		}
+	}
+}
+
+// writesetReasonCascadeUnsafe is why a table in the cascade-unsafe set (see
+// buildCascadeUnsafeTableSet) serializes.
+const writesetReasonCascadeUnsafe = "a foreign key on or referencing the table cascades, " +
+	"or its columns cannot hash alike on both tables"
+
+// logSerializingWritesetError logs a writeset error that serializes a
+// transaction, at most once per serializedTableLogInterval for each error
+// text. Most such errors, such as a partial row image or a foreign key column
+// whose type differs on the target, recur for every transaction on the table,
+// and their texts name only tables and columns, so the map stays small.
+func (vp *vplayer) logSerializingWritesetError(state *parallelScheduleState, err error) {
+	reason := err.Error()
+	now := time.Now()
+	if loggedAt, ok := state.writesetErrorsLoggedAt[reason]; ok &&
+		now.Sub(loggedAt) < serializedTableLogInterval {
+		return
+	}
+	if state.writesetErrorsLoggedAt == nil {
+		state.writesetErrorsLoggedAt = make(map[string]time.Time)
+	}
+	state.writesetErrorsLoggedAt[reason] = now
+	log.Info("Parallel apply: transactions will serialize, their writeset cannot be built",
+		vp.vr.logAttrs(slog.String("reason", reason))...)
+}
+
+// tablePlanSerializeReason says why the parallel applier serializes the
+// transactions on the plan's table, or returns "" when it doesn't.
+// cascadeUnsafe holds the target names of the tables whose foreign keys are
+// beyond writeset conflict detection (see buildCascadeUnsafeTableSet).
+func tablePlanSerializeReason(plan *TablePlan, cascadeUnsafe map[string]struct{}) string {
+	var reasons []string
+	if plan.UnsupportedWritesetMappingReason != "" {
+		reasons = append(reasons, plan.UnsupportedWritesetMappingReason)
+	}
+	if plan.ExtraUniqueSecondaryReason != "" {
+		reasons = append(reasons, plan.ExtraUniqueSecondaryReason)
+	}
+	if _, ok := cascadeUnsafe[plan.TargetName]; ok {
+		reasons = append(reasons, writesetReasonCascadeUnsafe)
+	}
+	return strings.Join(reasons, "; ")
 }
 
 // resetTxn starts the next transaction after the current one was scheduled
@@ -1523,6 +1648,7 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 		}
 	}
 	state.ddlSeen = false
+	vp.logSerializedTables(state, cascadeUnsafeTables)
 	var fkBatchingResolvedTables map[string]struct{}
 	fkBatchingResolvedVersion := int64(-1)
 	var cascadeUnsafeResolved map[string]struct{}
@@ -1629,6 +1755,7 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 				if err != nil {
 					if writesetErrorForcesSerialization(err) {
 						txn.forceGlobal = true
+						vp.logSerializingWritesetError(state, err)
 					} else {
 						releaseApplyTxn(txn)
 						return err

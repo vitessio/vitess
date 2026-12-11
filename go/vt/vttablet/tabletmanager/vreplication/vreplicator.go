@@ -1090,18 +1090,35 @@ func (vr *vreplicator) getTargetTableSpec(ctx context.Context, tableName string)
 }
 
 // writesetUniqueKeys analyzes the target table's unique secondary indexes
-// for parallel-apply writeset hashing. nil plan -> (nil, false, nil).
-func (vr *vreplicator) writesetUniqueKeys(ctx context.Context, tableName string, plan *TablePlan) (uniqueKeys [][]string, mustSerialize bool, err error) {
+// for parallel-apply writeset hashing. nil plan -> (nil, "", nil).
+func (vr *vreplicator) writesetUniqueKeys(
+	ctx context.Context, tableName string, plan *TablePlan,
+) (uniqueKeys [][]string, serializeReason string, err error) {
 	if plan == nil {
-		return nil, false, nil
+		return nil, "", nil
 	}
 	tableSpec, err := vr.getTargetTableSpec(ctx, tableName)
 	if err != nil {
-		return nil, false, err
+		return nil, "", err
 	}
-	uniqueKeys, mustSerialize = writesetUniqueKeysFromSpec(plan, tableSpec)
-	return uniqueKeys, mustSerialize, nil
+	uniqueKeys, serializeReason = writesetUniqueKeysFromSpec(plan, tableSpec)
+	return uniqueKeys, serializeReason, nil
 }
+
+// The reasons that writesetUniqueKeysFromSpec returns.
+const (
+	writesetReasonUniqueWithoutIdentity = "a unique index exists without a usable " +
+		"replication identity"
+	writesetReasonDerivedPrimaryKey  = "the primary key is on a prefix or an expression"
+	writesetReasonPrimaryKeyIdentity = "the primary key differs from the replication identity"
+	writesetReasonNoPrimaryKey       = "the table has neither a primary key nor a " +
+		"primary key equivalent"
+	writesetReasonDerivedUniqueKey   = "a unique index is on a prefix or an expression"
+	writesetReasonUniqueKeyCollation = "a unique index's collation differs between " +
+		"source and target"
+	writesetReasonUniqueKeyType = "a unique index's column type differs between " +
+		"source and target"
+)
 
 // writesetUniqueKeysFromSpec analyzes the target table's unique secondary
 // indexes for parallel-apply writeset hashing, mirroring MySQL's WRITESET
@@ -1112,14 +1129,17 @@ func (vr *vreplicator) writesetUniqueKeys(ctx context.Context, tableName string,
 //   - uniqueKeys: ordered column-name lists (lowercased, index order) of each
 //     plain-column unique secondary index not covered by the identity. The
 //     writeset builder emits additional conflict keys for these.
-//   - mustSerialize: true when the table carries uniqueness the hasher cannot
-//     reason about — prefix or expression index columns, a PK that does not
+//   - serializeReason: why the table's transactions force-serialize, or ""
+//     when they don't: the table carries uniqueness the hasher cannot reason
+//     about — prefix or expression index columns, a PK that does not
 //     match the replication identity, or unique secondaries with no usable
 //     identity — or when it has neither a PK nor a PK equivalent, in which
 //     case the table's transactions force-serialize.
-func writesetUniqueKeysFromSpec(plan *TablePlan, tableSpec *sqlparser.TableSpec) (uniqueKeys [][]string, mustSerialize bool) {
+func writesetUniqueKeysFromSpec(
+	plan *TablePlan, tableSpec *sqlparser.TableSpec,
+) (uniqueKeys [][]string, serializeReason string) {
 	if plan == nil || tableSpec == nil {
-		return nil, false
+		return nil, ""
 	}
 	// No early return when the table has no secondary indexes: the primary
 	// key itself still has to match the identity (no prefix or expression).
@@ -1145,10 +1165,10 @@ func writesetUniqueKeysFromSpec(plan *TablePlan, tableSpec *sqlparser.TableSpec)
 				continue
 			}
 			if secondaryKey.Info.IsUnique() {
-				return nil, true
+				return nil, writesetReasonUniqueWithoutIdentity
 			}
 		}
-		return nil, false
+		return nil, ""
 	}
 
 	identityColSet := make(map[string]struct{}, len(identityCols))
@@ -1180,7 +1200,7 @@ func writesetUniqueKeysFromSpec(plan *TablePlan, tableSpec *sqlparser.TableSpec)
 		for _, idxCol := range index.Columns {
 			if idxCol.Expression != nil || idxCol.Length != nil {
 				// Uniqueness over a derived value: no column list can match.
-				return nil, true
+				return nil, writesetReasonDerivedPrimaryKey
 			}
 			colName := idxCol.Column.Lowered()
 			if _, generated := generatedColumns[colName]; generated {
@@ -1190,7 +1210,7 @@ func writesetUniqueKeysFromSpec(plan *TablePlan, tableSpec *sqlparser.TableSpec)
 		}
 		primaryKeyColumnCount = len(primaryKeyColumns)
 		if primaryKeyColumnCount != len(identityCols) {
-			return nil, true
+			return nil, writesetReasonPrimaryKeyIdentity
 		}
 		for i, colName := range primaryKeyColumns {
 			if colName != identityCols[i] {
@@ -1203,7 +1223,7 @@ func writesetUniqueKeysFromSpec(plan *TablePlan, tableSpec *sqlparser.TableSpec)
 		break
 	}
 	if primaryKeyColumnCount > 0 && !primaryKeyMatchesIdentity && !primaryKeyMatchesIdentitySet {
-		return nil, true
+		return nil, writesetReasonPrimaryKeyIdentity
 	}
 	if !hasPrimaryKey && !hasUniqueIndexOnColumns(secondaryKeys, identityColSet, generatedColumns) {
 		// With neither a primary key nor a PK equivalent, the identity is
@@ -1212,7 +1232,7 @@ func writesetUniqueKeysFromSpec(plan *TablePlan, tableSpec *sqlparser.TableSpec)
 		// and DELETE. Applied in parallel, such transactions get in each
 		// other's way far beyond their writesets. MySQL's own replica
 		// doesn't parallelize them by writeset either.
-		return nil, true
+		return nil, writesetReasonNoPrimaryKey
 	}
 
 	for _, secondaryKey := range secondaryKeys {
@@ -1243,7 +1263,7 @@ func writesetUniqueKeysFromSpec(plan *TablePlan, tableSpec *sqlparser.TableSpec)
 			indexColSet[colName] = struct{}{}
 		}
 		if hasDerivedColumn {
-			return nil, true
+			return nil, writesetReasonDerivedUniqueKey
 		}
 		containsIdentity := true
 		for _, col := range identityCols {
@@ -1264,7 +1284,7 @@ func writesetUniqueKeysFromSpec(plan *TablePlan, tableSpec *sqlparser.TableSpec)
 				// collation but its values hash under the streamed one:
 				// target-equal values could hash apart and miss conflicts, so
 				// no faithful writeset key exists for this index.
-				return nil, true
+				return nil, writesetReasonUniqueKeyCollation
 			}
 			if _, ok := plan.WritesetTypeMismatchColumns[colName]; ok {
 				// The index's uniqueness is enforced over the target's
@@ -1272,12 +1292,12 @@ func writesetUniqueKeysFromSpec(plan *TablePlan, tableSpec *sqlparser.TableSpec)
 				// source's type: target-equal values could hash apart and
 				// miss conflicts, so no faithful writeset key exists for
 				// this index.
-				return nil, true
+				return nil, writesetReasonUniqueKeyType
 			}
 		}
 		uniqueKeys = append(uniqueKeys, indexColNames)
 	}
-	return uniqueKeys, false
+	return uniqueKeys, ""
 }
 
 // hasUniqueIndexOnColumns reports whether one of indexes is a unique index

@@ -4007,12 +4007,24 @@ func TestScheduleItems_UnsupportedWritesetMappingForcesGlobal(t *testing.T) {
 
 // TestScheduleItems_ExtraUniqueSecondaryForceGlobal pins that a txn touching a
 // table with a unique secondary index the writeset cannot hash serializes,
-// while a txn touching only tables without one stays parallel.
+// while a txn touching only tables without one stays parallel, and that the
+// stream logs the serialized table with its reason when it sees the table's
+// plan, and again for a new plan only when the reason changes.
 func TestScheduleItems_ExtraUniqueSecondaryForceGlobal(t *testing.T) {
 	vp, _ := testVPlayer(t)
 	ctx := testCtx(t)
 	scheduler := newApplyScheduler(ctx)
 	state := &parallelScheduleState{lastFlushTime: time.Now(), lastHeartbeatRefresh: time.Now()}
+	logs := logtest.Capture(t, slog.LevelInfo)
+	serializedTableLogs := func() []map[string]any {
+		var records []map[string]any
+		for _, record := range logs.Records(t) {
+			if record["msg"] == "Parallel apply: transactions on this table will serialize" {
+				records = append(records, record)
+			}
+		}
+		return records
+	}
 
 	for _, table := range []string{"extra_unique", "plain"} {
 		vp.tablePlans[table] = &TablePlan{
@@ -4022,6 +4034,7 @@ func TestScheduleItems_ExtraUniqueSecondaryForceGlobal(t *testing.T) {
 			HasExtraUniqueSecondary: table == "extra_unique",
 		}
 	}
+	vp.tablePlans["extra_unique"].ExtraUniqueSecondaryReason = writesetReasonDerivedUniqueKey
 	vp.tablePlansVersion.Store(1)
 
 	// Schedule the transactions in separate calls: consecutive commits within
@@ -4046,6 +4059,76 @@ func TestScheduleItems_ExtraUniqueSecondaryForceGlobal(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, got.forceGlobal, "txn touching only tables without one must stay parallel")
 	assert.NotEmpty(t, got.writeset)
+	require.NoError(t, scheduler.markCommitted(got))
+
+	records := serializedTableLogs()
+	require.Len(t, records, 1, "only the serialized table is logged, once")
+	assert.Equal(t, "extra_unique", records[0]["table"])
+	assert.Equal(t, writesetReasonDerivedUniqueKey, records[0]["reason"])
+
+	// replacePlans gives the tables new plans, as a FIELD event or a DDL
+	// does, and has the stream see them.
+	gtid := 7
+	replacePlans := func(tables []string, update func(table string, plan *TablePlan)) {
+		for _, table := range tables {
+			plan := *vp.tablePlans[table]
+			update(table, &plan)
+			vp.tablePlans[table] = &plan
+		}
+		if len(tables) > 0 {
+			vp.tablePlansVersion.Add(1)
+		}
+		require.NoError(t, vp.scheduleItems(ctx, scheduler, state, [][]*binlogdatapb.VEvent{{
+			{
+				Type: binlogdatapb.VEventType_GTID,
+				Gtid: fmt.Sprintf("MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-%d", gtid),
+			},
+		}}))
+		gtid++
+	}
+
+	bothTables := []string{"extra_unique", "plain"}
+	// New plans with the same reasons are not logged again.
+	replacePlans(bothTables, func(string, *TablePlan) {})
+	assert.Len(t, serializedTableLogs(), 1)
+
+	// Once the interval has passed, a new plan is logged again, but a plan
+	// that did not change is not, even when another table's did.
+	seen := state.serializedTables["extra_unique"]
+	seen.loggedAt = time.Now().Add(-serializedTableLogInterval)
+	state.serializedTables["extra_unique"] = seen
+	replacePlans([]string{"plain"}, func(string, *TablePlan) {})
+	assert.Len(t, serializedTableLogs(), 1)
+	replacePlans([]string{"extra_unique"}, func(string, *TablePlan) {})
+	require.Len(t, serializedTableLogs(), 2)
+	logs.Reset()
+
+	// A table that becomes serialized without a new plan is logged, here by a
+	// DDL that adds a cascading foreign key.
+	vp.cascadeUnsafeTables = map[string]struct{}{"plain": {}}
+	replacePlans(nil, nil)
+	require.Len(t, serializedTableLogs(), 1)
+
+	// A changed reason is logged, with every reason the plan has.
+	replacePlans([]string{"extra_unique"}, func(_ string, plan *TablePlan) {
+		plan.ExtraUniqueSecondaryReason = writesetReasonNoPrimaryKey
+		plan.UnsupportedWritesetMappingReason = writesetReasonColumnMapping
+	})
+	reasons := map[any]any{}
+	for _, record := range serializedTableLogs() {
+		reasons[record["table"]] = record["reason"]
+	}
+	assert.Equal(t, map[any]any{
+		"extra_unique": writesetReasonColumnMapping + "; " + writesetReasonNoPrimaryKey,
+		"plain":        writesetReasonCascadeUnsafe,
+	}, reasons)
+
+	// A dropped table's plan is let go of, but when it was logged is kept.
+	loggedAt := state.serializedTables["plain"].loggedAt
+	delete(vp.tablePlans, "plain")
+	replacePlans([]string{"extra_unique"}, func(string, *TablePlan) {})
+	assert.Equal(t, serializedTableLog{reason: writesetReasonCascadeUnsafe, loggedAt: loggedAt},
+		state.serializedTables["plain"])
 }
 
 func TestApplyEvent_FIELDEmitsWritesetKeyForUniqueSecondaryIndex(t *testing.T) {
@@ -4569,7 +4652,7 @@ func TestApplyEvent_FIELDMarksPrefixUniqueIndexAsExtraUniqueSecondary(t *testing
 	)
 	require.NoError(t, err)
 
-	require.NoError(t, vp.applyEvent(ctx, &binlogdatapb.VEvent{
+	fieldEvent := &binlogdatapb.VEvent{
 		Type: binlogdatapb.VEventType_FIELD,
 		FieldEvent: &binlogdatapb.FieldEvent{
 			TableName: tableName,
@@ -4578,14 +4661,27 @@ func TestApplyEvent_FIELDMarksPrefixUniqueIndexAsExtraUniqueSecondary(t *testing
 				{Name: "payload", Type: querypb.Type_VARCHAR},
 			},
 		},
-	}, false))
+	}
+	require.NoError(t, vp.applyEvent(ctx, fieldEvent, false))
 	require.NoError(t, vp.dbClient.Rollback())
 
 	require.Equal(t, []string{"email"}, vp.tablePlans[tableName].IdentityColumns)
 	// A prefix unique index enforces uniqueness over a derived value the
 	// hasher can't reproduce, so it force-serializes and emits no unique key.
 	require.True(t, vp.tablePlans[tableName].HasExtraUniqueSecondary)
+	reason := vp.tablePlans[tableName].ExtraUniqueSecondaryReason
+	require.Equal(t, writesetReasonDerivedUniqueKey, reason)
 	require.Nil(t, vp.tablePlans[tableName].UniqueKeyColumns)
+
+	// The same FIELD event again reuses the analysis, with its reason, in a
+	// new plan.
+	firstPlan := vp.tablePlans[tableName]
+	require.NoError(t, vp.applyEvent(ctx, fieldEvent, false))
+	require.NoError(t, vp.dbClient.Rollback())
+	require.NotSame(t, firstPlan, vp.tablePlans[tableName])
+	require.True(t, vp.tablePlans[tableName].HasExtraUniqueSecondary)
+	reason = vp.tablePlans[tableName].ExtraUniqueSecondaryReason
+	require.Equal(t, writesetReasonDerivedUniqueKey, reason)
 }
 
 func TestApplyEvent_FIELDAfterExecutedDDLRefreshesUniqueSecondaryLookup(t *testing.T) {
@@ -5785,6 +5881,7 @@ func TestScheduleItems_PartialRowImageFallsBackToSerializedApply(t *testing.T) {
 		Type: binlogdatapb.VEventType_COMMIT,
 	}
 
+	logs := logtest.Capture(t, slog.LevelInfo)
 	require.NoError(t, vp.scheduleItems(ctx, scheduler, state, [][]*binlogdatapb.VEvent{{gtidEvent, rowEvent, commitEvent}}))
 
 	got, err := scheduler.nextReady(ctx)
@@ -5792,14 +5889,43 @@ func TestScheduleItems_PartialRowImageFallsBackToSerializedApply(t *testing.T) {
 	assert.True(t, got.forceGlobal)
 	assert.Empty(t, got.writeset)
 
+	// The serialization is logged with its reason, once for all transactions
+	// that hit it within the interval.
+	const msg = "Parallel apply: transactions will serialize, their writeset cannot be built"
+	record := logs.Record(t, msg)
+	assert.Equal(t, "partial row image on table t1: forcing serialization", record["reason"])
+
 	scheduler.mu.Lock()
-	defer scheduler.mu.Unlock()
 	assert.Zero(t, scheduler.pendingCount)
 	assert.Equal(t, 1, scheduler.inflightGlobal)
 	assert.Zero(t, scheduler.inflightMissingMeta)
 	assert.Zero(t, scheduler.inflightCommitMeta)
 	assert.Empty(t, scheduler.pending)
 	assert.Empty(t, scheduler.inflightWriteset)
+	scheduler.mu.Unlock()
+
+	scheduleAgain := func(gtid string) {
+		require.NoError(t, scheduler.markCommitted(got))
+		next := &binlogdatapb.VEvent{Type: binlogdatapb.VEventType_GTID, Gtid: gtid}
+		require.NoError(t, vp.scheduleItems(ctx, scheduler, state,
+			[][]*binlogdatapb.VEvent{{next, rowEvent, commitEvent}}))
+		got, err = scheduler.nextReady(ctx)
+		require.NoError(t, err)
+		assert.True(t, got.forceGlobal)
+	}
+	scheduleAgain("MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-6")
+	logs.Record(t, msg)
+	reason := record["reason"].(string)
+	state.writesetErrorsLoggedAt[reason] = state.writesetErrorsLoggedAt[reason].Add(
+		-serializedTableLogInterval)
+	scheduleAgain("MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-7")
+	var count int
+	for _, r := range logs.Records(t) {
+		if r["msg"] == msg {
+			count++
+		}
+	}
+	assert.Equal(t, 2, count, "logged again once the interval has passed")
 }
 
 func TestScheduleItems_MissingFKColumnFallsBackToSerializedApply(t *testing.T) {
@@ -7918,10 +8044,11 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 			// the plan with the target's unique-key analysis.
 			applyField(tableName)
 			plan := vp.tablePlans[tableName]
-			uniqueKeys, mustSerialize, err := vp.vr.writesetUniqueKeys(ctx, tableName, plan)
+			uniqueKeys, serializeReason, err := vp.vr.writesetUniqueKeys(ctx, tableName, plan)
 			require.NoError(t, err)
 			assert.Equal(t, uniqueKeys, plan.UniqueKeyColumns)
-			assert.Equal(t, mustSerialize, plan.HasExtraUniqueSecondary)
+			assert.Equal(t, serializeReason != "", plan.HasExtraUniqueSecondary)
+			assert.Equal(t, serializeReason, plan.ExtraUniqueSecondaryReason)
 		})
 	}
 }
