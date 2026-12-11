@@ -133,13 +133,7 @@ func (conn *snapshotConn) startSnapshot(ctx context.Context, table string) (gtid
 
 	// Starting a transaction now will allow us to start the read later,
 	// which will happen after we release the lock on the table.
-	if _, err := conn.ExecuteFetch("set transaction isolation level repeatable read", 1, false); err != nil {
-		return "", err
-	}
-	if _, err := conn.ExecuteFetch("start transaction with consistent snapshot, read only", 1, false); err != nil {
-		return "", err
-	}
-	if _, err := conn.ExecuteFetch("set @@session.time_zone = '+00:00'", 1, false); err != nil {
+	if err := beginSnapshotTransaction(conn.Conn); err != nil {
 		return "", err
 	}
 	return replication.EncodePosition(mpos), nil
@@ -267,13 +261,7 @@ func (conn *snapshotConn) startSnapshotAllTables(ctx context.Context) (gtid stri
 
 	// Starting a transaction now will allow us to start the read later,
 	// which will happen after we release the lock on the table.
-	if _, err := conn.ExecuteFetch("set transaction isolation level repeatable read", 1, false); err != nil {
-		return "", err
-	}
-	if _, err := conn.ExecuteFetch("start transaction with consistent snapshot, read only", 1, false); err != nil {
-		return "", err
-	}
-	if _, err := conn.ExecuteFetch("set @@session.time_zone = '+00:00'", 1, false); err != nil {
+	if err := beginSnapshotTransaction(conn.Conn); err != nil {
 		return "", err
 	}
 	return replication.EncodePosition(mpos), nil
