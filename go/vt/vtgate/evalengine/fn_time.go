@@ -2125,10 +2125,12 @@ func (call *builtinDateMath) compile(c *compiler) (ctype, error) {
 	}
 
 	// TODO: constant propagation
-	_, err = call.Arguments[1].compile(c)
+	interval, err := call.Arguments[1].compile(c)
 	if err != nil {
 		return ctype{}, err
 	}
+
+	skip := c.compileNullCheck2(date, interval)
 
 	var ret ctype
 	ret.Flag = date.Flag | flagNullable
@@ -2149,5 +2151,6 @@ func (call *builtinDateMath) compile(c *compiler) (ctype, error) {
 		ret.Col = typedCoercionCollation(sqltypes.Char, c.collation)
 		c.asm.Fn_DATEADD_s(call.unit, call.sub, ret.Col.Collation)
 	}
+	c.asm.jumpDestination(skip)
 	return ret, nil
 }
