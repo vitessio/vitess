@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -48,6 +49,13 @@ func loseKeyspaceLocks(factory *memorytopo.Factory) {
 		errors.New("lock lease expired"))
 }
 
+// loseKeyspaceLock makes the lock on the given keyspace alone report that it
+// was lost.
+func loseKeyspaceLock(factory *memorytopo.Factory, keyspace string) {
+	factory.AddOperationError(memorytopo.CheckLock, "^keyspaces/"+keyspace+"(/|$)",
+		errors.New("lock lease expired"))
+}
+
 // newLockLostTestEnv returns a test env with one MoveTables workflow, wf1,
 // that moves table t1 from the sourceks keyspace to the targetks keyspace.
 func newLockLostTestEnv(t *testing.T, ctx context.Context, sourceKs, targetKs *testKeyspace) *testEnv {
@@ -61,6 +69,41 @@ func newLockLostTestEnv(t *testing.T, ctx context.Context, sourceKs, targetKs *t
 				Schema: "CREATE TABLE t1 (id BIGINT, PRIMARY KEY (id))",
 			}},
 		},
+	}
+	return env
+}
+
+// newReshardLockLostTestEnv returns a test env with one Reshard workflow,
+// wf1, that splits shard 0 of the ks keyspace into shards -80 and 80-.
+func newReshardLockLostTestEnv(t *testing.T, ctx context.Context) *testEnv {
+	t.Helper()
+	sourceKs := &testKeyspace{KeyspaceName: "ks", ShardNames: []string{"0"}}
+	targetKs := &testKeyspace{KeyspaceName: "ks", ShardNames: []string{"-80", "80-"}}
+	env := newLockLostTestEnv(t, ctx, sourceKs, targetKs)
+	env.tmc.schema["ks.t1"] = env.tmc.schema["t1"]
+	req := &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{Workflow: "wf1"}
+	env.tmc.expectReadVReplicationWorkflowRequest(startingSourceTabletUID, &readVReplicationWorkflowRequestResponse{
+		req: req,
+		res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{},
+	})
+	for i := range targetKs.ShardNames {
+		env.tmc.expectReadVReplicationWorkflowRequest(uint32(startingTargetTabletUID+i*tabletUIDStep), &readVReplicationWorkflowRequestResponse{
+			req: req,
+			res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
+				Workflow:     "wf1",
+				WorkflowType: binlogdatapb.VReplicationWorkflowType_Reshard,
+				Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{{
+					Id: 1,
+					Bls: &binlogdatapb.BinlogSource{
+						Keyspace: sourceKs.KeyspaceName,
+						Shard:    "0",
+						Filter: &binlogdatapb.Filter{
+							Rules: []*binlogdatapb.Rule{{Match: "t1", Filter: "-80"}},
+						},
+					},
+				}},
+			},
+		})
 	}
 	return env
 }
@@ -121,7 +164,8 @@ func TestMoveTablesCompleteKeepsSourceTablesWhenKeyspaceLockIsLost(t *testing.T)
 	env.updateTableRoutingRules(t, ctx, nil, []string{"t1"},
 		sourceKs.KeyspaceName, targetKs.KeyspaceName, targetKs.KeyspaceName)
 
-	loseKeyspaceLocks(env.topoFactory)
+	// Lost while the workflow is checked to have completed.
+	loseKeyspaceLocksOn(env, "ReadVReplicationWorkflow")
 	_, err := env.ws.MoveTablesComplete(ctx, &vtctldatapb.MoveTablesCompleteRequest{
 		TargetKeyspace: targetKs.KeyspaceName,
 		Workflow:       "wf1",
@@ -132,11 +176,12 @@ func TestMoveTablesCompleteKeepsSourceTablesWhenKeyspaceLockIsLost(t *testing.T)
 }
 
 // loseKeyspaceLocksOn makes the keyspace locks get lost during the first call
-// of the given tablet RPC, so the operation stalls part way through as in
-// the issue: the RPC itself still succeeds.
+// of the given tablet RPC made while the target keyspace is locked, so the
+// operation stalls part way through as in the issue: the RPC itself still
+// succeeds.
 func loseKeyspaceLocksOn(env *testEnv, rpc string) {
-	env.tmc.rpcHook = func(name string) {
-		if name == rpc {
+	env.tmc.rpcHook = func(ctx context.Context, name string) {
+		if name == rpc && topo.CheckKeyspaceLocked(ctx, env.targetKeyspace.KeyspaceName) == nil {
 			loseKeyspaceLocks(env.topoFactory)
 		}
 	}
@@ -272,6 +317,16 @@ func TestCancelMigrationStopsWhenKeyspaceLockIsLost(t *testing.T) {
 // target keyspace lock is lost: another vtctld may have taken it and be
 // working on the workflow.
 func TestMoveTablesCreateSkipsCleanupWhenKeyspaceLockIsLost(t *testing.T) {
+	// A partial MoveTables leaves the denied tables alone, so the first check
+	// is the only one before the streams are deleted.
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partial=%t", partial), func(t *testing.T) {
+			testMoveTablesCreateSkipsCleanupWhenKeyspaceLockIsLost(t, partial)
+		})
+	}
+}
+
+func testMoveTablesCreateSkipsCleanupWhenKeyspaceLockIsLost(t *testing.T, partial bool) {
 	ctx := t.Context()
 	ms := &vtctldatapb.MaterializeSettings{
 		Workflow:       "workflow",
@@ -326,11 +381,16 @@ func TestMoveTablesCreateSkipsCleanupWhenKeyspaceLockIsLost(t *testing.T) {
 		return nil, errors.New("read vreplication failed")
 	}
 
+	var sourceShards []string
+	if partial {
+		sourceShards = []string{"-"}
+	}
 	_, err = env.ws.MoveTablesCreate(ctx, &vtctldatapb.MoveTablesCreateRequest{
 		Workflow:       ms.Workflow,
 		SourceKeyspace: ms.SourceKeyspace,
 		TargetKeyspace: ms.TargetKeyspace,
 		IncludeTables:  []string{"t1"},
+		SourceShards:   sourceShards,
 	})
 
 	assert.Len(t, env.tmc.vrQueries[startingSourceTabletUID], 1, "the reverse streams were deleted after the keyspace lock was lost")
@@ -420,28 +480,27 @@ func TestDropArtifactsStopsWhenKeyspaceLockIsLost(t *testing.T) {
 
 // TestReshardCancelKeepsTargetTablesWhenKeyspaceLockIsLost confirms that
 // cancelling a Reshard workflow does not drop the target shards' tables once
-// its keyspace locks are lost while the workflow is being stopped.
+// its keyspace lock is lost while the workflow is being stopped.
 func TestReshardCancelKeepsTargetTablesWhenKeyspaceLockIsLost(t *testing.T) {
 	ctx := t.Context()
-	sourceKs := &testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}}
-	targetKs := &testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"-80", "80-"}}
-	env := newLockLostTestEnv(t, ctx, sourceKs, targetKs)
-	ts, _, err := env.ws.getWorkflowState(ctx, targetKs.KeyspaceName, "wf1")
-	require.NoError(t, err)
-	ts.migrationType = binlogdatapb.MigrationType_SHARDS
-	// A Reshard drops the tables that the source shard has.
-	env.tmc.schema[sourceKs.KeyspaceName+".t1"] = env.tmc.schema["t1"]
+	env := newReshardLockLostTestEnv(t, ctx)
 	var dropped atomic.Bool
-	env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKs.KeyspaceName, &queryResult{
-		query:  "drop table `vt_targetks`.`t1`",
-		result: &querypb.QueryResult{},
-		beforeReturnHook: func(context.Context, *topodatapb.Tablet, string) {
-			dropped.Store(true)
-		},
-	})
+	for _, shard := range env.targetKeyspace.ShardNames {
+		tablet := env.tablets[env.targetKeyspace.KeyspaceName][startingTargetTabletUID+slices.Index(env.targetKeyspace.ShardNames, shard)*tabletUIDStep]
+		env.tmc.vrQueries[int(tablet.Alias.Uid)] = append(env.tmc.vrQueries[int(tablet.Alias.Uid)], &queryResult{
+			query:  "drop table `vt_ks`.`t1`",
+			result: &querypb.QueryResult{},
+			beforeReturnHook: func(context.Context, *topodatapb.Tablet, string) {
+				dropped.Store(true)
+			},
+		})
+	}
 
 	loseKeyspaceLocksOn(env, "UpdateVReplicationWorkflow")
-	_, err = env.ws.dropTargets(ctx, ts, false, false, false)
+	_, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+		Keyspace: env.targetKeyspace.KeyspaceName,
+		Workflow: "wf1",
+	})
 
 	assert.False(t, dropped.Load(), "the target tables were dropped after the keyspace locks were lost: %v", err)
 	require.ErrorContains(t, err, "lock was lost")
@@ -469,7 +528,8 @@ func TestMoveTablesCompleteKeepDataKeepsArtifactsWhenKeyspaceLockIsLost(t *testi
 	rrBefore, err := env.ts.GetRoutingRules(ctx)
 	require.NoError(t, err)
 
-	loseKeyspaceLocks(env.topoFactory)
+	// Lost while the workflow is checked to have completed.
+	loseKeyspaceLocksOn(env, "ReadVReplicationWorkflow")
 	_, err = env.ws.MoveTablesComplete(ctx, &vtctldatapb.MoveTablesCompleteRequest{
 		TargetKeyspace: targetKs.KeyspaceName,
 		Workflow:       "wf1",
@@ -510,17 +570,15 @@ func TestMoveTablesCompleteDryRunDoesNotCheckKeyspaceLocks(t *testing.T) {
 // keyspace locks are lost.
 func TestReshardCompleteKeepsSourceShardsWhenKeyspaceLockIsLost(t *testing.T) {
 	ctx := t.Context()
-	sourceKs := &testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}}
-	targetKs := &testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"-80", "80-"}}
-	env := newLockLostTestEnv(t, ctx, sourceKs, targetKs)
-	ts, _, err := env.ws.getWorkflowState(ctx, targetKs.KeyspaceName, "wf1")
+	env := newReshardLockLostTestEnv(t, ctx)
+	ts, _, err := env.ws.getWorkflowState(ctx, env.targetKeyspace.KeyspaceName, "wf1")
 	require.NoError(t, err)
-	ts.migrationType = binlogdatapb.MigrationType_SHARDS
+	require.Equal(t, binlogdatapb.MigrationType_SHARDS, ts.MigrationType())
 
 	loseKeyspaceLocks(env.topoFactory)
 	_, err = env.ws.dropSources(ctx, ts, DropTable, false, false, true /* force */, false)
 
-	_, shardErr := env.ts.GetShard(ctx, sourceKs.KeyspaceName, "0")
+	_, shardErr := env.ts.GetShard(ctx, env.sourceKeyspace.KeyspaceName, "0")
 	assert.NoError(t, shardErr, "the source shard was deleted after the keyspace locks were lost")
 	require.ErrorContains(t, err, "lock was lost")
 }
@@ -621,7 +679,7 @@ func TestCancelMigrationStopsWhenKeyspaceLockIsLostPartWay(t *testing.T) {
 			expect(startingSourceTabletUID, steps[3],
 				"delete from _vt.vreplication where db_name = 'vt_sourceks' and workflow = 'wf1_reverse'")
 			var refreshed atomic.Bool
-			env.tmc.rpcHook = func(rpc string) {
+			env.tmc.rpcHook = func(_ context.Context, rpc string) {
 				if rpc == "RefreshState" {
 					refreshed.Store(true)
 					if tc.lostDuring == rpc {
@@ -657,7 +715,7 @@ func TestMoveTablesCancelDoesNotStopWorkflowWhenKeyspaceLockIsLost(t *testing.T)
 	targetKs := &testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"-80", "80-"}}
 	env := newLockLostTestEnv(t, ctx, sourceKs, targetKs)
 	var stopped atomic.Bool
-	env.tmc.rpcHook = func(rpc string) {
+	env.tmc.rpcHook = func(_ context.Context, rpc string) {
 		if rpc == "UpdateVReplicationWorkflow" {
 			stopped.Store(true)
 		}
@@ -1068,4 +1126,89 @@ func TestDeleteKeyspaceRoutingRulesStopsWhenKeyspaceLockIsLost(t *testing.T) {
 	require.NoError(t, rrErr)
 	assert.Equal(t, rulesBefore, rulesAfter, "the keyspace routing rules were deleted after the keyspace lock was lost")
 	require.ErrorContains(t, err, "lock was lost")
+}
+
+// TestCheckKeyspaceLocksHeldChecksEachLockedKeyspace confirms that a lost lock
+// on either keyspace is noticed, and that a keyspace that was not locked is
+// not checked.
+func TestCheckKeyspaceLocksHeldChecksEachLockedKeyspace(t *testing.T) {
+	testCases := []struct {
+		name                 string
+		reshard              bool
+		ignoreSourceKeyspace bool
+		lose                 string
+		wantErr              string
+	}{
+		{name: "both locks held"},
+		{name: "source lock lost", lose: "sourceks", wantErr: "sourceks keyspace lock was lost"},
+		{name: "target lock lost", lose: "targetks", wantErr: "targetks keyspace lock was lost"},
+		{name: "source not locked", ignoreSourceKeyspace: true},
+		{name: "source not locked, target lock lost", ignoreSourceKeyspace: true, lose: "targetks", wantErr: "targetks keyspace lock was lost"},
+		{name: "reshard lock held", reshard: true},
+		{name: "reshard lock lost", reshard: true, lose: "ks", wantErr: "ks keyspace lock was lost"},
+		{name: "reshard source ignored, lock lost", reshard: true, ignoreSourceKeyspace: true, lose: "ks", wantErr: "ks keyspace lock was lost"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			var env *testEnv
+			if tc.reshard {
+				env = newReshardLockLostTestEnv(t, ctx)
+			} else {
+				env = newLockLostTestEnv(t, ctx,
+					&testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}},
+					&testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"0"}})
+			}
+			ts, _, err := env.ws.getWorkflowState(ctx, env.targetKeyspace.KeyspaceName, "wf1")
+			require.NoError(t, err)
+			ctx, _, err = env.ts.LockKeyspace(ctx, ts.TargetKeyspaceName(), "test")
+			require.NoError(t, err)
+			if !tc.ignoreSourceKeyspace && ts.SourceKeyspaceName() != ts.TargetKeyspaceName() {
+				ctx, _, err = env.ts.LockKeyspace(ctx, ts.SourceKeyspaceName(), "test")
+				require.NoError(t, err)
+			}
+			if tc.lose != "" {
+				loseKeyspaceLock(env.topoFactory, tc.lose)
+			}
+
+			err = checkKeyspaceLocksHeld(ctx, ts, tc.ignoreSourceKeyspace, false)
+
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestMoveTablesCancelWithoutSourceLockKeepsTargetTablesWhenKeyspaceLockIsLost
+// confirms that cancelling a MoveTables workflow whose source keyspace is not
+// locked does not drop the target tables once the target keyspace lock is lost
+// while the workflow is being stopped.
+func TestMoveTablesCancelWithoutSourceLockKeepsTargetTablesWhenKeyspaceLockIsLost(t *testing.T) {
+	ctx := t.Context()
+	sourceKs := &testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}}
+	targetKs := &testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"-80", "80-"}}
+	env := newLockLostTestEnv(t, ctx, sourceKs, targetKs)
+	ts, _, err := env.ws.getWorkflowState(ctx, targetKs.KeyspaceName, "wf1")
+	require.NoError(t, err)
+	var dropped atomic.Bool
+	env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKs.KeyspaceName, &queryResult{
+		query:  "drop table `vt_targetks`.`t1`",
+		result: &querypb.QueryResult{},
+		beforeReturnHook: func(context.Context, *topodatapb.Tablet, string) {
+			dropped.Store(true)
+		},
+	})
+	env.tmc.rpcHook = func(ctx context.Context, rpc string) {
+		if rpc == "UpdateVReplicationWorkflow" && topo.CheckKeyspaceLocked(ctx, targetKs.KeyspaceName) == nil {
+			loseKeyspaceLock(env.topoFactory, targetKs.KeyspaceName)
+		}
+	}
+
+	_, err = env.ws.dropTargets(ctx, ts, false, false, false, IgnoreSourceKeyspace())
+
+	assert.False(t, dropped.Load(), "the target tables were dropped after the target keyspace lock was lost: %v", err)
+	require.ErrorContains(t, err, "targetks keyspace lock was lost")
 }
