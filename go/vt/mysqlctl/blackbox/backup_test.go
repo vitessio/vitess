@@ -220,6 +220,7 @@ func TestExecuteBackup(t *testing.T) {
 			InnodbLogGroupHomeDir: path.Join(backupRoot, "log"),
 			DataDir:               path.Join(backupRoot, "datadir"),
 		},
+		Concurrency:          2,
 		HookExtraEnv:         map[string]string{},
 		TopoServer:           ts,
 		Keyspace:             keyspace,
@@ -227,7 +228,7 @@ func TestExecuteBackup(t *testing.T) {
 		MysqlShutdownTimeout: time.Second,
 	}, bh)
 
-	require.Error(t, err)
+	require.ErrorContains(t, err, "can't shutdown mysqld")
 	assert.Equal(t, mysqlctl.BackupUnusable, backupResult)
 }
 
