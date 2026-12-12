@@ -454,7 +454,11 @@ func TestMergeSortWaitsForStreams(t *testing.T) {
 	go func() {
 		done <- ms.TryStreamExecute(t.Context(), &noopVCursor{}, nil, false, func(*sqltypes.Result) error { return nil })
 	}()
-	<-late.cancelled
+	select {
+	case <-late.cancelled:
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "MergeSort didn't cancel the stream")
+	}
 	returned := func() bool {
 		select {
 		case err := <-done:
@@ -466,5 +470,10 @@ func TestMergeSortWaitsForStreams(t *testing.T) {
 	}
 	assert.Never(t, returned, 100*time.Millisecond, time.Millisecond, "MergeSort returned while a stream was still running")
 	close(late.release)
-	require.EqualError(t, <-done, "shard failed")
+	select {
+	case err := <-done:
+		require.EqualError(t, err, "shard failed")
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "MergeSort didn't return after the stream did")
+	}
 }

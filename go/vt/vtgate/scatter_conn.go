@@ -1170,7 +1170,8 @@ func catchUpSettings(ctx context.Context, primitive engine.Primitive, qs queryse
 		}
 	}
 	if refusal != nil {
-		// the connection keeps its settings version, and the query doesn't run
+		// the connection keeps its settings version, and the query doesn't
+		// run, except a lock function, which ExecuteLock runs anyway
 		return refusal
 	}
 	session.RecordSettingsVersion(info.alias, info.reservedID, cu.Version)
