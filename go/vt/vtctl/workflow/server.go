@@ -200,9 +200,10 @@ func (s *Server) CheckReshardingJournalExistsOnTablet(ctx context.Context, table
 // tablet type and one with the cells where shard reads have not been switched
 // for the given tablet type.
 //
-// This function is for use in Reshard, and "switched reads" is defined as if
-// any one of the source shards has the query service disabled in its tablet
-// control record.
+// This function is for use in Reshard, and reads count as switched in a cell
+// once the SrvKeyspace partition for the tablet type no longer references the
+// given shard, or once the shard's own tablet control record has the query
+// service disabled.
 func (s *Server) GetCellsWithShardReadsSwitched(
 	ctx context.Context,
 	keyspace string,
