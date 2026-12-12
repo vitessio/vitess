@@ -3132,9 +3132,13 @@ func TestOperateDropsMetricsOfUnprobedTablets(t *testing.T) {
 
 	throttler := newTestThrottler()
 	throttler.tabletTypeFunc = func() topodatapb.TabletType { return topodatapb.TabletType_REPLICA }
+	// Only the startup refresh: a later one would delete the metric itself (updateClusterProbes), and the test
+	// would pass without the check.
+	throttler.inventoryRefreshInterval = time.Minute
+	throttler.dormantInventoryRefreshInterval = time.Minute
 
-	runThrottler(t, ctx, throttler, 30*time.Second, func(t *testing.T, ctx context.Context) {
-		require.Eventually(t, func() bool { return probesCount(ctx, throttler) == 1 }, 10*time.Second, 10*time.Millisecond,
+	runThrottler(t, ctx, throttler, time.Minute, func(t *testing.T, ctx context.Context) {
+		require.Eventually(t, func() bool { return probesCount(ctx, throttler) == 1 }, 30*time.Second, 10*time.Millisecond,
 			"a replica probes itself only")
 		late := &base.ThrottleMetric{Name: base.LagMetricName, Scope: base.ShardScope, Alias: "fakezone1-0000000101", Value: 30}
 		select {
