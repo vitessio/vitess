@@ -868,7 +868,11 @@ func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedSha
 	switch info.actionNeeded {
 	case nothing:
 		err = catchUpSettings(ctx, nil, qs, session, rs, info, opts)
-		if err == nil {
+		// A value MySQL refuses doesn't block the lock function, so
+		// release_lock() still releases the lock. The connection keeps its
+		// value of the refused variable, as on main, and stays behind, so the
+		// next lock function tries the catch-up again.
+		if err == nil || engine.IsSettingRejection(err) {
 			qr, err = qs.Execute(ctx, session, rs.Target, query.Sql, query.BindVariables, 0 /* transactionID */, reservedID, opts)
 		}
 		if err != nil && wasConnectionClosed(err) {
@@ -1093,7 +1097,8 @@ func (sai *shardActionInfo) updateTransactionAndReservedID(txID int64, rID int64
 // A reset value that isn't a constant is sent in a set of its own, and the
 // other variables in one combined set. When MySQL refuses the combined set,
 // it applies none of it, and each of its variables is sent alone, once. The
-// query fails with a refusal until the client sends a corrective SET. A SET
+// query fails with a refusal until the client sends a corrective SET, except
+// a lock function, which ExecuteLock runs anyway. A SET
 // is checked on some of the connections the session holds when it runs, not
 // always on this one, so a refusal here comes from a value stored while the
 // session held no connection, one another connection accepted, or one that

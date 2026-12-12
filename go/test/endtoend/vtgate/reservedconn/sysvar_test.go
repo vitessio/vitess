@@ -1376,8 +1376,8 @@ func TestCorrectiveSetInTransaction(t *testing.T) {
 // connections. A value MySQL refuses fails the SET, and the reserved
 // connection keeps working. An accepted value reaches a reserved connection.
 // The lock connection doesn't get the SET, and catches up before its next
-// lock function, so with only a lock connection a refused value fails that
-// function until a corrective SET.
+// lock function. With only a lock connection, a refused value doesn't fail
+// that function, so release_lock() releases the lock.
 func TestSetVarOnReservedConnections(t *testing.T) {
 	connect := func(t *testing.T) *mysql.Conn {
 		conn, err := mysql.Connect(t.Context(), &vtParams80)
@@ -1389,9 +1389,6 @@ func TestSetVarOnReservedConnections(t *testing.T) {
 		conn := connect(t)
 		utils.AssertMatches(t, conn, "select get_lock('setvar_lock', 1) from dual", "[[INT64(1)]]")
 		utils.Exec(t, conn, "set optimizer_switch = 'bogus=on'")
-		_, err := utils.ExecAllowError(t, conn, "select release_lock('setvar_lock') from dual")
-		require.ErrorContains(t, err, "can't be set to the value")
-		utils.Exec(t, conn, "set optimizer_switch = 'default'")
 		utils.AssertMatches(t, conn, "select release_lock('setvar_lock') from dual", "[[INT64(1)]]")
 	})
 	t.Run("reserved connection", func(t *testing.T) {

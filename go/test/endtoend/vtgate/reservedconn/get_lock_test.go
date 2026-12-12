@@ -316,9 +316,8 @@ func TestLockNameUnderSessionTimeZone(t *testing.T) {
 
 // TestBadSetRecovers: with only a lock connection held, a SET of a time zone
 // MySQL refuses is stored, as the SET doesn't send to the lock connection.
-// The lock connection catches up before its next lock function, so MySQL's
-// refusal fails that function, and after a corrective SET release_lock()
-// works.
+// The lock connection's catch-up before its next lock function fails, but the
+// lock function still runs, so release_lock() releases the lock.
 func TestBadSetRecovers(t *testing.T) {
 	conn, err := mysql.Connect(t.Context(), &vtParams)
 	require.NoError(t, err)
@@ -326,8 +325,5 @@ func TestBadSetRecovers(t *testing.T) {
 
 	utils.AssertMatches(t, conn, `select get_lock('bad set', 2)`, `[[INT64(1)]]`)
 	utils.Exec(t, conn, `set time_zone = 'No/Such_Zone'`)
-	_, err = utils.ExecAllowError(t, conn, `select release_lock('bad set')`)
-	require.ErrorContains(t, err, "Unknown or incorrect time zone")
-	utils.Exec(t, conn, `set time_zone = '+00:00'`)
 	utils.AssertMatches(t, conn, `select release_lock('bad set')`, `[[INT64(1)]]`)
 }

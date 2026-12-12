@@ -5127,8 +5127,9 @@ func TestUntargetedSetVarSendsToReservedConnections(t *testing.T) {
 
 // TestLockConnectionCatchesUpAfterSet: an untargeted SET doesn't send to the
 // lock connection. The lock connection catches up before its next lock
-// function, so a value MySQL refuses there fails that lock function, and a
-// corrective SET lets the next one through.
+// function. A value MySQL refuses there doesn't fail the lock function, so
+// release_lock() still releases the lock. The connection stays behind, so the
+// next lock function tries the catch-up again.
 func TestLockConnectionCatchesUpAfterSet(t *testing.T) {
 	t.Run("shard sessions", func(t *testing.T) {
 		env := newSettingsEnv(t)
@@ -5167,15 +5168,15 @@ func TestLockConnectionCatchesUpAfterSet(t *testing.T) {
 		assertSent(t, first, sentQuery{sql: noSuchZoneProbe})
 		assert.Equal(t, "'No/Such_Zone'", session.SystemVariables["time_zone"])
 
-		failSQL(first, "set time_zone = 'No/Such_Zone'", noSuchZone)
-		require.ErrorContains(t, env.execErr(session, "select release_lock('l') from dual"), "Unknown or incorrect time zone")
-		assertSent(t, first, sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: lockID})
-
-		env.exec(t, session, "set time_zone = '+00:00'")
-		assert.Empty(t, sqls(sent(first)))
+		failSQL(first, "set time_zone = 'No/Such_Zone'", noSuchZone, noSuchZone)
+		env.exec(t, session, "select is_used_lock('l') from dual")
+		assertSent(t, first,
+			sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: lockID},
+			sentQuery{sql: "select is_used_lock('l') from dual", reservedID: lockID},
+		)
 		env.exec(t, session, "select release_lock('l') from dual")
 		assertSent(t, first,
-			sentQuery{sql: "set time_zone = '+00:00'", reservedID: lockID},
+			sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: lockID},
 			sentQuery{sql: "select release_lock('l') from dual", reservedID: lockID},
 		)
 	})
@@ -5197,14 +5198,16 @@ func TestLockConnectionCatchesUpAfterSet(t *testing.T) {
 		assert.Equal(t, "'bogus=on'", session.SystemVariables["optimizer_switch"])
 
 		bogus := refusal(sqlerror.ERWrongValueForVar, "Variable 'optimizer_switch' can't be set to the value of 'bogus=on'")
-		failSQL(first, "set optimizer_switch = 'bogus=on'", bogus)
-		require.ErrorContains(t, env.execErr(session, "select release_lock('l') from dual"), "can't be set to the value of 'bogus=on'")
-
-		env.exec(t, session, "set optimizer_switch = 'default'")
+		failSQL(first, "set optimizer_switch = 'bogus=on'", bogus, bogus)
 		sent(first)
+		env.exec(t, session, "select is_used_lock('l') from dual")
+		assertSent(t, first,
+			sentQuery{sql: "set optimizer_switch = 'bogus=on'", reservedID: lockID},
+			sentQuery{sql: "select is_used_lock('l') from dual", reservedID: lockID},
+		)
 		env.exec(t, session, "select release_lock('l') from dual")
 		assertSent(t, first,
-			sentQuery{sql: "set optimizer_switch = 'default'", reservedID: lockID},
+			sentQuery{sql: "set optimizer_switch = 'bogus=on'", reservedID: lockID},
 			sentQuery{sql: "select release_lock('l') from dual", reservedID: lockID},
 		)
 	})

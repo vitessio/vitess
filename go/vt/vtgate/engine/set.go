@@ -428,7 +428,8 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 // the session's settings. After that, one connection would do: a transaction
 // first, then the probe's shard, then any reserved connection. The lock
 // connection doesn't get the set, since the lock heartbeat may be running on
-// it. It catches up before its next lock function.
+// it. It catches up before its next lock function, which runs even when
+// MySQL refuses the catch-up.
 //
 // The value is stored before the send, so a transaction with no reserved
 // connection gets it in the pre-queries the tablet applies and tracks. A set
