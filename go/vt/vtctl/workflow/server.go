@@ -1455,7 +1455,7 @@ func (s *Server) setupInitialRoutingRules(ctx context.Context, req *vtctldatapb.
 			routes[sourceKeyspace+tt] = sourceKeyspace
 		}
 
-		if err := updateKeyspaceRoutingRules(ctx, s.ts, "Create", routes); err != nil {
+		if err := updateKeyspaceRoutingRules(ctx, s.ts, "Create", routes, func() error { return checkKeyspaceLock(ctx, targetKeyspace) }); err != nil {
 			return err
 		}
 		return nil
@@ -2213,6 +2213,13 @@ func (s *Server) optimizeCopyStateTable(tablet *topodatapb.Tablet) {
 // for the workflow action has since been lost, e.g. because its lease expired.
 // The source keyspace is not locked when ignoreSourceKeyspace is set, so it is
 // not checked then.
+//
+// Recheck lock ownership after potentially long-blocking operations
+// (e.g. tablet RPCs or topology lock acquisition), immediately before
+// the next mutation.
+//
+// These checks narrow the race window but do not eliminate it without
+// fencing mutations against lock ownership.
 func checkKeyspaceLocksHeld(ctx context.Context, ts *trafficSwitcher, ignoreSourceKeyspace, dryRun bool) error {
 	if dryRun { // We don't actually take locks
 		return nil
@@ -2848,6 +2855,9 @@ func (s *Server) finalizeMigrateWorkflow(ctx context.Context, ts *trafficSwitche
 
 	if err := sw.dropTargetVReplicationStreams(ctx); err != nil {
 		return nil, err
+	}
+	if err := checkKeyspaceLocksHeld(ctx, ts, true, dryRun); err != nil {
+		return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 	}
 	if !cancel {
 		if err := sw.addParticipatingTablesToKeyspace(ctx, ts.targetKeyspace, tableSpecs); err != nil {

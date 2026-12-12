@@ -814,8 +814,9 @@ func (ts *trafficSwitcher) changeWriteRoute(ctx context.Context) error {
 	if ts.IsMultiTenantMigration() {
 		// For multi-tenant migrations, we can only move forward and not backwards.
 		ts.Logger().Infof("Pointing keyspace routing rules for primary to %s for workflow %s", ts.TargetKeyspaceName(), ts.workflow)
+		// The journal exists by now, so stopping here could leave the traffic half switched.
 		if err := changeKeyspaceRouting(ctx, ts.TopoServer(), []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
-			ts.SourceKeyspaceName() /* from */, ts.TargetKeyspaceName() /* to */, "SwitchWrites"); err != nil {
+			ts.SourceKeyspaceName() /* from */, ts.TargetKeyspaceName() /* to */, "SwitchWrites", func() error { return nil }); err != nil {
 			return err
 		}
 	} else if ts.isPartialMigration {
@@ -1351,9 +1352,15 @@ func (ts *trafficSwitcher) restoreReverseVReplication(ctx context.Context) error
 		return err
 	}
 	if missing.Load() {
+		if err := checkKeyspaceLocksHeld(ctx, ts, false, false); err != nil {
+			return err
+		}
 		if err := ts.createReverseVReplication(ctx); err != nil {
 			return err
 		}
+	}
+	if err := checkKeyspaceLocksHeld(ctx, ts, false, false); err != nil {
+		return err
 	}
 	return ts.freezeReverseVReplication(ctx)
 }
