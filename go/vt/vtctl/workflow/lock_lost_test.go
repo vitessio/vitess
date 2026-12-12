@@ -582,7 +582,7 @@ func TestReshardCompleteKeepsSourceShardsWhenKeyspaceLockIsLost(t *testing.T) {
 	_, err = env.ws.dropSources(ctx, ts, DropTable, false, false, true /* force */, false)
 
 	_, shardErr := env.ts.GetShard(ctx, env.sourceKeyspace.KeyspaceName, "0")
-	assert.NoError(t, shardErr, "the source shard was deleted after the keyspace locks were lost")
+	require.NoError(t, shardErr, "the source shard was deleted after the keyspace locks were lost")
 	require.ErrorContains(t, err, "lock was lost")
 }
 
