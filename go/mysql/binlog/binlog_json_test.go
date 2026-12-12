@@ -570,14 +570,25 @@ func TestParseBinaryJSONDiffLengths(t *testing.T) {
 	// A binary JSON string of n bytes. Its own length, inside the JSON
 	// value, is a variable-length integer.
 	binString := func(n int) []byte {
-		b := []byte{jsonString, byte(n&0x7f | 0x80), byte(n >> 7)}
+		b := []byte{jsonString}
+		for l := n; ; l >>= 7 {
+			if l < 0x80 {
+				b = append(b, byte(l))
+				break
+			}
+			b = append(b, byte(l&0x7f|0x80))
+		}
 		return append(b, strings.Repeat("x", n)...)
 	}
 	netFieldLength := func(n int) []byte {
-		if n < 251 {
+		switch {
+		case n < 251:
 			return []byte{byte(n)}
+		case n < 1<<16:
+			return []byte{0xfc, byte(n), byte(n >> 8)}
+		default:
+			return []byte{0xfd, byte(n), byte(n >> 8), byte(n >> 16)}
 		}
-		return []byte{0xfc, byte(n), byte(n >> 8)}
 	}
 	diff := func(path string, value []byte) []byte {
 		data := append([]byte{byte(jsonDiffOpReplace)}, netFieldLength(len(path))...)
@@ -607,6 +618,11 @@ func TestParseBinaryJSONDiffLengths(t *testing.T) {
 			data:     diff("$.a", binString(300)),
 			expected: "JSON_REPLACE(%s, _utf8mb4'$.a', CAST(JSON_QUOTE(_utf8mb4'" + strings.Repeat("x", 300) + "') as JSON))",
 		},
+		{
+			name:     "value of 70004 bytes, a four-byte length",
+			data:     diff("$.a", binString(70000)),
+			expected: "JSON_REPLACE(%s, _utf8mb4'$.a', CAST(JSON_QUOTE(_utf8mb4'" + strings.Repeat("x", 70000) + "') as JSON))",
+		},
 	}
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -618,12 +634,15 @@ func TestParseBinaryJSONDiffLengths(t *testing.T) {
 
 	// Truncated and invalid lengths return errors rather than panicking.
 	for name, data := range map[string][]byte{
-		"missing path length":   {byte(jsonDiffOpRemove)},
-		"path overruns":         {byte(jsonDiffOpRemove), 5, '$'},
-		"missing value length":  append([]byte{byte(jsonDiffOpReplace), 3}, "$.a"...),
-		"value overruns":        append([]byte{byte(jsonDiffOpReplace), 3}, "$.a\xc8\x00"...),
-		"truncated long length": append([]byte{byte(jsonDiffOpReplace), 3}, "$.a\xfc\x01"...),
-		"invalid length marker": append([]byte{byte(jsonDiffOpReplace), 3}, "$.a\xff"...),
+		"missing path length":     {byte(jsonDiffOpRemove)},
+		"path overruns":           {byte(jsonDiffOpRemove), 5, '$'},
+		"missing value length":    append([]byte{byte(jsonDiffOpReplace), 3}, "$.a"...),
+		"value overruns":          append([]byte{byte(jsonDiffOpReplace), 3}, "$.a\xc8\x00"...),
+		"truncated long length":   append([]byte{byte(jsonDiffOpReplace), 3}, "$.a\xfc\x01"...),
+		"truncated 3-byte length": append([]byte{byte(jsonDiffOpReplace), 3}, "$.a\xfd\x01\x00"...),
+		"truncated 8-byte length": append([]byte{byte(jsonDiffOpReplace), 3}, "$.a\xfe\x01\x00\x00\x00\x00\x00\x00"...),
+		"8-byte length overruns":  append([]byte{byte(jsonDiffOpReplace), 3}, "$.a\xfe\x00\x00\x00\x00\x00\x00\x00\x80"...),
+		"invalid length marker":   append([]byte{byte(jsonDiffOpReplace), 3}, "$.a\xff"...),
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := ParseBinaryJSONDiff(data)
