@@ -20,6 +20,7 @@ import (
 	"flag"
 	"os"
 	"testing"
+	"time"
 
 	"vitess.io/vitess/go/test/endtoend/utils"
 
@@ -123,6 +124,19 @@ func TestServingChange(t *testing.T) {
 	_, err = utils.ExecAllowError(t, conn, "select * from test")
 	require.Error(t, err)
 
+	// The failed query dropped the reserved connection on the old tablet,
+	// which changed type to replica. vtgate must release it on the old tablet
+	// before resetting the shard session, and the tablet must accept the
+	// release even though its type changed. Wait for the RELEASE count to
+	// reach 1, well before the reserved connection could time out and the
+	// transaction killer would have to reclaim it (asserted to stay at 0).
+	require.Eventually(t, func() bool {
+		return tabletQueryCount(t, rdonlyTablet, "RELEASE") >= 1
+	}, 30*time.Second, 500*time.Millisecond,
+		"the old tablet should have received a Release for the dropped reserved connection")
+	assert.Zero(t, tabletKillCounter(t, rdonlyTablet, "ReservedConnection"),
+		"the transaction killer must not have had to kill the reserved connection")
+
 	// changing replica tablet to rdonly to make rdonly available for serving.
 	replicaTablet := clusterInstance.Keyspaces[0].Shards[0].Replica()
 	err = clusterInstance.VtctldClientProcess.ExecuteCommand("ChangeTabletType", replicaTablet.Alias, "rdonly")
@@ -182,4 +196,28 @@ func TestServingChangeStreaming(t *testing.T) {
 	// this should pass now as there is rdonly present
 	_, err = utils.ExecAllowError(t, conn, "select * from test")
 	assert.NoError(t, err)
+}
+
+// tabletQueryCount reads the Count of one plan-type histogram out of the
+// published Queries timing var on the tablet's /debug/vars, e.g. RELEASE.
+func tabletQueryCount(t *testing.T, tablet *cluster.Vttablet, planType string) int {
+	t.Helper()
+	vars := tablet.VttabletProcess.GetVars()
+	require.NotNil(t, vars)
+	queries, _ := vars["Queries"].(map[string]any)
+	histograms, _ := queries["Histograms"].(map[string]any)
+	entry, _ := histograms[planType].(map[string]any)
+	count, _ := entry["Count"].(float64)
+	return int(count)
+}
+
+// tabletKillCounter reads one query-type counter out of the published Kills
+// var on the tablet's /debug/vars.
+func tabletKillCounter(t *testing.T, tablet *cluster.Vttablet, queryType string) int {
+	t.Helper()
+	vars := tablet.VttabletProcess.GetVars()
+	require.NotNil(t, vars)
+	kills, _ := vars["Kills"].(map[string]any)
+	count, _ := kills[queryType].(float64)
+	return int(count)
 }
