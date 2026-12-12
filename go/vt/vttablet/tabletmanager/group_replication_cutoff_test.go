@@ -56,6 +56,14 @@ type cutOffTopoFactory struct {
 	refused bool
 	// refusals counts the requests refused.
 	refusals int
+	// waits counts the requests that waited for the partition to heal.
+	waits int
+}
+
+func (f *cutOffTopoFactory) waitingRequests() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.waits
 }
 
 func (f *cutOffTopoFactory) refusedRequests() int {
@@ -109,6 +117,8 @@ func (f *cutOffTopoFactory) wait(ctx context.Context, filePath string) error {
 	refused := f.refused && strings.HasPrefix(filePath, topo.TabletsPath+"/")
 	if refused {
 		f.refusals++
+	} else if healed != nil {
+		f.waits++
 	}
 	f.mu.Unlock()
 	if refused {
@@ -295,6 +305,50 @@ func TestGroupReplicationPromotionAfterDemotionPublishedInBackground(t *testing.
 	require.NoError(t, err)
 	assert.Equal(t, topodatapb.TabletType_PRIMARY, ti.Type)
 	assert.True(t, proto.Equal(newTerm, ti.PrimaryTermStartTime), "the record must carry the new primary term")
+}
+
+// TestTabletTypeChangeDoesNotWaitForBackgroundPublication checks that a change of the tablet type
+// with a publish timeout, as a demotion under the action lock makes, does not wait for the
+// background publication of an earlier change. That publication held the state's mutex across its
+// write to the topology, up to topo.RemoteOperationTimeout while the cell was cut off, and the
+// change waited for the mutex before its own timeout started.
+func TestTabletTypeChangeDoesNotWaitForBackgroundPublication(t *testing.T) {
+	withGroupReplication(t)
+	ctx := t.Context()
+	oldInterval := publishRetryInterval
+	publishRetryInterval = 10 * time.Millisecond
+	t.Cleanup(func() { publishRetryInterval = oldInterval })
+	tm, _, f, ts := newCutOffTestTM(t)
+
+	// The topology refuses the record of a first change, which is left to the background
+	// publication; then the cell is cut off, and its next attempt waits for the topology.
+	f.refuse()
+	require.NoError(t, tm.tmState.ChangeTabletTypeWithPublishTimeout(ctx, topodatapb.TabletType_RDONLY, DBActionNone, groupReplicationDemotionPublishTimeout))
+	assert.Eventually(t, func() bool { return f.refusedRequests() >= 2 }, 30*time.Second, 10*time.Millisecond)
+	f.heal()
+	f.cutTablets()
+	assert.Eventually(t, func() bool { return f.waitingRequests() >= 1 }, 30*time.Second, 10*time.Millisecond,
+		"the background publication must be waiting for the topology")
+
+	start := time.Now()
+	require.NoError(t, tm.tmState.ChangeTabletTypeWithPublishTimeout(ctx, topodatapb.TabletType_REPLICA, DBActionNone, groupReplicationDemotionPublishTimeout))
+	assert.Less(t, time.Since(start), groupReplicationDemotionPublishTimeout+2*time.Second,
+		"the change must not wait for the background publication's write")
+	assert.Equal(t, topodatapb.TabletType_REPLICA, tm.Tablet().Type)
+
+	// The partition heals: the record follows the last change, not the snapshot that the
+	// background publication was writing.
+	f.heal()
+	assert.Eventually(t, func() bool {
+		ti, err := ts.GetTablet(ctx, tm.tabletAlias)
+		return err == nil && ti.Type == topodatapb.TabletType_REPLICA
+	}, 30*time.Second, 10*time.Millisecond, "the tablet record must follow the last change")
+	// The background publication reads publishRetryInterval until it ends.
+	assert.Eventually(t, func() bool {
+		tm.tmState.mu.Lock()
+		defer tm.tmState.mu.Unlock()
+		return !tm.tmState.isPublishing
+	}, 30*time.Second, 10*time.Millisecond)
 }
 
 // TestStartGroupReplicationBootstrapDoesNotWaitForCutOffTopo checks that VTOrc can bootstrap the

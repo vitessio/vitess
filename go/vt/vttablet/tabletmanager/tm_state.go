@@ -848,19 +848,28 @@ func (ts *tmState) retryPublish() {
 	defer func() { ts.isPublishing = false }()
 
 	for {
+		// Write a snapshot of the tablet without mu: the write can take up to
+		// RemoteOperationTimeout when the topology server does not answer, and the tablet's type
+		// changes need mu meanwhile, also under the action lock. While isPublishing is set, only
+		// this goroutine writes the record (publishStateLocked only wakes it up), so a snapshot
+		// cannot overwrite a newer record; a state that changed during the write is published by
+		// the next iteration.
+		tablet := ts.tablet.CloneVT()
+		ts.mu.Unlock()
 		// Retry immediately the first time because the previous failure might have been
 		// due to an expired context.
 		ctx, cancel := context.WithTimeout(ts.ctx, topo.RemoteOperationTimeout)
-		_, err := ts.tm.TopoServer.UpdateTabletFields(ctx, ts.tm.tabletAlias, func(tablet *topodatapb.Tablet) error {
-			if err := topotools.CheckOwnership(tablet, ts.tablet); err != nil {
+		_, err := ts.tm.TopoServer.UpdateTabletFields(ctx, ts.tm.tabletAlias, func(record *topodatapb.Tablet) error {
+			if err := topotools.CheckOwnership(record, tablet); err != nil {
 				log.Error("Tablet record ownership check failed", slog.Any("error", err))
 				return topo.NewError(topo.NoUpdateNeeded, "")
 			}
-			proto.Reset(tablet)
-			proto.Merge(tablet, ts.tablet)
+			proto.Reset(record)
+			proto.Merge(record, tablet)
 			return nil
 		})
 		cancel()
+		ts.mu.Lock()
 		if err != nil {
 			if topo.IsErrType(err, topo.NoNode) { // Someone deleted the tablet record under us. Shut down gracefully.
 				log.Error("Tablet record has disappeared, shutting down")
@@ -881,6 +890,10 @@ func (ts *tmState) retryPublish() {
 				// The tablet manager is shutting down: no attempt can succeed anymore.
 				return
 			}
+			continue
+		}
+		if !proto.Equal(tablet, ts.tablet) {
+			// The state changed during the write: publish it too.
 			continue
 		}
 		log.Info("Published state",
