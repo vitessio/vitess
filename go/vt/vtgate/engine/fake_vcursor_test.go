@@ -326,6 +326,39 @@ func (t *noopVCursor) SetSysVar(name string, expr string) {
 	// panic("implement me")
 }
 
+func (t *noopVCursor) GetSysVar(name string) (string, bool) {
+	return "", false
+}
+
+func (t *noopVCursor) SetSysVarToSend(string, string, []*srvtopo.ResolvedShard) func() {
+	return nil
+}
+
+func (t *noopVCursor) ReservedConnShards() []*srvtopo.ResolvedShard {
+	return nil
+}
+
+func (t *noopVCursor) InTransactionWithoutReservedConn([]*srvtopo.ResolvedShard) bool {
+	return false
+}
+
+func (t *noopVCursor) InTransactionOn([]*srvtopo.ResolvedShard) bool {
+	return false
+}
+
+func (t *noopVCursor) SetExecReadQuery(bool) {
+}
+
+func (t *noopVCursor) LockSession() *srvtopo.ResolvedShard {
+	return nil
+}
+
+func (t *noopVCursor) MarkSysVarUncertain(*querypb.Target, string) {
+}
+
+func (t *noopVCursor) MarkSysVarKept(*querypb.Target, string) {
+}
+
 func (t *noopVCursor) InReservedConn() bool {
 	panic("implement me")
 }
@@ -480,6 +513,7 @@ type loggingVCursor struct {
 	dbDDLPlugin     string
 	ksAvailable     bool
 	inReservedConn  bool
+	sysVars         map[string]string
 	systemVariables map[string]string
 	disableSetVar   bool
 
@@ -573,6 +607,53 @@ func (f *loggingVCursor) SetUDV(key string, value any) error {
 
 func (f *loggingVCursor) SetSysVar(name string, expr string) {
 	f.log = append(f.log, fmt.Sprintf("SysVar set with (%s,%v)", name, expr))
+	if f.sysVars == nil {
+		f.sysVars = map[string]string{}
+	}
+	f.sysVars[name] = expr
+}
+
+func (f *loggingVCursor) GetSysVar(name string) (string, bool) {
+	value, ok := f.sysVars[name]
+	return value, ok
+}
+
+func (f *loggingVCursor) SetSysVarToSend(name string, expr string, _ []*srvtopo.ResolvedShard) func() {
+	if old, ok := f.sysVars[name]; ok && old == expr {
+		return nil
+	}
+	f.log = append(f.log, fmt.Sprintf("SysVar set with (%s,%v)", name, expr))
+	if f.sysVars == nil {
+		f.sysVars = map[string]string{}
+	}
+	f.sysVars[name] = expr
+	return func() {
+		f.log = append(f.log, fmt.Sprintf("SysVar restore (%s)", name))
+	}
+}
+
+func (f *loggingVCursor) ReservedConnShards() []*srvtopo.ResolvedShard {
+	return f.shardSession
+}
+
+func (f *loggingVCursor) InTransactionWithoutReservedConn([]*srvtopo.ResolvedShard) bool {
+	return false
+}
+
+func (f *loggingVCursor) InTransactionOn([]*srvtopo.ResolvedShard) bool {
+	return false
+}
+
+func (f *loggingVCursor) LockSession() *srvtopo.ResolvedShard {
+	return nil
+}
+
+func (f *loggingVCursor) MarkSysVarUncertain(target *querypb.Target, name string) {
+	f.log = append(f.log, fmt.Sprintf("SysVar uncertain (%s,%s)", target.Shard, name))
+}
+
+func (f *loggingVCursor) MarkSysVarKept(target *querypb.Target, name string) {
+	f.log = append(f.log, fmt.Sprintf("SysVar kept (%s,%s)", target.Shard, name))
 }
 
 func (f *loggingVCursor) NeedsReservedConn() {

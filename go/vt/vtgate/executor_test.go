@@ -4219,3 +4219,1066 @@ func TestExecutorShowReplicationStatusNoResult(t *testing.T) {
 	assert.NotContains(t, record, "error_code")
 	assert.NotContains(t, logs.String(), "<nil>")
 }
+
+// assertNothingSent checks that no primary in env received a statement.
+func assertNothingSent(t *testing.T, env *settingsEnv) {
+	t.Helper()
+	for shard, sbc := range env.primaries {
+		assert.Empty(t, sent(sbc), shard)
+	}
+}
+
+const noSuchZoneProbe = "select 'No/Such_Zone' from dual where @@time_zone != 'No/Such_Zone'"
+
+// TestUntargetedSetRejectedValue: an untargeted SET of a
+// value MySQL refuses on a connection the session holds fails with MySQL's
+// error, stores nothing, and leaves the session working.
+func TestUntargetedSetRejectedValue(t *testing.T) {
+	t.Run("temporary-table connection", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first := env.primaries["-20"]
+		session := reservedSession(KsTestSharded)
+		env.exec(t, session, "select 1 from user where id = 1")
+		ss := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY)
+		sent(first)
+
+		first.SetResults([]*sqltypes.Result{evalResult("No/Such_Zone")})
+		failSQL(first, "set time_zone = 'No/Such_Zone'", noSuchZone)
+		require.ErrorContains(t, env.execErr(session, "set time_zone = 'No/Such_Zone'"), "Unknown or incorrect time zone")
+		assertSent(t, first,
+			sentQuery{sql: noSuchZoneProbe, reservedID: ss.ReservedId},
+			sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: ss.ReservedId},
+		)
+		assert.NotContains(t, session.SystemVariables, "time_zone")
+		assert.Empty(t, ss.UncertainSettings)
+
+		env.exec(t, session, "select 1 from user where id = 1")
+		assertSent(t, first, sentQuery{sql: "select 1 from `user` where id = 1", reservedID: ss.ReservedId})
+	})
+}
+
+// TestUntargetedSetSendsToConnections: an untargeted SET sends the set to
+// every shard session, and records each reserved connection as current, so
+// the next query sends no set. The lock connection doesn't get the set, and
+// catches up before its next lock function.
+func TestUntargetedSetSendsToConnections(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, first, other := twoShardSession(t, env, false)
+	firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+	env.exec(t, session, "select get_lock('l', 1) from dual")
+	lockID := session.LockSession.ReservedId
+	sent(firstSbc)
+
+	firstSbc.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+	env.exec(t, session, "set time_zone = '+01:00'")
+	assert.Equal(t, []sentQuery{
+		{sql: "select '+01:00' from dual where @@time_zone != '+01:00'", reservedID: first.ReservedId},
+		{sql: "set time_zone = '+01:00'", reservedID: first.ReservedId},
+	}, sent(firstSbc))
+	assertSent(t, otherSbc, sentQuery{sql: "set time_zone = '+01:00'", reservedID: other.ReservedId})
+	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+	for _, ss := range []*vtgatepb.Session_ShardSession{first, other} {
+		assert.Equal(t, session.SettingsVersion, ss.SettingsVersion)
+	}
+	assert.Less(t, session.LockSession.SettingsVersion, session.SettingsVersion)
+
+	env.exec(t, session, bothShards)
+	assertSent(t, otherSbc, sentQuery{sql: bothSelect, reservedID: other.ReservedId})
+	env.exec(t, session, "select release_lock('l') from dual")
+	assert.Equal(t, []sentQuery{
+		{sql: bothSelect, reservedID: first.ReservedId},
+		{sql: "set time_zone = '+01:00'", reservedID: lockID},
+		{sql: "select release_lock('l') from dual", reservedID: lockID},
+	}, sent(firstSbc))
+}
+
+// TestUntargetedSetSendFails: when MySQL refuses the SET's send on one shard
+// and the outcome on another is unknown, the SET fails and stores nothing,
+// and each connection that may have applied the value catches up on the
+// session's value before its next query.
+func TestUntargetedSetSendFails(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		otherErr  error
+		wantError string
+	}{
+		{name: "refusal", otherErr: noSuchZone, wantError: "Unknown or incorrect time zone"},
+		{name: "deadline", otherErr: deadline(), wantError: "deadline"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newSettingsEnv(t)
+			session, first, other := twoShardSession(t, env, false)
+			firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+			session.SetSystemVariable("time_zone", "'+01:00'")
+			env.exec(t, session, bothShards)
+			sent(firstSbc)
+			sent(otherSbc)
+
+			firstSbc.SetResults([]*sqltypes.Result{evalResult("+02:00")})
+			failSQL(otherSbc, "set time_zone = '+02:00'", tc.otherErr)
+			require.ErrorContains(t, env.execErr(session, "set time_zone = '+02:00'"), tc.wantError)
+			assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+			assert.EqualValues(t, 1, session.SystemVariableVersions["time_zone"])
+			// -20 accepted the value
+			assert.Equal(t, map[string]int64{"time_zone": 0}, first.UncertainSettings)
+			assert.Equal(t, map[string]int64{"time_zone": 0}, other.UncertainSettings)
+			sent(firstSbc)
+			sent(otherSbc)
+
+			env.exec(t, session, bothShards)
+			assertSent(t, firstSbc,
+				sentQuery{sql: "set time_zone = '+01:00'", reservedID: first.ReservedId},
+				sentQuery{sql: bothSelect, reservedID: first.ReservedId},
+			)
+			assert.Empty(t, first.UncertainSettings)
+		})
+	}
+}
+
+// TestUntargetedSetSendResetsDeletedName: a failed send of a variable the
+// session didn't store leaves none stored, and each marked connection resets
+// the variable before its next query.
+func TestUntargetedSetSendResetsDeletedName(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, _, other := twoShardSession(t, env, false)
+	otherSbc := env.primaries["40-60"]
+	env.primaries["-20"].SetResults([]*sqltypes.Result{evalResult("+02:00")})
+	failSQL(otherSbc, "set time_zone = '+02:00'", deadline())
+	failSQL(env.primaries["-20"], "set time_zone = '+02:00'", refusal(sqlerror.ERUnknownTimeZone, "Unknown or incorrect time zone: '+02:00'"))
+	require.Error(t, env.execErr(session, "set time_zone = '+02:00'"))
+	require.NotContains(t, session.SystemVariables, "time_zone")
+	sent(otherSbc)
+
+	env.exec(t, session, otherShard)
+	assertSent(t, otherSbc,
+		sentQuery{sql: "set time_zone = default", reservedID: other.ReservedId},
+		sentQuery{sql: otherSelect, reservedID: other.ReservedId},
+	)
+	assert.Empty(t, other.UncertainSettings)
+}
+
+// TestUntargetedSetSendLostConnection: a connection lost during the SET's
+// send is reserved again with the new value in its pre-queries, and the SET
+// succeeds.
+func TestUntargetedSetSendLostConnection(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, _, other := twoShardSession(t, env, false)
+	oldID := other.ReservedId
+	env.primaries["-20"].SetResults([]*sqltypes.Result{evalResult("+01:00")})
+	failSQL(env.primaries["40-60"], "set time_zone = '+01:00'", sqlerror.NewSQLError(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "lost connection"))
+	env.exec(t, session, "set time_zone = '+01:00'")
+	ss := shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY)
+	assert.NotEqual(t, oldID, ss.ReservedId)
+	assert.Empty(t, ss.UncertainSettings)
+	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+}
+
+// TestUntargetedSetOnSettingsPoolTransaction: a transaction with no reserved
+// connection gets the SET through a call that carries the session's settings
+// as pre-queries, with the new value, so the tablet tracks the value it
+// applies and resets it when the connection goes back to the pool. A value
+// MySQL refuses fails the SET and stores nothing.
+func TestUntargetedSetOnSettingsPoolTransaction(t *testing.T) {
+	for _, bad := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refused=%v", bad), func(t *testing.T) {
+			env := newSettingsEnv(t)
+			first := env.primaries["-20"]
+			first.SettingsPool = true
+			session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+			env.exec(t, session, "begin")
+			env.exec(t, session, "select 1 from user where id = 1")
+			ss := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY)
+			require.NotZero(t, ss.TransactionId)
+			require.Zero(t, ss.ReservedId)
+			sent(first)
+
+			first.SetResults([]*sqltypes.Result{evalResult("No/Such_Zone")})
+			if bad {
+				failSQL(first, "set time_zone = 'No/Such_Zone'", noSuchZone, noSuchZone)
+			}
+			err := env.execErr(session, "set time_zone = 'No/Such_Zone'")
+			got := sent(first)
+			require.Len(t, got, 3)
+			assert.Equal(t, noSuchZoneProbe, got[0].sql)
+			// the pre-query carries the new value
+			assert.Equal(t, "set time_zone = 'No/Such_Zone'", got[1].sql)
+			assert.Equal(t, "set time_zone = 'No/Such_Zone'", got[2].sql)
+			if bad {
+				require.ErrorContains(t, err, "Unknown or incorrect time zone")
+				assert.NotContains(t, session.SystemVariables, "time_zone")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "'No/Such_Zone'", session.SystemVariables["time_zone"])
+			assert.Equal(t, []string{"set time_zone = 'No/Such_Zone'"}, session.SetPreQueries())
+		})
+	}
+}
+
+// TestUntargetedSetPartlyRefusedOnSettingsPoolTransaction: when one shard of
+// a transaction with no reserved connection accepts the SET and another
+// refuses it, the SET fails and the value stays stored, so the shard that
+// accepted it matches the session, and the other refuses it again on its
+// next query until a corrective SET. A reserved connection that refused it
+// is marked, so its next catch-up sends the value again. When every shard
+// refuses it, the SET stores nothing.
+func TestUntargetedSetPartlyRefusedOnSettingsPoolTransaction(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// reserved is the shard whose connection is reserved, if any
+		reserved string
+		refuser  string
+	}{
+		{name: "settings pool refuses", refuser: "40-60"},
+		{name: "reserved connection refuses", reserved: "-20", refuser: "-20"},
+		{name: "reserved connection accepts", reserved: "-20", refuser: "40-60"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newSettingsEnv(t)
+			for shard, sbc := range env.primaries {
+				sbc.SettingsPool = shard != tc.reserved
+			}
+			first, refuser := env.primaries["-20"], env.primaries[tc.refuser]
+			session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+			if tc.reserved != "" {
+				session.SetReservedConn(true)
+			}
+			env.exec(t, session, "begin")
+			env.exec(t, session, bothShards)
+			sent(first)
+			sent(env.primaries["40-60"])
+
+			first.SetResults([]*sqltypes.Result{evalResult("No/Such_Zone")})
+			failSQL(refuser, "set time_zone = 'No/Such_Zone'", noSuchZone, noSuchZone)
+			require.ErrorContains(t, env.execErr(session, "set time_zone = 'No/Such_Zone'"), "Unknown or incorrect time zone")
+			assert.Equal(t, "'No/Such_Zone'", session.SystemVariables["time_zone"])
+			for _, shard := range []string{"-20", "40-60"} {
+				ss := shardSessionFor(t, session, shard, topodatapb.TabletType_PRIMARY)
+				if ss.ReservedId != 0 {
+					assert.Equal(t, map[string]int64{"time_zone": 0}, ss.UncertainSettings, shard)
+				}
+			}
+			sent(first)
+			sent(env.primaries["40-60"])
+
+			// The shard that refused the value gets it again with its next
+			// query, in the pre-queries or the catch-up, where MySQL refuses
+			// it until a corrective SET.
+			failSQL(refuser, "set time_zone = 'No/Such_Zone'", noSuchZone)
+			_ = env.execErr(session, bothShards)
+			assert.Contains(t, sqls(sent(refuser)), "set time_zone = 'No/Such_Zone'")
+		})
+	}
+	t.Run("every shard refuses", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		for _, sbc := range env.primaries {
+			sbc.SettingsPool = true
+		}
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+		env.exec(t, session, "begin")
+		env.exec(t, session, bothShards)
+		env.primaries["-20"].SetResults([]*sqltypes.Result{evalResult("No/Such_Zone")})
+		for _, shard := range []string{"-20", "40-60"} {
+			failSQL(env.primaries[shard], "set time_zone = 'No/Such_Zone'", noSuchZone, noSuchZone)
+		}
+		require.ErrorContains(t, env.execErr(session, "set time_zone = 'No/Such_Zone'"), "Unknown or incorrect time zone")
+		assert.NotContains(t, session.SystemVariables, "time_zone")
+	})
+	t.Run("refused in the transaction by a reserved connection", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		env.primaries["40-60"].SettingsPool = true
+		first := env.primaries["-20"]
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+		session.SetReservedConn(true)
+		env.exec(t, session, "begin")
+		env.exec(t, session, bothShards)
+		require.Zero(t, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).ReservedId)
+		sent(first)
+		sent(env.primaries["40-60"])
+
+		first.SetResults([]*sqltypes.Result{intResult("1")})
+		failSQL(first, "set explicit_defaults_for_timestamp = 1", notSettableInTx)
+		failSQL(env.primaries["40-60"], "set explicit_defaults_for_timestamp = 1", deadline())
+		require.Error(t, env.execErr(session, "set explicit_defaults_for_timestamp = 1"))
+		assert.Equal(t, "1", session.SystemVariables["explicit_defaults_for_timestamp"])
+
+		// -20 refused the value, and keeps refusing it in the transaction,
+		// so its queries fail until the transaction ends.
+		failSQL(first, "set explicit_defaults_for_timestamp = 1", notSettableInTx)
+		require.ErrorContains(t, env.execErr(session, firstShard), "can't be set within a transaction")
+		env.exec(t, session, "rollback")
+		sent(first)
+		env.exec(t, session, firstShard)
+		assert.Contains(t, sqls(sent(first)), "set explicit_defaults_for_timestamp = 1", "the value reaches -20 after the transaction")
+	})
+}
+
+// TestTargetedSetOnReservedConnection: a targeted SET that runs on a
+// reserved connection the session has on the target stores the value, and
+// one that ends with no known outcome stores nothing and marks that
+// connection, so its next catch-up sends the session's value. A literal SET
+// of a stored variable still runs there, so MySQL's refusal fails it. With
+// no connection on the target, a literal SET of a stored variable sends
+// nothing.
+func TestTargetedSetOnReservedConnection(t *testing.T) {
+	t.Run("reserved", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first := env.primaries["-20"]
+		session := reservedSession(KsTestSharded + ":-20")
+		env.exec(t, session, "select 1 from user")
+		ss := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY)
+		first.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+		env.exec(t, session, "set time_zone = '+01:00'")
+		assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+		assert.Equal(t, session.SettingsVersion, ss.SettingsVersion, "the set brought it the value")
+		sent(first)
+
+		first.SetResults([]*sqltypes.Result{evalResult("No/Such_Zone")})
+		failSQL(first, "set time_zone = 'No/Such_Zone'", noSuchZone)
+		require.ErrorContains(t, env.execErr(session, "set time_zone = 'No/Such_Zone'"), "Unknown or incorrect time zone")
+		assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+		assert.Empty(t, ss.UncertainSettings)
+		sent(first)
+
+		first.SetResults([]*sqltypes.Result{evalResult("+02:00")})
+		failSQL(first, "set time_zone = '+02:00'", deadline())
+		require.ErrorContains(t, env.execErr(session, "set time_zone = concat('+02', ':00')"), "deadline")
+		assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+		assert.Equal(t, map[string]int64{"time_zone": 0}, ss.UncertainSettings)
+		sent(first)
+
+		env.exec(t, session, "select 1 from user")
+		assertSent(t, first,
+			sentQuery{sql: "set time_zone = '+01:00'", reservedID: ss.ReservedId},
+			sentQuery{sql: "select 1 from `user`", reservedID: ss.ReservedId},
+		)
+		assert.Empty(t, ss.UncertainSettings)
+	})
+	t.Run("reserved on another target", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first, other := env.primaries["-20"], env.primaries["40-60"]
+		session := reservedSession(KsTestSharded)
+		env.exec(t, session, firstShard)
+		first.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+		env.exec(t, session, "set time_zone = '+01:00'")
+		sent(first)
+
+		env.exec(t, session, "use `"+KsTestSharded+":40-60`")
+		// With no connection on 40-60, the tablet runs the set on its
+		// settings pool. It answers a set there with OK, without running
+		// it, so MySQL checks the value only on the next query on 40-60.
+		// That case is left to the change for a session with no reserved
+		// connection.
+		other.SettingsPool = true
+		env.exec(t, session, "set time_zone = 'No/Such_Zone'")
+		assert.Equal(t, []sentQuery{
+			{sql: "set time_zone = 'No/Such_Zone'"},
+			{sql: "set time_zone = 'No/Such_Zone'"},
+		}, sent(other), "the set runs on the target")
+		assert.Equal(t, "'No/Such_Zone'", session.SystemVariables["time_zone"])
+	})
+	t.Run("not reserved", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first := env.primaries["-20"]
+		first.SettingsPool = true
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded + ":-20", EnableSystemSettings: true})
+		first.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+		env.exec(t, session, "set time_zone = '+01:00'")
+		assert.Empty(t, session.ShardSessions)
+		assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+		sent(first)
+
+		env.exec(t, session, "set time_zone = '+02:00'")
+		assertNothingSent(t, env)
+		assert.Equal(t, "'+02:00'", session.SystemVariables["time_zone"])
+	})
+}
+
+// TestUntargetedSetBeforeTransaction: an untargeted SET in a transaction
+// that reserved connections haven't joined yet opens the transaction on them
+// first, with the session's settings, so a connection that was behind
+// doesn't get the value in its catch-up. MySQL refuses the value in the
+// transaction, and the transaction carries on with the session's value.
+func TestUntargetedSetBeforeTransaction(t *testing.T) {
+	env := newSettingsEnv(t)
+	first := env.primaries["-20"]
+	session := reservedSession(KsTestSharded)
+	session.SetSystemVariable("explicit_defaults_for_timestamp", "0")
+	env.exec(t, session, bothShards)
+	session.SetSystemVariable("default_week_format", "1")
+	env.exec(t, session, "begin")
+	sent(first)
+
+	for _, sbc := range []*sandboxconn.SandboxConn{first, env.primaries["40-60"]} {
+		failSQL(sbc, "set explicit_defaults_for_timestamp = 1", notSettableInTx)
+	}
+	require.ErrorContains(t, env.execErr(session, "set explicit_defaults_for_timestamp = 1"), "within a transaction")
+	assert.Equal(t, []string{"set default_week_format = 1", "select 1 from dual", "set explicit_defaults_for_timestamp = 1"}, sqls(sent(first)), "the transaction opens with the session's value")
+	assert.Equal(t, "0", session.SystemVariables["explicit_defaults_for_timestamp"])
+	for _, shard := range []string{"-20", "40-60"} {
+		ss := shardSessionFor(t, session, shard, topodatapb.TabletType_PRIMARY)
+		require.NotZero(t, ss.TransactionId)
+		assert.Empty(t, ss.UncertainSettings, shard)
+	}
+
+	env.exec(t, session, firstShard)
+	for _, query := range sqls(sent(first)) {
+		assert.NotContains(t, query, "explicit_defaults_for_timestamp", "the connection holds the session's value")
+	}
+}
+
+// TestUnchangedSetInTransaction: a SET of the value the session already
+// holds sends nothing, so a connection that hasn't joined the session's
+// transaction doesn't join it, and a single-shard transaction carries on.
+func TestUnchangedSetInTransaction(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mode   vtgatepb.TransactionMode
+		target string
+	}{
+		{name: "untargeted", mode: vtgatepb.TransactionMode_MULTI},
+		{name: "untargeted single", mode: vtgatepb.TransactionMode_SINGLE},
+		{name: "targeted", mode: vtgatepb.TransactionMode_MULTI, target: KsTestSharded + ":40-60"},
+		{name: "targeted single", mode: vtgatepb.TransactionMode_SINGLE, target: KsTestSharded + ":40-60"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newSettingsEnv(t)
+			first, other := env.primaries["-20"], env.primaries["40-60"]
+			session := reservedSession(KsTestSharded)
+			session.SetSystemVariable("time_zone", "'+01:00'")
+			env.exec(t, session, bothShards)
+			session.TransactionMode = tc.mode
+			env.exec(t, session, "begin")
+			env.exec(t, session, firstShard)
+			sent(first)
+			sent(other)
+
+			session.TargetString = tc.target
+			env.exec(t, session, "set time_zone = '+01:00'")
+			session.TargetString = KsTestSharded
+			assert.Empty(t, sqls(sent(first)))
+			assert.Empty(t, sqls(sent(other)), "the connection doesn't join the transaction")
+			assert.Zero(t, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).TransactionId)
+
+			env.exec(t, session, firstShard)
+			env.exec(t, session, "commit")
+		})
+	}
+}
+
+// TestUnchangedFlagSetInTransaction: in a transaction, a SET of a list of
+// flags that merges to the stored value changes nothing, so it sends nothing
+// to a reserved connection outside the transaction.
+func TestUnchangedFlagSetInTransaction(t *testing.T) {
+	env := newSettingsEnv(t)
+	first, other := env.primaries["-20"], env.primaries["40-60"]
+	session := reservedSession(KsTestSharded)
+	session.SetSystemVariable("optimizer_trace", "'enabled=on,one_line=off'")
+	env.exec(t, session, bothShards)
+	env.exec(t, session, "begin")
+	env.exec(t, session, firstShard)
+	sent(first)
+	sent(other)
+
+	first.SetResults([]*sqltypes.Result{evalResult("one_line=off")})
+	env.exec(t, session, "set optimizer_trace = 'one_line=off'")
+	assert.Len(t, sent(first), 1, "only the probe")
+	assert.Empty(t, sqls(sent(other)), "the connection doesn't join the transaction")
+	assert.Zero(t, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).TransactionId)
+	assert.Equal(t, "'enabled=on,one_line=off'", session.SystemVariables["optimizer_trace"])
+
+	env.exec(t, session, "commit")
+}
+
+// TestSetVarInTransaction: in a transaction, a SET of a variable a SET_VAR
+// hint carries goes only to the reserved connections already in it. A
+// reserved connection outside the transaction catches up before its next
+// query instead, so the SET doesn't join it to the transaction, which in
+// SINGLE mode would abort it.
+func TestSetVarInTransaction(t *testing.T) {
+	for _, mode := range []vtgatepb.TransactionMode{vtgatepb.TransactionMode_MULTI, vtgatepb.TransactionMode_SINGLE} {
+		t.Run(mode.String(), func(t *testing.T) {
+			env := newSettingsEnv(t)
+			first, other := env.primaries["-20"], env.primaries["40-60"]
+			session := reservedSession(KsTestSharded)
+			session.TransactionMode = mode
+			session.SetSystemVariable("time_zone", "'+01:00'")
+			session.SetSystemVariable("foreign_key_checks", "1")
+			env.exec(t, session, bothShards)
+			env.exec(t, session, "begin")
+			env.exec(t, session, "update user set a = 2 where id = 1")
+			sent(first)
+			sent(other)
+
+			env.exec(t, session, "set foreign_key_checks = 0")
+			assert.Equal(t, []string{"set foreign_key_checks = 0"}, sqls(sent(first)))
+			assert.Empty(t, sqls(sent(other)), "the connection doesn't join the transaction")
+			assert.Zero(t, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).TransactionId)
+
+			env.exec(t, session, "commit")
+			env.exec(t, session, otherShard)
+			assert.Equal(t, []string{"set foreign_key_checks = 0", "select /*+ SET_VAR(foreign_key_checks=Off) */ 1 from `user` where id = 3"}, sqls(sent(other)))
+		})
+	}
+}
+
+// TestSetVarInSingleTransaction: a SET of a SET_VAR variable writes no data,
+// so it counts as a read for a SINGLE transaction. It neither turns a shard
+// the transaction only read into a write shard, nor takes the one write shard
+// when it joins a connection to check the value.
+func TestSetVarInSingleTransaction(t *testing.T) {
+	t.Run("a shard the transaction read", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first, other := env.primaries["-20"], env.primaries["40-60"]
+		session := reservedSession(KsTestSharded)
+		session.TransactionMode = vtgatepb.TransactionMode_SINGLE
+		session.SetSystemVariable("time_zone", "'+01:00'")
+		session.SetSystemVariable("foreign_key_checks", "1")
+		env.exec(t, session, bothShards)
+		env.exec(t, session, "begin")
+		env.exec(t, session, "update user set a = 2 where id = 1")
+		env.exec(t, session, otherShard)
+		sent(first)
+		sent(other)
+
+		env.exec(t, session, "set foreign_key_checks = 0")
+		assert.Equal(t, []string{"set foreign_key_checks = 0"}, sqls(sent(first)))
+		assert.Equal(t, []string{"set foreign_key_checks = 0"}, sqls(sent(other)))
+		assert.True(t, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).ReadOnly, "the shard stays a read shard")
+
+		env.exec(t, session, "update user set a = 3 where id = 1")
+		env.exec(t, session, "commit")
+	})
+
+	t.Run("the connection that checks the value", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first, other := env.primaries["-20"], env.primaries["40-60"]
+		session := reservedSession(KsTestSharded)
+		session.TransactionMode = vtgatepb.TransactionMode_SINGLE
+		session.SetSystemVariable("time_zone", "'+01:00'")
+		session.SetSystemVariable("foreign_key_checks", "1")
+		env.exec(t, session, otherShard)
+		env.exec(t, session, firstShard)
+		env.exec(t, session, "begin")
+		sent(first)
+		sent(other)
+
+		env.exec(t, session, "set foreign_key_checks = 0")
+		assert.Empty(t, sqls(sent(first)))
+		assert.Equal(t, []string{"select 1 from dual", "set foreign_key_checks = 0"}, sqls(sent(other)), "the first reserved connection joins the transaction to check the value")
+		assert.True(t, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).ReadOnly, "the check doesn't take the write shard")
+
+		env.exec(t, session, "update user set a = 3 where id = 1")
+		env.exec(t, session, "commit")
+	})
+
+	// A variable the session doesn't store goes to the probe on the shard of
+	// keyspace ID 0, -20 here, which counts as a read too.
+	t.Run("the probe before a write on another shard", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		session := reservedSession(KsTestSharded)
+		session.TransactionMode = vtgatepb.TransactionMode_SINGLE
+		session.SetSystemVariable("time_zone", "'+01:00'")
+		env.exec(t, session, bothShards)
+		env.exec(t, session, "begin")
+
+		env.exec(t, session, "set foreign_key_checks = 0")
+		env.exec(t, session, "update user set a = 2 where id = 3")
+		env.exec(t, session, "commit")
+	})
+
+	t.Run("the probe after a write on another shard", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		session := reservedSession(KsTestSharded)
+		session.TransactionMode = vtgatepb.TransactionMode_SINGLE
+		session.SetSystemVariable("time_zone", "'+01:00'")
+		env.exec(t, session, bothShards)
+		env.exec(t, session, "begin")
+		env.exec(t, session, "update user set a = 2 where id = 3")
+
+		env.exec(t, session, "set foreign_key_checks = 0")
+		env.exec(t, session, "update user set a = 3 where id = 3")
+		env.exec(t, session, "commit")
+	})
+}
+
+// TestSetInSingleTransactionFailsAtProbe: a SET of a variable a SET_VAR hint
+// can't carry, in a SINGLE transaction that wrote to another shard, fails at
+// the probe as on main. Nothing is sent to the write shard, the session isn't
+// reserved, and the next transaction is unaffected.
+func TestSetInSingleTransactionFailsAtProbe(t *testing.T) {
+	env := newSettingsEnv(t)
+	other := env.primaries["40-60"]
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{
+		TargetString:         KsTestSharded,
+		EnableSystemSettings: true,
+		TransactionMode:      vtgatepb.TransactionMode_SINGLE,
+	})
+	env.exec(t, session, "begin")
+	env.exec(t, session, "update user set a = 2 where id = 3")
+	sent(other)
+
+	err := env.execErr(session, "set time_zone = '+01:00'")
+	require.ErrorContains(t, err, "multi-db transaction attempted")
+	assert.Empty(t, sqls(sent(other)), "the write shard gets nothing from the set")
+	assert.False(t, session.InReservedConn(), "the session isn't reserved")
+
+	env.exec(t, session, "rollback")
+	env.exec(t, session, "begin")
+	env.exec(t, session, "update user set a = 2 where id = 1")
+	env.exec(t, session, "commit")
+}
+
+// TestSetVarRefusedInTransaction: in a transaction no reserved connection is
+// in yet, a SET of a variable a SET_VAR hint carries joins one reserved
+// connection to the transaction to check the value, so a value MySQL refuses
+// fails the SET instead of every later query. The other reserved connection
+// stays out of the transaction.
+func TestSetVarRefusedInTransaction(t *testing.T) {
+	for _, mode := range []vtgatepb.TransactionMode{vtgatepb.TransactionMode_MULTI, vtgatepb.TransactionMode_SINGLE} {
+		t.Run(mode.String(), func(t *testing.T) {
+			env := newSettingsEnv(t)
+			first, other := env.primaries["-20"], env.primaries["40-60"]
+			session := reservedSession(KsTestSharded)
+			session.TransactionMode = mode
+			session.SetSystemVariable("time_zone", "'+01:00'")
+			session.SetSystemVariable("foreign_key_checks", "1")
+			env.exec(t, session, bothShards)
+			env.exec(t, session, "begin")
+			sent(first)
+			sent(other)
+
+			refused := refusal(sqlerror.ERWrongValueForVar, "Variable 'foreign_key_checks' can't be set to the value of 'abc'")
+			failSQL(first, "set foreign_key_checks = 'abc'", refused)
+			failSQL(other, "set foreign_key_checks = 'abc'", refused)
+			require.ErrorContains(t, env.execErr(session, "set foreign_key_checks = 'abc'"), "can't be set to the value")
+			checked, untouched := sqls(sent(first)), sqls(sent(other))
+			if len(checked) == 0 {
+				checked, untouched = untouched, checked
+			}
+			assert.Equal(t, []string{"select 1 from dual", "set foreign_key_checks = 'abc'"}, checked, "one connection joins the transaction to check the value")
+			assert.Empty(t, untouched, "the other connection doesn't join the transaction")
+			assert.Equal(t, "1", session.SystemVariables["foreign_key_checks"])
+
+			env.exec(t, session, firstShard)
+			env.exec(t, session, otherShard)
+			assert.Equal(t, []string{"select /*+ SET_VAR(foreign_key_checks=On) */ 1 from `user` where id = 1"}, sqls(sent(first)))
+			assert.Equal(t, []string{"select /*+ SET_VAR(foreign_key_checks=On) */ 1 from `user` where id = 3"}, sqls(sent(other)))
+
+			env.exec(t, session, "rollback")
+			env.exec(t, session, "begin")
+			env.exec(t, session, "set foreign_key_checks = 0")
+			checked, untouched = sqls(sent(first)), sqls(sent(other))
+			if len(checked) == 0 {
+				checked, untouched = untouched, checked
+			}
+			assert.Equal(t, []string{"select 1 from dual", "set foreign_key_checks = 0"}, checked)
+			assert.Empty(t, untouched, "an accepted value doesn't join the other connection either")
+			assert.Equal(t, "0", session.SystemVariables["foreign_key_checks"])
+		})
+	}
+}
+
+// TestTargetedSetInTransaction: a targeted SET in a transaction that hasn't
+// reached the target yet evaluates the value on the target first, which
+// opens the transaction there with the session's settings, so a value MySQL
+// refuses in the transaction doesn't reach it, and the transaction carries
+// on after the error. A transaction with no reserved connection can't be
+// marked, so a SET with no known outcome there keeps the value.
+func TestTargetedSetInTransaction(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reserved bool
+	}{
+		{name: "settings pool"},
+		{name: "reserved connection", reserved: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newSettingsEnv(t)
+			sbc := env.primaries["40-60"]
+			sbc.SettingsPool = !tc.reserved
+			session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded + ":40-60", EnableSystemSettings: true})
+			if tc.reserved {
+				session.SetReservedConn(true)
+				env.exec(t, session, "select 1 from user")
+			}
+			session.SetSystemVariable("explicit_defaults_for_timestamp", "0")
+			env.exec(t, session, "begin")
+			sent(sbc)
+
+			sbc.SetResults([]*sqltypes.Result{{}, intResult("1")})
+			failSQL(sbc, "set explicit_defaults_for_timestamp = 1", notSettableInTx, notSettableInTx)
+			require.ErrorContains(t, env.execErr(session, "set explicit_defaults_for_timestamp = 1"), "within a transaction")
+			queries := sqls(sent(sbc))
+			require.NotEmpty(t, queries)
+			assert.Equal(t, "set explicit_defaults_for_timestamp = 0", queries[0], "the transaction opens with the session's value")
+			assert.Equal(t, "0", session.SystemVariables["explicit_defaults_for_timestamp"])
+
+			env.exec(t, session, "select 1 from user")
+			want := []string{"select 1 from `user`"}
+			if !tc.reserved {
+				want = append([]string{"set explicit_defaults_for_timestamp = 0"}, want...)
+			}
+			assert.Equal(t, want, sqls(sent(sbc)), "the transaction's connection keeps the session's value")
+		})
+	}
+	t.Run("transaction with no reserved connection", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first := env.primaries["-20"]
+		first.SettingsPool = true
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded + ":-20", EnableSystemSettings: true})
+		env.exec(t, session, "begin")
+		env.exec(t, session, "select 1 from user")
+		sent(first)
+
+		first.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+		// the pre-queries that reserve the transaction's connection apply it
+		failSQL(first, "set time_zone = '+01:00'", nil, deadline())
+		require.ErrorContains(t, env.execErr(session, "set time_zone = '+01:00'"), "deadline")
+		ss := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY)
+		require.NotZero(t, ss.TransactionId)
+		require.Zero(t, ss.ReservedId)
+		assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"], "the transaction may hold it")
+	})
+	t.Run("corrective set on a target in the transaction", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first := env.primaries["-20"]
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded + ":-20", EnableSystemSettings: true})
+		session.SetReservedConn(true)
+		env.exec(t, session, "begin")
+		env.exec(t, session, "select 1 from user")
+		session.SetSystemVariable("time_zone", "'No/Such_Zone'")
+		failSQL(first, "set time_zone = 'No/Such_Zone'", noSuchZone)
+		sent(first)
+
+		// the literal is evaluated in vtgate and stored first, so the
+		// target's catch-up sends it and not the refused value
+		env.exec(t, session, "set time_zone = '+01:00'")
+		assert.Equal(t, []string{"set time_zone = '+01:00'", "set time_zone = '+01:00'"}, sqls(sent(first)))
+		assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+	})
+}
+
+// TestTargetedSetWithOnlyALock: a targeted SET of a stored variable's literal,
+// in a session that holds only a lock connection, runs on the target, since
+// the lock connection doesn't get the SET and can't check the value.
+func TestTargetedSetWithOnlyALock(t *testing.T) {
+	env := newSettingsEnv(t)
+	other := env.primaries["40-60"]
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+	env.exec(t, session, "select get_lock('l', 1) from dual")
+	require.NotNil(t, session.LockSession)
+	require.Empty(t, session.ShardSessions)
+	session.SetSystemVariable("time_zone", "'+00:00'")
+	session.TargetString = KsTestSharded + ":40-60"
+	sent(other)
+
+	other.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+	env.exec(t, session, "set time_zone = '+01:00'")
+	assert.Contains(t, sqls(sent(other)), "set time_zone = '+01:00'")
+	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+}
+
+// TestTargetedSetKeyRange: a SET targeted at a key
+// range that resolves to several shards is evaluated on the first and runs
+// only there. The other shards' connections get the value in their next
+// catch-up.
+func TestTargetedSetKeyRange(t *testing.T) {
+	env := newSettingsEnv(t)
+	first, second := env.primaries["-20"], env.primaries["20-40"]
+	session := reservedSession(KsTestSharded + "[-40]")
+	env.exec(t, session, "select 1 from user")
+	firstID := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY).ReservedId
+	secondID := shardSessionFor(t, session, "20-40", topodatapb.TabletType_PRIMARY).ReservedId
+	sent(first)
+	sent(second)
+
+	first.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+	env.exec(t, session, "set time_zone = '+01:00'")
+	assertSent(t, first,
+		sentQuery{sql: "select '+01:00' from dual", reservedID: firstID},
+		sentQuery{sql: "set time_zone = '+01:00'", reservedID: firstID},
+	)
+	assertSent(t, second)
+
+	env.exec(t, session, "select 1 from user")
+	assert.Equal(t, sentQuery{sql: "set time_zone = '+01:00'", reservedID: secondID}, sent(second)[0])
+}
+
+// TestUntargetedSetCorrectsWithoutReservedConnection: a session with no
+// connection corrects a value MySQL would refuse with no round trip, and its
+// first reservation applies the correction.
+func TestUntargetedSetCorrectsWithoutReservedConnection(t *testing.T) {
+	env := newSettingsEnv(t)
+	first := env.primaries["-20"]
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+	first.SetResults([]*sqltypes.Result{evalResult("No/Such_Zone")})
+	env.exec(t, session, "set time_zone = 'No/Such_Zone'")
+	sent(first)
+
+	env.exec(t, session, "set time_zone = '+00:00'")
+	assertNothingSent(t, env)
+	assert.Equal(t, "'+00:00'", session.SystemVariables["time_zone"])
+
+	env.exec(t, session, "select 1 from user where id = 1")
+	ss := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY)
+	assertSent(t, first,
+		sentQuery{sql: "set time_zone = '+00:00'"},
+		sentQuery{sql: "select 1 from `user` where id = 1", reservedID: ss.ReservedId},
+	)
+}
+
+// TestUntargetedSetNullBindKeepsValue: a bind variable that evaluates to NULL
+// goes to the probe, which stores nothing for it, so the stored value stays.
+func TestUntargetedSetNullBindKeepsValue(t *testing.T) {
+	env := newSettingsEnv(t)
+	first := env.primaries["-20"]
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+	first.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+	env.exec(t, session, "set time_zone = '+01:00'")
+	sent(first)
+
+	// The catch-up's set and the probe each take a result; the probe's has
+	// no rows, as MySQL returns for NULL.
+	first.SetResults([]*sqltypes.Result{{}, {}})
+	_, err := env.executor.Execute(env.ctx, nil, "TestSettingsCatchup", session, "set time_zone = :tz", map[string]*querypb.BindVariable{"tz": sqltypes.NullBindVariable}, false)
+	require.NoError(t, err)
+	assert.Contains(t, sent(first), sentQuery{sql: "select :tz from dual where @@time_zone != :tz", reservedID: shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY).ReservedId}, "a NULL value goes to the probe")
+	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+}
+
+// TestUntargetedSetBehindConnectionMarked: a connection that was behind
+// catches up before the SET's set. When its catch-up applies the SET's value
+// and then MySQL refuses another variable, the SET fails, and the restore
+// marks the connection, so its next catch-up sends the session's value back.
+func TestUntargetedSetBehindConnectionMarked(t *testing.T) {
+	env := newSettingsEnv(t)
+	session := reservedSession(KsTestSharded)
+	first := env.primaries["-20"]
+	env.exec(t, session, firstShard)
+	ss := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY)
+	session.SetSystemVariable("default_week_format", "1")
+	env.exec(t, session, firstShard)
+	// a value stored while no connection checked it leaves -20 behind
+	session.SetSystemVariable("time_zone", "'No/Such_Zone'")
+	sent(first)
+
+	failSQL(first, "set default_week_format = 2, time_zone = 'No/Such_Zone'", noSuchZone)
+	failSQL(first, "set time_zone = 'No/Such_Zone'", noSuchZone)
+	require.ErrorContains(t, env.execErr(session, "set default_week_format = 2"), "Unknown or incorrect time zone")
+	assertSent(t, first,
+		sentQuery{sql: "set default_week_format = 2, time_zone = 'No/Such_Zone'", reservedID: ss.ReservedId},
+		sentQuery{sql: "set default_week_format = 2", reservedID: ss.ReservedId},
+		sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: ss.ReservedId},
+	)
+	assert.Equal(t, "1", session.SystemVariables["default_week_format"])
+	assert.Equal(t, map[string]int64{"default_week_format": 0}, ss.UncertainSettings)
+
+	env.exec(t, session, "set time_zone = '+00:00'")
+	assert.Equal(t, []string{"set default_week_format = 1, time_zone = '+00:00'", "set time_zone = '+00:00'"}, sqls(sent(first)))
+	assert.Empty(t, ss.UncertainSettings)
+}
+
+// TestUntargetedSetVarSendsToReservedConnections: a SET of a variable a
+// SET_VAR hint carries is sent to the reserved connections, so MySQL checks
+// it there, and not to a transaction with no
+// reserved connection, which isn't reserved for it. A session with none of
+// them only stores it, as the hint carries it.
+func TestUntargetedSetVarSendsToReservedConnections(t *testing.T) {
+	const probe = "select 'bogus=on' from dual where @@optimizer_switch != 'bogus=on'"
+	bogus := refusal(sqlerror.ERWrongValueForVar, "Variable 'optimizer_switch' can't be set to the value of 'bogus=on'")
+
+	t.Run("refused by a reserved connection", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		session, first, other := twoShardSession(t, env, false)
+		firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+		sent(firstSbc)
+
+		firstSbc.SetResults([]*sqltypes.Result{evalResult("bogus=on")})
+		failSQL(otherSbc, "set optimizer_switch = 'bogus=on'", bogus)
+		require.ErrorContains(t, env.execErr(session, "set optimizer_switch = 'bogus=on'"), "can't be set to the value")
+		assert.Equal(t, []sentQuery{
+			{sql: probe, reservedID: first.ReservedId},
+			{sql: "set optimizer_switch = 'bogus=on'", reservedID: first.ReservedId},
+		}, sent(firstSbc))
+		assertSent(t, otherSbc, sentQuery{sql: "set optimizer_switch = 'bogus=on'", reservedID: other.ReservedId})
+		assert.NotContains(t, session.SystemVariables, "optimizer_switch")
+		// -20 accepted the value the session doesn't store
+		assert.Equal(t, map[string]int64{"optimizer_switch": 0}, first.UncertainSettings)
+		assert.Equal(t, map[string]int64{"optimizer_switch": 0}, other.UncertainSettings)
+	})
+	t.Run("transaction with no reserved connection", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first := env.primaries["-20"]
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+		env.exec(t, session, "begin")
+		env.exec(t, session, firstShard)
+		require.Zero(t, shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY).ReservedId)
+		sent(first)
+
+		first.SetResults([]*sqltypes.Result{evalResult("index_merge=off")})
+		env.exec(t, session, "set optimizer_switch = 'index_merge=off'")
+		assert.Len(t, sent(first), 1, "only the probe")
+		assert.False(t, session.InReservedConn())
+		assert.Equal(t, "'index_merge=off'", session.SystemVariables["optimizer_switch"])
+		env.exec(t, session, "commit")
+	})
+}
+
+// TestSetVarFlagsReplaceUncheckedList: in a session that isn't reserved, no
+// statement checks a list of flags, which goes only in a SET_VAR hint, and
+// MySQL ignores the whole hint when one flag is bad. So a SET replaces the
+// stored list, as on main, and a bad flag doesn't outlive the next SET.
+func TestSetVarFlagsReplaceUncheckedList(t *testing.T) {
+	setTwice := func(t *testing.T, env *settingsEnv, session *econtext.SafeSession) {
+		first := env.primaries["-20"]
+		for _, value := range []string{"bogus=on", "index_merge=off"} {
+			first.SetResults([]*sqltypes.Result{evalResult(value)})
+			env.exec(t, session, "set optimizer_switch = '"+value+"'")
+		}
+		assert.False(t, session.InReservedConn())
+		assert.Equal(t, "'index_merge=off'", session.SystemVariables["optimizer_switch"])
+		sent(first)
+	}
+	hint := "select /*+ SET_VAR(optimizer_switch = 'index_merge=off') */ 1 from `user` where id = 1"
+	t.Run("no connection", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+		setTwice(t, env, session)
+		env.exec(t, session, firstShard)
+		assertSent(t, env.primaries["-20"], sentQuery{sql: hint})
+	})
+	t.Run("transaction with no reserved connection", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+		env.exec(t, session, "begin")
+		env.exec(t, session, firstShard)
+		setTwice(t, env, session)
+		env.exec(t, session, firstShard)
+		stmts := sqls(sent(env.primaries["-20"]))
+		require.Len(t, stmts, 1)
+		assert.Equal(t, hint, stmts[0])
+		env.exec(t, session, "commit")
+	})
+	t.Run("only a lock connection", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+		env.exec(t, session, "select get_lock('l', 1) from dual")
+		lockID := session.LockSession.ReservedId
+		setTwice(t, env, session)
+		env.exec(t, session, "select release_lock('l') from dual")
+		assertSent(t, env.primaries["-20"],
+			sentQuery{sql: "set optimizer_switch = 'default,index_merge=off'", reservedID: lockID},
+			sentQuery{sql: "select release_lock('l') from dual", reservedID: lockID},
+		)
+	})
+	t.Run("lock function between SETs", func(t *testing.T) {
+		// MySQL merges a list into the lock connection's, so the catch-up of
+		// a replaced list starts over with the default command
+		env := newSettingsEnv(t)
+		first := env.primaries["-20"]
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+		env.exec(t, session, "select get_lock('l', 1) from dual")
+		lockID := session.LockSession.ReservedId
+		first.SetResults([]*sqltypes.Result{evalResult("index_merge=off")})
+		env.exec(t, session, "set optimizer_switch = 'index_merge=off'")
+		env.exec(t, session, "select is_used_lock('l') from dual")
+		first.SetResults([]*sqltypes.Result{evalResult("mrr=off")})
+		env.exec(t, session, "set optimizer_switch = 'mrr=off'")
+		assert.Equal(t, "'mrr=off'", session.SystemVariables["optimizer_switch"])
+		sent(first)
+		env.exec(t, session, "select release_lock('l') from dual")
+		assertSent(t, first,
+			sentQuery{sql: "set optimizer_switch = 'default,mrr=off'", reservedID: lockID},
+			sentQuery{sql: "select release_lock('l') from dual", reservedID: lockID},
+		)
+	})
+}
+
+// TestLockConnectionCatchesUpAfterSet: an untargeted SET doesn't send to the
+// lock connection. The lock connection catches up before its next lock
+// function. A value MySQL refuses there doesn't fail the lock function, so
+// release_lock() still releases the lock. The connection stays behind, so the
+// next lock function tries the catch-up again.
+func TestLockConnectionCatchesUpAfterSet(t *testing.T) {
+	t.Run("shard sessions", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		session, _, _ := twoShardSession(t, env, false)
+		firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+		session.SetSystemVariable("time_zone", "'+01:00'")
+		env.exec(t, session, bothShards)
+		env.exec(t, session, "select get_lock('l', 1) from dual")
+		lockID := session.LockSession.ReservedId
+		sent(firstSbc)
+
+		failSQL(otherSbc, "set time_zone = '+02:00'", refusal(sqlerror.ERUnknownTimeZone, "Unknown or incorrect time zone: '+02:00'"))
+		require.ErrorContains(t, env.execErr(session, "set time_zone = '+02:00'"), "Unknown or incorrect time zone")
+		assert.NotContains(t, sent(firstSbc), sentQuery{sql: "set time_zone = '+02:00'", reservedID: lockID})
+		assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+		assert.Empty(t, session.LockSession.UncertainSettings)
+
+		env.exec(t, session, "set time_zone = '+03:00'")
+		assert.NotContains(t, sent(firstSbc), sentQuery{sql: "set time_zone = '+03:00'", reservedID: lockID})
+		env.exec(t, session, "select release_lock('l') from dual")
+		assertSent(t, firstSbc,
+			sentQuery{sql: "set time_zone = '+03:00'", reservedID: lockID},
+			sentQuery{sql: "select release_lock('l') from dual", reservedID: lockID},
+		)
+	})
+	t.Run("only a lock connection", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first := env.primaries["-20"]
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+		env.exec(t, session, "select get_lock('l', 1) from dual")
+		lockID := session.LockSession.ReservedId
+		sent(first)
+
+		first.SetResults([]*sqltypes.Result{evalResult("No/Such_Zone")})
+		env.exec(t, session, "set time_zone = 'No/Such_Zone'")
+		assertSent(t, first, sentQuery{sql: noSuchZoneProbe})
+		assert.Equal(t, "'No/Such_Zone'", session.SystemVariables["time_zone"])
+
+		failSQL(first, "set time_zone = 'No/Such_Zone'", noSuchZone, noSuchZone)
+		env.exec(t, session, "select is_used_lock('l') from dual")
+		assertSent(t, first,
+			sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: lockID},
+			sentQuery{sql: "select is_used_lock('l') from dual", reservedID: lockID},
+		)
+		env.exec(t, session, "select release_lock('l') from dual")
+		assertSent(t, first,
+			sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: lockID},
+			sentQuery{sql: "select release_lock('l') from dual", reservedID: lockID},
+		)
+	})
+	t.Run("settings pool transaction", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first := env.primaries["-20"]
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+		env.exec(t, session, "select get_lock('l', 1) from dual")
+		lockID := session.LockSession.ReservedId
+		first.SettingsPool = true
+		env.exec(t, session, "begin")
+		env.exec(t, session, "select 1 from user where id = 1")
+		require.Zero(t, shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY).ReservedId)
+		sent(first)
+
+		// no reserved shard connection checks a value SET_VAR carries
+		first.SetResults([]*sqltypes.Result{evalResult("bogus=on")})
+		env.exec(t, session, "set optimizer_switch = 'bogus=on'")
+		assert.Equal(t, "'bogus=on'", session.SystemVariables["optimizer_switch"])
+
+		bogus := refusal(sqlerror.ERWrongValueForVar, "Variable 'optimizer_switch' can't be set to the value of 'bogus=on'")
+		failSQL(first, "set optimizer_switch = 'bogus=on'", bogus, bogus)
+		sent(first)
+		env.exec(t, session, "select is_used_lock('l') from dual")
+		assertSent(t, first,
+			sentQuery{sql: "set optimizer_switch = 'bogus=on'", reservedID: lockID},
+			sentQuery{sql: "select is_used_lock('l') from dual", reservedID: lockID},
+		)
+		env.exec(t, session, "select release_lock('l') from dual")
+		assertSent(t, first,
+			sentQuery{sql: "set optimizer_switch = 'bogus=on'", reservedID: lockID},
+			sentQuery{sql: "select release_lock('l') from dual", reservedID: lockID},
+		)
+	})
+}

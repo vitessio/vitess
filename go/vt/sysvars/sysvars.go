@@ -17,8 +17,11 @@ limitations under the License.
 package sysvars
 
 import (
+	"slices"
 	"strings"
 	"sync"
+
+	"vitess.io/vitess/go/mysql/sqlmode"
 )
 
 // This information lives here, because it's needed from the vtgate planbuilder, the vtgate engine,
@@ -44,6 +47,10 @@ type SystemVariable struct {
 	SupportSetVar bool
 
 	Case StorageCase
+
+	// Flags marks a variable whose value is a list of flags, such as
+	// optimizer_switch. MySQL merges an assigned list into the current one.
+	Flags bool
 }
 
 type StorageCase int
@@ -209,9 +216,9 @@ var (
 		{Name: "old_passwords"},
 		{Name: "optimizer_prune_level", SupportSetVar: true},
 		{Name: "optimizer_search_depth", SupportSetVar: true},
-		{Name: "optimizer_switch", SupportSetVar: true},
-		{Name: "optimizer_trace"},
-		{Name: "optimizer_trace_features"},
+		{Name: "optimizer_switch", SupportSetVar: true, Flags: true},
+		{Name: "optimizer_trace", Flags: true},
+		{Name: "optimizer_trace_features", Flags: true},
 		{Name: "optimizer_trace_limit"},
 		{Name: "optimizer_trace_max_mem_size"},
 		{Name: "optimizer_trace_offset"},
@@ -349,4 +356,110 @@ func IsVitessAware(sysv string) bool {
 	})
 	_, found := vitessAwareVariableNames[sysv]
 	return found
+}
+
+var flagVariableNames = sync.OnceValue(func() map[string]bool {
+	names := map[string]bool{}
+	for _, v := range UseReservedConn {
+		if v.Flags {
+			names[v.Name] = true
+		}
+	}
+	return names
+})
+
+// MergeFlags returns the value a reserved session stores for the variable
+// name after assigned is set over stored. Both are SQL string literals. MySQL merges a
+// list of flags into the current one, so for a variable with Flags the result
+// keeps each stored flag that assigned doesn't name, and an empty list
+// changes nothing. A list with the default command resets every flag first,
+// so it replaces the stored one.
+func MergeFlags(name, stored, assigned string) string {
+	if !flagVariableNames()[name] {
+		return assigned
+	}
+	storedFlags, ok := flagList(stored)
+	if !ok {
+		return assigned
+	}
+	assignedFlags, ok := flagList(assigned)
+	switch {
+	case !ok || slices.ContainsFunc(assignedFlags, isDefaultFlag):
+		return assigned
+	case len(assignedFlags) == 0:
+		return stored
+	}
+	named := make(map[string]bool, len(assignedFlags))
+	for _, flag := range assignedFlags {
+		named[flagName(flag)] = true
+	}
+	merged := slices.DeleteFunc(storedFlags, func(flag string) bool { return named[flagName(flag)] })
+	return "'" + strings.Join(append(merged, assignedFlags...), ",") + "'"
+}
+
+// flagList splits a quoted list of flags, which may be a binary string. It
+// reports false for a list it can't split without unescaping.
+func flagList(literal string) ([]string, bool) {
+	inner, ok := strings.CutPrefix(strings.TrimPrefix(literal, "_binary"), "'")
+	if !ok {
+		return nil, false
+	}
+	inner, ok = strings.CutSuffix(inner, "'")
+	if !ok || strings.ContainsAny(inner, `'\`) {
+		return nil, false
+	}
+	if inner == "" {
+		return nil, true
+	}
+	return strings.Split(inner, ","), true
+}
+
+// flagName returns a flag's name. MySQL ignores case in flag names.
+func flagName(flag string) string {
+	name, _, _ := strings.Cut(flag, "=")
+	return strings.ToLower(name)
+}
+
+func isDefaultFlag(flag string) bool {
+	return strings.EqualFold(flag, "default")
+}
+
+// ResetValue returns the SQL that resets the session variable name to the
+// value a new connection has. foreign_key_checks and unique_checks read the
+// global, because MySQL Bug#121262 makes `default` set the opposite of the
+// global value. sql_mode reads the global with the lexer modes stripped, the
+// value every connection Vitess creates starts with.
+func ResetValue(name string) string {
+	switch name {
+	case ForeignKeyChecks, UniqueChecks:
+		return "@@global." + name
+	case SQLMode.Name:
+		return sqlmode.NeutralizedGlobalExpr
+	}
+	return "default"
+}
+
+// FlagsReset returns a list of flags, an SQL string literal, with the
+// default command first. MySQL merges an assigned list into the current one,
+// and the default command resets every flag first, so the result sets the
+// variable to the list over the global value. A literal FlagsReset can't
+// split is returned unchanged.
+func FlagsReset(value string) string {
+	prefix := ""
+	if strings.HasPrefix(value, "_binary") {
+		prefix = "_binary"
+	}
+	flags, ok := flagList(value)
+	if !ok {
+		return value
+	}
+	if slices.ContainsFunc(flags, isDefaultFlag) {
+		return value
+	}
+	return prefix + "'" + strings.Join(append([]string{"default"}, flags...), ",") + "'"
+}
+
+// IsFlags reports whether name is a variable whose value is a list of flags.
+func IsFlags(name string) bool {
+	return flagVariableNames()[name]
 }
