@@ -1073,8 +1073,8 @@ func (session *SafeSession) setSystemVariableLocked(name string, expr string) bo
 		if old == expr {
 			return false
 		}
-		if merged != expr && session.Session.LockSession != nil {
-			markUncertainLocked(session.Session.LockSession, name, 0)
+		if merged != expr && session.LockSession != nil {
+			markUncertainLocked(session.LockSession, name, 0)
 		}
 	}
 	if session.SystemVariables == nil {
