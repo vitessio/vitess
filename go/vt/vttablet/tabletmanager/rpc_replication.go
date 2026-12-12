@@ -278,7 +278,8 @@ func (tm *TabletManager) StopReplication(ctx context.Context) error {
 	if groupReplicationEnabled() {
 		tm.groupReplicationRejoinSuspended.Store(true)
 	}
-	if mysql.IsGroupMemberActive(status) {
+	// Nor does a START GROUP_REPLICATION that still runs, which STOP REPLICA would leave to join.
+	if mysql.IsGroupMemberActive(status) || status.GetStartInProgress() {
 		_, err := tm.stopGroupReplicationLocked(ctx)
 		return err
 	}

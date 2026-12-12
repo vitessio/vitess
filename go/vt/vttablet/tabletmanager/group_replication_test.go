@@ -374,6 +374,80 @@ func TestStartGroupReplicationRestartsReplicationAfterFailedJoin(t *testing.T) {
 	require.NoError(t, fmd.CheckSuperQueryList())
 }
 
+// TestStartGroupReplicationLeavesReplicationStoppedWhileStartRuns checks that a replica whose
+// START GROUP_REPLICATION failed, but still runs in MySQL, as one whose client gave up does, does
+// not restart its default channel: the START completes the join on its own, and the channel would
+// run next to the membership.
+func TestStartGroupReplicationLeavesReplicationStoppedWhileStartRuns(t *testing.T) {
+	withGroupReplication(t)
+	ts := newGroupReplicationTopo(t, policy.DurabilitySemiSync)
+	tm, fmd := newGroupReplicationTestTM(t, ts, 1, nil)
+	fmd.Replicating = true
+	fmd.StartGroupReplicationHook = func(bool) {
+		status, err := fmd.GroupReplicationStatus(t.Context())
+		require.NoError(t, err)
+		status.StartInProgress = true
+		fmd.SetGroupReplicationStatus(status)
+	}
+	fmd.StartGroupReplicationError = errors.New("context deadline exceeded")
+	// The restart would be accepted: only the tablet's decision keeps it from running.
+	fmd.ExpectedExecuteSuperQueryList = []string{"STOP REPLICA", "START REPLICA"}
+
+	_, err := tm.StartGroupReplication(t.Context(), startRequest(false))
+	require.ErrorContains(t, err, "context deadline exceeded")
+	assert.False(t, fmd.Replicating, "the default channel must stay stopped while the START runs")
+	assert.Equal(t, 1, fmd.ExpectedExecuteSuperQueryCurrent, "only STOP REPLICA must run")
+}
+
+// pendingGroupStart makes MySQL report the member OFFLINE with a START GROUP_REPLICATION in
+// progress, as after a START whose client gave up, until a STOP ends it.
+func pendingGroupStart(t *testing.T, fmd *mysqlctl.FakeMysqlDaemon) {
+	t.Helper()
+	status, err := fmd.GroupReplicationStatus(t.Context())
+	require.NoError(t, err)
+	status.MemberState = mysql.GroupMemberStateOffline
+	status.StartInProgress = true
+	fmd.SetGroupReplicationStatus(status)
+	fmd.StopGroupReplicationHook = func() {
+		status, err := fmd.GroupReplicationStatus(t.Context())
+		require.NoError(t, err)
+		status.StartInProgress = false
+		fmd.SetGroupReplicationStatus(status)
+	}
+}
+
+// TestStopGroupReplicationStopsPendingStart checks that StopGroupReplication stops a START
+// GROUP_REPLICATION that still runs while MySQL reports the member OFFLINE, instead of reporting a
+// stop that the START would undo by joining once it ends.
+func TestStopGroupReplicationStopsPendingStart(t *testing.T) {
+	withGroupReplication(t)
+	ts := newGroupReplicationTopo(t, policy.DurabilityGroupReplicationCrossCell)
+	tm, fmd := newGroupReplicationTestTM(t, ts, 1, nil)
+	pendingGroupStart(t, fmd)
+	_, stopsBefore, _ := fmd.GroupReplicationCalls()
+
+	status, err := tm.StopGroupReplication(t.Context())
+	require.NoError(t, err)
+	_, stops, _ := fmd.GroupReplicationCalls()
+	assert.Equal(t, stopsBefore+1, stops, "the START in progress must be stopped")
+	assert.False(t, status.GetStartInProgress())
+}
+
+// TestStopReplicationStopsPendingGroupStart checks that StopReplication stops a START
+// GROUP_REPLICATION that still runs, rather than only the default channel, which leaves the START
+// to join the group.
+func TestStopReplicationStopsPendingGroupStart(t *testing.T) {
+	withGroupReplication(t)
+	ts := newGroupReplicationTopo(t, policy.DurabilityGroupReplicationCrossCell)
+	tm, fmd := newGroupReplicationTestTM(t, ts, 1, nil)
+	pendingGroupStart(t, fmd)
+	_, stopsBefore, _ := fmd.GroupReplicationCalls()
+
+	require.NoError(t, tm.StopReplication(t.Context()))
+	_, stops, _ := fmd.GroupReplicationCalls()
+	assert.Equal(t, stopsBefore+1, stops, "the START in progress must be stopped")
+}
+
 func TestStartGroupReplicationWaitsForOnline(t *testing.T) {
 	withGroupReplication(t)
 	ts := newGroupReplicationTopo(t, policy.DurabilityNone)

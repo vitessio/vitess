@@ -627,7 +627,21 @@ func (tm *TabletManager) joinGroupLocked(ctx context.Context, status *replicatio
 	// fence check fences a group it must not take writes in again.
 	tm.groupReplicationFence.reset()
 	if err := tm.MysqlDaemon.StartGroupReplication(ctx, bootstrap); err != nil {
-		restartReplication()
+		// A START whose client gave up, or lost its connection, may still run in MySQL and complete
+		// the join on its own: the default channel must not run next to it. Restart it only once a
+		// fresh read shows that no START runs and that MySQL is not a member.
+		statusCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), topo.RemoteOperationTimeout)
+		status, statusErr := tm.groupReplicationStatus(statusCtx)
+		cancel()
+		switch {
+		case statusErr != nil:
+			log.Warn("Not restarting replication after a failed group join: cannot read whether a START GROUP_REPLICATION still runs", slog.Any("error", statusErr))
+		case status.GetStartInProgress() || mysql.IsGroupMemberActive(status):
+			log.Warn("Not restarting replication after a failed group join: MySQL is still joining its group",
+				slog.Bool("start_in_progress", status.GetStartInProgress()), slog.String("member_state", status.GetMemberState()))
+		default:
+			restartReplication()
+		}
 		return vterrors.Wrapf(err, "failed to start group replication")
 	}
 	return nil
@@ -841,6 +855,11 @@ func (tm *TabletManager) stopGroupReplicationLocked(ctx context.Context) (*repli
 	status, err := tm.groupReplicationStatus(ctx)
 	if err != nil {
 		return nil, err
+	}
+	// A START GROUP_REPLICATION whose client gave up still runs while MySQL reports the member
+	// OFFLINE, and joins the group once it ends: stop it, or fail if MySQL keeps refusing to.
+	if status.GetStartInProgress() {
+		return tm.stopOngoingGroupStartLocked(ctx, nil)
 	}
 	if !status.PluginActive || status.MemberState == mysql.GroupMemberStateOffline {
 		return status, nil
