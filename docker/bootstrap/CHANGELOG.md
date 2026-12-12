@@ -266,3 +266,7 @@ List of changes between bootstrap image versions.
 ## [64] - 2026-11-11
 ### Changes
 - Update build to golang 1.27.4
+
+## [65] - 2026-12-12
+### Changes
+- Update build to golang 1.27.5
