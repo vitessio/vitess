@@ -1329,6 +1329,12 @@ func (s *groupReplicationSync) rejoin(ctx context.Context) {
 		return
 	}
 	defer tm.unlock()
+	// shouldRejoin checked these before the check above, which runs without the action lock: an
+	// explicit stop, or a backup, may have started and ended meanwhile. They change under the action
+	// lock, so the check now holds until the join ends.
+	if tm.groupReplicationRejoinSuspended.Load() || tm.IsBackupRunning() {
+		return
+	}
 
 	log.Info("Group replication sync: MySQL is not in its group, joining it")
 	// A join includes the distributed recovery, and MySQL keeps running a START whose client gave

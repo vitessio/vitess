@@ -224,6 +224,31 @@ func TestGroupReplicationSyncMakesServingPrimaryWritableAgain(t *testing.T) {
 	assert.True(t, qsc.IsServing())
 }
 
+// TestUndoDemotePrimaryWritesHeartbeatsAgain checks that a PRIMARY tablet whose demotion is undone
+// writes heartbeats again once it serves. A not-serving reason suppressed them; undoing the demotion
+// clears the reason and serves without the tablet state's update, which alone refreshed the
+// suppression, and the replicas that track lag by heartbeats fell behind and stopped serving.
+func TestUndoDemotePrimaryWritesHeartbeatsAgain(t *testing.T) {
+	withGroupReplication(t)
+	ctx := t.Context()
+	tm, fmd, _ := newFenceTestTM(t)
+	qsc := tm.QueryServiceControl.(*tabletservermock.Controller)
+	fmd.SuperReadOnlyActionDisabled = true
+	setTabletType(t, tm, topodatapb.TabletType_PRIMARY)
+	fmd.SetGroupReplicationStatus(primaryView(recordedIncarnation, 2, 3))
+	newGroupReplicationSync(tm).reconcile(ctx)
+	require.True(t, qsc.IsServing())
+
+	require.NoError(t, tm.tmState.SetGroupReplicationNotServing(ctx, groupReplicationVoterMajorityLost))
+	require.True(t, qsc.HeartbeatWritesSuppressed())
+	_, err := tm.DemotePrimary(ctx, false)
+	require.NoError(t, err)
+
+	require.NoError(t, tm.UndoDemotePrimary(ctx, false))
+	require.True(t, qsc.IsServing())
+	assert.False(t, qsc.HeartbeatWritesSuppressed(), "a serving primary writes heartbeats")
+}
+
 // TestUndoDemotePrimaryWaitsForElectionEnd checks that UndoDemotePrimary, VTOrc's repair of a
 // read-only primary, decides only once the election of its MySQL has ended, and makes MySQL writable
 // only if the serving invariant holds.

@@ -50,6 +50,8 @@ type grPeersTMC struct {
 	calls    int
 	// frozen tablets do not answer until the caller gives up, like a SIGSTOPped vttablet.
 	frozen map[string]bool
+	// onFullStatus, if set, runs at the start of every FullStatus call.
+	onFullStatus func()
 }
 
 func newGRPeersTMC() *grPeersTMC {
@@ -72,7 +74,11 @@ func (c *grPeersTMC) fullStatusCalls() int {
 func (c *grPeersTMC) FullStatus(ctx context.Context, tablet *topodatapb.Tablet) (*replicationdatapb.FullStatus, error) {
 	c.mu.Lock()
 	frozen := c.frozen[topoproto.TabletAliasString(tablet.Alias)]
+	onFullStatus := c.onFullStatus
 	c.mu.Unlock()
+	if onFullStatus != nil {
+		onFullStatus()
+	}
 	if frozen {
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -489,6 +495,47 @@ func TestGroupReplicationSyncRejoinsOnlyAnActiveGroup(t *testing.T) {
 	assert.False(t, fmd.GroupReplicationBootstrapped)
 	// The joining member contacts the active member of the shard's group first.
 	assert.Equal(t, []string{"mysql3:3306", "mysql2:3306"}, fmd.GroupReplicationConfig.Seeds)
+}
+
+// TestGroupReplicationSyncRejoinKeepsExplicitStop checks that an explicit StopGroupReplication that
+// ends while the sync loop checks, without the action lock, that the shard's group is active
+// elsewhere keeps the loop from joining. The loop checked the suspension before that check only, and
+// then took the action lock and started the group, undoing the stop.
+func TestGroupReplicationSyncRejoinKeepsExplicitStop(t *testing.T) {
+	withGroupReplication(t)
+	ctx := t.Context()
+	ts := newGroupReplicationTopo(t, policy.DurabilityGroupReplicationCrossCell)
+	setGroupReplicationVoters(t, ts, 1, 2, 3)
+	setGroupReplicationIncarnation(t, ts, "1780000001")
+	addPeerTablets(t, ts, 2, 3)
+	peers := newGRPeersTMC()
+	// No group is active at startup, so the tablet does not join it then.
+	for _, uid := range []uint32{2, 3} {
+		peers.set(uid, &replicationdatapb.FullStatus{ServerUuid: testServerUUID(int(uid)), GroupReplicationStatus: groupStatus(testServerUUID(int(uid)))})
+	}
+	tm, fmd := newGroupReplicationTestTMWithPeers(t, ts, 1, peers, nil)
+	s := newGroupReplicationSync(tm)
+	// The shard's group is active on a peer: the sync loop would join it.
+	legitimate := activeGroupPeersIn("1780000001", 3)
+	peers.set(3, legitimate.statuses["cell1-0000000003"])
+	fmd.ExpectedExecuteSuperQueryList = []string{resetDefaultChannel}
+
+	var stopOnce sync.Once
+	peers.mu.Lock()
+	peers.onFullStatus = func() {
+		stopOnce.Do(func() {
+			_, err := tm.StopGroupReplication(ctx)
+			assert.NoError(t, err)
+		})
+	}
+	peers.mu.Unlock()
+	startBefore, _, _ := fmd.GroupReplicationCalls()
+
+	s.nextRejoin = time.Time{}
+	s.reconcile(ctx)
+	start, _, _ := fmd.GroupReplicationCalls()
+	assert.Equal(t, startBefore, start, "the sync loop must not join after an explicit stop")
+	assert.True(t, tm.groupReplicationRejoinSuspended.Load())
 }
 
 // TestStartGroupReplicationJoinStopsOngoingStart checks that a join on a member on which an

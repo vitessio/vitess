@@ -522,7 +522,7 @@ func (ts *tmState) updateLocked(ctx context.Context) error {
 	// voters, or because its MySQL is about to bootstrap a group, must not write heartbeats
 	// either: MySQL is writable then, and a heartbeat would be committed on a single voter. The
 	// query service keeps writing them on a primary that does not serve for another reason.
-	ts.tm.QueryServiceControl.SetHeartbeatWritesSuppressed(ts.tablet.Type == topodatapb.TabletType_PRIMARY && ts.grNotServing().reason != "")
+	ts.refreshHeartbeatSuppression(ts.tablet.Type)
 
 	// Disable TabletServer first so the nonserving state gets advertised
 	// before other services are shutdown.
@@ -740,15 +740,27 @@ func (ts *tmState) GroupReplicationNotServingState() (string, uint64) {
 // serving, or makes its setter stop serving after it.
 func (ts *tmState) SetServingUnlessGroupReplicationNotServing(tabletType topodatapb.TabletType, primaryTermStartTime time.Time) error {
 	if reason := ts.primaryNotServingReason(); tabletType == topodatapb.TabletType_PRIMARY && reason != "" {
+		ts.refreshHeartbeatSuppression(tabletType)
 		return ts.tm.QueryServiceControl.SetServingType(tabletType, primaryTermStartTime, false, reason)
 	}
+	// The callers clear a not-serving reason without updateLocked, which alone refreshed whether
+	// the primary writes heartbeats: a primary that serves again writes them again.
+	ts.refreshHeartbeatSuppression(tabletType)
 	if err := ts.tm.QueryServiceControl.SetServingType(tabletType, primaryTermStartTime, true, ""); err != nil {
 		return err
 	}
 	if reason := ts.primaryNotServingReason(); tabletType == topodatapb.TabletType_PRIMARY && reason != "" {
+		ts.refreshHeartbeatSuppression(tabletType)
 		return ts.tm.QueryServiceControl.SetServingType(tabletType, primaryTermStartTime, false, reason)
 	}
 	return nil
+}
+
+// refreshHeartbeatSuppression makes a PRIMARY tablet that must not serve for its replication group
+// stop writing heartbeats, and any other tablet write them as the query service decides (see
+// updateLocked). It does not wait for mu.
+func (ts *tmState) refreshHeartbeatSuppression(tabletType topodatapb.TabletType) {
+	ts.tm.QueryServiceControl.SetHeartbeatWritesSuppressed(tabletType == topodatapb.TabletType_PRIMARY && ts.grNotServing().reason != "")
 }
 
 func (ts *tmState) applyDenyList(ctx context.Context) (err error) {
