@@ -492,7 +492,9 @@ func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VC
 }
 
 // changesStored reports whether storing value changes the session's value of
-// the variable.
+// the variable. It merges a list of flags as a reserved session stores it: it
+// is reached only in a reserved session, or with a list that starts over with
+// the default command, which replaces the stored one either way.
 func (svs *SysVarReservedConn) changesStored(vcursor VCursor, value string) bool {
 	old, ok := vcursor.Session().GetSysVar(svs.Name)
 	return !ok || sysvars.MergeFlags(svs.Name, old, value) != old

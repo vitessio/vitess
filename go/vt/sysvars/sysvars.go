@@ -368,8 +368,8 @@ var flagVariableNames = sync.OnceValue(func() map[string]bool {
 	return names
 })
 
-// MergeFlags returns the value a session stores for the variable name after
-// assigned is set over stored. Both are SQL string literals. MySQL merges a
+// MergeFlags returns the value a reserved session stores for the variable
+// name after assigned is set over stored. Both are SQL string literals. MySQL merges a
 // list of flags into the current one, so for a variable with Flags the result
 // keeps each stored flag that assigned doesn't name, and an empty list
 // changes nothing. A list with the default command resets every flag first,
