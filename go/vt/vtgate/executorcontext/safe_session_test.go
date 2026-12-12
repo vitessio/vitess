@@ -463,6 +463,23 @@ func TestSetSystemVariableMergesFlagsWhenReserved(t *testing.T) {
 	assert.Equal(t, "'index_merge=off,mrr=off'", session.SystemVariables["optimizer_switch"])
 }
 
+// TestReplacedFlagsMarkLockSession checks that a list of flags replaced in a
+// session that isn't reserved marks the lock connection, since MySQL merges
+// its catch-up into the connection's flags, and that a SET that changes
+// nothing doesn't.
+func TestReplacedFlagsMarkLockSession(t *testing.T) {
+	session := NewSafeSession(&vtgatepb.Session{})
+	session.SetSystemVariable("optimizer_switch", "_binary'mrr=off'")
+	session.SetLockSession(&vtgatepb.Session_ShardSession{Target: &querypb.Target{Keyspace: "ks", Shard: "-80"}, ReservedId: 1})
+	session.SetSystemVariable("optimizer_switch", "_binary'mrr=off'")
+	assert.Empty(t, session.LockSession.UncertainSettings, "an unchanged list")
+
+	session.SetSystemVariable("optimizer_switch", "'index_merge=off'")
+	assert.Equal(t, map[string]int64{"optimizer_switch": 0}, session.LockSession.UncertainSettings)
+	cu := session.SettingsSince(session.LockSession.SettingsVersion, session.LockSession.UncertainSettings)
+	assert.Equal(t, "set optimizer_switch = 'default,index_merge=off'", cu.SQL)
+}
+
 // TestSetSystemVariableToSend checks that a value stored ahead of a set
 // moves each current reserved connection to the new version, and that a
 // failed send restores the previous value and version.

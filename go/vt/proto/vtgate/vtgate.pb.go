@@ -2055,16 +2055,18 @@ type Session_ShardSession struct {
 	RowsAffected bool `protobuf:"varint,6,opt,name=rows_affected,json=rowsAffected,proto3" json:"rows_affected,omitempty"`
 	// settings_version is the Session.settings_version the reserved
 	// connection last caught up to: it holds the session's value of every
-	// system variable whose version is at or below it. Before a query on a
+	// system variable whose version is at or below it and that it isn't
+	// marked for in uncertain_settings. Before a query on a
 	// reserved connection, vtgate sends it the variables whose version is
 	// above.
 	SettingsVersion uint64 `protobuf:"varint,7,opt,name=settings_version,json=settingsVersion,proto3" json:"settings_version,omitempty"`
 	// uncertain_settings maps each variable whose last set on this
 	// connection ended with no known outcome to the transaction ID it was
 	// sent under, 0 outside a transaction. A mark for a value the session
-	// kept after a failed set carries 0 inside a transaction too. vtgate
-	// sends the session's value of each before the connection runs another
-	// query.
+	// kept after a failed set carries 0 inside a transaction too, and so
+	// does a lock connection's mark for a list of flags the session
+	// replaced. vtgate sends the session's value of each before the
+	// connection runs another query, a list of flags from the default.
 	UncertainSettings map[string]int64 `protobuf:"bytes,8,rep,name=uncertain_settings,json=uncertainSettings,proto3" json:"uncertain_settings,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache

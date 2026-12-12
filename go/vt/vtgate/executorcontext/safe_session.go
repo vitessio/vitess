@@ -1069,11 +1069,12 @@ func (session *SafeSession) setSystemVariableLocked(name string, expr string) bo
 		merged := sysvars.MergeFlags(name, old, expr)
 		if session.Session.InReservedConn {
 			expr = merged
-		} else if merged != expr && session.Session.LockSession != nil {
-			markUncertainLocked(session.Session.LockSession, name, 0)
 		}
 		if old == expr {
 			return false
+		}
+		if merged != expr && session.Session.LockSession != nil {
+			markUncertainLocked(session.Session.LockSession, name, 0)
 		}
 	}
 	if session.SystemVariables == nil {
