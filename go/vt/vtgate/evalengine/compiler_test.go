@@ -1705,3 +1705,54 @@ func TestJSONColumnDecimals(t *testing.T) {
 		})
 	}
 }
+
+// TestCompiledCoalesceAggregateType checks that compiled COALESCE coerces
+// the chosen argument to the aggregate type of all arguments, instead of
+// handing later typed instructions a value of the wrong type (which panicked).
+func TestCompiledCoalesceAggregateType(t *testing.T) {
+	expressions := []string{
+		`COALESCE(column0, 18446744073709551615 + column1) + 1`,
+		`COALESCE(column0, 9223372036854775807 + column1, -COALESCE(column0, 1e0) + (-column0))`,
+		`COALESCE(column0, COALESCE(1.5, 9223372036854775807 + column1)) + 1`,
+	}
+
+	venv := vtenv.NewTestEnv()
+	values := []sqltypes.Value{
+		sqltypes.NewInt64(1),
+		sqltypes.NewUint64(0),
+	}
+	fields := []*querypb.Field{
+		{Name: "column0", Type: sqltypes.Int64, Charset: uint32(collations.CollationBinaryID)},
+		{Name: "column1", Type: sqltypes.Uint64, Charset: uint32(collations.CollationBinaryID)},
+	}
+	for _, expression := range expressions {
+		t.Run(expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(expression)
+			require.NoError(t, err)
+
+			resolver := evalengine.FieldResolver(fields)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				ResolveColumn:     resolver.Column,
+				Collation:         collations.CollationUtf8mb4ID,
+				Environment:       venv,
+				NoConstantFolding: true,
+			})
+			require.NoError(t, err)
+			untyped, ok := translated.(*evalengine.UntypedExpr)
+			require.True(t, ok)
+
+			env := evalengine.EmptyExpressionEnv(venv)
+			env.Row = values
+			env.Fields = fields
+
+			interpreted, err := env.EvaluateAST(untyped)
+			require.NoError(t, err)
+
+			compiled, err := untyped.Compile(env)
+			require.NoError(t, err)
+			res, err := env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			assert.Equal(t, interpreted.String(), res.String())
+		})
+	}
+}

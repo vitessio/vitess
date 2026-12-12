@@ -52,12 +52,25 @@ func (b *builtinCoalesce) eval(env *ExpressionEnv) (eval, error) {
 	if err != nil {
 		return nil, err
 	}
+	var ta typeAggregation
+	var ca collationAggregation
+	var result eval
 	for _, arg := range args {
-		if arg != nil {
-			return arg, nil
+		ta.addEval(arg)
+		if err := ca.add(evalCollation(arg), env.collationEnv); err != nil {
+			return nil, err
+		}
+		if result == nil && arg != nil {
+			result = arg
 		}
 	}
-	return nil, nil
+	if result == nil {
+		return nil, nil
+	}
+	// The result type is the aggregate of all argument types, so the
+	// chosen argument must be coerced to it (as CASE does); returning it
+	// as-is can hand later instructions a value of the wrong type.
+	return evalCoerce(result, ta.result(), ta.size, ta.scale, ca.result().Collation, env.now, env.sqlmode.AllowZeroDate())
 }
 
 func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
@@ -82,19 +95,25 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 	}
 
 	args := len(b.Arguments)
+	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result(), Size: ta.size, Scale: ta.scale}
+	allowZeroDate := c.sqlmode.AllowZeroDate()
 	c.asm.adjustStack(-(args - 1))
 	c.asm.emit(func(env *ExpressionEnv) int {
+		var chosen eval
 		for sp := env.vm.sp - args; sp < env.vm.sp; sp++ {
 			if env.vm.stack[sp] != nil {
-				env.vm.stack[env.vm.sp-args] = env.vm.stack[sp]
+				chosen = env.vm.stack[sp]
 				break
 			}
 		}
+		// Coerce the chosen argument to the aggregate result type,
+		// which is what later instructions are compiled for.
+		env.vm.stack[env.vm.sp-args], env.vm.err = evalCoerce(chosen, ct.Type, ct.Size, ct.Scale, ct.Col.Collation, env.now, allowZeroDate)
 		env.vm.sp -= args - 1
 		return 1
 	}, "COALESCE (SP-%d) ... (SP-1)", args)
 
-	return ctype{Type: ta.result(), Flag: f, Col: ca.result()}, nil
+	return ct, nil
 }
 
 func (call *builtinMultiComparison) getMultiComparisonFunc(args []eval) multiComparisonFunc {
