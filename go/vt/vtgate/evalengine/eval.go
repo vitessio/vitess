@@ -181,7 +181,9 @@ func evalCoerce(e eval, typ sqltypes.Type, size, scale int32, col collations.ID,
 	}
 	if typ == sqltypes.VarChar || typ == sqltypes.Char {
 		// if we have an explicit VARCHAR coercion, always force it so the collation is replaced in the target
-		return evalToVarchar(e, col, false)
+		// convert=true so a string chosen from another charset is transcoded
+		// to the aggregate charset instead of merely relabelled.
+		return evalToVarchar(e, col, true)
 	}
 	if e.SQLType() == typ && e.Size() == size && e.Scale() == scale {
 		// nothing to be done here
@@ -203,15 +205,42 @@ func evalCoerce(e eval, typ sqltypes.Type, size, scale int32, col collations.ID,
 		return evalToInt64(e), nil
 	case sqltypes.Uint8, sqltypes.Uint16, sqltypes.Uint32, sqltypes.Uint64:
 		return evalToInt64(e).toUint64(), nil
+	case sqltypes.Blob:
+		return newEvalRaw(sqltypes.Blob, e.ToRawBytes(), collationBinary), nil
+	case sqltypes.Text:
+		v, err := evalToVarchar(e, col, true)
+		if err != nil {
+			return nil, err
+		}
+		v.tt = int16(sqltypes.Text)
+		return v, nil
 	case sqltypes.Date:
 		return evalToDate(e, now, allowZero), nil
 	case sqltypes.Datetime, sqltypes.Timestamp:
-		return evalToDateTime(e, int(size), now, allowZero), nil
+		return evalToDateTime(e, temporalPrecision(size, scale), now, allowZero), nil
 	case sqltypes.Time:
-		return evalToTime(e, int(size)), nil
+		return evalToTime(e, temporalPrecision(size, scale)), nil
 	default:
 		return nil, vterrors.Errorf(vtrpcpb.Code_UNIMPLEMENTED, "Unsupported type conversion: %s", typ.String())
 	}
+}
+
+// temporalPrecision derives fractional-seconds precision from aggregated
+// size/scale. Field-typed columns report Size as ColumnLength (e.g. 26 for
+// DATETIME(6)) with the precision in Scale (Decimals); passing 26 through
+// would panic in DateTime.Round. Literal temporals report Size as precision.
+func temporalPrecision(size, scale int32) int {
+	prec := size
+	if size > 6 {
+		prec = scale
+	}
+	if prec < 0 {
+		return 0
+	}
+	if prec > 6 {
+		return 6
+	}
+	return int(prec)
 }
 
 func valueToEvalCast(v sqltypes.Value, typ sqltypes.Type, collation collations.ID, values *EnumSetValues, sqlmode SQLMode) (eval, error) {
