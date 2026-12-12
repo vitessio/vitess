@@ -195,6 +195,8 @@ func TestNumericVindexesIntegralKey(t *testing.T) {
 		{sqltypes.NewDecimal("-13.0"), sqltypes.NewInt64(-13)},
 		{sqltypes.NewVarChar("-13"), sqltypes.NewInt64(-13)},
 		{sqltypes.NewVarChar("1.00"), sqltypes.NewInt64(1)},
+		{sqltypes.NewVarChar("1.00e2"), sqltypes.NewInt64(100)},
+		{sqltypes.NewVarChar("100e-2"), sqltypes.NewInt64(1)},
 		{sqltypes.NewFloat64(-13), sqltypes.NewInt64(-13)},
 		{sqltypes.NewFloat64(2e15), sqltypes.NewInt64(2000000000000000)},
 		{sqltypes.NewDecimal("18446744073709551615.00"), sqltypes.NewUint64(18446744073709551615)},
@@ -223,6 +225,12 @@ func TestNumericVindexesIntegralKey(t *testing.T) {
 			sqltypes.NewFloat64(1.5),
 			sqltypes.NewDecimal("18446744073709551616.00"),
 			sqltypes.NewDecimal("-9223372036854775809.00"),
+			// Extreme exponents must be rejected, not overflow the
+			// shift arithmetic into a panic or a huge allocation.
+			sqltypes.NewVarChar("1e-9223372036854775808"),
+			sqltypes.NewVarChar("1e9223372036854775807"),
+			sqltypes.NewVarChar("1.0e-9223372036854775808"),
+			sqltypes.NewVarChar("-1e9223372036854775807"),
 		} {
 			got, err := single.Map(t.Context(), nil, []sqltypes.Value{badKey})
 			require.NoError(t, err, name)

@@ -323,7 +323,17 @@ func parseIntegralDecimal(s string) (uint64, error) {
 	if digits == "" {
 		return 0, nil
 	}
-	// The value is digits * 10^shift.
+	// Bound the exponent before deriving shift from it: a text key can
+	// carry an exponent near math.MinInt64/math.MaxInt64, where the shift
+	// arithmetic below would overflow into a negative slice index or an
+	// enormous allocation. A shift above 20 makes the value wider than
+	// any uint64, and a shift at or below -len(digits) makes it a
+	// non-zero fraction; both are rejected here with comparisons that
+	// cannot overflow, since the lengths are bounded by the input.
+	if exp > 20+len(fracPart) || exp <= len(fracPart)-len(digits) {
+		return 0, fmt.Errorf("cannot parse uint64 from %q", orig)
+	}
+	// The value is digits * 10^shift, with -len(digits) < shift <= 20.
 	shift := exp - len(fracPart)
 	switch {
 	case shift > 0:
@@ -350,6 +360,32 @@ func parseIntegralDecimal(s string) (uint64, error) {
 		return 0, fmt.Errorf("cannot parse uint64 from %q", orig)
 	}
 	return num, nil
+}
+
+// canonicalNumericKey returns the integer form of a key that
+// numericKeyToUint64 converted to num, for byte-based hashing of the key.
+// Equivalent forms of the same integer (2, 2.00, "2.00", 2e0) must hash
+// identically, so DECIMAL, FLOAT and text keys are rewritten as the
+// integer they represent. Signed and unsigned integer keys are returned
+// unchanged, preserving the byte encoding they have always hashed with.
+func canonicalNumericKey(id sqltypes.Value, num uint64) sqltypes.Value {
+	if id.IsSigned() || id.IsUnsigned() {
+		return id
+	}
+	if num > math.MaxInt64 && isNegativeNumericKey(id) {
+		// A negative key keeps its signed form ("-13"), distinct from
+		// the unsigned key with the same bit pattern.
+		return sqltypes.NewInt64(int64(num))
+	}
+	return sqltypes.NewUint64(num)
+}
+
+func isNegativeNumericKey(id sqltypes.Value) bool {
+	if id.IsFloat() {
+		f, err := id.ToFloat64()
+		return err == nil && f < 0
+	}
+	return strings.HasPrefix(strings.TrimSpace(id.ToString()), "-")
 }
 
 // FindUnknownParams a sorted slice of keys in params that are not present in knownParams.

@@ -166,9 +166,12 @@ func (vind *NumericStaticMap) Hash(id sqltypes.Value) ([]byte, error) {
 	}
 	lookupNum, ok := vind.lookup[num]
 	if !ok {
-		// Not in lookup, use fallback hash
+		// Not in lookup, use fallback hash. Hash the canonical integer
+		// form of the key: byte-based fallbacks (xxhash, binary, ...)
+		// would otherwise route equivalent forms of the same integer
+		// (2, 2.00, "2.00") to different shards.
 		if vind.hashVdx != nil {
-			return vind.hashVdx.Hash(id)
+			return vind.hashVdx.Hash(canonicalNumericKey(id, num))
 		}
 	} else {
 		num = lookupNum

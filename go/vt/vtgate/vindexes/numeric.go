@@ -119,6 +119,14 @@ func (vind *Numeric) RangeMap(ctx context.Context, vcursor VCursor, startId sqlt
 	if err != nil {
 		return nil, err
 	}
+	if bytes.Compare(startKsId, endKsId) >= 0 {
+		// Negative keys keep their signed bit pattern, so an interval
+		// crossing zero (e.g. BETWEEN -1 AND 10) hashes to a reversed
+		// key range that intersects no shard and would silently omit
+		// rows. Scatter instead and let the predicate filter; this
+		// also covers equal bounds, whose key range would be empty.
+		return []key.ShardDestination{key.DestinationAllShards{}}, nil
+	}
 	out := []key.ShardDestination{&key.DestinationKeyRange{KeyRange: key.NewKeyRange(startKsId, endKsId)}}
 	return out, nil
 }
