@@ -1062,12 +1062,7 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 				}
 			case metric := <-throttler.throttleMetricChan:
 				// incoming metric, frequent, as result of collectMetrics()
-				metricResultsMap, ok := throttler.inventory.TabletMetrics[metric.GetTabletAlias()]
-				if !ok {
-					metricResultsMap = base.NewMetricResultMap()
-					throttler.inventory.TabletMetrics[metric.GetTabletAlias()] = metricResultsMap
-				}
-				metricResultsMap[metric.Name] = metric
+				throttler.storeTabletMetric(metric)
 			case <-inventoryRefreshTicker.C:
 				// sparse
 				if throttler.IsOpen() {
@@ -1371,6 +1366,25 @@ func (throttler *Throttler) refreshInventory(ctx context.Context) error {
 		}
 	}()
 	return nil
+}
+
+// storeTabletMetric keeps a collected metric in the inventory, for a tablet the inventory probes. Metrics are
+// collected in the background (collectShardMetrics, with a timeout), so one can arrive after updateClusterProbes
+// has dropped its tablet, on a demotion say. Keeping it would put the tablet back into the shard aggregation,
+// which reads the metrics rather than the probes, until the next refresh dropped it again.
+func (throttler *Throttler) storeTabletMetric(metric *base.ThrottleMetric) {
+	alias := metric.GetTabletAlias()
+	if _, probed := throttler.inventory.ClustersProbes[alias]; !probed {
+		log.Info("Throttler: dropping a metric of a tablet no longer probed",
+			slog.String("probe_tablet", alias), slog.String("metric", metric.Name.String()))
+		return
+	}
+	metricResultsMap, ok := throttler.inventory.TabletMetrics[alias]
+	if !ok {
+		metricResultsMap = base.NewMetricResultMap()
+		throttler.inventory.TabletMetrics[alias] = metricResultsMap
+	}
+	metricResultsMap[metric.Name] = metric
 }
 
 // synchronous update of inventory

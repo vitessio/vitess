@@ -2209,20 +2209,19 @@ func TestQueryThrottlerLeavesOutTabletsWhoseThrottlerIsNotRunning(t *testing.T) 
 		Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "cell1", Uid: 101}},
 	}
 	// shardMetrics probes the replica whose throttler isn't running and, if withLaggingReplica, adds a replica whose
-	// every metric reads 30. It stores the metrics in the inventory as Operate does, by the tablet alias and the name
-	// each metric carries, and returns every known metric aggregated over the shard.
+	// every metric reads 30. Both are in the probes, and it stores the metrics as Operate does (storeTabletMetric),
+	// then returns every known metric aggregated over the shard.
 	shardMetrics := func(t *testing.T, throttlerType ThrottlerType, withLaggingReplica bool) map[base.MetricName]base.MetricResult {
 		throttler := newTestThrottler()
 		throttler.throttlerType = throttlerType
-		throttler.inventory.TabletMetrics = base.TabletResultMap{}
+		probes := base.NewProbes()
+		for _, alias := range []string{probe.Alias, "cell1-102"} {
+			probes[alias] = &base.Probe{Alias: alias}
+		}
+		require.NoError(t, throttler.updateClusterProbes(&base.ClusterProbes{TabletProbes: probes}))
 		store := func(metrics base.ThrottleMetrics) {
 			for _, metric := range metrics {
-				metricResults, ok := throttler.inventory.TabletMetrics[metric.GetTabletAlias()]
-				if !ok {
-					metricResults = base.NewMetricResultMap()
-					throttler.inventory.TabletMetrics[metric.GetTabletAlias()] = metricResults
-				}
-				metricResults[metric.Name] = metric
+				throttler.storeTabletMetric(metric)
 			}
 		}
 		store(throttler.generateTabletProbeFunction(base.ShardScope, probe)(t.Context(), notRunningTMClient{}))
@@ -3084,4 +3083,81 @@ func TestQueryThrottlerProbeMetricsPrefix(t *testing.T) {
 	assert.Eventually(t, func() bool {
 		return probesTotal.Get() > probes && probeRecentlyChecked.Get() > recentlyChecked && heartbeatRequests.Get() > requests
 	}, 30*time.Second, 10*time.Millisecond, "a shard probe of the dedicated query throttler, and the heartbeat request it makes, must count under its own prefix")
+}
+
+// TestStoreTabletMetricDropsUnprobedTablets checks that a metric is kept only for a tablet the inventory probes, so
+// a metric collected before a refresh dropped its tablet, and delivered after, doesn't put the tablet back.
+func TestStoreTabletMetricDropsUnprobedTablets(t *testing.T) {
+	throttler := newTestThrottler()
+	self, replica, other := throttler.tabletAliasString(), "fakezone1-0000000101", "fakezone2-0000000102"
+	probesOf := func(aliases ...string) *base.ClusterProbes {
+		probes := base.NewProbes()
+		for _, alias := range aliases {
+			probes[alias] = &base.Probe{Alias: alias}
+		}
+		return &base.ClusterProbes{TabletProbes: probes}
+	}
+	metricOf := func(alias string, scope base.Scope, value float64) *base.ThrottleMetric {
+		return &base.ThrottleMetric{Name: base.LagMetricName, Scope: scope, Alias: alias, Value: value}
+	}
+	stored := func(alias string) bool {
+		_, ok := throttler.inventory.TabletMetrics[alias]
+		return ok
+	}
+
+	require.NoError(t, throttler.updateClusterProbes(probesOf(self, replica)))
+	throttler.storeTabletMetric(metricOf(self, base.SelfScope, 0.1))
+	throttler.storeTabletMetric(metricOf(replica, base.ShardScope, 0.2))
+	throttler.storeTabletMetric(metricOf(other, base.ShardScope, 30))
+	assert.True(t, stored(self), "the tablet's own metric")
+	assert.True(t, stored(replica), "a probed tablet's metric")
+	assert.False(t, stored(other), "a metric of a tablet the inventory doesn't probe")
+
+	// The replica leaves the probes, as on a demotion; its metrics go with it (updateClusterProbes), and one that
+	// was still in flight must not bring it back.
+	require.NoError(t, throttler.updateClusterProbes(probesOf(self)))
+	require.False(t, stored(replica))
+	throttler.storeTabletMetric(metricOf(replica, base.ShardScope, 0.3))
+	assert.False(t, stored(replica), "a late metric of a tablet no longer probed")
+	throttler.storeTabletMetric(metricOf(self, base.SelfScope, 0.4))
+	assert.True(t, stored(self))
+}
+
+// TestOperateDropsMetricsOfUnprobedTablets drives a late metric through Operate: a replica probes itself only, and a
+// shard metric of another tablet arrives on throttleMetricChan, as from a read that was in flight when the probes were
+// replaced. It must not be stored.
+func TestOperateDropsMetricsOfUnprobedTablets(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	throttler := newTestThrottler()
+	throttler.tabletTypeFunc = func() topodatapb.TabletType { return topodatapb.TabletType_REPLICA }
+	// Only the startup refresh: a later one would delete the metric itself (updateClusterProbes), and the test
+	// would pass without the check.
+	throttler.inventoryRefreshInterval = time.Minute
+	throttler.dormantInventoryRefreshInterval = time.Minute
+
+	runThrottler(t, ctx, throttler, time.Minute, func(t *testing.T, ctx context.Context) {
+		require.Eventually(t, func() bool { return probesCount(ctx, throttler) == 1 }, 30*time.Second, 10*time.Millisecond,
+			"a replica probes itself only")
+		late := &base.ThrottleMetric{Name: base.LagMetricName, Scope: base.ShardScope, Alias: "fakezone1-0000000101", Value: 30}
+		select {
+		case throttler.throttleMetricChan <- late:
+		case <-ctx.Done():
+			require.FailNow(t, "sending the late metric", ctx.Err().Error())
+		}
+		// The send returned once Operate took the metric; a serial function runs on a later iteration of the same
+		// goroutine, so it sees the inventory after Operate handled it.
+		stored := make(chan bool, 1)
+		select {
+		case throttler.serialFuncChan <- func() {
+			_, ok := throttler.inventory.TabletMetrics[late.Alias]
+			stored <- ok
+		}:
+			assert.False(t, <-stored, "a metric of a tablet the inventory doesn't probe must not be stored")
+		case <-ctx.Done():
+			require.FailNow(t, "reading the inventory", ctx.Err().Error())
+		}
+		cancel()
+	})
 }
