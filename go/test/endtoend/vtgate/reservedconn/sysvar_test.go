@@ -1273,14 +1273,19 @@ func TestSettingsPoolTransactionBadSet(t *testing.T) {
 	utils.Exec(t, conn, "commit")
 	utils.Exec(t, conn, "delete from test where id in (703, 707)")
 
+	// the transaction ran on the tablet's transaction pool, so the check
+	// does too
 	other, err := mysql.Connect(t.Context(), &vtParams)
 	require.NoError(t, err)
 	defer other.Close()
+	utils.Exec(t, other, "set sql_safe_updates = 0")
 	for _, shard := range []string{"-80", "80-"} {
 		utils.Exec(t, other, "use `"+keyspaceName+":"+shard+"`")
 		for range 5 {
+			utils.Exec(t, other, "begin")
 			value, _ := connValue(t, other, "time_zone")
 			assert.NotEqual(t, "+05:00", value, shard)
+			utils.Exec(t, other, "rollback")
 		}
 	}
 }
