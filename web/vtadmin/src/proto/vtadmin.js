@@ -55463,7 +55463,7 @@ export const topodata = $root.topodata = (() => {
                             break;
                         if (!(message.group_replication_voters && message.group_replication_voters.length))
                             message.group_replication_voters = [];
-                        message.group_replication_voters.push($root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.group_replication_voters.push($root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 11: {
@@ -55478,7 +55478,7 @@ export const topodata = $root.topodata = (() => {
                 case 12: {
                         if (wireType !== 2)
                             break;
-                        message.group_replication_bootstrap_intent = $root.topodata.GroupReplicationBootstrapIntent.decode(reader, reader.uint32(), $undefined, _depth + 1, message.group_replication_bootstrap_intent);
+                        message.group_replication_bootstrap_intent = $root.topodata.GroupReplicationBootstrapIntent.decode(reader, reader.size(), $undefined, _depth + 1, message.group_replication_bootstrap_intent);
                         continue;
                     }
                 case 13: {
@@ -55495,7 +55495,7 @@ export const topodata = $root.topodata = (() => {
                             break;
                         if (!(message.group_replication_voter_identities && message.group_replication_voter_identities.length))
                             message.group_replication_voter_identities = [];
-                        message.group_replication_voter_identities.push($root.topodata.GroupReplicationVoterIdentity.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.group_replication_voter_identities.push($root.topodata.GroupReplicationVoterIdentity.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -56835,7 +56835,7 @@ export const topodata = $root.topodata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.tablet = $root.topodata.Tablet.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet);
+                        message.tablet = $root.topodata.Tablet.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet);
                         continue;
                     }
                 case 2: {
@@ -56877,7 +56877,7 @@ export const topodata = $root.topodata = (() => {
         GroupReplicationVoterIdentity.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -57163,13 +57163,13 @@ export const topodata = $root.topodata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.target = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.target);
+                        message.target = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.target);
                         continue;
                     }
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.time = $root.vttime.Time.decode(reader, reader.uint32(), $undefined, _depth + 1, message.time);
+                        message.time = $root.vttime.Time.decode(reader, reader.size(), $undefined, _depth + 1, message.time);
                         continue;
                     }
                 case 3: {
@@ -57220,7 +57220,7 @@ export const topodata = $root.topodata = (() => {
         GroupReplicationBootstrapIntent.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -96126,7 +96126,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         StartGroupReplicationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -96413,7 +96413,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.status = $root.replicationdata.GroupReplicationStatus.decode(reader, reader.uint32(), $undefined, _depth + 1, message.status);
+                        message.status = $root.replicationdata.GroupReplicationStatus.decode(reader, reader.size(), $undefined, _depth + 1, message.status);
                         continue;
                     }
                 case 2: {
@@ -96455,7 +96455,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         StartGroupReplicationResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -96721,7 +96721,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         StopGroupReplicationRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -96942,7 +96942,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
                 case 1: {
                         if (wireType !== 2)
                             break;
-                        message.status = $root.replicationdata.GroupReplicationStatus.decode(reader, reader.uint32(), $undefined, _depth + 1, message.status);
+                        message.status = $root.replicationdata.GroupReplicationStatus.decode(reader, reader.size(), $undefined, _depth + 1, message.status);
                         continue;
                     }
                 }
@@ -96975,7 +96975,7 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         StopGroupReplicationResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -163934,7 +163934,7 @@ export const replicationdata = $root.replicationdata = (() => {
                 case 27: {
                         if (wireType !== 2)
                             break;
-                        message.group_replication_status = $root.replicationdata.GroupReplicationStatus.decode(reader, reader.uint32(), $undefined, _depth + 1, message.group_replication_status);
+                        message.group_replication_status = $root.replicationdata.GroupReplicationStatus.decode(reader, reader.size(), $undefined, _depth + 1, message.group_replication_status);
                         continue;
                     }
                 case 28: {
@@ -164727,7 +164727,7 @@ export const replicationdata = $root.replicationdata = (() => {
         GroupReplicationMember.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -165213,7 +165213,7 @@ export const replicationdata = $root.replicationdata = (() => {
                             break;
                         if (!(message.members && message.members.length))
                             message.members = [];
-                        message.members.push($root.replicationdata.GroupReplicationMember.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.members.push($root.replicationdata.GroupReplicationMember.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 8: {
@@ -165309,7 +165309,7 @@ export const replicationdata = $root.replicationdata = (() => {
         GroupReplicationStatus.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -227635,7 +227635,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 5: {
                         if (wireType !== 2)
                             break;
-                        message.wait_timeout = $root.vttime.Duration.decode(reader, reader.uint32(), $undefined, _depth + 1, message.wait_timeout);
+                        message.wait_timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.wait_timeout);
                         continue;
                     }
                 }
@@ -227668,7 +227668,7 @@ export const vtctldata = $root.vtctldata = (() => {
         MigrateReplicationModeRequest.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -227990,7 +227990,7 @@ export const vtctldata = $root.vtctldata = (() => {
                 case 2: {
                         if (wireType !== 2)
                             break;
-                        message.tablet = $root.topodata.TabletAlias.decode(reader, reader.uint32(), $undefined, _depth + 1, message.tablet);
+                        message.tablet = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet);
                         continue;
                     }
                 case 3: {
@@ -228041,7 +228041,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ReplicationModeMigrationStep.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -228347,7 +228347,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.steps && message.steps.length))
                             message.steps = [];
-                        message.steps.push($root.vtctldata.ReplicationModeMigrationStep.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.steps.push($root.vtctldata.ReplicationModeMigrationStep.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 3: {
@@ -228389,7 +228389,7 @@ export const vtctldata = $root.vtctldata = (() => {
         ReplicationModeMigrationShardResult.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
@@ -228725,7 +228725,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.shards && message.shards.length))
                             message.shards = [];
-                        message.shards.push($root.vtctldata.ReplicationModeMigrationShardResult.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.shards.push($root.vtctldata.ReplicationModeMigrationShardResult.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 3: {
@@ -228742,7 +228742,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.keyspace_steps && message.keyspace_steps.length))
                             message.keyspace_steps = [];
-                        message.keyspace_steps.push($root.vtctldata.ReplicationModeMigrationStep.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.keyspace_steps.push($root.vtctldata.ReplicationModeMigrationStep.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 case 5: {
@@ -228750,7 +228750,7 @@ export const vtctldata = $root.vtctldata = (() => {
                             break;
                         if (!(message.events && message.events.length))
                             message.events = [];
-                        message.events.push($root.logutil.Event.decode(reader, reader.uint32(), $undefined, _depth + 1));
+                        message.events.push($root.logutil.Event.decode(reader, reader.size(), $undefined, _depth + 1));
                         continue;
                     }
                 }
@@ -228783,7 +228783,7 @@ export const vtctldata = $root.vtctldata = (() => {
         MigrateReplicationModeResponse.decodeDelimited = function(reader) {
             if (!(reader instanceof $Reader))
                 reader = new $Reader(reader);
-            return this.decode(reader, reader.uint32());
+            return this.decode(reader, reader.size());
         };
 
         /**
