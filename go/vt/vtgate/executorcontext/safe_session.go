@@ -1064,8 +1064,13 @@ func (session *SafeSession) setSystemVariableLocked(name string, expr string) bo
 		// A session that isn't reserved carries a list of flags only in a
 		// SET_VAR hint, which MySQL ignores whole when one flag is bad, and
 		// no statement checks the list. So a SET replaces it, as on main.
+		// MySQL merges the list into the lock connection's in its catch-up,
+		// so the mark starts that catch-up over with the default command.
+		merged := sysvars.MergeFlags(name, old, expr)
 		if session.Session.InReservedConn {
-			expr = sysvars.MergeFlags(name, old, expr)
+			expr = merged
+		} else if merged != expr && session.Session.LockSession != nil {
+			markUncertainLocked(session.Session.LockSession, name, 0)
 		}
 		if old == expr {
 			return false

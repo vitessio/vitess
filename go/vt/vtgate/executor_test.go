@@ -5168,7 +5168,28 @@ func TestSetVarFlagsReplaceUncheckedList(t *testing.T) {
 		setTwice(t, env, session)
 		env.exec(t, session, "select release_lock('l') from dual")
 		assertSent(t, env.primaries["-20"],
-			sentQuery{sql: "set optimizer_switch = 'index_merge=off'", reservedID: lockID},
+			sentQuery{sql: "set optimizer_switch = 'default,index_merge=off'", reservedID: lockID},
+			sentQuery{sql: "select release_lock('l') from dual", reservedID: lockID},
+		)
+	})
+	t.Run("lock function between SETs", func(t *testing.T) {
+		// MySQL merges a list into the lock connection's, so the catch-up of
+		// a replaced list starts over with the default command
+		env := newSettingsEnv(t)
+		first := env.primaries["-20"]
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+		env.exec(t, session, "select get_lock('l', 1) from dual")
+		lockID := session.LockSession.ReservedId
+		first.SetResults([]*sqltypes.Result{evalResult("index_merge=off")})
+		env.exec(t, session, "set optimizer_switch = 'index_merge=off'")
+		env.exec(t, session, "select is_used_lock('l') from dual")
+		first.SetResults([]*sqltypes.Result{evalResult("mrr=off")})
+		env.exec(t, session, "set optimizer_switch = 'mrr=off'")
+		assert.Equal(t, "'mrr=off'", session.SystemVariables["optimizer_switch"])
+		sent(first)
+		env.exec(t, session, "select release_lock('l') from dual")
+		assertSent(t, first,
+			sentQuery{sql: "set optimizer_switch = 'default,mrr=off'", reservedID: lockID},
 			sentQuery{sql: "select release_lock('l') from dual", reservedID: lockID},
 		)
 	})
