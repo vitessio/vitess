@@ -181,7 +181,9 @@ func runFullStatusQuery(ctx context.Context, conn *dbconnpool.PooledDBConnection
 		return nil
 	}
 
-	sqlErr, ok := errors.AsType[*sqlerror.SQLError](err)
+	// A query that wraps its errors with vterrors, as the Group Replication
+	// probe does, hides the SQL error from errors.As: unwrap them first.
+	sqlErr, ok := errors.AsType[*sqlerror.SQLError](vterrors.UnwrapAll(err))
 	if !ok || (sqlErr.Number() != sqlerror.CRServerGone && sqlErr.Number() != sqlerror.CRServerLost) {
 		return err
 	}

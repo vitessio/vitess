@@ -216,6 +216,30 @@ func TestCollectFullStatusDataRetriesLostConnectionOnce(t *testing.T) {
 	})
 }
 
+// TestCollectFullStatusDataRetriesGroupReplicationStatusAfterLostConnection
+// covers a connection lost while probing Group Replication, which every
+// tablet does, also one that replicates asynchronously. The probe wraps its
+// errors with vterrors, whose wrapper hides the lost connection from
+// errors.As: without unwrapping it, the dropped connection fails FullStatus
+// rather than reconnecting.
+func TestCollectFullStatusDataRetriesGroupReplicationStatusAfterLostConnection(t *testing.T) {
+	db, mysqld := newCollectFullStatusDataTestMysqld(t)
+	const pluginQuery = "SELECT PLUGIN_STATUS FROM information_schema.PLUGINS WHERE PLUGIN_NAME = 'group_replication'"
+	var connectionClosed atomic.Bool
+	db.SetBeforeFunc(pluginQuery, func() {
+		if connectionClosed.CompareAndSwap(false, true) {
+			db.CloseAllConnections()
+		}
+	})
+
+	status, err := mysqld.CollectFullStatusData(t.Context())
+
+	require.NoError(t, err)
+	require.NotNil(t, status)
+	assert.Equal(t, 2, db.GetQueryCalledNum(pluginQuery))
+	assert.Nil(t, status.GroupReplicationStatus)
+}
+
 // TestCollectFullStatusDataRetriesVariablesAfterLostConnection covers a
 // connection lost while reading the mandatory variables. Nothing collects
 // FullStatus behind this batch, so without a retry a dropped connection turns
