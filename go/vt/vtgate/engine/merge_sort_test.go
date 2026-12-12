@@ -27,6 +27,7 @@ import (
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/test/utils"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/sqltypes"
@@ -422,11 +423,12 @@ func (sr *shardResult) StreamExecute(_ context.Context, _ VCursor, _ map[string]
 }
 
 // lateStream fails at once when fail is set. Otherwise it waits for the
-// context to end, then writes wrote, as a shard's catch-up writes the session
-// when its call returns.
+// context to end, signals cancelled, and returns only once release is closed,
+// as a shard's catch-up writes the session when its call returns.
 type lateStream struct {
-	fail  bool
-	wrote bool
+	fail      bool
+	cancelled chan struct{}
+	release   chan struct{}
 }
 
 func (s *lateStream) StreamExecute(ctx context.Context, _ VCursor, _ map[string]*querypb.BindVariable, _ bool, _ bool, _ func(*sqltypes.Result) error) error {
@@ -434,21 +436,35 @@ func (s *lateStream) StreamExecute(ctx context.Context, _ VCursor, _ map[string]
 		return errors.New("shard failed")
 	}
 	<-ctx.Done()
-	// a late write after the cancel, which a merge that doesn't wait misses
-	time.Sleep(10 * time.Millisecond)
-	s.wrote = true
+	close(s.cancelled)
+	<-s.release
 	return ctx.Err()
 }
 
 // TestMergeSortWaitsForStreams checks that MergeSort returns only after every
 // stream has returned, so no stream writes the session after the statement.
 func TestMergeSortWaitsForStreams(t *testing.T) {
-	failing, late := &lateStream{fail: true}, &lateStream{}
+	failing := &lateStream{fail: true}
+	late := &lateStream{cancelled: make(chan struct{}), release: make(chan struct{})}
 	ms := &MergeSort{
 		Primitives: []StreamExecutor{failing, late},
 		OrderBy:    evalengine.Comparison{{Col: 0, Type: evalengine.NewType(sqltypes.Int64, collations.CollationBinaryID)}},
 	}
-	err := ms.TryStreamExecute(t.Context(), &noopVCursor{}, nil, false, func(*sqltypes.Result) error { return nil })
-	require.EqualError(t, err, "shard failed")
-	require.True(t, late.wrote, "the stream still ran after MergeSort returned")
+	done := make(chan error, 1)
+	go func() {
+		done <- ms.TryStreamExecute(t.Context(), &noopVCursor{}, nil, false, func(*sqltypes.Result) error { return nil })
+	}()
+	<-late.cancelled
+	returned := func() bool {
+		select {
+		case err := <-done:
+			done <- err
+			return true
+		default:
+			return false
+		}
+	}
+	assert.Never(t, returned, 100*time.Millisecond, time.Millisecond, "MergeSort returned while a stream was still running")
+	close(late.release)
+	require.EqualError(t, <-done, "shard failed")
 }
