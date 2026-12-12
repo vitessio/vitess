@@ -38,7 +38,6 @@ We will form a bootstrap Steering Committee to serve for one year. The responsib
 * Derek Perkins @derekperkins
 * Matt Lord @mattlord
 * Rohit Nayak @rohit-nayak-ps
-* Tim Vaillancourt @timvaillancourt
 
 ## Credits
 This document was inspired by

@@ -59,7 +59,7 @@ func SaveMirrorRules(ctx context.Context, ts *topo.Server, rules map[string]map[
 	if rules == nil {
 		rules = map[string]map[string]float32{} // log {} rather than null
 	}
-	log.V(2).Info("Saving mirror rules", slog.Any("mirror_rules", rules))
+	log.Debug("Saving mirror rules", slog.Any("mirror_rules", rules))
 
 	rrs := &vschemapb.MirrorRules{Rules: make([]*vschemapb.MirrorRule, 0)}
 	for fromTable, mrs := range rules {

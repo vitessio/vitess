@@ -49,6 +49,21 @@ import (
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 )
 
+// TestSetStateFailureClassified checks that a failed state save is classified
+// by the error that broke it, not by an errno marker in the message it saves,
+// such as a DDL statement's comment.
+func TestSetStateFailureClassified(t *testing.T) {
+	dbClient := binlogplayer.NewMockDBClient(t)
+	dbClient.ExpectRequestRE("update _vt.vreplication set state='Stopped'", nil, sqlerror.NewSQLError(sqlerror.ERLockWaitTimeout, "HY000", "Lock wait timeout exceeded; try restarting transaction"))
+	stats := binlogplayer.NewStats()
+	t.Cleanup(stats.Stop)
+	vr := &vreplicator{id: 1, dbClient: newVDBClient(dbClient, stats, 0), stats: stats}
+
+	err := vr.setState(binlogdatapb.VReplicationWorkflowState_Stopped, "Stopped at DDL alter table t comment '(errno 1062) (sqlstate 23000)'")
+	require.ErrorContains(t, err, "Lock wait timeout")
+	assert.False(t, isUnrecoverableError(err))
+}
+
 func TestMaxQuerySize(t *testing.T) {
 	makeVR := func(dbClient binlogplayer.DBClient, relayLogMaxSize int) *vreplicator {
 		stats := binlogplayer.NewStats()
@@ -304,6 +319,11 @@ func TestPrimaryKeyEquivalentColumns(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			require.NoError(t, env.Mysqld.ExecuteSuperQuery(ctx, tt.ddl))
+			// Drop the table, so that tests that copy every source table, such
+			// as atomic copies, don't stream it.
+			t.Cleanup(func() {
+				require.NoError(t, env.Mysqld.ExecuteSuperQuery(ctx, "drop table "+tt.table))
+			})
 			conn, err := env.Mysqld.GetDbaConnection(ctx)
 			require.NoError(t, err, "could not connect to mysqld: %v", err)
 			defer conn.Close()

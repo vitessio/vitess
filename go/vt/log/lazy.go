@@ -19,18 +19,17 @@ package log
 import "log/slog"
 
 // LazyString defers building an expensive attribute value, such as proto text
-// or JSON, until the record is written, so records that are dropped (a V(n)
+// or JSON, until the record is written, so records that are dropped (a debug
 // level that is off, or a throttled logger) don't pay for it.
 //
-//	log.V(2).Info("Updated vschema", slog.Any("vschema", log.LazyString(func() string { ... })))
+//	log.Debug("Updated vschema", slog.Any("vschema", log.LazyString(func() string { ... })))
 type LazyString func() string
 
 func (f LazyString) LogValue() slog.Value {
 	return slog.StringValue(f())
 }
 
-// String returns the value for loggers that format attributes with fmt, such
-// as the glog backend.
+// String returns the value for callers that format attributes with fmt.
 func (f LazyString) String() string {
 	return f()
 }

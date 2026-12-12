@@ -6,8 +6,8 @@ The following is the full list, alphabetically ordered.
 * Derek Perkins ([derekperkins](https://github.com/derekperkins)) derek@nozzle.io
 * Florent Poinsard ([frouioui](https://github.com/frouioui)) florent@planetscale.com
 * Matt Lord ([mattlord](https://github.com/mattlord)) mattalord@gmail.com
+* Miguel Ángel Pastor Olivar ([migue](https://github.com/migue)) miguelinlas3@gmail.com
 * Mohamed Hamza ([mhamza15](https://github.com/mhamza15)) mhamza@fastmail.com
-* Tim Vaillancourt ([timvaillancourt](https://github.com/timvaillancourt)) tim@timvaillancourt.com
 
 ## Areas of expertise
 
@@ -39,7 +39,7 @@ frouioui, arthurschreiber
 mattlord
 
 ### Cluster Management
-mattlord, timvaillancourt
+mattlord, migue
 
 ### Java
 mattlord
@@ -54,10 +54,10 @@ mattlord
 derekperkins, mattlord
 
 ### High Availability
-mattlord, timvaillancourt
+mattlord, migue
 
 ### Security
-timvaillancourt, mattlord
+mattlord, migue
 
 ## Past Maintainers
 We thank the following past maintainers for their contributions.
@@ -89,4 +89,5 @@ We thank the following past maintainers for their contributions.
 * Sara Bee ([doeg](https://github.com/doeg))
 * Shlomi Noach ([shlomi-noach](https://github.com/shlomi-noach)) shlomi@planetscale.com
 * Sugu Sougoumarane ([sougou](https://github.com/sougou))
+* Tim Vaillancourt ([timvaillancourt](https://github.com/timvaillancourt)) tim@timvaillancourt.com
 * Vicent Marti ([vmg](https://github.com/vmg))

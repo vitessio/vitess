@@ -19,7 +19,6 @@ package tabletmanager
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"slices"
 	"sort"
@@ -867,7 +866,7 @@ func (tm *TabletManager) stopGroupReplicationLocked(ctx context.Context) (*repli
 			// replication group.
 			termStart := protoutil.TimeFromProto(tablet.PrimaryTermStartTime).UTC()
 			if err := tm.tmState.SetServingUnlessGroupReplicationNotServing(tablet.Type, termStart); err != nil {
-				log.Warn(fmt.Sprintf("SetServingType(serving=true) failed after leaving the replication group: %v", err))
+				log.Warn("SetServingType(serving=true) failed after leaving the replication group", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 			}
 		}()
 	}

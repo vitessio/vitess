@@ -59,3 +59,13 @@ func TestGloggerError(t *testing.T) {
 		assert.Equal(t, want, records[i]["grpc_message"])
 	}
 }
+
+func TestGloggerV(t *testing.T) {
+	gl := glogger{}
+
+	logtest.Capture(t, slog.LevelInfo)
+	assert.False(t, gl.V(2))
+
+	logtest.Capture(t, slog.LevelDebug)
+	assert.True(t, gl.V(2))
+}

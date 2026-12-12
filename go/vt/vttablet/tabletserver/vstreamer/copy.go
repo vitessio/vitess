@@ -39,7 +39,7 @@ import (
 func (uvs *uvstreamer) copy(ctx context.Context) error {
 	for len(uvs.tablesToCopy) > 0 {
 		tableName := uvs.tablesToCopy[0]
-		log.V(2).Info("Copystate not empty starting catchupAndCopy", slog.String("table", tableName))
+		log.Debug("Copystate not empty starting catchupAndCopy", slog.String("table", tableName))
 		if err := uvs.catchupAndCopy(ctx, tableName); err != nil {
 			uvs.vse.errorCounts.Add("Copy", 1)
 			return err
@@ -81,7 +81,11 @@ func (uvs *uvstreamer) catchup(ctx context.Context) error {
 	go func() {
 		uvs.stopPos = replication.Position{} // reset stopPos which was potentially set during fastforward
 		startPos := replication.EncodePosition(uvs.pos)
-		vs := uvs.newStartupVStreamer(ctx, startPos, "", uvs.send2, "catchup", uvs.options)
+		vs, err := uvs.newStartupVStreamer(ctx, startPos, "", uvs.send2, "catchup", uvs.options)
+		if err != nil {
+			errch <- err
+			return
+		}
 		uvs.setVs(vs)
 		errch <- vs.Stream()
 		uvs.setVs(nil)
@@ -127,7 +131,7 @@ func (uvs *uvstreamer) sendFieldEvent(ctx context.Context, gtid string, fieldEve
 		Type:       binlogdatapb.VEventType_FIELD,
 		FieldEvent: fieldEvent,
 	}}
-	log.V(2).Info("Sending field event",
+	log.Debug("Sending field event",
 		slog.Any("field_event", log.LazyString(func() string { return fmt.Sprint(fieldEvent) })),
 		slog.String("gtid", gtid),
 	)
@@ -267,7 +271,7 @@ func (uvs *uvstreamer) copyTable(ctx context.Context, tableName string) error {
 					return err
 				}
 			} else {
-				log.V(2).Info("Not starting fastforward",
+				log.Debug("Not starting fastforward",
 					slog.String("gtid", rows.Gtid),
 					slog.String("current_position", replication.EncodePosition(uvs.pos)),
 				)
@@ -307,7 +311,7 @@ func (uvs *uvstreamer) copyTable(ctx context.Context, tableName string) error {
 		}
 
 		if len(rows.Rows) == 0 {
-			log.V(2).Info("0 rows returned for table", slog.String("table", tableName))
+			log.Debug("0 rows returned for table", slog.String("table", tableName))
 			return nil
 		}
 
@@ -327,7 +331,7 @@ func (uvs *uvstreamer) copyTable(ctx context.Context, tableName string) error {
 			Rows:   []*querypb.Row{rows.Lastpk.CloneVT()},
 		})
 		qrLastPK := sqltypes.ResultToProto3(newLastPK)
-		log.V(2).Info("Calling sendEventsForRows", slog.String("gtid", rows.Gtid))
+		log.Debug("Calling sendEventsForRows", slog.String("gtid", rows.Gtid))
 		if err := uvs.sendEventsForRows(ctx, tableName, rows, qrLastPK); err != nil {
 			log.Info("sendEventsForRows returned error", slog.Any("error", err))
 			return err
@@ -336,7 +340,7 @@ func (uvs *uvstreamer) copyTable(ctx context.Context, tableName string) error {
 		uvs.inTransaction = false
 
 		uvs.setCopyState(tableName, qrLastPK)
-		log.V(2).Info("NewLastPK", slog.Any("last_pk", log.LazyString(func() string { return fmt.Sprint(qrLastPK) })))
+		log.Debug("NewLastPK", slog.Any("last_pk", log.LazyString(func() string { return fmt.Sprint(qrLastPK) })))
 		return nil
 	}, uvs.options)
 	if err != nil {
@@ -374,7 +378,10 @@ func (uvs *uvstreamer) fastForward(stopPos string) error {
 		slog.String("stop_position", stopPos),
 	)
 	uvs.stopPos, _ = replication.DecodePosition(stopPos)
-	vs := uvs.newStartupVStreamer(uvs.ctx, replication.EncodePosition(uvs.pos), "", uvs.send2, "fastforward", uvs.options)
+	vs, err := uvs.newStartupVStreamer(uvs.ctx, replication.EncodePosition(uvs.pos), "", uvs.send2, "fastforward", uvs.options)
+	if err != nil {
+		return err
+	}
 	uvs.setVs(vs)
 	return vs.Stream()
 }

@@ -73,7 +73,7 @@ func TestRestoreReplicationAfterBackupWithUnknownDurabilityPolicy(t *testing.T) 
 	require.NoError(t, err)
 
 	logger := logutil.NewMemoryLogger()
-	require.NotPanics(t, func() { tm.restoreReplicationAfterBackupLocked(ctx, tm.Tablet(), logger) })
+	require.NotPanics(t, func() { tm.restoreReplicationAfterBackupLocked(ctx, tm.Tablet(), logger, false) })
 	assert.Contains(t, logger.String(), "Failed to get durability with name durability_policy=a_policy_of_a_newer_version")
 	mu.Lock()
 	defer mu.Unlock()
@@ -124,7 +124,7 @@ func TestRestoreReplicationAfterBackupOnGroupMember(t *testing.T) {
 			require.NoError(t, err)
 
 			logger := logutil.NewMemoryLogger()
-			tm.restoreReplicationAfterBackupLocked(ctx, tm.Tablet(), logger)
+			tm.restoreReplicationAfterBackupLocked(ctx, tm.Tablet(), logger, false)
 			mu.Lock()
 			defer mu.Unlock()
 			assert.Equal(t, tt.wantSource, sourceSet, logger.String())

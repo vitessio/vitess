@@ -587,20 +587,31 @@ func (ts *Server) FindAllTabletAliasesInShard(ctx context.Context, keyspace, sha
 //
 // The tablet aliases are sorted by cell, then by UID.
 func (ts *Server) FindAllTabletAliasesInShardByCell(ctx context.Context, keyspace, shard string, cells []string) ([]*topodatapb.TabletAlias, error) {
+	// Read the CellInfo of each of the cells once, of every cell if the
+	// caller named none.
+	cis := ts.readCellInfos(ctx, cells, false /*strongRead*/)
+	defer cis.wait()
+	return ts.findAllTabletAliasesInShardByCell(ctx, keyspace, shard, cells, cis)
+}
+
+// findAllTabletAliasesInShardByCell is FindAllTabletAliasesInShardByCell
+// with the cells' CellInfo records already read: it lists the cells from
+// them when the caller named none, and connects to the cells from them.
+func (ts *Server) findAllTabletAliasesInShardByCell(ctx context.Context, keyspace, shard string, cells []string, cis *cellInfos) ([]*topodatapb.TabletAlias, error) {
 	span, ctx := trace.NewSpan(ctx, "topo.FindAllTabletAliasesInShardbyCell")
 	span.Annotate("keyspace", keyspace)
 	span.Annotate("shard", shard)
 	span.Annotate("num_cells", len(cells))
 	defer span.Finish()
-	var err error
 
 	// The caller intents to all cells
 	if len(cells) == 0 {
-		cells, err = ts.GetCellInfoNames(ctx)
-		if err != nil {
-			return nil, err
+		if cis.err != nil {
+			return nil, cis.err
 		}
+		cells = cis.cells()
 	}
+	connForCell := ts.connForCellInfos(cis)
 
 	// read the shard information to find the cells
 	si, err := ts.GetShard(ctx, keyspace, shard)
@@ -624,7 +635,7 @@ func (ts *Server) FindAllTabletAliasesInShardByCell(ctx context.Context, keyspac
 		wg.Add(1)
 		go func(cell string) {
 			defer wg.Done()
-			sri, err := ts.GetShardReplication(ctx, cell, keyspace, shard)
+			sri, err := ts.getShardReplication(ctx, cell, keyspace, shard, connForCell)
 			switch {
 			case err == nil:
 				mutex.Lock()
@@ -670,18 +681,22 @@ func (ts *Server) GetTabletsByShardCell(ctx context.Context, keyspace, shard str
 	span.Annotate("shard", shard)
 	span.Annotate("num_cells", len(cells))
 	defer span.Finish()
-	var err error
+
+	// Read the cells' CellInfo records once, for the replication graphs
+	// and the tablet records alike.
+	cis := ts.readCellInfos(ctx, cells, false /*strongRead*/)
+	defer cis.wait()
 
 	// if we get a partial result, we keep going. It most likely means
 	// a cell is out of commission.
-	aliases, err := ts.FindAllTabletAliasesInShardByCell(ctx, keyspace, shard, cells)
+	aliases, err := ts.findAllTabletAliasesInShardByCell(ctx, keyspace, shard, cells, cis)
 	if err != nil && !IsErrType(err, PartialResult) {
 		return nil, err
 	}
 
 	// get the tablets for the cells we were able to reach, forward
 	// ErrPartialResult from FindAllTabletAliasesInShard
-	result, gerr := ts.GetTabletList(ctx, aliases, nil)
+	result, gerr := ts.getTabletList(ctx, aliases, nil, ts.connForCellInfos(cis))
 	if gerr == nil && err != nil {
 		gerr = err
 	}
@@ -701,16 +716,21 @@ func (ts *Server) GetTabletMapForShard(ctx context.Context, keyspace, shard stri
 // the individual tablets, in which case the map is valid, but partial.
 // The map is indexed by topoproto.TabletAliasString(tablet alias).
 func (ts *Server) GetTabletMapForShardByCell(ctx context.Context, keyspace, shard string, cells []string) (map[string]*TabletInfo, error) {
+	// Read the cells' CellInfo records once, for the replication graphs
+	// and the tablet records alike.
+	cis := ts.readCellInfos(ctx, cells, false /*strongRead*/)
+	defer cis.wait()
+
 	// if we get a partial result, we keep going. It most likely means
 	// a cell is out of commission.
-	aliases, err := ts.FindAllTabletAliasesInShardByCell(ctx, keyspace, shard, cells)
+	aliases, err := ts.findAllTabletAliasesInShardByCell(ctx, keyspace, shard, cells, cis)
 	if err != nil && !IsErrType(err, PartialResult) {
 		return nil, err
 	}
 
 	// get the tablets for the cells we were able to reach, forward
 	// ErrPartialResult from FindAllTabletAliasesInShard
-	result, gerr := ts.GetTabletMap(ctx, aliases, nil)
+	result, gerr := ts.getTabletMap(ctx, aliases, nil, ts.connForCellInfos(cis))
 	if gerr == nil && err != nil {
 		gerr = err
 	}

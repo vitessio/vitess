@@ -179,10 +179,6 @@ func run(cmd *cobra.Command, args []string) (err error) {
 
 	cmd.Flags().Set("cells-to-watch", strings.Join(tpb.Cells, ","))
 
-	if f := cmd.Flags().Lookup("log_dir"); f != nil && !f.Changed {
-		cmd.Flags().Set("log_dir", "$VTDATAROOT/tmp")
-	}
-
 	env, err = vtenv.New(vtenv.Options{
 		MySQLServerVersion: servenv.MySQLServerVersion(),
 		TruncateUILen:      servenv.TruncateUILen,
@@ -238,7 +234,7 @@ func run(cmd *cobra.Command, args []string) (err error) {
 	} else {
 		dbconfigs.GlobalDBConfigs.InitWithSocket("", env.CollationEnv())
 		mysqld.Mysqld = mysqlctl.NewMysqld(&dbconfigs.GlobalDBConfigs)
-		servenv.OnClose(mysqld.Close)
+		servenv.OnClose(mysqld.Mysqld.Close)
 	}
 
 	// Tablet configuration and init.
@@ -360,6 +356,10 @@ func run(cmd *cobra.Command, args []string) (err error) {
 type vtcomboMysqld struct {
 	*mysqlctl.Mysqld
 }
+
+// Close implements the MysqlDaemon interface. All tablets share this daemon,
+// so stopping one tablet must not close it; vtcombo closes it at shutdown.
+func (mysqld *vtcomboMysqld) Close() {}
 
 // SetReplicationSource implements the MysqlDaemon interface
 func (mysqld *vtcomboMysqld) SetReplicationSource(ctx context.Context, host string, port int32, heartbeatInterval float64, stopReplicationBefore bool, startReplicationAfter bool) error {

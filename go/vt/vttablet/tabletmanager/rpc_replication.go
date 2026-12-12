@@ -1007,14 +1007,14 @@ func (tm *TabletManager) revertDemotionWithGroupDecisionLocked(ctx context.Conte
 		reason = groupReplicationDemotionRevertUndecided
 		log.Warn("Group replication: cannot decide whether the tablet serves after the failed demotion, it stays read-only and does not serve", slog.Any("error", err))
 		if err := tm.tmState.SetGroupReplicationNotServing(ctx, reason); err != nil {
-			log.Warn(fmt.Sprintf("SetGroupReplicationNotServing failed during revert: %v", err))
+			log.Warn("SetGroupReplicationNotServing failed during revert", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		}
 	}
 	if reason == "" && fence.decidedSince(fences) {
 		reason = fence.lastReason()
 		log.Warn("Group replication: MySQL was fenced while the tablet decided to serve after the failed demotion", slog.String("reason", reason))
 		if err := tm.tmState.SetGroupReplicationNotServing(ctx, reason); err != nil {
-			log.Warn(fmt.Sprintf("SetGroupReplicationNotServing failed during revert: %v", err))
+			log.Warn("SetGroupReplicationNotServing failed during revert", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		}
 	}
 	if reason != "" {
@@ -1030,10 +1030,10 @@ func (tm *TabletManager) revertDemotionWithGroupDecisionLocked(ctx context.Conte
 	if makeWritable {
 		log.Info("reverting read-only by redoing prepared transactions")
 		if err := tm.redoPreparedTransactionsAndSetReadWrite(ctx); err != nil {
-			log.Warn(fmt.Sprintf("RedoPreparedTransactionsAndSetReadWrite failed during revert: %v", err))
+			log.Warn("RedoPreparedTransactionsAndSetReadWrite failed during revert", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 			tm.groupReplicationRedoPending.Store(true)
 			if err := tm.tmState.SetGroupReplicationNotServing(ctx, groupReplicationDemotionRevertFailed); err != nil {
-				log.Warn(fmt.Sprintf("SetGroupReplicationNotServing failed during revert: %v", err))
+				log.Warn("SetGroupReplicationNotServing failed during revert", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 			}
 			return
 		}
@@ -1048,7 +1048,7 @@ func (tm *TabletManager) revertDemotionWithGroupDecisionLocked(ctx context.Conte
 		log.Info("reverting query service to serving")
 		// A reason set since the decision stands.
 		if err := tm.tmState.SetServingUnlessGroupReplicationNotServing(tablet.Type, termStart); err != nil {
-			log.Warn(fmt.Sprintf("SetServingType(serving=true) failed during revert: %v", err))
+			log.Warn("SetServingType(serving=true) failed during revert", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		}
 	}
 }
@@ -1163,6 +1163,11 @@ func (tm *TabletManager) UndoDemotePrimary(ctx context.Context, semiSync bool) e
 	}
 	tm.groupReplicationDemoted.Store(false)
 
+	// A replica whose replication initialization is deferred does not serve
+	// until it completes.
+	if tablet.Type != topodatapb.TabletType_PRIMARY && tm.tmState.replicationInitPending() {
+		return nil
+	}
 	// Update serving graph. A not-serving reason set since the decision above stands.
 	log.Info("UndoDemotePrimary re-enabling query service")
 	tm.tmState.ClearGroupReplicationNotServingBeforeChange(servingGen)

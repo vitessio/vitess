@@ -28,6 +28,9 @@ import (
 	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vtctl/reparentutil/policy"
 
+	"vitess.io/vitess/go/mysql"
+	"vitess.io/vitess/go/mysql/replication"
+	"vitess.io/vitess/go/netutil"
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/mysqlctl"
@@ -105,12 +108,9 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 		return err
 	}
 
-	// Perform any requested pre backup initialization queries.
-	if err := mysqlctl.ExecuteBackupInitSQL(ctx, &backupParams); err != nil {
-		return vterrors.Wrap(err, "failed to execute backup init SQL queries")
-	}
-
-	// Prevent concurrent backups, and record stats
+	// Prevent concurrent backups, and record stats. The init SQL queries are
+	// part of the backup, so it begins before they run: a backup that is
+	// refused runs none, and the tablet reports the backup while they run.
 	backupMode := backupModeOnline
 	if engine.ShouldDrainForBackup(req) {
 		backupMode = backupModeOffline
@@ -119,6 +119,11 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 		return err
 	}
 	defer tm.endBackup(backupMode)
+
+	// Perform any requested pre backup initialization queries.
+	if err := mysqlctl.ExecuteBackupInitSQL(ctx, &backupParams); err != nil {
+		return vterrors.Wrap(err, "failed to execute backup init SQL queries")
+	}
 
 	var originalType topodatapb.TabletType
 	if engine.ShouldDrainForBackup(req) {
@@ -132,6 +137,10 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 			return err
 		}
 		originalType = tablet.Type
+		// No deferral starts while the backup holds the action lock, but the
+		// watcher can end one from a sample taken before the backup: decide the
+		// cleanup now.
+		deferred := tm.tmState.replicationInitPending()
 		// A primary's semi-sync is restored from the policy in effect now, so a
 		// policy that can't be read refuses the backup before the type changes.
 		// VTOrc reconciles a later policy change once the primary serves again.
@@ -187,7 +196,11 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 				return
 			}
 
-			tm.restoreReplicationAfterBackupLocked(bgCtx, tablet.Tablet, l)
+			// The steps below run while the backup holds the action lock, so a
+			// MySQL or topology call that does not return must not keep it.
+			replCtx, cancel := context.WithTimeout(context.Background(), topo.RemoteOperationTimeout)
+			defer cancel()
+			tm.restoreReplicationAfterBackupLocked(replCtx, tablet.Tablet, l, deferred)
 		}()
 
 		if err := tm.changeTypeLocked(ctx, topodatapb.TabletType_BACKUP, DBActionNone, SemiSyncActionUnset); err != nil {
@@ -208,8 +221,9 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 // active reparents are disabled, or when the shard's durability policy cannot be resolved. Nor does
 // it on a member of the shard's replication group (groupMemberOfShard): its MySQL replicates through
 // the group, which it rejoins through the sync loop or VTOrc, and must not replicate on the default
-// channel next to it.
-func (tm *TabletManager) restoreReplicationAfterBackupLocked(ctx context.Context, tablet *topodatapb.Tablet, l logutil.Logger) {
+// channel next to it. With deferred, the tablet's replication initialization is still pending: it
+// only restores the semi-sync role that entering BACKUP turned off (see below).
+func (tm *TabletManager) restoreReplicationAfterBackupLocked(ctx context.Context, tablet *topodatapb.Tablet, l logutil.Logger, deferred bool) {
 	tabletInfo, err := tm.TopoServer.GetTablet(ctx, tablet.Alias)
 	if err != nil {
 		l.Error("Failed to fetch updated tablet info", slog.Any("error", err))
@@ -250,6 +264,29 @@ func (tm *TabletManager) restoreReplicationAfterBackupLocked(ctx context.Context
 	semiSyncAction, err := tm.convertBoolToSemiSyncAction(ctx, isSemiSync)
 	if err != nil {
 		l.Error("Failed to convert bool to semisync action", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
+		return
+	}
+	// A deferred replication initialization leaves the source to VTOrc,
+	// a reparent or an operator, which choose it under the shard lock.
+	// This does not hold it, so it only restores the semi-sync role that
+	// entering BACKUP turned off, which can restart a running receiver
+	// from its configured source. It leaves semi-sync off on a receiver
+	// that runs from a source other than the shard primary, which may be
+	// the primary a reparent replaces.
+	if deferred {
+		status, err := tm.MysqlDaemon.ReplicationStatus(ctx)
+		if err != nil && !errors.Is(err, mysql.ErrNotReplica) {
+			l.Error("Leaving semi-sync off: cannot read the replication status", slog.Any("error", err))
+			return
+		}
+		// A receiver that is connecting acknowledges its source once it connects.
+		if err == nil && status.IOState != replication.ReplicationStateStopped && (status.SourceHost != shardPrimary.MysqlHostname || status.SourcePort != shardPrimary.MysqlPort) {
+			l.Info("Leaving semi-sync off: replication does not run from the shard primary", slog.String("source", netutil.JoinHostPort(status.SourceHost, status.SourcePort)))
+			return
+		}
+		if err := tm.fixSemiSyncAndReplication(ctx, tabletInfo.Type, semiSyncAction); err != nil {
+			l.Error("Failed to restore semi-sync", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
+		}
 		return
 	}
 	if err := tm.setReplicationSourceLocked(ctx, shardPrimary.Alias, 0, "", false, semiSyncAction, 0); err != nil {

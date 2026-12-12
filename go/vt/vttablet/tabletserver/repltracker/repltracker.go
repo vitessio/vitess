@@ -17,7 +17,7 @@ limitations under the License.
 package repltracker
 
 import (
-	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -121,7 +121,7 @@ func (rt *ReplTracker) SetHeartbeatWritesSuppressed(suppressed bool) {
 		return
 	}
 	rt.writesSuppressed = suppressed
-	log.Info(fmt.Sprintf("Replication Tracker: heartbeat writes suppressed: %v", suppressed))
+	log.Info("Replication Tracker: heartbeat writes suppressed changed", slog.Bool("suppressed", suppressed))
 	if !rt.isPrimary {
 		return
 	}
