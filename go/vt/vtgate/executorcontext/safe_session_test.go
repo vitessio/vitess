@@ -448,6 +448,21 @@ func TestSettingsSinceFlagsMark(t *testing.T) {
 	assert.Equal(t, "set optimizer_trace_features = default", cu.SQL, "a name the session doesn't store")
 }
 
+// TestSetSystemVariableMergesFlagsWhenReserved checks that a list of flags
+// merges into the stored one only in a reserved session. A session that
+// isn't reserved carries the list only in a SET_VAR hint, which MySQL ignores
+// whole when one flag is bad, so a SET replaces the list there.
+func TestSetSystemVariableMergesFlagsWhenReserved(t *testing.T) {
+	session := NewSafeSession(&vtgatepb.Session{})
+	session.SetSystemVariable("optimizer_switch", "'bogus=on'")
+	session.SetSystemVariable("optimizer_switch", "'index_merge=off'")
+	assert.Equal(t, "'index_merge=off'", session.SystemVariables["optimizer_switch"])
+
+	session.SetReservedConn(true)
+	session.SetSystemVariable("optimizer_switch", "'mrr=off'")
+	assert.Equal(t, "'index_merge=off,mrr=off'", session.SystemVariables["optimizer_switch"])
+}
+
 // TestSetSystemVariableToSend checks that a value stored ahead of a set
 // moves each current reserved connection to the new version, and that a
 // failed send restores the previous value and version.

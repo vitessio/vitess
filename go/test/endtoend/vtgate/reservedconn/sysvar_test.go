@@ -990,6 +990,23 @@ func TestFlagVariableCatchUp(t *testing.T) {
 	}
 }
 
+// TestFlagVariableMergesOnSettingsPool: a reserved session that holds no
+// reserved connection runs on the tablet's settings pool, which applies the
+// stored list, so a SET merges into it as MySQL does.
+func TestFlagVariableMergesOnSettingsPool(t *testing.T) {
+	conn, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	t.Cleanup(conn.Close)
+
+	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+	utils.Exec(t, conn, "set optimizer_trace = 'enabled=on'")
+	utils.Exec(t, conn, "select 1 from dual")
+	utils.Exec(t, conn, "set optimizer_trace = 'one_line=on'")
+	value, _ := connValue(t, conn, "optimizer_trace")
+	assert.Contains(t, value, "enabled=on")
+	assert.Contains(t, value, "one_line=on")
+}
+
 // TestSetExplicitDefaultsInTransaction: a SET of explicit_defaults_for_timestamp
 // inside a transaction fails with MySQL's 1766, stores nothing, and leaves
 // the transaction and the connections' values as they were.
@@ -1390,6 +1407,18 @@ func TestSetVarOnReservedConnections(t *testing.T) {
 		utils.AssertMatches(t, conn, "select get_lock('setvar_lock', 1) from dual", "[[INT64(1)]]")
 		utils.Exec(t, conn, "set optimizer_switch = 'bogus=on'")
 		utils.AssertMatches(t, conn, "select release_lock('setvar_lock') from dual", "[[INT64(1)]]")
+	})
+	t.Run("unchecked list replaced", func(t *testing.T) {
+		conn := connect(t)
+		// no statement checks the first list, and the second replaces it
+		utils.Exec(t, conn, "set optimizer_switch = 'bogus=on'")
+		utils.Exec(t, conn, "set optimizer_switch = 'index_merge=off'")
+		value, _ := connValue(t, conn, "optimizer_switch")
+		assert.Contains(t, value, "index_merge=off", "MySQL ignores a hint with a bad flag")
+		utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+		utils.Exec(t, conn, "create temporary table setvar_replaced(id bigint)")
+		value, _ = connValue(t, conn, "optimizer_switch")
+		assert.Contains(t, value, "index_merge=off")
 	})
 	t.Run("reserved connection", func(t *testing.T) {
 		conn := connect(t)

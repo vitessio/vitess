@@ -5125,6 +5125,55 @@ func TestUntargetedSetVarSendsToReservedConnections(t *testing.T) {
 	})
 }
 
+// TestSetVarFlagsReplaceUncheckedList: in a session that isn't reserved, no
+// statement checks a list of flags, which goes only in a SET_VAR hint, and
+// MySQL ignores the whole hint when one flag is bad. So a SET replaces the
+// stored list, as on main, and a bad flag doesn't outlive the next SET.
+func TestSetVarFlagsReplaceUncheckedList(t *testing.T) {
+	setTwice := func(t *testing.T, env *settingsEnv, session *econtext.SafeSession) {
+		first := env.primaries["-20"]
+		for _, value := range []string{"bogus=on", "index_merge=off"} {
+			first.SetResults([]*sqltypes.Result{evalResult(value)})
+			env.exec(t, session, "set optimizer_switch = '"+value+"'")
+		}
+		assert.False(t, session.InReservedConn())
+		assert.Equal(t, "'index_merge=off'", session.SystemVariables["optimizer_switch"])
+		sent(first)
+	}
+	hint := "select /*+ SET_VAR(optimizer_switch = 'index_merge=off') */ 1 from `user` where id = 1"
+	t.Run("no connection", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+		setTwice(t, env, session)
+		env.exec(t, session, firstShard)
+		assertSent(t, env.primaries["-20"], sentQuery{sql: hint})
+	})
+	t.Run("transaction with no reserved connection", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+		env.exec(t, session, "begin")
+		env.exec(t, session, firstShard)
+		setTwice(t, env, session)
+		env.exec(t, session, firstShard)
+		stmts := sqls(sent(env.primaries["-20"]))
+		require.Len(t, stmts, 1)
+		assert.Equal(t, hint, stmts[0])
+		env.exec(t, session, "commit")
+	})
+	t.Run("only a lock connection", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+		env.exec(t, session, "select get_lock('l', 1) from dual")
+		lockID := session.LockSession.ReservedId
+		setTwice(t, env, session)
+		env.exec(t, session, "select release_lock('l') from dual")
+		assertSent(t, env.primaries["-20"],
+			sentQuery{sql: "set optimizer_switch = 'index_merge=off'", reservedID: lockID},
+			sentQuery{sql: "select release_lock('l') from dual", reservedID: lockID},
+		)
+	})
+}
+
 // TestLockConnectionCatchesUpAfterSet: an untargeted SET doesn't send to the
 // lock connection. The lock connection catches up before its next lock
 // function. A value MySQL refuses there doesn't fail the lock function, so

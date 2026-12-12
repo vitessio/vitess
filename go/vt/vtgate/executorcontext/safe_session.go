@@ -1061,7 +1061,12 @@ func (session *SafeSession) SetSystemVariableToSend(name string, expr string, ta
 // changed.
 func (session *SafeSession) setSystemVariableLocked(name string, expr string) bool {
 	if old, ok := session.SystemVariables[name]; ok {
-		expr = sysvars.MergeFlags(name, old, expr)
+		// A session that isn't reserved carries a list of flags only in a
+		// SET_VAR hint, which MySQL ignores whole when one flag is bad, and
+		// no statement checks the list. So a SET replaces it, as on main.
+		if session.Session.InReservedConn {
+			expr = sysvars.MergeFlags(name, old, expr)
+		}
 		if old == expr {
 			return false
 		}
