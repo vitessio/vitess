@@ -1092,10 +1092,20 @@ func shardCustomer(t *testing.T, testReverse bool, cells []*Cell, sourceCellOrAl
 			require.NoError(t, err)
 			defer productConn.Close()
 			execQuery(t, productConn, "lock table customer read")
-			unlockTable := sync.OnceFunc(func() {
-				execQuery(t, productConn, "unlock tables")
-			})
-			defer unlockTable()
+			// Unlock the table only once, and return any error so that we assert on
+			// it outside the sync.Once: a failed assertion inside it would exit the
+			// goroutine, which sync.Once does not expect.
+			var unlockOnce sync.Once
+			var unlockErr error
+			unlockTable := func() error {
+				unlockOnce.Do(func() {
+					_, unlockErr = productConn.ExecuteFetch("unlock tables", 1, false)
+				})
+				return unlockErr
+			}
+			defer func() {
+				assert.NoError(t, unlockTable())
+			}()
 			_, err = execVtgateQuery(vtgateConn, defaultTargetKs, "insert into customer(cid, name) values(2000, 'reverseCatchupCustomer')")
 			require.NoError(t, err)
 			vtctldLog, err := os.ReadFile(vc.Vtctld.ErrorLog)
@@ -1103,11 +1113,15 @@ func shardCustomer(t *testing.T, testReverse bool, cells []*Cell, sourceCellOrAl
 			vtctldLogOffset := len(vtctldLog)
 			cancelStarted := fmt.Sprintf("cancelMigration (%s): starting", reverseWorkflow)
 			reverseTimeout := 10 * time.Second
+			// --timeout bounds each phase of the switch, so we also bound the whole
+			// command, which otherwise defaults to an hour.
+			reverseActionTimeout := reverseTimeout + defaultTimeout
 			reverseDone := make(chan struct{})
 			go func() {
 				defer close(reverseDone)
 				out, err = vc.VtctldClient.ExecuteCommandWithOutput(workflowType, "--workflow", workflow, "--target-keyspace", defaultTargetKs,
-					"ReverseTraffic", "--tablet-types=primary", "--timeout", reverseTimeout.String())
+					"ReverseTraffic", "--tablet-types=primary", "--timeout", reverseTimeout.String(),
+					"--action-timeout", reverseActionTimeout.String())
 			}()
 			canceling := false
 			waitDeadline := time.After(reverseTimeout + defaultTimeout)
@@ -1126,8 +1140,13 @@ func shardCustomer(t *testing.T, testReverse bool, cells []*Cell, sourceCellOrAl
 					}
 				}
 			}
-			unlockTable()
-			<-reverseDone
+			require.NoError(t, unlockTable())
+			// The command exits by its --action-timeout at the latest.
+			select {
+			case <-reverseDone:
+			case <-time.After(reverseActionTimeout + defaultTimeout):
+				require.FailNow(t, "ReverseTraffic did not finish", "it did not exit within its action timeout of %v", reverseActionTimeout)
+			}
 			require.True(t, canceling, "ReverseTraffic did not cancel the switch after its catch-up wait timed out: %s", out)
 			require.Error(t, err)
 			require.Contains(t, out, "failed to sync up replication between the source and target")
