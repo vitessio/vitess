@@ -297,7 +297,15 @@ func (qb *queryBuilder) joinWith(other *queryBuilder, onCondition sqlparser.Expr
 		}
 	}
 
-	qb.mergeWhereClauses(stmt, otherStmt)
+	if joinType == sqlparser.LeftJoinType {
+		// The nullable input's predicates must be evaluated before null extension.
+		// A filter from outside the join remains above the join in the operator tree.
+		if rhsPredicate := otherStmt.GetWherePredicate(); rhsPredicate != nil {
+			onCondition = qb.ctx.SemTable.AndExpressions(onCondition, rhsPredicate)
+		}
+	} else {
+		qb.mergeWhereClauses(stmt, otherStmt)
+	}
 
 	var newFromClause []sqlparser.TableExpr
 	switch joinType {

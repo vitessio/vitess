@@ -62,6 +62,62 @@ func TestReferenceRouting(t *testing.T) {
 	conn, closer := start(t)
 	defer closer()
 
+	// Mirror only the rows supplied by this suite's TestMain, in an
+	// independent plain MySQL server where a reference row exists once.
+	mysqlParams, closeMySQL, err := utils.NewMySQL(clusterInstance, shardedKeyspaceName, shardedSQLSchema, `
+		CREATE TABLE zip_detail (
+			id BIGINT NOT NULL AUTO_INCREMENT,
+			zip_id BIGINT NOT NULL,
+			discontinued_at DATE,
+			PRIMARY KEY(id)
+		) ENGINE=InnoDB;
+		INSERT INTO zip_detail(id, zip_id, discontinued_at)
+		VALUES (1, 1, '2022-05-13'), (2, 2, '2022-08-15');
+		INSERT INTO delivery_failure(id, zip_detail_id)
+		VALUES (1, 1), (2, 2), (3, 3);`)
+	require.NoError(t, err)
+	t.Cleanup(closeMySQL)
+	mysqlConn, err := mysql.Connect(t.Context(), &mysqlParams)
+	require.NoError(t, err)
+	t.Cleanup(mysqlConn.Close)
+
+	t.Run("Reference rows are preserved once across shards", func(t *testing.T) {
+		utils.AssertMatchesCompareMySQL(
+			t,
+			conn,
+			mysqlConn,
+			`SELECT zd.id, COUNT(*), COUNT(df.id)
+			 FROM sks.zip_detail AS zd
+			 LEFT JOIN (sks.delivery_failure AS df
+			   JOIN sks.delivery_failure AS other ON other.id = df.id AND df.id != 2)
+			   ON df.zip_detail_id = zd.id
+			 GROUP BY zd.id ORDER BY zd.id`,
+			`[[INT64(1) INT64(1) INT64(1)] [INT64(2) INT64(1) INT64(0)]]`,
+		)
+	})
+
+	t.Run("Reference rows survive a nullable vindex bind", func(t *testing.T) {
+		const prepareSQL = `PREPARE ref_left_join FROM '
+			SELECT zd.id, df.id
+			FROM sks.zip_detail AS zd
+			LEFT JOIN (SELECT id, zip_detail_id FROM sks.delivery_failure WHERE id = ?) AS df
+			  ON df.zip_detail_id = zd.id
+			ORDER BY zd.id'`
+		utils.Exec(t, conn, prepareSQL)
+		t.Cleanup(func() { utils.Exec(t, conn, "DEALLOCATE PREPARE ref_left_join") })
+		utils.Exec(t, mysqlConn, prepareSQL)
+		t.Cleanup(func() { utils.Exec(t, mysqlConn, "DEALLOCATE PREPARE ref_left_join") })
+
+		utils.Exec(t, conn, "SET @df_id = 1")
+		utils.Exec(t, mysqlConn, "SET @df_id = 1")
+		utils.AssertMatchesCompareMySQL(t, conn, mysqlConn, "EXECUTE ref_left_join USING @df_id",
+			"[[INT64(1) INT64(1)] [INT64(2) NULL]]")
+		utils.Exec(t, conn, "SET @df_id = NULL")
+		utils.Exec(t, mysqlConn, "SET @df_id = NULL")
+		utils.AssertMatchesCompareMySQL(t, conn, mysqlConn, "EXECUTE ref_left_join USING @df_id",
+			"[[INT64(1) NULL] [INT64(2) NULL]]")
+	})
+
 	// INSERT should route an unqualified zip_detail to unsharded keyspace.
 	utils.Exec(t, conn, "INSERT INTO zip_detail(id, zip_id, discontinued_at) VALUES(3, 1, DATE('2022-12-03'))")
 	// Verify with qualified zip_detail queries to each keyspace. The unsharded

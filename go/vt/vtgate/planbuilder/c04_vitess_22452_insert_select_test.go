@@ -1,0 +1,54 @@
+/*
+Copyright 2019 The Vitess Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package planbuilder
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"vitess.io/vitess/go/test/vschemawrapper"
+	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vtgate/engine"
+)
+
+func TestReferenceLeftJoinInsertSelectKeepsReadSideAtGateway(t *testing.T) {
+	vschema := loadSchema(t, "vschemas/schema.json", true)
+	vw, err := vschemawrapper.NewVschemaWrapper(vtenv.NewTestEnv(), vschema, TestBuilder)
+	require.NoError(t, err)
+	const sql = `insert into main.unsharded(id, col)
+		select r.id, e.id from user.ref as r
+		left join (user.user as e join user.user_extra as ue on ue.user_id = e.id and e.id != 2)
+		on r.col = e.col`
+	plan, err := TestBuilder(sql, vw, vw.CurrentDb())
+	require.NoError(t, err)
+	insert, ok := plan.Instructions.(*engine.InsertSelect)
+	require.Truef(t, ok, "expected cross-keyspace INSERT SELECT, got %T", plan.Instructions)
+	var gatewayJoin bool
+	var walk func(engine.Primitive)
+	walk = func(p engine.Primitive) {
+		if _, ok := p.(*engine.Join); ok {
+			gatewayJoin = true
+		}
+		inputs, _ := p.Inputs()
+		for _, input := range inputs {
+			walk(input)
+		}
+	}
+	walk(insert.Input)
+	require.Truef(t, gatewayJoin, "reference-left join must not scatter replicated reference rows: %T", insert.Input)
+}

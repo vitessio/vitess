@@ -178,24 +178,32 @@ func tryMergeApplyJoin(in *ApplyJoin, ctx *plancontext.PlanningContext) (_ Opera
 	// Example scenario:
 	// Before merge: routing based on predicates like ':lhs_col = rhs.col'.
 	// After merge: predicate rewritten to 'lhs.col = rhs.col', making this predicate invalid for routing.
-	r.Routing = r.Routing.resetRoutingLogic(ctx)
-
-	// Verify if the LHS is a Route operator, which is required for this rewrite.
+	// Verify if the LHS is a Route operator before replaying the predicates.
 	rb, ok := in.LHS.(*Route)
 	success := "pushed ApplyJoin under Route"
 	if !ok {
-		// Unexpected scenario: LHS is not a Route; abort rewrite.
 		debugNoRewrite("apply join merge blocked: LHS is not a Route")
 		return in, NoRewrite
 	}
 
-	// Special case: If LHS is a DualRouting AND the join isn't INNER or targeting a single shard,
-	// we cannot safely perform this rewrite.
-	if _, isDual := rb.Routing.(*DualRouting); isDual &&
-		(!jm.joinType.IsInner() && !r.Routing.OpCode().IsSingleShard()) {
+	_, isAnyShard := rb.Routing.(*AnyShardRouting)
+	preservesReference := isAnyShard && jm.joinType == sqlparser.LeftJoinType &&
+		!isJoinDMLTarget(ctx, in.LHS) && !isJoinDMLTarget(ctx, in.RHS)
+	if preservesReference {
+		if _, ok := r.Routing.(*ShardedRouting); ok {
+			// Replay mutates sharded routing. Keep the original intact if
+			// the rewritten route can no longer retain the preserved rows.
+			r.Routing = r.Routing.Clone()
+		}
+	}
+	r.Routing = r.Routing.resetRoutingLogic(ctx)
+
+	_, isDual := rb.Routing.(*DualRouting)
+	if isDual && !jm.joinType.IsInner() && !r.Routing.OpCode().IsSingleShard() ||
+		preservesReference && !jm.guaranteesReferenceJoinDestination(r.Routing) {
 		// to check the resulting opcode, we've used the original predicates.
 		// Since we are not using them, we need to restore the argument versions of the predicates
-		debugNoRewrite("apply join merge blocked: dual routing with non-inner join and multi-shard target")
+		debugNoRewrite("apply join merge blocked: replicated left input with non-inner join and target without a guaranteed single shard")
 		return in, NoRewrite
 	}
 

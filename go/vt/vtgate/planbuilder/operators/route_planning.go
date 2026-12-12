@@ -302,7 +302,13 @@ func mergeOrJoin(ctx *plancontext.PlanningContext, lhs, rhs Operator, joinPredic
 		return newPlan, Rewrote("merge routes into single operator")
 	}
 
-	checkCrossKeyspaceOp(ctx, lhs, rhs, "JOIN")
+	// A failed merge does not itself select a reference alternate. Before
+	// granting a keyspace exception for this read, use the real local copy.
+	if localLHS, handled := referenceLeftJoinInput(ctx, lhs, rhs, joinType); handled {
+		lhs = localLHS
+	} else {
+		checkCrossKeyspaceOp(ctx, lhs, rhs, "JOIN")
+	}
 
 	if len(joinPredicates) > 0 && requiresSwitchingSides(ctx, rhs) {
 		if !joinType.IsCommutative() || requiresSwitchingSides(ctx, lhs) {
@@ -328,6 +334,65 @@ func mergeOrJoin(ctx *plancontext.PlanningContext, lhs, rhs Operator, joinPredic
 	}
 
 	return join, Rewrote("logical join to applyJoin ")
+}
+
+// referenceLeftJoinInput chooses a complete local copy when a left join
+// stays at VTGate. Alternates that represent only a pre-merge input must have
+// been dropped by the merge that changed that input.
+func referenceLeftJoinInput(ctx *plancontext.PlanningContext, lhs, rhs Operator, joinType sqlparser.JoinType) (Operator, bool) {
+	l, lok := lhs.(*Route)
+	r, rok := rhs.(*Route)
+	if !lok || !rok || joinType != sqlparser.LeftJoinType ||
+		isJoinDMLTarget(ctx, l) || isJoinDMLTarget(ctx, r) {
+		return lhs, false
+	}
+	routing, ok := l.Routing.(*AnyShardRouting)
+	if !ok || (routing.OpCode() != engine.Reference && len(routing.Alternates) == 0) {
+		return lhs, false
+	}
+	left, right := crossKeyspaceAccountable(l), crossKeyspaceAccountable(r)
+	if left == nil || right == nil || left == right {
+		return lhs, false
+	}
+	if alternate := routing.AlternateInKeyspace(right); alternate != nil &&
+		crossKeyspaceAccountable(alternate) == right && sameDirectReferenceInput(l, alternate) {
+		replacement := *l
+		replacement.Source = Clone(alternate.Source)
+		replacement.Routing = alternate.Routing.Clone()
+		return &replacement, true
+	}
+	// Check actual keyspaces; an alternate that won't be used is not a reason
+	// to bypass the configured cross-keyspace read restriction.
+	enforceCrossKeyspacePair(ctx, left, right, "JOIN")
+	return lhs, true
+}
+
+// sameDirectReferenceInput rejects alternates built before a derived-table,
+// filtering, grouping, or limit operator was attached to the route.
+func sameDirectReferenceInput(original, alternate *Route) bool {
+	a, aok := original.Source.(*Table)
+	b, bok := alternate.Source.(*Table)
+	if !aok || !bok || a.QTable == nil || b.QTable == nil ||
+		a.QTable.Alias == nil || b.QTable.Alias == nil ||
+		len(original.MergedWith) != 0 || len(original.Conditions) != 0 ||
+		a.QTable.ID != b.QTable.ID ||
+		!sqlparser.Equals.SliceOfExpr(a.QTable.Predicates, b.QTable.Predicates) ||
+		!sqlparser.Equals.SliceOfRefOfColName(a.Columns, b.Columns) {
+		return false
+	}
+	name := func(q *QueryTable) string {
+		if !q.Alias.As.IsEmpty() {
+			return q.Alias.As.String()
+		}
+		return q.Table.Name.String()
+	}
+	if name(a.QTable) != name(b.QTable) {
+		return false
+	}
+	// A physical table name may differ. Compare all other AST metadata.
+	n := sqlparser.CloneRefOfAliasedTableExpr(a.QTable.Alias)
+	n.Expr, n.As = b.QTable.Alias.Expr, b.QTable.Alias.As
+	return sqlparser.Equals.RefOfAliasedTableExpr(n, b.QTable.Alias)
 }
 
 // checkCrossKeyspaceOp checks if the given operators would create a cross-keyspace operation
@@ -381,6 +446,10 @@ func checkCrossKeyspacePair(ctx *plancontext.PlanningContext, lhs, rhs Operator,
 		return
 	}
 
+	enforceCrossKeyspacePair(ctx, lhsKs, rhsKs, opType)
+}
+
+func enforceCrossKeyspacePair(ctx *plancontext.PlanningContext, lhsKs, rhsKs *vindexes.Keyspace, opType string) {
 	if sqlparser.AllowCrossKeyspaceReadsDirective(ctx.Statement) {
 		return
 	}

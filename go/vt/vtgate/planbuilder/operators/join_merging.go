@@ -18,9 +18,12 @@ package operators
 
 import (
 	"fmt"
+	"strconv"
 
+	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vtgate/engine"
+	"vitess.io/vitess/go/vt/vtgate/evalengine"
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/plancontext"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
 )
@@ -35,6 +38,9 @@ func (jm *joinMerger) mergeJoinInputs(ctx *plancontext.PlanningContext, lhs, rhs
 		return nil
 	}
 
+	lhsTarget := isJoinDMLTarget(ctx, lhsRoute)
+	rhsTarget := isJoinDMLTarget(ctx, rhsRoute)
+	jm.derivedRHSHasLimitOne = derivedRouteUsesLimitOne(rhsRoute)
 	switch {
 	// We clone the right hand side and try and push all the join predicates that are solved entirely by that side.
 	// If a dual is on the left side, and it is a left join (all right joins are changed to left joins), then we can only merge if the right side is a single sharded routing.
@@ -63,8 +69,28 @@ func (jm *joinMerger) mergeJoinInputs(ctx *plancontext.PlanningContext, lhs, rhs
 		newrouting := mergeAnyShardRoutings(ctx, routingA.(*AnyShardRouting), routingB.(*AnyShardRouting), jm.predicates, jm.joinType)
 		return jm.merge(ctx, lhsRoute, rhsRoute, newrouting)
 
+	// An empty nullable input does not eliminate rows from the preserved input.
+	// When the nullable input is the write target, don't route that
+	// write through the preserved reference replica.
+	case b == none && sameKeyspace && jm.joinType == sqlparser.LeftJoinType &&
+		!(a == anyShard && rhsTarget):
+		// An alternate still describes only the pre-join input. Reusing it
+		// could discard the nullable table when a later merge changes keyspaces.
+		if original, ok := routingA.(*AnyShardRouting); ok {
+			preserved := *original
+			preserved.Alternates = nil
+			routingA = &preserved
+		}
+		return jm.merge(ctx, lhsRoute, rhsRoute, routingA)
+
 	// an unsharded/reference route can be merged with anything going to that keyspace
 	case a == anyShard && sameKeyspace:
+		// A replicated row exists on every shard. Scattering can duplicate
+		// it, and a vindex route can resolve to zero shards even if marked single-shard.
+		if !lhsTarget && !rhsTarget && jm.joinType == sqlparser.LeftJoinType && !jm.guaranteesReferenceJoinDestination(routingB) {
+			debugNoRewrite("apply join merge blocked: reference routing with non-inner join type %s and routing %s without a guaranteed single shard", jm.joinType.ToString(), routingB.OpCode().String())
+			return nil
+		}
 		return jm.merge(ctx, lhsRoute, rhsRoute, routingB)
 	case b == anyShard && sameKeyspace:
 		return jm.merge(ctx, lhsRoute, rhsRoute, routingA)
@@ -100,6 +126,77 @@ func (jm *joinMerger) mergeJoinInputs(ctx *plancontext.PlanningContext, lhs, rhs
 		}
 		return nil
 	}
+}
+
+// isJoinDMLTarget tests the actual input aliases, not the top-level statement type.
+func isJoinDMLTarget(ctx *plancontext.PlanningContext, input Operator) bool {
+	return TableID(input).IsOverlapping(ctx.SemTable.DMLTargets)
+}
+
+// The exception only applies to the original, directly derived RHS limit.
+func derivedRouteUsesLimitOne(route *Route) bool {
+	horizon, ok := route.Source.(*Horizon)
+	if !ok || !horizon.IsDerived() {
+		return false
+	}
+	query, ok := horizon.Query.(*sqlparser.Select)
+	if !ok || query.Limit == nil || query.Limit.Offset != nil {
+		return false
+	}
+	limit, ok := query.Limit.Rowcount.(*sqlparser.Literal)
+	return ok && limit.Type == sqlparser.IntVal && limit.Val == "1"
+}
+
+// guaranteesReferenceJoinDestination rules out routing that can target zero
+// or multiple shards. A built-in hash vindex with an integer literal has
+// exactly one keyspace ID regardless of vcursor or bind variables.
+func (jm *joinMerger) guaranteesReferenceJoinDestination(routing Routing) bool {
+	sharded, ok := routing.(*ShardedRouting)
+	if !ok {
+		return routing.OpCode().IsSingleShard()
+	}
+	// For a known literal destination, keep ordinary equality joins on the
+	// shard so MySQL can evaluate window and aggregate projections. Preserve
+	// the previously verified narrow non-equi LIMIT 1 form as well.
+	if len(jm.predicates) != 1 {
+		return false
+	}
+	comparison, ok := jm.predicates[0].(*sqlparser.ComparisonExpr)
+	if !ok || (comparison.Operator != sqlparser.EqualOp &&
+		!(comparison.Operator == sqlparser.LessThanOp && jm.derivedRHSHasLimitOne)) {
+		return false
+	}
+	if sharded.OpCode() != engine.EqualUnique || sharded.Selected == nil ||
+		len(sharded.Selected.Values) != 1 || len(sharded.Selected.ValueExprs) != 1 {
+		return false
+	}
+	if _, ok := sharded.Selected.FoundVindex.(*vindexes.Hash); !ok {
+		return false
+	}
+	literal, ok := sharded.Selected.ValueExprs[0].(*sqlparser.Literal)
+	if !ok || literal.Type != sqlparser.IntVal {
+		return false
+	}
+	id, err := strconv.ParseInt(literal.Val, 10, 64)
+	if err != nil || id < 0 || sharded.Selected.Values[0] == nil {
+		return false
+	}
+	// The planner may translate an equivalent expression instead of the
+	// raw AST node. Require matching integral values on both sides.
+	effective, ok := sharded.Selected.Values[0].IR().(*evalengine.Literal)
+	if !ok {
+		return false
+	}
+	value, err := (&evalengine.ExpressionEnv{}).Evaluate(effective)
+	if err != nil {
+		return false
+	}
+	sqlValue := value.Value(collations.Unknown)
+	if !sqlValue.IsIntegral() {
+		return false
+	}
+	effectiveID, err := sqlValue.ToInt64()
+	return err == nil && effectiveID == id
 }
 
 func mergeAnyShardRoutings(ctx *plancontext.PlanningContext, a, b *AnyShardRouting, joinPredicates []sqlparser.Expr, joinType sqlparser.JoinType) *AnyShardRouting {
@@ -141,7 +238,8 @@ type (
 	}
 
 	joinMerger struct {
-		predicates []sqlparser.Expr
+		predicates            []sqlparser.Expr
+		derivedRHSHasLimitOne bool
 		// joinType is permitted to store only 3 of the possible values
 		// NormalJoinType, StraightJoinType and LeftJoinType.
 		joinType sqlparser.JoinType
@@ -236,6 +334,19 @@ func newJoinMerge(predicates []sqlparser.Expr, joinType sqlparser.JoinType) *joi
 }
 
 func (jm *joinMerger) mergeShardedRouting(ctx *plancontext.PlanningContext, r1, r2 *ShardedRouting, op1, op2 *Route, conditions ...engine.Condition) *Route {
+	if jm.joinType == sqlparser.LeftJoinType {
+		// The nullable input can restrict matches, but cannot exclude shards
+		// of the preserved input, even when routing predicates are replayed.
+		routing := r1.Clone().(*ShardedRouting)
+		for _, v := range r2.VindexPreds {
+			// Retain candidates for later filters, not the nullable input's
+			// predicates or already selected options.
+			routing.VindexPreds = append(routing.VindexPreds, &VindexPlusPredicates{
+				TableID: v.TableID, ColVindex: v.ColVindex, nullExtended: true,
+			})
+		}
+		return jm.merge(ctx, op1, op2, routing, conditions...)
+	}
 	return jm.merge(ctx, op1, op2, mergeShardedRouting(r1, r2), conditions...)
 }
 
