@@ -23,6 +23,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1114,9 +1115,15 @@ func TestDeleteKeyspaceRoutingRulesStopsWhenKeyspaceLockIsLost(t *testing.T) {
 	_, unlockRoutingRules, err := env.ts.LockRoutingRules(ctx, "test")
 	require.NoError(t, err)
 	errCh := make(chan error, 1)
+	locksBefore := env.topoFactory.GetCallStats().Counts()["Lock"]
 	go func() {
 		errCh <- ts.deleteKeyspaceRoutingRules(lockCtx)
 	}()
+	// Wait until the update has asked for the routing rules lock, so that the
+	// keyspace lock is lost after any check made before that.
+	require.Eventually(t, func() bool {
+		return env.topoFactory.GetCallStats().Counts()["Lock"] > locksBefore
+	}, 10*time.Second, time.Millisecond)
 	loseKeyspaceLocks(env.topoFactory)
 	unlockRoutingRules(&err)
 	require.NoError(t, err)
@@ -1266,9 +1273,15 @@ func TestKeyspaceRoutingRulesUpdateStopsWhenKeyspaceLockIsLost(t *testing.T) {
 			_, unlockRoutingRules, err := env.ts.LockRoutingRules(ctx, "test")
 			require.NoError(t, err)
 			errCh := make(chan error, 1)
+			locksBefore := env.topoFactory.GetCallStats().Counts()["Lock"]
 			go func() {
 				errCh <- tc.update(lockCtx, env, ts)
 			}()
+			// Wait until the update has asked for the routing rules lock, so that the
+			// keyspace lock is lost after any check made before that.
+			require.Eventually(t, func() bool {
+				return env.topoFactory.GetCallStats().Counts()["Lock"] > locksBefore
+			}, 10*time.Second, time.Millisecond)
 			if tc.lose != "" {
 				loseKeyspaceLock(env.topoFactory, tc.lose)
 			}
