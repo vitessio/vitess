@@ -55,7 +55,23 @@ func (b *builtinCoalesce) eval(env *ExpressionEnv) (eval, error) {
 	var ta typeAggregation
 	var ca collationAggregation
 	var result eval
-	for _, arg := range args {
+	for i, arg := range args {
+		if arg == nil {
+			// A NULL runtime value carries no type; aggregate the declared
+			// type of the argument expression (e.g. a typed column) so the
+			// interpreter agrees with the compiled aggregate type.
+			if typed, ok := b.Arguments[i].(interface {
+				typeof(env *ExpressionEnv) (ctype, error)
+			}); ok {
+				if ct, err := typed.typeof(env); err == nil && ct.Type != sqltypes.Null {
+					ta.add(ct.Type, ct.Flag|flagNullable, ct.Size, ct.Scale)
+					if err := ca.add(ct.Col, env.collationEnv); err != nil {
+						return nil, err
+					}
+					continue
+				}
+			}
+		}
 		ta.addEval(arg)
 		if err := ca.add(evalCollation(arg), env.collationEnv); err != nil {
 			return nil, err
