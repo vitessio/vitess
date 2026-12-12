@@ -656,11 +656,13 @@ func hasInfoSchemaTables(op Operator) bool {
 
 func operatorsToRoutes(a, b Operator) (*Route, *Route) {
 	aRoute, ok := a.(*Route)
-	if !ok {
+	if !ok || aRoute.PreserveReferenceRows {
 		return nil, nil
 	}
 	bRoute, ok := b.(*Route)
-	if !ok {
+	// The fallback is only valid for the original merged query.
+	// A further merge could narrow it or require rows from other shards.
+	if !ok || bRoute.PreserveReferenceRows {
 		return nil, nil
 	}
 	return aRoute, bRoute

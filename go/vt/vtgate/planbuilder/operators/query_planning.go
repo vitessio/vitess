@@ -186,9 +186,7 @@ func tryMergeApplyJoin(in *ApplyJoin, ctx *plancontext.PlanningContext) (_ Opera
 		return in, NoRewrite
 	}
 
-	_, isAnyShard := rb.Routing.(*AnyShardRouting)
-	preservesReference := isAnyShard && jm.joinType == sqlparser.LeftJoinType &&
-		!isJoinDMLTarget(ctx, in.LHS) && !isJoinDMLTarget(ctx, in.RHS)
+	preservesReference := r.PreserveReferenceRows
 	if preservesReference {
 		if _, ok := r.Routing.(*ShardedRouting); ok {
 			// Replay mutates sharded routing. Keep the original intact if
@@ -200,7 +198,7 @@ func tryMergeApplyJoin(in *ApplyJoin, ctx *plancontext.PlanningContext) (_ Opera
 
 	_, isDual := rb.Routing.(*DualRouting)
 	if isDual && !jm.joinType.IsInner() && !r.Routing.OpCode().IsSingleShard() ||
-		preservesReference && !jm.guaranteesReferenceJoinDestination(r.Routing) {
+		preservesReference && !canRouteReferenceLeftJoin(r.Routing) {
 		// to check the resulting opcode, we've used the original predicates.
 		// Since we are not using them, we need to restore the argument versions of the predicates
 		debugNoRewrite("apply join merge blocked: replicated left input with non-inner join and target without a guaranteed single shard")
@@ -831,7 +829,7 @@ func tryPushFilter(ctx *plancontext.PlanningContext, in *Filter) (Operator, *App
 	case *Route:
 		for _, pred := range in.Predicates {
 			deps := ctx.SemTable.RecursiveDeps(pred)
-			if !isOuterTable(src, deps) {
+			if !src.PreserveReferenceRows && !isOuterTable(src, deps) {
 				// we can only update based on predicates on inner tables
 				src.Routing = src.Routing.updateRoutingLogic(ctx, pred)
 			}

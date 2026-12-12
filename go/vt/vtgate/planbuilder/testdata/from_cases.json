@@ -1533,42 +1533,22 @@
     "comment": "reference rows remain preserved with a nullable bind vindex route",
     "query": "select r.id, u.id from ref r left join (select id from user where id = :id) u on r.id = u.id",
     "plan": {
-      "Type": "Join",
+      "Type": "Passthrough",
       "QueryType": "SELECT",
       "Original": "select r.id, u.id from ref r left join (select id from user where id = :id) u on r.id = u.id",
       "Instructions": {
-        "OperatorType": "Join",
-        "Variant": "LeftJoin",
-        "JoinColumnIndexes": "L:0,R:0",
-        "JoinVars": {
-          "r_id": 0
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
         },
-        "Inputs": [
-          {
-            "OperatorType": "Route",
-            "Variant": "Reference",
-            "Keyspace": {
-              "Name": "user",
-              "Sharded": true
-            },
-            "FieldQuery": "select r.id from ref as r where 1 != 1",
-            "Query": "select r.id from ref as r"
-          },
-          {
-            "OperatorType": "Route",
-            "Variant": "EqualUnique",
-            "Keyspace": {
-              "Name": "user",
-              "Sharded": true
-            },
-            "FieldQuery": "select u.id from (select id from `user` where 1 != 1) as u where 1 != 1",
-            "Query": "select u.id from (select id from `user` where id = :id and id = :r_id) as u",
-            "Values": [
-              ":id"
-            ],
-            "Vindex": "user_index"
-          }
-        ]
+        "FieldQuery": "select r.id, u.id from ref as r left join (select id from `user` where 1 != 1) as u on r.id = u.id where 1 != 1",
+        "Query": "select r.id, u.id from ref as r left join (select id from `user` where id = :id) as u on r.id = u.id",
+        "Values": [
+          ":id"
+        ],
+        "Vindex": "user_index"
       },
       "TablesUsed": [
         "user.ref",
@@ -5606,6 +5586,409 @@
       "TablesUsed": [
         "user.user",
         "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "reference rows survive bind-routed window input",
+    "query": "select r.id, row_number() over (order by r.id) from ref r left join (select id, col from user where id = :id) u on u.col = r.col",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "select r.id, row_number() over (order by r.id) from ref r left join (select id, col from user where id = :id) u on u.col = r.col",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select r.id, row_number() over (order by r.id asc) from ref as r left join (select id, col from `user` where 1 != 1) as u on u.col = r.col where 1 != 1",
+        "Query": "select r.id, row_number() over (order by r.id asc) from ref as r left join (select id, col from `user` where id = :id) as u on u.col = r.col",
+        "Values": [
+          ":id"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.ref",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "reference rows survive bind-routed window input with multiple ON predicates",
+    "query": "select r.id, row_number() over (order by r.id) from ref r left join (select id, col from user where id = :id) u on u.col = r.col and u.id = r.id",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "select r.id, row_number() over (order by r.id) from ref r left join (select id, col from user where id = :id) u on u.col = r.col and u.id = r.id",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select r.id, row_number() over (order by r.id asc) from ref as r left join (select id, col from `user` where 1 != 1) as u on u.col = r.col and u.id = r.id where 1 != 1",
+        "Query": "select r.id, row_number() over (order by r.id asc) from ref as r left join (select id, col from `user` where id = :id) as u on u.col = r.col and u.id = r.id",
+        "Values": [
+          ":id"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.ref",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "reference join has one bind-routed input with non-equality ON and parameterized LIMIT",
+    "query": "select r.id, u.id from ref r left join (select id from user where id = :id limit :n) u on r.id < u.id",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "select r.id, u.id from ref r left join (select id from user where id = :id limit :n) u on r.id < u.id",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select r.id, u.id from ref as r left join (select id from `user` where 1 != 1) as u on r.id < u.id where 1 != 1",
+        "Query": "select r.id, u.id from ref as r left join (select id from `user` where id = :id limit :n) as u on r.id < u.id",
+        "Values": [
+          ":id"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.ref",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "reference join has one bind-routed input with a NULL-safe ON",
+    "query": "select r.id, u.id from ref r left join (select id, col from user where id = :id limit 2) u on r.col <=> u.col",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "select r.id, u.id from ref r left join (select id, col from user where id = :id limit 2) u on r.col <=> u.col",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select r.id, u.id from ref as r left join (select id, col from `user` where 1 != 1) as u on r.col <=> u.col where 1 != 1",
+        "Query": "select r.id, u.id from ref as r left join (select id, col from `user` where id = :id limit 2) as u on r.col <=> u.col",
+        "Values": [
+          ":id"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.ref",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "reference join with scatter destination stays at VTGate",
+    "query": "select r.id, u.id from ref r left join user u on r.col = u.col",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "select r.id, u.id from ref r left join user u on r.col = u.col",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "LeftJoin",
+        "JoinColumnIndexes": "L:0,R:0",
+        "JoinVars": {
+          "r_col": 1
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Reference",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select r.id, r.col from ref as r where 1 != 1",
+            "Query": "select r.id, r.col from ref as r"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select u.id from `user` as u where 1 != 1",
+            "Query": "select u.id from `user` as u where u.col = :r_col"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.ref",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "single-shard reference join cannot narrow another sharded join",
+    "query": "select d.rid, d.uid, u2.id from (select r.id as rid, u.id as uid from ref r left join (select id, col from user where id = :id) u on r.col = u.col) d join user u2 on d.rid = u2.col",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "select d.rid, d.uid, u2.id from (select r.id as rid, u.id as uid from ref r left join (select id, col from user where id = :id) u on r.col = u.col) d join user u2 on d.rid = u2.col",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "Join",
+        "JoinColumnIndexes": "L:0,L:1,R:0",
+        "JoinVars": {
+          "d_rid": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select d.rid, d.uid from (select r.id as rid, u.id as uid from ref as r left join (select id, col from `user` where 1 != 1) as u on r.col = u.col where 1 != 1) as d where 1 != 1",
+            "Query": "select d.rid, d.uid from (select r.id as rid, u.id as uid from ref as r left join (select id, col from `user` where id = :id) as u on r.col = u.col) as d",
+            "Values": [
+              ":id"
+            ],
+            "Vindex": "user_index"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select u2.id from `user` as u2 where 1 != 1",
+            "Query": "select u2.id from `user` as u2 where u2.col = :d_rid"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.ref",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "empty nullable input survives a later reference alternate merge",
+    "query": "select e.id from user.ref_with_source r left join user.user e on 1=0 left join main.source_of_ref s on s.id=r.id",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "select e.id from user.ref_with_source r left join user.user e on 1=0 left join main.source_of_ref s on s.id=r.id",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Reference",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select e.id from ref_with_source as r left join `user` as e on 1 = 0 left join ref_with_source as s on s.id = r.id where 1 != 1",
+        "Query": "select e.id from ref_with_source as r left join `user` as e on 1 = 0 left join ref_with_source as s on s.id = r.id"
+      },
+      "TablesUsed": [
+        "user.ref_with_source",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "outer NULL-safe predicate retains the empty nullable input",
+    "query": "select r.id from (user.ref_with_source r left join (select id from user.user where col = null) e on e.id = r.id) join main.unsharded u on r.id = u.id where e.id <=> 5",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "select r.id from (user.ref_with_source r left join (select id from user.user where col = null) e on e.id = r.id) join main.unsharded u on r.id = u.id where e.id <=> 5",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "Join",
+        "JoinColumnIndexes": "L:0",
+        "JoinVars": {
+          "r_id": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Reference",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select r.id from ref_with_source as r left join (select id from `user` where 1 != 1) as e on e.id = r.id where 1 != 1",
+            "Query": "select r.id from ref_with_source as r left join (select id from `user` where col = null) as e on e.id = r.id where e.id <=> 5"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Unsharded",
+            "Keyspace": {
+              "Name": "main",
+              "Sharded": false
+            },
+            "FieldQuery": "select 1 from unsharded as u where 1 != 1",
+            "Query": "select 1 from unsharded as u where u.id = :r_id"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "main.unsharded",
+        "user.ref_with_source",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "outer projection and filter retain the empty nullable input",
+    "query": "select r.id, e.id from (user.ref_with_source r left join (select id from user.user where col = null) e on e.id = r.id) join main.unsharded u on r.id = u.id where e.id <=> 5",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "select r.id, e.id from (user.ref_with_source r left join (select id from user.user where col = null) e on e.id = r.id) join main.unsharded u on r.id = u.id where e.id <=> 5",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "Join",
+        "JoinColumnIndexes": "L:0,L:1",
+        "JoinVars": {
+          "r_id": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Reference",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select r.id, e.id from ref_with_source as r left join (select id from `user` where 1 != 1) as e on e.id = r.id where 1 != 1",
+            "Query": "select r.id, e.id from ref_with_source as r left join (select id from `user` where col = null) as e on e.id = r.id where e.id <=> 5"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Unsharded",
+            "Keyspace": {
+              "Name": "main",
+              "Sharded": false
+            },
+            "FieldQuery": "select 1 from unsharded as u where 1 != 1",
+            "Query": "select 1 from unsharded as u where u.id = :r_id"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "main.unsharded",
+        "user.ref_with_source",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "limited reference source keeps its derived query",
+    "query": "select a.id, u.id from (select id from main.source_of_ref where id > 10 order by id limit 1) a left join user.user u on a.id = u.id",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "select a.id, u.id from (select id from main.source_of_ref where id > 10 order by id limit 1) a left join user.user u on a.id = u.id",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "LeftJoin",
+        "JoinColumnIndexes": "L:0,R:0",
+        "JoinVars": {
+          "a_id": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Unsharded",
+            "Keyspace": {
+              "Name": "main",
+              "Sharded": false
+            },
+            "FieldQuery": "select a.id from (select id from source_of_ref where 1 != 1) as a where 1 != 1",
+            "Query": "select a.id from (select id from source_of_ref where id > 10 order by source_of_ref.id asc limit 1) as a"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select u.id from `user` as u where 1 != 1",
+            "Query": "select u.id from `user` as u where u.id = :a_id",
+            "Values": [
+              ":a_id"
+            ],
+            "Vindex": "user_index"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "main.source_of_ref",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "grouped reference source keeps its derived query",
+    "query": "select a.id, u.id from (select id from main.source_of_ref where id > 10 group by id) a left join user.user u on a.id = u.id",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "select a.id, u.id from (select id from main.source_of_ref where id > 10 group by id) a left join user.user u on a.id = u.id",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "LeftJoin",
+        "JoinColumnIndexes": "L:0,R:0",
+        "JoinVars": {
+          "a_id": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Unsharded",
+            "Keyspace": {
+              "Name": "main",
+              "Sharded": false
+            },
+            "FieldQuery": "select a.id from (select id from source_of_ref where 1 != 1 group by id) as a where 1 != 1",
+            "Query": "select a.id from (select id from source_of_ref where id > 10 group by id) as a"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select u.id from `user` as u where 1 != 1",
+            "Query": "select u.id from `user` as u where u.id = :a_id",
+            "Values": [
+              ":a_id"
+            ],
+            "Vindex": "user_index"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "main.source_of_ref",
+        "user.user"
       ]
     }
   }

@@ -36,6 +36,7 @@ type (
 		stmt        sqlparser.Statement
 		tableNames  []string
 		dmlOperator Operator
+		noRouteOn   **sqlparser.JoinCondition
 	}
 )
 
@@ -48,9 +49,15 @@ func (qb *queryBuilder) asOrderAndLimit() sqlparser.OrderAndLimit {
 }
 
 func ToSQL(ctx *plancontext.PlanningContext, op Operator) (_ sqlparser.Statement, _ Operator, err error) {
+	return ToSQLWithNoRouteJoin(ctx, op, nil)
+}
+
+// ToSQLWithNoRouteJoin identifies the generated ON clause for a protected
+// reference LEFT JOIN without changing the SQL used for normal execution.
+func ToSQLWithNoRouteJoin(ctx *plancontext.PlanningContext, op Operator, noRouteOn **sqlparser.JoinCondition) (_ sqlparser.Statement, _ Operator, err error) {
 	defer PanicHandler(&err)
 
-	q := &queryBuilder{ctx: ctx}
+	q := &queryBuilder{ctx: ctx, noRouteOn: noRouteOn}
 	buildQuery(op, q)
 	if ctx.SemTable != nil {
 		q.sortTables()
@@ -286,7 +293,7 @@ var (
 	_ FromStatement = (*sqlparser.Delete)(nil)
 )
 
-func (qb *queryBuilder) joinWith(other *queryBuilder, onCondition sqlparser.Expr, joinType sqlparser.JoinType) {
+func (qb *queryBuilder) joinWith(other *queryBuilder, onCondition sqlparser.Expr, joinType sqlparser.JoinType) *sqlparser.JoinCondition {
 	stmt := qb.stmt.(FromStatement)
 	otherStmt := other.stmt.(FromStatement)
 
@@ -308,6 +315,7 @@ func (qb *queryBuilder) joinWith(other *queryBuilder, onCondition sqlparser.Expr
 	}
 
 	var newFromClause []sqlparser.TableExpr
+	var condition *sqlparser.JoinCondition
 	switch joinType {
 	case sqlparser.NormalJoinType:
 		newFromClause = append(stmt.GetFrom(), otherStmt.GetFrom()...)
@@ -315,10 +323,13 @@ func (qb *queryBuilder) joinWith(other *queryBuilder, onCondition sqlparser.Expr
 			qb.addPredicate(pred)
 		}
 	default:
-		newFromClause = []sqlparser.TableExpr{buildJoin(stmt, otherStmt, onCondition, joinType)}
+		join := buildJoin(stmt, otherStmt, onCondition, joinType)
+		newFromClause = []sqlparser.TableExpr{join}
+		condition = join.Condition
 	}
 
 	stmt.SetFrom(newFromClause)
+	return condition
 }
 
 func (qb *queryBuilder) mergeWhereClauses(stmt, otherStmt FromStatement) {
@@ -632,7 +643,7 @@ func buildApplyJoin(op *ApplyJoin, qb *queryBuilder) {
 
 	buildQuery(op.LHS, qb)
 
-	qbR := &queryBuilder{ctx: qb.ctx}
+	qbR := &queryBuilder{ctx: qb.ctx, noRouteOn: qb.noRouteOn}
 	buildQuery(op.RHS, qbR)
 
 	switch {
@@ -642,7 +653,13 @@ func buildApplyJoin(op *ApplyJoin, qb *queryBuilder) {
 	case qb.stmt == nil:
 		qb.stmt = qbR.stmt
 	default:
-		qb.joinWith(qbR, pred, op.JoinType)
+		condition := qb.joinWith(qbR, pred, op.JoinType)
+		if op.NoRouteNullExtend && qb.noRouteOn != nil {
+			if *qb.noRouteOn != nil {
+				panic(vterrors.VT13001("multiple reference LEFT JOIN fallback conditions"))
+			}
+			*qb.noRouteOn = condition
+		}
 	}
 }
 
@@ -656,7 +673,7 @@ func buildUnion(op *Union, qb *queryBuilder) {
 		}
 
 		// now we can go over the remaining inputs and UNION them together
-		qbOther := &queryBuilder{ctx: qb.ctx}
+		qbOther := &queryBuilder{ctx: qb.ctx, noRouteOn: qb.noRouteOn}
 		buildQuery(src, qbOther)
 		qb.unionWith(qbOther, op.distinct)
 	}
@@ -727,7 +744,7 @@ func buildHorizon(op *Horizon, qb *queryBuilder) {
 
 func buildRecursiveCTE(op *RecurseCTE, qb *queryBuilder) {
 	buildQuery(op.Seed(), qb)
-	qbR := &queryBuilder{ctx: qb.ctx}
+	qbR := &queryBuilder{ctx: qb.ctx, noRouteOn: qb.noRouteOn}
 	buildQuery(op.Term(), qbR)
 	infoFor, err := qb.ctx.SemTable.TableInfoFor(op.OuterID)
 	if err != nil {

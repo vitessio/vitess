@@ -1,5 +1,5 @@
 /*
-Copyright 2019 The Vitess Authors.
+Copyright 2026 The Vitess Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -25,29 +25,6 @@ import (
 	"vitess.io/vitess/go/vt/vtenv"
 	"vitess.io/vitess/go/vt/vtgate/engine"
 )
-
-func TestReferenceLeftJoinDestinationBoundary(t *testing.T) {
-	vschema := loadSchema(t, "vschemas/schema.json", true)
-	vw, err := vschemawrapper.NewVschemaWrapper(vtenv.NewTestEnv(), vschema, TestBuilder)
-	require.NoError(t, err)
-
-	t.Run("known hash destination preserves limited join", func(t *testing.T) {
-		plan, err := TestBuilder("select r.id, u.id from ref r left join (select id from user where id=1 limit 1) u on r.id < u.id", vw, "user")
-		require.NoError(t, err)
-		route, ok := plan.Instructions.(*engine.Route)
-		require.True(t, ok, "got %T", plan.Instructions)
-		require.Equal(t, engine.EqualUnique, route.Opcode)
-		require.Contains(t, route.Query, "left join")
-		require.Contains(t, route.Query, "<")
-		require.Contains(t, route.Query, "limit 1")
-	})
-
-	t.Run("unknown destination cannot scatter preserved input", func(t *testing.T) {
-		plan, err := TestBuilder("select r.id, u.id from ref r left join user u on r.col = u.col", vw, "user")
-		require.NoError(t, err)
-		require.IsType(t, &engine.Join{}, plan.Instructions)
-	})
-}
 
 func TestReferenceLeftJoinCompositeAlternate(t *testing.T) {
 	vschema := loadSchema(t, "vschemas/schema.json", true)

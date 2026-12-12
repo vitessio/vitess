@@ -118,6 +118,15 @@ func TestReferenceRouting(t *testing.T) {
 			"[[INT64(1) NULL] [INT64(2) NULL]]")
 	})
 
+	t.Run("Normalized reference join with a window and non-equality ON", func(t *testing.T) {
+		utils.AssertMatchesCompareMySQL(t, conn, mysqlConn, `SELECT zd.id, df.id,
+		  CAST(ROW_NUMBER() OVER (ORDER BY zd.id) AS SIGNED)
+		  FROM sks.zip_detail AS zd
+		  LEFT JOIN (SELECT id, zip_detail_id FROM sks.delivery_failure WHERE id = 2 LIMIT 2) AS df
+		    ON zd.id < df.zip_detail_id
+		  ORDER BY zd.id`, "[[INT64(1) INT64(2) INT64(1)] [INT64(2) NULL INT64(2)]]")
+	})
+
 	// INSERT should route an unqualified zip_detail to unsharded keyspace.
 	utils.Exec(t, conn, "INSERT INTO zip_detail(id, zip_id, discontinued_at) VALUES(3, 1, DATE('2022-12-03'))")
 	// Verify with qualified zip_detail queries to each keyspace. The unsharded
