@@ -175,6 +175,10 @@ func (u *UserDefinedVariable) Execute(ctx context.Context, vcursor VCursor, env 
 		// stored it could never be read back as a bind variable.
 		return vterrors.NewErrorf(vtrpcpb.Code_INVALID_ARGUMENT, vterrors.OperandColumns, "Operand should contain %d column(s)", 1)
 	}
+	if v.Type() == sqltypes.TypeJSON {
+		// MySQL stores JSON expressions assigned to user variables as strings.
+		v = sqltypes.MakeTrusted(sqltypes.VarChar, v.Raw())
+	}
 	return vcursor.Session().SetUDV(u.Name, v)
 }
 
