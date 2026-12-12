@@ -4696,3 +4696,70 @@ func TestPlayerNoStallWhileThrottled(t *testing.T) {
 	}, 30*time.Second, 100*time.Millisecond, "the queued rows were not applied after the throttler allowed again")
 	require.NotContains(t, logs.String(), relayLogIOStalledMsg)
 }
+
+// TestPlayerPartialJSONLongValue replicates PARTIAL_JSON updates whose value
+// and path are 128 bytes or longer. Their lengths are logged in
+// net_field_length() format, which a variable-length integer misreads from
+// 128 bytes on.
+func TestPlayerPartialJSONLongValue(t *testing.T) {
+	if !runPartialJSONTest {
+		t.Skip("Skipping test as binlog_row_value_options=PARTIAL_JSON is not enabled")
+	}
+
+	defer deleteTablet(addTablet(100))
+	execStatements(t, []string{
+		"create table src_pjl (id int, jd json, primary key(id))",
+		fmt.Sprintf("create table %s.dst_pjl (id int, jd json, primary key(id))", vrepldb),
+	})
+	defer execStatements(t, []string{
+		"drop table src_pjl",
+		fmt.Sprintf("drop table %s.dst_pjl", vrepldb),
+	})
+
+	filter := &binlogdatapb.Filter{
+		Rules: []*binlogdatapb.Rule{{
+			Match:  "dst_pjl",
+			Filter: "select * from src_pjl",
+		}},
+	}
+	bls := &binlogdatapb.BinlogSource{
+		Keyspace: env.KeyspaceName,
+		Shard:    env.ShardName,
+		Filter:   filter,
+		OnDdl:    binlogdatapb.OnDDLAction_IGNORE,
+	}
+	cancel, _ := startVReplication(t, bls, "")
+	defer cancel()
+
+	// MySQL logs a diff only when the update fits in the document's space,
+	// so the document starts out with the long values, which are replaced by
+	// values no longer than them.
+	long1, long2 := strings.Repeat("v", 300), strings.Repeat("w", 300)
+	longKey := "k" + strings.Repeat("y", 140)
+	for _, tc := range []struct {
+		input string
+		query string
+		doc   string
+	}{{
+		input: fmt.Sprintf(`insert into src_pjl values (1, '{"a": "%s", "%s": "%s"}')`, long1, longKey, long1),
+		query: "/insert into dst_pjl",
+		doc:   fmt.Sprintf(`{"a": "%s", "%s": "%s"}`, long1, longKey, long1),
+	}, {
+		// A value of 300 bytes.
+		input: fmt.Sprintf(`update src_pjl set jd = json_replace(jd, '$.a', '%s') where id = 1`, long2),
+		query: "/update dst_pjl set jd=JSON_REPLACE",
+		doc:   fmt.Sprintf(`{"a": "%s", "%s": "%s"}`, long2, longKey, long1),
+	}, {
+		// A path of 143 bytes.
+		input: fmt.Sprintf(`update src_pjl set jd = json_replace(jd, '$.%s', 2) where id = 1`, longKey),
+		query: "/update dst_pjl set jd=JSON_REPLACE",
+		doc:   fmt.Sprintf(`{"a": "%s", "%s": 2}`, long2, longKey),
+	}} {
+		execStatements(t, []string{tc.input})
+		expectDBClientQueries(t, qh.Expect("begin", tc.query).Then(qh.Immediately(
+			"/update _vt.vreplication set pos=",
+			"commit",
+		)))
+		expectData(t, "dst_pjl", [][]string{{"1", tc.doc}})
+	}
+}
