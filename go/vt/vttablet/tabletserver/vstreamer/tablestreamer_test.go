@@ -122,6 +122,9 @@ func TestTableStreamerHeartbeatWaitsBeforeNextTable(t *testing.T) {
 		waitT1Heartbeat         sync.Once
 	)
 	rowStreamerBeforeReturn = func() {
+		if t1RowsSeen.Load() == 0 {
+			return
+		}
 		waitT1Heartbeat.Do(func() {
 			select {
 			case <-t1HeartbeatStarted:
