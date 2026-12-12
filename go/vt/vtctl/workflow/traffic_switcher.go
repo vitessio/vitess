@@ -463,7 +463,7 @@ func (ts *trafficSwitcher) deleteShardRoutingRules(ctx context.Context) error {
 	return nil
 }
 
-func (ts *trafficSwitcher) deleteKeyspaceRoutingRules(ctx context.Context) error {
+func (ts *trafficSwitcher) deleteKeyspaceRoutingRules(ctx context.Context, validateLocks func() error) error {
 	if !ts.IsMultiTenantMigration() {
 		return nil
 	}
@@ -472,8 +472,8 @@ func (ts *trafficSwitcher) deleteKeyspaceRoutingRules(ctx context.Context) error
 	return topotools.UpdateKeyspaceRoutingRules(ctx, ts.TopoServer(), reason,
 		func(ctx context.Context, rules *map[string]string) error {
 			// The routing rules lock can take long enough to get for the
-			// keyspace lock's lease to expire.
-			if err := checkKeyspaceLock(ctx, ts.TargetKeyspaceName()); err != nil {
+			// keyspace locks' leases to expire.
+			if err := validateLocks(); err != nil {
 				return err
 			}
 			for _, suffix := range tabletTypeSuffixes {
@@ -554,7 +554,7 @@ func (ts *trafficSwitcher) validateWorkflowHasCompleted(ctx context.Context) err
 	return doValidateWorkflowHasCompleted(ctx, ts)
 }
 
-func (ts *trafficSwitcher) dropParticipatingTablesFromKeyspace(ctx context.Context, keyspace string) error {
+func (ts *trafficSwitcher) dropParticipatingTablesFromKeyspace(ctx context.Context, keyspace string, validateLocks func() error) error {
 	vschema, err := ts.TopoServer().GetVSchema(ctx, keyspace)
 	if err != nil {
 		return err
@@ -570,7 +570,7 @@ func (ts *trafficSwitcher) dropParticipatingTablesFromKeyspace(ctx context.Conte
 	for _, tableName := range ts.Tables() {
 		delete(vschema.Tables, tableName)
 	}
-	if err := checkKeyspaceLock(ctx, keyspace); err != nil {
+	if err := validateLocks(); err != nil {
 		return err
 	}
 	return ts.TopoServer().SaveVSchema(ctx, vschema)
@@ -584,10 +584,10 @@ func checkKeyspaceLock(ctx context.Context, keyspace string) error {
 	return nil
 }
 
-func (ts *trafficSwitcher) removeSourceTables(ctx context.Context, removalType TableRemovalType) error {
+func (ts *trafficSwitcher) removeSourceTables(ctx context.Context, removalType TableRemovalType, validateLocks func() error) error {
 	err := ts.ForAllSources(func(source *MigrationSource) error {
 		for _, tableName := range ts.Tables() {
-			if err := checkKeyspaceLock(ctx, ts.SourceKeyspaceName()); err != nil {
+			if err := validateLocks(); err != nil {
 				return err
 			}
 			primaryDbName, err := sqlescape.EnsureEscaped(source.GetPrimary().DbName())
@@ -634,7 +634,7 @@ func (ts *trafficSwitcher) removeSourceTables(ctx context.Context, removalType T
 		return err
 	}
 
-	return ts.dropParticipatingTablesFromKeyspace(ctx, ts.SourceKeyspaceName())
+	return ts.dropParticipatingTablesFromKeyspace(ctx, ts.SourceKeyspaceName(), validateLocks)
 }
 
 // FIXME: even after dropSourceShards there are still entries in the topo, need to research and fix
@@ -1403,13 +1403,13 @@ func (ts *trafficSwitcher) dropSourceReverseVReplicationStreams(ctx context.Cont
 	})
 }
 
-func (ts *trafficSwitcher) removeTargetTables(ctx context.Context) error {
+func (ts *trafficSwitcher) removeTargetTables(ctx context.Context, validateLocks func() error) error {
 	switch ts.MigrationType() {
 	case binlogdatapb.MigrationType_TABLES:
 		err := ts.ForAllTargets(func(target *MigrationTarget) error {
 			ts.Logger().Infof("ForAllTargets: %+v", target)
 			for _, tableName := range ts.Tables() {
-				if err := checkKeyspaceLock(ctx, ts.TargetKeyspaceName()); err != nil {
+				if err := validateLocks(); err != nil {
 					return err
 				}
 				primaryDbName, err := sqlescape.EnsureEscaped(target.GetPrimary().DbName())
@@ -1449,7 +1449,7 @@ func (ts *trafficSwitcher) removeTargetTables(ctx context.Context) error {
 		}
 
 		// Remove the tables from the vschema.
-		return ts.dropParticipatingTablesFromKeyspace(ctx, ts.TargetKeyspaceName())
+		return ts.dropParticipatingTablesFromKeyspace(ctx, ts.TargetKeyspaceName(), validateLocks)
 
 	case binlogdatapb.MigrationType_SHARDS:
 		// For reshard streams, do the following:
@@ -1477,7 +1477,7 @@ func (ts *trafficSwitcher) removeTargetTables(ctx context.Context) error {
 				if schema.IsInternalOperationTableName(td.Name) {
 					continue
 				}
-				if err := checkKeyspaceLock(ctx, ts.TargetKeyspaceName()); err != nil {
+				if err := validateLocks(); err != nil {
 					return err
 				}
 

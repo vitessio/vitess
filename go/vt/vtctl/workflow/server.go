@@ -2313,14 +2313,21 @@ func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData,
 				return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 			}
 			if !ts.IsMultiTenantMigration() {
-				if err := sw.removeTargetTables(ctx); err != nil {
+				if err := sw.removeTargetTables(ctx, validateLocks); err != nil {
 					return nil, err
 				}
 			}
 			if !wopts.ignoreSourceKeyspace {
+				if err := validateLocks(); err != nil {
+					return defaultErrorHandler(ts.Logger(), "locks were lost", err)
+				}
 				if err := sw.dropSourceDeniedTables(ctx); err != nil {
 					return nil, err
 				}
+			}
+			// Refreshing the source tablets can outlast the locks' leases.
+			if err := validateLocks(); err != nil {
+				return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 			}
 			if err := sw.dropTargetDeniedTables(ctx); err != nil {
 				return nil, err
@@ -2329,7 +2336,7 @@ func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData,
 			if err := checkKeyspaceLocksHeld(ctx, ts, wopts.ignoreSourceKeyspace, dryRun); err != nil {
 				return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 			}
-			if err := sw.removeTargetTables(ctx); err != nil {
+			if err := sw.removeTargetTables(ctx, validateLocks); err != nil {
 				return nil, err
 			}
 		}
@@ -2551,7 +2558,7 @@ func (s *Server) dropRelatedArtifacts(ctx context.Context, keepRoutingRules bool
 		if err := validateLocks(); err != nil {
 			return err
 		}
-		if err := sw.deleteKeyspaceRoutingRules(ctx); err != nil {
+		if err := sw.deleteKeyspaceRoutingRules(ctx, validateLocks); err != nil {
 			return err
 		}
 	}
@@ -2614,12 +2621,16 @@ func (s *Server) dropSources(ctx context.Context, ts *trafficSwitcher, removalTy
 				if err := checkKeyspaceLocksHeld(ctx, ts, wopts.ignoreSourceKeyspace, dryRun); err != nil {
 					return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 				}
-				if err := sw.removeSourceTables(ctx, removalType); err != nil {
+				if err := sw.removeSourceTables(ctx, removalType, validateLocks); err != nil {
 					return nil, err
 				}
 				if err := sw.dropSourceDeniedTables(ctx); err != nil {
 					return nil, err
 				}
+			}
+			// Refreshing the source tablets can outlast the locks' leases.
+			if err := validateLocks(); err != nil {
+				return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 			}
 			if err := sw.dropTargetDeniedTables(ctx); err != nil {
 				return nil, err
@@ -2677,7 +2688,7 @@ func (s *Server) dropArtifacts(ctx context.Context, keepRoutingRules bool, sw is
 		if err := validateLocks(); err != nil {
 			return err
 		}
-		if err := sw.deleteKeyspaceRoutingRules(ctx); err != nil {
+		if err := sw.deleteKeyspaceRoutingRules(ctx, validateLocks); err != nil {
 			return err
 		}
 	}
@@ -2856,7 +2867,11 @@ func (s *Server) finalizeMigrateWorkflow(ctx context.Context, ts *trafficSwitche
 	if err := sw.dropTargetVReplicationStreams(ctx); err != nil {
 		return nil, err
 	}
-	if err := checkKeyspaceLocksHeld(ctx, ts, true, dryRun); err != nil {
+	// The source keyspace is in an external cluster, so it is not locked.
+	validateLocks := func() error {
+		return checkKeyspaceLocksHeld(ctx, ts, true, dryRun)
+	}
+	if err := validateLocks(); err != nil {
 		return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 	}
 	if !cancel {
@@ -2869,7 +2884,7 @@ func (s *Server) finalizeMigrateWorkflow(ctx context.Context, ts *trafficSwitche
 	}
 	s.Logger().Infof("cancel is %t, keepData %t", cancel, keepData)
 	if cancel && !keepData {
-		if err := sw.removeTargetTables(ctx); err != nil {
+		if err := sw.removeTargetTables(ctx, validateLocks); err != nil {
 			return nil, err
 		}
 	}

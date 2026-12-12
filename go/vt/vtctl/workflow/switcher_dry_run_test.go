@@ -120,7 +120,7 @@ func TestRemoveSourceTables(t *testing.T) {
 		drLog: drLog,
 	}
 
-	err := dr.removeSourceTables(ctx, RenameTable)
+	err := dr.removeSourceTables(ctx, RenameTable, func() error { return nil })
 	require.NoError(t, err)
 	require.Len(t, drLog.logs, 1)
 	log := drLog.logs[0]
@@ -130,7 +130,7 @@ func TestRemoveSourceTables(t *testing.T) {
 	assert.Contains(t, log, "tablet:100")
 	assert.Contains(t, log, "tablet:110")
 
-	err = dr.removeSourceTables(ctx, DropTable)
+	err = dr.removeSourceTables(ctx, DropTable, func() error { return nil })
 	require.NoError(t, err)
 	require.Len(t, drLog.logs, 2)
 	log = drLog.logs[1]
@@ -259,7 +259,7 @@ func TestRemoveTargetTables(t *testing.T) {
 		drLog: drLog,
 	}
 
-	err := dr.removeTargetTables(ctx)
+	err := dr.removeTargetTables(ctx, func() error { return nil })
 	require.NoError(t, err)
 	require.Len(t, drLog.logs, 1)
 	log := drLog.logs[0]

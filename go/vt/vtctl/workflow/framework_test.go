@@ -301,9 +301,9 @@ type testTMClient struct {
 	// an expected request is NOT made.
 	strict bool
 
-	// Called, when set, at the start of each ReadVReplicationWorkflow,
-	// UpdateVReplicationWorkflow and RefreshState call with the RPC's context
-	// and name. Set it before use.
+	// Called, when set, at the start of each GetSchema,
+	// ReadVReplicationWorkflow, UpdateVReplicationWorkflow and RefreshState
+	// call with the RPC's context and name. Set it before use.
 	rpcHook func(ctx context.Context, rpc string)
 }
 
@@ -418,6 +418,9 @@ func (tmc *testTMClient) DeleteVReplicationWorkflow(ctx context.Context, tablet 
 func (tmc *testTMClient) GetSchema(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.GetSchemaRequest) (*tabletmanagerdatapb.SchemaDefinition, error) {
 	tmc.mu.Lock()
 	defer tmc.mu.Unlock()
+	if tmc.rpcHook != nil {
+		tmc.rpcHook(ctx, "GetSchema")
+	}
 
 	schemaDefn := &tabletmanagerdatapb.SchemaDefinition{}
 	for _, table := range req.Tables {
