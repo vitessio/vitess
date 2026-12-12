@@ -699,13 +699,13 @@ func CellValue(data []byte, pos int, typ byte, metadata uint16, field *querypb.F
 			if partialJSON {
 				val, err := ParseBinaryJSONDiff(jsonData)
 				if err != nil {
-					panic(err)
+					return sqltypes.NULL, 0, err
 				}
 				return val, l + int(metadata), nil
 			}
 			jsonVal, err := ParseBinaryJSON(jsonData)
 			if err != nil {
-				panic(err)
+				return sqltypes.NULL, 0, err
 			}
 			d := jsonVal.MarshalTo(nil)
 			return sqltypes.MakeTrusted(sqltypes.Expression,
