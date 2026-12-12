@@ -564,8 +564,9 @@ func TestMarshalJSONToSQL(t *testing.T) {
 
 // TestParseBinaryJSONDiffLengths checks that a diff's path and value lengths
 // are read in net_field_length() format, as MySQL writes them: one byte below
-// 251, and a 0xfc marker and two bytes above. Read as variable-length
-// integers, lengths of 128 and more would be misread.
+// 251, else a 0xfc, 0xfd or 0xfe marker and 2, 3 or 8 little-endian bytes.
+// 0xfb, which marks NULL in that format, is not a valid length. Read as
+// variable-length integers, lengths of 128 and more would be misread.
 func TestParseBinaryJSONDiffLengths(t *testing.T) {
 	// A binary JSON string of n bytes. Its own length, inside the JSON
 	// value, is a variable-length integer.
@@ -643,6 +644,9 @@ func TestParseBinaryJSONDiffLengths(t *testing.T) {
 		"truncated 8-byte length": append([]byte{byte(jsonDiffOpReplace), 3}, "$.a\xfe\x01\x00\x00\x00\x00\x00\x00"...),
 		"8-byte length overruns":  append([]byte{byte(jsonDiffOpReplace), 3}, "$.a\xfe\x00\x00\x00\x00\x00\x00\x00\x80"...),
 		"invalid length marker":   append([]byte{byte(jsonDiffOpReplace), 3}, "$.a\xff"...),
+		// Followed by 251 bytes of valid JSON, which 0xfb must not be read as
+		// the length of.
+		"NULL length marker": append(append([]byte{byte(jsonDiffOpReplace), 3}, "$.a\xfb"...), binString(248)...),
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := ParseBinaryJSONDiff(data)
