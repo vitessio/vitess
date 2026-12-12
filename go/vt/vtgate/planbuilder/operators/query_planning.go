@@ -178,26 +178,29 @@ func tryMergeApplyJoin(in *ApplyJoin, ctx *plancontext.PlanningContext) (_ Opera
 	// Example scenario:
 	// Before merge: routing based on predicates like ':lhs_col = rhs.col'.
 	// After merge: predicate rewritten to 'lhs.col = rhs.col', making this predicate invalid for routing.
-	r.Routing = r.Routing.resetRoutingLogic(ctx)
-
-	// Verify if the LHS is a Route operator, which is required for this rewrite.
+	// Verify if the LHS is a Route operator before replaying the predicates.
 	rb, ok := in.LHS.(*Route)
 	success := "pushed ApplyJoin under Route"
 	if !ok {
-		// Unexpected scenario: LHS is not a Route; abort rewrite.
 		debugNoRewrite("apply join merge blocked: LHS is not a Route")
 		return in, NoRewrite
 	}
 
-	// With a replicated left input, recheck the target after rewriting
-	// routing. A sharded vindex route can resolve to zero destinations.
-	_, isDual := rb.Routing.(*DualRouting)
 	_, isAnyShard := rb.Routing.(*AnyShardRouting)
-	_, isSharded := r.Routing.(*ShardedRouting)
-	_, isSelect := ctx.Statement.(sqlparser.SelectStatement)
-	nonInner := !jm.joinType.IsInner()
-	if isDual && nonInner && !r.Routing.OpCode().IsSingleShard() ||
-		isSelect && isAnyShard && jm.joinType == sqlparser.LeftJoinType && (isSharded || !r.Routing.OpCode().IsSingleShard()) {
+	preservesReference := isAnyShard && jm.joinType == sqlparser.LeftJoinType &&
+		!isJoinDMLTarget(ctx, in.LHS) && !isJoinDMLTarget(ctx, in.RHS)
+	if preservesReference {
+		if _, ok := r.Routing.(*ShardedRouting); ok {
+			// Replay mutates sharded routing. Keep the original intact if
+			// the rewritten route can no longer retain the preserved rows.
+			r.Routing = r.Routing.Clone()
+		}
+	}
+	r.Routing = r.Routing.resetRoutingLogic(ctx)
+
+	_, isDual := rb.Routing.(*DualRouting)
+	if isDual && !jm.joinType.IsInner() && !r.Routing.OpCode().IsSingleShard() ||
+		preservesReference && !jm.guaranteesReferenceJoinDestination(r.Routing) {
 		// to check the resulting opcode, we've used the original predicates.
 		// Since we are not using them, we need to restore the argument versions of the predicates
 		debugNoRewrite("apply join merge blocked: replicated left input with non-inner join and target without a guaranteed single shard")

@@ -103,6 +103,45 @@ func TestNestedNullableJoin22443(t *testing.T) {
 		"[[INT64(1) INT64(1)] [INT64(2) INT64(1)] [INT64(3) INT64(1)] [INT64(4) INT64(2)]]")
 }
 
+// TestManagedFKUpdateEmptyNullableInput verifies that the rows selected for a
+// cascade still match the rows written by the parent UPDATE when the nested
+// nullable input cannot match.
+func TestManagedFKUpdateEmptyNullableInput(t *testing.T) {
+	vt := vtParams
+	vt.DbName = uks
+	mcmp, err := utils.NewMySQLCompare(t, vt, mysqlParams)
+	require.NoError(t, err)
+	t.Cleanup(mcmp.Close)
+	t.Cleanup(func() {
+		mcmp.Exec("delete from join_22452_child")
+		mcmp.Exec("delete from join_22452_parent")
+		mcmp.Exec("delete from join_22452_middle")
+		mcmp.Exec("delete from join_22452_edge")
+	})
+
+	require.NoError(t, utils.WaitForAuthoritative(t, uks, "join_22452_parent", clusterInstance.VtgateProcess.ReadVSchema))
+	mcmp.Exec("insert into join_22452_parent(id, code) values (1, 10), (2, 20)")
+	mcmp.Exec("insert into join_22452_child(id, parent_code) values (101, 10), (102, 10), (201, 20)")
+	mcmp.Exec("insert into join_22452_middle(parent_id, edge_id) values (1, 11), (2, 22)")
+	mcmp.Exec("insert into join_22452_edge(id) values (11), (22)")
+
+	const update = "update join_22452_parent p left join " +
+		"(join_22452_middle m join join_22452_edge e on e.id = m.edge_id and 1 = 0) " +
+		"on p.id = m.parent_id set p.code = 30 where p.id = 1"
+	plan := utils.Exec(t, mcmp.VtConn, "vexplain plan "+update)
+	require.Len(t, plan.Rows, 1)
+	require.Contains(t, plan.Rows[0][0].ToString(), "FkCascade", "test must exercise VTGate-managed foreign keys")
+
+	mysqlResult, vtResult := mcmp.ExecNoCompare(update)
+	assert.EqualValues(t, 1, mysqlResult.RowsAffected, "MySQL parent rows changed")
+	assert.Equal(t, mysqlResult.RowsAffected, vtResult.RowsAffected, "Vitess parent rows changed")
+
+	mcmp.AssertMatches("select id, code from join_22452_parent order by id",
+		"[[INT64(1) INT64(30)] [INT64(2) INT64(20)]]")
+	mcmp.AssertMatches("select id, parent_code from join_22452_child order by id",
+		"[[INT64(101) INT64(30)] [INT64(102) INT64(30)] [INT64(201) INT64(20)]]")
+}
+
 func TestBitVals(t *testing.T) {
 	mcmp, closer := start(t)
 	defer closer()

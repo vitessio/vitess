@@ -67,6 +67,10 @@ type (
 		TableID   semantics.TableSet
 		ColVindex *vindexes.ColumnVindex
 
+		// nullExtended marks a vindex in the nullable input of an outer join.
+		// Only supported null-rejecting filters may use it to narrow the merged route.
+		nullExtended bool
+
 		// during planning, we store the alternatives found for this route in this slice
 		Options []*VindexOption
 	}

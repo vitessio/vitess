@@ -4264,5 +4264,78 @@
         "unsharded_fk_allow.u_tbl9"
       ]
     }
+  },
+  {
+    "comment": "Managed foreign key update keeps parent routing when the nullable input is empty",
+    "query": "update u_tbl6 u left join (u_tbl5 m join u_tbl1 x on x.col1 = m.col5 and 1 = 0) on u.col = m.col set u.col6 = 'foo'",
+    "plan": {
+      "Type": "ForeignKey",
+      "QueryType": "UPDATE",
+      "Original": "update u_tbl6 u left join (u_tbl5 m join u_tbl1 x on x.col1 = m.col5 and 1 = 0) on u.col = m.col set u.col6 = 'foo'",
+      "Instructions": {
+        "OperatorType": "FkCascade",
+        "Inputs": [
+          {
+            "InputName": "Selection",
+            "OperatorType": "Route",
+            "Variant": "Unsharded",
+            "Keyspace": {
+              "Name": "unsharded_fk_allow",
+              "Sharded": false
+            },
+            "FieldQuery": "select u.col6 from u_tbl6 as u left join (u_tbl5 as m, u_tbl1 as x) on u.col = m.col and (x.col1 = m.col5 and 1 = 0) where 1 != 1",
+            "Query": "select u.col6 from u_tbl6 as u left join (u_tbl5 as m, u_tbl1 as x) on u.col = m.col and (x.col1 = m.col5 and 1 = 0) for update"
+          },
+          {
+            "InputName": "CascadeChild-1",
+            "OperatorType": "FKVerify",
+            "BvName": "fkc_vals",
+            "Cols": [
+              0
+            ],
+            "Inputs": [
+              {
+                "InputName": "VerifyParent-1",
+                "OperatorType": "Route",
+                "Variant": "Unsharded",
+                "Keyspace": {
+                  "Name": "unsharded_fk_allow",
+                  "Sharded": false
+                },
+                "FieldQuery": "select 1 from u_tbl8 as child left join u_tbl9 as parent on parent.col9 = cast('foo' as CHAR) where 1 != 1",
+                "Query": "select 1 from u_tbl8 as child left join u_tbl9 as parent on parent.col9 = cast('foo' as CHAR) where parent.col9 is null and not (child.col8) <=> (cast('foo' as CHAR)) and (child.col8) in ::fkc_vals limit 1 for share nowait"
+              },
+              {
+                "InputName": "PostVerify",
+                "OperatorType": "Update",
+                "Variant": "Unsharded",
+                "Keyspace": {
+                  "Name": "unsharded_fk_allow",
+                  "Sharded": false
+                },
+                "Query": "update /*+ SET_VAR(foreign_key_checks=OFF) */ u_tbl8 set col8 = 'foo' where (col8) in ::fkc_vals"
+              }
+            ]
+          },
+          {
+            "InputName": "Parent",
+            "OperatorType": "Update",
+            "Variant": "Unsharded",
+            "Keyspace": {
+              "Name": "unsharded_fk_allow",
+              "Sharded": false
+            },
+            "Query": "update u_tbl6 as u left join (u_tbl5 as m, u_tbl1 as x) on u.col = m.col and (1 = 0 and x.col1 = m.col5) set u.col6 = 'foo'"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "unsharded_fk_allow.u_tbl1",
+        "unsharded_fk_allow.u_tbl5",
+        "unsharded_fk_allow.u_tbl6",
+        "unsharded_fk_allow.u_tbl8",
+        "unsharded_fk_allow.u_tbl9"
+      ]
+    }
   }
 ]
