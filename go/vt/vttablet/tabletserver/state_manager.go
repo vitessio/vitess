@@ -413,6 +413,19 @@ func (sm *stateManager) StopService() {
 // the request (a waitgroup) as started. Every StartRequest must be
 // ended with an EndRequest.
 func (sm *stateManager) StartRequest(ctx context.Context, target *querypb.Target, allowOnShutdown bool) (err error) {
+	return sm.startRequest(ctx, target, allowOnShutdown, false)
+}
+
+// StartRequestIgnoringTargetType is like StartRequest, but it does not verify
+// the tablet type of the target. Release uses this so that a reserved
+// connection or transaction created for the previous tablet type can still be
+// released after the tablet's type changed; the keyspace and shard are still
+// verified.
+func (sm *stateManager) StartRequestIgnoringTargetType(ctx context.Context, target *querypb.Target, allowOnShutdown bool) (err error) {
+	return sm.startRequest(ctx, target, allowOnShutdown, true)
+}
+
+func (sm *stateManager) startRequest(ctx context.Context, target *querypb.Target, allowOnShutdown, ignoreTargetType bool) (err error) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
@@ -429,7 +442,7 @@ func (sm *stateManager) StartRequest(ctx context.Context, target *querypb.Target
 		return vterrors.New(vtrpcpb.Code_CLUSTER_EVENT, vterrors.ShuttingDown)
 	}
 
-	err = sm.verifyTargetLocked(ctx, target)
+	err = sm.verifyTargetLocked(ctx, target, ignoreTargetType)
 	if err != nil {
 		return err
 	}
@@ -447,17 +460,17 @@ func (sm *stateManager) EndRequest() {
 func (sm *stateManager) VerifyTarget(ctx context.Context, target *querypb.Target) error {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
-	return sm.verifyTargetLocked(ctx, target)
+	return sm.verifyTargetLocked(ctx, target, false)
 }
 
-func (sm *stateManager) verifyTargetLocked(ctx context.Context, target *querypb.Target) error {
+func (sm *stateManager) verifyTargetLocked(ctx context.Context, target *querypb.Target, ignoreTargetType bool) error {
 	if target != nil {
 		switch {
 		case target.Keyspace != sm.target.Keyspace:
 			return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, vterrors.WrongKeyspaceShard, "keyspace", target.Keyspace, sm.target.Keyspace)
 		case target.Shard != sm.target.Shard:
 			return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, vterrors.WrongKeyspaceShard, "shard", target.Shard, sm.target.Shard)
-		case target.TabletType != sm.target.TabletType:
+		case !ignoreTargetType && target.TabletType != sm.target.TabletType:
 			if slices.Contains(sm.alsoAllow, target.TabletType) {
 				return nil
 			}
