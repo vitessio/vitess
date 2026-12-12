@@ -207,6 +207,10 @@ func (sm *StreamMigrator) Templates() []*VReplicationStream {
 
 // CancelStreamMigrations cancels the stream migrations.
 func (sm *StreamMigrator) CancelStreamMigrations(ctx context.Context) error {
+	return sm.cancelStreamMigrations(ctx, func() error { return nil })
+}
+
+func (sm *StreamMigrator) cancelStreamMigrations(ctx context.Context, validateLocks func() error) error {
 	if sm.streams == nil {
 		return nil
 	}
@@ -214,6 +218,10 @@ func (sm *StreamMigrator) CancelStreamMigrations(ctx context.Context) error {
 
 	if err := sm.deleteTargetStreams(ctx); err != nil {
 		errs.RecordError(fmt.Errorf("could not delete target streams: %v", err))
+	}
+	if err := validateLocks(); err != nil {
+		errs.RecordError(err)
+		return errs.AggrError(vterrors.Aggregate)
 	}
 
 	// Restart the source streams, but leave the Reshard workflow's reverse

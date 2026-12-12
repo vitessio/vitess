@@ -2245,7 +2245,7 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 				// up as if we've already switched the traffic.
 				if tc.req.Direction == int32(DirectionBackward) {
 					err := changeKeyspaceRouting(ctx, env.ts, tc.req.TabletTypes, tc.sourceKeyspace.KeyspaceName,
-						tc.targetKeyspace.KeyspaceName, "SwitchTraffic")
+						tc.targetKeyspace.KeyspaceName, "SwitchTraffic", func() error { return nil })
 					require.NoError(t, err)
 				}
 			}

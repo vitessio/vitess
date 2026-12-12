@@ -300,6 +300,11 @@ type testTMClient struct {
 	// Can be used to return an error if an unexpected request is made or
 	// an expected request is NOT made.
 	strict bool
+
+	// Called, when set, at the start of each GetSchema,
+	// ReadVReplicationWorkflow, UpdateVReplicationWorkflow and RefreshState
+	// call with the RPC's context and name. Set it before use.
+	rpcHook func(ctx context.Context, rpc string)
 }
 
 func newTestTMClient(env *testEnv) *testTMClient {
@@ -345,6 +350,9 @@ func (tmc *testTMClient) GetWorkflowKey(keyspace, shard string) string {
 func (tmc *testTMClient) ReadVReplicationWorkflow(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
 	tmc.mu.Lock()
 	defer tmc.mu.Unlock()
+	if tmc.rpcHook != nil {
+		tmc.rpcHook(ctx, "ReadVReplicationWorkflow")
+	}
 	if expect := tmc.readVReplicationWorkflowRequests[tablet.Alias.Uid]; expect != nil {
 		if !proto.Equal(expect.req, req) {
 			return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unexpected ReadVReplicationWorkflow request on tablet %s: got %+v, want %+v",
@@ -410,6 +418,9 @@ func (tmc *testTMClient) DeleteVReplicationWorkflow(ctx context.Context, tablet 
 func (tmc *testTMClient) GetSchema(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.GetSchemaRequest) (*tabletmanagerdatapb.SchemaDefinition, error) {
 	tmc.mu.Lock()
 	defer tmc.mu.Unlock()
+	if tmc.rpcHook != nil {
+		tmc.rpcHook(ctx, "GetSchema")
+	}
 
 	schemaDefn := &tabletmanagerdatapb.SchemaDefinition{}
 	for _, table := range req.Tables {
@@ -794,6 +805,9 @@ func (tmc *testTMClient) ReadVReplicationWorkflows(ctx context.Context, tablet *
 func (tmc *testTMClient) UpdateVReplicationWorkflow(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.UpdateVReplicationWorkflowRequest) (*tabletmanagerdatapb.UpdateVReplicationWorkflowResponse, error) {
 	tmc.mu.Lock()
 	defer tmc.mu.Unlock()
+	if tmc.rpcHook != nil {
+		tmc.rpcHook(ctx, "UpdateVReplicationWorkflow")
+	}
 	if requests := tmc.updateVReplicationWorklowRequests[tablet.Alias.Uid]; len(requests) > 0 {
 		expect := requests[0]
 		if !proto.Equal(expect.req, req) {
@@ -893,6 +907,9 @@ func (tmc *testTMClient) RefreshState(ctx context.Context, tablet *topodatapb.Ta
 	}
 	tmc.mu.Lock()
 	defer tmc.mu.Unlock()
+	if tmc.rpcHook != nil {
+		tmc.rpcHook(ctx, "RefreshState")
+	}
 
 	if tmc.refreshStateErrors == nil {
 		tmc.refreshStateErrors = make(map[uint32]error)

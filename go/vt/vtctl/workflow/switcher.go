@@ -44,8 +44,8 @@ func (r *switcher) deleteShardRoutingRules(ctx context.Context) error {
 	return r.ts.deleteShardRoutingRules(ctx)
 }
 
-func (r *switcher) deleteKeyspaceRoutingRules(ctx context.Context) error {
-	return r.ts.deleteKeyspaceRoutingRules(ctx)
+func (r *switcher) deleteKeyspaceRoutingRules(ctx context.Context, validateLocks func() error) error {
+	return r.ts.deleteKeyspaceRoutingRules(ctx, validateLocks)
 }
 
 func (r *switcher) dropSourceDeniedTables(ctx context.Context) error {
@@ -60,8 +60,8 @@ func (r *switcher) validateWorkflowHasCompleted(ctx context.Context) error {
 	return r.ts.validateWorkflowHasCompleted(ctx)
 }
 
-func (r *switcher) removeSourceTables(ctx context.Context, removalType TableRemovalType) error {
-	return r.ts.removeSourceTables(ctx, removalType)
+func (r *switcher) removeSourceTables(ctx context.Context, removalType TableRemovalType, validateLocks func() error) error {
+	return r.ts.removeSourceTables(ctx, removalType, validateLocks)
 }
 
 func (r *switcher) dropSourceShards(ctx context.Context) error {
@@ -70,7 +70,7 @@ func (r *switcher) dropSourceShards(ctx context.Context) error {
 
 func (r *switcher) switchKeyspaceReads(ctx context.Context, servedTypes []topodatapb.TabletType) error {
 	if err := changeKeyspaceRouting(ctx, r.ts.TopoServer(), servedTypes,
-		r.ts.SourceKeyspaceName() /* from */, r.ts.TargetKeyspaceName() /* to */, "SwitchReads"); err != nil {
+		r.ts.SourceKeyspaceName() /* from */, r.ts.TargetKeyspaceName() /* to */, "SwitchReads", func() error { return checkKeyspaceLocksHeld(ctx, r.ts, false, false) }); err != nil {
 		return err
 	}
 	return nil
@@ -144,8 +144,8 @@ func (r *switcher) dropSourceReverseVReplicationStreams(ctx context.Context) err
 	return r.ts.dropSourceReverseVReplicationStreams(ctx)
 }
 
-func (r *switcher) removeTargetTables(ctx context.Context) error {
-	return r.ts.removeTargetTables(ctx)
+func (r *switcher) removeTargetTables(ctx context.Context, validateLocks func() error) error {
+	return r.ts.removeTargetTables(ctx, validateLocks)
 }
 
 func (r *switcher) dropTargetShards(ctx context.Context) error {

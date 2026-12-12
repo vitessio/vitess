@@ -463,7 +463,7 @@ func (ts *trafficSwitcher) deleteShardRoutingRules(ctx context.Context) error {
 	return nil
 }
 
-func (ts *trafficSwitcher) deleteKeyspaceRoutingRules(ctx context.Context) error {
+func (ts *trafficSwitcher) deleteKeyspaceRoutingRules(ctx context.Context, validateLocks func() error) error {
 	if !ts.IsMultiTenantMigration() {
 		return nil
 	}
@@ -471,6 +471,11 @@ func (ts *trafficSwitcher) deleteKeyspaceRoutingRules(ctx context.Context) error
 	reason := "Deleting rules for " + ts.SourceKeyspaceName()
 	return topotools.UpdateKeyspaceRoutingRules(ctx, ts.TopoServer(), reason,
 		func(ctx context.Context, rules *map[string]string) error {
+			// The routing rules lock can take long enough to get for the
+			// keyspace locks' leases to expire.
+			if err := validateLocks(); err != nil {
+				return err
+			}
 			for _, suffix := range tabletTypeSuffixes {
 				delete(*rules, ts.SourceKeyspaceName()+suffix)
 			}
@@ -549,7 +554,7 @@ func (ts *trafficSwitcher) validateWorkflowHasCompleted(ctx context.Context) err
 	return doValidateWorkflowHasCompleted(ctx, ts)
 }
 
-func (ts *trafficSwitcher) dropParticipatingTablesFromKeyspace(ctx context.Context, keyspace string) error {
+func (ts *trafficSwitcher) dropParticipatingTablesFromKeyspace(ctx context.Context, keyspace string, validateLocks func() error) error {
 	vschema, err := ts.TopoServer().GetVSchema(ctx, keyspace)
 	if err != nil {
 		return err
@@ -565,12 +570,26 @@ func (ts *trafficSwitcher) dropParticipatingTablesFromKeyspace(ctx context.Conte
 	for _, tableName := range ts.Tables() {
 		delete(vschema.Tables, tableName)
 	}
+	if err := validateLocks(); err != nil {
+		return err
+	}
 	return ts.TopoServer().SaveVSchema(ctx, vschema)
 }
 
-func (ts *trafficSwitcher) removeSourceTables(ctx context.Context, removalType TableRemovalType) error {
+// checkKeyspaceLock returns an error if the lock on the keyspace has been lost.
+func checkKeyspaceLock(ctx context.Context, keyspace string) error {
+	if err := topo.CheckKeyspaceLocked(ctx, keyspace); err != nil {
+		return vterrors.Wrapf(err, "%s keyspace lock was lost", keyspace)
+	}
+	return nil
+}
+
+func (ts *trafficSwitcher) removeSourceTables(ctx context.Context, removalType TableRemovalType, validateLocks func() error) error {
 	err := ts.ForAllSources(func(source *MigrationSource) error {
 		for _, tableName := range ts.Tables() {
+			if err := validateLocks(); err != nil {
+				return err
+			}
 			primaryDbName, err := sqlescape.EnsureEscaped(source.GetPrimary().DbName())
 			if err != nil {
 				return err
@@ -615,7 +634,7 @@ func (ts *trafficSwitcher) removeSourceTables(ctx context.Context, removalType T
 		return err
 	}
 
-	return ts.dropParticipatingTablesFromKeyspace(ctx, ts.SourceKeyspaceName())
+	return ts.dropParticipatingTablesFromKeyspace(ctx, ts.SourceKeyspaceName(), validateLocks)
 }
 
 // FIXME: even after dropSourceShards there are still entries in the topo, need to research and fix
@@ -795,8 +814,9 @@ func (ts *trafficSwitcher) changeWriteRoute(ctx context.Context) error {
 	if ts.IsMultiTenantMigration() {
 		// For multi-tenant migrations, we can only move forward and not backwards.
 		ts.Logger().Infof("Pointing keyspace routing rules for primary to %s for workflow %s", ts.TargetKeyspaceName(), ts.workflow)
+		// The journal exists by now, so stopping here could leave the traffic half switched.
 		if err := changeKeyspaceRouting(ctx, ts.TopoServer(), []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
-			ts.SourceKeyspaceName() /* from */, ts.TargetKeyspaceName() /* to */, "SwitchWrites"); err != nil {
+			ts.SourceKeyspaceName() /* from */, ts.TargetKeyspaceName() /* to */, "SwitchWrites", func() error { return nil }); err != nil {
 			return err
 		}
 	} else if ts.isPartialMigration {
@@ -1205,6 +1225,21 @@ func (ts *trafficSwitcher) cancelMigration(ctx context.Context, sm *StreamMigrat
 	cmCtx, cmCancel := context.WithTimeout(wcCtx, cmTimeout)
 	defer cmCancel()
 
+	// Once the keyspace locks are lost another vtctld may own the workflow, and
+	// reverting any further could undo its work, so we stop instead.
+	stopIfLocksLost := func() error {
+		if err := checkKeyspaceLocksHeld(cmCtx, ts, false, false); err != nil {
+			cancelErrs.RecordError(err)
+			ts.Logger().Errorf("Cancel migration stopped (%v): %v", ts.WorkflowName(), err)
+			return vterrors.Wrap(cancelErrs.AggrError(vterrors.Aggregate), "cancel migration stopped, manual cleanup work may be necessary")
+		}
+		return nil
+	}
+
+	if err := stopIfLocksLost(); err != nil {
+		return err
+	}
+
 	if ts.MigrationType() == binlogdatapb.MigrationType_TABLES {
 		if !ts.IsMultiTenantMigration() {
 			ts.Logger().Infof("cancelMigration (%v): adding denied tables to target", ts.WorkflowName())
@@ -1221,11 +1256,17 @@ func (ts *trafficSwitcher) cancelMigration(ctx context.Context, sm *StreamMigrat
 		ts.Logger().Errorf("Cancel migration failed (%v): could not revert denied tables / shard access: %v", ts.WorkflowName(), err)
 	}
 
-	if err := sm.CancelStreamMigrations(cmCtx); err != nil {
+	if err := stopIfLocksLost(); err != nil {
+		return err
+	}
+	if err := sm.cancelStreamMigrations(cmCtx, func() error { return checkKeyspaceLocksHeld(cmCtx, ts, false, false) }); err != nil {
 		cancelErrs.RecordError(fmt.Errorf("could not cancel stream migrations: %v", err))
 		ts.Logger().Errorf("Cancel migration failed (%v): could not cancel stream migrations: %v", ts.WorkflowName(), err)
 	}
 
+	if err := stopIfLocksLost(); err != nil {
+		return err
+	}
 	ts.Logger().Infof("cancelMigration (%v): restarting vreplication workflows", ts.WorkflowName())
 	err = ts.ForAllTargets(func(target *MigrationTarget) error {
 		query := fmt.Sprintf("update _vt.vreplication set state='Running', message='' where db_name=%s and workflow=%s",
@@ -1238,6 +1279,9 @@ func (ts *trafficSwitcher) cancelMigration(ctx context.Context, sm *StreamMigrat
 		ts.Logger().Errorf("Cancel migration failed (%v): could not restart vreplication: %v", ts.WorkflowName(), err)
 	}
 
+	if err := stopIfLocksLost(); err != nil {
+		return err
+	}
 	if strings.HasSuffix(ts.WorkflowName(), reverseSuffix) {
 		// We are canceling a ReverseTraffic, so the reverse workflow is the
 		// original one: put it back as it was before the switch, frozen,
@@ -1308,9 +1352,15 @@ func (ts *trafficSwitcher) restoreReverseVReplication(ctx context.Context) error
 		return err
 	}
 	if missing.Load() {
+		if err := checkKeyspaceLocksHeld(ctx, ts, false, false); err != nil {
+			return err
+		}
 		if err := ts.createReverseVReplication(ctx); err != nil {
 			return err
 		}
+	}
+	if err := checkKeyspaceLocksHeld(ctx, ts, false, false); err != nil {
+		return err
 	}
 	return ts.freezeReverseVReplication(ctx)
 }
@@ -1353,12 +1403,15 @@ func (ts *trafficSwitcher) dropSourceReverseVReplicationStreams(ctx context.Cont
 	})
 }
 
-func (ts *trafficSwitcher) removeTargetTables(ctx context.Context) error {
+func (ts *trafficSwitcher) removeTargetTables(ctx context.Context, validateLocks func() error) error {
 	switch ts.MigrationType() {
 	case binlogdatapb.MigrationType_TABLES:
 		err := ts.ForAllTargets(func(target *MigrationTarget) error {
 			ts.Logger().Infof("ForAllTargets: %+v", target)
 			for _, tableName := range ts.Tables() {
+				if err := validateLocks(); err != nil {
+					return err
+				}
 				primaryDbName, err := sqlescape.EnsureEscaped(target.GetPrimary().DbName())
 				if err != nil {
 					return err
@@ -1396,7 +1449,7 @@ func (ts *trafficSwitcher) removeTargetTables(ctx context.Context) error {
 		}
 
 		// Remove the tables from the vschema.
-		return ts.dropParticipatingTablesFromKeyspace(ctx, ts.TargetKeyspaceName())
+		return ts.dropParticipatingTablesFromKeyspace(ctx, ts.TargetKeyspaceName(), validateLocks)
 
 	case binlogdatapb.MigrationType_SHARDS:
 		// For reshard streams, do the following:
@@ -1423,6 +1476,9 @@ func (ts *trafficSwitcher) removeTargetTables(ctx context.Context) error {
 			for _, td := range sd.TableDefinitions {
 				if schema.IsInternalOperationTableName(td.Name) {
 					continue
+				}
+				if err := validateLocks(); err != nil {
+					return err
 				}
 
 				tableName, err := sqlescape.EnsureEscaped(td.Name)

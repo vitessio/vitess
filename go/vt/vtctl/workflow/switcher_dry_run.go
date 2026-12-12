@@ -58,7 +58,7 @@ func (dr *switcherDryRun) deleteShardRoutingRules(ctx context.Context) error {
 	return nil
 }
 
-func (dr *switcherDryRun) deleteKeyspaceRoutingRules(ctx context.Context) error {
+func (dr *switcherDryRun) deleteKeyspaceRoutingRules(ctx context.Context, _ func() error) error {
 	if dr.ts.IsMultiTenantMigration() {
 		dr.drLog.Log("Keyspace routing rules will be deleted")
 	}
@@ -314,7 +314,7 @@ func (dr *switcherDryRun) lockKeyspace(ctx context.Context, keyspace, _ string, 
 	}, nil
 }
 
-func (dr *switcherDryRun) removeSourceTables(ctx context.Context, removalType TableRemovalType) error {
+func (dr *switcherDryRun) removeSourceTables(ctx context.Context, removalType TableRemovalType, _ func() error) error {
 	sort.Strings(dr.ts.Tables()) // For deterministic output
 	sources := maps.Values(dr.ts.Sources())
 	// Sort the slice for deterministic output.
@@ -454,7 +454,7 @@ func (dr *switcherDryRun) logs() *[]string {
 	return &dr.drLog.logs
 }
 
-func (dr *switcherDryRun) removeTargetTables(ctx context.Context) error {
+func (dr *switcherDryRun) removeTargetTables(ctx context.Context, _ func() error) error {
 	sort.Strings(dr.ts.Tables()) // For deterministic output
 	// Sort the keys and slices for deterministic output.
 	targets := maps.Values(dr.ts.Targets())
