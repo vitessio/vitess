@@ -995,10 +995,11 @@ func TestIsZeroDateTime(t *testing.T) {
 	}
 }
 
-// TestReadQueryResultClosesOnMalformedPacket checks that ReadQueryResult closes
-// the connection when it can't decode a column definition or a row. The rest of
-// the result set is left unread on the socket, so a connection that stayed open
-// would hand those packets to the next query as its response.
+// TestReadQueryResultClosesOnMalformedPacket checks that a client that can't
+// read a query response to its end closes the connection, both through
+// ExecuteFetch and through ExecuteStreamFetch. The rest of the response is left
+// unread on the socket, so a connection that stayed open would hand those
+// packets to the next query as its response.
 func TestReadQueryResultClosesOnMalformedPacket(t *testing.T) {
 	fields := []*querypb.Field{{Name: "c", Type: querypb.Type_VARCHAR}}
 	goodRow := []sqltypes.Value{sqltypes.NewVarChar("abc")}
@@ -1008,18 +1009,24 @@ func TestReadQueryResultClosesOnMalformedPacket(t *testing.T) {
 		copy(data[pos:], payload)
 		require.NoError(t, c.writeEphemeralPacket())
 	}
+	// A length prefix of 10 followed by only 3 bytes.
+	badRow := []byte{10, 'a', 'b', 'c'}
 
 	tests := []struct {
-		name  string
-		write func(t *testing.T, sConn *Conn)
+		name string
+		// eofOnly is set for cases that only exist without CLIENT_DEPRECATE_EOF.
+		eofOnly bool
+		write   func(t *testing.T, sConn *Conn)
 	}{
 		{
-			name: "malformed row",
+			// Two bad rows, so a streaming client that drains the result after
+			// the first error stops at the second one.
+			name: "malformed rows",
 			write: func(t *testing.T, sConn *Conn) {
 				require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
 				require.NoError(t, sConn.writeRow(goodRow))
-				// A length prefix of 10 followed by only 3 bytes.
-				writeRaw(t, sConn, []byte{10, 'a', 'b', 'c'})
+				writeRaw(t, sConn, badRow)
+				writeRaw(t, sConn, badRow)
 				require.NoError(t, sConn.writeRow(goodRow))
 				require.NoError(t, sConn.writeEndResult(false, 0, 0, 0))
 			},
@@ -1038,12 +1045,69 @@ func TestReadQueryResultClosesOnMalformedPacket(t *testing.T) {
 				require.NoError(t, sConn.writeEndResult(false, 0, 0, 0))
 			},
 		},
+		{
+			name:    "row instead of EOF after fields",
+			eofOnly: true,
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.sendColumnCount(1))
+				require.NoError(t, sConn.writeColumnDefinition(fields[0]))
+				require.NoError(t, sConn.writeRow(goodRow))
+				require.NoError(t, sConn.writeRow(goodRow))
+				require.NoError(t, sConn.writeEndResult(false, 0, 0, 0))
+			},
+		},
+		{
+			name: "malformed column count",
+			write: func(t *testing.T, sConn *Conn) {
+				// A column count of 1 with a stray byte after it.
+				writeRaw(t, sConn, []byte{1, 0})
+				require.NoError(t, sConn.writeColumnDefinition(fields[0]))
+				if sConn.Capabilities&CapabilityClientDeprecateEOF == 0 {
+					require.NoError(t, sConn.writeEOFPacket(sConn.StatusFlags, 0))
+				}
+				require.NoError(t, sConn.writeRow(goodRow))
+				require.NoError(t, sConn.writeEndResult(false, 0, 0, 0))
+			},
+		},
+	}
+
+	type mode struct {
+		name string
+		run  func(c *Conn) error
+	}
+	modes := []mode{
+		{"stream", func(c *Conn) error {
+			if err := c.ExecuteStreamFetch("select c from t"); err != nil {
+				return err
+			}
+			// Like DBConnection.ExecuteStreamFetch, read rows until something
+			// goes wrong and then drain the rest with CloseResult.
+			defer c.CloseResult()
+			for {
+				row, err := c.FetchNext(nil)
+				if err != nil {
+					return err
+				}
+				if row == nil {
+					return nil
+				}
+			}
+		}},
+	}
+	for _, wantfields := range []bool{false, true} {
+		modes = append(modes, mode{fmt.Sprintf("fetch/wantfields=%v", wantfields), func(c *Conn) error {
+			_, err := c.ExecuteFetch("select c from t", FETCH_ALL_ROWS, wantfields)
+			return err
+		}})
 	}
 
 	for _, tt := range tests {
 		for _, deprecateEOF := range []bool{false, true} {
-			for _, wantfields := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/deprecateEOF=%v/wantfields=%v", tt.name, deprecateEOF, wantfields), func(t *testing.T) {
+			if deprecateEOF && tt.eofOnly {
+				continue
+			}
+			for _, m := range modes {
+				t.Run(fmt.Sprintf("%s/deprecateEOF=%v/%s", tt.name, deprecateEOF, m.name), func(t *testing.T) {
 					listener, sConn, cConn := createSocketPair(t)
 					t.Cleanup(func() {
 						listener.Close()
@@ -1064,16 +1128,12 @@ func TestReadQueryResultClosesOnMalformedPacket(t *testing.T) {
 					sConn.sequence = 1
 					tt.write(t, sConn)
 
-					_, err := cConn.ExecuteFetch("select c from t", FETCH_ALL_ROWS, wantfields)
-					require.Error(t, err)
-					sqlErr, ok := err.(*sqlerror.SQLError)
-					require.True(t, ok, "expected a SQLError, got %T: %v", err, err)
-					assert.Equal(t, sqlerror.CRMalformedPacket, sqlErr.Number())
-					assert.True(t, cConn.IsClosed(), "connection must be closed after a malformed packet")
+					require.Error(t, m.run(cConn))
+					assert.True(t, cConn.IsClosed(), "connection must be closed after a response it couldn't read")
 
 					// The next query fails with a connection error, which is
 					// what makes the pools throw the connection away.
-					_, err = cConn.ExecuteFetch("select 1", FETCH_ALL_ROWS, false)
+					_, err := cConn.ExecuteFetch("select 1", FETCH_ALL_ROWS, false)
 					assert.True(t, sqlerror.IsConnErr(err), "expected a connection error, got %v", err)
 				})
 			}

@@ -443,7 +443,16 @@ func (c *Conn) ExecuteFetchWithWarningCount(query string, maxrows int, wantfield
 }
 
 // ReadQueryResult gets the result from the last written query.
-func (c *Conn) ReadQueryResult(maxrows int, wantfields bool) (*sqltypes.Result, bool, uint16, error) {
+func (c *Conn) ReadQueryResult(maxrows int, wantfields bool) (_ *sqltypes.Result, _ bool, _ uint16, err error) {
+	// drained is set when we hit the row limit and read the rest of the result,
+	// so the connection is still in sync even though we return an error.
+	drained := false
+	defer func() {
+		if !drained {
+			c.closeIfOutOfSync(err)
+		}
+	}()
+
 	var packetOk PacketOK
 	// Get the result.
 	colNumber, err := c.readComQueryResponse(&packetOk)
@@ -480,10 +489,6 @@ func (c *Conn) ReadQueryResult(maxrows int, wantfields bool) (*sqltypes.Result, 
 			err = c.readColumnDefinitionType(result.Fields[i], i)
 		}
 		if err != nil {
-			// The rest of the result set is still unread on the socket, so
-			// the next command on this connection would read it as its own
-			// response. Close the connection rather than leave it out of sync.
-			c.Close()
 			return nil, false, 0, err
 		}
 	}
@@ -562,6 +567,7 @@ func (c *Conn) ReadQueryResult(maxrows int, wantfields bool) (*sqltypes.Result, 
 			if err := c.drainResults(); err != nil {
 				return nil, false, 0, err
 			}
+			drained = true
 			return nil, false, 0, vterrors.Errorf(vtrpc.Code_ABORTED, "Row count exceeded %d", maxrows)
 		}
 
@@ -569,11 +575,6 @@ func (c *Conn) ReadQueryResult(maxrows int, wantfields bool) (*sqltypes.Result, 
 		row, err := c.parseRow(data, result.Fields, readLenEncStringAsBytesCopy, nil)
 		if err != nil {
 			c.recycleReadPacket()
-			// The rest of the result set is still unread on the socket, and
-			// after a row we can't decode we don't trust it enough to drain
-			// it. Close the connection so the leftover packets aren't read as
-			// the next query's response.
-			c.Close()
 			return nil, false, 0, err
 		}
 		result.Rows = append(result.Rows, row)
@@ -597,6 +598,27 @@ func (c *Conn) drainResults() error {
 		}
 		c.recycleReadPacket()
 	}
+}
+
+// closeIfOutOfSync closes the connection after a query response failed with err,
+// unless err came from an ERR packet the server sent, which ends the response.
+// After any other error we can't tell where the response ends, and the next
+// command on this connection would read what's left of it as its own response.
+func (c *Conn) closeIfOutOfSync(err error) {
+	if err != nil && !isServerError(err) {
+		c.Close()
+	}
+}
+
+// isServerError reports whether err carries an error code from the server
+// rather than one the client made up. MySQL keeps 2000-2999 for client errors.
+func isServerError(err error) bool {
+	var sqlErr *sqlerror.SQLError
+	if !errors.As(err, &sqlErr) {
+		return false
+	}
+	num := sqlErr.Number()
+	return num < sqlerror.CRUnknownError || num >= 3000
 }
 
 func (c *Conn) readComQueryResponse(packetOk *PacketOK) (int, error) {

@@ -43,6 +43,12 @@ func (c *Conn) ExecuteStreamFetch(query string) (err error) {
 		return sqlerror.NewSQLError(sqlerror.CRCommandsOutOfSync, sqlerror.SSUnknownSQLState, "streaming query already in progress")
 	}
 
+	// From here on, an error other than a server ERR packet can leave part of
+	// the response unread, so don't let the next command read it.
+	defer func() {
+		c.closeIfOutOfSync(err)
+	}()
+
 	// Reset the OK packet captured from the previous streaming query.
 	c.streamOK = nil
 
@@ -153,7 +159,15 @@ func (c *Conn) FetchNext(in []sqltypes.Value) ([]sqltypes.Value, error) {
 	}
 
 	// Regular row.
-	return c.parseRow(data, c.fields, readLenEncStringAsBytes, in)
+	row, err := c.parseRow(data, c.fields, readLenEncStringAsBytes, in)
+	if err != nil {
+		// The rest of the result is still on the socket and we can't trust it
+		// enough to drain it, so end the stream and close the connection.
+		c.fields = nil
+		c.Close()
+		return nil, err
+	}
+	return row, nil
 }
 
 // StreamOKResult returns the OK-packet result of the streaming query started by
