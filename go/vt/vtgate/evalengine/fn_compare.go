@@ -52,12 +52,19 @@ func (b *builtinCoalesce) eval(env *ExpressionEnv) (eval, error) {
 	if err != nil {
 		return nil, err
 	}
+	var ta typeAggregation
+	var result eval
 	for _, arg := range args {
-		if arg != nil {
-			return arg, nil
+		ta.addEval(arg)
+		if result == nil {
+			result = arg
 		}
 	}
-	return nil, nil
+	// A DECIMAL aggregate must not leak an integer argument to the caller.
+	if result != nil && ta.result() == sqltypes.Decimal {
+		return evalToDecimal(result, 0, 0), nil
+	}
+	return result, nil
 }
 
 func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
@@ -81,6 +88,7 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 		}
 	}
 
+	typ := ta.result()
 	args := len(b.Arguments)
 	c.asm.adjustStack(-(args - 1))
 	c.asm.emit(func(env *ExpressionEnv) int {
@@ -91,10 +99,15 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 			}
 		}
 		env.vm.sp -= args - 1
+		// Later instructions are selected for the static type, so an integer
+		// must not be left on the stack when that type is DECIMAL.
+		if typ == sqltypes.Decimal && env.vm.stack[env.vm.sp-1] != nil {
+			env.vm.stack[env.vm.sp-1] = evalToDecimal(env.vm.stack[env.vm.sp-1], 0, 0)
+		}
 		return 1
 	}, "COALESCE (SP-%d) ... (SP-1)", args)
 
-	return ctype{Type: ta.result(), Flag: f, Col: ca.result()}, nil
+	return ctype{Type: typ, Flag: f, Col: ca.result()}, nil
 }
 
 func (call *builtinMultiComparison) getMultiComparisonFunc(args []eval) multiComparisonFunc {

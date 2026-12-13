@@ -1705,3 +1705,70 @@ func TestJSONColumnDecimals(t *testing.T) {
 		})
 	}
 }
+
+// TestNegateUint64Type checks that a negated UINT64 column is reported as
+// DECIMAL and that both evaluators return DECIMAL values for it, including
+// when COALESCE falls back to an integer because the column is NULL.
+func TestNegateUint64Type(t *testing.T) {
+	big := sqltypes.NewUint64(math.MaxInt64 + 2)
+	small := sqltypes.NewUint64(1)
+
+	testCases := []struct {
+		expression string
+		value      sqltypes.Value
+		result     string
+		// astResult is set where the AST evaluator differs: it only sees
+		// runtime values, so a NULL argument carries no DECIMAL type there.
+		astResult string
+	}{
+		{`-column0`, big, `DECIMAL(-9223372036854775809)`, ""},
+		{`-column0`, small, `DECIMAL(-1)`, ""},
+		{`-column0`, sqltypes.NULL, `NULL`, ""},
+		{`CASE WHEN 1 THEN -column0 ELSE 1 END`, big, `DECIMAL(-9223372036854775809)`, ""},
+		{`COALESCE(-column0, 1)`, big, `DECIMAL(-9223372036854775809)`, ""},
+		{`COALESCE(-column0, 1)`, sqltypes.NULL, `DECIMAL(1)`, `INT64(1)`},
+		{`COALESCE(-column0, 1) + 1`, small, `DECIMAL(0)`, ""},
+		{`COALESCE(-column0, 1) + 1`, sqltypes.NULL, `DECIMAL(2)`, `INT64(2)`},
+	}
+
+	venv := vtenv.NewTestEnv()
+	for _, tc := range testCases {
+		t.Run(tc.expression+" "+tc.value.String(), func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.expression)
+			require.NoError(t, err)
+
+			fields := makeFields([]sqltypes.Value{big})
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				ResolveColumn:     evalengine.FieldResolver(fields).Column,
+				Collation:         collations.CollationUtf8mb4ID,
+				Environment:       venv,
+				NoConstantFolding: true,
+			})
+			require.NoError(t, err)
+			untyped, ok := translated.(*evalengine.UntypedExpr)
+			require.True(t, ok)
+
+			env := evalengine.EmptyExpressionEnv(venv)
+			env.Row = []sqltypes.Value{tc.value}
+			env.Fields = fields
+
+			typ, err := env.TypeOf(untyped)
+			require.NoError(t, err)
+			assert.Equal(t, sqltypes.Decimal, typ.Type())
+
+			interpreted, err := env.EvaluateAST(untyped)
+			require.NoError(t, err)
+			astResult := tc.result
+			if tc.astResult != "" {
+				astResult = tc.astResult
+			}
+			assert.Equal(t, astResult, interpreted.String())
+
+			compiled, err := untyped.Compile(env)
+			require.NoError(t, err)
+			res, err := env.EvaluateVM(compiled)
+			require.NoError(t, err)
+			assert.Equal(t, tc.result, res.String())
+		})
+	}
+}
