@@ -273,3 +273,72 @@ func TestRecursiveCTELeftHashJoin(t *testing.T) {
 	require.NotNil(t, foundHashJoin)
 	require.Equal(t, engine.LeftJoin, foundHashJoin.Opcode)
 }
+
+func TestRecursiveCTELeftJoinWherePredicateRewritten(t *testing.T) {
+	vschema := loadSchema(t, "vschemas/schema.json", true)
+	vw, err := vschemawrapper.NewVschemaWrapper(vtenv.NewTestEnv(), vschema, TestBuilder)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name               string
+		query              string
+		expectedWhereMatch string
+	}{
+		{
+			name:               "dual seed with scatter left join rewrites WHERE on recursive column",
+			query:              "WITH RECURSIVE w AS (SELECT 1 AS id UNION ALL SELECT e.id FROM w LEFT JOIN user e ON e.col = w.id WHERE w.id < 100) SELECT * FROM w",
+			expectedWhereMatch: "from dual where :w_id < 100",
+		},
+		{
+			name:               "dual seed with vindex left join stays unmerged and rewrites WHERE",
+			query:              "WITH RECURSIVE w AS (SELECT 1 AS id UNION ALL SELECT e.id FROM w LEFT JOIN user e ON e.id = w.id WHERE w.id < 100) SELECT * FROM w",
+			expectedWhereMatch: "where :w_id < 100",
+		},
+		{
+			name:               "dual seed with vindex left join rewrites IS NOT NULL WHERE predicate",
+			query:              "WITH RECURSIVE w AS (SELECT 4 AS id UNION ALL SELECT e.id FROM w LEFT JOIN user e ON e.id = w.id WHERE w.id IS NOT NULL) SELECT * FROM w",
+			expectedWhereMatch: "where :w_id is not null",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := TestBuilder(tc.query, vw, "")
+			require.NoError(t, err)
+			require.NotNil(t, plan)
+
+			rcte, ok := plan.Instructions.(*engine.RecurseCTE)
+			require.True(t, ok, "expected *engine.RecurseCTE, got %T", plan.Instructions)
+			require.Equal(t, map[string]int{"w_id": 0}, rcte.Vars)
+
+			var queries []string
+			var walk func(engine.Primitive)
+			walk = func(node engine.Primitive) {
+				if rt, ok := node.(*engine.Route); ok {
+					queries = append(queries, rt.Query)
+					require.Equal(t,
+						strings.Contains(rt.Query, "(select 1 from dual)"),
+						rt.NoRoutesSpecialHandling,
+						"unexpected NoRoutesSpecialHandling on %q", rt.Query)
+					require.NotContains(t, rt.Query, "w.id")
+					require.NotContains(t, rt.FieldQuery, "w.id")
+					require.NotContains(t, rt.Query, "JP(")
+					require.NotContains(t, rt.FieldQuery, "JP(")
+				}
+				inputs, _ := node.Inputs()
+				for _, in := range inputs {
+					walk(in)
+				}
+			}
+			walk(rcte.Term)
+			require.Condition(t, func() bool {
+				for _, q := range queries {
+					if strings.Contains(q, tc.expectedWhereMatch) {
+						return true
+					}
+				}
+				return false
+			}, "expected a route containing %q, got %v", tc.expectedWhereMatch, queries)
+		})
+	}
+}

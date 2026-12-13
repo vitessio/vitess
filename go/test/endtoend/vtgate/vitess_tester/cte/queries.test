@@ -1,4 +1,6 @@
 # Create tables
+use cte;
+
 CREATE TABLE employees
 (
     id         INT PRIMARY KEY,
@@ -234,13 +236,9 @@ FROM employee_hierarchy h1
      employee_hierarchy h2 ON h1.manager_id = h2.id
 ORDER BY h1.level, h1.id;
 # Auxiliary tables for recursive-term LEFT JOIN shapes
-CREATE TABLE ref
-(
-    id  INT PRIMARY KEY,
-    col INT
-);
+use main;
 
-CREATE TABLE user
+CREATE TABLE ref
 (
     id  INT PRIMARY KEY,
     col INT
@@ -249,6 +247,14 @@ CREATE TABLE user
 INSERT INTO ref (id, col)
 VALUES (100, 1),
        (200, 100);
+
+use cte;
+
+CREATE TABLE user
+(
+    id  INT PRIMARY KEY,
+    col INT
+);
 
 INSERT INTO user (id, col)
 VALUES (5, 1),
@@ -271,5 +277,35 @@ WITH RECURSIVE w AS (SELECT 1 AS id
                      FROM w
                               LEFT JOIN user e ON e.id = 5 AND e.col = w.id
                      WHERE w.id < 5)
+SELECT *
+FROM w;
+
+# Unmerged recursive CTE term LEFT JOINing a sharded table on a non-vindex column rewrites WHERE on CTE column
+WITH RECURSIVE w AS (SELECT 1 AS id
+                     UNION ALL
+                     SELECT e.id
+                     FROM w
+                              LEFT JOIN user e ON e.col = w.id
+                     WHERE w.id < 6)
+SELECT *
+FROM w;
+
+# Unmerged recursive CTE term LEFT JOINing a sharded table on its vindex column keeps RecurseCTE boundary
+WITH RECURSIVE w AS (SELECT 5 AS id
+                     UNION ALL
+                     SELECT e.id + 1
+                     FROM w
+                              LEFT JOIN user e ON e.id = w.id
+                     WHERE w.id < 6)
+SELECT *
+FROM w;
+
+# Unmerged recursive CTE term LEFT JOINing a sharded table produces NULL-extended row when no shard matches
+WITH RECURSIVE w AS (SELECT 4 AS id
+                     UNION ALL
+                     SELECT e.id
+                     FROM w
+                              LEFT JOIN user e ON e.id = w.id
+                     WHERE w.id IS NOT NULL)
 SELECT *
 FROM w;

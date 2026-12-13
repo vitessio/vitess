@@ -2722,25 +2722,43 @@
     }
   },
   {
-    "comment": "merged left join on a sharded table with a dual seed keeps the column reference",
+    "comment": "left join on a sharded table with a dual seed stays unmerged when routing uses recursive cte bind vars",
     "query": "WITH RECURSIVE w AS (SELECT 1 AS id UNION ALL SELECT e.id FROM w LEFT JOIN user e ON e.id = w.id) SELECT * FROM w",
     "plan": {
-      "Type": "Passthrough",
+      "Type": "Complex",
       "QueryType": "SELECT",
       "Original": "WITH RECURSIVE w AS (SELECT 1 AS id UNION ALL SELECT e.id FROM w LEFT JOIN user e ON e.id = w.id) SELECT * FROM w",
       "Instructions": {
-        "OperatorType": "Route",
-        "Variant": "EqualUnique",
-        "Keyspace": {
-          "Name": "user",
-          "Sharded": true
+        "OperatorType": "RecurseCTE",
+        "JoinVars": {
+          "w_id": 0
         },
-        "FieldQuery": "with recursive w as (select 1 as id from dual where 1 != 1 union all select e.id from w left join `user` as e on e.id = w.id where 1 != 1) select id from w where 1 != 1",
-        "Query": "with recursive w as (select 1 as id from dual union all select e.id from w left join `user` as e on e.id = w.id) select id from w",
-        "Values": [
-          ":w_id"
-        ],
-        "Vindex": "user_index"
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Reference",
+            "Keyspace": {
+              "Name": "main",
+              "Sharded": false
+            },
+            "FieldQuery": "select 1 as id from dual where 1 != 1",
+            "Query": "select 1 as id from dual"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select e.id from (select 1 from dual where 1 != 1) as _vt_cte left join `user` as e on e.id = :w_id where 1 != 1",
+            "Query": "select e.id from (select 1 from dual) as _vt_cte left join `user` as e on e.id = :w_id",
+            "Values": [
+              ":w_id"
+            ],
+            "Vindex": "user_index"
+          }
+        ]
       },
       "TablesUsed": [
         "user.user"

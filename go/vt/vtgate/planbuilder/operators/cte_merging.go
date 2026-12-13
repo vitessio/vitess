@@ -17,6 +17,7 @@ limitations under the License.
 package operators
 
 import (
+	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vtgate/engine"
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/plancontext"
 )
@@ -78,6 +79,9 @@ func tryMergeCTESharded(ctx *plancontext.PlanningContext, seed, term *Route, in 
 }
 
 func mergeCTE(ctx *plancontext.PlanningContext, seed, term *Route, r Routing, in *RecurseCTE, conditions []engine.Condition) *Route {
+	if routingUsesRecursiveVars(r, in) {
+		return nil
+	}
 	in.Def.Merged = true
 	hz := in.Horizon
 	hz.Source = term.Source
@@ -102,4 +106,60 @@ func mergeCTE(ctx *plancontext.PlanningContext, seed, term *Route, r Routing, in
 		MergedWith:    []*Route{term},
 		Conditions:    conditions,
 	}
+}
+
+// routingUsesRecursiveVars reports whether r references any bind variable populated by RecurseCTE.
+// Merging the seed and term into a single Route removes the RecurseCTE execution boundary that binds
+// those arguments at runtime, so such routes must stay unmerged.
+func routingUsesRecursiveVars(r Routing, in *RecurseCTE) bool {
+	if len(in.Predicates) == 0 {
+		return false
+	}
+	recVars := make(map[string]struct{})
+	for _, pred := range in.Predicates {
+		for _, lv := range pred.LeftExprs {
+			recVars[lv.Name] = struct{}{}
+		}
+	}
+	if len(recVars) == 0 {
+		return false
+	}
+
+	hasRecVar := func(expr sqlparser.Expr) bool {
+		if expr == nil {
+			return false
+		}
+		found := false
+		_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+			if arg, ok := node.(*sqlparser.Argument); ok {
+				if _, isRec := recVars[arg.Name]; isRec {
+					found = true
+					return false, nil
+				}
+			}
+			return true, nil
+		}, expr)
+		return found
+	}
+
+	switch r := r.(type) {
+	case *ShardedRouting:
+		for _, expr := range r.VindexExpressions() {
+			if hasRecVar(expr) {
+				return true
+			}
+		}
+	case *InfoSchemaRouting:
+		for _, expr := range r.SysTableTableSchema {
+			if hasRecVar(expr) {
+				return true
+			}
+		}
+		for _, expr := range r.SysTableTableName {
+			if hasRecVar(expr) {
+				return true
+			}
+		}
+	}
+	return false
 }

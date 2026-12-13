@@ -1,0 +1,38 @@
+{
+  "keyspaces": {
+    "cte": {
+      "sharded": true,
+      "vindexes": {
+        "hash": {
+          "type": "hash"
+        }
+      },
+      "tables": {
+        "employees": {
+          "column_vindexes": [
+            {
+              "column": "id",
+              "name": "hash"
+            }
+          ]
+        },
+        "user": {
+          "column_vindexes": [
+            {
+              "column": "id",
+              "name": "hash"
+            }
+          ]
+        }
+      }
+    },
+    "main": {
+      "sharded": false,
+      "tables": {
+        "ref": {
+          "type": "reference"
+        }
+      }
+    }
+  }
+}
