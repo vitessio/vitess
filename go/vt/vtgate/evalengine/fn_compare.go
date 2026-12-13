@@ -60,11 +60,23 @@ func (b *builtinCoalesce) eval(env *ExpressionEnv) (eval, error) {
 			result = arg
 		}
 	}
-	// A DECIMAL aggregate must not leak an integer argument to the caller.
-	if result != nil && ta.result() == sqltypes.Decimal {
-		return evalToDecimal(result, 0, 0), nil
+	if result == nil {
+		return nil, nil
 	}
-	return result, nil
+	return coalesceCoerce(result, ta.result()), nil
+}
+
+// coalesceCoerce converts the argument selected by COALESCE to a DECIMAL or
+// FLOAT64 aggregated type. Other aggregated types return it unchanged.
+func coalesceCoerce(e eval, typ sqltypes.Type) eval {
+	switch typ {
+	case sqltypes.Decimal:
+		return evalToDecimal(e, 0, 0)
+	case sqltypes.Float64:
+		f, _ := evalToFloat(e)
+		return f
+	}
+	return e
 }
 
 func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
@@ -99,10 +111,10 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 			}
 		}
 		env.vm.sp -= args - 1
-		// Later instructions are selected for the static type, so an integer
-		// must not be left on the stack when that type is DECIMAL.
-		if typ == sqltypes.Decimal && env.vm.stack[env.vm.sp-1] != nil {
-			env.vm.stack[env.vm.sp-1] = evalToDecimal(env.vm.stack[env.vm.sp-1], 0, 0)
+		// Later instructions are selected for the static type, so the value
+		// left on the stack must match it.
+		if e := env.vm.stack[env.vm.sp-1]; e != nil {
+			env.vm.stack[env.vm.sp-1] = coalesceCoerce(e, typ)
 		}
 		return 1
 	}, "COALESCE (SP-%d) ... (SP-1)", args)

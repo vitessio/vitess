@@ -1708,7 +1708,8 @@ func TestJSONColumnDecimals(t *testing.T) {
 
 // TestNegateUint64Type checks that a negated UINT64 column is reported as
 // DECIMAL and that both evaluators return DECIMAL values for it, including
-// when COALESCE falls back to an integer because the column is NULL.
+// when COALESCE falls back to an integer because the column is NULL, and
+// FLOAT64 values when COALESCE aggregates it with a double.
 func TestNegateUint64Type(t *testing.T) {
 	big := sqltypes.NewUint64(math.MaxInt64 + 2)
 	small := sqltypes.NewUint64(1)
@@ -1720,15 +1721,19 @@ func TestNegateUint64Type(t *testing.T) {
 		// astResult is set where the AST evaluator differs: it only sees
 		// runtime values, so a NULL argument carries no DECIMAL type there.
 		astResult string
+		// typ is set where the expression is not typed as DECIMAL.
+		typ sqltypes.Type
 	}{
-		{`-column0`, big, `DECIMAL(-9223372036854775809)`, ""},
-		{`-column0`, small, `DECIMAL(-1)`, ""},
-		{`-column0`, sqltypes.NULL, `NULL`, ""},
-		{`CASE WHEN 1 THEN -column0 ELSE 1 END`, big, `DECIMAL(-9223372036854775809)`, ""},
-		{`COALESCE(-column0, 1)`, big, `DECIMAL(-9223372036854775809)`, ""},
-		{`COALESCE(-column0, 1)`, sqltypes.NULL, `DECIMAL(1)`, `INT64(1)`},
-		{`COALESCE(-column0, 1) + 1`, small, `DECIMAL(0)`, ""},
-		{`COALESCE(-column0, 1) + 1`, sqltypes.NULL, `DECIMAL(2)`, `INT64(2)`},
+		{`-column0`, big, `DECIMAL(-9223372036854775809)`, "", sqltypes.Null},
+		{`-column0`, small, `DECIMAL(-1)`, "", sqltypes.Null},
+		{`-column0`, sqltypes.NULL, `NULL`, "", sqltypes.Null},
+		{`CASE WHEN 1 THEN -column0 ELSE 1 END`, big, `DECIMAL(-9223372036854775809)`, "", sqltypes.Null},
+		{`COALESCE(-column0, 1)`, big, `DECIMAL(-9223372036854775809)`, "", sqltypes.Null},
+		{`COALESCE(-column0, 1)`, sqltypes.NULL, `DECIMAL(1)`, `INT64(1)`, sqltypes.Null},
+		{`COALESCE(-column0, 1) + 1`, small, `DECIMAL(0)`, "", sqltypes.Null},
+		{`COALESCE(-column0, 1) + 1`, sqltypes.NULL, `DECIMAL(2)`, `INT64(2)`, sqltypes.Null},
+		{`COALESCE(-column0, 1e0) + 1e0`, big, `FLOAT64(-9.223372036854776e18)`, "", sqltypes.Float64},
+		{`COALESCE(-column0, 1e0) + 1e0`, sqltypes.NULL, `FLOAT64(2)`, "", sqltypes.Float64},
 	}
 
 	venv := vtenv.NewTestEnv()
@@ -1754,7 +1759,11 @@ func TestNegateUint64Type(t *testing.T) {
 
 			typ, err := env.TypeOf(untyped)
 			require.NoError(t, err)
-			assert.Equal(t, sqltypes.Decimal, typ.Type())
+			wantType := sqltypes.Decimal
+			if tc.typ != sqltypes.Null {
+				wantType = tc.typ
+			}
+			assert.Equal(t, wantType, typ.Type())
 
 			interpreted, err := env.EvaluateAST(untyped)
 			require.NoError(t, err)
