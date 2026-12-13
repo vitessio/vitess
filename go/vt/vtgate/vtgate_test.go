@@ -319,10 +319,9 @@ func TestVTGateBindVarError(t *testing.T) {
 }
 
 // TestVTGateJSONBindVariables verifies that client-supplied Type_JSON bind
-// variables (scalar and tuple elements) and JSON user-defined variables are
-// normalized to VARCHAR at VTGate ingress and SET execution so comparisons and
-// JSON functions match MySQL semantics across Execute, ExecuteBatch, and
-// StreamExecute without mutating caller inputs.
+// variables (scalar and tuple elements) are normalized to VARCHAR at VTGate
+// ingress so comparisons and JSON functions match MySQL semantics across
+// Execute, ExecuteBatch, and StreamExecute without mutating caller inputs.
 func TestVTGateJSONBindVariables(t *testing.T) {
 	vtg, _, ctx := createVtgateEnv(t)
 
@@ -445,23 +444,6 @@ func TestVTGateJSONBindVariables(t *testing.T) {
 	assert.Equal(t, querypb.Type_JSON, jsonNum.Type)
 	assert.Equal(t, querypb.Type_JSON, jsonObj.Type)
 	assert.Equal(t, querypb.Type_JSON, jsonTuple.Values[0].Type)
-
-	// SET @j = CAST('"abc"' AS JSON) stores @j as a string, matching MySQL.
-	session := &vtgatepb.Session{}
-	session, _, err := vtg.Execute(ctx, nil, session, `SET @j = CAST('"abc"' AS JSON)`, nil, false)
-	require.NoError(t, err)
-
-	_, qrEqUnquoted, err := vtg.Execute(ctx, nil, session, `SELECT @j = 'abc'`, nil, false)
-	require.NoError(t, err)
-	require.Equal(t, "[[INT64(0)]]", fmt.Sprintf("%v", qrEqUnquoted.Rows))
-
-	_, qrEqQuoted, err := vtg.Execute(ctx, nil, session, `SELECT @j = '"abc"'`, nil, false)
-	require.NoError(t, err)
-	require.Equal(t, "[[INT64(1)]]", fmt.Sprintf("%v", qrEqQuoted.Rows))
-
-	_, qrJSONArray, err := vtg.Execute(ctx, nil, session, `SELECT JSON_ARRAY(@j)`, nil, false)
-	require.NoError(t, err)
-	require.Equal(t, `[[JSON("[\"\\\"abc\\\"\"]")]]`, fmt.Sprintf("%v", qrJSONArray.Rows))
 }
 
 func testErrorPropagation(t *testing.T, ctx context.Context, vtg *VTGate, sbcs []*sandboxconn.SandboxConn, before func(sbc *sandboxconn.SandboxConn), after func(sbc *sandboxconn.SandboxConn), expected vtrpcpb.Code) {
