@@ -22,6 +22,7 @@ import (
 	"io"
 	"maps"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -521,7 +522,7 @@ func TestMoveTablesIgnoreSourceKeyspace(t *testing.T) {
     "customer": {
       "column_vindexes": [
         {
-          "column": "customer_id",
+          "column": "cid",
           "name": "xxhash"
         }
       ]
@@ -529,7 +530,14 @@ func TestMoveTablesIgnoreSourceKeyspace(t *testing.T) {
   }
 }`
 
-	run := func(t *testing.T, sourceShards, targetShards string, createArgs, completeArgs []string, switchTraffic bool) {
+	run := func(t *testing.T, sourceShards, targetShards string, createArgs, completeArgs []string, switchTraffic, requireKeepDataOnSwitchedPartial, keepRoutingRules bool) {
+		if requireKeepDataOnSwitchedPartial {
+			origExtraVTGateArgs := extraVTGateArgs
+			extraVTGateArgs = append(slices.Clone(origExtraVTGateArgs), "--enable-partial-keyspace-migration")
+			defer func() {
+				extraVTGateArgs = origExtraVTGateArgs
+			}()
+		}
 		vc = NewVitessCluster(t, nil)
 		require.NotNil(t, vc)
 		defaultCell = vc.Cells[defaultCellName]
@@ -552,6 +560,15 @@ func TestMoveTablesIgnoreSourceKeyspace(t *testing.T) {
 
 		if len(sourceShards) == 0 {
 			insertInitialData(t)
+		} else if requireKeepDataOnSwitchedPartial {
+			// Seed deterministic customer rows across shards so we can verify
+			// post-cancel data and VTGate routing on shard -80.
+			vtgateConn := getConnection(t, vc.ClusterConfig.hostname, vc.ClusterConfig.vtgateMySQLPort)
+			defer vtgateConn.Close()
+			for cid := 1; cid <= 10; cid++ {
+				_, err := execVtgateQuery(vtgateConn, defaultSourceKs, fmt.Sprintf("insert into customer(cid, name, typ) values(%d, 'cust%d', 'individual')", cid, cid))
+				require.NoError(t, err)
+			}
 		}
 
 		moveTablesAction(t, "Create", defaultCellName, workflow, defaultSourceKs, defaultTargetKs, strings.Join(tables, ","), createArgs...)
@@ -560,9 +577,50 @@ func TestMoveTablesIgnoreSourceKeyspace(t *testing.T) {
 			catchup(t, vc.getPrimaryTablet(t, defaultTargetKs, targetShard), workflow, "MoveTables")
 		}
 
+		var switchedRowCID int64
+		var switchedRowName string
+		if requireKeepDataOnSwitchedPartial {
+			targetMinus80Primary := vc.getPrimaryTablet(t, defaultTargetKs, "-80")
+			qr, err := targetMinus80Primary.QueryTablet("select cid, name from customer order by cid limit 1", defaultTargetKs, true)
+			require.NoError(t, err)
+			require.Len(t, qr.Rows, 1)
+			switchedRowCID, err = qr.Rows[0][0].ToInt64()
+			require.NoError(t, err)
+			switchedRowName = qr.Rows[0][1].ToString()
+		}
+
 		if switchTraffic {
 			switchReads(t, "MoveTables", defaultCellName, ksWorkflow, false)
 			switchWrites(t, "MoveTables", ksWorkflow, false)
+		}
+
+		if requireKeepDataOnSwitchedPartial {
+			// Before deleting the source keyspace, confirm VTGate routes source
+			// keyspace queries for shard -80 to the target via ShardRoutingRules.
+			targetMinus80Primary := vc.getPrimaryTablet(t, defaultTargetKs, "-80")
+			switchedViaSourceName := "predelete_" + switchedRowName
+			require.Eventually(t, func() bool {
+				srcConn := getConnection(t, vc.ClusterConfig.hostname, vc.ClusterConfig.vtgateMySQLPort)
+				defer srcConn.Close()
+				_, err := execVtgateQuery(srcConn, defaultSourceKs, fmt.Sprintf("update customer set name = '%s' where cid = %d", switchedViaSourceName, switchedRowCID))
+				if err != nil {
+					return false
+				}
+				qr, err := targetMinus80Primary.QueryTablet(fmt.Sprintf("select name from customer where cid = %d", switchedRowCID), defaultTargetKs, true)
+				return err == nil && len(qr.Rows) == 1 && qr.Rows[0][0].ToString() == switchedViaSourceName
+			}, 30*time.Second, 200*time.Millisecond)
+			switchedRowName = switchedViaSourceName
+		}
+
+		var beforeRoutingRules *vschemapb.RoutingRules
+		var beforeShardRoutingRules map[string]string
+		if keepRoutingRules {
+			beforeRoutingRules = getRoutingRules(t)
+			out, err := vc.VtctldClient.ExecuteCommandWithOutput("GetShardRoutingRules")
+			require.NoError(t, err, out)
+			var srr vschemapb.ShardRoutingRules
+			require.NoError(t, protojson.Unmarshal([]byte(out), &srr))
+			beforeShardRoutingRules = topotools.GetShardRoutingRulesMap(&srr)
 		}
 
 		// Decommission the source keyspace.
@@ -576,52 +634,139 @@ func TestMoveTablesIgnoreSourceKeyspace(t *testing.T) {
 		out, err := vc.VtctldClient.ExecuteCommandWithOutput(completeArgs...)
 		require.Error(t, err, out)
 
-		// But it should succeed if we ignore the source keyspace.
+		// But it should succeed if we ignore the source keyspace (requiring
+		// --keep-data too for a switched partial workflow so live target
+		// tables are not dropped).
 		confirmRoutingRulesExist(t)
 		completeArgs = append(completeArgs, "--ignore-source-keyspace")
+		if requireKeepDataOnSwitchedPartial {
+			out, err = vc.VtctldClient.ExecuteCommandWithOutput(completeArgs...)
+			require.Error(t, err, out)
+			require.Contains(t, out, "already switched write traffic")
+			completeArgs = append(completeArgs, "--keep-data")
+		}
+		if keepRoutingRules {
+			completeArgs = append(completeArgs, "--keep-routing-rules")
+		}
 		out, err = vc.VtctldClient.ExecuteCommandWithOutput(completeArgs...)
 		require.NoError(t, err, out)
-		confirmNoRoutingRules(t)
+		if keepRoutingRules {
+			require.Equal(t, beforeRoutingRules.Rules, getRoutingRules(t).Rules)
+		} else {
+			confirmNoRoutingRules(t)
+		}
 		for _, table := range tables {
 			for _, targetShard := range targetShardNames {
 				tksShard := fmt.Sprintf("%s/%s", defaultTargetKs, targetShard)
 				validateTableInDenyList(t, vc, tksShard, table, false)
 			}
 		}
+		if requireKeepDataOnSwitchedPartial {
+			targetPrimary := vc.getPrimaryTablet(t, defaultTargetKs, "-80")
+			found, err := checkIfTableExists(t, vc, targetPrimary.TabletPath, "customer")
+			require.NoError(t, err)
+			require.True(t, found)
+		}
 
-		// Confirm that we cleaned up the proper shard routing rules.
+		// Confirm that we cleaned up (or preserved with --keep-routing-rules) the
+		// shard routing rules appropriately.
 		out, err = vc.VtctldClient.ExecuteCommandWithOutput("GetShardRoutingRules")
 		require.NoError(t, err, out)
 		var srr vschemapb.ShardRoutingRules
 		err = protojson.Unmarshal([]byte(out), &srr)
 		require.NoError(t, err)
 		srrMap := topotools.GetShardRoutingRulesMap(&srr)
-		for _, shard := range targetShardNames {
-			ksShard := fmt.Sprintf("%s.%s", defaultTargetKs, shard)
-			require.NotEqual(t, defaultTargetKs, srrMap[ksShard])
+		if keepRoutingRules {
+			require.Equal(t, beforeShardRoutingRules, srrMap)
+		} else {
+			for _, shard := range targetShardNames {
+				ksShard := fmt.Sprintf("%s.%s", defaultTargetKs, shard)
+				require.NotEqual(t, defaultTargetKs, srrMap[ksShard])
+			}
+			if requireKeepDataOnSwitchedPartial {
+				// Workflow's own stale target-side rule is removed while active
+				// forward shard rule source.-80 -> target remains.
+				require.Empty(t, srrMap[defaultTargetKs+".-80"])
+				require.Equal(t, defaultTargetKs, srrMap[defaultSourceKs+".-80"])
+			}
 		}
 
 		confirmNoWorkflows(t, defaultTargetKs)
+
+		if requireKeepDataOnSwitchedPartial {
+			// After DeleteKeyspace removes defaultSourceKs from topo and
+			// WorkflowDelete rebuilds SrvVSchema, queries addressed to
+			// defaultSourceKs must fail with unknown database even though
+			// source.-80 -> target remains in ShardRoutingRules (because VTGate
+			// resolves VSchema/SrvKeyspace before fixupPartiallyMovedShards).
+			require.Eventually(t, func() bool {
+				srcConn := getConnection(t, vc.ClusterConfig.hostname, vc.ClusterConfig.vtgateMySQLPort)
+				defer srcConn.Close()
+				_, err := execVtgateQuery(srcConn, defaultSourceKs, fmt.Sprintf("select name from customer where cid = %d", switchedRowCID))
+				return err != nil && strings.Contains(err.Error(), fmt.Sprintf("unknown database '%s' in vschema", defaultSourceKs))
+			}, 30*time.Second, 200*time.Millisecond)
+
+			if keepRoutingRules {
+				// Preserving stale table routing rules (customer -> test-product.customer,
+				// test-customer.customer -> test-product.customer) leaves global and
+				// target queries pointing at the deleted source keyspace.
+				require.Eventually(t, func() bool {
+					globalConn := getConnection(t, vc.ClusterConfig.hostname, vc.ClusterConfig.vtgateMySQLPort)
+					defer globalConn.Close()
+					_, err := execVtgateQuery(globalConn, "", fmt.Sprintf("select name from customer where cid = %d", switchedRowCID))
+					return err != nil && strings.Contains(err.Error(), fmt.Sprintf("unknown database '%s' in vschema", defaultSourceKs))
+				}, 30*time.Second, 200*time.Millisecond)
+			} else {
+				// With stale table routing rules removed, unqualified queries
+				// route cleanly to the target keyspace, and target-qualified reads
+				// and writes continue to work with preserved data.
+				require.Eventually(t, func() bool {
+					globalConn := getConnection(t, vc.ClusterConfig.hostname, vc.ClusterConfig.vtgateMySQLPort)
+					defer globalConn.Close()
+					qr, err := execVtgateQuery(globalConn, "", fmt.Sprintf("select name from customer where cid = %d", switchedRowCID))
+					return err == nil && len(qr.Rows) == 1 && qr.Rows[0][0].ToString() == switchedRowName
+				}, 30*time.Second, 200*time.Millisecond)
+
+				vtgateConn := getConnection(t, vc.ClusterConfig.hostname, vc.ClusterConfig.vtgateMySQLPort)
+				defer vtgateConn.Close()
+				qr, err := execVtgateQuery(vtgateConn, defaultTargetKs, fmt.Sprintf("select name from customer where cid = %d", switchedRowCID))
+				require.NoError(t, err)
+				require.Len(t, qr.Rows, 1)
+				require.Equal(t, switchedRowName, qr.Rows[0][0].ToString())
+
+				_, err = execVtgateQuery(vtgateConn, defaultTargetKs, fmt.Sprintf("update customer set name = 'updated_%s' where cid = %d", switchedRowName, switchedRowCID))
+				require.NoError(t, err)
+				qr, err = execVtgateQuery(vtgateConn, defaultTargetKs, fmt.Sprintf("select name from customer where cid = %d", switchedRowCID))
+				require.NoError(t, err)
+				require.Len(t, qr.Rows, 1)
+				require.Equal(t, "updated_"+switchedRowName, qr.Rows[0][0].ToString())
+			}
+		}
 	}
 
 	t.Run("Workflow Delete", func(t *testing.T) {
 		args := []string{"Workflow", "--keyspace=" + defaultTargetKs, "delete", "--workflow=" + workflow}
-		run(t, defaultShard, defaultShard, nil, args, false)
+		run(t, defaultShard, defaultShard, nil, args, false, false, false)
 	})
 
 	t.Run("MoveTables Cancel", func(t *testing.T) {
 		args := []string{"MoveTables", "--workflow=" + workflow, "--target-keyspace=" + defaultTargetKs, "cancel"}
-		run(t, defaultShard, defaultShard, nil, args, false)
+		run(t, defaultShard, defaultShard, nil, args, false, false, false)
 	})
 	t.Run("MoveTables Partial Cancel", func(t *testing.T) {
 		createArgs := []string{"--source-shards", "-80"}
 		args := []string{"MoveTables", "--workflow=" + workflow, "--target-keyspace=" + defaultTargetKs, "cancel"}
-		run(t, "-80,80-", "-80,80-", createArgs, args, true)
+		run(t, "-80,80-", "-80,80-", createArgs, args, true, true, false)
+	})
+	t.Run("MoveTables Partial Cancel Keep Routing Rules", func(t *testing.T) {
+		createArgs := []string{"--source-shards", "-80"}
+		args := []string{"MoveTables", "--workflow=" + workflow, "--target-keyspace=" + defaultTargetKs, "cancel"}
+		run(t, "-80,80-", "-80,80-", createArgs, args, true, true, true)
 	})
 
 	t.Run("MoveTables Complete", func(t *testing.T) {
 		args := []string{"MoveTables", "--workflow=" + workflow, "--target-keyspace=" + defaultTargetKs, "complete"}
-		run(t, defaultShard, defaultShard, nil, args, true)
+		run(t, defaultShard, defaultShard, nil, args, true, false, false)
 	})
 	// You can't complete a partial MoveTables workflow. Well, only the
 	// last one which moves the last shard(s). So we don't test it here.
