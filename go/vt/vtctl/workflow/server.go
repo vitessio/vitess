@@ -1642,12 +1642,18 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 		if state.WritesSwitched {
 			return nil, ErrWorkflowDeleteWritesSwitched
 		}
-		partialWritesSwitched, err := s.partialWorkflowWritesSwitched(ctx, ts)
-		if err != nil {
-			return nil, err
-		}
-		if partialWritesSwitched {
-			return nil, ErrWorkflowDeleteWritesSwitched
+		// Allow deleting a switched partial workflow only when both --keep-data
+		// and --ignore-source-keyspace are set: Complete refuses partial
+		// workflows and _reverse is gone with the source keyspace, while
+		// keepData keeps the live target tables intact.
+		if ts.isPartialMigration && !(keepData && req.GetIgnoreSourceKeyspace()) {
+			partialWritesSwitched, err := PartialWorkflowWritesSwitched(ctx, ts)
+			if err != nil {
+				return nil, err
+			}
+			if partialWritesSwitched {
+				return nil, ErrWorkflowDeleteWritesSwitched
+			}
 		}
 		// If only reads have been switched, then we can delete the
 		// workflow and its related artifacts.
@@ -1736,23 +1742,38 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 	return response, nil
 }
 
-// partialWorkflowWritesSwitched reports whether write traffic for any shard of
-// a partial MoveTables workflow is currently routed to its target keyspace, so
-// deleting the workflow would drop live serving tables.
-func (s *Server) partialWorkflowWritesSwitched(ctx context.Context, ts *trafficSwitcher) (bool, error) {
-	if !ts.isPartialMigration {
-		return false, nil
-	}
-	srr, err := topotools.GetShardRoutingRules(ctx, s.ts)
+// PartialWorkflowWritesSwitched reports whether write traffic for any shard or
+// table of a partial MoveTables workflow is currently routed to its target
+// keyspace, so deleting the workflow would drop live serving tables.
+func PartialWorkflowWritesSwitched(ctx context.Context, ts ITrafficSwitcher) (bool, error) {
+	srr, err := topotools.GetShardRoutingRules(ctx, ts.TopoServer())
 	if err != nil {
 		return false, err
 	}
 	// Check only this workflow's target shards (not all ShardsAlreadySwitched,
 	// which spans the whole keyspace) and match TargetShards so this still works
-	// when --ignore-source-keyspace leaves ts.sources empty.
+	// when --ignore-source-keyspace leaves ts.Sources() empty.
 	for _, si := range ts.TargetShards() {
 		if srr[topotools.GetShardRoutingRuleKey(ts.SourceKeyspaceName(), si.ShardName())] == ts.TargetKeyspaceName() {
 			return true, nil
+		}
+	}
+	// A workflow created with --source-shards covering every shard (or inspected
+	// with --ignore-source-keyspace) can be marked partial even when
+	// SwitchTraffic updated table routing rules instead of shard routing rules.
+	// Require the target self-routing rule to be absent so leftover
+	// MoveTables Create rules do not block post-cutover _reverse cleanup.
+	if ts.MigrationType() == binlogdatapb.MigrationType_TABLES {
+		rules, err := topotools.GetRoutingRules(ctx, ts.TopoServer())
+		if err != nil {
+			return false, err
+		}
+		for _, table := range ts.Tables() {
+			sourceRuleKey := fmt.Sprintf("%s.%s", ts.SourceKeyspaceName(), table)
+			targetRoute := fmt.Sprintf("%s.%s", ts.TargetKeyspaceName(), table)
+			if rr := rules[sourceRuleKey]; len(rr) > 0 && rr[0] == targetRoute && len(rules[targetRoute]) == 0 {
+				return true, nil
+			}
 		}
 	}
 	return false, nil
