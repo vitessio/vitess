@@ -22,10 +22,11 @@ import (
 	"fmt"
 	"log/slog"
 	"path"
-	"slices"
 	"sort"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"vitess.io/vitess/go/event"
 	"vitess.io/vitess/go/netutil"
@@ -170,6 +171,24 @@ func NewTabletInfo(tablet *topodatapb.Tablet, version Version) *TabletInfo {
 	return &TabletInfo{version: version, Tablet: tablet}
 }
 
+// cellAliasEntry pairs a tablet alias with its input index.
+type cellAliasEntry struct {
+	// alias is the tablet alias to read.
+	alias *topodatapb.TabletAlias
+
+	// index is the position in the caller's slice.
+	index int
+}
+
+// cellAliasBatch groups tablet alias reads for one cell.
+type cellAliasBatch struct {
+	// cell is the shared cell name.
+	cell string
+
+	// entries holds the alias reads in input order.
+	entries []cellAliasEntry
+}
+
 // GetTablet is a high level function to read tablet data.
 // It generates trace spans.
 func (ts *Server) GetTablet(ctx context.Context, alias *topodatapb.TabletAlias) (*TabletInfo, error) {
@@ -184,7 +203,16 @@ func (ts *Server) getTablet(ctx context.Context, alias *topodatapb.TabletAlias, 
 		log.Error("unable to get connection for cell", slog.String("cell", alias.Cell), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		return nil, err
 	}
+	ti, err := readTabletFromConn(ctx, conn, alias)
+	if err != nil {
+		log.Error("unable to read tablet record", slog.String("tablet", topoproto.TabletAliasString(alias)), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
+		return nil, err
+	}
+	return ti, nil
+}
 
+// readTabletFromConn reads and unmarshals a single tablet record from conn.
+func readTabletFromConn(ctx context.Context, conn cellReader, alias *topodatapb.TabletAlias) (*TabletInfo, error) {
 	span, ctx := trace.NewSpan(ctx, "TopoServer.GetTablet")
 	span.Annotate("tablet", topoproto.TabletAliasString(alias))
 	defer span.Finish()
@@ -192,7 +220,6 @@ func (ts *Server) getTablet(ctx context.Context, alias *topodatapb.TabletAlias, 
 	tabletPath := path.Join(TabletsPath, topoproto.TabletAliasString(alias), TabletFile)
 	data, version, err := conn.Get(ctx, tabletPath)
 	if err != nil {
-		log.Error("unable to read tablet record", slog.String("tablet", topoproto.TabletAliasString(alias)), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		return nil, err
 	}
 	tablet := &topodatapb.Tablet{}
@@ -204,6 +231,119 @@ func (ts *Server) getTablet(ctx context.Context, alias *topodatapb.TabletAlias, 
 		version: version,
 		Tablet:  tablet,
 	}, nil
+}
+
+// groupAliasesByCell validates aliases and groups them by cell.
+func groupAliasesByCell(aliases []*topodatapb.TabletAlias) ([]*cellAliasBatch, []string, error) {
+	batchesByCell := make(map[string]*cellAliasBatch)
+	batches := make([]*cellAliasBatch, 0, 1)
+	cells := make([]string, 0, 1)
+
+	for i, alias := range aliases {
+		if alias == nil {
+			return nil, nil, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "nil tablet alias in list")
+		}
+		batch, ok := batchesByCell[alias.Cell]
+		if !ok {
+			batch = &cellAliasBatch{cell: alias.Cell}
+			batchesByCell[alias.Cell] = batch
+			batches = append(batches, batch)
+			cells = append(cells, alias.Cell)
+		}
+		batch.entries = append(batch.entries, cellAliasEntry{
+			alias: alias,
+			index: i,
+		})
+	}
+
+	return batches, cells, nil
+}
+
+// readTabletsBestEffort reads aliases concurrently, skipping NoNode errors.
+func (ts *Server) readTabletsBestEffort(ctx context.Context, aliases []*topodatapb.TabletAlias, connForCell connForCellFunc) ([]*TabletInfo, error) {
+	batches, cells, err := groupAliasesByCell(aliases)
+	if err != nil {
+		return nil, err
+	}
+	if connForCell == nil {
+		cis := ts.readCellInfos(ctx, cells, false)
+		defer cis.wait()
+		connForCell = ts.connForCellInfos(cis)
+	}
+
+	tablets := make([]*TabletInfo, len(aliases))
+	concurrency := max(int(DefaultReadConcurrency), 1)
+	var (
+		wg        sync.WaitGroup
+		mu        sync.Mutex
+		returnErr error
+	)
+	recordPartial := func(cell string) {
+		mu.Lock()
+		if returnErr == nil {
+			returnErr = NewError(PartialResult, cell)
+		}
+		mu.Unlock()
+	}
+
+	for _, batch := range batches {
+		wg.Go(func() {
+			if ctx.Err() != nil {
+				recordPartial(batch.cell)
+				return
+			}
+			conn, err := connForCell(ctx, batch.cell)
+			if err != nil {
+				log.Error("unable to get connection for cell", slog.String("cell", batch.cell), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
+				if !IsErrType(err, NoNode) {
+					recordPartial(batch.cell)
+				}
+				return
+			}
+
+			var eg errgroup.Group
+			eg.SetLimit(concurrency)
+			for _, entry := range batch.entries {
+				if ctx.Err() != nil {
+					recordPartial(batch.cell)
+					break
+				}
+				eg.Go(func() error {
+					if ctx.Err() != nil {
+						recordPartial(batch.cell)
+						return nil
+					}
+					ti, err := readTabletFromConn(ctx, conn, entry.alias)
+					if err != nil {
+						log.Warn("failed to get tablet", slog.String("tablet", topoproto.TabletAliasString(entry.alias)), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
+						if !IsErrType(err, NoNode) {
+							recordPartial(batch.cell)
+						}
+						return nil
+					}
+					tablets[entry.index] = ti
+					return nil
+				})
+			}
+			_ = eg.Wait()
+		})
+	}
+	wg.Wait()
+	return tablets, returnErr
+}
+
+// tabletMatchesFilter reports whether ti matches opt.
+func tabletMatchesFilter(ti *TabletInfo, opt *GetTabletsByCellOptions) bool {
+	if opt == nil || opt.KeyspaceShard == nil {
+		return true
+	}
+	if opt.KeyspaceShard.Keyspace != "" && opt.KeyspaceShard.Keyspace != ti.Keyspace {
+		return false
+	}
+	if opt.KeyspaceShard.Shard != "" && opt.KeyspaceShard.Shard != ti.Shard {
+		return false
+	}
+	return true
 }
 
 // GetTabletAliasesByCell returns all the tablet aliases in a cell.
@@ -496,63 +636,30 @@ func DeleteTabletReplicationData(ctx context.Context, ts *Server, tablet *topoda
 // incomplete, meaning some tablets couldn't be read.
 // The map is indexed by topoproto.TabletAliasString(tablet alias).
 func (ts *Server) GetTabletMap(ctx context.Context, tabletAliases []*topodatapb.TabletAlias, opt *GetTabletsByCellOptions) (map[string]*TabletInfo, error) {
-	if len(tabletAliases) == 0 {
-		return map[string]*TabletInfo{}, nil
-	}
-	if slices.Contains(tabletAliases, nil) {
-		return nil, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "nil tablet alias in list")
-	}
-	// Read the CellInfo of each of the tablets' cells once.
-	cis := ts.readCellInfos(ctx, cellsOfTablets(tabletAliases), false /*strongRead*/)
-	defer cis.wait()
-	return ts.getTabletMap(ctx, tabletAliases, opt, ts.connForCellInfos(cis))
+	return ts.getTabletMap(ctx, tabletAliases, opt, nil)
 }
 
 // getTabletMap is GetTabletMap reading the tablets through the connections
 // that connForCell returns.
 func (ts *Server) getTabletMap(ctx context.Context, tabletAliases []*topodatapb.TabletAlias, opt *GetTabletsByCellOptions, connForCell connForCellFunc) (map[string]*TabletInfo, error) {
+	if len(tabletAliases) == 0 {
+		return map[string]*TabletInfo{}, nil
+	}
 	span, ctx := trace.NewSpan(ctx, "topo.GetTabletMap")
 	span.Annotate("num_tablets", len(tabletAliases))
 	defer span.Finish()
 
-	var (
-		mu        sync.Mutex
-		wg        sync.WaitGroup
-		tabletMap = make(map[string]*TabletInfo)
-		returnErr error
-	)
-
-	for _, tabletAlias := range tabletAliases {
-		if tabletAlias == nil {
-			return nil, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "nil tablet alias in list")
-		}
-		wg.Add(1)
-		go func(tabletAlias *topodatapb.TabletAlias) {
-			defer wg.Done()
-			tabletInfo, err := ts.getTablet(ctx, tabletAlias, connForCell)
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil {
-				log.Warn("failed to get tablet", slog.String("tablet", topoproto.TabletAliasString(tabletAlias)), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
-				// There can be data races removing nodes - ignore them for now.
-				// We only need to set this on first error.
-				if returnErr == nil && !IsErrType(err, NoNode) {
-					returnErr = NewError(PartialResult, tabletAlias.GetCell())
-				}
-			} else {
-				if opt != nil && opt.KeyspaceShard != nil {
-					if opt.KeyspaceShard.Keyspace != "" && opt.KeyspaceShard.Keyspace != tabletInfo.Keyspace {
-						return
-					}
-					if opt.KeyspaceShard.Shard != "" && opt.KeyspaceShard.Shard != tabletInfo.Shard {
-						return
-					}
-				}
-				tabletMap[topoproto.TabletAliasString(tabletAlias)] = tabletInfo
-			}
-		}(tabletAlias)
+	tablets, returnErr := ts.readTabletsBestEffort(ctx, tabletAliases, connForCell)
+	if returnErr != nil && !IsErrType(returnErr, PartialResult) {
+		return nil, returnErr
 	}
-	wg.Wait()
+	tabletMap := make(map[string]*TabletInfo, len(tablets))
+	for i, ti := range tablets {
+		if ti == nil || !tabletMatchesFilter(ti, opt) {
+			continue
+		}
+		tabletMap[topoproto.TabletAliasString(tabletAliases[i])] = ti
+	}
 	return tabletMap, returnErr
 }
 
@@ -561,75 +668,30 @@ func (ts *Server) getTabletMap(ctx context.Context, tabletAliases []*topodatapb.
 // If error is ErrPartialResult, the results in the list are
 // incomplete, meaning some tablets couldn't be read.
 func (ts *Server) GetTabletList(ctx context.Context, tabletAliases []*topodatapb.TabletAlias, opt *GetTabletsByCellOptions) ([]*TabletInfo, error) {
-	if len(tabletAliases) == 0 {
-		return []*TabletInfo{}, nil
-	}
-	if slices.Contains(tabletAliases, nil) {
-		return nil, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "nil tablet alias in list")
-	}
-	// Read the CellInfo of each of the tablets' cells once.
-	cis := ts.readCellInfos(ctx, cellsOfTablets(tabletAliases), false /*strongRead*/)
-	defer cis.wait()
-	return ts.getTabletList(ctx, tabletAliases, opt, ts.connForCellInfos(cis))
-}
-
-// cellsOfTablets returns the distinct cells of the aliases, in order of
-// first appearance. The caller has rejected nil aliases.
-func cellsOfTablets(tabletAliases []*topodatapb.TabletAlias) []string {
-	cells := make([]string, 0, 1)
-	for _, alias := range tabletAliases {
-		if !slices.Contains(cells, alias.Cell) {
-			cells = append(cells, alias.Cell)
-		}
-	}
-	return cells
+	return ts.getTabletList(ctx, tabletAliases, opt, nil)
 }
 
 // getTabletList is GetTabletList reading the tablets through the
 // connections that connForCell returns.
 func (ts *Server) getTabletList(ctx context.Context, tabletAliases []*topodatapb.TabletAlias, opt *GetTabletsByCellOptions, connForCell connForCellFunc) ([]*TabletInfo, error) {
+	if len(tabletAliases) == 0 {
+		return []*TabletInfo{}, nil
+	}
 	span, ctx := trace.NewSpan(ctx, "topo.GetTabletList")
 	span.Annotate("num_tablets", len(tabletAliases))
 	defer span.Finish()
 
-	var (
-		mu         sync.Mutex
-		wg         sync.WaitGroup
-		tabletList = make([]*TabletInfo, 0)
-		returnErr  error
-	)
-
-	for _, tabletAlias := range tabletAliases {
-		if tabletAlias == nil {
-			return nil, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "nil tablet alias in list")
-		}
-		wg.Add(1)
-		go func(tabletAlias *topodatapb.TabletAlias) {
-			defer wg.Done()
-			tabletInfo, err := ts.getTablet(ctx, tabletAlias, connForCell)
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil {
-				log.Warn("failed to get tablet", slog.String("tablet", topoproto.TabletAliasString(tabletAlias)), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
-				// There can be data races removing nodes - ignore them for now.
-				// We only need to set this on first error.
-				if returnErr == nil && !IsErrType(err, NoNode) {
-					returnErr = NewError(PartialResult, tabletAlias.GetCell())
-				}
-			} else {
-				if opt != nil && opt.KeyspaceShard != nil {
-					if opt.KeyspaceShard.Keyspace != "" && opt.KeyspaceShard.Keyspace != tabletInfo.Keyspace {
-						return
-					}
-					if opt.KeyspaceShard.Shard != "" && opt.KeyspaceShard.Shard != tabletInfo.Shard {
-						return
-					}
-				}
-				tabletList = append(tabletList, tabletInfo)
-			}
-		}(tabletAlias)
+	tablets, returnErr := ts.readTabletsBestEffort(ctx, tabletAliases, connForCell)
+	if returnErr != nil && !IsErrType(returnErr, PartialResult) {
+		return nil, returnErr
 	}
-	wg.Wait()
+	tabletList := make([]*TabletInfo, 0, len(tablets))
+	for _, ti := range tablets {
+		if ti == nil || !tabletMatchesFilter(ti, opt) {
+			continue
+		}
+		tabletList = append(tabletList, ti)
+	}
 	return tabletList, returnErr
 }
 
