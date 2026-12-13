@@ -33,6 +33,7 @@ import (
 	"vitess.io/vitess/go/vt/proto/topodata"
 	"vitess.io/vitess/go/vt/proto/vschema"
 	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vtctl/workflow"
 
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
@@ -389,6 +390,145 @@ func TestPartialMoveTables(t *testing.T) {
 	tme.expectNoPreviousReverseJournals()
 	require.NoError(t, testReverse(t, wf))
 	require.Equal(t, WorkflowStateNotSwitched, wf.CurrentState())
+}
+
+func TestPartialMoveTablesCancel(t *testing.T) {
+	ctx := t.Context()
+	shards := []string{"-80", "80-"}
+	shardsToMove := shards[0:1]
+	p := &VReplicationWorkflowParams{
+		Workflow:                        "test",
+		WorkflowType:                    MoveTablesWorkflow,
+		SourceKeyspace:                  "ks1",
+		SourceShards:                    shardsToMove,
+		TargetShards:                    shardsToMove,
+		TargetKeyspace:                  "ks2",
+		Tables:                          "t1,t2",
+		Cells:                           "cell1,cell2",
+		TabletTypes:                     "REPLICA,RDONLY,PRIMARY",
+		Timeout:                         DefaultActionTimeout,
+		MaxAllowedTransactionLagSeconds: defaultMaxAllowedTransactionLagSeconds,
+		OnDDL:                           binlogdatapb.OnDDLAction_STOP.String(),
+	}
+
+	t.Run("refuses cancel after shard writes are switched", func(t *testing.T) {
+		tme := newTestTablePartialMigrater(ctx, t, shards, shardsToMove, "select * %s")
+		defer tme.stopTablets(t)
+
+		srr, err := tme.ts.GetShardRoutingRules(ctx)
+		require.NoError(t, err)
+		srr.Rules = []*vschema.ShardRoutingRule{
+			{FromKeyspace: "ks1", Shard: "-80", ToKeyspace: "ks2"},
+			{FromKeyspace: "ks2", Shard: "80-", ToKeyspace: "ks1"},
+		}
+		require.NoError(t, tme.ts.SaveShardRoutingRules(ctx, srr))
+
+		wf, err := tme.wr.NewVReplicationWorkflow(ctx, MoveTablesWorkflow, p)
+		require.NoError(t, err)
+		require.True(t, wf.ts.isPartialMigration)
+
+		err = wf.Cancel()
+		require.EqualError(t, err, ErrWorkflowPartiallySwitched)
+
+		gotSRR, err := topotools.GetShardRoutingRules(ctx, tme.ts)
+		require.NoError(t, err)
+		require.Equal(t, map[string]string{
+			"ks1.-80": "ks2",
+			"ks2.80-": "ks1",
+		}, gotSRR)
+	})
+
+	t.Run("allows cancel when only sibling shard writes are switched", func(t *testing.T) {
+		tme := newTestTablePartialMigrater(ctx, t, shards, shardsToMove, "select * %s")
+		defer tme.stopTablets(t)
+
+		srr, err := tme.ts.GetShardRoutingRules(ctx)
+		require.NoError(t, err)
+		srr.Rules = []*vschema.ShardRoutingRule{
+			{FromKeyspace: "ks2", Shard: "-80", ToKeyspace: "ks1"},
+			{FromKeyspace: "ks1", Shard: "80-", ToKeyspace: "ks2"},
+		}
+		require.NoError(t, tme.ts.SaveShardRoutingRules(ctx, srr))
+		require.NoError(t, topotools.SaveRoutingRules(ctx, tme.ts, map[string][]string{
+			"t1":     {"ks1.t1"},
+			"ks1.t1": {"ks1.t1"},
+			"ks2.t1": {"ks1.t1"},
+			"t2":     {"ks1.t2"},
+			"ks1.t2": {"ks1.t2"},
+			"ks2.t2": {"ks1.t2"},
+		}))
+
+		expectMoveTablesQueries(t, tme, p)
+		wf, err := tme.wr.NewVReplicationWorkflow(ctx, MoveTablesWorkflow, p)
+		require.NoError(t, err)
+		require.True(t, wf.ts.isPartialMigration)
+
+		expectMoveTablesQueries(t, tme, p)
+		require.NoError(t, wf.Cancel())
+
+		gotSRR, err := topotools.GetShardRoutingRules(ctx, tme.ts)
+		require.NoError(t, err)
+		require.Equal(t, map[string]string{
+			"ks1.80-": "ks2",
+		}, gotSRR)
+	})
+
+	t.Run("refuses cancel after table writes are switched", func(t *testing.T) {
+		tme := newTestTablePartialMigrater(ctx, t, shards, shardsToMove, "select * %s")
+		defer tme.stopTablets(t)
+
+		// Empty shard routing rules, with table routing rules switched by changeWriteRoute.
+		require.NoError(t, tme.ts.SaveShardRoutingRules(ctx, &vschema.ShardRoutingRules{}))
+		switchedTableRules := map[string][]string{
+			"t1":     {"ks2.t1"},
+			"ks1.t1": {"ks2.t1"},
+			"t2":     {"ks2.t2"},
+			"ks1.t2": {"ks2.t2"},
+		}
+		require.NoError(t, topotools.SaveRoutingRules(ctx, tme.ts, switchedTableRules))
+
+		wf, err := tme.wr.NewVReplicationWorkflow(ctx, MoveTablesWorkflow, p)
+		require.NoError(t, err)
+		require.True(t, wf.ts.isPartialMigration)
+
+		err = wf.Cancel()
+		require.EqualError(t, err, ErrWorkflowPartiallySwitched)
+
+		gotRR, err := topotools.GetRoutingRules(ctx, tme.ts)
+		require.NoError(t, err)
+		require.Equal(t, switchedTableRules, gotRR)
+	})
+
+	t.Run("allows partial reverse check with default MoveTables Create routing rules", func(t *testing.T) {
+		tme := newTestTablePartialMigrater(ctx, t, shards, shardsToMove, "select * %s")
+		defer tme.stopTablets(t)
+
+		wf, err := tme.wr.NewVReplicationWorkflow(ctx, MoveTablesWorkflow, p)
+		require.NoError(t, err)
+		require.True(t, wf.ts.isPartialMigration)
+
+		// Flip traffic switcher fields to match partial _reverse while writes are
+		// on ks2 and default Create table routing rules still point to ks1.
+		wf.ts.sourceKeyspace = "ks2"
+		wf.ts.targetKeyspace = "ks1"
+		wf.ts.workflow = workflow.ReverseWorkflowName(wf.ts.workflow)
+		require.NoError(t, topotools.SaveShardRoutingRules(ctx, tme.ts, map[string]string{
+			"ks1.-80": "ks2",
+			"ks2.80-": "ks1",
+		}))
+		require.NoError(t, topotools.SaveRoutingRules(ctx, tme.ts, map[string][]string{
+			"t1":     {"ks1.t1"},
+			"ks1.t1": {"ks1.t1"},
+			"ks2.t1": {"ks1.t1"},
+			"t2":     {"ks1.t2"},
+			"ks1.t2": {"ks1.t2"},
+			"ks2.t2": {"ks1.t2"},
+		}))
+
+		switched, err := workflow.PartialWorkflowWritesSwitched(ctx, wf.ts)
+		require.NoError(t, err)
+		require.False(t, switched)
+	})
 }
 
 // TestPartialMoveTablesShardSubset is a version of TestPartialMoveTables which uses the --shards option.
