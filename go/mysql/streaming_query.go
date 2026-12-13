@@ -106,7 +106,7 @@ func (c *Conn) ExecuteStreamFetch(query string) (err error) {
 			// Warnings and status flags are ignored.
 			// goto: end
 		} else if isErrorPacket(data) {
-			return ParseErrorPacket(data)
+			return c.parseServerErrorPacket(data)
 		} else {
 			return sqlerror.NewSQLErrorf(sqlerror.CRCommandsOutOfSync, sqlerror.SSUnknownSQLState, "unexpected packet after fields: %v", data)
 		}
@@ -155,7 +155,7 @@ func (c *Conn) FetchNext(in []sqltypes.Value) ([]sqltypes.Value, error) {
 		// further for this query. Mark the result done so a later CloseResult
 		// does not block reading packets that will never arrive.
 		c.fields = nil
-		return nil, ParseErrorPacket(data)
+		return nil, c.parseServerErrorPacket(data)
 	}
 
 	// Regular row.

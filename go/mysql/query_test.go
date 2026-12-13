@@ -1140,3 +1140,100 @@ func TestReadQueryResultClosesOnMalformedPacket(t *testing.T) {
 		}
 	}
 }
+
+// TestReadQueryResultKeepsConnOnClientRangeServerError checks that an ERR packet
+// from the server keeps the connection open even when its code is in the client
+// range (2000-2999), which a proxy such as vtgate can forward. The ERR packet
+// ends the response, so the connection is still in sync and can be reused.
+func TestReadQueryResultKeepsConnOnClientRangeServerError(t *testing.T) {
+	fields := []*querypb.Field{{Name: "c", Type: querypb.Type_VARCHAR}}
+	row := []sqltypes.Value{sqltypes.NewVarChar("abc")}
+
+	tests := []struct {
+		name  string
+		write func(t *testing.T, sConn *Conn)
+	}{
+		{
+			name: "error instead of a result",
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.writeErrorPacket(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "lost connection to backend"))
+			},
+		},
+		{
+			name: "error after a row",
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
+				require.NoError(t, sConn.writeRow(row))
+				require.NoError(t, sConn.writeErrorPacket(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "lost connection to backend"))
+			},
+		},
+	}
+
+	type mode struct {
+		name string
+		run  func(c *Conn) error
+	}
+	modes := []mode{
+		{"stream", func(c *Conn) error {
+			if err := c.ExecuteStreamFetch("select c from t"); err != nil {
+				return err
+			}
+			defer c.CloseResult()
+			for {
+				r, err := c.FetchNext(nil)
+				if err != nil {
+					return err
+				}
+				if r == nil {
+					return nil
+				}
+			}
+		}},
+		{"fetch", func(c *Conn) error {
+			_, err := c.ExecuteFetch("select c from t", FETCH_ALL_ROWS, true)
+			return err
+		}},
+	}
+
+	for _, tt := range tests {
+		for _, deprecateEOF := range []bool{false, true} {
+			for _, m := range modes {
+				t.Run(fmt.Sprintf("%s/deprecateEOF=%v/%s", tt.name, deprecateEOF, m.name), func(t *testing.T) {
+					listener, sConn, cConn := createSocketPair(t)
+					t.Cleanup(func() {
+						listener.Close()
+						sConn.Close()
+						cConn.Close()
+					})
+
+					var caps uint32
+					if deprecateEOF {
+						caps = CapabilityClientDeprecateEOF
+					}
+					sConn.Capabilities = caps
+					cConn.Capabilities = caps
+
+					sConn.sequence = 1
+					tt.write(t, sConn)
+
+					err := m.run(cConn)
+					require.Error(t, err)
+					var sqlErr *sqlerror.SQLError
+					require.ErrorAs(t, err, &sqlErr)
+					assert.Equal(t, sqlerror.CRServerLost, sqlErr.Number())
+					assert.False(t, cConn.IsClosed(), "an ERR packet ends the response, the connection must stay open")
+
+					// The connection is still in sync, so the next query reads its own response.
+					sConn.sequence = 1
+					require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
+					require.NoError(t, sConn.writeRow(row))
+					require.NoError(t, sConn.writeEndResult(false, 0, 0, 0))
+					res, err := cConn.ExecuteFetch("select c from t", FETCH_ALL_ROWS, false)
+					require.NoError(t, err)
+					require.Len(t, res.Rows, 1)
+					assert.Equal(t, "abc", res.Rows[0][0].ToString())
+				})
+			}
+		}
+	}
+}

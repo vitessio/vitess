@@ -506,7 +506,7 @@ func (c *Conn) ReadQueryResult(maxrows int, wantfields bool) (_ *sqltypes.Result
 			// goto: read row loop
 		} else if isErrorPacket(data) {
 			defer c.recycleReadPacket()
-			return nil, false, 0, ParseErrorPacket(data)
+			return nil, false, 0, c.parseServerErrorPacket(data)
 		} else {
 			defer c.recycleReadPacket()
 			return nil, false, 0, vterrors.Errorf(vtrpc.Code_INTERNAL, "unexpected packet after fields: %v", data)
@@ -553,7 +553,7 @@ func (c *Conn) ReadQueryResult(maxrows int, wantfields bool) (_ *sqltypes.Result
 		} else if isErrorPacket(data) {
 			defer c.recycleReadPacket()
 			// Error packet.
-			return nil, false, 0, ParseErrorPacket(data)
+			return nil, false, 0, c.parseServerErrorPacket(data)
 		}
 
 		if maxrows == FETCH_NO_ROWS {
@@ -594,7 +594,7 @@ func (c *Conn) drainResults() error {
 			return nil
 		} else if isErrorPacket(data) {
 			defer c.recycleReadPacket()
-			return ParseErrorPacket(data)
+			return c.parseServerErrorPacket(data)
 		}
 		c.recycleReadPacket()
 	}
@@ -604,21 +604,24 @@ func (c *Conn) drainResults() error {
 // unless err came from an ERR packet the server sent, which ends the response.
 // After any other error we can't tell where the response ends, and the next
 // command on this connection would read what's left of it as its own response.
+//
+// The origin is tracked rather than guessed from the error code, because a
+// server (vtgate, for one) can forward a client-range code such as 2013 in a
+// perfectly valid ERR packet.
 func (c *Conn) closeIfOutOfSync(err error) {
-	if err != nil && !isServerError(err) {
+	fromServer := c.serverErr != nil && errors.Is(err, c.serverErr)
+	c.serverErr = nil
+	if err != nil && !fromServer {
 		c.Close()
 	}
 }
 
-// isServerError reports whether err carries an error code from the server
-// rather than one the client made up. MySQL keeps 2000-2999 for client errors.
-func isServerError(err error) bool {
-	var sqlErr *sqlerror.SQLError
-	if !errors.As(err, &sqlErr) {
-		return false
-	}
-	num := sqlErr.Number()
-	return num < sqlerror.CRUnknownError || num >= 3000
+// parseServerErrorPacket parses an ERR packet received while reading a query
+// response and remembers it as coming from the server.
+func (c *Conn) parseServerErrorPacket(data []byte) error {
+	err := ParseErrorPacket(data)
+	c.serverErr = err
+	return err
 }
 
 func (c *Conn) readComQueryResponse(packetOk *PacketOK) (int, error) {
@@ -636,7 +639,7 @@ func (c *Conn) readComQueryResponse(packetOk *PacketOK) (int, error) {
 		return 0, c.parseOKPacket(packetOk, data)
 	case ErrPacket:
 		// Error
-		return 0, ParseErrorPacket(data)
+		return 0, c.parseServerErrorPacket(data)
 	case 0xfb:
 		// Local infile
 		return 0, vterrors.Errorf(vtrpc.Code_UNIMPLEMENTED, "not implemented")

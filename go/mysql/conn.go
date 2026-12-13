@@ -96,6 +96,11 @@ type Conn struct {
 	// nil when the query returned a resultset, exposed via StreamOKResult.
 	streamOK *sqltypes.Result
 
+	// serverErr is the last error parsed from an ERR packet the server sent
+	// while reading a query response. Such an error ends the response, so the
+	// connection is still in sync. See closeIfOutOfSync.
+	serverErr error
+
 	// salt is sent by the server during initial handshake to be used for authentication
 	salt []byte
 
