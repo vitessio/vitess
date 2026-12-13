@@ -189,6 +189,30 @@ type cellAliasBatch struct {
 	entries []cellAliasEntry
 }
 
+// tabletReadError wraps a tablet read error with its alias.
+type tabletReadError struct {
+	// alias is the formatted tablet alias.
+	alias string
+
+	// err is the underlying read error.
+	err error
+}
+
+// Error formats the error with the tablet alias.
+func (e *tabletReadError) Error() string {
+	return fmt.Sprintf("tablet %s: %v", e.alias, e.err)
+}
+
+// Unwrap returns the underlying error.
+func (e *tabletReadError) Unwrap() error {
+	return e.err
+}
+
+// Cause returns the underlying error for vterrors.
+func (e *tabletReadError) Cause() error {
+	return e.err
+}
+
 // GetTablet is a high level function to read tablet data.
 // It generates trace spans.
 func (ts *Server) GetTablet(ctx context.Context, alias *topodatapb.TabletAlias) (*TabletInfo, error) {
@@ -231,6 +255,96 @@ func readTabletFromConn(ctx context.Context, conn cellReader, alias *topodatapb.
 		version: version,
 		Tablet:  tablet,
 	}, nil
+}
+
+// GetAllTabletsByAlias reads all tablets in aliases concurrently in input order.
+// Nil aliases return INVALID_ARGUMENT. The first error cancels remaining reads.
+func (ts *Server) GetAllTabletsByAlias(ctx context.Context, aliases []*topodatapb.TabletAlias) ([]*TabletInfo, error) {
+	if len(aliases) == 0 {
+		return nil, nil
+	}
+	batches, cells, err := groupAliasesByCell(aliases)
+	if err != nil {
+		return nil, err
+	}
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
+
+	span, ctx := trace.NewSpan(ctx, "topo.GetAllTabletsByAlias")
+	span.Annotate("num_tablets", len(aliases))
+	defer span.Finish()
+
+	readCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	cis := ts.readCellInfos(readCtx, cells, false)
+	defer cis.wait()
+	if readCtx.Err() != nil {
+		return nil, context.Cause(readCtx)
+	}
+	if cis.err != nil {
+		return nil, cis.err
+	}
+
+	tablets := make([]*TabletInfo, len(aliases))
+	concurrency := max(int(DefaultReadConcurrency), 1)
+	connForCell := ts.connForCellInfos(cis)
+	var firstErrMu sync.Mutex
+	recordErr := func(cause error) bool {
+		firstErrMu.Lock()
+		won := readCtx.Err() == nil
+		if won {
+			cancel(cause)
+		}
+		firstErrMu.Unlock()
+		return won && ctx.Err() == nil
+	}
+
+	var wg sync.WaitGroup
+	for _, batch := range batches {
+		wg.Go(func() {
+			if readCtx.Err() != nil {
+				return
+			}
+			conn, err := connForCell(readCtx, batch.cell)
+			if err != nil {
+				if recordErr(err) {
+					log.Error("unable to get connection for cell", slog.String("cell", batch.cell), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
+				}
+				return
+			}
+
+			var eg errgroup.Group
+			eg.SetLimit(concurrency)
+			for _, entry := range batch.entries {
+				if readCtx.Err() != nil {
+					break
+				}
+				eg.Go(func() error {
+					if readCtx.Err() != nil {
+						return nil
+					}
+					ti, err := readTabletFromConn(readCtx, conn, entry.alias)
+					if err != nil {
+						aliasStr := topoproto.TabletAliasString(entry.alias)
+						if recordErr(&tabletReadError{alias: aliasStr, err: err}) {
+							log.Error("unable to read tablet record", slog.String("tablet", aliasStr), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
+						}
+						return nil
+					}
+					tablets[entry.index] = ti
+					return nil
+				})
+			}
+			_ = eg.Wait()
+		})
+	}
+	wg.Wait()
+	if readCtx.Err() != nil {
+		return nil, context.Cause(readCtx)
+	}
+	return tablets, nil
 }
 
 // groupAliasesByCell validates aliases and groups them by cell.

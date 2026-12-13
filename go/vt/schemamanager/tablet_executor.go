@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -112,28 +114,47 @@ func (exec *TabletExecutor) Open(ctx context.Context, keyspace string) error {
 	if !exec.isClosed {
 		return nil
 	}
-	exec.keyspace = keyspace
-	shards, err := exec.ts.FindAllShardsInKeyspace(ctx, keyspace, nil)
+	tablets, err := resolveShardPrimaries(ctx, exec.ts, keyspace)
 	if err != nil {
-		return fmt.Errorf("unable to get shards for keyspace: %s, error: %v", keyspace, err)
+		return err
 	}
-	exec.tablets = make([]*topodatapb.Tablet, 0, len(shards))
-	for shardName, shardInfo := range shards {
-		if !shardInfo.HasPrimary() {
-			return fmt.Errorf("shard: %s does not have a primary", shardName)
-		}
-		tabletInfo, err := exec.ts.GetTablet(ctx, shardInfo.PrimaryAlias)
-		if err != nil {
-			return fmt.Errorf("unable to get primary tablet info, keyspace: %s, shard: %s, error: %v", keyspace, shardName, err)
-		}
-		exec.tablets = append(exec.tablets, tabletInfo.Tablet)
-	}
-
-	if len(exec.tablets) == 0 {
-		return fmt.Errorf("keyspace: %s does not contain any primary tablets", keyspace)
-	}
+	exec.keyspace = keyspace
+	exec.tablets = tablets
 	exec.isClosed = false
 	return nil
+}
+
+// resolveShardPrimaries resolves the primary tablet record for every shard in
+// keyspace in sorted shard order.
+func resolveShardPrimaries(ctx context.Context, ts *topo.Server, keyspace string) ([]*topodatapb.Tablet, error) {
+	shards, err := ts.FindAllShardsInKeyspace(ctx, keyspace, nil)
+	if err != nil {
+		return nil, fmt.Errorf("unable to get shards for keyspace: %s, error: %w", keyspace, err)
+	}
+	if len(shards) == 0 {
+		return nil, fmt.Errorf("keyspace: %s does not contain any primary tablets", keyspace)
+	}
+
+	shardNames := slices.Sorted(maps.Keys(shards))
+	aliases := make([]*topodatapb.TabletAlias, 0, len(shardNames))
+	for _, shardName := range shardNames {
+		shardInfo := shards[shardName]
+		if shardInfo == nil || !shardInfo.HasPrimary() {
+			return nil, fmt.Errorf("shard: %s does not have a primary", shardName)
+		}
+		aliases = append(aliases, shardInfo.PrimaryAlias)
+	}
+
+	tabletInfos, err := ts.GetAllTabletsByAlias(ctx, aliases)
+	if err != nil {
+		return nil, fmt.Errorf("unable to get primary tablet info, keyspace: %s, error: %w", keyspace, err)
+	}
+	tablets := make([]*topodatapb.Tablet, len(tabletInfos))
+	for i, ti := range tabletInfos {
+		tablets[i] = ti.Tablet
+	}
+
+	return tablets, nil
 }
 
 // Validate validates a list of sql statements.
