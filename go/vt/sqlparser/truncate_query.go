@@ -16,6 +16,8 @@ limitations under the License.
 
 package sqlparser
 
+import "unicode/utf8"
+
 const TruncationText = "[TRUNCATED]"
 
 // GetTruncateErrLen is a function used to read the value of truncateErrLen
@@ -34,7 +36,11 @@ func TruncateQuery(query string, max int) string {
 		max = len(TruncationText) + 1
 	}
 
-	return comments.Leading + sql[:max-(len(TruncationText)+1)] + " " + TruncationText + comments.Trailing
+	end := max - (len(TruncationText) + 1)
+	for end > 0 && !utf8.RuneStart(sql[end]) {
+		end--
+	}
+	return comments.Leading + sql[:end] + " " + TruncationText + comments.Trailing
 }
 
 // TruncateForUI is used when displaying queries on various Vitess status pages
