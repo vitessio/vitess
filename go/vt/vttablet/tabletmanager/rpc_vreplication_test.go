@@ -4834,6 +4834,28 @@ func TestUpdateVReplicationWorkflowTabletSelectionPreference(t *testing.T) {
 			wantTabletTypes: "",
 		},
 		{
+			name:        "tablet types cleared with INORDER, no in_order without tablet types",
+			tabletTypes: "rdonly,replica",
+			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
+				Workflow:                  workflow,
+				State:                     &stopped,
+				Cells:                     textutil.SimulatedNullStringSlice,
+				TabletSelectionPreference: &inOrder,
+			},
+			wantTabletTypes: "",
+		},
+		{
+			name:        "tablet types cleared with UNKNOWN, no in_order without tablet types",
+			tabletTypes: "in_order:rdonly,replica",
+			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
+				Workflow:                  workflow,
+				State:                     &stopped,
+				Cells:                     textutil.SimulatedNullStringSlice,
+				TabletSelectionPreference: &unknown,
+			},
+			wantTabletTypes: "",
+		},
+		{
 			name:        "not in the enum",
 			tabletTypes: "in_order:rdonly,replica",
 			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
