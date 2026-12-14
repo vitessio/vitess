@@ -703,7 +703,7 @@ func createVReplicationState(workflow string, source *binlogdatapb.BinlogSource,
 	// Without a message the column is left out, so it keeps its NULL default.
 	if message != "" {
 		messageColumn = ", message"
-		messageValue = fmt.Sprintf(", %s", encodeString(message))
+		messageValue = ", " + encodeString(message)
 	}
 	protoutil.SortBinlogSourceTables(source)
 	return fmt.Sprintf("insert into _vt.vreplication "+
