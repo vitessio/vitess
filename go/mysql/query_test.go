@@ -1173,6 +1173,12 @@ func TestReadQueryResultKeepsConnOnClientRangeServerError(t *testing.T) {
 	tests := []struct {
 		name  string
 		write func(t *testing.T, sConn *Conn)
+		// eofOnly runs the case only without CapabilityClientDeprecateEOF,
+		// where an EOF packet follows the column definitions.
+		eofOnly bool
+		// maxrows, when set, limits the fetch so the client drains the rest
+		// of the response. Such cases only run in fetch mode.
+		maxrows int
 	}{
 		{
 			name: "error instead of a result",
@@ -1188,14 +1194,35 @@ func TestReadQueryResultKeepsConnOnClientRangeServerError(t *testing.T) {
 				require.NoError(t, sConn.writeErrorPacket(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "lost connection to backend"))
 			},
 		},
+		{
+			name: "error instead of the EOF after the fields",
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.sendColumnCount(uint64(len(fields))))
+				for _, f := range fields {
+					require.NoError(t, sConn.writeColumnDefinition(f))
+				}
+				require.NoError(t, sConn.writeErrorPacket(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "lost connection to backend"))
+			},
+			eofOnly: true,
+		},
+		{
+			name: "error while draining after maxrows",
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
+				require.NoError(t, sConn.writeRow(row))
+				require.NoError(t, sConn.writeRow(row))
+				require.NoError(t, sConn.writeErrorPacket(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "lost connection to backend"))
+			},
+			maxrows: 1,
+		},
 	}
 
 	type mode struct {
 		name string
-		run  func(c *Conn) error
+		run  func(c *Conn, maxrows int) error
 	}
 	modes := []mode{
-		{"stream", func(c *Conn) error {
+		{"stream", func(c *Conn, _ int) error {
 			if err := c.ExecuteStreamFetch("select c from t"); err != nil {
 				return err
 			}
@@ -1210,15 +1237,25 @@ func TestReadQueryResultKeepsConnOnClientRangeServerError(t *testing.T) {
 				}
 			}
 		}},
-		{"fetch", func(c *Conn) error {
-			_, err := c.ExecuteFetch("select c from t", FETCH_ALL_ROWS, true)
+		{"fetch", func(c *Conn, maxrows int) error {
+			_, err := c.ExecuteFetch("select c from t", maxrows, true)
 			return err
 		}},
 	}
 
 	for _, tt := range tests {
 		for _, deprecateEOF := range []bool{false, true} {
+			if tt.eofOnly && deprecateEOF {
+				continue
+			}
 			for _, m := range modes {
+				if tt.maxrows != 0 && m.name != "fetch" {
+					continue
+				}
+				maxrows := FETCH_ALL_ROWS
+				if tt.maxrows != 0 {
+					maxrows = tt.maxrows
+				}
 				t.Run(fmt.Sprintf("%s/deprecateEOF=%v/%s", tt.name, deprecateEOF, m.name), func(t *testing.T) {
 					listener, sConn, cConn := createSocketPair(t)
 					t.Cleanup(func() {
@@ -1237,7 +1274,7 @@ func TestReadQueryResultKeepsConnOnClientRangeServerError(t *testing.T) {
 					sConn.sequence = 1
 					tt.write(t, sConn)
 
-					err := m.run(cConn)
+					err := m.run(cConn, maxrows)
 					require.Error(t, err)
 					var sqlErr *sqlerror.SQLError
 					require.ErrorAs(t, err, &sqlErr)
