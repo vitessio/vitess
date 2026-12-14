@@ -3180,6 +3180,43 @@ func TestStoreTabletMetricsKeepsShardAggregationWhole(t *testing.T) {
 	assert.Equal(t, 30.0, lag)
 }
 
+// TestCollectShardMetricsSendsOneMessagePerTablet: a probe's response reaches Operate as one message holding every
+// metric the read returned, so a probe update can't be applied between two metrics of one read and leave the tablet
+// a partial row. Fails if the collector goes back to one message per metric.
+func TestCollectShardMetricsSendsOneMessagePerTablet(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	throttler := newTestThrottler()
+	const replicaAlias = "zone1-0000000101"
+	probe := &base.Probe{Alias: replicaAlias, Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 101}}}
+	throttler.inventory = &base.Inventory{ClustersProbes: base.Probes{replicaAlias: probe}, TabletMetrics: base.TabletResultMap{}}
+	tmClient := &fakeTMClient{}
+	// What one read of the probe returns, read the same way collectShardMetrics does.
+	expected := throttler.generateTabletProbeFunction(base.ShardScope, &base.Probe{Alias: replicaAlias, Tablet: probe.Tablet})(ctx, tmClient)
+	require.Greater(t, len(expected), 1, "the fake tablet answers with several metrics")
+
+	throttler.collectShardMetrics(ctx, tmClient)
+	var got base.ThrottleMetrics
+	select {
+	case got = <-throttler.throttleMetricChan:
+	case <-ctx.Done():
+		require.FailNow(t, "waiting for the probe's metrics", ctx.Err().Error())
+	}
+	assert.Len(t, got, len(expected), "every metric of the read in one message")
+	for name, metric := range expected {
+		if assert.Contains(t, got, name) {
+			assert.Equal(t, replicaAlias, got[name].Alias)
+			assert.Equal(t, metric.Value, got[name].Value)
+		}
+	}
+	select {
+	case extra := <-throttler.throttleMetricChan:
+		require.FailNowf(t, "a second message for the same read", "%+v", extra)
+	case <-time.After(time.Second):
+	}
+}
+
 // TestOperateDropsMetricsOfUnprobedTablets drives a late metric through Operate: a replica probes itself only, and a
 // shard metric of another tablet arrives on throttleMetricChan, as from a read that was in flight when the probes were
 // replaced. It must not be stored.
