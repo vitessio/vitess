@@ -3465,6 +3465,14 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 	} else {
 		ts.logger.Infof("Reverse replication not requested, not creating reverse workflow %s on keyspace %s",
 			ts.reverseWorkflow, ts.sourceKeyspace)
+		if strings.HasSuffix(ts.WorkflowName(), reverseSuffix) {
+			// We are reversing traffic, so the reverse workflow is the original
+			// one. It was created frozen, but its writes are no longer switched.
+			if err := sw.unfreezeReverseVReplication(ctx); err != nil {
+				return handleError(fmt.Sprintf("failed to unfreeze the original workflow %s in the %s keyspace",
+					ts.reverseWorkflow, ts.SourceKeyspaceName()), err)
+			}
+		}
 	}
 
 	ts.logger.Infof("Marking workflow frozen %s.%s", ts.targetKeyspace, ts.workflow)

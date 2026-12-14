@@ -684,13 +684,35 @@ func CreateVReplication(workflow string, source *binlogdatapb.BinlogSource, posi
 func CreateVReplicationState(workflow string, source *binlogdatapb.BinlogSource, position string, state binlogdatapb.VReplicationWorkflowState, dbName string,
 	workflowType binlogdatapb.VReplicationWorkflowType, workflowSubType binlogdatapb.VReplicationWorkflowSubType,
 ) string {
+	return createVReplicationState(workflow, source, position, state, dbName, workflowType, workflowSubType, "")
+}
+
+// CreateVReplicationStateWithMessage returns the statement
+// CreateVReplicationState returns, also setting the stream's message. An empty
+// message is left unset.
+func CreateVReplicationStateWithMessage(workflow string, source *binlogdatapb.BinlogSource, position string, state binlogdatapb.VReplicationWorkflowState, dbName string,
+	workflowType binlogdatapb.VReplicationWorkflowType, workflowSubType binlogdatapb.VReplicationWorkflowSubType, message string,
+) string {
+	return createVReplicationState(workflow, source, position, state, dbName, workflowType, workflowSubType, message)
+}
+
+func createVReplicationState(workflow string, source *binlogdatapb.BinlogSource, position string, state binlogdatapb.VReplicationWorkflowState, dbName string,
+	workflowType binlogdatapb.VReplicationWorkflowType, workflowSubType binlogdatapb.VReplicationWorkflowSubType, message string,
+) string {
+	var messageColumn, messageValue string
+	// Without a message the column is left out, so it keeps its NULL default.
+	if message != "" {
+		messageColumn = ", message"
+		messageValue = fmt.Sprintf(", %s", encodeString(message))
+	}
 	protoutil.SortBinlogSourceTables(source)
 	return fmt.Sprintf("insert into _vt.vreplication "+
-		"(workflow, source, pos, max_tps, max_replication_lag, time_updated, transaction_timestamp, state, db_name, workflow_type, workflow_sub_type, options) "+
-		"values (%v, %v, %v, %v, %v, %v, 0, %v, %v, %d, %d, %s)",
+		"(workflow, source, pos, max_tps, max_replication_lag, time_updated, transaction_timestamp, state, db_name, workflow_type, workflow_sub_type, options%s) "+
+		"values (%v, %v, %v, %v, %v, %v, 0, %v, %v, %d, %d, %s%s)",
+		messageColumn,
 		encodeString(workflow), encodeString(source.String()), encodeString(position), throttler.MaxRateModuleDisabled,
 		throttler.ReplicationLagModuleDisabled, time.Now().Unix(), encodeString(state.String()), encodeString(dbName),
-		workflowType, workflowSubType, encodeString("{}"))
+		workflowType, workflowSubType, encodeString("{}"), messageValue)
 }
 
 // GenerateUpdatePos returns a statement to record the latest processed gtid in the _vt.vreplication table.

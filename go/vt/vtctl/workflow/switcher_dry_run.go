@@ -204,6 +204,20 @@ func (dr *switcherDryRun) startReverseVReplication(ctx context.Context) error {
 	return nil
 }
 
+func (dr *switcherDryRun) unfreezeReverseVReplication(ctx context.Context) error {
+	sources := maps.Values(dr.ts.Sources())
+	// Sort the slice for deterministic output.
+	sort.Slice(sources, func(i, j int) bool {
+		return sources[i].GetPrimary().Alias.Uid < sources[j].GetPrimary().Alias.Uid
+	})
+	logs := make([]string, 0, len(sources))
+	for _, t := range sources {
+		logs = append(logs, fmt.Sprintf("tablet:%d", t.GetPrimary().Alias.Uid))
+	}
+	dr.drLog.Logf("Mark original workflow %s as no longer frozen on: [%s]", dr.ts.ReverseWorkflowName(), strings.Join(logs, ","))
+	return nil
+}
+
 func (dr *switcherDryRun) createReverseVReplication(ctx context.Context) error {
 	dr.drLog.Logf("Create reverse vreplication workflow %s", dr.ts.ReverseWorkflowName())
 	return nil

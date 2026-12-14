@@ -107,6 +107,21 @@ func TestStartReverseVReplication(t *testing.T) {
 	assert.Contains(t, log, "tablet:110")
 }
 
+func TestUnfreezeReverseVReplicationDryRun(t *testing.T) {
+	env, ts := newTrafficSwitcherEnv(t, []string{"t1"}, "sourceks", []string{"-80", "80-"}, "targetks", []string{"0"}, "wf1")
+	defer env.close()
+
+	drLog := NewLogRecorder()
+	dr := switcherDryRun{
+		ts:    ts,
+		drLog: drLog,
+	}
+
+	err := dr.unfreezeReverseVReplication(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []string{"Mark original workflow wf1_reverse as no longer frozen on: [tablet:100,tablet:110]"}, drLog.logs)
+}
+
 func TestRemoveSourceTables(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
