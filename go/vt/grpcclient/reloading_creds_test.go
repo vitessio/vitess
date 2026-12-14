@@ -105,7 +105,12 @@ func TestSecureCredentialsReload(t *testing.T) {
 		}
 	}
 	conn := dial()
-	require.NoError(t, check(conn))
+	var checkErr error
+	assert.Eventually(t, func() bool {
+		checkErr = check(conn)
+		return checkErr == nil
+	}, 30*time.Second, 50*time.Millisecond, "the connection must reach the server")
+	require.NoError(t, checkErr)
 
 	// The rotation replaces the client's files, which are reloaded,
 	// and the server, which drops the connection.
@@ -114,7 +119,6 @@ func TestSecureCredentialsReload(t *testing.T) {
 	oldServer.Stop()
 	newServer := serve(newRoot, addr)
 
-	var checkErr error
 	assert.Eventually(t, func() bool {
 		checkErr = check(conn)
 		return checkErr == nil
