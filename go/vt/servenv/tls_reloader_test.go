@@ -412,7 +412,8 @@ func TestTLSReloaderSkipsUnchangedFilesUnlessForced(t *testing.T) {
 // a CA file replaced between Reload's pre-load digest and its config
 // load is recorded with the digest of what was loaded, rather than the
 // digest read before the replacement, which would have later reloads
-// take the files for unchanged.
+// take the files for unchanged, and that the config handed over and the
+// CA kept for the CRL reloads are of the replaced file as well.
 func TestTLSReloaderDigestsConsistentlyDespiteRaceOnCAChange(t *testing.T) {
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	otherCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
@@ -438,9 +439,19 @@ func TestTLSReloaderDigestsConsistentlyDespiteRaceOnCAChange(t *testing.T) {
 	require.NoError(t, reloader.Reload(true))
 	require.True(t, fired, "the hook must have run for this test to be meaningful")
 
-	want, _, err := reloader.digest()
+	want, caPEM, err := reloader.digest()
 	require.NoError(t, err)
 	require.Equal(t, want, reloader.fingerprint, "the recorded digest must be of the files that were actually loaded")
+
+	// The digest is recorded with the config built from those files: a
+	// reload that recorded it and kept the previous config, or the
+	// previous CA, would have later reloads keep them for good.
+	require.Equal(t, 2, sink.count(), "the reload must hand over a config")
+	assert.Equal(t, caPEM, reloader.caPEM, "the CA kept for the CRL reloads must be the one that was loaded")
+	client, err := vttls.ClientConfig(vttls.VerifyIdentity, otherCerts.ClientCert, otherCerts.ClientKey, certs.ServerCA, "", certs.ServerName, tls.VersionTLS12)
+	require.NoError(t, err)
+	res := tryTLSHandshake(t, sink.current(), client)
+	require.NoError(t, res.serverErr, "the config handed over must trust the CA that was loaded")
 }
 
 func TestTLSReloaderKeepsConfigOnError(t *testing.T) {
