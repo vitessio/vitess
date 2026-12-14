@@ -148,6 +148,50 @@ func TestTxPoolLostConnectionCompletesTransaction(t *testing.T) {
 	require.Len(t, limiter.Actions(), 2)
 }
 
+func TestTxPoolRollbackAndReleaseLostConnectionCompletesTransaction(t *testing.T) {
+	ctx := t.Context()
+
+	db, txPool, limiter, closer := setup(t)
+	t.Cleanup(closer)
+
+	im := &querypb.VTGateCallerID{
+		Username: "user",
+	}
+	ef := &vtrpcpb.CallerID{
+		Principal: "principle",
+	}
+	ctxWithCallerID := callerid.NewContext(ctx, ef, im)
+
+	conn, _, _, err := txPool.Begin(ctxWithCallerID, &querypb.ExecuteOptions{}, false, 0, nil)
+	require.NoError(t, err)
+
+	db.CloseAllConnections()
+	require.NoError(t, db.WaitForClose(5*time.Second))
+	_, err = conn.Exec(ctx, "select 1", 1, false, false)
+	require.Error(t, err)
+	require.True(t, conn.IsClosed())
+
+	// execAutocommit and execAsTransaction release through
+	// RollbackAndRelease instead of Unlock, so the rollback of a lost
+	// connection must complete the transaction too.
+	txPool.RollbackAndRelease(ctx, conn)
+	require.Equal(t,
+		[]fakeLimiterEntry{
+			{
+				immediate: im,
+				effective: ef,
+				isRelease: false,
+			},
+			{
+				immediate: im,
+				effective: ef,
+				isRelease: true,
+			},
+		}, limiter.Actions())
+	require.False(t, conn.IsInTransaction())
+	require.Zero(t, txPool.scp.active.Size())
+}
+
 func TestTxPoolExecuteRollbackOnClosedConn(t *testing.T) {
 	ctx := t.Context()
 

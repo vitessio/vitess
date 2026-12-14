@@ -408,7 +408,14 @@ func (tp *TxPool) RollbackAndRelease(ctx context.Context, txConn *StatefulConnec
 func (tp *TxPool) Rollback(ctx context.Context, txConn *StatefulConnection) error {
 	span, ctx := trace.NewSpan(ctx, "TxPool.Rollback")
 	defer span.Finish()
-	if txConn.IsClosed() || !txConn.IsInTransaction() {
+	if !txConn.IsInTransaction() {
+		return nil
+	}
+	if txConn.IsClosed() {
+		// The connection was lost mid-transaction, so there's nothing to roll
+		// back on MySQL, but the transaction still has to be completed to give
+		// its limiter slot back and reach the transaction log.
+		tp.txComplete(txConn, tx.TxRollback)
 		return nil
 	}
 	if txConn.TxProperties().Autocommit {
