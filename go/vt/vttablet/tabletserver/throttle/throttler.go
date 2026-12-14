@@ -218,7 +218,7 @@ type Throttler struct {
 
 	throttleTabletTypesMap map[topodatapb.TabletType]bool
 
-	throttleMetricChan  chan *base.ThrottleMetric
+	throttleMetricChan  chan base.ThrottleMetrics // one tablet's metrics per message, kept or dropped together
 	clusterProbesChan   chan *base.ClusterProbes
 	throttlerConfigChan chan *topodatapb.ThrottlerConfig
 	serialFuncChan      chan func() // Used by unit tests to inject non-racy behavior
@@ -296,7 +296,7 @@ func NewThrottler(env tabletenv.Env, srvTopoServer srvtopo.Server, ts *topo.Serv
 		}),
 	}
 
-	throttler.throttleMetricChan = make(chan *base.ThrottleMetric)
+	throttler.throttleMetricChan = make(chan base.ThrottleMetrics)
 	throttler.clusterProbesChan = make(chan *base.ClusterProbes)
 	throttler.throttlerConfigChan = make(chan *topodatapb.ThrottlerConfig)
 	throttler.serialFuncChan = make(chan func())
@@ -1060,9 +1060,9 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 						throttler.collectShardMetrics(ctx, tmClient)
 					}
 				}
-			case metric := <-throttler.throttleMetricChan:
-				// incoming metric, frequent, as result of collectMetrics()
-				throttler.storeTabletMetric(metric)
+			case metrics := <-throttler.throttleMetricChan:
+				// incoming metrics of one tablet, frequent, as result of collectMetrics()
+				throttler.storeTabletMetrics(metrics)
 			case <-inventoryRefreshTicker.C:
 				// sparse
 				if throttler.IsOpen() {
@@ -1190,11 +1190,11 @@ func (throttler *Throttler) generateTabletProbeFunction(scope base.Scope, probe 
 // This is the actual place where metrics are read, to be later aggregated and/or propagated to other tablets.
 func (throttler *Throttler) readSelfThrottleMetricsInternal(ctx context.Context, tmClient tmclient.TabletManagerClient) base.ThrottleMetrics {
 	result := make(base.ThrottleMetrics, len(base.RegisteredSelfMetrics))
-	writeMetric := func(metric *base.ThrottleMetric) {
+	writeMetrics := func(metrics base.ThrottleMetrics) {
 		select {
 		case <-ctx.Done():
 			return
-		case throttler.throttleMetricChan <- metric:
+		case throttler.throttleMetricChan <- metrics:
 		}
 	}
 	readMetric := func(selfMetric base.SelfMetric) *base.ThrottleMetric {
@@ -1220,10 +1220,10 @@ func (throttler *Throttler) readSelfThrottleMetricsInternal(ctx context.Context,
 		metric := readMetric(selfMetric)
 		metric.Name = metricName
 		metric.Alias = throttler.tabletAliasString()
-
-		go writeMetric(metric)
 		result[metricName] = metric
 	}
+	// One message for the tablet's metrics, so Operate keeps or drops them together.
+	go writeMetrics(result)
 
 	return result
 }
@@ -1267,12 +1267,12 @@ func (throttler *Throttler) collectShardMetrics(ctx context.Context, tmClient tm
 			throttleMetricFunc := throttler.generateTabletProbeFunction(base.ShardScope, probe)
 
 			throttleMetrics := base.ReadThrottleMetrics(ctx, throttler.metricsPrefix(), probe, tmClient, throttleMetricFunc)
-			for _, metric := range throttleMetrics {
-				select {
-				case <-ctx.Done():
-					return
-				case throttler.throttleMetricChan <- metric:
-				}
+			// One message for the tablet's metrics, so Operate keeps or drops them together: a probe update
+			// applied between two metrics of one response would otherwise leave the tablet a partial row.
+			select {
+			case <-ctx.Done():
+				return
+			case throttler.throttleMetricChan <- throttleMetrics:
 			}
 		}(probe)
 	}
@@ -1368,15 +1368,24 @@ func (throttler *Throttler) refreshInventory(ctx context.Context) error {
 	return nil
 }
 
-// storeTabletMetric keeps a collected metric in the inventory, for a tablet the inventory probes. Metrics are
-// collected in the background (collectShardMetrics, with a timeout), so one can arrive after updateClusterProbes
-// has dropped its tablet, on a demotion say. Keeping it would put the tablet back into the shard aggregation,
-// which reads the metrics rather than the probes, until the next refresh dropped it again.
-func (throttler *Throttler) storeTabletMetric(metric *base.ThrottleMetric) {
-	alias := metric.GetTabletAlias()
+// storeTabletMetrics keeps one tablet's collected metrics in the inventory, for a tablet the inventory probes.
+// Metrics are collected in the background (collectShardMetrics, with a timeout), so a read can land after
+// updateClusterProbes has dropped its tablet, on a demotion say. Keeping it would put the tablet back into the
+// shard aggregation, which reads the metrics rather than the probes, until the next refresh dropped it again.
+// A read is kept or dropped as a whole: its metrics arrive in one message, so a probe update can't fall between
+// two of them and leave the tablet a partial row, which the aggregation reads as a missing metric.
+func (throttler *Throttler) storeTabletMetrics(metrics base.ThrottleMetrics) {
+	if len(metrics) == 0 {
+		return
+	}
+	alias := ""
+	for _, metric := range metrics {
+		alias = metric.GetTabletAlias()
+		break
+	}
 	if _, probed := throttler.inventory.ClustersProbes[alias]; !probed {
-		log.Info("Throttler: dropping a metric of a tablet no longer probed",
-			slog.String("probe_tablet", alias), slog.String("metric", metric.Name.String()))
+		log.Info("Throttler: dropping the metrics of a tablet no longer probed",
+			slog.String("probe_tablet", alias), slog.Int("metrics", len(metrics)))
 		return
 	}
 	metricResultsMap, ok := throttler.inventory.TabletMetrics[alias]
@@ -1384,7 +1393,9 @@ func (throttler *Throttler) storeTabletMetric(metric *base.ThrottleMetric) {
 		metricResultsMap = base.NewMetricResultMap()
 		throttler.inventory.TabletMetrics[alias] = metricResultsMap
 	}
-	metricResultsMap[metric.Name] = metric
+	for _, metric := range metrics {
+		metricResultsMap[metric.Name] = metric
+	}
 }
 
 // synchronous update of inventory
