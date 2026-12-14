@@ -248,7 +248,7 @@ func (ts *Server) GetPrimaryTablets(ctx context.Context, shards []*ShardInfo) ([
 		group.Go(func() error {
 			conn, err := connForCell(groupCtx, cell)
 			if err != nil {
-				return primaryTabletError(shards[indexes[0]], err)
+				return vterrors.Wrapf(err, "unable to get connection for cell %s", cell)
 			}
 			cellGroup, cellCtx := errgroup.WithContext(groupCtx)
 			cellGroup.SetLimit(max(1, int(DefaultReadConcurrency)))
