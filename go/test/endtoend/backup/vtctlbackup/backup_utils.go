@@ -501,17 +501,8 @@ func primaryBackup(t *testing.T) {
 
 	localCluster.VerifyBackupCount(t, shardKsName, 0)
 
-	verifyPrimaryReadWrite := func(t *testing.T, tablet *cluster.Vttablet) {
-		t.Helper()
-		res, err := tablet.VttabletProcess.QueryTablet("SELECT @@global.read_only", keyspaceName, true)
-		require.NoError(t, err)
-		require.Len(t, res.Rows, 1)
-		assert.Equal(t, "0", res.Rows[0][0].ToString(), "primary read_only should be 0 after Backup --allow-primary")
-	}
-
 	err = localCluster.VtctldClientProcess.ExecuteCommand("Backup", "--allow-primary", primary.Alias)
 	require.NoError(t, err)
-	verifyPrimaryReadWrite(t, primary)
 
 	// We'll restore this on the primary later to test restores using a backup timestamp
 	firstBackupTimestamp := time.Now().UTC().Format(mysqlctl.BackupTimestampFormat)
@@ -542,7 +533,6 @@ func primaryBackup(t *testing.T) {
 		primary.Alias,
 	)
 	require.NoError(t, err)
-	verifyPrimaryReadWrite(t, primary)
 
 	backups = localCluster.VerifyBackupCount(t, shardKsName, 2)
 	assert.Contains(t, backups[1], primary.Alias)

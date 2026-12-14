@@ -628,6 +628,12 @@ func (be *BuiltinBackupEngine) executeFullBackup(ctx context.Context, params Bac
 				if _, err := params.Mysqld.SetSuperReadOnly(ctx, false); err != nil {
 					log.Error("Failed to set super_read_only back to its original value")
 				}
+				if !readOnly {
+					params.Logger.Info("resetting mysqld read_only", slog.Bool("read_only", readOnly))
+					if err := params.Mysqld.SetReadOnly(ctx, readOnly); err != nil {
+						log.Error("Failed to set read_only back to its original value")
+					}
+				}
 			}()
 		}
 		replicationPosition, err = params.Mysqld.PrimaryPosition(ctx)
@@ -722,10 +728,18 @@ func (be *BuiltinBackupEngine) executeFullBackup(ctx context.Context, params Bac
 		return backupResult, err
 	}
 
-	// Resetting super_read_only back to its original value
+	// Resetting super_read_only and read_only back to their original values.
+	// Turning super_read_only off does not turn read_only off, and MySQL may
+	// have started with super-read-only enabled.
 	params.Logger.Info("resetting mysqld super_read_only", slog.Bool("super_read_only", superReadOnly))
 	if _, err := params.Mysqld.SetSuperReadOnly(ctx, superReadOnly); err != nil {
 		return backupResult, restoreErr(err)
+	}
+	if !superReadOnly {
+		params.Logger.Info("resetting mysqld read_only", slog.Bool("read_only", readOnly))
+		if err := params.Mysqld.SetReadOnly(ctx, readOnly); err != nil {
+			return backupResult, restoreErr(err)
+		}
 	}
 
 	// Restore original mysqld state that we saved above.
