@@ -80,6 +80,11 @@ func TestTruncateQuery(t *testing.T) {
 			max:   24,
 			want:  "select 'écl [TRUNCATED]",
 		},
+		{
+			query: "select _binary'\x80\x80\x80\x80\x80\x80\x80\x80 trailing bytes'",
+			max:   33,
+			want:  "select _binary'\x80\x80\x80 [TRUNCATED]",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(fmt.Sprintf("%s-%d", tt.query, tt.max), func(t *testing.T) {
@@ -87,4 +92,3 @@ func TestTruncateQuery(t *testing.T) {
 		})
 	}
 }
-
