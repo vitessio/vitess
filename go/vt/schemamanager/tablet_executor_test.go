@@ -28,7 +28,10 @@ import (
 
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
+	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
+	"vitess.io/vitess/go/vt/vterrors"
 
 	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/mysqlctl/tmutils"
@@ -44,6 +47,10 @@ func TestTabletExecutorOpen(t *testing.T) {
 	executor := newFakeExecutor(t)
 	t.Cleanup(executor.ts.Close)
 	t.Cleanup(executor.Close)
+
+	nonServing, err := executor.ts.GetShard(ctx, "test_keyspace", "1")
+	require.NoError(t, err)
+	require.False(t, nonServing.IsPrimaryServing)
 
 	require.NoError(t, executor.Open(ctx, "test_keyspace"))
 	require.Len(t, executor.tablets, 3, "include non-serving shards")
@@ -67,10 +74,19 @@ func TestTabletExecutorRetryFailedOpen(t *testing.T) {
 	t.Cleanup(ts.Close)
 	t.Cleanup(executor.Close)
 
-	require.NoError(t, ts.CreateKeyspace(ctx, "empty", &topodatapb.Keyspace{}))
-	require.ErrorContains(t, executor.Open(ctx, "empty"), "does not contain any primary tablets")
+	err := executor.Open(ctx, "missing_keyspace")
+	require.ErrorContains(t, err, "unable to get shards for keyspace: missing_keyspace")
+	assert.True(t, topo.IsErrType(vterrors.RootCause(err), topo.NoNode))
 	assert.Empty(t, executor.keyspace)
 	assert.Nil(t, executor.tablets)
+
+	require.NoError(t, ts.CreateKeyspace(ctx, "empty", &topodatapb.Keyspace{}))
+	err = executor.Open(ctx, "empty")
+	require.ErrorContains(t, err, "does not contain any primary tablets")
+	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+	assert.Empty(t, executor.keyspace)
+	assert.Nil(t, executor.tablets)
+	require.ErrorContains(t, executor.Validate(ctx, nil), "executor is closed")
 
 	alias := &topodatapb.TabletAlias{Cell: "test_cell", Uid: 3}
 	primary, err := ts.GetTablet(ctx, alias)
