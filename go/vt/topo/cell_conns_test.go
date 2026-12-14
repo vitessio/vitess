@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtrpc "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/vterrors"
 )
@@ -130,6 +131,13 @@ func (c *repointConn) getCount() int {
 	return c.gets
 }
 
+// enteredCount returns the number of Gets started so far.
+func (c *repointConn) enteredCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entered)
+}
+
 // hasEntered reports whether a Get of the path has started, served or not.
 func (c *repointConn) hasEntered(filePath string) bool {
 	c.mu.Lock()
@@ -201,21 +209,23 @@ func TestGetPrimaryTabletsCancellation(t *testing.T) {
 		}
 
 		var got []*TabletInfo
+		var getErr error
 		var returned bool
 		go func() {
-			got, err = ts.GetPrimaryTablets(ctx, shards)
+			got, getErr = ts.GetPrimaryTablets(ctx, shards)
 			returned = true
 		}()
 		synctest.Wait()
 		for _, conn := range factory.created {
-			assert.Len(t, conn.entered, int(DefaultReadConcurrency))
+			assert.Equal(t, int(DefaultReadConcurrency), conn.enteredCount())
 		}
 		cancel()
 		synctest.Wait()
 		assert.False(t, returned, "returned with tablet reads still in flight")
 		close(release)
 		synctest.Wait()
-		require.ErrorIs(t, err, context.Canceled)
+		assert.True(t, returned)
+		require.ErrorIs(t, getErr, context.Canceled)
 		assert.Nil(t, got)
 	})
 }
@@ -242,9 +252,10 @@ func TestGetPrimaryTabletsWaitsForCellInfoRead(t *testing.T) {
 		}
 
 		var got []*TabletInfo
+		var getErr error
 		var returned bool
 		go func() {
-			got, err = ts.GetPrimaryTablets(ctx, shards)
+			got, getErr = ts.GetPrimaryTablets(ctx, shards)
 			returned = true
 		}()
 		synctest.Wait()
@@ -256,7 +267,8 @@ func TestGetPrimaryTabletsWaitsForCellInfoRead(t *testing.T) {
 		synctest.Wait()
 		assert.True(t, returned)
 		assert.True(t, global.hasServed(zone1))
-		require.Error(t, err)
+		require.ErrorIs(t, vterrors.RootCause(getErr), context.Canceled)
+		assert.Equal(t, vtrpc.Code_CANCELED, vterrors.Code(getErr))
 		assert.Nil(t, got)
 	})
 }
