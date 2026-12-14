@@ -102,6 +102,55 @@ func TestGetTabletsAndMapByShardCell(t *testing.T) {
 	}
 }
 
+func TestGetPrimaryTabletsRequiresEveryPrimary(t *testing.T) {
+	ctx := t.Context()
+	ts, factory := memorytopo.NewServerAndFactory(ctx, cells...)
+	t.Cleanup(ts.Close)
+	setupFunc(t, ctx, ts)
+	inputs := []*topo.ShardInfo{
+		topo.NewShardInfo("ks1", "-80", &topodatapb.Shard{PrimaryAlias: tablets[0].Alias}, nil),
+		topo.NewShardInfo("ks1", "80-", &topodatapb.Shard{}, nil),
+	}
+
+	factory.GetCallStats().ResetAll()
+	got, err := ts.GetPrimaryTablets(ctx, nil)
+	require.NoError(t, err)
+	assert.Nil(t, got)
+	assert.Empty(t, factory.GetCallStats().Counts())
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	got, err = ts.GetPrimaryTablets(canceledCtx, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, got)
+	got, err = ts.GetPrimaryTablets(canceledCtx, inputs)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, got)
+	assert.Empty(t, factory.GetCallStats().Counts())
+
+	for _, invalid := range []*topo.ShardInfo{nil, topo.NewShardInfo("ks1", "80-", nil, nil)} {
+		got, err = ts.GetPrimaryTablets(ctx, []*topo.ShardInfo{inputs[0], invalid})
+		require.Error(t, err)
+		require.ErrorContains(t, err, "nil shard at index 1")
+		assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+		assert.Nil(t, got)
+		assert.Empty(t, factory.GetCallStats().Counts())
+	}
+
+	got, err = ts.GetPrimaryTablets(ctx, inputs)
+	require.ErrorContains(t, err, "ks1/80-")
+	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+	assert.Nil(t, got)
+	assert.Empty(t, factory.GetCallStats().Counts())
+
+	inputs[1].PrimaryAlias = &topodatapb.TabletAlias{Cell: "zone2", Uid: 99}
+	got, err = ts.GetPrimaryTablets(ctx, inputs)
+	require.ErrorContains(t, err, "ks1/80-")
+	require.ErrorContains(t, err, "zone2-0000000099")
+	assert.True(t, topo.IsErrType(vterrors.RootCause(err), topo.NoNode))
+	assert.Nil(t, got)
+}
+
 // TestShardReadsReadEachCellInfoOnce counts the topo calls of the reads
 // that span cells. Each reads a cell's CellInfo once per call rather than
 // once per record, as ConnForCell does on every call: in one List of the
@@ -165,6 +214,24 @@ func TestShardReadsReadEachCellInfoOnce(t *testing.T) {
 			},
 			withList:    counts{list: 1, get: 1 + numCells + numTablets},
 			withoutList: counts{list: 1, listDir: 1, get: numCells + 1 + numCells + numTablets},
+		},
+		{
+			name: "GetPrimaryTablets across cells",
+			read: func(t *testing.T) {
+				want := []*topodatapb.Tablet{tablets[5], tablets[0], tablets[6], tablets[3]}
+				inputs := make([]*topo.ShardInfo, len(want))
+				for i, tablet := range want {
+					inputs[i] = topo.NewShardInfo(tablet.Keyspace, tablet.Shard, &topodatapb.Shard{PrimaryAlias: tablet.Alias}, nil)
+				}
+				got, err := ts.GetPrimaryTablets(ctx, inputs)
+				require.NoError(t, err)
+				require.Len(t, got, len(want))
+				for i, tablet := range want {
+					checkTabletsEqual(t, tablet, got[i].Tablet)
+				}
+			},
+			withList:    counts{list: 1, get: 4},
+			withoutList: counts{list: 1, get: numCells + 4},
 		},
 		{
 			name: "GetTabletList across cells",

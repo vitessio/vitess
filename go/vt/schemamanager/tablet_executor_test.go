@@ -40,16 +40,52 @@ import (
 var testWaitReplicasTimeout = 10 * time.Second
 
 func TestTabletExecutorOpen(t *testing.T) {
-	executor := newFakeExecutor(t)
 	ctx := t.Context()
+	executor := newFakeExecutor(t)
+	t.Cleanup(executor.ts.Close)
+	t.Cleanup(executor.Close)
 
-	err := executor.Open(ctx, "test_keyspace")
+	require.NoError(t, executor.Open(ctx, "test_keyspace"))
+	require.Len(t, executor.tablets, 3, "include non-serving shards")
+	require.NoError(t, executor.Open(ctx, "unsharded_keyspace"))
+	assert.Equal(t, "test_keyspace", executor.keyspace)
+	assert.Len(t, executor.tablets, 3)
+
+	executor.Close()
+	executor.Close()
+	assert.Empty(t, executor.keyspace)
+	assert.Nil(t, executor.tablets)
+	require.NoError(t, executor.Open(ctx, "unsharded_keyspace"))
+	assert.Equal(t, "unsharded_keyspace", executor.keyspace)
+	assert.Len(t, executor.tablets, 1)
+}
+
+func TestTabletExecutorRetryFailedOpen(t *testing.T) {
+	ctx := t.Context()
+	executor := newFakeExecutor(t)
+	ts := executor.ts
+	t.Cleanup(ts.Close)
+	t.Cleanup(executor.Close)
+
+	require.NoError(t, ts.CreateKeyspace(ctx, "empty", &topodatapb.Keyspace{}))
+	require.ErrorContains(t, executor.Open(ctx, "empty"), "does not contain any primary tablets")
+	assert.Empty(t, executor.keyspace)
+	assert.Nil(t, executor.tablets)
+
+	alias := &topodatapb.TabletAlias{Cell: "test_cell", Uid: 3}
+	primary, err := ts.GetTablet(ctx, alias)
 	require.NoError(t, err)
+	require.NoError(t, ts.DeleteTablet(ctx, alias))
+	require.ErrorContains(t, executor.Open(ctx, "test_keyspace"), "test_cell-0000000003")
+	assert.Empty(t, executor.keyspace)
+	assert.Nil(t, executor.tablets)
+	require.ErrorContains(t, executor.Validate(ctx, nil), "executor is closed")
+	assert.Equal(t, "executor is closed", executor.Execute(ctx, nil).ExecutorErr)
 
-	defer executor.Close()
-
-	err = executor.Open(ctx, "test_keyspace")
-	require.NoError(t, err, "open an opened executor should also succeed")
+	require.NoError(t, ts.CreateTablet(ctx, primary.Tablet))
+	require.NoError(t, executor.Open(ctx, "test_keyspace"))
+	assert.Equal(t, "test_keyspace", executor.keyspace)
+	assert.Len(t, executor.tablets, 3)
 }
 
 func TestTabletExecutorOpenWithEmptyPrimaryAlias(t *testing.T) {

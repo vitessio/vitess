@@ -42,13 +42,15 @@ import (
 // connection twice fails the test, as it panics on etcd2topo.
 type downFactory struct {
 	*memorytopo.Factory
-	t *testing.T
+	t           *testing.T
+	failedDials atomic.Int64
 }
 
 const closedProbePath = "__closed_probe__"
 
 func (f *downFactory) Create(cell, serverAddr, root string) (topo.Conn, error) {
 	if cell != topo.GlobalCell && strings.HasPrefix(root, "/down") {
+		f.failedDials.Add(1)
 		return nil, errors.New("topo server unreachable")
 	}
 	conn, err := f.Factory.Create(cell, serverAddr, root)
@@ -91,6 +93,44 @@ func assertClosed(t *testing.T, conn topo.Conn, want bool, msg string) {
 	closed, _, err := conn.Get(t.Context(), closedProbePath)
 	require.NoError(t, err)
 	assert.Equal(t, strconv.FormatBool(want), string(closed), msg)
+}
+
+func TestGetPrimaryTabletsColdCellFailure(t *testing.T) {
+	ctx := t.Context()
+	mem, factory := memorytopo.NewServerAndFactory(ctx, "zone1")
+	t.Cleanup(mem.Close)
+	repointCell(t, mem, "zone1", "/down")
+	down := &downFactory{Factory: factory, t: t}
+	ts, err := topo.NewWithFactory(down, "", "")
+	require.NoError(t, err)
+	t.Cleanup(ts.Close)
+
+	shards := make([]*topo.ShardInfo, 64)
+	for i := range shards {
+		alias := &topodatapb.TabletAlias{Cell: "zone1", Uid: uint32(i + 1)}
+		shards[i] = topo.NewShardInfo("ks", strconv.Itoa(i), &topodatapb.Shard{PrimaryAlias: alias}, nil)
+	}
+	t.Run("unreachable server", func(t *testing.T) {
+		got, err := ts.GetPrimaryTablets(ctx, shards)
+		require.Error(t, err)
+		require.ErrorContains(t, err, "topo server unreachable")
+		require.ErrorContains(t, err, "ks/0")
+		require.ErrorContains(t, err, "zone1-0000000001")
+		assert.Nil(t, got)
+		assert.EqualValues(t, 1, down.failedDials.Load())
+	})
+
+	t.Run("unreadable cell info", func(t *testing.T) {
+		factory.GetCallStats().ResetAll()
+		factory.AddOperationError(memorytopo.Get, topo.CellInfoFile, topo.NewError(topo.Timeout, "zone1"))
+		got, err := ts.GetPrimaryTablets(ctx, shards)
+		require.Error(t, err)
+		require.ErrorContains(t, err, "ks/0")
+		require.ErrorContains(t, err, "zone1-0000000001")
+		assert.True(t, topo.IsErrType(vterrors.RootCause(err), topo.Timeout))
+		assert.Nil(t, got)
+		assert.Equal(t, map[string]int64{"Get": 1}, factory.GetCallStats().Counts())
+	})
 }
 
 // TestConnForCellPointedBackAfterFailedReplacement verifies that when a cell is re-pointed at a topo server

@@ -18,16 +18,21 @@ package topo
 
 import (
 	"context"
+	"path"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	"vitess.io/vitess/go/vt/topo/topoproto"
+	"vitess.io/vitess/go/vt/vterrors"
 )
 
 // repointConn is a fakeConn to a topo server at an address and root. As
@@ -158,6 +163,204 @@ func (f *repointFactory) Create(cell, serverAddr, root string) (Conn, error) {
 	conn := &repointConn{addr: serverAddr, root: root}
 	f.created = append(f.created, conn)
 	return conn, nil
+}
+
+// TestGetPrimaryTabletsCancellation fills both cells' read limits with
+// reads that ignore cancellation. The call must wait for them to finish
+// but must not return the tablets as a successful result.
+func TestGetPrimaryTabletsCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		global := &repointConn{
+			cellInfos: map[string]*topodatapb.CellInfo{"zone1": {}, "zone2": {}},
+			listErr:   NewError(NoImplementation, "List not supported"),
+		}
+		factory := &repointFactory{global: global}
+		ts, err := NewWithFactory(factory, "", "")
+		require.NoError(t, err)
+		t.Cleanup(ts.Close)
+
+		release := make(chan struct{})
+		var shards []*ShardInfo
+		for i, cell := range []string{"zone1", "zone2"} {
+			_, err := ts.ConnForCell(ctx, cell)
+			require.NoError(t, err)
+			conn := factory.created[i]
+			conn.stallIgnoresCtx = true
+			conn.stall = make(map[string]chan struct{})
+			conn.files = make(map[string][]byte)
+			for range DefaultReadConcurrency {
+				alias := &topodatapb.TabletAlias{Cell: cell, Uid: uint32(len(shards) + 1)}
+				shards = append(shards, NewShardInfo("ks", strconv.Itoa(len(shards)), &topodatapb.Shard{PrimaryAlias: alias}, nil))
+				file := path.Join(TabletsPath, topoproto.TabletAliasString(alias), TabletFile)
+				conn.stall[file] = release
+				conn.files[file], err = (&topodatapb.Tablet{Alias: alias}).MarshalVT()
+				require.NoError(t, err)
+			}
+		}
+
+		var got []*TabletInfo
+		var returned bool
+		go func() {
+			got, err = ts.GetPrimaryTablets(ctx, shards)
+			returned = true
+		}()
+		synctest.Wait()
+		for _, conn := range factory.created {
+			assert.Len(t, conn.entered, int(DefaultReadConcurrency))
+		}
+		cancel()
+		synctest.Wait()
+		assert.False(t, returned, "returned with tablet reads still in flight")
+		close(release)
+		synctest.Wait()
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, got)
+	})
+}
+
+// TestGetPrimaryTabletsWaitsForCellInfoRead verifies that GetPrimaryTablets
+// waits for an in-flight CellInfo read that ignores cancellation before
+// returning, so the read cannot outlive the call and touch a closed Server.
+func TestGetPrimaryTabletsWaitsForCellInfoRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		release := make(chan struct{})
+		zone1 := pathForCellInfo("zone1")
+		global := &repointConn{
+			cellInfos:       map[string]*topodatapb.CellInfo{"zone1": {}},
+			stall:           map[string]chan struct{}{zone1: release},
+			stallIgnoresCtx: true,
+		}
+		ts, err := NewWithFactory(&repointFactory{global: global}, "", "")
+		require.NoError(t, err)
+		t.Cleanup(ts.Close)
+		shards := []*ShardInfo{
+			NewShardInfo("ks", "-80", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 1}}, nil),
+		}
+
+		var got []*TabletInfo
+		var returned bool
+		go func() {
+			got, err = ts.GetPrimaryTablets(ctx, shards)
+			returned = true
+		}()
+		synctest.Wait()
+		require.True(t, global.hasEntered(zone1))
+		cancel()
+		synctest.Wait()
+		assert.False(t, returned, "returned with CellInfo read still in flight")
+		close(release)
+		synctest.Wait()
+		assert.True(t, returned)
+		assert.True(t, global.hasServed(zone1))
+		require.Error(t, err)
+		assert.Nil(t, got)
+	})
+}
+
+func TestGetPrimaryTabletsFailureCancelsOtherCells(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		global := &repointConn{
+			cellInfos: map[string]*topodatapb.CellInfo{"zone1": {}, "zone2": {}, "zone3": {}},
+			listErr:   NewError(NoImplementation, "List not supported"),
+			stall:     map[string]chan struct{}{pathForCellInfo("zone2"): release},
+		}
+		factory := &repointFactory{global: global}
+		ts, err := NewWithFactory(factory, "", "")
+		require.NoError(t, err)
+		t.Cleanup(ts.Close)
+		_, err = ts.ConnForCell(t.Context(), "zone1")
+		require.NoError(t, err)
+		_, err = ts.ConnForCell(t.Context(), "zone3")
+		require.NoError(t, err)
+		missing := make(chan struct{})
+		file := path.Join(TabletsPath, "zone1-0000000001", TabletFile)
+		factory.created[0].stall = map[string]chan struct{}{file: missing}
+		z3File := path.Join(TabletsPath, "zone3-0000000003", TabletFile)
+		factory.created[1].stall = map[string]chan struct{}{z3File: release}
+		shards := []*ShardInfo{
+			NewShardInfo("ks", "-80", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 1}}, nil),
+			NewShardInfo("ks", "80-c0", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 2}}, nil),
+			NewShardInfo("ks", "c0-", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone3", Uid: 3}}, nil),
+		}
+
+		var got []*TabletInfo
+		go func() { got, err = ts.GetPrimaryTablets(t.Context(), shards) }()
+		synctest.Wait()
+		assert.True(t, global.hasEntered(pathForCellInfo("zone2")))
+		assert.True(t, factory.created[0].hasEntered(file))
+		assert.True(t, factory.created[1].hasEntered(z3File))
+		close(missing)
+		synctest.Wait()
+		assert.True(t, IsErrType(vterrors.RootCause(err), NoNode), "got %v", err)
+		assert.Nil(t, got)
+		close(release)
+		synctest.Wait()
+		assert.False(t, global.hasServed(pathForCellInfo("zone2")))
+		assert.False(t, factory.created[1].hasServed(z3File))
+	})
+}
+
+// TestGetPrimaryTabletsAfterRepoint verifies that when a cell's cached
+// connection was replaced after the CellInfo snapshot was read,
+// GetPrimaryTablets reuses the fallback connection across all shards in
+// that cell with a single fallback CellInfo read.
+func TestGetPrimaryTabletsAfterRepoint(t *testing.T) {
+	ctx := t.Context()
+	ciA := &topodatapb.CellInfo{ServerAddress: "a:2379", Root: "/a"}
+	ciB := &topodatapb.CellInfo{ServerAddress: "b:2379", Root: "/b"}
+	ci2 := &topodatapb.CellInfo{ServerAddress: "c:2379", Root: "/c"}
+	rawA, err := ciA.MarshalVT()
+	require.NoError(t, err)
+	raw2, err := ci2.MarshalVT()
+	require.NoError(t, err)
+
+	global := &repointConn{
+		cellInfos: map[string]*topodatapb.CellInfo{"zone1": ciB, "zone2": ci2},
+		list: []KVInfo{
+			{Key: []byte("/global/" + pathForCellInfo("zone1")), Value: rawA},
+			{Key: []byte("/global/" + pathForCellInfo("zone2")), Value: raw2},
+		},
+	}
+	factory := &repointFactory{global: global}
+	ts, err := NewWithFactory(factory, "global:2379", "/global")
+	require.NoError(t, err)
+	t.Cleanup(ts.Close)
+
+	_, err = ts.ConnForCell(ctx, "zone1")
+	require.NoError(t, err)
+	_, err = ts.ConnForCell(ctx, "zone2")
+	require.NoError(t, err)
+	require.Equal(t, 2, global.getCount())
+
+	factory.created[0].files = make(map[string][]byte)
+	factory.created[1].files = make(map[string][]byte)
+	var shards []*ShardInfo
+	for uid := uint32(1); uid <= 4; uid++ {
+		alias := &topodatapb.TabletAlias{Cell: "zone1", Uid: uid}
+		shards = append(shards, NewShardInfo("ks", strconv.Itoa(len(shards)), &topodatapb.Shard{PrimaryAlias: alias}, nil))
+		file := path.Join(TabletsPath, topoproto.TabletAliasString(alias), TabletFile)
+		factory.created[0].files[file], err = (&topodatapb.Tablet{Alias: alias}).MarshalVT()
+		require.NoError(t, err)
+	}
+	z2Alias := &topodatapb.TabletAlias{Cell: "zone2", Uid: 5}
+	shards = append(shards, NewShardInfo("ks", strconv.Itoa(len(shards)), &topodatapb.Shard{PrimaryAlias: z2Alias}, nil))
+	z2File := path.Join(TabletsPath, topoproto.TabletAliasString(z2Alias), TabletFile)
+	factory.created[1].files[z2File], err = (&topodatapb.Tablet{Alias: z2Alias}).MarshalVT()
+	require.NoError(t, err)
+
+	got, err := ts.GetPrimaryTablets(ctx, shards)
+	require.NoError(t, err)
+	require.Len(t, got, len(shards))
+	for i, shard := range shards {
+		assert.Equal(t, topoproto.TabletAliasString(shard.PrimaryAlias), topoproto.TabletAliasString(got[i].Alias))
+	}
+	assert.Equal(t, 3, global.getCount(), "fallback CellInfo read should run once for the repointed cell")
+	assert.Len(t, factory.created, 2, "no connection to superseded cell address should be created")
 }
 
 // TestConnForCellInfosAfterRepoint checks what connForCellInfos does with a
