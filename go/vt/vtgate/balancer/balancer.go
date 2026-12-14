@@ -23,10 +23,12 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 
 	"vitess.io/vitess/go/vt/discovery"
+	"vitess.io/vitess/go/vt/log"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 )
 
@@ -169,6 +171,12 @@ func NewTabletBalancer(mode Mode, localCell string, vtGateCells []string) (Table
 }
 
 func newFlowBalancer(localCell string, vtGateCells []string) TabletBalancer {
+	// Only listed cells get outflows, so an unlisted local cell would have nothing to pick from.
+	if !slices.Contains(vtGateCells, localCell) {
+		log.Warn(fmt.Sprintf("Local cell %q is missing from --balancer-vtgate-cells %v, adding it", localCell, vtGateCells))
+		vtGateCells = append(slices.Clone(vtGateCells), localCell)
+	}
+
 	return &flowBalancer{
 		localCell:   localCell,
 		vtGateCells: vtGateCells,
