@@ -100,6 +100,54 @@ func TestTxPoolExecuteRollback(t *testing.T) {
 	requireLogs(t, db.QueryLog(), "begin", "rollback")
 }
 
+func TestTxPoolLostConnectionCompletesTransaction(t *testing.T) {
+	ctx := t.Context()
+
+	db, txPool, limiter, closer := setup(t)
+	t.Cleanup(closer)
+
+	im := &querypb.VTGateCallerID{
+		Username: "user",
+	}
+	ef := &vtrpcpb.CallerID{
+		Principal: "principle",
+	}
+	ctxWithCallerID := callerid.NewContext(ctx, ef, im)
+
+	conn, _, _, err := txPool.Begin(ctxWithCallerID, &querypb.ExecuteOptions{}, false, 0, nil)
+	require.NoError(t, err)
+
+	// MySQL goes away while the transaction runs a query, so the query
+	// returns with the connection already closed.
+	db.CloseAllConnections()
+	require.NoError(t, db.WaitForClose(5*time.Second))
+	_, err = conn.Exec(ctx, "select 1", 1, false, false)
+	require.Error(t, err)
+	require.True(t, conn.IsClosed())
+
+	// Unlocking the closed connection must complete the transaction, or the
+	// limiter slot is never given back: the connection is unregistered, so
+	// neither a rollback nor the transaction killer can find it afterwards.
+	conn.Unlock()
+	require.Equal(t,
+		[]fakeLimiterEntry{
+			{
+				immediate: im,
+				effective: ef,
+				isRelease: false,
+			},
+			{
+				immediate: im,
+				effective: ef,
+				isRelease: true,
+			},
+		}, limiter.Actions())
+	require.False(t, conn.IsInTransaction())
+	require.Zero(t, txPool.scp.active.Size())
+	require.NoError(t, txPool.Rollback(ctx, conn))
+	require.Len(t, limiter.Actions(), 2)
+}
+
 func TestTxPoolExecuteRollbackOnClosedConn(t *testing.T) {
 	ctx := t.Context()
 
