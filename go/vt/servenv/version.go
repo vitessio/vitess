@@ -19,7 +19,7 @@ package servenv
 // branchVersion is the release this branch builds, major and minor: "25.0" on
 // main until release-25.0 is cut, then "26.0" on main and "25.0" on the release
 // branch. It changes only when a branch is cut, never for a patch release: a
-// binary reports the version of its release tag, see
-// tools/build_version_flags.sh. This is only the fallback for builds that cannot
-// tell, such as `go build` in a shallow checkout without tags.
+// binary reports the version of its release tag, see resolveVersion in
+// buildinfo.go. This is only the fallback for builds that cannot tell, such as
+// `go build` in a shallow checkout without tags.
 const branchVersion = "25.0"

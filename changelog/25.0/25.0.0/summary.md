@@ -1162,7 +1162,7 @@ The `BUILD_GIT_REV`, `BUILD_GIT_BRANCH`, and `BUILD_TIME` environment-variable o
 
 #### <a id="build-version-from-tags"/>The version of a build comes from the release tags</a>
 
-The version that binaries report in `--version`, in `/debug/vars` (`BuildVersion`) and in the `version` tablet tag, and the version of the Java artifacts, are no longer set by a commit for each release: they come from the release tags. A release reports the same version as before, such as `25.0.1`. A build between two releases reports the version Go gives the commit, such as `25.0.2-0.20261211162242-0e9f2ca7b17e` (the next patch release, the commit time and the commit) where it used to report `25.0.2-SNAPSHOT`; its Java artifacts are still `25.0.2-SNAPSHOT`. A build that cannot see the tags, such as one from a shallow clone, reports `25.0.0-SNAPSHOT`.
+The version that binaries report in `--version`, in `/debug/vars` (`BuildVersion`) and in the `version` tablet tag, and the version of the Java artifacts, are no longer set by a commit for each release: they come from the release tags. Builds report the same versions as before: `25.0.1` for the release, and `25.0.2-SNAPSHOT` for a commit after it. A build that cannot see the tags, such as one from a shallow clone of a release branch, reports the first release of the branch, `25.0.0-SNAPSHOT`, where it used to report `25.0.2-SNAPSHOT`.
 
 Builds without git history can set the version with the new `BUILD_VERSION` environment variable, such as `BUILD_VERSION=v25.0.1 make build`.
 

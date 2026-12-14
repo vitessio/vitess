@@ -165,6 +165,7 @@ jobs:
               - 'tools/docker_minor_tags.sh'
               - '.github/workflows/docker_build_images.yml'
               - 'go/vt/servenv/version.go'
+              - 'go/vt/servenv/archive_refs.txt'
               - '.gitattributes'
               - '.github/workflows/static_checks_etc.yml'
 

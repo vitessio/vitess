@@ -26,27 +26,31 @@ source "$DIR"/shell_functions.inc
 DEFAULT_BUILD_GIT_REV=$(git rev-parse HEAD 2>/dev/null)
 DEFAULT_BUILD_GIT_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
 
-# BUILD_VERSION is the version the binaries report. It comes from one of three
-# places:
+# shellcheck disable=SC2016,SC2050
+# Not expanded here: 'git archive' rewrites these strings in the file it exports.
+if [[ '$Format:%%$' == "%" ]]; then
+  DEFAULT_BUILD_GIT_REV='$Format:%H$'
+fi
+
+# BUILD_VERSION is the version the binaries report. It comes from one of four
+# places, see resolveVersion in go/vt/servenv/buildinfo.go:
 #
 #   1. BUILD_VERSION, when it is set: builds without git, or without the tags,
 #      such as a shallow checkout in CI or a docker build, pass it in.
-#   2. A tree exported with 'git archive' (a GitHub source tarball): this file is
-#      marked export-subst in .gitattributes, so git has filled in the commit and
-#      the tags that point at it below.
-#   3. The tags in git. Rather than running 'git describe', we leave this to the
-#      Go toolchain, which stamps the module version of the commit into the binary
-#      from the Go module tags (v0.24.7 for release v24.0.7): a plain 'go build'
-#      then reports the same version as 'make build'. servenv reads it back.
+#   2. A release tag on the commit, v24.0.7 or v24.0.0-rc1, such as in a clone
+#      of that tag alone, which lacks the Go module tag v0.24.7 of item 4.
+#   3. A tree exported with 'git archive' (a GitHub source tarball): git fills
+#      the tags of the commit into go/vt/servenv/archive_refs.txt, which the
+#      binaries read.
+#   4. The Go module tags. Rather than running 'git describe', we leave this to
+#      the Go toolchain, which stamps the module version of the commit into the
+#      binary from the Go module tags (v0.24.7 for release v24.0.7): a plain
+#      'go build' then reports the same version as 'make build'. servenv reads
+#      it back.
 if [[ -z "${BUILD_VERSION}" ]]; then
-  # shellcheck disable=SC2016,SC2050
-  # Not expanded here: 'git archive' rewrites these strings in the file it exports.
-  if [[ '$Format:%%$' == "%" ]]; then
-    DEFAULT_BUILD_GIT_REV='$Format:%H$'
-    if [[ '$Format:%D$' =~ tag:\ (v[0-9][^ ,]*) ]]; then
-      BUILD_VERSION="${BASH_REMATCH[1]}"
-    fi
-  fi
+  # versionsort.suffix sorts v25.0.0-rc2 before v25.0.0.
+  BUILD_VERSION=$(git -c versionsort.suffix=- tag --points-at HEAD --list 'v[1-9]*' --sort=-v:refname 2>/dev/null |
+    grep -E '^v[1-9][0-9]*\.[0-9]+\.[0-9]+(-rc[0-9]+)?$' | head -n 1)
 fi
 if [[ -n "${BUILD_VERSION}" ]]; then
   # The Go module tag of a release, v0.24.7, names release v24.0.7.

@@ -17,12 +17,14 @@ limitations under the License.
 package servenv
 
 import (
+	_ "embed"
 	"fmt"
 	"log/slog"
 	"regexp"
 	"runtime"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/spf13/pflag"
@@ -155,16 +157,21 @@ func readVCSInfo() (moduleVersion, revision, revisionTime string, modified bool)
 // resolveVersion returns the version a binary reports:
 //
 //  1. the one tools/build_version_flags.sh passed in with -ldflags, from
-//     BUILD_VERSION or a git archive;
-//  2. else the one Go stamped into the binary from the Go module tags (v0.24.7 for
+//     BUILD_VERSION or a release tag on the commit;
+//  2. else the tags that 'git archive' filled into archive_refs.txt, for a build
+//     from a GitHub source tarball;
+//  3. else the one Go stamped into the binary from the Go module tags (v0.24.7 for
 //     release 24.0.7), by make build, go build in a checkout with the tags, and
 //     `go install vitess.io/vitess/go/cmd/vtctldclient@v0.24.7`;
-//  3. else branchVersion, as X.Y.0-SNAPSHOT (the version of the Java artifacts
+//  4. else branchVersion, as X.Y.0-SNAPSHOT (the version of the Java artifacts
 //     too, see tools/version.sh), so that tools reading the major version keep
 //     working.
-func resolveVersion(ldflagsVersion, moduleVersion string) string {
+func resolveVersion(ldflagsVersion, archiveRefs, moduleVersion string) string {
 	if ldflagsVersion != "" {
 		return ldflagsVersion
+	}
+	if v, ok := fromArchiveRefs(archiveRefs); ok {
+		return v
 	}
 	if v, ok := fromModuleVersion(moduleVersion); ok {
 		return v
@@ -172,21 +179,73 @@ func resolveVersion(ldflagsVersion, moduleVersion string) string {
 	return branchVersion + ".0-SNAPSHOT"
 }
 
+// archiveRefs is the content of archive_refs.txt, which is marked export-subst
+// in .gitattributes: in a tree exported with 'git archive', git has replaced it
+// with the refs of the exported commit, such as "tag: v24.0.7, tag: v0.24.7".
+//
+//go:embed archive_refs.txt
+var archiveRefs string
+
+// releaseTagRE matches the tag of a release, v24.0.7, or of a release
+// candidate, v24.0.0-rc1.
+var releaseTagRE = regexp.MustCompile(`^v([1-9][0-9]*\.[0-9]+\.[0-9]+(?:-rc[0-9]+)?)$`)
+
+// fromArchiveRefs returns the version of the first release tag, or Go module
+// tag, among the refs 'git archive' filled in.
+func fromArchiveRefs(refs string) (string, bool) {
+	for ref := range strings.SplitSeq(strings.TrimSpace(refs), ", ") {
+		tag, ok := strings.CutPrefix(ref, "tag: ")
+		if !ok {
+			continue
+		}
+		if m := releaseTagRE.FindStringSubmatch(tag); m != nil {
+			return m[1], true
+		}
+		if v, ok := fromModuleVersion(tag); ok {
+			return v, true
+		}
+	}
+	return "", false
+}
+
 // moduleVersionRE matches a Go module version of vitess.io/vitess. Release X.0.Z
 // is tagged vX.0.Z and, for Go, v0.X.Z: the module path has no /vN suffix, so Go
-// ignores tags with a major version above 1.
-var moduleVersionRE = regexp.MustCompile(`^v0\.([1-9][0-9]*)\.([0-9]+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
+// ignores tags with a major version above 1. The groups are the major version,
+// the patch version, and the pre-release without its dash; build metadata such
+// as +dirty is left out.
+var moduleVersionRE = regexp.MustCompile(`^v0\.([1-9][0-9]*)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$`)
+
+// pseudoVersionRE matches the pre-release of a Go pseudo-version, which Go
+// gives a commit after a tag: 0.<time>-<commit> after a release (v0.24.8-0.<time>-<commit>
+// after v0.24.7), and <pre-release>.0.<time>-<commit> after a pre-release
+// (v0.24.0-rc1.0.<time>-<commit> after v0.24.0-rc1).
+var pseudoVersionRE = regexp.MustCompile(`(?:^|\.)0\.[0-9]{14}-[0-9A-Za-z]+$`)
 
 // fromModuleVersion turns the Go module version of vitess.io/vitess into the
-// Vitess version: v0.24.7 -> 24.0.7, v0.24.0-rc1 -> 24.0.0-rc1, and a
-// pseudo-version after v0.24.7, v0.24.8-0.<time>-<commit>, -> 24.0.8-0.<time>-<commit>.
-// It refuses "(devel)" and the v0.0.0 pseudo-versions of builds without tags.
+// Vitess version, the one the Java artifacts have too (tools/version.sh maven):
+//
+//	v0.24.7                               24.0.7
+//	v0.24.0-rc1                           24.0.0-rc1
+//	v0.24.8-0.<time>-<commit>             24.0.8-SNAPSHOT (a commit after v0.24.7)
+//	v0.24.0-rc1.0.<time>-<commit>         24.0.0-SNAPSHOT (a commit after v0.24.0-rc1)
+//	v0.25.0-dev, v0.25.0-dev.0.<time>-…   25.0.0-SNAPSHOT (main after the branch cut)
+//
+// It drops +dirty: the Git revision shows that the tree was changed. It refuses
+// "(devel)" and the v0.0.0 pseudo-versions of builds without tags.
 func fromModuleVersion(v string) (string, bool) {
 	m := moduleVersionRE.FindStringSubmatch(v)
 	if m == nil {
 		return "", false
 	}
-	return m[1] + ".0." + m[2] + m[3] + m[4], true
+	release := m[1] + ".0." + m[2]
+	switch pre := m[3]; {
+	case pre == "":
+		return release, true
+	case pseudoVersionRE.MatchString(pre), pre == "dev":
+		return release + "-SNAPSHOT", true
+	default:
+		return release + "-" + pre, true
+	}
 }
 
 // resolveGitRev prefers the VCS-stamped revision, falling back to the value
@@ -249,7 +308,7 @@ func init() {
 		goVersion:       runtime.Version(),
 		goOS:            runtime.GOOS,
 		goArch:          runtime.GOARCH,
-		version:         resolveVersion(buildVersion, moduleVersion),
+		version:         resolveVersion(buildVersion, archiveRefs, moduleVersion),
 	}
 	stats.NewString("BuildHost").Set(AppVersion.buildHost)
 	stats.NewString("BuildUser").Set(AppVersion.buildUser)

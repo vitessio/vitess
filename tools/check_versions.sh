@@ -49,7 +49,7 @@ ldflags_version() {
 repo="${work}/repo"
 mkdir -p "${repo}/tools" "${repo}/go/vt/servenv"
 cp "${ROOT}/tools/version.sh" "${ROOT}/tools/build_version_flags.sh" "${ROOT}/tools/shell_functions.inc" "${repo}/tools/"
-cp "${ROOT}/go/vt/servenv/version.go" "${repo}/go/vt/servenv/"
+cp "${ROOT}/go/vt/servenv/version.go" "${ROOT}/go/vt/servenv/archive_refs.txt" "${repo}/go/vt/servenv/"
 grep 'export-subst' "${ROOT}/.gitattributes" > "${repo}/.gitattributes"
 branch=$(sed -n 's/^const branchVersion = "\(.*\)"$/\1/p' "${repo}/go/vt/servenv/version.go")
 major=${branch%%.*}
@@ -82,6 +82,7 @@ expect_failure "latest release, no tags" tools/version.sh latest-release "v${maj
 git_ tag "v0.${major}.0-dev"
 publish
 mvn_at "at the dev tag" "${major}.0.0-SNAPSHOT"
+expect "go, at the dev tag" "" "$(ldflags_version)"
 git_ commit -q --allow-empty -m change
 mvn_at "after the dev tag" "${major}.0.0-SNAPSHOT"
 expect "next release, after the dev tag" "${major}.0.0" "$(tools/version.sh next-release)"
@@ -90,6 +91,7 @@ git_ tag "v${major}.0.0-rc1"
 git_ tag "v0.${major}.0-rc1"
 publish
 mvn_at "at rc1" "${major}.0.0-rc1"
+expect "go, at rc1" "${major}.0.0-rc1" "$(ldflags_version)"
 expect "latest release, rc1" "v${major}.0.0-rc1" "$(tools/version.sh latest-release "v${major}.0")"
 git_ commit -q --allow-empty -m change
 mvn_at "after rc1" "${major}.0.0-SNAPSHOT"
@@ -99,6 +101,7 @@ git_ tag "v${major}.0.0"
 git_ tag "v0.${major}.0"
 publish
 mvn_at "at the release" "${major}.0.0"
+expect "go, at the release" "${major}.0.0" "$(ldflags_version)"
 expect "latest release, the release after rc1" "v${major}.0.0" "$(tools/version.sh latest-release "v${major}.0")"
 touch untracked
 mvn_at "at the release, with an untracked file" "${major}.0.0"
@@ -135,11 +138,14 @@ git_ tag "v${next}.0.0"
 publish
 expect "latest release, the release after rc10" "v${next}.0.0" "$(tools/version.sh latest-release "v${next}.0")"
 
+git_ commit -q --allow-empty -m change
 git_ tag "v$((major + 1)).0.0"
 git_ tag "v0.$((major + 1)).0"
-mvn_at "only the Go module tag counts" "$((major + 1)).0.0"
+mvn_at "a release on HEAD" "$((major + 1)).0.0"
 git_ tag -d "v0.$((major + 1)).0" >/dev/null
-mvn_at "a release tag without its Go module tag" "${major}.0.11-SNAPSHOT"
+mvn_at "a release tag without its Go module tag" "$((major + 1)).0.0"
+expect "go, a release tag without its Go module tag" "$((major + 1)).0.0" "$(ldflags_version)"
+git_ tag -d "v$((major + 1)).0.0" >/dev/null
 
 for v in "v${major}.0.3" "${major}.0.3" "v0.${major}.3"; do
   expect "maven, BUILD_VERSION=${v}" "${major}.0.3" "$(BUILD_VERSION="${v}" tools/version.sh maven)"
@@ -159,7 +165,8 @@ for v in foo "${major}.0"; do
   fi
 done
 
-# A source tarball: git fills in the tags of the commit it exports.
+# A source tarball: git fills in the tags of the commit it exports, which the
+# binaries read from archive_refs.txt (TestResolveVersion).
 git_ commit -q --allow-empty -m change
 for ref in "v${major}.0.10" HEAD; do
   dir="${work}/archive-${ref}"
@@ -169,9 +176,11 @@ for ref in "v${major}.0.10" HEAD; do
   if [[ "${ref}" == HEAD ]]; then
     expect "maven, archive of an untagged commit" "${branch}.0-SNAPSHOT" "$(tools/version.sh maven)"
     expect "go, archive of an untagged commit" "" "$(ldflags_version)"
+    expect "go, archive refs of an untagged commit" "HEAD -> main" "$(cat go/vt/servenv/archive_refs.txt)"
   else
     expect "maven, archive of a release" "${major}.0.10" "$(tools/version.sh maven)"
-    expect "go, archive of a release" "${major}.0.10" "$(ldflags_version)"
+    expect "go, archive of a release" "" "$(ldflags_version)"
+    expect "go, archive refs of a release" "tag: v${major}.0.10, tag: v0.${major}.10" "$(cat go/vt/servenv/archive_refs.txt)"
   fi
   cd "${repo}"
 done

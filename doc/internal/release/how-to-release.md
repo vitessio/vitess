@@ -197,7 +197,7 @@ We must remove everything that is now done in this release and add new items bas
    - On the release branch, the examples must use the images of this minor version: `vitess/lite:v15.0` and `vitess/vtadmin:v15.0` instead of `latest`. Each release of `v15.0` (from `v15.0.0-rc1` on) also publishes its images as `v15.0`, so they need no change for later releases.
    - On `main`, the version moves to the next one: `branchVersion` in `go/vt/servenv/version.go` goes from `"15.0"` to `"16.0"`, and `revision` in `java/pom.xml` from `15.0.0-SNAPSHOT` to `16.0.0-SNAPSHOT`.
 
-   Once that change merges, the `tag_go_module_dev_version` workflow tags its commit `v0.16.0-dev`. Go then gives the later `main` commits pseudo-versions such as `v0.16.0-dev.0.<timestamp>-<commit>`, which sort after the `v0.15.x` releases, instead of versions based on an old `v0.10.2` tag that sort before every release. Don't delete or move that tag. If the workflow fails, re-run it rather than pushing the tag by hand: it finds the commit that set the new `branchVersion`, so the tag can't land on the wrong commit. Until the tag exists, `main` built in a clone with the tags reports the previous version (`15.0.0-dev.0.<timestamp>-<commit>`), since Go takes the version from the tags.
+   Once that change merges, the `tag_go_module_dev_version` workflow tags its commit `v0.16.0-dev`. Go then gives the later `main` commits pseudo-versions such as `v0.16.0-dev.0.<timestamp>-<commit>`, which sort after the `v0.15.x` releases, instead of versions based on an old `v0.10.2` tag that sort before every release. Don't delete or move that tag. If the workflow fails, re-run it rather than pushing the tag by hand: it finds the commit that set the new `branchVersion`, so the tag can't land on the wrong commit. Until the tag exists, `main` built in a clone with the tags reports the previous version (`15.0.0-SNAPSHOT`), since Go takes the version from the tags.
 
 -----
 
@@ -372,13 +372,15 @@ You will need administrator privileges on the vitess repository to be able to ma
 The version of a build comes from the release tags, not from the code: a release is its tags, `vX.0.Z` and
 `v0.X.Z` on the same commit, and needs no version commit.
 
-- **Go binaries** report the version of the Go module tag (`v0.X.Z`) that Go stamps into them: `24.0.7` at
-  `v24.0.7`, and `24.0.8-0.<time>-<commit>` for a commit after it. `make build` gets it from the same place, or
-  from `BUILD_VERSION` or a `git archive` tarball when there is no git history (see
-  `tools/build_version_flags.sh`). Without either, they report `branchVersion` (`go/vt/servenv/version.go`) as
+- **Go binaries** report the version of the Go module tag (`v0.X.Z`) that Go stamps into them, the way they did
+  when it was written in the code: `24.0.7` at `v24.0.7`, and `24.0.8-SNAPSHOT` for a commit after it (Go's
+  pseudo-version `v0.24.8-0.<time>-<commit>`; the Git revision names the commit). `make build` reports the same, and
+  also takes `BUILD_VERSION` or a release tag on the commit; a build from a `git archive` tarball reads the tags git
+  filled into `go/vt/servenv/archive_refs.txt` (see `resolveVersion` in `go/vt/servenv/buildinfo.go` and
+  `tools/build_version_flags.sh`). Without any of them, they report `branchVersion` (`go/vt/servenv/version.go`) as
   `X.Y.0-SNAPSHOT`.
-- **Java artifacts** get their version from `tools/version.sh maven`, passed as `-Drevision`: `24.0.7` at the tag,
-  `24.0.8-SNAPSHOT` after it, and the `revision` default in `java/pom.xml` without the tags.
+- **Java artifacts** get the same version from `tools/version.sh maven`, passed as `-Drevision`: `24.0.7` at the
+  tag, `24.0.8-SNAPSHOT` after it, and the `revision` default in `java/pom.xml` without the tags.
 - **Docker images** of a release are tagged `vX.Y.Z`, and the latest release of a minor version, a release candidate
   until `vX.Y.0` is out, is also tagged `vX.Y`, which the examples on its release branch use. The
   `tag_minor_version` job of `docker_build_images.yml` sets `vX.Y` once the images of a release are pushed, with

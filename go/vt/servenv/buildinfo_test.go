@@ -120,25 +120,38 @@ func TestBuildVersionStats(t *testing.T) {
 }
 
 func TestResolveVersion(t *testing.T) {
+	const pseudo = "0.20261210120000-0123456789ab"
+	const notArchived = "$Format:%D$\n"
 	tests := []struct {
 		name           string
 		ldflagsVersion string
+		archiveRefs    string
 		moduleVersion  string
 		want           string
 	}{
-		{"the build script's version wins", "24.0.7", "v0.24.8-0.20261210120000-0123456789ab", "24.0.7"},
-		{"a release", "", "v0.24.7", "24.0.7"},
-		{"a release candidate", "", "v0.24.0-rc1", "24.0.0-rc1"},
-		{"a commit after a release", "", "v0.24.8-0.20261210120000-0123456789ab", "24.0.8-0.20261210120000-0123456789ab"},
-		{"a commit after a release, changed", "", "v0.24.8-0.20261210120000-0123456789ab+dirty", "24.0.8-0.20261210120000-0123456789ab+dirty"},
-		{"main after the branch cut", "", "v0.25.0-dev.0.20261210120000-0123456789ab", "25.0.0-dev.0.20261210120000-0123456789ab"},
-		{"a checkout without tags", "", "v0.0.0-20261210120000-0123456789ab", branchVersion + ".0-SNAPSHOT"},
-		{"no version control", "", "(devel)", branchVersion + ".0-SNAPSHOT"},
-		{"no build info", "", "", branchVersion + ".0-SNAPSHOT"},
+		{"the build script's version wins", "24.0.7", "tag: v24.0.6", "v0.24.8-" + pseudo, "24.0.7"},
+		{"a release", "", notArchived, "v0.24.7", "24.0.7"},
+		{"a release, changed", "", notArchived, "v0.24.7+dirty", "24.0.7"},
+		{"a release candidate", "", notArchived, "v0.24.0-rc1", "24.0.0-rc1"},
+		{"a commit after a release", "", notArchived, "v0.24.8-" + pseudo, "24.0.8-SNAPSHOT"},
+		{"a commit after a release, changed", "", notArchived, "v0.24.8-" + pseudo + "+dirty", "24.0.8-SNAPSHOT"},
+		{"a commit after a release candidate", "", notArchived, "v0.24.0-rc1." + pseudo, "24.0.0-SNAPSHOT"},
+		{"main at the branch cut", "", notArchived, "v0.25.0-dev", "25.0.0-SNAPSHOT"},
+		{"main after the branch cut", "", notArchived, "v0.25.0-dev." + pseudo, "25.0.0-SNAPSHOT"},
+		{"a checkout without tags", "", notArchived, "v0.0.0-20261210120000-0123456789ab", branchVersion + ".0-SNAPSHOT"},
+		{"no version control", "", notArchived, "(devel)", branchVersion + ".0-SNAPSHOT"},
+		{"no build info", "", notArchived, "", branchVersion + ".0-SNAPSHOT"},
+		{"an archive of a release", "", "HEAD -> release-24.0, tag: v24.0.7, tag: v0.24.7\n", "(devel)", "24.0.7"},
+		{"an archive of a release candidate", "", "tag: v24.0.0-rc1\n", "(devel)", "24.0.0-rc1"},
+		{"an archive with only the Go module tag", "", "tag: v0.24.7\n", "(devel)", "24.0.7"},
+		{"an archive of the branch cut", "", "tag: v0.25.0-dev\n", "(devel)", "25.0.0-SNAPSHOT"},
+		{"an archive with other tags", "", "tag: vtadmin-1, tag: v24.0, tag: v24.0.7\n", "(devel)", "24.0.7"},
+		{"an archive of a commit without tags", "", "HEAD -> main\n", "(devel)", branchVersion + ".0-SNAPSHOT"},
+		{"an empty archive refs file", "", "", "v0.24.7", "24.0.7"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, resolveVersion(tt.ldflagsVersion, tt.moduleVersion))
+			assert.Equal(t, tt.want, resolveVersion(tt.ldflagsVersion, tt.archiveRefs, tt.moduleVersion))
 		})
 	}
 }

@@ -27,18 +27,17 @@
 #       after v24.0.0-rc1            24.0.0-SNAPSHOT
 #       main, after v0.25.0-dev      25.0.0-SNAPSHOT
 #
-#     Maven sorts the Go pseudo-version 24.0.8-0.<time>-<commit> after 24.0.8,
-#     and reads letters of the commit as alpha and beta qualifiers, so the Java
-#     artifacts of a commit between releases are snapshots of the next version.
+#     The Go binaries report the same versions (fromModuleVersion in
+#     go/vt/servenv/buildinfo.go).
 #
 #     The version comes from, in order:
 #       1. BUILD_VERSION, when it is set (24.0.7 or v24.0.7);
 #       2. a tree exported with 'git archive' (a GitHub source tarball): this
 #          file is marked export-subst in .gitattributes, so git has filled in
 #          the tags of the commit below;
-#       3. the Go module tags (v0.24.7 for release v24.0.7), read the way Go
-#          reads them: a tag on HEAD is the release, else the highest one HEAD
-#          contains;
+#       3. the tags: a release tag (v24.0.7) or Go module tag (v0.24.7) on
+#          HEAD is the release, else the highest Go module tag HEAD contains is
+#          the one the next snapshot follows, the way Go reads them;
 #       4. else branchVersion in go/vt/servenv/version.go, as X.Y.0-SNAPSHOT.
 #
 #   tools/version.sh next-release [REMOTE]
@@ -62,6 +61,8 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # Release X.0.Z is tagged vX.0.Z and, for Go, v0.X.Z.
 go_tag_re='^v0\.([1-9][0-9]*)\.([0-9]+)(-[0-9A-Za-z.-]+)?$'
 release_re='^v?([1-9][0-9]*\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.-]+)?$'
+# The tag of a release or release candidate: v24.0.7, v24.0.0-rc1.
+release_tag_re='^v[1-9][0-9]*\.[0-9]+\.[0-9]+(-rc[0-9]+)?$'
 
 # Prints the Vitess version of TAG (v0.24.7 or v24.0.7 -> 24.0.7), or fails if
 # it is not one.
@@ -125,9 +126,11 @@ maven_version() {
       return 0
     fi
   elif git -C "${ROOT}" rev-parse --git-dir >/dev/null 2>&1; then
-    # Like Go: a tag on HEAD names its release; else the highest tag that HEAD
-    # contains is the one the next snapshot follows.
-    tag=$(git -C "${ROOT}" tag --points-at HEAD --list 'v0.*' | grep -E "${go_tag_re}" | head -n 1 || true)
+    # Like the Go binaries: a release tag or Go module tag on HEAD names its
+    # release; else the highest Go module tag that HEAD contains is the one the
+    # next snapshot follows.
+    tag=$(git -C "${ROOT}" -c versionsort.suffix=- tag --points-at HEAD --list 'v[0-9]*' --sort=-v:refname |
+      grep -E "${go_tag_re}|${release_tag_re}" | head -n 1 || true)
     if [[ -n "${tag}" ]]; then
       maven_of "${tag}"
       return 0
