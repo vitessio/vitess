@@ -617,10 +617,13 @@ func (c *Conn) closeIfOutOfSync(err error) {
 }
 
 // parseServerErrorPacket parses an ERR packet received while reading a query
-// response and remembers it as coming from the server.
+// response and, if it decodes cleanly, remembers it as coming from the server.
+// A truncated ERR packet isn't recorded, so closeIfOutOfSync still closes.
 func (c *Conn) parseServerErrorPacket(data []byte) error {
-	err := ParseErrorPacket(data)
-	c.serverErr = err
+	err, ok := parseErrorPacket(data)
+	if ok {
+		c.serverErr = err
+	}
 	return err
 }
 

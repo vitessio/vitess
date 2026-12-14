@@ -1057,6 +1057,27 @@ func TestReadQueryResultClosesOnMalformedPacket(t *testing.T) {
 			},
 		},
 		{
+			// An ERR packet cut off inside the error code. The client makes the
+			// error up itself, so it can't treat it as the end of the response.
+			name: "truncated ERR packet instead of a result",
+			write: func(t *testing.T, sConn *Conn) {
+				writeRaw(t, sConn, []byte{ErrPacket, 0xd8})
+				require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
+				require.NoError(t, sConn.writeRow(goodRow))
+				require.NoError(t, sConn.writeEndResult(false, 0, 0, 0))
+			},
+		},
+		{
+			name: "truncated ERR packet after a row",
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
+				require.NoError(t, sConn.writeRow(goodRow))
+				writeRaw(t, sConn, []byte{ErrPacket, 0xd8, 0x07})
+				require.NoError(t, sConn.writeRow(goodRow))
+				require.NoError(t, sConn.writeEndResult(false, 0, 0, 0))
+			},
+		},
+		{
 			name: "malformed column count",
 			write: func(t *testing.T, sConn *Conn) {
 				// A column count of 1 with a stray byte after it.

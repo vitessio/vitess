@@ -155,7 +155,13 @@ func (c *Conn) FetchNext(in []sqltypes.Value) ([]sqltypes.Value, error) {
 		// further for this query. Mark the result done so a later CloseResult
 		// does not block reading packets that will never arrive.
 		c.fields = nil
-		return nil, c.parseServerErrorPacket(data)
+		err, ok := parseErrorPacket(data)
+		if !ok {
+			// A truncated ERR packet didn't come from the server as is, so we
+			// can't be sure the response ended here.
+			c.Close()
+		}
+		return nil, err
 	}
 
 	// Regular row.

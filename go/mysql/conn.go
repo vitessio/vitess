@@ -2022,13 +2022,21 @@ func isErrorPacket(data []byte) bool {
 
 // ParseErrorPacket parses the error packet and returns a SQLError.
 func ParseErrorPacket(data []byte) error {
+	err, _ := parseErrorPacket(data)
+	return err
+}
+
+// parseErrorPacket is ParseErrorPacket, and also reports whether the packet
+// decoded cleanly. A truncated packet still yields an error, but that error is
+// generated here rather than sent by the server.
+func parseErrorPacket(data []byte) (*sqlerror.SQLError, bool) {
 	// We already read the type.
 	pos := 1
 
 	// Error code is 2 bytes.
 	code, pos, ok := readUint16(data, pos)
 	if !ok {
-		return sqlerror.NewSQLErrorf(sqlerror.CRUnknownError, sqlerror.SSUnknownSQLState, "invalid error packet code: %v", data)
+		return sqlerror.NewSQLErrorf(sqlerror.CRUnknownError, sqlerror.SSUnknownSQLState, "invalid error packet code: %v", data), false
 	}
 
 	// '#' marker of the SQL state is 1 byte. Ignored.
@@ -2037,13 +2045,13 @@ func ParseErrorPacket(data []byte) error {
 	// SQL state is 5 bytes
 	sqlState, pos, ok := readBytes(data, pos, 5)
 	if !ok {
-		return sqlerror.NewSQLErrorf(sqlerror.CRUnknownError, sqlerror.SSUnknownSQLState, "invalid error packet sqlState: %v", data)
+		return sqlerror.NewSQLErrorf(sqlerror.CRUnknownError, sqlerror.SSUnknownSQLState, "invalid error packet sqlState: %v", data), false
 	}
 
 	// Human readable error message is the rest.
 	msg := string(data[pos:])
 
-	return sqlerror.NewSQLErrorf(sqlerror.ErrorCode(code), string(sqlState), "%v", msg)
+	return sqlerror.NewSQLErrorf(sqlerror.ErrorCode(code), string(sqlState), "%v", msg), true
 }
 
 // GetTLSClientCerts gets TLS certificates.
