@@ -711,3 +711,48 @@ func TestBackupBeginsBeforeInitSQL(t *testing.T) {
 	assert.False(t, tm.IsBackupRunning())
 	assert.Zero(t, statsBackupIsRunning.Counts()[backupModeOffline])
 }
+
+// TestBackupRefusesPromotedTablet checks that a
+// draining backup without AllowPrimary is refused when the tablet becomes
+// PRIMARY while the backup waits for the action lock.
+func TestBackupRefusesPromotedTablet(t *testing.T) {
+	ctx, tm, _, qsc, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+	handle := useFakeBackupStorage(t)
+
+	// Hold the action lock as a promotion does.
+	require.NoError(t, tm.lock(ctx))
+	locked := true
+	t.Cleanup(func() {
+		if locked {
+			tm.unlock()
+		}
+	})
+
+	returned := make(chan error, 1)
+	go func() {
+		returned <- tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{BackupEngine: new(primaryDrainEngine)})
+	}()
+	assert.Eventually(t, func() bool {
+		tm.mutex.Lock()
+		defer tm.mutex.Unlock()
+		return tm._isBackupRunning
+	}, 30*time.Second, 10*time.Millisecond, "Backup did not start")
+
+	require.NoError(t, tm.tmState.ChangeTabletType(ctx, topodatapb.TabletType_PRIMARY, DBActionNone))
+	ti, err := tm.TopoServer.GetTablet(ctx, tm.Tablet().Alias)
+	require.NoError(t, err)
+	require.NoError(t, checkShardRecord(ctx, t, tm.TopoServer, ti.Alias, ti.PrimaryTermStartTime))
+	tm.unlock()
+	locked = false
+
+	select {
+	case err = <-returned:
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "Backup did not return")
+	}
+	require.ErrorContains(t, err, "type PRIMARY cannot take backup")
+	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+	assert.Empty(t, handle.EndBackupCalls)
+	assert.Equal(t, topodatapb.TabletType_PRIMARY, tm.Tablet().Type)
+	assert.True(t, qsc.IsServing())
+}
