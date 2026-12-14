@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 
 	"vitess.io/vitess/go/event"
 	"vitess.io/vitess/go/netutil"
@@ -243,6 +244,7 @@ func (ts *Server) GetPrimaryTablets(ctx context.Context, shards []*ShardInfo) ([
 	defer cis.wait()
 	connForCell := ts.connForCellInfos(cis)
 	tablets := make([]*TabletInfo, len(shards))
+	concurrency := max(int64(1), DefaultReadConcurrency)
 
 	for cell, indexes := range byCell {
 		group.Go(func() error {
@@ -250,15 +252,15 @@ func (ts *Server) GetPrimaryTablets(ctx context.Context, shards []*ShardInfo) ([
 			if err != nil {
 				return vterrors.Wrapf(err, "unable to get connection for cell %s", cell)
 			}
-			cellGroup, cellCtx := errgroup.WithContext(groupCtx)
-			cellGroup.SetLimit(max(1, int(DefaultReadConcurrency)))
+			sem := semaphore.NewWeighted(concurrency)
 			for _, i := range indexes {
-				if err := cellCtx.Err(); err != nil {
-					break
+				if err := sem.Acquire(groupCtx, 1); err != nil {
+					return nil
 				}
-				cellGroup.Go(func() error {
+				group.Go(func() error {
+					defer sem.Release(1)
 					shard := shards[i]
-					tablet, err := getTabletFromConn(cellCtx, conn, shard.PrimaryAlias)
+					tablet, err := getTabletFromConn(groupCtx, conn, shard.PrimaryAlias)
 					if err != nil {
 						return primaryTabletError(shard, err)
 					}
@@ -266,7 +268,7 @@ func (ts *Server) GetPrimaryTablets(ctx context.Context, shards []*ShardInfo) ([
 					return nil
 				})
 			}
-			return cellGroup.Wait()
+			return nil
 		})
 	}
 	if err := group.Wait(); err != nil {
