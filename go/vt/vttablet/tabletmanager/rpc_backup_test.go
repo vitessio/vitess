@@ -711,3 +711,80 @@ func TestBackupBeginsBeforeInitSQL(t *testing.T) {
 	assert.False(t, tm.IsBackupRunning())
 	assert.Zero(t, statsBackupIsRunning.Counts()[backupModeOffline])
 }
+
+// TestBackupRestoresPrimaryReadWrite checks that a draining primary backup
+// makes MySQL read-write again after restoring the PRIMARY tablet type when
+// the shard record still names this tablet as primary (including after an
+// early failure), and leaves MySQL read-only if another tablet took over the
+// shard during the backup.
+func TestBackupRestoresPrimaryReadWrite(t *testing.T) {
+	t.Run("primary becomes read-write after backup", func(t *testing.T) {
+		ctx, tm, fake, qsc, _ := newBackupTest(t, topodatapb.TabletType_PRIMARY)
+		useFakeBackupStorage(t)
+		mysqlctl.BackupRestoreEngineMap[primaryDrainEngine] = &duringBackupEngine{
+			FakeBackupEngine: mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine),
+			during: func() {
+				// Simulate mysqld restarting with super-read-only enabled and the
+				// backup engine turning only super_read_only back off.
+				fake.SuperReadOnly.Store(false)
+				fake.ReadOnly = true
+			},
+		}
+
+		err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{AllowPrimary: true, BackupEngine: new(primaryDrainEngine)})
+		require.NoError(t, err)
+		assert.False(t, fake.SuperReadOnly.Load(), "super_read_only should be false")
+		assert.False(t, fake.ReadOnly, "read_only should be false")
+		assert.Equal(t, topodatapb.TabletType_PRIMARY, tm.Tablet().Type)
+		ti, err := tm.TopoServer.GetTablet(ctx, tm.Tablet().Alias)
+		require.NoError(t, err)
+		assert.Equal(t, topodatapb.TabletType_PRIMARY, ti.Type)
+		assert.True(t, qsc.IsServing())
+	})
+
+	t.Run("primary becomes read-write after backup failure", func(t *testing.T) {
+		ctx, tm, fake, qsc, _ := newBackupTest(t, topodatapb.TabletType_PRIMARY)
+		useFakeBackupStorage(t)
+		backupErr := errors.New("injected backup failure")
+		baseEngine := mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine)
+		baseEngine.ExecuteBackupReturn = mysqlctl.FakeBackupEngineExecuteBackupReturn{
+			Res: mysqlctl.BackupUnusable,
+			Err: backupErr,
+		}
+		mysqlctl.BackupRestoreEngineMap[primaryDrainEngine] = &duringBackupEngine{
+			FakeBackupEngine: baseEngine,
+			during: func() {
+				fake.SuperReadOnly.Store(false)
+				fake.ReadOnly = true
+			},
+		}
+
+		err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{AllowPrimary: true, BackupEngine: new(primaryDrainEngine)})
+		require.ErrorContains(t, err, backupErr.Error())
+		assert.False(t, fake.SuperReadOnly.Load(), "super_read_only should be false")
+		assert.False(t, fake.ReadOnly, "read_only should be false")
+		assert.Equal(t, topodatapb.TabletType_PRIMARY, tm.Tablet().Type)
+		assert.True(t, qsc.IsServing())
+	})
+
+	t.Run("primary stays read-only when another tablet took over shard", func(t *testing.T) {
+		ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_PRIMARY)
+		useFakeBackupStorage(t)
+		mysqlctl.BackupRestoreEngineMap[primaryDrainEngine] = &duringBackupEngine{
+			FakeBackupEngine: mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine),
+			during: func() {
+				fake.SuperReadOnly.Store(false)
+				fake.ReadOnly = true
+				_, updateErr := tm.TopoServer.UpdateShardFields(ctx, "ks", "0", func(si *topo.ShardInfo) error {
+					si.PrimaryAlias = &topodatapb.TabletAlias{Cell: "cell1", Uid: 999}
+					return nil
+				})
+				require.NoError(t, updateErr)
+			},
+		}
+
+		err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{AllowPrimary: true, BackupEngine: new(primaryDrainEngine)})
+		require.NoError(t, err)
+		assert.True(t, fake.ReadOnly, "read_only should remain true when another tablet is shard primary")
+	})
+}
