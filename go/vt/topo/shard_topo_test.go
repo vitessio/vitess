@@ -102,6 +102,9 @@ func TestGetTabletsAndMapByShardCell(t *testing.T) {
 	}
 }
 
+// TestGetPrimaryTabletsRequiresEveryPrimary verifies input validation,
+// canceled-context short-circuiting, and all-or-nothing error behavior in
+// GetPrimaryTablets.
 func TestGetPrimaryTabletsRequiresEveryPrimary(t *testing.T) {
 	ctx := t.Context()
 	ts, factory := memorytopo.NewServerAndFactory(ctx, cells...)
