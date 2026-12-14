@@ -42,7 +42,12 @@ import (
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
-var rowStreamertHeartbeatInterval = 10 * time.Second
+var (
+	rowStreamertHeartbeatInterval = 10 * time.Second
+
+	// rowStreamerBeforeReturn is an optional test hook called before streamQuery returns nil.
+	rowStreamerBeforeReturn func()
+)
 
 type RowStreamerMode int32
 
@@ -409,10 +414,33 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 		return fmt.Errorf("row stream send error: %v", err)
 	}
 
+<<<<<<< HEAD
 	// streamQuery sends heartbeats as long as it operates
 	heartbeatTicker := time.NewTicker(rowStreamertHeartbeatInterval)
 	defer heartbeatTicker.Stop()
 	go func() {
+||||||| parent of 689d7c5917 (vstreamer: wait for heartbeat goroutine in `rowStreamer` (#22462))
+	// streamQuery sends heartbeats as long as it operates
+	heartbeatCtx, stopHeartbeats := context.WithCancel(rs.ctx)
+	defer stopHeartbeats()
+	heartbeatInterval := rowStreamertHeartbeatInterval
+	go func() {
+		heartbeatTicker := time.NewTicker(heartbeatInterval)
+		defer heartbeatTicker.Stop()
+
+=======
+	heartbeatCtx, stopHeartbeats := context.WithCancel(rs.ctx)
+	var heartbeatWG sync.WaitGroup
+	defer func() {
+		stopHeartbeats()
+		heartbeatWG.Wait()
+	}()
+	heartbeatInterval := rowStreamertHeartbeatInterval
+	heartbeatWG.Go(func() {
+		heartbeatTicker := time.NewTicker(heartbeatInterval)
+		defer heartbeatTicker.Stop()
+
+>>>>>>> 689d7c5917 (vstreamer: wait for heartbeat goroutine in `rowStreamer` (#22462))
 		for {
 			select {
 			case <-rs.ctx.Done():
@@ -421,7 +449,7 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 				safeSend(&binlogdatapb.VStreamRowsResponse{Heartbeat: true})
 			}
 		}
-	}()
+	})
 
 	var (
 		response binlogdatapb.VStreamRowsResponse
@@ -507,6 +535,10 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 		if err != nil {
 			return err
 		}
+	}
+
+	if rowStreamerBeforeReturn != nil {
+		rowStreamerBeforeReturn()
 	}
 
 	return nil
