@@ -37,7 +37,8 @@ func TruncateQuery(query string, max int) string {
 	}
 
 	end := max - (len(TruncationText) + 1)
-	for end > 0 && !utf8.RuneStart(sql[end]) {
+	// Walk back at most one rune to preserve the byte budget for raw binary data.
+	for boundary := end - (utf8.UTFMax - 1); end > 0 && end > boundary && !utf8.RuneStart(sql[end]); {
 		end--
 	}
 	return comments.Leading + sql[:end] + " " + TruncationText + comments.Trailing
