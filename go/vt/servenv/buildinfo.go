@@ -17,14 +17,12 @@ limitations under the License.
 package servenv
 
 import (
-	_ "embed"
 	"fmt"
 	"log/slog"
 	"regexp"
 	"runtime"
 	"runtime/debug"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/spf13/pflag"
@@ -158,19 +156,19 @@ func readVCSInfo() (moduleVersion, revision, revisionTime string, modified bool)
 //
 //  1. the one tools/build_version_flags.sh passed in with -ldflags, from
 //     BUILD_VERSION or a release tag on the commit;
-//  2. else the tags that 'git archive' filled into archive_refs.txt, for a build
-//     from a GitHub source tarball;
+//  2. else the release tag that 'git archive' filled into archiveRelease, for a
+//     build from a GitHub source tarball;
 //  3. else the one Go stamped into the binary from the Go module tags (v0.24.7 for
 //     release 24.0.7), by make build, go build in a checkout with the tags, and
 //     `go install vitess.io/vitess/go/cmd/vtctldclient@v0.24.7`;
 //  4. else branchVersion, as X.Y.0-SNAPSHOT (the version of the Java artifacts
 //     too, see tools/version.sh), so that tools reading the major version keep
 //     working.
-func resolveVersion(ldflagsVersion, archiveRefs, moduleVersion string) string {
+func resolveVersion(ldflagsVersion, archiveRelease, moduleVersion string) string {
 	if ldflagsVersion != "" {
 		return ldflagsVersion
 	}
-	if v, ok := fromArchiveRefs(archiveRefs); ok {
+	if v, ok := archiveVersion(archiveRelease); ok {
 		return v
 	}
 	if v, ok := fromModuleVersion(moduleVersion); ok {
@@ -179,33 +177,32 @@ func resolveVersion(ldflagsVersion, archiveRefs, moduleVersion string) string {
 	return branchVersion + ".0-SNAPSHOT"
 }
 
-// archiveRefs is the content of archive_refs.txt, which is marked export-subst
-// in .gitattributes: in a tree exported with 'git archive', git has replaced it
-// with the refs of the exported commit, such as "tag: v24.0.7, tag: v0.24.7".
-//
-//go:embed archive_refs.txt
-var archiveRefs string
-
 // releaseTagRE matches the tag of a release, v24.0.7, or of a release
 // candidate, v24.0.0-rc1.
 var releaseTagRE = regexp.MustCompile(`^v([1-9][0-9]*\.[0-9]+\.[0-9]+(?:-rc[0-9]+)?)$`)
 
-// fromArchiveRefs returns the version of the first release tag, or Go module
-// tag, among the refs 'git archive' filled in.
-func fromArchiveRefs(refs string) (string, bool) {
-	for ref := range strings.SplitSeq(strings.TrimSpace(refs), ", ") {
-		tag, ok := strings.CutPrefix(ref, "tag: ")
-		if !ok {
-			continue
-		}
-		if m := releaseTagRE.FindStringSubmatch(tag); m != nil {
-			return m[1], true
-		}
-		if v, ok := fromModuleVersion(tag); ok {
-			return v, true
-		}
+// archiveVersion returns the version of the release tag that 'git archive'
+// filled in. It refuses anything else: the placeholder itself, outside a tree
+// git exported; %(describe:...), from a git older than 2.32, which cannot fill
+// it in; and v24.0.7-3-g<commit>, for a commit after the tag.
+func archiveVersion(release string) (string, bool) {
+	m := releaseTagRE.FindStringSubmatch(release)
+	if m == nil {
+		return "", false
 	}
-	return "", false
+	return m[1], true
+}
+
+// commitRE matches a full git commit id, SHA-1 or SHA-256.
+var commitRE = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
+
+// archiveRevision returns the commit that 'git archive' filled in, or "" for
+// the placeholder itself, outside a tree git exported.
+func archiveRevision(commit string) string {
+	if !commitRE.MatchString(commit) {
+		return ""
+	}
+	return commit
 }
 
 // moduleVersionRE matches a Go module version of vitess.io/vitess. Release X.0.Z
@@ -249,10 +246,14 @@ func fromModuleVersion(v string) (string, bool) {
 }
 
 // resolveGitRev prefers the VCS-stamped revision, falling back to the value
-// injected via ldflags when no VCS metadata is available. A dirty working tree
-// is reflected with a "-dirty" suffix.
-func resolveGitRev(vcsRevision string, modified bool, fallback string) string {
+// injected via ldflags when no VCS metadata is available, and then to the
+// commit 'git archive' filled in. A dirty working tree is reflected with a
+// "-dirty" suffix.
+func resolveGitRev(vcsRevision string, modified bool, fallback, archiveCommit string) string {
 	if vcsRevision == "" {
+		if fallback == "" {
+			return archiveRevision(archiveCommit)
+		}
 		return fallback
 	}
 	if modified {
@@ -288,7 +289,7 @@ func parseBuildTime(override, vcsTime string) (pretty string, unix int64) {
 
 func init() {
 	moduleVersion, revision, revisionTime, modified := readVCSInfo()
-	gitRev := resolveGitRev(revision, modified, buildGitRev)
+	gitRev := resolveGitRev(revision, modified, buildGitRev, archiveCommit)
 	buildTimePretty, buildTime := parseBuildTime(buildTimeOverride, revisionTime)
 
 	buildNumber, err := strconv.ParseInt(buildNumberStr, 10, 64)
@@ -308,7 +309,7 @@ func init() {
 		goVersion:       runtime.Version(),
 		goOS:            runtime.GOOS,
 		goArch:          runtime.GOARCH,
-		version:         resolveVersion(buildVersion, archiveRefs, moduleVersion),
+		version:         resolveVersion(buildVersion, archiveRelease, moduleVersion),
 	}
 	stats.NewString("BuildHost").Set(AppVersion.buildHost)
 	stats.NewString("BuildUser").Set(AppVersion.buildUser)

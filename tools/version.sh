@@ -32,9 +32,8 @@
 #
 #     The version comes from, in order:
 #       1. BUILD_VERSION, when it is set (24.0.7 or v24.0.7);
-#       2. a tree exported with 'git archive' (a GitHub source tarball): this
-#          file is marked export-subst in .gitattributes, so git has filled in
-#          the tags of the commit below;
+#       2. a tree exported with 'git archive' (a GitHub source tarball): the
+#          release tag git filled into archiveRelease in go/vt/servenv/version.go;
 #       3. the tags: a release tag (v24.0.7) or Go module tag (v0.24.7) on
 #          HEAD is the release, else the highest Go module tag HEAD contains is
 #          the one the next snapshot follows, the way Go reads them;
@@ -119,13 +118,14 @@ maven_version() {
     return 0
   fi
 
-  # shellcheck disable=SC2016,SC2050
-  # Not expanded here: 'git archive' rewrites these strings in the file it exports.
-  if [[ '$Format:%%$' == "%" ]]; then
-    if [[ '$Format:%D$' =~ tag:\ (v[0-9][^ ,]*) ]] && maven_of "${BASH_REMATCH[1]}"; then
-      return 0
-    fi
-  elif git -C "${ROOT}" rev-parse --git-dir >/dev/null 2>&1; then
+  # Only a release tag counts, as in the Go binaries (archiveVersion): outside
+  # a tree git exported, archiveRelease holds its placeholder.
+  tag=$(sed -n 's/^[[:space:]]*archiveRelease *= "\(.*\)"$/\1/p' "${ROOT}/go/vt/servenv/version.go")
+  if [[ "${tag}" =~ ${release_tag_re} ]]; then
+    maven_of "${tag}"
+    return 0
+  fi
+  if git -C "${ROOT}" rev-parse --git-dir >/dev/null 2>&1; then
     # Like the Go binaries: a release tag or Go module tag on HEAD names its
     # release; else the highest Go module tag that HEAD contains is the one the
     # next snapshot follows.

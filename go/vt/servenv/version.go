@@ -23,3 +23,13 @@ package servenv
 // buildinfo.go. This is only the fallback for builds that cannot tell, such as
 // `go build` in a shallow checkout without tags.
 const branchVersion = "25.0"
+
+// git archive fills these in, in a tree it exports such as a GitHub source
+// tarball: version.go is marked export-subst in .gitattributes. They are the
+// commit, and its release tag (v24.0.7, v24.0.0-rc1). Anywhere else they stay
+// as written, and so does a placeholder an old git cannot fill in; see
+// archiveRevision and archiveVersion in buildinfo.go.
+const (
+	archiveCommit  = "$Format:%H$"
+	archiveRelease = "$Format:%(describe:tags,match=v[1-9]*)$"
+)

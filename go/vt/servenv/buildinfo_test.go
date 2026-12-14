@@ -19,6 +19,7 @@ package servenv
 import (
 	"os"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,19 +58,26 @@ func TestVersionString(t *testing.T) {
 }
 
 func TestResolveGitRev(t *testing.T) {
+	const commit = "d54b87ca0be09b678bb4490060e8f23f890ddb92"
+	const notArchived = "$Format:%H$"
+
 	// VCS revision present and clean: used verbatim, ldflag fallback ignored.
-	assert.Equal(t, "abc123", resolveGitRev("abc123", false, "fallback"))
+	assert.Equal(t, "abc123", resolveGitRev("abc123", false, "fallback", commit))
 
 	// VCS revision present and dirty: "-dirty" suffix appended.
-	assert.Equal(t, "abc123-dirty", resolveGitRev("abc123", true, "fallback"))
+	assert.Equal(t, "abc123-dirty", resolveGitRev("abc123", true, "fallback", commit))
 
 	// No VCS revision (e.g. tarball build): the ldflag fallback is used as-is,
 	// regardless of the modified flag.
-	assert.Equal(t, "fallback", resolveGitRev("", false, "fallback"))
-	assert.Equal(t, "fallback", resolveGitRev("", true, "fallback"))
+	assert.Equal(t, "fallback", resolveGitRev("", false, "fallback", commit))
+	assert.Equal(t, "fallback", resolveGitRev("", true, "fallback", commit))
 
-	// No VCS revision and no fallback: empty.
-	assert.Empty(t, resolveGitRev("", false, ""))
+	// No VCS revision and no fallback: the commit git archive filled in, if any.
+	assert.Equal(t, commit, resolveGitRev("", false, "", commit))
+	sha256 := strings.Repeat("0123456789abcdef", 4)
+	assert.Equal(t, sha256, resolveGitRev("", false, "", sha256))
+	assert.Empty(t, resolveGitRev("", false, "", notArchived))
+	assert.Empty(t, resolveGitRev("", false, "", ""))
 }
 
 func TestParseBuildTime(t *testing.T) {
@@ -121,15 +129,15 @@ func TestBuildVersionStats(t *testing.T) {
 
 func TestResolveVersion(t *testing.T) {
 	const pseudo = "0.20261210120000-0123456789ab"
-	const notArchived = "$Format:%D$\n"
+	const notArchived = "$Format:%(describe:tags,match=v[1-9]*)$"
 	tests := []struct {
 		name           string
 		ldflagsVersion string
-		archiveRefs    string
+		archiveRelease string
 		moduleVersion  string
 		want           string
 	}{
-		{"the build script's version wins", "24.0.7", "tag: v24.0.6", "v0.24.8-" + pseudo, "24.0.7"},
+		{"the build script's version wins", "24.0.7", "v24.0.6", "v0.24.8-" + pseudo, "24.0.7"},
 		{"a release", "", notArchived, "v0.24.7", "24.0.7"},
 		{"a release, changed", "", notArchived, "v0.24.7+dirty", "24.0.7"},
 		{"a release candidate", "", notArchived, "v0.24.0-rc1", "24.0.0-rc1"},
@@ -141,17 +149,15 @@ func TestResolveVersion(t *testing.T) {
 		{"a checkout without tags", "", notArchived, "v0.0.0-20261210120000-0123456789ab", branchVersion + ".0-SNAPSHOT"},
 		{"no version control", "", notArchived, "(devel)", branchVersion + ".0-SNAPSHOT"},
 		{"no build info", "", notArchived, "", branchVersion + ".0-SNAPSHOT"},
-		{"an archive of a release", "", "HEAD -> release-24.0, tag: v24.0.7, tag: v0.24.7\n", "(devel)", "24.0.7"},
-		{"an archive of a release candidate", "", "tag: v24.0.0-rc1\n", "(devel)", "24.0.0-rc1"},
-		{"an archive with only the Go module tag", "", "tag: v0.24.7\n", "(devel)", "24.0.7"},
-		{"an archive of the branch cut", "", "tag: v0.25.0-dev\n", "(devel)", "25.0.0-SNAPSHOT"},
-		{"an archive with other tags", "", "tag: vtadmin-1, tag: v24.0, tag: v24.0.7\n", "(devel)", "24.0.7"},
-		{"an archive of a commit without tags", "", "HEAD -> main\n", "(devel)", branchVersion + ".0-SNAPSHOT"},
-		{"an empty archive refs file", "", "", "v0.24.7", "24.0.7"},
+		{"an archive of a release", "", "v24.0.7", "(devel)", "24.0.7"},
+		{"an archive of a release candidate", "", "v24.0.0-rc1", "(devel)", "24.0.0-rc1"},
+		{"an archive of a commit after a release", "", "v24.0.7-3-g0123456789ab", "(devel)", branchVersion + ".0-SNAPSHOT"},
+		{"an archive by a git without %(describe)", "", "%(describe:tags,match=v[1-9]*)", "(devel)", branchVersion + ".0-SNAPSHOT"},
+		{"an archive of a commit without release tags", "", "", "(devel)", branchVersion + ".0-SNAPSHOT"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, resolveVersion(tt.ldflagsVersion, tt.archiveRefs, tt.moduleVersion))
+			assert.Equal(t, tt.want, resolveVersion(tt.ldflagsVersion, tt.archiveRelease, tt.moduleVersion))
 		})
 	}
 }

@@ -375,8 +375,8 @@ The version of a build comes from the release tags, not from the code: a release
 - **Go binaries** report the version of the Go module tag (`v0.X.Z`) that Go stamps into them, the way they did
   when it was written in the code: `24.0.7` at `v24.0.7`, and `24.0.8-SNAPSHOT` for a commit after it (Go's
   pseudo-version `v0.24.8-0.<time>-<commit>`; the Git revision names the commit). `make build` reports the same, and
-  also takes `BUILD_VERSION` or a release tag on the commit; a build from a `git archive` tarball reads the tags git
-  filled into `go/vt/servenv/archive_refs.txt` (see `resolveVersion` in `go/vt/servenv/buildinfo.go` and
+  also takes `BUILD_VERSION` or a release tag on the commit; a build from a `git archive` tarball reads the commit
+  and release tag git filled into `go/vt/servenv/version.go` (see `resolveVersion` in `go/vt/servenv/buildinfo.go` and
   `tools/build_version_flags.sh`). Without any of them, they report `branchVersion` (`go/vt/servenv/version.go`) as
   `X.Y.0-SNAPSHOT`.
 - **Java artifacts** get the same version from `tools/version.sh maven`, passed as `-Drevision`: `24.0.7` at the

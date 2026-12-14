@@ -49,8 +49,8 @@ ldflags_version() {
 repo="${work}/repo"
 mkdir -p "${repo}/tools" "${repo}/go/vt/servenv"
 cp "${ROOT}/tools/version.sh" "${ROOT}/tools/build_version_flags.sh" "${ROOT}/tools/shell_functions.inc" "${repo}/tools/"
-cp "${ROOT}/go/vt/servenv/version.go" "${ROOT}/go/vt/servenv/archive_refs.txt" "${repo}/go/vt/servenv/"
-grep 'export-subst' "${ROOT}/.gitattributes" > "${repo}/.gitattributes"
+cp "${ROOT}/go/vt/servenv/version.go" "${repo}/go/vt/servenv/"
+grep 'export-subst' "${ROOT}/.gitattributes" > "${repo}/.gitattributes" || true
 branch=$(sed -n 's/^const branchVersion = "\(.*\)"$/\1/p' "${repo}/go/vt/servenv/version.go")
 major=${branch%%.*}
 
@@ -165,22 +165,27 @@ for v in foo "${major}.0"; do
   fi
 done
 
-# A source tarball: git fills in the tags of the commit it exports, which the
-# binaries read from archive_refs.txt (TestResolveVersion).
+# A source tarball: git fills the commit and its release tag into version.go,
+# which the binaries read (TestResolveVersion, TestResolveGitRev).
+archived() { sed -n "s/^[[:space:]]*$1 *= \"\(.*\)\"$/\1/p" go/vt/servenv/version.go; }
+# shellcheck disable=SC2016 # The placeholder, as written.
+expect "go, not archived" '$Format:%(describe:tags,match=v[1-9]*)$' "$(archived archiveRelease)"
 git_ commit -q --allow-empty -m change
 for ref in "v${major}.0.10" HEAD; do
   dir="${work}/archive-${ref}"
+  commit=$(git rev-parse "${ref}^{commit}")
   mkdir -p "${dir}"
   git_ archive "${ref}" | tar -x -C "${dir}"
   cd "${dir}"
+  expect "go, commit of the archive of ${ref}" "${commit}" "$(archived archiveCommit)"
+  expect "go, version flags of the archive of ${ref}" "" "$(ldflags_version)"
   if [[ "${ref}" == HEAD ]]; then
     expect "maven, archive of an untagged commit" "${branch}.0-SNAPSHOT" "$(tools/version.sh maven)"
-    expect "go, archive of an untagged commit" "" "$(ldflags_version)"
-    expect "go, archive refs of an untagged commit" "HEAD -> main" "$(cat go/vt/servenv/archive_refs.txt)"
+    # Not a release tag: archiveVersion refuses it.
+    expect "go, release of an untagged commit" "$(git -C "${repo}" describe --tags --match 'v[1-9]*' HEAD)" "$(archived archiveRelease)"
   else
     expect "maven, archive of a release" "${major}.0.10" "$(tools/version.sh maven)"
-    expect "go, archive of a release" "" "$(ldflags_version)"
-    expect "go, archive refs of a release" "tag: v${major}.0.10, tag: v0.${major}.10" "$(cat go/vt/servenv/archive_refs.txt)"
+    expect "go, release of an archived release" "v${major}.0.10" "$(archived archiveRelease)"
   fi
   cd "${repo}"
 done

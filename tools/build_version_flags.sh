@@ -22,15 +22,10 @@ source "$DIR"/shell_functions.inc
 # back via runtime/debug.ReadBuildInfo). When packaging (for example with rpms) a
 # tar ball might be used, which prevents the git metadata from being available.
 # Should this be the case then allow environment variables to be used to source
-# the revision and branch instead.
+# the revision and branch instead. A GitHub source tarball needs neither for the
+# revision: git archive filled it into go/vt/servenv/version.go.
 DEFAULT_BUILD_GIT_REV=$(git rev-parse HEAD 2>/dev/null)
 DEFAULT_BUILD_GIT_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
-
-# shellcheck disable=SC2016,SC2050
-# Not expanded here: 'git archive' rewrites these strings in the file it exports.
-if [[ '$Format:%%$' == "%" ]]; then
-  DEFAULT_BUILD_GIT_REV='$Format:%H$'
-fi
 
 # BUILD_VERSION is the version the binaries report. It comes from one of four
 # places, see resolveVersion in go/vt/servenv/buildinfo.go:
@@ -40,7 +35,7 @@ fi
 #   2. A release tag on the commit, v24.0.7 or v24.0.0-rc1, such as in a clone
 #      of that tag alone, which lacks the Go module tag v0.24.7 of item 4.
 #   3. A tree exported with 'git archive' (a GitHub source tarball): git fills
-#      the tags of the commit into go/vt/servenv/archive_refs.txt, which the
+#      the commit and its release tag into go/vt/servenv/version.go, which the
 #      binaries read.
 #   4. The Go module tags. Rather than running 'git describe', we leave this to
 #      the Go toolchain, which stamps the module version of the commit into the
