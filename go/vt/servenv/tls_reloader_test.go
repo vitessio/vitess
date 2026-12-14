@@ -454,6 +454,41 @@ func TestTLSReloaderDigestsConsistentlyDespiteRaceOnCAChange(t *testing.T) {
 	require.NoError(t, res.serverErr, "the config handed over must trust the CA that was loaded")
 }
 
+// TestTLSReloaderServesTheChainOfTheServerCAFile checks that the config
+// a reloader hands over presents the certificates of the server CA file
+// after the server's own, when it starts and after a reload: a client
+// that trusts the root CA alone cannot verify the server without them.
+func TestTLSReloaderServesTheChainOfTheServerCAFile(t *testing.T) {
+	oldRoot, newRoot := t.TempDir(), t.TempDir()
+	oldCerts := tlstest.CreateClientServerCertPairs(oldRoot)
+	newCerts := tlstest.CreateClientServerCertPairs(newRoot)
+	files := liveTLSFiles(t)
+	installTLSFiles(t, files, oldCerts)
+
+	var sink configSink
+	reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
+	require.NoError(t, err)
+
+	// requireChain checks that the server presents the intermediate CA
+	// that issued its certificate, of certs, to a client that trusts the
+	// root CA under root alone.
+	requireChain := func(root string, certs tlstest.ClientServerKeyPairs) {
+		t.Helper()
+		client, err := vttls.ClientConfig(vttls.VerifyIdentity, certs.ClientCert, certs.ClientKey, path.Join(root, "ca-cert.pem"), "", certs.ServerName, tls.VersionTLS12)
+		require.NoError(t, err)
+		res := tryTLSHandshake(t, sink.current(), client)
+		require.NoError(t, res.clientErr, "the server must present the chain from its certificate to the root")
+		require.NoError(t, res.serverErr)
+		require.Len(t, res.state.PeerCertificates, 2)
+		assert.Equal(t, readCert(t, certs.ServerCA).Raw, res.state.PeerCertificates[1].Raw)
+	}
+	requireChain(oldRoot, oldCerts)
+
+	installTLSFiles(t, files, newCerts)
+	require.NoError(t, reloader.Reload(false))
+	requireChain(newRoot, newCerts)
+}
+
 func TestTLSReloaderKeepsConfigOnError(t *testing.T) {
 	oldCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
 	newCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
