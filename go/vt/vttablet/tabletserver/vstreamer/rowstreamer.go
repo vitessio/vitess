@@ -360,9 +360,12 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 	defer throttleResponseRateLimiter.Stop()
 
 	var sendMu sync.Mutex
-	safeSend := func(r *binlogdatapb.VStreamRowsResponse) error {
+	safeSend := func(ctx context.Context, r *binlogdatapb.VStreamRowsResponse) error {
 		sendMu.Lock()
 		defer sendMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("row stream ended: %w", err)
+		}
 		return send(r)
 	}
 	// Let's wait until MySQL is in good shape to stream rows
@@ -405,30 +408,15 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 		charsets[i] = collations.ID(fld.Charset)
 	}
 
-	err = safeSend(&binlogdatapb.VStreamRowsResponse{
+	err = safeSend(rs.ctx, &binlogdatapb.VStreamRowsResponse{
 		Fields:   rs.plan.fields(),
 		Pkfields: pkfields,
 		Gtid:     gtid,
 	})
 	if err != nil {
-		return fmt.Errorf("row stream send error: %v", err)
+		return fmt.Errorf("row stream send error: %w", err)
 	}
 
-<<<<<<< HEAD
-	// streamQuery sends heartbeats as long as it operates
-	heartbeatTicker := time.NewTicker(rowStreamertHeartbeatInterval)
-	defer heartbeatTicker.Stop()
-	go func() {
-||||||| parent of 689d7c5917 (vstreamer: wait for heartbeat goroutine in `rowStreamer` (#22462))
-	// streamQuery sends heartbeats as long as it operates
-	heartbeatCtx, stopHeartbeats := context.WithCancel(rs.ctx)
-	defer stopHeartbeats()
-	heartbeatInterval := rowStreamertHeartbeatInterval
-	go func() {
-		heartbeatTicker := time.NewTicker(heartbeatInterval)
-		defer heartbeatTicker.Stop()
-
-=======
 	heartbeatCtx, stopHeartbeats := context.WithCancel(rs.ctx)
 	var heartbeatWG sync.WaitGroup
 	defer func() {
@@ -440,13 +428,12 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 		heartbeatTicker := time.NewTicker(heartbeatInterval)
 		defer heartbeatTicker.Stop()
 
->>>>>>> 689d7c5917 (vstreamer: wait for heartbeat goroutine in `rowStreamer` (#22462))
 		for {
 			select {
-			case <-rs.ctx.Done():
+			case <-heartbeatCtx.Done():
 				return
 			case <-heartbeatTicker.C:
-				safeSend(&binlogdatapb.VStreamRowsResponse{Heartbeat: true})
+				_ = safeSend(heartbeatCtx, &binlogdatapb.VStreamRowsResponse{Heartbeat: true})
 			}
 		}
 	})
@@ -462,15 +449,15 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 	byteCount := 0
 	logger := logutil.NewThrottledLogger(rs.vse.GetTabletInfo(), throttledLoggerInterval)
 	for {
-		if rs.ctx.Err() != nil {
+		if err := rs.ctx.Err(); err != nil {
 			log.Info("Row stream ended because of ctx.Done")
-			return fmt.Errorf("row stream ended: %v", rs.ctx.Err())
+			return fmt.Errorf("row stream ended: %w", err)
 		}
 
 		// check throttler.
 		if checkResult, ok := rs.vse.throttlerClient.ThrottleCheckOKOrWaitAppName(rs.ctx, throttlerapp.RowStreamerName); !ok {
 			throttleResponseRateLimiter.Do(func() error {
-				return safeSend(&binlogdatapb.VStreamRowsResponse{Throttled: true, ThrottledReason: checkResult.Summary()})
+				return safeSend(rs.ctx, &binlogdatapb.VStreamRowsResponse{Throttled: true, ThrottledReason: checkResult.Summary()})
 			})
 			logger.Infof("Throttled streaming rows for %s", rs.sendQuery)
 			continue
@@ -516,7 +503,7 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 			rs.vse.rowStreamerNumRows.Add(int64(len(response.Rows)))
 			rs.vse.rowStreamerNumPackets.Add(int64(1))
 			startSend := time.Now()
-			err = safeSend(&response)
+			err = safeSend(rs.ctx, &response)
 			if err != nil {
 				return err
 			}
@@ -531,7 +518,7 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 		response.Lastpk = sqltypes.RowToProto3(lastpk)
 
 		rs.vse.rowStreamerNumRows.Add(int64(len(response.Rows)))
-		err = safeSend(&response)
+		err = safeSend(rs.ctx, &response)
 		if err != nil {
 			return err
 		}
