@@ -119,6 +119,9 @@ func (tm *TabletManager) CreateVReplicationWorkflow(ctx context.Context, req *ta
 	if req == nil || len(req.BinlogSource) == 0 {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid request, no binlog source specified")
 	}
+	if err := discovery.ValidateTabletSelectionPreference(req.TabletSelectionPreference, false); err != nil {
+		return nil, err
+	}
 	res := &sqltypes.Result{}
 	for _, bls := range req.BinlogSource {
 		protoutil.SortBinlogSourceTables(bls)
@@ -539,6 +542,15 @@ func isStreamCopying(tm *TabletManager, id int64) (bool, error) {
 // workflow stream when the record is updated, so we also in effect
 // restart the workflow stream via the update.
 func (tm *TabletManager) UpdateVReplicationWorkflow(ctx context.Context, req *tabletmanagerdatapb.UpdateVReplicationWorkflowRequest) (*tabletmanagerdatapb.UpdateVReplicationWorkflowResponse, error) {
+	// A tablet selection preference that is not set, or that is UNKNOWN,
+	// means that the existing preference is kept.
+	tabletSelectionPreference := tabletmanagerdatapb.TabletSelectionPreference_UNKNOWN
+	if req.TabletSelectionPreference != nil {
+		tabletSelectionPreference = req.GetTabletSelectionPreference()
+	}
+	if err := discovery.ValidateTabletSelectionPreference(tabletSelectionPreference, true); err != nil {
+		return nil, err
+	}
 	bindVars := map[string]*querypb.BindVariable{
 		"wf": sqltypes.StringBindVariable(req.Workflow),
 		"db": sqltypes.StringBindVariable(tm.DBConfigs.DBName),
@@ -589,10 +601,12 @@ func (tm *TabletManager) UpdateVReplicationWorkflow(ctx context.Context, req *ta
 		if req.Message != nil {
 			message = *req.Message
 		}
+		if tabletSelectionPreference != tabletmanagerdatapb.TabletSelectionPreference_UNKNOWN {
+			inorder = tabletSelectionPreference == tabletmanagerdatapb.TabletSelectionPreference_INORDER
+		}
 		tabletTypesStr := topoproto.MakeStringTypeCSV(tabletTypes)
-		if req.TabletSelectionPreference != nil &&
-			((inorder && *req.TabletSelectionPreference == tabletmanagerdatapb.TabletSelectionPreference_UNKNOWN) ||
-				(*req.TabletSelectionPreference == tabletmanagerdatapb.TabletSelectionPreference_INORDER)) {
+		// The hint has nothing to order when the tablet types are cleared.
+		if inorder && tabletTypesStr != "" {
 			tabletTypesStr = discovery.InOrderHint + tabletTypesStr
 		}
 		if err = prototext.Unmarshal(source, bls); err != nil {

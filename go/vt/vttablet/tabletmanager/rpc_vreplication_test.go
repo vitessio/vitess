@@ -45,6 +45,7 @@ import (
 	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vtctl/workflow"
 	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
 	vttablet "vitess.io/vitess/go/vt/vttablet/common"
 	"vitess.io/vitess/go/vt/vttablet/tabletmanager/vreplication"
@@ -55,6 +56,7 @@ import (
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vschemapb "vitess.io/vitess/go/vt/proto/vschema"
 	vtctldatapb "vitess.io/vitess/go/vt/proto/vtctldata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	vttimepb "vitess.io/vitess/go/vt/proto/vttime"
 )
 
@@ -4691,6 +4693,242 @@ func TestDeleteTableData(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+		})
+	}
+}
+
+// TestUpdateVReplicationWorkflowTabletSelectionPreference confirms that an
+// update only changes the in_order hint of a stream when the request asks for
+// it, and that a preference that cannot be used is rejected.
+func TestUpdateVReplicationWorkflowTabletSelectionPreference(t *testing.T) {
+	ctx := t.Context()
+	workflow := "testwf"
+	keyspace := "testks"
+	vreplID := 1
+	tabletUID := 100
+
+	tenv := newTestEnv(t, ctx, keyspace, []string{shard})
+	defer tenv.close()
+
+	tablet := tenv.addTablet(t, tabletUID, keyspace, shard)
+	defer tenv.deleteTablet(tablet.tablet)
+
+	parsed := sqlparser.BuildParsedQuery(sqlSelectVReplicationWorkflowConfig, sidecar.GetIdentifier(), ":wf", ":db")
+	bindVars := map[string]*querypb.BindVariable{
+		"wf": sqltypes.StringBindVariable(workflow),
+		"db": sqltypes.StringBindVariable(tenv.dbName),
+	}
+	selectQuery, err := parsed.GenerateQuery(bindVars, nil)
+	require.NoError(t, err)
+	blsStr := fmt.Sprintf(`keyspace:"%s" shard:"%s" filter:{rules:{match:"corder" filter:"select * from corder"}}`, keyspace, shard)
+	selectRes := func(tabletTypes string) *sqltypes.Result {
+		return sqltypes.MakeTestResult(
+			sqltypes.MakeTestFields(
+				"id|source|cell|tablet_types|state|message",
+				"int64|varchar|varchar|varchar|varchar|varbinary",
+			),
+			fmt.Sprintf("%d|%s|zone1|%s|Running|", vreplID, blsStr, tabletTypes),
+		)
+	}
+	idQuery, err := sqlparser.ParseAndBind("select id from _vt.vreplication where id = %a",
+		sqltypes.Int64BindVariable(int64(vreplID)))
+	require.NoError(t, err)
+	idRes := sqltypes.MakeTestResult(
+		sqltypes.MakeTestFields(
+			"id",
+			"int64",
+		),
+		strconv.Itoa(vreplID),
+	)
+
+	stopped := binlogdatapb.VReplicationWorkflowState_Stopped
+	anyOrder := tabletmanagerdatapb.TabletSelectionPreference_ANY
+	unknown := tabletmanagerdatapb.TabletSelectionPreference_UNKNOWN
+	notInEnum := tabletmanagerdatapb.TabletSelectionPreference(2)
+
+	tests := []struct {
+		name            string
+		tabletTypes     string // The current value in the stream.
+		request         *tabletmanagerdatapb.UpdateVReplicationWorkflowRequest
+		wantTabletTypes string
+		wantErr         string
+	}{
+		{
+			// This is what a workflow stop and start sends.
+			name:        "state only, in_order is kept",
+			tabletTypes: "in_order:rdonly,replica",
+			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
+				Workflow:    workflow,
+				State:       &stopped,
+				Cells:       textutil.SimulatedNullStringSlice,
+				TabletTypes: textutil.SimulatedNullTabletTypeSlice,
+			},
+			wantTabletTypes: "in_order:rdonly,replica",
+		},
+		{
+			name:        "state only, no in_order to keep",
+			tabletTypes: "rdonly,replica",
+			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
+				Workflow:    workflow,
+				State:       &stopped,
+				Cells:       textutil.SimulatedNullStringSlice,
+				TabletTypes: textutil.SimulatedNullTabletTypeSlice,
+			},
+			wantTabletTypes: "rdonly,replica",
+		},
+		{
+			name:        "UNKNOWN, in_order is kept",
+			tabletTypes: "in_order:rdonly,replica",
+			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
+				Workflow:                  workflow,
+				State:                     &stopped,
+				Cells:                     textutil.SimulatedNullStringSlice,
+				TabletTypes:               textutil.SimulatedNullTabletTypeSlice,
+				TabletSelectionPreference: &unknown,
+			},
+			wantTabletTypes: "in_order:rdonly,replica",
+		},
+		{
+			name:        "new tablet types, in_order is kept",
+			tabletTypes: "in_order:rdonly,replica",
+			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
+				Workflow:    workflow,
+				State:       &stopped,
+				Cells:       textutil.SimulatedNullStringSlice,
+				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_PRIMARY},
+			},
+			wantTabletTypes: "in_order:replica,primary",
+		},
+		{
+			name:        "ANY, in_order is removed",
+			tabletTypes: "in_order:rdonly,replica",
+			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
+				Workflow:                  workflow,
+				State:                     &stopped,
+				Cells:                     textutil.SimulatedNullStringSlice,
+				TabletTypes:               textutil.SimulatedNullTabletTypeSlice,
+				TabletSelectionPreference: &anyOrder,
+			},
+			wantTabletTypes: "rdonly,replica",
+		},
+		{
+			name:        "INORDER, in_order is added",
+			tabletTypes: "rdonly,replica",
+			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
+				Workflow:                  workflow,
+				State:                     &stopped,
+				Cells:                     textutil.SimulatedNullStringSlice,
+				TabletTypes:               textutil.SimulatedNullTabletTypeSlice,
+				TabletSelectionPreference: &inOrder,
+			},
+			wantTabletTypes: "in_order:rdonly,replica",
+		},
+		{
+			name:        "tablet types cleared, no in_order without tablet types",
+			tabletTypes: "in_order:rdonly,replica",
+			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
+				Workflow: workflow,
+				State:    &stopped,
+				Cells:    textutil.SimulatedNullStringSlice,
+			},
+			wantTabletTypes: "",
+		},
+		{
+			name:        "not in the enum",
+			tabletTypes: "in_order:rdonly,replica",
+			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
+				Workflow:                  workflow,
+				State:                     &stopped,
+				Cells:                     textutil.SimulatedNullStringSlice,
+				TabletTypes:               textutil.SimulatedNullTabletTypeSlice,
+				TabletSelectionPreference: &notInEnum,
+			},
+			wantErr: "invalid tablet selection preference: 2",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// This is needed because MockDBClient uses t.Fatal()
+			// which doesn't play well with subtests.
+			defer func() {
+				if err := recover(); err != nil {
+					require.Failf(t, "panic in test", "Recovered from panic: %v, stack: %s", err, debug.Stack())
+				}
+			}()
+
+			vrdbClient := tenv.tmc.tablets[tabletUID].vrdbClient
+			if tt.wantErr != "" {
+				// The request is rejected before any query is run.
+				_, err := tenv.tmc.tablets[tabletUID].tm.UpdateVReplicationWorkflow(ctx, tt.request)
+				vrdbClient.Wait()
+				require.EqualError(t, err, tt.wantErr)
+				require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+				return
+			}
+
+			query := fmt.Sprintf(`update _vt.vreplication set state = 'Stopped', source = '%s', cell = 'zone1', tablet_types = '%s', message = '' where id in (%d)`,
+				blsStr, tt.wantTabletTypes, vreplID)
+			vrdbClient.ExpectRequest("use "+sidecar.GetIdentifier(), &sqltypes.Result{}, nil)
+			vrdbClient.ExpectRequest(selectQuery, selectRes(tt.tabletTypes), nil)
+			vrdbClient.ExpectRequest("use "+sidecar.GetIdentifier(), &sqltypes.Result{}, nil)
+			vrdbClient.ExpectRequest(idQuery, idRes, nil)
+			// This is our expected query, which will also short circuit
+			// the test with an error as at this point we've tested what
+			// we wanted to test.
+			vrdbClient.ExpectRequest(query, &sqltypes.Result{RowsAffected: 1}, errShortCircuit)
+			_, err := tenv.tmc.tablets[tabletUID].tm.UpdateVReplicationWorkflow(ctx, tt.request)
+			vrdbClient.Wait()
+			require.ErrorIs(t, err, errShortCircuit)
+		})
+	}
+}
+
+// TestCreateVReplicationWorkflowTabletSelectionPreference confirms that a
+// tablet selection preference that cannot be used to select tablets is
+// rejected before the workflow is created.
+func TestCreateVReplicationWorkflowTabletSelectionPreference(t *testing.T) {
+	ctx := t.Context()
+	keyspace := "testks"
+	tabletUID := 100
+
+	tenv := newTestEnv(t, ctx, keyspace, []string{shard})
+	defer tenv.close()
+
+	tablet := tenv.addTablet(t, tabletUID, keyspace, shard)
+	defer tenv.deleteTablet(tablet.tablet)
+
+	tests := []struct {
+		name       string
+		preference tabletmanagerdatapb.TabletSelectionPreference
+		wantErr    string
+	}{
+		{
+			name:       "UNKNOWN",
+			preference: tabletmanagerdatapb.TabletSelectionPreference_UNKNOWN,
+			wantErr:    "invalid tablet selection preference: UNKNOWN",
+		},
+		{
+			name:       "not in the enum",
+			preference: tabletmanagerdatapb.TabletSelectionPreference(2),
+			wantErr:    "invalid tablet selection preference: 2",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// No queries are expected, as the request is rejected
+			// before any are run.
+			_, err := tenv.tmc.tablets[tabletUID].tm.CreateVReplicationWorkflow(ctx, &tabletmanagerdatapb.CreateVReplicationWorkflowRequest{
+				Workflow: "testwf",
+				BinlogSource: []*binlogdatapb.BinlogSource{{
+					Keyspace: keyspace,
+					Shard:    shard,
+				}},
+				TabletSelectionPreference: tt.preference,
+			})
+			tenv.tmc.tablets[tabletUID].vrdbClient.Wait()
+			require.EqualError(t, err, tt.wantErr)
+			require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
 		})
 	}
 }

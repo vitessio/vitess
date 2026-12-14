@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/prototext"
@@ -46,6 +47,7 @@ import (
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
 	"vitess.io/vitess/go/vt/vttablet/tabletmanager/vreplication"
 	"vitess.io/vitess/go/vt/vttablet/tmclient"
@@ -56,6 +58,7 @@ import (
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vschemapb "vitess.io/vitess/go/vt/proto/vschema"
 	vtctldatapb "vitess.io/vitess/go/vt/proto/vtctldata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 var (
@@ -4248,4 +4251,147 @@ func TestMigrateAllowsSourceEqualsTarget(t *testing.T) {
 		MountName:      "ext1",
 	})
 	require.NotContains(t, err.Error(), "source and target keyspace must be different for MoveTables workflows")
+}
+
+// TestTabletSelectionPreferenceValidation confirms that every RPC that takes
+// a tablet selection preference rejects a value that it cannot use, and that
+// it does so before doing any work.
+func TestTabletSelectionPreferenceValidation(t *testing.T) {
+	ctx := t.Context()
+	ts := memorytopo.NewServer(ctx, "zone1")
+	defer ts.Close()
+	// There is no tablet manager client, as none of the requests should
+	// make it far enough to need one.
+	ws := NewServer(vtenv.NewTestEnv(), ts, nil)
+
+	unknown := tabletmanagerdatapb.TabletSelectionPreference_UNKNOWN
+	notInEnum := tabletmanagerdatapb.TabletSelectionPreference(2)
+
+	tests := []struct {
+		name string
+		// allowUnknown is true for the RPCs where UNKNOWN means that the
+		// existing preference is kept.
+		allowUnknown bool
+		run          func(tsp tabletmanagerdatapb.TabletSelectionPreference) error
+	}{
+		{
+			name: "MoveTablesCreate",
+			run: func(tsp tabletmanagerdatapb.TabletSelectionPreference) error {
+				_, err := ws.MoveTablesCreate(ctx, &vtctldatapb.MoveTablesCreateRequest{
+					Workflow:                  "wf",
+					SourceKeyspace:            "sourceks",
+					TargetKeyspace:            "targetks",
+					AllTables:                 true,
+					TabletSelectionPreference: tsp,
+				})
+				return err
+			},
+		},
+		{
+			name: "MigrateCreate",
+			run: func(tsp tabletmanagerdatapb.TabletSelectionPreference) error {
+				_, err := ws.MigrateCreate(ctx, &vtctldatapb.MigrateCreateRequest{
+					Workflow:                  "wf",
+					SourceKeyspace:            "sourceks",
+					TargetKeyspace:            "targetks",
+					MountName:                 "ext1",
+					AllTables:                 true,
+					TabletSelectionPreference: tsp,
+				})
+				return err
+			},
+		},
+		{
+			name: "ReshardCreate",
+			run: func(tsp tabletmanagerdatapb.TabletSelectionPreference) error {
+				_, err := ws.ReshardCreate(ctx, &vtctldatapb.ReshardCreateRequest{
+					Workflow:                  "wf",
+					Keyspace:                  "targetks",
+					SourceShards:              []string{"0"},
+					TargetShards:              []string{"-80", "80-"},
+					TabletSelectionPreference: tsp,
+				})
+				return err
+			},
+		},
+		{
+			name: "Materialize",
+			run: func(tsp tabletmanagerdatapb.TabletSelectionPreference) error {
+				return ws.Materialize(ctx, &vtctldatapb.MaterializeSettings{
+					Workflow:                  "wf",
+					SourceKeyspace:            "sourceks",
+					TargetKeyspace:            "targetks",
+					TabletSelectionPreference: tsp,
+				})
+			},
+		},
+		{
+			name: "LookupVindexCreate",
+			run: func(tsp tabletmanagerdatapb.TabletSelectionPreference) error {
+				_, err := ws.LookupVindexCreate(ctx, &vtctldatapb.LookupVindexCreateRequest{
+					Workflow:                  "wf",
+					Keyspace:                  "sourceks",
+					Vindex:                    &vschemapb.Keyspace{},
+					TabletSelectionPreference: tsp,
+				})
+				return err
+			},
+		},
+		{
+			name: "VDiffCreate",
+			run: func(tsp tabletmanagerdatapb.TabletSelectionPreference) error {
+				_, err := ws.VDiffCreate(ctx, &vtctldatapb.VDiffCreateRequest{
+					Workflow:                  "wf",
+					TargetKeyspace:            "targetks",
+					TabletSelectionPreference: tsp,
+				})
+				return err
+			},
+		},
+		{
+			name: "VDiffUpdate",
+			run: func(tsp tabletmanagerdatapb.TabletSelectionPreference) error {
+				_, err := ws.VDiffUpdate(ctx, &vtctldatapb.VDiffUpdateRequest{
+					Workflow:                  "wf",
+					TargetKeyspace:            "targetks",
+					Uuid:                      uuid.New().String(),
+					TabletTypes:               []topodatapb.TabletType{topodatapb.TabletType_REPLICA},
+					TabletSelectionPreference: &tsp,
+				})
+				return err
+			},
+		},
+		{
+			name:         "WorkflowUpdate",
+			allowUnknown: true,
+			run: func(tsp tabletmanagerdatapb.TabletSelectionPreference) error {
+				_, err := ws.WorkflowUpdate(ctx, &vtctldatapb.WorkflowUpdateRequest{
+					Keyspace: "targetks",
+					TabletRequest: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
+						Workflow:                  "wf",
+						TabletSelectionPreference: &tsp,
+					},
+				})
+				return err
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.run(notInEnum)
+			require.EqualError(t, err, "invalid tablet selection preference: 2")
+			require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+
+			err = tt.run(unknown)
+			if tt.allowUnknown {
+				// The request is valid, so it fails later on as there
+				// is no such keyspace.
+				require.Error(t, err)
+				require.NotContains(t, err.Error(), "invalid tablet selection preference")
+				return
+			}
+			require.EqualError(t, err, "invalid tablet selection preference: UNKNOWN")
+			require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+		})
+	}
 }
