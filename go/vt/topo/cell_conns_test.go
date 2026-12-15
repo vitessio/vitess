@@ -323,10 +323,9 @@ func TestGetPrimaryTabletsFailureCancelsOtherReads(t *testing.T) {
 	})
 }
 
-// TestGetPrimaryTabletsAfterRepoint verifies that when a cell's cached
-// connection was replaced after the CellInfo snapshot was read,
-// GetPrimaryTablets reuses the fallback connection across all shards in
-// that cell with a single fallback CellInfo read.
+// TestGetPrimaryTabletsAfterRepoint verifies that GetPrimaryTablets, given
+// a CellInfo read before another caller re-pointed the cell and connected
+// to it, reads the cell's CellInfo once more for all shards in that cell.
 func TestGetPrimaryTabletsAfterRepoint(t *testing.T) {
 	ctx := t.Context()
 	ciA := &topodatapb.CellInfo{ServerAddress: "a:2379", Root: "/a"}
@@ -377,7 +376,7 @@ func TestGetPrimaryTabletsAfterRepoint(t *testing.T) {
 	for i, shard := range shards {
 		assert.Equal(t, topoproto.TabletAliasString(shard.PrimaryAlias), topoproto.TabletAliasString(got[i].Alias))
 	}
-	assert.Equal(t, 3, global.getCount(), "fallback CellInfo read should run once for the repointed cell")
+	assert.Equal(t, 3, global.getCount(), "the re-pointed cell's CellInfo should be read once more")
 }
 
 // TestConnForCellInfosAfterRepoint checks what connForCellInfos does with a
