@@ -217,7 +217,7 @@ func getTabletFromConn(ctx context.Context, conn cellReader, alias *topodatapb.T
 }
 
 // GetPrimaryTablets returns the primary tablet of each shard, in the order
-// of shards. It returns no tablets if any primary cannot be read.
+// of shards.
 func (ts *Server) GetPrimaryTablets(ctx context.Context, shards []*ShardInfo) ([]*TabletInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
