@@ -580,6 +580,41 @@ func TestCancelMigration_SHARDS(t *testing.T) {
 	assert.Empty(t, env.tmc.vrQueries[200])
 }
 
+func TestDropSourcesIgnoreSourceKeyspace(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	sourceKeyspace := &testKeyspace{
+		KeyspaceName: "sourceks",
+		ShardNames:   []string{"0"},
+	}
+	targetKeyspace := &testKeyspace{
+		KeyspaceName: "targetks",
+		ShardNames:   []string{"0"},
+	}
+	env := newTestEnv(t, ctx, defaultCellName, sourceKeyspace, targetKeyspace)
+	defer env.close()
+	env.tmc.schema = map[string]*tabletmanagerdatapb.SchemaDefinition{
+		"t1": {
+			TableDefinitions: []*tabletmanagerdatapb.TableDefinition{
+				{Name: "t1", Schema: "CREATE TABLE t1 (id BIGINT, PRIMARY KEY (id))"},
+			},
+		},
+	}
+
+	// Populate sources so that ignoring them depends on forwarding the option,
+	// rather than on buildTrafficSwitcher having omitted them.
+	ts, _, err := env.ws.getWorkflowState(ctx, targetKeyspace.KeyspaceName, "wf1")
+	require.NoError(t, err)
+	require.NotEmpty(t, ts.sources)
+
+	// No source queries are expected. Target cleanup must still run.
+	env.tmc.expectVRQuery(200, "delete from _vt.vreplication where db_name = 'vt_targetks' and workflow = 'wf1'", &sqltypes.Result{})
+	_, err = env.ws.dropSources(ctx, ts, DropTable, true /* keepData */, true /* keepRoutingRules */, true /* force */, false /* dryRun */, IgnoreSourceKeyspace())
+	require.NoError(t, err)
+	assert.Empty(t, env.tmc.vrQueries[200])
+}
+
 func TestDeleteRoutingRulesPreservesUnrelated(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
