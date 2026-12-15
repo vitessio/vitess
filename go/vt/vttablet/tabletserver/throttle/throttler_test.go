@@ -1416,6 +1416,46 @@ func TestUpdateClusterProbesGeneration(t *testing.T) {
 	assert.EqualValues(t, 3, throttler.inventory.ProbesGeneration)
 }
 
+// TestUpdateClusterProbesDroppedDeliveryPrunesMetrics: a dropped delivery still prunes the metrics of tablets the
+// inventory no longer probes. A read started under the previous probes can land after the newer probes were
+// applied and re-create its tablet's entry, as Operate does; before the generations, the next delivery pruned it
+// whether it was applied or not, and dropping it must not keep the entry until the next applied refresh.
+func TestUpdateClusterProbesDroppedDeliveryPrunesMetrics(t *testing.T) {
+	throttler := &Throttler{inventory: base.NewInventory()}
+	probesOf := func(generation uint64, aliases ...string) *base.ClusterProbes {
+		probes := base.NewProbes()
+		for _, alias := range aliases {
+			probes[alias] = &base.Probe{Alias: alias}
+		}
+		return &base.ClusterProbes{Generation: generation, TabletProbes: probes}
+	}
+	const left = "fakezone1-0000000101"
+	storeLateMetric := func() {
+		// As Operate stores an incoming metric: the entry is created if missing.
+		metricResultsMap, ok := throttler.inventory.TabletMetrics[left]
+		if !ok {
+			metricResultsMap = base.NewMetricResultMap()
+			throttler.inventory.TabletMetrics[left] = metricResultsMap
+		}
+		metricResultsMap[base.LagMetricName] = &base.ThrottleMetric{Name: base.LagMetricName, Alias: left, Value: 30}
+	}
+
+	// Generation 3 no longer probes the tablet, then a read of it started under generation 1 lands.
+	require.NoError(t, throttler.updateClusterProbes(probesOf(3, "")))
+	storeLateMetric()
+	require.Contains(t, throttler.inventory.TabletMetrics, left)
+
+	// Generation 2, also without the tablet, is delivered late and dropped; the entry must still go.
+	require.NoError(t, throttler.updateClusterProbes(probesOf(2, "")))
+	assert.EqualValues(t, 3, throttler.inventory.ProbesGeneration, "the dropped delivery doesn't move the generation")
+	assert.NotContains(t, throttler.inventory.TabletMetrics, left, "a dropped delivery still prunes an unprobed tablet's metrics")
+
+	// The tablet's own entry is never pruned.
+	throttler.inventory.TabletMetrics[""] = base.NewMetricResultMap()
+	require.NoError(t, throttler.updateClusterProbes(probesOf(2, "")))
+	assert.Contains(t, throttler.inventory.TabletMetrics, "")
+}
+
 // TestRefreshInventoryDemotionDuringTopoRead has the leader's inventory refresh still reading the topo when the
 // tablet is demoted. The demotion's refresh clears the shard probes at once; the earlier read must not put them
 // back when it ends.

@@ -1392,21 +1392,24 @@ func (throttler *Throttler) updateClusterProbes(clusterProbes *base.ClusterProbe
 			slog.Uint64("probes_generation", clusterProbes.Generation),
 			slog.Uint64("inventory_generation", throttler.inventory.ProbesGeneration),
 			slog.Int("probes", len(clusterProbes.TabletProbes)))
-		return nil
+	} else {
+		throttler.inventory.ProbesGeneration = clusterProbes.Generation
+		throttler.inventory.ClustersProbes = clusterProbes.TabletProbes
+		throttler.inventory.IgnoreHostsCount = clusterProbes.IgnoreHostsCount
+		throttler.inventory.IgnoreHostsThreshold = clusterProbes.IgnoreHostsThreshold
 	}
-	throttler.inventory.ProbesGeneration = clusterProbes.Generation
-	throttler.inventory.ClustersProbes = clusterProbes.TabletProbes
-	throttler.inventory.IgnoreHostsCount = clusterProbes.IgnoreHostsCount
-	throttler.inventory.IgnoreHostsThreshold = clusterProbes.IgnoreHostsThreshold
 
+	// Pruned on every delivery, the dropped ones too: a metric collected under the previous probes can land after
+	// the inventory's probes were applied and re-create its tablet's entry (see Operate), and until now the next
+	// delivery pruned it whether or not it was applied.
 	for alias := range throttler.inventory.TabletMetrics {
 		if alias == "" {
 			// *this* tablet uses the empty alias to identify itself.
 			continue
 		}
-		if _, found := clusterProbes.TabletProbes[alias]; !found {
+		if _, found := throttler.inventory.ClustersProbes[alias]; !found {
 			// There seems to be a metric stored for some alias, say zone1-0000000102,
-			// but there is no alias for this probe in the new clusterProbes. This
+			// but there is no alias for this probe in the inventory's clusterProbes. This
 			// suggests that the corresponding tablet has been removed, or its type was changed
 			// (e.g. from REPLICA to RDONLY). We should therefore remove this cached metric.
 			delete(throttler.inventory.TabletMetrics, alias)
