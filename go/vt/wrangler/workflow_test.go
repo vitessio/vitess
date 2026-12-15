@@ -20,13 +20,18 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/protoutil"
+	"vitess.io/vitess/go/ptr"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/discovery"
 	"vitess.io/vitess/go/vt/log"
@@ -35,9 +40,13 @@ import (
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vtctl/workflow"
+	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vttablet/tmclient"
 
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
+	querypb "vitess.io/vitess/go/vt/proto/query"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
+	vtctldatapb "vitess.io/vitess/go/vt/proto/vtctldata"
 )
 
 var noResult = &sqltypes.Result{}
@@ -422,6 +431,15 @@ func TestPartialMoveTablesCancel(t *testing.T) {
 			{FromKeyspace: "ks2", Shard: "80-", ToKeyspace: "ks1"},
 		}
 		require.NoError(t, tme.ts.SaveShardRoutingRules(ctx, srr))
+		defaultTableRules := map[string][]string{
+			"t1":     {"ks1.t1"},
+			"ks1.t1": {"ks1.t1"},
+			"ks2.t1": {"ks1.t1"},
+			"t2":     {"ks1.t2"},
+			"ks1.t2": {"ks1.t2"},
+			"ks2.t2": {"ks1.t2"},
+		}
+		require.NoError(t, topotools.SaveRoutingRules(ctx, tme.ts, defaultTableRules))
 
 		wf, err := tme.wr.NewVReplicationWorkflow(ctx, MoveTablesWorkflow, p)
 		require.NoError(t, err)
@@ -436,6 +454,10 @@ func TestPartialMoveTablesCancel(t *testing.T) {
 			"ks1.-80": "ks2",
 			"ks2.80-": "ks1",
 		}, gotSRR)
+
+		gotRR, err := topotools.GetRoutingRules(ctx, tme.ts)
+		require.NoError(t, err)
+		require.Equal(t, defaultTableRules, gotRR)
 	})
 
 	t.Run("allows cancel when only sibling shard writes are switched", func(t *testing.T) {
@@ -528,6 +550,553 @@ func TestPartialMoveTablesCancel(t *testing.T) {
 		switched, err := workflow.PartialWorkflowWritesSwitched(ctx, wf.ts)
 		require.NoError(t, err)
 		require.False(t, switched)
+	})
+
+	t.Run("DropTargets refuses cleanup under keyspace locks when shard or table writes are switched", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			shardRules map[string]string
+			tableRules map[string][]string
+		}{
+			{
+				name: "shard routing switched",
+				shardRules: map[string]string{
+					"ks1.-80": "ks2",
+					"ks2.80-": "ks1",
+				},
+				tableRules: map[string][]string{
+					"t1":     {"ks1.t1"},
+					"ks1.t1": {"ks1.t1"},
+					"ks2.t1": {"ks1.t1"},
+					"t2":     {"ks1.t2"},
+					"ks1.t2": {"ks1.t2"},
+					"ks2.t2": {"ks1.t2"},
+				},
+			},
+			{
+				name:       "table routing switched",
+				shardRules: map[string]string{},
+				tableRules: map[string][]string{
+					"t1":     {"ks2.t1"},
+					"ks1.t1": {"ks2.t1"},
+					"t2":     {"ks2.t2"},
+					"ks1.t2": {"ks2.t2"},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tme := newTestTablePartialMigrater(ctx, t, shards, shardsToMove, "select * %s")
+				defer tme.stopTablets(t)
+
+				require.NoError(t, topotools.SaveShardRoutingRules(ctx, tme.ts, tc.shardRules))
+				require.NoError(t, topotools.SaveRoutingRules(ctx, tme.ts, tc.tableRules))
+				expectMoveTablesQueries(t, tme, p)
+
+				_, err := tme.wr.DropTargets(ctx, "ks2", p.Workflow, false, false, false)
+				require.EqualError(t, err, ErrWorkflowPartiallySwitched)
+
+				gotSRR, err := topotools.GetShardRoutingRules(ctx, tme.ts)
+				require.NoError(t, err)
+				require.Equal(t, tc.shardRules, gotSRR)
+
+				gotRR, err := topotools.GetRoutingRules(ctx, tme.ts)
+				require.NoError(t, err)
+				require.Equal(t, tc.tableRules, gotRR)
+			})
+		}
+	})
+}
+
+type hookTopoFactory struct {
+	base *topo.Server
+
+	mu         sync.RWMutex
+	onLock     func(ctx context.Context, dirPath string)
+	onLockName func(ctx context.Context, dirPath string)
+}
+
+func (f *hookTopoFactory) HasGlobalReadOnlyCell(serverAddr, root string) bool {
+	return false
+}
+
+func (f *hookTopoFactory) Create(cell, serverAddr, root string) (topo.Conn, error) {
+	if cell == "" {
+		cell = topo.GlobalCell
+	}
+	conn, err := f.base.ConnForCell(context.Background(), cell)
+	if err != nil {
+		return nil, err
+	}
+	return &hookTopoConn{Conn: conn, factory: f}, nil
+}
+
+func (f *hookTopoFactory) setHooks(onLock, onLockName func(ctx context.Context, dirPath string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.onLock = onLock
+	f.onLockName = onLockName
+}
+
+func (f *hookTopoFactory) getHooks() (func(ctx context.Context, dirPath string), func(ctx context.Context, dirPath string)) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.onLock, f.onLockName
+}
+
+type hookTopoConn struct {
+	topo.Conn
+	factory *hookTopoFactory
+}
+
+// Close is a no-op because hookTopoConn shares the underlying Server's cached connections.
+func (c *hookTopoConn) Close() {}
+
+func (c *hookTopoConn) Lock(ctx context.Context, dirPath, contents string) (topo.LockDescriptor, error) {
+	onLock, _ := c.factory.getHooks()
+	if onLock != nil {
+		onLock(ctx, dirPath)
+	}
+	return c.Conn.Lock(ctx, dirPath, contents)
+}
+
+func (c *hookTopoConn) LockName(ctx context.Context, dirPath, contents string) (topo.LockDescriptor, error) {
+	_, onLockName := c.factory.getHooks()
+	if onLockName != nil {
+		onLockName(ctx, dirPath)
+	}
+	return c.Conn.LockName(ctx, dirPath, contents)
+}
+
+type concurrentWorkflowTestTMC struct {
+	tmclient.TabletManagerClient
+	sourceKs        string
+	targetKs        string
+	workflow        string
+	shards          []string
+	tables          []string
+	workflowDeleted *atomic.Bool
+	workflowFrozen  *atomic.Bool
+
+	mu            sync.Mutex
+	droppedTables []string
+
+	deleteWorkflowCalls atomic.Int64
+	onReadWorkflow      func(req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest)
+	onBeforeVExec       func(tablet *topodata.Tablet, query string)
+}
+
+func (c *concurrentWorkflowTestTMC) ReadVReplicationWorkflow(ctx context.Context, tablet *topodata.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
+	if c.onReadWorkflow != nil {
+		c.onReadWorkflow(req)
+	}
+	if c.workflowDeleted.Load() || tablet.Keyspace != c.targetKs || req.Workflow != c.workflow || !slices.Contains(c.shards, tablet.Shard) {
+		return &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
+			Workflow:        req.Workflow,
+			WorkflowType:    binlogdatapb.VReplicationWorkflowType_MoveTables,
+			WorkflowSubType: binlogdatapb.VReplicationWorkflowSubType_Partial,
+		}, nil
+	}
+	var msg string
+	if c.workflowFrozen.Load() {
+		msg = "FROZEN"
+	}
+	rules := make([]*binlogdatapb.Rule, 0, len(c.tables))
+	for _, table := range c.tables {
+		rules = append(rules, &binlogdatapb.Rule{
+			Match:  table,
+			Filter: fmt.Sprintf("select * from %s where in_keyrange('%s')", table, tablet.Shard),
+		})
+	}
+	now := protoutil.TimeToProto(time.Now())
+	return &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
+		Workflow:        c.workflow,
+		WorkflowType:    binlogdatapb.VReplicationWorkflowType_MoveTables,
+		WorkflowSubType: binlogdatapb.VReplicationWorkflowSubType_Partial,
+		Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
+			{
+				Id:                   1,
+				State:                binlogdatapb.VReplicationWorkflowState_Running,
+				Message:              msg,
+				Pos:                  "MariaDB/5-456-892",
+				TimeUpdated:          now,
+				TimeHeartbeat:        now,
+				TransactionTimestamp: now,
+				Bls: &binlogdatapb.BinlogSource{
+					Keyspace: c.sourceKs,
+					Shard:    tablet.Shard,
+					Tables:   c.tables,
+					Filter:   &binlogdatapb.Filter{Rules: rules},
+				},
+			},
+		},
+	}, nil
+}
+
+func (c *concurrentWorkflowTestTMC) ReadVReplicationWorkflows(ctx context.Context, tablet *topodata.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowsRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowsResponse, error) {
+	if len(req.IncludeWorkflows) > 0 && !slices.Contains(req.IncludeWorkflows, c.workflow) {
+		return &tabletmanagerdatapb.ReadVReplicationWorkflowsResponse{}, nil
+	}
+	if slices.Contains(req.ExcludeWorkflows, c.workflow) {
+		return &tabletmanagerdatapb.ReadVReplicationWorkflowsResponse{}, nil
+	}
+	resp, err := c.ReadVReplicationWorkflow(ctx, tablet, &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{
+		Workflow: c.workflow,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(resp.Streams) == 0 {
+		return &tabletmanagerdatapb.ReadVReplicationWorkflowsResponse{}, nil
+	}
+	return &tabletmanagerdatapb.ReadVReplicationWorkflowsResponse{
+		Workflows: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse{resp},
+	}, nil
+}
+
+func (c *concurrentWorkflowTestTMC) UpdateVReplicationWorkflow(ctx context.Context, tablet *topodata.Tablet, req *tabletmanagerdatapb.UpdateVReplicationWorkflowRequest) (*tabletmanagerdatapb.UpdateVReplicationWorkflowResponse, error) {
+	if req.Message != nil && *req.Message == "FROZEN" {
+		c.workflowFrozen.Store(true)
+	}
+	return &tabletmanagerdatapb.UpdateVReplicationWorkflowResponse{
+		Result: &querypb.QueryResult{RowsAffected: 1},
+	}, nil
+}
+
+func (c *concurrentWorkflowTestTMC) DeleteVReplicationWorkflow(ctx context.Context, tablet *topodata.Tablet, req *tabletmanagerdatapb.DeleteVReplicationWorkflowRequest) (*tabletmanagerdatapb.DeleteVReplicationWorkflowResponse, error) {
+	c.deleteWorkflowCalls.Add(1)
+	c.workflowDeleted.Store(true)
+	return &tabletmanagerdatapb.DeleteVReplicationWorkflowResponse{
+		Result: &querypb.QueryResult{RowsAffected: 1},
+	}, nil
+}
+
+func (c *concurrentWorkflowTestTMC) ExecuteFetchAsDba(ctx context.Context, tablet *topodata.Tablet, usePool bool, req *tabletmanagerdatapb.ExecuteFetchAsDbaRequest) (*querypb.QueryResult, error) {
+	query := string(req.Query)
+	if strings.Contains(strings.ToLower(query), "drop table") {
+		c.mu.Lock()
+		c.droppedTables = append(c.droppedTables, fmt.Sprintf("%s.%s:%s", tablet.Keyspace, tablet.Shard, query))
+		c.mu.Unlock()
+	}
+	return c.TabletManagerClient.ExecuteFetchAsDba(ctx, tablet, usePool, req)
+}
+
+func (c *concurrentWorkflowTestTMC) VReplicationExec(ctx context.Context, tablet *topodata.Tablet, query string) (*querypb.QueryResult, error) {
+	if c.onBeforeVExec != nil {
+		c.onBeforeVExec(tablet, query)
+	}
+	if c.workflowDeleted.Load() &&
+		strings.Contains(query, fmt.Sprintf("workflow='%s'", c.workflow)) &&
+		strings.Contains(query, fmt.Sprintf("db_name='vt_%s'", c.targetKs)) {
+		return sqltypes.ResultToProto3(sqltypes.MakeTestResult(sqltypes.MakeTestFields(
+			"id|source|message|cell|tablet_types|workflow_type|workflow_sub_type|defer_secondary_keys",
+			"int64|varchar|varchar|varchar|varchar|int64|int64|int64",
+		))), nil
+	}
+	if strings.Contains(query, "delete from _vt.vreplication") && tablet.Keyspace == c.targetKs {
+		c.workflowDeleted.Store(true)
+	}
+	if strings.Contains(query, "message = 'FROZEN'") {
+		c.workflowFrozen.Store(true)
+	}
+	return c.TabletManagerClient.VReplicationExec(ctx, tablet, query)
+}
+
+func (c *concurrentWorkflowTestTMC) getDroppedTables() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.droppedTables)
+}
+
+type concurrentWorkflowTestEnv struct {
+	tme             *testMigraterEnv
+	params          *VReplicationWorkflowParams
+	ws              *workflow.Server
+	wsFactory       *hookTopoFactory
+	wrFactory       *hookTopoFactory
+	wsTMC           *concurrentWorkflowTestTMC
+	wrTMC           *concurrentWorkflowTestTMC
+	workflowDeleted *atomic.Bool
+}
+
+func newConcurrentWorkflowTestEnv(ctx context.Context, t *testing.T) *concurrentWorkflowTestEnv {
+	t.Helper()
+	shards := []string{"-80", "80-"}
+	shardsToMove := shards[0:1]
+	tme := newTestTablePartialMigrater(ctx, t, shards, shardsToMove, "select * %s")
+	t.Cleanup(func() {
+		tme.stopTablets(t)
+	})
+
+	schm := &tabletmanagerdatapb.SchemaDefinition{
+		TableDefinitions: []*tabletmanagerdatapb.TableDefinition{
+			{Name: "t1"},
+			{Name: "t2"},
+		},
+	}
+	for _, primary := range append(tme.sourcePrimaries, tme.targetPrimaries...) {
+		primary.FakeMysqlDaemon.Schema = schm
+	}
+
+	params := &VReplicationWorkflowParams{
+		Workflow:                        "test",
+		WorkflowType:                    MoveTablesWorkflow,
+		SourceKeyspace:                  "ks1",
+		SourceShards:                    shardsToMove,
+		TargetShards:                    shardsToMove,
+		TargetKeyspace:                  "ks2",
+		Tables:                          "t1,t2",
+		Cells:                           "cell1,cell2",
+		TabletTypes:                     "REPLICA,RDONLY,PRIMARY",
+		Timeout:                         DefaultActionTimeout,
+		MaxAllowedTransactionLagSeconds: defaultMaxAllowedTransactionLagSeconds,
+		OnDDL:                           binlogdatapb.OnDDLAction_STOP.String(),
+	}
+
+	require.NoError(t, topotools.SaveShardRoutingRules(ctx, tme.ts, map[string]string{
+		"ks2.80-": "ks1",
+	}))
+	require.NoError(t, topotools.SaveRoutingRules(ctx, tme.ts, map[string][]string{
+		"t1":     {"ks1.t1"},
+		"ks1.t1": {"ks1.t1"},
+		"ks2.t1": {"ks1.t1"},
+		"t2":     {"ks1.t2"},
+		"ks1.t2": {"ks1.t2"},
+		"ks2.t2": {"ks1.t2"},
+	}))
+	tme.expectNoPreviousJournals()
+	expectMoveTablesQueries(t, tme, params)
+	tme.expectNoPreviousJournals()
+
+	wsFactory := &hookTopoFactory{base: tme.ts}
+	wrFactory := &hookTopoFactory{base: tme.ts}
+	wsTS, err := topo.NewWithFactory(wsFactory, "", "")
+	require.NoError(t, err)
+	wrTS, err := topo.NewWithFactory(wrFactory, "", "")
+	require.NoError(t, err)
+
+	baseTMC := tme.wr.tmc
+	workflowDeleted := &atomic.Bool{}
+	workflowFrozen := &atomic.Bool{}
+	wsTMC := &concurrentWorkflowTestTMC{
+		TabletManagerClient: baseTMC,
+		sourceKs:            "ks1",
+		targetKs:            "ks2",
+		workflow:            "test",
+		shards:              shardsToMove,
+		tables:              []string{"t1", "t2"},
+		workflowDeleted:     workflowDeleted,
+		workflowFrozen:      workflowFrozen,
+	}
+	wrTMC := &concurrentWorkflowTestTMC{
+		TabletManagerClient: baseTMC,
+		sourceKs:            "ks1",
+		targetKs:            "ks2",
+		workflow:            "test",
+		shards:              shardsToMove,
+		tables:              []string{"t1", "t2"},
+		workflowDeleted:     workflowDeleted,
+		workflowFrozen:      workflowFrozen,
+	}
+	tme.wr.ts = wrTS
+	tme.wr.tmc = wrTMC
+
+	return &concurrentWorkflowTestEnv{
+		tme:             tme,
+		params:          params,
+		ws:              workflow.NewServer(vtenv.NewTestEnv(), wsTS, wsTMC),
+		wsFactory:       wsFactory,
+		wrFactory:       wrFactory,
+		wsTMC:           wsTMC,
+		wrTMC:           wrTMC,
+		workflowDeleted: workflowDeleted,
+	}
+}
+
+func TestWorkflowDeleteAndSwitchWritesConcurrency(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	t.Run("WorkflowDelete refuses after SwitchWrites switched while it waited for the lock", func(t *testing.T) {
+		cenv := newConcurrentWorkflowTestEnv(ctx, t)
+
+		// Pause SwitchWrites inside checkJournals right after it acquires ks1 and ks2
+		// locks, BEFORE it updates shard routing rules.
+		wrHoldsLocks := make(chan struct{})
+		allowSwitchProceed := make(chan struct{})
+		var wrOnce sync.Once
+		cenv.wrTMC.onBeforeVExec = func(_ *topodata.Tablet, query string) {
+			if strings.Contains(query, "select val from _vt.resharding_journal") {
+				wrOnce.Do(func() {
+					close(wrHoldsLocks)
+					<-allowSwitchProceed
+				})
+			}
+		}
+
+		// Record that WorkflowDelete ran its initial ReadVReplicationWorkflow check
+		// on its own TMC before attempting and blocking on the ks2 keyspace lock.
+		wsReadInitial := make(chan struct{})
+		var wsReadOnce sync.Once
+		cenv.wsTMC.onReadWorkflow = func(*tabletmanagerdatapb.ReadVReplicationWorkflowRequest) {
+			wsReadOnce.Do(func() {
+				close(wsReadInitial)
+			})
+		}
+		wsWaitingTargetLock := make(chan struct{})
+		var wsLockOnce sync.Once
+		cenv.wsFactory.setHooks(func(_ context.Context, dirPath string) {
+			if dirPath == "keyspaces/ks2" {
+				wsLockOnce.Do(func() {
+					close(wsWaitingTargetLock)
+				})
+			}
+		}, nil)
+
+		switchDone := make(chan error, 1)
+		go func() {
+			_, _, err := cenv.tme.wr.SwitchWrites(ctx, "ks2", "test", DefaultActionTimeout, false, false, false, false, false)
+			switchDone <- err
+		}()
+
+		select {
+		case <-wrHoldsLocks:
+		case err := <-switchDone:
+			t.Fatalf("SwitchWrites finished unexpectedly early: err=%v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+
+		type deleteRes struct {
+			resp *vtctldatapb.WorkflowDeleteResponse
+			err  error
+		}
+		deleteDone := make(chan deleteRes, 1)
+		go func() {
+			resp, err := cenv.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+				Keyspace:             "ks2",
+				Workflow:             "test",
+				KeepData:             ptr.Of(false),
+				IgnoreSourceKeyspace: true,
+			})
+			deleteDone <- deleteRes{resp: resp, err: err}
+		}()
+
+		select {
+		case <-wsReadInitial:
+		case res := <-deleteDone:
+			t.Fatalf("WorkflowDelete finished before reading initial state: resp=%v err=%v", res.resp, res.err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		select {
+		case <-wsWaitingTargetLock:
+		case res := <-deleteDone:
+			t.Fatalf("WorkflowDelete finished before attempting target lock: resp=%v err=%v", res.resp, res.err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+
+		// Release SwitchWrites so it switches shard routing to ks2 and releases locks.
+		close(allowSwitchProceed)
+		require.NoError(t, <-switchDone)
+
+		// WorkflowDelete now acquires ks2, rechecks routing rules under the lock,
+		// and refuses destructive cleanup.
+		delRes := <-deleteDone
+		require.ErrorIs(t, delRes.err, workflow.ErrWorkflowDeleteWritesSwitched)
+		require.Nil(t, delRes.resp)
+
+		require.Empty(t, cenv.wsTMC.getDroppedTables())
+		require.Zero(t, cenv.wsTMC.deleteWorkflowCalls.Load())
+		require.False(t, cenv.workflowDeleted.Load())
+
+		gotSRR, err := topotools.GetShardRoutingRules(ctx, cenv.tme.ts)
+		require.NoError(t, err)
+		require.Equal(t, "ks2", gotSRR["ks1.-80"])
+	})
+}
+
+func TestLegacyCancelAndModernSwitchTrafficConcurrency(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	t.Run("legacy Cancel refuses after WorkflowSwitchTraffic switched while it waited for LockName", func(t *testing.T) {
+		cenv := newConcurrentWorkflowTestEnv(ctx, t)
+
+		wf, err := cenv.tme.wr.NewVReplicationWorkflow(ctx, MoveTablesWorkflow, cenv.params)
+		require.NoError(t, err)
+
+		// Pause WorkflowSwitchTraffic inside switchWrites right after acquiring
+		// LockName, ks1, and ks2 locks, before changing routing.
+		wsHoldsLocks := make(chan struct{})
+		allowSwitchFinish := make(chan struct{})
+		var wsOnce sync.Once
+		cenv.wsTMC.onBeforeVExec = func(_ *topodata.Tablet, query string) {
+			if strings.Contains(query, "select val from _vt.resharding_journal") {
+				wsOnce.Do(func() {
+					close(wsHoldsLocks)
+					<-allowSwitchFinish
+				})
+			}
+		}
+
+		wrWaitingLockName := make(chan struct{})
+		var wrLockOnce sync.Once
+		cenv.wrFactory.setHooks(nil, func(_ context.Context, dirPath string) {
+			if strings.HasSuffix(dirPath, "/ks2/test") {
+				wrLockOnce.Do(func() {
+					close(wrWaitingLockName)
+				})
+			}
+		})
+
+		switchDone := make(chan error, 1)
+		go func() {
+			_, err := cenv.ws.WorkflowSwitchTraffic(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:                 "ks2",
+				Workflow:                 "test",
+				Direction:                int32(workflow.DirectionForward),
+				TabletTypes:              []topodata.TabletType{topodata.TabletType_PRIMARY},
+				EnableReverseReplication: false,
+			})
+			switchDone <- err
+		}()
+
+		select {
+		case <-wsHoldsLocks:
+		case err := <-switchDone:
+			t.Fatalf("WorkflowSwitchTraffic finished unexpectedly early: err=%v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+
+		cancelDone := make(chan error, 1)
+		go func() {
+			cancelDone <- wf.Cancel()
+		}()
+
+		select {
+		case <-wrWaitingLockName:
+		case err := <-cancelDone:
+			t.Fatalf("legacy Cancel finished before attempting LockName: err=%v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+
+		// Let WorkflowSwitchTraffic finish switching writes and release locks.
+		close(allowSwitchFinish)
+		require.NoError(t, <-switchDone)
+
+		// Legacy Cancel acquires LockName and keyspace locks, refreshes state, detects
+		// switched routing, and refuses destructive cleanup without dropping tables.
+		cancelErr := <-cancelDone
+		require.EqualError(t, cancelErr, ErrWorkflowPartiallySwitched)
+		require.Empty(t, cenv.wrTMC.getDroppedTables())
+		require.False(t, cenv.workflowDeleted.Load())
+
+		gotSRR, err := topotools.GetShardRoutingRules(ctx, cenv.tme.ts)
+		require.NoError(t, err)
+		require.Equal(t, "ks2", gotSRR["ks1.-80"])
 	})
 }
 

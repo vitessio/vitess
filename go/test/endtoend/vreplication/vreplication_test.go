@@ -610,6 +610,17 @@ func TestMoveTablesIgnoreSourceKeyspace(t *testing.T) {
 				return err == nil && len(qr.Rows) == 1 && qr.Rows[0][0].ToString() == switchedViaSourceName
 			}, 30*time.Second, 200*time.Millisecond)
 			switchedRowName = switchedViaSourceName
+
+			// While the source keyspace still exists in the topo, cancel must be
+			// refused even when both --ignore-source-keyspace and --keep-data
+			// (and --keep-routing-rules if set) are passed.
+			preDeleteCancelArgs := append(slices.Clone(completeArgs), "--ignore-source-keyspace", "--keep-data")
+			if keepRoutingRules {
+				preDeleteCancelArgs = append(preDeleteCancelArgs, "--keep-routing-rules")
+			}
+			out, err := vc.VtctldClient.ExecuteCommandWithOutput(preDeleteCancelArgs...)
+			require.Error(t, err, out)
+			require.Contains(t, out, "already switched write traffic")
 		}
 
 		var beforeRoutingRules *vschemapb.RoutingRules

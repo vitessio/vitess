@@ -25,6 +25,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1586,11 +1587,121 @@ func TestWorkflowDeleteAfterConcurrentSwitchTraffic(t *testing.T) {
 	require.NotEmpty(t, rr.Rules)
 }
 
+// TestWorkflowDeleteAfterConcurrentWriteSwitch confirms that WorkflowDelete
+// rechecks partial workflow routing rules after acquiring keyspace locks.
+func TestWorkflowDeleteAfterConcurrentWriteSwitch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	sourceKeyspace := &testKeyspace{
+		KeyspaceName: "sourceks",
+		ShardNames:   []string{"-80", "80-"},
+	}
+	targetKeyspace := &testKeyspace{
+		KeyspaceName: "targetks",
+		ShardNames:   []string{"-80", "80-"},
+	}
+	env := newTestEnv(t, ctx, defaultCellName, sourceKeyspace, targetKeyspace)
+	t.Cleanup(env.close)
+
+	workflowName := "partial80Dash"
+	tableName := "t1"
+
+	// The workflow owns the 80- shard, but writes have not switched yet.
+	for _, tablet := range env.tablets[targetKeyspace.KeyspaceName] {
+		var streams []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream
+		if tablet.Shard == "80-" {
+			streams = []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{{
+				Id: 1,
+				Bls: &binlogdatapb.BinlogSource{
+					Keyspace: sourceKeyspace.KeyspaceName,
+					Shard:    "80-",
+					Tables:   []string{tableName},
+					Filter: &binlogdatapb.Filter{
+						Rules: []*binlogdatapb.Rule{{
+							Match:  tableName,
+							Filter: "select * from " + tableName,
+						}},
+					},
+				},
+			}}
+		}
+		env.tmc.expectReadVReplicationWorkflowRequest(tablet.Alias.Uid,
+			&readVReplicationWorkflowRequestResponse{
+				req: &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{
+					Workflow: workflowName,
+				},
+				res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
+					Workflow:        workflowName,
+					WorkflowType:    binlogdatapb.VReplicationWorkflowType_MoveTables,
+					WorkflowSubType: binlogdatapb.VReplicationWorkflowSubType_Partial,
+					Streams:         streams,
+				},
+			})
+	}
+
+	// Hold the source keyspace lock so WorkflowDelete blocks in dropTargets.
+	_, unlockSource, err := env.ts.LockKeyspace(ctx, sourceKeyspace.KeyspaceName, "test")
+	require.NoError(t, err)
+
+	lockCalls := env.topoFactory.GetCallStats().Counts()["Lock"]
+
+	type deleteResult struct {
+		resp *vtctldatapb.WorkflowDeleteResponse
+		err  error
+	}
+	results := make(chan deleteResult, 1)
+
+	go func() {
+		resp, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+			Keyspace: targetKeyspace.KeyspaceName,
+			Workflow: workflowName,
+		})
+		results <- deleteResult{resp: resp, err: err}
+	}()
+
+	// Wait until WorkflowDelete attempts to acquire the source keyspace lock.
+	assert.Eventually(t, func() bool {
+		return env.topoFactory.GetCallStats().Counts()["Lock"] > lockCalls
+	}, 30*time.Second, 10*time.Millisecond)
+
+	// Simulate another workflow switching writes via shard routing while keeping
+	// the default unswitched MoveTables Create table rules, so this exercises
+	// the shard guard rather than the table-routing fallback.
+	defaultTableRules := map[string][]string{
+		tableName: {sourceKeyspace.KeyspaceName + "." + tableName},
+		sourceKeyspace.KeyspaceName + "." + tableName: {sourceKeyspace.KeyspaceName + "." + tableName},
+		targetKeyspace.KeyspaceName + "." + tableName: {sourceKeyspace.KeyspaceName + "." + tableName},
+	}
+	env.saveRoutingRules(t, defaultTableRules)
+	switchedShardRules := map[string]string{
+		sourceKeyspace.KeyspaceName + ".80-": targetKeyspace.KeyspaceName,
+	}
+	require.NoError(t, topotools.SaveShardRoutingRules(ctx, env.ts, switchedShardRules))
+
+	var unlockErr error
+	unlockSource(&unlockErr)
+	require.NoError(t, unlockErr)
+
+	res := <-results
+	require.ErrorIs(t, res.err, ErrWorkflowDeleteWritesSwitched)
+	require.Nil(t, res.resp)
+
+	// Both shard and table routing rules must remain intact; cleanup must not have run.
+	rules, err := topotools.GetRoutingRules(ctx, env.ts)
+	require.NoError(t, err)
+	require.Equal(t, defaultTableRules, rules)
+	shardRules, err := topotools.GetShardRoutingRules(ctx, env.ts)
+	require.NoError(t, err)
+	require.Equal(t, switchedShardRules, shardRules)
+}
+
 type recordingTMClient struct {
 	*testTMClient
 	executeFetchAsDbaCalls atomic.Int64
 	updateWorkflowCalls    atomic.Int64
 	deleteWorkflowCalls    atomic.Int64
+	onDeleteWorkflow       func(ctx context.Context)
 }
 
 func (r *recordingTMClient) ExecuteFetchAsDba(ctx context.Context, tablet *topodatapb.Tablet, usePool bool, req *tabletmanagerdatapb.ExecuteFetchAsDbaRequest) (*querypb.QueryResult, error) {
@@ -1605,6 +1716,9 @@ func (r *recordingTMClient) UpdateVReplicationWorkflow(ctx context.Context, tabl
 
 func (r *recordingTMClient) DeleteVReplicationWorkflow(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.DeleteVReplicationWorkflowRequest) (*tabletmanagerdatapb.DeleteVReplicationWorkflowResponse, error) {
 	r.deleteWorkflowCalls.Add(1)
+	if r.onDeleteWorkflow != nil {
+		r.onDeleteWorkflow(ctx)
+	}
 	return r.testTMClient.DeleteVReplicationWorkflow(ctx, tablet, req)
 }
 
@@ -1687,12 +1801,18 @@ func TestWorkflowDeletePartialMoveTables(t *testing.T) {
 				Tables:  map[string]*vschemapb.Table{tableName: {}},
 			},
 		}))
-		// Seed realistic table routing rules as written by changeWriteRoute (without
-		// a target self-routing rule), so table-level write switching is detected
-		// as switched and we verify rejection leaves all routing rules intact.
+		// Shard-switch cases retain the default MoveTables Create table rules.
 		seededRoutingRules := map[string][]string{
-			tableName:                      {targetKsName + "." + tableName},
-			sourceKsName + "." + tableName: {targetKsName + "." + tableName},
+			tableName:                      {sourceKsName + "." + tableName},
+			sourceKsName + "." + tableName: {sourceKsName + "." + tableName},
+			targetKsName + "." + tableName: {sourceKsName + "." + tableName},
+		}
+		// Only the all-shards/table-routing case has no shard routing rules.
+		if len(initialRules) == 0 {
+			seededRoutingRules = map[string][]string{
+				tableName:                      {targetKsName + "." + tableName},
+				sourceKsName + "." + tableName: {targetKsName + "." + tableName},
+			}
 		}
 		env.saveRoutingRules(t, seededRoutingRules)
 		lockCtx, unlockKs, err := env.ts.LockKeyspace(ctx, deniedKs, "test")
@@ -1805,7 +1925,53 @@ func TestWorkflowDeletePartialMoveTables(t *testing.T) {
 		}, targetKsName, sourceKsName, "80-", initialRules)
 	})
 
-	t.Run("allows delete when workflow shard has switched writes with IgnoreSourceKeyspace and KeepData", func(t *testing.T) {
+	t.Run("refuses delete when source exists with IgnoreSourceKeyspace and KeepData but without KeepRoutingRules", func(t *testing.T) {
+		env := newTestEnv(t, ctx, defaultCellName,
+			&testKeyspace{KeyspaceName: sourceKsName, ShardNames: []string{"-80", "80-"}},
+			&testKeyspace{KeyspaceName: targetKsName, ShardNames: []string{"-80", "80-"}},
+		)
+		t.Cleanup(env.close)
+		env.tmc.schema = schema
+
+		wfName := "partial80Dash"
+		mockPartialStreams(env, targetKsName, sourceKsName, wfName, "80-")
+
+		initialRules := map[string]string{
+			targetKsName + ".-80": sourceKsName,
+			sourceKsName + ".80-": targetKsName,
+		}
+
+		assertRejectedWithoutCleanup(t, env, &vtctldatapb.WorkflowDeleteRequest{
+			Keyspace:             targetKsName,
+			Workflow:             wfName,
+			KeepData:             ptr.Of(true),
+			IgnoreSourceKeyspace: true,
+		}, targetKsName, sourceKsName, "80-", initialRules)
+	})
+
+	t.Run("refuses delete when source exists with IgnoreSourceKeyspace KeepData and KeepRoutingRules", func(t *testing.T) {
+		env := newTestEnv(t, ctx, defaultCellName,
+			&testKeyspace{KeyspaceName: sourceKsName, ShardNames: []string{"-80", "80-"}},
+			&testKeyspace{KeyspaceName: targetKsName, ShardNames: []string{"-80", "80-"}},
+		)
+		t.Cleanup(env.close)
+		env.tmc.schema = schema
+
+		wfName := "partial80Dash"
+		mockPartialStreams(env, targetKsName, sourceKsName, wfName, "80-")
+		assertRejectedWithoutCleanup(t, env, &vtctldatapb.WorkflowDeleteRequest{
+			Keyspace:             targetKsName,
+			Workflow:             wfName,
+			KeepData:             ptr.Of(true),
+			KeepRoutingRules:     true,
+			IgnoreSourceKeyspace: true,
+		}, targetKsName, sourceKsName, "80-", map[string]string{
+			targetKsName + ".-80": sourceKsName,
+			sourceKsName + ".80-": targetKsName,
+		})
+	})
+
+	t.Run("allows delete after source keyspace deletion with IgnoreSourceKeyspace and KeepData", func(t *testing.T) {
 		env := newTestEnv(t, ctx, defaultCellName,
 			&testKeyspace{KeyspaceName: sourceKsName, ShardNames: []string{"-80", "80-"}},
 			&testKeyspace{KeyspaceName: targetKsName, ShardNames: []string{"-80", "80-"}},
@@ -1822,25 +1988,18 @@ func TestWorkflowDeletePartialMoveTables(t *testing.T) {
 				Tables:  map[string]*vschemapb.Table{tableName: {}},
 			},
 		}))
-		// Seed default table rules pointing to sourceks (now stale) plus shard
-		// rules: sourceks.80- -> targetks (active traffic) and targetks.<shard>
-		// reverse rules (stale target-side entries).
 		env.saveRoutingRules(t, map[string][]string{
-			tableName:                      {sourceKsName + "." + tableName},
-			sourceKsName + "." + tableName: {sourceKsName + "." + tableName},
-			targetKsName + "." + tableName: {sourceKsName + "." + tableName},
-			"otherks.other":                {"otherks2.other"},
+			tableName:                      {targetKsName + "." + tableName},
+			sourceKsName + "." + tableName: {targetKsName + "." + tableName},
 		})
 		require.NoError(t, topotools.SaveShardRoutingRules(ctx, env.ts, map[string]string{
-			targetKsName + ".-80": sourceKsName,
-			sourceKsName + ".80-": targetKsName,
 			targetKsName + ".80-": sourceKsName,
+			sourceKsName + ".80-": targetKsName,
+			"otherks.80-":         targetKsName,
 		}))
+		// Simulate the source keyspace having already been deleted.
+		require.NoError(t, env.ts.DeleteKeyspace(ctx, sourceKsName))
 
-		// With KeepData and IgnoreSourceKeyspace (and without KeepRoutingRules),
-		// WorkflowDelete keeps target tables and removes stale workflow routing
-		// rules while preserving unrelated table rules and the active source->target
-		// shard routing rule.
 		resp, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
 			Keyspace:             targetKsName,
 			Workflow:             wfName,
@@ -1856,19 +2015,17 @@ func TestWorkflowDeletePartialMoveTables(t *testing.T) {
 
 		gotRoutingRules, err := topotools.GetRoutingRules(ctx, env.ts)
 		require.NoError(t, err)
-		require.Equal(t, map[string][]string{
-			"otherks.other": {"otherks2.other"},
-		}, gotRoutingRules)
+		require.Empty(t, gotRoutingRules)
 
 		gotShardRules, err := topotools.GetShardRoutingRules(ctx, env.ts)
 		require.NoError(t, err)
 		require.Equal(t, map[string]string{
-			targetKsName + ".-80": sourceKsName,
 			sourceKsName + ".80-": targetKsName,
+			"otherks.80-":         targetKsName,
 		}, gotShardRules)
 	})
 
-	t.Run("allows delete when workflow shard has switched writes with IgnoreSourceKeyspace KeepData and KeepRoutingRules", func(t *testing.T) {
+	t.Run("allows delete after source keyspace deletion with IgnoreSourceKeyspace KeepData and KeepRoutingRules", func(t *testing.T) {
 		env := newTestEnv(t, ctx, defaultCellName,
 			&testKeyspace{KeyspaceName: sourceKsName, ShardNames: []string{"-80", "80-"}},
 			&testKeyspace{KeyspaceName: targetKsName, ShardNames: []string{"-80", "80-"}},
@@ -1886,9 +2043,8 @@ func TestWorkflowDeletePartialMoveTables(t *testing.T) {
 			},
 		}))
 		initialTableRules := map[string][]string{
-			tableName:                      {sourceKsName + "." + tableName},
-			sourceKsName + "." + tableName: {sourceKsName + "." + tableName},
-			targetKsName + "." + tableName: {sourceKsName + "." + tableName},
+			tableName:                      {targetKsName + "." + tableName},
+			sourceKsName + "." + tableName: {targetKsName + "." + tableName},
 		}
 		env.saveRoutingRules(t, initialTableRules)
 		initialShardRules := map[string]string{
@@ -1896,6 +2052,8 @@ func TestWorkflowDeletePartialMoveTables(t *testing.T) {
 			sourceKsName + ".80-": targetKsName,
 		}
 		require.NoError(t, topotools.SaveShardRoutingRules(ctx, env.ts, initialShardRules))
+		// Simulate the source keyspace having already been deleted.
+		require.NoError(t, env.ts.DeleteKeyspace(ctx, sourceKsName))
 
 		resp, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
 			Keyspace:             targetKsName,
@@ -2036,6 +2194,104 @@ func TestWorkflowDeletePartialMoveTables(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.NotNil(t, resp)
+	})
+
+	t.Run("holds target keyspace lock across DeleteVReplicationWorkflow with IgnoreSourceKeyspace", func(t *testing.T) {
+		env := newTestEnv(t, ctx, defaultCellName,
+			&testKeyspace{KeyspaceName: sourceKsName, ShardNames: []string{"-80", "80-"}},
+			&testKeyspace{KeyspaceName: targetKsName, ShardNames: []string{"-80", "80-"}},
+		)
+		t.Cleanup(env.close)
+		env.tmc.schema = schema
+
+		wfName := "partial80Dash"
+		mockPartialStreams(env, targetKsName, sourceKsName, wfName, "80-")
+		require.NoError(t, env.ts.SaveVSchema(ctx, &topo.KeyspaceVSchemaInfo{
+			Name: targetKsName,
+			Keyspace: &vschemapb.Keyspace{
+				Sharded: true,
+				Tables:  map[string]*vschemapb.Table{tableName: {}},
+			},
+		}))
+		env.saveRoutingRules(t, map[string][]string{
+			tableName:                      {sourceKsName + "." + tableName},
+			sourceKsName + "." + tableName: {sourceKsName + "." + tableName},
+			targetKsName + "." + tableName: {sourceKsName + "." + tableName},
+		})
+		require.NoError(t, topotools.SaveShardRoutingRules(ctx, env.ts, map[string]string{
+			targetKsName + ".80-": sourceKsName,
+		}))
+
+		targetUID := tabletUIDForShard(env, targetKsName, "80-")
+		env.tmc.expectVRQuery(targetUID,
+			fmt.Sprintf("drop table `vt_%s`.`%s`", targetKsName, tableName),
+			&sqltypes.Result{},
+		)
+
+		enteredDelete := make(chan struct{})
+		releaseDelete := make(chan struct{})
+		var once sync.Once
+		var checkLockErr error
+		recTMC := &recordingTMClient{
+			testTMClient: env.tmc,
+			onDeleteWorkflow: func(callCtx context.Context) {
+				once.Do(func() {
+					checkLockErr = topo.CheckKeyspaceLocked(callCtx, targetKsName)
+					close(enteredDelete)
+					<-releaseDelete
+				})
+			},
+		}
+		env.ws.tmc = recTMC
+
+		type deleteRes struct {
+			resp *vtctldatapb.WorkflowDeleteResponse
+			err  error
+		}
+		done := make(chan deleteRes, 1)
+		go func() {
+			resp, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+				Keyspace:             targetKsName,
+				Workflow:             wfName,
+				KeepData:             ptr.Of(false),
+				IgnoreSourceKeyspace: true,
+			})
+			done <- deleteRes{resp: resp, err: err}
+		}()
+
+		<-enteredDelete
+		require.NoError(t, checkLockErr, "target keyspace lock must still be held during DeleteVReplicationWorkflow")
+
+		lockCallsBefore := env.topoFactory.GetCallStats().Counts()["Lock"]
+		contenderAcquired := make(chan struct{})
+		contenderErr := make(chan error, 1)
+		go func() {
+			_, unlock, err := env.ts.LockKeyspace(ctx, targetKsName, "contender")
+			if err == nil {
+				close(contenderAcquired)
+				var unlockErr error
+				unlock(&unlockErr)
+				contenderErr <- unlockErr
+				return
+			}
+			contenderErr <- err
+		}()
+
+		require.Eventually(t, func() bool {
+			return env.topoFactory.GetCallStats().Counts()["Lock"] > lockCallsBefore
+		}, 30*time.Second, 10*time.Millisecond)
+		select {
+		case <-contenderAcquired:
+			t.Fatal("contender acquired target keyspace lock while WorkflowDelete was inside DeleteVReplicationWorkflow")
+		default:
+		}
+
+		close(releaseDelete)
+		res := <-done
+		require.NoError(t, res.err)
+		require.NotNil(t, res.resp)
+		<-contenderAcquired
+		require.NoError(t, <-contenderErr)
 	})
 }
 
