@@ -318,8 +318,9 @@ func TestGetPrimaryTabletsFailureCancelsOtherReads(t *testing.T) {
 		assert.True(t, IsErrType(vterrors.RootCause(call.err), NoNode))
 		assert.Nil(t, call.tablets)
 		close(release)
-		assert.False(t, zone1.hasServed(siblingFile))
-		assert.False(t, zone2.hasServed(otherCellFile))
+		synctest.Wait()
+		assert.False(t, zone1.hasServed(siblingFile), "read in the failed read's cell was not canceled")
+		assert.False(t, zone2.hasServed(otherCellFile), "read in the other cell was not canceled")
 	})
 }
 
