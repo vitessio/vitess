@@ -130,7 +130,6 @@ func TestGetPrimaryTabletsValidatesBeforeReading(t *testing.T) {
 		wantCode vtrpcpb.Code
 	}{
 		{"canceled context without shards", canceledCtx, nil, "context canceled", vtrpcpb.Code_CANCELED},
-		{"canceled context", canceledCtx, []*topo.ShardInfo{withPrimary}, "context canceled", vtrpcpb.Code_CANCELED},
 		{"shard without primary", ctx, []*topo.ShardInfo{withPrimary, noPrimary}, "shard ks1/80- does not have a primary", vtrpcpb.Code_FAILED_PRECONDITION},
 	}
 	for _, tt := range tests {

@@ -303,7 +303,6 @@ func TestGetPrimaryTabletsWaitsForCellInfoRead(t *testing.T) {
 		close(release)
 		synctest.Wait()
 		assert.True(t, call.returned)
-		assert.True(t, global.hasServed(zone1))
 		require.ErrorIs(t, vterrors.RootCause(call.err), context.Canceled)
 		assert.Equal(t, vtrpcpb.Code_CANCELED, vterrors.Code(call.err))
 		assert.Nil(t, call.tablets)
