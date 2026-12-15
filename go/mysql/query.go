@@ -582,22 +582,80 @@ func (c *Conn) ReadQueryResult(maxrows int, wantfields bool) (_ *sqltypes.Result
 	}
 }
 
-// drainResults will read all packets for a result set and ignore them.
+// drainResults reads and ignores the rest of the current result set and any
+// result sets that follow it (a CALL, or a multi-statement query), so the
+// connection is in sync once it returns nil.
 func (c *Conn) drainResults() error {
+	more, err := c.drainRows()
+	for err == nil && more {
+		more, err = c.drainResult()
+	}
+	return err
+}
+
+// drainRows reads and ignores rows up to the end of the current result set and
+// reports whether the server said more results follow.
+func (c *Conn) drainRows() (bool, error) {
 	for {
 		data, err := c.readEphemeralPacket()
 		if err != nil {
-			return sqlerror.NewSQLErrorf(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "%v", err)
+			return false, sqlerror.NewSQLErrorf(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "%v", err)
 		}
 		if c.isEOFPacket(data) {
-			c.recycleReadPacket()
-			return nil
+			defer c.recycleReadPacket()
+			var statusFlags uint16
+			if c.Capabilities&CapabilityClientDeprecateEOF == 0 {
+				_, statusFlags, err = parseEOFPacket(data)
+			} else {
+				var packetEOF PacketOK
+				err = c.parseOKPacket(&packetEOF, data)
+				statusFlags = packetEOF.statusFlags
+			}
+			if err != nil {
+				return false, err
+			}
+			return statusFlags&ServerMoreResultsExists != 0, nil
 		} else if isErrorPacket(data) {
 			defer c.recycleReadPacket()
-			return c.parseServerErrorPacket(data)
+			return false, c.parseServerErrorPacket(data)
 		}
 		c.recycleReadPacket()
 	}
+}
+
+// drainResult reads and ignores one whole result that follows another one, and
+// reports whether more results follow it.
+func (c *Conn) drainResult() (bool, error) {
+	var packetOk PacketOK
+	colNumber, err := c.readComQueryResponse(&packetOk)
+	if err != nil {
+		return false, err
+	}
+	if colNumber == 0 {
+		return packetOk.statusFlags&ServerMoreResultsExists != 0, nil
+	}
+	var field querypb.Field
+	for i := range colNumber {
+		if err := c.readColumnDefinitionType(&field, i); err != nil {
+			return false, err
+		}
+	}
+	if c.Capabilities&CapabilityClientDeprecateEOF == 0 {
+		data, err := c.readEphemeralPacket()
+		if err != nil {
+			return false, sqlerror.NewSQLErrorf(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "%v", err)
+		}
+		if isErrorPacket(data) {
+			defer c.recycleReadPacket()
+			return false, c.parseServerErrorPacket(data)
+		}
+		if !c.isEOFPacket(data) {
+			defer c.recycleReadPacket()
+			return false, vterrors.Errorf(vtrpc.Code_INTERNAL, "unexpected packet after fields: %v", data)
+		}
+		c.recycleReadPacket()
+	}
+	return c.drainRows()
 }
 
 // closeIfOutOfSync closes the connection after a query response failed with err,

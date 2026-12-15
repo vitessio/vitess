@@ -1215,6 +1215,17 @@ func TestReadQueryResultKeepsConnOnClientRangeServerError(t *testing.T) {
 			},
 			maxrows: 1,
 		},
+		{
+			name: "error in a later result while draining after maxrows",
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
+				require.NoError(t, sConn.writeRow(row))
+				require.NoError(t, sConn.writeRow(row))
+				require.NoError(t, sConn.writeEndResult(true, 0, 0, 0))
+				require.NoError(t, sConn.writeErrorPacket(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "lost connection to backend"))
+			},
+			maxrows: 1,
+		},
 	}
 
 	type mode struct {
@@ -1292,6 +1303,108 @@ func TestReadQueryResultKeepsConnOnClientRangeServerError(t *testing.T) {
 					assert.Equal(t, "abc", res.Rows[0][0].ToString())
 				})
 			}
+		}
+	}
+}
+
+// TestReadQueryResultDrainsAllResultsAfterMaxrows checks that hitting maxrows
+// drains the whole response, not just the first result set. A CALL sends its
+// result sets followed by a final OK packet, and a multi-statement query can
+// mix result sets and OK packets. Whatever is left unread would be taken as
+// the next query's response on a connection that stays open.
+func TestReadQueryResultDrainsAllResultsAfterMaxrows(t *testing.T) {
+	fields := []*querypb.Field{{Name: "c", Type: querypb.Type_VARCHAR}}
+	row := []sqltypes.Value{sqltypes.NewVarChar("abc")}
+	writeRaw := func(t *testing.T, c *Conn, payload []byte) {
+		data, pos := c.startEphemeralPacketWithHeader(len(payload))
+		copy(data[pos:], payload)
+		require.NoError(t, c.writeEphemeralPacket())
+	}
+	writeResultSet := func(t *testing.T, c *Conn, rows int, more bool) {
+		require.NoError(t, c.writeFields(&sqltypes.Result{Fields: fields}))
+		for range rows {
+			require.NoError(t, c.writeRow(row))
+		}
+		require.NoError(t, c.writeEndResult(more, 0, 0, 0))
+	}
+
+	tests := []struct {
+		name  string
+		write func(t *testing.T, sConn *Conn)
+		// closed is set when the client can't find the end of the response,
+		// so it must close the connection instead of draining.
+		closed bool
+	}{
+		{
+			name: "CALL with two result sets",
+			write: func(t *testing.T, sConn *Conn) {
+				writeResultSet(t, sConn, 2, true)
+				writeResultSet(t, sConn, 2, true)
+				require.NoError(t, sConn.writeOKPacket(&PacketOK{affectedRows: 7}))
+			},
+		},
+		{
+			name: "result sets and OK packets",
+			write: func(t *testing.T, sConn *Conn) {
+				writeResultSet(t, sConn, 2, true)
+				require.NoError(t, sConn.writeOKPacket(&PacketOK{affectedRows: 7, statusFlags: ServerMoreResultsExists}))
+				writeResultSet(t, sConn, 1, false)
+			},
+		},
+		{
+			// A one-byte terminator has no status flags, so the client can't
+			// tell whether more results follow.
+			name: "truncated terminator",
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
+				require.NoError(t, sConn.writeRow(row))
+				require.NoError(t, sConn.writeRow(row))
+				writeRaw(t, sConn, []byte{EOFPacket})
+				writeResultSet(t, sConn, 1, false)
+			},
+			closed: true,
+		},
+	}
+
+	for _, tt := range tests {
+		for _, deprecateEOF := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/deprecateEOF=%v", tt.name, deprecateEOF), func(t *testing.T) {
+				listener, sConn, cConn := createSocketPair(t)
+				t.Cleanup(func() {
+					listener.Close()
+					sConn.Close()
+					cConn.Close()
+				})
+
+				var caps uint32
+				if deprecateEOF {
+					caps = CapabilityClientDeprecateEOF
+				}
+				sConn.Capabilities = caps
+				cConn.Capabilities = caps
+
+				sConn.sequence = 1
+				tt.write(t, sConn)
+
+				_, err := cConn.ExecuteFetch("call p()", 1, true)
+				if tt.closed {
+					require.Error(t, err)
+					assert.True(t, cConn.IsClosed(), "connection must be closed after a response it couldn't read")
+					return
+				}
+				require.ErrorContains(t, err, "Row count exceeded")
+				require.False(t, cConn.IsClosed(), "the response was drained, the connection must stay open")
+
+				// The next query must read its own response, not what's left of the CALL.
+				sConn.sequence = 1
+				require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
+				require.NoError(t, sConn.writeRow([]sqltypes.Value{sqltypes.NewVarChar("next")}))
+				require.NoError(t, sConn.writeEndResult(false, 0, 0, 0))
+				res, err := cConn.ExecuteFetch("select c from t", FETCH_ALL_ROWS, false)
+				require.NoError(t, err)
+				require.Len(t, res.Rows, 1)
+				assert.Equal(t, "next", res.Rows[0][0].ToString())
+			})
 		}
 	}
 }
