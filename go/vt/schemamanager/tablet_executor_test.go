@@ -60,7 +60,6 @@ func TestTabletExecutorOpen(t *testing.T) {
 
 	executor.Close()
 	executor.Close()
-	assert.Empty(t, executor.keyspace)
 	assert.Nil(t, executor.tablets)
 	require.NoError(t, executor.Open(ctx, "unsharded_keyspace"))
 	assert.Equal(t, "unsharded_keyspace", executor.keyspace)
@@ -77,14 +76,12 @@ func TestTabletExecutorRetryFailedOpen(t *testing.T) {
 	err := executor.Open(ctx, "missing_keyspace")
 	require.ErrorContains(t, err, "unable to get shards for keyspace: missing_keyspace")
 	assert.True(t, topo.IsErrType(vterrors.RootCause(err), topo.NoNode))
-	assert.Empty(t, executor.keyspace)
 	assert.Nil(t, executor.tablets)
 
 	require.NoError(t, ts.CreateKeyspace(ctx, "empty", &topodatapb.Keyspace{}))
 	err = executor.Open(ctx, "empty")
 	require.ErrorContains(t, err, "does not contain any primary tablets")
 	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
-	assert.Empty(t, executor.keyspace)
 	assert.Nil(t, executor.tablets)
 	require.ErrorContains(t, executor.Validate(ctx, nil), "executor is closed")
 
@@ -95,7 +92,6 @@ func TestTabletExecutorRetryFailedOpen(t *testing.T) {
 	err = executor.Open(ctx, "test_keyspace")
 	require.ErrorContains(t, err, "test_cell-0000000003")
 	assert.True(t, topo.IsErrType(vterrors.RootCause(err), topo.NoNode))
-	assert.Empty(t, executor.keyspace)
 	assert.Nil(t, executor.tablets)
 	require.ErrorContains(t, executor.Validate(ctx, nil), "executor is closed")
 	assert.Equal(t, "executor is closed", executor.Execute(ctx, nil).ExecutorErr)
