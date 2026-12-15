@@ -18,6 +18,7 @@ package topo
 
 import (
 	"context"
+	"log/slog"
 	"path"
 	"slices"
 	"strconv"
@@ -30,6 +31,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/vt/log/logtest"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/topo/topoproto"
@@ -282,7 +284,7 @@ func TestGetPrimaryTabletsWaitsForCellInfoRead(t *testing.T) {
 
 // TestGetPrimaryTabletsFailureCancelsOtherReads verifies that a failed
 // tablet read cancels the in-flight reads of its own cell and of other
-// cells.
+// cells, and that no read logs an error.
 func TestGetPrimaryTabletsFailureCancelsOtherReads(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		global := &repointConn{
@@ -305,6 +307,7 @@ func TestGetPrimaryTabletsFailureCancelsOtherReads(t *testing.T) {
 		zone1.stall = map[string]chan struct{}{missingFile: missing, siblingFile: release}
 		zone2.stall = map[string]chan struct{}{otherCellFile: release}
 		shards := []*ShardInfo{missingShard, siblingShard, otherCellShard}
+		logs := logtest.Capture(t, slog.LevelError)
 
 		call := startGetPrimaryTablets(t.Context(), ts, shards)
 		synctest.Wait()
@@ -321,6 +324,7 @@ func TestGetPrimaryTabletsFailureCancelsOtherReads(t *testing.T) {
 		synctest.Wait()
 		assert.False(t, zone1.hasServed(siblingFile), "read in the failed read's cell was not canceled")
 		assert.False(t, zone2.hasServed(otherCellFile), "read in the other cell was not canceled")
+		assert.Empty(t, logs.Records(t), "the failure is returned, not logged once per read")
 	})
 }
 
