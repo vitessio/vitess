@@ -444,12 +444,8 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 
 	for {
 		if !retried {
+			// Since Go 1.23, Reset leaves no stale tick in the channel to drain.
 			hbTimer.Reset(HeartbeatTime)
-			// Drain event if timer fired before reset.
-			select {
-			case <-hbTimer.C:
-			default:
-			}
 		}
 		retried = false
 
