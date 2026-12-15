@@ -32,20 +32,36 @@ type InsertGenerator struct {
 	buf    *strings.Builder
 	prefix string
 
-	state  string
-	dbname string
-	now    int64
+	state   string
+	dbname  string
+	now     int64
+	message *string
 }
 
 // NewInsertGenerator creates a new InsertGenerator.
 func NewInsertGenerator(state binlogdatapb.VReplicationWorkflowState, dbname string) *InsertGenerator {
+	return newInsertGenerator(state, dbname, nil)
+}
+
+// NewInsertGeneratorWithMessage creates an InsertGenerator that sets the message
+// in the same statement as the stream is created.
+func NewInsertGeneratorWithMessage(state binlogdatapb.VReplicationWorkflowState, dbname, message string) *InsertGenerator {
+	return newInsertGenerator(state, dbname, &message)
+}
+
+func newInsertGenerator(state binlogdatapb.VReplicationWorkflowState, dbname string, message *string) *InsertGenerator {
 	buf := &strings.Builder{}
-	buf.WriteString("insert into _vt.vreplication(workflow, source, pos, max_tps, max_replication_lag, cell, tablet_types, time_updated, transaction_timestamp, state, db_name, workflow_type, workflow_sub_type, defer_secondary_keys, options) values ")
+	buf.WriteString("insert into _vt.vreplication(workflow, source, pos, max_tps, max_replication_lag, cell, tablet_types, time_updated, transaction_timestamp, state, db_name, workflow_type, workflow_sub_type, defer_secondary_keys, options")
+	if message != nil {
+		buf.WriteString(", message")
+	}
+	buf.WriteString(") values ")
 	return &InsertGenerator{
-		buf:    buf,
-		state:  state.String(),
-		dbname: dbname,
-		now:    time.Now().Unix(),
+		buf:     buf,
+		state:   state.String(),
+		dbname:  dbname,
+		now:     time.Now().Unix(),
+		message: message,
 	}
 }
 
@@ -57,7 +73,7 @@ func (ig *InsertGenerator) AddRow(workflow string, bls *binlogdatapb.BinlogSourc
 		options = "{}"
 	}
 	protoutil.SortBinlogSourceTables(bls)
-	fmt.Fprintf(ig.buf, "%s(%v, %v, %v, %v, %v, %v, %v, %v, 0, %v, %v, %d, %d, %v, %v)",
+	fmt.Fprintf(ig.buf, "%s(%v, %v, %v, %v, %v, %v, %v, %v, 0, %v, %v, %d, %d, %v, %v",
 		ig.prefix,
 		encodeString(workflow),
 		encodeString(bls.String()),
@@ -74,6 +90,10 @@ func (ig *InsertGenerator) AddRow(workflow string, bls *binlogdatapb.BinlogSourc
 		deferSecondaryKeys,
 		encodeString(options),
 	)
+	if ig.message != nil {
+		fmt.Fprintf(ig.buf, ", %v", encodeString(*ig.message))
+	}
+	ig.buf.WriteString(")")
 	ig.prefix = ", "
 }
 
