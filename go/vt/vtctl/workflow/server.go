@@ -3460,6 +3460,14 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 	} else {
 		ts.logger.Infof("Reverse replication not requested, not creating reverse workflow %s on keyspace %s",
 			ts.reverseWorkflow, ts.sourceKeyspace)
+		if !req.DryRun && strings.HasSuffix(ts.WorkflowName(), reverseSuffix) {
+			// The original workflow was kept frozen until the switch committed.
+			// Leave it stopped, but no longer frozen, just as when it was created
+			// without reverse replication before we preserved the marker.
+			if err := ts.clearReverseVReplicationMessage(ctx); err != nil {
+				return handleError("failed to clear the reverse workflow's frozen message", err)
+			}
+		}
 	}
 
 	ts.logger.Infof("Marking workflow frozen %s.%s", ts.targetKeyspace, ts.workflow)
