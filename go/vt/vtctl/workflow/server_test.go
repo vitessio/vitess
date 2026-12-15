@@ -2310,9 +2310,9 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 					if tabletType != topodatapb.TabletType_PRIMARY {
 						suffix = "@" + strings.ToLower(tabletType.String())
 					}
-					toKs, fromKs := tc.sourceKeyspace.KeyspaceName, tc.targetKeyspace.KeyspaceName
+					fromKs, toKs := tc.sourceKeyspace.KeyspaceName, tc.targetKeyspace.KeyspaceName
 					if tc.req.Direction == int32(DirectionBackward) {
-						fromKs, toKs = toKs, fromKs
+						toKs = fromKs
 					}
 					expectedKrrs.Rules = append(expectedKrrs.Rules, &vschemapb.KeyspaceRoutingRule{
 						FromKeyspace: fromKs + suffix,
