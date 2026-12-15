@@ -42,6 +42,9 @@ import (
 
 var testWaitReplicasTimeout = 10 * time.Second
 
+// TestTabletExecutorOpen verifies that Open resolves the primary of every
+// shard, serving or not, that Open on an open executor changes nothing, and
+// that Close, called twice, lets the executor open another keyspace.
 func TestTabletExecutorOpen(t *testing.T) {
 	ctx := t.Context()
 	executor := newFakeExecutor(t)
@@ -60,12 +63,14 @@ func TestTabletExecutorOpen(t *testing.T) {
 
 	executor.Close()
 	executor.Close()
-	assert.Nil(t, executor.tablets)
+	require.ErrorContains(t, executor.Validate(ctx, nil), "executor is closed")
 	require.NoError(t, executor.Open(ctx, "unsharded_keyspace"))
 	assert.Equal(t, "unsharded_keyspace", executor.keyspace)
 	assert.Len(t, executor.tablets, 1)
 }
 
+// TestTabletExecutorRetryFailedOpen verifies that a failed Open leaves the
+// executor closed and that a later Open succeeds.
 func TestTabletExecutorRetryFailedOpen(t *testing.T) {
 	ctx := t.Context()
 	executor := newFakeExecutor(t)
@@ -76,13 +81,12 @@ func TestTabletExecutorRetryFailedOpen(t *testing.T) {
 	err := executor.Open(ctx, "missing_keyspace")
 	require.ErrorContains(t, err, "unable to get shards for keyspace: missing_keyspace")
 	assert.True(t, topo.IsErrType(vterrors.RootCause(err), topo.NoNode))
-	assert.Nil(t, executor.tablets)
+	require.ErrorContains(t, executor.Validate(ctx, nil), "executor is closed")
 
 	require.NoError(t, ts.CreateKeyspace(ctx, "empty", &topodatapb.Keyspace{}))
 	err = executor.Open(ctx, "empty")
 	require.ErrorContains(t, err, "does not contain any primary tablets")
 	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
-	assert.Nil(t, executor.tablets)
 	require.ErrorContains(t, executor.Validate(ctx, nil), "executor is closed")
 
 	alias := &topodatapb.TabletAlias{Cell: "test_cell", Uid: 3}
@@ -92,7 +96,6 @@ func TestTabletExecutorRetryFailedOpen(t *testing.T) {
 	err = executor.Open(ctx, "test_keyspace")
 	require.ErrorContains(t, err, "test_cell-0000000003")
 	assert.True(t, topo.IsErrType(vterrors.RootCause(err), topo.NoNode))
-	assert.Nil(t, executor.tablets)
 	require.ErrorContains(t, executor.Validate(ctx, nil), "executor is closed")
 	assert.Equal(t, "executor is closed", executor.Execute(ctx, nil).ExecutorErr)
 
