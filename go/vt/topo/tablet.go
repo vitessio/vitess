@@ -266,9 +266,6 @@ func (ts *Server) GetPrimaryTablets(ctx context.Context, shards []*ShardInfo) ([
 	if err := group.Wait(); err != nil {
 		return nil, err
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	return tablets, nil
 }
 
