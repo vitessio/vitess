@@ -2854,8 +2854,11 @@ func (s *Server) WorkflowSwitchTraffic(ctx context.Context, req *vtctldatapb.Wor
 	// Allow only an explicit backward request: a workflow whose traffic an
 	// older release already switched must still be able to reverse it. Any
 	// other direction value, including one that is neither forward nor
-	// backward, would reach the forward switch, so it is checked.
-	if direction != DirectionBackward {
+	// backward, would reach the forward switch, so it is checked. A backward
+	// request for a _reverse workflow is checked too, since the redirect below
+	// would load the original workflow and switch it forward. The name is used
+	// because getWorkflowState does not set IsReverse for CreateLookupIndex.
+	if direction != DirectionBackward || strings.HasSuffix(req.Workflow, reverseSuffix) {
 		if err := validateMigrationWorkflowType(ts, "SwitchTraffic"); err != nil {
 			return nil, err
 		}

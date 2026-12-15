@@ -2036,6 +2036,57 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 			},
 		},
 		{
+			// The backward exemption must not reach a Materialize workflow
+			// through its _reverse workflow: the redirect would load the
+			// original workflow and switch its traffic forward again.
+			name: "backward through the _reverse workflow of a reversed Materialize workflow",
+			sourceKeyspace: &testKeyspace{
+				KeyspaceName: sourceKeyspaceName,
+				ShardNames:   []string{"0"},
+			},
+			targetKeyspace: &testKeyspace{
+				KeyspaceName: targetKeyspaceName,
+				ShardNames:   []string{"-80", "80-"},
+			},
+			req: &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:    sourceKeyspaceName,
+				Workflow:    workflowName + reverseSuffix,
+				Direction:   int32(DirectionBackward),
+				TabletTypes: allTabletTypes,
+			},
+			preFunc: func(env *testEnv) {
+				workflowType := binlogdatapb.VReplicationWorkflowType_Materialize
+				env.tmc.workflowType = &workflowType
+			},
+			setUp: func(t *testing.T, env *testEnv) {
+				env.tmc.reverse.Store(true)
+				// The routing rules as they are after the traffic was
+				// switched and then reversed: back on the source.
+				env.updateTableRoutingRules(t, ctx, allTabletTypes, []string{tableName},
+					sourceKeyspaceName, targetKeyspaceName, sourceKeyspaceName)
+			},
+			expectQueries: func(env *testEnv, source, target *testKeyspace) {},
+			check: func(t *testing.T, env *testEnv, err error) {
+				require.EqualError(t, err, "invalid action for Materialize workflow: SwitchTraffic")
+				require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+				rr, err := env.ts.GetRoutingRules(ctx)
+				require.NoError(t, err)
+				for _, rule := range rr.Rules {
+					require.Equal(t, []string{sourceKeyspaceName + "." + tableName}, rule.ToTables, "routing rule for %s", rule.FromTable)
+				}
+				for _, keyspace := range []string{sourceKeyspaceName, targetKeyspaceName} {
+					shards, err := env.ts.GetShardNames(ctx, keyspace)
+					require.NoError(t, err)
+					for _, shardName := range shards {
+						si, err := env.ts.GetShard(ctx, keyspace, shardName)
+						require.NoError(t, err)
+						require.False(t, hasDeniedTableEntry(si), "denied tables in %s/%s", keyspace, shardName)
+					}
+				}
+			},
+			wantErr: true,
+		},
+		{
 			name: "backward for read-only tablets",
 			sourceKeyspace: &testKeyspace{
 				KeyspaceName: sourceKeyspaceName,
