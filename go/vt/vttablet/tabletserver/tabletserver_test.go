@@ -33,6 +33,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -2037,6 +2038,52 @@ func TestQueryAsString(t *testing.T) {
 	query = queryAsString(longSql, longBv, false, false, parser)
 	want = "Sql: \"select * from test_table_loooooooooooooooooooooooooooooooooooong\", BindVars: {bv1: \"type:INT64 value:\\\"1111111111\\\"\"bv2: \"type:INT64 value:\\\"2222222222\\\"\"bv3: \"type:INT64 value:\\\"3333333333\\\"\"bv4: \"type:INT64 value:\\\"4444444444\\\"\"}"
 	assert.Equal(t, want, query)
+}
+
+func TestQueryAsStringBindVariableUTF8Truncation(t *testing.T) {
+	for _, char := range []string{"é", "界", "😀"} {
+		t.Run(char, func(t *testing.T) {
+			bindVars := map[string]*querypb.BindVariable{
+				"v": sqltypes.StringBindVariable("ab" + char + strings.Repeat("x", 32)),
+			}
+			bv := fmt.Sprintf("BindVars: {v: %q}", fmt.Sprintf("%v", bindVars["v"]))
+			start := strings.Index(bv, char)
+			require.GreaterOrEqual(t, start, 0)
+			marker := " " + sqlparser.TruncationText
+			tests := []struct {
+				name string
+				max  int
+				want string
+			}{
+				{name: "disabled", max: 0, want: bv},
+				{name: "small", max: 1, want: sqlparser.TruncationText},
+				{name: "small boundary", max: 12, want: sqlparser.TruncationText},
+				{name: "first prefix", max: 13, want: bv[:13-len(marker)] + marker},
+				{name: "before", max: start + len(marker), want: bv[:start] + marker},
+				{name: "inside first byte", max: start + 1 + len(marker), want: bv[:start] + marker},
+				{name: "inside last byte", max: start + len(char) - 1 + len(marker), want: bv[:start] + marker},
+				{name: "after", max: start + len(char) + len(marker), want: bv[:start+len(char)] + marker},
+				{name: "exact fit", max: len(bv), want: bv},
+				{name: "below limit", max: len(bv) + 1, want: bv},
+			}
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					parser, err := sqlparser.New(sqlparser.Options{
+						MySQLServerVersion: config.DefaultMySQLVersion,
+						TruncateErrLen:     tt.max,
+					})
+					require.NoError(t, err)
+					got := queryAsString("", bindVars, false, true, parser)
+					assert.Equal(t, "Sql: \"\", "+tt.want, got)
+					assert.True(t, utf8.ValidString(got))
+					if tt.max > 12 {
+						assert.LessOrEqual(t, len(strings.TrimPrefix(got, "Sql: \"\", ")), tt.max)
+					}
+					assert.Equal(t, "Sql: \"\", "+bv, queryAsString("", bindVars, false, false, parser))
+				})
+			}
+		})
+	}
 }
 
 // testLogState holds the shared mutable state for testLogHandler instances.
