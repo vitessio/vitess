@@ -948,6 +948,14 @@ func TestUpdateVReplicationWorkflow(t *testing.T) {
 	copying := sqltypes.MakeTestResult(copyStatusFields, "1")
 
 	invalidState := binlogdatapb.VReplicationWorkflowState(9999)
+	anyOrder := tabletmanagerdatapb.TabletSelectionPreference_ANY
+	unknown := tabletmanagerdatapb.TabletSelectionPreference_UNKNOWN
+	// The update of a stopped stream that keeps its cells, for the cases
+	// that only check the tablet_types that are written.
+	stoppedQuery := func(tabletTypes string) string {
+		return fmt.Sprintf(`update _vt.vreplication set state = 'Stopped', source = '%s', cell = '%s', tablet_types = '%s', message = '' where id in (%d)`,
+			blsStr, cells[0], tabletTypes, vreplID)
+	}
 
 	tests := []struct {
 		name                     string
@@ -955,6 +963,7 @@ func TestUpdateVReplicationWorkflow(t *testing.T) {
 		query                    string
 		isCopying                bool
 		initiallyNonEmptyMessage bool
+		initialTabletTypes       string // The stream's tablet_types, if not the default.
 		wantErr                  string
 	}{
 		{
@@ -1084,6 +1093,101 @@ func TestUpdateVReplicationWorkflow(t *testing.T) {
 				keyspace, shard, "zone2", vreplID),
 		},
 		{
+			// This is what a workflow stop and start sends, and what the
+			// materializer sends to start the streams that it created.
+			name:               "no preference, in_order is kept",
+			initialTabletTypes: "in_order:rdonly,replica",
+			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
+				Workflow:    workflow,
+				State:       &stopped,
+				Cells:       textutil.SimulatedNullStringSlice,
+				TabletTypes: textutil.SimulatedNullTabletTypeSlice,
+			},
+			query: stoppedQuery("in_order:rdonly,replica"),
+		},
+		{
+			name:               "UNKNOWN, in_order is kept",
+			initialTabletTypes: "in_order:rdonly,replica",
+			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
+				Workflow:                  workflow,
+				State:                     &stopped,
+				Cells:                     textutil.SimulatedNullStringSlice,
+				TabletTypes:               textutil.SimulatedNullTabletTypeSlice,
+				TabletSelectionPreference: &unknown,
+			},
+			query: stoppedQuery("in_order:rdonly,replica"),
+		},
+		{
+			name:               "new tablet types, no preference, in_order is kept",
+			initialTabletTypes: "in_order:rdonly,replica",
+			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
+				Workflow:    workflow,
+				State:       &stopped,
+				Cells:       textutil.SimulatedNullStringSlice,
+				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_PRIMARY},
+			},
+			query: stoppedQuery("in_order:replica,primary"),
+		},
+		{
+			// This is what Workflow update sends without --tablet-types-in-order.
+			name:               "new tablet types, UNKNOWN, in_order is kept",
+			initialTabletTypes: "in_order:rdonly,replica",
+			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
+				Workflow:                  workflow,
+				State:                     &stopped,
+				Cells:                     textutil.SimulatedNullStringSlice,
+				TabletTypes:               []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_PRIMARY},
+				TabletSelectionPreference: &unknown,
+			},
+			query: stoppedQuery("in_order:replica,primary"),
+		},
+		{
+			// An explicit ANY is the only way that an update with tablet types
+			// removes the hint.
+			name:               "ANY, in_order is removed",
+			initialTabletTypes: "in_order:rdonly,replica",
+			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
+				Workflow:                  workflow,
+				State:                     &stopped,
+				Cells:                     textutil.SimulatedNullStringSlice,
+				TabletTypes:               textutil.SimulatedNullTabletTypeSlice,
+				TabletSelectionPreference: &anyOrder,
+			},
+			query: stoppedQuery("rdonly,replica"),
+		},
+		{
+			name:               "tablet types cleared, no preference, no in_order without tablet types",
+			initialTabletTypes: "in_order:rdonly,replica",
+			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
+				Workflow: workflow,
+				State:    &stopped,
+				Cells:    textutil.SimulatedNullStringSlice,
+			},
+			query: stoppedQuery(""),
+		},
+		{
+			name:               "tablet types cleared, INORDER, no in_order without tablet types",
+			initialTabletTypes: "rdonly,replica",
+			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
+				Workflow:                  workflow,
+				State:                     &stopped,
+				Cells:                     textutil.SimulatedNullStringSlice,
+				TabletSelectionPreference: &inOrder,
+			},
+			query: stoppedQuery(""),
+		},
+		{
+			name:               "tablet types cleared, UNKNOWN, no in_order without tablet types",
+			initialTabletTypes: "in_order:rdonly,replica",
+			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
+				Workflow:                  workflow,
+				State:                     &stopped,
+				Cells:                     textutil.SimulatedNullStringSlice,
+				TabletSelectionPreference: &unknown,
+			},
+			query: stoppedQuery(""),
+		},
+		{
 			name: "invalid state value",
 			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
 				Workflow:    workflow,
@@ -1113,9 +1217,13 @@ func TestUpdateVReplicationWorkflow(t *testing.T) {
 
 			// These are the same for each RPC call.
 			tenv.tmc.tablets[tabletUID].vrdbClient.ExpectRequest("use "+sidecar.GetIdentifier(), &sqltypes.Result{}, nil)
-			if tt.initiallyNonEmptyMessage {
+			switch {
+			case tt.initiallyNonEmptyMessage:
 				tenv.tmc.tablets[tabletUID].vrdbClient.ExpectRequest(selectQuery, selectResNonEmptyMessage, nil)
-			} else {
+			case tt.initialTabletTypes != "":
+				tenv.tmc.tablets[tabletUID].vrdbClient.ExpectRequest(selectQuery, sqltypes.MakeTestResult(selectRes.Fields,
+					fmt.Sprintf("%d|%s|%s|%s|Running|", vreplID, blsStr, cells[0], tt.initialTabletTypes)), nil)
+			default:
 				tenv.tmc.tablets[tabletUID].vrdbClient.ExpectRequest(selectQuery, selectRes, nil)
 			}
 			if tt.wantErr == "" {
@@ -1141,159 +1249,6 @@ func TestUpdateVReplicationWorkflow(t *testing.T) {
 			} else {
 				require.ErrorIs(t, err, errShortCircuit)
 			}
-		})
-	}
-}
-
-// TestUpdateVReplicationWorkflowKeepsInOrder confirms that an update that
-// does not set a tablet selection preference keeps the in_order hint of a
-// stream, and that the hint is not written when the tablet types are cleared.
-func TestUpdateVReplicationWorkflowKeepsInOrder(t *testing.T) {
-	ctx := t.Context()
-	workflow := "testwf"
-	keyspace := "testks"
-	vreplID := 1
-	tabletUID := 100
-
-	tenv := newTestEnv(t, ctx, keyspace, []string{shard})
-	defer tenv.close()
-
-	tablet := tenv.addTablet(t, tabletUID, keyspace, shard)
-	defer tenv.deleteTablet(tablet.tablet)
-
-	parsed := sqlparser.BuildParsedQuery(sqlSelectVReplicationWorkflowConfig, sidecar.GetIdentifier(), ":wf", ":db")
-	bindVars := map[string]*querypb.BindVariable{
-		"wf": sqltypes.StringBindVariable(workflow),
-		"db": sqltypes.StringBindVariable(tenv.dbName),
-	}
-	selectQuery, err := parsed.GenerateQuery(bindVars, nil)
-	require.NoError(t, err)
-	blsStr := fmt.Sprintf(`keyspace:"%s" shard:"%s" filter:{rules:{match:"corder" filter:"select * from corder"}}`, keyspace, shard)
-	selectRes := func(tabletTypes string) *sqltypes.Result {
-		return sqltypes.MakeTestResult(
-			sqltypes.MakeTestFields(
-				"id|source|cell|tablet_types|state|message",
-				"int64|varchar|varchar|varchar|varchar|varbinary",
-			),
-			fmt.Sprintf("%d|%s|zone1|%s|Running|", vreplID, blsStr, tabletTypes),
-		)
-	}
-	idQuery, err := sqlparser.ParseAndBind("select id from _vt.vreplication where id = %a",
-		sqltypes.Int64BindVariable(int64(vreplID)))
-	require.NoError(t, err)
-	idRes := sqltypes.MakeTestResult(
-		sqltypes.MakeTestFields(
-			"id",
-			"int64",
-		),
-		strconv.Itoa(vreplID),
-	)
-
-	stopped := binlogdatapb.VReplicationWorkflowState_Stopped
-	anyOrder := tabletmanagerdatapb.TabletSelectionPreference_ANY
-	unknown := tabletmanagerdatapb.TabletSelectionPreference_UNKNOWN
-
-	tests := []struct {
-		name            string
-		tabletTypes     string // The current value in the stream.
-		request         *tabletmanagerdatapb.UpdateVReplicationWorkflowRequest
-		wantTabletTypes string
-	}{
-		{
-			// This is what a workflow stop and start sends, and what
-			// the materializer sends to start the streams it created.
-			name:        "state only, in_order is kept",
-			tabletTypes: "in_order:rdonly,replica",
-			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
-				Workflow:    workflow,
-				State:       &stopped,
-				Cells:       textutil.SimulatedNullStringSlice,
-				TabletTypes: textutil.SimulatedNullTabletTypeSlice,
-			},
-			wantTabletTypes: "in_order:rdonly,replica",
-		},
-		{
-			name:        "new tablet types, in_order is kept",
-			tabletTypes: "in_order:rdonly,replica",
-			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
-				Workflow:    workflow,
-				State:       &stopped,
-				Cells:       textutil.SimulatedNullStringSlice,
-				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_PRIMARY},
-			},
-			wantTabletTypes: "in_order:replica,primary",
-		},
-		{
-			// ANY is now the only way to remove the hint.
-			name:        "ANY, in_order is removed",
-			tabletTypes: "in_order:rdonly,replica",
-			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
-				Workflow:                  workflow,
-				State:                     &stopped,
-				Cells:                     textutil.SimulatedNullStringSlice,
-				TabletTypes:               textutil.SimulatedNullTabletTypeSlice,
-				TabletSelectionPreference: &anyOrder,
-			},
-			wantTabletTypes: "rdonly,replica",
-		},
-		{
-			name:        "tablet types cleared, no in_order without tablet types",
-			tabletTypes: "in_order:rdonly,replica",
-			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
-				Workflow: workflow,
-				State:    &stopped,
-				Cells:    textutil.SimulatedNullStringSlice,
-			},
-			wantTabletTypes: "",
-		},
-		{
-			name:        "tablet types cleared with INORDER, no in_order without tablet types",
-			tabletTypes: "rdonly,replica",
-			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
-				Workflow:                  workflow,
-				State:                     &stopped,
-				Cells:                     textutil.SimulatedNullStringSlice,
-				TabletSelectionPreference: &inOrder,
-			},
-			wantTabletTypes: "",
-		},
-		{
-			name:        "tablet types cleared with UNKNOWN, no in_order without tablet types",
-			tabletTypes: "in_order:rdonly,replica",
-			request: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
-				Workflow:                  workflow,
-				State:                     &stopped,
-				Cells:                     textutil.SimulatedNullStringSlice,
-				TabletSelectionPreference: &unknown,
-			},
-			wantTabletTypes: "",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// This is needed because MockDBClient uses t.Fatal()
-			// which doesn't play well with subtests.
-			defer func() {
-				if err := recover(); err != nil {
-					require.Failf(t, "panic in test", "Recovered from panic: %v, stack: %s", err, debug.Stack())
-				}
-			}()
-
-			vrdbClient := tenv.tmc.tablets[tabletUID].vrdbClient
-			query := fmt.Sprintf(`update _vt.vreplication set state = 'Stopped', source = '%s', cell = 'zone1', tablet_types = '%s', message = '' where id in (%d)`,
-				blsStr, tt.wantTabletTypes, vreplID)
-			vrdbClient.ExpectRequest("use "+sidecar.GetIdentifier(), &sqltypes.Result{}, nil)
-			vrdbClient.ExpectRequest(selectQuery, selectRes(tt.tabletTypes), nil)
-			vrdbClient.ExpectRequest("use "+sidecar.GetIdentifier(), &sqltypes.Result{}, nil)
-			vrdbClient.ExpectRequest(idQuery, idRes, nil)
-			// This is our expected query, which will also short circuit
-			// the test with an error as at this point we've tested what
-			// we wanted to test.
-			vrdbClient.ExpectRequest(query, &sqltypes.Result{RowsAffected: 1}, errShortCircuit)
-			_, err := tenv.tmc.tablets[tabletUID].tm.UpdateVReplicationWorkflow(ctx, tt.request)
-			vrdbClient.Wait()
-			require.ErrorIs(t, err, errShortCircuit)
 		})
 	}
 }
