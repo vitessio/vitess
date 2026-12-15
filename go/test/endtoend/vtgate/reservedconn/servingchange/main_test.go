@@ -116,6 +116,12 @@ func TestServingChange(t *testing.T) {
 
 	// changing rdonly tablet to spare (non serving).
 	rdonlyTablet := clusterInstance.Keyspaces[0].Shards[0].Rdonly()
+	// Baseline before the type change, so the assertions below cannot be
+	// satisfied by releases from the setup or an earlier attempt.
+	releaseCountBefore := tabletQueryCount(t, rdonlyTablet, "RELEASE")
+	reservedBefore := tabletActiveReservedCount(t, rdonlyTablet)
+	require.Positive(t, reservedBefore, "the setup should have reserved a connection on the old tablet")
+
 	err = clusterInstance.VtctldClientProcess.ExecuteCommand("ChangeTabletType", rdonlyTablet.Alias, "replica")
 	require.NoError(t, err)
 	rdonlyTablet.Type = "replica"
@@ -127,13 +133,15 @@ func TestServingChange(t *testing.T) {
 	// The failed query dropped the reserved connection on the old tablet,
 	// which changed type to replica. vtgate must release it on the old tablet
 	// before resetting the shard session, and the tablet must accept the
-	// release even though its type changed. Wait for the RELEASE count to
-	// reach 1, well before the reserved connection could time out and the
-	// transaction killer would have to reclaim it (asserted to stay at 0).
+	// release even though its type changed. Wait for a new RELEASE well before
+	// the reserved connection could time out and the transaction killer would
+	// have to reclaim it (asserted to stay at 0).
 	require.Eventually(t, func() bool {
-		return tabletQueryCount(t, rdonlyTablet, "RELEASE") >= 1
-	}, 30*time.Second, 500*time.Millisecond,
+		return tabletQueryCount(t, rdonlyTablet, "RELEASE") > releaseCountBefore
+	}, 10*time.Second, 100*time.Millisecond,
 		"the old tablet should have received a Release for the dropped reserved connection")
+	assert.Less(t, tabletActiveReservedCount(t, rdonlyTablet), reservedBefore,
+		"the reserved connection should be closed on the old tablet")
 	assert.Zero(t, tabletKillCounter(t, rdonlyTablet, "ReservedConnection"),
 		"the transaction killer must not have had to kill the reserved connection")
 
@@ -220,4 +228,21 @@ func tabletKillCounter(t *testing.T, tablet *cluster.Vttablet, queryType string)
 	kills, _ := vars["Kills"].(map[string]any)
 	count, _ := kills[queryType].(float64)
 	return int(count)
+}
+
+// tabletActiveReservedCount reads the published UserActiveReservedCount var on
+// the tablet, summed over all callers: the reserved connections currently held
+// there, whether or not they are in a transaction.
+func tabletActiveReservedCount(t *testing.T, tablet *cluster.Vttablet) int {
+	t.Helper()
+	vars := tablet.VttabletProcess.GetVars()
+	require.NotNil(t, vars)
+	byCaller, _ := vars["UserActiveReservedCount"].(map[string]any)
+	total := 0
+	for _, count := range byCaller {
+		value, ok := count.(float64)
+		require.True(t, ok, "unexpected UserActiveReservedCount value %v", count)
+		total += int(value)
+	}
+	return total
 }

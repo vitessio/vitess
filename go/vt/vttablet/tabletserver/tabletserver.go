@@ -83,11 +83,6 @@ import (
 // logPoolFull is for throttling transaction / query pool full messages in the log.
 var logPoolFull = logutil.NewThrottledLogger("PoolFull", 1*time.Minute)
 
-// releaseTimeout bounds a Release call. It only closes a reserved connection
-// or rolls back a transaction, so a short fixed timeout is enough, even for
-// releases that run detached from a dead caller context.
-const releaseTimeout = 5 * time.Second
-
 var logComputeRowSerializerKey = logutil.NewThrottledLogger("ComputeRowSerializerKey", 1*time.Minute)
 
 // TabletServer implements the RPC interface for the query service.
@@ -1891,14 +1886,8 @@ func (tsv *TabletServer) Release(ctx context.Context, target *querypb.Target, tr
 	if reservedID == 0 && transactionID == 0 {
 		return vterrors.NewErrorf(vtrpcpb.Code_INVALID_ARGUMENT, vterrors.NoSuchSession, "connection ID and transaction ID do not exist")
 	}
-	// The caller may be dropping a reserved connection after a
-	// connection-level failure, in which case its context can already be dead
-	// or cancelled. The cleanup must still happen on the tablet, otherwise the
-	// reserved connection lingers until the transaction killer reclaims it, so
-	// run the release on a context detached from the caller's.
-	ctx = context.WithoutCancel(ctx)
 	return tsv.execRequestIgnoringTargetType(
-		ctx, releaseTimeout,
+		ctx, tsv.loadQueryTimeout(),
 		"Release", "", nil,
 		target, nil, true, /* allowOnShutdown */
 		func(ctx context.Context, logStats *tabletenv.LogStats) error {
