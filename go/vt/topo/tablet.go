@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"path"
 	"slices"
 	"sort"
@@ -29,7 +28,6 @@ import (
 	"time"
 
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/sync/semaphore"
 
 	"vitess.io/vitess/go/event"
 	"vitess.io/vitess/go/netutil"
@@ -218,10 +216,8 @@ func getTabletFromConn(ctx context.Context, conn cellReader, alias *topodatapb.T
 	}, nil
 }
 
-// GetPrimaryTablets reads the tablets named by the shards' primary aliases
-// in shard order. It returns no tablets if any alias or record is missing
-// or any read fails. Each cell connects before its tablet reads start, so
-// a failed connection is not retried once per shard.
+// GetPrimaryTablets returns the primary tablet of each shard, in the order
+// of shards. It returns no tablets if any primary cannot be read.
 func (ts *Server) GetPrimaryTablets(ctx context.Context, shards []*ShardInfo) ([]*TabletInfo, error) {
 	if err := ctx.Err(); err != nil || len(shards) == 0 {
 		return nil, err
@@ -230,7 +226,7 @@ func (ts *Server) GetPrimaryTablets(ctx context.Context, shards []*ShardInfo) ([
 	span.Annotate("num_shards", len(shards))
 	defer span.Finish()
 
-	byCell := make(map[string][]int)
+	var cells []string
 	for i, shard := range shards {
 		if shard == nil || shard.Shard == nil {
 			return nil, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "nil shard at index %d", i)
@@ -238,39 +234,32 @@ func (ts *Server) GetPrimaryTablets(ctx context.Context, shards []*ShardInfo) ([
 		if !shard.HasPrimary() {
 			return nil, vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "shard %s/%s does not have a primary", shard.Keyspace(), shard.ShardName())
 		}
-		cell := shard.PrimaryAlias.Cell
-		byCell[cell] = append(byCell[cell], i)
+		if !slices.Contains(cells, shard.PrimaryAlias.Cell) {
+			cells = append(cells, shard.PrimaryAlias.Cell)
+		}
+	}
+
+	cis := ts.readCellInfos(ctx, cells, false /*strongRead*/)
+	defer cis.wait()
+	connForCell := ts.connForCellInfos(cis)
+	conns := make(map[string]cellReader, len(cells))
+	for _, cell := range cells {
+		conn, err := connForCell(ctx, cell)
+		if err != nil {
+			return nil, vterrors.Wrapf(err, "unable to get connection for cell %s", cell)
+		}
+		conns[cell] = conn
 	}
 
 	group, groupCtx := errgroup.WithContext(ctx)
-	cis := ts.readCellInfos(groupCtx, slices.Collect(maps.Keys(byCell)), false /*strongRead*/)
-	defer cis.wait()
-	connForCell := ts.connForCellInfos(cis)
 	tablets := make([]*TabletInfo, len(shards))
-	concurrency := max(int64(1), DefaultReadConcurrency)
-
-	for cell, indexes := range byCell {
+	for i, shard := range shards {
 		group.Go(func() error {
-			conn, err := connForCell(groupCtx, cell)
+			tablet, err := getTabletFromConn(groupCtx, conns[shard.PrimaryAlias.Cell], shard.PrimaryAlias)
 			if err != nil {
-				return vterrors.Wrapf(err, "unable to get connection for cell %s", cell)
+				return primaryTabletError(shard, err)
 			}
-			sem := semaphore.NewWeighted(concurrency)
-			for _, i := range indexes {
-				if err := sem.Acquire(groupCtx, 1); err != nil {
-					return nil
-				}
-				group.Go(func() error {
-					defer sem.Release(1)
-					shard := shards[i]
-					tablet, err := getTabletFromConn(groupCtx, conn, shard.PrimaryAlias)
-					if err != nil {
-						return primaryTabletError(shard, err)
-					}
-					tablets[i] = tablet
-					return nil
-				})
-			}
+			tablets[i] = tablet
 			return nil
 		})
 	}

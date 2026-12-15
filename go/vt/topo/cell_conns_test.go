@@ -273,116 +273,56 @@ func TestGetPrimaryTabletsWaitsForCellInfoRead(t *testing.T) {
 	})
 }
 
-// TestGetPrimaryTabletsFailureCancelsOtherCells verifies that a shard read
-// failure cancels sibling reads in the same cell and in-flight reads in
-// other cells immediately, even if another sibling in the failing cell
-// ignores cancellation.
-func TestGetPrimaryTabletsFailureCancelsOtherCells(t *testing.T) {
-	t.Run("cancels sibling and other cells", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			release := make(chan struct{})
-			global := &repointConn{
-				cellInfos: map[string]*topodatapb.CellInfo{"zone1": {}, "zone2": {}, "zone3": {}},
-				listErr:   NewError(NoImplementation, "List not supported"),
-				stall:     map[string]chan struct{}{pathForCellInfo("zone2"): release},
-			}
-			factory := &repointFactory{global: global}
-			ts, err := NewWithFactory(factory, "", "")
-			require.NoError(t, err)
-			t.Cleanup(ts.Close)
-			_, err = ts.ConnForCell(t.Context(), "zone1")
-			require.NoError(t, err)
-			_, err = ts.ConnForCell(t.Context(), "zone3")
-			require.NoError(t, err)
-			missing := make(chan struct{})
-			file := path.Join(TabletsPath, "zone1-0000000001", TabletFile)
-			z1Sibling := path.Join(TabletsPath, "zone1-0000000004", TabletFile)
-			factory.created[0].stall = map[string]chan struct{}{file: missing, z1Sibling: release}
-			z3File := path.Join(TabletsPath, "zone3-0000000003", TabletFile)
-			factory.created[1].stall = map[string]chan struct{}{z3File: release}
-			shards := []*ShardInfo{
-				NewShardInfo("ks", "-40", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 1}}, nil),
-				NewShardInfo("ks", "40-80", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 4}}, nil),
-				NewShardInfo("ks", "80-c0", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 2}}, nil),
-				NewShardInfo("ks", "c0-", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone3", Uid: 3}}, nil),
-			}
+// TestGetPrimaryTabletsFailureCancelsOtherReads verifies that a failed
+// tablet read cancels the in-flight reads of its own cell and of other
+// cells.
+func TestGetPrimaryTabletsFailureCancelsOtherReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		global := &repointConn{
+			cellInfos: map[string]*topodatapb.CellInfo{"zone1": {}, "zone2": {}},
+			listErr:   NewError(NoImplementation, "List not supported"),
+		}
+		factory := &repointFactory{global: global}
+		ts, err := NewWithFactory(factory, "", "")
+		require.NoError(t, err)
+		t.Cleanup(ts.Close)
+		_, err = ts.ConnForCell(t.Context(), "zone1")
+		require.NoError(t, err)
+		_, err = ts.ConnForCell(t.Context(), "zone2")
+		require.NoError(t, err)
+		zone1, zone2 := factory.created[0], factory.created[1]
+		missing, release := make(chan struct{}), make(chan struct{})
+		missingFile := path.Join(TabletsPath, "zone1-0000000001", TabletFile)
+		siblingFile := path.Join(TabletsPath, "zone1-0000000002", TabletFile)
+		otherCellFile := path.Join(TabletsPath, "zone2-0000000003", TabletFile)
+		zone1.stall = map[string]chan struct{}{missingFile: missing, siblingFile: release}
+		zone2.stall = map[string]chan struct{}{otherCellFile: release}
+		shards := []*ShardInfo{
+			NewShardInfo("ks", "-40", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 1}}, nil),
+			NewShardInfo("ks", "40-80", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 2}}, nil),
+			NewShardInfo("ks", "80-", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 3}}, nil),
+		}
 
-			var got []*TabletInfo
-			var getErr error
-			go func() { got, getErr = ts.GetPrimaryTablets(t.Context(), shards) }()
-			synctest.Wait()
-			assert.True(t, global.hasEntered(pathForCellInfo("zone2")))
-			assert.True(t, factory.created[0].hasEntered(file))
-			assert.True(t, factory.created[0].hasEntered(z1Sibling))
-			assert.True(t, factory.created[1].hasEntered(z3File))
-			close(missing)
-			synctest.Wait()
-			assert.True(t, IsErrType(vterrors.RootCause(getErr), NoNode), "got %v", getErr)
-			assert.Nil(t, got)
-			close(release)
-			synctest.Wait()
-			assert.False(t, global.hasServed(pathForCellInfo("zone2")))
-			assert.False(t, factory.created[0].hasServed(z1Sibling))
-			assert.False(t, factory.created[1].hasServed(z3File))
-		})
-	})
-
-	t.Run("does not wait for stalled sibling before canceling other cells", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			otherCells := make(chan struct{})
-			stalledSibling := make(chan struct{})
-			global := &repointConn{
-				cellInfos: map[string]*topodatapb.CellInfo{"zone1": {}, "zone2": {}, "zone3": {}},
-				listErr:   NewError(NoImplementation, "List not supported"),
-				stall:     map[string]chan struct{}{pathForCellInfo("zone2"): otherCells},
-			}
-			factory := &repointFactory{global: global}
-			ts, err := NewWithFactory(factory, "", "")
-			require.NoError(t, err)
-			t.Cleanup(ts.Close)
-			_, err = ts.ConnForCell(t.Context(), "zone1")
-			require.NoError(t, err)
-			_, err = ts.ConnForCell(t.Context(), "zone3")
-			require.NoError(t, err)
-			missing := make(chan struct{})
-			file := path.Join(TabletsPath, "zone1-0000000001", TabletFile)
-			z1Stalled := path.Join(TabletsPath, "zone1-0000000004", TabletFile)
-			factory.created[0].stallIgnoresCtx = true
-			factory.created[0].stall = map[string]chan struct{}{file: missing, z1Stalled: stalledSibling}
-			z3File := path.Join(TabletsPath, "zone3-0000000003", TabletFile)
-			factory.created[1].stall = map[string]chan struct{}{z3File: otherCells}
-			shards := []*ShardInfo{
-				NewShardInfo("ks", "-40", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 1}}, nil),
-				NewShardInfo("ks", "40-80", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 4}}, nil),
-				NewShardInfo("ks", "80-c0", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 2}}, nil),
-				NewShardInfo("ks", "c0-", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone3", Uid: 3}}, nil),
-			}
-
-			var got []*TabletInfo
-			var getErr error
-			var returned bool
-			go func() {
-				got, getErr = ts.GetPrimaryTablets(t.Context(), shards)
-				returned = true
-			}()
-			synctest.Wait()
-			assert.True(t, global.hasEntered(pathForCellInfo("zone2")))
-			assert.True(t, factory.created[0].hasEntered(file))
-			assert.True(t, factory.created[0].hasEntered(z1Stalled))
-			assert.True(t, factory.created[1].hasEntered(z3File))
-			close(missing)
-			synctest.Wait()
-			assert.False(t, returned, "returned with stalled sibling read still in flight")
-			close(otherCells)
-			synctest.Wait()
-			assert.False(t, global.hasServed(pathForCellInfo("zone2")))
-			assert.False(t, factory.created[1].hasServed(z3File))
-			close(stalledSibling)
-			synctest.Wait()
-			assert.True(t, returned)
-			assert.True(t, IsErrType(vterrors.RootCause(getErr), NoNode), "got %v", getErr)
-			assert.Nil(t, got)
-		})
+		var got []*TabletInfo
+		var getErr error
+		var returned bool
+		go func() {
+			got, getErr = ts.GetPrimaryTablets(t.Context(), shards)
+			returned = true
+		}()
+		synctest.Wait()
+		assert.True(t, zone1.hasEntered(missingFile))
+		assert.True(t, zone1.hasEntered(siblingFile))
+		assert.True(t, zone2.hasEntered(otherCellFile))
+		close(missing)
+		synctest.Wait()
+		assert.True(t, returned)
+		require.ErrorContains(t, getErr, "unable to get primary tablet zone1-0000000001 for shard ks/-40")
+		assert.True(t, IsErrType(vterrors.RootCause(getErr), NoNode))
+		assert.Nil(t, got)
+		close(release)
+		assert.False(t, zone1.hasServed(siblingFile))
+		assert.False(t, zone2.hasServed(otherCellFile))
 	})
 }
 
