@@ -36,6 +36,7 @@ import (
 	vtctldatapb "vitess.io/vitess/go/vt/proto/vtctldata"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
 )
@@ -475,6 +476,122 @@ func TestCancelMigration_TABLES(t *testing.T) {
 			for tabletID := range tc.queries {
 				assert.Empty(t, env.tmc.vrQueries[tabletID])
 			}
+		})
+	}
+}
+
+func TestCreateReverseVReplicationMessage(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reverse=%t", reverse), func(t *testing.T) {
+			ctx := t.Context()
+			sourceKeyspace := &testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}}
+			targetKeyspace := &testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"0"}}
+			env := newTestEnv(t, ctx, defaultCellName, sourceKeyspace, targetKeyspace)
+			defer env.close()
+			env.tmc.schema = map[string]*tabletmanagerdatapb.SchemaDefinition{
+				"t1": {TableDefinitions: []*tabletmanagerdatapb.TableDefinition{
+					{Name: "t1", Schema: "CREATE TABLE t1 (id BIGINT, PRIMARY KEY (id))"},
+				}},
+			}
+			env.tmc.reverse.Store(reverse)
+			keyspace, workflow := "targetks", "wf1"
+			tabletID, dbname, reverseWorkflow := 100, "vt_sourceks", "wf1_reverse"
+			if reverse {
+				keyspace, workflow = "sourceks", "wf1_reverse"
+				tabletID, dbname, reverseWorkflow = 200, "vt_targetks", "wf1"
+			}
+			ts, _, err := env.ws.getWorkflowState(ctx, keyspace, workflow)
+			require.NoError(t, err)
+			env.tmc.expectVRQuery(tabletID, fmt.Sprintf(sqlDeleteWorkflow, encodeString(dbname), encodeString(reverseWorkflow)), &sqltypes.Result{})
+			var insertQuery string
+			env.tmc.vrQueries[tabletID] = append(env.tmc.vrQueries[tabletID], &queryResult{
+				query:  "/insert into _vt.vreplication.*",
+				result: sqltypes.ResultToProto3(&sqltypes.Result{}),
+				beforeReturnHook: func(_ context.Context, _ *topodatapb.Tablet, query string) {
+					insertQuery = query
+				},
+			})
+			require.NoError(t, ts.createReverseVReplication(ctx))
+			stmt, err := env.ws.SQLParser().Parse(insertQuery)
+			require.NoError(t, err)
+			insert := stmt.(*sqlparser.Insert)
+			rows := insert.Rows.(sqlparser.Values)
+			require.Len(t, rows, 1)
+			messageFound := false
+			for i, column := range insert.Columns {
+				switch column.String() {
+				case "message":
+					messageFound = true
+					assert.Equal(t, "'FROZEN'", sqlparser.String(rows[0][i]))
+				case "state":
+					assert.Equal(t, "'Stopped'", sqlparser.String(rows[0][i]))
+				}
+			}
+			assert.Equal(t, reverse, messageFound)
+			env.tmc.expectVRQuery(tabletID, fmt.Sprintf("update _vt.vreplication set state='Running', message='' where db_name=%s and workflow=%s",
+				encodeString(dbname), encodeString(reverseWorkflow)), &sqltypes.Result{})
+			require.NoError(t, ts.startReverseVReplication(ctx))
+			assert.Empty(t, env.tmc.vrQueries[tabletID])
+		})
+	}
+}
+
+func TestReverseTrafficFrozenMessageWithoutReverseReplication(t *testing.T) {
+	for _, loseLock := range []bool{false, true} {
+		t.Run(fmt.Sprintf("loseLock=%t", loseLock), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+			defer cancel()
+			sourceKeyspace := &testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}}
+			targetKeyspace := &testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"0"}}
+			env := newTestEnv(t, ctx, defaultCellName, sourceKeyspace, targetKeyspace)
+			defer env.close()
+			env.tmc.schema = map[string]*tabletmanagerdatapb.SchemaDefinition{
+				"t1": {TableDefinitions: []*tabletmanagerdatapb.TableDefinition{
+					{Name: "t1", Schema: "CREATE TABLE t1 (id BIGINT, PRIMARY KEY (id))"},
+				}},
+			}
+			env.tmc.reverse.Store(true)
+			ts, state, err := env.ws.getWorkflowState(ctx, "sourceks", "wf1_reverse")
+			require.NoError(t, err)
+
+			env.tmc.expectVRQuery(200, "/select val from _vt.resharding_journal where id=", &sqltypes.Result{})
+			for range lockTablesCycles {
+				env.tmc.expectVRQuery(200, "LOCK TABLES `t1` READ", &sqltypes.Result{})
+			}
+			env.tmc.expectVRQuery(100, "/update _vt.vreplication.*stopped for cutover.*", &sqltypes.Result{})
+			env.tmc.expectVRQuery(200, "delete from _vt.vreplication where db_name = 'vt_targetks' and workflow = 'wf1'", &sqltypes.Result{})
+			var insertQuery string
+			env.tmc.vrQueries[200] = append(env.tmc.vrQueries[200], &queryResult{
+				query:  "/insert into _vt.vreplication.*",
+				result: sqltypes.ResultToProto3(&sqltypes.Result{}),
+				beforeReturnHook: func(_ context.Context, _ *topodatapb.Tablet, query string) {
+					insertQuery = query
+					if loseLock {
+						env.topoFactory.AddOperationError(memorytopo.CheckLock, "^keyspaces/", fmt.Errorf("lock lease expired"))
+					}
+				},
+			})
+			if !loseLock {
+				env.tmc.expectVRQuery(200, "/insert into _vt.resharding_journal.*", &sqltypes.Result{})
+				// Successful reversal must clear the temporary marker, but must
+				// not start replication when it was explicitly disabled.
+				env.tmc.expectVRQuery(200, "update _vt.vreplication set message='' where db_name='vt_targetks' and workflow='wf1'", &sqltypes.Result{})
+				env.tmc.expectVRQuery(100, "update _vt.vreplication set message = 'FROZEN' where db_name='vt_sourceks' and workflow='wf1_reverse'", &sqltypes.Result{})
+			}
+			_, _, err = env.ws.switchWrites(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
+				EnableReverseReplication: false,
+			}, ts, state, 30*time.Second, false)
+			if loseLock {
+				require.ErrorContains(t, err, "locks were lost: targetks keyspace lock was lost: lock lease expired")
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Contains(t, insertQuery, "message")
+			assert.Contains(t, insertQuery, "'FROZEN'")
+			// In the lock-loss case no journal, rollback, or unfreeze query is
+			// expected after the insert.
+			assert.Empty(t, env.tmc.vrQueries[100])
+			assert.Empty(t, env.tmc.vrQueries[200])
 		})
 	}
 }
