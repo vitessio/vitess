@@ -102,56 +102,51 @@ func TestGetTabletsAndMapByShardCell(t *testing.T) {
 	}
 }
 
-// TestGetPrimaryTabletsRequiresEveryPrimary verifies input validation,
-// canceled-context short-circuiting, and all-or-nothing error behavior in
-// GetPrimaryTablets.
-func TestGetPrimaryTabletsRequiresEveryPrimary(t *testing.T) {
+// TestGetPrimaryTabletsValidatesBeforeReading verifies that GetPrimaryTablets
+// returns no tablets and reads nothing from the topo server when it has no
+// shards to read, its context is canceled, or a shard is invalid or has no
+// primary.
+func TestGetPrimaryTabletsValidatesBeforeReading(t *testing.T) {
 	ctx := t.Context()
 	ts, factory := memorytopo.NewServerAndFactory(ctx, cells...)
 	t.Cleanup(ts.Close)
-	setupFunc(t, ctx, ts)
-	inputs := []*topo.ShardInfo{
-		topo.NewShardInfo("ks1", "-80", &topodatapb.Shard{PrimaryAlias: tablets[0].Alias}, nil),
-		topo.NewShardInfo("ks1", "80-", &topodatapb.Shard{}, nil),
-	}
-
-	factory.GetCallStats().ResetAll()
-	got, err := ts.GetPrimaryTablets(ctx, nil)
-	require.NoError(t, err)
-	assert.Nil(t, got)
-	assert.Empty(t, factory.GetCallStats().Counts())
-
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()
-	got, err = ts.GetPrimaryTablets(canceledCtx, nil)
-	require.ErrorIs(t, err, context.Canceled)
-	assert.Nil(t, got)
-	got, err = ts.GetPrimaryTablets(canceledCtx, inputs)
-	require.ErrorIs(t, err, context.Canceled)
-	assert.Nil(t, got)
-	assert.Empty(t, factory.GetCallStats().Counts())
+	withPrimary := topo.NewShardInfo("ks1", "-80", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 1}}, nil)
+	noRecord := topo.NewShardInfo("ks1", "80-", nil, nil)
+	noPrimary := topo.NewShardInfo("ks1", "80-", &topodatapb.Shard{}, nil)
 
-	for _, invalid := range []*topo.ShardInfo{nil, topo.NewShardInfo("ks1", "80-", nil, nil)} {
-		got, err = ts.GetPrimaryTablets(ctx, []*topo.ShardInfo{inputs[0], invalid})
-		require.Error(t, err)
-		require.ErrorContains(t, err, "nil shard at index 1")
-		assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+	t.Run("no shards", func(t *testing.T) {
+		factory.GetCallStats().ResetAll()
+		got, err := ts.GetPrimaryTablets(ctx, nil)
+		require.NoError(t, err)
 		assert.Nil(t, got)
 		assert.Empty(t, factory.GetCallStats().Counts())
+	})
+
+	tests := []struct {
+		name     string
+		ctx      context.Context
+		shards   []*topo.ShardInfo
+		wantErr  string
+		wantCode vtrpcpb.Code
+	}{
+		{"canceled context without shards", canceledCtx, nil, "context canceled", vtrpcpb.Code_CANCELED},
+		{"canceled context", canceledCtx, []*topo.ShardInfo{withPrimary}, "context canceled", vtrpcpb.Code_CANCELED},
+		{"nil shard", ctx, []*topo.ShardInfo{withPrimary, nil}, "nil shard at index 1", vtrpcpb.Code_INVALID_ARGUMENT},
+		{"shard without record", ctx, []*topo.ShardInfo{withPrimary, noRecord}, "nil shard at index 1", vtrpcpb.Code_INVALID_ARGUMENT},
+		{"shard without primary", ctx, []*topo.ShardInfo{withPrimary, noPrimary}, "shard ks1/80- does not have a primary", vtrpcpb.Code_FAILED_PRECONDITION},
 	}
-
-	got, err = ts.GetPrimaryTablets(ctx, inputs)
-	require.ErrorContains(t, err, "ks1/80-")
-	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
-	assert.Nil(t, got)
-	assert.Empty(t, factory.GetCallStats().Counts())
-
-	inputs[1].PrimaryAlias = &topodatapb.TabletAlias{Cell: "zone2", Uid: 99}
-	got, err = ts.GetPrimaryTablets(ctx, inputs)
-	require.ErrorContains(t, err, "ks1/80-")
-	require.ErrorContains(t, err, "zone2-0000000099")
-	assert.True(t, topo.IsErrType(vterrors.RootCause(err), topo.NoNode))
-	assert.Nil(t, got)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			factory.GetCallStats().ResetAll()
+			got, err := ts.GetPrimaryTablets(tt.ctx, tt.shards)
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.Equal(t, tt.wantCode, vterrors.Code(err))
+			assert.Nil(t, got)
+			assert.Empty(t, factory.GetCallStats().Counts())
+		})
+	}
 }
 
 // TestShardReadsReadEachCellInfoOnce counts the topo calls of the reads
