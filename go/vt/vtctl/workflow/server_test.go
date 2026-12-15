@@ -2611,6 +2611,29 @@ func TestWorkflowSwitchTrafficFailsForInvalidMoveTablesSourceKeyspace(t *testing
 	require.EqualError(t, err, fmt.Sprintf("workflow %s.%s is invalid: MoveTables source keyspace matches target keyspace (%s)", targetKeyspaceName, workflowName, targetKeyspaceName))
 }
 
+// TestValidateMigrationWorkflowType pins the allow-list of workflow types that
+// SwitchTraffic and Complete accept, and the error code for every other type,
+// including any type added to the proto later.
+func TestValidateMigrationWorkflowType(t *testing.T) {
+	allowed := map[binlogdatapb.VReplicationWorkflowType]bool{
+		binlogdatapb.VReplicationWorkflowType_MoveTables: true,
+		binlogdatapb.VReplicationWorkflowType_Reshard:    true,
+		binlogdatapb.VReplicationWorkflowType_Migrate:    true,
+	}
+	for value, name := range binlogdatapb.VReplicationWorkflowType_name {
+		workflowType := binlogdatapb.VReplicationWorkflowType(value)
+		t.Run(name, func(t *testing.T) {
+			err := validateMigrationWorkflowType(&trafficSwitcher{workflowType: workflowType}, "SwitchTraffic")
+			if allowed[workflowType] {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, fmt.Sprintf("invalid action for %s workflow: SwitchTraffic", name))
+			require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+		})
+	}
+}
+
 // TestWorkflowSwitchTrafficRejectsNonMigrationWorkflows ensures that
 // SwitchTraffic and Complete refuse Materialize and CreateLookupIndex
 // workflows. They replicate into tables that are not a migration target, so
