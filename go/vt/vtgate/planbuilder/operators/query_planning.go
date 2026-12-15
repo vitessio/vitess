@@ -288,12 +288,24 @@ func pushOrExpandHorizon(ctx *plancontext.PlanningContext, in *Horizon) (Operato
 	needsOrdering := len(qp.OrderExprs) > 0
 	hasHaving := isSel && sel.Having != nil
 
+<<<<<<< HEAD
 	canPush := isRoute &&
 		!hasHaving &&
 		!needsOrdering &&
 		!qp.NeedsAggregation() &&
 		!isDistinctAST(in.selectStatement()) &&
 		in.selectStatement().GetLimit() == nil
+||||||| parent of 9df2d6a07f (vtgate: fix union merging through reference-table alternates (#20755))
+	canPush := isRoute &&
+		!hasHaving &&
+		!needsOrdering &&
+		!qp.NeedsAggregation() &&
+		!qp.HasWindow &&
+		!isDistinctAST(in.selectStatement()) &&
+		in.selectStatement().GetLimit() == nil
+=======
+	canPush := isRoute && in.computesRowByRow(ctx)
+>>>>>>> 9df2d6a07f (vtgate: fix union merging through reference-table alternates (#20755))
 
 	if canPush {
 		return Swap(in, rb, "push horizon into route")
