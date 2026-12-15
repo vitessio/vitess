@@ -31,7 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
-	vtrpc "vitess.io/vitess/go/vt/proto/vtrpc"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/vterrors"
 )
@@ -268,7 +268,7 @@ func TestGetPrimaryTabletsWaitsForCellInfoRead(t *testing.T) {
 		assert.True(t, returned)
 		assert.True(t, global.hasServed(zone1))
 		require.ErrorIs(t, vterrors.RootCause(getErr), context.Canceled)
-		assert.Equal(t, vtrpc.Code_CANCELED, vterrors.Code(getErr))
+		assert.Equal(t, vtrpcpb.Code_CANCELED, vterrors.Code(getErr))
 		assert.Nil(t, got)
 	})
 }
