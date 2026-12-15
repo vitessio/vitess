@@ -188,7 +188,11 @@ func (ts *Server) getTablet(ctx context.Context, alias *topodatapb.TabletAlias, 
 		log.Error("unable to get connection for cell", slog.String("cell", alias.Cell), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		return nil, err
 	}
-	return getTabletFromConn(ctx, conn, alias)
+	tablet, err := getTabletFromConn(ctx, conn, alias)
+	if err != nil {
+		log.Error("unable to read tablet record", slog.String("tablet", topoproto.TabletAliasString(alias)), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
+	}
+	return tablet, err
 }
 
 // getTabletFromConn reads a tablet record from an already-resolved cell
@@ -201,7 +205,6 @@ func getTabletFromConn(ctx context.Context, conn cellReader, alias *topodatapb.T
 	tabletPath := path.Join(TabletsPath, topoproto.TabletAliasString(alias), TabletFile)
 	data, version, err := conn.Get(ctx, tabletPath)
 	if err != nil {
-		log.Error("unable to read tablet record", slog.String("tablet", topoproto.TabletAliasString(alias)), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		return nil, err
 	}
 	tablet := &topodatapb.Tablet{}
