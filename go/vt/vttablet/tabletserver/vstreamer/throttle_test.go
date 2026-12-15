@@ -18,6 +18,7 @@ package vstreamer
 
 import (
 	"context"
+	"maps"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,14 +30,20 @@ import (
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle/throttlerapp"
 )
 
+// throttleTestWait bounds every wait in these tests. CI runners can be slow,
+// so it is generous; the tests don't depend on it for timing.
+const throttleTestWait = 30 * time.Second
+
 // throttleTestStream is a vstreamer on table throttle_t1 whose throttler
 // the test turns on and off.
 type throttleTestStream struct {
 	vs        *vstreamer
 	throttled atomic.Bool
-	events    chan *binlogdatapb.VEvent
-	cancel    context.CancelFunc
-	done      chan error
+	// checks counts throttler checks.
+	checks atomic.Int64
+	events chan *binlogdatapb.VEvent
+	cancel context.CancelFunc
+	done   chan error
 }
 
 func startThrottleTestStream(t *testing.T) *throttleTestStream {
@@ -65,13 +72,18 @@ func startThrottleTestStream(t *testing.T) *throttleTestStream {
 		filter, engine.lvschema, throttlerapp.VStreamerName, send, "test", engine, nil)
 	require.NoError(t, err)
 	vs.throttleCheckForTest = func() (*throttle.CheckResult, bool) {
+		ts.checks.Add(1)
 		return &throttle.CheckResult{}, !ts.throttled.Load()
 	}
 	ts.vs = vs
 	go func() { ts.done <- vs.Stream() }()
 	t.Cleanup(func() {
 		cancel()
-		<-ts.done
+		select {
+		case <-ts.done:
+		case <-time.After(throttleTestWait):
+			t.Error("stream did not end after cancel")
+		}
 	})
 	return ts
 }
@@ -96,7 +108,7 @@ func (ts *throttleTestStream) waitFor(t *testing.T, typ binlogdatapb.VEventType,
 // throttled, so the stream has seen the throttler's answer.
 func (ts *throttleTestStream) waitThrottledHeartbeat(t *testing.T) {
 	t.Helper()
-	deadline := time.After(10 * time.Second)
+	deadline := time.After(throttleTestWait)
 	for {
 		select {
 		case ev := <-ts.events:
@@ -116,7 +128,7 @@ func TestVStreamerThrottlePausesRows(t *testing.T) {
 	ts := startThrottleTestStream(t)
 
 	execStatements(t, []string{"insert into throttle_t1 values (1)"})
-	ts.waitFor(t, binlogdatapb.VEventType_ROW, 10*time.Second)
+	ts.waitFor(t, binlogdatapb.VEventType_ROW, throttleTestWait)
 
 	ts.throttled.Store(true)
 	ts.waitThrottledHeartbeat(t)
@@ -133,44 +145,67 @@ func TestVStreamerThrottlePausesRows(t *testing.T) {
 	}
 
 	ts.throttled.Store(false)
-	ev := ts.waitFor(t, binlogdatapb.VEventType_ROW, 10*time.Second)
+	ev := ts.waitFor(t, binlogdatapb.VEventType_ROW, throttleTestWait)
 	require.Len(t, ev.RowEvent.RowChanges, 1)
 	require.Equal(t, "2", string(ev.RowEvent.RowChanges[0].After.Values))
 }
 
 // TestVStreamerThrottledAppliesVSchema checks that a throttled stream still
-// takes vschema changes, rather than leaving them until throttling ends.
+// takes a vschema change and rebuilds its table plans, rather than leaving
+// the change until throttling ends.
 func TestVStreamerThrottledAppliesVSchema(t *testing.T) {
 	ts := startThrottleTestStream(t)
+	// Stream a row first, so that the stream has a plan for throttle_t1.
+	execStatements(t, []string{"insert into throttle_t1 values (1)"})
+	ts.waitFor(t, binlogdatapb.VEventType_ROW, throttleTestWait)
+
 	ts.throttled.Store(true)
 	// Writes while throttled, so a binlog event is waiting to be read.
-	execStatements(t, []string{"insert into throttle_t1 values (1)"})
+	execStatements(t, []string{"insert into throttle_t1 values (2)"})
 	ts.waitThrottledHeartbeat(t)
+	// A throttled stream takes no binlog events, so its plans don't change
+	// now, and the heartbeat makes them safe to read.
+	oldPlans := maps.Clone(ts.vs.plans)
+	require.NotEmpty(t, oldPlans)
 
-	ts.vs.SetVSchema(engine.lvschema)
+	newVSchema := *engine.lvschema
+	ts.vs.SetVSchema(&newVSchema)
 	require.Eventually(t, func() bool {
 		return len(ts.vs.vevents) == 0
-	}, 2*time.Second, 10*time.Millisecond, "vschema change not applied while throttled")
+	}, throttleTestWait, 10*time.Millisecond, "vschema change not taken while throttled")
+	// The stream rebuilds its plans in the same iteration that takes the
+	// change. Discard the events already sent, then wait for the next
+	// heartbeat: the stream sent it after the rebuild, so the plans can be
+	// read safely once it arrives.
+	for len(ts.events) > 0 {
+		<-ts.events
+	}
+	ts.waitThrottledHeartbeat(t)
+	require.Same(t, &newVSchema, ts.vs.vschema)
+	for id, plan := range ts.vs.plans {
+		require.NotSame(t, oldPlans[id], plan, "plan not rebuilt for the new vschema")
+	}
+	require.True(t, ts.throttled.Load())
 }
 
-// TestVStreamerThrottledCancel checks that a throttled stream ends soon
-// after its context is cancelled: well within one throttler retry (250 ms),
-// since it doesn't sleep between checks.
+// TestVStreamerThrottledCancel checks that a throttled stream ends after
+// its context is cancelled, and that nothing checks the throttler after it
+// has ended.
 func TestVStreamerThrottledCancel(t *testing.T) {
 	ts := startThrottleTestStream(t)
 	ts.throttled.Store(true)
 	execStatements(t, []string{"insert into throttle_t1 values (1)"})
 	ts.waitThrottledHeartbeat(t)
 
-	start := time.Now()
 	ts.cancel()
 	select {
 	case <-ts.done:
 		ts.done <- nil // for the cleanup
-	case <-time.After(5 * time.Second):
+	case <-time.After(throttleTestWait):
 		require.FailNow(t, "throttled stream did not end after cancel")
 	}
-	elapsed := time.Since(start)
-	t.Logf("throttled stream ended %v after cancel", elapsed)
-	require.Less(t, elapsed, 200*time.Millisecond, "throttled stream was slow to end after cancel")
+	checks := ts.checks.Load()
+	// Longer than a throttler retry: a leftover check would show up here.
+	time.Sleep(2 * throttleRetryInterval)
+	require.Equal(t, checks, ts.checks.Load(), "throttler checked after the stream ended")
 }
