@@ -4706,10 +4706,10 @@ func TestUpdateVReplicationWorkflowTabletSelectionPreference(t *testing.T) {
 	tabletUID := 100
 
 	tenv := newTestEnv(t, ctx, keyspace, []string{shard})
-	defer tenv.close()
+	t.Cleanup(tenv.close)
 
 	tablet := tenv.addTablet(t, tabletUID, keyspace, shard)
-	defer tenv.deleteTablet(tablet.tablet)
+	t.Cleanup(func() { tenv.deleteTablet(tablet.tablet) })
 
 	// No queries are expected, as the request is rejected before any are run.
 	notInEnum := tabletmanagerdatapb.TabletSelectionPreference(2)
