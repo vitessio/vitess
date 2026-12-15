@@ -166,6 +166,33 @@ func (f *repointFactory) Create(cell, serverAddr, root string) (Conn, error) {
 	return conn, nil
 }
 
+// primaryShard returns a shard whose primary is alias, and the path of
+// the primary's tablet record in its cell.
+func primaryShard(name string, alias *topodatapb.TabletAlias) (*ShardInfo, string) {
+	shard := NewShardInfo("ks", name, &topodatapb.Shard{PrimaryAlias: alias}, nil)
+	return shard, path.Join(TabletsPath, topoproto.TabletAliasString(alias), TabletFile)
+}
+
+// primaryTabletsCall is a GetPrimaryTablets call that runs in the
+// background of a synctest bubble. Once it has returned, returned is set
+// and tablets and err hold its result.
+type primaryTabletsCall struct {
+	returned bool
+	tablets  []*TabletInfo
+	err      error
+}
+
+// startGetPrimaryTablets calls GetPrimaryTablets in the background. The
+// caller reads the returned call after synctest.Wait.
+func startGetPrimaryTablets(ctx context.Context, ts *Server, shards []*ShardInfo) *primaryTabletsCall {
+	call := &primaryTabletsCall{}
+	go func() {
+		call.tablets, call.err = ts.GetPrimaryTablets(ctx, shards)
+		call.returned = true
+	}()
+	return call
+}
+
 // TestGetPrimaryTabletsWaitsForTabletReads stalls one tablet read in each
 // cell that ignores cancellation, then cancels the call. The call must
 // wait for the reads to finish, then return the tablets they read.
@@ -189,36 +216,30 @@ func TestGetPrimaryTabletsWaitsForTabletReads(t *testing.T) {
 			_, err := ts.ConnForCell(ctx, cell)
 			require.NoError(t, err)
 			alias := &topodatapb.TabletAlias{Cell: cell, Uid: uint32(i + 1)}
-			shards = append(shards, NewShardInfo("ks", strconv.Itoa(i), &topodatapb.Shard{PrimaryAlias: alias}, nil))
-			file := path.Join(TabletsPath, topoproto.TabletAliasString(alias), TabletFile)
+			shard, file := primaryShard(strconv.Itoa(i), alias)
 			record, err := (&topodatapb.Tablet{Alias: alias}).MarshalVT()
 			require.NoError(t, err)
 			conn := factory.created[i]
 			conn.stallIgnoresCtx = true
 			conn.stall = map[string]chan struct{}{file: release}
 			conn.files = map[string][]byte{file: record}
+			shards = append(shards, shard)
 			files = append(files, file)
 		}
 
-		var got []*TabletInfo
-		var getErr error
-		var returned bool
-		go func() {
-			got, getErr = ts.GetPrimaryTablets(ctx, shards)
-			returned = true
-		}()
+		call := startGetPrimaryTablets(ctx, ts, shards)
 		synctest.Wait()
 		for i, conn := range factory.created {
 			assert.True(t, conn.hasEntered(files[i]))
 		}
 		cancel()
 		synctest.Wait()
-		assert.False(t, returned, "returned with tablet reads still in flight")
+		assert.False(t, call.returned, "returned with tablet reads still in flight")
 		close(release)
 		synctest.Wait()
-		assert.True(t, returned)
-		require.NoError(t, getErr)
-		assert.Len(t, got, len(shards))
+		assert.True(t, call.returned)
+		require.NoError(t, call.err)
+		assert.Len(t, call.tablets, len(shards))
 	})
 }
 
@@ -243,25 +264,19 @@ func TestGetPrimaryTabletsWaitsForCellInfoRead(t *testing.T) {
 			NewShardInfo("ks", "-80", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 1}}, nil),
 		}
 
-		var got []*TabletInfo
-		var getErr error
-		var returned bool
-		go func() {
-			got, getErr = ts.GetPrimaryTablets(ctx, shards)
-			returned = true
-		}()
+		call := startGetPrimaryTablets(ctx, ts, shards)
 		synctest.Wait()
 		require.True(t, global.hasEntered(zone1))
 		cancel()
 		synctest.Wait()
-		assert.False(t, returned, "returned with CellInfo read still in flight")
+		assert.False(t, call.returned, "returned with CellInfo read still in flight")
 		close(release)
 		synctest.Wait()
-		assert.True(t, returned)
+		assert.True(t, call.returned)
 		assert.True(t, global.hasServed(zone1))
-		require.ErrorIs(t, vterrors.RootCause(getErr), context.Canceled)
-		assert.Equal(t, vtrpcpb.Code_CANCELED, vterrors.Code(getErr))
-		assert.Nil(t, got)
+		require.ErrorIs(t, vterrors.RootCause(call.err), context.Canceled)
+		assert.Equal(t, vtrpcpb.Code_CANCELED, vterrors.Code(call.err))
+		assert.Nil(t, call.tablets)
 	})
 }
 
@@ -284,34 +299,24 @@ func TestGetPrimaryTabletsFailureCancelsOtherReads(t *testing.T) {
 		require.NoError(t, err)
 		zone1, zone2 := factory.created[0], factory.created[1]
 		missing, release := make(chan struct{}), make(chan struct{})
-		missingFile := path.Join(TabletsPath, "zone1-0000000001", TabletFile)
-		siblingFile := path.Join(TabletsPath, "zone1-0000000002", TabletFile)
-		otherCellFile := path.Join(TabletsPath, "zone2-0000000003", TabletFile)
+		missingShard, missingFile := primaryShard("-40", &topodatapb.TabletAlias{Cell: "zone1", Uid: 1})
+		siblingShard, siblingFile := primaryShard("40-80", &topodatapb.TabletAlias{Cell: "zone1", Uid: 2})
+		otherCellShard, otherCellFile := primaryShard("80-", &topodatapb.TabletAlias{Cell: "zone2", Uid: 3})
 		zone1.stall = map[string]chan struct{}{missingFile: missing, siblingFile: release}
 		zone2.stall = map[string]chan struct{}{otherCellFile: release}
-		shards := []*ShardInfo{
-			NewShardInfo("ks", "-40", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 1}}, nil),
-			NewShardInfo("ks", "40-80", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 2}}, nil),
-			NewShardInfo("ks", "80-", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 3}}, nil),
-		}
+		shards := []*ShardInfo{missingShard, siblingShard, otherCellShard}
 
-		var got []*TabletInfo
-		var getErr error
-		var returned bool
-		go func() {
-			got, getErr = ts.GetPrimaryTablets(t.Context(), shards)
-			returned = true
-		}()
+		call := startGetPrimaryTablets(t.Context(), ts, shards)
 		synctest.Wait()
 		assert.True(t, zone1.hasEntered(missingFile))
 		assert.True(t, zone1.hasEntered(siblingFile))
 		assert.True(t, zone2.hasEntered(otherCellFile))
 		close(missing)
 		synctest.Wait()
-		assert.True(t, returned)
-		require.ErrorContains(t, getErr, "unable to get primary tablet zone1-0000000001 for shard ks/-40")
-		assert.True(t, IsErrType(vterrors.RootCause(getErr), NoNode))
-		assert.Nil(t, got)
+		assert.True(t, call.returned)
+		require.ErrorContains(t, call.err, "unable to get primary tablet zone1-0000000001 for shard ks/-40")
+		assert.True(t, IsErrType(vterrors.RootCause(call.err), NoNode))
+		assert.Nil(t, call.tablets)
 		close(release)
 		assert.False(t, zone1.hasServed(siblingFile))
 		assert.False(t, zone2.hasServed(otherCellFile))
@@ -355,14 +360,14 @@ func TestGetPrimaryTabletsAfterRepoint(t *testing.T) {
 	var shards []*ShardInfo
 	for uid := uint32(1); uid <= 4; uid++ {
 		alias := &topodatapb.TabletAlias{Cell: "zone1", Uid: uid}
-		shards = append(shards, NewShardInfo("ks", strconv.Itoa(len(shards)), &topodatapb.Shard{PrimaryAlias: alias}, nil))
-		file := path.Join(TabletsPath, topoproto.TabletAliasString(alias), TabletFile)
+		shard, file := primaryShard(strconv.Itoa(len(shards)), alias)
+		shards = append(shards, shard)
 		factory.created[0].files[file], err = (&topodatapb.Tablet{Alias: alias}).MarshalVT()
 		require.NoError(t, err)
 	}
 	z2Alias := &topodatapb.TabletAlias{Cell: "zone2", Uid: 5}
-	shards = append(shards, NewShardInfo("ks", strconv.Itoa(len(shards)), &topodatapb.Shard{PrimaryAlias: z2Alias}, nil))
-	z2File := path.Join(TabletsPath, topoproto.TabletAliasString(z2Alias), TabletFile)
+	z2Shard, z2File := primaryShard(strconv.Itoa(len(shards)), z2Alias)
+	shards = append(shards, z2Shard)
 	factory.created[1].files[z2File], err = (&topodatapb.Tablet{Alias: z2Alias}).MarshalVT()
 	require.NoError(t, err)
 
