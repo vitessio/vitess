@@ -35,7 +35,7 @@
         - [Default data protection for `_reverse` workflow cancel/complete](#vreplication-reverse-workflow-data-protection)
         - [`vdiff show --no-samples` strips the per-table row-sample report](#vreplication-vdiff-no-samples)
         - [`vdiff update` changes tablet picker options on an existing VDiff](#vreplication-vdiff-update)
-        - [The tablet selection preference is validated, and kept on a workflow update](#vreplication-tablet-selection-preference)
+        - [The tablet selection preference is validated](#vreplication-tablet-selection-preference)
         - [Preserve Materialize target data on cancel by default](#vreplication-materialize-cancel-data-protection)
         - [Online DDL migrations are no longer failed by recoverable vreplication errors](#onlineddl-vrepl-auto-resume)
         - [VStream: `before_data_columns` bitmap for partial before images](#vstream-before-data-columns)
@@ -481,11 +481,9 @@ The target tablets must run v25 or later. During an upgrade, a shard whose prima
 
 See [#21853](https://github.com/vitessio/vitess/issues/21853) for details.
 
-#### <a id="vreplication-tablet-selection-preference"/>The tablet selection preference is validated, and kept on a workflow update</a>
+#### <a id="vreplication-tablet-selection-preference"/>The tablet selection preference is validated</a>
 
 The VReplication RPCs that take a `tablet_selection_preference` now reject a value they cannot use with an `INVALID_ARGUMENT` error, where it used to be silently treated as `ANY`. This applies to `MoveTablesCreate`, `MigrateCreate`, `ReshardCreate`, `MaterializeCreate`, `LookupVindexCreate`, `VDiffCreate`, `VDiffUpdate` and `WorkflowUpdate`. The only values accepted are `ANY` and `INORDER`, and `UNKNOWN` for `WorkflowUpdate`, where it means that the existing preference is kept. `vtctldclient` and VTAdmin only send valid values, so this only affects clients that call the vtctld gRPC API directly. A request that does not set the field is not affected, as that is `ANY`.
-
-A workflow update that does not set a `tablet_selection_preference` now also keeps the existing one. Before, such an update removed the `in_order:` hint from the stream's tablet types, so that a workflow created with `--tablet-types-in-preference-order`, which is the default, went back to selecting from the tablet types in any order after a `Workflow stop` or `Workflow start`. A workflow that already lost the hint this way gets it back when its tablet types are set again, with `Workflow update --tablet-types <types> --tablet-types-in-order`.
 
 See [#22094](https://github.com/vitessio/vitess/issues/22094) for details.
 
