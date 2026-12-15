@@ -386,7 +386,6 @@ func (r *builtinRegexpLike) compile(c *compiler) (ctype, error) {
 	if err != nil {
 		return ctype{}, err
 	}
-	var skips []*jump
 
 	pat, err := r.Arguments[1].compile(c)
 	if err != nil {
@@ -409,7 +408,7 @@ func (r *builtinRegexpLike) compile(c *compiler) (ctype, error) {
 	// We optimize for the case where the pattern is a constant. If not,
 	// we fall back to the slow path.
 	p, err := compileConstantRegex(c, r.Arguments, 1, 2, merged, flags, "regexp_like")
-	skips = append(skips, compileRegexpNullCheck(c, []ctype{input, pat, f}[:len(r.Arguments)], p, merged, flags, 2, -1, "regexp_like"))
+	skips := []*jump{compileRegexpNullCheck(c, []ctype{input, pat, f}[:len(r.Arguments)], p, merged, flags, 2, -1, "regexp_like")}
 
 	if !input.isTextual() || input.Col.Collation != merged.Collation {
 		c.asm.Convert_xce(len(r.Arguments), sqltypes.VarChar, merged.Collation)
@@ -574,7 +573,6 @@ func (r *builtinRegexpInstr) compile(c *compiler) (ctype, error) {
 	if err != nil {
 		return ctype{}, err
 	}
-	var skips []*jump
 
 	pat, err := r.Arguments[1].compile(c)
 	if err != nil {
@@ -634,7 +632,7 @@ func (r *builtinRegexpInstr) compile(c *compiler) (ctype, error) {
 	// We optimize for the case where the pattern is a constant. If not,
 	// we fall back to the slow path.
 	p, err := compileConstantRegex(c, r.Arguments, 1, 5, merged, flags, "regexp_instr")
-	skips = append(skips, compileRegexpNullCheck(c, []ctype{input, pat, pos, occ, returnOpt, matchType}[:len(r.Arguments)], p, merged, flags, 5, 4, "regexp_instr"))
+	skips := []*jump{compileRegexpNullCheck(c, []ctype{input, pat, pos, occ, returnOpt, matchType}[:len(r.Arguments)], p, merged, flags, 5, 4, "regexp_instr")}
 
 	if !input.isTextual() || input.Col.Collation != merged.Collation {
 		c.asm.Convert_xce(len(r.Arguments), sqltypes.VarChar, merged.Collation)
@@ -772,7 +770,6 @@ func (r *builtinRegexpSubstr) compile(c *compiler) (ctype, error) {
 	if err != nil {
 		return ctype{}, err
 	}
-	var skips []*jump
 
 	pat, err := r.Arguments[1].compile(c)
 	if err != nil {
@@ -821,7 +818,7 @@ func (r *builtinRegexpSubstr) compile(c *compiler) (ctype, error) {
 	// We optimize for the case where the pattern is a constant. If not,
 	// we fall back to the slow path.
 	p, err := compileConstantRegex(c, r.Arguments, 1, 4, merged, flags, "regexp_substr")
-	skips = append(skips, compileRegexpNullCheck(c, []ctype{input, pat, pos, occ, matchType}[:len(r.Arguments)], p, merged, flags, 4, -1, "regexp_substr"))
+	skips := []*jump{compileRegexpNullCheck(c, []ctype{input, pat, pos, occ, matchType}[:len(r.Arguments)], p, merged, flags, 4, -1, "regexp_substr")}
 
 	if !input.isTextual() || input.Col.Collation != merged.Collation {
 		c.asm.Convert_xce(len(r.Arguments), sqltypes.VarChar, merged.Collation)
@@ -1018,7 +1015,6 @@ func (r *builtinRegexpReplace) compile(c *compiler) (ctype, error) {
 	if err != nil {
 		return ctype{}, err
 	}
-	var skips []*jump
 
 	pat, err := r.Arguments[1].compile(c)
 	if err != nil {
@@ -1072,7 +1068,7 @@ func (r *builtinRegexpReplace) compile(c *compiler) (ctype, error) {
 	// We optimize for the case where the pattern is a constant. If not,
 	// we fall back to the slow path.
 	p, err := compileConstantRegex(c, r.Arguments, 1, 5, merged, flags, "regexp_replace")
-	skips = append(skips, compileRegexpNullCheck(c, []ctype{input, pat, repl, pos, occ, matchType}[:len(r.Arguments)], p, merged, flags, 5, -1, "regexp_replace"))
+	skips := []*jump{compileRegexpNullCheck(c, []ctype{input, pat, repl, pos, occ, matchType}[:len(r.Arguments)], p, merged, flags, 5, -1, "regexp_replace")}
 
 	if !input.isTextual() || input.Col.Collation != merged.Collation {
 		c.asm.Convert_xce(len(r.Arguments), sqltypes.VarChar, merged.Collation)
