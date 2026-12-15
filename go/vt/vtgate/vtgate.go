@@ -773,6 +773,12 @@ func (vtg *VTGate) ExecuteBatch(ctx context.Context, session *vtgatepb.Session, 
 	statsKey := []string{"ExecuteBatch", destKeyspace, topoproto.TabletTypeLString(destTabletType)}
 	defer vtg.timings.Record(statsKey, time.Now())
 
+	for _, bindVariables := range bindVariablesList {
+		if bvErr := sqltypes.ValidateBindVariables(bindVariables); bvErr != nil {
+			return session, nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "%v", bvErr)
+		}
+	}
+
 	qrl := make([]sqltypes.QueryResponse, len(sqlList))
 	queryIngressBytes := queryIngressBytesForBatch(ctx, sqlList, bindVariablesList)
 	for i, sql := range sqlList {
