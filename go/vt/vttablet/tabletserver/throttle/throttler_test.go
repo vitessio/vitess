@@ -3236,36 +3236,35 @@ func TestReadSelfThrottleMetricsSendsEachMetricAsRead(t *testing.T) {
 
 		done := make(chan base.ThrottleMetrics, 1)
 		go func() { done <- throttler.readSelfThrottleMetricsInternal(ctx, nil) }()
-
-		select {
-		case metrics := <-throttler.throttleMetricChan:
-			// fast was read first and slow is blocked: fast's metric is already here, on its own.
-			assert.Len(t, metrics, 1, "each self metric is its own message")
-			require.Contains(t, metrics, fast.name)
-			assert.Equal(t, throttler.tabletAliasString(), metrics[fast.name].GetTabletAlias())
-			close(release)
+		receive := func() base.ThrottleMetrics {
 			select {
 			case metrics := <-throttler.throttleMetricChan:
-				require.Contains(t, metrics, slow.name)
+				return metrics
 			case <-ctx.Done():
-				t.Fatal("slow's metric never arrived")
+				t.Fatal("a self metric never arrived")
+				return nil
 			}
-			result := <-done
-			assert.Len(t, result, 2)
-			return
-		case <-slowFirst:
-			// Let the reader finish and drain both messages before the next attempt.
-			<-done
-			for range 2 {
-				select {
-				case <-throttler.throttleMetricChan:
-				case <-ctx.Done():
-					t.Fatal("a self metric never arrived")
-				}
-			}
-		case <-ctx.Done():
-			t.Fatal("no self metric arrived")
 		}
+
+		metrics := receive()
+		// slow signals slowFirst before its metric or fast's can be sent, so a check here is reliable. In that
+		// case nothing blocked and the attempt shows nothing: let the reader finish, drain the other message, retry.
+		select {
+		case <-slowFirst:
+			<-done
+			receive()
+			continue
+		default:
+		}
+
+		// fast was read first and slow is blocked: fast's metric is already here, on its own.
+		assert.Len(t, metrics, 1, "each self metric is its own message")
+		require.Contains(t, metrics, fast.name)
+		assert.Equal(t, throttler.tabletAliasString(), metrics[fast.name].GetTabletAlias())
+		close(release)
+		require.Contains(t, receive(), slow.name)
+		assert.Len(t, <-done, 2)
+		return
 	}
 	t.Fatal("fast was never read before slow")
 }
