@@ -564,7 +564,7 @@ func TestReservedConnFail(t *testing.T) {
 	assert.Len(t, sbc0.Queries, 3, "1 for the successful run, one for the failed attempt, and one for the retry")
 	require.Len(t, session.ShardSessions, 1)
 	assert.NotEqual(t, oldRId, session.Session.ShardSessions[0].ReservedId, "should have recreated a reserved connection since the last connection was lost")
-	assert.EqualValues(t, 0, sbc0.ReleaseCount.Load(), "connection-level failure: the tablet releases the reserved connection itself, so vtgate must not send a release")
+	assert.Equal(t, int64(0), sbc0.ReleaseCount.Load(), "connection-level failure: the tablet releases the reserved connection itself, so vtgate must not send a release")
 	oldRId = session.Session.ShardSessions[0].ReservedId
 
 	sbc0.Queries = nil
@@ -605,7 +605,7 @@ func TestReservedConnFail(t *testing.T) {
 	assert.Len(t, sbc0.Queries, 2, "one for the failed attempt, and one for the retry")
 	require.Len(t, session.ShardSessions, 1)
 	assert.NotEqual(t, oldRId, session.Session.ShardSessions[0].ReservedId, "should have recreated a reserved connection since the last connection was lost")
-	assert.EqualValues(t, 1, sbc0.ReleaseCount.Load(), "the tablet rejected the target because its type changed, so vtgate releases the reserved connection on it before dropping the shard session")
+	assert.Equal(t, int64(1), sbc0.ReleaseCount.Load(), "the tablet rejected the target because its type changed, so vtgate releases the reserved connection on it before dropping the shard session")
 	oldRId = session.Session.ShardSessions[0].ReservedId
 	oldAlias := session.Session.ShardSessions[0].TabletAlias
 
@@ -787,8 +787,8 @@ func TestReservedConnReleasedOnWrongTabletType(t *testing.T) {
 	assert.Equal(t, "keyspace", tt.release.target.Keyspace)
 	assert.Equal(t, "0", tt.release.target.Shard)
 	assert.Equal(t, topodatapb.TabletType_REPLICA, tt.release.target.TabletType, "the release carries the stored target the reserved connection was created with")
-	assert.EqualValues(t, 0, tt.release.transactionID)
-	assert.EqualValues(t, tt.reservedID, tt.release.reservedID, "the release names the reserved connection being dropped")
+	assert.Equal(t, int64(0), tt.release.transactionID)
+	assert.Equal(t, tt.reservedID, tt.release.reservedID, "the release names the reserved connection being dropped")
 	require.Len(t, tt.session.ShardSessions, 1)
 	assert.NotEqual(t, tt.reservedID, tt.session.Session.ShardSessions[0].ReservedId)
 }

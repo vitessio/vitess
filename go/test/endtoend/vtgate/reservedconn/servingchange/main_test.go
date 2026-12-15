@@ -80,6 +80,11 @@ func TestMain(m *testing.M) {
 			SchemaSQL: sqlSchema,
 			VSchema:   vSchema,
 		}
+		// The reserved connection orphaned by the tablet type change is
+		// normally reclaimed by the transaction killer after the transaction
+		// timeout. Keep it comfortably above the 30s polling budget so the
+		// test proves the immediate Release reaches the tablet first.
+		clusterInstance.VtTabletExtraArgs = []string{"--queryserver-config-transaction-timeout", "120s"}
 		if err := clusterInstance.StartKeyspace(*keyspace, []string{"-80", "80-"}, 1, true, clusterInstance.Cell); err != nil {
 			return 1
 		}
@@ -104,11 +109,15 @@ func TestServingChange(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close()
 
-	utils.Exec(t, conn, "use @rdonly")
-	utils.Exec(t, conn, "set sql_mode = ''")
+	// Target the shard whose rdonly tablet this test changes, so the reserved
+	// connection is held exactly on the tablet the assertions read.
+	utils.Exec(t, conn, "use `ks:-80@rdonly`")
+	// A temporary table pins a reserved connection on the tablet, unlike a
+	// session system variable, which vtgate can carry in a SET_VAR hint.
+	utils.Exec(t, conn, "create temporary table serving_change_tmp(id bigint)")
 
-	// to see rdonly is available and
-	// also this will create reserved connection on rdonly on -80 and 80- shards.
+	// to see rdonly is available; the select runs on the reserved connection
+	// the temporary table pinned above.
 	_, err = utils.ExecAllowError(t, conn, "select * from test")
 	for err != nil {
 		_, err = utils.ExecAllowError(t, conn, "select * from test")
@@ -138,7 +147,7 @@ func TestServingChange(t *testing.T) {
 	// have to reclaim it (asserted to stay at 0).
 	require.Eventually(t, func() bool {
 		return tabletQueryCount(t, rdonlyTablet, "RELEASE") > releaseCountBefore
-	}, 10*time.Second, 100*time.Millisecond,
+	}, 30*time.Second, 100*time.Millisecond,
 		"the old tablet should have received a Release for the dropped reserved connection")
 	assert.Less(t, tabletActiveReservedCount(t, rdonlyTablet), reservedBefore,
 		"the reserved connection should be closed on the old tablet")
