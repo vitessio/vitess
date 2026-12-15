@@ -120,8 +120,28 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 	defer tm.endBackup(backupMode)
 
 	// Perform any requested pre backup initialization queries.
-	if err := mysqlctl.ExecuteBackupInitSQL(ctx, &backupParams); err != nil {
-		return vterrors.Wrap(err, "failed to execute backup init SQL queries")
+	resetSuperReadOnly, initErr := mysqlctl.ExecuteBackupInitSQL(ctx, &backupParams)
+	if resetSuperReadOnly != nil {
+		func() {
+			// Serialize the type check and reset with promotion, even for online
+			// backups. Cleanup must also run when the init SQL or RPC was canceled.
+			resetCtx, cancel := context.WithTimeout(context.Background(), topo.RemoteOperationTimeout)
+			defer cancel()
+			if err := tm.lock(resetCtx); err != nil {
+				l.Error("Failed to acquire action lock to reset super_read_only after init SQL queries", slog.Any("error", err))
+				return
+			}
+			defer tm.unlock()
+			if tm.Tablet().Type == topodatapb.TabletType_PRIMARY {
+				return
+			}
+			if err := resetSuperReadOnly(); err != nil {
+				l.Error("Failed to reset super_read_only after init SQL queries", slog.Any("error", err))
+			}
+		}()
+	}
+	if initErr != nil {
+		return vterrors.Wrap(initErr, "failed to execute backup init SQL queries")
 	}
 
 	var originalType topodatapb.TabletType
