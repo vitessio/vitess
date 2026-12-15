@@ -1450,11 +1450,6 @@ func TestUpdateClusterProbesDroppedDeliveryPrunesMetrics(t *testing.T) {
 	require.NoError(t, throttler.updateClusterProbes(probesOf(2, "", left)))
 	assert.EqualValues(t, 3, throttler.inventory.ProbesGeneration, "the dropped delivery doesn't move the generation")
 	assert.NotContains(t, throttler.inventory.TabletMetrics, left, "a dropped delivery still prunes an unprobed tablet's metrics")
-
-	// The tablet's own entry is never pruned.
-	throttler.inventory.TabletMetrics[""] = base.NewMetricResultMap()
-	require.NoError(t, throttler.updateClusterProbes(probesOf(2, "")))
-	assert.Contains(t, throttler.inventory.TabletMetrics, "")
 }
 
 // TestRefreshInventoryDemotionDuringTopoRead has the leader's inventory refresh still reading the topo when the

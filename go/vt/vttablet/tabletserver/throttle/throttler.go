@@ -1400,8 +1400,8 @@ func (throttler *Throttler) updateClusterProbes(clusterProbes *base.ClusterProbe
 	}
 
 	// Pruned on every delivery, the dropped ones too: a metric collected under the previous probes can land after
-	// the inventory's probes were applied and re-create its tablet's entry (see Operate), and until now the next
-	// delivery pruned it whether or not it was applied.
+	// the inventory's probes were applied and re-create its tablet's entry (see Operate), and dropping a delivery
+	// must not keep that entry until the next applied refresh.
 	for alias := range throttler.inventory.TabletMetrics {
 		if alias == "" {
 			// *this* tablet uses the empty alias to identify itself.
