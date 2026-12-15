@@ -7531,5 +7531,52 @@
         "user.user"
       ]
     }
+  },
+  {
+    "comment": "update with a subquery in SET that filters on the vindex column is routed by the outer query",
+    "query": "update user u set u.col = (select count(*) from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "UPDATE",
+      "Original": "update user u set u.col = (select count(*) from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+      "Instructions": {
+        "OperatorType": "Update",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "Query": "update `user` as u set u.col = (select count(*) from user_extra as ue where ue.user_id = u.id and ue.user_id = 5)"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "delete with NOT EXISTS that filters on the vindex column is routed by the outer query",
+    "query": "delete from user where not exists (select 1 from user_extra ue where ue.user_id = user.id and ue.user_id = 5)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "DELETE",
+      "Original": "delete from user where not exists (select 1 from user_extra ue where ue.user_id = user.id and ue.user_id = 5)",
+      "Instructions": {
+        "OperatorType": "Delete",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "KsidLength": 1,
+        "KsidVindex": "user_index",
+        "OwnedVindexQuery": "select Id, `Name`, Costly from `user` where not exists (select 1 from user_extra as ue where ue.user_id = `user`.id and ue.user_id = 5) for update",
+        "Query": "delete from `user` where not exists (select 1 from user_extra as ue where ue.user_id = `user`.id and ue.user_id = 5)"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
   }
 ]

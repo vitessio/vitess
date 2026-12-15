@@ -207,6 +207,78 @@ func (sq *SubQuery) GetMergePredicates() []sqlparser.Expr {
 	return sq.Predicates
 }
 
+// canRouteOnInnerPredicates returns true if the predicates of the subquery may be used to
+// route the query it is merged into. That is only safe when the subquery is a whole predicate
+// of the outer query that can't be true for an outer row unless the subquery returns a row
+// for it: IN, EXISTS, or a comparison with the value of the subquery, which is NULL when it
+// returns no rows. NOT IN, NOT EXISTS, a NULL-safe comparison, a comparison with ALL, and a
+// subquery used as a value (in the select list, for instance) can be true when the subquery
+// returns no rows.
+func (sq *SubQuery) canRouteOnInnerPredicates() bool {
+	if !sq.TopLevel || sq.IsArgument {
+		return false
+	}
+	switch sq.FilterType {
+	case opcode.PulloutIn, opcode.PulloutExists:
+	case opcode.PulloutValue:
+		cmp, ok := sq.Original.(*sqlparser.ComparisonExpr)
+		if !ok || cmp.Operator == sqlparser.NullSafeEqualOp || cmp.Modifier == sqlparser.All {
+			return false
+		}
+	default:
+		return false
+	}
+	sel, ok := sq.originalSubquery.Select.(*sqlparser.Select)
+	if !ok {
+		// a UNION can return rows from any of its sides
+		return false
+	}
+	if !isScalarAggregation(sel) {
+		return true
+	}
+	// An aggregation without GROUP BY returns a row even when no row matches the predicates.
+	// That row still can't match an outer row if one of its values is NULL then.
+	if sq.FilterType == opcode.PulloutExists {
+		return false
+	}
+	columns := sel.GetColumns()
+	if cmp, ok := sq.Original.(*sqlparser.ComparisonExpr); ok && sq.FilterType == opcode.PulloutValue && cmp.Operator != sqlparser.EqualOp {
+		// A row comparison other than = can be true when only some of its values are NULL:
+		// (a, b) <> (0, NULL) is true when a <> 0. So all values must be NULL.
+		return !slices.ContainsFunc(columns, func(expr sqlparser.SelectExpr) bool {
+			return !isNullOnNoRowsAggregation(expr)
+		})
+	}
+	return slices.ContainsFunc(columns, isNullOnNoRowsAggregation)
+}
+
+// isNullOnNoRowsAggregation returns true if the select expression is an aggregation that is
+// NULL when it aggregates no rows.
+func isNullOnNoRowsAggregation(expr sqlparser.SelectExpr) bool {
+	ae, ok := expr.(*sqlparser.AliasedExpr)
+	if !ok {
+		return false
+	}
+	switch ae.Expr.(type) {
+	case *sqlparser.Max, *sqlparser.Min, *sqlparser.Sum, *sqlparser.Avg, *sqlparser.GroupConcatExpr, *sqlparser.AnyValue,
+		*sqlparser.Std, *sqlparser.StdDev, *sqlparser.StdPop, *sqlparser.StdSamp,
+		*sqlparser.Variance, *sqlparser.VarPop, *sqlparser.VarSamp:
+		return true
+	}
+	return false
+}
+
+// isScalarAggregation returns true if the SELECT aggregates without a GROUP BY, so it
+// returns exactly one row.
+func isScalarAggregation(sel *sqlparser.Select) bool {
+	if sel.GroupBy != nil && len(sel.GroupBy.Exprs) > 0 {
+		return false
+	}
+	return sqlparser.ContainsAggregation(sel.SelectExprs) ||
+		sqlparser.ContainsAggregation(sel.Having) ||
+		sqlparser.ContainsAggregation(sel.OrderBy)
+}
+
 func (sq *SubQuery) settle(ctx *plancontext.PlanningContext, outer Operator) Operator {
 	// We can allow uncorrelated queries even when subquery isn't the top level construct,
 	// like if its underneath an Aggregator, because they will be pulled out and run separately.

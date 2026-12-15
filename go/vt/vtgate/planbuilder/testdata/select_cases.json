@@ -7830,5 +7830,456 @@
         "user.user"
       ]
     }
+  },
+  {
+    "comment": "NOT EXISTS subquery that filters on the vindex column is routed by the outer query",
+    "query": "select u.id from user u where not exists (select 1 from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where not exists (select 1 from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where not exists (select 1 from user_extra as ue where ue.user_id = u.id and ue.user_id = 5)"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "NOT IN subquery that filters on the vindex column is routed by the outer query",
+    "query": "select u.id from user u where u.id not in (select ue.user_id from user_extra ue where ue.user_id = 5)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where u.id not in (select ue.user_id from user_extra ue where ue.user_id = 5)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where u.id not in (select ue.user_id from user_extra as ue where ue.user_id = 5)"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "NOT EXISTS subquery whose filter matches no rows still returns the outer rows",
+    "query": "select u.id from user u where not exists (select 1 from user_extra ue where ue.user_id = u.id and ue.user_id = null)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where not exists (select 1 from user_extra ue where ue.user_id = u.id and ue.user_id = null)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where not exists (select 1 from user_extra as ue where ue.user_id = u.id and ue.user_id = null)"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "subquery in the select list that filters on the vindex column is routed by the outer query",
+    "query": "select u.id, (select count(*) from user_extra ue where ue.user_id = u.id and ue.user_id = 5) from user u",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id, (select count(*) from user_extra ue where ue.user_id = u.id and ue.user_id = 5) from user u",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id, (select count(*) from user_extra as ue where 1 != 1) from `user` as u where 1 != 1",
+        "Query": "select u.id, (select count(*) from user_extra as ue where ue.user_id = u.id and ue.user_id = 5) from `user` as u"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "EXISTS in the select list that filters on the vindex column is routed by the outer query",
+    "query": "select u.id, exists (select 1 from user_extra ue where ue.user_id = u.id and ue.user_id = 5) from user u",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id, exists (select 1 from user_extra ue where ue.user_id = u.id and ue.user_id = 5) from user u",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id, exists (select 1 from user_extra as ue where 1 != 1) from `user` as u where 1 != 1",
+        "Query": "select u.id, exists (select 1 from user_extra as ue where ue.user_id = u.id and ue.user_id = 5) from `user` as u"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "IS NULL on a subquery that filters on the vindex column is routed by the outer query",
+    "query": "select u.id from user u where (select ue.col from user_extra ue where ue.user_id = u.id and ue.user_id = 5) is null",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where (select ue.col from user_extra ue where ue.user_id = u.id and ue.user_id = 5) is null",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where (select ue.col from user_extra as ue where ue.user_id = u.id and ue.user_id = 5) is null"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "IN subquery with an aggregation that returns a row for every outer row is routed by the outer query",
+    "query": "select u.id from user u where u.col in (select count(*) from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where u.col in (select count(*) from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where u.col in (select count(*) from user_extra as ue where ue.user_id = u.id and ue.user_id = 5)"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "IN subquery with a UNION is routed by the outer query",
+    "query": "select u.id from user u where u.id in (select ue.user_id from user_extra ue where ue.user_id = u.id and ue.user_id = 5 union select 7 from dual)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where u.id in (select ue.user_id from user_extra ue where ue.user_id = u.id and ue.user_id = 5 union select 7 from dual)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where u.id in (select ue.user_id from user_extra as ue where ue.user_id = u.id and ue.user_id = 5 union select 7 from dual)"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "EXISTS subquery with a reference table left joined to a single shard is routed by the outer query",
+    "query": "select u.id from user u where exists (select 1 from ref r left join user_extra ue on ue.user_id = u.id and ue.user_id = 5)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where exists (select 1 from ref r left join user_extra ue on ue.user_id = u.id and ue.user_id = 5)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where exists (select 1 from ref as r left join user_extra as ue on ue.user_id = u.id and ue.user_id = 5)"
+      },
+      "TablesUsed": [
+        "user.ref",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "IN subquery with a reference table left joined to a derived table on a single shard is routed by the outer query",
+    "query": "select u.id from user u where u.id in (select r.col from ref r left join (select user_id from user_extra where user_id = 5) ue on ue.user_id = u.id)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where u.id in (select r.col from ref r left join (select user_id from user_extra where user_id = 5) ue on ue.user_id = u.id)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where u.id in (select r.col from ref as r left join (select user_id from user_extra where user_id = 5) as ue on ue.user_id = u.id)"
+      },
+      "TablesUsed": [
+        "user.ref",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "EXISTS subquery with a dual derived table left joined to a single shard is routed by the outer query",
+    "query": "select u.id from user u where exists (select 1 from (select 1 as x from dual) d left join user_extra ue on ue.user_id = u.id and ue.user_id = 5)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where exists (select 1 from (select 1 as x from dual) d left join user_extra ue on ue.user_id = u.id and ue.user_id = 5)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where exists (select 1 from (select 1 as x from dual) as d left join user_extra as ue on ue.user_id = u.id and ue.user_id = 5)"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "comparison with ALL over a subquery that filters on the vindex column is routed by the outer query",
+    "query": "select u.id from user u where u.id <> all (select ue.user_id from user_extra ue where ue.user_id = 5)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where u.id <> all (select ue.user_id from user_extra ue where ue.user_id = 5)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where u.id != all (select ue.user_id from user_extra as ue where ue.user_id = 5)"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "comparison with ALL over a correlated subquery that filters on the vindex column is routed by the outer query",
+    "query": "select u.id from user u where u.col > all (select ue.col from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where u.col > all (select ue.col from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where u.col > all (select ue.col from user_extra as ue where ue.user_id = u.id and ue.user_id = 5)"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "row comparison other than = with an aggregation that isn't NULL on no rows is routed by the outer query",
+    "query": "select u.id from user u where (u.col, u.id) <> (select count(*), max(ue.user_id) from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where (u.col, u.id) <> (select count(*), max(ue.user_id) from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where (u.col, u.id) != (select count(*), max(ue.user_id) from user_extra as ue where ue.user_id = u.id and ue.user_id = 5)"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "comparison with a standard deviation subquery that filters on the vindex column can be routed by the subquery",
+    "query": "select u.id from user u where u.col = (select std(ue.col) from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where u.col = (select std(ue.col) from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where u.col = (select std(ue.col) from user_extra as ue where ue.user_id = u.id and ue.user_id = 5)",
+        "Values": [
+          "5"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "comparison with a MAX subquery that filters on the vindex column can be routed by the subquery",
+    "query": "select u.id from user u where u.col = (select max(ue.col) from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where u.col = (select max(ue.col) from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where u.col = (select max(ue.col) from user_extra as ue where ue.user_id = u.id and ue.user_id = 5)",
+        "Values": [
+          "5"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "comparison with a COUNT subquery that filters on the vindex column is routed by the outer query",
+    "query": "select u.id from user u where u.col = (select count(*) from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where u.col = (select count(*) from user_extra ue where ue.user_id = u.id and ue.user_id = 5)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where u.col = (select count(*) from user_extra as ue where ue.user_id = u.id and ue.user_id = 5)"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "EXISTS subquery with a reference table left joined to a single shard, then to another table, is routed by the outer query",
+    "query": "select u.id from user u where exists (select 1 from ref r left join user_extra ue on ue.user_id = u.id and ue.user_id = 5 left join music m on m.user_id = ue.user_id)",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where exists (select 1 from ref r left join user_extra ue on ue.user_id = u.id and ue.user_id = 5 left join music m on m.user_id = ue.user_id)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where exists (select 1 from ref as r left join user_extra as ue on ue.user_id = u.id and ue.user_id = 5 left join music as m on m.user_id = ue.user_id)"
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.ref",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "EXISTS subquery with a reference table left joined to a single shard and a NOT EXISTS of its own is routed by the outer query",
+    "query": "select u.id from user u where exists (select 1 from ref r left join user_extra ue on ue.user_id = u.id and ue.user_id = 5 where not exists (select 1 from music m where m.user_id = ue.user_id))",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u where exists (select 1 from ref r left join user_extra ue on ue.user_id = u.id and ue.user_id = 5 where not exists (select 1 from music m where m.user_id = ue.user_id))",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select u.id from `user` as u where 1 != 1",
+        "Query": "select u.id from `user` as u where exists (select 1 from ref as r left join user_extra as ue on ue.user_id = u.id and ue.user_id = 5 where not exists (select 1 from music as m where m.user_id = ue.user_id))"
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.ref",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
   }
 ]

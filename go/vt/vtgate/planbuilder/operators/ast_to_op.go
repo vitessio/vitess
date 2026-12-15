@@ -92,6 +92,11 @@ func addWherePredsToSubQueryBuilder(ctx *plancontext.PlanningContext, in sqlpars
 	for _, expr := range sqlparser.SplitAndExpression(nil, in) {
 		sqlparser.RemoveKeyspaceInCol(expr)
 		expr = simplifyPredicates(ctx, expr)
+		if sq, _, _ := getSubQuery(expr); sq != nil {
+			// A predicate with a subquery is not pushed down, but it can still turn outer joins
+			// into inner joins. This must run before handleSubquery rewrites the subquery.
+			convertOuterJoinsToInner(ctx, op, expr)
+		}
 		subq := sqc.handleSubquery(ctx, expr, outerID)
 		if subq != nil {
 			continue
