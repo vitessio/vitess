@@ -555,26 +555,29 @@ func scanLinesToLogger(command, stream string, reader io.Reader, logger logutil.
 	}
 }
 
-func ExecuteBackupInitSQL(ctx context.Context, params *BackupParams) error {
+// ExecuteBackupInitSQL executes initialization queries and returns an optional
+// super_read_only reset. The caller must handle the reset even when an error is
+// returned, coordinating it with tablet promotion when applicable.
+func ExecuteBackupInitSQL(ctx context.Context, params *BackupParams) (ResetSuperReadOnlyFunc, error) {
 	if params == nil || params.InitSQL == nil || len(params.InitSQL.Queries) == 0 { // Nothing to do
-		return nil
+		return nil, nil
 	}
 	if len(params.InitSQL.TabletTypes) == 0 {
-		return errors.New("backup init SQL queries provided but no tablet types on which to run them")
+		return nil, errors.New("backup init SQL queries provided but no tablet types on which to run them")
 	}
 	if !topoproto.IsTypeInList(params.TabletType, params.InitSQL.TabletTypes) {
 		params.Logger.Info("Skipping backup init SQL queries as the backup tablet type is not in the provided list",
 			slog.Any("queries", params.InitSQL.Queries),
 			slog.String("tablet_type", params.TabletType.String()),
 			slog.Any("tablet_types", topoproto.MakeStringTypeUnsortedList(params.InitSQL.TabletTypes)))
-		return nil
+		return nil, nil
 	}
 	initTimeout, ok, err := protoutil.DurationFromProto(params.InitSQL.Timeout)
 	if err != nil {
-		return vterrors.Wrapf(err, "invalid init SQL timeout value provided: %v", params.InitSQL.Timeout)
+		return nil, vterrors.Wrapf(err, "invalid init SQL timeout value provided: %v", params.InitSQL.Timeout)
 	}
 	if !ok || initTimeout == 0 {
-		return vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "backup init SQL queries provided but no timeout provided -- this is dangerous and not allowed")
+		return nil, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "backup init SQL queries provided but no timeout provided -- this is dangerous and not allowed")
 	}
 	queriesCSV := strings.Join(params.InitSQL.Queries, ", ")
 	params.Logger.Info("Executing init SQL queries",
@@ -590,17 +593,10 @@ func ExecuteBackupInitSQL(ctx context.Context, params *BackupParams) error {
 		if sqlErr, ok := errors.AsType[*sqlerror.SQLError](err); ok && sqlErr.Number() == sqlerror.ERUnknownSystemVariable {
 			params.Logger.Info("Server does not support super_read_only, continuing with init SQL queries", slog.Any("error", err))
 		} else if params.InitSQL.FailOnError {
-			return vterrors.Wrap(err, "failed to disable super_read_only for init SQL queries")
+			return resetFunc, vterrors.Wrap(err, "failed to disable super_read_only for init SQL queries")
 		} else {
 			params.Logger.Info("Failed to disable super_read_only for init SQL queries. Will still attempt init SQL queries as fail-on-error is false", slog.Any("error", err))
 		}
-	}
-	if resetFunc != nil {
-		defer func() {
-			if err := resetFunc(); err != nil {
-				params.Logger.Error("Failed to reset super_read_only after init SQL queries", slog.Any("error", err))
-			}
-		}()
 	}
 	// Each entry is operator written SQL and may hold several statements.
 	// The connection is discarded afterwards: operator-supplied queries may change
@@ -608,7 +604,7 @@ func ExecuteBackupInitSQL(ctx context.Context, params *BackupParams) error {
 	// Vitess uses for its own SQL.
 	if err := params.Mysqld.ExecuteSuperQueryListMulti(initCtx, params.InitSQL.Queries); err != nil {
 		if params.InitSQL.FailOnError {
-			return vterrors.Wrapf(err, "failed to execute init SQL queries %q and instructed to fail backup in this case", queriesCSV)
+			return resetFunc, vterrors.Wrapf(err, "failed to execute init SQL queries %q and instructed to fail backup in this case", queriesCSV)
 		}
 		select {
 		case <-initCtx.Done():
@@ -617,8 +613,8 @@ func ExecuteBackupInitSQL(ctx context.Context, params *BackupParams) error {
 			params.Logger.Info("Failed to execute init SQL queries", slog.Any("queries", params.InitSQL.Queries), slog.Any("error", err))
 		}
 		params.Logger.Info("Continuing with backup after failed init SQL work as fail-on-error is false")
-		return nil
+		return resetFunc, nil
 	}
 	params.Logger.Info("Successfully completed init SQL queries", slog.Any("queries", params.InitSQL.Queries))
-	return nil
+	return resetFunc, nil
 }
