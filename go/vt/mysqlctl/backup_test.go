@@ -379,6 +379,53 @@ func TestRestoreExecutesRestoreWithScopedParams(t *testing.T) {
 	require.Equal(t, "Fake", executeRestoreStats.ScopeV[backupstats.ScopeImplementation])
 }
 
+// TestRestoreIncrementalRejectsZeroConcurrency tests that a point-in-time
+// restore with no concurrency fails before the full backup is restored. The
+// builtin engine, which restores every incremental backup, rejects a zero
+// concurrency, but other engines ignore it and would otherwise replace the
+// tablet's data first.
+func TestRestoreIncrementalRejectsZeroConcurrency(t *testing.T) {
+	env := createFakeBackupRestoreEnv(t)
+
+	position := func(gtids string) replication.Position {
+		return replication.MustParsePosition(replication.Mysql56FlavorID, "16b1039f-22b6-11ed-b765-0a43f95f28a3:"+gtids)
+	}
+	handle := func(manifest BackupManifest) backupstorage.BackupHandle {
+		manifestBytes, err := json.Marshal(manifest)
+		require.NoError(t, err)
+		return &FakeBackupHandle{
+			ReadFileReturnF: func(context.Context, string) (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewBuffer(manifestBytes)), nil
+			},
+		}
+	}
+	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
+		BackupHandles: []backupstorage.BackupHandle{
+			handle(BackupManifest{
+				BackupMethod: fakeBackupEngineName,
+				Position:     position("1-50"),
+				Keyspace:     "test",
+				Shard:        "-",
+			}),
+			handle(BackupManifest{
+				BackupMethod: builtinBackupEngineName,
+				Position:     position("1-60"),
+				FromPosition: position("1-50"),
+				Incremental:  true,
+				Keyspace:     "test",
+				Shard:        "-",
+			}),
+		},
+	}
+	env.restoreParams.RestoreToPos = position("1-60")
+	env.restoreParams.Concurrency = 0
+
+	_, err := Restore(env.ctx, env.restoreParams)
+	require.ErrorContains(t, err, "restore concurrency must not be 0")
+	require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+	require.Empty(t, env.backupEngine.ExecuteRestoreCalls, "the full backup must not be restored")
+}
+
 // TestRestoreNoStats tests that if RestoreParams.Stats is nil, then Restore will
 // pass non-nil Stats to sub-components.
 func TestRestoreNoStats(t *testing.T) {
