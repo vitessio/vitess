@@ -1295,7 +1295,9 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 					err = vterrors.Wrapf(err, "failed to cleanup denied table entries: %v", cerr)
 				}
 			}
-			if cerr := s.dropArtifacts(ctx, false, &switcher{s: s, ts: ts}); cerr != nil {
+			// Create does not create reverse streams; any on the source may
+			// belong to another workflow with the same name on a different target.
+			if cerr := s.dropArtifacts(ctx, false, &switcher{s: s, ts: ts}, IgnoreSourceKeyspace()); cerr != nil {
 				err = vterrors.Wrapf(err, "failed to cleanup workflow artifacts: %v", cerr)
 			}
 			if vschema.Sharded || origVSchema == nil {
@@ -2551,7 +2553,7 @@ func (s *Server) dropSources(ctx context.Context, ts *trafficSwitcher, removalTy
 			}
 		}
 	}
-	if err := s.dropArtifacts(ctx, keepRoutingRules, sw); err != nil {
+	if err := s.dropArtifacts(ctx, keepRoutingRules, sw, opts...); err != nil {
 		return nil, err
 	}
 	if err := ts.TopoServer().RebuildSrvVSchema(ctx, nil); err != nil {
