@@ -2207,7 +2207,7 @@ func TestQueryThrottlerLeavesOutTabletsWhoseThrottlerIsNotRunning(t *testing.T) 
 		Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "cell1", Uid: 101}},
 	}
 	// shardMetrics probes the replica whose throttler isn't running and, if withLaggingReplica, adds a replica whose
-	// every metric reads 30. Both are in the probes, and it stores the metrics as Operate does (storeTabletMetric),
+	// every metric reads 30. Both are in the probes, and it stores the metrics as Operate does (storeTabletMetrics),
 	// then returns every known metric aggregated over the shard.
 	shardMetrics := func(t *testing.T, throttlerType ThrottlerType, withLaggingReplica bool) map[base.MetricName]base.MetricResult {
 		throttler := newTestThrottler()
@@ -3175,9 +3175,99 @@ func TestStoreTabletMetricsKeepsShardAggregationWhole(t *testing.T) {
 
 	// r's next read fills it in again.
 	throttler.storeTabletMetrics(readOf(r, 1))
+	rRow, stored := throttler.inventory.TabletMetrics[r]
+	require.True(t, stored, "r is probed again, so its next read is stored")
+	rLag, err := rRow[base.LagMetricName].Get()
+	require.NoError(t, err)
+	assert.Equal(t, 1.0, rLag)
 	lag, err = shardLag()
 	require.NoError(t, err)
 	assert.Equal(t, 30.0, lag)
+}
+
+// fakeSelfMetric is a self metric whose read the test controls.
+type fakeSelfMetric struct {
+	name base.MetricName
+	read func(ctx context.Context) *base.ThrottleMetric
+}
+
+func (m *fakeSelfMetric) Name() base.MetricName     { return m.name }
+func (m *fakeSelfMetric) DefaultScope() base.Scope  { return base.SelfScope }
+func (m *fakeSelfMetric) DefaultThreshold() float64 { return 1 }
+func (m *fakeSelfMetric) RequiresConn() bool        { return false }
+func (m *fakeSelfMetric) Read(ctx context.Context, _ *base.SelfMetricReadParams) *base.ThrottleMetric {
+	return m.read(ctx)
+}
+
+// TestReadSelfThrottleMetricsSendsEachMetricAsRead: the tablet's own metrics reach Operate one by one, each as it
+// is read, not held until the whole read returns. One fake self metric blocks once read; a metric read before it
+// must already be on throttleMetricChan while it blocks. Self metrics are read in map order, so an attempt in
+// which the blocking metric comes first proves nothing and is retried. Fails if the reader sends one message per
+// read.
+func TestReadSelfThrottleMetricsSendsEachMetricAsRead(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	saved := base.RegisteredSelfMetrics
+	t.Cleanup(func() { base.RegisteredSelfMetrics = saved })
+	throttler := newTestThrottler()
+
+	for range 100 {
+		var fastRead atomic.Bool
+		fast := &fakeSelfMetric{name: "fast", read: func(context.Context) *base.ThrottleMetric {
+			fastRead.Store(true)
+			return &base.ThrottleMetric{Scope: base.SelfScope, Value: 1}
+		}}
+		slowFirst := make(chan struct{}, 1)
+		release := make(chan struct{})
+		slow := &fakeSelfMetric{name: "slow", read: func(ctx context.Context) *base.ThrottleMetric {
+			if !fastRead.Load() {
+				// Read before fast: this attempt can't show anything. Don't block.
+				slowFirst <- struct{}{}
+				return &base.ThrottleMetric{Scope: base.SelfScope, Value: 2}
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return &base.ThrottleMetric{Scope: base.SelfScope, Value: 2}
+		}}
+		base.RegisteredSelfMetrics = map[base.MetricName]base.SelfMetric{fast.name: fast, slow.name: slow}
+
+		done := make(chan base.ThrottleMetrics, 1)
+		go func() { done <- throttler.readSelfThrottleMetricsInternal(ctx, nil) }()
+
+		select {
+		case metrics := <-throttler.throttleMetricChan:
+			// fast was read first and slow is blocked: fast's metric is already here, on its own.
+			assert.Len(t, metrics, 1, "each self metric is its own message")
+			require.Contains(t, metrics, fast.name)
+			assert.Equal(t, throttler.tabletAliasString(), metrics[fast.name].GetTabletAlias())
+			close(release)
+			select {
+			case metrics := <-throttler.throttleMetricChan:
+				require.Contains(t, metrics, slow.name)
+			case <-ctx.Done():
+				t.Fatal("slow's metric never arrived")
+			}
+			result := <-done
+			assert.Len(t, result, 2)
+			return
+		case <-slowFirst:
+			// Let the reader finish and drain both messages before the next attempt.
+			<-done
+			for range 2 {
+				select {
+				case <-throttler.throttleMetricChan:
+				case <-ctx.Done():
+					t.Fatal("a self metric never arrived")
+				}
+			}
+		case <-ctx.Done():
+			t.Fatal("no self metric arrived")
+		}
+	}
+	t.Fatal("fast was never read before slow")
 }
 
 // TestCollectShardMetricsSendsOneMessagePerTablet: a probe's response reaches Operate as one message holding every

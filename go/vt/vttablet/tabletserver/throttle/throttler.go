@@ -1220,10 +1220,13 @@ func (throttler *Throttler) readSelfThrottleMetricsInternal(ctx context.Context,
 		metric := readMetric(selfMetric)
 		metric.Name = metricName
 		metric.Alias = throttler.tabletAliasString()
+		// Each of the tablet's own metrics goes out as it is read. The tablet is always in its own probes, so
+		// storeTabletMetrics never drops part of a self read, and one message per read would hold every metric
+		// back to the slowest one (a custom query, the mysqld RPC) and leave the tablet without a self row until
+		// its first read completes. Only a probe's response travels as one message (collectShardMetrics).
+		go writeMetrics(base.ThrottleMetrics{metricName: metric})
 		result[metricName] = metric
 	}
-	// One message for the tablet's metrics, so Operate keeps or drops them together.
-	go writeMetrics(result)
 
 	return result
 }
@@ -1372,8 +1375,9 @@ func (throttler *Throttler) refreshInventory(ctx context.Context) error {
 // Metrics are collected in the background (collectShardMetrics, with a timeout), so a read can land after
 // updateClusterProbes has dropped its tablet, on a demotion say. Keeping it would put the tablet back into the
 // shard aggregation, which reads the metrics rather than the probes, until the next refresh dropped it again.
-// A read is kept or dropped as a whole: its metrics arrive in one message, so a probe update can't fall between
-// two of them and leave the tablet a partial row, which the aggregation reads as a missing metric.
+// A probe's read is kept or dropped as a whole: its metrics arrive in one message, so a probe update can't fall
+// between two of them and leave the tablet a partial row, which the aggregation reads as a missing metric. The
+// tablet's own metrics arrive one at a time, as each is read; the tablet is always probed, so none is dropped.
 func (throttler *Throttler) storeTabletMetrics(metrics base.ThrottleMetrics) {
 	if len(metrics) == 0 {
 		return
