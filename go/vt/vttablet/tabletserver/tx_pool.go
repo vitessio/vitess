@@ -97,7 +97,7 @@ func NewTxPool(env tabletenv.Env, limiter txlimiter.TxLimiter) *TxPool {
 			"Number of stateful connections reclaimed by the temp-table idle timer"),
 	}
 	axp.scp.txLost = func(conn *StatefulConnection) {
-		axp.txComplete(conn, tx.TxClose)
+		axp.txComplete(conn, tx.TxRollback)
 	}
 	// Careful: conns also exports name+"xxx" vars,
 	// but we know it doesn't export Timeout.

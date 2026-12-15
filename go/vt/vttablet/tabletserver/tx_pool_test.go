@@ -100,6 +100,18 @@ func TestTxPoolExecuteRollback(t *testing.T) {
 	requireLogs(t, db.QueryLog(), "begin", "rollback")
 }
 
+// conclusionCount sums the UserTransactionCount counters recorded with the
+// given conclusion, across callers.
+func conclusionCount(txPool *TxPool, conclusion string) int64 {
+	var total int64
+	for key, count := range txPool.env.Stats().UserTransactionCount.Counts() {
+		if strings.HasSuffix(key, "."+conclusion) {
+			total += count
+		}
+	}
+	return total
+}
+
 func TestTxPoolLostConnectionCompletesTransaction(t *testing.T) {
 	ctx := t.Context()
 
@@ -128,7 +140,11 @@ func TestTxPoolLostConnectionCompletesTransaction(t *testing.T) {
 	// Unlocking the closed connection must complete the transaction, or the
 	// limiter slot is never given back: the connection is unregistered, so
 	// neither a rollback nor the transaction killer can find it afterwards.
+	rollbacks, closes := conclusionCount(txPool, "rollback"), conclusionCount(txPool, "close")
 	conn.Unlock()
+	// MySQL rolls the transaction back when the connection goes away.
+	require.Equal(t, rollbacks+1, conclusionCount(txPool, "rollback"))
+	require.Equal(t, closes, conclusionCount(txPool, "close"))
 	require.Equal(t,
 		[]fakeLimiterEntry{
 			{
@@ -174,7 +190,10 @@ func TestTxPoolRollbackAndReleaseLostConnectionCompletesTransaction(t *testing.T
 	// execAutocommit and execAsTransaction release through
 	// RollbackAndRelease instead of Unlock, so the rollback of a lost
 	// connection must complete the transaction too.
+	rollbacks, closes := conclusionCount(txPool, "rollback"), conclusionCount(txPool, "close")
 	txPool.RollbackAndRelease(ctx, conn)
+	require.Equal(t, rollbacks+1, conclusionCount(txPool, "rollback"))
+	require.Equal(t, closes, conclusionCount(txPool, "close"))
 	require.Equal(t,
 		[]fakeLimiterEntry{
 			{
