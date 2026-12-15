@@ -138,8 +138,8 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 		}
 		originalType = tablet.Type
 		// The tablet may have been promoted while the backup waited for the lock.
-		if !req.AllowPrimary && originalType == topodatapb.TabletType_PRIMARY {
-			return vterrors.New(vtrpcpb.Code_FAILED_PRECONDITION, "type PRIMARY cannot take backup. if you really need to do this, rerun the backup command with --allow-primary")
+		if !req.AllowPrimary && (originalType == topodatapb.TabletType_PRIMARY || tm.Tablet().Type == topodatapb.TabletType_PRIMARY) {
+			return vterrors.New(vtrpcpb.Code_FAILED_PRECONDITION, "tablet became PRIMARY while the backup waited for the action lock")
 		}
 		backupParams.TabletType = originalType
 		// No deferral starts while the backup holds the action lock, but the

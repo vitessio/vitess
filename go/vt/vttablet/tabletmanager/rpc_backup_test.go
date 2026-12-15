@@ -712,17 +712,23 @@ func TestBackupBeginsBeforeInitSQL(t *testing.T) {
 	assert.Zero(t, statsBackupIsRunning.Counts()[backupModeOffline])
 }
 
-// TestBackupRefusesPromotedTablet checks that a
-// draining backup without AllowPrimary is refused when the tablet becomes
-// PRIMARY while the backup waits for the action lock.
+// TestBackupRefusesPromotedTablet checks that a draining backup without
+// AllowPrimary is refused before the tablet leaves PRIMARY when the tablet
+// becomes PRIMARY while the backup waits for the action lock.
 func TestBackupRefusesPromotedTablet(t *testing.T) {
-	ctx, tm, _, qsc, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+	ctx, tm, fake, qsc, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
 	handle := useFakeBackupStorage(t)
+	semiSyncChanges := 0
+	fake.SetSemiSyncEnabledFunc = func(primary, replica bool) error {
+		semiSyncChanges++
+		return nil
+	}
 
 	err := backupPromotedWhileWaiting(ctx, t, tm, false)
-	require.ErrorContains(t, err, "type PRIMARY cannot take backup")
+	require.ErrorContains(t, err, "became PRIMARY while the backup waited for the action lock")
 	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
 	assert.Empty(t, handle.EndBackupCalls)
+	assert.Zero(t, semiSyncChanges, "semi-sync changed during the refused backup")
 	assert.Equal(t, topodatapb.TabletType_PRIMARY, tm.Tablet().Type)
 	assert.True(t, qsc.IsServing())
 }
