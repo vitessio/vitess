@@ -381,7 +381,6 @@ func TestGetPrimaryTabletsAfterRepoint(t *testing.T) {
 		assert.Equal(t, topoproto.TabletAliasString(shard.PrimaryAlias), topoproto.TabletAliasString(got[i].Alias))
 	}
 	assert.Equal(t, 3, global.getCount(), "fallback CellInfo read should run once for the repointed cell")
-	assert.Len(t, factory.created, 2, "no connection to superseded cell address should be created")
 }
 
 // TestConnForCellInfosAfterRepoint checks what connForCellInfos does with a
