@@ -923,6 +923,9 @@ func TestWorkflowDeleteAndSwitchWritesConcurrency(t *testing.T) {
 		// locks, BEFORE it updates shard routing rules.
 		wrHoldsLocks := make(chan struct{})
 		allowSwitchProceed := make(chan struct{})
+		var releaseSwitchOnce sync.Once
+		releaseSwitch := func() { releaseSwitchOnce.Do(func() { close(allowSwitchProceed) }) }
+		t.Cleanup(releaseSwitch)
 		var wrOnce sync.Once
 		cenv.wrTMC.onBeforeVExec = func(_ *topodata.Tablet, query string) {
 			if strings.Contains(query, "select val from _vt.resharding_journal") {
@@ -997,7 +1000,7 @@ func TestWorkflowDeleteAndSwitchWritesConcurrency(t *testing.T) {
 		}
 
 		// Release SwitchWrites so it switches shard routing to ks2 and releases locks.
-		close(allowSwitchProceed)
+		releaseSwitch()
 		require.NoError(t, <-switchDone)
 
 		// WorkflowDelete now acquires ks2, rechecks routing rules under the lock,
@@ -1030,6 +1033,9 @@ func TestLegacyCancelAndModernSwitchTrafficConcurrency(t *testing.T) {
 		// LockName, ks1, and ks2 locks, before changing routing.
 		wsHoldsLocks := make(chan struct{})
 		allowSwitchFinish := make(chan struct{})
+		var releaseSwitchOnce sync.Once
+		releaseSwitch := func() { releaseSwitchOnce.Do(func() { close(allowSwitchFinish) }) }
+		t.Cleanup(releaseSwitch)
 		var wsOnce sync.Once
 		cenv.wsTMC.onBeforeVExec = func(_ *topodata.Tablet, query string) {
 			if strings.Contains(query, "select val from _vt.resharding_journal") {
@@ -1084,7 +1090,7 @@ func TestLegacyCancelAndModernSwitchTrafficConcurrency(t *testing.T) {
 		}
 
 		// Let WorkflowSwitchTraffic finish switching writes and release locks.
-		close(allowSwitchFinish)
+		releaseSwitch()
 		require.NoError(t, <-switchDone)
 
 		// Legacy Cancel acquires LockName and keyspace locks, refreshes state, detects

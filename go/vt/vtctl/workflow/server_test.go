@@ -2230,6 +2230,9 @@ func TestWorkflowDeletePartialMoveTables(t *testing.T) {
 
 		enteredDelete := make(chan struct{})
 		releaseDelete := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseDelete) }) }
+		t.Cleanup(release)
 		var once sync.Once
 		var checkLockErr error
 		recTMC := &recordingTMClient{
@@ -2259,7 +2262,13 @@ func TestWorkflowDeletePartialMoveTables(t *testing.T) {
 			done <- deleteRes{resp: resp, err: err}
 		}()
 
-		<-enteredDelete
+		select {
+		case <-enteredDelete:
+		case res := <-done:
+			t.Fatalf("WorkflowDelete finished before entering DeleteVReplicationWorkflow: resp=%v err=%v", res.resp, res.err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
 		require.NoError(t, checkLockErr, "target keyspace lock must still be held during DeleteVReplicationWorkflow")
 
 		lockCallsBefore := env.topoFactory.GetCallStats().Counts()["Lock"]
@@ -2286,12 +2295,27 @@ func TestWorkflowDeletePartialMoveTables(t *testing.T) {
 		default:
 		}
 
-		close(releaseDelete)
-		res := <-done
+		release()
+		var res deleteRes
+		select {
+		case res = <-done:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
 		require.NoError(t, res.err)
 		require.NotNil(t, res.resp)
-		<-contenderAcquired
-		require.NoError(t, <-contenderErr)
+		var cErr error
+		select {
+		case cErr = <-contenderErr:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		require.NoError(t, cErr)
+		select {
+		case <-contenderAcquired:
+		default:
+			t.Fatal("contender never acquired the target keyspace lock")
+		}
 	})
 }
 
