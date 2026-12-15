@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"google.golang.org/protobuf/encoding/prototext"
 
@@ -1072,4 +1073,81 @@ func processWorkflowActionOptions(opts []WorkflowActionOption) workflowActionOpt
 		o.apply(&options)
 	}
 	return options
+}
+
+// keyspaceLockKeepAliveInterval is how often keepKeyspaceLocksAlive checks the
+// keyspace locks. It must be well below the lock's lease TTL, which with the
+// etcd topo is --topo-etcd-lease-ttl (30s by default). It is a variable so that
+// tests can shorten it.
+var keyspaceLockKeepAliveInterval = time.Second
+
+// keepWorkflowLocksAlive keeps the keyspace locks that dropSources and
+// dropTargets take, on the target keyspace and, unless ignoreSourceKeyspace is
+// set, the source keyspace, until the returned stop function is called. See
+// keepKeyspaceLocksAlive.
+func keepWorkflowLocksAlive(
+	ctx context.Context, ts *trafficSwitcher, ignoreSourceKeyspace bool,
+) (stop func()) {
+	keyspaces := []string{ts.TargetKeyspaceName()}
+	if !ignoreSourceKeyspace && ts.SourceKeyspaceName() != ts.TargetKeyspaceName() {
+		keyspaces = append(keyspaces, ts.SourceKeyspaceName())
+	}
+	return keepKeyspaceLocksAlive(ctx, keyspaces...)
+}
+
+// keepKeyspaceLocksAlive checks the locks that ctx holds on keyspaces every
+// keyspaceLockKeepAliveInterval, until the returned stop function is called or
+// ctx is done. With the etcd topo, a keyspace lock's lease is renewed only when
+// the lock is checked, so without this the lock is lost --topo-etcd-lease-ttl
+// after it is acquired if the holder does slow work, such as dropping tables,
+// without updating the topo in between.
+//
+// A failed check is logged but not acted on: the caller's next topo update
+// under the lock checks it again and fails. The checks continue, so a check
+// that fails only because the topo is briefly unavailable can still renew the
+// lease once the topo is back.
+//
+// The caller must call stop before it releases the locks. stop waits for an
+// in-flight check, which is bounded by topo.RemoteOperationTimeout.
+func keepKeyspaceLocksAlive(ctx context.Context, keyspaces ...string) (stop func()) {
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(keyspaceLockKeepAliveInterval)
+		defer ticker.Stop()
+		// Log a failure only when the previous check of that keyspace passed.
+		failing := make([]bool, len(keyspaces))
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			for i, keyspace := range keyspaces {
+				err := checkKeyspaceLock(ctx, keyspace)
+				if err != nil && !failing[i] {
+					log.Warn("failed to check the keyspace lock",
+						slog.String("keyspace", keyspace),
+						slog.Any("error", err))
+				}
+				failing[i] = err != nil
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		<-stopped
+	}
+}
+
+// checkKeyspaceLock checks the lock that ctx holds on keyspace, within
+// topo.RemoteOperationTimeout. Without the timeout, the etcd topo's check waits
+// for etcd for as long as ctx lasts.
+func checkKeyspaceLock(ctx context.Context, keyspace string) error {
+	checkCtx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	defer cancel()
+	return topo.CheckKeyspaceLocked(checkCtx, keyspace)
 }

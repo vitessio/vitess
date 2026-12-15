@@ -2230,6 +2230,12 @@ func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData,
 		}
 	}
 
+	if !dryRun {
+		// Dropping the tables can take longer than the locks' lease.
+		stopKeepAlive := keepWorkflowLocksAlive(ctx, ts, wopts.ignoreSourceKeyspace)
+		defer stopKeepAlive()
+	}
+
 	// Stop the workflow before we delete the artifacts so that it doesn't try and
 	// continue doing work, and producing errors, as we delete the related artifacts.
 	if err = ts.ForAllTargets(func(target *MigrationTarget) error {
@@ -2254,28 +2260,28 @@ func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData,
 		switch ts.MigrationType() {
 		case binlogdatapb.MigrationType_TABLES:
 			if !ts.IsMultiTenantMigration() {
-				if err := sw.removeTargetTables(ctx); err != nil {
+				if err = sw.removeTargetTables(ctx); err != nil {
 					return nil, err
 				}
 			}
 			if !wopts.ignoreSourceKeyspace {
-				if err := sw.dropSourceDeniedTables(ctx); err != nil {
+				if err = sw.dropSourceDeniedTables(ctx); err != nil {
 					return nil, err
 				}
 			}
-			if err := sw.dropTargetDeniedTables(ctx); err != nil {
+			if err = sw.dropTargetDeniedTables(ctx); err != nil {
 				return nil, err
 			}
 		case binlogdatapb.MigrationType_SHARDS:
-			if err := sw.removeTargetTables(ctx); err != nil {
+			if err = sw.removeTargetTables(ctx); err != nil {
 				return nil, err
 			}
 		}
 	}
-	if err := s.dropRelatedArtifacts(ctx, keepRoutingRules, sw, opts...); err != nil {
+	if err = s.dropRelatedArtifacts(ctx, keepRoutingRules, sw, opts...); err != nil {
 		return nil, err
 	}
-	if err := ts.TopoServer().RebuildSrvVSchema(ctx, nil); err != nil {
+	if err = ts.TopoServer().RebuildSrvVSchema(ctx, nil); err != nil {
 		return nil, err
 	}
 	return sw.logs(), nil
@@ -2523,8 +2529,14 @@ func (s *Server) dropSources(ctx context.Context, ts *trafficSwitcher, removalTy
 		}
 	}
 
+	if !dryRun {
+		// Dropping the tables can take longer than the locks' lease.
+		stopKeepAlive := keepWorkflowLocksAlive(ctx, ts, wopts.ignoreSourceKeyspace)
+		defer stopKeepAlive()
+	}
+
 	if !force {
-		if err := sw.validateWorkflowHasCompleted(ctx); err != nil {
+		if err = sw.validateWorkflowHasCompleted(ctx); err != nil {
 			ts.Logger().Errorf("Workflow has not completed, cannot DropSources: %v", err)
 			return nil, err
 		}
@@ -2534,27 +2546,27 @@ func (s *Server) dropSources(ctx context.Context, ts *trafficSwitcher, removalTy
 		case binlogdatapb.MigrationType_TABLES:
 			if !wopts.ignoreSourceKeyspace {
 				s.Logger().Infof("Deleting tables")
-				if err := sw.removeSourceTables(ctx, removalType); err != nil {
+				if err = sw.removeSourceTables(ctx, removalType); err != nil {
 					return nil, err
 				}
-				if err := sw.dropSourceDeniedTables(ctx); err != nil {
+				if err = sw.dropSourceDeniedTables(ctx); err != nil {
 					return nil, err
 				}
 			}
-			if err := sw.dropTargetDeniedTables(ctx); err != nil {
+			if err = sw.dropTargetDeniedTables(ctx); err != nil {
 				return nil, err
 			}
 		case binlogdatapb.MigrationType_SHARDS:
 			s.Logger().Infof("Removing shards")
-			if err := sw.dropSourceShards(ctx); err != nil {
+			if err = sw.dropSourceShards(ctx); err != nil {
 				return nil, err
 			}
 		}
 	}
-	if err := s.dropArtifacts(ctx, keepRoutingRules, sw); err != nil {
+	if err = s.dropArtifacts(ctx, keepRoutingRules, sw); err != nil {
 		return nil, err
 	}
-	if err := ts.TopoServer().RebuildSrvVSchema(ctx, nil); err != nil {
+	if err = ts.TopoServer().RebuildSrvVSchema(ctx, nil); err != nil {
 		return nil, err
 	}
 
