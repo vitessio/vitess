@@ -173,10 +173,11 @@ func (f *repointFactory) Create(cell, serverAddr, root string) (Conn, error) {
 	return conn, nil
 }
 
-// TestGetPrimaryTabletsCancellation fills both cells' read limits with
-// reads that ignore cancellation. The call must wait for them to finish
-// but must not return the tablets as a successful result.
-func TestGetPrimaryTabletsCancellation(t *testing.T) {
+// TestGetPrimaryTabletsWaitsForTabletReads fills both cells' read limits
+// with reads that ignore cancellation, then cancels the call. The call must
+// wait for the reads to finish, then return the cancellation error and no
+// tablets.
+func TestGetPrimaryTabletsWaitsForTabletReads(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
