@@ -230,10 +230,7 @@ func (ts *Server) GetPrimaryTablets(ctx context.Context, shards []*ShardInfo) ([
 	defer span.Finish()
 
 	var cells []string
-	for i, shard := range shards {
-		if shard == nil || shard.Shard == nil {
-			return nil, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "nil shard at index %d", i)
-		}
+	for _, shard := range shards {
 		if !shard.HasPrimary() {
 			return nil, vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "shard %s/%s does not have a primary", shard.Keyspace(), shard.ShardName())
 		}

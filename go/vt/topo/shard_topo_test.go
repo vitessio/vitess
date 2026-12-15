@@ -104,8 +104,7 @@ func TestGetTabletsAndMapByShardCell(t *testing.T) {
 
 // TestGetPrimaryTabletsValidatesBeforeReading verifies that GetPrimaryTablets
 // returns no tablets and reads nothing from the topo server when it has no
-// shards to read, its context is canceled, or a shard is invalid or has no
-// primary.
+// shards to read, its context is canceled, or a shard has no primary.
 func TestGetPrimaryTabletsValidatesBeforeReading(t *testing.T) {
 	ctx := t.Context()
 	ts, factory := memorytopo.NewServerAndFactory(ctx, cells...)
@@ -113,7 +112,6 @@ func TestGetPrimaryTabletsValidatesBeforeReading(t *testing.T) {
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()
 	withPrimary := topo.NewShardInfo("ks1", "-80", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 1}}, nil)
-	noRecord := topo.NewShardInfo("ks1", "80-", nil, nil)
 	noPrimary := topo.NewShardInfo("ks1", "80-", &topodatapb.Shard{}, nil)
 
 	t.Run("no shards", func(t *testing.T) {
@@ -133,8 +131,6 @@ func TestGetPrimaryTabletsValidatesBeforeReading(t *testing.T) {
 	}{
 		{"canceled context without shards", canceledCtx, nil, "context canceled", vtrpcpb.Code_CANCELED},
 		{"canceled context", canceledCtx, []*topo.ShardInfo{withPrimary}, "context canceled", vtrpcpb.Code_CANCELED},
-		{"nil shard", ctx, []*topo.ShardInfo{withPrimary, nil}, "nil shard at index 1", vtrpcpb.Code_INVALID_ARGUMENT},
-		{"shard without record", ctx, []*topo.ShardInfo{withPrimary, noRecord}, "nil shard at index 1", vtrpcpb.Code_INVALID_ARGUMENT},
 		{"shard without primary", ctx, []*topo.ShardInfo{withPrimary, noPrimary}, "shard ks1/80- does not have a primary", vtrpcpb.Code_FAILED_PRECONDITION},
 	}
 	for _, tt := range tests {
