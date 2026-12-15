@@ -260,7 +260,7 @@ func (ts *Server) GetPrimaryTablets(ctx context.Context, shards []*ShardInfo) ([
 		group.Go(func() error {
 			tablet, err := getTabletFromConn(groupCtx, conns[shard.PrimaryAlias.Cell], shard.PrimaryAlias)
 			if err != nil {
-				return primaryTabletError(shard, err)
+				return vterrors.Wrapf(err, "unable to get primary tablet %s for shard %s/%s", topoproto.TabletAliasString(shard.PrimaryAlias), shard.Keyspace(), shard.ShardName())
 			}
 			tablets[i] = tablet
 			return nil
@@ -270,10 +270,6 @@ func (ts *Server) GetPrimaryTablets(ctx context.Context, shards []*ShardInfo) ([
 		return nil, err
 	}
 	return tablets, nil
-}
-
-func primaryTabletError(shard *ShardInfo, err error) error {
-	return vterrors.Wrapf(err, "unable to get primary tablet %s for shard %s/%s", topoproto.TabletAliasString(shard.PrimaryAlias), shard.Keyspace(), shard.ShardName())
 }
 
 // GetTabletAliasesByCell returns all the tablet aliases in a cell.
