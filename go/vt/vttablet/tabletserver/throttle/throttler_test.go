@@ -1445,8 +1445,9 @@ func TestUpdateClusterProbesDroppedDeliveryPrunesMetrics(t *testing.T) {
 	storeLateMetric()
 	require.Contains(t, throttler.inventory.TabletMetrics, left)
 
-	// Generation 2, also without the tablet, is delivered late and dropped; the entry must still go.
-	require.NoError(t, throttler.updateClusterProbes(probesOf(2, "")))
+	// Generation 2, collected while the tablet was still probed, is delivered late and dropped; the entry must
+	// still go, pruned against the inventory's probes and not against the dropped delivery's, which list the tablet.
+	require.NoError(t, throttler.updateClusterProbes(probesOf(2, "", left)))
 	assert.EqualValues(t, 3, throttler.inventory.ProbesGeneration, "the dropped delivery doesn't move the generation")
 	assert.NotContains(t, throttler.inventory.TabletMetrics, left, "a dropped delivery still prunes an unprobed tablet's metrics")
 
