@@ -330,12 +330,15 @@ func newTestThrottler() *Throttler {
 	throttler.recentCheckDiff = int64(3 * time.Second / recentCheckRateLimiterInterval)
 
 	throttler.readSelfThrottleMetrics = func(ctx context.Context, tmClient tmclient.TabletManagerClient) base.ThrottleMetrics {
-		go func() {
-			select {
-			case <-ctx.Done():
-			case throttler.throttleMetricChan <- selfMetrics:
-			}
-		}()
+		// One message per metric, as the real reader sends the tablet's own metrics.
+		for name, metric := range selfMetrics {
+			go func() {
+				select {
+				case <-ctx.Done():
+				case throttler.throttleMetricChan <- base.ThrottleMetrics{name: metric}:
+				}
+			}()
+		}
 		return selfMetrics
 	}
 	throttler.ThrottleApp(throttlerapp.TestingAlwaysThrottledName.String(), time.Now().Add(time.Hour*24*365*10), DefaultThrottleRatio, false)
@@ -3211,6 +3214,9 @@ func TestReadSelfThrottleMetricsSendsEachMetricAsRead(t *testing.T) {
 	saved := base.RegisteredSelfMetrics
 	t.Cleanup(func() { base.RegisteredSelfMetrics = saved })
 	throttler := newTestThrottler()
+	// With an alias set, the check below also catches a self metric sent without its alias, which
+	// storeTabletMetrics would drop.
+	throttler.tabletAlias = &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}
 
 	for range 100 {
 		var fastRead atomic.Bool
