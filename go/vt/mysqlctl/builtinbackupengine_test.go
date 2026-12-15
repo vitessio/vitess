@@ -630,10 +630,25 @@ func TestExecuteBackupRejectsUnalignedChunkSize(t *testing.T) {
 
 // TestExecuteBackupRejectsZeroConcurrency checks that a backup with no
 // concurrency fails up front instead of blocking forever on the errgroup limit.
+// The incremental case matters on its own: vtbackup calls mysqlctl.Backup
+// directly, so this check is the only guard on its --incremental-from-pos path.
 func TestExecuteBackupRejectsZeroConcurrency(t *testing.T) {
-	be := &BuiltinBackupEngine{}
-	_, err := be.ExecuteBackup(t.Context(), BackupParams{Logger: logutil.NewMemoryLogger()}, nil)
-	require.ErrorContains(t, err, "backup concurrency must not be 0")
+	for _, tc := range []struct {
+		name               string
+		incrementalFromPos string
+	}{
+		{name: "full"},
+		{name: "incremental", incrementalFromPos: "auto"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be := &BuiltinBackupEngine{}
+			_, err := be.ExecuteBackup(t.Context(), BackupParams{
+				Logger:             logutil.NewMemoryLogger(),
+				IncrementalFromPos: tc.incrementalFromPos,
+			}, nil)
+			require.ErrorContains(t, err, "backup concurrency must not be 0")
+		})
+	}
 }
 
 // TestExecuteRestoreRejectsZeroConcurrency checks the same for restores, whose
