@@ -105,6 +105,33 @@ func TestTabletExecutorRetryFailedOpen(t *testing.T) {
 	assert.Len(t, executor.tablets, 3)
 }
 
+// TestTabletExecutorOpenReadsCellInfoOnce verifies that Open reads the
+// CellInfo of the primaries' cell once, however many shards the keyspace
+// has.
+func TestTabletExecutorOpenReadsCellInfoOnce(t *testing.T) {
+	ctx := t.Context()
+	ts, factory := memorytopo.NewServerAndFactory(ctx, "test_cell")
+	t.Cleanup(ts.Close)
+	shards := []string{"-40", "40-80", "80-"}
+	require.NoError(t, ts.CreateKeyspace(ctx, "ks", &topodatapb.Keyspace{}))
+	for i, shard := range shards {
+		alias := &topodatapb.TabletAlias{Cell: "test_cell", Uid: uint32(i + 1)}
+		require.NoError(t, ts.CreateShard(ctx, "ks", shard))
+		require.NoError(t, ts.CreateTablet(ctx, &topodatapb.Tablet{Alias: alias, Keyspace: "ks", Shard: shard}))
+		_, err := ts.UpdateShardFields(ctx, "ks", shard, func(si *topo.ShardInfo) error {
+			si.PrimaryAlias = alias
+			return nil
+		})
+		require.NoError(t, err)
+	}
+	executor := NewTabletExecutor(t.Name(), ts, newFakeTabletManagerClient(), logutil.NewConsoleLogger(), testWaitReplicasTimeout, 0, sqlparser.NewTestParser())
+	t.Cleanup(executor.Close)
+
+	factory.GetCallStats().ResetAll()
+	require.NoError(t, executor.Open(ctx, "ks"))
+	assert.EqualValues(t, 1+len(shards), factory.GetCallStats().Counts()["Get"], "one CellInfo read, and one tablet read per shard")
+}
+
 func TestTabletExecutorOpenWithEmptyPrimaryAlias(t *testing.T) {
 	ctx := t.Context()
 	ts := memorytopo.NewServer(ctx, "test_cell")
