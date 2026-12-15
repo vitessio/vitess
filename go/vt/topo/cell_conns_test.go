@@ -245,6 +245,34 @@ func TestGetPrimaryTabletsWaitsForTabletReads(t *testing.T) {
 	})
 }
 
+// TestGetPrimaryTabletsCanceledDuringTabletReads verifies that canceling
+// the call while a tablet read is in flight returns the cancellation and no
+// tablets.
+func TestGetPrimaryTabletsCanceledDuringTabletReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		factory := &repointFactory{global: &repointConn{cellInfos: map[string]*topodatapb.CellInfo{"zone1": {}}}}
+		ts, err := NewWithFactory(factory, "", "")
+		require.NoError(t, err)
+		t.Cleanup(ts.Close)
+		_, err = ts.ConnForCell(ctx, "zone1")
+		require.NoError(t, err)
+		zone1 := factory.created[0]
+		shard, file := primaryShard("0", &topodatapb.TabletAlias{Cell: "zone1", Uid: 1})
+		zone1.stall = map[string]chan struct{}{file: make(chan struct{})}
+
+		call := startGetPrimaryTablets(ctx, ts, []*ShardInfo{shard})
+		synctest.Wait()
+		require.True(t, zone1.hasEntered(file))
+		cancel()
+		synctest.Wait()
+		require.True(t, call.returned)
+		require.ErrorIs(t, vterrors.RootCause(call.err), context.Canceled)
+		assert.Nil(t, call.tablets)
+	})
+}
+
 // TestGetPrimaryTabletsWaitsForCellInfoRead verifies that GetPrimaryTablets
 // waits for an in-flight CellInfo read that ignores cancellation before
 // returning, so the read cannot outlive the call and touch a closed Server.
