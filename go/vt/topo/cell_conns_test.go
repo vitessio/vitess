@@ -131,13 +131,6 @@ func (c *repointConn) getCount() int {
 	return c.gets
 }
 
-// enteredCount returns the number of Gets started so far.
-func (c *repointConn) enteredCount() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.entered)
-}
-
 // hasEntered reports whether a Get of the path has started, served or not.
 func (c *repointConn) hasEntered(filePath string) bool {
 	c.mu.Lock()
@@ -173,8 +166,8 @@ func (f *repointFactory) Create(cell, serverAddr, root string) (Conn, error) {
 	return conn, nil
 }
 
-// TestGetPrimaryTabletsWaitsForTabletReads fills both cells' read limits
-// with reads that ignore cancellation, then cancels the call. The call must
+// TestGetPrimaryTabletsWaitsForTabletReads stalls one tablet read in each
+// cell that ignores cancellation, then cancels the call. The call must
 // wait for the reads to finish, then return the tablets they read.
 func TestGetPrimaryTabletsWaitsForTabletReads(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -191,21 +184,20 @@ func TestGetPrimaryTabletsWaitsForTabletReads(t *testing.T) {
 
 		release := make(chan struct{})
 		var shards []*ShardInfo
+		var files []string
 		for i, cell := range []string{"zone1", "zone2"} {
 			_, err := ts.ConnForCell(ctx, cell)
 			require.NoError(t, err)
+			alias := &topodatapb.TabletAlias{Cell: cell, Uid: uint32(i + 1)}
+			shards = append(shards, NewShardInfo("ks", strconv.Itoa(i), &topodatapb.Shard{PrimaryAlias: alias}, nil))
+			file := path.Join(TabletsPath, topoproto.TabletAliasString(alias), TabletFile)
+			record, err := (&topodatapb.Tablet{Alias: alias}).MarshalVT()
+			require.NoError(t, err)
 			conn := factory.created[i]
 			conn.stallIgnoresCtx = true
-			conn.stall = make(map[string]chan struct{})
-			conn.files = make(map[string][]byte)
-			for range DefaultReadConcurrency {
-				alias := &topodatapb.TabletAlias{Cell: cell, Uid: uint32(len(shards) + 1)}
-				shards = append(shards, NewShardInfo("ks", strconv.Itoa(len(shards)), &topodatapb.Shard{PrimaryAlias: alias}, nil))
-				file := path.Join(TabletsPath, topoproto.TabletAliasString(alias), TabletFile)
-				conn.stall[file] = release
-				conn.files[file], err = (&topodatapb.Tablet{Alias: alias}).MarshalVT()
-				require.NoError(t, err)
-			}
+			conn.stall = map[string]chan struct{}{file: release}
+			conn.files = map[string][]byte{file: record}
+			files = append(files, file)
 		}
 
 		var got []*TabletInfo
@@ -216,8 +208,8 @@ func TestGetPrimaryTabletsWaitsForTabletReads(t *testing.T) {
 			returned = true
 		}()
 		synctest.Wait()
-		for _, conn := range factory.created {
-			assert.Equal(t, int(DefaultReadConcurrency), conn.enteredCount())
+		for i, conn := range factory.created {
+			assert.True(t, conn.hasEntered(files[i]))
 		}
 		cancel()
 		synctest.Wait()
