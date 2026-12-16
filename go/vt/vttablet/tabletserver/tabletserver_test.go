@@ -986,8 +986,8 @@ func TestTabletServerRewritesDoubleSlashCommentsInSetupQueries(t *testing.T) {
 	db.AddRejectedQuery("set sql_mode = '' // x", errRejected)
 	// The settings pool runs the setting rendered from the parsed statement.
 	db.AddQuery("set sql_mode = ''", &sqltypes.Result{})
-	db.AddQuery("savepoint a #/ x", &sqltypes.Result{})
-	db.AddRejectedQuery("savepoint a // x", errRejected)
+	db.AddQuery("repair table t #/ x", &sqltypes.Result{})
+	db.AddRejectedQuery("repair table t // x", errRejected)
 	db.AddQuery("select 1 from dual limit 10001", &sqltypes.Result{})
 	// A temporary table needs a reserved connection, which is set up with
 	// the settings as written rather than through the settings pool.
@@ -999,7 +999,7 @@ func TestTabletServerRewritesDoubleSlashCommentsInSetupQueries(t *testing.T) {
 
 	target := querypb.Target{TabletType: topodatapb.TabletType_PRIMARY}
 	settings := []string{"set sql_mode = '' // x"}
-	postBeginQueries := []string{"savepoint a // x"}
+	postBeginQueries := []string{"repair table t // x"}
 
 	state, _, err := tsv.ReserveExecute(ctx, nil, &target, settings, "create temporary table temp_t(id int)", nil, 0, nil)
 	require.NoError(t, err)
@@ -1015,7 +1015,43 @@ func TestTabletServerRewritesDoubleSlashCommentsInSetupQueries(t *testing.T) {
 	require.NoError(t, tsv.Release(ctx, &target, reservedTxState.TransactionID, reservedTxState.ReservedID))
 
 	assert.Equal(t, 2, db.GetQueryCalledNum("set sql_mode = '' #/ x"), "query log: %s", db.QueryLog())
-	assert.Positive(t, db.GetQueryCalledNum("savepoint a #/ x"), "query log: %s", db.QueryLog())
+	assert.Positive(t, db.GetQueryCalledNum("repair table t #/ x"), "query log: %s", db.QueryLog())
+}
+
+// TestTabletServerRefusesVersionedCommentInSettings checks that the settings
+// of a reserved connection, which VTTablet runs as written, are refused when
+// they contain a versioned comment.
+func TestTabletServerRefusesVersionedCommentInSettings(t *testing.T) {
+	ctx := t.Context()
+	db, tsv := setupTabletServerTest(t, ctx, "")
+	t.Cleanup(tsv.StopService)
+	t.Cleanup(db.Close)
+
+	setting := "set sql_mode = '' /*!99999 select 1 */"
+	db.AddQuery(setting, &sqltypes.Result{})
+	// The settings pool runs the setting rendered from the parsed statement.
+	db.AddQuery("set sql_mode = ''", &sqltypes.Result{})
+	// A temporary table needs a reserved connection, which is set up with
+	// the settings as written rather than through the settings pool.
+	db.AddQueryPattern("create temporary table .*", &sqltypes.Result{})
+	db.AddQuery("select @@session.wait_timeout", sqltypes.MakeTestResult(
+		sqltypes.MakeTestFields("@@session.wait_timeout", "int64"),
+		"28800",
+	))
+
+	target := querypb.Target{TabletType: topodatapb.TabletType_PRIMARY}
+	settings := []string{setting}
+
+	_, _, err := tsv.ReserveExecute(ctx, nil, &target, settings, "create temporary table temp_t(id int)", nil, 0, nil)
+	require.ErrorContains(t, err, "versioned comments are not supported")
+	// Clients see ER_NOT_SUPPORTED_YET rather than the generic 1105.
+	sqlErr, ok := sqlerror.NewSQLErrorFromError(err).(*sqlerror.SQLError)
+	require.True(t, ok, "%v", err)
+	assert.Equal(t, sqlerror.ERNotSupportedYet, sqlErr.Number())
+	_, _, err = tsv.ReserveBeginExecute(ctx, nil, &target, settings, nil, "create temporary table temp_t(id int)", nil, nil)
+	require.ErrorContains(t, err, "versioned comments are not supported")
+
+	assert.Zero(t, db.GetQueryCalledNum(setting), "query log: %s", db.QueryLog())
 }
 
 // TestTabletServerTxSerializerKeyRewritesDoubleSlashComments checks that hot
