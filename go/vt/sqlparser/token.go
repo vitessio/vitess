@@ -191,8 +191,10 @@ func (tkn *Tokenizer) Scan() (int, string) {
 				return LEX_ERROR, ""
 			} else {
 				tID, tBytes = tkn.scanIdentifier(true)
-				// A scope prefix with no variable name after the dot, such as
-				// @@session. , is rejected by MySQL.
+				// MySQL rejects a scope prefix with no variable name after
+				// the dot, such as @@session. at the end of a statement. It
+				// does accept a space between the dot and the name, as in
+				// @@session. autocommit, which Vitess does not support.
 				if tokenID == AT_AT_ID && isEmptyScopedVariable(tBytes) {
 					return LEX_ERROR, ""
 				}
