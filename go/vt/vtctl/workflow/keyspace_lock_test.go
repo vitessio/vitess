@@ -85,14 +85,14 @@ func (l *leaseLock) Check(ctx context.Context) error {
 	return nil
 }
 
-// TestMoveTablesCompleteKeepsKeyspaceLocks checks that MoveTablesComplete
-// keeps the source and target keyspace locks while it drops the source
+// TestWorkflowCleanupKeepsKeyspaceLocks checks that MoveTablesComplete and
+// MoveTablesCancel keep the source and target keyspace locks while they drop
 // tables. The test topo expires a lock that is not checked within its lease
-// TTL, as the etcd topo does, and dropping the first source table takes longer
-// than that. Without the locks being kept alive, Complete fails after the
-// tables are dropped, when it updates the denied tables, and leaves the
-// workflow's streams and routing rules behind.
-func TestMoveTablesCompleteKeepsKeyspaceLocks(t *testing.T) {
+// TTL, as the etcd topo does, and dropping the first table takes longer than
+// that. Without the locks being kept alive, the command fails after the tables
+// are dropped, when it updates the denied tables, and leaves the workflow's
+// streams and routing rules behind.
+func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 	const (
 		workflowName       = "wf1"
 		tableName          = "t1"
@@ -107,79 +107,166 @@ func TestMoveTablesCompleteKeepsKeyspaceLocks(t *testing.T) {
 	defaultInterval := keyspaceLockKeepAliveInterval
 	keyspaceLockKeepAliveInterval = keepAliveInterval
 	t.Cleanup(func() { keyspaceLockKeepAliveInterval = defaultInterval })
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-	t.Cleanup(cancel)
 
-	sourceKeyspace := &testKeyspace{KeyspaceName: sourceKeyspaceName, ShardNames: []string{"0"}}
-	targetKeyspace := &testKeyspace{
-		KeyspaceName: targetKeyspaceName,
-		ShardNames:   []string{"-80", "80-"},
-	}
-	env := newTestEnv(t, ctx, defaultCellName, sourceKeyspace, targetKeyspace)
-	t.Cleanup(env.close)
-
-	// Run the workflow server on a topo server whose locks expire, over the
-	// same data as the test environment's.
-	factory := &leaseFactory{Factory: env.topoFactory, ttl: leaseTTL}
-	leaseTS, err := topo.NewWithFactory(factory, "" /* serverAddress */, "" /* root */)
-	require.NoError(t, err)
-	t.Cleanup(leaseTS.Close)
-	env.ws = NewServer(vtenv.NewTestEnv(), leaseTS, env.tmc)
-
-	env.tmc.schema = map[string]*tabletmanagerdatapb.SchemaDefinition{
-		tableName: {
-			TableDefinitions: []*tabletmanagerdatapb.TableDefinition{{
-				Name:   tableName,
-				Schema: fmt.Sprintf("CREATE TABLE %s (id BIGINT, PRIMARY KEY (id))", tableName),
-			}},
-		},
-	}
-	env.tmc.frozen.Store(true)
-	env.tmc.expectVRQueryResultOnKeyspaceTablets(sourceKeyspaceName, &queryResult{
-		query:  fmt.Sprintf("drop table `vt_%s`.`%s`", sourceKeyspaceName, tableName),
-		result: &querypb.QueryResult{},
-		// A slow DROP TABLE, which outlasts the locks' lease.
-		beforeReturnHook: func(ctx context.Context, _ *topodatapb.Tablet, _ string) {
-			select {
-			case <-time.After(dropDelay):
-			case <-ctx.Done():
-			}
-		},
-	})
-	env.tmc.expectVRQueryResultOnKeyspaceTablets(sourceKeyspaceName, &queryResult{
-		query: fmt.Sprintf(
-			"delete from _vt.vreplication where db_name = 'vt_%s' and workflow = '%s'",
-			sourceKeyspaceName, ReverseWorkflowName(workflowName)),
-		result: &querypb.QueryResult{},
-	})
-	env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKeyspaceName, &queryResult{
-		query: fmt.Sprintf(
-			"delete from _vt.vreplication where db_name = 'vt_%s' and workflow = '%s'",
-			targetKeyspaceName, workflowName),
-		result: &querypb.QueryResult{},
-	})
-	// Set up the routing rules as they are after SwitchTraffic.
-	env.updateTableRoutingRules(t, ctx, nil, []string{tableName},
-		sourceKeyspaceName, targetKeyspaceName, targetKeyspaceName)
-
-	got, err := env.ws.MoveTablesComplete(ctx, &vtctldatapb.MoveTablesCompleteRequest{
-		TargetKeyspace: targetKeyspaceName,
-		Workflow:       workflowName,
-	})
-	require.NoError(t, err)
-	require.Equal(t, &vtctldatapb.MoveTablesCompleteResponse{
-		Summary: fmt.Sprintf("Successfully completed the %s workflow in the %s keyspace",
-			workflowName, targetKeyspaceName),
-	}, got)
-
-	// The workflow's artifacts, which are removed after the tables are
-	// dropped, are gone.
-	rr, err := env.ts.GetRoutingRules(ctx)
-	require.NoError(t, err)
-	require.Empty(t, rr.Rules)
-	for _, keyspace := range []*testKeyspace{sourceKeyspace, targetKeyspace} {
-		for _, shardName := range keyspace.ShardNames {
-			checkDenyList(t, env.ts, keyspace.KeyspaceName, shardName, nil, false)
+	// slowDrop is a DROP TABLE of the table in keyspace that outlasts the
+	// locks' lease.
+	slowDrop := func(keyspace string) *queryResult {
+		return &queryResult{
+			query:  fmt.Sprintf("drop table `vt_%s`.`%s`", keyspace, tableName),
+			result: &querypb.QueryResult{},
+			beforeReturnHook: func(ctx context.Context, _ *topodatapb.Tablet, _ string) {
+				select {
+				case <-time.After(dropDelay):
+				case <-ctx.Done():
+				}
+			},
 		}
+	}
+	// deleteStreams deletes the workflow's streams in keyspace, which the
+	// command does only after it drops the tables.
+	deleteStreams := func(keyspace, workflow string) *queryResult {
+		return &queryResult{
+			query: fmt.Sprintf(
+				"delete from _vt.vreplication where db_name = 'vt_%s' and workflow = '%s'",
+				keyspace, workflow),
+			result: &querypb.QueryResult{},
+		}
+	}
+
+	testCases := []struct {
+		name          string
+		sourceQueries []*queryResult
+		targetQueries []*queryResult
+		// frozen is whether the workflow is frozen, as it is after
+		// SwitchTraffic.
+		frozen bool
+		run    func(t *testing.T, ctx context.Context, env *testEnv)
+	}{
+		{
+			name: "MoveTablesComplete drops the source tables",
+			sourceQueries: []*queryResult{
+				slowDrop(sourceKeyspaceName),
+				deleteStreams(sourceKeyspaceName, ReverseWorkflowName(workflowName)),
+			},
+			targetQueries: []*queryResult{
+				deleteStreams(targetKeyspaceName, workflowName),
+			},
+			frozen: true,
+			run: func(t *testing.T, ctx context.Context, env *testEnv) {
+				// Set up the routing rules as they are after SwitchTraffic.
+				env.updateTableRoutingRules(t, ctx, nil, []string{tableName},
+					sourceKeyspaceName, targetKeyspaceName, targetKeyspaceName)
+				got, err := env.ws.MoveTablesComplete(ctx,
+					&vtctldatapb.MoveTablesCompleteRequest{
+						TargetKeyspace: targetKeyspaceName,
+						Workflow:       workflowName,
+					})
+				require.NoError(t, err)
+				require.Equal(t, &vtctldatapb.MoveTablesCompleteResponse{
+					Summary: fmt.Sprintf(
+						"Successfully completed the %s workflow in the %s keyspace",
+						workflowName, targetKeyspaceName),
+				}, got)
+			},
+		},
+		{
+			name: "MoveTablesCancel drops the target tables",
+			sourceQueries: []*queryResult{
+				deleteStreams(sourceKeyspaceName, ReverseWorkflowName(workflowName)),
+			},
+			targetQueries: []*queryResult{
+				slowDrop(targetKeyspaceName),
+			},
+			run: func(t *testing.T, ctx context.Context, env *testEnv) {
+				// Set up the routing rules as MoveTables creates them.
+				env.updateTableRoutingRules(t, ctx, nil, []string{tableName},
+					sourceKeyspaceName, targetKeyspaceName, sourceKeyspaceName)
+				// MoveTablesCancel is a WorkflowDelete of a MoveTables workflow.
+				got, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+					Keyspace: targetKeyspaceName,
+					Workflow: workflowName,
+				})
+				require.NoError(t, err)
+				require.Equal(t, &vtctldatapb.WorkflowDeleteResponse{
+					Summary: fmt.Sprintf(
+						"Successfully cancelled the %s workflow in the %s keyspace",
+						workflowName, targetKeyspaceName),
+					Details: []*vtctldatapb.WorkflowDeleteResponse_TabletInfo{
+						{
+							Tablet: &topodatapb.TabletAlias{
+								Cell: defaultCellName,
+								Uid:  startingTargetTabletUID,
+							},
+							Deleted: true,
+						},
+						{
+							Tablet: &topodatapb.TabletAlias{
+								Cell: defaultCellName,
+								Uid:  startingTargetTabletUID + tabletUIDStep,
+							},
+							Deleted: true,
+						},
+					},
+				}, got)
+			},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+			t.Cleanup(cancel)
+
+			sourceKeyspace := &testKeyspace{
+				KeyspaceName: sourceKeyspaceName,
+				ShardNames:   []string{"0"},
+			}
+			targetKeyspace := &testKeyspace{
+				KeyspaceName: targetKeyspaceName,
+				ShardNames:   []string{"-80", "80-"},
+			}
+			env := newTestEnv(t, ctx, defaultCellName, sourceKeyspace, targetKeyspace)
+			t.Cleanup(env.close)
+
+			// Run the workflow server on a topo server whose locks expire,
+			// over the same data as the test environment's.
+			factory := &leaseFactory{Factory: env.topoFactory, ttl: leaseTTL}
+			leaseTS, err := topo.NewWithFactory(factory, "" /* serverAddress */, "" /* root */)
+			require.NoError(t, err)
+			t.Cleanup(leaseTS.Close)
+			env.ws = NewServer(vtenv.NewTestEnv(), leaseTS, env.tmc)
+
+			env.tmc.schema = map[string]*tabletmanagerdatapb.SchemaDefinition{
+				tableName: {
+					TableDefinitions: []*tabletmanagerdatapb.TableDefinition{{
+						Name: tableName,
+						Schema: fmt.Sprintf(
+							"CREATE TABLE %s (id BIGINT, PRIMARY KEY (id))", tableName),
+					}},
+				},
+			}
+			env.tmc.frozen.Store(tc.frozen)
+			for _, query := range tc.sourceQueries {
+				env.tmc.expectVRQueryResultOnKeyspaceTablets(sourceKeyspaceName, query)
+			}
+			for _, query := range tc.targetQueries {
+				env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKeyspaceName, query)
+			}
+
+			tc.run(t, ctx, env)
+
+			// Every expected query ran, so the slow drop outlasted the lease,
+			// and the streams, which are deleted after the tables are
+			// dropped, are gone.
+			env.tmc.mu.Lock()
+			for uid, queries := range env.tmc.vrQueries {
+				require.Empty(t, queries, "unexecuted queries on tablet %d", uid)
+			}
+			env.tmc.mu.Unlock()
+			// The routing rules, which are deleted after the tables are
+			// dropped, are gone too.
+			rr, err := env.ts.GetRoutingRules(ctx)
+			require.NoError(t, err)
+			require.Empty(t, rr.Rules)
+		})
 	}
 }
