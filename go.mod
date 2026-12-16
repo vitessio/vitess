@@ -225,5 +225,3 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
-
-exclude github.com/DataDog/opentelemetry-mapping-go/pkg/otlp/attributes v0.33.0
