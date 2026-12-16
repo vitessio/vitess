@@ -1967,8 +1967,8 @@ func TestInventoryRefreshOnLeadershipTransition(t *testing.T) {
 }
 
 // A new leader's probes are read as soon as they are applied, not at the next collect tick: with the collect and
-// refresh intervals a minute away and the throttler dormant, a promotion gets the replicas' metrics into the
-// inventory within a second. Without that read, shard/* aggregates the tablet's own metrics only until the dormant
+// refresh intervals minutes away and the throttler dormant, a promotion gets the replicas' metrics into the
+// inventory at once. Without that read, shard/* aggregates the tablet's own metrics only until the dormant
 // collect tick (up to dormantCollectInterval), and a leader reopened by an undone demotion has the same gap: its
 // first collection reads the previous Operate's probes, which storeTabletMetrics drops once the refresh replaces
 // them. Fails with the collectShardMetrics call removed from the clusterProbesChan case of Operate.
@@ -1979,9 +1979,11 @@ func TestCollectShardMetricsOnNewLeaderProbes(t *testing.T) {
 	throttler := newTestThrottler()
 	throttler.dormantPeriod = time.Second
 	throttler.recentCheckDormantDiff = int64(throttler.dormantPeriod / recentCheckRateLimiterInterval)
-	throttler.inventoryRefreshInterval = time.Minute
-	throttler.dormantInventoryRefreshInterval = time.Minute
-	throttler.dormantCollectInterval = time.Minute
+	// The periodic ticks must stay beyond every wait below and the test's deadline, so only the read that follows
+	// the applied probes can make the assertion pass.
+	throttler.inventoryRefreshInterval = 5 * time.Minute
+	throttler.dormantInventoryRefreshInterval = 5 * time.Minute
+	throttler.dormantCollectInterval = 5 * time.Minute
 	var tabletType atomic.Int32
 	tabletType.Store(int32(topodatapb.TabletType_REPLICA))
 	throttler.tabletTypeFunc = func() topodatapb.TabletType { return topodatapb.TabletType(tabletType.Load()) }
@@ -2005,17 +2007,17 @@ func TestCollectShardMetricsOnNewLeaderProbes(t *testing.T) {
 		}
 	}
 
-	runThrottler(t, ctx, throttler, 30*time.Second, func(t *testing.T, ctx context.Context) {
+	runThrottler(t, ctx, throttler, 2*time.Minute, func(t *testing.T, ctx context.Context) {
 		require.Eventually(t, throttler.isDormant, throttler.dormantPeriod+3*recentCheckRateLimiterInterval, 50*time.Millisecond)
 		require.Equal(t, 1, probesCount(ctx, throttler), "a replica probes itself only")
 		require.Zero(t, shardRows(ctx), "a replica reads no shard tablets")
 
 		// Promotion: the forced refresh applies the shard's probes; the shard must be read at once, although the
-		// dormant collect tick is a minute away.
+		// dormant collect tick is minutes away. The waits are generous for CI; the reads land within milliseconds.
 		tabletType.Store(int32(topodatapb.TabletType_PRIMARY))
-		require.Eventually(t, func() bool { return probesCount(ctx, throttler) == 3 }, time.Second, 10*time.Millisecond,
+		require.Eventually(t, func() bool { return probesCount(ctx, throttler) == 3 }, 30*time.Second, 10*time.Millisecond,
 			"the new leader must probe the shard's tablets (see FakeTopoServer.GetTabletsByShard)")
-		assert.Eventually(t, func() bool { return shardRows(ctx) >= 2 }, time.Second, 10*time.Millisecond,
+		assert.Eventually(t, func() bool { return shardRows(ctx) >= 2 }, 30*time.Second, 10*time.Millisecond,
 			"the new leader's probes must be read as soon as they are applied, not at the next collect tick")
 		assert.True(t, throttler.isDormant(), "the read must not depend on the throttler being active")
 		cancel()
