@@ -1156,13 +1156,41 @@ func containEscapableChars(s string, at AtCount) bool {
 	return false
 }
 
+// mysqlNeedsQuoting reports whether MySQL needs a name quoted that the Vitess
+// keyword table and containEscapableChars let through: a word that MySQL
+// reserves but that isn't a Vitess keyword, or a name that starts with '$'.
+// master_ssl_verify_server_cert is reserved on 8.0 only. dual is left out,
+// since a table named dual has to stay unquoted to mean the dummy table.
+// MySQL 8.4 rejects an unquoted name that starts with '$' and holds another
+// '$', and both 8.0 and 8.4 warn about every unquoted name that starts with
+// '$'. It switches on the length first, since formatID calls it for every
+// identifier.
+func mysqlNeedsQuoting(s string) bool {
+	if s != "" && s[0] == '$' {
+		return true
+	}
+	switch len(s) {
+	case 4:
+		return strings.EqualFold(s, "cube")
+	case 6:
+		return strings.EqualFold(s, "except")
+	case 9:
+		return strings.EqualFold(s, "intersect")
+	case 15:
+		return strings.EqualFold(s, "io_before_gtids")
+	case 29:
+		return strings.EqualFold(s, "master_ssl_verify_server_cert")
+	}
+	return false
+}
+
 func formatID(buf *TrackedBuffer, original string, at AtCount) {
 	if buf.escape == escapeNoIdentifiers {
 		buf.WriteString(original)
 		return
 	}
 	_, isKeyword := keywordLookupTable.LookupString(original)
-	if buf.escape == escapeAllIdentifiers || isKeyword || containEscapableChars(original, at) {
+	if buf.escape == escapeAllIdentifiers || isKeyword || containEscapableChars(original, at) || mysqlNeedsQuoting(original) {
 		writeEscapedString(buf, original)
 	} else {
 		buf.WriteString(original)
