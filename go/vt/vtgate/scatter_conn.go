@@ -473,13 +473,6 @@ func (stc *ScatterConn) StreamExecuteMulti(
 		go stc.runLockQuery(ctx, session)
 	}
 
-	observedCallback := func(reply *sqltypes.Result) error {
-		if reply != nil {
-			resultsObserver.Observe(reply)
-		}
-		return callback(reply)
-	}
-
 	// Build a per-call copy of the execute options carrying the statement's
 	// options and the requested FetchLastInsertId. Mutating the shared session
 	// options in place races with concurrent sources marshalling them (e.g. a
@@ -503,19 +496,41 @@ func (stc *ScatterConn) StreamExecuteMulti(
 				alias *topodatapb.TabletAlias
 				qs    queryservice.QueryService
 			)
+
 			transactionID := info.transactionID
 			reservedID := info.reservedID
+
+			// Track whether rows have been passed to the callback independently for this shard.
+			var rowsDelivered atomic.Bool
+
+			observedCallback := func(reply *sqltypes.Result) error {
+				if reply != nil {
+					resultsObserver.Observe(reply)
+
+					if len(reply.Rows) > 0 {
+						rowsDelivered.Store(true)
+					}
+				}
+
+				return callback(reply)
+			}
 
 			opts = callOptions
 
 			if opts == nil && fetchLastInsertID {
-				opts = &querypb.ExecuteOptions{FetchLastInsertId: fetchLastInsertID}
+				opts = &querypb.ExecuteOptions{
+					FetchLastInsertId: fetchLastInsertID,
+				}
 			}
 
 			if autocommit {
 				// As this is auto-commit, the transactionID is supposed to be zero.
 				if transactionID != int64(0) {
-					return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "in autocommit mode, transactionID should be zero but was: %d", transactionID)
+					return nil, vterrors.Errorf(
+						vtrpcpb.Code_FAILED_PRECONDITION,
+						"in autocommit mode, transactionID should be zero but was: %d",
+						transactionID,
+					)
 				}
 			}
 
@@ -525,66 +540,155 @@ func (stc *ScatterConn) StreamExecuteMulti(
 			}
 
 			retryRequest := func(exec func()) {
+				// Do not retry this shard after rows have been delivered.
+				if rowsDelivered.Load() {
+					return
+				}
+
 				retry := checkAndResetShardSession(ctx, info, err, session, rs.Target, qs)
+
 				switch retry {
 				case newQS:
 					// Current tablet is not available, try querying new tablet using gateway.
 					qs = rs.Gateway
 					fallthrough
 				case shard:
-					// if we need to reset a reserved connection, here is our chance to try executing again,
-					// against a new connection
+					// Recreate the reserved connection and retry.
 					exec()
 				}
 			}
 
 			switch info.actionNeeded {
 			case nothing:
-				err = qs.StreamExecute(ctx, session, rs.Target, query, bindVars[i], transactionID, reservedID, opts, observedCallback)
+				err = qs.StreamExecute(
+					ctx, session, rs.Target, query, bindVars[i],
+					transactionID, reservedID, opts, observedCallback,
+				)
+
 				if err != nil {
 					retryRequest(func() {
 						// we seem to have lost our connection. it was a reserved connection, let's try to recreate it
 						info.actionNeeded = reserve
+
 						var state queryservice.ReservedState
-						state, err = qs.ReserveStreamExecute(ctx, session, rs.Target, session.SetPreQueries(), query, bindVars[i], 0 /*transactionId*/, opts, observedCallback)
+						state, err = qs.ReserveStreamExecute(
+							ctx,
+							session,
+							rs.Target,
+							session.SetPreQueries(),
+							query,
+							bindVars[i],
+							0, // transactionId
+							opts,
+							observedCallback,
+						)
+
 						reservedID = state.ReservedID
 						alias = state.TabletAlias
 					})
 				}
+
 			case begin:
 				var state queryservice.TransactionState
-				state, err = qs.BeginStreamExecute(ctx, session, rs.Target, session.SavePoints(), query, bindVars[i], reservedID, opts, observedCallback)
+				state, err = qs.BeginStreamExecute(
+					ctx,
+					session,
+					rs.Target,
+					session.SavePoints(),
+					query,
+					bindVars[i],
+					reservedID,
+					opts,
+					observedCallback,
+				)
+
 				transactionID = state.TransactionID
 				alias = state.TabletAlias
+
 				if err != nil {
 					retryRequest(func() {
 						// we seem to have lost our connection. it was a reserved connection, let's try to recreate it
 						info.actionNeeded = reserveBegin
+
 						var state queryservice.ReservedTransactionState
-						state, err = qs.ReserveBeginStreamExecute(ctx, session, rs.Target, session.SetPreQueries(), session.SavePoints(), query, bindVars[i], opts, observedCallback)
+						state, err = qs.ReserveBeginStreamExecute(
+							ctx,
+							session,
+							rs.Target,
+							session.SetPreQueries(),
+							session.SavePoints(),
+							query,
+							bindVars[i],
+							opts,
+							observedCallback,
+						)
+
 						transactionID = state.TransactionID
 						reservedID = state.ReservedID
 						alias = state.TabletAlias
 					})
 				}
+
 			case reserve:
 				var state queryservice.ReservedState
-				state, err = qs.ReserveStreamExecute(ctx, session, rs.Target, session.SetPreQueries(), query, bindVars[i], transactionID, opts, observedCallback)
+				state, err = qs.ReserveStreamExecute(
+					ctx,
+					session,
+					rs.Target,
+					session.SetPreQueries(),
+					query,
+					bindVars[i],
+					transactionID,
+					opts,
+					observedCallback,
+				)
+
 				reservedID = state.ReservedID
 				alias = state.TabletAlias
+
 			case reserveBegin:
 				var state queryservice.ReservedTransactionState
-				state, err = qs.ReserveBeginStreamExecute(ctx, session, rs.Target, session.SetPreQueries(), session.SavePoints(), query, bindVars[i], opts, observedCallback)
+				state, err = qs.ReserveBeginStreamExecute(
+					ctx,
+					session,
+					rs.Target,
+					session.SetPreQueries(),
+					session.SavePoints(),
+					query,
+					bindVars[i],
+					opts,
+					observedCallback,
+				)
+
 				transactionID = state.TransactionID
 				reservedID = state.ReservedID
 				alias = state.TabletAlias
+
 			default:
-				return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "[BUG] unexpected actionNeeded on query execution: %v", info.actionNeeded)
+				return nil, vterrors.Errorf(
+					vtrpcpb.Code_INTERNAL,
+					"[BUG] unexpected actionNeeded on query execution: %v",
+					info.actionNeeded,
+				)
 			}
-			session.Log(primitive, rs.Target, rs.Gateway, query, info.actionNeeded == begin || info.actionNeeded == reserveBegin, bindVars[i])
+
+			session.Log(
+				primitive,
+				rs.Target,
+				rs.Gateway,
+				query,
+				info.actionNeeded == begin || info.actionNeeded == reserveBegin,
+				bindVars[i],
+			)
 
 			// We need the new shard info irrespective of the error.
-			newInfo := info.updateTransactionAndReservedID(transactionID, reservedID, alias, nil)
+			newInfo := info.updateTransactionAndReservedID(
+				transactionID,
+				reservedID,
+				alias,
+				nil,
+			)
+
 			if err != nil {
 				return newInfo, err
 			}
@@ -592,6 +696,7 @@ func (stc *ScatterConn) StreamExecuteMulti(
 			return newInfo, nil
 		},
 	)
+
 	return allErrors.GetErrors()
 }
 

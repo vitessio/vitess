@@ -20,6 +20,7 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -958,4 +959,780 @@ func TestActionInfoWithTabletAlias(t *testing.T) {
 		assert.Equal(t, nothing, info.actionNeeded)
 		assert.Nil(t, info.alias)
 	})
+}
+
+type midStreamLossConn struct {
+	*sandboxconn.SandboxConn
+
+	failNext               atomic.Bool
+	failBeforeFirstRow     atomic.Bool
+	failBeginAfterFirstRow atomic.Bool
+
+	reserveCount      atomic.Int32
+	beginCount        atomic.Int32
+	reserveBeginCount atomic.Int32
+
+	streamErr error
+}
+
+func (c *midStreamLossConn) StreamExecute(
+	ctx context.Context,
+	session queryservice.Session,
+	target *querypb.Target,
+	query string,
+	bindVars map[string]*querypb.BindVariable,
+	transactionID int64,
+	reservedID int64,
+	options *querypb.ExecuteOptions,
+	callback func(*sqltypes.Result) error,
+) error {
+	// Simulate connection loss before delivering any rows.
+	if c.failBeforeFirstRow.CompareAndSwap(true, false) {
+		return c.streamErr
+	}
+
+	// Simulate connection loss after delivering the first batch.
+	if c.failNext.CompareAndSwap(true, false) {
+		firstBatch := sqltypes.MakeTestResult(
+			sqltypes.MakeTestFields("id", "int64"),
+			"1",
+		)
+
+		if err := callback(firstBatch); err != nil {
+			return err
+		}
+
+		return c.streamErr
+	}
+
+	return c.SandboxConn.StreamExecute(
+		ctx,
+		session,
+		target,
+		query,
+		bindVars,
+		transactionID,
+		reservedID,
+		options,
+		callback,
+	)
+}
+
+func (c *midStreamLossConn) BeginStreamExecute(
+	ctx context.Context,
+	session queryservice.Session,
+	target *querypb.Target,
+	preQueries []string,
+	query string,
+	bindVars map[string]*querypb.BindVariable,
+	reservedID int64,
+	options *querypb.ExecuteOptions,
+	callback func(*sqltypes.Result) error,
+) (queryservice.TransactionState, error) {
+	c.beginCount.Add(1)
+
+	// Simulate connection loss before delivering the first row.
+	if c.failBeforeFirstRow.CompareAndSwap(true, false) {
+		return queryservice.TransactionState{}, c.streamErr
+	}
+
+	state, err := c.SandboxConn.BeginStreamExecute(
+		ctx,
+		session,
+		target,
+		preQueries,
+		query,
+		bindVars,
+		reservedID,
+		options,
+		callback,
+	)
+	if err != nil {
+		return state, err
+	}
+
+	// Simulate connection loss after the first batch was delivered.
+	if c.failBeginAfterFirstRow.CompareAndSwap(true, false) {
+		return state, c.streamErr
+	}
+
+	return state, nil
+}
+
+func (c *midStreamLossConn) ReserveStreamExecute(
+	ctx context.Context,
+	session queryservice.Session,
+	target *querypb.Target,
+	preQueries []string,
+	query string,
+	bindVars map[string]*querypb.BindVariable,
+	transactionID int64,
+	options *querypb.ExecuteOptions,
+	callback func(*sqltypes.Result) error,
+) (queryservice.ReservedState, error) {
+	c.reserveCount.Add(1)
+
+	// Simulate connection failure before delivering any rows.
+	if c.failBeforeFirstRow.CompareAndSwap(true, false) {
+		return queryservice.ReservedState{}, c.streamErr
+	}
+
+	return c.SandboxConn.ReserveStreamExecute(
+		ctx,
+		session,
+		target,
+		preQueries,
+		query,
+		bindVars,
+		transactionID,
+		options,
+		callback,
+	)
+}
+
+func (c *midStreamLossConn) ReserveBeginStreamExecute(
+	ctx context.Context,
+	session queryservice.Session,
+	target *querypb.Target,
+	preQueries []string,
+	postBeginQueries []string,
+	query string,
+	bindVars map[string]*querypb.BindVariable,
+	options *querypb.ExecuteOptions,
+	callback func(*sqltypes.Result) error,
+) (queryservice.ReservedTransactionState, error) {
+	c.reserveBeginCount.Add(1)
+
+	return c.SandboxConn.ReserveBeginStreamExecute(
+		ctx,
+		session,
+		target,
+		preQueries,
+		postBeginQueries,
+		query,
+		bindVars,
+		options,
+		callback,
+	)
+}
+
+func TestStreamExecuteMultiReservedConnLostMidStream(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+
+	keyspace := "TestStreamExecuteMultiReservedConnLostMidStream"
+	createSandbox(keyspace)
+
+	hc := discovery.NewFakeHealthCheck(nil)
+	sc := newTestScatterConn(
+		ctx,
+		hc,
+		newSandboxForCells(ctx, []string{"aa"}),
+		"aa",
+	)
+
+	conn := &midStreamLossConn{
+		streamErr: sqlerror.NewSQLError(
+			sqlerror.CRServerGone,
+			sqlerror.SSUnknownSQLState,
+			"lost connection",
+		),
+	}
+
+	hc.AddFakeTablet(
+		"aa",
+		"0",
+		1,
+		keyspace,
+		"0",
+		topodatapb.TabletType_REPLICA,
+		true,
+		1,
+		nil,
+		func(tablet *topodatapb.Tablet) queryservice.QueryService {
+			conn.SandboxConn = sandboxconn.NewSandboxConn(tablet)
+			return conn
+		},
+	)
+
+	tablet := conn.Tablet()
+	target := &querypb.Target{
+		Keyspace:   keyspace,
+		Shard:      "0",
+		TabletType: topodatapb.TabletType_REPLICA,
+		Cell:       "aa",
+	}
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{
+		InReservedConn: true,
+		ShardSessions: []*vtgatepb.Session_ShardSession{{
+			Target:      target,
+			TabletAlias: tablet.Alias,
+			ReservedId:  123,
+		}},
+	})
+
+	rss := []*srvtopo.ResolvedShard{{
+		Target:  target,
+		Gateway: sc.gateway,
+	}}
+
+	// Simulate failure after the first result batch.
+	conn.failNext.Store(true)
+
+	var receivedRows []string
+
+	errs := sc.StreamExecuteMulti(
+		ctx,
+		nil,
+		"select id from test_table",
+		rss,
+		[]map[string]*querypb.BindVariable{nil},
+		session,
+		false,
+		func(reply *sqltypes.Result) error {
+			if reply == nil {
+				return nil
+			}
+
+			for _, row := range reply.Rows {
+				receivedRows = append(receivedRows, row[0].ToString())
+			}
+			return nil
+		},
+		nullResultsObserver{},
+		false,
+	)
+
+	require.Len(t, errs, 1)
+	require.Error(t, errs[0])
+	assert.Contains(t, errs[0].Error(), "lost connection")
+
+	// The first row was delivered before the connection failed.
+	assert.Equal(t, []string{"1"}, receivedRows)
+
+	// VTGate must not retry after delivering the first row.
+	assert.Equal(t, int32(0), conn.reserveCount.Load())
+}
+
+func TestStreamExecuteMultiBeginStreamExecuteUnavailableMidStream(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+
+	keyspace := "TestStreamExecuteMultiBeginStreamExecuteUnavailableMidStream"
+	createSandbox(keyspace)
+
+	hc := discovery.NewFakeHealthCheck(nil)
+	sc := newTestScatterConn(
+		ctx,
+		hc,
+		newSandboxForCells(ctx, []string{"aa"}),
+		"aa",
+	)
+
+	conn := &midStreamLossConn{
+		streamErr: vterrors.New(
+			vtrpcpb.Code_UNAVAILABLE,
+			"tablet unavailable during begin stream",
+		),
+	}
+
+	hc.AddFakeTablet(
+		"aa",
+		"0",
+		1,
+		keyspace,
+		"0",
+		topodatapb.TabletType_REPLICA,
+		true,
+		1,
+		nil,
+		func(tablet *topodatapb.Tablet) queryservice.QueryService {
+			conn.SandboxConn = sandboxconn.NewSandboxConn(tablet)
+			return conn
+		},
+	)
+
+	conn.SandboxConn.SetResults([]*sqltypes.Result{
+		sqltypes.MakeTestResult(
+			sqltypes.MakeTestFields("id", "int64"),
+			"1",
+		),
+	})
+
+	tablet := conn.Tablet()
+
+	target := &querypb.Target{
+		Keyspace:   keyspace,
+		Shard:      "0",
+		TabletType: topodatapb.TabletType_REPLICA,
+		Cell:       "aa",
+	}
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{
+		InTransaction: true,
+		ShardSessions: []*vtgatepb.Session_ShardSession{{
+			Target:      target,
+			TabletAlias: tablet.Alias,
+			ReservedId:  123,
+		}},
+	})
+
+	rss := []*srvtopo.ResolvedShard{{
+		Target:  target,
+		Gateway: sc.gateway,
+	}}
+
+	conn.failBeginAfterFirstRow.Store(true)
+
+	var receivedRows []string
+
+	errs := sc.StreamExecuteMulti(
+		ctx,
+		nil,
+		"select id from test_table",
+		rss,
+		[]map[string]*querypb.BindVariable{nil},
+		session,
+		false,
+		func(reply *sqltypes.Result) error {
+			if reply == nil {
+				return nil
+			}
+
+			for _, row := range reply.Rows {
+				receivedRows = append(receivedRows, row[0].ToString())
+			}
+			return nil
+		},
+		nullResultsObserver{},
+		false,
+	)
+
+	require.Len(t, errs, 1)
+	assert.Contains(t, errs[0].Error(), "tablet unavailable during begin stream")
+
+	assert.Equal(t, []string{"1"}, receivedRows)
+
+	assert.Equal(t, int32(1), conn.beginCount.Load())
+	assert.Equal(t, int32(0), conn.reserveBeginCount.Load())
+}
+
+func TestStreamExecuteMultiReservedConnLostBeforeFirstRowRetries(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+
+	keyspace := "TestStreamExecuteMultiReservedConnLostBeforeFirstRowRetries"
+	createSandbox(keyspace)
+
+	hc := discovery.NewFakeHealthCheck(nil)
+	sc := newTestScatterConn(
+		ctx,
+		hc,
+		newSandboxForCells(ctx, []string{"aa"}),
+		"aa",
+	)
+
+	conn := &midStreamLossConn{
+		streamErr: sqlerror.NewSQLError(
+			sqlerror.CRServerGone,
+			sqlerror.SSUnknownSQLState,
+			"lost connection",
+		),
+	}
+
+	hc.AddFakeTablet(
+		"aa",
+		"0",
+		1,
+		keyspace,
+		"0",
+		topodatapb.TabletType_REPLICA,
+		true,
+		1,
+		nil,
+		func(tablet *topodatapb.Tablet) queryservice.QueryService {
+			conn.SandboxConn = sandboxconn.NewSandboxConn(tablet)
+			return conn
+		},
+	)
+
+	// Results returned when the retry succeeds.
+	conn.SandboxConn.SetResults([]*sqltypes.Result{
+		sqltypes.MakeTestResult(
+			sqltypes.MakeTestFields("id", "int64"),
+			"2",
+		),
+	})
+
+	tablet := conn.Tablet()
+
+	target := &querypb.Target{
+		Keyspace:   keyspace,
+		Shard:      "0",
+		TabletType: topodatapb.TabletType_REPLICA,
+		Cell:       "aa",
+	}
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{
+		InReservedConn: true,
+		ShardSessions: []*vtgatepb.Session_ShardSession{{
+			Target:      target,
+			TabletAlias: tablet.Alias,
+			ReservedId:  123,
+		}},
+	})
+
+	rss := []*srvtopo.ResolvedShard{{
+		Target:  target,
+		Gateway: sc.gateway,
+	}}
+
+	// Simulate connection failure before delivering any rows.
+	conn.failBeforeFirstRow.Store(true)
+
+	var receivedRows []string
+
+	errs := sc.StreamExecuteMulti(
+		ctx,
+		nil,
+		"select id from test_table",
+		rss,
+		[]map[string]*querypb.BindVariable{nil},
+		session,
+		false,
+		func(reply *sqltypes.Result) error {
+			if reply == nil {
+				return nil
+			}
+
+			for _, row := range reply.Rows {
+				receivedRows = append(receivedRows, row[0].ToString())
+			}
+			return nil
+		},
+		nullResultsObserver{},
+		false,
+	)
+
+	// The retry should succeed without returning an error.
+	require.Empty(t, errs)
+
+	// Only the successful retry's row should be delivered.
+	assert.Equal(t, []string{"2"}, receivedRows)
+
+	// Exactly one retry should use the reserved connection.
+	assert.Equal(t, int32(1), conn.reserveCount.Load())
+}
+
+func TestStreamExecuteMultiReservedConnUnavailableMidStream(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+
+	keyspace := "TestStreamExecuteMultiReservedConnUnavailableMidStream"
+	createSandbox(keyspace)
+
+	hc := discovery.NewFakeHealthCheck(nil)
+	sc := newTestScatterConn(
+		ctx,
+		hc,
+		newSandboxForCells(ctx, []string{"aa"}),
+		"aa",
+	)
+
+	conn := &midStreamLossConn{
+		streamErr: vterrors.New(
+			vtrpcpb.Code_UNAVAILABLE,
+			"tablet unavailable",
+		),
+	}
+
+	hc.AddFakeTablet(
+		"aa",
+		"0",
+		1,
+		keyspace,
+		"0",
+		topodatapb.TabletType_REPLICA,
+		true,
+		1,
+		nil,
+		func(tablet *topodatapb.Tablet) queryservice.QueryService {
+			conn.SandboxConn = sandboxconn.NewSandboxConn(tablet)
+			return conn
+		},
+	)
+
+	tablet := conn.Tablet()
+
+	target := &querypb.Target{
+		Keyspace:   keyspace,
+		Shard:      "0",
+		TabletType: topodatapb.TabletType_REPLICA,
+		Cell:       "aa",
+	}
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{
+		InReservedConn: true,
+		ShardSessions: []*vtgatepb.Session_ShardSession{{
+			Target:      target,
+			TabletAlias: tablet.Alias,
+			ReservedId:  123,
+		}},
+	})
+
+	rss := []*srvtopo.ResolvedShard{{
+		Target:  target,
+		Gateway: sc.gateway,
+	}}
+
+	conn.failNext.Store(true)
+
+	var receivedRows []string
+
+	errs := sc.StreamExecuteMulti(
+		ctx,
+		nil,
+		"select id from test_table",
+		rss,
+		[]map[string]*querypb.BindVariable{nil},
+		session,
+		false,
+		func(reply *sqltypes.Result) error {
+			if reply == nil {
+				return nil
+			}
+
+			for _, row := range reply.Rows {
+				receivedRows = append(receivedRows, row[0].ToString())
+			}
+			return nil
+		},
+		nullResultsObserver{},
+		false,
+	)
+
+	require.Len(t, errs, 1)
+	require.Error(t, errs[0])
+
+	assert.Contains(t, errs[0].Error(), "tablet unavailable")
+	assert.Equal(t, []string{"1"}, receivedRows)
+
+	// No retry should occur after the first row was delivered.
+	assert.Equal(t, int32(0), conn.reserveCount.Load())
+}
+
+func TestStreamExecuteMultiBeginStreamExecuteLostMidStream(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+
+	keyspace := "TestStreamExecuteMultiBeginStreamExecuteLostMidStream"
+	createSandbox(keyspace)
+
+	hc := discovery.NewFakeHealthCheck(nil)
+	sc := newTestScatterConn(
+		ctx,
+		hc,
+		newSandboxForCells(ctx, []string{"aa"}),
+		"aa",
+	)
+
+	conn := &midStreamLossConn{
+		streamErr: sqlerror.NewSQLError(
+			sqlerror.CRServerGone,
+			sqlerror.SSUnknownSQLState,
+			"lost connection during begin stream",
+		),
+	}
+
+	hc.AddFakeTablet(
+		"aa",
+		"0",
+		1,
+		keyspace,
+		"0",
+		topodatapb.TabletType_REPLICA,
+		true,
+		1,
+		nil,
+		func(tablet *topodatapb.Tablet) queryservice.QueryService {
+			conn.SandboxConn = sandboxconn.NewSandboxConn(tablet)
+			return conn
+		},
+	)
+
+	// The underlying BeginStreamExecute must deliver this row.
+	conn.SandboxConn.SetResults([]*sqltypes.Result{
+		sqltypes.MakeTestResult(
+			sqltypes.MakeTestFields("id", "int64"),
+			"1",
+		),
+	})
+
+	tablet := conn.Tablet()
+
+	target := &querypb.Target{
+		Keyspace:   keyspace,
+		Shard:      "0",
+		TabletType: topodatapb.TabletType_REPLICA,
+		Cell:       "aa",
+	}
+
+	// Existing reserved connection, but no active transaction.
+	// This makes actionInfo select the "begin" action.
+	session := econtext.NewSafeSession(&vtgatepb.Session{
+		InTransaction: true,
+		ShardSessions: []*vtgatepb.Session_ShardSession{{
+			Target:      target,
+			TabletAlias: tablet.Alias,
+			ReservedId:  123,
+		}},
+	})
+
+	rss := []*srvtopo.ResolvedShard{{
+		Target:  target,
+		Gateway: sc.gateway,
+	}}
+
+	// Simulate failure after the first result has been delivered.
+	conn.failBeginAfterFirstRow.Store(true)
+
+	var receivedRows []string
+
+	errs := sc.StreamExecuteMulti(
+		ctx,
+		nil,
+		"select id from test_table",
+		rss,
+		[]map[string]*querypb.BindVariable{nil},
+		session,
+		false,
+		func(reply *sqltypes.Result) error {
+			if reply == nil {
+				return nil
+			}
+
+			for _, row := range reply.Rows {
+				receivedRows = append(receivedRows, row[0].ToString())
+			}
+			return nil
+		},
+		nullResultsObserver{},
+		false,
+	)
+
+	// The original connection error must be returned.
+	require.Len(t, errs, 1)
+	assert.Contains(t, errs[0].Error(), "lost connection during begin stream")
+
+	// The first row was delivered exactly once.
+	assert.Equal(t, []string{"1"}, receivedRows)
+
+	// Begin was called once. No ReserveBegin retry is allowed.
+	assert.Equal(t, int32(1), conn.beginCount.Load())
+	assert.Equal(t, int32(0), conn.reserveBeginCount.Load())
+}
+
+func TestStreamExecuteMultiBeginStreamExecuteLostBeforeFirstRowRetries(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+
+	keyspace := "TestStreamExecuteMultiBeginStreamExecuteLostBeforeFirstRowRetries"
+	createSandbox(keyspace)
+
+	hc := discovery.NewFakeHealthCheck(nil)
+	sc := newTestScatterConn(
+		ctx,
+		hc,
+		newSandboxForCells(ctx, []string{"aa"}),
+		"aa",
+	)
+
+	conn := &midStreamLossConn{
+		streamErr: sqlerror.NewSQLError(
+			sqlerror.CRServerGone,
+			sqlerror.SSUnknownSQLState,
+			"lost connection during begin stream",
+		),
+	}
+
+	hc.AddFakeTablet(
+		"aa",
+		"0",
+		1,
+		keyspace,
+		"0",
+		topodatapb.TabletType_REPLICA,
+		true,
+		1,
+		nil,
+		func(tablet *topodatapb.Tablet) queryservice.QueryService {
+			conn.SandboxConn = sandboxconn.NewSandboxConn(tablet)
+			return conn
+		},
+	)
+
+	// The retry should deliver this row successfully.
+	conn.SandboxConn.SetResults([]*sqltypes.Result{
+		sqltypes.MakeTestResult(
+			sqltypes.MakeTestFields("id", "int64"),
+			"2",
+		),
+	})
+
+	tablet := conn.Tablet()
+
+	target := &querypb.Target{
+		Keyspace:   keyspace,
+		Shard:      "0",
+		TabletType: topodatapb.TabletType_REPLICA,
+		Cell:       "aa",
+	}
+
+	// Existing reserved connection, but no active transaction.
+	// This makes actionInfo select the "begin" action.
+	session := econtext.NewSafeSession(&vtgatepb.Session{
+		InTransaction: true,
+		ShardSessions: []*vtgatepb.Session_ShardSession{{
+			Target:      target,
+			TabletAlias: tablet.Alias,
+			ReservedId:  123,
+		}},
+	})
+
+	rss := []*srvtopo.ResolvedShard{{
+		Target:  target,
+		Gateway: sc.gateway,
+	}}
+
+	// Simulate connection failure before delivering any rows.
+	conn.failBeforeFirstRow.Store(true)
+
+	var receivedRows []string
+
+	errs := sc.StreamExecuteMulti(
+		ctx,
+		nil,
+		"select id from test_table",
+		rss,
+		[]map[string]*querypb.BindVariable{nil},
+		session,
+		false,
+		func(reply *sqltypes.Result) error {
+			if reply == nil {
+				return nil
+			}
+
+			for _, row := range reply.Rows {
+				receivedRows = append(receivedRows, row[0].ToString())
+			}
+			return nil
+		},
+		nullResultsObserver{},
+		false,
+	)
+
+	// The retry should succeed without returning an error.
+	require.Empty(t, errs)
+
+	// Only the successful retry's row should be delivered.
+	assert.Equal(t, []string{"2"}, receivedRows)
+
+	// Begin is called once, followed by one ReserveBegin retry.
+	assert.Equal(t, int32(1), conn.beginCount.Load())
+	assert.Equal(t, int32(1), conn.reserveBeginCount.Load())
 }
