@@ -1077,8 +1077,12 @@ func processWorkflowActionOptions(opts []WorkflowActionOption) workflowActionOpt
 
 // keyspaceLockKeepAliveInterval is how often keepKeyspaceLocksAlive checks the
 // keyspace locks. It must be well below the lock's lease TTL, which with the
-// etcd topo is --topo-etcd-lease-ttl (30s by default). It is a variable so that
-// tests can shorten it.
+// etcd topo is --topo-etcd-lease-ttl (30s by default). The topo API doesn't
+// expose that TTL, so the interval can't be derived from it. A fixed 1s still
+// tries to renew a lease about twice per TTL even at etcd's minimum: etcd
+// raises a shorter TTL to 1.5 times its election timeout, rounded up to whole
+// seconds, which is 2s with the default 1s election timeout. It is a variable
+// so that tests can shorten it.
 var keyspaceLockKeepAliveInterval = time.Second
 
 // keepWorkflowLocksAlive keeps the keyspace locks that dropSources and
