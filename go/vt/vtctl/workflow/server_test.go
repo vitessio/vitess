@@ -2723,13 +2723,13 @@ func TestWorkflowSwitchTrafficRejectsNonMigrationWorkflows(t *testing.T) {
 					}},
 				},
 			}
-			expectRead := func() {
+			expectReadOf := func(workflow string) {
 				env.tmc.expectReadVReplicationWorkflowRequestOnTargetTablets(&readVReplicationWorkflowRequestResponse{
 					req: &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{
-						Workflow: workflowName,
+						Workflow: workflow,
 					},
 					res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
-						Workflow:     workflowName,
+						Workflow:     workflow,
 						WorkflowType: workflowType,
 						Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{{
 							Id: 1,
@@ -2746,6 +2746,7 @@ func TestWorkflowSwitchTrafficRejectsNonMigrationWorkflows(t *testing.T) {
 					},
 				})
 			}
+			expectRead := func() { expectReadOf(workflowName) }
 
 			expectRead()
 			_, err := env.ws.WorkflowSwitchTraffic(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
@@ -2766,6 +2767,22 @@ func TestWorkflowSwitchTrafficRejectsNonMigrationWorkflows(t *testing.T) {
 				Direction:   int32(DirectionBackward) + 1,
 			})
 			require.EqualError(t, err, fmt.Sprintf("invalid action for %s workflow: SwitchTraffic", workflowType))
+
+			// A backward request that names the _reverse workflow would be
+			// redirected to the original workflow and switch it forward, so it
+			// is checked as well. The check uses the workflow name rather than
+			// IsReverse, which getWorkflowState does not set for
+			// CreateLookupIndex workflows.
+			reverseWorkflowName := workflowName + reverseSuffix
+			expectReadOf(reverseWorkflowName)
+			_, err = env.ws.WorkflowSwitchTraffic(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:    targetKeyspaceName,
+				Workflow:    reverseWorkflowName,
+				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
+				Direction:   int32(DirectionBackward),
+			})
+			require.EqualError(t, err, fmt.Sprintf("invalid action for %s workflow: SwitchTraffic", workflowType))
+			require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
 
 			expectRead()
 			_, err = env.ws.MoveTablesComplete(ctx, &vtctldatapb.MoveTablesCompleteRequest{
