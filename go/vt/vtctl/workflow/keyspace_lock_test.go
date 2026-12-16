@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,6 +43,14 @@ import (
 type leaseFactory struct {
 	*memorytopo.Factory
 	ttl time.Duration
+
+	// hang makes each lock check block until its ctx is done, as with an etcd
+	// that doesn't answer, and then until release, which must be set with
+	// hang, is closed, so that a test can tell when the check ends. checksHung
+	// counts the checks that blocked.
+	hang       atomic.Bool
+	release    chan struct{}
+	checksHung atomic.Int64
 }
 
 func (f *leaseFactory) Create(cell, serverAddr, root string) (topo.Conn, error) {
@@ -49,12 +58,12 @@ func (f *leaseFactory) Create(cell, serverAddr, root string) (topo.Conn, error) 
 	if err != nil {
 		return nil, err
 	}
-	return &leaseConn{Conn: conn, ttl: f.ttl}, nil
+	return &leaseConn{Conn: conn, factory: f}, nil
 }
 
 type leaseConn struct {
 	topo.Conn
-	ttl time.Duration
+	factory *leaseFactory
 }
 
 func (c *leaseConn) Lock(
@@ -64,21 +73,27 @@ func (c *leaseConn) Lock(
 	if err != nil {
 		return nil, err
 	}
-	return &leaseLock{LockDescriptor: ld, ttl: c.ttl, renewed: time.Now()}, nil
+	return &leaseLock{LockDescriptor: ld, factory: c.factory, renewed: time.Now()}, nil
 }
 
 type leaseLock struct {
 	topo.LockDescriptor
-	ttl time.Duration
+	factory *leaseFactory
 
 	mu      sync.Mutex
 	renewed time.Time
 }
 
 func (l *leaseLock) Check(ctx context.Context) error {
+	if l.factory.hang.Load() {
+		l.factory.checksHung.Add(1)
+		<-ctx.Done()
+		<-l.factory.release
+		return ctx.Err()
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if time.Since(l.renewed) > l.ttl {
+	if time.Since(l.renewed) > l.factory.ttl {
 		return errors.New("lease expired")
 	}
 	l.renewed = time.Now()
@@ -269,4 +284,74 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 			require.Empty(t, rr.Rules)
 		})
 	}
+}
+
+// TestKeepKeyspaceLocksAliveStopCancelsCheck checks that stop cancels a lock
+// check that the topo doesn't answer, rather than wait for it to time out, so
+// that a topo outage can't hold up the caller's unlocks.
+func TestKeepKeyspaceLocksAliveStopCancelsCheck(t *testing.T) {
+	const keyspaceName = "ks"
+	defaultInterval := keyspaceLockKeepAliveInterval
+	keyspaceLockKeepAliveInterval = 10 * time.Millisecond
+	t.Cleanup(func() { keyspaceLockKeepAliveInterval = defaultInterval })
+	// A stop that waits for the check, rather than cancel it, waits longer
+	// than the test does.
+	defaultTimeout := topo.RemoteOperationTimeout
+	topo.RemoteOperationTimeout = time.Hour
+	t.Cleanup(func() { topo.RemoteOperationTimeout = defaultTimeout })
+	// This bounds the hung check, and the cleanup's unlock, which waits for
+	// it, if stop doesn't cancel the check.
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	t.Cleanup(cancel)
+
+	_, memoryFactory := memorytopo.NewServerAndFactory(ctx, defaultCellName)
+	factory := &leaseFactory{
+		Factory: memoryFactory,
+		ttl:     time.Hour,
+		release: make(chan struct{}),
+	}
+	ts, err := topo.NewWithFactory(factory, "" /* serverAddress */, "" /* root */)
+	require.NoError(t, err)
+	t.Cleanup(ts.Close)
+	require.NoError(t, ts.CreateKeyspace(ctx, keyspaceName, &topodatapb.Keyspace{}))
+	lockCtx, unlock, err := ts.LockKeyspace(ctx, keyspaceName, "test")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		var err error
+		unlock(&err)
+		require.NoError(t, err)
+	})
+
+	factory.hang.Store(true)
+	stop := keepKeyspaceLocksAlive(lockCtx, keyspaceName)
+	t.Cleanup(stop)
+	// If the test fails before it releases a hung check, release it before
+	// the stop and unlock above, which wait for it.
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(factory.release) }) }
+	t.Cleanup(release)
+	require.Eventually(t, func() bool {
+		return factory.checksHung.Load() > 0
+	}, 30*time.Second, time.Millisecond, "no lock check started")
+
+	stopped := make(chan struct{})
+	go func() {
+		stop()
+		close(stopped)
+	}()
+	isStopped := func() bool {
+		select {
+		case <-stopped:
+			return true
+		default:
+			return false
+		}
+	}
+	// stop waits for the check to end, so the caller's unlocks can't overlap
+	// it.
+	require.Never(t, isStopped, 200*time.Millisecond, time.Millisecond,
+		"stop returned before the lock check ended")
+	release()
+	require.Eventually(t, isStopped, 30*time.Second, time.Millisecond,
+		"stop waited for the hung lock check to time out")
 }

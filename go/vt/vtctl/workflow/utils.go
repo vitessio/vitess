@@ -1107,10 +1107,11 @@ func keepWorkflowLocksAlive(
 // that fails only because the topo is briefly unavailable can still renew the
 // lease once the topo is back.
 //
-// The caller must call stop before it releases the locks. stop waits for an
-// in-flight check, which is bounded by topo.RemoteOperationTimeout.
+// The caller must call stop before it releases the locks. stop cancels an
+// in-flight check rather than wait for it, so that a topo that doesn't answer
+// can't hold up the unlocks, and then waits for the goroutine to return.
 func keepKeyspaceLocksAlive(ctx context.Context, keyspaces ...string) (stop func()) {
-	done := make(chan struct{})
+	ctx, cancel := context.WithCancel(ctx)
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -1120,14 +1121,17 @@ func keepKeyspaceLocksAlive(ctx context.Context, keyspaces ...string) (stop func
 		failing := make([]bool, len(keyspaces))
 		for {
 			select {
-			case <-done:
-				return
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
 			}
 			for i, keyspace := range keyspaces {
 				err := checkKeyspaceLock(ctx, keyspace)
+				if ctx.Err() != nil {
+					// stop was called, or the caller's ctx is done, so the check
+					// may have failed only because it was cancelled.
+					return
+				}
 				if err != nil && !failing[i] {
 					log.Warn("failed to check the keyspace lock",
 						slog.String("keyspace", keyspace),
@@ -1138,7 +1142,7 @@ func keepKeyspaceLocksAlive(ctx context.Context, keyspaces ...string) (stop func
 		}
 	}()
 	return func() {
-		close(done)
+		cancel()
 		<-stopped
 	}
 }
