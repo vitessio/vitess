@@ -49,6 +49,10 @@ type BinlogConnection struct {
 	serverID uint32
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
+
+	// readAheadMaxBytes > 0 turns read-ahead on (see EnableReadAhead).
+	readAheadMaxBytes int
+	readAheadWaker    *readAheadWaker
 }
 
 // serverIDPool is the IDPool for server IDs used to connect as a replica.
@@ -84,6 +88,33 @@ func NewBinlogConnection(cp dbconfigs.Connector) (*BinlogConnection, error) {
 // ServerID returns the server ID used by this binlog connection.
 func (bc *BinlogConnection) ServerID() uint32 {
 	return bc.serverID
+}
+
+// EnableReadAhead lets the goroutine that reads binlog events queue up to
+// maxBytes of them (and at most 16) on the event channel ahead of the
+// consumer, so that reading the next events overlaps with handling this one.
+// An event larger than maxBytes is still streamed, alone. maxBytes <= 0
+// leaves read-ahead off: the channel is unbuffered, and each event is handed
+// over before the next one is read.
+//
+// Call it before starting the dump. A consumer that enables read-ahead must
+// call EventReceived after each event it takes from the channel.
+func (bc *BinlogConnection) EnableReadAhead(maxBytes int) {
+	if maxBytes <= 0 {
+		return
+	}
+	bc.readAheadMaxBytes = maxBytes
+	bc.readAheadWaker = newReadAheadWaker()
+}
+
+// EventReceived tells the reader goroutine that the consumer took an event
+// from the channel, so that a reader waiting for read-ahead room goes on at
+// once. It costs an atomic load unless the reader is waiting, and does
+// nothing when read-ahead is off.
+func (bc *BinlogConnection) EventReceived() {
+	if w := bc.readAheadWaker; w != nil {
+		w.received()
+	}
 }
 
 // connectForReplication create a MySQL connection ready to use for replication.
@@ -145,9 +176,15 @@ func (bc *BinlogConnection) StartBinlogDumpFromPosition(ctx context.Context, bin
 // streamEvents returns a channel on which events are streamed and a channel on
 // which errors are propagated.
 func (bc *BinlogConnection) streamEvents(ctx context.Context) (chan mysql.BinlogEvent, chan error) {
-	// FIXME(alainjobart) I think we can use a buffered channel for better performance.
-	eventChan := make(chan mysql.BinlogEvent)
+	var ra *readAhead
+	slots := 0
+	if bc.readAheadMaxBytes > 0 {
+		ra = &readAhead{maxBytes: bc.readAheadMaxBytes, waker: bc.readAheadWaker}
+		slots = readAheadSlots
+	}
+	eventChan := make(chan mysql.BinlogEvent, slots)
 	errChan := make(chan error)
+	queued := func() int { return len(eventChan) }
 
 	// Start reading events.
 	bc.wg.Add(1)
@@ -175,10 +212,17 @@ func (bc *BinlogConnection) streamEvents(ctx context.Context) (chan mysql.Binlog
 				return
 			}
 
+			size := len(event.Bytes())
+			if ra != nil && !ra.waitToFit(ctx, size, queued) {
+				return
+			}
 			select {
 			case eventChan <- event:
 			case <-ctx.Done():
 				return
+			}
+			if ra != nil {
+				ra.sent(size)
 			}
 		}
 	}()

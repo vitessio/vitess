@@ -1,0 +1,307 @@
+/*
+Copyright 2026 The Vitess Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package vstreamer
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle/throttlerapp"
+)
+
+const groupTestWait = 30 * time.Second
+
+// groupTestStream is a vstreamer on table group_t1 that records each
+// message it sends.
+type groupTestStream struct {
+	vs   *vstreamer
+	msgs chan []*binlogdatapb.VEvent
+}
+
+// startGroupTestStream starts a stream at pos with the given config
+// overrides. If throttle is set, the stream is throttled while it returns
+// true.
+func startGroupTestStream(t *testing.T, pos string, overrides map[string]string, throttled func() bool) *groupTestStream {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	gs := &groupTestStream{msgs: make(chan []*binlogdatapb.VEvent, 100000)}
+	send := func(evs []*binlogdatapb.VEvent) error {
+		select {
+		case gs.msgs <- evs:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	filter := &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: "/^group_t1$/"}}}
+	opts := &binlogdatapb.VStreamOptions{ConfigOverrides: overrides}
+	vs, err := newVStreamer(ctx, engine.env.Config().DB.FilteredWithDB(), engine.se, pos, "",
+		filter, engine.lvschema, throttlerapp.VStreamerName, send, "test", engine, opts)
+	require.NoError(t, err)
+	if throttled != nil {
+		vs.throttleCheckForTest = func() (*throttle.CheckResult, bool) {
+			return &throttle.CheckResult{}, !throttled()
+		}
+	}
+	gs.vs = vs
+	done := make(chan error, 1)
+	go func() { done <- vs.Stream() }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(groupTestWait):
+			t.Error("stream did not end after cancel")
+		}
+	})
+	return gs
+}
+
+// countType counts the events of type typ in evs.
+func countType(evs []*binlogdatapb.VEvent, typ binlogdatapb.VEventType) int {
+	n := 0
+	for _, ev := range evs {
+		if ev.Type == typ {
+			n++
+		}
+	}
+	return n
+}
+
+// collectCommits reads messages until it has seen want COMMITs, and returns
+// the messages that carried at least one.
+func (gs *groupTestStream) collectCommits(t *testing.T, want int) [][]*binlogdatapb.VEvent {
+	t.Helper()
+	var msgs [][]*binlogdatapb.VEvent
+	got := 0
+	deadline := time.After(groupTestWait)
+	for got < want {
+		select {
+		case evs := <-gs.msgs:
+			if n := countType(evs, binlogdatapb.VEventType_COMMIT); n > 0 {
+				got += n
+				msgs = append(msgs, evs)
+			}
+		case <-deadline:
+			require.FailNow(t, "timed out waiting for commits", "got %d of %d", got, want)
+		}
+	}
+	require.Equal(t, want, got)
+	return msgs
+}
+
+func groupTestTable(t *testing.T) {
+	t.Helper()
+	execStatements(t, []string{
+		"create table group_t1(id int, val varbinary(128), primary key(id))",
+		"create table group_noise(id int, primary key(id))",
+	})
+	t.Cleanup(func() { execStatements(t, []string{"drop table group_t1", "drop table group_noise"}) })
+}
+
+func inserts(table string, from, to int) []string {
+	var qs []string
+	for i := from; i < to; i++ {
+		if table == "group_t1" {
+			qs = append(qs, fmt.Sprintf("insert into group_t1 values (%d, 'v%d')", i, i))
+		} else {
+			qs = append(qs, fmt.Sprintf("insert into %s values (%d)", table, i))
+		}
+	}
+	return qs
+}
+
+// TestVStreamerGroupBacklog checks that a stream started behind a backlog
+// puts several transactions in one message, never more than the cap, and
+// delivers every row in order.
+func TestVStreamerGroupBacklog(t *testing.T) {
+	groupTestTable(t)
+	pos := primaryPosition(t)
+	const txns = 300
+	execStatements(t, inserts("group_t1", 0, txns))
+
+	gs := startGroupTestStream(t, pos, map[string]string{"vstream-catchup-batching": "true"}, nil)
+	msgs := gs.collectCommits(t, txns)
+
+	maxPerMsg, next := 0, 0
+	for _, evs := range msgs {
+		maxPerMsg = max(maxPerMsg, countType(evs, binlogdatapb.VEventType_COMMIT))
+		for _, ev := range evs {
+			if ev.Type != binlogdatapb.VEventType_ROW {
+				continue
+			}
+			for _, rc := range ev.RowEvent.RowChanges {
+				id, err := strconv.Atoi(string(rc.After.Values[:rc.After.Lengths[0]]))
+				require.NoError(t, err)
+				require.Equal(t, next, id, "rows out of order")
+				next++
+			}
+		}
+	}
+	require.Equal(t, txns, next)
+	require.Greater(t, maxPerMsg, 1, "no message carried more than one transaction")
+	require.LessOrEqual(t, maxPerMsg, catchupMaxGroupedTxns)
+	require.Less(t, len(msgs), txns)
+}
+
+// TestVStreamerGroupOffByDefault checks that without the override each
+// transaction is its own message, even behind a backlog.
+func TestVStreamerGroupOffByDefault(t *testing.T) {
+	groupTestTable(t)
+	pos := primaryPosition(t)
+	const txns = 100
+	execStatements(t, inserts("group_t1", 0, txns))
+
+	gs := startGroupTestStream(t, pos, nil, nil)
+	for _, evs := range gs.collectCommits(t, txns) {
+		require.Equal(t, 1, countType(evs, binlogdatapb.VEventType_COMMIT))
+	}
+}
+
+// TestVStreamerGroupCaughtUp checks that a caught-up stream still sends each
+// commit at once, in its own message.
+func TestVStreamerGroupCaughtUp(t *testing.T) {
+	groupTestTable(t)
+	gs := startGroupTestStream(t, primaryPosition(t), map[string]string{"vstream-catchup-batching": "true"}, nil)
+	for i := range 20 {
+		execStatements(t, inserts("group_t1", i, i+1))
+		msgs := gs.collectCommits(t, 1)
+		require.Len(t, msgs, 1)
+	}
+}
+
+// TestVStreamerGroupPacketSize checks that the packet size bounds a group,
+// including a run of filtered-out transactions that carry no rows.
+func TestVStreamerGroupPacketSize(t *testing.T) {
+	groupTestTable(t)
+	pos := primaryPosition(t)
+	const txns = 300
+	execStatements(t, inserts("group_noise", 0, txns))
+
+	gs := startGroupTestStream(t, pos, map[string]string{
+		"vstream-catchup-batching": "true",
+		"vstream-packet-size":      "1500",
+	}, nil)
+	maxPerMsg := 0
+	for _, evs := range gs.collectCommits(t, txns) {
+		maxPerMsg = max(maxPerMsg, countType(evs, binlogdatapb.VEventType_COMMIT))
+		// Every commit but the message's last was held back, which needs
+		// the message to be under the packet size at that commit.
+		size, lastHeld := 0, 0
+		commits := 0
+		for _, ev := range evs {
+			size += groupedEventOverhead + len(ev.Gtid)
+			if ev.Type == binlogdatapb.VEventType_COMMIT {
+				commits++
+				if commits < countType(evs, binlogdatapb.VEventType_COMMIT) {
+					lastHeld = size
+				}
+			}
+		}
+		require.Less(t, lastHeld, 1500)
+	}
+	require.Greater(t, maxPerMsg, 1, "no grouping happened")
+	require.Less(t, maxPerMsg, catchupMaxGroupedTxns, "the packet size did not bound the group")
+}
+
+// TestVStreamerGroupFlushOnThrottle checks that commits held for grouping are
+// sent as soon as the throttler denies, not at the next heartbeat.
+func TestVStreamerGroupFlushOnThrottle(t *testing.T) {
+	groupTestTable(t)
+	pos := primaryPosition(t)
+	const txns = 200
+	execStatements(t, inserts("group_t1", 0, txns))
+
+	// Throttle as soon as the stream has held back a commit.
+	base := engine.vstreamerGroupedCommits.Get()
+	var throttled atomic.Bool
+	gs := startGroupTestStream(t, pos, map[string]string{"vstream-catchup-batching": "true"}, func() bool {
+		if engine.vstreamerGroupedCommits.Get() > base {
+			throttled.Store(true)
+		}
+		return throttled.Load()
+	})
+
+	deadline := time.After(groupTestWait)
+	for {
+		select {
+		case evs := <-gs.msgs:
+			if countType(evs, binlogdatapb.VEventType_COMMIT) == 0 {
+				continue
+			}
+			if !throttled.Load() {
+				continue // sent before any commit was held
+			}
+			require.Zero(t, countType(evs, binlogdatapb.VEventType_HEARTBEAT),
+				"held commits waited for a heartbeat instead of the throttle flush")
+			return
+		case <-deadline:
+			require.FailNow(t, "held commits were not sent while throttled")
+		}
+	}
+}
+
+// TestVStreamerGroupNotInFastForward checks that fast-forward, which must
+// stop exactly at a position, never groups, and that grouping is off unless
+// catch-up batching is on.
+func TestVStreamerGroupNotInFastForward(t *testing.T) {
+	on := &binlogdatapb.VStreamOptions{ConfigOverrides: map[string]string{"vstream-catchup-batching": "true"}}
+	for phase, want := range map[string]int{"fastforward": 0, "catchup": catchupMaxGroupedTxns, "replicate": catchupMaxGroupedTxns} {
+		vs, err := newVStreamer(t.Context(), engine.env.Config().DB.FilteredWithDB(), nil, "", "", nil, nil, throttlerapp.VStreamerName, nil, phase, engine, on)
+		require.NoError(t, err)
+		require.Equal(t, want, vs.groupTransactions(), phase)
+	}
+	vs, err := newVStreamer(t.Context(), engine.env.Config().DB.FilteredWithDB(), nil, "", "", nil, nil, throttlerapp.VStreamerName, nil, "replicate", engine, nil)
+	require.NoError(t, err)
+	require.Zero(t, vs.groupTransactions())
+}
+
+// TestVStreamerGroupFlushWhenQueueDrains checks that commits held for
+// grouping are sent once no more binlog events are waiting, even if the
+// events that were waiting produced no commit (here the rotate, format
+// description and previous-GTIDs events of a binlog rotation): they must not
+// wait for the next transaction or heartbeat.
+func TestVStreamerGroupFlushWhenQueueDrains(t *testing.T) {
+	origHeartbeatTime := HeartbeatTime
+	HeartbeatTime = time.Minute
+	t.Cleanup(func() { HeartbeatTime = origHeartbeatTime })
+
+	groupTestTable(t)
+	pos := primaryPosition(t)
+	const txns = 200
+	execStatements(t, append(inserts("group_t1", 0, txns), "flush binary logs"))
+
+	gs := startGroupTestStream(t, pos, map[string]string{"vstream-catchup-batching": "true"}, nil)
+	got := 0
+	deadline := time.After(10 * time.Second)
+	for got < txns {
+		select {
+		case evs := <-gs.msgs:
+			got += countType(evs, binlogdatapb.VEventType_COMMIT)
+		case <-deadline:
+			require.FailNow(t, "held commits were not sent after the binlog rotation", "got %d of %d commits", got, txns)
+		}
+	}
+}

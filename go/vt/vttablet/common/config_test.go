@@ -189,6 +189,28 @@ func TestVStreamMemoryBoundsOverride(t *testing.T) {
 	})
 }
 
+// TestVStreamCatchupBatchingOverride checks the per-workflow override of
+// --vstream-catchup-batching, and that Map() lists its key, which
+// vtctldclient's ParseConfigOverrides requires.
+func TestVStreamCatchupBatchingOverride(t *testing.T) {
+	InitVReplicationConfigDefaults()
+
+	for _, key := range []string{"vstream-catchup-batching", "vstream_catchup_batching"} {
+		cfg, err := NewVReplicationConfig(map[string]string{key: "true"})
+		require.NoError(t, err)
+		require.True(t, cfg.VStreamCatchupBatching)
+		require.True(t, cfg.VStreamCatchupBatchingOverride)
+		require.Equal(t, "true", cfg.Map()[key])
+	}
+
+	defaults := GetDefaultVReplicationConfig()
+	require.Equal(t, strconv.FormatBool(VStreamerCatchupBatching), defaults.Map()["vstream-catchup-batching"])
+	require.False(t, defaults.VStreamCatchupBatchingOverride)
+
+	_, err := NewVReplicationConfig(map[string]string{"vstream-catchup-batching": "maybe"})
+	require.ErrorContains(t, err, "vstream-catchup-batching")
+}
+
 func TestMaxRowJSONBytesOverride(t *testing.T) {
 	InitVReplicationConfigDefaults()
 	cfg, err := NewVReplicationConfig(map[string]string{"max-row-json-bytes": "1048576"})

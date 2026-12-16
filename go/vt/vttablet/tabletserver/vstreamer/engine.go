@@ -93,6 +93,7 @@ type Engine struct {
 	vstreamerCompressedTransactionsDecoded *stats.Counter
 	vstreamerPacketSize                    *stats.GaugeFunc
 	vstreamerNumPackets                    *stats.Counter
+	vstreamerGroupedCommits                *stats.Counter
 	resultStreamerNumRows                  *stats.Counter
 	resultStreamerNumPackets               *stats.Counter
 	rowStreamerNumRows                     *stats.Counter
@@ -137,6 +138,7 @@ func NewEngine(env tabletenv.Env, ts srvtopo.Server, se *schema.Engine, lagThrot
 		vstreamerCompressedTransactionsDecoded: env.Exporter().NewCounter("VStreamerCompressedTransactionsDecoded", "Count of compressed transactions (MySQL's binlog_transaction_compression=ON) decoded in the VStream API"),
 		vstreamerPacketSize:                    env.Exporter().NewGaugeFunc("VStreamPacketSize", "Max packet size for sending vstreamer events", getPacketSize),
 		vstreamerNumPackets:                    env.Exporter().NewCounter("VStreamerNumPackets", "Number of packets in vstreamer"),
+		vstreamerGroupedCommits:                env.Exporter().NewCounter("VStreamerGroupedCommits", "Number of commits a vstreamer held back to group with the next transaction"),
 		resultStreamerNumPackets:               env.Exporter().NewCounter("ResultStreamerNumPackets", "Number of packets in result streamer"),
 		resultStreamerNumRows:                  env.Exporter().NewCounter("ResultStreamerNumRows", "Number of rows sent in result streamer"),
 		rowStreamerNumPackets:                  env.Exporter().NewCounter("RowStreamerNumPackets", "Number of packets in row streamer"),
