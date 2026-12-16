@@ -2237,6 +2237,40 @@ func checkKeyspaceLocksHeld(ctx context.Context, ts *trafficSwitcher, ignoreSour
 	return nil
 }
 
+// skipLockCheck is passed as validateLocks once an operation has passed the
+// step that makes a rerun impossible: from then on it carries on instead of
+// stopping if the keyspace locks are lost.
+func skipLockCheck() error { return nil }
+
+// lockCheckReuseWindow is how long a successful keyspace lock check is
+// reused. It must stay well below the lock's lease TTL, since the check is
+// also what renews the lease.
+const lockCheckReuseWindow = time.Second
+
+// reuseRecentLockCheck wraps a lock check so that callers checking within
+// lockCheckReuseWindow of a successful check reuse its result instead of
+// each making a round trip to the topo server. Failures are not reused.
+// Use it only for the checks repeated per shard and per table inside a loop:
+// a check guarding a step that can't be rerun must not reuse an older result.
+func reuseRecentLockCheck(check func() error) func() error {
+	var (
+		mu   sync.Mutex
+		last time.Time
+	)
+	return func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		if time.Since(last) < lockCheckReuseWindow {
+			return nil
+		}
+		if err := check(); err != nil {
+			return err
+		}
+		last = time.Now()
+		return nil
+	}
+}
+
 // dropTargets cleans up target tables, shards and denied tables if a MoveTables/Reshard
 // is canceled.
 func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData, keepRoutingRules, dryRun bool, opts ...WorkflowActionOption) (*[]string, error) {
@@ -2288,21 +2322,7 @@ func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData,
 
 	// Stop the workflow before we delete the artifacts so that it doesn't try and
 	// continue doing work, and producing errors, as we delete the related artifacts.
-	if err = ts.ForAllTargets(func(target *MigrationTarget) error {
-		primary := target.GetPrimary()
-		if primary == nil {
-			return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "no primary tablet found for target shard %s/%s",
-				ts.targetKeyspace, target.GetShard())
-		}
-		_, err := ts.ws.tmc.UpdateVReplicationWorkflow(ctx, primary.Tablet, &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
-			Workflow: ts.workflow,
-			State:    ptr.Of(binlogdatapb.VReplicationWorkflowState_Stopped),
-		})
-		if err != nil {
-			return vterrors.Wrapf(err, "failed to stop workflow %s on shard %s/%s", ts.workflow, primary.Keyspace, primary.Shard)
-		}
-		return nil
-	}); err != nil {
+	if err = ts.stopTargetStreams(ctx); err != nil {
 		return nil, err
 	}
 
@@ -2643,9 +2663,11 @@ func (s *Server) dropSources(ctx context.Context, ts *trafficSwitcher, removalTy
 			if err := sw.dropSourceShards(ctx); err != nil {
 				return nil, err
 			}
+			// A rerun can't find the deleted source shards, so carry on from here.
+			validateLocks = skipLockCheck
 		}
 	}
-	if err := checkKeyspaceLocksHeld(ctx, ts, wopts.ignoreSourceKeyspace, dryRun); err != nil {
+	if err := validateLocks(); err != nil {
 		return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 	}
 	if err := s.dropArtifacts(ctx, keepRoutingRules, sw, validateLocks); err != nil {
@@ -2673,22 +2695,13 @@ func (s *Server) dropArtifacts(ctx context.Context, keepRoutingRules bool, sw is
 		return err
 	}
 	if !keepRoutingRules {
-		if err := validateLocks(); err != nil {
-			return err
-		}
 		if err := sw.deleteRoutingRules(ctx); err != nil {
-			return err
-		}
-		if err := validateLocks(); err != nil {
 			return err
 		}
 		if err := sw.deleteShardRoutingRules(ctx); err != nil {
 			return err
 		}
-		if err := validateLocks(); err != nil {
-			return err
-		}
-		if err := sw.deleteKeyspaceRoutingRules(ctx, validateLocks); err != nil {
+		if err := sw.deleteKeyspaceRoutingRules(ctx, skipLockCheck); err != nil {
 			return err
 		}
 	}
@@ -2864,9 +2877,6 @@ func (s *Server) finalizeMigrateWorkflow(ctx context.Context, ts *trafficSwitche
 	}
 	defer targetUnlock(&err)
 
-	if err := sw.dropTargetVReplicationStreams(ctx); err != nil {
-		return nil, err
-	}
 	// The source keyspace is in an external cluster, so it is not locked.
 	validateLocks := func() error {
 		return checkKeyspaceLocksHeld(ctx, ts, true, dryRun)
@@ -2874,19 +2884,34 @@ func (s *Server) finalizeMigrateWorkflow(ctx context.Context, ts *trafficSwitche
 	if err := validateLocks(); err != nil {
 		return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 	}
-	if !cancel {
-		if err := sw.addParticipatingTablesToKeyspace(ctx, ts.targetKeyspace, tableSpecs); err != nil {
+	if cancel {
+		// Stop the streams and drop the target tables before deleting the
+		// streams: if a lock check stops us part way, the streams still exist
+		// and the cancel can be run again.
+		if err := ts.stopTargetStreams(ctx); err != nil {
 			return nil, err
 		}
-		if err := ts.TopoServer().RebuildSrvVSchema(ctx, nil); err != nil {
+		if !keepData {
+			if err := sw.removeTargetTables(ctx, validateLocks); err != nil {
+				return nil, err
+			}
+		}
+		if err := validateLocks(); err != nil {
+			return defaultErrorHandler(ts.Logger(), "locks were lost", err)
+		}
+		if err := sw.dropTargetVReplicationStreams(ctx); err != nil {
 			return nil, err
 		}
+		return sw.logs(), nil
 	}
-	s.Logger().Infof("cancel is %t, keepData %t", cancel, keepData)
-	if cancel && !keepData {
-		if err := sw.removeTargetTables(ctx, validateLocks); err != nil {
-			return nil, err
-		}
+	if err := sw.dropTargetVReplicationStreams(ctx); err != nil {
+		return nil, err
+	}
+	if err := sw.addParticipatingTablesToKeyspace(ctx, ts.targetKeyspace, tableSpecs); err != nil {
+		return nil, err
+	}
+	if err := ts.TopoServer().RebuildSrvVSchema(ctx, nil); err != nil {
+		return nil, err
 	}
 	return sw.logs(), nil
 }
@@ -3328,6 +3353,9 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 
 	// Remove mirror rules for the primary tablet type.
 	if state.WritesMirrored {
+		if err := checkKeyspaceLocksHeld(ctx, ts, false, req.DryRun); err != nil {
+			return handleError("locks were lost", err)
+		}
 		if err := sw.mirrorTableTraffic(ctx, []topodatapb.TabletType{topodatapb.TabletType_PRIMARY}, 0); err != nil {
 			return handleError(fmt.Sprintf("failed to remove mirror rules from source keyspace %s to target keyspace %s, workflow %s, for primary tablet type",
 				ts.SourceKeyspaceName(), ts.TargetKeyspaceName(), ts.WorkflowName()), err)
