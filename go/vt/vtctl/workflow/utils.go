@@ -243,8 +243,8 @@ func stripAutoIncrement(ddl string, parser *sqlparser.Parser, replace func(colum
 			if node.Type.Options.Autoincrement {
 				node.Type.Options.Autoincrement = false
 				if replace != nil {
-					if err := replace(sqlparser.String(node.Name)); err != nil {
-						return false, vterrors.Wrapf(err, "failed to replace auto_increment column %q in %q", sqlparser.String(node.Name), ddl)
+					if err := replace(node.Name.String()); err != nil {
+						return false, vterrors.Wrapf(err, "failed to replace auto_increment column %q in %q", node.Name.String(), ddl)
 					}
 				}
 			}
