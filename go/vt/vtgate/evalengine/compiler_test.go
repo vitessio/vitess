@@ -1361,6 +1361,42 @@ func TestCompilerNonConstant(t *testing.T) {
 	}
 }
 
+// TestCompiledRegexpMatchTypeDoesNotCarryOver checks that the match type of
+// one evaluation of a compiled regexp with a non-constant pattern does not
+// leak into the next evaluation of the same program.
+func TestCompiledRegexpMatchTypeDoesNotCarryOver(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	for _, q := range []string{
+		`REGEXP_LIKE(:s, :p, :m)`,
+		`REGEXP_INSTR(:s, :p, 1, 1, 0, :m)`,
+		`REGEXP_SUBSTR(:s, :p, 1, 1, :m)`,
+		`REGEXP_REPLACE(:s, :p, 'x', 1, 0, :m)`,
+	} {
+		t.Run(q, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(q)
+			require.NoError(t, err)
+			translated, err := evalengine.Translate(expr, &evalengine.Config{Collation: collations.CollationUtf8mb4ID, Environment: venv, NoConstantFolding: true})
+			require.NoError(t, err)
+			untyped := translated.(*evalengine.UntypedExpr)
+			bv := func(m string) map[string]*querypb.BindVariable {
+				return map[string]*querypb.BindVariable{"s": sqltypes.StringBindVariable("ABC"), "p": sqltypes.StringBindVariable("abc"), "m": sqltypes.StringBindVariable(m)}
+			}
+			env1 := evalengine.NewExpressionEnv(t.Context(), bv("c"), evalengine.NewEmptyVCursor(venv, nil))
+			program, err := untyped.Compile(env1)
+			require.NoError(t, err)
+			_, err = env1.EvaluateVM(program)
+			require.NoError(t, err)
+
+			env2 := evalengine.NewExpressionEnv(t.Context(), bv(""), evalengine.NewEmptyVCursor(venv, nil))
+			want, err := env2.EvaluateAST(untyped)
+			require.NoError(t, err)
+			got, err := env2.EvaluateVM(program)
+			require.NoError(t, err)
+			require.Equal(t, want.String(), got.String(), "compiled program reused after m='c'")
+		})
+	}
+}
+
 // TestCompiledJSONInList checks that a compiled IN over a list of JSON literals
 // agrees with the interpreter. The compiled form builds a static hash table and
 // treats a hash hit as equality without comparing the candidate, so documents
