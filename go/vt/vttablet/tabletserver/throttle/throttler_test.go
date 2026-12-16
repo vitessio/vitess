@@ -1418,8 +1418,9 @@ func TestUpdateClusterProbesGeneration(t *testing.T) {
 
 // TestUpdateClusterProbesDroppedDeliveryPrunesMetrics: a dropped delivery still prunes the metrics of tablets the
 // inventory no longer probes. A read started under the previous probes can land after the newer probes were
-// applied and re-create its tablet's entry, as Operate does; before the generations, the next delivery pruned it
-// whether it was applied or not, and dropping it must not keep the entry until the next applied refresh.
+// applied and re-create its tablet's entry, as Operate does. On main every delivery is applied and prunes against
+// its own list, so a late leader delivery that lists the tablet keeps the entry; here the delivery is dropped, and
+// dropping it must not keep the entry until the next applied refresh.
 func TestUpdateClusterProbesDroppedDeliveryPrunesMetrics(t *testing.T) {
 	throttler := &Throttler{inventory: base.NewInventory()}
 	probesOf := func(generation uint64, aliases ...string) *base.ClusterProbes {
