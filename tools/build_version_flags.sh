@@ -48,15 +48,10 @@ if [[ -z "${BUILD_VERSION}" ]]; then
     grep -E '^v[1-9][0-9]*\.[0-9]+\.[0-9]+(-rc[0-9]+)?$' | head -n 1)
 fi
 if [[ -n "${BUILD_VERSION}" ]]; then
-  # The Go module tag of a release, v0.24.7, names release v24.0.7.
-  if [[ "${BUILD_VERSION}" =~ ^v0\.([1-9][0-9]*)\.([0-9]+)(.*)$ ]]; then
-    BUILD_VERSION="v${BASH_REMATCH[1]}.0.${BASH_REMATCH[2]}${BASH_REMATCH[3]}"
-  fi
-  BUILD_VERSION=${BUILD_VERSION#v}
-  if [[ ! "${BUILD_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
-    echo "BUILD_VERSION must be a semantic version such as 24.0.7, got '${BUILD_VERSION}'" >&2
-    exit 1
-  fi
+  # The binaries report the version the Java artifacts get: v24.0.7 and v0.24.7
+  # give 24.0.7, a release candidate stays one, and any other pre-release, such
+  # as v0.25.0-dev, gives 25.0.0-SNAPSHOT, as the Go module version does.
+  BUILD_VERSION=$(BUILD_VERSION="${BUILD_VERSION}" "$DIR"/version.sh maven) || exit 1
 fi
 
 # Only inject a build time when BUILD_TIME is explicitly set. Normal builds leave

@@ -153,6 +153,7 @@ for v in "v${major}.0.3" "${major}.0.3" "v0.${major}.3"; do
 done
 expect "maven, BUILD_VERSION=v0.${major}.0-dev" "${major}.0.0-SNAPSHOT" "$(BUILD_VERSION="v0.${major}.0-dev" tools/version.sh maven)"
 expect "go, BUILD_VERSION=v${major}.0.0-rc1" "${major}.0.0-rc1" "$(BUILD_VERSION="v${major}.0.0-rc1" ldflags_version)"
+expect "go, BUILD_VERSION=v0.${major}.0-dev" "${major}.0.0-SNAPSHOT" "$(BUILD_VERSION="v0.${major}.0-dev" ldflags_version)"
 for v in foo "${major}.0"; do
   checks=$((checks + 2))
   if BUILD_VERSION="${v}" tools/version.sh maven >/dev/null 2>&1; then
