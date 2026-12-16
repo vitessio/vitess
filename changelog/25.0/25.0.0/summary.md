@@ -408,7 +408,7 @@ VTTablet now refuses a statement that it sends to MySQL as the client wrote it w
 
 **Migration**: remove the versioned comment from such statements, or write it out as the statement MySQL should run. The change is in VTTablet, so it takes effect once VTTablet is upgraded.
 
-See [#PR](https://github.com/vitessio/vitess/pull/PR) for details.
+See [#22540](https://github.com/vitessio/vitess/pull/22540) for details.
 
 ### <a id="deprecations"/>Deprecations</a>
 
