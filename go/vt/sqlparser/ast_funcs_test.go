@@ -17,7 +17,11 @@ limitations under the License.
 package sqlparser
 
 import (
+	"bufio"
 	"fmt"
+	"os"
+	"path"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -600,5 +604,33 @@ func TestVersionedCommentParsing(t *testing.T) {
 			require.NoError(t, err, "unexpected error for: %s", tt.query)
 			assert.Equal(t, tt.expected, String(stmt))
 		})
+	}
+}
+
+// TestFormatIDQuotesMySQLReservedWords checks that every word MySQL reserves,
+// and every name that starts with '$', is quoted when Vitess formats it as an
+// identifier, since MySQL rejects or warns about them unquoted.
+func TestFormatIDQuotesMySQLReservedWords(t *testing.T) {
+	file, err := os.Open(path.Join("testdata", "mysql_keywords.txt"))
+	require.NoError(t, err)
+	t.Cleanup(func() { file.Close() })
+
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		word, reserved, ok := strings.Cut(scanner.Text(), "\t")
+		if !ok || reserved != "1" {
+			continue
+		}
+		for _, name := range []string{word, strings.ToLower(word)} {
+			assert.Equal(t, "savepoint `"+name+"`", String(&Savepoint{Name: NewIdentifierCI(name)}))
+		}
+	}
+	require.NoError(t, scanner.Err())
+
+	for _, name := range []string{"$", "$$", "$a$", "$a$b", "$a"} {
+		assert.Equal(t, "savepoint `"+name+"`", String(&Savepoint{Name: NewIdentifierCI(name)}))
+	}
+	for _, name := range []string{"a$", "a$b", "_$"} {
+		assert.Equal(t, "savepoint "+name, String(&Savepoint{Name: NewIdentifierCI(name)}))
 	}
 }
