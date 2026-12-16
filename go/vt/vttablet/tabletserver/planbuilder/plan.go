@@ -259,7 +259,7 @@ func Build(env *vtenv.Environment, statement sqlparser.Statement, tables map[str
 	case *sqlparser.Savepoint:
 		plan = &Plan{PlanID: PlanSavepoint, FullStmt: stmt}
 	case *sqlparser.Release:
-		plan = &Plan{PlanID: PlanRelease}
+		plan = &Plan{PlanID: PlanRelease, FullStmt: stmt}
 	case *sqlparser.SRollback:
 		plan = &Plan{PlanID: PlanSRollback, FullStmt: stmt}
 	case *sqlparser.Load:

@@ -294,6 +294,96 @@ func TestVersionedCommentParsing(t *testing.T) {
 			expected: "select 1 + 2 from dual",
 		},
 		{
+			name:     "comment inside a nested version comment that does not apply",
+			query:    "SELECT /*!80100 1 /*!99999 /* inner */ + 9 */ + 2 */",
+			expected: "select 1 + 2 from dual",
+		},
+		{
+			name:     "statement after a comment inside a nested version comment",
+			query:    "/*!50000 /*!99999 /**/ # */ select 1 /*!99999 /*\n*/ savepoint a # */ */",
+			expected: "select 1 from dual",
+		},
+		{
+			name:    "nested version comment closed only by its inner comment",
+			query:   "SELECT /*!80100 1 /*!99999 /* inner */ */",
+			isError: true,
+			errMsg:  "syntax error at position 42",
+		},
+		{
+			name:    "nested version comment that applies inside version comment",
+			query:   "SELECT /*!80100 1 /*!50000 + 2 */ + 3 */",
+			isError: true,
+			errMsg:  "syntax error at position 34 near '/*!50000 + 2 */'",
+		},
+		{
+			// The parser's own version applies, like MySQL's >= comparison.
+			name:    "nested version comment at exactly the parser's version",
+			query:   "SELECT /*!80100 1 /*!80120 + 2 */ + 3 */",
+			isError: true,
+			errMsg:  "syntax error at position 34 near '/*!80120 + 2 */'",
+		},
+		{
+			// Fewer than five digits are no version, so the comment applies.
+			name:    "nested version comment with a four-digit number",
+			query:   "SELECT /*!80100 1 /*!9999 + 2 */ + 3 */",
+			isError: true,
+			errMsg:  "syntax error at position 33 near '/*!9999 + 2 */'",
+		},
+		{
+			name:    "nested version comment without a version inside version comment",
+			query:   "SELECT /*!80100 1 /*! + 2 */ + 3 */",
+			isError: true,
+			errMsg:  "syntax error at position 29 near '/*! + 2 */'",
+		},
+		{
+			name:     "MariaDB executable comment",
+			query:    "SELECT /*M! (select 1 from t), */ 2",
+			expected: "select 2 from dual",
+		},
+		{
+			// After the first keyword, where the parser keeps comments.
+			name:     "MariaDB executable comment with a version",
+			query:    "SELECT /*M!100000 (select 1 from t), */ 2",
+			expected: "select 2 from dual",
+		},
+		{
+			// MySQL ends the comment at its first */, without nesting.
+			name:     "MariaDB executable comment with a comment start in it",
+			query:    "SELECT 1 /*M! /* */, 2",
+			expected: "select 1, 2 from dual",
+		},
+		{
+			name:     "MariaDB executable comment with a quote in it",
+			query:    "SELECT 1 /*M! ' */, 2",
+			expected: "select 1, 2 from dual",
+		},
+		{
+			name:    "unclosed MariaDB executable comment",
+			query:   "SELECT 1 /*M! + 2",
+			isError: true,
+			errMsg:  "syntax error at position 18 near '/*M! + 2'",
+		},
+		{
+			name:     "MariaDB executable comment inside version comment",
+			query:    "SELECT /*!80100 1 /*M! + 2 */ */",
+			expected: "select 1 from dual",
+		},
+		{
+			name:     "MariaDB executable comment inside version comment that does not apply",
+			query:    "SELECT 1 /*!99999 /*M! + 2 */ */",
+			expected: "select 1 from dual",
+		},
+		{
+			name:     "MariaDB executable comment marker in a string",
+			query:    "SELECT '/*M! x */'",
+			expected: "select '/*M! x */' from dual",
+		},
+		{
+			name:     "plain comment starting with M",
+			query:    "SELECT /*M x */ 1",
+			expected: "select /*M x */ 1 from dual",
+		},
+		{
 			name:    "unclosed version comment",
 			query:   "SELECT /*!80100 1 + 2",
 			isError: true,

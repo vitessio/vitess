@@ -2315,6 +2315,12 @@ var (
 		input:  "flush no_write_to_binlog slow logs, status, user_resources, relay logs, relay logs for channel s",
 		output: "flush local slow logs, status, user_resources, relay logs, relay logs for channel s",
 	}, {
+		// A channel name that is not a plain identifier stays quoted, so that
+		// MySQL reads it as a single name.
+		input: "flush relay logs for channel `'', privileges`",
+	}, {
+		input: "flush relay logs for channel `a``b`",
+	}, {
 		input: "show binary logs",
 	}, {
 		input:  "show binlog events",
