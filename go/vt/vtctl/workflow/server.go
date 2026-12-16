@@ -2767,20 +2767,27 @@ func (s *Server) finalizeMigrateWorkflow(ctx context.Context, ts *trafficSwitche
 	}
 	defer targetUnlock(&err)
 
-	if err := sw.dropTargetVReplicationStreams(ctx); err != nil {
+	if !dryRun {
+		// Dropping the tables can take longer than the lock's lease.
+		stopKeepAlive := keepKeyspaceLocksAlive(ctx, ts.TargetKeyspaceName())
+		defer stopKeepAlive()
+	}
+
+	if err = sw.dropTargetVReplicationStreams(ctx); err != nil {
 		return nil, err
 	}
 	if !cancel {
-		if err := sw.addParticipatingTablesToKeyspace(ctx, ts.targetKeyspace, tableSpecs); err != nil {
+		err = sw.addParticipatingTablesToKeyspace(ctx, ts.targetKeyspace, tableSpecs)
+		if err != nil {
 			return nil, err
 		}
-		if err := ts.TopoServer().RebuildSrvVSchema(ctx, nil); err != nil {
+		if err = ts.TopoServer().RebuildSrvVSchema(ctx, nil); err != nil {
 			return nil, err
 		}
 	}
 	s.Logger().Infof("cancel is %t, keepData %t", cancel, keepData)
 	if cancel && !keepData {
-		if err := sw.removeTargetTables(ctx); err != nil {
+		if err = sw.removeTargetTables(ctx); err != nil {
 			return nil, err
 		}
 	}

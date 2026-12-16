@@ -31,6 +31,7 @@ import (
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/vtenv"
 
+	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
@@ -51,6 +52,10 @@ type leaseFactory struct {
 	hang       atomic.Bool
 	release    chan struct{}
 	checksHung atomic.Int64
+
+	// leasesLost counts the locks whose lease expired while they were held,
+	// as a failed check or unlock shows.
+	leasesLost atomic.Int64
 }
 
 func (f *leaseFactory) Create(cell, serverAddr, root string) (topo.Conn, error) {
@@ -82,6 +87,7 @@ type leaseLock struct {
 
 	mu      sync.Mutex
 	renewed time.Time
+	lost    bool
 }
 
 func (l *leaseLock) Check(ctx context.Context) error {
@@ -93,20 +99,51 @@ func (l *leaseLock) Check(ctx context.Context) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if time.Since(l.renewed) > l.factory.ttl {
+	if l.expired() {
 		return errors.New("lease expired")
 	}
 	l.renewed = time.Now()
 	return nil
 }
 
-// TestWorkflowCleanupKeepsKeyspaceLocks checks that MoveTablesComplete and
-// MoveTablesCancel keep the source and target keyspace locks while they drop
-// tables. The test topo expires a lock that is not checked within its lease
-// TTL, as the etcd topo does, and dropping the first table takes longer than
-// that. Without the locks being kept alive, the command fails after the tables
-// are dropped, when it updates the denied tables, and leaves the workflow's
-// streams and routing rules behind.
+// Unlock fails if the lease expired, as etcd's revoke of an expired lease
+// does, but still releases the lock.
+func (l *leaseLock) Unlock(ctx context.Context) error {
+	l.mu.Lock()
+	expired := l.expired()
+	l.mu.Unlock()
+	if err := l.LockDescriptor.Unlock(ctx); err != nil {
+		return err
+	}
+	if expired {
+		return errors.New("lease expired")
+	}
+	return nil
+}
+
+// expired reports whether the lease expired, and counts it the first time.
+// l.mu must be held.
+func (l *leaseLock) expired() bool {
+	if l.lost {
+		return true
+	}
+	if time.Since(l.renewed) <= l.factory.ttl {
+		return false
+	}
+	l.lost = true
+	l.factory.leasesLost.Add(1)
+	return true
+}
+
+// TestWorkflowCleanupKeepsKeyspaceLocks checks that MoveTablesComplete,
+// MoveTablesCancel and the cancel of a Migrate workflow keep their keyspace
+// locks while they drop tables. The test topo expires a lock that is not
+// checked within its lease TTL, as the etcd topo does, and dropping the first
+// table takes longer than that. Without the locks being kept alive,
+// MoveTablesComplete and MoveTablesCancel fail after the tables are dropped,
+// when they update the denied tables, and leave the workflow's streams and
+// routing rules behind. The Migrate cancel checks no lock after its drops, so
+// it would lose its lock silently, which the test topo counts.
 func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 	const (
 		workflowName       = "wf1"
@@ -137,8 +174,7 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 			},
 		}
 	}
-	// deleteStreams deletes the workflow's streams in keyspace, which the
-	// command does only after it drops the tables.
+	// deleteStreams deletes the workflow's streams in keyspace.
 	deleteStreams := func(keyspace, workflow string) *queryResult {
 		return &queryResult{
 			query: fmt.Sprintf(
@@ -146,6 +182,14 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 				keyspace, workflow),
 			result: &querypb.QueryResult{},
 		}
+	}
+
+	// requireNoRoutingRules checks that the workflow's routing rules, which
+	// are deleted after the tables are dropped, are gone.
+	requireNoRoutingRules := func(t *testing.T, ctx context.Context, env *testEnv) {
+		rr, err := env.ts.GetRoutingRules(ctx)
+		require.NoError(t, err)
+		require.Empty(t, rr.Rules)
 	}
 
 	testCases := []struct {
@@ -182,6 +226,7 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 						"Successfully completed the %s workflow in the %s keyspace",
 						workflowName, targetKeyspaceName),
 				}, got)
+				requireNoRoutingRules(t, ctx, env)
 			},
 		},
 		{
@@ -222,6 +267,46 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 							Deleted: true,
 						},
 					},
+				}, got)
+				requireNoRoutingRules(t, ctx, env)
+			},
+		},
+		{
+			name: "Migrate cancel drops the target tables",
+			targetQueries: []*queryResult{
+				deleteStreams(targetKeyspaceName, workflowName),
+				slowDrop(targetKeyspaceName),
+			},
+			run: func(t *testing.T, ctx context.Context, env *testEnv) {
+				env.tmc.expectReadVReplicationWorkflowRequestOnTargetTablets(
+					&readVReplicationWorkflowRequestResponse{
+						req: &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{
+							Workflow: workflowName,
+						},
+						res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
+							Workflow:     workflowName,
+							WorkflowType: binlogdatapb.VReplicationWorkflowType_Migrate,
+							Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{{
+								Id: 1,
+								Bls: &binlogdatapb.BinlogSource{
+									Keyspace: sourceKeyspaceName,
+									Shard:    "0",
+									Filter: &binlogdatapb.Filter{
+										Rules: []*binlogdatapb.Rule{{Match: tableName}},
+									},
+								},
+							}},
+						},
+					})
+				got, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+					Keyspace: targetKeyspaceName,
+					Workflow: workflowName,
+				})
+				require.NoError(t, err)
+				require.Equal(t, &vtctldatapb.WorkflowDeleteResponse{
+					Summary: fmt.Sprintf(
+						"Successfully cancelled the %s workflow in the %s keyspace",
+						workflowName, targetKeyspaceName),
 				}, got)
 			},
 		},
@@ -269,19 +354,19 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 
 			tc.run(t, ctx, env)
 
-			// Every expected query ran, so the slow drop outlasted the lease,
-			// and the streams, which are deleted after the tables are
-			// dropped, are gone.
+			// Every expected query ran, including the slow drop and the
+			// stream deletes.
 			env.tmc.mu.Lock()
+			unexecuted := make(map[int]int, len(env.tmc.vrQueries))
 			for uid, queries := range env.tmc.vrQueries {
-				require.Empty(t, queries, "unexecuted queries on tablet %d", uid)
+				if len(queries) > 0 {
+					unexecuted[uid] = len(queries)
+				}
 			}
 			env.tmc.mu.Unlock()
-			// The routing rules, which are deleted after the tables are
-			// dropped, are gone too.
-			rr, err := env.ts.GetRoutingRules(ctx)
-			require.NoError(t, err)
-			require.Empty(t, rr.Rules)
+			require.Empty(t, unexecuted, "unexecuted queries by tablet")
+			require.Zero(t, factory.leasesLost.Load(),
+				"a keyspace lock lost its lease while it was held")
 		})
 	}
 }
