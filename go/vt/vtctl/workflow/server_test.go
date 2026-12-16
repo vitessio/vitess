@@ -1301,16 +1301,16 @@ func TestWorkflowDelete(t *testing.T) {
 			},
 			expectedTargetQueries: []*queryResult{
 				{
-					query: fmt.Sprintf("delete from _vt.vreplication where db_name = 'vt_%s' and workflow = '%s'",
-						targetKeyspaceName, workflowName),
-					result: &querypb.QueryResult{},
-				},
-				{
 					query:  fmt.Sprintf("drop table `vt_%s`.`%s`", targetKeyspaceName, table1Name),
 					result: &querypb.QueryResult{},
 				},
 				{
 					query:  fmt.Sprintf("drop table `vt_%s`.`%s`", targetKeyspaceName, table2Name),
+					result: &querypb.QueryResult{},
+				},
+				{
+					query: fmt.Sprintf("delete from _vt.vreplication where db_name = 'vt_%s' and workflow = '%s'",
+						targetKeyspaceName, workflowName),
 					result: &querypb.QueryResult{},
 				},
 			},
@@ -4006,9 +4006,9 @@ func TestFinalizeMigrateWorkflow(t *testing.T) {
 		{
 			name: "cancel true, keepData false",
 			expectQueries: []string{
-				"delete from _vt.vreplication where db_name = 'vt_target_keyspace' and workflow = 'wf1'",
 				"drop table `vt_target_keyspace`.`t1`",
 				"drop table `vt_target_keyspace`.`t2`",
+				"delete from _vt.vreplication where db_name = 'vt_target_keyspace' and workflow = 'wf1'",
 			},
 			cancel:   true,
 			keepData: false,

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -30,12 +31,14 @@ import (
 
 	"vitess.io/vitess/go/ptr"
 	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/topotools"
 
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
+	logutilpb "vitess.io/vitess/go/vt/proto/logutil"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
@@ -435,26 +438,33 @@ func (r *recordingSwitcher) deleteKeyspaceRoutingRules(_ context.Context, valida
 }
 
 // TestDropArtifactsStopsWhenKeyspaceLockIsLost confirms that the artifact
-// cleanup helpers recheck the keyspace locks before each step after the
-// first, and run no further step once the locks are lost.
+// cleanup helpers recheck the keyspace locks before each step that can still
+// be rerun, and run no further step once the locks are lost there. Once a step
+// that can't be rerun is done, they carry on with the remaining steps instead.
 func TestDropArtifactsStopsWhenKeyspaceLockIsLost(t *testing.T) {
 	ctx := t.Context()
 	s := &Server{}
 	testCases := []struct {
 		name  string
 		steps []string // In order. A lock check runs before each but the first.
-		drop  func(sw iswitcher, validateLocks func() error) error
+		// How many steps can still stop on a lost lock: once the step after
+		// them has run, a rerun can't find the workflow, so they carry on.
+		stopsDuring int
+		drop        func(sw iswitcher, validateLocks func() error) error
 	}{
 		{
 			name:  "dropArtifacts",
 			steps: []string{"reverse streams", "target streams", "routing rules", "shard routing rules", "keyspace routing rules"},
+			// A rerun can't find the workflow once its target streams are deleted.
+			stopsDuring: 1,
 			drop: func(sw iswitcher, validateLocks func() error) error {
 				return s.dropArtifacts(ctx, false, sw, validateLocks)
 			},
 		},
 		{
-			name:  "dropRelatedArtifacts",
-			steps: []string{"reverse streams", "routing rules", "shard routing rules", "keyspace routing rules"},
+			name:        "dropRelatedArtifacts",
+			steps:       []string{"reverse streams", "routing rules", "shard routing rules", "keyspace routing rules"},
+			stopsDuring: 4,
 			drop: func(sw iswitcher, validateLocks func() error) error {
 				return s.dropRelatedArtifacts(ctx, false, sw, validateLocks)
 			},
@@ -474,6 +484,11 @@ func TestDropArtifactsStopsWhenKeyspaceLockIsLost(t *testing.T) {
 
 				err := tc.drop(sw, validateLocks)
 
+				if lostBefore > tc.stopsDuring {
+					require.NoError(t, err)
+					assert.Equal(t, tc.steps, sw.steps, "cleanup did not carry on past the step that can't be rerun")
+					return
+				}
 				assert.Equal(t, tc.steps[:lostBefore], sw.steps, "cleanup steps ran after the keyspace locks were lost")
 				require.ErrorContains(t, err, "lock was lost")
 			})
@@ -1031,6 +1046,8 @@ func TestRemoveTablesStopsWhenKeyspaceLockIsLost(t *testing.T) {
 			wantQuery: "drop table `vt_targetks`.`%s`",
 		},
 	}
+	// Check the locks before every table, rather than reusing a recent check.
+	disableLockCheckReuse(t)
 	for _, tc := range testCases {
 		for _, lose := range []string{"sourceks", "targetks"} {
 			t.Run(tc.name+", "+lose+" lock lost", func(t *testing.T) {
@@ -1378,36 +1395,60 @@ func TestRestoreReverseVReplicationStopsWhenKeyspaceLockIsLost(t *testing.T) {
 	}
 }
 
-// TestMigrateCompleteKeepsVSchemaWhenKeyspaceLockIsLost confirms that
-// completing a Migrate workflow does not add its tables to the target VSchema
-// once the target keyspace lock is lost while the streams are being deleted.
-func TestMigrateCompleteKeepsVSchemaWhenKeyspaceLockIsLost(t *testing.T) {
-	ctx := t.Context()
-	sourceKs := &testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}}
-	targetKs := &testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"0"}}
-	env := newLockLostTestEnv(t, ctx, sourceKs, targetKs)
-	ts, _, err := env.ws.getWorkflowState(ctx, targetKs.KeyspaceName, "wf1")
-	require.NoError(t, err)
-	var deleted atomic.Bool
-	env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKs.KeyspaceName, &queryResult{
-		query:  "delete from _vt.vreplication where db_name = 'vt_targetks' and workflow = 'wf1'",
-		result: &querypb.QueryResult{},
-		beforeReturnHook: func(context.Context, *topodatapb.Tablet, string) {
-			deleted.Store(true)
-			loseKeyspaceLocks(env.topoFactory)
-		},
-	})
-	vschemaBefore, err := env.ts.GetVSchema(ctx, targetKs.KeyspaceName)
-	require.NoError(t, err)
+// TestMigrateCompleteWhenKeyspaceLockIsLost confirms that completing a Migrate
+// workflow neither deletes its streams nor changes the target VSchema once the
+// target keyspace lock is lost before the streams are deleted, so it can be run
+// again. Once the streams are deleted a rerun can't find the workflow, so it
+// carries on and adds the tables to the target VSchema even if the lock is lost.
+func TestMigrateCompleteWhenKeyspaceLockIsLost(t *testing.T) {
+	testCases := []struct {
+		name        string
+		lostDeleted bool // Lose the lock while the streams are deleted, else before.
+	}{
+		{name: "before the streams are deleted"},
+		{name: "while the streams are deleted", lostDeleted: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			sourceKs := &testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}}
+			targetKs := &testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"0"}}
+			env := newLockLostTestEnv(t, ctx, sourceKs, targetKs)
+			ts, _, err := env.ws.getWorkflowState(ctx, targetKs.KeyspaceName, "wf1")
+			require.NoError(t, err)
+			var deleted atomic.Bool
+			env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKs.KeyspaceName, &queryResult{
+				query:  "delete from _vt.vreplication where db_name = 'vt_targetks' and workflow = 'wf1'",
+				result: &querypb.QueryResult{},
+				beforeReturnHook: func(context.Context, *topodatapb.Tablet, string) {
+					deleted.Store(true)
+					if tc.lostDeleted {
+						loseKeyspaceLocks(env.topoFactory)
+					}
+				},
+			})
+			vschemaBefore, err := env.ts.GetVSchema(ctx, targetKs.KeyspaceName)
+			require.NoError(t, err)
+			require.NotContains(t, vschemaBefore.Tables, "t1")
 
-	_, err = env.ws.finalizeMigrateWorkflow(ctx, ts, "t1", false, true, false, false)
+			if !tc.lostDeleted {
+				loseKeyspaceLocks(env.topoFactory)
+			}
+			_, err = env.ws.finalizeMigrateWorkflow(ctx, ts, "t1", false, true, false, false)
 
-	require.True(t, deleted.Load(), "the streams were not deleted: %v", err)
-	vschemaAfter, vsErr := env.ts.GetVSchema(ctx, targetKs.KeyspaceName)
-	require.NoError(t, vsErr)
-	assert.Equal(t, vschemaBefore.String(), vschemaAfter.String(),
-		"the target VSchema changed after the keyspace lock was lost")
-	require.ErrorContains(t, err, "targetks keyspace lock was lost")
+			vschemaAfter, vsErr := env.ts.GetVSchema(ctx, targetKs.KeyspaceName)
+			require.NoError(t, vsErr)
+			if tc.lostDeleted {
+				require.NoError(t, err)
+				assert.Contains(t, vschemaAfter.Tables, "t1", "the tables were not added to the target VSchema")
+				return
+			}
+			assert.False(t, deleted.Load(), "the streams were deleted after the keyspace lock was lost")
+			assert.Equal(t, vschemaBefore.String(), vschemaAfter.String(),
+				"the target VSchema changed after the keyspace lock was lost")
+			require.ErrorContains(t, err, "targetks keyspace lock was lost")
+		})
+	}
 }
 
 // TestMigrateCompleteDryRunDoesNotCheckKeyspaceLocks confirms that a Migrate
@@ -1613,10 +1654,12 @@ func TestMoveTablesKeepsVSchemaWhenOtherKeyspaceLockIsLostDroppingTables(t *test
 	}
 }
 
-// TestMigrateCancelKeepsVSchemaWhenKeyspaceLockIsLostDroppingTables confirms
-// that cancelling a Migrate workflow leaves the target VSchema as it is once
-// the target keyspace lock is lost during the table drop.
-func TestMigrateCancelKeepsVSchemaWhenKeyspaceLockIsLostDroppingTables(t *testing.T) {
+// TestMigrateCancelKeepsStreamsAndVSchemaWhenKeyspaceLockIsLostDroppingTables
+// confirms that cancelling a Migrate workflow stops its streams before
+// dropping the target tables, and leaves the streams and the target VSchema in
+// place once the target keyspace lock is lost during the table drop, so that
+// the cancel can be run again.
+func TestMigrateCancelKeepsStreamsAndVSchemaWhenKeyspaceLockIsLostDroppingTables(t *testing.T) {
 	ctx := t.Context()
 	env := newLockLostTestEnv(t, ctx,
 		&testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}},
@@ -1628,23 +1671,33 @@ func TestMigrateCancelKeepsVSchemaWhenKeyspaceLockIsLostDroppingTables(t *testin
 		Keyspace: &vschemapb.Keyspace{Tables: map[string]*vschemapb.Table{"t1": {}}},
 	})
 	require.NoError(t, err)
-	env.tmc.expectVRQueryResultOnKeyspaceTablets("targetks", &queryResult{
-		query:  "delete from _vt.vreplication where db_name = 'vt_targetks' and workflow = 'wf1'",
-		result: &querypb.QueryResult{},
-	})
-	var dropped atomic.Bool
+	var stopped, dropped, deleted atomic.Bool
+	env.tmc.rpcHook = func(_ context.Context, rpc string) {
+		if rpc == "UpdateVReplicationWorkflow" {
+			stopped.Store(true)
+		}
+	}
 	env.tmc.expectVRQueryResultOnKeyspaceTablets("targetks", &queryResult{
 		query:  "drop table `vt_targetks`.`t1`",
 		result: &querypb.QueryResult{},
 		beforeReturnHook: func(context.Context, *topodatapb.Tablet, string) {
+			assert.True(t, stopped.Load(), "the table was dropped before the streams were stopped")
 			dropped.Store(true)
 			loseKeyspaceLocks(env.topoFactory)
+		},
+	})
+	env.tmc.expectVRQueryResultOnKeyspaceTablets("targetks", &queryResult{
+		query:  "delete from _vt.vreplication where db_name = 'vt_targetks' and workflow = 'wf1'",
+		result: &querypb.QueryResult{},
+		beforeReturnHook: func(context.Context, *topodatapb.Tablet, string) {
+			deleted.Store(true)
 		},
 	})
 
 	_, err = env.ws.finalizeMigrateWorkflow(ctx, ts, "", true /* cancel */, false, false, false)
 
 	require.True(t, dropped.Load(), "the table was not dropped: %v", err)
+	assert.False(t, deleted.Load(), "the streams were deleted after the keyspace lock was lost")
 	vschema, vsErr := env.ts.GetVSchema(ctx, "targetks")
 	require.NoError(t, vsErr)
 	assert.Contains(t, vschema.Tables, "t1", "the VSchema changed after the keyspace lock was lost")
@@ -1760,4 +1813,277 @@ func TestMoveTablesKeepsDeniedTablesWhenOtherKeyspaceLockIsLost(t *testing.T) {
 			require.ErrorContains(t, err, tc.lose+" keyspace lock was lost")
 		})
 	}
+}
+
+// disableLockCheckReuse makes every lock check in the per-table loops reach the
+// topo server, rather than reusing a recent successful check, until the test
+// ends.
+func disableLockCheckReuse(t *testing.T) {
+	window := lockCheckReuseWindow
+	lockCheckReuseWindow = 0
+	t.Cleanup(func() { lockCheckReuseWindow = window })
+}
+
+// TestReuseRecentLockCheck confirms that a successful lock check is reused
+// within the reuse window, and that a failed one is not.
+func TestReuseRecentLockCheck(t *testing.T) {
+	var checks int
+	var lockErr error
+	check := reuseRecentLockCheck(func() error {
+		checks++
+		return lockErr
+	})
+
+	require.NoError(t, check())
+	require.NoError(t, check())
+	assert.Equal(t, 1, checks, "a recent successful check was not reused")
+
+	disableLockCheckReuse(t)
+	lockErr = errors.New("keyspace lock was lost")
+	require.ErrorContains(t, check(), "lock was lost")
+	require.ErrorContains(t, check(), "lock was lost")
+	assert.Equal(t, 3, checks, "a failed check was reused")
+}
+
+// TestRemoveTablesReusesRecentLockCheck confirms that the per-table lock
+// checks reuse a recent successful check, so a table may still be dropped
+// right after the lock is lost, but that the VSchema update after the drops
+// checks the locks itself and is skipped.
+func TestRemoveTablesReusesRecentLockCheck(t *testing.T) {
+	ctx := t.Context()
+	sourceKs := &testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}}
+	targetKs := &testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"0"}}
+	env := newLockLostTestEnv(t, ctx, sourceKs, targetKs)
+	ts, _, err := env.ws.getWorkflowState(ctx, targetKs.KeyspaceName, "wf1")
+	require.NoError(t, err)
+	ts.tables = []string{"t1", "t2"}
+	err = env.ts.SaveVSchema(ctx, &topo.KeyspaceVSchemaInfo{
+		Name: targetKs.KeyspaceName,
+		Keyspace: &vschemapb.Keyspace{Tables: map[string]*vschemapb.Table{
+			"t1": {}, "t2": {},
+		}},
+	})
+	require.NoError(t, err)
+	vschemaBefore, err := env.ts.GetVSchema(ctx, targetKs.KeyspaceName)
+	require.NoError(t, err)
+	var removed []string
+	for _, table := range ts.tables {
+		env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKs.KeyspaceName, &queryResult{
+			query:  fmt.Sprintf("drop table `vt_targetks`.`%s`", table),
+			result: &querypb.QueryResult{},
+			beforeReturnHook: func(context.Context, *topodatapb.Tablet, string) {
+				removed = append(removed, table)
+				if table == "t1" {
+					loseKeyspaceLock(env.topoFactory, targetKs.KeyspaceName)
+				}
+			},
+		})
+	}
+	ctx, _, err = env.ts.LockKeyspace(ctx, targetKs.KeyspaceName, "test")
+	require.NoError(t, err)
+	ctx, _, err = env.ts.LockKeyspace(ctx, sourceKs.KeyspaceName, "test")
+	require.NoError(t, err)
+
+	err = ts.removeTargetTables(ctx, func() error { return checkKeyspaceLocksHeld(ctx, ts, false, false) })
+
+	assert.Equal(t, []string{"t1", "t2"}, removed, "the check before t2 did not reuse the check before t1")
+	vschemaAfter, vsErr := env.ts.GetVSchema(ctx, targetKs.KeyspaceName)
+	require.NoError(t, vsErr)
+	assert.Equal(t, vschemaBefore.String(), vschemaAfter.String(),
+		"the VSchema changed after the keyspace lock was lost")
+	require.ErrorContains(t, err, "targetks keyspace lock was lost")
+}
+
+// TestMoveTablesCompleteCarriesOnWhenKeyspaceLockIsLostDeletingStreams confirms
+// that completing a MoveTables workflow finishes once the keyspace locks are
+// lost while its target streams are being deleted: a rerun could no longer
+// find the workflow to clean up its routing rules.
+func TestMoveTablesCompleteCarriesOnWhenKeyspaceLockIsLostDeletingStreams(t *testing.T) {
+	ctx := t.Context()
+	sourceKs := &testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}}
+	targetKs := &testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"-80", "80-"}}
+	env := newLockLostTestEnv(t, ctx, sourceKs, targetKs)
+	env.tmc.frozen.Store(true)
+	env.updateTableRoutingRules(t, ctx, nil, []string{"t1"},
+		sourceKs.KeyspaceName, targetKs.KeyspaceName, targetKs.KeyspaceName)
+	env.tmc.expectVRQueryResultOnKeyspaceTablets(sourceKs.KeyspaceName, &queryResult{
+		query:  "drop table `vt_sourceks`.`t1`",
+		result: &querypb.QueryResult{},
+	})
+	env.tmc.expectVRQueryResultOnKeyspaceTablets(sourceKs.KeyspaceName, &queryResult{
+		query:  "delete from _vt.vreplication where db_name = 'vt_sourceks' and workflow = 'wf1_reverse'",
+		result: &querypb.QueryResult{},
+	})
+	env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKs.KeyspaceName, &queryResult{
+		query:  "delete from _vt.vreplication where db_name = 'vt_targetks' and workflow = 'wf1'",
+		result: &querypb.QueryResult{},
+		beforeReturnHook: func(context.Context, *topodatapb.Tablet, string) {
+			loseKeyspaceLocks(env.topoFactory)
+		},
+	})
+	rrBefore, err := env.ts.GetRoutingRules(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, rrBefore.Rules)
+
+	_, err = env.ws.MoveTablesComplete(ctx, &vtctldatapb.MoveTablesCompleteRequest{
+		TargetKeyspace: targetKs.KeyspaceName,
+		Workflow:       "wf1",
+	})
+
+	require.NoError(t, err)
+	rrAfter, rrErr := env.ts.GetRoutingRules(ctx)
+	require.NoError(t, rrErr)
+	assert.Empty(t, rrAfter.Rules, "the routing rules were left behind")
+}
+
+// TestReshardCompleteCarriesOnWhenKeyspaceLockIsLostDeletingSourceShards
+// confirms that completing a Reshard workflow finishes once the keyspace lock
+// is lost while its source shards are being deleted: a rerun could no longer
+// find them.
+func TestReshardCompleteCarriesOnWhenKeyspaceLockIsLostDeletingSourceShards(t *testing.T) {
+	ctx := t.Context()
+	env := newReshardLockLostTestEnv(t, ctx)
+	ts, _, err := env.ws.getWorkflowState(ctx, env.targetKeyspace.KeyspaceName, "wf1")
+	require.NoError(t, err)
+	require.Equal(t, binlogdatapb.MigrationType_SHARDS, ts.MigrationType())
+	// The traffic is switched: the source shard no longer serves.
+	require.NoError(t, env.ts.DeleteSrvKeyspace(ctx, defaultCellName, "ks"))
+	// dropSourceShards logs each shard that it deleted.
+	ts.logger = logutil.NewCallbackLogger(func(e *logutilpb.Event) {
+		if strings.HasPrefix(e.Value, "Deleted shard") {
+			loseKeyspaceLocks(env.topoFactory)
+		}
+	})
+	env.tmc.expectVRQuery(startingSourceTabletUID,
+		"delete from _vt.vreplication where db_name = 'vt_ks' and workflow = 'wf1_reverse'",
+		&sqltypes.Result{})
+	var deleted atomic.Int32
+	for i := range env.targetKeyspace.ShardNames {
+		uid := startingTargetTabletUID + i*tabletUIDStep
+		env.tmc.vrQueries[uid] = append(env.tmc.vrQueries[uid], &queryResult{
+			query:  "delete from _vt.vreplication where db_name = 'vt_ks' and workflow = 'wf1'",
+			result: &querypb.QueryResult{},
+			beforeReturnHook: func(context.Context, *topodatapb.Tablet, string) {
+				deleted.Add(1)
+			},
+		})
+	}
+
+	_, err = env.ws.dropSources(ctx, ts, DropTable, false, false, true /* force */, false)
+
+	require.NoError(t, err)
+	_, shardErr := env.ts.GetShard(ctx, env.sourceKeyspace.KeyspaceName, "0")
+	require.True(t, topo.IsErrType(shardErr, topo.NoNode), "the source shard was not deleted: %v", shardErr)
+	assert.EqualValues(t, len(env.targetKeyspace.ShardNames), deleted.Load(), "the target streams were not deleted")
+}
+
+// TestSwitchWritesKeepsMirrorRulesWhenKeyspaceLockIsLost confirms that
+// switching the writes of a MoveTables workflow whose writes are mirrored
+// does not remove the primary mirror rules once its keyspace locks are lost.
+func TestSwitchWritesKeepsMirrorRulesWhenKeyspaceLockIsLost(t *testing.T) {
+	ctx := t.Context()
+	sourceKs := &testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}}
+	targetKs := &testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"-80", "80-"}}
+	env := newLockLostTestEnv(t, ctx, sourceKs, targetKs)
+	ts, state, err := env.ws.getWorkflowState(ctx, targetKs.KeyspaceName, "wf1")
+	require.NoError(t, err)
+	err = env.ts.SaveMirrorRules(ctx, &vschemapb.MirrorRules{
+		Rules: []*vschemapb.MirrorRule{
+			{FromTable: "sourceks.t1", ToTable: "targetks.t1", Percent: 50},
+		},
+	})
+	require.NoError(t, err)
+	mrBefore, err := env.ts.GetMirrorRules(ctx)
+	require.NoError(t, err)
+	state.WritesMirrored = true
+
+	loseKeyspaceLocks(env.topoFactory)
+	_, _, err = env.ws.switchWrites(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
+		Keyspace:    targetKs.KeyspaceName,
+		Workflow:    "wf1",
+		Direction:   int32(DirectionForward),
+		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
+	}, ts, state, time.Second, false)
+
+	mrAfter, mrErr := env.ts.GetMirrorRules(ctx)
+	require.NoError(t, mrErr)
+	assert.Equal(t, mrBefore.String(), mrAfter.String(),
+		"the mirror rules changed after the keyspace locks were lost")
+	require.ErrorContains(t, err, "lock was lost")
+}
+
+// TestCancelMigrationRevertsSourceDeniedTablesWhenTargetLockIsLost confirms
+// that rolling back a failed write switch still removes the source's denied
+// tables and refreshes the source tablets when only the target keyspace lock
+// is lost: the target's failure does not cancel the source's update.
+func TestCancelMigrationRevertsSourceDeniedTablesWhenTargetLockIsLost(t *testing.T) {
+	ctx := t.Context()
+	sourceKs := &testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}}
+	targetKs := &testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"0"}}
+	env := newLockLostTestEnv(t, ctx, sourceKs, targetKs)
+	ts, _, err := env.ws.getWorkflowState(ctx, targetKs.KeyspaceName, "wf1")
+	require.NoError(t, err)
+	sm, err := BuildStreamMigrator(ctx, ts, false, sqlparser.NewTestParser())
+	require.NoError(t, err)
+	lockCtx, unlock, err := env.ts.LockKeyspace(ctx, sourceKs.KeyspaceName, "test")
+	require.NoError(t, err)
+	_, err = env.ts.UpdateShardFields(lockCtx, sourceKs.KeyspaceName, "0", func(si *topo.ShardInfo) error {
+		return si.UpdateDeniedTables(lockCtx, topo.UpdateDeniedTablesOpts{
+			AllowCreate: true,
+			Tables:      []string{"t1"},
+			TabletType:  topodatapb.TabletType_PRIMARY,
+		})
+	})
+	unlock(&err)
+	require.NoError(t, err)
+	// Slow down the source tablet refresh so that it runs after the target
+	// side has failed.
+	env.tmc.refreshStateDelay = 100 * time.Millisecond
+	var refreshed atomic.Bool
+	env.tmc.rpcHook = func(_ context.Context, rpc string) {
+		if rpc == "RefreshState" {
+			refreshed.Store(true)
+		}
+	}
+	ctx, _, err = env.ts.LockKeyspace(ctx, targetKs.KeyspaceName, "test")
+	require.NoError(t, err)
+	ctx, _, err = env.ts.LockKeyspace(ctx, sourceKs.KeyspaceName, "test")
+	require.NoError(t, err)
+
+	loseKeyspaceLock(env.topoFactory, targetKs.KeyspaceName)
+	err = ts.cancelMigration(ctx, sm)
+
+	assert.True(t, refreshed.Load(), "the source tablets were not refreshed")
+	si, shardErr := env.ts.GetShard(ctx, sourceKs.KeyspaceName, "0")
+	require.NoError(t, shardErr)
+	control := si.GetTabletControl(topodatapb.TabletType_PRIMARY)
+	assert.False(t, control != nil && slices.Contains(control.DeniedTables, "t1"), "the source denied tables were not removed")
+	require.ErrorContains(t, err, "targetks keyspace lock was lost")
+}
+
+// TestMigrateCancelKeepDataKeepsStreamsWhenKeyspaceLockIsLost confirms that
+// cancelling a Migrate workflow with --keep-data does not delete its streams
+// once the target keyspace lock is lost while they are being stopped, so that
+// the cancel can be run again.
+func TestMigrateCancelKeepDataKeepsStreamsWhenKeyspaceLockIsLost(t *testing.T) {
+	ctx := t.Context()
+	env := newLockLostTestEnv(t, ctx,
+		&testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}},
+		&testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"0"}})
+	ts, _, err := env.ws.getWorkflowState(ctx, "targetks", "wf1")
+	require.NoError(t, err)
+	var deleted atomic.Bool
+	env.tmc.expectVRQueryResultOnKeyspaceTablets("targetks", &queryResult{
+		query:  "delete from _vt.vreplication where db_name = 'vt_targetks' and workflow = 'wf1'",
+		result: &querypb.QueryResult{},
+		beforeReturnHook: func(context.Context, *topodatapb.Tablet, string) {
+			deleted.Store(true)
+		},
+	})
+	loseKeyspaceLocksOn(env, "UpdateVReplicationWorkflow")
+
+	_, err = env.ws.finalizeMigrateWorkflow(ctx, ts, "", true /* cancel */, true /* keepData */, false, false)
+
+	assert.False(t, deleted.Load(), "the streams were deleted after the keyspace lock was lost")
+	require.ErrorContains(t, err, "targetks keyspace lock was lost")
 }

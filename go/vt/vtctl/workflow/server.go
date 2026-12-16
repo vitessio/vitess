@@ -2244,8 +2244,9 @@ func skipLockCheck() error { return nil }
 
 // lockCheckReuseWindow is how long a successful keyspace lock check is
 // reused. It must stay well below the lock's lease TTL, since the check is
-// also what renews the lease.
-const lockCheckReuseWindow = time.Second
+// also what renews the lease. It is a variable so that tests can turn the
+// reuse off.
+var lockCheckReuseWindow = time.Second
 
 // reuseRecentLockCheck wraps a lock check so that callers checking within
 // lockCheckReuseWindow of a successful check reuse its result instead of
