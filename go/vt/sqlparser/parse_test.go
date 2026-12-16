@@ -7479,6 +7479,9 @@ func TestParseScopedSysVarWithEmptyName(t *testing.T) {
 	parser := NewTestParser()
 	for _, sql := range []string{
 		"select @@session.",
+		"select @@SESSION.",
+		"select @@local.",
+		"select @@vitess_metadata.",
 		"select @@session.%",
 		"select @@global.%",
 		"select @@global.+",
@@ -7493,6 +7496,12 @@ func TestParseScopedSysVarWithEmptyName(t *testing.T) {
 			require.NotPanics(t, func() { _, err = parser.Parse(sql) })
 			require.Error(t, err)
 		})
+	}
+	// A single '@' makes a user variable, and MySQL accepts @session. as
+	// one, so these must still parse.
+	for _, sql := range []string{"select @session.", "set @session. = 5"} {
+		_, err := parser.Parse(sql)
+		assert.NoError(t, err, sql)
 	}
 	// MySQL fails the first at resolution (ERROR 1193) and rejects the
 	// second (ERROR 1064). Vitess reads a backtick in an unquoted name as
