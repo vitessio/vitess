@@ -35,6 +35,7 @@ import (
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vtctl/workflow"
+	"vitess.io/vitess/go/vt/vtgate/vindexes"
 
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
@@ -512,36 +513,89 @@ func TestPartialMoveTablesCancel(t *testing.T) {
 		require.Equal(t, switchedTableRules, gotRR)
 	})
 
-	t.Run("allows partial reverse check with default MoveTables Create routing rules", func(t *testing.T) {
-		tme := newTestTablePartialMigrater(ctx, t, shards, shardsToMove, "select * %s")
-		defer tme.stopTablets(t)
+	// The rules that the current MoveTables create writes.
+	currentCreateRules := map[string][]string{
+		"t1":     {"ks1.t1"},
+		"ks1.t1": {"ks1.t1"},
+		"ks2.t1": {"ks1.t1"},
+		"t2":     {"ks1.t2"},
+		"ks1.t2": {"ks1.t2"},
+		"ks2.t2": {"ks1.t2"},
+	}
+	// The rules that the legacy MoveTables Create writes. It never writes the
+	// <source>.<table> rule for primary traffic.
+	legacyCreateRules := map[string][]string{}
+	for _, table := range []string{"t1", "t2"} {
+		toSource := []string{"ks1." + table}
+		for _, typ := range []string{"", "@replica", "@rdonly"} {
+			legacyCreateRules[table+typ] = toSource
+			legacyCreateRules["ks2."+table+typ] = toSource
+		}
+		legacyCreateRules["ks1."+table+"@replica"] = toSource
+		legacyCreateRules["ks1."+table+"@rdonly"] = toSource
+	}
 
-		wf, err := tme.wr.NewVReplicationWorkflow(ctx, MoveTablesWorkflow, p)
-		require.NoError(t, err)
-		require.True(t, wf.ts.isPartialMigration)
+	reverseCases := []struct {
+		name         string
+		shardRules   map[string]string
+		tableRules   map[string][]string
+		wantSwitched bool
+	}{
+		{
+			name:       "reverse is not switched after the cutover with the current MoveTables create rules",
+			shardRules: map[string]string{"ks1.-80": "ks2", "ks2.80-": "ks1"},
+			tableRules: currentCreateRules,
+		},
+		{
+			name:       "reverse is not switched after the cutover with the legacy MoveTables Create rules",
+			shardRules: map[string]string{"ks1.-80": "ks2", "ks2.80-": "ks1"},
+			tableRules: legacyCreateRules,
+		},
+		{
+			name:         "reverse is switched when reversed back to the source with the legacy MoveTables Create rules",
+			shardRules:   map[string]string{"ks2.-80": "ks1", "ks2.80-": "ks1"},
+			tableRules:   legacyCreateRules,
+			wantSwitched: true,
+		},
+		{
+			name:         "reverse is switched when the table rules are switched and no shard rule routes its shard to its source",
+			shardRules:   map[string]string{},
+			tableRules:   legacyCreateRules,
+			wantSwitched: true,
+		},
+	}
+	for _, tc := range reverseCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tme := newTestTablePartialMigrater(ctx, t, shards, shardsToMove, "select * %s")
+			defer tme.stopTablets(t)
 
-		// Flip traffic switcher fields to match partial _reverse while writes are
-		// on ks2 and default Create table routing rules still point to ks1.
-		wf.ts.sourceKeyspace = "ks2"
-		wf.ts.targetKeyspace = "ks1"
-		wf.ts.workflow = workflow.ReverseWorkflowName(wf.ts.workflow)
-		require.NoError(t, topotools.SaveShardRoutingRules(ctx, tme.ts, map[string]string{
-			"ks1.-80": "ks2",
-			"ks2.80-": "ks1",
-		}))
-		require.NoError(t, topotools.SaveRoutingRules(ctx, tme.ts, map[string][]string{
-			"t1":     {"ks1.t1"},
-			"ks1.t1": {"ks1.t1"},
-			"ks2.t1": {"ks1.t1"},
-			"t2":     {"ks1.t2"},
-			"ks1.t2": {"ks1.t2"},
-			"ks2.t2": {"ks1.t2"},
-		}))
+			wf, err := tme.wr.NewVReplicationWorkflow(ctx, MoveTablesWorkflow, p)
+			require.NoError(t, err)
+			require.True(t, wf.ts.isPartialMigration)
 
-		switched, err := workflow.PartialWorkflowWritesSwitched(ctx, wf.ts)
-		require.NoError(t, err)
-		require.False(t, switched)
-	})
+			// Flip the traffic switcher to what the partial _reverse workflow
+			// sees. SourceKeyspaceName() reads the name from sourceKSSchema.
+			wf.ts.sourceKeyspace = "ks2"
+			wf.ts.sourceKSSchema = &vindexes.KeyspaceSchema{Keyspace: &vindexes.Keyspace{Name: "ks2"}}
+			wf.ts.targetKeyspace = "ks1"
+			wf.ts.workflow = workflow.ReverseWorkflowName(wf.ts.workflow)
+			require.Equal(t, "ks2", wf.ts.SourceKeyspaceName())
+			require.Equal(t, "ks1", wf.ts.TargetKeyspaceName())
+			require.Equal(t, "test_reverse", wf.ts.WorkflowName())
+
+			require.NoError(t, topotools.SaveShardRoutingRules(ctx, tme.ts, tc.shardRules))
+			require.NoError(t, topotools.SaveRoutingRules(ctx, tme.ts, tc.tableRules))
+
+			switched, err := workflow.PartialWorkflowWritesSwitched(ctx, wf.ts)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantSwitched, switched)
+
+			// The legacy Cancel uses the same check.
+			if tc.wantSwitched {
+				require.EqualError(t, wf.Cancel(), ErrWorkflowPartiallySwitched)
+			}
+		})
+	}
 }
 
 // TestPartialMoveTablesShardSubset is a version of TestPartialMoveTables which uses the --shards option.
