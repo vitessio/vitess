@@ -5420,7 +5420,7 @@ for_channel_opt:
   }
 | FOR CHANNEL ci_identifier
   {
-    $$ = " " + string($1) + " " + string($2) + " " + $3.String()
+    $$ = " " + string($1) + " " + string($2) + " " + String($3)
   }
 
 comment_opt:
