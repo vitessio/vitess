@@ -74,27 +74,6 @@ digest_of() {
   echo "${digest}"
 }
 
-# Points IMAGE:vX.Y<SUFFIX> at IMAGE:<release><SUFFIX>.
-tag_minor() {
-  local image="$1" suffix="$2" digest current
-  digest=$(digest_of "${image}:${release}${suffix}") || {
-    echo "${image}:${release}${suffix} is missing: is the build of ${release} done?" >&2
-    return 1
-  }
-  # A tag that does not exist yet is created.
-  current=$(digest_of "${image}:${minor}${suffix}" 2>/dev/null || true)
-  if [[ "${current}" == "${digest}" ]]; then
-    echo "${image}:${minor}${suffix} is ${release}${suffix} already"
-    return 0
-  fi
-  if [[ -n "${DRY_RUN:-}" ]]; then
-    echo "would point ${image}:${minor}${suffix} at ${release}${suffix} (${digest})"
-    return 0
-  fi
-  docker buildx imagetools create --tag "${image}:${minor}${suffix}" "${image}@${digest}"
-  echo "${image}:${minor}${suffix} is now ${release}${suffix} (${digest})"
-}
-
 vttestserver=$(matrix build_and_push_vttestserver branch)
 lite=$(matrix build_and_push_lite branch)
 components=$(matrix build_and_push_components component)
@@ -106,19 +85,51 @@ default_debian=$(sed -n "s/.*startsWith(github.ref, 'refs\/tags\/') && matrix.de
   exit 1
 }
 
+# Every IMAGE:vX.Y<SUFFIX> to point at IMAGE:<release><SUFFIX>, as "IMAGE SUFFIX".
+variants=()
 for branch in ${vttestserver}; do
-  tag_minor vitess/vttestserver "-${branch}"
+  variants+=("vitess/vttestserver -${branch}")
 done
 for branch in ${lite}; do
   if [[ "${branch}" == latest ]]; then
-    tag_minor vitess/lite ""
+    variants+=("vitess/lite ")
   else
-    tag_minor vitess/lite "-${branch}"
+    variants+=("vitess/lite -${branch}")
   fi
 done
 for component in ${components}; do
   for debian in ${debians}; do
-    tag_minor "vitess/${component}" "-${debian}"
+    variants+=("vitess/${component} -${debian}")
   done
-  tag_minor "vitess/${component}" ""
+  variants+=("vitess/${component} ")
+done
+
+# Looks up every digest before it moves the first tag: if an image of the
+# release is missing (its build failed, or is still running), vX.Y stays as it
+# is rather than mix two releases.
+digests=()
+for variant in "${variants[@]}"; do
+  read -r image suffix <<<"${variant}"
+  digest=$(digest_of "${image}:${release}${suffix}") || {
+    echo "${image}:${release}${suffix} is missing: is the build of ${release} done? No vX.Y tag was moved." >&2
+    exit 1
+  }
+  digests+=("${digest}")
+done
+
+for i in "${!variants[@]}"; do
+  read -r image suffix <<<"${variants[i]}"
+  digest=${digests[i]}
+  # A tag that does not exist yet is created.
+  current=$(digest_of "${image}:${minor}${suffix}" 2>/dev/null || true)
+  if [[ "${current}" == "${digest}" ]]; then
+    echo "${image}:${minor}${suffix} is ${release}${suffix} already"
+    continue
+  fi
+  if [[ -n "${DRY_RUN:-}" ]]; then
+    echo "would point ${image}:${minor}${suffix} at ${release}${suffix} (${digest})"
+    continue
+  fi
+  docker buildx imagetools create --tag "${image}:${minor}${suffix}" "${image}@${digest}"
+  echo "${image}:${minor}${suffix} is now ${release}${suffix} (${digest})"
 done

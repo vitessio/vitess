@@ -169,7 +169,9 @@ We must remove everything that is now done in this release and add new items bas
    > The merge commit of that Pull Request will be used during the release day to tag the release.
    > It holds the release notes and, for a GA or patch release, the end of the code freeze: the version of
    > every build comes from the release tags (see [Versions](#versions)), and the examples use the images of
-   > the minor version, so the release needs no other change to the code.
+   > the minor version, so the release needs no other change to the code. When a vitess-operator release goes
+   > with it, the `planetscale/vitess-operator` image in `examples/operator/operator.yaml` moves to that release
+   > too (`vitess-releaser` does it, as before).
     1. Create a branch off `origin/release-15.0`. For a GA or patch release, lift the code freeze on it
        (a release candidate leaves the branch frozen, see [RFC #15586](https://github.com/vitessio/vitess/issues/15586)):
         ```shell
@@ -197,7 +199,7 @@ We must remove everything that is now done in this release and add new items bas
    - On the release branch, the examples must use the images of this minor version: `vitess/lite:v15.0` and `vitess/vtadmin:v15.0` instead of `latest`. Each release of `v15.0` (from `v15.0.0-rc1` on) also publishes its images as `v15.0`, so they need no change for later releases.
    - On `main`, the version moves to the next one: `branchVersion` in `go/vt/servenv/version.go` goes from `"15.0"` to `"16.0"`, and `revision` in `java/pom.xml` from `15.0.0-SNAPSHOT` to `16.0.0-SNAPSHOT`.
 
-   Once that change merges, the `tag_go_module_dev_version` workflow tags its commit `v0.16.0-dev`. Go then gives the later `main` commits pseudo-versions such as `v0.16.0-dev.0.<timestamp>-<commit>`, which sort after the `v0.15.x` releases, instead of versions based on an old `v0.10.2` tag that sort before every release. Don't delete or move that tag. If the workflow fails, re-run it rather than pushing the tag by hand: it finds the commit that set the new `branchVersion`, so the tag can't land on the wrong commit. Until the tag exists, `main` built in a clone with the tags reports the previous version (`15.0.0-SNAPSHOT`), since Go takes the version from the tags.
+   Once that change merges, the `tag_go_module_dev_version` workflow tags its commit `v0.16.0-dev`. Go then gives the later `main` commits pseudo-versions such as `v0.16.0-dev.0.<timestamp>-<commit>`, which sort after the `v0.15.x` releases, instead of versions based on an old `v0.10.2` tag that sort before every release. Don't delete or move that tag. If the workflow fails, re-run it rather than pushing the tag by hand: it finds the commit that set the new `branchVersion`, so the tag can't land on the wrong commit. Until the tag exists, Go's version of `main` is based on `v0.15.0-dev`; it is not of `branchVersion`, so `main` reports `16.0.0-SNAPSHOT` as it would without tags.
 
 -----
 
@@ -377,8 +379,9 @@ The version of a build comes from the release tags, not from the code: a release
   pseudo-version `v0.24.8-0.<time>-<commit>`; the Git revision names the commit). `make build` reports the same, and
   also takes `BUILD_VERSION` or a release tag on the commit; a build from a `git archive` tarball reads the commit
   and release tag git filled into `go/vt/servenv/version.go` (see `resolveVersion` in `go/vt/servenv/buildinfo.go` and
-  `tools/build_version_flags.sh`). Without any of them, they report `branchVersion` (`go/vt/servenv/version.go`) as
-  `X.Y.0-SNAPSHOT`.
+  `tools/build_version_flags.sh`). Only a version of `branchVersion` (`go/vt/servenv/version.go`) counts: a clone
+  without the newest tags has older ones. Without any, they report `branchVersion` as `X.Y.0-SNAPSHOT`. A program in
+  another module that imports Vitess reports the version of the `vitess.io/vitess` module it requires.
 - **Java artifacts** get the same version from `tools/version.sh maven`, passed as `-Drevision`: `24.0.7` at the
   tag, `24.0.8-SNAPSHOT` after it, and the `revision` default in `java/pom.xml` without the tags. The `release`
   profile, which publishes them, refuses a `-SNAPSHOT` version.

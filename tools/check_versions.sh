@@ -68,6 +68,10 @@ mvn_at() { expect "maven, $1" "$2" "$(tools/version.sh maven)"; }
 
 mvn_at "no tags" "${branch}.0-SNAPSHOT"
 expect "go, no tags" "" "$(ldflags_version)"
+# A clone without the dev tag has the Go module tags of old releases (v0.10.2
+# in vitessio/vitess), which are not of branchVersion.
+git_ tag "v0.$((major - 15)).2"
+mvn_at "only an old major version's tag" "${branch}.0-SNAPSHOT"
 expect "next release, no tags" "${branch}.0" "$(tools/version.sh next-release)"
 # expect_failure DESCRIPTION COMMAND...
 expect_failure() {
@@ -139,13 +143,20 @@ publish
 expect "latest release, the release after rc10" "v${next}.0.0" "$(tools/version.sh latest-release "v${next}.0")"
 
 git_ commit -q --allow-empty -m change
+git_ tag "v${major}.0.12"
+git_ tag "v0.${major}.12"
+mvn_at "a release on HEAD" "${major}.0.12"
+git_ tag -d "v0.${major}.12" >/dev/null
+mvn_at "a release tag without its Go module tag" "${major}.0.12"
+expect "go, a release tag without its Go module tag" "${major}.0.12" "$(ldflags_version)"
+git_ tag -d "v${major}.0.12" >/dev/null
+# Only releases of branchVersion count: tags of another major version are of
+# another branch, or of an older one in a clone without the newest tags.
 git_ tag "v$((major + 1)).0.0"
 git_ tag "v0.$((major + 1)).0"
-mvn_at "a release on HEAD" "$((major + 1)).0.0"
-git_ tag -d "v0.$((major + 1)).0" >/dev/null
-mvn_at "a release tag without its Go module tag" "$((major + 1)).0.0"
-expect "go, a release tag without its Go module tag" "$((major + 1)).0.0" "$(ldflags_version)"
-git_ tag -d "v$((major + 1)).0.0" >/dev/null
+mvn_at "a release of another major version on HEAD" "${major}.0.11-SNAPSHOT"
+expect "go, a release of another major version on HEAD" "" "$(ldflags_version)"
+git_ tag -d "v$((major + 1)).0.0" "v0.$((major + 1)).0" >/dev/null
 
 for v in "v${major}.0.3" "${major}.0.3" "v0.${major}.3"; do
   expect "maven, BUILD_VERSION=${v}" "${major}.0.3" "$(BUILD_VERSION="${v}" tools/version.sh maven)"
@@ -243,9 +254,106 @@ git_ tag "v${major}.0.11"
 publish
 expect "docker minor tags, missing image fails" 1 \
   "$(MISSING="vitess/vtgate:v${major}.0.11-trixie" minor_tags "v${major}.0"; echo $?)"
+# Every image is looked up first: none moved, not even the ones before it.
+expect "docker minor tags, missing image moves no tag" 49 "$(created)"
+expect "docker minor tags, missing image keeps lite" "$(digest "vitess/lite:v${major}.0.10")" "$(digest "vitess/lite:v${major}.0")"
 minor_tags "v${major}.0"
 expect "docker minor tags, moved to the newer release" "$(digest "vitess/vtgate:v${major}.0.11")" "$(digest "vitess/vtgate:v${major}.0")"
 expect_failure "docker minor tags, not a minor version" tools/docker_minor_tags.sh "v${major}"
+
+# The version a binary reports, which servenv works out when it starts: a small
+# command that prints it, built from a copy of this tree with the flags of
+# 'make build' and with a plain 'go build'. -trimpath lets the copies share Go's
+# build cache.
+build="${work}/build"
+src="${build}/vitess"
+mkdir -p "${src}"
+(
+  cd "${ROOT}"
+  git ls-files -z -- go.mod go.sum go tools .gitattributes |
+    while IFS= read -r -d '' f; do [[ -e "${f}" ]] && printf '%s\0' "${f}"; done |
+    tar --null -T - -cf -
+) | tar -xf - -C "${src}"
+probe_main='package main
+
+import (
+	"fmt"
+
+	"vitess.io/vitess/go/vt/servenv"
+)
+
+func main() { fmt.Println(servenv.AppVersion.String()) }
+'
+mkdir -p "${src}/go/cmd/versionprobe"
+printf '%s' "${probe_main}" >"${src}/go/cmd/versionprobe/main.go"
+
+# probe DIR PACKAGE [make]: prints "VERSION REVISION", as the command built in DIR
+# reports them.
+probe() {
+  local flags=""
+  if [[ "${3:-}" == make ]]; then
+    flags=$(cd "$1" && tools/build_version_flags.sh) || return 1
+  fi
+  (cd "$1" && env -u BUILD_NUMBER go build -trimpath -ldflags "${flags}" -o "${build}/probe" "$2") || return 1
+  "${build}/probe" | sed -n 's/^Version: \([^ ]*\) .*Git revision \([^ ]*\) .*/\1 \2/p'
+}
+# expect_binary DESCRIPTION WANT DIR [PACKAGE]: with both builds.
+expect_binary() {
+  local how
+  for how in go make; do
+    expect "binary (${how} build), $1" "$2" "$(probe "$3" "${4:-./go/cmd/versionprobe}" "${how}")"
+  done
+}
+
+cd "${src}"
+git_ init -q
+git_ add -A
+git_ commit -qm vitess
+commit=$(git rev-parse HEAD)
+git_ tag "v0.$((major - 15)).2"
+expect_binary "only an old major version's tag" "${branch}.0-SNAPSHOT ${commit}" "${src}"
+git_ tag "v${major}.0.1"
+git_ tag "v0.${major}.1"
+expect_binary "at a release" "${major}.0.1 ${commit}" "${src}"
+git_ commit -q --allow-empty -m change
+expect_binary "a commit after a release" "${major}.0.2-SNAPSHOT $(git rev-parse HEAD)" "${src}"
+
+# A source tarball, alone, and inside another repository with tags of its own,
+# of this major version so that only the repository decides.
+mkdir -p "${build}/archive" "${build}/outer/vitess" "${build}/outer/untagged"
+git_ archive "v${major}.0.1" | tar -x -C "${build}/archive"
+git_ archive "v${major}.0.1" | tar -x -C "${build}/outer/vitess"
+git_ archive HEAD | tar -x -C "${build}/outer/untagged"
+expect_binary "archive of a release" "${major}.0.1 ${commit}" "${build}/archive"
+cd "${build}/outer"
+git_ init -q
+git_ add -A
+git_ commit -qm outer
+git_ tag "v${major}.0.9"
+git_ tag "v0.${major}.9"
+expect_binary "archive of a release inside another repository" "${major}.0.1 ${commit}" "${build}/outer/vitess"
+expect "maven, archive of an untagged commit inside another repository" "${branch}.0-SNAPSHOT" \
+  "$(cd "${build}/outer/untagged" && tools/version.sh maven)"
+expect "go, version flags of an untagged commit inside another repository" "" \
+  "$(cd "${build}/outer/untagged" && ldflags_version)"
+
+# A program in another module that imports servenv, with a tag of its own (of
+# this major version, so that only the module decides): its version says nothing
+# about Vitess, which it takes from a directory here.
+tool="${build}/tool"
+mkdir -p "${tool}"
+cd "${tool}"
+printf 'module example.com/tool\n\ngo %s\n\nrequire vitess.io/vitess v0.%s.1\n\nreplace vitess.io/vitess => ../vitess\n' \
+  "$(sed -n 's/^go //p' "${src}/go.mod")" "${major}" >go.mod
+cp "${src}/go.sum" .
+printf '%s' "${probe_main}" >main.go
+GOFLAGS=-mod=mod go mod tidy >/dev/null 2>&1
+git_ init -q
+git_ add -A
+git_ commit -qm tool
+git_ tag "v0.${major}.9"
+expect "binary of another module" "${branch}.0-SNAPSHOT" "$(probe "${tool}" . | cut -d' ' -f1)"
+cd "${ROOT}"
 
 # make ignores the exit status of $(shell): the Makefile has to stop the build
 # when the version flags fail, rather than build the binaries without them.

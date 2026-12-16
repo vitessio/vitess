@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/spf13/pflag"
@@ -138,7 +139,7 @@ func readVCSInfo() (moduleVersion, revision, revisionTime string, modified bool)
 	if !ok {
 		return "", "", "", false
 	}
-	moduleVersion = bi.Main.Version
+	moduleVersion = vitessModuleVersion(bi)
 	for _, setting := range bi.Settings {
 		switch setting.Key {
 		case "vcs.revision":
@@ -152,29 +153,64 @@ func readVCSInfo() (moduleVersion, revision, revisionTime string, modified bool)
 	return moduleVersion, revision, revisionTime, modified
 }
 
+// vitessModule is the module path of Vitess.
+const vitessModule = "vitess.io/vitess"
+
+// vitessModuleVersion returns the version of the Vitess module the binary was
+// built with: the main module's, when that is Vitess, else the version of the
+// dependency on it (of its replacement, if it is replaced; a directory has
+// none). A program in another module, that imports servenv, has a version of
+// its own, which says nothing about Vitess.
+func vitessModuleVersion(bi *debug.BuildInfo) string {
+	if bi.Main.Path == vitessModule {
+		return bi.Main.Version
+	}
+	for _, dep := range bi.Deps {
+		if dep.Path != vitessModule {
+			continue
+		}
+		if dep.Replace != nil {
+			return dep.Replace.Version
+		}
+		return dep.Version
+	}
+	return ""
+}
+
 // resolveVersion returns the version a binary reports:
 //
 //  1. the one tools/build_version_flags.sh passed in with -ldflags, from
 //     BUILD_VERSION or a release tag on the commit;
 //  2. else the release tag that 'git archive' filled into archiveRelease, for a
 //     build from a GitHub source tarball;
-//  3. else the one Go stamped into the binary from the Go module tags (v0.24.7 for
-//     release 24.0.7), by make build, go build in a checkout with the tags, and
-//     `go install vitess.io/vitess/go/cmd/vtctldclient@v0.24.7`;
-//  4. else branchVersion, as X.Y.0-SNAPSHOT (the version of the Java artifacts
-//     too, see tools/version.sh), so that tools reading the major version keep
+//  3. else the version of the Vitess module that Go stamped into the binary
+//     from the Go module tags (v0.24.7 for release 24.0.7), by make build, by go
+//     build in a checkout with the tags, and in a program that requires
+//     vitess.io/vitess v0.24.7;
+//  4. else branch, as X.Y.0-SNAPSHOT (the version of the Java artifacts too,
+//     see tools/version.sh), so that tools reading the major version keep
 //     working.
-func resolveVersion(ldflagsVersion, archiveRelease, moduleVersion string) string {
+//
+// The versions of 2 and 3 count only when they are of branch, the major and
+// minor version of the code: in a clone without the newest Go module tags, Go
+// takes the version from an older tag (v0.10.2, or the dev tag of the previous
+// major version on main right after a branch cut).
+func resolveVersion(ldflagsVersion, archiveRelease, moduleVersion, branch string) string {
 	if ldflagsVersion != "" {
 		return ldflagsVersion
 	}
-	if v, ok := archiveVersion(archiveRelease); ok {
+	if v, ok := archiveVersion(archiveRelease); ok && ofBranch(v, branch) {
 		return v
 	}
-	if v, ok := fromModuleVersion(moduleVersion); ok {
+	if v, ok := fromModuleVersion(moduleVersion); ok && ofBranch(v, branch) {
 		return v
 	}
-	return branchVersion + ".0-SNAPSHOT"
+	return branch + ".0-SNAPSHOT"
+}
+
+// ofBranch reports whether version is a version of branch: 24.0.7 of 24.0.
+func ofBranch(version, branch string) bool {
+	return strings.HasPrefix(version, branch+".")
 }
 
 // releaseTagRE matches the tag of a release, v24.0.7, or of a release
@@ -245,15 +281,17 @@ func fromModuleVersion(v string) (string, bool) {
 	}
 }
 
-// resolveGitRev prefers the VCS-stamped revision, falling back to the value
-// injected via ldflags when no VCS metadata is available, and then to the
-// commit 'git archive' filled in. A dirty working tree is reflected with a
-// "-dirty" suffix.
+// resolveGitRev returns the commit 'git archive' filled in, in a tree it
+// exported: a GitHub source tarball unpacked inside another git repository
+// would otherwise report that repository's revision. Else it prefers the
+// VCS-stamped revision, falling back to the value injected via ldflags when no
+// VCS metadata is available. A dirty working tree is reflected with a "-dirty"
+// suffix.
 func resolveGitRev(vcsRevision string, modified bool, fallback, archiveCommit string) string {
+	if commit := archiveRevision(archiveCommit); commit != "" {
+		return commit
+	}
 	if vcsRevision == "" {
-		if fallback == "" {
-			return archiveRevision(archiveCommit)
-		}
 		return fallback
 	}
 	if modified {
@@ -309,7 +347,7 @@ func init() {
 		goVersion:       runtime.Version(),
 		goOS:            runtime.GOOS,
 		goArch:          runtime.GOARCH,
-		version:         resolveVersion(buildVersion, archiveRelease, moduleVersion),
+		version:         resolveVersion(buildVersion, archiveRelease, moduleVersion, branchVersion),
 	}
 	stats.NewString("BuildHost").Set(AppVersion.buildHost)
 	stats.NewString("BuildUser").Set(AppVersion.buildUser)

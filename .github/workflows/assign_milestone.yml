@@ -36,8 +36,14 @@ jobs:
 
       - name: Assign Milestone
         run: |
-          # The release the base branch works towards, from its release tags.
-          VERSION=$(tools/version.sh next-release)
+          # The release the base branch works towards: from its release tags, or
+          # from versionName on a branch that has no tools/version.sh yet (GitHub
+          # runs this workflow from the default branch, on the base branch's code).
+          if [[ -f tools/version.sh ]]; then
+            VERSION=$(tools/version.sh next-release)
+          else
+            VERSION=$(sed -n 's/.*versionName.*\"\([[:digit:]\.]*\).*\"/\1/p' ./go/vt/servenv/version.go)
+          fi
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Invalid version format: $VERSION"
             exit 1

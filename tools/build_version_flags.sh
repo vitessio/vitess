@@ -16,6 +16,13 @@
 
 DIR=$( cd "$( dirname "${BASH_SOURCE[0]:-$0}" )" && pwd )
 source "$DIR"/shell_functions.inc
+ROOT=$( cd "$DIR/.." && pwd -P )
+
+# Git describes this tree only when it is the root of the repository: a source
+# tarball unpacked inside another repository is not that repository's commit.
+if [[ "$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null)" == "$ROOT" ]]; then
+  VITESS_GIT=1
+fi
 
 # Normal builds run directly against the git repo, where the Go toolchain stamps
 # the revision, commit time, and dirty state into the binary automatically (read
@@ -24,8 +31,10 @@ source "$DIR"/shell_functions.inc
 # Should this be the case then allow environment variables to be used to source
 # the revision and branch instead. A GitHub source tarball needs neither for the
 # revision: git archive filled it into go/vt/servenv/version.go.
-DEFAULT_BUILD_GIT_REV=$(git rev-parse HEAD 2>/dev/null)
-DEFAULT_BUILD_GIT_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+if [[ -n "${VITESS_GIT:-}" ]]; then
+  DEFAULT_BUILD_GIT_REV=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)
+  DEFAULT_BUILD_GIT_BRANCH=$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null)
+fi
 
 # BUILD_VERSION is the version the binaries report. It comes from one of four
 # places, see resolveVersion in go/vt/servenv/buildinfo.go:
@@ -33,7 +42,8 @@ DEFAULT_BUILD_GIT_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
 #   1. BUILD_VERSION, when it is set: builds without git, or without the tags,
 #      such as a shallow checkout in CI or a docker build, pass it in.
 #   2. A release tag on the commit, v24.0.7 or v24.0.0-rc1, such as in a clone
-#      of that tag alone, which lacks the Go module tag v0.24.7 of item 4.
+#      of that tag alone, which lacks the Go module tag v0.24.7 of item 4. Only
+#      a release of branchVersion counts, as in items 3 and 4.
 #   3. A tree exported with 'git archive' (a GitHub source tarball): git fills
 #      the commit and its release tag into go/vt/servenv/version.go, which the
 #      binaries read.
@@ -42,9 +52,10 @@ DEFAULT_BUILD_GIT_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
 #      binary from the Go module tags (v0.24.7 for release v24.0.7): a plain
 #      'go build' then reports the same version as 'make build'. servenv reads
 #      it back.
-if [[ -z "${BUILD_VERSION}" ]]; then
+if [[ -z "${BUILD_VERSION}" && -n "${VITESS_GIT:-}" ]]; then
+  branch=$(sed -n 's/^const branchVersion = "\([0-9]*\.[0-9]*\)"$/\1/p' "$ROOT/go/vt/servenv/version.go")
   # versionsort.suffix sorts v25.0.0-rc2 before v25.0.0.
-  BUILD_VERSION=$(git -c versionsort.suffix=- tag --points-at HEAD --list 'v[1-9]*' --sort=-v:refname 2>/dev/null |
+  BUILD_VERSION=$(git -C "$ROOT" -c versionsort.suffix=- tag --points-at HEAD --list "v${branch:-none}.*" --sort=-v:refname 2>/dev/null |
     grep -E '^v[1-9][0-9]*\.[0-9]+\.[0-9]+(-rc[0-9]+)?$' | head -n 1)
 fi
 if [[ -n "${BUILD_VERSION}" ]]; then

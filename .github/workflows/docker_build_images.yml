@@ -85,8 +85,8 @@ jobs:
           file: ${{ env.DOCKERFILE }}
           push: true
           tags: ${{ env.DOCKER_TAG }}
-          # The tree in the build context differs from the commit (.dockerignore), so
-          # the version from git would end in -dirty: name the release instead.
+          # Name the release rather than rely on git inside the build: the
+          # checkout of a release tag lacks its Go module tag (v0.X.Z).
           build-args: |
             BUILD_VERSION=${{ env.TAG_NAME }}
 
@@ -163,8 +163,8 @@ jobs:
           file: ${{ env.DOCKERFILE }}
           push: true
           tags: ${{ env.DOCKER_TAG }}
-          # The tree in the build context differs from the commit (.dockerignore), so
-          # the version from git would end in -dirty: name the release instead.
+          # Name the release rather than rely on git inside the build: the
+          # checkout of a release tag lacks its Go module tag (v0.X.Z).
           build-args: |
             BUILD_VERSION=${{ env.TAG_NAME }}
 

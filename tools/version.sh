@@ -39,6 +39,9 @@
 #          the one the next snapshot follows, the way Go reads them;
 #       4. else branchVersion in go/vt/servenv/version.go, as X.Y.0-SNAPSHOT.
 #
+#     In 2 and 3 only a release of branchVersion counts, and the tags only of a
+#     git repository whose root is this tree.
+#
 #   tools/version.sh next-release [REMOTE]
 #     The release the branch works towards, X.Y.Z, for the milestone of its
 #     pull requests: the one after the highest Go module tag of branchVersion's
@@ -55,7 +58,7 @@
 
 set -euo pipefail
 
-ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 
 # Release X.0.Z is tagged vX.0.Z and, for Go, v0.X.Z.
 go_tag_re='^v0\.([1-9][0-9]*)\.([0-9]+)(-[0-9A-Za-z.-]+)?$'
@@ -118,24 +121,34 @@ maven_version() {
     return 0
   fi
 
-  # Only a release tag counts, as in the Go binaries (archiveVersion): outside
-  # a tree git exported, archiveRelease holds its placeholder.
+  # As in the Go binaries (resolveVersion), only a release of branchVersion
+  # counts: a clone without the newest tags has older ones, of other major
+  # versions.
+  local branch major
+  branch=$(branch_version)
+  major=${branch%%.*}
+
+  # Only a release tag counts (archiveVersion): outside a tree git exported,
+  # archiveRelease holds its placeholder.
   tag=$(sed -n 's/^[[:space:]]*archiveRelease *= "\(.*\)"$/\1/p' "${ROOT}/go/vt/servenv/version.go")
-  if [[ "${tag}" =~ ${release_tag_re} ]]; then
+  if [[ "${tag}" =~ ${release_tag_re} && "${tag}" == "v${branch}."* ]]; then
     maven_of "${tag}"
     return 0
   fi
-  if git -C "${ROOT}" rev-parse --git-dir >/dev/null 2>&1; then
+  # Git describes this tree only when it is the root of the repository: a
+  # source tarball unpacked inside another repository is not that repository's
+  # commit.
+  if [[ "$(git -C "${ROOT}" rev-parse --show-toplevel 2>/dev/null)" == "${ROOT}" ]]; then
     # Like the Go binaries: a release tag or Go module tag on HEAD names its
     # release; else the highest Go module tag that HEAD contains is the one the
     # next snapshot follows.
-    tag=$(git -C "${ROOT}" -c versionsort.suffix=- tag --points-at HEAD --list 'v[0-9]*' --sort=-v:refname |
+    tag=$(git -C "${ROOT}" -c versionsort.suffix=- tag --points-at HEAD --list "v0.${major}.*" --list "v${branch}.*" --sort=-v:refname |
       grep -E "${go_tag_re}|${release_tag_re}" | head -n 1 || true)
     if [[ -n "${tag}" ]]; then
       maven_of "${tag}"
       return 0
     fi
-    tag=$(git -C "${ROOT}" -c versionsort.suffix=- tag --merged HEAD --list 'v0.*' --sort=-v:refname |
+    tag=$(git -C "${ROOT}" -c versionsort.suffix=- tag --merged HEAD --list "v0.${major}.*" --sort=-v:refname |
       grep -E "${go_tag_re}" | head -n 1 || true)
     if [[ -n "${tag}" ]]; then
       snapshot_after "${tag}"
