@@ -1008,7 +1008,8 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 					}
 
 					if transitionedIntoLeader {
-						// transitioned into leadership, let's speed up the next 'refresh' and 'collect' ticks.
+						// transitioned into leadership, let's speed up the next 'refresh' tick; the shard is read as
+						// soon as the refreshed probes are applied (see clusterProbesChan below).
 						// A new leader is usually dormant; the zero timestamp makes the forced tick refresh anyway.
 						lastInventoryRefresh = time.Time{}
 						go inventoryRefreshTicker.TickNow()
@@ -1078,7 +1079,15 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 				}
 			case probes := <-throttler.clusterProbesChan:
 				// incoming structural update, sparse, as result of refreshInventory()
-				throttler.updateClusterProbes(probes)
+				if err := throttler.updateClusterProbes(probes); err == nil && throttler.IsOpen() && throttler.isLeader.Load() {
+					// Read the shard now rather than at the next collect tick. A new leader is usually dormant, so that
+					// tick is up to dormantCollectInterval away, and until then shard/* aggregates the tablet's own
+					// metrics only. A leader whose throttler was closed and reopened (an undone demotion) starts its
+					// first collection against the previous Operate's probes, and storeTabletMetrics drops those reads
+					// once this refresh has replaced them; this read fills the gap. The QueryInProgress guard keeps a
+					// tablet from being read twice at once.
+					throttler.collectShardMetrics(ctx, tmClient)
+				}
 			case <-metricsAggregateTicker.C:
 				if throttler.IsOpen() {
 					throttler.aggregateMetrics()
