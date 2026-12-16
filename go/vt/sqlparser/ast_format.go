@@ -252,8 +252,15 @@ func (node *Flush) Format(buf *TrackedBuffer) {
 		}
 	} else {
 		buf.literal(" tables")
-		if len(node.TableNames) != 0 {
-			buf.astPrintf(node, " %v", node.TableNames)
+		prefix := " "
+		for _, tableName := range node.TableNames {
+			buf.literal(prefix)
+			if tableName.Qualifier.IsEmpty() {
+				formatIDQuotingDual(buf, tableName.Name.String())
+			} else {
+				buf.astPrintf(node, "%v", tableName)
+			}
+			prefix = ", "
 		}
 		if node.ForExport {
 			buf.literal(" for export")
@@ -1207,17 +1214,20 @@ func (node *Rollback) Format(buf *TrackedBuffer) {
 
 // Format formats the node.
 func (node *SRollback) Format(buf *TrackedBuffer) {
-	buf.astPrintf(node, "rollback to %v", node.Name)
+	buf.literal("rollback to ")
+	formatIDQuotingDual(buf, node.Name.String())
 }
 
 // Format formats the node.
 func (node *Savepoint) Format(buf *TrackedBuffer) {
-	buf.astPrintf(node, "savepoint %v", node.Name)
+	buf.literal("savepoint ")
+	formatIDQuotingDual(buf, node.Name.String())
 }
 
 // Format formats the node.
 func (node *Release) Format(buf *TrackedBuffer) {
-	buf.astPrintf(node, "release savepoint %v", node.Name)
+	buf.literal("release savepoint ")
+	formatIDQuotingDual(buf, node.Name.String())
 }
 
 // Format formats the node.
