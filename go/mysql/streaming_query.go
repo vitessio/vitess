@@ -147,8 +147,14 @@ func (c *Conn) FetchNext(in []sqltypes.Value) ([]sqltypes.Value, error) {
 	}
 
 	if c.isEOFPacket(data) {
-		// Warnings and status flags are ignored.
+		// Warnings and status flags are ignored, but the terminator still has
+		// to parse: a truncated one means we can't tell where the response
+		// ends, so close the connection like for a malformed row.
 		c.fields = nil
+		if _, err := c.parseTerminator(data); err != nil {
+			c.Close()
+			return nil, err
+		}
 		return nil, nil
 	} else if isErrorPacket(data) {
 		// An error packet terminates the result set: the server sends nothing

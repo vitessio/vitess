@@ -603,14 +603,7 @@ func (c *Conn) drainRows() (bool, error) {
 		}
 		if c.isEOFPacket(data) {
 			defer c.recycleReadPacket()
-			var statusFlags uint16
-			if c.Capabilities&CapabilityClientDeprecateEOF == 0 {
-				_, statusFlags, err = parseEOFPacket(data)
-			} else {
-				var packetEOF PacketOK
-				err = c.parseOKPacket(&packetEOF, data)
-				statusFlags = packetEOF.statusFlags
-			}
+			statusFlags, err := c.parseTerminator(data)
 			if err != nil {
 				return false, err
 			}
@@ -621,6 +614,19 @@ func (c *Conn) drainRows() (bool, error) {
 		}
 		c.recycleReadPacket()
 	}
+}
+
+// parseTerminator parses the EOF packet, or the OK packet with the EOF header
+// when CLIENT_DEPRECATE_EOF is set, that ends a result set, and returns its
+// status flags.
+func (c *Conn) parseTerminator(data []byte) (uint16, error) {
+	if c.Capabilities&CapabilityClientDeprecateEOF == 0 {
+		_, statusFlags, err := parseEOFPacket(data)
+		return statusFlags, err
+	}
+	var packetEOF PacketOK
+	err := c.parseOKPacket(&packetEOF, data)
+	return packetEOF.statusFlags, err
 }
 
 // drainResult reads and ignores one whole result that follows another one, and

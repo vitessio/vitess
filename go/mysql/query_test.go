@@ -1078,6 +1078,18 @@ func TestReadQueryResultClosesOnMalformedPacket(t *testing.T) {
 			},
 		},
 		{
+			// A one-byte terminator has no status flags, so the client can't
+			// tell where the response ends.
+			name: "truncated terminator after rows",
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
+				require.NoError(t, sConn.writeRow(goodRow))
+				writeRaw(t, sConn, []byte{EOFPacket})
+				require.NoError(t, sConn.writeRow(goodRow))
+				require.NoError(t, sConn.writeEndResult(false, 0, 0, 0))
+			},
+		},
+		{
 			name: "malformed column count",
 			write: func(t *testing.T, sConn *Conn) {
 				// A column count of 1 with a stray byte after it.
