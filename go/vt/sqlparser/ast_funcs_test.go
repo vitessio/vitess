@@ -474,3 +474,30 @@ func TestFormatIDQuotesMySQLReservedWords(t *testing.T) {
 		assert.Equal(t, "savepoint "+name, String(&Savepoint{Name: NewIdentifierCI(name)}))
 	}
 }
+
+// TestSavepointAndFlushQuoteDual checks that a savepoint name or an unqualified
+// FLUSH TABLES name dual is quoted, since there it never means the dummy table
+// and MySQL rejects it unquoted, while FROM dual stays unquoted.
+func TestSavepointAndFlushQuoteDual(t *testing.T) {
+	parser := NewTestParser()
+	for _, tc := range []struct {
+		input, output string
+	}{
+		{"savepoint `dual`", "savepoint `dual`"},
+		{"rollback to `DUAL`", "rollback to `DUAL`"},
+		{"release savepoint `dual`", "release savepoint `dual`"},
+		{"flush tables `dual`, t, `cube`, db.dual", "flush tables `dual`, t, `cube`, db.dual"},
+		{"savepoint s", "savepoint s"},
+		{"select 1 from dual", "select 1 from dual"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			stmt, err := parser.Parse(tc.input)
+			require.NoError(t, err)
+			assert.Equal(t, tc.output, String(stmt))
+
+			buf := NewTrackedBuffer(nil)
+			stmt.Format(buf)
+			assert.Equal(t, tc.output, buf.String())
+		})
+	}
+}
