@@ -624,6 +624,16 @@ func handleConsistentSnapshotCase(ctx context.Context, conn *StatefulConnection)
 }
 
 func startTransaction(ctx context.Context, conn *StatefulConnection, transaction string) (string, string, error) {
+	if conn.IsTainted() {
+		// Reserved connections contain session state that cannot be
+		// restored by silently reconnecting.
+		result, err := conn.Exec(ctx, transaction, 1, false, false)
+		if err != nil {
+			return "", "", err
+		}
+		return transaction, result.SessionStateChanges, nil
+	}
+
 	sessionStateChanges, err := conn.execWithRetry(ctx, transaction, 1, false)
 	if err != nil {
 		return "", "", err
@@ -633,9 +643,18 @@ func startTransaction(ctx context.Context, conn *StatefulConnection, transaction
 
 func setIsolationLevel(ctx context.Context, conn *StatefulConnection, level string) (string, error) {
 	txQuery := "set transaction isolation level " + level
-	if _, err := conn.execWithRetry(ctx, txQuery, 1, false); err != nil {
-		return "", err
+
+	if conn.IsTainted() {
+		// Do not reconnect and lose session state on a reserved connection.
+		if _, err := conn.Exec(ctx, txQuery, 1, false, false); err != nil {
+			return "", err
+		}
+	} else {
+		if _, err := conn.execWithRetry(ctx, txQuery, 1, false); err != nil {
+			return "", err
+		}
 	}
+
 	return txQuery + "; ", nil
 }
 

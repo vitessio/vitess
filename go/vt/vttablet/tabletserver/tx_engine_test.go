@@ -189,6 +189,66 @@ func TestTxEngineBegin(t *testing.T) {
 	}
 }
 
+func TestTxEngineBeginOnLostReservedConnKeepsSettings(t *testing.T) {
+	testCases := []struct {
+		name      string
+		isolation querypb.ExecuteOptions_TransactionIsolation
+	}{
+		{
+			name:      "default isolation",
+			isolation: querypb.ExecuteOptions_DEFAULT,
+		},
+		{
+			name:      "consistent snapshot read only",
+			isolation: querypb.ExecuteOptions_CONSISTENT_SNAPSHOT_READ_ONLY,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db := setUpQueryExecutorTest(t)
+			t.Cleanup(db.Close)
+
+			db.AddQueryPattern(".*", &sqltypes.Result{})
+
+			cfg := tabletenv.NewDefaultConfig()
+			cfg.DB = newDBConfigs(db)
+			te := NewTxEngine(tabletenv.NewEnv(vtenv.NewTestEnv(), cfg, "TabletServerTest"), nil)
+			t.Cleanup(te.Close)
+			te.AcceptReadOnly()
+
+			options := &querypb.ExecuteOptions{
+				TransactionIsolation: tc.isolation,
+			}
+			setting := "set @@time_zone='+10:30'"
+
+			// Reserve a connection and apply a session-specific setting.
+			reservedID, err := te.Reserve(ctx, options, 0, []string{setting})
+			require.NoError(t, err)
+
+			// Simulate the underlying MySQL connection being killed.
+			db.CloseAllConnections()
+			require.NoError(t, db.WaitForClose(2*time.Second))
+
+			// BEGIN must not silently reconnect and lose the reserved session setting.
+			txID, _, _, err := te.Begin(ctx, reservedID, nil, options)
+
+			// Clean up if the buggy implementation unexpectedly succeeds.
+			if err == nil {
+				_, rollbackErr := te.Rollback(ctx, txID)
+				require.NoError(t, rollbackErr)
+			}
+
+			require.Error(t, err)
+			require.True(t, sqlerror.IsConnErr(err),
+				"expected a MySQL connection error, got: %v", err)
+			_, err = te.txPool.GetAndLock(ctx, reservedID, "for test")
+			require.Error(t, err, "the dead reserved connection must have been released")
+		})
+	}
+}
+
 func TestTxEngineRenewFails(t *testing.T) {
 	ctx := t.Context()
 	db := setUpQueryExecutorTest(t)
