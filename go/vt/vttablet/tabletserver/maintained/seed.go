@@ -55,6 +55,9 @@ func seedFailureReason(err error) Reason {
 	if _, ok := asError[*unsupportedError](err); ok {
 		return ReasonUnsupported
 	}
+	if _, ok := asError[*chunkOrderError](err); ok {
+		return ReasonCopy
+	}
 	if sqlErr, ok := asError[*sqlerror.SQLError](err); ok && sqlErr.Number() == sqlerror.ERNoSuchTable {
 		return ReasonTableMissing
 	}
@@ -189,7 +192,7 @@ func (e *Engine) seedValue(ctx context.Context, in *instance, c *chunkScan) (Val
 	}
 	if c != nil {
 		if c.after == nil {
-			key, ok, err := planChunkKey(conn, table)
+			key, ok, err := planChunkKey(conn, e.collEnv, table)
 			if err != nil {
 				return nil, replication.Position{}, err
 			}

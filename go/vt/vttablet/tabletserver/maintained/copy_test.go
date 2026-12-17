@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"vitess.io/vitess/go/mysql/collations"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -116,40 +117,40 @@ func copyStatus(in *instance) (State, Reason, *copyState) {
 // row changes in the value's range, the chunk's, both, and neither, from
 // streams restarted at the lesser position.
 func TestChunkedSeedRouting(t *testing.T) {
-	key := chunkKey{name: "id", unique: true}
+	key := intChunkKey()
 	in := newInstance(rowCountSpec{table: "t1"}, keySumMaintainer{}, "db", nil)
 	// Keys 1..10 at position 5.
-	gen, err := in.startCopy(&keySum{sum: 55}, gtidPos(t, 5), key, keyVal{s: 10})
+	gen, err := in.startCopy(&keySum{sum: 55}, gtidPos(t, 5), key, intKey(10))
 	require.NoError(t, err)
 	h := restart(t, in)
 	// Keys 3 and 10, the last read, are the value's; key 50 isn't read yet.
 	h.send(keyTxn(t, 6, ins(3), ins(10), ins(50))...)
 
 	// Keys 11..20 at position 6: already where the value is, so merged.
-	require.NoError(t, in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, 6), keyVal{s: 20}, false))
+	require.NoError(t, in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, 6), intKey(20), false))
 	_, reason, c := copyStatus(in)
 	require.NotNil(t, c)
 	assert.Equal(t, ReasonCopying, reason)
 	assert.Nil(t, c.chunk)
-	assert.Equal(t, keyVal{s: 20}, c.through)
+	assert.Equal(t, intKey(20), c.through)
 
 	// Keys 21..60 at position 8, which holds 25, 30 and 50: the value is
 	// behind, at 6, so the stream restarts there.
-	require.NoError(t, in.addChunk(gen, &keySum{sum: 105}, gtidPos(t, 8), keyVal{s: 60}, false))
+	require.NoError(t, in.addChunk(gen, &keySum{sum: 105}, gtidPos(t, 8), intKey(60), false))
 	h = restart(t, in)
 	// 20, the value's last key, is deleted where only the value lacks it.
 	h.send(keyTxn(t, 7, ins(25), del(20))...)
 	h.send(keyTxn(t, 8, ins(30))...)
 	_, _, c = copyStatus(in)
 	assert.Nil(t, c.chunk, "merged once both reached 8")
-	assert.Equal(t, keyVal{s: 60}, c.through)
+	assert.Equal(t, intKey(60), c.through)
 	// 15 moves past what has been read: it leaves the value.
 	h.send(keyTxn(t, 9, upd(15, 70))...)
 
 	// The last chunk, keys above 60 at position 10, which holds 70, 99 and
 	// 80. The value, at 9, still needs transaction 10, which moves 30, in
 	// the value, to 80, in the chunk; the chunk already has it.
-	require.NoError(t, in.addChunk(gen, &keySum{sum: 249}, gtidPos(t, 10), keyVal{s: 60}, true))
+	require.NoError(t, in.addChunk(gen, &keySum{sum: 249}, gtidPos(t, 10), intKey(60), true))
 	h = restart(t, in)
 	h.send(keyTxn(t, 10, ins(99), upd(30, 80))...)
 	state, reason, c := copyStatus(in)
@@ -173,10 +174,10 @@ func TestChunkedSeedRouting(t *testing.T) {
 // instance's later seeds read the table whole.
 func TestChunkedSeedUnsplittable(t *testing.T) {
 	in := newInstance(rowCountSpec{table: "t1"}, keySumMaintainer{}, "db", nil)
-	gen, err := in.startCopy(&keySum{sum: 55}, gtidPos(t, 5), chunkKey{name: "id", unique: true}, keyVal{s: 10})
+	gen, err := in.startCopy(&keySum{sum: 55}, gtidPos(t, 5), intChunkKey(), intKey(10))
 	require.NoError(t, err)
 	// The chunk is ahead of the value, so not merged yet.
-	require.NoError(t, in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, 6), keyVal{s: 20}, false))
+	require.NoError(t, in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, 6), intKey(20), false))
 	h := restart(t, in)
 	rc := upd(5, 15)
 	// NOBLOB: the after image leaves out the unchanged blob.
@@ -192,7 +193,7 @@ func TestChunkedSeedUnsplittable(t *testing.T) {
 
 	// The same change within one part needs no split.
 	in = newInstance(rowCountSpec{table: "t1"}, keySumMaintainer{}, "db", nil)
-	_, err = in.startCopy(&keySum{sum: 55}, gtidPos(t, 5), chunkKey{name: "id", unique: true}, keyVal{s: 10})
+	_, err = in.startCopy(&keySum{sum: 55}, gtidPos(t, 5), intChunkKey(), intKey(10))
 	require.NoError(t, err)
 	h = restart(t, in)
 	rc = upd(5, 7)
@@ -208,9 +209,9 @@ func TestChunkedSeedUnsplittable(t *testing.T) {
 // seed; one on another table advances both parts.
 func TestChunkedSeedDDL(t *testing.T) {
 	in := newInstance(rowCountSpec{table: "t1"}, keySumMaintainer{}, "db", nil)
-	gen, err := in.startCopy(&keySum{sum: 55}, gtidPos(t, 5), chunkKey{name: "id", unique: true}, keyVal{s: 10})
+	gen, err := in.startCopy(&keySum{sum: 55}, gtidPos(t, 5), intChunkKey(), intKey(10))
 	require.NoError(t, err)
-	require.NoError(t, in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, 6), keyVal{s: 20}, false))
+	require.NoError(t, in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, 6), intKey(20), false))
 	h := restart(t, in)
 	h.send(ddlEv(t, 6, "alter table t2 add column c int")...)
 	_, reason, c := copyStatus(in)
@@ -221,4 +222,10 @@ func TestChunkedSeedDDL(t *testing.T) {
 	assert.Equal(t, StateInvalid, state)
 	assert.Equal(t, ReasonDDL, reason)
 	assert.False(t, in.wholeSeeds)
+}
+
+func intKey(n int64) keyVal { return keyVal{v: sqltypes.NewInt64(n)} }
+
+func intChunkKey() chunkKey {
+	return chunkKey{name: "id", env: collations.MySQL8(), coll: collations.CollationBinaryID, unique: true}
 }

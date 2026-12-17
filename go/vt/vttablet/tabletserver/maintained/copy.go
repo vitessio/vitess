@@ -204,15 +204,29 @@ const (
 	segChunk                // the chunk
 )
 
-func (in *instance) segmentLocked(k keyVal) segment {
+func (in *instance) segmentLocked(k keyVal) (segment, error) {
 	c := in.copy
-	if c.key.compare(k, c.through) <= 0 {
-		return segValue
+	if order, err := c.key.compare(k, c.through); err != nil || order <= 0 {
+		return segValue, err
 	}
-	if ch := c.chunk; ch != nil && (ch.last || c.key.compare(k, ch.through) <= 0) {
-		return segChunk
+	ch := c.chunk
+	if ch == nil {
+		return segNone, nil
 	}
-	return segNone
+	if ch.last {
+		return segChunk, nil
+	}
+	if order, err := c.key.compare(k, ch.through); err != nil || order <= 0 {
+		return segChunk, err
+	}
+	return segNone, nil
+}
+
+// copyCompareFailedLocked invalidates the instance when Go can't compare a
+// row change's key with a part's bounds. Its next seeds use one snapshot.
+func (in *instance) copyCompareFailedLocked(err error) {
+	in.lastErr = err.Error()
+	in.invalidateLocked(ReasonCopy)
 }
 
 // imageKey returns the key of a row image, and whether the image holds it.
@@ -244,7 +258,11 @@ func (in *instance) copyRowLocked(rc *binlogdatapb.RowChange) {
 			in.invalidateLocked(ReasonRowImage)
 			return
 		}
-		beforeKey, before = k, in.segmentLocked(k)
+		if before, err = in.segmentLocked(k); err != nil {
+			in.copyCompareFailedLocked(err)
+			return
+		}
+		beforeKey = k
 	}
 	if rc.After != nil {
 		k, ok, err := in.imageKeyLocked(rc.After, rc.AfterDataColumns)
@@ -260,7 +278,10 @@ func (in *instance) copyRowLocked(rc *binlogdatapb.RowChange) {
 			}
 			k = beforeKey
 		}
-		after = in.segmentLocked(k)
+		if after, err = in.segmentLocked(k); err != nil {
+			in.copyCompareFailedLocked(err)
+			return
+		}
 	}
 	apply := func(seg segment, part *binlogdatapb.RowChange) bool {
 		switch seg {

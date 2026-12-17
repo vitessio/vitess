@@ -17,15 +17,21 @@ limitations under the License.
 package maintained
 
 import (
-	"cmp"
+	"bytes"
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
 	"vitess.io/vitess/go/mysql"
+	"vitess.io/vitess/go/mysql/collations"
+	"vitess.io/vitess/go/mysql/collations/colldata"
 	"vitess.io/vitess/go/sqltypes"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/sqlparser"
+	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vtgate/evalengine"
 )
 
 // A chunked seed reads its table in chunks of the leading primary key
@@ -46,54 +52,105 @@ import (
 // serves.
 
 // chunkKey is the column a chunked seed splits its table by: the leading
-// column of the table's primary key, an integer column.
+// column of the table's primary key. Go must order the column's values
+// exactly as MySQL does, to tell which part a row change belongs to, so only
+// the types and collations whose order Vitess implements are allowed
+// (keyForColumn). Each batch a seed reads checks that order against MySQL's
+// on the table's own keys (chunkOrderError).
 type chunkKey struct {
-	name     string
-	unsigned bool
+	name string
+	env  *collations.Environment
+	// coll is the column's collation, for a text column, or binary.
+	coll collations.ID
+	// text is the collation of a text column, which compares its values.
+	text colldata.Collation
+	// padSpace is set for a text column whose collation compares values as
+	// if the shorter were padded with spaces (PAD SPACE), as every collation
+	// before MySQL 8's UCA 9.0 ones does.
+	padSpace bool
+	// trimSpace is set for CHAR columns: MySQL removes their trailing
+	// spaces when it reads them, so both a scan and the binlog compare
+	// without them.
+	trimSpace bool
 	// unique is set when the column is the whole primary key, so that no
 	// two rows share a value.
 	unique bool
 }
 
-// keyVal is a value of a chunkKey column.
+// keyVal is a value of a chunkKey column, which it owns.
 type keyVal struct {
-	s int64
-	u uint64
+	v sqltypes.Value
 }
 
 func (k chunkKey) parse(v sqltypes.Value) (keyVal, error) {
-	if k.unsigned {
-		u, err := v.ToUint64()
-		return keyVal{u: u}, err
+	if v.IsNull() {
+		return keyVal{}, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "the chunk key %s is NULL", k.name)
 	}
-	s, err := v.ToInt64()
-	return keyVal{s: s}, err
+	raw := v.Raw()
+	if k.trimSpace {
+		raw = bytes.TrimRight(raw, " ")
+	}
+	return keyVal{v: sqltypes.MakeTrusted(v.Type(), bytes.Clone(raw))}, nil
 }
 
-func (k chunkKey) compare(a, b keyVal) int {
-	if k.unsigned {
-		return cmp.Compare(a.u, b.u)
+func (k chunkKey) compare(a, b keyVal) (int, error) {
+	if k.text == nil {
+		return evalengine.NullsafeCompare(a.v, b.v, k.env, k.coll, nil)
 	}
-	return cmp.Compare(a.s, b.s)
+	x, y := a.v.Raw(), b.v.Raw()
+	order := k.text.Collate(x, y, false)
+	if !k.padSpace || order == 0 {
+		return order, nil
+	}
+	// PAD SPACE compares as if the shorter value were extended with spaces,
+	// which matters only where one value's weights start with the other's.
+	// Otherwise the first weight that differs decides, as without padding.
+	if k.text.Collate(x, y, true) != 0 && k.text.Collate(y, x, true) != 0 {
+		return order, nil
+	}
+	// Compare the weight strings with the shorter extended by the weight of
+	// a space, as MySQL's sort does (PadToMax). Padding the bytes with
+	// spaces instead goes wrong for characters with no weight, such as NUL,
+	// and for multi-byte ones.
+	n := max(len(k.text.WeightString(nil, x, 0)), len(k.text.WeightString(nil, y, 0)))
+	wx := k.text.WeightString(make([]byte, 0, n), x, colldata.PadToMax)
+	wy := k.text.WeightString(make([]byte, 0, n), y, colldata.PadToMax)
+	return bytes.Compare(wx, wy), nil
 }
 
+// format returns v as an SQL literal. In a comparison with the column, the
+// column's collation applies.
 func (k chunkKey) format(v keyVal) string {
-	if k.unsigned {
-		return strconv.FormatUint(v.u, 10)
-	}
-	return strconv.FormatInt(v.s, 10)
+	var b strings.Builder
+	v.v.EncodeSQLStringBuilder(&b)
+	return b.String()
 }
 
 func (k chunkKey) ident() string {
 	return sqlparser.String(sqlparser.NewIdentifierCI(k.name))
 }
 
+// chunkOrderError reports that Go ordered two of the table's keys other than
+// MySQL did. The seed stops, and the instance's next seeds read the table
+// from one snapshot.
+type chunkOrderError struct {
+	table, column string
+	a, b          string
+}
+
+func (e *chunkOrderError) Error() string {
+	return fmt.Sprintf("table %s can't be seeded in chunks: MySQL and Vitess order the values %s and %s of %s differently", e.table, e.a, e.b, e.column)
+}
+
+// chunkCharsets are the character sets a text chunk key may have: those
+// whose values a scan, on a utf8mb4 connection, reads with the bytes the
+// binlog has.
+var chunkCharsets = map[string]bool{"utf8mb4": true, "utf8mb3": true, "utf8": true, "ascii": true}
+
 // planChunkKey returns the column to split table by, or false if the table
-// can't be seeded in chunks: it has no primary key, or the key's leading
-// column isn't an integer column. Go must order the column's values exactly
-// as MySQL does, to tell which chunk a row change belongs to; for integers
-// it does.
-func planChunkKey(conn *mysql.Conn, table string) (chunkKey, bool, error) {
+// can't be seeded in chunks: it has no primary key, or keyForColumn refuses
+// the key's leading column.
+func planChunkKey(conn *mysql.Conn, env *collations.Environment, table string) (chunkKey, bool, error) {
 	qr, err := conn.ExecuteFetch("select column_name from information_schema.statistics where table_schema = database() and table_name = "+
 		sqltypes.EncodeStringSQL(table)+" and index_name = 'PRIMARY' order by seq_in_index", 64, false)
 	if err != nil {
@@ -102,16 +159,52 @@ func planChunkKey(conn *mysql.Conn, table string) (chunkKey, bool, error) {
 	if len(qr.Rows) == 0 {
 		return chunkKey{}, false, nil
 	}
-	k := chunkKey{name: qr.Rows[0][0].ToString(), unique: len(qr.Rows) == 1}
-	fr, err := conn.ExecuteFetch("select "+k.ident()+" from "+sqlparser.String(sqlparser.NewIdentifierCS(table))+" where 1 != 1", 0, true)
+	k, ok, err := keyForColumn(conn, env, table, qr.Rows[0][0].ToString())
+	k.unique = len(qr.Rows) == 1
+	if chunkKeyTestHook != nil && ok {
+		chunkKeyTestHook(&k)
+	}
+	return k, ok, err
+}
+
+// chunkKeyTestHook, if set, changes the chunk keys planChunkKey returns.
+var chunkKeyTestHook func(*chunkKey)
+
+// keyForColumn returns a chunkKey for a column of table, or false if Go
+// can't order its values as MySQL does. Allowed are integer, DECIMAL, DATE,
+// DATETIME and TIME columns, BINARY and VARBINARY, and CHAR and VARCHAR in a
+// UTF-8 or ASCII character set with a collation Vitess implements. Not
+// allowed are TIMESTAMP, whose text depends on the session's time zone,
+// floating point, ENUM and SET, which sort by their definition, and BIT and
+// YEAR.
+func keyForColumn(conn *mysql.Conn, env *collations.Environment, table, column string) (chunkKey, bool, error) {
+	qr, err := conn.ExecuteFetch("select data_type, character_set_name, collation_name from information_schema.columns where table_schema = database() and table_name = "+
+		sqltypes.EncodeStringSQL(table)+" and column_name = "+sqltypes.EncodeStringSQL(column), 1, false)
 	if err != nil {
 		return chunkKey{}, false, err
 	}
-	typ := fr.Fields[0].Type
-	switch {
-	case sqltypes.IsSigned(typ):
-	case sqltypes.IsUnsigned(typ):
-		k.unsigned = true
+	if len(qr.Rows) != 1 {
+		return chunkKey{}, false, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "column %s.%s not found", table, column)
+	}
+	k := chunkKey{name: column, env: env, coll: collations.CollationBinaryID}
+	switch dataType := strings.ToLower(qr.Rows[0][0].ToString()); dataType {
+	case "tinyint", "smallint", "mediumint", "int", "bigint", "decimal", "date", "datetime", "time", "binary", "varbinary":
+	case "char", "varchar":
+		charset, collation := qr.Rows[0][1].ToString(), qr.Rows[0][2].ToString()
+		k.coll = env.LookupByName(collation)
+		if !chunkCharsets[charset] || k.coll == collations.Unknown {
+			return chunkKey{}, false, nil
+		}
+		if k.text = colldata.Lookup(k.coll); k.text == nil {
+			return chunkKey{}, false, nil
+		}
+		pr, err := conn.ExecuteFetch("select pad_attribute from information_schema.collations where collation_name = "+sqltypes.EncodeStringSQL(collation), 1, false)
+		if err != nil || len(pr.Rows) != 1 {
+			// Such as on a MySQL without the column.
+			return chunkKey{}, false, nil
+		}
+		k.padSpace = strings.EqualFold(pr.Rows[0][0].ToString(), "PAD SPACE")
+		k.trimSpace = dataType == "char"
 	default:
 		return chunkKey{}, false, nil
 	}
@@ -137,10 +230,18 @@ type chunkScan struct {
 }
 
 // scan is SeedSource.Scan for the chunk.
+//
+// It checks that Go orders the keys it reads as MySQL returned them: each
+// above the one before, or equal to it where the key isn't unique, and the
+// rows that Go takes to share the batch's last key are all among those
+// MySQL finds equal to it. It returns a chunkOrderError if not.
 func (c *chunkScan) scan(ctx context.Context, conn *mysql.Conn, table string, exprs []string, fn func([]sqltypes.Value) error) error {
 	n := len(exprs)
 	sel := "select " + strings.Join(exprs, ", ") + ", " + c.key.ident() + " from " + sqlparser.String(sqlparser.NewIdentifierCS(table))
 	lo := c.after
+	disorder := func(a, b keyVal) error {
+		return &chunkOrderError{table: table, column: c.key.name, a: c.key.format(a), b: c.key.format(b)}
+	}
 	for {
 		where := ""
 		if lo != nil {
@@ -152,7 +253,10 @@ func (c *chunkScan) scan(ctx context.Context, conn *mysql.Conn, table string, ex
 		// so they are passed on only once a later key shows they are
 		// complete, or the batch reached the table's end.
 		var held [][]sqltypes.Value
-		var heldKey keyVal
+		prev, hasPrev := keyVal{}, lo != nil
+		if hasPrev {
+			prev = *lo
+		}
 		got := 0
 		flush := func() error {
 			for _, r := range held {
@@ -169,17 +273,25 @@ func (c *chunkScan) scan(ctx context.Context, conn *mysql.Conn, table string, ex
 			if err != nil {
 				return err
 			}
+			order := 1
+			if hasPrev {
+				if order, err = c.key.compare(k, prev); err != nil {
+					return err
+				}
+				if order < 0 || (order == 0 && (c.key.unique || got == 1)) {
+					return disorder(prev, k)
+				}
+			}
+			prev, hasPrev = k, true
 			if c.key.unique {
-				heldKey = k
 				return fn(row[:n])
 			}
-			if len(held) > 0 && c.key.compare(k, heldKey) != 0 {
+			if order != 0 {
 				if err := flush(); err != nil {
 					return err
 				}
 			}
 			held = append(held, cloneRow(row[:n]))
-			heldKey = k
 			return nil
 		})
 		if err != nil {
@@ -191,23 +303,40 @@ func (c *chunkScan) scan(ctx context.Context, conn *mysql.Conn, table string, ex
 				return err
 			}
 			if got > 0 {
-				c.through, c.hasThrough = heldKey, true
+				c.through, c.hasThrough = prev, true
 			}
 			c.done = true
 			return nil
 		}
 		if !c.key.unique {
 			// Read the last key value's rows whole.
+			want, reread := len(held), 0
 			held = held[:0]
-			err := scanQuery(ctx, conn, sel+" where "+c.key.ident()+" = "+c.key.format(heldKey), func(row []sqltypes.Value) error {
+			err := scanQuery(ctx, conn, sel+" where "+c.key.ident()+" = "+c.key.format(prev), func(row []sqltypes.Value) error {
+				k, err := c.key.parse(row[n])
+				if err != nil {
+					return err
+				}
+				if order, err := c.key.compare(k, prev); err != nil || order != 0 {
+					if err == nil {
+						err = disorder(prev, k)
+					}
+					return err
+				}
+				reread++
 				return fn(row[:n])
 			})
 			if err != nil {
 				return err
 			}
+			if reread < want {
+				// MySQL holds some of the rows Go found equal to be
+				// different.
+				return disorder(prev, prev)
+			}
 		}
-		c.through, c.hasThrough = heldKey, true
-		last := heldKey
+		c.through, c.hasThrough = prev, true
+		last := prev
 		lo = &last
 		if !time.Now().Before(c.deadline) {
 			return nil

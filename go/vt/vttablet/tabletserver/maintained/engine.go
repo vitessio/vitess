@@ -24,6 +24,7 @@ import (
 	"sort"
 	"sync"
 	"time"
+	"vitess.io/vitess/go/mysql/collations"
 
 	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/mysql/sqlerror"
@@ -73,8 +74,9 @@ type Config struct {
 	// SeedChunkDuration bounds how long a seed holds one consistent
 	// snapshot, which holds back InnoDB purge while it lasts. A seed of an
 	// instance whose maintainer is a ChunkMaintainer, of a table whose
-	// primary key leads with an integer column, reads its table in chunks,
-	// each from its own snapshot, held for about this long (see chunk.go).
+	// primary key leads with a column Go orders as MySQL does (see
+	// keyForColumn), reads its table in chunks, each from its own snapshot,
+	// held for about this long (see chunk.go).
 	// Zero seeds every table from one snapshot.
 	SeedChunkDuration time.Duration
 	// SeedBatchRows is how many rows each query of a chunked seed reads.
@@ -142,6 +144,7 @@ type Engine struct {
 	// throttler, if set, is checked before each seed, as throttleApp.
 	throttler   *throttle.Client
 	throttleApp throttlerapp.Name
+	collEnv     *collations.Environment
 }
 
 // NewEngine returns a closed engine. cp connects to the tablet's database,
@@ -161,7 +164,16 @@ func NewEngine(cfg Config, streamer Streamer, cp dbconfigs.Connector, dbName str
 		wake:        make(chan struct{}, 1),
 		seedSem:     make(chan struct{}, cfg.MaxConcurrentSeeds),
 		throttleApp: throttlerapp.MaintainedStateName,
+		collEnv:     collations.MySQL8(),
 	}, nil
+}
+
+// SetCollationEnv sets the collations a chunked seed orders text keys with:
+// the tablet's. The default is MySQL 8's. Call it before Open.
+func (e *Engine) SetCollationEnv(env *collations.Environment) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.collEnv = env
 }
 
 // SetThrottler makes every seed wait until c's throttler lets it start, as
@@ -674,6 +686,12 @@ func (e *Engine) seed(ctx context.Context, cancel context.CancelFunc, in *instan
 		// A missing table or an unsupported one fails the same way until
 		// something changes: count and log only its first failure.
 		quiet = reason != ReasonSeedFailed && in.reason == reason && in.lastErr == err.Error()
+		if reason == ReasonCopy {
+			// Go and MySQL order the table's keys differently: read it
+			// from one snapshot from now on.
+			in.wholeSeeds = true
+			delay = e.cfg.MinRetryDelay
+		}
 		in.failures++
 		in.lastErr = err.Error()
 		in.nextAttempt = time.Now().Add(delay)

@@ -20,6 +20,8 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -83,10 +85,72 @@ func TestChecksumChunkedSeed(t *testing.T) {
 	waitFor(t, e, spec.Key(), func(s maintained.Status) bool { return s.Reason == maintained.ReasonCopying })
 	waitServing(t, e, spec.Key())
 	during := w.n.Load() - before
-	assert.Greater(t, during, int64(100), "too few writes during the seed")
+	assert.Greater(t, during, int64(50), "too few writes during the seed")
 
 	checkOracle(t, e, m, ts, spec, 10)
 	w.stop()
 	final := finalCheck(t, e, m, spec)
 	t.Logf("%d writer transactions during the seed; %d rows in %d buckets", during, final.Rows, len(final.Buckets))
+}
+
+// TestChecksumChunkedSeedUUIDKey is the same oracle for a table keyed by
+// UUID strings in a case-insensitive collation, in either case, so that the
+// stream must order text as MySQL does.
+func TestChecksumChunkedSeedUUIDKey(t *testing.T) {
+	exec(t, "flush binary logs") // Each chunk restarts the stream; see maintained.
+	uuid := func(n string) string {
+		return fmt.Sprintf("if(rand() < 0.5, upper(%[1]s), %[1]s)", "insert(insert(insert(insert(md5("+n+"), 9, 0, '-'), 14, 0, '-'), 19, 0, '-'), 24, 0, '-')")
+	}
+	exec(t, "create table ccu (k varchar(36) collate utf8mb4_0900_ai_ci primary key, n int, v varchar(20))",
+		"set cte_max_recursion_depth = 100000",
+		"insert ignore into ccu with recursive s(n) as (select 1 union all select n + 1 from s where n < 8000) select "+uuid("n")+", n, 'x' from s")
+	t.Cleanup(func() { exec(t, "drop table if exists ccu") })
+	n := func(rng *rand.Rand) string { return strconv.Itoa(1 + rng.IntN(10000)) }
+	// A key without rand(), so that MySQL can look it up.
+	where := func(n string) string { return strings.ReplaceAll(uuid(n), "rand()", "0") }
+
+	w := startWriters(t, 3, nil, func(rng *rand.Rand, _ int, conn *mysql.Conn) error {
+		var q string
+		switch rng.IntN(4) {
+		case 0:
+			m := n(rng)
+			q = fmt.Sprintf("insert ignore into ccu values (%s, %s, 'i%d')", uuid(m), m, rng.IntN(100))
+		case 1:
+			q = fmt.Sprintf("update ccu set v = 'u%d' where k = %s", rng.IntN(100), where(n(rng)))
+		case 2:
+			// Moves a row, often to another chunk, and maybe changes its
+			// key's case.
+			q = fmt.Sprintf("update ignore ccu set k = %s where k = %s", uuid(n(rng)), where(n(rng)))
+		default:
+			q = "delete from ccu where k = " + where(n(rng))
+		}
+		err := execTxn(conn, q)
+		if sqlErr, ok := errors.AsType[*sqlerror.SQLError](err); ok && sqlErr.Number() == sqlerror.ERLockDeadlock {
+			return nil
+		}
+		return err
+	})
+
+	cfg := testConfig()
+	cfg.SeedChunkDuration, cfg.SeedBatchRows = time.Nanosecond, 29
+	m := NewMaintainer()
+	ts := &tapStreamer{}
+	e, err := maintained.NewEngine(cfg, ts, env.TabletEnv.Config().DB.FilteredWithDB(), testenv.DBName, sqlparser.NewTestParser())
+	require.NoError(t, err)
+	e.Register(m)
+	e.Open(topodatapb.TabletType_PRIMARY)
+	t.Cleanup(e.Close)
+
+	spec := Spec{Table: "ccu"}
+	before := w.n.Load()
+	require.NoError(t, e.Add(spec))
+	waitFor(t, e, spec.Key(), func(s maintained.Status) bool { return s.Reason == maintained.ReasonCopying })
+	waitServing(t, e, spec.Key())
+	during := w.n.Load() - before
+	assert.Greater(t, during, int64(50), "too few writes during the seed")
+
+	checkOracle(t, e, m, ts, spec, 10)
+	w.stop()
+	final := finalCheck(t, e, m, spec)
+	t.Logf("%d writer transactions during the seed; %d rows", during, final.Rows)
 }

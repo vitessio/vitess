@@ -60,7 +60,7 @@ func registerMaintainedStateFlags(fs *pflag.FlagSet) {
 	fs.BoolVar(&maintainedState.enabled, "maintained-state", maintainedState.enabled, "Keep maintained-state instances (such as table checksums) current from the binlog stream. Experimental.")
 	fs.DurationVar(&maintainedState.cfg.LockWaitTimeout, "maintained-state-lock-wait-timeout", maintainedState.cfg.LockWaitTimeout, "How long a maintained-state seed waits for its table lock. At least 1s.")
 	fs.IntVar(&maintainedState.cfg.MaxConcurrentSeeds, "maintained-state-max-concurrent-seeds", maintainedState.cfg.MaxConcurrentSeeds, "How many maintained-state seeds may run at once. At least 1.")
-	fs.DurationVar(&maintainedState.cfg.SeedChunkDuration, "maintained-state-seed-chunk-duration", maintainedState.cfg.SeedChunkDuration, "How long a maintained-state seed may hold one consistent snapshot, which holds back InnoDB purge. A table whose primary key leads with an integer column is read in chunks, each from its own snapshot held about this long. 0 reads every table from one snapshot.")
+	fs.DurationVar(&maintainedState.cfg.SeedChunkDuration, "maintained-state-seed-chunk-duration", maintainedState.cfg.SeedChunkDuration, "How long a maintained-state seed may hold one consistent snapshot, which holds back InnoDB purge. A table with a primary key is read in chunks, each from its own snapshot held about this long, if Vitess can order the key's leading column as MySQL does: an integer, decimal, date or time, binary, or UTF-8 or ASCII text column. 0 reads every table from one snapshot.")
 	fs.StringSliceVar(&maintainedState.checksumTables, "maintained-checksum-tables", maintainedState.checksumTables, "Tables of the tablet's database whose row checksums are kept current, comparable between a primary and its replicas at one GTID position. Write keyspace.table to keep a table's checksum only on the tablets of that keyspace; a table without a keyspace is kept on every tablet. Write table:width to also keep a checksum per range of width values of the table's leading primary key column, which must be an integer column. Requires --maintained-state.")
 }
 
@@ -113,6 +113,7 @@ func (tsv *TabletServer) initMaintainedState(flags maintainedStateFlags) error {
 		return vterrors.Wrap(err, "maintained-state")
 	}
 	e.ExportStats(tsv.exporter)
+	e.SetCollationEnv(tsv.env.CollationEnv())
 	e.SetThrottler(throttle.NewBackgroundClient(tsv.lagThrottler, throttlerapp.MaintainedStateName, base.UndefinedScope))
 	e.Register(checksum.NewMaintainer())
 	for _, entry := range flags.checksumTables {

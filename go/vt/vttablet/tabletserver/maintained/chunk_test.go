@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -93,16 +95,118 @@ func checkSum(t *testing.T, e *Engine, key Key, table, column string) {
 	assert.Equal(t, want, c.Value)
 }
 
-// TestEngineChunkedSeedUnderWrites seeds a table in about 30 chunks while
-// writers insert, delete and move rows all over its key range, so row
-// changes land in the value, in the newest chunk, across the two, and above
-// both. The sum of the keys maintained must equal a fresh one at the same
-// position: during the writes and once they stop.
+// TestEngineChunkedSeedUnderWrites: a chunked seed of a table that writers
+// change throughout, with inserts, deletes, and updates that move rows
+// between chunks, must give the same sum as a snapshot at the same position.
 func TestEngineChunkedSeedUnderWrites(t *testing.T) {
 	exec(t, "create table mt20 (id bigint primary key, b varchar(10))", "set cte_max_recursion_depth = 100000",
 		"insert into mt20 with recursive s(n) as (select 1 union all select n + 1 from s where n < 20000) select n, 'x' from s")
 	t.Cleanup(func() { exec(t, "drop table if exists mt20") })
+	exec(t, "flush binary logs") // See TestEngineChunkedSeedKeyTypes.
+	// Each chunk restarts the stream, which the race detector slows most.
+	batch := 97
+	if race.Enabled {
+		batch = 397
+	}
+	chunkedSeedUnderWrites(t, "mt20", "id", batch, 15000/batch, func(rng *rand.Rand) string {
+		id := func() int { return 1 + rng.IntN(25000) }
+		switch rng.IntN(4) {
+		case 0:
+			return fmt.Sprintf("insert ignore into mt20 values (%d, 'i')", id())
+		case 1:
+			return fmt.Sprintf("delete from mt20 where id = %d", id())
+		default:
+			// Moves a row, often to another chunk.
+			return fmt.Sprintf("update ignore mt20 set id = %d where id = %d", id(), id())
+		}
+	})
+}
 
+// TestEngineChunkedSeedKeyTypes runs the same test with chunk keys of other
+// types. Each table's first column, n, is what the test sums; k, the key,
+// is a function of n, so writers can insert, delete and move rows by n.
+func TestEngineChunkedSeedKeyTypes(t *testing.T) {
+	for _, tc := range []struct {
+		name, column string
+		// key returns the key for n, an SQL expression. Where a
+		// collation makes several keys equal, rand() picks one, so the
+		// stream sees all of them.
+		key func(n string) string
+	}{{
+		// UUIDs, in either case.
+		name:   "uuid_ci",
+		column: "varchar(36) collate utf8mb4_0900_ai_ci",
+		key: func(n string) string {
+			return fmt.Sprintf("if(rand() < 0.5, upper(%[1]s), %[1]s)", "insert(insert(insert(insert(md5("+n+"), 9, 0, '-'), 14, 0, '-'), 19, 0, '-'), 24, 0, '-')")
+		},
+	}, {
+		// PAD SPACE, with trailing spaces and accents that compare equal.
+		name:   "general_ci",
+		column: "varchar(40) collate utf8mb4_general_ci",
+		key: func(n string) string {
+			return fmt.Sprintf("concat(if(rand() < 0.5, 'é', 'E'), md5(%[1]s), if(%[1]s %% 3 = 0, '  ', ''))", n)
+		},
+	}, {
+		name:   "char_bin",
+		column: "char(36) collate utf8mb4_bin",
+		key:    func(n string) string { return fmt.Sprintf("concat(md5(%[1]s), if(%[1]s %% 4 = 0, ' ', ''))", n) },
+	}, {
+		// Some values end in zero bytes, which the binlog leaves out.
+		name:   "binary16",
+		column: "binary(16)",
+		key: func(n string) string {
+			return fmt.Sprintf("if(%[1]s %% 5 = 0, substr(unhex(md5(%[1]s)), 1, 14), unhex(md5(%[1]s)))", n)
+		},
+	}, {
+		name:   "datetime6",
+		column: "datetime(6)",
+		key: func(n string) string {
+			return fmt.Sprintf("timestampadd(microsecond, conv(substr(md5(%s), 1, 10), 16, 10), '2000-01-01')", n)
+		},
+	}, {
+		name:   "decimal",
+		column: "decimal(20,4)",
+		key:    func(n string) string { return fmt.Sprintf("conv(substr(md5(%s), 1, 12), 16, 10) / 10000 - 1e10", n) },
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			table := "mtk_" + tc.name
+			firstColumn[table] = "n"
+			exec(t, "drop table if exists "+table, "create table "+table+" (n bigint not null, k "+tc.column+", primary key (k))",
+				"set cte_max_recursion_depth = 100000",
+				"insert ignore into "+table+" with recursive s(n) as (select 1 union all select n + 1 from s where n < 4000) select n, "+tc.key("n")+" from s")
+			t.Cleanup(func() { exec(t, "drop table if exists "+table) })
+			// Each chunk restarts the stream, and MySQL reads the current
+			// binlog file from its start to find a GTID position: start
+			// each case with a short file.
+			exec(t, "flush binary logs")
+			batch := 53
+			if race.Enabled {
+				batch = 151
+			}
+			chunkedSeedUnderWrites(t, table, "n", batch, 2000/batch, func(rng *rand.Rand) string {
+				n := func() string { return strconv.Itoa(1 + rng.IntN(5000)) }
+				// A key without rand(), so that MySQL can look it up.
+				where := func(n string) string { return strings.ReplaceAll(tc.key(n), "rand()", "0") }
+				switch rng.IntN(4) {
+				case 0:
+					m := n()
+					return fmt.Sprintf("insert ignore into %s values (%s, %s)", table, m, tc.key(m))
+				case 1:
+					return fmt.Sprintf("delete from %s where k = %s", table, where(n()))
+				default:
+					// Moves a row, often to another chunk.
+					return fmt.Sprintf("update ignore %s set k = %s where k = %s", table, tc.key(n()), where(n()))
+				}
+			})
+		})
+	}
+}
+
+// chunkedSeedUnderWrites seeds table in chunks of batch rows while three
+// writers run write's statements, and checks the instance's sum of column
+// against snapshots, at the snapshots' positions.
+func chunkedSeedUnderWrites(t *testing.T, table, column string, batch, minChunks int, write func(*rand.Rand) string) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	var txns atomic.Int64
@@ -118,18 +222,8 @@ func TestEngineChunkedSeedUnderWrites(t *testing.T) {
 				}
 				defer conn.Close()
 				rng := rand.New(rand.NewPCG(20, uint64(w)))
-				id := func() int { return 1 + rng.IntN(25000) }
 				for ctx.Err() == nil {
-					var q string
-					switch rng.IntN(4) {
-					case 0:
-						q = fmt.Sprintf("insert ignore into mt20 values (%d, 'i')", id())
-					case 1:
-						q = fmt.Sprintf("delete from mt20 where id = %d", id())
-					default:
-						// Moves a row, often to another chunk.
-						q = fmt.Sprintf("update ignore mt20 set id = %d where id = %d", id(), id())
-					}
+					q := write(rng)
 					if _, err := conn.ExecuteFetch(q, 0, false); !assert.NoError(t, err, q) {
 						return
 					}
@@ -142,20 +236,15 @@ func TestEngineChunkedSeedUnderWrites(t *testing.T) {
 	stop := func() { cancel(); <-done }
 	defer stop()
 
-	// Each chunk restarts the stream, which the race detector slows most.
-	batch := 97
-	if race.Enabled {
-		batch = 397
-	}
 	gs := &gatedStreamer{inner: vse}
-	e := newChunkEngine(t, "MaintainedChunkedWritesTest", gs, batch)
-	key := rowCountSpec{table: "mt20"}.Key()
+	e := newChunkEngine(t, "MaintainedChunkedWritesTest_"+table, gs, batch)
+	key := rowCountSpec{table: table}.Key()
 	before := txns.Load()
-	require.NoError(t, e.Add(rowCountSpec{table: "mt20"}))
+	require.NoError(t, e.Add(rowCountSpec{table: table}))
 	waitFor(t, e, key, func(s Status) bool { return s.Reason == ReasonCopying && s.CopiedThrough != "" })
 	waitServing(t, e, key)
 	chunks, during := e.stats.seedChunks.Get(), txns.Load()-before
-	assert.Greater(t, chunks, int64(15000/batch))
+	assert.Greater(t, chunks, int64(minChunks))
 	assert.Greater(t, during, int64(200), "too few writes during the seed")
 
 	// Under writes: hold the stream back while a snapshot is taken, so the
@@ -163,7 +252,7 @@ func TestEngineChunkedSeedUnderWrites(t *testing.T) {
 	exact := 0
 	for range 10 {
 		gs.gate.Lock()
-		want, pos := snapshotSum(t, "mt20", "id")
+		want, pos := snapshotSum(t, table, column)
 		captured := make(chan Capture, 1)
 		go func() {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -181,7 +270,7 @@ func TestEngineChunkedSeedUnderWrites(t *testing.T) {
 	}
 	assert.GreaterOrEqual(t, exact, 5)
 	stop()
-	checkSum(t, e, key, "mt20", "id")
+	checkSum(t, e, key, table, column)
 	t.Logf("%d chunks; %d writer transactions during the seed, %d in all; %d exact captures", chunks, during, txns.Load(), exact)
 }
 
@@ -204,10 +293,10 @@ func TestEngineChunkedSeedCompositeKey(t *testing.T) {
 	checkSum(t, e, key, "mt21", "a")
 }
 
-// TestEngineChunkedSeedFallsBack: a table whose key doesn't lead with an
-// integer column is seeded from one snapshot.
+// TestEngineChunkedSeedFallsBack: a table whose key Go can't order as MySQL
+// does, here text in latin1, is seeded from one snapshot.
 func TestEngineChunkedSeedFallsBack(t *testing.T) {
-	exec(t, "create table mt22 (k varchar(10) primary key)", "insert into mt22 values ('a'), ('bb'), ('ccc')")
+	exec(t, "create table mt22 (k varchar(10) character set latin1 primary key)", "insert into mt22 values ('a'), ('bb'), ('ccc')")
 	t.Cleanup(func() { exec(t, "drop table if exists mt22") })
 	e := newChunkEngine(t, "MaintainedChunkedFallbackTest", vse, 2)
 	key := rowCountSpec{table: "mt22"}.Key()
