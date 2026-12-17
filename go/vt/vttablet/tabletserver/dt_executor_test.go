@@ -222,6 +222,45 @@ func TestExecutorPrepareConnFailure(t *testing.T) {
 	require.EqualError(t, err, "VT10002: atomic distributed transaction not allowed: cannot prepare the transaction on a closed connection")
 }
 
+// TestExecutorPrepareConnFailureWithConcurrentTableCheck runs IsEmptyForTable,
+// as Online DDL's force cut-over does, while Prepare rolls back a transaction
+// on a closed connection. The rollback clears the connection's transaction
+// state, so it must not happen while the connection is still in the prepared
+// pool. Run with -race.
+func TestExecutorPrepareConnFailureWithConcurrentTableCheck(t *testing.T) {
+	ctx := t.Context()
+	txe, tsv, _, closer := newTestTxExecutor(t, ctx)
+	defer closer()
+
+	txid := newTxForPrep(ctx, tsv)
+
+	// taint the connection.
+	sc, err := tsv.te.txPool.GetAndLock(ctx, txid, "adding query property")
+	require.NoError(t, err)
+	sc.Unlock()
+	sc.dbConn.Close()
+
+	done := make(chan struct{})
+	checkerDone := make(chan struct{})
+	go func() {
+		defer close(checkerDone)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				tsv.te.preparedPool.IsEmptyForTable("test_table")
+			}
+		}
+	}()
+
+	err = txe.Prepare(txid, "aa")
+	close(done)
+	<-checkerDone
+	require.EqualError(t, err, "VT10002: atomic distributed transaction not allowed: cannot prepare the transaction on a closed connection")
+	assert.True(t, tsv.te.preparedPool.IsEmptyForTable("test_table"))
+}
+
 func TestTxExecutorCommit(t *testing.T) {
 	ctx := t.Context()
 	txe, tsv, _, closer := newTestTxExecutor(t, ctx)

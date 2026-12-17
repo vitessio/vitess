@@ -121,17 +121,20 @@ func (dte *DTExecutor) Prepare(transactionID int64, dtid string) error {
 		if qr != nil {
 			act, _, _, _ := qr.GetAction("", "", nil, sqlparser.MarginComments{})
 			if act != rules.QRContinue {
-				dte.te.txPool.RollbackAndRelease(dte.ctx, conn)
 				dte.te.preparedPool.FetchForRollback(dtid)
+				dte.te.txPool.RollbackAndRelease(dte.ctx, conn)
 				return vterrors.VT10002("cannot prepare the transaction due to query rule")
 			}
 		}
 	}
 
 	// If OnlineDDL killed the connection. We should avoid the prepare for it.
+	// Take the connection out of the prepared pool before rolling it back:
+	// the rollback clears its transaction state, which IsEmptyForTable reads
+	// for every connection still in the pool.
 	if conn.IsClosed() {
-		dte.te.txPool.RollbackAndRelease(dte.ctx, conn)
 		dte.te.preparedPool.FetchForRollback(dtid)
+		dte.te.txPool.RollbackAndRelease(dte.ctx, conn)
 		return vterrors.VT10002("cannot prepare the transaction on a closed connection")
 	}
 
