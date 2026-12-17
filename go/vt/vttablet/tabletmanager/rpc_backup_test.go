@@ -787,4 +787,41 @@ func TestBackupRestoresPrimaryReadWrite(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, fake.ReadOnly, "read_only should remain true when another tablet is shard primary")
 	})
+
+	t.Run("primary that started read_only stays read_only", func(t *testing.T) {
+		ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_PRIMARY)
+		useFakeBackupStorage(t)
+		fake.ReadOnly = true
+		mysqlctl.BackupRestoreEngineMap[primaryDrainEngine] = &duringBackupEngine{
+			FakeBackupEngine: mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine),
+			during: func() {
+				fake.SuperReadOnly.Store(false)
+				fake.ReadOnly = true
+			},
+		}
+
+		err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{AllowPrimary: true, BackupEngine: new(primaryDrainEngine)})
+		require.NoError(t, err)
+		assert.True(t, fake.ReadOnly, "read_only should remain true when primary entered backup read-only")
+	})
+
+	t.Run("fails when shard record cannot be read", func(t *testing.T) {
+		ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_PRIMARY)
+		useFakeBackupStorage(t)
+		mysqlctl.BackupRestoreEngineMap[primaryDrainEngine] = &duringBackupEngine{
+			FakeBackupEngine: mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine),
+			during: func() {
+				fake.SuperReadOnly.Store(false)
+				fake.ReadOnly = true
+				require.NoError(t, tm.TopoServer.DeleteShard(ctx, "ks", "0"))
+			},
+		}
+
+		err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{AllowPrimary: true, BackupEngine: new(primaryDrainEngine)})
+		require.ErrorContains(t, err, "failed to verify shard primary before restoring read-write")
+		assert.True(t, fake.ReadOnly, "read_only should remain true when shard primary verification fails")
+		ti, getErr := tm.TopoServer.GetTablet(ctx, tm.Tablet().Alias)
+		require.NoError(t, getErr)
+		assert.Equal(t, topodatapb.TabletType_BACKUP, ti.Type)
+	})
 }
