@@ -220,7 +220,6 @@ func (h *Horizon) computesRowByRow(ctx *plancontext.PlanningContext) bool {
 	return !(isSel && sel.Having != nil) &&
 		len(qp.OrderExprs) == 0 &&
 		!qp.NeedsAggregation() &&
-		!qp.HasWindow &&
 		!isDistinctAST(h.Query) &&
 		h.Query.GetLimit() == nil
 }
