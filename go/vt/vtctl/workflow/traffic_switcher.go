@@ -72,9 +72,6 @@ const (
 	// may only do a partial refresh. Because in some cases it's unsafe to switch the traffic
 	// if some tablets do not refresh, we may need to look for partial results and produce
 	// an error (with the provided details of WHY) if we see them.
-	// Side note: the default lock/lease TTL in etcd is 60s so the default tablet refresh
-	// timeout of 60s can cause us to lose our keyspace lock before completing the
-	// operation too.
 	shardTabletRefreshTimeout = time.Duration(30 * time.Second)
 
 	// Use pt-osc's naming convention, this format also ensures vstreamer ignores such tables.
