@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"syscall"
 	"testing"
@@ -64,59 +65,20 @@ func TestPRSRefusedWhileShardPrimaryRestores(t *testing.T) {
 	t.Cleanup(func() { utils.TeardownCluster(clusterInstance) })
 	tablets := clusterInstance.Keyspaces[0].Shards[0].Vttablets
 	oldPrimary, primaryElect := tablets[0], tablets[1]
-	replicas := tablets[1:]
 
-	// The backup that the old primary will start restoring from.
-	out, err := clusterInstance.VtctldClientProcess.ExecuteCommandWithOutput("Backup", tablets[2].Alias)
-	require.NoError(t, err, out)
-	utils.ConfirmReplication(t, oldPrimary, replicas)
-	rowsBefore := rowCount(ctx, t, oldPrimary)
-
-	// The replicas keep receiving but stop applying, which is what a replica that lags
-	// behind its primary looks like. The receiver of the primary-elect stops too, so that
-	// only the other two replicas receive the transactions.
-	for _, tablet := range replicas {
-		utils.RunSQL(ctx, t, "STOP REPLICA SQL_THREAD", tablet)
-	}
-	utils.RunSQL(ctx, t, "STOP REPLICA IO_THREAD", primaryElect)
-	ackedBefore := semiSyncAcknowledgedTransactions(ctx, t, oldPrimary)
-	for i := range acknowledgedRows {
-		utils.RunSQL(ctx, t, utils.GetInsertQuery(1001+i), oldPrimary)
-	}
-	require.Equal(t, acknowledgedRows, semiSyncAcknowledgedTransactions(ctx, t, oldPrimary)-ackedBefore,
-		"the old primary should have committed every transaction after a replica acknowledged it")
+	rowsBefore := commitWhileReplicasLag(ctx, t, clusterInstance, tablets)
 
 	// The old primary loses its data and restarts into a restore that does not finish.
 	stallRestore(t, clusterInstance, oldPrimary, backupRoot)
 	require.Equal(t, oldPrimary.Alias, utils.GetShardPrimary(t, clusterInstance).Alias, "the shard record should still name the restoring tablet")
 
-	out, err = utils.Prs(t, clusterInstance, primaryElect)
+	out, err := utils.Prs(t, clusterInstance, primaryElect)
 	require.Equal(t, oldPrimary.Alias, utils.GetShardPrimary(t, clusterInstance).Alias,
 		"PlannedReparentShard promoted a replica while the shard primary was restoring:\n%s", out)
 	require.Error(t, err)
-	assert.Contains(t, out, "restoring from a backup")
+	assert.Contains(t, out, "is restoring from a backup")
 
-	// Let the appliers run again, as they would, and recover the way the error says to.
-	for _, tablet := range replicas {
-		utils.RunSQL(ctx, t, "START REPLICA SQL_THREAD", tablet)
-	}
-	out, err = utils.ErsIgnoreTablet(clusterInstance, nil, "90s", "30s", []*cluster.Vttablet{oldPrimary}, false)
-	require.NoError(t, err, out)
-
-	newPrimary := utils.GetShardPrimary(t, clusterInstance)
-	require.NotEqual(t, oldPrimary.Alias, newPrimary.Alias)
-	wantRows := rowsBefore + acknowledgedRows
-	assert.Equal(t, wantRows, rowCount(ctx, t, newPrimary), "transactions that the old primary acknowledged are missing on the new primary")
-	for _, tablet := range replicas {
-		if tablet.Alias == newPrimary.Alias {
-			continue
-		}
-		assert.EventuallyWithT(t, func(c *assert.CollectT) {
-			n, err := queryRowCount(ctx, tablet)
-			require.NoError(c, err)
-			assert.Equal(c, wantRows, n, "%s", tablet.Alias)
-		}, 30*time.Second, 200*time.Millisecond)
-	}
+	recoverWithERS(ctx, t, clusterInstance, tablets, []*cluster.Vttablet{oldPrimary}, rowsBefore)
 }
 
 // stallRestore kills the tablet, wipes its data directory and starts it again with
@@ -127,11 +89,7 @@ func TestPRSRefusedWhileShardPrimaryRestores(t *testing.T) {
 // the tablet is RESTORE. A cleanup registered here lets the restore fail when the test ends,
 // or when an assertion below fails, so that the vttablet is not left waiting on the FIFO.
 func stallRestore(t *testing.T, clusterInstance *cluster.LocalProcessCluster, tablet *cluster.Vttablet, backupRoot string) {
-	utils.KillTablet(t, tablet)
-	require.Eventually(t, func() bool {
-		// mysqld may still be writing to the directory right after it was killed.
-		return os.RemoveAll(tablet.MysqlctlProcess.BasePath()) == nil
-	}, 30*time.Second, 200*time.Millisecond, "could not remove the data directory of %s", tablet.Alias)
+	wipeDataDirectory(t, tablet)
 
 	require.NoError(t, os.CopyFS(backupRoot, os.DirFS(tablet.VttabletProcess.FileBackupStorageRoot)))
 	manifests, err := filepath.Glob(filepath.Join(backupRoot, utils.KeyspaceName, utils.ShardName, "*", "MANIFEST"))
@@ -153,17 +111,132 @@ func stallRestore(t *testing.T, clusterInstance *cluster.LocalProcessCluster, ta
 	})
 	tablet.VttabletProcess.FileBackupStorageRoot = backupRoot
 
+	startRestoring(t, tablet)
+	waitForTabletType(t, clusterInstance, tablet, "RESTORE")
+}
+
+// restoreFromBackup kills the tablet, wipes its data directory and starts it again with
+// --restore_from_backup, and returns once the restore has finished and the tablet is a REPLICA.
+func restoreFromBackup(t *testing.T, clusterInstance *cluster.LocalProcessCluster, tablet *cluster.Vttablet) {
+	wipeDataDirectory(t, tablet)
+	startRestoring(t, tablet)
+	waitForTabletType(t, clusterInstance, tablet, "REPLICA")
+}
+
+// wipeDataDirectory kills the tablet and removes its data directory.
+func wipeDataDirectory(t *testing.T, tablet *cluster.Vttablet) {
+	utils.KillTablet(t, tablet)
+	require.Eventually(t, func() bool {
+		// mysqld may still be writing to the directory right after it was killed.
+		return os.RemoveAll(tablet.MysqlctlProcess.BasePath()) == nil
+	}, 30*time.Second, 200*time.Millisecond, "could not remove the data directory of %s", tablet.Alias)
+}
+
+// startRestoring starts mysqld on an empty data directory and the vttablet with --restore_from_backup.
+func startRestoring(t *testing.T, tablet *cluster.Vttablet) {
 	tablet.MysqlctlProcess.InitMysql = true
 	require.NoError(t, tablet.MysqlctlProcess.Start())
 	tablet.VttabletProcess.SupportsBackup = true
 	tablet.VttabletProcess.ServingStatus = ""
 	require.NoError(t, tablet.VttabletProcess.Setup())
+}
 
-	restoring := regexp.MustCompile(`"type":\s*"RESTORE"`)
+func waitForTabletType(t *testing.T, clusterInstance *cluster.LocalProcessCluster, tablet *cluster.Vttablet, tabletType string) {
+	want := regexp.MustCompile(`"type":\s*"` + tabletType + `"`)
 	require.Eventually(t, func() bool {
 		out, err := clusterInstance.VtctldClientProcess.ExecuteCommandWithOutput("GetTablet", tablet.Alias)
-		return err == nil && restoring.MatchString(out)
-	}, 90*time.Second, 500*time.Millisecond, "%s never became RESTORE", tablet.Alias)
+		return err == nil && want.MatchString(out)
+	}, 120*time.Second, 500*time.Millisecond, "%s never became %s", tablet.Alias, tabletType)
+}
+
+// commitWhileReplicasLag takes a backup, makes the replicas lag, and commits acknowledgedRows transactions on the
+// old primary, tablets[0], which every one of them has been acknowledged by a replica. The replicas keep receiving
+// but stop applying, which is what a replica that lags behind its primary looks like. The receiver of the
+// primary-elect, tablets[1], stops too, so that only the other two replicas receive the transactions. It returns
+// the number of rows before the transactions.
+func commitWhileReplicasLag(ctx context.Context, t *testing.T, clusterInstance *cluster.LocalProcessCluster, tablets []*cluster.Vttablet) int {
+	oldPrimary, primaryElect := tablets[0], tablets[1]
+	replicas := tablets[1:]
+
+	// The backup that the old primary will restore from.
+	out, err := clusterInstance.VtctldClientProcess.ExecuteCommandWithOutput("Backup", tablets[2].Alias)
+	require.NoError(t, err, out)
+	utils.ConfirmReplication(t, oldPrimary, replicas)
+	rowsBefore := rowCount(ctx, t, oldPrimary)
+
+	for _, tablet := range replicas {
+		utils.RunSQL(ctx, t, "STOP REPLICA SQL_THREAD", tablet)
+	}
+	utils.RunSQL(ctx, t, "STOP REPLICA IO_THREAD", primaryElect)
+	ackedBefore := semiSyncAcknowledgedTransactions(ctx, t, oldPrimary)
+	for i := range acknowledgedRows {
+		utils.RunSQL(ctx, t, utils.GetInsertQuery(1001+i), oldPrimary)
+	}
+	require.Equal(t, acknowledgedRows, semiSyncAcknowledgedTransactions(ctx, t, oldPrimary)-ackedBefore,
+		"the old primary should have committed every transaction after a replica acknowledged it")
+
+	return rowsBefore
+}
+
+// recoverWithERS lets the appliers of the replicas, tablets[1:], run again, as they would, and recovers the way the
+// PRS error says to: with EmergencyReparentShard, which ignores the given tablets. It checks that every transaction
+// that the old primary acknowledged is on the new primary and, in time, on every tablet that was not ignored.
+func recoverWithERS(ctx context.Context, t *testing.T, clusterInstance *cluster.LocalProcessCluster, tablets, ignored []*cluster.Vttablet, rowsBefore int) {
+	oldPrimary := tablets[0]
+	for _, tablet := range tablets[1:] {
+		utils.RunSQL(ctx, t, "START REPLICA SQL_THREAD", tablet)
+	}
+	out, err := utils.ErsIgnoreTablet(clusterInstance, nil, "90s", "30s", ignored, false)
+	require.NoError(t, err, out)
+
+	newPrimary := utils.GetShardPrimary(t, clusterInstance)
+	require.NotEqual(t, oldPrimary.Alias, newPrimary.Alias)
+	wantRows := rowsBefore + acknowledgedRows
+	assert.Equal(t, wantRows, rowCount(ctx, t, newPrimary), "transactions that the old primary acknowledged are missing on the new primary")
+	for _, tablet := range tablets {
+		if tablet.Alias == newPrimary.Alias || slices.Contains(ignored, tablet) {
+			continue
+		}
+		assert.EventuallyWithT(t, func(c *assert.CollectT) {
+			n, err := queryRowCount(ctx, tablet)
+			require.NoError(c, err)
+			assert.Equal(c, wantRows, n, "%s", tablet.Alias)
+		}, 60*time.Second, 200*time.Millisecond)
+	}
+}
+
+// TestPRSRefusedWhenReplicasHoldUnappliedTransactions checks that PlannedReparentShard does not promote a replica
+// that is missing transactions that other replicas have received but not applied.
+//
+// The shard primary lost its data directory and restored from a backup, so it is a REPLICA that is behind, while the
+// shard record still names it as primary. There is no PRIMARY tablet, so PlannedReparentShard takes the
+// no-clear-primary path. Every transaction that the old primary acknowledged was acknowledged by a replica, but the
+// primary-elect never received them: only the other two replicas did, and they have not applied them yet. Every
+// executed position is the same as the primary-elect's or behind it, so only the received positions show that
+// promoting the primary-elect would discard the transactions.
+//
+// The PRS has to be refused, and EmergencyReparentShard has to recover every acknowledged transaction.
+func TestPRSRefusedWhenReplicasHoldUnappliedTransactions(t *testing.T) {
+	endtoendutils.SkipIfBinaryIsBelowVersion(t, 25, "vtctld")
+	ctx := t.Context()
+	clusterInstance := utils.SetupReparentCluster(t, policy.DurabilitySemiSync)
+	t.Cleanup(func() { utils.TeardownCluster(clusterInstance) })
+	tablets := clusterInstance.Keyspaces[0].Shards[0].Vttablets
+	oldPrimary, primaryElect := tablets[0], tablets[1]
+
+	rowsBefore := commitWhileReplicasLag(ctx, t, clusterInstance, tablets)
+
+	// The old primary loses its data and restores from the backup, which does not have the transactions.
+	restoreFromBackup(t, clusterInstance, oldPrimary)
+	require.Equal(t, oldPrimary.Alias, utils.GetShardPrimary(t, clusterInstance).Alias, "the shard record should still name the restored tablet")
+
+	out, err := utils.Prs(t, clusterInstance, primaryElect)
+	require.Equal(t, oldPrimary.Alias, utils.GetShardPrimary(t, clusterInstance).Alias,
+		"PlannedReparentShard promoted a replica that is missing transactions that other replicas hold:\n%s", out)
+	require.Error(t, err)
+	assert.Contains(t, out, "contains transactions not found in primary-elect")
+
+	recoverWithERS(ctx, t, clusterInstance, tablets, nil, rowsBefore)
 }
 
 // semiSyncAcknowledgedTransactions returns how many transactions the primary has committed
