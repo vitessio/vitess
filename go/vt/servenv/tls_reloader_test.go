@@ -319,6 +319,59 @@ func TestTLSReloaderReloadsAfterACRLOnlyReload(t *testing.T) {
 	require.NoError(t, res.serverErr, "the reload must apply the CRL that the file holds again")
 }
 
+// TestTLSReloaderReloadsTheCRLOfAReloadedConfig checks that a reload of
+// the CRL alone that follows a reload of every file, as a SIGHUP follows
+// one on --tls-reload-interval for vtgate's MySQL server without
+// --tls-reload-on-sighup, applies the CRL to the config that reload
+// built, and validates it under the CA that reload read, rather than
+// under the certificate, key and CA the server started with.
+func TestTLSReloaderReloadsTheCRLOfAReloadedConfig(t *testing.T) {
+	oldCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
+	newCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
+	files := liveTLSFiles(t)
+	installTLSFiles(t, files, oldCerts)
+
+	var sink configSink
+	reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
+	require.NoError(t, err)
+
+	// Every file rotates and is reloaded, as on the interval, but for the
+	// CRL, which stays the old CA's and revokes none of the new clients.
+	installTLSFiles(t, files, newCerts)
+	copyFile(t, files.CRL, oldCerts.ClientCRL)
+	require.NoError(t, reloader.Reload(false))
+	require.Equal(t, 2, sink.count())
+	client := func(cert, key string) *tls.Config {
+		config, err := vttls.ClientConfig(vttls.VerifyIdentity, cert, key, newCerts.ServerCA, "", newCerts.ServerName, tls.VersionTLS12)
+		require.NoError(t, err)
+		return config
+	}
+	res := tryTLSHandshake(t, sink.current(), client(newCerts.RevokedClientCert, newCerts.RevokedClientKey))
+	require.NoError(t, res.serverErr, "the client must be accepted before the CRL revokes it for this test to be meaningful")
+
+	// The new CA's CRL, but for one bit of its signature, is refused: it
+	// is the new CA that it is validated under, and the old CA, which
+	// does not issue it, would pass over it.
+	b, err := os.ReadFile(newCerts.ClientCRL)
+	require.NoError(t, err)
+	block, _ := pem.Decode(b)
+	require.NotNil(t, block)
+	block.Bytes[len(block.Bytes)-1] ^= 1
+	require.NoError(t, os.WriteFile(files.CRL, pem.EncodeToMemory(block), 0o600))
+	require.Error(t, reloader.ReloadCRL(), "the CA that the last reload read must not validate the CRL")
+	require.Equal(t, 2, sink.count(), "the previous config must stay in place")
+
+	// The new CA's CRL is applied to the config that the reload built.
+	copyFile(t, files.CRL, newCerts.ClientCRL)
+	require.NoError(t, reloader.ReloadCRL())
+	require.Equal(t, 3, sink.count())
+	assert.Equal(t, readCert(t, newCerts.ServerCert).Raw, sink.leaf(), "the server must keep the certificate that the last reload loaded")
+	res = tryTLSHandshake(t, sink.current(), client(newCerts.ClientCert, newCerts.ClientKey))
+	require.NoError(t, res.serverErr, "the server must keep the CA that the last reload loaded")
+	res = tryTLSHandshake(t, sink.current(), client(newCerts.RevokedClientCert, newCerts.RevokedClientKey))
+	require.ErrorContains(t, res.serverErr, "Certificate revoked", "the server must check clients against the reloaded CRL")
+}
+
 func TestTLSReloaderReloadsPeriodically(t *testing.T) {
 	oldCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
 	newCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
@@ -359,7 +412,8 @@ func TestTLSReloaderSkipsUnchangedFilesUnlessForced(t *testing.T) {
 // a CA file replaced between Reload's pre-load digest and its config
 // load is recorded with the digest of what was loaded, rather than the
 // digest read before the replacement, which would have later reloads
-// take the files for unchanged.
+// take the files for unchanged, and that the config handed over and the
+// CA kept for the CRL reloads are of the replaced file as well.
 func TestTLSReloaderDigestsConsistentlyDespiteRaceOnCAChange(t *testing.T) {
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	otherCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
@@ -385,9 +439,54 @@ func TestTLSReloaderDigestsConsistentlyDespiteRaceOnCAChange(t *testing.T) {
 	require.NoError(t, reloader.Reload(true))
 	require.True(t, fired, "the hook must have run for this test to be meaningful")
 
-	want, _, err := reloader.digest()
+	want, caPEM, err := reloader.digest()
 	require.NoError(t, err)
 	require.Equal(t, want, reloader.fingerprint, "the recorded digest must be of the files that were actually loaded")
+
+	// The digest is recorded with the config built from those files: a
+	// reload that recorded it and kept the previous config, or the
+	// previous CA, would have later reloads keep them for good.
+	require.Equal(t, 2, sink.count(), "the reload must hand over a config")
+	assert.Equal(t, caPEM, reloader.caPEM, "the CA kept for the CRL reloads must be the one that was loaded")
+	client, err := vttls.ClientConfig(vttls.VerifyIdentity, otherCerts.ClientCert, otherCerts.ClientKey, certs.ServerCA, "", certs.ServerName, tls.VersionTLS12)
+	require.NoError(t, err)
+	res := tryTLSHandshake(t, sink.current(), client)
+	require.NoError(t, res.serverErr, "the config handed over must trust the CA that was loaded")
+}
+
+// TestTLSReloaderServesTheChainOfTheServerCAFile checks that the config
+// a reloader hands over presents the certificates of the server CA file
+// after the server's own, when it starts and after a reload: a client
+// that trusts the root CA alone cannot verify the server without them.
+func TestTLSReloaderServesTheChainOfTheServerCAFile(t *testing.T) {
+	oldRoot, newRoot := t.TempDir(), t.TempDir()
+	oldCerts := tlstest.CreateClientServerCertPairs(oldRoot)
+	newCerts := tlstest.CreateClientServerCertPairs(newRoot)
+	files := liveTLSFiles(t)
+	installTLSFiles(t, files, oldCerts)
+
+	var sink configSink
+	reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
+	require.NoError(t, err)
+
+	// requireChain checks that the server presents the intermediate CA
+	// that issued its certificate, of certs, to a client that trusts the
+	// root CA under root alone.
+	requireChain := func(root string, certs tlstest.ClientServerKeyPairs) {
+		t.Helper()
+		client, err := vttls.ClientConfig(vttls.VerifyIdentity, certs.ClientCert, certs.ClientKey, path.Join(root, "ca-cert.pem"), "", certs.ServerName, tls.VersionTLS12)
+		require.NoError(t, err)
+		res := tryTLSHandshake(t, sink.current(), client)
+		require.NoError(t, res.clientErr, "the server must present the chain from its certificate to the root")
+		require.NoError(t, res.serverErr)
+		require.Len(t, res.state.PeerCertificates, 2)
+		assert.Equal(t, readCert(t, certs.ServerCA).Raw, res.state.PeerCertificates[1].Raw)
+	}
+	requireChain(oldRoot, oldCerts)
+
+	installTLSFiles(t, files, newCerts)
+	require.NoError(t, reloader.Reload(false))
+	requireChain(newRoot, newCerts)
 }
 
 func TestTLSReloaderKeepsConfigOnError(t *testing.T) {

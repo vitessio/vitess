@@ -1589,6 +1589,7 @@ func TestQueryExecutorTableAclEmbeddedReads(t *testing.T) {
 	defer db.Close()
 	db.AddQueryPattern("(?is)create table .*", &sqltypes.Result{})
 	db.AddQueryPattern("(?is)create view .*", &sqltypes.Result{})
+	db.AddQueryPattern("(?is)alter table .*", &sqltypes.Result{})
 	db.AddQueryPattern("(?is)explain .*", &sqltypes.Result{})
 	db.AddQueryPattern("(?is)show variables .*", &sqltypes.Result{})
 	db.AddQueryPattern("(?is)set @v = .*", &sqltypes.Result{})
@@ -1598,6 +1599,12 @@ func TestQueryExecutorTableAclEmbeddedReads(t *testing.T) {
 	// prefix and the executor forwards the raw text) is denied on the
 	// undetermined table set instead, as MySQL still copies the rows. One of
 	// each: the per-shape classification is pinned in TestBuildPermissions.
+	// A MERGE table's UNION=(...) and an EXCHANGE PARTITION hand the caller
+	// the rows of the table they name, so they are denied on it too, and a
+	// partially parsed ALTER TABLE, forwarded as raw text, fails closed.
+	// CREATE TABLE ... LIKE copies a MERGE source's UNION list, so it is
+	// denied on its source. A FEDERATED table's CONNECTION string names the
+	// table it reads and writes only inside a string, so it fails closed.
 	// A SET only executes on a transaction or reserved connection, so its
 	// case runs inside a transaction.
 	cases := []struct {
@@ -1606,14 +1613,24 @@ func TestQueryExecutorTableAclEmbeddedReads(t *testing.T) {
 		planID       planbuilder.PlanType
 		undetermined bool
 		inTx         bool
+		// denials is how many pseudo-denials a dry run records under
+		// statsKey: one for each permission on test_table that the caller
+		// fails, or, for an undetermined table set, one for the set.
+		denials int
 	}{
-		{"create table as select", "create table ct as select pk from test_table", planbuilder.PlanDDL, false, false},
-		{"create table with a parenthesized select", "create table ct (select pk from test_table)", planbuilder.PlanDDL, true, false},
-		{"explain analyze select", "explain analyze select pk from test_table", planbuilder.PlanSelect, false, false},
-		{"explain select", "explain select pk from test_table", planbuilder.PlanSelect, false, false},
-		{"create view as select", "create view ct as select pk from test_table", planbuilder.PlanDDL, false, false},
-		{"show with a subquery in its filter", "show variables where Variable_name in (select email from test_table)", planbuilder.PlanShow, false, false},
-		{"set with a subquery", "set @v = (select email from test_table limit 1)", planbuilder.PlanSet, false, true},
+		{"create table as select", "create table ct as select pk from test_table", planbuilder.PlanDDL, false, false, 1},
+		{"create table with a parenthesized select", "create table ct (select pk from test_table)", planbuilder.PlanDDL, true, false, 1},
+		{"explain analyze select", "explain analyze select pk from test_table", planbuilder.PlanSelect, false, false, 1},
+		{"explain select", "explain select pk from test_table", planbuilder.PlanSelect, false, false, 1},
+		{"create view as select", "create view ct as select pk from test_table", planbuilder.PlanDDL, false, false, 1},
+		{"create merge table over the source", "create table ct (\n\tpk int\n) engine merge,\n  union (test_table)", planbuilder.PlanDDL, false, false, 2},
+		{"alter table onto a merge union over the source", "alter table ct union (test_table)", planbuilder.PlanDDL, false, false, 2},
+		{"create table like the source", "create table ct like test_table", planbuilder.PlanDDL, false, false, 2},
+		{"alter table exchanging a partition with the source", "alter table ct exchange partition p with table test_table", planbuilder.PlanDDL, false, false, 3},
+		{"partially parsed alter table naming the source", "alter table ct order by pk, union = (test_table)", planbuilder.PlanDDL, true, false, 1},
+		{"create federated table with a connection string", "create table ct (\n\tpk int\n) engine federated,\n  connection 'x'", planbuilder.PlanDDL, true, false, 1},
+		{"show with a subquery in its filter", "show variables where Variable_name in (select email from test_table)", planbuilder.PlanShow, false, false, 1},
+		{"set with a subquery", "set @v = (select email from test_table limit 1)", planbuilder.PlanSet, false, true, 1},
 	}
 
 	// test_table is readable only by "superuser". The caller "u2" has ADMIN on
@@ -1702,7 +1719,7 @@ func TestQueryExecutorTableAclEmbeddedReads(t *testing.T) {
 				_, err := qre.Execute()
 				require.NoError(t, err, "a dry run must not enforce the ACL")
 				assert.Equal(t, calledBefore+1, db.GetQueryCalledNum(tc.query), "the statement must reach the backend")
-				assert.Equal(t, pseudoBefore+1, tsv.stats.TableaclPseudoDenied.Counts()[statsKey], "a dry run must count the denial under the right label")
+				assert.Equal(t, pseudoBefore+int64(tc.denials), tsv.stats.TableaclPseudoDenied.Counts()[statsKey], "a dry run must count each denial under the right label")
 			})
 
 			t.Run("strict table ACL off runs", func(t *testing.T) {

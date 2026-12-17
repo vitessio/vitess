@@ -664,3 +664,50 @@ func TestBackupPrimaryWithoutReplicationConfiguration(t *testing.T) {
 	assert.True(t, fake.SemiSyncPrimaryEnabled)
 	assert.Len(t, handle.EndBackupCalls, 1)
 }
+
+// TestBackupBeginsBeforeInitSQL checks that a backup begins before its init SQL
+// queries run: a backup refused because another one is running runs none of
+// them, the tablet reports the backup while they run, and a backup whose init
+// SQL queries fail ends.
+func TestBackupBeginsBeforeInitSQL(t *testing.T) {
+	ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+	engine := mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine)
+	req := &tabletmanagerdatapb.BackupRequest{
+		BackupEngine: new(primaryDrainEngine),
+		InitSql: &tabletmanagerdatapb.BackupRequest_InitSQL{
+			Queries:     []string{"OPTIMIZE TABLE t"},
+			TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA},
+			Timeout:     &vttime.Duration{Seconds: 30},
+			FailOnError: true,
+		},
+	}
+	// The fake counts the init SQL query if it runs.
+	fake.ExpectedExecuteSuperQueryList = []string{"OPTIMIZE TABLE t"}
+
+	// Another backup is running.
+	require.NoError(t, tm.beginBackup(backupModeOnline))
+	err := tm.Backup(ctx, logutil.NewMemoryLogger(), req)
+	require.ErrorContains(t, err, "a backup is already running on tablet")
+	assert.Zero(t, fake.ExpectedExecuteSuperQueryCurrent,
+		"the refused backup ran its init SQL queries")
+	assert.Empty(t, engine.ExecuteBackupCalls)
+	tm.endBackup(backupModeOnline)
+
+	// The init SQL queries fail, after recording whether the backup was running.
+	var runningDuringInitSQL bool
+	var statDuringInitSQL int64
+	fake.ExecuteSuperQueryListCallback = func() {
+		runningDuringInitSQL = tm.IsBackupRunning()
+		statDuringInitSQL = statsBackupIsRunning.Counts()[backupModeOffline]
+	}
+	initErr := errors.New("injected init SQL failure")
+	fake.ExecuteSuperQueryErrorMap = map[string]error{"OPTIMIZE TABLE t": initErr}
+
+	err = tm.Backup(ctx, logutil.NewMemoryLogger(), req)
+	require.ErrorContains(t, err, initErr.Error())
+	assert.True(t, runningDuringInitSQL, "the backup wasn't running during its init SQL queries")
+	assert.Equal(t, int64(1), statDuringInitSQL)
+	assert.Empty(t, engine.ExecuteBackupCalls)
+	assert.False(t, tm.IsBackupRunning())
+	assert.Zero(t, statsBackupIsRunning.Counts()[backupModeOffline])
+}

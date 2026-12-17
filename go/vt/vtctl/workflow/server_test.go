@@ -3652,53 +3652,109 @@ func TestDeleteShard(t *testing.T) {
 	assert.ErrorContains(t, err, "node doesn't exist")
 }
 
+// TestCopySchemaShard confirms that the source schema is copied to the target
+// shard. Template syntax in the source schema, which anyone able to run DDL can
+// put there (e.g. in a comment, a column name or a default value), is copied
+// literally and is never evaluated, and it cannot crash the process. A table
+// definition that is more than one statement is refused.
 func TestCopySchemaShard(t *testing.T) {
-	ctx := t.Context()
-
-	sourceKeyspace := &testKeyspace{"source_keyspace", []string{"-"}}
-	targetKeyspace := &testKeyspace{"target_keyspace", []string{"-"}}
-
-	te := newTestEnv(t, ctx, defaultCellName, sourceKeyspace, targetKeyspace)
-	defer te.close()
-
-	sqlSchema := `create table t1(id bigint(20) unsigned auto_increment, msg varchar(64), primary key (id)) Engine=InnoDB;`
-	te.tmc.schema[sourceKeyspace.KeyspaceName+".t1"] = &tabletmanagerdatapb.SchemaDefinition{
-		DatabaseSchema: "CREATE DATABASE {{.DatabaseName}}",
-		TableDefinitions: []*tabletmanagerdatapb.TableDefinition{
-			{
-				Name:   "t1",
-				Schema: sqlSchema,
-				Columns: []string{
-					"id",
-					"msg",
-				},
-				Type: tmutils.TableBaseTable,
-			},
+	plainSchema := "create table t1(id bigint(20) unsigned auto_increment, msg varchar(64), " +
+		"primary key (id)) Engine=InnoDB;"
+	testCases := []struct {
+		name        string
+		tableSchema string
+		wantSQL     string
+		wantErr     string
+	}{
+		{
+			name:        "plain",
+			tableSchema: plainSchema,
+			wantSQL:     plainSchema,
+		},
+		{
+			name: "template actions",
+			tableSchema: "CREATE TABLE `t1` (\n" +
+				"  `{{.}}` bigint NOT NULL COMMENT '{{printf \"%c\" 39}}',\n" +
+				"  `msg` varchar(64) DEFAULT NULL,\n" +
+				"  PRIMARY KEY (`{{.}}`)\n" +
+				") ENGINE=InnoDB COMMENT='{{printf \"%c\" 39}}; SELECT 1; -- '",
+			wantSQL: "CREATE TABLE `vt_target_keyspace`.`t1` (\n" +
+				"  `{{.}}` bigint NOT NULL COMMENT '{{printf \"%c\" 39}}',\n" +
+				"  `msg` varchar(64) DEFAULT NULL,\n" +
+				"  PRIMARY KEY (`{{.}}`)\n" +
+				") ENGINE=InnoDB COMMENT='{{printf \"%c\" 39}}; SELECT 1; -- '",
+		},
+		{
+			name: "malformed actions",
+			tableSchema: "CREATE TABLE `t1` (\n" +
+				"  `id` bigint NOT NULL,\n" +
+				"  `msg` varchar(64) DEFAULT '}}{{ end }}',\n" +
+				"  PRIMARY KEY (`id`)\n" +
+				") ENGINE=InnoDB COMMENT='{{'",
+			wantSQL: "CREATE TABLE `vt_target_keyspace`.`t1` (\n" +
+				"  `id` bigint NOT NULL,\n" +
+				"  `msg` varchar(64) DEFAULT '}}{{ end }}',\n" +
+				"  PRIMARY KEY (`id`)\n" +
+				") ENGINE=InnoDB COMMENT='{{'",
+		},
+		{
+			name: "multiple statements",
+			tableSchema: "CREATE TABLE `t1` (\n" +
+				"  `id` bigint NOT NULL,\n" +
+				"  PRIMARY KEY (`id`)\n" +
+				") ENGINE=InnoDB COMMENT=''; SELECT 1; -- '",
+			wantErr: "tables on the destination are not the cause",
 		},
 	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
 
-	// Expect queries on target shards
-	te.tmc.expectApplySchemaRequest(200, &applySchemaRequestResponse{
-		change: &tmutils.SchemaChange{
-			SQL:              "CREATE DATABASE `vt_target_keyspace`",
-			Force:            false,
-			AllowReplication: true,
-			SQLMode:          vreplication.SQLMode,
-		},
-	})
-	te.tmc.expectApplySchemaRequest(200, &applySchemaRequestResponse{
-		change: &tmutils.SchemaChange{
-			SQL:              sqlSchema,
-			Force:            false,
-			AllowReplication: true,
-			SQLMode:          vreplication.SQLMode,
-		},
-	})
+			sourceKeyspace := &testKeyspace{"source_keyspace", []string{"-"}}
+			targetKeyspace := &testKeyspace{"target_keyspace", []string{"-"}}
 
-	sourceTablet := te.tablets[sourceKeyspace.KeyspaceName][100]
-	err := te.ws.CopySchemaShard(ctx, sourceTablet.Alias, []string{"/.*/"}, nil, false, targetKeyspace.KeyspaceName, "-", 1*time.Second, true)
-	require.NoError(t, err)
-	assert.Empty(t, te.tmc.applySchemaRequests[200])
+			te := newTestEnv(t, ctx, defaultCellName, sourceKeyspace, targetKeyspace)
+			t.Cleanup(te.close)
+
+			te.tmc.schema[sourceKeyspace.KeyspaceName+".t1"] = &tabletmanagerdatapb.SchemaDefinition{
+				DatabaseSchema: "CREATE DATABASE {{.DatabaseName}}",
+				TableDefinitions: []*tabletmanagerdatapb.TableDefinition{
+					{
+						Name:    "t1",
+						Schema:  tc.tableSchema,
+						Columns: []string{"id", "msg"},
+						Type:    tmutils.TableBaseTable,
+					},
+				},
+			}
+
+			te.tmc.expectApplySchemaRequest(200, &applySchemaRequestResponse{
+				change: &tmutils.SchemaChange{
+					SQL:              "CREATE DATABASE `vt_target_keyspace`",
+					AllowReplication: true,
+					SQLMode:          vreplication.SQLMode,
+				},
+			})
+			if tc.wantErr == "" {
+				te.tmc.expectApplySchemaRequest(200, &applySchemaRequestResponse{
+					change: &tmutils.SchemaChange{
+						SQL:              tc.wantSQL,
+						AllowReplication: true,
+						SQLMode:          vreplication.SQLMode,
+					},
+				})
+			}
+
+			sourceTablet := te.tablets[sourceKeyspace.KeyspaceName][100]
+			err := te.ws.CopySchemaShard(ctx, sourceTablet.Alias, []string{"/.*/"}, nil, false, targetKeyspace.KeyspaceName, "-", 1*time.Second, true)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Empty(t, te.tmc.applySchemaRequests[200])
+		})
+	}
 }
 
 func TestValidateShardsHaveVReplicationPermissions(t *testing.T) {

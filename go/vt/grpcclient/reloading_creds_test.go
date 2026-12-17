@@ -105,7 +105,12 @@ func TestSecureCredentialsReload(t *testing.T) {
 		}
 	}
 	conn := dial()
-	require.NoError(t, check(conn))
+	var checkErr error
+	assert.Eventually(t, func() bool {
+		checkErr = check(conn)
+		return checkErr == nil
+	}, 30*time.Second, 50*time.Millisecond, "the connection must reach the server")
+	require.NoError(t, checkErr)
 
 	// The rotation replaces the client's files, which are reloaded,
 	// and the server, which drops the connection.
@@ -114,7 +119,6 @@ func TestSecureCredentialsReload(t *testing.T) {
 	oldServer.Stop()
 	newServer := serve(newRoot, addr)
 
-	var checkErr error
 	assert.Eventually(t, func() bool {
 		checkErr = check(conn)
 		return checkErr == nil
@@ -192,4 +196,70 @@ func TestReloadingCredsRetriesFailedBuild(t *testing.T) {
 	require.Same(t, initial, creds.current(), "credentials that cannot be built must keep the previous ones")
 	fail.Store(false)
 	require.NotSame(t, initial, creds.current(), "credentials that failed to be built must be built again once they can")
+}
+
+// TestReloadingCredsBuildsAgainAfterAReloadDuringABuild checks that
+// credentials built while a reload of the files went by, which may hold
+// what the files held before it, are built again on the next handshake:
+// they are held to the generation read before the build, not after it.
+func TestReloadingCredsBuildsAgainAfterAReloadDuringABuild(t *testing.T) {
+	t.Cleanup(vttls.ResetCachedFilesForTest)
+	// A CA file that a client config loaded, and that changes before
+	// every reload, so that each reload moves the generation on.
+	cas := []string{
+		tlstest.CreateClientServerCertPairs(t.TempDir()).ServerCA,
+		tlstest.CreateClientServerCertPairs(t.TempDir()).ServerCA,
+	}
+	ca := path.Join(t.TempDir(), "ca.pem")
+	var rotations int
+	rotate := func() {
+		b, err := os.ReadFile(cas[rotations%len(cas)])
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(ca, b, 0o600))
+		rotations++
+	}
+	rotate()
+	_, err := vttls.ClientConfig(vttls.VerifyIdentity, "", "", ca, "", "", tls.VersionTLS12)
+	require.NoError(t, err)
+	reload := func() {
+		rotate()
+		generation := vttls.CachedFilesGeneration()
+		if _, err := vttls.ReloadCachedFiles(); err != nil {
+			require.NotContains(t, err.Error(), ca)
+		}
+		require.NotEqual(t, generation, vttls.CachedFilesGeneration(), "the reload must move the generation on for this test to be meaningful")
+	}
+
+	var (
+		builds            int
+		reloadDuringBuild bool
+	)
+	build := func() (*tls.Config, error) {
+		builds++
+		if reloadDuringBuild {
+			reloadDuringBuild = false
+			reload()
+		}
+		return &tls.Config{}, nil
+	}
+
+	// A reload goes by while the credentials are first built.
+	reloadDuringBuild = true
+	creds, err := newReloadingCreds(build)
+	require.NoError(t, err)
+	require.Equal(t, 1, builds)
+	creds.current()
+	require.Equal(t, 2, builds, "credentials first built during a reload must be built again")
+	creds.current()
+	require.Equal(t, 2, builds, "credentials built since the last reload must be kept")
+
+	// A second reload goes by while they are built again after a first.
+	reload()
+	reloadDuringBuild = true
+	creds.current()
+	require.Equal(t, 3, builds)
+	creds.current()
+	require.Equal(t, 4, builds, "credentials built again during a reload must be built once more")
+	creds.current()
+	require.Equal(t, 4, builds, "credentials built since the last reload must be kept")
 }

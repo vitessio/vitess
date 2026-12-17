@@ -188,10 +188,12 @@ type Plan struct {
 	Permissions []Permission
 	// TablesUndetermined is set for a statement whose tables the parser
 	// discards or leaves opaque (DO, CALL, REPAIR, OPTIMIZE, LOAD DATA, a
-	// partially parsed CREATE TABLE): Permissions does not cover everything
-	// the statement touches, whether it is empty or names the tables the
-	// parser did keep. Under strict table ACL the executor denies such a
-	// statement rather than skip the check.
+	// partially parsed CREATE TABLE, ALTER TABLE or CREATE INDEX, and a
+	// CREATE or ALTER TABLE that sets a CONNECTION string):
+	// Permissions does not cover everything the statement touches, whether
+	// it is empty or names the tables the parser did keep. Under strict
+	// table ACL the executor denies such a statement rather than skip the
+	// check.
 	TablesUndetermined bool
 
 	// FullQuery will be set for all plans.
