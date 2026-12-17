@@ -505,7 +505,7 @@ func (te *TxEngine) prepareTx(ctx context.Context, preparedTx *tx.PreparedTx) (f
 	}
 
 	for _, stmt := range preparedTx.Queries {
-		conn.TxProperties().RecordQuery(stmt, te.env.Environment().Parser())
+		conn.TxProperties().RecordQuery(stmt, te.env.Environment().Parser(), te.env.Config().DB.DBName)
 		if _, err = conn.Exec(ctx, stmt, 1, false, false /* keepConnOnTimeout */); err != nil {
 			te.txPool.RollbackAndRelease(ctx, conn)
 			return
