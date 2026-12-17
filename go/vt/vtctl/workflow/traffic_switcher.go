@@ -1266,7 +1266,10 @@ func (ts *trafficSwitcher) cancelMigration(ctx context.Context, sm *StreamMigrat
 	if err := stopIfLocksLost(checkKeyspaceLocksHeld(cmCtx, ts, false, false)); err != nil {
 		return err
 	}
-	if err := sm.cancelStreamMigrations(cmCtx, func() error { return checkKeyspaceLocksHeld(cmCtx, ts, false, false) }); err != nil {
+	// Once the migrated streams are deleted from the target, restarting the
+	// source streams is the only way back, so this carries on even if the
+	// locks are lost: a stop would leave them stopped for cutover.
+	if err := sm.CancelStreamMigrations(cmCtx); err != nil {
 		cancelErrs.RecordError(fmt.Errorf("could not cancel stream migrations: %v", err))
 		ts.Logger().Errorf("Cancel migration failed (%v): could not cancel stream migrations: %v", ts.WorkflowName(), err)
 	}

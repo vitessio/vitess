@@ -647,7 +647,8 @@ func TestMoveTablesSwitchReadsKeepsMirrorRulesWhenKeyspaceLockIsLost(t *testing.
 
 // TestCancelMigrationStopsWhenKeyspaceLockIsLostPartWay confirms that rolling
 // back a failed write switch runs no further step once its keyspace locks are
-// lost part way through it.
+// lost part way through it, except that it still restarts the source streams
+// once the migrated streams were deleted from the target.
 func TestCancelMigrationStopsWhenKeyspaceLockIsLostPartWay(t *testing.T) {
 	steps := []string{"delete migrated streams", "restart source streams", "restart target streams", "delete reverse streams"}
 	testCases := []struct {
@@ -656,7 +657,7 @@ func TestCancelMigrationStopsWhenKeyspaceLockIsLostPartWay(t *testing.T) {
 	}{
 		{lostDuring: "before", ran: 0},
 		{lostDuring: "RefreshState", ran: 0},
-		{lostDuring: "delete migrated streams", ran: 1},
+		{lostDuring: "delete migrated streams", ran: 2},
 		{lostDuring: "restart source streams", ran: 2},
 		{lostDuring: "restart target streams", ran: 3},
 	}
