@@ -1230,7 +1230,7 @@ func TestBuildPermissionsCTEResolutionWork(t *testing.T) {
 		stmt, err := sqlparser.NewTestParser().Parse(query)
 		require.NoError(t, err)
 		cte := stmt.(*sqlparser.Select).With.CTEs[0]
-		require.Greater(t, (&cteState{}).size(cte), maxCTEResolutionWork)
+		require.Greater(t, (&permissionBuilder{}).size(cte), maxCTEResolutionWork)
 		permissions, undetermined := BuildPermissions(stmt)
 		assert.False(t, undetermined)
 		assert.Equal(t, []Permission{{TableName: "t", Role: tableacl.READER}}, permissions)

@@ -24,7 +24,6 @@ import (
 
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/tableacl"
-	"vitess.io/vitess/go/vt/vterrors"
 )
 
 // How table names that refer to CTEs are handled
@@ -57,7 +56,7 @@ import (
 // several times can ask for a lot of walking. Two things bound it:
 //
 //   - A definition walked again with the same CTEs visible finds the same
-//     tables, so it is walked only once (cteState.resolved).
+//     tables, so it is walked only once (permissionBuilder.resolved).
 //   - The walk does at most maxCTEResolutionWork work on the CTEs of a
 //     statement. A statement that needs more gets tablesUndetermined. The
 //     first walk of each definition is free: it skips the definitions of
@@ -75,52 +74,18 @@ type (
 		Role      tableacl.Role
 	}
 
-	// cteFrame is a WITH clause visible at the current point of the walk.
-	// visible is how many of its CTEs, counted from the first, a name can
-	// refer to: all of them, except while the definition of one of them is
-	// walked. self is set while the definition of a CTE of a RECURSIVE
-	// clause is walked; that CTE is the last one visible.
-	cteFrame struct {
-		with    *sqlparser.With
-		visible int
-		self    bool
-	}
+	// permissionBuilder collects the permissions of one statement.
+	permissionBuilder struct {
+		permissions []Permission
+		// undetermined is set when permissions may not name every table
+		// the statement uses (see BuildPermissions).
+		undetermined bool
 
-	// cteEnv is what the walk knows at one point of a statement: the WITH
-	// clauses visible there, outermost first, and the state shared by the
-	// whole statement.
-	cteEnv struct {
-		frames []cteFrame
-		state  *cteState
-		// recursive is set while the definition of a RECURSIVE CTE is
-		// walked. selfUses is set while the FROM of one of its recursive
-		// SELECTs is walked, and counts the uses of the CTE there.
-		recursive *recursiveDefinition
-		selfUses  *int
-	}
-
-	// recursiveDefinition is the definition of a RECURSIVE CTE being
-	// walked: frame is the index of its WITH clause in cteEnv.frames, and
-	// selects the SELECTs of its UNION. MySQL lets the CTE use itself only
-	// once in the FROM of each of these, and rejects the statement if it
-	// uses itself anywhere else: in a subquery, in a derived table, through
-	// another CTE, or in a definition without a UNION.
-	recursiveDefinition struct {
-		frame   int
-		selects []*sqlparser.Select
-	}
-
-	// cteState is the state shared by the walk of one statement.
-	cteState struct {
 		// remaining is how much more work the walk may do on CTEs (see
 		// maxCTEResolutionWork). exhausted is set when it runs out, and the
 		// walk stops walking definitions from then on.
 		remaining int
 		exhausted bool
-		// misusedRecursion is set when a RECURSIVE CTE uses itself where
-		// MySQL rejects it (see recursiveDefinition). The walk doesn't work
-		// out what such a statement would read.
-		misusedRecursion bool
 		// resolved holds every definition walked so far, with the CTEs that
 		// were visible while it was walked.
 		resolved map[cteResolution]struct{}
@@ -141,8 +106,42 @@ type (
 		resolves int
 	}
 
-	// cteResolution is a key of cteState.resolved: a CTE, and the CTEs
-	// visible while its definition is walked, encoded by scopeKey.
+	// cteFrame is a WITH clause visible at the current point of the walk.
+	// visible is how many of its CTEs, counted from the first, a name can
+	// refer to: all of them, except while the definition of one of them is
+	// walked. self is set while the definition of a CTE of a RECURSIVE
+	// clause is walked; that CTE is the last one visible.
+	cteFrame struct {
+		with    *sqlparser.With
+		visible int
+		self    bool
+	}
+
+	// cteEnv is what the walk knows at one point of a statement: the WITH
+	// clauses visible there, outermost first. The zero value sees no CTE.
+	cteEnv struct {
+		frames []cteFrame
+		// recursive is set while the definition of a RECURSIVE CTE is
+		// walked. selfUses is set while the FROM of one of its recursive
+		// SELECTs is walked, and counts the uses of the CTE there.
+		recursive *recursiveDefinition
+		selfUses  *int
+	}
+
+	// recursiveDefinition is the definition of a RECURSIVE CTE being
+	// walked: frame is the index of its WITH clause in cteEnv.frames, and
+	// selects the SELECTs of its UNION. MySQL lets the CTE use itself only
+	// once in the FROM of each of these, and rejects the statement if it
+	// uses itself anywhere else: in a subquery, in a derived table, through
+	// another CTE, or in a definition without a UNION. The walk doesn't work
+	// out what such a statement would read, and marks it undetermined.
+	recursiveDefinition struct {
+		frame   int
+		selects []*sqlparser.Select
+	}
+
+	// cteResolution is a key of permissionBuilder.resolved: a CTE, and the
+	// CTEs visible while its definition is walked, encoded by scopeKey.
 	cteResolution struct {
 		cte   *sqlparser.CommonTableExpr
 		scope string
@@ -150,15 +149,19 @@ type (
 )
 
 // BuildPermissions returns the permissions a statement needs on the tables it
-// uses. tablesUndetermined is true when that list may be incomplete: the
+// uses, and whether that list may be incomplete: the
 // parser couldn't tell which tables part of the statement uses, or the
-// statement's CTEs need more walking than maxCTEResolutionWork allows. Under
-// strict table ACL, the executor denies such a statement.
-func BuildPermissions(stmt sqlparser.Statement) (permissions []Permission, tablesUndetermined bool) {
-	env := cteEnv{state: &cteState{remaining: maxCTEResolutionWork}}
-	defer func() {
-		tablesUndetermined = tablesUndetermined || env.state.exhausted || env.state.misusedRecursion
-	}()
+// statement's CTEs need more walking than maxCTEResolutionWork allows, or a
+// RECURSIVE CTE uses itself where MySQL rejects it. Under strict table ACL,
+// the executor denies such a statement.
+func BuildPermissions(stmt sqlparser.Statement) ([]Permission, bool) {
+	b := &permissionBuilder{remaining: maxCTEResolutionWork}
+	b.statement(stmt)
+	return b.permissions, b.undetermined
+}
+
+// statement adds the permissions stmt needs.
+func (b *permissionBuilder) statement(stmt sqlparser.Statement) {
 	// All Statement types myst be covered here.
 	switch node := stmt.(type) {
 	case *sqlparser.Select:
@@ -167,26 +170,26 @@ func BuildPermissions(stmt sqlparser.Statement) (permissions []Permission, table
 			// which the planner resolves against the real schema; any WITH
 			// clause or subquery is never executed. Require WRITER on the
 			// sequence itself, ignoring CTE names that may shadow it.
-			permissions = buildTableExprsPermissions(node.From, tableacl.WRITER, cteEnv{}, permissions)
+			b.tableExprs(node.From, tableacl.WRITER, cteEnv{})
 			break
 		}
-		permissions = buildSubqueryPermissions(node, env, permissions)
+		b.subquery(node, cteEnv{})
 	case *sqlparser.Union:
-		permissions = buildSubqueryPermissions(node, env, permissions)
+		b.subquery(node, cteEnv{})
 	case *sqlparser.Insert:
-		permissions = buildTableExprPermissions(node.Table, tableacl.WRITER, cteEnv{}, permissions)
-		permissions = buildSubqueryPermissions(node, env, permissions)
+		b.tableExpr(node.Table, tableacl.WRITER, cteEnv{})
+		b.subquery(node, cteEnv{})
 	case *sqlparser.Update:
 		// A CTE joined into the statement is a read source, never a write
 		// target, so the statement's own CTE names carry no WRITER permission.
-		permissions = buildTableExprsPermissions(node.TableExprs, tableacl.WRITER, env.with(node.With), permissions)
-		permissions = buildSubqueryPermissions(node, env, permissions)
+		b.tableExprs(node.TableExprs, tableacl.WRITER, cteEnv{}.with(node.With))
+		b.subquery(node, cteEnv{})
 	case *sqlparser.Delete:
-		permissions = buildTableExprsPermissions(node.TableExprs, tableacl.WRITER, env.with(node.With), permissions)
-		permissions = buildSubqueryPermissions(node, env, permissions)
+		b.tableExprs(node.TableExprs, tableacl.WRITER, cteEnv{}.with(node.With))
+		b.subquery(node, cteEnv{})
 	case sqlparser.DDLStatement:
 		for _, t := range node.AffectedTables() {
-			permissions = buildTableNamePermissions(t, tableacl.ADMIN, cteEnv{}, permissions)
+			b.tableName(t, tableacl.ADMIN, cteEnv{})
 		}
 		// CREATE TABLE ... AS SELECT copies the selected rows when it runs, so
 		// the source tables are read. A CREATE TABLE the parser could only partially parse
@@ -200,14 +203,12 @@ func BuildPermissions(stmt sqlparser.Statement) (permissions []Permission, table
 		case *sqlparser.CreateTable:
 			switch {
 			case !ddl.IsFullyParsed():
-				tablesUndetermined = true
+				b.undetermined = true
 			case ddl.Select != nil:
-				permissions = buildSubqueryPermissions(ddl.Select, env, permissions)
+				b.subquery(ddl.Select, cteEnv{})
 			}
 			if ddl.TableSpec != nil {
-				var opaque bool
-				permissions, opaque = buildTableOptionsPermissions(ddl.TableSpec.Options, permissions)
-				tablesUndetermined = tablesUndetermined || opaque
+				b.tableOptions(ddl.TableSpec.Options)
 			}
 			// CREATE TABLE ... LIKE copies a MERGE source's UNION list, so it
 			// binds the new table to the same tables. That list isn't in the
@@ -215,21 +216,19 @@ func BuildPermissions(stmt sqlparser.Statement) (permissions []Permission, table
 			// through which a caller can already read and write those tables.
 			if ddl.OptLike != nil {
 				source := ddl.OptLike.LikeTable
-				permissions = buildTableNamePermissions(source, tableacl.READER, cteEnv{}, permissions)
-				permissions = buildTableNamePermissions(source, tableacl.WRITER, cteEnv{}, permissions)
+				b.tableName(source, tableacl.READER, cteEnv{})
+				b.tableName(source, tableacl.WRITER, cteEnv{})
 			}
 		case *sqlparser.AlterTable:
 			// A partially parsed ALTER TABLE is forwarded to MySQL as the
 			// client's raw text, so the planner can't see what its unparsed
 			// tail names; its table set is undetermined.
 			if !ddl.IsFullyParsed() {
-				tablesUndetermined = true
+				b.undetermined = true
 			}
 			for _, opt := range ddl.AlterOptions {
 				if opts, ok := opt.(sqlparser.TableOptions); ok {
-					var opaque bool
-					permissions, opaque = buildTableOptionsPermissions(opts, permissions)
-					tablesUndetermined = tablesUndetermined || opaque
+					b.tableOptions(opts)
 				}
 			}
 			// EXCHANGE PARTITION swaps the rows of the named table with
@@ -238,10 +237,10 @@ func BuildPermissions(stmt sqlparser.Statement) (permissions []Permission, table
 			// ADMIN on the altered table is already required above.
 			if spec := ddl.PartitionSpec; spec != nil && spec.Action == sqlparser.ExchangeAction {
 				named := spec.TableName
-				permissions = buildTableNamePermissions(named, tableacl.ADMIN, cteEnv{}, permissions)
+				b.tableName(named, tableacl.ADMIN, cteEnv{})
 				for _, t := range []sqlparser.TableName{named, ddl.Table} {
-					permissions = buildTableNamePermissions(t, tableacl.READER, cteEnv{}, permissions)
-					permissions = buildTableNamePermissions(t, tableacl.WRITER, cteEnv{}, permissions)
+					b.tableName(t, tableacl.READER, cteEnv{})
+					b.tableName(t, tableacl.WRITER, cteEnv{})
 				}
 			}
 		case *sqlparser.CreateView:
@@ -250,9 +249,9 @@ func BuildPermissions(stmt sqlparser.Statement) (permissions []Permission, table
 			// queried, and the ACL then sees only the view's name. So the
 			// source is checked here, as MySQL requires SELECT on it to
 			// define the view.
-			permissions = buildSubqueryPermissions(ddl.Select, env, permissions)
+			b.subquery(ddl.Select, cteEnv{})
 		case *sqlparser.AlterView:
-			permissions = buildSubqueryPermissions(ddl.Select, env, permissions)
+			b.subquery(ddl.Select, cteEnv{})
 		}
 	case
 		*sqlparser.AlterMigration,
@@ -260,13 +259,13 @@ func BuildPermissions(stmt sqlparser.Statement) (permissions []Permission, table
 		*sqlparser.ShowMigrationLogs,
 		*sqlparser.ShowThrottledApps,
 		*sqlparser.ShowThrottlerStatus:
-		permissions = []Permission{} // TODO(shlomi) what are the correct permissions here? Table is unknown
+		b.permissions = []Permission{} // TODO(shlomi) what are the correct permissions here? Table is unknown
 	case *sqlparser.Flush:
 		for _, t := range node.TableNames {
-			permissions = buildTableNamePermissions(t, tableacl.ADMIN, cteEnv{}, permissions)
+			b.tableName(t, tableacl.ADMIN, cteEnv{})
 		}
 	case *sqlparser.Analyze:
-		permissions = buildTableNamePermissions(node.Table, tableacl.WRITER, cteEnv{}, permissions)
+		b.tableName(node.Table, tableacl.WRITER, cteEnv{})
 	case *sqlparser.OtherAdmin, *sqlparser.CallProc, *sqlparser.Load:
 		// The parser discards the tables these statements touch: DO's
 		// expressions and the tables REPAIR and OPTIMIZE name (OtherAdmin), a
@@ -278,11 +277,11 @@ func BuildPermissions(stmt sqlparser.Statement) (permissions []Permission, table
 		// This flags whole statements only. A stored function is invoked
 		// inside an expression rather than CALLed, so `select f()` is checked
 		// on the tables it names and what f's body touches is not.
-		tablesUndetermined = true
+		b.undetermined = true
 	case *sqlparser.ValuesStatement:
 		// Reachable through EXPLAIN ANALYZE; it reads only through the
 		// subqueries in its rows.
-		permissions = buildSubqueryPermissions(node, env, permissions)
+		b.subquery(node, cteEnv{})
 	case *sqlparser.ExplainStmt:
 		// An EXPLAIN carries the permissions of the statement it explains,
 		// whatever its format, as MySQL requires the explained statement's
@@ -291,16 +290,16 @@ func BuildPermissions(stmt sqlparser.Statement) (permissions []Permission, table
 		// uncorrelated subqueries while it optimizes, and the plan shows the
 		// outcome ("Impossible WHERE"), which answers a yes/no question about
 		// the data.
-		permissions, tablesUndetermined = BuildPermissions(node.Statement)
+		b.statement(node.Statement)
 	case *sqlparser.Show:
 		// A SHOW forwards its WHERE clause to MySQL, which evaluates any
 		// subquery in it, so those reads are checked. The SHOW's own subject
 		// stays unchecked.
-		permissions = buildSubqueryPermissions(node, env, permissions)
+		b.subquery(node, cteEnv{})
 	case *sqlparser.Set:
 		// A SET forwards its expressions to MySQL, which evaluates any
 		// subquery in them, so those reads are checked.
-		permissions = buildSubqueryPermissions(node, env, permissions)
+		b.subquery(node, cteEnv{})
 	case *sqlparser.Begin, *sqlparser.Commit, *sqlparser.Rollback,
 		*sqlparser.Savepoint, *sqlparser.Release, *sqlparser.SRollback, *sqlparser.ExplainTab,
 		*sqlparser.UnlockTables:
@@ -308,35 +307,33 @@ func BuildPermissions(stmt sqlparser.Statement) (permissions []Permission, table
 	default:
 		panic(fmt.Errorf("BUG: unexpected statement type: %T", node))
 	}
-	return permissions, tablesUndetermined
 }
 
-// buildTableOptionsPermissions requires READER and WRITER on every table a
-// table option names. The MERGE engine's UNION=(...) option binds the table
-// to the named tables, and every later read or write of the MERGE table is
-// applied to them by MySQL, while the ACL sees only the MERGE table's name.
+// tableOptions requires READER and WRITER on every table a table option
+// names. The MERGE engine's UNION=(...) option binds the table to the named
+// tables, and every later read or write of the MERGE table is applied to
+// them by MySQL, while the ACL sees only the MERGE table's name.
 //
-// It also reports whether the options set a CONNECTION string, which binds
-// the table to one the ACL can't check by name. A FEDERATED table sends
-// every read and write to the table that string names, which can be on this
-// same server, and the string can also name a server or another host. The
-// string is flagged whatever engine the statement names, if any, as MySQL
-// resolves engine names loosely and can substitute the session default for
-// an unknown one. ENGINE=FEDERATED alone binds nothing: MySQL needs the
-// string to create a FEDERATED table, from the statement or from a LIKE
-// source (checked on its own), and refuses to ALTER a table into one.
-func buildTableOptionsPermissions(opts sqlparser.TableOptions, permissions []Permission) ([]Permission, bool) {
-	opaque := false
+// It also marks the statement undetermined if the options set a CONNECTION
+// string, which binds the table to one the ACL can't check by name. A
+// FEDERATED table sends every read and write to the table that string names,
+// which can be on this same server, and the string can also name a server
+// or another host. The string is flagged whatever engine the statement
+// names, if any, as MySQL resolves engine names loosely and can substitute
+// the session default for an unknown one. ENGINE=FEDERATED alone binds
+// nothing: MySQL needs the string to create a FEDERATED table, from the
+// statement or from a LIKE source (checked on its own), and refuses to
+// ALTER a table into one.
+func (b *permissionBuilder) tableOptions(opts sqlparser.TableOptions) {
 	for _, opt := range opts {
 		if strings.EqualFold(opt.Name, "connection") {
-			opaque = true
+			b.undetermined = true
 		}
 		for _, t := range opt.Tables {
-			permissions = buildTableNamePermissions(t, tableacl.READER, cteEnv{}, permissions)
-			permissions = buildTableNamePermissions(t, tableacl.WRITER, cteEnv{}, permissions)
+			b.tableName(t, tableacl.READER, cteEnv{})
+			b.tableName(t, tableacl.WRITER, cteEnv{})
 		}
 	}
-	return permissions, opaque
 }
 
 // maxCTEResolutionWork is the most work the walk does on the CTEs of one
@@ -356,15 +353,14 @@ func (env cteEnv) with(w *sqlparser.With) cteEnv {
 	return env
 }
 
-// buildSubqueryPermissions walks node and adds READER on every table it
-// reads. env holds the WITH clauses visible from enclosing query blocks.
+// subquery walks node and adds READER on every table it reads. env holds the
+// WITH clauses visible from enclosing query blocks.
 //
 // A query block's WITH clause becomes visible when the walk enters the block
 // and stops being visible when it leaves, so derived tables and subqueries
 // anywhere in the block can use its CTEs. The definitions in a WITH clause
-// are not walked here, but where each CTE is used (see
-// buildTableNamePermissions).
-func buildSubqueryPermissions(node sqlparser.SQLNode, env cteEnv, permissions []Permission) []Permission {
+// are not walked here, but where each CTE is used (see tableName).
+func (b *permissionBuilder) subquery(node sqlparser.SQLNode, env cteEnv) {
 	push := func(with *sqlparser.With) {
 		env = env.with(with)
 	}
@@ -382,16 +378,16 @@ func buildSubqueryPermissions(node sqlparser.SQLNode, env cteEnv, permissions []
 			if env.recursive != nil && slices.Contains(env.recursive.selects, node) {
 				from.selfUses = new(int)
 			}
-			permissions = buildTableExprsPermissions(node.From, tableacl.READER, from, permissions)
+			b.tableExprs(node.From, tableacl.READER, from)
 		case *sqlparser.Delete:
 			push(node.With)
 		case *sqlparser.Update:
 			push(node.With)
 		case *sqlparser.Union:
-			permissions, _ = buildUnionPermissions(node, env, permissions)
+			b.union(node, env)
 			return false
 		case *sqlparser.Insert:
-			permissions = buildInsertPermissions(node, env, permissions)
+			b.insert(node, env)
 			return false
 		case *sqlparser.ValuesStatement:
 			push(node.With)
@@ -413,7 +409,6 @@ func buildSubqueryPermissions(node sqlparser.SQLNode, env cteEnv, permissions []
 		}
 		return true
 	})
-	return permissions
 }
 
 // definitionFrame returns frame as it looks while the definition of its i-th
@@ -429,9 +424,9 @@ func definitionFrame(frame cteFrame, i int) cteFrame {
 	return frame
 }
 
-// buildUnionPermissions walks a union the way MySQL resolves CTE names in
-// it, which the generated walker cannot express, and returns the scope in
-// effect after its last arm:
+// union walks a union the way MySQL resolves CTE names in it, which the
+// generated walker cannot express, and returns the scope in effect after its
+// last arm:
 //
 //   - The arms see the enclosing scopes and the union's leading CTEs, until
 //     the first parenthesized arm that declares a WITH of its own. From that
@@ -444,115 +439,114 @@ func definitionFrame(frame cteFrame, i int) cteFrame {
 //     whatever its own chain ended with.
 //
 // Observed on MySQL 8.0, 8.4 and 9.
-func buildUnionPermissions(union *sqlparser.Union, outer cteEnv, permissions []Permission) ([]Permission, cteEnv) {
-	permissions, scope := buildUnionArmsPermissions(union, outer, outer.with(union.With), permissions)
-	return buildUnionTrailingPermissions(union, scope, permissions), scope
+func (b *permissionBuilder) union(union *sqlparser.Union, outer cteEnv) cteEnv {
+	scope := b.unionArms(union, outer, outer.with(union.With))
+	b.unionTrailing(union, scope)
+	return scope
 }
 
-// buildUnionArmsPermissions walks the arms of a union chain left to right,
-// starting from scope, and returns the scope in effect after the last arm.
-func buildUnionArmsPermissions(union *sqlparser.Union, outer, scope cteEnv, permissions []Permission) ([]Permission, cteEnv) {
+// unionArms walks the arms of a union chain left to right, starting from
+// scope, and returns the scope in effect after the last arm.
+func (b *permissionBuilder) unionArms(union *sqlparser.Union, outer, scope cteEnv) cteEnv {
 	for _, arm := range []sqlparser.TableStatement{union.Left, union.Right} {
 		switch arm := arm.(type) {
 		case *sqlparser.Union:
 			if arm.With == nil {
-				permissions, scope = buildUnionArmsPermissions(arm, outer, scope, permissions)
-				permissions = buildUnionTrailingPermissions(arm, scope, permissions)
+				scope = b.unionArms(arm, outer, scope)
+				b.unionTrailing(arm, scope)
 				continue
 			}
-			permissions, scope = buildUnionPermissions(arm, outer, permissions)
+			scope = b.union(arm, outer)
 		default:
 			// A SELECT or VALUES arm.
 			if arm.GetWith() == nil {
-				permissions = buildSubqueryPermissions(arm, scope, permissions)
+				b.subquery(arm, scope)
 				continue
 			}
 			// The arm resolves its own WITH itself.
-			permissions = buildSubqueryPermissions(arm, outer, permissions)
+			b.subquery(arm, outer)
 			scope = outer.with(arm.GetWith())
 		}
 	}
-	return permissions, scope
+	return scope
 }
 
-// buildInsertPermissions walks an INSERT's rows, then its ON DUPLICATE KEY
-// UPDATE clause with the scope the rows' last arm saw: a SELECT's own WITH,
-// or what a union chain ended with.
-func buildInsertPermissions(ins *sqlparser.Insert, outer cteEnv, permissions []Permission) []Permission {
+// insert walks an INSERT's rows, then its ON DUPLICATE KEY UPDATE clause with
+// the scope the rows' last arm saw: a SELECT's own WITH, or what a union
+// chain ended with.
+func (b *permissionBuilder) insert(ins *sqlparser.Insert, outer cteEnv) {
 	scope := outer
 	switch rows := ins.Rows.(type) {
 	case *sqlparser.Union:
-		permissions, scope = buildUnionPermissions(rows, outer, permissions)
+		scope = b.union(rows, outer)
 	case sqlparser.TableStatement:
 		// A SELECT or VALUES statement.
-		permissions = buildSubqueryPermissions(rows, outer, permissions)
+		b.subquery(rows, outer)
 		scope = outer.with(rows.GetWith())
 	default:
-		permissions = buildSubqueryPermissions(rows, outer, permissions)
+		b.subquery(rows, outer)
 	}
-	return buildSubqueryPermissions(ins.OnDup, scope, permissions)
+	b.subquery(ins.OnDup, scope)
 }
 
-// buildUnionTrailingPermissions walks a union's ORDER BY, LIMIT and INTO.
-func buildUnionTrailingPermissions(union *sqlparser.Union, scope cteEnv, permissions []Permission) []Permission {
-	permissions = buildSubqueryPermissions(union.OrderBy, scope, permissions)
+// unionTrailing walks a union's ORDER BY, LIMIT and INTO.
+func (b *permissionBuilder) unionTrailing(union *sqlparser.Union, scope cteEnv) {
+	b.subquery(union.OrderBy, scope)
 	if union.Limit != nil {
-		permissions = buildSubqueryPermissions(union.Limit, scope, permissions)
+		b.subquery(union.Limit, scope)
 	}
 	if union.Into != nil {
-		permissions = buildSubqueryPermissions(union.Into, scope, permissions)
+		b.subquery(union.Into, scope)
 	}
-	return permissions
 }
 
-func buildTableExprsPermissions(node []sqlparser.TableExpr, role tableacl.Role, ctes cteEnv, permissions []Permission) []Permission {
-	for _, node := range node {
-		permissions = buildTableExprPermissions(node, role, ctes, permissions)
+func (b *permissionBuilder) tableExprs(nodes []sqlparser.TableExpr, role tableacl.Role, env cteEnv) {
+	for _, node := range nodes {
+		b.tableExpr(node, role, env)
 	}
-	return permissions
 }
 
-func buildTableExprPermissions(node sqlparser.TableExpr, role tableacl.Role, ctes cteEnv, permissions []Permission) []Permission {
+func (b *permissionBuilder) tableExpr(node sqlparser.TableExpr, role tableacl.Role, env cteEnv) {
 	switch node := node.(type) {
 	case *sqlparser.AliasedTableExpr:
 		// An AliasedTableExpr can also be a derived table, but we should skip them here
-		// because the buildSubQueryPermissions walker will catch them and extract
+		// because the subquery walker will catch them and extract
 		// the corresponding table names.
 		if tblName, ok := node.Expr.(sqlparser.TableName); ok {
-			permissions = buildTableNamePermissions(tblName, role, ctes, permissions)
+			b.tableName(tblName, role, env)
 		}
 	case *sqlparser.ParenTableExpr:
-		permissions = buildTableExprsPermissions(node.Exprs, role, ctes, permissions)
+		b.tableExprs(node.Exprs, role, env)
 	case *sqlparser.JoinTableExpr:
-		permissions = buildTableExprPermissions(node.LeftExpr, role, ctes, permissions)
-		permissions = buildTableExprPermissions(node.RightExpr, role, ctes, permissions)
+		b.tableExpr(node.LeftExpr, role, env)
+		b.tableExpr(node.RightExpr, role, env)
 	}
-	return permissions
 }
 
-// buildTableNamePermissions adds role on the table node names. If the name
-// refers to a CTE visible in env, there is no table to check; the CTE's
-// definition is walked instead, with the CTEs visible here, to find the
-// tables it reads (see resolveCTE).
-func buildTableNamePermissions(node sqlparser.TableName, role tableacl.Role, env cteEnv, permissions []Permission) []Permission {
+// tableName adds role on the table node names. If the name refers to a CTE
+// visible in env, there is no table to check; the CTE's definition is walked
+// instead, with the CTEs visible here, to find the tables it reads (see
+// resolveCTE).
+func (b *permissionBuilder) tableName(node sqlparser.TableName, role tableacl.Role, env cteEnv) {
 	tableName := node.Name.String()
 	// A qualified name is never a CTE.
 	if node.Qualifier.IsEmpty() {
 		if f, i, ok := lookupCTE(env, tableName); ok {
-			return resolveCTE(env, f, i, permissions)
+			b.resolveCTE(env, f, i)
+			return
 		}
 	}
 	perm := Permission{TableName: tableName, Role: role}
-	if state := env.state; state != nil && state.seen != nil {
-		if state.resolves > 0 {
+	if b.seen != nil {
+		if b.resolves > 0 {
 			// Inside a definition, add each permission only once.
-			if _, ok := state.seen[perm]; ok {
-				return permissions
+			if _, ok := b.seen[perm]; ok {
+				return
 			}
 		}
-		state.seen[perm] = struct{}{}
+		b.seen[perm] = struct{}{}
 	}
-	return append(permissions, perm)
+	b.permissions = append(b.permissions, perm)
 }
 
 // resolveCTE walks the definition of the CTE at index i of env.frames[f],
@@ -560,66 +554,59 @@ func buildTableNamePermissions(node sqlparser.TableName, role tableacl.Role, env
 // the walk if the definition was already walked with the same CTEs visible,
 // and gives up, setting exhausted, if the work would go past
 // maxCTEResolutionWork (see there for what is charged).
-func resolveCTE(env cteEnv, f, i int, permissions []Permission) []Permission {
+func (b *permissionBuilder) resolveCTE(env cteEnv, f, i int) {
 	frame := env.frames[f]
-	state := env.state
-	if state == nil {
-		// BuildPermissions gives every walk that can see a WITH clause the
-		// state, so this can't happen.
-		panic(vterrors.VT13001("CTE reference resolved without a walk state"))
-	}
 	if frame.self && i == frame.visible-1 {
 		// A RECURSIVE CTE that uses itself reads its own rows, no table,
 		// where MySQL allows it to.
 		if env.recursive != nil && env.recursive.frame == f && env.selfUses != nil && *env.selfUses == 0 {
 			*env.selfUses = 1
 		} else {
-			state.misusedRecursion = true
+			b.undetermined = true
 		}
-		return permissions
+		return
 	}
 	// Building the key and copying env.frames both take time and memory in
 	// proportion to the number of WITH clauses visible, so they are charged
 	// along with the definition's nodes.
-	if !state.spend(len(env.frames)) {
-		return permissions
+	if !b.spend(len(env.frames)) {
+		return
 	}
 	cte := frame.with.CTEs[i]
 	narrowed := definitionFrame(frame, i)
-	key := cteResolution{cte: cte, scope: state.scopeKey(env.frames, f, narrowed)}
-	if _, ok := state.resolved[key]; ok {
-		return permissions
+	key := cteResolution{cte: cte, scope: b.scopeKey(env.frames, f, narrowed)}
+	if _, ok := b.resolved[key]; ok {
+		return
 	}
 	cost := len(env.frames)
-	if _, ok := state.walked[cte]; ok {
-		cost += state.size(cte)
+	if _, ok := b.walked[cte]; ok {
+		cost += b.size(cte)
 	}
-	if !state.spend(cost) {
-		return permissions
+	if !b.spend(cost) {
+		return
 	}
-	if state.resolved == nil {
-		state.resolved = make(map[cteResolution]struct{})
-		state.walked = make(map[*sqlparser.CommonTableExpr]struct{})
+	if b.resolved == nil {
+		b.resolved = make(map[cteResolution]struct{})
+		b.walked = make(map[*sqlparser.CommonTableExpr]struct{})
 	}
-	state.resolved[key] = struct{}{}
-	state.walked[cte] = struct{}{}
-	if state.seen == nil {
+	b.resolved[key] = struct{}{}
+	b.walked[cte] = struct{}{}
+	if b.seen == nil {
 		// From here on seen holds every permission collected, starting
 		// with the ones already in permissions.
-		state.seen = make(map[Permission]struct{}, len(permissions))
-		for _, perm := range permissions {
-			state.seen[perm] = struct{}{}
+		b.seen = make(map[Permission]struct{}, len(b.permissions))
+		for _, perm := range b.permissions {
+			b.seen[perm] = struct{}{}
 		}
 	}
-	scope := cteEnv{frames: slices.Clone(env.frames), state: state}
+	scope := cteEnv{frames: slices.Clone(env.frames)}
 	scope.frames[f] = narrowed
 	if frame.with.Recursive {
 		scope.recursive = &recursiveDefinition{frame: f, selects: unionSelects(cte.Subquery, nil)}
 	}
-	state.resolves++
-	permissions = buildSubqueryPermissions(cte.Subquery, scope, permissions)
-	state.resolves--
-	return permissions
+	b.resolves++
+	b.subquery(cte.Subquery, scope)
+	b.resolves--
 }
 
 // unionSelects appends the SELECTs of a UNION to selects. A statement that
@@ -641,27 +628,29 @@ func unionSelects(stmt sqlparser.TableStatement, selects []*sqlparser.Select) []
 }
 
 // spend takes cost from the work left, and reports whether it was left. If
-// not, it sets exhausted, and every later call fails too.
-func (state *cteState) spend(cost int) bool {
-	if state.exhausted || cost > state.remaining {
-		state.exhausted = true
+// not, it sets exhausted, which marks the statement undetermined, and every
+// later call fails too.
+func (b *permissionBuilder) spend(cost int) bool {
+	if b.exhausted || cost > b.remaining {
+		b.exhausted = true
+		b.undetermined = true
 		return false
 	}
-	state.remaining -= cost
+	b.remaining -= cost
 	return true
 }
 
 // scopeKey encodes the CTEs visible while a definition is walked as a
 // string: frames, with frames[f] replaced by narrowed.
-func (state *cteState) scopeKey(frames []cteFrame, f int, narrowed cteFrame) string {
-	if state.withIDs == nil {
-		state.withIDs = make(map[*sqlparser.With]int)
+func (b *permissionBuilder) scopeKey(frames []cteFrame, f int, narrowed cteFrame) string {
+	if b.withIDs == nil {
+		b.withIDs = make(map[*sqlparser.With]int)
 	}
 	id := func(with *sqlparser.With) int {
-		n, ok := state.withIDs[with]
+		n, ok := b.withIDs[with]
 		if !ok {
-			n = len(state.withIDs)
-			state.withIDs[with] = n
+			n = len(b.withIDs)
+			b.withIDs[with] = n
 		}
 		return n
 	}
@@ -684,8 +673,8 @@ func (state *cteState) scopeKey(frames []cteFrame, f int, narrowed cteFrame) str
 // size returns the number of nodes of cte's definition that a walk of it
 // visits: the cost of walking it again. Like the walk, it skips the
 // definitions of nested WITH clauses.
-func (state *cteState) size(cte *sqlparser.CommonTableExpr) int {
-	if n, ok := state.sizes[cte]; ok {
+func (b *permissionBuilder) size(cte *sqlparser.CommonTableExpr) int {
+	if n, ok := b.sizes[cte]; ok {
 		return n
 	}
 	n := 0
@@ -696,10 +685,10 @@ func (state *cteState) size(cte *sqlparser.CommonTableExpr) int {
 		n++
 		return true, nil
 	}, cte.Subquery)
-	if state.sizes == nil {
-		state.sizes = make(map[*sqlparser.CommonTableExpr]int)
+	if b.sizes == nil {
+		b.sizes = make(map[*sqlparser.CommonTableExpr]int)
 	}
-	state.sizes[cte] = n
+	b.sizes[cte] = n
 	return n
 }
 
