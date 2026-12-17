@@ -81,6 +81,11 @@ type Config struct {
 	SeedChunkDuration time.Duration
 	// SeedBatchRows is how many rows each query of a chunked seed reads.
 	SeedBatchRows int
+	// SeedChunkBuffer bounds the size, in bytes, of the row changes a
+	// chunked seed buffers while it reads a chunk, to bring the chunk up to
+	// date without restarting the stream. A chunk whose buffer outgrows it
+	// restarts the stream; zero restarts it for every chunk.
+	SeedChunkBuffer int
 }
 
 // DefaultConfig returns the default settings.
@@ -95,6 +100,7 @@ func DefaultConfig() Config {
 		MaxReseedDelay:     time.Hour,
 		SeedChunkDuration:  10 * time.Second,
 		SeedBatchRows:      10000,
+		SeedChunkBuffer:    64 << 20,
 	}
 }
 
@@ -115,6 +121,8 @@ func (c Config) Validate() error {
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "max reseed delay %v is below the min retry delay %v", c.MaxReseedDelay, c.MinRetryDelay)
 	case c.SeedChunkDuration < 0:
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "seed chunk duration %v is negative", c.SeedChunkDuration)
+	case c.SeedChunkBuffer < 0:
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "seed chunk buffer %d is negative", c.SeedChunkBuffer)
 	case c.SeedChunkDuration > 0 && c.SeedBatchRows < 2:
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "seed batch rows %d is below 2", c.SeedBatchRows)
 	}

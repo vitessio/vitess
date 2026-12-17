@@ -127,7 +127,7 @@ func TestChunkedSeedRouting(t *testing.T) {
 	h.send(keyTxn(t, 6, ins(3), ins(10), ins(50))...)
 
 	// Keys 11..20 at position 6: already where the value is, so merged.
-	require.NoError(t, in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, 6), intKey(20), false))
+	requireRestart(t)(in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, 6), intKey(20), false))
 	_, reason, c := copyStatus(in)
 	require.NotNil(t, c)
 	assert.Equal(t, ReasonCopying, reason)
@@ -136,7 +136,7 @@ func TestChunkedSeedRouting(t *testing.T) {
 
 	// Keys 21..60 at position 8, which holds 25, 30 and 50: the value is
 	// behind, at 6, so the stream restarts there.
-	require.NoError(t, in.addChunk(gen, &keySum{sum: 105}, gtidPos(t, 8), intKey(60), false))
+	requireRestart(t)(in.addChunk(gen, &keySum{sum: 105}, gtidPos(t, 8), intKey(60), false))
 	h = restart(t, in)
 	// 20, the value's last key, is deleted where only the value lacks it.
 	h.send(keyTxn(t, 7, ins(25), del(20))...)
@@ -150,7 +150,7 @@ func TestChunkedSeedRouting(t *testing.T) {
 	// The last chunk, keys above 60 at position 10, which holds 70, 99 and
 	// 80. The value, at 9, still needs transaction 10, which moves 30, in
 	// the value, to 80, in the chunk; the chunk already has it.
-	require.NoError(t, in.addChunk(gen, &keySum{sum: 249}, gtidPos(t, 10), intKey(60), true))
+	requireRestart(t)(in.addChunk(gen, &keySum{sum: 249}, gtidPos(t, 10), intKey(60), true))
 	h = restart(t, in)
 	h.send(keyTxn(t, 10, ins(99), upd(30, 80))...)
 	state, reason, c := copyStatus(in)
@@ -177,7 +177,7 @@ func TestChunkedSeedUnsplittable(t *testing.T) {
 	gen, err := in.startCopy(&keySum{sum: 55}, gtidPos(t, 5), intChunkKey(), intKey(10))
 	require.NoError(t, err)
 	// The chunk is ahead of the value, so not merged yet.
-	require.NoError(t, in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, 6), intKey(20), false))
+	requireRestart(t)(in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, 6), intKey(20), false))
 	h := restart(t, in)
 	rc := upd(5, 15)
 	// NOBLOB: the after image leaves out the unchanged blob.
@@ -211,7 +211,7 @@ func TestChunkedSeedDDL(t *testing.T) {
 	in := newInstance(rowCountSpec{table: "t1"}, keySumMaintainer{}, "db", nil)
 	gen, err := in.startCopy(&keySum{sum: 55}, gtidPos(t, 5), intChunkKey(), intKey(10))
 	require.NoError(t, err)
-	require.NoError(t, in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, 6), intKey(20), false))
+	requireRestart(t)(in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, 6), intKey(20), false))
 	h := restart(t, in)
 	h.send(ddlEv(t, 6, "alter table t2 add column c int")...)
 	_, reason, c := copyStatus(in)
@@ -228,4 +228,103 @@ func intKey(n int64) keyVal { return keyVal{v: sqltypes.NewInt64(n)} }
 
 func intChunkKey() chunkKey {
 	return chunkKey{name: "id", env: collations.MySQL8(), coll: collations.CollationBinaryID, unique: true}
+}
+
+// requireRestart checks an addChunk without a buffer: it restarts the
+// stream.
+func requireRestart(t *testing.T) func(bool, error) {
+	return func(restarted bool, err error) {
+		t.Helper()
+		require.NoError(t, err)
+		assert.True(t, restarted)
+	}
+}
+
+// TestChunkedSeedBuffered drives a chunked seed whose chunks are brought up
+// to date from their buffers, without restarting the stream: transactions
+// before the chunk's snapshot are skipped, those after it replayed, rows
+// above the chunk ignored, and a transaction open when the chunk is
+// installed is finished by the stream.
+func TestChunkedSeedBuffered(t *testing.T) {
+	key := intChunkKey()
+	in := newInstance(rowCountSpec{table: "t1"}, keySumMaintainer{}, "db", nil)
+	// Keys 1..10 at position 5.
+	gen, err := in.startCopy(&keySum{sum: 55}, gtidPos(t, 5), key, intKey(10))
+	require.NoError(t, err)
+	h := restart(t, in)
+	h.send(keyTxn(t, 6, ins(3), ins(50))...)
+
+	// The next chunk's buffer starts at 6, before its snapshot at 8.
+	in.startChunkBuffer(gen, 1<<20)
+	h.send(keyTxn(t, 7, ins(25))...)
+	// 5 moves from the value to the chunk's range.
+	h.send(keyTxn(t, 8, upd(5, 30))...)
+	// After the snapshot: 70 is above the chunk.
+	h.send(keyTxn(t, 9, ins(40), ins(70))...)
+	// 45 moves from the chunk's range to the value.
+	h.send(keyTxn(t, 10, upd(45, 8))...)
+
+	// Keys 11..60 at 8: 11..20, 25, 30 and 50.
+	restarted, err := in.addChunk(gen, &keySum{sum: 155 + 25 + 30 + 50}, gtidPos(t, 8), intKey(60), false)
+	require.NoError(t, err)
+	assert.False(t, restarted)
+	_, reason, c := copyStatus(in)
+	require.NotNil(t, c, "%s", reason)
+	assert.Nil(t, c.chunk, "brought to 10 and merged")
+	assert.Equal(t, intKey(60), c.through)
+	in.mu.Lock()
+	n, pos := in.value.Snapshot().(int64), in.pos
+	in.mu.Unlock()
+	// The value: 1..10, +3, -5, +8. The chunk: 260, +40, -45.
+	assert.EqualValues(t, 61+255, n)
+	assert.True(t, pos.Equal(gtidPos(t, 10)))
+
+	// The last chunk: its buffer starts at 10, and a transaction is open
+	// when the chunk, read at 10, is installed.
+	in.startChunkBuffer(gen, 1<<20)
+	txn := keyTxn(t, 11, ins(80), ins(9))
+	h.send(txn[:2]...)
+	restarted, err = in.addChunk(gen, &keySum{sum: 70}, gtidPos(t, 10), intKey(60), true)
+	require.NoError(t, err)
+	assert.False(t, restarted)
+	h.send(txn[2:]...)
+	state, reason, c := copyStatus(in)
+	assert.Nil(t, c)
+	require.Equal(t, StateServing, state, "%s", reason)
+	n, pos = count(t, in)
+	assert.EqualValues(t, 316+70+80+9, n)
+	assert.True(t, pos.Equal(gtidPos(t, 11)))
+}
+
+// TestChunkedSeedBufferFallsBack: a chunk restarts the stream when its
+// buffer outgrew its limit, held half of an update that can't be split, or
+// started after the chunk's snapshot.
+func TestChunkedSeedBufferFallsBack(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit int
+		snap  int
+		txn   *binlogdatapb.RowChange
+	}{
+		{"limit", 10, 7, ins(25)},
+		{"partial", 1 << 20, 7, &binlogdatapb.RowChange{
+			Before: keyRow(5), After: keyRow(30),
+			AfterDataColumns: &binlogdatapb.RowChange_Bitmap{Count: 2, Cols: []byte{1}},
+		}},
+		{"late", 1 << 20, 5, ins(25)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := newInstance(rowCountSpec{table: "t1"}, keySumMaintainer{}, "db", nil)
+			gen, err := in.startCopy(&keySum{sum: 55}, gtidPos(t, 5), intChunkKey(), intKey(10))
+			require.NoError(t, err)
+			h := restart(t, in)
+			h.send(keyTxn(t, 6, ins(3))...)
+			in.startChunkBuffer(gen, tc.limit)
+			h.send(keyTxn(t, 7, tc.txn)...)
+			h.send(keyTxn(t, 8, ins(40))...)
+			restarted, err := in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, tc.snap), intKey(60), false)
+			require.NoError(t, err)
+			assert.True(t, restarted)
+		})
+	}
 }

@@ -97,7 +97,6 @@ func TestChecksumChunkedSeed(t *testing.T) {
 // UUID strings in a case-insensitive collation, in either case, so that the
 // stream must order text as MySQL does.
 func TestChecksumChunkedSeedUUIDKey(t *testing.T) {
-	exec(t, "flush binary logs") // Each chunk restarts the stream; see maintained.
 	uuid := func(n string) string {
 		return fmt.Sprintf("if(rand() < 0.5, upper(%[1]s), %[1]s)", "insert(insert(insert(insert(md5("+n+"), 9, 0, '-'), 14, 0, '-'), 19, 0, '-'), 24, 0, '-')")
 	}

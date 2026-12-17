@@ -40,6 +40,161 @@ type copyState struct {
 	// chunk is the newest chunk, until it reaches the value's position and
 	// is merged into it.
 	chunk *chunk
+	// buf, while the next chunk is read, holds the row changes above
+	// through, so that the chunk can be brought up to date without
+	// restarting the stream (see chunkBuffer).
+	buf *chunkBuffer
+}
+
+// chunkBuffer holds the row changes to rows above the copied range, from
+// just before a chunk's snapshot is taken until the chunk is installed.
+// The stream's position when it starts is at most the snapshot's, so it
+// holds every transaction after the snapshot's position: addChunk replays
+// those into the chunk, which then needn't restart the stream. Restarting
+// the stream is costly on MySQL: to find a GTID position, it reads the
+// binlog file that holds it from the start.
+type chunkBuffer struct {
+	// start is the instance's position when the buffer started.
+	start replication.Position
+	txns  []bufferedTxn
+	// cur is the current transaction's row changes.
+	cur []*binlogdatapb.RowChange
+	// size is the row changes' size, at most limit.
+	size, limit int
+	// unusable is set when the buffer can't bring a chunk up to date: it
+	// outgrew its limit, or holds half of a row change that can't be split.
+	// Its chunk restarts the stream.
+	unusable bool
+}
+
+type bufferedTxn struct {
+	pos  replication.Position
+	rows []*binlogdatapb.RowChange
+}
+
+// startChunkBuffer starts a buffer for the next chunk of the chunked seed
+// gen, of at most limit bytes of row changes. Call it before the chunk's
+// snapshot is taken.
+func (in *instance) startChunkBuffer(gen uint64, limit int) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	c := in.copy
+	if c == nil || c.gen != gen || c.chunk != nil || limit <= 0 {
+		return
+	}
+	c.buf = &chunkBuffer{start: in.pos, limit: limit}
+}
+
+func (b *chunkBuffer) add(rc *binlogdatapb.RowChange) {
+	if b.unusable {
+		return
+	}
+	if b.size += rc.SizeVT(); b.size > b.limit {
+		b.drop()
+		return
+	}
+	b.cur = append(b.cur, rc)
+}
+
+// drop makes the buffer unusable, and frees what it holds.
+func (b *chunkBuffer) drop() {
+	b.unusable, b.txns, b.cur = true, nil, nil
+}
+
+// bufferLocked returns the instance's chunk buffer, or nil.
+func (in *instance) bufferLocked() *chunkBuffer {
+	if in.copy == nil {
+		return nil
+	}
+	return in.copy.buf
+}
+
+// bufferPendingLocked reports whether the buffer holds row changes of an
+// unfinished transaction.
+func (in *instance) bufferPendingLocked() bool {
+	b := in.bufferLocked()
+	return b != nil && len(b.cur) > 0
+}
+
+// bufferCommitLocked ends the buffer's current transaction at pos.
+func (in *instance) bufferCommitLocked(pos replication.Position) {
+	if b := in.bufferLocked(); b != nil && len(b.cur) > 0 {
+		b.txns = append(b.txns, bufferedTxn{pos: pos, rows: b.cur})
+		b.cur = nil
+	}
+}
+
+// bufferRestartLocked drops the buffer's unfinished transaction, which a
+// restarted stream replays.
+func (in *instance) bufferRestartLocked() {
+	if b := in.bufferLocked(); b != nil {
+		b.cur = nil
+	}
+}
+
+// installBufferedLocked brings the new chunk up to date from the buffer,
+// and reports whether it did. If not, the stream must restart for it.
+func (in *instance) installBufferedLocked() bool {
+	c := in.copy
+	ch, b := c.chunk, c.buf
+	c.buf = nil
+	if b == nil || b.unusable || !ch.pos.AtLeast(b.start) {
+		return false
+	}
+	replay := false
+	switch {
+	case in.pos.AtLeast(ch.pos):
+		// The stream passed the snapshot: replay what came after it.
+		replay = true
+	case ch.pos.AtLeast(in.pos):
+		// The stream hasn't reached the snapshot yet, and will bring the
+		// chunk the transactions after it. The buffer holds none of those,
+		// but maybe the start of the current transaction.
+	default:
+		return false
+	}
+	if in.bound {
+		if err := ch.value.Bind(in.streamFields); err != nil {
+			in.invalidateLocked(ReasonBind)
+			return true
+		}
+	}
+	if replay {
+		for _, t := range b.txns {
+			if ch.pos.AtLeast(t.pos) {
+				// In the snapshot.
+				continue
+			}
+			if !t.pos.AtLeast(ch.pos) {
+				in.positionGapLocked()
+				return true
+			}
+			for _, rc := range t.rows {
+				if in.copyRowLocked(rc, in.replayRowLocked); in.copy == nil {
+					return true
+				}
+			}
+			if ch.pending {
+				ch.pending = false
+				if err := ch.value.CommitPending(); err != nil {
+					in.invalidateLocked(ReasonRow)
+					return true
+				}
+			}
+			ch.pos = t.pos
+		}
+		// The buffer held every change above the copied range up to the
+		// stream's position.
+		ch.pos = in.pos
+	}
+	// The current transaction's changes so far; its commit decides whether
+	// the chunk keeps them.
+	for _, rc := range b.cur {
+		if in.copyRowLocked(rc, in.replayRowLocked); in.copy == nil {
+			return true
+		}
+	}
+	return true
 }
 
 // chunk is a value of the rows whose key is in (copyState.through, through],
@@ -105,22 +260,28 @@ func (in *instance) startCopy(v Value, pos replication.Position, key chunkKey, t
 	return in.copyGen, nil
 }
 
-// addChunk installs the next chunk of the chunked seed gen. The stream
-// restarts, from the lesser of the chunk's position and the value's.
-func (in *instance) addChunk(gen uint64, v Value, pos replication.Position, through keyVal, last bool) error {
+// addChunk installs the next chunk of the chunked seed gen. Its buffer
+// brings it up to date, if it can; if not, the stream restarts, from the
+// lesser of the chunk's position and the value's, and addChunk reports that.
+func (in *instance) addChunk(gen uint64, v Value, pos replication.Position, through keyVal, last bool) (restarted bool, err error) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	c := in.copy
 	if c == nil || c.gen != gen {
-		return in.copyStoppedLocked()
+		return false, in.copyStoppedLocked()
 	}
 	c.chunk = &chunk{value: v, pos: pos, through: through, last: last}
-	c.keyIdx = -1
-	in.restartLocked()
-	// On an idle table and shard, the chunk may already be at the value's
-	// position, and no transaction would come to merge it.
-	in.mergeChunkLocked()
-	return nil
+	if !in.installBufferedLocked() {
+		c.keyIdx = -1
+		in.restartLocked()
+		restarted = true
+	}
+	if in.copy != nil {
+		// On an idle table and shard, the chunk may already be at the
+		// value's position, and no transaction would come to merge it.
+		in.mergeChunkLocked()
+	}
+	return restarted, nil
 }
 
 // restartLocked starts a new epoch, so the engine restarts the stream for
@@ -131,6 +292,7 @@ func (in *instance) restartLocked() {
 	if in.pending {
 		in.value.DiscardPending()
 	}
+	in.bufferRestartLocked()
 	in.epoch++
 	in.bound = false
 	in.inTxn = false
@@ -241,10 +403,11 @@ func (in *instance) imageKeyLocked(row *querypb.Row, present *binlogdatapb.RowCh
 }
 
 // copyRowLocked sends a row change to the parts of a chunked seed that hold
-// its rows: the before image's row to the part its key is in, the after
-// image's to the part its key is in. A row change whose two rows are in
-// different parts is split in two, if its after image stands alone.
-func (in *instance) copyRowLocked(rc *binlogdatapb.RowChange) {
+// its rows, through apply: the before image's row to the part its key is
+// in, the after image's to the part its key is in. A row change whose two
+// rows are in different parts is split in two, if its after image stands
+// alone.
+func (in *instance) copyRowLocked(rc *binlogdatapb.RowChange, apply func(segment, *binlogdatapb.RowChange) bool) {
 	c := in.copy
 	if c.keyIdx < 0 {
 		in.invalidateLocked(ReasonNoFields)
@@ -283,29 +446,57 @@ func (in *instance) copyRowLocked(rc *binlogdatapb.RowChange) {
 			return
 		}
 	}
-	apply := func(seg segment, part *binlogdatapb.RowChange) bool {
-		switch seg {
-		case segValue:
-			return in.applyRowLocked(in.value, &in.pending, part)
-		case segChunk:
-			ch := c.chunk
-			return in.applyRowLocked(ch.value, &ch.pending, part)
-		}
-		return true
-	}
+	standalone := covered(rc.AfterDataColumns) && empty(rc.JsonPartialValues)
 	switch {
 	case rc.Before == nil:
 		apply(after, rc)
 	case rc.After == nil, before == after:
 		apply(before, rc)
-	case after != segNone && !(covered(rc.AfterDataColumns) && empty(rc.JsonPartialValues)):
+	case after != segNone && !standalone:
 		// The after image needs the before image, which goes elsewhere.
 		in.invalidateLocked(ReasonCopy)
+	case !standalone:
+		// The same, for a row the next chunk will hold: its buffer can't
+		// bring it up to date.
+		if b := in.bufferLocked(); b != nil {
+			b.drop()
+		}
+		apply(before, &binlogdatapb.RowChange{Before: rc.Before, BeforeDataColumns: rc.BeforeDataColumns})
 	default:
 		if apply(before, &binlogdatapb.RowChange{Before: rc.Before, BeforeDataColumns: rc.BeforeDataColumns}) {
 			apply(after, &binlogdatapb.RowChange{After: rc.After, AfterDataColumns: rc.AfterDataColumns})
 		}
 	}
+}
+
+// liveRowLocked applies a part of a row change from the stream: to the
+// value, or the chunk, or the buffer for the next chunk.
+func (in *instance) liveRowLocked(seg segment, part *binlogdatapb.RowChange) bool {
+	switch seg {
+	case segValue:
+		return in.applyRowLocked(in.value, &in.pending, part)
+	case segChunk:
+		ch := in.copy.chunk
+		return in.applyRowLocked(ch.value, &ch.pending, part)
+	}
+	if b := in.bufferLocked(); b != nil {
+		b.add(part)
+	}
+	return true
+}
+
+// replayRowLocked applies a part of a buffered row change to the new chunk.
+// The buffer only holds rows above the value's.
+func (in *instance) replayRowLocked(seg segment, part *binlogdatapb.RowChange) bool {
+	switch seg {
+	case segValue:
+		in.invalidateLocked(ReasonProtocol)
+		return false
+	case segChunk:
+		ch := in.copy.chunk
+		return in.applyRowLocked(ch.value, &ch.pending, part)
+	}
+	return true
 }
 
 // copyDDLLocked handles a DDL at pos during a chunked seed. A DDL that

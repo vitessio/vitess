@@ -278,6 +278,7 @@ func (in *instance) streamRestarted(epoch uint64) {
 		ch.value.DiscardPending()
 		ch.pending = false
 	}
+	in.bufferRestartLocked()
 	in.pending = false
 	in.inTxn = false
 	in.bound = false
@@ -302,7 +303,7 @@ func (in *instance) begin(epoch uint64) {
 	if !in.streamingLocked() {
 		return
 	}
-	if in.pending || in.chunkPendingLocked() {
+	if in.pending || in.chunkPendingLocked() || in.bufferPendingLocked() {
 		// A BEGIN inside a transaction: the stream lost events.
 		in.invalidateLocked(ReasonProtocol)
 		return
@@ -360,7 +361,7 @@ func (in *instance) row(epoch uint64, rc *binlogdatapb.RowChange) {
 		return
 	}
 	if in.copy != nil {
-		in.copyRowLocked(rc)
+		in.copyRowLocked(rc, in.liveRowLocked)
 		return
 	}
 	in.applyRowLocked(in.value, &in.pending, rc)
@@ -393,6 +394,7 @@ func (in *instance) commit(epoch uint64, pos replication.Position) {
 		return
 	}
 	in.inTxn = false
+	in.bufferCommitLocked(pos)
 	if ch := in.chunkLocked(); ch != nil {
 		switch {
 		case ch.pos.AtLeast(pos):
@@ -449,7 +451,7 @@ func (in *instance) ddl(epoch uint64, pos replication.Position, action ddlAction
 	if !in.streamingLocked() {
 		return
 	}
-	if in.pending || in.chunkPendingLocked() {
+	if in.pending || in.chunkPendingLocked() || in.bufferPendingLocked() {
 		in.invalidateLocked(ReasonProtocol)
 		return
 	}

@@ -115,6 +115,7 @@ func (e *Engine) seedInstance(ctx context.Context, in *instance) (Value, replica
 	if err != nil {
 		return nil, replication.Position{}, err
 	}
+	c.gen = gen
 	e.stats.seedChunk()
 	for failures := 0; ; {
 		if err := in.waitChunkMerged(ctx, gen); err != nil {
@@ -142,10 +143,14 @@ func (e *Engine) seedInstance(ctx context.Context, in *instance) (Value, replica
 			// Nothing is left above the last chunk: it was the last.
 			c.through = through
 		}
-		if err := in.addChunk(gen, v, pos, c.through, c.done); err != nil {
+		restarted, err := in.addChunk(gen, v, pos, c.through, c.done)
+		if err != nil {
 			return nil, replication.Position{}, err
 		}
 		e.stats.seedChunk()
+		if restarted {
+			e.stats.seedChunkRestart()
+		}
 		if c.done {
 			return nil, replication.Position{}, in.waitChunkMerged(ctx, gen)
 		}
@@ -172,6 +177,11 @@ func (e *Engine) seedValue(ctx context.Context, in *instance, c *chunkScan) (Val
 	}
 
 	table := in.spec.Key().Table
+	if c != nil && c.gen != 0 {
+		// A later chunk of a chunked seed: buffer the changes above the
+		// copied range from before its snapshot on.
+		in.startChunkBuffer(c.gen, e.cfg.SeedChunkBuffer)
+	}
 	snap, err := vstreamer.StartSnapshot(ctx, e.cp, vstreamer.SnapshotOptions{
 		Tables:          []string{table},
 		LockWaitTimeout: e.cfg.LockWaitTimeout,

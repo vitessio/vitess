@@ -215,6 +215,9 @@ func keyForColumn(conn *mysql.Conn, env *collations.Environment, table, column s
 // after (every row if after is nil), in key order, in queries of batch rows,
 // until deadline. It always ends between two key values.
 type chunkScan struct {
+	// gen is the chunked seed's generation, once its first chunk is
+	// installed.
+	gen   uint64
 	key   chunkKey
 	after *keyVal
 	batch int
