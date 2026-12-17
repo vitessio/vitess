@@ -1187,4 +1187,19 @@ func TestBuildPermissionsCTEResolutionWork(t *testing.T) {
 		_, undetermined := build(t, b.String())
 		assert.True(t, undetermined)
 	})
+
+	t.Run("deeply nested WITH clauses", func(t *testing.T) {
+		// Each a_i uses a_(i-1) through a WITH clause of its own, so the
+		// WITH clauses visible grow at every step down the chain. The
+		// definitions are small, but keeping track of the visible clauses
+		// at every step is work too, and adds up past the limit.
+		var b strings.Builder
+		b.WriteString("with a0 as (select * from t)")
+		for i := 1; i <= 2000; i++ {
+			fmt.Fprintf(&b, ", a%d as (with b as (select * from a%d) select * from b)", i, i-1)
+		}
+		b.WriteString(" select * from a2000")
+		_, undetermined := build(t, b.String())
+		assert.True(t, undetermined)
+	})
 }

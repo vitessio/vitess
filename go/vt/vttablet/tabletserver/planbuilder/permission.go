@@ -58,7 +58,7 @@ import (
 //
 //   - A definition walked again with the same CTEs visible finds the same
 //     tables, so it is walked only once (cteState.resolved).
-//   - The walk visits at most maxCTEResolutionWork nodes of definitions per
+//   - The walk does at most maxCTEResolutionWork work on the CTEs of a
 //     statement. A statement that needs more gets tablesUndetermined.
 
 type (
@@ -89,8 +89,8 @@ type (
 
 	// cteState is the state shared by the walk of one statement.
 	cteState struct {
-		// remaining is how many more nodes of CTE definitions the walk may
-		// visit. exhausted is set when a definition doesn't fit, and the
+		// remaining is how much more work the walk may do on CTEs (see
+		// maxCTEResolutionWork). exhausted is set when it runs out, and the
 		// walk stops walking definitions from then on.
 		remaining int
 		exhausted bool
@@ -308,9 +308,12 @@ func buildTableOptionsPermissions(opts sqlparser.TableOptions, permissions []Per
 	return permissions, opaque
 }
 
-// maxCTEResolutionWork is the most nodes of CTE definitions the walk visits
-// for one statement. Ordinary statements stay far below it; it bounds
-// statements whose CTEs are used very many times in different places.
+// maxCTEResolutionWork is the most work the walk does on the CTEs of one
+// statement. Each use of a CTE costs the number of WITH clauses visible
+// there, and walking its definition costs the definition's nodes plus that
+// number again. Ordinary statements stay far below it; it bounds statements
+// whose CTEs are used very many times in different places or very deeply
+// nested.
 const maxCTEResolutionWork = 1 << 18
 
 // with returns env with w added as the innermost WITH clause, all its CTEs
@@ -520,7 +523,7 @@ func buildTableNamePermissions(node sqlparser.TableName, role tableacl.Role, env
 // resolveCTE walks the definition of the CTE at index i of env.frames[f],
 // used at the point env describes, and adds the tables it reads. It skips
 // the walk if the definition was already walked with the same CTEs visible,
-// and gives up, setting exhausted, if the walk would go past
+// and gives up, setting exhausted, if the work would go past
 // maxCTEResolutionWork.
 func resolveCTE(env cteEnv, f, i int, permissions []Permission) []Permission {
 	frame := env.frames[f]
@@ -534,7 +537,10 @@ func resolveCTE(env cteEnv, f, i int, permissions []Permission) []Permission {
 		// state, so this can't happen.
 		panic(vterrors.VT13001("CTE reference resolved without a walk state"))
 	}
-	if state.exhausted {
+	// Building the key and copying env.frames both take time and memory in
+	// proportion to the number of WITH clauses visible, so they are charged
+	// along with the definition's nodes.
+	if !state.spend(len(env.frames)) {
 		return permissions
 	}
 	cte := frame.with.CTEs[i]
@@ -543,12 +549,9 @@ func resolveCTE(env cteEnv, f, i int, permissions []Permission) []Permission {
 	if _, ok := state.resolved[key]; ok {
 		return permissions
 	}
-	cost := state.size(cte)
-	if cost > state.remaining {
-		state.exhausted = true
+	if !state.spend(state.size(cte) + len(env.frames)) {
 		return permissions
 	}
-	state.remaining -= cost
 	if state.resolved == nil {
 		state.resolved = make(map[cteResolution]struct{})
 	}
@@ -567,6 +570,17 @@ func resolveCTE(env cteEnv, f, i int, permissions []Permission) []Permission {
 	permissions = buildSubqueryPermissions(cte.Subquery, scope, permissions)
 	state.resolves--
 	return permissions
+}
+
+// spend takes cost from the work left, and reports whether it was left. If
+// not, it sets exhausted, and every later call fails too.
+func (state *cteState) spend(cost int) bool {
+	if state.exhausted || cost > state.remaining {
+		state.exhausted = true
+		return false
+	}
+	state.remaining -= cost
+	return true
 }
 
 // scopeKey encodes the CTEs visible while a definition is walked as a
