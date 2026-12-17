@@ -1637,6 +1637,9 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 		if state.WritesSwitched {
 			return nil, ErrWorkflowDeleteWritesSwitched
 		}
+		if err := s.ensurePartialWorkflowDeleteAllowed(ctx, ts, keepData, req.GetKeepRoutingRules(), req.GetIgnoreSourceKeyspace()); err != nil {
+			return nil, err
+		}
 		// If only reads have been switched, then we can delete the
 		// workflow and its related artifacts.
 	}
@@ -1722,6 +1725,127 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 	})
 	response.Details = details
 	return response, nil
+}
+
+// ensurePartialWorkflowDeleteAllowed refuses deleting a switched partial workflow
+// unless one of these cleanups is requested:
+//   - --ignore-source-keyspace, --keep-data and --keep-routing-rules, which
+//     only removes the workflow from the target and leaves the tables and all
+//     routing rules as they are, so it is allowed even when the source keyspace
+//     still exists (e.g. when only the moved shard's source tablets are gone).
+//   - --ignore-source-keyspace and --keep-data once the source keyspace is gone,
+//     which also removes the workflow's routing rules.
+func (s *Server) ensurePartialWorkflowDeleteAllowed(ctx context.Context, ts *trafficSwitcher, keepData, keepRoutingRules, ignoreSourceKeyspace bool) error {
+	if ts.workflowType == binlogdatapb.VReplicationWorkflowType_CreateLookupIndex || !ts.isPartialMigration {
+		return nil
+	}
+	partialWritesSwitched, err := PartialWorkflowWritesSwitched(ctx, ts)
+	if err != nil {
+		return err
+	}
+	if !partialWritesSwitched {
+		return nil
+	}
+	// Complete refuses partial workflows and the _reverse workflow cannot be
+	// canceled once the source is unavailable, so these are the only ways left
+	// to remove a switched partial workflow. keepData keeps the live target
+	// tables intact in both cases.
+	if ignoreSourceKeyspace && keepData && keepRoutingRules {
+		return nil
+	}
+	if ignoreSourceKeyspace {
+		sourceTopo := s.ts
+		if ts.ExternalTopo() != nil {
+			sourceTopo = ts.ExternalTopo()
+		}
+		// Note: GetKeyspace confirms the source keyspace is absent right now, but
+		// does not reserve the name against concurrent recreation (a recreated
+		// source keyspace is a known residual race). Requiring --keep-data
+		// ensures nothing destructive happens to the live target tables.
+		_, err = sourceTopo.GetKeyspace(ctx, ts.SourceKeyspaceName())
+		if topo.IsErrType(err, topo.NoNode) {
+			if keepData {
+				return nil
+			}
+			return fmt.Errorf(
+				"source keyspace %s no longer exists; re-run with --keep-data to remove the workflow and its routing rules while keeping the live target tables: %w",
+				ts.SourceKeyspaceName(), ErrWorkflowDeleteWritesSwitched)
+		}
+		if err != nil {
+			return vterrors.Wrapf(err, "failed to check source keyspace %s", ts.SourceKeyspaceName())
+		}
+		// The source keyspace still exists, so the shared routing rules must stay.
+		return fmt.Errorf(
+			"source keyspace %s still exists; re-run with --keep-data and --keep-routing-rules to remove the workflow while keeping the live target tables and the routing rules: %w",
+			ts.SourceKeyspaceName(), ErrWorkflowDeleteWritesSwitched)
+	}
+	return ErrWorkflowDeleteWritesSwitched
+}
+
+// PartialWorkflowWritesSwitched reports whether write traffic for any shard or
+// table of a partial MoveTables workflow is currently routed to its target
+// keyspace, so deleting the workflow would drop live serving tables.
+func PartialWorkflowWritesSwitched(ctx context.Context, ts ITrafficSwitcher) (bool, error) {
+	srr, err := topotools.GetShardRoutingRules(ctx, ts.TopoServer())
+	if err != nil {
+		return false, err
+	}
+	// Check only this workflow's target shards (not all ShardsAlreadySwitched,
+	// which spans the whole keyspace) and match TargetShards so this still works
+	// when --ignore-source-keyspace leaves ts.Sources() empty.
+	for _, si := range ts.TargetShards() {
+		if srr[topotools.GetShardRoutingRuleKey(ts.SourceKeyspaceName(), si.ShardName())] == ts.TargetKeyspaceName() {
+			return true, nil
+		}
+	}
+	// A workflow created with --source-shards covering every shard (or inspected
+	// with --ignore-source-keyspace) can be marked partial even when
+	// SwitchTraffic updated table routing rules instead of shard routing rules.
+	if ts.MigrationType() == binlogdatapb.MigrationType_TABLES {
+		// The legacy MoveTables Create never writes the source self-routing rule
+		// for primary traffic, so from the _reverse workflow's side its leftover
+		// table rules look the same as switched ones. When the shard routing
+		// rules already send all of this _reverse workflow's target shards to its
+		// source keyspace, which is what a partial SwitchTraffic leaves after the
+		// cutover, the shard rules are what route the writes and they are not on
+		// this workflow's target.
+		if reverseTargetShardsRoutedToSource(srr, ts) {
+			return false, nil
+		}
+		rules, err := topotools.GetRoutingRules(ctx, ts.TopoServer())
+		if err != nil {
+			return false, err
+		}
+		for _, table := range ts.Tables() {
+			sourceRuleKey := fmt.Sprintf("%s.%s", ts.SourceKeyspaceName(), table)
+			targetRoute := fmt.Sprintf("%s.%s", ts.TargetKeyspaceName(), table)
+			if rr := rules[sourceRuleKey]; len(rr) > 0 && rr[0] == targetRoute {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// reverseTargetShardsRoutedToSource reports whether ts is a _reverse workflow
+// and the shard routing rules send every one of its target shards to its
+// source keyspace. Only checking that the workflow doesn't cover the whole
+// keyspace is not enough, as the legacy --shards flag can make a full workflow
+// look partial.
+func reverseTargetShardsRoutedToSource(srr map[string]string, ts ITrafficSwitcher) bool {
+	if !strings.HasSuffix(ts.WorkflowName(), reverseSuffix) {
+		return false
+	}
+	targetShards := ts.TargetShards()
+	if len(targetShards) == 0 {
+		return false
+	}
+	for _, si := range targetShards {
+		if srr[topotools.GetShardRoutingRuleKey(ts.TargetKeyspaceName(), si.ShardName())] != ts.SourceKeyspaceName() {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) WorkflowStatus(ctx context.Context, req *vtctldatapb.WorkflowStatusRequest) (*vtctldatapb.WorkflowStatusResponse, error) {
