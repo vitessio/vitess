@@ -39,7 +39,8 @@ var (
 	keyspaceName    = "ks"
 	cell            = "zone1"
 	hostname        = "localhost"
-	schemaSQL       = `create table t1 (id bigint primary key, v varchar(32)) engine=InnoDB;`
+	schemaSQL       = `create table t1 (id bigint primary key, v varchar(32)) engine=InnoDB;
+create table t2 (k char(36) primary key, v varchar(32)) engine=InnoDB;`
 )
 
 func TestMain(m *testing.M) {
@@ -53,7 +54,7 @@ func TestMain(m *testing.M) {
 		}
 		clusterInstance.VtTabletExtraArgs = []string{
 			"--maintained-state",
-			"--maintained-checksum-tables", "t1:100",
+			"--maintained-checksum-tables", "t1:100,t2:#16",
 		}
 		keyspace := &cluster.Keyspace{Name: keyspaceName, SchemaSQL: schemaSQL}
 		if err := clusterInstance.StartUnshardedKeyspace(*keyspace, 1, false, cell); err != nil {
@@ -68,9 +69,9 @@ func TestMain(m *testing.M) {
 // compare runs vtctldclient CompareTableChecksums. Its error is set when the
 // command fails, as it does when a replica mismatches; the response is
 // decoded whenever the command printed one.
-func compare(t *testing.T) (*vtctldatapb.CompareTableChecksumsResponse, error) {
+func compare(t *testing.T, table string) (*vtctldatapb.CompareTableChecksumsResponse, error) {
 	t.Helper()
-	out, err := clusterInstance.VtctldClientProcess.ExecuteCommandWithOutput("CompareTableChecksums", "--table", "t1", "--wait-timeout", "5s", keyspaceName+"/0")
+	out, err := clusterInstance.VtctldClientProcess.ExecuteCommandWithOutput("CompareTableChecksums", "--table", table, "--wait-timeout", "5s", keyspaceName+"/0")
 	resp := &vtctldatapb.CompareTableChecksumsResponse{}
 	if jerr := protojson.Unmarshal([]byte(firstJSON(out)), resp); jerr != nil && err == nil {
 		err = fmt.Errorf("decoding %q: %w", out, jerr)
@@ -95,13 +96,13 @@ func firstJSON(out string) string {
 	return out
 }
 
-// waitResult runs compare until the replica's result is want.
-func waitResult(t *testing.T, want vtctldatapb.TableChecksumComparison_Result) *vtctldatapb.CompareTableChecksumsResponse {
+// waitResult runs compare for table until the replica's result is want.
+func waitResult(t *testing.T, table string, want vtctldatapb.TableChecksumComparison_Result) *vtctldatapb.CompareTableChecksumsResponse {
 	t.Helper()
 	var last *vtctldatapb.CompareTableChecksumsResponse
 	var lastErr error
 	for deadline := time.Now().Add(60 * time.Second); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
-		resp, err := compare(t)
+		resp, err := compare(t, table)
 		last, lastErr = resp, err
 		if len(resp.Replicas) == 1 && resp.Replicas[0].Result != want {
 			t.Logf("replica: %v %s", resp.Replicas[0].Result, resp.Replicas[0].Reason)
@@ -133,16 +134,22 @@ func TestCompareTableChecksums(t *testing.T) {
 	for i := range 10 {
 		exec(primary, fmt.Sprintf("insert into t1 values (%d, 'v%d')", i*50, i))
 	}
+	for i := range 40 {
+		exec(primary, fmt.Sprintf("insert into t2 values (uuid(), 'v%d')", i))
+	}
 
 	// The checksums seed, then agree.
-	resp := waitResult(t, vtctldatapb.TableChecksumComparison_MATCH)
+	resp := waitResult(t, "t1", vtctldatapb.TableChecksumComparison_MATCH)
 	assert.EqualValues(t, 10, resp.Primary.Rows)
 	assert.Equal(t, "id", resp.Primary.BucketColumn)
 	assert.EqualValues(t, 100, resp.Primary.BucketWidth)
+	resp = waitResult(t, "t2", vtctldatapb.TableChecksumComparison_MATCH)
+	assert.EqualValues(t, 40, resp.Primary.Rows)
+	assert.Equal(t, "hash(k) mod 16", resp.Primary.BucketColumn)
 
 	// Writes keep them in step.
 	exec(primary, "update t1 set v = 'u' where id < 200", "delete from t1 where id = 450", "insert into t1 values (1000, 'x')")
-	resp = waitResult(t, vtctldatapb.TableChecksumComparison_MATCH)
+	resp = waitResult(t, "t1", vtctldatapb.TableChecksumComparison_MATCH)
 	assert.EqualValues(t, 10, resp.Primary.Rows)
 
 	// The replica skips a transaction: its GTIDs match the primary's, but
@@ -150,7 +157,7 @@ func TestCompareTableChecksums(t *testing.T) {
 	clusterInstance.DisableVTOrcRecoveries(t)
 	defer clusterInstance.EnableVTOrcRecoveries(t)
 	exec(replica, "stop replica")
-	exec(primary, "update t1 set v = 'skipped' where id = 150")
+	exec(primary, "begin", "update t1 set v = 'skipped' where id = 150", "update t2 set v = 'skipped' order by k limit 1", "commit")
 	pqr, err := primary.VttabletProcess.QueryTablet("select @@global.gtid_executed", keyspaceName, false)
 	require.NoError(t, err)
 	primaryGTIDs := pqr.Rows[0][0].ToString()
@@ -166,8 +173,8 @@ func TestCompareTableChecksums(t *testing.T) {
 
 	// Stopping replication can take the replica out of serving, which
 	// reseeds its checksum; it reports ERROR until it serves again.
-	resp = waitResult(t, vtctldatapb.TableChecksumComparison_MISMATCH)
-	_, err = compare(t)
+	resp = waitResult(t, "t1", vtctldatapb.TableChecksumComparison_MISMATCH)
+	_, err = compare(t, "t1")
 	require.Error(t, err, "vtctldclient must fail on a mismatch")
 	r := resp.Replicas[0]
 	assert.Equal(t, vtctldatapb.TableChecksumComparison_MISMATCH, r.Result, r.Reason)
@@ -177,4 +184,14 @@ func TestCompareTableChecksums(t *testing.T) {
 	assert.Equal(t, [2]string{"100", "199"}, [2]string{d.Lo, d.Hi})
 	assert.Equal(t, [2]int64{2, 2}, [2]int64{d.PrimaryRows, d.ReplicaRows}, "ids 100 and 150")
 	assert.NotEqual(t, r.BucketDiffs[0].PrimarySum, r.BucketDiffs[0].ReplicaSum)
+
+	// The same skipped transaction changed one t2 row: its hash bucket, and
+	// only that one, differs.
+	resp = waitResult(t, "t2", vtctldatapb.TableChecksumComparison_MISMATCH)
+	r = resp.Replicas[0]
+	require.Len(t, r.BucketDiffs, 1, "the diff narrows to one hash bucket")
+	d = r.BucketDiffs[0]
+	assert.Equal(t, d.Lo, d.Hi, "a hash bucket is named by its number")
+	assert.Equal(t, d.PrimaryRows, d.ReplicaRows)
+	assert.NotEqual(t, d.PrimarySum, d.ReplicaSum)
 }

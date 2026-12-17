@@ -140,7 +140,8 @@ func TestChecksumChunkedSeedUUIDKey(t *testing.T) {
 	e.Open(topodatapb.TabletType_PRIMARY)
 	t.Cleanup(e.Close)
 
-	spec := Spec{Table: "ccu"}
+	// Hash buckets, so that the chunks' buckets merge too.
+	spec := Spec{Table: "ccu", HashBuckets: 64}
 	before := w.n.Load()
 	require.NoError(t, e.Add(spec))
 	waitFor(t, e, spec.Key(), func(s maintained.Status) bool { return s.Reason == maintained.ReasonCopying })

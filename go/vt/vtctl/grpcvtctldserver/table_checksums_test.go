@@ -199,7 +199,8 @@ func TestCompareTableChecksumIncomparable(t *testing.T) {
 		want  string
 	}{
 		{"coverage", tableChecksumValue{Sum: "aa", Rows: 1, Coverage: "partial", ExcludedColumns: []string{"b"}}, "coverage"},
-		{"buckets", tableChecksumValue{Sum: "aa", Rows: 1, Coverage: "full", BucketColumn: "id", BucketWidth: 10}, "buckets"},
+		{"buckets", tableChecksumValue{Sum: "aa", Rows: 1, Coverage: "full", BucketColumn: "id", BucketWidth: 10}, "buckets (id, width 10) differ from the primary's (none)"},
+		{"hash buckets", tableChecksumValue{Sum: "aa", Rows: 1, Coverage: "full", BucketColumn: "hash(id) mod 64", HashBuckets: 64}, "buckets (hash(id) mod 64) differ"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := compareTableChecksum(target, p, &tableChecksumCapture{pos: target, value: tc.value})

@@ -105,12 +105,12 @@ func registerMaintainedStateFlags(fs *pflag.FlagSet) {
 	fs.IntVar(&maintainedState.cfg.MaxConcurrentSeeds, "maintained-state-max-concurrent-seeds", maintainedState.cfg.MaxConcurrentSeeds, "How many maintained-state seeds may run at once. At least 1.")
 	fs.DurationVar(&maintainedState.cfg.RefreshInterval, "maintained-state-refresh-interval", maintainedState.cfg.RefreshInterval, "How often each maintained-state value is seeded anew while it keeps serving, to replace a value that stopped matching its table without the binlog showing it, such as after a write with sql_log_bin off. A refresh that finds the value differed is counted in MaintainedStateRefreshes and logged. 0 disables.")
 	fs.DurationVar(&maintainedState.cfg.SeedChunkDuration, "maintained-state-seed-chunk-duration", maintainedState.cfg.SeedChunkDuration, "How long a maintained-state seed may hold one consistent snapshot, which holds back InnoDB purge. A table with a primary key is read in chunks, each from its own snapshot held about this long, if Vitess can order the key's leading column as MySQL does: an integer, decimal, date or time, binary, or UTF-8 or ASCII text column. 0 reads every table from one snapshot.")
-	fs.StringSliceVar(&maintainedState.checksumTables, "maintained-checksum-tables", maintainedState.checksumTables, "Tables of the tablet's database whose row checksums are kept current, comparable between a primary and its replicas at one GTID position. Write keyspace.table to keep a table's checksum only on the tablets of that keyspace; a table without a keyspace is kept on every tablet. Write table:width to also keep a checksum per range of width values of the table's leading primary key column, which must be an integer column. Requires --maintained-state.")
+	fs.StringSliceVar(&maintainedState.checksumTables, "maintained-checksum-tables", maintainedState.checksumTables, "Tables of the tablet's database whose row checksums are kept current, comparable between a primary and its replicas at one GTID position. Write keyspace.table to keep a table's checksum only on the tablets of that keyspace; a table without a keyspace is kept on every tablet. Write table:width to also keep a checksum per range of width values of the table's leading primary key column, which must be an integer column. Write table:#n instead to keep n hash buckets (2 to 4096), by a hash of the primary key, for a key of any type: a mismatch then names buckets, but finding their rows takes a scan of the table. Requires --maintained-state.")
 }
 
 // parseChecksumTable parses a --maintained-checksum-tables entry: a table
 // name, optionally qualified as keyspace.table and followed by :width to
-// keep buckets of that width. It returns the entry's keyspace, or "" if it
+// keep buckets of that width, or by :#n to keep n hash buckets. It returns the entry's keyspace, or "" if it
 // names none.
 func parseChecksumTable(entry string) (checksum.Spec, string, error) {
 	name, width, ok := strings.Cut(entry, ":")
@@ -122,7 +122,13 @@ func parseChecksumTable(entry string) (checksum.Spec, string, error) {
 	if spec.Table == "" || (qualified && strings.TrimSpace(keyspace) == "") {
 		return spec, "", vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--maintained-checksum-tables: %q has no table name, or an empty keyspace", entry)
 	}
-	if ok {
+	if n, hashed := strings.CutPrefix(strings.TrimSpace(width), "#"); ok && hashed {
+		h, err := strconv.ParseUint(n, 10, 64)
+		if err != nil || h < 2 || h > checksum.MaxBuckets {
+			return spec, "", vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--maintained-checksum-tables: %q: the number of hash buckets must be 2 to %d", entry, checksum.MaxBuckets)
+		}
+		spec.HashBuckets = h
+	} else if ok {
 		w, err := strconv.ParseUint(strings.TrimSpace(width), 10, 64)
 		if err != nil || w == 0 {
 			return spec, "", vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--maintained-checksum-tables: %q: the bucket width must be a positive integer", entry)

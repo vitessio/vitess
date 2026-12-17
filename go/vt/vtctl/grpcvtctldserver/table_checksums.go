@@ -56,12 +56,24 @@ type tableChecksumValue struct {
 	ExcludedColumns []string `json:"excluded_columns"`
 	BucketColumn    string   `json:"bucket_column"`
 	BucketWidth     uint64   `json:"bucket_width"`
+	HashBuckets     uint64   `json:"hash_buckets"`
 	Buckets         []struct {
 		Lo   string `json:"lo"`
 		Hi   string `json:"hi"`
 		Sum  string `json:"sum"`
 		Rows int64  `json:"rows"`
 	} `json:"buckets"`
+}
+
+// buckets describes how v splits rows into buckets.
+func (v tableChecksumValue) buckets() string {
+	switch {
+	case v.HashBuckets > 0:
+		return v.BucketColumn
+	case v.BucketWidth > 0:
+		return fmt.Sprintf("%s, width %d", v.BucketColumn, v.BucketWidth)
+	}
+	return "none"
 }
 
 // tableChecksumCapture is one tablet's checksum at a position.
@@ -122,9 +134,8 @@ func compareTableChecksum(target replication.Position, primary, replica *tableCh
 	case replica.value.Coverage != primary.value.Coverage || !slices.Equal(replica.value.ExcludedColumns, primary.value.ExcludedColumns):
 		return incomparable("the replica's coverage (%s, excluding %v) differs from the primary's (%s, excluding %v)",
 			replica.value.Coverage, replica.value.ExcludedColumns, primary.value.Coverage, primary.value.ExcludedColumns)
-	case replica.value.BucketColumn != primary.value.BucketColumn || replica.value.BucketWidth != primary.value.BucketWidth:
-		return incomparable("the replica's buckets (%s, width %d) differ from the primary's (%s, width %d)",
-			replica.value.BucketColumn, replica.value.BucketWidth, primary.value.BucketColumn, primary.value.BucketWidth)
+	case replica.value.BucketColumn != primary.value.BucketColumn || replica.value.BucketWidth != primary.value.BucketWidth || replica.value.HashBuckets != primary.value.HashBuckets:
+		return incomparable("the replica's buckets (%s) differ from the primary's (%s)", replica.value.buckets(), primary.value.buckets())
 	case replica.value.Sum == primary.value.Sum && replica.value.Rows == primary.value.Rows:
 		cmp.Result = vtctldatapb.TableChecksumComparison_MATCH
 		return cmp

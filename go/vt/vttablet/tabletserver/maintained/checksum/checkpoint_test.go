@@ -66,7 +66,7 @@ func TestChecksumCheckpointRoundTrip(t *testing.T) {
 		"insert into cck with recursive s(n) as (select 1 union all select n + 1 from s where n < 300) select n, concat('v', n), n % 7 from s")
 	t.Cleanup(func() { exec(t, "drop table if exists cck") })
 	m := NewMaintainer()
-	for _, spec := range []Spec{{Table: "cck"}, {Table: "cck", BucketWidth: 50}} {
+	for _, spec := range []Spec{{Table: "cck"}, {Table: "cck", BucketWidth: 50}, {Table: "cck", HashBuckets: 16}} {
 		v, _ := freshValue(t, m, spec)
 		data, err := m.Encode(spec, v)
 		require.NoError(t, err)
@@ -76,8 +76,10 @@ func TestChecksumCheckpointRoundTrip(t *testing.T) {
 
 		_, err = m.Decode(Spec{Table: "other", BucketWidth: spec.BucketWidth}, data)
 		require.ErrorContains(t, err, "a checkpoint of table cck")
-		_, err = m.Decode(Spec{Table: "cck", BucketWidth: 7}, data)
+		_, err = m.Decode(Spec{Table: "cck", BucketWidth: 7, HashBuckets: spec.HashBuckets}, data)
 		require.ErrorContains(t, err, "bucket width")
+		_, err = m.Decode(Spec{Table: "cck", BucketWidth: spec.BucketWidth, HashBuckets: 8}, data)
+		require.ErrorContains(t, err, "hash buckets")
 	}
 }
 

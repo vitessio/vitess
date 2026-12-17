@@ -29,6 +29,7 @@ package checksum
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"strings"
@@ -69,6 +70,12 @@ type Spec struct {
 	// Two checksums that differ then differ in the ranges that hold the
 	// differing rows.
 	BucketWidth uint64
+	// HashBuckets, if set instead, also keeps a checksum per hash bucket:
+	// a row is in bucket hash(primary key) mod HashBuckets, for a primary
+	// key of any type. Two checksums that differ then differ in the
+	// buckets that hold the differing rows, but a bucket's rows can only
+	// be found by a scan. 2 to MaxBuckets.
+	HashBuckets uint64
 }
 
 // Key identifies the table's checksum.
@@ -166,12 +173,20 @@ func (m *Maintainer) Seed(ctx context.Context, spec maintained.Spec, src *mainta
 	if err != nil {
 		return nil, err
 	}
-	if cs, ok := spec.(Spec); ok && cs.BucketWidth > 0 {
-		name, err := leadingKeyColumn(src)
+	if cs, ok := spec.(Spec); ok && (cs.BucketWidth > 0 || cs.HashBuckets > 0) {
+		if cs.BucketWidth > 0 && cs.HashBuckets > 0 {
+			return nil, maintained.UnsupportedError(vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "table %s: both a bucket width and hash buckets", src.Table))
+		}
+		pk, err := primaryKeyColumns(src)
 		if err != nil {
 			return nil, err
 		}
-		if v.bk, err = newBucketer(src.Table, cols, name, cs.BucketWidth); err != nil {
+		if cs.HashBuckets > 0 {
+			v.bk, err = newHashBucketer(src.Table, cols, pk, cs.HashBuckets)
+		} else {
+			v.bk, err = newBucketer(src.Table, cols, pk[0], cs.BucketWidth)
+		}
+		if err != nil {
 			return nil, maintained.UnsupportedError(err)
 		}
 		v.buckets = make(map[uint64]*bucket)
@@ -183,18 +198,22 @@ func (m *Maintainer) Seed(ctx context.Context, spec maintained.Spec, src *mainta
 	return v, nil
 }
 
-// leadingKeyColumn returns the name of the first column of the table's
-// primary key, as the field flags tell key membership but not key order.
-func leadingKeyColumn(src *maintained.SeedSource) (string, error) {
+// primaryKeyColumns returns the names of the table's primary key columns, in
+// key order, as the field flags tell key membership but not key order.
+func primaryKeyColumns(src *maintained.SeedSource) ([]string, error) {
 	qr, err := src.Conn.ExecuteFetch("select column_name from information_schema.statistics where table_schema = database() and table_name = "+
-		sqltypes.EncodeStringSQL(src.Table)+" and index_name = 'PRIMARY' and seq_in_index = 1", 1, false)
+		sqltypes.EncodeStringSQL(src.Table)+" and index_name = 'PRIMARY' order by seq_in_index", 1000, false)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	if len(qr.Rows) != 1 {
-		return "", maintained.UnsupportedError(vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "table %s: buckets need a primary key", src.Table))
+	if len(qr.Rows) == 0 {
+		return nil, maintained.UnsupportedError(vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "table %s: buckets need a primary key", src.Table))
 	}
-	return qr.Rows[0][0].ToString(), nil
+	names := make([]string, len(qr.Rows))
+	for i, row := range qr.Rows {
+		names[i] = row[0].ToString()
+	}
+	return names, nil
 }
 
 // noBlobOmits reports whether binlog_row_image=NOBLOB leaves columns of type
@@ -269,7 +288,7 @@ func (v *value) scan(ctx context.Context, src *maintained.SeedSource) error {
 		if v.bk == nil {
 			return nil
 		}
-		k, err := v.bk.key(row[v.hashedIndex(v.bk.col)])
+		k, err := v.bk.keyOf(func(i int) (sqltypes.Value, bool) { return row[v.hashedIndex(i)], true })
 		if err != nil {
 			return vterrors.Wrapf(err, "table %s: bucket column %s", v.table, v.bk.name)
 		}
@@ -296,7 +315,7 @@ func (m *Maintainer) Merge(into, from maintained.Value) error {
 	switch {
 	case a.coverage != b.coverage || !slices.Equal(a.cols, b.cols):
 		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "table %s: the chunks were seeded with different columns or coverage", a.table)
-	case (a.bk == nil) != (b.bk == nil) || (a.bk != nil && *a.bk != *b.bk):
+	case (a.bk == nil) != (b.bk == nil) || (a.bk != nil && !a.bk.same(b.bk)):
 		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "table %s: the chunks were seeded with different buckets", a.table)
 	}
 	a.sum, a.rows = a.sum.Add(b.sum), a.rows+b.rows
@@ -404,15 +423,19 @@ func (v *value) pendBucket(im, base *image, h rowhash.Sum, sign int64) error {
 	if v.bk == nil {
 		return nil
 	}
-	j := v.streamIdx[v.bk.col]
-	val := im.row[j]
-	if !im.has(j) {
-		if base == nil || !base.has(j) {
-			return maintained.RowImageError(vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "table %s: a row image lacks the bucket column %s", v.table, v.bk.name))
+	k, err := v.bk.keyOf(func(i int) (sqltypes.Value, bool) {
+		j := v.streamIdx[i]
+		switch {
+		case im.has(j):
+			return im.row[j], true
+		case base != nil && base.has(j):
+			return base.row[j], true
 		}
-		val = base.row[j]
+		return sqltypes.Value{}, false
+	})
+	if errors.Is(err, errLacksBucketColumn) {
+		return maintained.RowImageError(vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "table %s: a row image lacks a bucket column of %s", v.table, v.bk.name))
 	}
-	k, err := v.bk.key(val)
 	if err != nil {
 		return vterrors.Wrapf(err, "table %s: bucket column %s", v.table, v.bk.name)
 	}
@@ -554,11 +577,13 @@ type Snapshot struct {
 	Coverage Coverage `json:"coverage"`
 	// ExcludedColumns names the columns a partial checksum leaves out.
 	ExcludedColumns []string `json:"excluded_columns,omitempty"`
-	// BucketColumn and BucketWidth say how Buckets split the rows, if the
-	// checksum keeps buckets. Buckets lists those that hold rows, in key
-	// order.
+	// BucketColumn and BucketWidth, or HashBuckets, say how Buckets split
+	// the rows, if the checksum keeps buckets: for hash buckets,
+	// BucketColumn reads hash(columns) mod HashBuckets. Buckets lists those
+	// that hold rows, in key order.
 	BucketColumn string   `json:"bucket_column,omitempty"`
 	BucketWidth  uint64   `json:"bucket_width,omitempty"`
+	HashBuckets  uint64   `json:"hash_buckets,omitempty"`
 	Buckets      []Bucket `json:"buckets,omitempty"`
 }
 
@@ -570,7 +595,7 @@ func (v *value) Snapshot() any {
 		}
 	}
 	if v.bk != nil {
-		s.BucketColumn, s.BucketWidth = v.bk.name, v.bk.width
+		s.BucketColumn, s.BucketWidth, s.HashBuckets = v.bk.name, v.bk.width, v.bk.n
 		keys := slices.Sorted(maps.Keys(v.buckets))
 		s.Buckets = make([]Bucket, len(keys))
 		for i, k := range keys {

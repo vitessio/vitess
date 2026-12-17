@@ -41,7 +41,10 @@ type checkpoint struct {
 	Rows         int64              `json:"rows"`
 	BucketColumn string             `json:"bucket_column,omitempty"`
 	BucketWidth  uint64             `json:"bucket_width,omitempty"`
-	Buckets      []checkpointBucket `json:"buckets,omitempty"`
+	// HashBuckets and KeyColumns are a hash-bucketed checksum's.
+	HashBuckets uint64             `json:"hash_buckets,omitempty"`
+	KeyColumns  []string           `json:"key_columns,omitempty"`
+	Buckets     []checkpointBucket `json:"buckets,omitempty"`
 }
 
 type checkpointColumn struct {
@@ -65,8 +68,16 @@ func (m *Maintainer) Encode(_ maintained.Spec, mv maintained.Value) ([]byte, err
 	for _, col := range v.cols {
 		c.Columns = append(c.Columns, checkpointColumn{Name: col.Name, Type: col.Type, Collation: col.Collation, PK: col.pk, Covered: col.covered})
 	}
-	if v.bk != nil {
+	switch {
+	case v.bk != nil && v.bk.hashed():
+		c.HashBuckets = v.bk.n
+		for _, i := range v.bk.pk {
+			c.KeyColumns = append(c.KeyColumns, v.cols[i].Name)
+		}
+	case v.bk != nil:
 		c.BucketColumn, c.BucketWidth = v.bk.name, v.bk.width
+	}
+	if v.bk != nil {
 		for k, b := range v.buckets {
 			c.Buckets = append(c.Buckets, checkpointBucket{Key: k, Sum: b.sum, Rows: b.rows})
 		}
@@ -75,7 +86,7 @@ func (m *Maintainer) Encode(_ maintained.Spec, mv maintained.Value) ([]byte, err
 }
 
 // Decode is maintained.CheckpointMaintainer.Decode. It refuses a checkpoint
-// of another table or bucket width. A value keeps the coverage it was
+// of another table, bucket width or number of hash buckets. A value keeps the coverage it was
 // seeded with: a full one that the stream then sends partial rows to is
 // invalidated, and seeded anew with partial coverage, as it would be
 // without a checkpoint.
@@ -92,6 +103,8 @@ func (m *Maintainer) Decode(spec maintained.Spec, data []byte) (maintained.Value
 		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "a checkpoint of table %s, not %s", c.Table, s.Table)
 	case c.BucketWidth != s.BucketWidth:
 		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "a checkpoint with bucket width %d, not %d", c.BucketWidth, s.BucketWidth)
+	case c.HashBuckets != s.HashBuckets:
+		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "a checkpoint with %d hash buckets, not %d", c.HashBuckets, s.HashBuckets)
 	}
 	cols := make([]column, len(c.Columns))
 	for i, col := range c.Columns {
@@ -103,8 +116,13 @@ func (m *Maintainer) Decode(spec maintained.Spec, data []byte) (maintained.Value
 		return nil, err
 	}
 	v.sum, v.rows = c.Sum, c.Rows
-	if c.BucketWidth > 0 {
-		if v.bk, err = newBucketer(c.Table, cols, c.BucketColumn, c.BucketWidth); err != nil {
+	if c.BucketWidth > 0 || c.HashBuckets > 0 {
+		if c.HashBuckets > 0 {
+			v.bk, err = newHashBucketer(c.Table, cols, c.KeyColumns, c.HashBuckets)
+		} else {
+			v.bk, err = newBucketer(c.Table, cols, c.BucketColumn, c.BucketWidth)
+		}
+		if err != nil {
 			return nil, err
 		}
 		v.buckets = make(map[uint64]*bucket, len(c.Buckets))

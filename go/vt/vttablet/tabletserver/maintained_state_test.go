@@ -211,13 +211,15 @@ func TestParseChecksumTable(t *testing.T) {
 		{"t1 : 1000", checksum.Spec{Table: "t1", BucketWidth: 1000}, ""},
 		{"commerce.t1", checksum.Spec{Table: "t1"}, "commerce"},
 		{" commerce . t1:10", checksum.Spec{Table: "t1", BucketWidth: 10}, "commerce"},
+		{"t1:#1024", checksum.Spec{Table: "t1", HashBuckets: 1024}, ""},
+		{"commerce.t1: #2", checksum.Spec{Table: "t1", HashBuckets: 2}, "commerce"},
 	} {
 		spec, keyspace, err := parseChecksumTable(tc.entry)
 		require.NoError(t, err, tc.entry)
 		assert.Equal(t, tc.spec, spec, tc.entry)
 		assert.Equal(t, tc.keyspace, keyspace, tc.entry)
 	}
-	for _, bad := range []string{".t1", "ks.", "ks.:10"} {
+	for _, bad := range []string{".t1", "ks.", "ks.:10", "t1:#", "t1:#1", "t1:#4097", "t1:#x", "t1:#-5"} {
 		_, _, err := parseChecksumTable(bad)
 		assert.Error(t, err, bad)
 	}
