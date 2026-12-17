@@ -19,6 +19,7 @@ package maintained
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -178,4 +179,37 @@ func TestEngineSeedWaitsForThrottler(t *testing.T) {
 	waitServing(t, e, key)
 	assert.False(t, statusOf(e, key).Throttled)
 	assert.EqualValues(t, 1, seeds.Load())
+}
+
+// throttlingStreamer passes its streams to inner, but has the throttler refuse
+// every app the throttler doesn't exempt, as it would while a replica lags.
+type throttlingStreamer struct {
+	inner Streamer
+	apps  sync.Map
+}
+
+func (p *throttlingStreamer) StreamInProcess(ctx context.Context, start replication.Position, filter *binlogdatapb.Filter,
+	app throttlerapp.Name, send vstreamer.InProcessSendFunc, options *binlogdatapb.VStreamOptions,
+) error {
+	p.apps.Store(app, true)
+	if !throttlerapp.ExemptFromChecks(app.String()) {
+		app = throttlerapp.TestingAlwaysThrottledName
+	}
+	return p.inner.StreamInProcess(ctx, start, filter, app, send, options)
+}
+
+// TestEngineStreamNotThrottled checks that the engine's stream keeps going
+// while the throttler refuses everything it doesn't exempt.
+func TestEngineStreamNotThrottled(t *testing.T) {
+	exec(t, "create table mt30 (id bigint primary key)", "insert into mt30 values (1)")
+	t.Cleanup(func() { exec(t, "drop table if exists mt30") })
+	ts := &throttlingStreamer{inner: vse}
+	e := newStatsEngine(t, "MaintainedStreamNotThrottledTest", testConfig(), ts, &rowCountMaintainer{})
+	key := rowCountSpec{table: "mt30"}.Key()
+	require.NoError(t, e.Add(rowCountSpec{table: "mt30"}))
+	waitServing(t, e, key)
+	exec(t, "insert into mt30 values (2)")
+	waitCaughtUp(t, e, key, currentPosition(t))
+	_, ok := ts.apps.Load(throttlerapp.MaintainedStateStreamName)
+	assert.True(t, ok)
 }

@@ -32,6 +32,9 @@ func TestExemptFromChecks(t *testing.T) {
 		BinlogWatcherName.String(): true,
 		MessagerName.String():      true,
 		SchemaTrackerName.String(): true,
+
+		MaintainedStateName.String():       false,
+		MaintainedStateStreamName.String(): true,
 	}
 	for app, expectExempt := range tcases {
 		t.Run(app, func(t *testing.T) {

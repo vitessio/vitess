@@ -41,7 +41,7 @@ type engineStats struct {
 // Reason values only, never table names or values.
 func (e *Engine) ExportStats(exp *servenv.Exporter) {
 	st := &engineStats{
-		seeds:          exp.NewCounter("MaintainedStateSeeds", "Maintained-state seeds that installed a value"),
+		seeds:          exp.NewCounter("MaintainedStateSeeds", "Maintained-state seeds that installed a value, counting resumes from a checkpoint (see MaintainedStateCheckpoints)"),
 		seedFailures:   exp.NewCounter("MaintainedStateSeedFailures", "Maintained-state seeds that failed"),
 		streamRestarts: exp.NewCounter("MaintainedStateStreamRestarts", "Maintained-state streams that ended and were restarted"),
 		invalidations:  exp.NewCountersWithSingleLabel("MaintainedStateInvalidations", "Serving maintained-state instances that lost their value, by reason", "Reason"),

@@ -82,6 +82,11 @@ const (
 
 	// MaintainedStateName is checked before each maintained-state seed.
 	MaintainedStateName Name = "maintained-state"
+	// MaintainedStateStreamName is the maintained-state engine's binlog
+	// stream. It is exempt, like the messager's and the schema tracker's:
+	// it runs inside the tablet and writes nothing back to MySQL, so holding
+	// it back would relieve nothing and only leave its state stale.
+	MaintainedStateStreamName Name = "maintained-state-stream"
 
 	BinlogWatcherName Name = "binlog-watcher"
 	MessagerName      Name = "messager"
@@ -96,6 +101,8 @@ var exemptFromChecks = map[string]bool{
 	BinlogWatcherName.String(): true,
 	MessagerName.String():      true,
 	SchemaTrackerName.String(): true,
+
+	MaintainedStateStreamName.String(): true,
 }
 
 // ExemptFromChecks returns 'true' for apps that should skip the throttler checks. The throttler should

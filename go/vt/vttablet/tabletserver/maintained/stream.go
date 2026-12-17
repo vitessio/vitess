@@ -33,7 +33,9 @@ import (
 )
 
 // stream runs one in-process binlog stream from start for members, until it
-// fails or ctx is cancelled.
+// fails or ctx is cancelled. The stream is exempt from the throttler: it reads
+// binlogs the tablet has already written and writes nothing back, so only
+// seeds, which read rows, wait for the throttler.
 func (e *Engine) stream(ctx context.Context, start replication.Position, members []member) error {
 	d := newDispatcher(e.dbName, e.parser, members)
 	d.last = start
@@ -41,7 +43,7 @@ func (e *Engine) stream(ctx context.Context, start replication.Position, members
 	for _, m := range members {
 		m.in.streamRestarted(m.epoch)
 	}
-	return e.streamer.StreamInProcess(ctx, start, d.filter(), throttlerapp.VStreamerName, d.send, streamOptions())
+	return e.streamer.StreamInProcess(ctx, start, d.filter(), throttlerapp.MaintainedStateStreamName, d.send, streamOptions())
 }
 
 // streamOptions asks the stream to report partial row images (NOBLOB, or a
