@@ -26,6 +26,13 @@ const (
 	ReasonNone Reason = ""
 	// ReasonSeeding means the first seed hasn't finished.
 	ReasonSeeding Reason = "seeding"
+	// ReasonCopying means a chunked seed is in progress: the value covers
+	// only the chunks read so far.
+	ReasonCopying Reason = "copying"
+	// ReasonCopy means a chunked seed couldn't go on: a row change moved a
+	// row between chunks with a row image that can't be split, or two
+	// chunks' values couldn't be merged.
+	ReasonCopy Reason = "copy"
 	// ReasonSeedFailed means the last seed failed.
 	ReasonSeedFailed Reason = "seed_failed"
 	// ReasonTableMissing means the table doesn't exist. The engine keeps

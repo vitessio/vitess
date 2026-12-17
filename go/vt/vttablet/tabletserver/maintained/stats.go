@@ -30,6 +30,7 @@ type engineStats struct {
 	invalidations  *stats.CountersWithSingleLabel
 	reseedsDelayed *stats.Counter
 	seedsThrottled *stats.Counter
+	seedChunks     *stats.Counter
 }
 
 // ExportStats publishes the engine's metrics on exp. Call it once, before Add
@@ -43,6 +44,7 @@ func (e *Engine) ExportStats(exp *servenv.Exporter) {
 		invalidations:  exp.NewCountersWithSingleLabel("MaintainedStateInvalidations", "Serving maintained-state instances that lost their value, by reason", "Reason"),
 		reseedsDelayed: exp.NewCounter("MaintainedStateReseedsDelayed", "Maintained-state reseeds held back because the value was invalidated soon after its seed"),
 		seedsThrottled: exp.NewCounter("MaintainedStateSeedsThrottled", "Maintained-state seeds that waited for the tablet throttler before starting"),
+		seedChunks:     exp.NewCounter("MaintainedStateSeedChunks", "Chunks read by chunked maintained-state seeds, each from its own snapshot"),
 	}
 	exp.NewGaugesFuncWithMultiLabels("MaintainedStateInstances", "Maintained-state instances by state", []string{"State"}, e.countByState)
 
@@ -93,5 +95,11 @@ func (s *engineStats) reseedDelayed() {
 func (s *engineStats) seedThrottled() {
 	if s != nil {
 		s.seedsThrottled.Add(1)
+	}
+}
+
+func (s *engineStats) seedChunk() {
+	if s != nil {
+		s.seedChunks.Add(1)
 	}
 }

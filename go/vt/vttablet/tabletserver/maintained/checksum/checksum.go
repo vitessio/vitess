@@ -256,50 +256,65 @@ func newValue(table string, cols []column, coverage Coverage, sawNoBlob func()) 
 	}, nil
 }
 
-// scan sums the hashes of the snapshot's rows.
+// scan sums the hashes of the snapshot's rows, or, in a chunked seed, of
+// the chunk's.
 func (v *value) scan(ctx context.Context, src *maintained.SeedSource) error {
-	query := "select " + strings.Join(v.hasher.SelectExprs(), ", ") + " from " + sqlparser.String(sqlparser.NewIdentifierCS(src.Table))
-	if err := src.Conn.ExecuteStreamFetch(query); err != nil {
-		return err
-	}
-	defer src.Conn.CloseResult()
-	var row []sqltypes.Value
-	for {
-		var err error
-		row, err = src.Conn.FetchNext(row[:0])
-		if err != nil {
-			return err
-		}
-		if row == nil {
-			return nil
-		}
+	return src.Scan(ctx, v.hasher.SelectExprs(), func(row []sqltypes.Value) error {
 		h, err := v.hasher.Hash(row)
 		if err != nil {
 			return err
 		}
 		v.sum = v.sum.Add(h)
 		v.rows++
-		if v.bk != nil {
-			k, err := v.bk.key(row[v.hashedIndex(v.bk.col)])
-			if err != nil {
-				return vterrors.Wrapf(err, "table %s: bucket column %s", v.table, v.bk.name)
-			}
-			b := v.buckets[k]
-			if b == nil {
-				if len(v.buckets) == MaxBuckets {
-					// InnoDB scans a table in primary key order, so
-					// this stops after about MaxBuckets*width rows.
-					return maintained.UnsupportedError(v.tooManyBuckets())
-				}
-				b = &bucket{}
-				v.buckets[k] = b
-			}
-			b.sum, b.rows = b.sum.Add(h), b.rows+1
+		if v.bk == nil {
+			return nil
 		}
-		if v.rows%1024 == 0 && ctx.Err() != nil {
-			return ctx.Err()
+		k, err := v.bk.key(row[v.hashedIndex(v.bk.col)])
+		if err != nil {
+			return vterrors.Wrapf(err, "table %s: bucket column %s", v.table, v.bk.name)
+		}
+		b := v.buckets[k]
+		if b == nil {
+			if len(v.buckets) == MaxBuckets {
+				// InnoDB scans a table in primary key order, so
+				// this stops after about MaxBuckets*width rows.
+				return maintained.UnsupportedError(v.tooManyBuckets())
+			}
+			b = &bucket{}
+			v.buckets[k] = b
+		}
+		b.sum, b.rows = b.sum.Add(h), b.rows+1
+		return nil
+	})
+}
+
+// Merge adds from, a checksum of other rows at the same position, into into,
+// for a chunked seed. The two must hash the same columns alike, and keep the
+// same buckets.
+func (m *Maintainer) Merge(into, from maintained.Value) error {
+	a, b := into.(*value), from.(*value)
+	switch {
+	case a.coverage != b.coverage || !slices.Equal(a.cols, b.cols):
+		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "table %s: the chunks were seeded with different columns or coverage", a.table)
+	case (a.bk == nil) != (b.bk == nil) || (a.bk != nil && *a.bk != *b.bk):
+		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "table %s: the chunks were seeded with different buckets", a.table)
+	}
+	a.sum, a.rows = a.sum.Add(b.sum), a.rows+b.rows
+	for k, d := range b.buckets {
+		bk := a.buckets[k]
+		if bk == nil {
+			bk = &bucket{}
+			a.buckets[k] = bk
+		}
+		bk.sum, bk.rows = bk.sum.Add(d.sum), bk.rows+d.rows
+		if bk.empty() {
+			delete(a.buckets, k)
 		}
 	}
+	if a.bk != nil && len(a.buckets) > MaxBuckets {
+		return maintained.UnsupportedError(a.tooManyBuckets())
+	}
+	return nil
 }
 
 // hashClass groups types that ModeExact hashes alike. The seed reads its

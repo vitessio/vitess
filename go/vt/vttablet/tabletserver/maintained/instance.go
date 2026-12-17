@@ -19,6 +19,8 @@ package maintained
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -112,6 +114,18 @@ type instance struct {
 	// epoch counts installs; see installLocked.
 	epoch uint64
 
+	// copy is set while a chunked seed is in progress; see chunk.go.
+	copy *copyState
+	// copyGen counts chunked seeds, so a seed can tell that the instance
+	// was invalidated, and seeded anew, under it.
+	copyGen uint64
+	// wholeSeeds is set once a chunked seed stopped with ReasonCopy: the
+	// instance's later seeds each read the table from one snapshot.
+	wholeSeeds bool
+	// streamFields are the table's columns, as the stream last described
+	// them.
+	streamFields []*querypb.Field
+
 	// Seed bookkeeping, set by the engine, also guarded by mu.
 	seeding     bool
 	seedCancel  context.CancelFunc
@@ -166,6 +180,10 @@ func (in *instance) invalidateLocked(r Reason) {
 	if in.value != nil && in.pending {
 		in.value.DiscardPending()
 	}
+	if in.copy != nil && r == ReasonCopy {
+		in.wholeSeeds = true
+	}
+	in.dropCopyLocked()
 	in.state = StateInvalid
 	in.reason = r
 	in.value = nil
@@ -213,6 +231,7 @@ func (in *instance) installLocked(v Value, pos replication.Position) bool {
 	if in.state == StateStopped {
 		return false
 	}
+	in.dropCopyLocked()
 	in.value = v
 	in.pos = pos
 	in.installedAt = time.Now()
@@ -232,9 +251,15 @@ func (in *instance) install(v Value, pos replication.Position) bool {
 	return in.installLocked(v, pos)
 }
 
-// serving reports whether the instance takes part in the stream.
+// servingLocked reports whether the instance has a value to serve.
 func (in *instance) servingLocked() bool {
 	return in.state == StateServing && in.value != nil
+}
+
+// streamingLocked reports whether the instance takes part in the stream: it
+// serves, or a chunked seed has installed its first chunks.
+func (in *instance) streamingLocked() bool {
+	return in.value != nil && (in.state == StateServing || in.copy != nil)
 }
 
 // streamRestarted resets the transaction state when a stream (re)starts. A
@@ -248,6 +273,10 @@ func (in *instance) streamRestarted(epoch uint64) {
 	}
 	if in.value != nil && in.pending {
 		in.value.DiscardPending()
+	}
+	if ch := in.chunkLocked(); ch != nil && ch.pending {
+		ch.value.DiscardPending()
+		ch.pending = false
 	}
 	in.pending = false
 	in.inTxn = false
@@ -270,10 +299,10 @@ func (in *instance) begin(epoch uint64) {
 		// A stream started before the value now installed.
 		return
 	}
-	if !in.servingLocked() {
+	if !in.streamingLocked() {
 		return
 	}
-	if in.pending {
+	if in.pending || in.chunkPendingLocked() {
 		// A BEGIN inside a transaction: the stream lost events.
 		in.invalidateLocked(ReasonProtocol)
 		return
@@ -288,13 +317,27 @@ func (in *instance) fields(epoch uint64, fields []*querypb.Field) {
 		// A stream started before the value now installed.
 		return
 	}
-	if !in.servingLocked() {
+	if !in.streamingLocked() {
 		return
 	}
 	if err := in.value.Bind(fields); err != nil {
 		in.invalidateLocked(ReasonBind)
 		return
 	}
+	if c := in.copy; c != nil {
+		c.keyIdx = slices.IndexFunc(fields, func(f *querypb.Field) bool { return strings.EqualFold(f.Name, c.key.name) })
+		if c.keyIdx < 0 {
+			in.invalidateLocked(ReasonBind)
+			return
+		}
+		if ch := c.chunk; ch != nil {
+			if err := ch.value.Bind(fields); err != nil {
+				in.invalidateLocked(ReasonBind)
+				return
+			}
+		}
+	}
+	in.streamFields = fields
 	in.bound = true
 }
 
@@ -305,7 +348,7 @@ func (in *instance) row(epoch uint64, rc *binlogdatapb.RowChange) {
 		// A stream started before the value now installed.
 		return
 	}
-	if !in.servingLocked() {
+	if !in.streamingLocked() {
 		return
 	}
 	if !in.bound {
@@ -316,15 +359,26 @@ func (in *instance) row(epoch uint64, rc *binlogdatapb.RowChange) {
 		in.invalidateLocked(ReasonProtocol)
 		return
 	}
-	if err := in.value.OnRow(rc); err != nil {
+	if in.copy != nil {
+		in.copyRowLocked(rc)
+		return
+	}
+	in.applyRowLocked(in.value, &in.pending, rc)
+}
+
+// applyRowLocked records rc as pending in v, and sets *pending. It reports
+// whether it did; if not, it has invalidated the instance.
+func (in *instance) applyRowLocked(v Value, pending *bool, rc *binlogdatapb.RowChange) bool {
+	if err := v.OnRow(rc); err != nil {
 		if errors.As(err, new(*rowImageError)) {
 			in.invalidateLocked(ReasonRowImage)
 		} else {
 			in.invalidateLocked(ReasonRow)
 		}
-		return
+		return false
 	}
-	in.pending = true
+	*pending = true
+	return true
 }
 
 // commit ends a transaction whose position is pos.
@@ -335,10 +389,31 @@ func (in *instance) commit(epoch uint64, pos replication.Position) {
 		// A stream started before the value now installed.
 		return
 	}
-	if !in.servingLocked() {
+	if !in.streamingLocked() {
 		return
 	}
 	in.inTxn = false
+	if ch := in.chunkLocked(); ch != nil {
+		switch {
+		case ch.pos.AtLeast(pos):
+			if ch.pending {
+				ch.value.DiscardPending()
+			}
+		case pos.AtLeast(ch.pos):
+			if ch.pending {
+				if err := ch.value.CommitPending(); err != nil {
+					ch.pending = false
+					in.invalidateLocked(ReasonRow)
+					return
+				}
+			}
+			ch.pos = pos
+		default:
+			in.positionGapLocked()
+			return
+		}
+		ch.pending = false
+	}
 	switch {
 	case in.pos.AtLeast(pos):
 		// Already in the value: a seed included it, or a restarted stream
@@ -360,6 +435,7 @@ func (in *instance) commit(epoch uint64, pos replication.Position) {
 		return
 	}
 	in.pending = false
+	in.mergeChunkLocked()
 }
 
 // ddl handles a DDL statement at pos. stmt is nil if it couldn't be parsed.
@@ -370,11 +446,15 @@ func (in *instance) ddl(epoch uint64, pos replication.Position, action ddlAction
 		// A stream started before the value now installed.
 		return
 	}
-	if !in.servingLocked() {
+	if !in.streamingLocked() {
 		return
 	}
-	if in.pending {
+	if in.pending || in.chunkPendingLocked() {
 		in.invalidateLocked(ReasonProtocol)
+		return
+	}
+	if in.copy != nil {
+		in.copyDDLLocked(pos, action, reason)
 		return
 	}
 	switch {
@@ -539,6 +619,9 @@ type Status struct {
 	// Throttled is set while the instance's seed waits for the tablet
 	// throttler.
 	Throttled bool `json:"throttled,omitempty"`
+	// CopiedThrough is, during a chunked seed, the last key of the chunks
+	// merged so far.
+	CopiedThrough string `json:"copied_through,omitempty"`
 }
 
 func (in *instance) setThrottled(t bool) {
@@ -559,6 +642,9 @@ func (in *instance) status() Status {
 
 		QuickInvalidations: in.quickInvalidations,
 		Throttled:          in.throttled,
+	}
+	if c := in.copy; c != nil {
+		s.CopiedThrough = c.key.format(c.through)
 	}
 	if !in.servingLocked() && in.nextAttempt.After(time.Now()) {
 		s.NextSeed = in.nextAttempt.UTC().Format(time.RFC3339)

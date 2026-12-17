@@ -19,11 +19,14 @@ package maintained
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"time"
 
 	"vitess.io/vitess/go/mysql"
 	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/vt/log"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -88,11 +91,73 @@ const cascadingFKQuery = "select constraint_name from information_schema.referen
 	"and (delete_rule in ('CASCADE', 'SET NULL', 'SET DEFAULT') or update_rule in ('CASCADE', 'SET NULL', 'SET DEFAULT')) " +
 	"limit 1"
 
+// seedInstance seeds in. A table that can't be seeded in chunks, or that one
+// chunk reads to its end, is seeded from one snapshot, and its value is
+// returned for seed to install. A larger table is seeded in chunks, which are
+// installed as they are read (see chunk.go); seedInstance then returns a nil
+// Value once the last has caught up and the instance serves.
+func (e *Engine) seedInstance(ctx context.Context, in *instance) (Value, replication.Position, error) {
+	in.mu.Lock()
+	whole := in.wholeSeeds
+	in.mu.Unlock()
+	if _, ok := in.maint.(ChunkMaintainer); !ok || e.cfg.SeedChunkDuration <= 0 || whole {
+		return e.seedValue(ctx, in, nil)
+	}
+	c := &chunkScan{batch: e.cfg.SeedBatchRows}
+	v, pos, err := e.seedValue(ctx, in, c)
+	if err != nil || c.done || c.batch == 0 {
+		return v, pos, err
+	}
+	gen, err := in.startCopy(v, pos, c.key, c.through)
+	if err != nil {
+		return nil, replication.Position{}, err
+	}
+	e.stats.seedChunk()
+	for failures := 0; ; {
+		if err := in.waitChunkMerged(ctx, gen); err != nil {
+			return nil, replication.Position{}, err
+		}
+		through := c.through
+		c.after, c.done = &through, false
+		v, pos, err := e.seedValue(ctx, in, c)
+		if err != nil {
+			// A chunk that failed, say on its table lock, is read again:
+			// the chunks read so far stay current meanwhile.
+			if failures++; failures >= e.cfg.MaxStreamFailures || ctx.Err() != nil || seedFailureReason(err) != ReasonSeedFailed {
+				return nil, replication.Position{}, err
+			}
+			log.Warn("Maintained-state seed chunk failed", slog.String("instance", in.spec.Key().String()), slog.Any("error", err))
+			select {
+			case <-time.After(e.backoff(failures)):
+			case <-ctx.Done():
+				return nil, replication.Position{}, ctx.Err()
+			}
+			continue
+		}
+		failures = 0
+		if !c.hasThrough {
+			// Nothing is left above the last chunk: it was the last.
+			c.through = through
+		}
+		if err := in.addChunk(gen, v, pos, c.through, c.done); err != nil {
+			return nil, replication.Position{}, err
+		}
+		e.stats.seedChunk()
+		if c.done {
+			return nil, replication.Position{}, in.waitChunkMerged(ctx, gen)
+		}
+	}
+}
+
 // seedValue takes a consistent snapshot of the instance's table and has its
 // maintainer seed a value from it. It waits for the throttler first, if the
 // engine has one. Only one seed per Config.MaxConcurrentSeeds runs at a time;
 // cancelling ctx kills the seed's statements.
-func (e *Engine) seedValue(ctx context.Context, in *instance) (Value, replication.Position, error) {
+//
+// If c is set, the seed reads one chunk of a chunked seed, described by c. A
+// first chunk (c.after nil) plans the chunks; if the table can't be seeded in
+// chunks, it reads the whole table and sets c.batch to zero.
+func (e *Engine) seedValue(ctx context.Context, in *instance, c *chunkScan) (Value, replication.Position, error) {
 	if err := e.waitThrottler(ctx, in); err != nil {
 		return nil, replication.Position{}, err
 	}
@@ -116,15 +181,35 @@ func (e *Engine) seedValue(ctx context.Context, in *instance) (Value, replicatio
 	stop := vstreamer.KillOnDone(ctx, e.cp, conn)
 	defer stop()
 
-	if err := checkNoCascadingFK(conn, e.dbName, table); err != nil {
-		return nil, replication.Position{}, err
+	src := &SeedSource{Table: table, Position: snap.Position, Conn: conn}
+	if c == nil || c.after == nil {
+		if err := checkNoCascadingFK(conn, e.dbName, table); err != nil {
+			return nil, replication.Position{}, err
+		}
+	}
+	if c != nil {
+		if c.after == nil {
+			key, ok, err := planChunkKey(conn, table)
+			if err != nil {
+				return nil, replication.Position{}, err
+			}
+			c.key = key
+			if !ok {
+				c.batch = 0
+			}
+		}
+		if c.batch > 0 {
+			c.deadline = time.Now().Add(e.cfg.SeedChunkDuration)
+			c.hasThrough, c.done = false, false
+			src.chunk = c
+		}
 	}
 	for _, q := range seedSessionQueries {
 		if _, err := conn.ExecuteFetch(q, 0, false); err != nil {
 			return nil, replication.Position{}, err
 		}
 	}
-	v, err := in.maint.Seed(ctx, in.spec, &SeedSource{Table: table, Position: snap.Position, Conn: conn})
+	v, err := in.maint.Seed(ctx, in.spec, src)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, replication.Position{}, ctxErr

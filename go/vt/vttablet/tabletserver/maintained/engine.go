@@ -70,6 +70,15 @@ type Config struct {
 	StableAfter time.Duration
 	// MaxReseedDelay bounds the wait after a quick invalidation.
 	MaxReseedDelay time.Duration
+	// SeedChunkDuration bounds how long a seed holds one consistent
+	// snapshot, which holds back InnoDB purge while it lasts. A seed of an
+	// instance whose maintainer is a ChunkMaintainer, of a table whose
+	// primary key leads with an integer column, reads its table in chunks,
+	// each from its own snapshot, held for about this long (see chunk.go).
+	// Zero seeds every table from one snapshot.
+	SeedChunkDuration time.Duration
+	// SeedBatchRows is how many rows each query of a chunked seed reads.
+	SeedBatchRows int
 }
 
 // DefaultConfig returns the default settings.
@@ -82,6 +91,8 @@ func DefaultConfig() Config {
 		MaxStreamFailures:  5,
 		StableAfter:        10 * time.Minute,
 		MaxReseedDelay:     time.Hour,
+		SeedChunkDuration:  10 * time.Second,
+		SeedBatchRows:      10000,
 	}
 }
 
@@ -100,6 +111,10 @@ func (c Config) Validate() error {
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "stable-after %v is not positive", c.StableAfter)
 	case c.MaxReseedDelay < c.MinRetryDelay:
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "max reseed delay %v is below the min retry delay %v", c.MaxReseedDelay, c.MinRetryDelay)
+	case c.SeedChunkDuration < 0:
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "seed chunk duration %v is negative", c.SeedChunkDuration)
+	case c.SeedChunkDuration > 0 && c.SeedBatchRows < 2:
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "seed batch rows %d is below 2", c.SeedBatchRows)
 	}
 	return nil
 }
@@ -381,7 +396,7 @@ func (e *Engine) run() {
 	for {
 		next := e.startDueSeeds(ctx)
 
-		members := e.servingMembers()
+		members := e.streamMembers()
 		switch {
 		case len(members) == 0:
 			stopStream()
@@ -471,14 +486,15 @@ type member struct {
 	epoch uint64
 }
 
-// servingMembers returns the serving instances, sorted by key.
-func (e *Engine) servingMembers() []member {
+// streamMembers returns the instances that take part in the stream, sorted by
+// key.
+func (e *Engine) streamMembers() []member {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	var out []member
 	for _, in := range e.instances {
 		in.mu.Lock()
-		if in.servingLocked() {
+		if in.streamingLocked() {
 			out = append(out, member{in: in, epoch: in.epoch})
 		}
 		in.mu.Unlock()
@@ -511,10 +527,16 @@ func joined(members, streaming []member) bool {
 // it skip what they already have. A member whose position is not comparable
 // with the least is invalidated, since no single stream can continue both.
 func (e *Engine) startPosition(members []*instance) (replication.Position, bool) {
-	positions := make([]replication.Position, len(members))
-	for i, in := range members {
+	// A member in a chunked seed has two positions: its value's and its
+	// newest chunk's.
+	var positions []replication.Position
+	var owners []*instance
+	for _, in := range members {
 		in.mu.Lock()
-		positions[i] = in.pos
+		for _, p := range in.streamPositionsLocked() {
+			positions = append(positions, p)
+			owners = append(owners, in)
+		}
 		in.mu.Unlock()
 	}
 	least := -1
@@ -522,7 +544,7 @@ func (e *Engine) startPosition(members []*instance) (replication.Position, bool)
 		if p.IsZero() {
 			// Never stream from an empty position: that would be a full
 			// copy, not a continuation.
-			members[i].invalidate(ReasonPositionGap)
+			owners[i].invalidate(ReasonPositionGap)
 			return replication.Position{}, false
 		}
 		if least < 0 || positions[least].AtLeast(p) {
@@ -532,7 +554,7 @@ func (e *Engine) startPosition(members []*instance) (replication.Position, bool)
 	ok := true
 	for i, p := range positions {
 		if !p.AtLeast(positions[least]) {
-			members[i].invalidate(ReasonPositionGap)
+			owners[i].invalidate(ReasonPositionGap)
 			ok = false
 		}
 	}
@@ -606,7 +628,7 @@ func (e *Engine) startDueSeeds(ctx context.Context) time.Time {
 // seed seeds one instance, then wakes the loop so the stream picks it up.
 func (e *Engine) seed(ctx context.Context, cancel context.CancelFunc, in *instance) {
 	defer cancel()
-	v, pos, err := e.seedValue(ctx, in)
+	v, pos, err := e.seedInstance(ctx, in)
 
 	// Clear the seeding mark and install in one critical section: in
 	// between, the loop would see an instance that is neither seeding nor
@@ -616,12 +638,29 @@ func (e *Engine) seed(ctx context.Context, cancel context.CancelFunc, in *instan
 	in.seeding, in.seedCancel = false, nil
 	if err == nil {
 		in.failures, in.lastErr = 0, ""
-		if in.installLocked(v, pos) {
+		// A chunked seed installed its value itself.
+		if v != nil && in.installLocked(v, pos) {
 			e.stats.seeded()
 		}
 	}
 	quiet := false
-	if err != nil {
+	var stopped *copyStoppedError
+	switch {
+	case errors.As(err, &stopped):
+		// The instance was invalidated during a chunked seed, and keeps
+		// that reason. Seed again after a backoff, as after a failure.
+		in.failures++
+		delay := e.backoff(in.failures)
+		if in.reason == ReasonUnsupported {
+			delay = e.cfg.MaxReseedDelay
+		} else {
+			in.lastErr = err.Error()
+		}
+		in.nextAttempt = time.Now().Add(delay)
+	case err != nil:
+		// A chunked seed that failed leaves no partial value.
+		in.dropCopyLocked()
+		in.value = nil
 		reason, delay := seedFailureReason(err), e.backoff(in.failures+1)
 		switch reason {
 		case ReasonTableMissing:
@@ -641,6 +680,9 @@ func (e *Engine) seed(ctx context.Context, cancel context.CancelFunc, in *instan
 		if in.state != StateStopped {
 			in.state, in.reason = StateInvalid, reason
 		}
+	}
+	if err != nil {
+		in.broadcastLocked()
 	}
 	in.mu.Unlock()
 

@@ -34,12 +34,15 @@ package maintained
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"vitess.io/vitess/go/mysql"
 	"vitess.io/vitess/go/mysql/replication"
+	"vitess.io/vitess/go/sqltypes"
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	"vitess.io/vitess/go/vt/sqlparser"
 )
 
 // Key identifies an instance on a tablet.
@@ -109,6 +112,19 @@ type SeedSource struct {
 	// column's own character set (character_set_results is binary), as
 	// values in row images do.
 	Conn *mysql.Conn
+
+	// chunk, if set, is the chunk of a chunked seed that Scan reads.
+	chunk *chunkScan
+}
+
+// Scan reads the table's rows in the snapshot, selecting exprs, and calls fn
+// with each row's values, in exprs order. fn must not keep row. In a chunked
+// seed (see ChunkMaintainer), Scan reads only the chunk's rows.
+func (src *SeedSource) Scan(ctx context.Context, exprs []string, fn func(row []sqltypes.Value) error) error {
+	if src.chunk != nil {
+		return src.chunk.scan(ctx, src.Conn, src.Table, exprs, fn)
+	}
+	return scanQuery(ctx, src.Conn, "select "+strings.Join(exprs, ", ")+" from "+sqlparser.String(sqlparser.NewIdentifierCS(src.Table)), fn)
 }
 
 // Maintainer creates and seeds the values of one kind of instance.
@@ -121,4 +137,20 @@ type Maintainer interface {
 	Seed(ctx context.Context, spec Spec, src *SeedSource) (Value, error)
 	// TabletTypes are the tablet types this maintainer runs on.
 	TabletTypes() []topodatapb.TabletType
+}
+
+// ChunkMaintainer is a Maintainer whose instances can be seeded in chunks,
+// each from its own short snapshot (see Config.SeedChunkDuration), so that a
+// seed of a large table doesn't hold back InnoDB purge for the whole scan.
+//
+// Its Seed must read rows only through SeedSource.Scan, which reads only the
+// chunk's rows, and its values must add over rows: a value of every row is
+// the merge of values of disjoint sets of rows, taken at one position.
+type ChunkMaintainer interface {
+	Maintainer
+	// Merge adds from, a value of rows disjoint from into's at the same
+	// position, into into. Neither has pending row changes. It returns an
+	// error if the two can't be merged, for instance because their seeds
+	// chose different coverage; the instance is then seeded again.
+	Merge(into, from Value) error
 }
