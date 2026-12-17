@@ -1079,13 +1079,14 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 				}
 			case probes := <-throttler.clusterProbesChan:
 				// incoming structural update, sparse, as result of refreshInventory()
-				if err := throttler.updateClusterProbes(probes); err == nil && throttler.IsOpen() && throttler.isLeader.Load() {
-					// Read the shard now rather than at the next collect tick. A new leader is usually dormant, so that
-					// tick is up to dormantCollectInterval away, and until then shard/* aggregates the tablet's own
-					// metrics only. A leader whose throttler was closed and reopened (an undone demotion) starts its
-					// first collection against the previous Operate's probes, and storeTabletMetrics drops those reads
-					// once this refresh has replaced them; this read fills the gap. The QueryInProgress guard keeps a
-					// tablet from being read twice at once.
+				if err := throttler.updateClusterProbes(probes); err == nil && throttler.IsOpen() && throttler.isLeader.Load() && throttler.hasUnreadTablet() {
+					// Read the shard now rather than at the next collect tick, when a probed tablet has no metrics yet.
+					// A new leader is usually dormant, so that tick is up to dormantCollectInterval away, and until then
+					// shard/* aggregates the tablet's own metrics only. A leader whose throttler was closed and reopened
+					// (an undone demotion) starts its first collection against the previous Operate's probes, and an
+					// earlier self-only refresh can drop those reads; this read fills the gap. A refresh that probes the
+					// same tablets, already read, reads nothing. The refresh's probes are new, so a read still in flight
+					// on the replaced ones can overlap this read: at most one extra RPC per such tablet.
 					throttler.collectShardMetrics(ctx, tmClient)
 				}
 			case <-metricsAggregateTicker.C:
@@ -1288,6 +1289,21 @@ func (throttler *Throttler) collectShardMetrics(ctx context.Context, tmClient tm
 			}
 		}(probe)
 	}
+}
+
+// hasUnreadTablet reports whether a probed shard tablet has no metrics yet. Like collectShardMetrics, it skips the
+// tablet's own probe, which collectSelfMetrics reads. It runs on the Operate goroutine, which owns the inventory.
+func (throttler *Throttler) hasUnreadTablet() bool {
+	self := throttler.tabletAliasString()
+	for alias := range throttler.inventory.ClustersProbes {
+		if alias == self {
+			continue
+		}
+		if _, read := throttler.inventory.TabletMetrics[alias]; !read {
+			return true
+		}
+	}
+	return false
 }
 
 // refreshInventory will re-structure the inventory based on reading config settings

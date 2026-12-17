@@ -1970,8 +1970,9 @@ func TestInventoryRefreshOnLeadershipTransition(t *testing.T) {
 // refresh intervals minutes away and the throttler dormant, a promotion gets the replicas' metrics into the
 // inventory at once. Without that read, shard/* aggregates the tablet's own metrics only until the dormant
 // collect tick (up to dormantCollectInterval), and a leader reopened by an undone demotion has the same gap: its
-// first collection reads the previous Operate's probes, which storeTabletMetrics drops once the refresh replaces
-// them. Fails with the collectShardMetrics call removed from the clusterProbesChan case of Operate.
+// first collection reads the previous Operate's probes, and an earlier self-only refresh can drop those reads. A
+// refresh that probes the same tablets, already read, reads nothing (TestNoShardReadOnLeaderRefreshWithReadTablets).
+// Fails with the collectShardMetrics call removed from the clusterProbesChan case of Operate.
 func TestCollectShardMetricsOnNewLeaderProbes(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -2020,6 +2021,78 @@ func TestCollectShardMetricsOnNewLeaderProbes(t *testing.T) {
 		assert.Eventually(t, func() bool { return shardRows(ctx) >= 2 }, 30*time.Second, 10*time.Millisecond,
 			"the new leader's probes must be read as soon as they are applied, not at the next collect tick")
 		assert.True(t, throttler.isDormant(), "the read must not depend on the throttler being active")
+		cancel()
+	})
+}
+
+// A leader's refresh that probes the same tablets, all of them already read, must not read them again: only a
+// probed tablet with no metrics yet calls for a read before the next collect tick.
+func TestNoShardReadOnLeaderRefreshWithReadTablets(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	throttler := newTestThrottler()
+	throttler.dormantPeriod = time.Second
+	throttler.recentCheckDormantDiff = int64(throttler.dormantPeriod / recentCheckRateLimiterInterval)
+	// The periodic ticks must stay beyond every wait below and the test's deadline, so only the refresh that the
+	// test requests can read the shard.
+	throttler.inventoryRefreshInterval = 5 * time.Minute
+	throttler.dormantInventoryRefreshInterval = 5 * time.Minute
+	throttler.dormantCollectInterval = 5 * time.Minute
+	tmClient, ok := throttler.overrideTmClient.(*fakeTMClient)
+	require.True(t, ok)
+	shardReads := func() int { return len(tmClient.AppNames()) }
+
+	// onOperate runs f on the Operate goroutine, which owns the inventory.
+	onOperate := func(ctx context.Context, f func()) bool {
+		done := make(chan struct{})
+		select {
+		case throttler.serialFuncChan <- func() { f(); close(done) }:
+			<-done
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	// probesOf returns the inventory's current probes; a refresh replaces the map, and with it every probe.
+	probesOf := func(ctx context.Context) base.Probes {
+		var probes base.Probes
+		onOperate(ctx, func() { probes = throttler.inventory.ClustersProbes })
+		return probes
+	}
+
+	runThrottler(t, ctx, throttler, 2*time.Minute, func(t *testing.T, ctx context.Context) {
+		require.Eventually(t, func() bool { return probesCount(ctx, throttler) == 3 }, 30*time.Second, 10*time.Millisecond,
+			"the leader must probe the shard's tablets (see FakeTopoServer.GetTabletsByShard)")
+		require.Eventually(t, throttler.isDormant, 30*time.Second, 50*time.Millisecond)
+		require.Eventually(t, func() bool {
+			unread := true
+			onOperate(ctx, func() { unread = throttler.hasUnreadTablet() })
+			return !unread
+		}, 30*time.Second, 10*time.Millisecond, "every probed tablet must have been read")
+		// A dormant leader starts no collect before the dormant tick, so once the reads that started before dormancy
+		// are done, only the refresh below can read the shard.
+		require.Eventually(t, func() bool {
+			inProgress := false
+			onOperate(ctx, func() {
+				for _, probe := range throttler.inventory.ClustersProbes {
+					if atomic.LoadInt64(&probe.QueryInProgress) != 0 {
+						inProgress = true
+					}
+				}
+			})
+			return !inProgress
+		}, 30*time.Second, 10*time.Millisecond, "the reads started before dormancy must finish")
+
+		before := probesOf(ctx)
+		reads := shardReads()
+		onOperate(ctx, func() { throttler.refreshInventory(ctx) })
+		require.Eventually(t, func() bool {
+			after := probesOf(ctx)
+			return len(after) == len(before) && after[throttler.tabletAliasString()] != before[throttler.tabletAliasString()]
+		}, 30*time.Second, 10*time.Millisecond, "the refresh must have applied probes for the same tablets")
+		assert.Never(t, func() bool { return shardReads() > reads }, time.Second, 10*time.Millisecond,
+			"a refresh with every probed tablet already read must not read the shard")
 		cancel()
 	})
 }
