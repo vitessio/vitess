@@ -721,6 +721,8 @@ func TestBackupRestoresPrimaryReadWrite(t *testing.T) {
 	t.Run("primary becomes read-write after backup", func(t *testing.T) {
 		ctx, tm, fake, qsc, _ := newBackupTest(t, topodatapb.TabletType_PRIMARY)
 		useFakeBackupStorage(t)
+		fake.ReadOnly = false
+		fake.SuperReadOnly.Store(false)
 		mysqlctl.BackupRestoreEngineMap[primaryDrainEngine] = &duringBackupEngine{
 			FakeBackupEngine: mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine),
 			during: func() {
@@ -745,6 +747,8 @@ func TestBackupRestoresPrimaryReadWrite(t *testing.T) {
 	t.Run("primary becomes read-write after backup failure", func(t *testing.T) {
 		ctx, tm, fake, qsc, _ := newBackupTest(t, topodatapb.TabletType_PRIMARY)
 		useFakeBackupStorage(t)
+		fake.ReadOnly = false
+		fake.SuperReadOnly.Store(false)
 		backupErr := errors.New("injected backup failure")
 		baseEngine := mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine)
 		baseEngine.ExecuteBackupReturn = mysqlctl.FakeBackupEngineExecuteBackupReturn{
@@ -770,6 +774,8 @@ func TestBackupRestoresPrimaryReadWrite(t *testing.T) {
 	t.Run("primary stays read-only when another tablet took over shard", func(t *testing.T) {
 		ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_PRIMARY)
 		useFakeBackupStorage(t)
+		fake.ReadOnly = false
+		fake.SuperReadOnly.Store(false)
 		mysqlctl.BackupRestoreEngineMap[primaryDrainEngine] = &duringBackupEngine{
 			FakeBackupEngine: mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine),
 			during: func() {
@@ -808,6 +814,8 @@ func TestBackupRestoresPrimaryReadWrite(t *testing.T) {
 	t.Run("fails when shard record cannot be read", func(t *testing.T) {
 		ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_PRIMARY)
 		useFakeBackupStorage(t)
+		fake.ReadOnly = false
+		fake.SuperReadOnly.Store(false)
 		mysqlctl.BackupRestoreEngineMap[primaryDrainEngine] = &duringBackupEngine{
 			FakeBackupEngine: mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine),
 			during: func() {
