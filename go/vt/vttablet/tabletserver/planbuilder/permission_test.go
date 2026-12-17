@@ -1099,10 +1099,53 @@ func TestBuildPermissions(t *testing.T) {
 		output: nil,
 	}, {
 		// r is used where the inner x is visible, so r's definition reads the
-		// inner x, whose definition reads r. r is RECURSIVE, so that r is r
-		// itself, which reads no table.
-		input:  "with recursive r as (select 1 a union all select a+1 from x where a < 3) select * from (with x as (select * from r) select * from r) d",
+		// inner x, whose definition reads r. MySQL rejects a RECURSIVE CTE
+		// that uses itself through another CTE, so the tables are
+		// undetermined.
+		input:        "with recursive r as (select 1 a union all select a+1 from x where a < 3) select * from (with x as (select * from r) select * from r) d",
+		output:       nil,
+		undetermined: true,
+	}, {
+		// A RECURSIVE CTE may use itself once in the FROM of each SELECT of
+		// its UNION; that use reads no table.
+		input:  "with recursive r as (select 1 a union all select a+1 from r where a < 3 union all select a+2 from r where a < 2) select * from r",
 		output: nil,
+	}, {
+		input: "with recursive r as (select a from t1 union all select r.a+1 from r join t2 on t2.a = r.a where r.a < 3) select * from r",
+		output: []Permission{{
+			TableName: "t1",
+			Role:      tableacl.READER,
+		}, {
+			TableName: "t2",
+			Role:      tableacl.READER,
+		}},
+	}, {
+		input: "with recursive r as (select 1 a union all select a+1 from r where a < (select max(a) from t2)) select * from r",
+		output: []Permission{{
+			TableName: "t2",
+			Role:      tableacl.READER,
+		}},
+	}, {
+		// MySQL rejects a RECURSIVE CTE that uses itself twice in one SELECT,
+		// in a subquery or derived table, or without a UNION.
+		input:        "with recursive r as (select 1 a union all select r.a+1 from r join r b on b.a = r.a where r.a < 3) select * from r",
+		output:       nil,
+		undetermined: true,
+	}, {
+		input: "with recursive r as (select 1 a union all select a+1 from t1 where a in (select a from r)) select * from r",
+		output: []Permission{{
+			TableName: "t1",
+			Role:      tableacl.READER,
+		}},
+		undetermined: true,
+	}, {
+		input:        "with recursive r as (select 1 a union all select a+1 from (select a from r) d where a < 3) select * from r",
+		output:       nil,
+		undetermined: true,
+	}, {
+		input:        "with recursive r as (select a from r) select * from r",
+		output:       nil,
+		undetermined: true,
 	}, {
 		// Two different CTEs named d, each walked once with the same CTEs
 		// visible. c is used where the outer d is visible. In c's first arm,

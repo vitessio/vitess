@@ -85,6 +85,22 @@ type (
 	cteEnv struct {
 		frames []cteFrame
 		state  *cteState
+		// recursive is set while the definition of a RECURSIVE CTE is
+		// walked. selfUses is set while the FROM of one of its recursive
+		// SELECTs is walked, and counts the uses of the CTE there.
+		recursive *recursiveDefinition
+		selfUses  *int
+	}
+
+	// recursiveDefinition is the definition of a RECURSIVE CTE being
+	// walked: frame is the index of its WITH clause in cteEnv.frames, and
+	// selects the SELECTs of its UNION. MySQL lets the CTE use itself only
+	// once in the FROM of each of these, and rejects the statement if it
+	// uses itself anywhere else: in a subquery, in a derived table, through
+	// another CTE, or in a definition without a UNION.
+	recursiveDefinition struct {
+		frame   int
+		selects []*sqlparser.Select
 	}
 
 	// cteState is the state shared by the walk of one statement.
@@ -94,6 +110,10 @@ type (
 		// walk stops walking definitions from then on.
 		remaining int
 		exhausted bool
+		// misusedRecursion is set when a RECURSIVE CTE uses itself where
+		// MySQL rejects it (see recursiveDefinition). The walk doesn't work
+		// out what such a statement would read.
+		misusedRecursion bool
 		// resolved holds every definition walked so far, with the CTEs that
 		// were visible while it was walked.
 		resolved map[cteResolution]struct{}
@@ -126,7 +146,7 @@ type (
 func BuildPermissions(stmt sqlparser.Statement) (permissions []Permission, tablesUndetermined bool) {
 	env := cteEnv{state: &cteState{remaining: maxCTEResolutionWork}}
 	defer func() {
-		tablesUndetermined = tablesUndetermined || env.state.exhausted
+		tablesUndetermined = tablesUndetermined || env.state.exhausted || env.state.misusedRecursion
 	}()
 	// All Statement types myst be covered here.
 	switch node := stmt.(type) {
@@ -346,7 +366,12 @@ func buildSubqueryPermissions(node sqlparser.SQLNode, env cteEnv, permissions []
 		switch node := cursor.Node().(type) {
 		case *sqlparser.Select:
 			push(node.With)
-			permissions = buildTableExprsPermissions(node.From, tableacl.READER, env, permissions)
+			from := env
+			from.selfUses = nil
+			if env.recursive != nil && slices.Contains(env.recursive.selects, node) {
+				from.selfUses = new(int)
+			}
+			permissions = buildTableExprsPermissions(node.From, tableacl.READER, from, permissions)
 		case *sqlparser.Delete:
 			push(node.With)
 		case *sqlparser.Update:
@@ -527,15 +552,21 @@ func buildTableNamePermissions(node sqlparser.TableName, role tableacl.Role, env
 // maxCTEResolutionWork.
 func resolveCTE(env cteEnv, f, i int, permissions []Permission) []Permission {
 	frame := env.frames[f]
-	if i == frame.self {
-		// A RECURSIVE CTE that uses itself reads its own rows, no table.
-		return permissions
-	}
 	state := env.state
 	if state == nil {
 		// BuildPermissions gives every walk that can see a WITH clause the
 		// state, so this can't happen.
 		panic(vterrors.VT13001("CTE reference resolved without a walk state"))
+	}
+	if i == frame.self {
+		// A RECURSIVE CTE that uses itself reads its own rows, no table,
+		// where MySQL allows it to.
+		if env.recursive != nil && env.recursive.frame == f && env.selfUses != nil && *env.selfUses == 0 {
+			*env.selfUses = 1
+		} else {
+			state.misusedRecursion = true
+		}
+		return permissions
 	}
 	// Building the key and copying env.frames both take time and memory in
 	// proportion to the number of WITH clauses visible, so they are charged
@@ -566,10 +597,31 @@ func resolveCTE(env cteEnv, f, i int, permissions []Permission) []Permission {
 	}
 	scope := cteEnv{frames: slices.Clone(env.frames), state: state}
 	scope.frames[f] = narrowed
+	if frame.with.Recursive {
+		scope.recursive = &recursiveDefinition{frame: f, selects: unionSelects(cte.Subquery, nil)}
+	}
 	state.resolves++
 	permissions = buildSubqueryPermissions(cte.Subquery, scope, permissions)
 	state.resolves--
 	return permissions
+}
+
+// unionSelects appends the SELECTs of a UNION to selects. A statement that
+// is not a UNION has none.
+func unionSelects(stmt sqlparser.TableStatement, selects []*sqlparser.Select) []*sqlparser.Select {
+	union, ok := stmt.(*sqlparser.Union)
+	if !ok {
+		return selects
+	}
+	for _, arm := range []sqlparser.TableStatement{union.Left, union.Right} {
+		switch arm := arm.(type) {
+		case *sqlparser.Union:
+			selects = unionSelects(arm, selects)
+		case *sqlparser.Select:
+			selects = append(selects, arm)
+		}
+	}
+	return selects
 }
 
 // spend takes cost from the work left, and reports whether it was left. If
