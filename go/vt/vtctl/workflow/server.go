@@ -1806,8 +1806,6 @@ func PartialWorkflowWritesSwitched(ctx context.Context, ts ITrafficSwitcher) (bo
 	// A workflow created with --source-shards covering every shard (or inspected
 	// with --ignore-source-keyspace) can be marked partial even when
 	// SwitchTraffic updated table routing rules instead of shard routing rules.
-	// Require the target self-routing rule to be absent so leftover
-	// MoveTables Create rules do not block post-cutover _reverse cleanup.
 	if ts.MigrationType() == binlogdatapb.MigrationType_TABLES {
 		// The legacy MoveTables Create never writes the source self-routing rule
 		// for primary traffic, so from the _reverse workflow's side its leftover
@@ -1826,7 +1824,7 @@ func PartialWorkflowWritesSwitched(ctx context.Context, ts ITrafficSwitcher) (bo
 		for _, table := range ts.Tables() {
 			sourceRuleKey := fmt.Sprintf("%s.%s", ts.SourceKeyspaceName(), table)
 			targetRoute := fmt.Sprintf("%s.%s", ts.TargetKeyspaceName(), table)
-			if rr := rules[sourceRuleKey]; len(rr) > 0 && rr[0] == targetRoute && len(rules[targetRoute]) == 0 {
+			if rr := rules[sourceRuleKey]; len(rr) > 0 && rr[0] == targetRoute {
 				return true, nil
 			}
 		}

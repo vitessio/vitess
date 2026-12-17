@@ -2192,6 +2192,106 @@ func TestWorkflowDeletePartialMoveTables(t *testing.T) {
 		}, targetKsName, sourceKsName, "-80", map[string]string{})
 	})
 
+	t.Run("refuses delete when all shards are listed, table routing is switched, and target self-rule exists", func(t *testing.T) {
+		env := newTestEnv(t, ctx, defaultCellName,
+			&testKeyspace{KeyspaceName: sourceKsName, ShardNames: []string{"-80", "80-"}},
+			&testKeyspace{KeyspaceName: targetKsName, ShardNames: []string{"-80", "80-"}},
+		)
+		t.Cleanup(env.close)
+		env.tmc.schema = schema
+
+		wfName := "partialAllShards"
+		mockPartialStreams(env, targetKsName, sourceKsName, wfName, "-80", "80-")
+		require.NoError(t, env.ts.SaveVSchema(ctx, &topo.KeyspaceVSchemaInfo{
+			Name: targetKsName,
+			Keyspace: &vschemapb.Keyspace{
+				Sharded: true,
+				Tables:  map[string]*vschemapb.Table{tableName: {}},
+			},
+		}))
+		// Simulate a second MoveTables created from targetks to another keyspace,
+		// adding targetks.t1 -> targetks.t1 while sourceks.t1 -> targetks.t1 is active.
+		tableRules := map[string][]string{
+			tableName:                      {targetKsName + "." + tableName},
+			sourceKsName + "." + tableName: {targetKsName + "." + tableName},
+			targetKsName + "." + tableName: {targetKsName + "." + tableName},
+		}
+		env.saveRoutingRules(t, tableRules)
+		require.NoError(t, topotools.SaveShardRoutingRules(ctx, env.ts, map[string]string{}))
+
+		recTMC := &recordingTMClient{testTMClient: env.tmc}
+		env.ws.tmc = recTMC
+		env.topoFactory.GetCallStats().ResetAll()
+
+		resp, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+			Keyspace:             targetKsName,
+			Workflow:             wfName,
+			IgnoreSourceKeyspace: true,
+		})
+		require.ErrorIs(t, err, ErrWorkflowDeleteWritesSwitched)
+		require.Nil(t, resp)
+
+		require.Zero(t, recTMC.executeFetchAsDbaCalls.Load(), "expected no drop table / DBA queries when delete is refused")
+		require.Zero(t, recTMC.updateWorkflowCalls.Load(), "expected no workflow state updates when delete is refused")
+		require.Zero(t, recTMC.deleteWorkflowCalls.Load(), "expected no workflow deletions when delete is refused")
+
+		gotRoutingRules, err := topotools.GetRoutingRules(ctx, env.ts)
+		require.NoError(t, err)
+		require.Equal(t, tableRules, gotRoutingRules)
+	})
+
+	t.Run("refuses delete when reading routing rules fails with a topo error", func(t *testing.T) {
+		env := newTestEnv(t, ctx, defaultCellName,
+			&testKeyspace{KeyspaceName: sourceKsName, ShardNames: []string{"-80", "80-"}},
+			&testKeyspace{KeyspaceName: targetKsName, ShardNames: []string{"-80", "80-"}},
+		)
+		t.Cleanup(env.close)
+		env.tmc.schema = schema
+
+		wfName := "partialAllShards"
+		mockPartialStreams(env, targetKsName, sourceKsName, wfName, "-80", "80-")
+		require.NoError(t, env.ts.SaveVSchema(ctx, &topo.KeyspaceVSchemaInfo{
+			Name: targetKsName,
+			Keyspace: &vschemapb.Keyspace{
+				Sharded: true,
+				Tables:  map[string]*vschemapb.Table{tableName: {}},
+			},
+		}))
+		env.saveRoutingRules(t, map[string][]string{
+			tableName:                      {targetKsName + "." + tableName},
+			sourceKsName + "." + tableName: {targetKsName + "." + tableName},
+		})
+		require.NoError(t, topotools.SaveShardRoutingRules(ctx, env.ts, map[string]string{}))
+
+		recTMC := &recordingTMClient{testTMClient: env.tmc}
+		env.ws.tmc = recTMC
+		env.topoFactory.GetCallStats().ResetAll()
+		topoErr := errors.New("injected routing rules error")
+		env.topoFactory.AddOperationError(memorytopo.Get, "^RoutingRules$", topoErr)
+
+		resp, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+			Keyspace:             targetKsName,
+			Workflow:             wfName,
+			IgnoreSourceKeyspace: true,
+		})
+		require.ErrorIs(t, err, topoErr)
+		require.Nil(t, resp)
+
+		require.Zero(t, recTMC.executeFetchAsDbaCalls.Load(), "expected no drop table / DBA queries when reading routing rules fails")
+		require.Zero(t, recTMC.updateWorkflowCalls.Load(), "expected no workflow state updates when reading routing rules fails")
+		require.Zero(t, recTMC.deleteWorkflowCalls.Load(), "expected no workflow deletions when reading routing rules fails")
+
+		topoCounts := env.topoFactory.GetCallStats().Counts()
+		require.Zero(t, topoCounts["Lock"], "expected no keyspace locks when reading routing rules fails")
+		require.Zero(t, topoCounts["Update"], "expected no topo updates when reading routing rules fails")
+		require.Zero(t, topoCounts["Delete"], "expected no topo deletes when reading routing rules fails")
+		require.Zero(t, topoCounts["Create"], "expected no topo creates when reading routing rules fails")
+
+		gotVSchema, err := env.ts.GetVSchema(ctx, targetKsName)
+		require.NoError(t, err)
+		require.Contains(t, gotVSchema.Tables, tableName)
+	})
+
 	t.Run("allows delete of unswitched workflow when sibling shard or unrelated keyspace is switched", func(t *testing.T) {
 		env := newTestEnv(t, ctx, defaultCellName,
 			&testKeyspace{KeyspaceName: sourceKsName, ShardNames: []string{"-80", "80-"}},
