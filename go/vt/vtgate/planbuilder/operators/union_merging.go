@@ -112,18 +112,8 @@ func mergeUnionInputs(
 	lhsExprs, rhsExprs []sqlparser.SelectExpr,
 	distinct bool,
 ) (Operator, []sqlparser.SelectExpr) {
-<<<<<<< HEAD
-	lhsRoute, rhsRoute, routingA, routingB, a, b, sameKeyspace := prepareInputRoutes(ctx, lhs, rhs)
-	if lhsRoute == nil {
-||||||| parent of 9df2d6a07f (vtgate: fix union merging through reference-table alternates (#20755))
-	lhsRoute, rhsRoute, routingA, routingB, a, b, sameKeyspace := prepareInputRoutes(ctx, lhs, rhs)
-	if lhsRoute == nil {
-		checkCrossKeyspaceOp(ctx, lhs, rhs, "UNION")
-=======
 	lhsRoute, rhsRoute := operatorsToRoutes(lhs, rhs)
 	if lhsRoute == nil || rhsRoute == nil {
-		checkCrossKeyspaceOp(ctx, lhs, rhs, "UNION")
->>>>>>> 9df2d6a07f (vtgate: fix union merging through reference-table alternates (#20755))
 		return nil, nil
 	}
 
@@ -133,9 +123,6 @@ func mergeUnionInputs(
 	if op, exprs := tryAlternateUnionMerge(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct); op != nil {
 		return op, exprs
 	}
-
-	// Check cross-keyspace restrictions for UNIONs that cannot be merged.
-	checkCrossKeyspaceOp(ctx, lhs, rhs, "UNION")
 
 	return nil, nil
 }
@@ -157,20 +144,7 @@ func mergeUnionRoutings(
 	// and anyShard cases below: those would retain the none routing and
 	// incorrectly discard the other side's rows.
 	if a == none || b == none {
-<<<<<<< HEAD
-		if op, exprs, merged := tryMergeNoneUnion(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct, routingA, routingB, a, b); merged {
-			return op, exprs
-		}
-		return nil, nil
-||||||| parent of 9df2d6a07f (vtgate: fix union merging through reference-table alternates (#20755))
-		if op, exprs, merged := tryMergeNoneUnion(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct, routingA, routingB, a, b); merged {
-			return op, exprs
-		}
-		checkCrossKeyspaceOp(ctx, lhs, rhs, "UNION")
-		return nil, nil
-=======
 		return tryMergeNoneUnion(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct, routingA, routingB, a, b)
->>>>>>> 9df2d6a07f (vtgate: fix union merging through reference-table alternates (#20755))
 	}
 
 	switch {
@@ -187,15 +161,7 @@ func mergeUnionRoutings(
 			return res, exprs
 		}
 	}
-<<<<<<< HEAD
-||||||| parent of 9df2d6a07f (vtgate: fix union merging through reference-table alternates (#20755))
 
-	// Check cross-keyspace restrictions for UNIONs that cannot be merged.
-	checkCrossKeyspaceOp(ctx, lhs, rhs, "UNION")
-
-=======
-
->>>>>>> 9df2d6a07f (vtgate: fix union merging through reference-table alternates (#20755))
 	return nil, nil
 }
 

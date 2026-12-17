@@ -1209,6 +1209,7 @@
         ]
       },
       "TablesUsed": [
+        "main.dual",
         "main.source_of_ref",
         "main.unsharded",
         "user.user"
@@ -1220,21 +1221,37 @@
     "comment": "union all through a reference copy keeps the branch's filter and columns",
     "query": "select id from source_of_ref where exists (select 1) union all select id from user",
     "plan": {
-      "Type": "Scatter",
+      "Type": "Complex",
       "QueryType": "SELECT",
       "Original": "select id from source_of_ref where exists (select 1) union all select id from user",
       "Instructions": {
-        "OperatorType": "Route",
-        "Variant": "Scatter",
-        "Keyspace": {
-          "Name": "user",
-          "Sharded": true
-        },
-        "FieldQuery": "select id from ref_with_source as source_of_ref where 1 != 1 union all select id from `user` where 1 != 1",
-        "Query": "select id from ref_with_source as source_of_ref where exists (select 1 from dual) union all select id from `user`"
+        "OperatorType": "Concatenate",
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Unsharded",
+            "Keyspace": {
+              "Name": "main",
+              "Sharded": false
+            },
+            "FieldQuery": "select id from source_of_ref where 1 != 1",
+            "Query": "select id from source_of_ref where exists (select 1 from dual)"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select id from `user` where 1 != 1",
+            "Query": "select id from `user`"
+          }
+        ]
       },
       "TablesUsed": [
-        "user.ref_with_source",
+        "main.dual",
+        "main.source_of_ref",
         "user.user"
       ]
     },
@@ -1518,6 +1535,7 @@
         ]
       },
       "TablesUsed": [
+        "main.dual",
         "main_2.sharded_sales_ref",
         "user.sales_extra"
       ]
@@ -1557,6 +1575,7 @@
         ]
       },
       "TablesUsed": [
+        "main.dual",
         "main_2.sharded_sales_ref",
         "user.sales_extra"
       ]
@@ -1596,6 +1615,7 @@
         ]
       },
       "TablesUsed": [
+        "main.dual",
         "main_2.sharded_sales_ref",
         "user.sales_extra"
       ]
