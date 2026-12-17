@@ -47,6 +47,7 @@ import (
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
 	"vitess.io/vitess/go/vt/vttablet/tabletmanager/vreplication"
 	"vitess.io/vitess/go/vt/vttablet/tmclient"
@@ -57,6 +58,7 @@ import (
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vschemapb "vitess.io/vitess/go/vt/proto/vschema"
 	vtctldatapb "vitess.io/vitess/go/vt/proto/vtctldata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 var (
@@ -2969,6 +2971,85 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 			},
 		},
 		{
+			// An older release let SwitchTraffic switch a Materialize
+			// workflow; reversing it must still work after an upgrade.
+			name: "backward for a Materialize workflow whose traffic was switched",
+			sourceKeyspace: &testKeyspace{
+				KeyspaceName: sourceKeyspaceName,
+				ShardNames:   []string{"0"},
+			},
+			targetKeyspace: &testKeyspace{
+				KeyspaceName: targetKeyspaceName,
+				ShardNames:   []string{"-80", "80-"},
+			},
+			req: &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:    targetKeyspaceName,
+				Workflow:    workflowName,
+				Direction:   int32(DirectionBackward),
+				TabletTypes: allTabletTypes,
+			},
+			preFunc: func(env *testEnv) {
+				workflowType := binlogdatapb.VReplicationWorkflowType_Materialize
+				env.tmc.workflowType = &workflowType
+			},
+			want: &vtctldatapb.WorkflowSwitchTrafficResponse{
+				Summary:      fmt.Sprintf("ReverseTraffic was successful for workflow %s.%s", targetKeyspaceName, workflowName),
+				StartState:   "All Reads Switched. Writes Switched",
+				CurrentState: "Reads Not Switched. Writes Not Switched",
+			},
+		},
+		{
+			// The backward exemption must not reach a Materialize workflow
+			// through its _reverse workflow: the redirect would load the
+			// original workflow and switch its traffic forward again.
+			name: "backward through the _reverse workflow of a reversed Materialize workflow",
+			sourceKeyspace: &testKeyspace{
+				KeyspaceName: sourceKeyspaceName,
+				ShardNames:   []string{"0"},
+			},
+			targetKeyspace: &testKeyspace{
+				KeyspaceName: targetKeyspaceName,
+				ShardNames:   []string{"-80", "80-"},
+			},
+			req: &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:    sourceKeyspaceName,
+				Workflow:    workflowName + reverseSuffix,
+				Direction:   int32(DirectionBackward),
+				TabletTypes: allTabletTypes,
+			},
+			preFunc: func(env *testEnv) {
+				workflowType := binlogdatapb.VReplicationWorkflowType_Materialize
+				env.tmc.workflowType = &workflowType
+			},
+			setUp: func(t *testing.T, env *testEnv) {
+				env.tmc.reverse.Store(true)
+				// The routing rules as they are after the traffic was
+				// switched and then reversed: back on the source.
+				env.updateTableRoutingRules(t, ctx, allTabletTypes, []string{tableName},
+					sourceKeyspaceName, targetKeyspaceName, sourceKeyspaceName)
+			},
+			expectQueries: func(env *testEnv, source, target *testKeyspace) {},
+			check: func(t *testing.T, env *testEnv, err error) {
+				require.EqualError(t, err, "invalid action for Materialize workflow: SwitchTraffic")
+				require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+				rr, err := env.ts.GetRoutingRules(ctx)
+				require.NoError(t, err)
+				for _, rule := range rr.Rules {
+					require.Equal(t, []string{sourceKeyspaceName + "." + tableName}, rule.ToTables, "routing rule for %s", rule.FromTable)
+				}
+				for _, keyspace := range []string{sourceKeyspaceName, targetKeyspaceName} {
+					shards, err := env.ts.GetShardNames(ctx, keyspace)
+					require.NoError(t, err)
+					for _, shardName := range shards {
+						si, err := env.ts.GetShard(ctx, keyspace, shardName)
+						require.NoError(t, err)
+						require.False(t, hasDeniedTableEntry(si), "denied tables in %s/%s", keyspace, shardName)
+					}
+				}
+			},
+			wantErr: true,
+		},
+		{
 			name: "backward for read-only tablets",
 			sourceKeyspace: &testKeyspace{
 				KeyspaceName: sourceKeyspaceName,
@@ -3183,7 +3264,8 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 						Workflow: workflowName,
 					},
 					res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
-						Options: `{"tenant_id": "1"}`, // This is all we need for it to be considered a multi-tenant workflow
+						WorkflowType: binlogdatapb.VReplicationWorkflowType_MoveTables,
+						Options:      `{"tenant_id": "1"}`, // This is all we need for it to be considered a multi-tenant workflow
 						Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
 							{
 								Id: 1,
@@ -3541,6 +3623,155 @@ func TestWorkflowSwitchTrafficFailsForInvalidMoveTablesSourceKeyspace(t *testing
 		Direction:   int32(DirectionForward),
 	})
 	require.EqualError(t, err, fmt.Sprintf("workflow %s.%s is invalid: MoveTables source keyspace matches target keyspace (%s)", targetKeyspaceName, workflowName, targetKeyspaceName))
+}
+
+// TestValidateMigrationWorkflowType pins the allow-list of workflow types that
+// SwitchTraffic and Complete accept, and the error code for every other type,
+// including any type added to the proto later.
+func TestValidateMigrationWorkflowType(t *testing.T) {
+	allowed := map[binlogdatapb.VReplicationWorkflowType]bool{
+		binlogdatapb.VReplicationWorkflowType_MoveTables: true,
+		binlogdatapb.VReplicationWorkflowType_Reshard:    true,
+		binlogdatapb.VReplicationWorkflowType_Migrate:    true,
+	}
+	for value, name := range binlogdatapb.VReplicationWorkflowType_name {
+		workflowType := binlogdatapb.VReplicationWorkflowType(value)
+		t.Run(name, func(t *testing.T) {
+			err := validateMigrationWorkflowType(&trafficSwitcher{workflowType: workflowType}, "SwitchTraffic")
+			if allowed[workflowType] {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, fmt.Sprintf("invalid action for %s workflow: SwitchTraffic", name))
+			require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+		})
+	}
+}
+
+// TestWorkflowSwitchTrafficRejectsNonMigrationWorkflows ensures that
+// SwitchTraffic and Complete refuse Materialize and CreateLookupIndex
+// workflows. They replicate into tables that are not a migration target, so
+// switching them would route the table's traffic onto the materialized copy
+// and freeze the streams, and the denied tables the switch sets would survive
+// a later Materialize cancel.
+func TestWorkflowSwitchTrafficRejectsNonMigrationWorkflows(t *testing.T) {
+	const (
+		workflowName       = "wf1"
+		tableName          = "t1"
+		sourceKeyspaceName = "sourceks"
+		targetKeyspaceName = "targetks"
+	)
+
+	for _, workflowType := range []binlogdatapb.VReplicationWorkflowType{
+		binlogdatapb.VReplicationWorkflowType_Materialize,
+		binlogdatapb.VReplicationWorkflowType_CreateLookupIndex,
+		binlogdatapb.VReplicationWorkflowType_OnlineDDL,
+	} {
+		t.Run(workflowType.String(), func(t *testing.T) {
+			ctx := t.Context()
+			env := newTestEnv(t, ctx, defaultCellName, &testKeyspace{
+				KeyspaceName: sourceKeyspaceName,
+				ShardNames:   []string{"0"},
+			}, &testKeyspace{
+				KeyspaceName: targetKeyspaceName,
+				ShardNames:   []string{"0"},
+			})
+			t.Cleanup(env.close)
+
+			env.tmc.schema = map[string]*tabletmanagerdatapb.SchemaDefinition{
+				tableName: {
+					TableDefinitions: []*tabletmanagerdatapb.TableDefinition{{
+						Name:   tableName,
+						Schema: fmt.Sprintf("CREATE TABLE %s (id BIGINT, name VARCHAR(64), PRIMARY KEY (id))", tableName),
+					}},
+				},
+			}
+			expectReadOf := func(workflow string) {
+				env.tmc.expectReadVReplicationWorkflowRequestOnTargetTablets(&readVReplicationWorkflowRequestResponse{
+					req: &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{
+						Workflow: workflow,
+					},
+					res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
+						Workflow:     workflow,
+						WorkflowType: workflowType,
+						Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{{
+							Id: 1,
+							Bls: &binlogdatapb.BinlogSource{
+								Keyspace: sourceKeyspaceName,
+								Shard:    "0",
+								Filter: &binlogdatapb.Filter{
+									Rules: []*binlogdatapb.Rule{{
+										Match: tableName,
+									}},
+								},
+							},
+						}},
+					},
+				})
+			}
+			expectRead := func() { expectReadOf(workflowName) }
+
+			expectRead()
+			_, err := env.ws.WorkflowSwitchTraffic(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:    targetKeyspaceName,
+				Workflow:    workflowName,
+				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
+				Direction:   int32(DirectionForward),
+			})
+			require.EqualError(t, err, fmt.Sprintf("invalid action for %s workflow: SwitchTraffic", workflowType))
+
+			// A direction that is neither forward nor backward skips the
+			// backward redirect and would switch writes forward.
+			expectRead()
+			_, err = env.ws.WorkflowSwitchTraffic(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:    targetKeyspaceName,
+				Workflow:    workflowName,
+				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
+				Direction:   int32(DirectionBackward) + 1,
+			})
+			require.EqualError(t, err, fmt.Sprintf("invalid action for %s workflow: SwitchTraffic", workflowType))
+
+			// A backward request that names the _reverse workflow would be
+			// redirected to the original workflow and switch it forward, so it
+			// is checked as well. The check uses the workflow name rather than
+			// IsReverse, which getWorkflowState does not set for
+			// CreateLookupIndex workflows.
+			reverseWorkflowName := workflowName + reverseSuffix
+			expectReadOf(reverseWorkflowName)
+			_, err = env.ws.WorkflowSwitchTraffic(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:    targetKeyspaceName,
+				Workflow:    reverseWorkflowName,
+				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
+				Direction:   int32(DirectionBackward),
+			})
+			require.EqualError(t, err, fmt.Sprintf("invalid action for %s workflow: SwitchTraffic", workflowType))
+			require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+
+			expectRead()
+			_, err = env.ws.MoveTablesComplete(ctx, &vtctldatapb.MoveTablesCompleteRequest{
+				TargetKeyspace: targetKeyspaceName,
+				Workflow:       workflowName,
+			})
+			require.EqualError(t, err, fmt.Sprintf("invalid action for %s workflow: Complete", workflowType))
+
+			expectRead()
+			_, err = env.ws.WorkflowMirrorTraffic(ctx, &vtctldatapb.WorkflowMirrorTrafficRequest{
+				Keyspace:    targetKeyspaceName,
+				Workflow:    workflowName,
+				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
+				Percent:     50,
+			})
+			require.ErrorContains(t, err, "workflow: MirrorTraffic")
+			require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+
+			rr, err := env.ts.GetRoutingRules(ctx)
+			require.NoError(t, err)
+			require.Empty(t, rr.Rules, "no routing rules may be written for a rejected workflow")
+			mr, err := env.ts.GetMirrorRules(ctx)
+			require.NoError(t, err)
+			require.Empty(t, mr.Rules, "no mirror rules may be written for a rejected workflow")
+		})
+	}
 }
 
 func TestMoveTablesTrafficSwitchingDryRun(t *testing.T) {
@@ -3942,6 +4173,44 @@ func TestMirrorTraffic(t *testing.T) {
 			},
 			wantMirrorTrafficErr: "invalid action for Reshard workflow: MirrorTraffic",
 			wantMirrorRules:      make(map[string]map[string]float32),
+		},
+		{
+			name: "cannot mirror traffic for materialize workflows",
+			req: &vtctldatapb.WorkflowMirrorTrafficRequest{
+				Keyspace:    targetKs,
+				Workflow:    workflow,
+				TabletTypes: tabletTypes,
+				Percent:     50.0,
+			},
+			setup: func(t *testing.T, ctx context.Context, te *testMaterializerEnv) {
+				te.tmc.readVReplicationWorkflow = createReadVReplicationWorkflowFunc(t, binlogdatapb.VReplicationWorkflowType_Materialize, nil, te.tmc.keyspace, sourceShards, []string{table1, table2})
+			},
+			wantMirrorTrafficErr: "invalid action for Materialize workflow: MirrorTraffic",
+			wantMirrorRules:      make(map[string]map[string]float32),
+		},
+		{
+			// An older release let MirrorTraffic write mirror rules for a
+			// Materialize workflow; a zero percent must still remove them.
+			name: "percent zero removes the mirror rules of a materialize workflow",
+			mirrorRules: map[string]map[string]float32{
+				fmt.Sprintf("%s.%s", sourceKs, table1): {
+					fmt.Sprintf("%s.%s", targetKs, table1): 50.0,
+				},
+				fmt.Sprintf("%s.%s", sourceKs, table2): {
+					fmt.Sprintf("%s.%s", targetKs, table2): 50.0,
+				},
+			},
+			req: &vtctldatapb.WorkflowMirrorTrafficRequest{
+				Keyspace:    targetKs,
+				Workflow:    workflow,
+				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
+				Percent:     0.0,
+			},
+			routingRules: initialRoutingRules,
+			setup: func(t *testing.T, ctx context.Context, te *testMaterializerEnv) {
+				te.tmc.readVReplicationWorkflow = createReadVReplicationWorkflowFunc(t, binlogdatapb.VReplicationWorkflowType_Materialize, nil, te.tmc.keyspace, sourceShards, []string{table1, table2})
+			},
+			wantMirrorRules: make(map[string]map[string]float32),
 		},
 		{
 			name: "cannot mirror rdonly traffic after switch rdonly traffic",
