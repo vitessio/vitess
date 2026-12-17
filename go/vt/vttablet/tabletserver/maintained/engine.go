@@ -23,6 +23,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 	"vitess.io/vitess/go/mysql/collations"
 
@@ -71,6 +72,10 @@ type Config struct {
 	StableAfter time.Duration
 	// MaxReseedDelay bounds the wait after a quick invalidation.
 	MaxReseedDelay time.Duration
+	// RefreshInterval, if set, is how often each instance is seeded anew
+	// while it serves, to replace a value that stopped matching its table
+	// without the binlog showing it (see refresh.go).
+	RefreshInterval time.Duration
 	// SeedChunkDuration bounds how long a seed holds one consistent
 	// snapshot, which holds back InnoDB purge while it lasts. A seed of an
 	// instance whose maintainer is a ChunkMaintainer, of a table whose
@@ -121,6 +126,8 @@ func (c Config) Validate() error {
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "max reseed delay %v is below the min retry delay %v", c.MaxReseedDelay, c.MinRetryDelay)
 	case c.SeedChunkDuration < 0:
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "seed chunk duration %v is negative", c.SeedChunkDuration)
+	case c.RefreshInterval < 0:
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "refresh interval %v is negative", c.RefreshInterval)
 	case c.SeedChunkBuffer < 0:
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "seed chunk buffer %d is negative", c.SeedChunkBuffer)
 	case c.SeedChunkDuration > 0 && c.SeedBatchRows < 2:
@@ -153,6 +160,8 @@ type Engine struct {
 	throttler   *throttle.Client
 	throttleApp throttlerapp.Name
 	collEnv     *collations.Environment
+	// refreshing counts the refreshes in progress.
+	refreshing atomic.Int64
 }
 
 // NewEngine returns a closed engine. cp connects to the tablet's database,
@@ -279,6 +288,7 @@ func (e *Engine) Close() {
 	defer e.mu.Unlock()
 	for _, in := range e.instances {
 		in.mu.Lock()
+		e.dropRefreshLocked(in, "")
 		in.invalidateLocked(ReasonClosed)
 		in.mu.Unlock()
 	}
@@ -317,6 +327,7 @@ func (e *Engine) Remove(key Key) {
 	delete(e.instances, key)
 	in.mu.Lock()
 	cancel := in.seedCancel
+	e.dropRefreshLocked(in, "")
 	in.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -517,6 +528,13 @@ func (e *Engine) streamMembers() []member {
 		if in.streamingLocked() {
 			out = append(out, member{in: in, epoch: in.epoch})
 		}
+		if r := in.refresh; r != nil {
+			r.mu.Lock()
+			if r.streamingLocked() {
+				out = append(out, member{in: r, epoch: r.epoch})
+			}
+			r.mu.Unlock()
+		}
 		in.mu.Unlock()
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].in.spec.Key().String() < out[j].in.spec.Key().String() })
@@ -622,27 +640,73 @@ func (e *Engine) startDueSeeds(ctx context.Context) time.Time {
 	defer e.mu.Unlock()
 	var next time.Time
 	now := time.Now()
+	soonest := func(t time.Time) {
+		if next.IsZero() || t.Before(next) {
+			next = t
+		}
+	}
 	for _, in := range e.instances {
 		in.mu.Lock()
 		e.scheduleReseedLocked(in)
-		due := (in.state == StateSeeding || in.state == StateInvalid) && !in.seeding
-		if due && !slices.Contains(in.maint.TabletTypes(), e.tabletType) {
-			due = false
-		}
+		ours := slices.Contains(in.maint.TabletTypes(), e.tabletType)
+		due := (in.state == StateSeeding || in.state == StateInvalid) && !in.seeding && ours
 		if due && now.Before(in.nextAttempt) {
-			if next.IsZero() || in.nextAttempt.Before(next) {
-				next = in.nextAttempt
-			}
+			soonest(in.nextAttempt)
 			due = false
 		}
 		if due {
-			seedCtx, cancel := context.WithCancel(ctx)
-			in.seeding, in.seedCancel = true, cancel
-			e.wg.Go(func() { e.seed(seedCtx, cancel, in) })
+			e.startSeedLocked(ctx, in)
+		}
+		if (e.cfg.RefreshInterval > 0 || in.refresh != nil || in.refreshNow) && ours {
+			e.maybeRefreshLocked(ctx, in, now, soonest)
 		}
 		in.mu.Unlock()
 	}
 	return next
+}
+
+// startSeedLocked starts a seed of in. Callers hold in.mu.
+func (e *Engine) startSeedLocked(ctx context.Context, in *instance) {
+	seedCtx, cancel := context.WithCancel(ctx)
+	in.seeding, in.seedCancel = true, cancel
+	e.wg.Go(func() { e.seed(seedCtx, cancel, in) })
+}
+
+// maybeRefreshLocked starts in's refresh if it is due, or the refresh's seed,
+// or drops a refresh whose seed failed. Callers hold e.mu and in.mu.
+func (e *Engine) maybeRefreshLocked(ctx context.Context, in *instance, now time.Time, soonest func(time.Time)) {
+	r := in.refresh
+	if r == nil {
+		if !in.servingLocked() {
+			return
+		}
+		if !in.refreshNow {
+			if e.cfg.RefreshInterval <= 0 {
+				return
+			}
+			if due := e.refreshDueLocked(in); now.Before(due) {
+				soonest(due)
+				return
+			}
+		}
+		e.startRefreshLocked(in, now)
+		r = in.refresh
+	}
+	r.mu.Lock()
+	switch {
+	case r.state == StateSeeding && !r.seeding:
+		e.startSeedLocked(ctx, r)
+		r.mu.Unlock()
+	case r.state == StateInvalid && !r.seeding:
+		// Its seed failed, or it lost its value: try again next interval.
+		r.mu.Unlock()
+		e.dropRefreshLocked(in, refreshFailed)
+		if e.cfg.RefreshInterval > 0 {
+			soonest(e.refreshDueLocked(in))
+		}
+	default:
+		r.mu.Unlock()
+	}
 }
 
 // seed seeds one instance, then wakes the loop so the stream picks it up.
@@ -715,6 +779,11 @@ func (e *Engine) seed(ctx context.Context, cancel context.CancelFunc, in *instan
 	if err != nil && !quiet && !errors.Is(err, context.Canceled) {
 		e.stats.seedFailed()
 		log.Warn("Maintained-state seed failed", slog.String("instance", in.spec.Key().String()), slog.Any("error", err))
+	}
+	if in.refreshOf != nil && err == nil {
+		// On an idle shard, the two may already be at the same position,
+		// and no transaction would come to finish the refresh.
+		e.resolveRefresh(in.refreshOf)
 	}
 	e.signal()
 }

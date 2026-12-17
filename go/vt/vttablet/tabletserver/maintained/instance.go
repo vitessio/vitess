@@ -135,6 +135,17 @@ type instance struct {
 	// throttled is set while the instance's seed waits for the throttler.
 	throttled bool
 
+	// Refreshes (see refresh.go). refresh is the instance's refresh in
+	// progress; refreshOf is set in a refresh, to the instance it
+	// refreshes. refreshedAt is when the last refresh started or ended, and
+	// lastRefresh its result.
+	refresh     *instance
+	refreshOf   *instance
+	refreshedAt time.Time
+	lastRefresh string
+	// refreshNow asks for a refresh at once (Engine.Refresh).
+	refreshNow bool
+
 	// installedAt is when the current value was installed. invalidatedAt
 	// and servedFor record an invalidation of a serving value for the engine
 	// to schedule the reseed (see Engine.scheduleReseedLocked), which clears
@@ -624,6 +635,10 @@ type Status struct {
 	// CopiedThrough is, during a chunked seed, the last key of the chunks
 	// merged so far.
 	CopiedThrough string `json:"copied_through,omitempty"`
+	// Refresh is the state of the instance's refresh in progress, if any,
+	// and LastRefresh the last one's result (see refresh.go).
+	Refresh     string `json:"refresh,omitempty"`
+	LastRefresh string `json:"last_refresh,omitempty"`
 }
 
 func (in *instance) setThrottled(t bool) {
@@ -647,6 +662,15 @@ func (in *instance) status() Status {
 	}
 	if c := in.copy; c != nil {
 		s.CopiedThrough = c.key.format(c.through)
+	}
+	s.LastRefresh = in.lastRefresh
+	if r := in.refresh; r != nil {
+		r.mu.Lock()
+		s.Refresh = r.state.String()
+		if r.reason != ReasonNone {
+			s.Refresh += " (" + string(r.reason) + ")"
+		}
+		r.mu.Unlock()
 	}
 	if !in.servingLocked() && in.nextAttempt.After(time.Now()) {
 		s.NextSeed = in.nextAttempt.UTC().Format(time.RFC3339)

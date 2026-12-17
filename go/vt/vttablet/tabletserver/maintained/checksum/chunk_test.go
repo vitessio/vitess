@@ -153,3 +153,52 @@ func TestChecksumChunkedSeedUUIDKey(t *testing.T) {
 	final := finalCheck(t, e, m, spec)
 	t.Logf("%d writer transactions during the seed; %d rows", during, final.Rows)
 }
+
+// TestChecksumRefreshFindsDrift: an update the binlog doesn't show leaves
+// the checksum, and its bucket, wrong until a refresh replaces it, and the
+// refresh reports the mismatch.
+func TestChecksumRefreshFindsDrift(t *testing.T) {
+	exec(t, "create table ccr (id bigint primary key, v varchar(20))",
+		"insert into ccr with recursive s(n) as (select 1 union all select n + 1 from s where n < 500) select n, 'x' from s")
+	t.Cleanup(func() { exec(t, "drop table if exists ccr") })
+	cfg := testConfig()
+	cfg.SeedChunkDuration, cfg.SeedBatchRows = time.Nanosecond, 50
+	m := NewMaintainer()
+	e, err := maintained.NewEngine(cfg, &tapStreamer{}, env.TabletEnv.Config().DB.FilteredWithDB(), testenv.DBName, sqlparser.NewTestParser())
+	require.NoError(t, err)
+	e.Register(m)
+	e.Open(topodatapb.TabletType_PRIMARY)
+	t.Cleanup(e.Close)
+
+	spec := Spec{Table: "ccr", BucketWidth: 100}
+	require.NoError(t, e.Add(spec))
+	waitServing(t, e, spec.Key())
+	finalCheck(t, e, m, spec)
+
+	exec(t, "set sql_log_bin = 0", "update ccr set v = 'drift' where id = 250", "set sql_log_bin = 1")
+	exec(t, "update ccr set v = 'seen' where id = 10")
+	want, pos := freshSeed(t, m, spec)
+	c, err := e.CaptureAt(t.Context(), spec.Key(), pos)
+	require.NoError(t, err)
+	require.True(t, c.Position.Equal(pos))
+	got := c.Value.(Snapshot)
+	require.NotEqual(t, want.Sum, got.Sum, "the checksum misses the update")
+	var differ []string
+	for i, b := range want.Buckets {
+		if b.Sum != got.Buckets[i].Sum {
+			differ = append(differ, b.Lo)
+		}
+	}
+	assert.Equal(t, []string{"200"}, differ, "only the drifted row's bucket differs")
+
+	require.NoError(t, e.Refresh(spec.Key()))
+	require.Eventually(t, func() bool {
+		for _, s := range e.Status() {
+			if s.Key == spec.Key().String() {
+				return s.LastRefresh == "mismatch"
+			}
+		}
+		return false
+	}, 30*time.Second, 10*time.Millisecond)
+	finalCheck(t, e, m, spec)
+}

@@ -28,6 +28,7 @@ type engineStats struct {
 	seedFailures   *stats.Counter
 	streamRestarts *stats.Counter
 	invalidations  *stats.CountersWithSingleLabel
+	refreshes      *stats.CountersWithSingleLabel
 	reseedsDelayed *stats.Counter
 	seedsThrottled *stats.Counter
 	seedChunks     *stats.Counter
@@ -43,6 +44,7 @@ func (e *Engine) ExportStats(exp *servenv.Exporter) {
 		seedFailures:   exp.NewCounter("MaintainedStateSeedFailures", "Maintained-state seeds that failed"),
 		streamRestarts: exp.NewCounter("MaintainedStateStreamRestarts", "Maintained-state streams that ended and were restarted"),
 		invalidations:  exp.NewCountersWithSingleLabel("MaintainedStateInvalidations", "Serving maintained-state instances that lost their value, by reason", "Reason"),
+		refreshes:      exp.NewCountersWithSingleLabel("MaintainedStateRefreshes", "Maintained-state refreshes, by result: match, mismatch (the value no longer matched its table), or failed", "Result"),
 		reseedsDelayed: exp.NewCounter("MaintainedStateReseedsDelayed", "Maintained-state reseeds held back because the value was invalidated soon after its seed"),
 		seedsThrottled: exp.NewCounter("MaintainedStateSeedsThrottled", "Maintained-state seeds that waited for the tablet throttler before starting"),
 		seedChunks:     exp.NewCounter("MaintainedStateSeedChunks", "Chunks read by chunked maintained-state seeds, each from its own snapshot"),
@@ -109,5 +111,11 @@ func (s *engineStats) seedChunk() {
 func (s *engineStats) seedChunkRestart() {
 	if s != nil {
 		s.chunkRestarts.Add(1)
+	}
+}
+
+func (s *engineStats) refreshed(result string) {
+	if s != nil {
+		s.refreshes.Add(result, 1)
 	}
 }

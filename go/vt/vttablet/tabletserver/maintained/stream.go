@@ -37,6 +37,7 @@ import (
 func (e *Engine) stream(ctx context.Context, start replication.Position, members []member) error {
 	d := newDispatcher(e.dbName, e.parser, members)
 	d.last = start
+	d.after = e.resolveRefreshes
 	for _, m := range members {
 		m.in.streamRestarted(m.epoch)
 	}
@@ -73,6 +74,8 @@ type dispatcher struct {
 	// last is the position of the last transaction seen, or the stream's
 	// start position before the first.
 	last replication.Position
+	// after, if set, is called after each transaction is dispatched.
+	after func()
 }
 
 func newDispatcher(dbName string, parser *sqlparser.Parser, members []member) *dispatcher {
@@ -156,6 +159,7 @@ func (d *dispatcher) dispatch(ev *binlogdatapb.VEvent, positions vstreamer.GTIDP
 			m.in.commit(m.epoch, d.pos)
 		}
 		d.last, d.havePos = d.pos, false
+		d.afterTransaction()
 	case binlogdatapb.VEventType_DDL:
 		if !d.havePos {
 			return vterrors.New(vtrpcpb.Code_INTERNAL, "DDL event without a GTID event")
@@ -169,6 +173,7 @@ func (d *dispatcher) dispatch(ev *binlogdatapb.VEvent, positions vstreamer.GTIDP
 			m.in.ddl(m.epoch, d.pos, action, reason)
 		}
 		d.last, d.havePos = d.pos, false
+		d.afterTransaction()
 	case binlogdatapb.VEventType_OTHER:
 		// A DDL on a table no member watches, or a statement such as GRANT or
 		// REPAIR that changes no rows.
@@ -177,6 +182,7 @@ func (d *dispatcher) dispatch(ev *binlogdatapb.VEvent, positions vstreamer.GTIDP
 				m.in.other(m.epoch, d.pos)
 			}
 			d.havePos = false
+			d.afterTransaction()
 		}
 	case binlogdatapb.VEventType_JOURNAL:
 		for _, m := range d.members {
@@ -186,6 +192,12 @@ func (d *dispatcher) dispatch(ev *binlogdatapb.VEvent, positions vstreamer.GTIDP
 		}
 	}
 	return nil
+}
+
+func (d *dispatcher) afterTransaction() {
+	if d.after != nil {
+		d.after()
+	}
 }
 
 // journalAffects reports whether a VReplication journal moves table's traffic.
