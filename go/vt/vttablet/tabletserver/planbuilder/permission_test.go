@@ -1147,6 +1147,30 @@ func TestBuildPermissions(t *testing.T) {
 		output:       nil,
 		undetermined: true,
 	}, {
+		// c is used from inside r's definition, where r is visible as the
+		// CTE whose definition is walked, and before that from the body of
+		// d, where r is visible as an ordinary CTE. The same CTEs are visible
+		// at both uses, but only the second uses r through c, which MySQL
+		// rejects.
+		input: "with c as (select * from r) select * from (with recursive r as (select 1 a union all select a+1 from c where a < 3) select * from c union all select * from r) d",
+		output: []Permission{{
+			TableName: "c",
+			Role:      tableacl.READER,
+		}},
+		undetermined: true,
+	}, {
+		// c is used in d1, where the inner t is visible, and in d2, where
+		// it isn't: the same definition reads s1 at the first use and t at
+		// the second.
+		input: "with c as (select a from t) select * from (with t as (select a from s1) select a from c) d1 join (select a from c) d2",
+		output: []Permission{{
+			TableName: "s1",
+			Role:      tableacl.READER,
+		}, {
+			TableName: "t",
+			Role:      tableacl.READER,
+		}},
+	}, {
 		// Two different CTEs named d, each walked once with the same CTEs
 		// visible. c is used where the outer d is visible. In c's first arm,
 		// d is the outer d, which reads the CTE e, which reads the inner d,
@@ -1199,6 +1223,35 @@ func TestBuildPermissionsCTEResolutionWork(t *testing.T) {
 		return b.String()
 	}
 
+	t.Run("large definition used once", func(t *testing.T) {
+		// c's definition alone has more nodes than the limit allows, but it
+		// is walked only once, as part of the statement.
+		query := fmt.Sprintf("with c as (select a from t where a in (%s)) select * from c", inList(300000))
+		stmt, err := sqlparser.NewTestParser().Parse(query)
+		require.NoError(t, err)
+		cte := stmt.(*sqlparser.Select).With.CTEs[0]
+		require.Greater(t, (&cteState{}).size(cte), maxCTEResolutionWork)
+		permissions, undetermined := BuildPermissions(stmt)
+		assert.False(t, undetermined)
+		assert.Equal(t, []Permission{{TableName: "t", Role: tableacl.READER}}, permissions)
+	})
+
+	t.Run("nested definitions walked twice", func(t *testing.T) {
+		// c's definition is a chain of 250 nested WITH clauses. c is used
+		// in two derived tables with a WITH clause of their own each, so
+		// c and every CTE of the chain are walked twice. Walking a
+		// definition doesn't enter the definitions nested in it, so the
+		// second walks together cost about as much as the chain's nodes.
+		query := "select * from t"
+		for i := 1; i <= 250; i++ {
+			query = fmt.Sprintf("with a%d as (%s) select * from a%d", i, query, i)
+		}
+		query = fmt.Sprintf("with c as (%s) select * from (with x as (select 1) select * from c) d1, (with y as (select 1) select * from c) d2", query)
+		permissions, undetermined := build(t, query)
+		assert.False(t, undetermined)
+		assert.Equal(t, []Permission{{TableName: "t", Role: tableacl.READER}}, permissions)
+	})
+
 	t.Run("same CTEs visible", func(t *testing.T) {
 		// Each a_i uses a_(i-1) twice, so a8 uses a0 256 times, always with
 		// the same CTEs visible. a0's definition is large, so walking it at
@@ -1242,6 +1295,28 @@ func TestBuildPermissionsCTEResolutionWork(t *testing.T) {
 			fmt.Fprintf(&b, ", a%d as (with b as (select * from a%d) select * from b)", i, i-1)
 		}
 		b.WriteString(" select * from a2000")
+		_, undetermined := build(t, b.String())
+		assert.True(t, undetermined)
+	})
+
+	t.Run("many uses under nested WITH clauses", func(t *testing.T) {
+		// c is used 1000 times under 300 nested WITH clauses, always with
+		// the same CTEs visible, so its definition is walked once. Looking
+		// it up at each use still takes the visible clauses into account,
+		// and adds up past the limit.
+		var b strings.Builder
+		b.WriteString("with c as (select a from t) select * from ")
+		for i := range 300 {
+			fmt.Fprintf(&b, "(with w%d as (select 1) select * from ", i)
+		}
+		b.WriteString("(select 1 from c")
+		for range 999 {
+			b.WriteString(", c")
+		}
+		b.WriteString(") d")
+		for i := range 300 {
+			fmt.Fprintf(&b, ") e%d", i)
+		}
 		_, undetermined := build(t, b.String())
 		assert.True(t, undetermined)
 	})

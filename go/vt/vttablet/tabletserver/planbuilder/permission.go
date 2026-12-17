@@ -59,7 +59,13 @@ import (
 //   - A definition walked again with the same CTEs visible finds the same
 //     tables, so it is walked only once (cteState.resolved).
 //   - The walk does at most maxCTEResolutionWork work on the CTEs of a
-//     statement. A statement that needs more gets tablesUndetermined.
+//     statement. A statement that needs more gets tablesUndetermined. The
+//     first walk of each definition is free: it skips the definitions of
+//     the WITH clauses nested in it, which are walked where they are used,
+//     so all first walks together visit each part of the statement at most
+//     once, as the walk of a statement without CTEs does. A statement that
+//     uses each CTE once is therefore never stopped by the limit for its
+//     size.
 
 type (
 	// Permission associates the required access permission
@@ -72,11 +78,12 @@ type (
 	// cteFrame is a WITH clause visible at the current point of the walk.
 	// visible is how many of its CTEs, counted from the first, a name can
 	// refer to: all of them, except while the definition of one of them is
-	// walked. self is the index of the CTE whose definition is walked, or -1.
+	// walked. self is set while the definition of a CTE of a RECURSIVE
+	// clause is walked; that CTE is the last one visible.
 	cteFrame struct {
 		with    *sqlparser.With
 		visible int
-		self    int
+		self    bool
 	}
 
 	// cteEnv is what the walk knows at one point of a statement: the WITH
@@ -117,6 +124,10 @@ type (
 		// resolved holds every definition walked so far, with the CTEs that
 		// were visible while it was walked.
 		resolved map[cteResolution]struct{}
+		// walked holds every CTE whose definition was walked at least once,
+		// with any CTEs visible. Only the walks after the first are charged
+		// the definition's nodes.
+		walked map[*sqlparser.CommonTableExpr]struct{}
 		// withIDs numbers the WITH clauses, for the keys of resolved.
 		withIDs map[*sqlparser.With]int
 		// sizes caches the number of nodes of each definition.
@@ -330,17 +341,17 @@ func buildTableOptionsPermissions(opts sqlparser.TableOptions, permissions []Per
 
 // maxCTEResolutionWork is the most work the walk does on the CTEs of one
 // statement. Each use of a CTE costs the number of WITH clauses visible
-// there, and walking its definition costs the definition's nodes plus that
-// number again. Ordinary statements stay far below it; it bounds statements
-// whose CTEs are used very many times in different places or very deeply
-// nested.
+// there, and walking its definition costs that number again, plus the
+// definition's nodes if it was walked before. Ordinary statements stay far
+// below it; it bounds statements whose CTEs are used very many times in
+// different places or very deeply nested.
 const maxCTEResolutionWork = 1 << 18
 
 // with returns env with w added as the innermost WITH clause, all its CTEs
 // visible. If w is nil, it returns env unchanged.
 func (env cteEnv) with(w *sqlparser.With) cteEnv {
 	if w != nil {
-		env.frames = append(slices.Clip(env.frames), cteFrame{with: w, visible: len(w.CTEs), self: -1})
+		env.frames = append(slices.Clip(env.frames), cteFrame{with: w, visible: len(w.CTEs)})
 	}
 	return env
 }
@@ -410,12 +421,11 @@ func buildSubqueryPermissions(node sqlparser.SQLNode, env cteEnv, permissions []
 // itself if the clause is RECURSIVE. In WITH a AS (...), b AS (...),
 // c AS (...), b's definition can use a, but neither b nor c.
 func definitionFrame(frame cteFrame, i int) cteFrame {
-	visible := i
-	if frame.with.Recursive {
-		visible = i + 1
+	frame.visible = i
+	frame.self = frame.with.Recursive
+	if frame.self {
+		frame.visible = i + 1
 	}
-	frame.visible = min(frame.visible, visible)
-	frame.self = i
 	return frame
 }
 
@@ -549,7 +559,7 @@ func buildTableNamePermissions(node sqlparser.TableName, role tableacl.Role, env
 // used at the point env describes, and adds the tables it reads. It skips
 // the walk if the definition was already walked with the same CTEs visible,
 // and gives up, setting exhausted, if the work would go past
-// maxCTEResolutionWork.
+// maxCTEResolutionWork (see there for what is charged).
 func resolveCTE(env cteEnv, f, i int, permissions []Permission) []Permission {
 	frame := env.frames[f]
 	state := env.state
@@ -558,7 +568,7 @@ func resolveCTE(env cteEnv, f, i int, permissions []Permission) []Permission {
 		// state, so this can't happen.
 		panic(vterrors.VT13001("CTE reference resolved without a walk state"))
 	}
-	if i == frame.self {
+	if frame.self && i == frame.visible-1 {
 		// A RECURSIVE CTE that uses itself reads its own rows, no table,
 		// where MySQL allows it to.
 		if env.recursive != nil && env.recursive.frame == f && env.selfUses != nil && *env.selfUses == 0 {
@@ -580,13 +590,19 @@ func resolveCTE(env cteEnv, f, i int, permissions []Permission) []Permission {
 	if _, ok := state.resolved[key]; ok {
 		return permissions
 	}
-	if !state.spend(state.size(cte) + len(env.frames)) {
+	cost := len(env.frames)
+	if _, ok := state.walked[cte]; ok {
+		cost += state.size(cte)
+	}
+	if !state.spend(cost) {
 		return permissions
 	}
 	if state.resolved == nil {
 		state.resolved = make(map[cteResolution]struct{})
+		state.walked = make(map[*sqlparser.CommonTableExpr]struct{})
 	}
 	state.resolved[key] = struct{}{}
+	state.walked[cte] = struct{}{}
 	if state.seen == nil {
 		// From here on seen holds every permission collected, starting
 		// with the ones already in permissions.
@@ -658,20 +674,25 @@ func (state *cteState) scopeKey(frames []cteFrame, f int, narrowed cteFrame) str
 		key = strconv.AppendInt(key, int64(id(frame.with)), 10)
 		key = append(key, ',')
 		key = strconv.AppendInt(key, int64(frame.visible), 10)
-		key = append(key, ',')
-		key = strconv.AppendInt(key, int64(frame.self), 10)
+		if frame.self {
+			key = append(key, '*')
+		}
 	}
 	return string(key)
 }
 
-// size returns the number of nodes of cte's definition: the cost of walking
-// it once.
+// size returns the number of nodes of cte's definition that a walk of it
+// visits: the cost of walking it again. Like the walk, it skips the
+// definitions of nested WITH clauses.
 func (state *cteState) size(cte *sqlparser.CommonTableExpr) int {
 	if n, ok := state.sizes[cte]; ok {
 		return n
 	}
 	n := 0
-	_ = sqlparser.Walk(func(sqlparser.SQLNode) (bool, error) {
+	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+		if _, ok := node.(*sqlparser.With); ok {
+			return false, nil
+		}
 		n++
 		return true, nil
 	}, cte.Subquery)
