@@ -2896,8 +2896,10 @@ func (s *Server) finalizeMigrateWorkflow(ctx context.Context, ts *trafficSwitche
 		// Stop the streams and drop the target tables before deleting the
 		// streams: if a lock check stops us part way, the streams still exist
 		// and the cancel can be run again.
-		if err := ts.stopTargetStreams(ctx); err != nil {
-			return nil, err
+		if !dryRun {
+			if err := ts.stopTargetStreams(ctx); err != nil {
+				return nil, err
+			}
 		}
 		if !keepData {
 			if err := sw.removeTargetTables(ctx, validateLocks); err != nil {

@@ -1533,6 +1533,29 @@ func TestMigrateCompleteDryRunDoesNotCheckKeyspaceLocks(t *testing.T) {
 	require.NotEmpty(t, *res)
 }
 
+// TestMigrateCancelDryRunDoesNotStopStreams confirms that a Migrate cancel dry
+// run sends no RPC that would stop the streams.
+func TestMigrateCancelDryRunDoesNotStopStreams(t *testing.T) {
+	ctx := t.Context()
+	sourceKs := &testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}}
+	targetKs := &testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"0"}}
+	env := newLockLostTestEnv(t, ctx, sourceKs, targetKs)
+	ts, _, err := env.ws.getWorkflowState(ctx, targetKs.KeyspaceName, "wf1")
+	require.NoError(t, err)
+	var stopped atomic.Bool
+	env.tmc.rpcHook = func(_ context.Context, rpc string) {
+		if rpc == "UpdateVReplicationWorkflow" {
+			stopped.Store(true)
+		}
+	}
+
+	res, err := env.ws.finalizeMigrateWorkflow(ctx, ts, "", true /* cancel */, false, false, true /* dryRun */)
+
+	require.NoError(t, err)
+	require.NotEmpty(t, *res)
+	assert.False(t, stopped.Load(), "the dry run stopped the streams")
+}
+
 // TestMoveTablesKeepsTablesWhenOtherKeyspaceLockIsLost confirms that cancelling
 // or completing a MoveTables workflow drops no tables once only the lock on the
 // other keyspace, the one whose tables are not being dropped, is lost.
