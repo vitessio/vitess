@@ -207,7 +207,7 @@ func (sm *StreamMigrator) Templates() []*VReplicationStream {
 
 // CancelStreamMigrations cancels the stream migrations.
 func (sm *StreamMigrator) CancelStreamMigrations(ctx context.Context) error {
-	return sm.cancelStreamMigrations(ctx, func() error { return nil })
+	return sm.cancelStreamMigrations(ctx, skipLockCheck)
 }
 
 func (sm *StreamMigrator) cancelStreamMigrations(ctx context.Context, validateLocks func() error) error {

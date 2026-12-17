@@ -1312,19 +1312,20 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 					return
 				}
 			}
+			// Restore the target VSchema before dropArtifacts: once that deletes
+			// the streams it carries on and removes the routing rules even if the
+			// lock is lost, so the VSchema must match by then. We don't modify the
+			// vschema for sharded keyspaces, so there's nothing to restore there.
+			if !vschema.Sharded && origVSchema != nil {
+				if cerr := s.ts.SaveVSchema(ctx, origVSchema); cerr != nil {
+					// Keep the routing rules: without them the tables still in the
+					// target VSchema would make unqualified queries ambiguous.
+					err = vterrors.Wrapf(err, "failed to restore original target vschema: %v", cerr)
+					return
+				}
+			}
 			if cerr := s.dropArtifacts(ctx, false, &switcher{s: s, ts: ts}, validateLocks); cerr != nil {
 				err = vterrors.Wrapf(err, "failed to cleanup workflow artifacts: %v", cerr)
-			}
-			if vschema.Sharded || origVSchema == nil {
-				// We don't modify the vschema for sharded keyspaces, so there's nothing to restore.
-				return
-			}
-			if cerr := validateLocks(); cerr != nil {
-				err = vterrors.Wrapf(err, "skipped restore of original target vschema: %v", cerr)
-				return
-			}
-			if cerr := s.ts.SaveVSchema(ctx, origVSchema); cerr != nil {
-				err = vterrors.Wrapf(err, "failed to restore original target vschema: %v", cerr)
 			}
 		}
 	}()
@@ -2251,8 +2252,12 @@ var lockCheckReuseWindow = time.Second
 // reuseRecentLockCheck wraps a lock check so that callers checking within
 // lockCheckReuseWindow of a successful check reuse its result instead of
 // each making a round trip to the topo server. Failures are not reused.
-// Use it only for the checks repeated per shard and per table inside a loop:
-// a check guarding a step that can't be rerun must not reuse an older result.
+// Use it only for the checks repeated per shard and per table inside a loop.
+// A check guarding a step after which the operation can't be rerun, such as
+// deleting the streams, must not reuse an older result. The table renames do
+// reuse it: a rename made within the window after the lock is lost makes a
+// rerun fail because the renamed table already exists, which needs a manual
+// fix, as on main.
 func reuseRecentLockCheck(check func() error) func() error {
 	var (
 		mu   sync.Mutex
@@ -2317,7 +2322,7 @@ func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData,
 		}
 	}
 
-	if err := checkKeyspaceLocksHeld(ctx, ts, wopts.ignoreSourceKeyspace, dryRun); err != nil {
+	if err := validateLocks(); err != nil {
 		return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 	}
 
@@ -2330,9 +2335,6 @@ func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData,
 	if !keepData {
 		switch ts.MigrationType() {
 		case binlogdatapb.MigrationType_TABLES:
-			if err := checkKeyspaceLocksHeld(ctx, ts, wopts.ignoreSourceKeyspace, dryRun); err != nil {
-				return defaultErrorHandler(ts.Logger(), "locks were lost", err)
-			}
 			if !ts.IsMultiTenantMigration() {
 				if err := sw.removeTargetTables(ctx, validateLocks); err != nil {
 					return nil, err
@@ -2354,7 +2356,7 @@ func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData,
 				return nil, err
 			}
 		case binlogdatapb.MigrationType_SHARDS:
-			if err := checkKeyspaceLocksHeld(ctx, ts, wopts.ignoreSourceKeyspace, dryRun); err != nil {
+			if err := validateLocks(); err != nil {
 				return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 			}
 			if err := sw.removeTargetTables(ctx, validateLocks); err != nil {
@@ -2362,7 +2364,7 @@ func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData,
 			}
 		}
 	}
-	if err := checkKeyspaceLocksHeld(ctx, ts, wopts.ignoreSourceKeyspace, dryRun); err != nil {
+	if err := validateLocks(); err != nil {
 		return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 	}
 	if err := s.dropRelatedArtifacts(ctx, keepRoutingRules, sw, validateLocks, opts...); err != nil {
@@ -2639,7 +2641,7 @@ func (s *Server) dropSources(ctx context.Context, ts *trafficSwitcher, removalTy
 		case binlogdatapb.MigrationType_TABLES:
 			if !wopts.ignoreSourceKeyspace {
 				s.Logger().Infof("Deleting tables")
-				if err := checkKeyspaceLocksHeld(ctx, ts, wopts.ignoreSourceKeyspace, dryRun); err != nil {
+				if err := validateLocks(); err != nil {
 					return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 				}
 				if err := sw.removeSourceTables(ctx, removalType, validateLocks); err != nil {
@@ -2658,7 +2660,7 @@ func (s *Server) dropSources(ctx context.Context, ts *trafficSwitcher, removalTy
 			}
 		case binlogdatapb.MigrationType_SHARDS:
 			s.Logger().Infof("Removing shards")
-			if err := checkKeyspaceLocksHeld(ctx, ts, wopts.ignoreSourceKeyspace, dryRun); err != nil {
+			if err := validateLocks(); err != nil {
 				return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 			}
 			if err := sw.dropSourceShards(ctx); err != nil {
@@ -2681,6 +2683,11 @@ func (s *Server) dropSources(ctx context.Context, ts *trafficSwitcher, removalTy
 	return sw.logs(), nil
 }
 
+// dropArtifacts deletes the workflow's reverse and target streams and, unless
+// keepRoutingRules is set, its routing rules. validateLocks guards only the
+// steps up to the target stream delete: once the streams are gone a rerun can't
+// find the workflow, so the routing rules are removed even if the keyspace
+// locks are lost by then.
 func (s *Server) dropArtifacts(ctx context.Context, keepRoutingRules bool, sw iswitcher, validateLocks func() error, opts ...WorkflowActionOption) error {
 	wopts := processWorkflowActionOptions(opts)
 

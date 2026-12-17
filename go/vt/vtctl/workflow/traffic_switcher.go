@@ -35,6 +35,7 @@ import (
 	"vitess.io/vitess/go/ptr"
 	"vitess.io/vitess/go/sqlescape"
 	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/textutil"
 	"vitess.io/vitess/go/vt/binlog/binlogplayer"
 	"vitess.io/vitess/go/vt/concurrency"
 	"vitess.io/vitess/go/vt/key"
@@ -819,7 +820,7 @@ func (ts *trafficSwitcher) changeWriteRoute(ctx context.Context) error {
 		ts.Logger().Infof("Pointing keyspace routing rules for primary to %s for workflow %s", ts.TargetKeyspaceName(), ts.workflow)
 		// The journal exists by now, so stopping here could leave the traffic half switched.
 		if err := changeKeyspaceRouting(ctx, ts.TopoServer(), []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
-			ts.SourceKeyspaceName() /* from */, ts.TargetKeyspaceName() /* to */, "SwitchWrites", func() error { return nil }); err != nil {
+			ts.SourceKeyspaceName() /* from */, ts.TargetKeyspaceName() /* to */, "SwitchWrites", skipLockCheck); err != nil {
 			return err
 		}
 	} else if ts.isPartialMigration {
@@ -1327,6 +1328,11 @@ func (ts *trafficSwitcher) stopTargetStreams(ctx context.Context) error {
 		_, err := ts.ws.tmc.UpdateVReplicationWorkflow(ctx, primary.Tablet, &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
 			Workflow: ts.workflow,
 			State:    ptr.Of(binlogdatapb.VReplicationWorkflowState_Stopped),
+			// Don't change anything else, so pass simulated NULLs, and UNKNOWN to
+			// keep the tablet selection preference.
+			Cells:                     textutil.SimulatedNullStringSlice,
+			TabletTypes:               textutil.SimulatedNullTabletTypeSlice,
+			TabletSelectionPreference: ptr.Of(tabletmanagerdatapb.TabletSelectionPreference_UNKNOWN),
 		})
 		if err != nil {
 			return vterrors.Wrapf(err, "failed to stop workflow %s on shard %s/%s", ts.workflow, primary.Keyspace, primary.Shard)
