@@ -101,6 +101,9 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 		BackupEngine:         backupEngine,
 		InitSQL:              req.InitSql.CloneVT(),
 		IncludeBinlogs:       req.IncludeBinlogs,
+		ResetSuperReadOnly: func(_ context.Context, reset mysqlctl.ResetSuperReadOnlyFunc) error {
+			return tm.resetSuperReadOnlyAfterInitSQL(reset, l)
+		},
 	}
 	// Refuse an invalid IncludeBinlogs request before the init SQL queries run.
 	if err := mysqlctl.ValidateIncludeBinlogs(backupParams); err != nil {
@@ -136,6 +139,9 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 			return err
 		}
 		originalType = tablet.Type
+		if !req.AllowPrimary && originalType == topodatapb.TabletType_PRIMARY {
+			return errors.New("type PRIMARY cannot take backup. if you really need to do this, rerun the backup command with --allow-primary")
+		}
 		// No deferral starts while the backup holds the action lock, but the
 		// watcher can end one from a sample taken before the backup: decide the
 		// cleanup now.
@@ -273,6 +279,37 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 	returnErr := mysqlctl.Backup(ctx, backupParams)
 
 	return returnErr
+}
+
+// resetSuperReadOnlyAfterInitSQL waits for the action lock (bounded by the
+// tablet's lifetime) and restores super_read_only unless read_only is already
+// off (meaning another operation such as PromoteReplica, InitPrimary,
+// UndoDemotePrimary, or SetReadWrite made MySQL writable while init SQL ran).
+func (tm *TabletManager) resetSuperReadOnlyAfterInitSQL(reset mysqlctl.ResetSuperReadOnlyFunc, l logutil.Logger) error {
+	if tm.beforeResetSuperReadOnlyLock != nil {
+		tm.beforeResetSuperReadOnlyLock()
+	}
+	l.Info("Waiting for action lock to restore super_read_only after init SQL queries")
+	if err := tm.lock(tm.tmState.ctx); err != nil {
+		return err
+	}
+	defer tm.unlock()
+
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(tm.tmState.ctx), mysqlctl.SuperReadOnlyResetTimeout)
+	defer cancel()
+	readOnly, err := tm.MysqlDaemon.IsReadOnly(checkCtx)
+	if err != nil {
+		if tm.Tablet().Type == topodatapb.TabletType_PRIMARY {
+			return err
+		}
+		l.Warn("Failed to read read_only after init SQL queries; restoring super_read_only for non-primary tablet", slog.Any("error", err))
+		return reset()
+	}
+	if !readOnly {
+		l.Info("Skipping super_read_only reset after init SQL queries because read_only is already off")
+		return nil
+	}
+	return reset()
 }
 
 // primarySemiSyncAction returns the semi-sync action that the keyspace's

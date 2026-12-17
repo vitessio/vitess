@@ -102,6 +102,10 @@ type BackupParams struct {
 	// VerifyPosition, if set, is called with the position that the backup's MANIFEST will record,
 	// just before each attempt to write the MANIFEST. An error makes the backup unusable, so it is aborted.
 	VerifyPosition func(ctx context.Context, pos replication.Position) error
+	// ResetSuperReadOnly, if set, runs the function that restores super_read_only
+	// after init SQL queries finish. Callers can use it to serialize the reset
+	// with role changes and skip it if the tablet was promoted to primary.
+	ResetSuperReadOnly func(ctx context.Context, reset ResetSuperReadOnlyFunc) error
 }
 
 func (b *BackupParams) Copy() BackupParams {
@@ -124,6 +128,7 @@ func (b *BackupParams) Copy() BackupParams {
 		InitSQL:              b.InitSQL,
 		IncludeBinlogs:       b.IncludeBinlogs,
 		VerifyPosition:       b.VerifyPosition,
+		ResetSuperReadOnly:   b.ResetSuperReadOnly,
 	}
 }
 

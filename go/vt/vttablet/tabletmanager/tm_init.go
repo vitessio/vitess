@@ -252,6 +252,10 @@ type TabletManager struct {
 	// (not tm.mutex) so reads never contend with unrelated TabletManager
 	// operations. See getMySQLVersionString for why this is cached.
 	mysqlVersion mysqlVersionCache
+
+	// beforeResetSuperReadOnlyLock is an optional test hook called right before
+	// resetSuperReadOnlyAfterInitSQL acquires the action lock.
+	beforeResetSuperReadOnlyLock func()
 }
 
 // shardLockUnavailableError reports that replication initialization left
