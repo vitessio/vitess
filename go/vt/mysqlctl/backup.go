@@ -459,6 +459,13 @@ func Restore(ctx context.Context, params RestoreParams) (*BackupManifest, error)
 	if params.DryRun {
 		return nil, nil
 	}
+	// Incremental backups are always restored by the builtin engine, which
+	// rejects a zero concurrency. Other engines ignore Concurrency, so without
+	// this check a point-in-time restore would first replace the data with the
+	// full backup and only fail once it reached the first incremental backup.
+	if len(restorePath.IncrementalBackupHandles()) > 0 && params.Concurrency == 0 {
+		return nil, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "restore concurrency must not be 0")
+	}
 	// Scope stats to selected backup engine.
 	reParams := params.Copy()
 	reParams.Stats = params.Stats.Scope(

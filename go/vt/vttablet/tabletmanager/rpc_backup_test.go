@@ -711,3 +711,43 @@ func TestBackupBeginsBeforeInitSQL(t *testing.T) {
 	assert.False(t, tm.IsBackupRunning())
 	assert.Zero(t, statsBackupIsRunning.Counts()[backupModeOffline])
 }
+
+// TestBackupRejectsZeroConcurrency checks that a builtin-engine BackupRequest
+// without a concurrency is refused before the tablet changes type or takes the
+// action lock; the builtin engine's errgroup would otherwise never start a copy.
+func TestBackupRejectsZeroConcurrency(t *testing.T) {
+	ctx, tm, _, qsc, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+	err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{BackupEngine: new("builtin")})
+	require.ErrorContains(t, err, "backup concurrency must not be 0")
+	assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+	assert.Equal(t, topodatapb.TabletType_REPLICA, tm.Tablet().Type)
+	assert.True(t, qsc.IsServing())
+}
+
+// TestBackupRejectsZeroConcurrencyIncremental checks that an incremental
+// backup without a concurrency is refused up front even when another engine is
+// requested, since incremental backups always run through the builtin engine.
+func TestBackupRejectsZeroConcurrencyIncremental(t *testing.T) {
+	ctx, tm, _, qsc, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+	err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{
+		BackupEngine:       new("xtrabackup"),
+		IncrementalFromPos: "auto",
+	})
+	require.ErrorContains(t, err, "backup concurrency must not be 0")
+	assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+	assert.Equal(t, topodatapb.TabletType_REPLICA, tm.Tablet().Type)
+	assert.True(t, qsc.IsServing())
+}
+
+// TestBackupAllowsNegativeConcurrency checks that a negative concurrency, which
+// the builtin engine treats as no limit, gets past the concurrency check.
+func TestBackupAllowsNegativeConcurrency(t *testing.T) {
+	ctx, tm, _, _, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+	err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{
+		BackupEngine: new("builtin"),
+		Concurrency:  -1,
+	})
+	if err != nil {
+		assert.NotContains(t, err.Error(), "concurrency")
+	}
+}
