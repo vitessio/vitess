@@ -101,8 +101,14 @@ const cascadingFKQuery = "select constraint_name from information_schema.referen
 // Value once the last has caught up and the instance serves.
 func (e *Engine) seedInstance(ctx context.Context, in *instance) (Value, replication.Position, error) {
 	in.mu.Lock()
-	whole := in.wholeSeeds
+	whole, try := in.wholeSeeds, in.tryCheckpoint
+	in.tryCheckpoint = false
 	in.mu.Unlock()
+	if try {
+		if v, pos, ok := e.resume(ctx, in); ok {
+			return v, pos, nil
+		}
+	}
 	if _, ok := in.maint.(ChunkMaintainer); !ok || e.cfg.SeedChunkDuration <= 0 || whole {
 		return e.seedValue(ctx, in, nil)
 	}

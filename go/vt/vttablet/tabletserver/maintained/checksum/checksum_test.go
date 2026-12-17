@@ -171,6 +171,13 @@ func waitServing(t *testing.T, e *maintained.Engine, key maintained.Key) maintai
 // engine would, and returns it with the snapshot's position.
 func freshSeed(t *testing.T, m *Maintainer, spec Spec) (Snapshot, replication.Position) {
 	t.Helper()
+	v, pos := freshValue(t, m, spec)
+	return v.Snapshot().(Snapshot), pos
+}
+
+// freshValue is freshSeed's value itself.
+func freshValue(t *testing.T, m *Maintainer, spec Spec) (maintained.Value, replication.Position) {
+	t.Helper()
 	snap, err := vstreamer.StartSnapshot(t.Context(), env.TabletEnv.Config().DB.FilteredWithDB(), vstreamer.SnapshotOptions{Tables: []string{spec.Table}})
 	require.NoError(t, err)
 	defer snap.Close()
@@ -180,7 +187,7 @@ func freshSeed(t *testing.T, m *Maintainer, spec Spec) (Snapshot, replication.Po
 	}
 	v, err := m.Seed(t.Context(), spec, &maintained.SeedSource{Table: spec.Table, Position: snap.Position, Conn: snap.Conns[0]})
 	require.NoError(t, err)
-	return v.Snapshot().(Snapshot), snap.Position
+	return v, snap.Position
 }
 
 // checkOracle compares the checksum maintained from the stream with fresh

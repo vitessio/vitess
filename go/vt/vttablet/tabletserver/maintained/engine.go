@@ -25,8 +25,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"vitess.io/vitess/go/mysql/collations"
 
+	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/vt/dbconfigs"
@@ -76,6 +76,11 @@ type Config struct {
 	// while it serves, to replace a value that stopped matching its table
 	// without the binlog showing it (see refresh.go).
 	RefreshInterval time.Duration
+	// CheckpointDir, if set, is where the engine writes checkpoints of its
+	// instances, every CheckpointInterval and when it closes, to continue
+	// from after a restart rather than seed anew (see checkpoint.go).
+	CheckpointDir      string
+	CheckpointInterval time.Duration
 	// SeedChunkDuration bounds how long a seed holds one consistent
 	// snapshot, which holds back InnoDB purge while it lasts. A seed of an
 	// instance whose maintainer is a ChunkMaintainer, of a table whose
@@ -106,6 +111,7 @@ func DefaultConfig() Config {
 		SeedChunkDuration:  10 * time.Second,
 		SeedBatchRows:      10000,
 		SeedChunkBuffer:    64 << 20,
+		CheckpointInterval: 5 * time.Minute,
 	}
 }
 
@@ -126,6 +132,8 @@ func (c Config) Validate() error {
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "max reseed delay %v is below the min retry delay %v", c.MaxReseedDelay, c.MinRetryDelay)
 	case c.SeedChunkDuration < 0:
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "seed chunk duration %v is negative", c.SeedChunkDuration)
+	case c.CheckpointDir != "" && c.CheckpointInterval <= 0:
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "checkpoint interval %v is not positive", c.CheckpointInterval)
 	case c.RefreshInterval < 0:
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "refresh interval %v is negative", c.RefreshInterval)
 	case c.SeedChunkBuffer < 0:
@@ -265,9 +273,14 @@ func (e *Engine) Open(tabletType topodatapb.TabletType) {
 		in.state, in.reason = StateSeeding, ReasonSeeding
 		in.failures, in.nextAttempt = 0, time.Time{}
 		in.invalidatedAt = time.Time{}
+		in.tryCheckpoint = true
 		in.mu.Unlock()
 	}
 	e.wg.Go(e.run)
+	if e.cfg.CheckpointDir != "" {
+		ctx := e.ctx
+		e.wg.Go(func() { e.checkpointLoop(ctx) })
+	}
 	e.signal()
 }
 
@@ -283,6 +296,9 @@ func (e *Engine) Close() {
 	e.cancel()
 	e.mu.Unlock()
 	e.wg.Wait()
+	// The stream has stopped: the values are as they will be when the
+	// engine opens again, from these checkpoints.
+	e.writeCheckpoints()
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -311,6 +327,7 @@ func (e *Engine) Add(spec Spec) error {
 	}
 	in := newInstance(spec, m, e.dbName, e.signal)
 	in.stats = e.stats
+	in.tryCheckpoint = true
 	e.instances[key] = in
 	e.signal()
 	return nil
@@ -333,6 +350,7 @@ func (e *Engine) Remove(key Key) {
 		cancel()
 	}
 	in.stop(ReasonRemoved)
+	e.removeCheckpoint(key)
 	e.signal()
 }
 

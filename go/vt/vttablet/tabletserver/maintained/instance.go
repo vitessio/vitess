@@ -146,6 +146,13 @@ type instance struct {
 	// refreshNow asks for a refresh at once (Engine.Refresh).
 	refreshNow bool
 
+	// tryCheckpoint is set until the first seed after the engine opens or
+	// the instance is added, which may continue from a checkpoint instead;
+	// checkpointPos is the position of the last checkpoint written or read
+	// (see checkpoint.go).
+	tryCheckpoint bool
+	checkpointPos replication.Position
+
 	// installedAt is when the current value was installed. invalidatedAt
 	// and servedFor record an invalidation of a serving value for the engine
 	// to schedule the reseed (see Engine.scheduleReseedLocked), which clears

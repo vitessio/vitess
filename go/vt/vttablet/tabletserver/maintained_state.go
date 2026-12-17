@@ -58,6 +58,8 @@ func init() {
 
 func registerMaintainedStateFlags(fs *pflag.FlagSet) {
 	fs.BoolVar(&maintainedState.enabled, "maintained-state", maintainedState.enabled, "Keep maintained-state instances (such as table checksums) current from the binlog stream. Experimental.")
+	fs.StringVar(&maintainedState.cfg.CheckpointDir, "maintained-state-checkpoint-dir", maintainedState.cfg.CheckpointDir, "A directory where each maintained-state value is written, with its GTID position, every --maintained-state-checkpoint-interval and as the engine stops. After a restart, a value continues from its checkpoint through the binlog instead of being seeded, if MySQL has executed the checkpoint's position. Empty disables.")
+	fs.DurationVar(&maintainedState.cfg.CheckpointInterval, "maintained-state-checkpoint-interval", maintainedState.cfg.CheckpointInterval, "How often maintained-state values are written to --maintained-state-checkpoint-dir.")
 	fs.DurationVar(&maintainedState.cfg.LockWaitTimeout, "maintained-state-lock-wait-timeout", maintainedState.cfg.LockWaitTimeout, "How long a maintained-state seed waits for its table lock. At least 1s.")
 	fs.IntVar(&maintainedState.cfg.MaxConcurrentSeeds, "maintained-state-max-concurrent-seeds", maintainedState.cfg.MaxConcurrentSeeds, "How many maintained-state seeds may run at once. At least 1.")
 	fs.DurationVar(&maintainedState.cfg.RefreshInterval, "maintained-state-refresh-interval", maintainedState.cfg.RefreshInterval, "How often each maintained-state value is seeded anew while it keeps serving, to replace a value that stopped matching its table without the binlog showing it, such as after a write with sql_log_bin off. A refresh that finds the value differed is counted in MaintainedStateRefreshes and logged. 0 disables.")
