@@ -1196,11 +1196,20 @@ func (ts *trafficSwitcher) switchDeniedTables(ctx context.Context, backward bool
 			return err
 		})
 	})
+	targetOpts := setTargetDeniedTablesOpts{
+		allowCreate: true,
+		remove:      rmtarget,
+	}
+	if backward {
+		// Adding the denied tables back on the target would block its writes
+		// if another vtctld has taken the source lock and switched them, so
+		// the source lock must still be held at each target update.
+		targetOpts.validateLocks = func() error {
+			return checkKeyspaceLock(ctx, ts.SourceKeyspaceName())
+		}
+	}
 	egrp.Go(func() error {
-		return ts.setTargetDeniedTables(ctx, setTargetDeniedTablesOpts{
-			allowCreate: true,
-			remove:      rmtarget,
-		})
+		return ts.setTargetDeniedTables(ctx, targetOpts)
 	})
 	if err := egrp.Wait(); err != nil {
 		ts.Logger().Warningf("Error in switchDeniedTables: %s", err)
@@ -1819,11 +1828,19 @@ type setTargetDeniedTablesOpts struct {
 	allowCreate bool
 	allowReads  bool
 	remove      bool
+	// validateLocks, if set, runs right before each shard's denied tables are
+	// updated, including on every retry of the shard update.
+	validateLocks func() error
 }
 
 func (ts *trafficSwitcher) setTargetDeniedTables(ctx context.Context, opts setTargetDeniedTablesOpts) error {
 	return ts.ForAllTargets(func(target *MigrationTarget) error {
 		if _, err := ts.TopoServer().UpdateShardFields(ctx, ts.TargetKeyspaceName(), target.GetShard().ShardName(), func(si *topo.ShardInfo) error {
+			if opts.validateLocks != nil {
+				if err := opts.validateLocks(); err != nil {
+					return err
+				}
+			}
 			return si.UpdateDeniedTables(ctx, topo.UpdateDeniedTablesOpts{
 				AllowCreate: opts.allowCreate,
 				AllowReads:  opts.allowReads,

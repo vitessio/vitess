@@ -2209,3 +2209,76 @@ func TestCancelMigrationKeepsTargetDeniedTablesWhenSourceLockIsLost(t *testing.T
 	assert.False(t, denied(targetKs.KeyspaceName), "the target denied tables were added back after the source keyspace lock was lost")
 	require.ErrorContains(t, err, "sourceks keyspace lock was lost")
 }
+
+// afterGetFactory is a memorytopo factory whose connections call afterGet
+// once a Get of the given path has returned.
+type afterGetFactory struct {
+	*memorytopo.Factory
+	path     string
+	afterGet func()
+}
+
+func (f *afterGetFactory) Create(cell, serverAddr, root string) (topo.Conn, error) {
+	conn, err := f.Factory.Create(cell, serverAddr, root)
+	if err != nil {
+		return nil, err
+	}
+	return &afterGetConn{Conn: conn, factory: f}, nil
+}
+
+type afterGetConn struct {
+	topo.Conn
+	factory *afterGetFactory
+}
+
+func (c *afterGetConn) Get(ctx context.Context, filePath string) ([]byte, topo.Version, error) {
+	data, version, err := c.Conn.Get(ctx, filePath)
+	if filePath == c.factory.path {
+		c.factory.afterGet()
+	}
+	return data, version, err
+}
+
+// TestCancelMigrationKeepsTargetDeniedTablesWhenSourceLockIsLostDuringUpdate
+// confirms that rolling back a failed write switch does not add the denied
+// tables back on the target once the source keyspace lock is lost after the
+// first check in cancelMigration passed: between reading the target shard and
+// updating it.
+func TestCancelMigrationKeepsTargetDeniedTablesWhenSourceLockIsLostDuringUpdate(t *testing.T) {
+	ctx := t.Context()
+	sourceKs := &testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}}
+	targetKs := &testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"0"}}
+	env := newLockLostTestEnv(t, ctx, sourceKs, targetKs)
+	var armed, lost atomic.Bool
+	hooked, err := topo.NewWithFactory(&afterGetFactory{
+		Factory: env.topoFactory,
+		path:    "keyspaces/targetks/shards/0/Shard",
+		afterGet: func() {
+			if armed.Load() && !lost.Swap(true) {
+				loseKeyspaceLock(env.topoFactory, sourceKs.KeyspaceName)
+			}
+		},
+	}, "", "")
+	require.NoError(t, err)
+	env.ws.ts = hooked
+	ts, _, err := env.ws.getWorkflowState(ctx, targetKs.KeyspaceName, "wf1")
+	require.NoError(t, err)
+	sm, err := BuildStreamMigrator(ctx, ts, false, sqlparser.NewTestParser())
+	require.NoError(t, err)
+	ctx, _, err = env.ts.LockKeyspace(ctx, targetKs.KeyspaceName, "test")
+	require.NoError(t, err)
+	ctx, _, err = env.ts.LockKeyspace(ctx, sourceKs.KeyspaceName, "test")
+	require.NoError(t, err)
+
+	armed.Store(true)
+	err = ts.cancelMigration(ctx, sm)
+
+	require.True(t, lost.Load(), "the target shard was not read")
+	require.NoError(t, topo.CheckKeyspaceLocked(ctx, targetKs.KeyspaceName), "the target keyspace lock was lost")
+	si, shardErr := env.ts.GetShard(ctx, targetKs.KeyspaceName, "0")
+	require.NoError(t, shardErr)
+	control := si.GetTabletControl(topodatapb.TabletType_PRIMARY)
+	assert.False(t, control != nil && slices.Contains(control.DeniedTables, "t1"),
+		"the target denied tables were added back after the source keyspace lock was lost")
+	require.ErrorContains(t, err, "sourceks keyspace lock was lost")
+}
