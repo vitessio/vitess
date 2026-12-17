@@ -154,15 +154,18 @@ type Engine struct {
 
 	mu          sync.Mutex
 	maintainers map[string]Maintainer
-	instances   map[Key]*instance
-	open        bool
-	tabletType  topodatapb.TabletType
-	ctx         context.Context
-	cancel      context.CancelFunc
-	wake        chan struct{}
-	seedSem     chan struct{}
-	wg          sync.WaitGroup
-	stats       *engineStats
+	// mysqlUUID is MySQL's @@server_uuid, cached for checkpoints from
+	// the first time they need it after Open.
+	mysqlUUID  string
+	instances  map[Key]*instance
+	open       bool
+	tabletType topodatapb.TabletType
+	ctx        context.Context
+	cancel     context.CancelFunc
+	wake       chan struct{}
+	seedSem    chan struct{}
+	wg         sync.WaitGroup
+	stats      *engineStats
 
 	// throttler, if set, is checked before each seed, as throttleApp.
 	throttler   *throttle.Client
@@ -267,6 +270,7 @@ func (e *Engine) Open(tabletType topodatapb.TabletType) {
 	}
 	e.open = true
 	e.tabletType = tabletType
+	e.mysqlUUID = ""
 	e.ctx, e.cancel = context.WithCancel(context.Background())
 	for _, in := range e.instances {
 		in.mu.Lock()

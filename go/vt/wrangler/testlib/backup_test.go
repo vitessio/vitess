@@ -40,6 +40,7 @@ import (
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver"
 	"vitess.io/vitess/go/vt/vttablet/tmclient"
 	"vitess.io/vitess/go/vt/wrangler"
 
@@ -298,9 +299,21 @@ func testBackupRestore(t *testing.T, cDetails *compressionDetails) error {
 
 	primary.FakeMysqlDaemon.SetReplicationPositionPos = primary.FakeMysqlDaemon.GetPrimaryPositionLocked()
 
+	// A maintained-state checkpoint describes the data the restore replaces:
+	// the restore removes it, and leaves other files.
+	checkpointDir := path.Join(root, "maintained-state")
+	defer tabletserver.SetMaintainedStateCheckpointDirForTesting(checkpointDir)()
+	require.NoError(t, os.MkdirAll(checkpointDir, 0o700))
+	checkpoint := path.Join(checkpointDir, "vt_test_keyspace.checksum.t1.checkpoint")
+	other := path.Join(checkpointDir, "README")
+	require.NoError(t, os.WriteFile(checkpoint, []byte("{}"), 0o600))
+	require.NoError(t, os.WriteFile(other, nil, 0o600))
+
 	// restore primary from latest backup
 	require.NoError(t, primary.TM.RestoreBackup(ctx, logutil.NewConsoleLogger(), 0 /* waitForBackupInterval */, false /* deleteBeforeRestore */, time.Time{} /* restoreFromBackupTs */, time.Time{} /* restoreToTimestamp */, "" /* restoreToPos */, []string{} /* ignoreBackupEngines */, mysqlShutdownTimeout),
 		"RestoreData failed")
+	assert.NoFileExists(t, checkpoint)
+	assert.FileExists(t, other)
 	// tablet was created as PRIMARY, so it's baseTabletType is PRIMARY
 	assert.Equal(t, topodatapb.TabletType_PRIMARY, primary.Tablet.Type)
 	assert.False(t, primary.FakeMysqlDaemon.Replicating)

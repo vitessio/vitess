@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"vitess.io/vitess/go/mysql/replication"
@@ -44,8 +45,17 @@ import (
 // to MySQL, and a primary's writes would replicate. A checkpoint is used
 // only by the first seed after the engine opens or the instance is added,
 // and only if its maintainer decodes it for the instance's spec and MySQL
-// has executed its position and still has the binlogs from it on. The
-// stream then continues from that position. A checkpoint is a correct value
+// has executed its position and still has the binlogs from it on, and
+// MySQL's server_uuid is the one the checkpoint was written under. The
+// stream then continues from that position.
+//
+// A checkpoint describes this server's data. A restore from a backup
+// replaces that data, usually with another tablet's, at a later position
+// that contains the checkpoint's: the checks above could pass, and the
+// value would differ from the restored table for good. So the tablet
+// manager removes the checkpoints before it restores (RemoveCheckpoints),
+// and a server_uuid that changed, as it does when MySQL's data directory
+// is replaced, rejects them too. A checkpoint is a correct value
 // at its position whenever it was written, so one left behind, say by a
 // write that raced Remove, is at worst stale, and costs a longer catch-up.
 
@@ -73,12 +83,14 @@ const checkpointVersion = 1
 
 // checkpointFile is a checkpoint's contents.
 type checkpointFile struct {
-	Version   int       `json:"version"`
-	Database  string    `json:"database"`
-	Key       string    `json:"key"`
-	Position  string    `json:"position"`
-	WrittenAt time.Time `json:"written_at"`
-	Value     []byte    `json:"value"`
+	Version  int    `json:"version"`
+	Database string `json:"database"`
+	Key      string `json:"key"`
+	Position string `json:"position"`
+	// ServerUUID is MySQL's @@server_uuid when the checkpoint was written.
+	ServerUUID string    `json:"server_uuid"`
+	WrittenAt  time.Time `json:"written_at"`
+	Value      []byte    `json:"value"`
 	// CRC is the CRC-32C of Value, to tell a damaged file.
 	CRC uint32 `json:"crc"`
 }
@@ -101,12 +113,51 @@ func (e *Engine) writeCheckpoints() {
 		ins = append(ins, in)
 	}
 	e.mu.Unlock()
+	if len(ins) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), checkpointQueryTimeout)
+	defer cancel()
+	uuid, err := e.serverUUID(ctx)
+	if err != nil {
+		e.stats.checkpointed(checkpointFailed)
+		log.Warn("Maintained-state checkpoints not written", slog.Any("error", err))
+		return
+	}
 	for _, in := range ins {
-		e.writeCheckpoint(in)
+		e.writeCheckpoint(in, uuid)
 	}
 }
 
-func (e *Engine) writeCheckpoint(in *instance) {
+// checkpointQueryTimeout bounds the query for MySQL's server_uuid when the
+// engine writes checkpoints, which it also does as it closes.
+const checkpointQueryTimeout = 5 * time.Second
+
+// serverUUID returns MySQL's @@server_uuid, read once per Open.
+func (e *Engine) serverUUID(ctx context.Context) (string, error) {
+	e.mu.Lock()
+	uuid := e.mysqlUUID
+	e.mu.Unlock()
+	if uuid != "" {
+		return uuid, nil
+	}
+	conn, err := e.cp.Connect(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	qr, err := conn.ExecuteFetch("select @@global.server_uuid", 1, false)
+	if err != nil {
+		return "", err
+	}
+	uuid = qr.Rows[0][0].ToString()
+	e.mu.Lock()
+	e.mysqlUUID = uuid
+	e.mu.Unlock()
+	return uuid, nil
+}
+
+func (e *Engine) writeCheckpoint(in *instance, uuid string) {
 	cm, ok := in.maint.(CheckpointMaintainer)
 	if !ok {
 		return
@@ -121,7 +172,7 @@ func (e *Engine) writeCheckpoint(in *instance) {
 	pos := in.pos
 	in.mu.Unlock()
 	if err == nil {
-		err = e.writeCheckpointFile(key, pos, data)
+		err = e.writeCheckpointFile(key, pos, uuid, data)
 	}
 	if err != nil {
 		e.stats.checkpointed(checkpointFailed)
@@ -132,6 +183,32 @@ func (e *Engine) writeCheckpoint(in *instance) {
 	in.checkpointPos = pos
 	in.mu.Unlock()
 	e.stats.checkpointed(checkpointWritten)
+}
+
+// RemoveCheckpoints removes every checkpoint in dir, and any file left
+// half-written there. The tablet manager calls it before a restore from a
+// backup replaces MySQL's data, which the checkpoints no longer describe
+// after. The engine must not be open.
+func RemoveCheckpoints(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, ent := range entries {
+		name := ent.Name()
+		if ent.Type().IsRegular() && (strings.HasSuffix(name, ".checkpoint") || strings.HasSuffix(name, ".tmp")) {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // removeCheckpoint removes key's checkpoint, if any: its instance was
@@ -146,15 +223,16 @@ func (e *Engine) removeCheckpoint(key Key) {
 }
 
 // writeCheckpointFile writes the file whole, or leaves the last one.
-func (e *Engine) writeCheckpointFile(key Key, pos replication.Position, data []byte) error {
+func (e *Engine) writeCheckpointFile(key Key, pos replication.Position, uuid string, data []byte) error {
 	b, err := json.Marshal(checkpointFile{
-		Version:   checkpointVersion,
-		Database:  e.dbName,
-		Key:       key.String(),
-		Position:  replication.EncodePosition(pos),
-		WrittenAt: time.Now().UTC(),
-		Value:     data,
-		CRC:       crc32.Checksum(data, crcTable),
+		Version:    checkpointVersion,
+		Database:   e.dbName,
+		Key:        key.String(),
+		Position:   replication.EncodePosition(pos),
+		ServerUUID: uuid,
+		WrittenAt:  time.Now().UTC(),
+		Value:      data,
+		CRC:        crc32.Checksum(data, crcTable),
 	})
 	if err != nil {
 		return err
@@ -234,7 +312,14 @@ func (e *Engine) readCheckpoint(ctx context.Context, cm CheckpointMaintainer, sp
 	if err != nil {
 		return nil, replication.Position{}, err
 	}
+	uuid, err := e.serverUUID(ctx)
+	if err != nil {
+		return nil, replication.Position{}, err
+	}
 	switch {
+	case f.ServerUUID != uuid:
+		// MySQL's data directory was replaced, as by a restore.
+		return nil, replication.Position{}, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "checkpoint written under server_uuid %s, not %s", f.ServerUUID, uuid)
 	case !executed.AtLeast(pos):
 		// Such as after MySQL was restored from an older backup.
 		return nil, replication.Position{}, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "MySQL has not executed the checkpoint's position %s", f.Position)

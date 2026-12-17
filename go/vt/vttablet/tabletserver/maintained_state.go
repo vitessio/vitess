@@ -19,12 +19,15 @@ package tabletserver
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/spf13/pflag"
 
 	"vitess.io/vitess/go/protoutil"
+	"vitess.io/vitess/go/vt/mysqlctl"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
@@ -48,6 +51,43 @@ type maintainedStateFlags struct {
 	// keyspace is the tablet's keyspace: a checksum table qualified with
 	// another keyspace is not kept.
 	keyspace string
+	// checkpoints turns checkpoints on, in cfg.CheckpointDir if set, or
+	// else in the tablet's directory (see checkpointDir).
+	checkpoints bool
+}
+
+// checkpointDir returns where the tablet with the given uid keeps its
+// maintained-state checkpoints, or "" if checkpoints are off. The default
+// is in the tablet's directory, on the volume that holds MySQL's data in
+// the usual layout: the checkpoints are lost when that is, as the data they
+// describe is.
+func (f maintainedStateFlags) checkpointDir(uid uint32) string {
+	switch {
+	case f.cfg.CheckpointDir != "":
+		return f.cfg.CheckpointDir
+	case f.checkpoints:
+		return filepath.Join(mysqlctl.TabletDir(uid), "maintained-state")
+	}
+	return ""
+}
+
+// SetMaintainedStateCheckpointDirForTesting sets --maintained-state-checkpoint-dir
+// and returns a function that restores it.
+func SetMaintainedStateCheckpointDirForTesting(dir string) func() {
+	old := maintainedState.cfg.CheckpointDir
+	maintainedState.cfg.CheckpointDir = dir
+	return func() { maintainedState.cfg.CheckpointDir = old }
+}
+
+// RemoveMaintainedStateCheckpoints removes the tablet's maintained-state
+// checkpoints. The tablet manager calls it before it restores MySQL's data
+// from a backup, which the checkpoints wouldn't describe.
+func RemoveMaintainedStateCheckpoints(uid uint32) error {
+	dir := maintainedState.checkpointDir(uid)
+	if err := maintained.RemoveCheckpoints(dir); err != nil {
+		return vterrors.Wrapf(err, "removing maintained-state checkpoints in %s", dir)
+	}
+	return nil
 }
 
 var maintainedState = maintainedStateFlags{cfg: maintained.DefaultConfig()}
@@ -58,7 +98,8 @@ func init() {
 
 func registerMaintainedStateFlags(fs *pflag.FlagSet) {
 	fs.BoolVar(&maintainedState.enabled, "maintained-state", maintainedState.enabled, "Keep maintained-state instances (such as table checksums) current from the binlog stream. Experimental.")
-	fs.StringVar(&maintainedState.cfg.CheckpointDir, "maintained-state-checkpoint-dir", maintainedState.cfg.CheckpointDir, "A directory where each maintained-state value is written, with its GTID position, every --maintained-state-checkpoint-interval and as the engine stops. After a restart, a value continues from its checkpoint through the binlog instead of being seeded, if MySQL has executed the checkpoint's position. Empty disables.")
+	fs.BoolVar(&maintainedState.checkpoints, "maintained-state-checkpoints", maintainedState.checkpoints, "Write each maintained-state value, with its GTID position, to a file every --maintained-state-checkpoint-interval and as the engine stops. After a restart or a tablet type change, a value continues from its checkpoint through the binlog instead of being seeded, if MySQL has executed the checkpoint's position and still has the binlogs after it. A restore from a backup removes the checkpoints. Files go in the tablet's directory, or in --maintained-state-checkpoint-dir.")
+	fs.StringVar(&maintainedState.cfg.CheckpointDir, "maintained-state-checkpoint-dir", maintainedState.cfg.CheckpointDir, "Where maintained-state checkpoints are written; setting it turns them on. Use a directory on the volume that holds MySQL's data. Default: maintained-state in the tablet's directory, with --maintained-state-checkpoints.")
 	fs.DurationVar(&maintainedState.cfg.CheckpointInterval, "maintained-state-checkpoint-interval", maintainedState.cfg.CheckpointInterval, "How often maintained-state values are written to --maintained-state-checkpoint-dir.")
 	fs.DurationVar(&maintainedState.cfg.LockWaitTimeout, "maintained-state-lock-wait-timeout", maintainedState.cfg.LockWaitTimeout, "How long a maintained-state seed waits for its table lock. At least 1s.")
 	fs.IntVar(&maintainedState.cfg.MaxConcurrentSeeds, "maintained-state-max-concurrent-seeds", maintainedState.cfg.MaxConcurrentSeeds, "How many maintained-state seeds may run at once. At least 1.")
@@ -110,6 +151,12 @@ func (tsv *TabletServer) initMaintainedState(flags maintainedStateFlags) error {
 	}
 	if tsv.maintained != nil {
 		return nil
+	}
+	if flags.cfg.CheckpointDir = flags.checkpointDir(tsv.alias.GetUid()); flags.cfg.CheckpointDir != "" {
+		// Owner only: a checkpoint holds hashes of the table's rows.
+		if err := os.MkdirAll(flags.cfg.CheckpointDir, 0o700); err != nil {
+			return vterrors.Wrap(err, "maintained-state checkpoint directory")
+		}
 	}
 	e, err := maintained.NewEngine(flags.cfg, tsv.vstreamer, tsv.config.DB.FilteredWithDB(), tsv.config.DB.DBName, tsv.env.Parser())
 	if err != nil {

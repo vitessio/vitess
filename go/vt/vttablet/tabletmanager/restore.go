@@ -41,6 +41,7 @@ import (
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/utils"
 	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver"
 )
 
 // This file handles the initial backup restore upon startup.
@@ -211,6 +212,14 @@ func (tm *TabletManager) restoreBackupLocked(ctx context.Context, logger logutil
 		// Restore cannot be started for a benign reason, e.g. mysqld already
 		// has data.
 		return "", nil
+	}
+
+	// The restore replaces MySQL's data, usually with another tablet's: the
+	// maintained-state checkpoints wouldn't describe it.
+	if !params.DryRun {
+		if err := tabletserver.RemoveMaintainedStateCheckpoints(tablet.Alias.GetUid()); err != nil {
+			return "", vterrors.Wrap(err, "failed to start restore")
+		}
 	}
 
 	// Loop until a backup exists, unless we were told to give up immediately.

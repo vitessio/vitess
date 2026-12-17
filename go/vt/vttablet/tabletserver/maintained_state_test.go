@@ -19,6 +19,8 @@ package tabletserver
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -26,6 +28,7 @@ import (
 
 	"vitess.io/vitess/go/mysql/fakesqldb"
 	"vitess.io/vitess/go/stats"
+	"vitess.io/vitess/go/vt/mysqlctl"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
@@ -143,6 +146,24 @@ func TestInitMaintainedState(t *testing.T) {
 		flags.checksumTables = []string{"customer.t1", "t1"}
 		err := newMaintainedTestServer(t).initMaintainedState(flags)
 		require.Error(t, err)
+	})
+	t.Run("checkpoint dir", func(t *testing.T) {
+		t.Setenv("VTDATAROOT", t.TempDir())
+		off := maintainedStateFlags{cfg: maintained.DefaultConfig()}
+		assert.Empty(t, off.checkpointDir(7))
+		on := maintainedStateFlags{cfg: maintained.DefaultConfig(), checkpoints: true}
+		assert.Equal(t, filepath.Join(mysqlctl.TabletDir(7), "maintained-state"), on.checkpointDir(7))
+		on.cfg.CheckpointDir = "/elsewhere"
+		assert.Equal(t, "/elsewhere", on.checkpointDir(7))
+
+		// The engine creates the directory, owner only.
+		dir := filepath.Join(t.TempDir(), "cp")
+		flags := maintainedStateFlags{enabled: true, cfg: maintained.DefaultConfig()}
+		flags.cfg.CheckpointDir = dir
+		require.NoError(t, newMaintainedTestServer(t).initMaintainedState(flags))
+		fi, err := os.Stat(dir)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o700), fi.Mode().Perm())
 	})
 	t.Run("on", func(t *testing.T) {
 		tsv := newMaintainedTestServer(t)

@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -114,6 +115,10 @@ func TestCheckpointRejected(t *testing.T) {
 			f.Position = "MySQL56/00000000-0000-0000-0000-00000000abcd:1-5"
 		}},
 		{"database", func(f *checkpointFile) { f.Database = "other" }},
+		{"server_uuid", func(f *checkpointFile) {
+			// As after a restore replaced MySQL's data directory.
+			f.ServerUUID = "00000000-0000-0000-0000-00000000abcd"
+		}},
 		{"purged", func(f *checkpointFile) {
 			// A write after the checkpoint, then a purge of every binlog
 			// but the newest: the binlog from the checkpoint on is gone.
@@ -146,4 +151,21 @@ func TestCheckpointRejected(t *testing.T) {
 			assert.Zero(t, checkpoints(e, checkpointResumed))
 		})
 	}
+}
+
+// TestRemoveCheckpoints: RemoveCheckpoints removes checkpoints and
+// half-written files, leaves other files, and accepts a directory that
+// doesn't exist.
+func TestRemoveCheckpoints(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"db.checksum.t1.checkpoint", "db.checksum.t2.checkpoint.123.tmp", "README"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), nil, 0o600))
+	}
+	require.NoError(t, RemoveCheckpoints(dir))
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "README", entries[0].Name())
+	require.NoError(t, RemoveCheckpoints(filepath.Join(dir, "missing")))
+	require.NoError(t, RemoveCheckpoints(""))
 }
