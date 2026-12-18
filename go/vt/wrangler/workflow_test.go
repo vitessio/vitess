@@ -617,6 +617,10 @@ func TestPartialMoveTablesCancel(t *testing.T) {
 		wf.params = &keepParams
 		expectMoveTablesQueries(t, tme, &keepParams)
 		require.NoError(t, wf.Cancel())
+		for _, table := range []string{"t1", "t2"} {
+			require.Zero(t, tme.tmeDB.GetQueryCalledNum(fmt.Sprintf("drop table `vt_ks2`.`%s`", table)))
+			require.True(t, checkIfTableExistInVSchema(ctx, t, tme.ts, "ks2", table))
+		}
 	})
 }
 
