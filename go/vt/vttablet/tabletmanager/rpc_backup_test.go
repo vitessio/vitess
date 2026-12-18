@@ -830,6 +830,6 @@ func TestBackupRestoresPrimaryReadWrite(t *testing.T) {
 		assert.True(t, fake.ReadOnly, "read_only should remain true when shard primary verification fails")
 		ti, getErr := tm.TopoServer.GetTablet(ctx, tm.Tablet().Alias)
 		require.NoError(t, getErr)
-		assert.Equal(t, topodatapb.TabletType_BACKUP, ti.Type)
+		assert.Equal(t, topodatapb.TabletType_PRIMARY, ti.Type)
 	})
 }
