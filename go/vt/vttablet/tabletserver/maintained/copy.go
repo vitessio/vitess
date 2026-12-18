@@ -19,6 +19,7 @@ package maintained
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"vitess.io/vitess/go/mysql/replication"
@@ -59,11 +60,12 @@ type chunkBuffer struct {
 	txns  []bufferedTxn
 	// cur is the current transaction's row changes.
 	cur []*binlogdatapb.RowChange
-	// size estimates the row changes' memory (see rowChangeOverhead), at
-	// most limit.
-	size, limit int
+	// size estimates the row changes' memory (see rowChangeOverhead),
+	// which the buffer has taken from budget.
+	size   int
+	budget *bufferBudget
 	// unusable is set when the buffer can't bring a chunk up to date: it
-	// outgrew its limit, or holds half of a row change that can't be split.
+	// ran out of budget, or holds half of a row change that can't be split.
 	// Its chunk restarts the stream.
 	unusable bool
 }
@@ -73,17 +75,54 @@ type bufferedTxn struct {
 	rows []*binlogdatapb.RowChange
 }
 
+// bufferBudget is the memory, in bytes, that the chunk buffers of all of an
+// engine's seeds may hold together (Config.SeedChunkBuffer), so that seeds
+// of many tables at once can't hold more than one seed may.
+type bufferBudget struct {
+	total int64
+	used  atomic.Int64
+}
+
+func newBufferBudget(total int) *bufferBudget {
+	return &bufferBudget{total: int64(total)}
+}
+
+// take reserves n bytes, and reports whether they were left.
+func (b *bufferBudget) take(n int) bool {
+	if b.used.Add(int64(n)) > b.total {
+		b.used.Add(-int64(n))
+		return false
+	}
+	return true
+}
+
+func (b *bufferBudget) give(n int) {
+	b.used.Add(-int64(n))
+}
+
 // startChunkBuffer starts a buffer for the next chunk of the chunked seed
-// gen, of at most limit bytes of row changes. Call it before the chunk's
-// snapshot is taken.
-func (in *instance) startChunkBuffer(gen uint64, limit int) {
+// gen, whose row changes take their memory from budget. Call it before the
+// chunk's snapshot is taken.
+func (in *instance) startChunkBuffer(gen uint64, budget *bufferBudget) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	c := in.copy
-	if c == nil || c.gen != gen || c.chunk != nil || limit <= 0 {
+	if c == nil || c.gen != gen || c.chunk != nil || budget == nil || budget.total <= 0 {
 		return
 	}
-	c.buf = &chunkBuffer{start: in.pos, limit: limit}
+	c.buf.release()
+	c.buf = &chunkBuffer{start: in.pos, budget: budget}
+}
+
+// dropChunkBuffer frees the buffer of the chunked seed gen, whose chunk
+// failed: the next try starts another.
+func (in *instance) dropChunkBuffer(gen uint64) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if c := in.copy; c != nil && c.gen == gen {
+		c.buf.release()
+		c.buf = nil
+	}
 }
 
 // chunkBufferStart returns where the chunked seed gen's buffer started, or
@@ -109,16 +148,28 @@ func (b *chunkBuffer) add(rc *binlogdatapb.RowChange) {
 	if b.unusable {
 		return
 	}
-	if b.size += rc.SizeVT() + rowChangeOverhead; b.size > b.limit {
+	n := rc.SizeVT() + rowChangeOverhead
+	if !b.budget.take(n) {
 		b.drop()
 		return
 	}
+	b.size += n
 	b.cur = append(b.cur, rc)
 }
 
 // drop makes the buffer unusable, and frees what it holds.
 func (b *chunkBuffer) drop() {
 	b.unusable, b.txns, b.cur = true, nil, nil
+	b.release()
+}
+
+// release gives the buffer's memory back to its budget. A nil buffer has
+// none.
+func (b *chunkBuffer) release() {
+	if b != nil && b.budget != nil {
+		b.budget.give(b.size)
+		b.size = 0
+	}
 }
 
 // bufferLocked returns the instance's chunk buffer, or nil.
@@ -158,6 +209,7 @@ func (in *instance) installBufferedLocked() bool {
 	c := in.copy
 	ch, b := c.chunk, c.buf
 	c.buf = nil
+	defer b.release()
 	if b == nil || b.unusable || !ch.pos.AtLeast(b.start) {
 		return false
 	}
@@ -267,6 +319,9 @@ func (in *instance) dropCopyLocked() {
 	if ch := in.chunkLocked(); ch != nil && ch.pending {
 		ch.value.DiscardPending()
 	}
+	if in.copy != nil {
+		in.copy.buf.release()
+	}
 	in.copy = nil
 }
 
@@ -280,6 +335,9 @@ func (in *instance) startCopy(v Value, pos replication.Position, key chunkKey, t
 		return 0, in.copyStoppedLocked()
 	}
 	in.copyGen++
+	if in.copy != nil {
+		in.copy.buf.release()
+	}
 	in.value, in.pos = v, pos
 	in.state, in.reason = StateSeeding, ReasonCopying
 	in.copy = &copyState{gen: in.copyGen, key: key, through: through, keyIdx: -1}
@@ -400,6 +458,7 @@ func (in *instance) mergeChunkLocked() {
 	}
 	in.copy.through, in.copy.chunk = ch.through, nil
 	if ch.last {
+		in.copy.buf.release()
 		in.copy = nil
 		in.state, in.reason = StateServing, ReasonNone
 		in.installedAt = time.Now()

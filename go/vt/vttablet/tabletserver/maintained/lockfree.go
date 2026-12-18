@@ -56,8 +56,8 @@ import (
 // It needs full before images, to know a row's state at low, so a row change
 // without one (binlog_row_image NOBLOB or MINIMAL) makes the chunk take a
 // locked snapshot instead, as do a table whose primary key Go can't hash as
-// MySQL compares it, a stream that falls behind, and a buffer that outgrew
-// its limit.
+// MySQL compares it, a stream that falls behind, and a buffer that ran out
+// of memory.
 
 // lockFreeHooks are set by tests (SetLockFreeHooksForTesting).
 var lockFreeHooks atomic.Pointer[lockFreeTestHooks]
@@ -157,7 +157,7 @@ func lockFreeBufferProblem(buf *chunkBuffer, low replication.Position) string {
 	case buf == nil:
 		return "no chunk buffer"
 	case buf.unusable:
-		return "the chunk buffer outgrew its limit"
+		return "the chunk buffers ran out of memory (--maintained-state-seed-chunk-buffer)"
 	case !low.AtLeast(buf.start):
 		return "the chunk buffer started after the snapshot"
 	}

@@ -132,7 +132,9 @@ func (e *Engine) seedInstance(ctx context.Context, in *instance) (Value, replica
 		v, pos, err := e.seedValue(ctx, in, c)
 		if err != nil {
 			// A chunk that failed, say on its table lock, is read again:
-			// the chunks read so far stay current meanwhile.
+			// the chunks read so far stay current meanwhile. Its buffer
+			// would only fill up meanwhile.
+			in.dropChunkBuffer(gen)
 			if failures++; failures >= e.cfg.MaxStreamFailures || ctx.Err() != nil || seedFailureReason(err) != ReasonSeedFailed {
 				return nil, replication.Position{}, err
 			}
@@ -187,7 +189,7 @@ func (e *Engine) seedValue(ctx context.Context, in *instance, c *chunkScan) (Val
 	if c != nil && c.gen != 0 {
 		// A later chunk of a chunked seed: buffer the changes above the
 		// copied range from before its snapshot on.
-		in.startChunkBuffer(c.gen, e.cfg.SeedChunkBuffer)
+		in.startChunkBuffer(c.gen, e.bufBudget)
 		c.skip, c.base = nil, nil
 		if len(c.pk) > 0 && e.cfg.SeedChunkBuffer > 0 {
 			var err error

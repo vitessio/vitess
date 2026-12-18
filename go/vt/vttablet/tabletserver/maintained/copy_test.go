@@ -256,7 +256,7 @@ func TestChunkedSeedBuffered(t *testing.T) {
 	h.send(keyTxn(t, 6, ins(3), ins(50))...)
 
 	// The next chunk's buffer starts at 6, before its snapshot at 8.
-	in.startChunkBuffer(gen, 1<<20)
+	in.startChunkBuffer(gen, newBufferBudget(1<<20))
 	h.send(keyTxn(t, 7, ins(25))...)
 	// 5 moves from the value to the chunk's range.
 	h.send(keyTxn(t, 8, upd(5, 30))...)
@@ -282,7 +282,7 @@ func TestChunkedSeedBuffered(t *testing.T) {
 
 	// The last chunk: its buffer starts at 10, and a transaction is open
 	// when the chunk, read at 10, is installed.
-	in.startChunkBuffer(gen, 1<<20)
+	in.startChunkBuffer(gen, newBufferBudget(1<<20))
 	txn := keyTxn(t, 11, ins(80), ins(9))
 	h.send(txn[:2]...)
 	restarted, err = in.addChunk(gen, &keySum{sum: 70}, gtidPos(t, 10), intKey(60), true, nil)
@@ -298,7 +298,7 @@ func TestChunkedSeedBuffered(t *testing.T) {
 }
 
 // TestChunkedSeedBufferFallsBack: a chunk restarts the stream when its
-// buffer outgrew its limit, by the row changes' encoding or by their number
+// buffer ran out of budget, by the row changes' encoding or by their number
 // (each counts rowChangeOverhead too), held half of an update that can't be
 // split, or started after the chunk's snapshot.
 func TestChunkedSeedBufferFallsBack(t *testing.T) {
@@ -322,7 +322,7 @@ func TestChunkedSeedBufferFallsBack(t *testing.T) {
 			require.NoError(t, err)
 			h := restart(t, in)
 			h.send(keyTxn(t, 6, ins(3))...)
-			in.startChunkBuffer(gen, tc.limit)
+			in.startChunkBuffer(gen, newBufferBudget(tc.limit))
 			h.send(keyTxn(t, 7, tc.txn)...)
 			h.send(keyTxn(t, 8, ins(40))...)
 			restarted, err := in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, tc.snap), intKey(60), false, nil)
@@ -336,7 +336,7 @@ func TestChunkedSeedBufferFallsBack(t *testing.T) {
 // position 7 and its high position 10, holds an update, a delete and an
 // insert: the scan leaves those rows out, and the chunk gets their states at
 // 7, so that it is exact at 7. Then the buffer brings it up to date, or, if
-// the buffer outgrew its limit after the window was read, the restarted
+// the buffer ran out of budget after the window was read, the restarted
 // stream does.
 func TestLockFreeChunk(t *testing.T) {
 	for _, overflow := range []bool{false, true} {
@@ -351,7 +351,7 @@ func TestLockFreeChunk(t *testing.T) {
 			require.NoError(t, err)
 			h := restart(t, in)
 			h.send(keyTxn(t, 6, ins(3))...)
-			in.startChunkBuffer(gen, 1<<20)
+			in.startChunkBuffer(gen, newBufferBudget(1<<20))
 			// At 7, the low position, the chunk's range holds 11..20, 25,
 			// 30 and 40.
 			h.send(keyTxn(t, 7, ins(25))...)
@@ -417,4 +417,44 @@ func TestLockFreeChunk(t *testing.T) {
 			assert.True(t, pos.Equal(gtidPos(t, 12)))
 		})
 	}
+}
+
+// TestChunkBufferBudget: the chunk buffers of two seeds share one budget.
+// The second runs out while the first holds most of it, and a failed
+// chunk's buffer, once dropped, gives its memory back.
+func TestChunkBufferBudget(t *testing.T) {
+	one := ins(25).SizeVT() + rowChangeOverhead
+	budget := newBufferBudget(3 * one)
+	// Each seed is another instance; the test's events are all for t1.
+	buffered := func(rows ...int64) (*instance, uint64) {
+		in := newInstance(rowCountSpec{table: "t1"}, keySumMaintainer{}, "db", nil)
+		gen, err := in.startCopy(&keySum{sum: 55}, gtidPos(t, 5), intChunkKey(), intKey(10))
+		require.NoError(t, err)
+		h := restart(t, in)
+		in.startChunkBuffer(gen, budget)
+		var rcs []*binlogdatapb.RowChange
+		for _, r := range rows {
+			rcs = append(rcs, ins(r))
+		}
+		h.send(keyTxn(t, 6, rcs...)...)
+		return in, gen
+	}
+	unusable := func(in *instance) bool {
+		in.mu.Lock()
+		defer in.mu.Unlock()
+		return in.copy.buf.unusable
+	}
+
+	a, genA := buffered(21, 22)
+	assert.False(t, unusable(a))
+	assert.EqualValues(t, 2*one, budget.used.Load())
+	b, _ := buffered(31, 32)
+	assert.True(t, unusable(b), "the second seed's buffer has only one row change's memory left")
+	assert.EqualValues(t, 2*one, budget.used.Load(), "an unusable buffer holds nothing")
+
+	a.dropChunkBuffer(genA)
+	assert.EqualValues(t, 0, budget.used.Load())
+	c, _ := buffered(41, 42, 43)
+	assert.False(t, unusable(c))
+	assert.EqualValues(t, 3*one, budget.used.Load())
 }

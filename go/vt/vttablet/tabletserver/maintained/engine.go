@@ -91,10 +91,11 @@ type Config struct {
 	SeedChunkDuration time.Duration
 	// SeedBatchRows is how many rows each query of a chunked seed reads.
 	SeedBatchRows int
-	// SeedChunkBuffer bounds the memory, in bytes, of the row changes a
-	// chunked seed buffers while it reads a chunk, to bring the chunk up to
-	// date without restarting the stream. A chunk whose buffer outgrows it
-	// restarts the stream; zero restarts it for every chunk.
+	// SeedChunkBuffer bounds the memory, in bytes, of the row changes that
+	// chunked seeds buffer while they read a chunk, to bring the chunk up to
+	// date without restarting the stream. It is one budget for all of the
+	// engine's seeds. A chunk whose buffer runs out of it takes a locked
+	// snapshot or restarts the stream; zero restarts it for every chunk.
 	SeedChunkBuffer int
 	// LockChunks makes every chunk of a chunked seed take its snapshot
 	// under a table lock, as the first does. By default the later chunks
@@ -168,8 +169,10 @@ type Engine struct {
 	cancel     context.CancelFunc
 	wake       chan struct{}
 	seedSem    chan struct{}
-	wg         sync.WaitGroup
-	stats      *engineStats
+	// bufBudget is the memory all seeds' chunk buffers share.
+	bufBudget *bufferBudget
+	wg        sync.WaitGroup
+	stats     *engineStats
 
 	// throttler, if set, is checked before each seed, as throttleApp.
 	throttler   *throttle.Client
@@ -195,6 +198,7 @@ func NewEngine(cfg Config, streamer Streamer, cp dbconfigs.Connector, dbName str
 		instances:   make(map[Key]*instance),
 		wake:        make(chan struct{}, 1),
 		seedSem:     make(chan struct{}, cfg.MaxConcurrentSeeds),
+		bufBudget:   newBufferBudget(cfg.SeedChunkBuffer),
 		throttleApp: throttlerapp.MaintainedStateName,
 		collEnv:     collations.MySQL8(),
 	}, nil
