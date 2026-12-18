@@ -91,7 +91,7 @@ type Config struct {
 	SeedChunkDuration time.Duration
 	// SeedBatchRows is how many rows each query of a chunked seed reads.
 	SeedBatchRows int
-	// SeedChunkBuffer bounds the size, in bytes, of the row changes a
+	// SeedChunkBuffer bounds the memory, in bytes, of the row changes a
 	// chunked seed buffers while it reads a chunk, to bring the chunk up to
 	// date without restarting the stream. A chunk whose buffer outgrows it
 	// restarts the stream; zero restarts it for every chunk.

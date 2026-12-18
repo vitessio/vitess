@@ -298,8 +298,9 @@ func TestChunkedSeedBuffered(t *testing.T) {
 }
 
 // TestChunkedSeedBufferFallsBack: a chunk restarts the stream when its
-// buffer outgrew its limit, held half of an update that can't be split, or
-// started after the chunk's snapshot.
+// buffer outgrew its limit, by the row changes' encoding or by their number
+// (each counts rowChangeOverhead too), held half of an update that can't be
+// split, or started after the chunk's snapshot.
 func TestChunkedSeedBufferFallsBack(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -308,6 +309,7 @@ func TestChunkedSeedBufferFallsBack(t *testing.T) {
 		txn   *binlogdatapb.RowChange
 	}{
 		{"limit", 10, 7, ins(25)},
+		{"overhead", rowChangeOverhead, 7, ins(25)},
 		{"partial", 1 << 20, 7, &binlogdatapb.RowChange{
 			Before: keyRow(5), After: keyRow(30),
 			AfterDataColumns: &binlogdatapb.RowChange_Bitmap{Count: 2, Cols: []byte{1}},

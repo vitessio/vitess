@@ -59,7 +59,8 @@ type chunkBuffer struct {
 	txns  []bufferedTxn
 	// cur is the current transaction's row changes.
 	cur []*binlogdatapb.RowChange
-	// size is the row changes' size, at most limit.
+	// size estimates the row changes' memory (see rowChangeOverhead), at
+	// most limit.
 	size, limit int
 	// unusable is set when the buffer can't bring a chunk up to date: it
 	// outgrew its limit, or holds half of a row change that can't be split.
@@ -96,11 +97,19 @@ func (in *instance) chunkBufferStart(gen uint64) replication.Position {
 	return replication.Position{}
 }
 
+// rowChangeOverhead is about how much memory a buffered row change takes
+// beyond its encoded size (SizeVT): the RowChange, its Rows, their lengths
+// and values, and the buffer's pointer to it. A narrow row's encoding is
+// a small part of its memory: an inserted row of a bigint, an int and a
+// one-character varchar encodes to 26 bytes and takes 319 on the heap, so
+// counting only the encoding let a 64 MB buffer hold several hundred MB.
+const rowChangeOverhead = 256
+
 func (b *chunkBuffer) add(rc *binlogdatapb.RowChange) {
 	if b.unusable {
 		return
 	}
-	if b.size += rc.SizeVT(); b.size > b.limit {
+	if b.size += rc.SizeVT() + rowChangeOverhead; b.size > b.limit {
 		b.drop()
 		return
 	}
