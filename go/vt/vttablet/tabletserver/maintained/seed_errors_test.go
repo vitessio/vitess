@@ -19,6 +19,7 @@ package maintained
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -41,13 +42,24 @@ import (
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/vstreamer/testenv"
 )
 
+// exporters numbers test exporters. servenv.NewExporter returns the same
+// counters for a name it has seen, so a test that runs again in the same
+// process (go test -count) would see its last run's counts.
+var exporters atomic.Int64
+
+// testExporter returns an exporter whose name starts with name and is new
+// in this process.
+func testExporter(name string) *servenv.Exporter {
+	return servenv.NewExporter(fmt.Sprintf("%s%d", name, exporters.Add(1)), "Tablet")
+}
+
 // newStatsEngine returns an open engine with cfg, its stats exported under
 // name, streaming from streamer.
 func newStatsEngine(t *testing.T, name string, cfg Config, streamer Streamer, m Maintainer) *Engine {
 	t.Helper()
 	e, err := NewEngine(cfg, streamer, env.TabletEnv.Config().DB.FilteredWithDB(), testenv.DBName, sqlparser.NewTestParser())
 	require.NoError(t, err)
-	e.ExportStats(servenv.NewExporter(name, "Tablet"))
+	e.ExportStats(testExporter(name))
 	e.Register(m)
 	e.Open(topodatapb.TabletType_PRIMARY)
 	t.Cleanup(e.Close)
@@ -154,7 +166,7 @@ func TestEngineSeedWaitsForThrottler(t *testing.T) {
 	var seeds atomic.Int32
 	e, err := NewEngine(testConfig(), vse, env.TabletEnv.Config().DB.FilteredWithDB(), testenv.DBName, sqlparser.NewTestParser())
 	require.NoError(t, err)
-	e.ExportStats(servenv.NewExporter("MaintainedThrottlerTest", "Tablet"))
+	e.ExportStats(testExporter("MaintainedThrottlerTest"))
 	// A client without a throttler refuses only this app.
 	e.SetThrottler(throttle.NewBackgroundClient(nil, throttlerapp.MaintainedStateName, base.UndefinedScope))
 	e.throttleApp = throttlerapp.TestingAlwaysThrottledName

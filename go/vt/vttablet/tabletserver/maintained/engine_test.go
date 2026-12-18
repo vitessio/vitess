@@ -36,7 +36,6 @@ import (
 	"vitess.io/vitess/go/mysql/replication"
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
-	"vitess.io/vitess/go/vt/servenv"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle/throttlerapp"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/vstreamer"
@@ -561,7 +560,7 @@ func TestEngineReopenForTabletType(t *testing.T) {
 
 	e, err := NewEngine(testConfig(), vse, env.TabletEnv.Config().DB.FilteredWithDB(), testenv.DBName, sqlparser.NewTestParser())
 	require.NoError(t, err)
-	e.ExportStats(servenv.NewExporter("MaintainedReopenTest", "Tablet"))
+	e.ExportStats(testExporter("MaintainedReopenTest"))
 	e.Register(&rowCountMaintainer{})
 	key := rowCountSpec{table: "mt7"}.Key()
 	require.NoError(t, e.Add(rowCountSpec{table: "mt7"}))
@@ -596,7 +595,7 @@ func TestEngineStats(t *testing.T) {
 	fail.Store(true)
 	e, err := NewEngine(testConfig(), vse, env.TabletEnv.Config().DB.FilteredWithDB(), testenv.DBName, sqlparser.NewTestParser())
 	require.NoError(t, err)
-	e.ExportStats(servenv.NewExporter("MaintainedStatsTest", "Tablet"))
+	e.ExportStats(testExporter("MaintainedStatsTest"))
 	e.Register(&rowCountMaintainer{seedHook: func(context.Context, *SeedSource) error {
 		if fail.Load() {
 			return errors.New("seed refused")
