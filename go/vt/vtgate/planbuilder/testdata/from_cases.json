@@ -1119,6 +1119,96 @@
     }
   },
   {
+    "comment": "column of a derived table that selects only literals is read on its own side of a join",
+    "query": "select u.id, t.c from user u join (select 42 as c from music) t on u.col = t.c",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "select u.id, t.c from user u join (select 42 as c from music) t on u.col = t.c",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "Join",
+        "JoinColumnIndexes": "L:0,R:0",
+        "JoinVars": {
+          "u_col": 1
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select u.id, u.col from `user` as u where 1 != 1",
+            "Query": "select u.id, u.col from `user` as u"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select t.c from (select 42 as c from music where 1 != 1) as t where 1 != 1",
+            "Query": "select t.c from (select 42 as c from music where :u_col /* INT16 */ = 42) as t"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "column of a derived table that selects only literals does not lend its name to a vindex of the joined route",
+    "query": "select u.id, m.col from user u, (select 5 as id from dual) d, music m where d.id = u.col and u.col = m.user_id",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "select u.id, m.col from user u, (select 5 as id from dual) d, music m where d.id = u.col and u.col = m.user_id",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "Join",
+        "JoinColumnIndexes": "L:0,R:0",
+        "JoinVars": {
+          "u_col": 1
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select u.id, u.col from `user` as u, (select 5 as id from dual where 1 != 1) as d where 1 != 1",
+            "Query": "select u.id, u.col from `user` as u, (select 5 as id from dual) as d where d.id = u.col"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select m.col from music as m where 1 != 1",
+            "Query": "select m.col from music as m where m.user_id = :u_col /* INT16 */",
+            "Values": [
+              ":u_col"
+            ],
+            "Vindex": "user_index"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user"
+      ]
+    }
+  },
+  {
     "comment": "mergeable sharded join on unique vindex",
     "query": "select user.col from user join user_extra on user.id = user_extra.user_id",
     "plan": {
@@ -4215,6 +4305,32 @@
     }
   },
   {
+    "comment": "predicate on a literal column of the LHS derived table should not turn outer join into inner join",
+    "query": "select d.c, u.id from (select 5 as c from dual) d left join user u on u.id = 100 where d.c = coalesce(u.col, 5)",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "select d.c, u.id from (select 5 as c from dual) d left join user u on u.id = 100 where d.c = coalesce(u.col, 5)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select d.c, u.id from (select 5 as c from dual where 1 != 1) as d left join `user` as u on u.id = 100 where 1 != 1",
+        "Query": "select d.c, u.id from (select 5 as c from dual) as d left join `user` as u on u.id = 100 where d.c = coalesce(u.col, 5)",
+        "Values": [
+          "100"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
     "comment": "left join with using has to be transformed into inner join with on condition",
     "query": "SELECT * FROM unsharded_authoritative as A LEFT JOIN unsharded_authoritative as B USING(col1)",
     "plan": {
@@ -4388,6 +4504,119 @@
       "TablesUsed": [
         "user.user",
         "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "hash join reads a literal column of a derived table from its own side",
+    "query": "select a.id, t.c from (select id, col from user order by id limit 10) a join (select 42 as c, user_id from music order by user_id limit 10) t on a.id = t.user_id",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select a.id, t.c from (select id, col from user order by id limit 10) a join (select 42 as c, user_id from music order by user_id limit 10) t on a.id = t.user_id",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "HashJoin",
+        "ComparisonType": "-1",
+        "JoinColumnIndexes": "-1,1",
+        "Predicate": "a.id = t.user_id",
+        "Inputs": [
+          {
+            "OperatorType": "Limit",
+            "Count": "10",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select a.id, a.col, weight_string(a.id) from (select id, col from `user` where 1 != 1) as a where 1 != 1",
+                "OrderBy": "(0|2) ASC",
+                "Query": "select a.id, a.col, weight_string(a.id) from (select id, col from `user`) as a order by a.id asc limit 10"
+              }
+            ]
+          },
+          {
+            "OperatorType": "Limit",
+            "Count": "10",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select t.c, t.user_id, weight_string(t.user_id) from (select 42 as c, user_id from music where 1 != 1) as t where 1 != 1",
+                "OrderBy": "(1|2) ASC",
+                "Query": "select t.c, t.user_id, weight_string(t.user_id) from (select 42 as c, user_id from music) as t order by t.user_id asc limit 10"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "hash join on literal columns of both derived tables keeps each on its own side",
+    "query": "select a.id, t.user_id from (select 42 as x, id from user order by id limit 10) a join (select 42 as c, user_id from music order by user_id limit 10) t on t.c = a.x",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select a.id, t.user_id from (select 42 as x, id from user order by id limit 10) a join (select 42 as c, user_id from music order by user_id limit 10) t on t.c = a.x",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "HashJoin",
+        "Collation": "binary",
+        "ComparisonType": "INT64",
+        "JoinColumnIndexes": "-2,2",
+        "Predicate": "a.x = t.c",
+        "Inputs": [
+          {
+            "OperatorType": "Limit",
+            "Count": "10",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select a.x, a.id, weight_string(a.id) from (select 42 as x, id from `user` where 1 != 1) as a where 1 != 1",
+                "OrderBy": "(1|2) ASC",
+                "Query": "select a.x, a.id, weight_string(a.id) from (select 42 as x, id from `user`) as a order by a.id asc limit 10"
+              }
+            ]
+          },
+          {
+            "OperatorType": "Limit",
+            "Count": "10",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select t.c, t.user_id, weight_string(t.user_id) from (select 42 as c, user_id from music where 1 != 1) as t where 1 != 1",
+                "OrderBy": "(1|2) ASC",
+                "Query": "select t.c, t.user_id, weight_string(t.user_id) from (select 42 as c, user_id from music) as t order by t.user_id asc limit 10"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user"
       ]
     }
   },
@@ -4566,6 +4795,49 @@
         "user.music",
         "user.user",
         "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "pushing derived projection under a join on a literal column of its RHS",
+    "query": "select t.id from (select u.id, x.c from user u join (select 42 as c, user_id from music) x on u.col = x.c) t",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "select t.id from (select u.id, x.c from user u join (select 42 as c, user_id from music) x on u.col = x.c) t",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "Join",
+        "JoinColumnIndexes": "L:0",
+        "JoinVars": {
+          "u_col": 1
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select t.id, t.`u.col` from (select u.id, u.col as `u.col` from `user` as u where 1 != 1) as t where 1 != 1",
+            "Query": "select t.id, t.`u.col` from (select u.id, u.col as `u.col` from `user` as u) as t"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select 1 from (select x.c from (select 42 as c, user_id from music where 1 != 1) as x where 1 != 1) as t where 1 != 1",
+            "Query": "select 1 from (select x.c from (select 42 as c, user_id from music where :u_col /* INT16 */ = 42) as x) as t"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user"
       ]
     }
   },
