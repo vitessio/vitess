@@ -1632,9 +1632,14 @@ func TestWorkflowDeletePartialMoveTables(t *testing.T) {
 		for _, tablet := range env.tablets[reqKeyspace] {
 			var streams []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream
 			if slices.Contains(activeShards, tablet.Shard) {
+				msg := ""
+				if env.tmc.frozen.Load() {
+					msg = Frozen
+				}
 				streams = []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
 					{
-						Id: 1,
+						Id:      1,
+						Message: msg,
 						Bls: &binlogdatapb.BinlogSource{
 							Keyspace: streamSourceKeyspace,
 							Shard:    tablet.Shard,
@@ -1827,6 +1832,32 @@ func TestWorkflowDeletePartialMoveTables(t *testing.T) {
 			Workflow:             wfName,
 			IgnoreSourceKeyspace: true,
 		}, targetKsName, sourceKsName, "80-", initialRules)
+	})
+
+	t.Run("prefers partial guidance over frozen error when target streams are frozen and source exists", func(t *testing.T) {
+		env := newTestEnv(t, ctx, defaultCellName,
+			&testKeyspace{KeyspaceName: sourceKsName, ShardNames: []string{"-80", "80-"}},
+			&testKeyspace{KeyspaceName: targetKsName, ShardNames: []string{"-80", "80-"}},
+		)
+		t.Cleanup(env.close)
+		env.tmc.schema = schema
+		env.tmc.frozen.Store(true)
+
+		wfName := "partial80Dash"
+		mockPartialStreams(env, targetKsName, sourceKsName, wfName, "80-")
+		initialRules := map[string]string{
+			targetKsName + ".-80": sourceKsName,
+			sourceKsName + ".80-": targetKsName,
+		}
+		assertRejectedWithoutCleanupWithCheck(t, env, &vtctldatapb.WorkflowDeleteRequest{
+			Keyspace:             targetKsName,
+			Workflow:             wfName,
+			KeepData:             ptr.Of(false),
+			IgnoreSourceKeyspace: true,
+		}, targetKsName, sourceKsName, "80-", initialRules, nil, func(err error) {
+			require.ErrorIs(t, err, ErrWorkflowDeleteWritesSwitched)
+			require.ErrorContains(t, err, fmt.Sprintf("source keyspace %s still exists; re-run with --keep-data and --keep-routing-rules", sourceKsName))
+		})
 	})
 
 	t.Run("refuses delete when source exists with IgnoreSourceKeyspace and KeepData", func(t *testing.T) {
