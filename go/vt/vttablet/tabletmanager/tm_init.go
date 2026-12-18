@@ -1000,13 +1000,18 @@ func (tm *TabletManager) findMysqlPort(retryInterval time.Duration) {
 // redoPreparedTransactionsAndSetReadWrite redoes prepared transactions in read-only mode.
 // We turn off super read only mode, and then redo the transactions. Finally, we turn off read-only mode to allow for further traffic.
 func (tm *TabletManager) redoPreparedTransactionsAndSetReadWrite(ctx context.Context) error {
-	dbCtx := ctx
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		dbCtx, cancel = context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	withBudget := func(fn func(context.Context) error) error {
+		if _, hasDeadline := ctx.Deadline(); hasDeadline {
+			return fn(ctx)
+		}
+		dbCtx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
 		defer cancel()
+		return fn(dbCtx)
 	}
-	_, err := tm.MysqlDaemon.SetSuperReadOnly(dbCtx, false)
+	err := withBudget(func(dbCtx context.Context) error {
+		_, err := tm.MysqlDaemon.SetSuperReadOnly(dbCtx, false)
+		return err
+	})
 	if err != nil {
 		// Ignore the error if the sever doesn't support super read only variable.
 		// We should just redo the preapred transactions before we set it to read-write.
@@ -1017,8 +1022,9 @@ func (tm *TabletManager) redoPreparedTransactionsAndSetReadWrite(ctx context.Con
 		}
 	}
 	tm.QueryServiceControl.RedoPreparedTransactions()
-	err = tm.MysqlDaemon.SetReadOnly(dbCtx, false)
-	return err
+	return withBudget(func(dbCtx context.Context) error {
+		return tm.MysqlDaemon.SetReadOnly(dbCtx, false)
+	})
 }
 
 func (tm *TabletManager) initTablet(ctx context.Context) error {
