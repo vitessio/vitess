@@ -1593,20 +1593,24 @@ func benchmarkNormalization(b *testing.B, sqls []string) {
 }
 
 func TestSystemSchema(t *testing.T) {
+	// MySQL with lower_case_table_names=0, the only setting Vitess supports:
+	// information_schema matches in any ASCII letter case, the other system
+	// schemas only as written.
 	for _, name := range []string{
 		"information_schema", "INFORMATION_SCHEMA", "Information_Schema",
-		"performance_schema", "PERFORMANCE_SCHEMA",
-		"sys", "SYS",
-		"mysql", "MySQL",
+		"performance_schema", "sys", "mysql",
 	} {
 		assert.True(t, SystemSchema(name), name)
 	}
 
 	for _, name := range []string{
 		"", "ks", "mysql2", "sys_", "information-schema",
-		// Unicode case folding matches U+017F (long s) with "s"; MySQL
-		// treats these as ordinary database names.
-		"myſql", "MYſQL", "ſyſ", "ſys", "information_ſchema", "performance_ſchema",
+		"PERFORMANCE_SCHEMA", "Performance_Schema", "SYS", "Sys", "MYSQL", "MySQL",
+		// Unicode case folding matches U+017F (long s) with "s", and
+		// Unicode lowercasing maps U+0130 to "i"; MySQL treats these as
+		// ordinary database names.
+		"myſql", "ſyſ", "ſys", "information_ſchema", "INFORMATION_ſCHEMA",
+		"performance_ſchema", "İnformation_schema",
 	} {
 		assert.False(t, SystemSchema(name), name)
 	}
