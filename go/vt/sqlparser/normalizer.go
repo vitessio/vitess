@@ -872,31 +872,12 @@ func (nz *normalizer) shouldParameterize() bool {
 	return (nz.inDerived <= 0 || len(nz.onLeave) <= 0) && nz.parameterize
 }
 
-// SystemSchema checks if the given schema is a system schema. The names are
-// compared with ASCII case folding only, as MySQL does: Unicode case folding
-// would also match names such as "myſql" (U+017F) that MySQL treats as
-// ordinary databases.
+// SystemSchema checks if the given schema is a system schema. Only ASCII
+// letters are folded: MySQL never matches these names through non-ASCII
+// characters such as U+017F (long s), so "myſql" is an ordinary database.
 func SystemSchema(schema string) bool {
-	return equalFoldASCII(schema, "information_schema") ||
-		equalFoldASCII(schema, "performance_schema") ||
-		equalFoldASCII(schema, "sys") ||
-		equalFoldASCII(schema, "mysql")
-}
-
-// equalFoldASCII reports whether s equals the lowercase ASCII string lower,
-// ignoring the case of ASCII letters only.
-func equalFoldASCII(s, lower string) bool {
-	if len(s) != len(lower) {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if 'A' <= c && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if c != lower[i] {
-			return false
-		}
-	}
-	return true
+	return EqualFoldASCII(schema, "information_schema") ||
+		EqualFoldASCII(schema, "performance_schema") ||
+		EqualFoldASCII(schema, "sys") ||
+		EqualFoldASCII(schema, "mysql")
 }
