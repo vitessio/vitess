@@ -35,6 +35,7 @@ import (
 	"vitess.io/vitess/go/vt/proto/vttime"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
+	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vtctl/reparentutil/policy"
 	"vitess.io/vitess/go/vt/vtctl/reparentutil/reparenttestutil"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -838,4 +839,119 @@ func TestBackupRestoresPrimaryReadWrite(t *testing.T) {
 		require.NoError(t, getErr)
 		assert.Equal(t, topodatapb.TabletType_PRIMARY, ti.Type)
 	})
+}
+
+// TestBackupRefusesPromotedTablet checks that a draining backup without
+// AllowPrimary is refused before the tablet leaves PRIMARY when the tablet
+// becomes PRIMARY while the backup waits for the action lock.
+func TestBackupRefusesPromotedTablet(t *testing.T) {
+	ctx, tm, fake, qsc, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+	handle := useFakeBackupStorage(t)
+	semiSyncChanges := 0
+	fake.SetSemiSyncEnabledFunc = func(primary, replica bool) error {
+		semiSyncChanges++
+		return nil
+	}
+
+	err := backupPromotedWhileWaiting(ctx, t, tm, false, promoteTablet)
+	require.ErrorContains(t, err, "became PRIMARY while the backup waited for the action lock")
+	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+	assert.Empty(t, handle.EndBackupCalls)
+	assert.Zero(t, semiSyncChanges, "semi-sync changed during the refused backup")
+	assert.Equal(t, topodatapb.TabletType_PRIMARY, tm.Tablet().Type)
+	assert.True(t, qsc.IsServing())
+}
+
+// TestBackupRefusesPartlyPromotedTablet checks that a draining backup without
+// AllowPrimary is refused when only the topo record or only the local type
+// becomes PRIMARY while the backup waits for the action lock.
+func TestBackupRefusesPartlyPromotedTablet(t *testing.T) {
+	cases := []struct {
+		name    string
+		promote func(ctx context.Context, t *testing.T, tm *TabletManager)
+	}{
+		{
+			name: "topo record only",
+			promote: func(ctx context.Context, t *testing.T, tm *TabletManager) {
+				_, err := topotools.ChangeType(ctx, tm.TopoServer, tm.tabletAlias, topodatapb.TabletType_PRIMARY, nil)
+				require.NoError(t, err)
+			},
+		},
+		{
+			name: "local type only",
+			promote: func(ctx context.Context, t *testing.T, tm *TabletManager) {
+				tm.tmState.UpdateTablet(func(tablet *topodatapb.Tablet) {
+					tablet.Type = topodatapb.TabletType_PRIMARY
+				})
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, tm, _, _, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+			handle := useFakeBackupStorage(t)
+
+			err := backupPromotedWhileWaiting(ctx, t, tm, false, tc.promote)
+			require.ErrorContains(t, err, "became PRIMARY while the backup waited for the action lock")
+			assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+			assert.Empty(t, handle.EndBackupCalls)
+		})
+	}
+}
+
+// TestBackupAllowPrimaryAfterPromotion checks that a draining backup with
+// AllowPrimary passes PRIMARY to the engine when the tablet becomes PRIMARY
+// while the backup waits for the action lock.
+func TestBackupAllowPrimaryAfterPromotion(t *testing.T) {
+	ctx, tm, _, qsc, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+	useFakeBackupStorage(t)
+	engine := mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine)
+
+	require.NoError(t, backupPromotedWhileWaiting(ctx, t, tm, true, promoteTablet))
+	require.Len(t, engine.ExecuteBackupCalls, 1)
+	assert.Equal(t, topodatapb.TabletType_PRIMARY, engine.ExecuteBackupCalls[0].BackupParams.TabletType)
+	assert.Equal(t, topodatapb.TabletType_PRIMARY, tm.Tablet().Type)
+	assert.True(t, qsc.IsServing())
+}
+
+func promoteTablet(ctx context.Context, t *testing.T, tm *TabletManager) {
+	require.NoError(t, tm.tmState.ChangeTabletType(ctx, topodatapb.TabletType_PRIMARY, DBActionNone))
+	ti, err := tm.TopoServer.GetTablet(ctx, tm.Tablet().Alias)
+	require.NoError(t, err)
+	require.NoError(t, checkShardRecord(ctx, t, tm.TopoServer, ti.Alias, ti.PrimaryTermStartTime))
+}
+
+// backupPromotedWhileWaiting runs a draining backup and calls promote
+// while the backup waits for the action lock.
+func backupPromotedWhileWaiting(ctx context.Context, t *testing.T, tm *TabletManager, allowPrimary bool, promote func(ctx context.Context, t *testing.T, tm *TabletManager)) error {
+	// Hold the action lock as a promotion does.
+	require.NoError(t, tm.lock(ctx))
+	locked := true
+	t.Cleanup(func() {
+		if locked {
+			tm.unlock()
+		}
+	})
+
+	returned := make(chan error, 1)
+	go func() {
+		returned <- tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{AllowPrimary: allowPrimary, BackupEngine: new(primaryDrainEngine)})
+	}()
+	assert.Eventually(t, func() bool {
+		tm.mutex.Lock()
+		defer tm.mutex.Unlock()
+		return tm._isBackupRunning
+	}, 30*time.Second, 10*time.Millisecond, "Backup did not start")
+
+	promote(ctx, t, tm)
+	tm.unlock()
+	locked = false
+
+	var err error
+	select {
+	case err = <-returned:
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "Backup did not return")
+	}
+	return err
 }
