@@ -1081,6 +1081,17 @@ func TestRecursiveCTEUnionDistinct(t *testing.T) {
 		`with recursive cte as (select id1 as node, cast(null as signed) as prev from t1 where id1 = 1
 			union select t.id2, cte.node from t1 t inner join cte on t.id1 = cte.node)
 			select node, prev from cte`,
+		// two columns with the same expression in the seed
+		`with recursive cte(root, node) as (select id1, id1 from t1 where id1 = 4
+			union select cte.root, t.id2 from t1 t inner join cte on t.id1 = cte.node)
+			select root, node from cte`,
+		`with recursive cte as (select id1 as node, 0 as depth, 0 as score from t1 where id1 = 4
+			union all select t.id2, cte.depth + 1, cte.score + 2 from t1 t inner join cte on t.id1 = cte.node where cte.depth < 3)
+			select node, depth, score from cte order by depth`,
+		// the seed selects node + 1 as another column, which isn't node + 1 in the term
+		`with recursive cte(node, root) as (select id1, id1 + 1 from t1 where id1 = 4
+			union select t.id2, cte.root from t1 t inner join cte on t.id1 = cte.node)
+			select node + 1 from cte`,
 	}
 
 	requireRecurseCTE(t, &mcmp, queries...)
@@ -1227,8 +1238,9 @@ func TestRecursiveCTEUnionDistinctTypes(t *testing.T) {
 	t.Cleanup(closer)
 
 	// ids 1 and 2 have the same values and link to 2, so the CTE's rows repeat
-	mcmp.Exec(`insert into cte_text(id, nxt, bt, bt2, pt) values
-		(1, 2, b'1', b'10', ST_GeomFromText('POINT(1 1)')), (2, 2, b'1', b'10', ST_GeomFromText('POINT(1 1)'))`)
+	mcmp.Exec(`insert into cte_text(id, nxt, bt, bt2, pt, d) values
+		(1, 2, b'1', b'10', ST_GeomFromText('POINT(1 1)'), '2023-01-01'),
+		(2, 2, b'1', b'10', ST_GeomFromText('POINT(1 1)'), '2023-01-01')`)
 
 	columnQueries := map[string]string{
 		"table column": `with recursive cte as (select nxt, %[1]s from cte_text where id = 1
@@ -1253,6 +1265,16 @@ func TestRecursiveCTEUnionDistinctTypes(t *testing.T) {
 		"rounded text": `with recursive cte as (select nxt from cte_text where id = 1
 			union select concat(t.nxt, '.5') from cte_text t join cte on t.id = cte.nxt)
 			select nxt from cte`,
+		// vtgate can't type json_value(), and MySQL returns the DATE that the term passes on as text
+		"untyped date pass through": `with recursive cte as (
+				select nxt, json_value(json_object('v', d), '$.v' returning date) as v from cte_text where id = 1
+			union select t.nxt, cte.v from cte_text t join cte on t.id = cte.nxt)
+			select nxt, v from cte`,
+		// the parent reads the weight string, so the term is compared by its bytes
+		"untyped date pass through and order": `with recursive cte as (
+				select nxt, json_value(json_object('v', d), '$.v' returning date) as v from cte_text where id = 1
+			union select t.nxt, cte.v from cte_text t join cte on t.id = cte.nxt)
+			select nxt, v from cte order by v`,
 	}
 	for _, column := range []string{"bt", "pt"} {
 		for name, query := range columnQueries {
@@ -1278,23 +1300,27 @@ func TestRecursiveCTEUnionDistinctTypes(t *testing.T) {
 }
 
 // TestDistinctUnknownTypes checks that DISTINCT and UNION deduplicate the values of a column that
-// vtgate can't type like MySQL does: text by MySQL's weight_string(), and a DECIMAL, whose
-// weight_string() is NULL, as a number.
+// vtgate can't type like MySQL does: text by MySQL's weight_string(), a DECIMAL, whose
+// weight_string() is NULL, as a number, and a DATE by its value.
 func TestDistinctUnknownTypes(t *testing.T) {
 	require.NoError(t, utils.WaitForAuthoritative(t, keyspaceName, "cte_text", clusterInstance.VtgateProcess.ReadVSchema))
 	mcmp, closer := start(t)
 	t.Cleanup(closer)
 
-	// 'a' and 'A' differ in case only, so whether they are duplicates depends on the collation
-	mcmp.Exec(`insert into cte_text(id, ci, bin, amt) values
-		(1, 'a', 'a', 4.50), (2, 'A', 'A', 4.50), (3, 'abc', 'abc', 5.50), (4, 'xyz', 'xyz', 6.50)`)
+	// 'a' and 'A' differ in case only, so whether they are duplicates depends on the collation. Ids 1
+	// and 4 are in different shards, so the group with nxt 1 has another date in each.
+	mcmp.Exec(`insert into cte_text(id, nxt, ci, bin, amt, d) values
+		(1, 1, 'a', 'a', 4.50, '2023-01-01'), (2, 2, 'A', 'A', 4.50, '2023-01-01'),
+		(3, 3, 'abc', 'abc', 5.50, '2024-01-01'), (4, 1, 'xyz', 'xyz', 6.50, '2024-01-01')`)
 
-	// vtgate can't type quote() or json_value(), so it deduplicates these rows itself
+	// vtgate can't type quote() or json_value(), or an aggregate of them, so it deduplicates these rows itself
 	queries := []string{
 		"select distinct quote(ci) from cte_text",
 		"select distinct quote(bin) from cte_text",
 		"select quote(ci) from cte_text union select quote(ci) from cte_text where id > 2",
 		"select distinct json_value(json_object('v', amt), '$.v' returning decimal(5, 2)) from cte_text",
+		"select distinct max(json_value(json_object('v', d), '$.v' returning date)) from cte_text group by nxt",
+		"select distinct min(json_value(json_object('v', d), '$.v' returning date)) from cte_text group by nxt",
 	}
 	for _, query := range queries {
 		require.Contains(t, mcmp.VExplain(query), `"Distinct"`, query)

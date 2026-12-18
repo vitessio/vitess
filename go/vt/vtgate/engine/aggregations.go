@@ -503,6 +503,10 @@ func newAggregation(fields []*querypb.Field, aggregates []*AggregateParams, env 
 				type_:     targetType,
 				separator: separator,
 			}
+			if aggr.WAssigned() {
+				// the input only has the weight strings of the parts, so DISTINCT has to compare the bytes
+				aggregators[aggr.WCol] = &aggregatorConstant{expr: evalengine.NullExpr}
+			}
 
 		case opcode.AggregateConstant:
 			ag = &aggregatorConstant{expr: aggr.EExpr}

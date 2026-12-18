@@ -97,6 +97,12 @@ func (pt *probeTable) hashCodeForRow(inputRow sqltypes.Row) (vthash.Hash, error)
 			return vthash.Hash{}, vterrors.VT13001("index out of range in row when creating the DISTINCT hash code")
 		}
 		value := inputRow[checkCol.Col]
+		byBytes := checkCol.WsCol != nil && *checkCol.WsCol == checkCol.Col
+		if byBytes && sqltypes.IsDateOrTime(value.Type()) {
+			// a recursive CTE's term returns the previous row's date as text, which has the same bytes
+			evalengine.HashRawBytes128(&hasher, value)
+			continue
+		}
 		err := evalengine.DistinctHashcode128(&hasher, value, checkCol.Type.Collation(), checkCol.Type.Type(), pt.sqlmode, checkCol.Type.Values())
 		if err == nil {
 			continue
@@ -106,7 +112,7 @@ func (pt *probeTable) hashCodeForRow(inputRow sqltypes.Row) (vthash.Hash, error)
 		}
 		// a value that needs a collation is compared by its weight string
 		ws := inputRow[*checkCol.WsCol]
-		if *checkCol.WsCol == checkCol.Col || (ws.IsNull() && !value.IsNull()) {
+		if byBytes || (ws.IsNull() && !value.IsNull()) {
 			// no weight string, or a NULL one as for DECIMAL and FLOAT, so compare the bytes
 			evalengine.HashRawBytes128(&hasher, value)
 			continue

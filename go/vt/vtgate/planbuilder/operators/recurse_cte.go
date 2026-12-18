@@ -111,19 +111,17 @@ func (r *RecurseCTE) AddPredicate(_ *plancontext.PlanningContext, e sqlparser.Ex
 }
 
 func (r *RecurseCTE) AddColumn(ctx *plancontext.PlanningContext, _, _ bool, expr *sqlparser.AliasedExpr) int {
-	r.makeSureWeHaveTableInfo(ctx)
-	e := semantics.RewriteDerivedTableExpression(expr.Expr, r.MyTableInfo)
-	offset := r.Seed().FindCol(ctx, e, false)
-	if offset != -1 {
-		return offset
+	offset := r.FindCol(ctx, expr.Expr, false)
+	if offset == -1 && len(r.Def.Columns) == 0 {
+		// GROUP BY id + 1 can only read a seed column that selects id + 1, which is wrong if the term
+		// returns something else there. A column list never allowed that, so it's an error with one.
+		r.makeSureWeHaveTableInfo(ctx)
+		offset = r.Seed().FindCol(ctx, semantics.RewriteDerivedTableExpression(expr.Expr, r.MyTableInfo), false)
 	}
-	// a UNION seed wrapped in a derived table has other dependencies, so find the CTE column by name
-	if col, ok := expr.Expr.(*sqlparser.ColName); ok {
-		if offset := r.columnOffset(ctx, col.Name); offset != -1 {
-			return offset
-		}
+	if offset == -1 {
+		panic(vterrors.VT12001("expression over recursive CTE columns: " + sqlparser.String(expr.Expr)))
 	}
-	panic(vterrors.VT13001("CTE column not found"))
+	return offset
 }
 
 // columnOffset returns the offset of the CTE column with this name, as renamed by a column list
@@ -167,10 +165,13 @@ func (r *RecurseCTE) AddWSColumn(ctx *plancontext.PlanningContext, offset int, u
 	return seed
 }
 
-func (r *RecurseCTE) FindCol(ctx *plancontext.PlanningContext, expr sqlparser.Expr, underRoute bool) int {
-	r.makeSureWeHaveTableInfo(ctx)
-	expr = semantics.RewriteDerivedTableExpression(expr, r.MyTableInfo)
-	return r.Seed().FindCol(ctx, expr, underRoute)
+// FindCol finds a CTE column by its name, not by its expression in the seed, as two columns can
+// share that and the term can return something else. Any other expression is evaluated above the CTE.
+func (r *RecurseCTE) FindCol(ctx *plancontext.PlanningContext, expr sqlparser.Expr, _ bool) int {
+	if col, ok := expr.(*sqlparser.ColName); ok {
+		return r.columnOffset(ctx, col.Name)
+	}
+	return -1
 }
 
 func (r *RecurseCTE) GetColumns(ctx *plancontext.PlanningContext) []*sqlparser.AliasedExpr {

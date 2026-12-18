@@ -96,7 +96,7 @@ func (r *RecurseCTE) TryExecute(ctx context.Context, vcursor VCursor, bindVars m
 			if err != nil {
 				return nil, err
 			}
-			r.copyWeightStrings(rresult.Rows, row, parentsFromSeed)
+			r.copyFromParent(rresult.Rows, row, parentsFromSeed)
 			if err := r.store(rresult.Rows); err != nil {
 				return nil, err
 			}
@@ -134,7 +134,7 @@ func (r *RecurseCTE) TryStreamExecute(ctx context.Context, vcursor VCursor, bind
 			mu.Lock()
 			defer mu.Unlock()
 			if isTerm {
-				r.copyWeightStrings(result.Rows, parent, parentIsSeed)
+				r.copyFromParent(result.Rows, parent, parentIsSeed)
 				if err := r.store(result.Rows); err != nil {
 					return err
 				}
@@ -221,9 +221,10 @@ func (r *RecurseCTE) newProbeTables(vcursor VCursor) (seed, term *probeTable) {
 	return seed, term
 }
 
-// copyWeightStrings takes the weight string of the term's pass-through columns from the parent row,
-// as weight_string(:cte_col) would use the connection's collation instead of the column's.
-func (r *RecurseCTE) copyWeightStrings(rows []sqltypes.Row, parent sqltypes.Row, parentIsSeed bool) {
+// copyFromParent takes the term's pass-through columns and their weight strings from the parent row,
+// as :cte_col turns a DATE or an ENUM into text, and weight_string(:cte_col) would use the
+// connection's collation instead of the column's.
+func (r *RecurseCTE) copyFromParent(rows []sqltypes.Row, parent sqltypes.Row, parentIsSeed bool) {
 	parentCols := r.TermCheckCols
 	if parentIsSeed {
 		parentCols = r.CheckCols
@@ -232,7 +233,7 @@ func (r *RecurseCTE) copyWeightStrings(rows []sqltypes.Row, parent sqltypes.Row,
 		termWs := wsColFor(r.TermCheckCols, termCol)
 		from := wsColFor(parentCols, cteCol)
 		for _, row := range rows {
-			row[termWs] = parent[from]
+			row[termCol], row[termWs] = parent[cteCol], parent[from]
 		}
 	}
 }

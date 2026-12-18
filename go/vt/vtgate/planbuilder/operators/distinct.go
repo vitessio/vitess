@@ -77,7 +77,7 @@ func (d *Distinct) planOffsets(ctx *plancontext.PlanningContext) Operator {
 
 // checkColType returns the type that DISTINCT compares an expression's values in. The collation
 // of an unknown type, as for max(col), is the connection's, not the column's, so that type has no
-// collation, and its values are compared by their weight string.
+// collation, and its text is compared by its weight string.
 func checkColType(ctx *plancontext.PlanningContext, expr sqlparser.Expr) evalengine.Type {
 	typ, _ := ctx.TypeForExpr(expr)
 	if typ.Type() == sqltypes.Unknown || typ.Type() == sqltypes.Null {

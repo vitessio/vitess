@@ -4510,5 +4510,410 @@
         "user.user_extra"
       ]
     }
+  },
+  {
+    "comment": "Recursive CTE whose column list names the same seed expression twice",
+    "query": "with recursive c(root, node) as (select id, id from user where id = 1 union select c.root, t.col from c join user t on t.id = c.node) select root, node from c",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive c(root, node) as (select id, id from user where id = 1 union select c.root, t.col from c join user t on t.id = c.node) select root, node from c",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:root",
+          "1:node"
+        ],
+        "Columns": "0,1",
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "Collations": [
+              "(0:2)",
+              "(1:3)"
+            ],
+            "JoinVars": {
+              "c_node": 1,
+              "c_root": 0
+            },
+            "ResultColumns": 2,
+            "TermCollations": [
+              "(0:2)",
+              "(1:1)"
+            ],
+            "TermFromCTE": {
+              "0": 0
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "EqualUnique",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select dt.c0 as id, dt.c1 as id, weight_string(dt.c0), weight_string(dt.c1) from (select id, id from `user` where 1 != 1) as dt(c0, c1) where 1 != 1",
+                "Query": "select dt.c0 as id, dt.c1 as id, weight_string(dt.c0), weight_string(dt.c1) from (select id, id from `user` where id = 1) as dt(c0, c1)",
+                "Values": [
+                  "1"
+                ],
+                "Vindex": "user_index"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "EqualUnique",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select :c_root as root, t.col, weight_string(:c_root) from `user` as t where 1 != 1",
+                "Query": "select :c_root as root, t.col, weight_string(:c_root) from `user` as t where t.id = :c_node",
+                "Values": [
+                  ":c_node"
+                ],
+                "Vindex": "user_index"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE whose seed aliases the same expression twice",
+    "query": "with recursive c as (select id as root, id as node from user where id = 1 union select c.root, t.col from c join user t on t.id = c.node) select root, node from c",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive c as (select id as root, id as node from user where id = 1 union select c.root, t.col from c join user t on t.id = c.node) select root, node from c",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "Collations": [
+          "(0:2)",
+          "(1:3)"
+        ],
+        "JoinVars": {
+          "c_node": 1,
+          "c_root": 0
+        },
+        "ResultColumns": 2,
+        "TermCollations": [
+          "(0:2)",
+          "(1:1)"
+        ],
+        "TermFromCTE": {
+          "0": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select dt.c0 as root, dt.c1 as node, weight_string(dt.c0), weight_string(dt.c1) from (select id as root, id as node from `user` where 1 != 1) as dt(c0, c1) where 1 != 1",
+            "Query": "select dt.c0 as root, dt.c1 as node, weight_string(dt.c0), weight_string(dt.c1) from (select id as root, id as node from `user` where id = 1) as dt(c0, c1)",
+            "Values": [
+              "1"
+            ],
+            "Vindex": "user_index"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select :c_root as root, t.col, weight_string(:c_root) from `user` as t where 1 != 1",
+            "Query": "select :c_root as root, t.col, weight_string(:c_root) from `user` as t where t.id = :c_node",
+            "Values": [
+              ":c_node"
+            ],
+            "Vindex": "user_index"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "DELETE by the second of two recursive CTE columns with the same seed expression",
+    "query": "delete from user_extra where user_id in (with recursive c(root, node) as (select id, id from user where id = 1 union select c.root, t.col from c join user t on t.id = c.node) select node from c)",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "DELETE",
+      "Original": "delete from user_extra where user_id in (with recursive c(root, node) as (select id, id from user where id = 1 union select c.root, t.col from c join user t on t.id = c.node) select node from c)",
+      "Instructions": {
+        "OperatorType": "UncorrelatedSubquery",
+        "Variant": "PulloutIn",
+        "PulloutVars": [
+          "__sq_has_values",
+          "__sq1"
+        ],
+        "Inputs": [
+          {
+            "InputName": "SubQuery",
+            "OperatorType": "SimpleProjection",
+            "Columns": "1",
+            "Inputs": [
+              {
+                "OperatorType": "RecurseCTE",
+                "Collations": [
+                  "(0:2)",
+                  "(1:2)"
+                ],
+                "JoinVars": {
+                  "c_node": 1,
+                  "c_root": 0
+                },
+                "ResultColumns": 2,
+                "TermCollations": [
+                  "(0:2)",
+                  "(1:1)"
+                ],
+                "TermFromCTE": {
+                  "0": 0
+                },
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "EqualUnique",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select id, id, weight_string(id) from `user` where 1 != 1",
+                    "Query": "select id, id, weight_string(id) from `user` where id = 1",
+                    "Values": [
+                      "1"
+                    ],
+                    "Vindex": "user_index"
+                  },
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "EqualUnique",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select :c_root as root, t.col, weight_string(:c_root) from `user` as t where 1 != 1",
+                    "Query": "select :c_root as root, t.col, weight_string(:c_root) from `user` as t where t.id = :c_node",
+                    "Values": [
+                      ":c_node"
+                    ],
+                    "Vindex": "user_index"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "InputName": "Outer",
+            "OperatorType": "Delete",
+            "Variant": "IN",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "Query": "delete from user_extra where :__sq_has_values and user_id in ::__vals",
+            "Values": [
+              "::__sq1"
+            ],
+            "Vindex": "user_index"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "an expression over a recursive CTE column is evaluated, not read from the seed column that selects the same",
+    "query": "with recursive c(n, m) as (select id, id + 1 from user where id = 1 union all select t.col, c.m from c join user t on t.id = c.n) select n + 1 from c",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive c(n, m) as (select id, id + 1 from user where id = 1 union all select t.col, c.m from c join user t on t.id = c.n) select n + 1 from c",
+      "Instructions": {
+        "OperatorType": "Projection",
+        "Expressions": [
+          "n + 1 as n + 1"
+        ],
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "c_m": 1,
+              "c_n": 0
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "EqualUnique",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select id, id + 1 from `user` where 1 != 1",
+                "Query": "select id, id + 1 from `user` where id = 1",
+                "Values": [
+                  "1"
+                ],
+                "Vindex": "user_index"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "EqualUnique",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select t.col, :c_m as m from `user` as t where 1 != 1",
+                "Query": "select t.col, :c_m as m from `user` as t where t.id = :c_n",
+                "Values": [
+                  ":c_n"
+                ],
+                "Vindex": "user_index"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "GROUP BY an expression that the recursive CTE selects",
+    "query": "with recursive c as (select id, id + 1 from user where id = 1 union all select t.col, t.col + 1 from c join user t on t.id = c.id) select count(*) from c group by id + 1",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive c as (select id, id + 1 from user where id = 1 union all select t.col, t.col + 1 from c join user t on t.id = c.id) select count(*) from c group by id + 1",
+      "Instructions": {
+        "OperatorType": "Aggregate",
+        "Variant": "Ordered",
+        "Aggregates": "count_star(0) AS count(*)",
+        "GroupBy": "(1|2)",
+        "ResultColumns": 1,
+        "Inputs": [
+          {
+            "OperatorType": "Projection",
+            "Expressions": [
+              "1 as 1",
+              ":0 + 1 as id + 1",
+              "weight_string(id + 1) as weight_string(id + 1)"
+            ],
+            "Inputs": [
+              {
+                "OperatorType": "Sort",
+                "Variant": "Memory",
+                "OrderBy": "(1|2) ASC",
+                "Inputs": [
+                  {
+                    "OperatorType": "RecurseCTE",
+                    "JoinVars": {
+                      "c_id": 0
+                    },
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "EqualUnique",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select dt.c0 as id, dt.c1 as `id + 1`, weight_string(dt.c1) from (select id, id + 1 from `user` where 1 != 1) as dt(c0, c1) where 1 != 1",
+                        "Query": "select dt.c0 as id, dt.c1 as `id + 1`, weight_string(dt.c1) from (select id, id + 1 from `user` where id = 1) as dt(c0, c1)",
+                        "Values": [
+                          "1"
+                        ],
+                        "Vindex": "user_index"
+                      },
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "EqualUnique",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select t.col, t.col + 1, weight_string(t.col + 1) from `user` as t where 1 != 1",
+                        "Query": "select t.col, t.col + 1, weight_string(t.col + 1) from `user` as t where t.id = :c_id",
+                        "Values": [
+                          ":c_id"
+                        ],
+                        "Vindex": "user_index"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with UNION DISTINCT over columns with the same name from derived tables, which can have other collations",
+    "query": "with recursive cte as (select dt.n, dt.id from (select name as n, id from user) dt union select x.n, x.id from cte join (select foo as n, id, intcol from user) x on x.intcol = cte.id) select n, id from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select dt.n, dt.id from (select name as n, id from user) dt union select x.n, x.id from cte join (select foo as n, id, intcol from user) x on x.intcol = cte.id) select n, id from cte",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "Collations": [
+          "(0:2)",
+          "(1:3)"
+        ],
+        "JoinVars": {
+          "cte_id": 1
+        },
+        "ResultColumns": 2,
+        "TermCollations": [
+          "(0:0)",
+          "(1:1)"
+        ],
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select dt.c0 as n, dt.c1 as id, weight_string(dt.c0), weight_string(dt.c1) from (select dt.n, dt.id from (select `name` as n, id from `user` where 1 != 1) as dt where 1 != 1) as dt(c0, c1) where 1 != 1",
+            "Query": "select dt.c0 as n, dt.c1 as id, weight_string(dt.c0), weight_string(dt.c1) from (select dt.n, dt.id from (select `name` as n, id from `user`) as dt) as dt(c0, c1)"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select x.n, x.id from (select foo as n, id, intcol from `user` where 1 != 1) as x where 1 != 1",
+            "Query": "select x.n, x.id from (select foo as n, id, intcol from `user` where intcol = :cte_id) as x"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
   }
 ]

@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"testing"
 
+	"vitess.io/vitess/go/vt/sqlparser"
+	. "vitess.io/vitess/go/vt/vtgate/engine/opcode"
 	"vitess.io/vitess/go/vt/vtgate/evalengine"
 
 	"vitess.io/vitess/go/mysql/collations"
@@ -243,7 +245,7 @@ func TestWeightStringFallBackUnknownType(t *testing.T) {
 }
 
 // TestDistinctUnknownTypeValues checks that values of an unknown type that aren't text are compared
-// by their weight string, or as decimals for numbers, instead of all being hashed as the same float.
+// by their bytes, or as decimals for numbers, instead of all being hashed as the same float.
 // This is what a plain UNION or SELECT DISTINCT over a column that vtgate can't type relies on.
 func TestDistinctUnknownTypeValues(t *testing.T) {
 	testcases := []struct {
@@ -359,4 +361,90 @@ func TestDistinctUnknownTypeNumbersAndText(t *testing.T) {
 	qr, err := distinct.TryExecute(t.Context(), &noopVCursor{}, nil, true)
 	require.NoError(t, err)
 	require.Equal(t, []sqltypes.Row{{sqltypes.NewInt64(5)}, {sqltypes.NewVarChar("abc")}}, qr.Rows)
+}
+
+// TestDistinctOverAggregate checks that DISTINCT doesn't compare an aggregate that vtgate computes by
+// the weight string next to it, which is the one of the group's first row and not of the result.
+func TestDistinctOverAggregate(t *testing.T) {
+	run := func(t *testing.T, aggregates []*AggregateParams, checkCols []CheckCol, input *sqltypes.Result) []string {
+		source := &fakePrimitive{results: []*sqltypes.Result{input}}
+		distinct := &Distinct{
+			Source: &OrderedAggregate{
+				Aggregates:  aggregates,
+				GroupByKeys: []*GroupByParams{{KeyCol: 2, WeightStringCol: -1}},
+				Input:       source,
+			},
+			CheckCols: checkCols,
+			Truncate:  len(checkCols),
+		}
+
+		res, err := distinct.TryExecute(t.Context(), &noopVCursor{}, nil, true)
+		require.NoError(t, err)
+		source.rewind()
+		streamed, err := wrapStreamExecute(distinct, &noopVCursor{}, nil, true)
+		require.NoError(t, err)
+		require.Equal(t, rowStrings(res.Rows), rowStrings(streamed.Rows))
+		return rowStrings(res.Rows)
+	}
+	aggregate := func(op AggregateOpcode, col, wsCol int) *AggregateParams {
+		param := NewAggregateParam(op, col, nil, "", collations.MySQL8())
+		param.WCol = wsCol
+		return param
+	}
+	unknown := evalengine.NewUnknownType()
+
+	// every type that vtgate computes a MIN or MAX of, other than numbers, which have no weight string
+	for typ, values := range map[string][2]string{
+		"date":      {"2023-01-01", "2024-01-01"},
+		"datetime":  {"2023-01-01 00:00:00", "2024-01-01 00:00:00"},
+		"timestamp": {"2023-01-01 00:00:00", "2024-01-01 00:00:00"},
+		"time":      {"01:00:00", "02:00:00"},
+		"varbinary": {"a", "b"},
+		"blob":      {"a", "b"},
+		"enum":      {"a", "b"},
+		"set":       {"a", "b"},
+		"json":      {"1", "2"},
+		"bit":       {"\x01", "\x02"},
+		"vector":    {"aaaa", "bbbb"},
+	} {
+		low, high := values[0], values[1]
+		fields := sqltypes.MakeTestFields("v|v2|grp|ws", typ+"|"+typ+"|int64|varbinary")
+		row := func(value, grp string) string {
+			return value + "|" + value + "|" + grp + "|W" + value
+		}
+
+		t.Run("max "+typ, func(t *testing.T) {
+			got := run(t,
+				[]*AggregateParams{aggregate(AggregateMax, 0, 3)},
+				[]CheckCol{{Col: 0, WsCol: new(3), Type: unknown}},
+				sqltypes.MakeTestResult(fields, row(low, "1"), row(high, "1"), row(low, "2")))
+			require.Equal(t, []string{high, low}, got)
+		})
+		t.Run("min "+typ, func(t *testing.T) {
+			got := run(t,
+				[]*AggregateParams{aggregate(AggregateMin, 0, 3)},
+				[]CheckCol{{Col: 0, WsCol: new(3), Type: unknown}},
+				sqltypes.MakeTestResult(fields, row(high, "1"), row(low, "1"), row(high, "2")))
+			require.Equal(t, []string{low, high}, got)
+		})
+		// over a join, the MIN and the MAX of a column have the same weight string column
+		t.Run("min and max "+typ, func(t *testing.T) {
+			got := run(t,
+				[]*AggregateParams{aggregate(AggregateMin, 0, 3), aggregate(AggregateMax, 1, 3)},
+				[]CheckCol{{Col: 0, WsCol: new(3), Type: unknown}, {Col: 1, WsCol: new(3), Type: unknown}},
+				sqltypes.MakeTestResult(fields, row(low, "1"), row(high, "1"), row(low, "2")))
+			require.Equal(t, []string{low + "|" + high, low + "|" + low}, got)
+		})
+	}
+
+	t.Run("group_concat", func(t *testing.T) {
+		groupConcat := aggregate(AggregateGroupConcat, 0, 3)
+		groupConcat.Func = &sqlparser.GroupConcatExpr{Separator: ","}
+		got := run(t,
+			[]*AggregateParams{groupConcat},
+			[]CheckCol{{Col: 0, WsCol: new(3), Type: unknown}},
+			sqltypes.MakeTestResult(sqltypes.MakeTestFields("v|v2|grp|ws", "text|text|int64|varbinary"),
+				"a||1|Wa", "b||1|Wb", "a||2|Wa", "a||3|Wa", "b||3|Wb"))
+		require.Equal(t, []string{"a,b", "a"}, got)
+	})
 }

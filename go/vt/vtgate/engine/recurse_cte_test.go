@@ -342,6 +342,14 @@ func TestRecurseCTEDistinctStoredValues(t *testing.T) {
 		term:   []string{"1.5|"},
 		expect: []string{"1", "2"},
 	}, {
+		// as when walking up a manager_id to the root
+		name:   "NULL under an integer column",
+		typ:    evalengine.NewType(sqltypes.Int64, collations.CollationBinaryID),
+		fields: sqltypes.MakeTestFields("n|ws", "int64|varbinary"),
+		seed:   []string{"1|"},
+		term:   []string{"null|"},
+		expect: []string{"1", ""},
+	}, {
 		// the same for text, unlike CAST('1.5' AS SIGNED)
 		name:     "non-integer text under an integer column",
 		typ:      evalengine.NewType(sqltypes.Int64, collations.CollationBinaryID),
@@ -417,7 +425,7 @@ func TestRecurseCTEDistinctStoredValues(t *testing.T) {
 		seed:   []string{"9007199254740992.00|", "9007199254740993.00|", "9007199254740992.00|"},
 		expect: []string{"9007199254740992.00", "9007199254740993.00"},
 	}}
-	// without a type, every value that isn't a number is compared by its weight string
+	// without a type, a value that isn't a number or text is compared by its bytes
 	for _, typ := range []string{"enum", "set", "json", "bit", "geometry", "vector", "date"} {
 		testcases = append(testcases, struct {
 			name     string
@@ -555,6 +563,57 @@ func TestRecurseCTEDistinctTermFromCTE(t *testing.T) {
 	res, err = wrapStreamExecute(cte, &noopVCursor{}, bv, true)
 	require.NoError(t, err)
 	require.Equal(t, []string{"ABC"}, rowValues(res.Rows))
+}
+
+// TestRecurseCTEDistinctTermFromCTEDate checks that a term column that only passes on a DATE of the
+// previous row is a duplicate of it, although MySQL returns the DATE in :cte_d as text.
+func TestRecurseCTEDistinctTermFromCTEDate(t *testing.T) {
+	testcases := []struct {
+		name        string
+		termWs      int
+		termFromCTE map[int]int
+	}{
+		// the value is taken from the previous row, with its weight string
+		{name: "copied from the previous row", termWs: 1, termFromCTE: map[int]int{0: 0}},
+		// the parent reads the weight string, so it can't be overwritten
+		{name: "compared by its bytes", termWs: 0},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			seed := &fakePrimitive{
+				results: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("d|ws", "date|varbinary"), "2023-01-01|W")},
+				noLog:   true,
+			}
+			term := &fakePrimitive{
+				results: []*sqltypes.Result{
+					sqltypes.MakeTestResult(sqltypes.MakeTestFields("d|ws", "varchar|varbinary"), "2023-01-01|T"),
+					{},
+				},
+				noLog: true,
+			}
+
+			cte := &RecurseCTE{
+				Seed:          seed,
+				Term:          term,
+				Vars:          map[string]int{"cte_d": 0},
+				CheckCols:     []CheckCol{{Col: 0, WsCol: new(1), Type: evalengine.NewUnknownType()}},
+				TermCheckCols: []CheckCol{{Col: 0, WsCol: new(tc.termWs), Type: evalengine.NewUnknownType()}},
+				Truncate:      1,
+				TermFromCTE:   tc.termFromCTE,
+			}
+			bv := map[string]*querypb.BindVariable{}
+
+			res, err := cte.TryExecute(t.Context(), &noopVCursor{}, bv, true)
+			require.NoError(t, err)
+			require.Equal(t, []string{"2023-01-01"}, rowValues(res.Rows))
+
+			seed.rewind()
+			term.rewind()
+			res, err = wrapStreamExecute(cte, &noopVCursor{}, bv, true)
+			require.NoError(t, err)
+			require.Equal(t, []string{"2023-01-01"}, rowValues(res.Rows))
+		})
+	}
 }
 
 // TestRecurseCTEDistinctTermFromCTESecondColumn checks that the weight string of a pass-through

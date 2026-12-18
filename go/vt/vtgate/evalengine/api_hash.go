@@ -235,7 +235,8 @@ func NullsafeHashcode128(hash *vthash.Hasher, v sqltypes.Value, collation collat
 }
 
 // DistinctHashcode128 is NullsafeHashcode128 for DISTINCT and UNION. It also hashes values of an
-// unknown type, as decimals or by their bytes, and BIT, GEOMETRY and VECTOR values by their bytes.
+// unknown type, as decimals, as dates, in their collation or by their bytes, and BIT, GEOMETRY and
+// VECTOR values by their bytes.
 func DistinctHashcode128(hash *vthash.Hasher, v sqltypes.Value, collation collations.ID, coerceTo sqltypes.Type, sqlmode SQLMode, values *EnumSetValues) error {
 	switch {
 	case v.IsNull():
@@ -243,6 +244,17 @@ func DistinctHashcode128(hash *vthash.Hasher, v sqltypes.Value, collation collat
 	case coerceTo == sqltypes.Unknown && sqltypes.IsNumber(v.Type()):
 		// sqltypes.Unknown would take the float path, which loses precision above 2^53
 		return NullsafeHashcode128(hash, v, collation, sqltypes.Decimal, sqlmode, values)
+	case coerceTo == sqltypes.Unknown && !sqltypes.IsText(v.Type()):
+		// only text needs a collation, or the weight string that the caller has instead. For a MIN or
+		// MAX that VTGate computes, which is never text, that one can be of another row.
+		if sqltypes.IsDateOrTime(v.Type()) {
+			// 10:00:00 and 10:00:00.000 are equal, and so are a DATE and a DATETIME at midnight
+			if e, err := valueToEval(v, collationBinary, nil); err == nil {
+				e.(*evalTemporal).Hash(hash)
+				return nil
+			}
+		}
+		HashRawBytes128(hash, v)
 	case coerceTo == sqltypes.Unknown:
 		coll := colldata.Lookup(collation)
 		if coll == nil {

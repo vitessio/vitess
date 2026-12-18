@@ -366,21 +366,44 @@ func TestDistinctHashcode128UnknownType(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, alice, upper)
 
-	// without one, the caller has to use a weight string, for every type that isn't a number
-	for _, typ := range []sqltypes.Type{
-		sqltypes.VarChar, sqltypes.VarBinary, sqltypes.Enum, sqltypes.Set, sqltypes.TypeJSON,
-		sqltypes.Bit, sqltypes.Geometry, sqltypes.Vector, sqltypes.Date, sqltypes.Datetime,
-	} {
-		_, err := hash(sqltypes.MakeTrusted(typ, []byte("X")), collations.Unknown)
-		require.ErrorIs(t, err, UnsupportedCollationHashError, typ.String())
+	// without one, the caller has to use a weight string for text
+	_, err = hash(sqltypes.NewVarChar("alice"), collations.Unknown)
+	require.ErrorIs(t, err, UnsupportedCollationHashError)
 
-		// and with a collation, distinct values stay distinct
-		x, err := hash(sqltypes.MakeTrusted(typ, []byte("X")), collations.CollationBinaryID)
-		require.NoError(t, err)
-		y, err := hash(sqltypes.MakeTrusted(typ, []byte("Y")), collations.CollationBinaryID)
-		require.NoError(t, err)
+	// any other type that isn't a number is compared by its bytes, with or without a collation
+	for _, typ := range []sqltypes.Type{
+		sqltypes.VarBinary, sqltypes.Blob, sqltypes.Enum, sqltypes.Set, sqltypes.TypeJSON,
+		sqltypes.Bit, sqltypes.Geometry, sqltypes.Vector,
+		sqltypes.Date, sqltypes.Datetime, sqltypes.Timestamp, sqltypes.Time,
+	} {
+		x, err := hash(sqltypes.MakeTrusted(typ, []byte("X")), collations.Unknown)
+		require.NoError(t, err, typ.String())
+		y, err := hash(sqltypes.MakeTrusted(typ, []byte("Y")), collations.Unknown)
+		require.NoError(t, err, typ.String())
 		assert.NotEqual(t, x, y, typ.String())
+		again, err := hash(sqltypes.MakeTrusted(typ, []byte("X")), collations.CollationUtf8mb4ID)
+		require.NoError(t, err, typ.String())
+		assert.Equal(t, x, again, typ.String())
 	}
+
+	// except for dates, where the precision doesn't matter, and a DATE is a DATETIME at midnight
+	for _, values := range [][2]sqltypes.Value{
+		{sqltypes.NewTime("10:00:00"), sqltypes.NewTime("10:00:00.000")},
+		{sqltypes.NewDatetime("2023-01-01 10:00:00"), sqltypes.NewTimestamp("2023-01-01 10:00:00.000000")},
+		{sqltypes.NewDate("2023-01-01"), sqltypes.NewDatetime("2023-01-01 00:00:00")},
+	} {
+		a, err := hash(values[0], collations.Unknown)
+		require.NoError(t, err)
+		b, err := hash(values[1], collations.Unknown)
+		require.NoError(t, err)
+		assert.Equal(t, a, b, values[0].String())
+	}
+	// and a zero date isn't NULL
+	zero, err := hash(sqltypes.NewDate("0000-00-00"), collations.Unknown)
+	require.NoError(t, err)
+	null, err := hash(sqltypes.NULL, collations.Unknown)
+	require.NoError(t, err)
+	assert.NotEqual(t, null, zero)
 
 	// decimals above 2^53 aren't rounded together either
 	dec, err := hash(sqltypes.NewDecimal("9007199254740992.00"), collations.CollationBinaryID)
