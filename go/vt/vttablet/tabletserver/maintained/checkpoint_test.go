@@ -122,10 +122,20 @@ func TestCheckpointRejected(t *testing.T) {
 		{"purged", func(f *checkpointFile) {
 			// A write after the checkpoint, then a purge of every binlog
 			// but the newest: the binlog from the checkpoint on is gone.
+			// MySQL doesn't purge a file a binlog dump thread still reads,
+			// as one of an engine the test just closed can for a moment:
+			// purge until only the newest file is left.
 			exec(t, "insert into mtcr values (4)", "flush binary logs")
-			qr, err := env.Mysqld.FetchSuperQuery(t.Context(), "show binary logs")
-			require.NoError(t, err)
-			exec(t, fmt.Sprintf("purge binary logs to '%s'", qr.Rows[len(qr.Rows)-1][0].ToString()), "delete from mtcr where id = 4")
+			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+				qr, err := env.Mysqld.FetchSuperQuery(t.Context(), "show binary logs")
+				require.NoError(t, err)
+				if len(qr.Rows) == 1 {
+					break
+				}
+				require.True(t, time.Now().Before(deadline), "binlogs not purged: %v", qr.Rows)
+				exec(t, fmt.Sprintf("purge binary logs to '%s'", qr.Rows[len(qr.Rows)-1][0].ToString()))
+			}
+			exec(t, "delete from mtcr where id = 4")
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
