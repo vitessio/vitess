@@ -18,6 +18,7 @@ package vttablet
 
 import (
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -73,6 +74,7 @@ func TestNewVReplicationConfig(t *testing.T) {
 				HeartbeatUpdateInterval:                2,
 				StoreCompressedGTID:                    true,
 				ParallelInsertWorkers:                  4,
+				ParallelReplicationWorkers:             1, // flag default
 				VStreamPacketSize:                      1024,
 				VStreamDynamicPacketSize:               false,
 				VStreamBinlogRotationThreshold:         2048,
@@ -131,6 +133,7 @@ func TestNewVReplicationConfig(t *testing.T) {
 				HeartbeatUpdateInterval:          DefaultVReplicationConfig.HeartbeatUpdateInterval,
 				StoreCompressedGTID:              !DefaultVReplicationConfig.StoreCompressedGTID,
 				ParallelInsertWorkers:            DefaultVReplicationConfig.ParallelInsertWorkers,
+				ParallelReplicationWorkers:       DefaultVReplicationConfig.ParallelReplicationWorkers,
 				VStreamPacketSize:                DefaultVReplicationConfig.VStreamPacketSize,
 				VStreamDynamicPacketSize:         !DefaultVReplicationConfig.VStreamDynamicPacketSize,
 				VStreamBinlogRotationThreshold:   DefaultVReplicationConfig.VStreamBinlogRotationThreshold,
@@ -165,6 +168,137 @@ func TestNewVReplicationConfig(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestVReplicationConfigSourceOverrides(t *testing.T) {
+	config, err := NewVReplicationConfig(map[string]string{
+		"vreplication-parallel-replication-workers": "4",
+		"vreplication-parallel-insert-workers":      "8",
+		"vstream-packet-size":                       "1024",
+		"vstream_dynamic_packet_size":               "false",
+		"vstream_binlog_rotation_threshold":         "2048",
+	})
+	require.NoError(t, err)
+
+	require.Equal(t, map[string]string{
+		"vstream-packet-size":               "1024",
+		"vstream-dynamic-packet-size":       "false",
+		"vstream_binlog_rotation_threshold": "2048",
+	}, config.SourceOverrides())
+}
+
+func TestVReplicationConfigSourceOverridesUseEffectiveValues(t *testing.T) {
+	config, err := NewVReplicationConfig(map[string]string{
+		"vstream-packet-size": "1024",
+		"vstream_packet_size": "2048",
+	})
+	require.NoError(t, err)
+
+	require.Equal(t, map[string]string{
+		"vstream-packet-size": "2048",
+	}, config.SourceOverrides())
+}
+
+// TestVReplicationConfigRejectsInvalidParallelWorkers verifies that
+// negative worker counts are rejected at config-parse time. 0 is allowed
+// (documented as "disable parallel apply"); see
+// TestVReplicationConfigAcceptsZeroParallelReplicationWorkers below.
+func TestVReplicationConfigRejectsInvalidParallelWorkers(t *testing.T) {
+	for _, bad := range []string{"-1", "-5"} {
+		t.Run(bad, func(t *testing.T) {
+			_, err := NewVReplicationConfig(map[string]string{
+				"vreplication-parallel-replication-workers": bad,
+			})
+			require.Error(t, err, "expected error for invalid value %q", bad)
+			require.Contains(t, err.Error(), "vreplication-parallel-replication-workers")
+			require.Contains(t, err.Error(), "must be >= 0")
+		})
+	}
+}
+
+func TestVReplicationConfigAcceptsZeroParallelReplicationWorkers(t *testing.T) {
+	config, err := NewVReplicationConfig(map[string]string{
+		"vreplication-parallel-replication-workers": "0",
+	})
+	require.NoError(t, err)
+	require.Equal(t, 0, config.ParallelReplicationWorkers)
+}
+
+func TestVReplicationConfigSourceOverridesIncludeSourceConsumedWorkflowKeys(t *testing.T) {
+	config, err := NewVReplicationConfig(map[string]string{
+		"vreplication-experimental-flags":           "3",
+		"vreplication-net-read-timeout":             "123",
+		"vreplication-net-write-timeout":            "456",
+		"vreplication-copy-phase-duration":          "2h",
+		"vreplication-parallel-replication-workers": "4",
+		"vreplication-parallel-insert-workers":      "8",
+		"vstream-packet-size":                       "1024",
+		"vstream_dynamic_packet_size":               "false",
+		"vstream_binlog_rotation_threshold":         "2048",
+		"vstream_memory_bounds":                     "false",
+	})
+	require.NoError(t, err)
+
+	require.Equal(t, map[string]string{
+		"vreplication-experimental-flags":   "3",
+		"vreplication-net-read-timeout":     "123",
+		"vreplication-net-write-timeout":    "456",
+		"vreplication-copy-phase-duration":  "2h",
+		"vstream-packet-size":               "1024",
+		"vstream-dynamic-packet-size":       "false",
+		"vstream_binlog_rotation_threshold": "2048",
+		"vstream-memory-bounds":             "false",
+	}, config.SourceOverrides())
+
+	// Every key in Map(), the allowlist that vtctldclient validates
+	// --config-overrides against, must be classified here as either
+	// source-side (forwarded to the source tablets) or target-only. A key added
+	// later fails this check until it is classified, so a source-side key can't
+	// be accepted and stored but never reach the vstreamer.
+	sourceKeys := map[string]string{ // accepted key -> key sent to the source
+		"vreplication-experimental-flags":   "vreplication-experimental-flags",
+		"vreplication-net-read-timeout":     "vreplication-net-read-timeout",
+		"vreplication-net-write-timeout":    "vreplication-net-write-timeout",
+		"vreplication-copy-phase-duration":  "vreplication-copy-phase-duration",
+		"vstream-packet-size":               "vstream-packet-size",
+		"vstream_packet_size":               "vstream-packet-size",
+		"vstream-dynamic-packet-size":       "vstream-dynamic-packet-size",
+		"vstream_dynamic_packet_size":       "vstream-dynamic-packet-size",
+		"vstream_binlog_rotation_threshold": "vstream_binlog_rotation_threshold",
+		"vstream-memory-bounds":             "vstream-memory-bounds",
+		"vstream_memory_bounds":             "vstream-memory-bounds",
+	}
+	targetOnlyKeys := []string{
+		"vreplication-retry-delay",
+		"vreplication-max-time-to-retry-on-error",
+		"relay-log-max-size",
+		"relay_log_max_size",
+		"relay-log-max-items",
+		"relay_log_max_items",
+		"vreplication-replica-lag-tolerance",
+		"vreplication-heartbeat-update-interval",
+		"vreplication-store-compressed-gtid",
+		"vreplication-parallel-insert-workers",
+		"vreplication-parallel-replication-workers",
+		"max-row-json-bytes",
+	}
+	defaultConfig, err := NewVReplicationConfig(nil)
+	require.NoError(t, err)
+	defaults := defaultConfig.Map()
+	for key, value := range defaults {
+		keyConfig, err := NewVReplicationConfig(map[string]string{key: value})
+		require.NoError(t, err, key)
+		sentKey, isSourceKey := sourceKeys[key]
+		isTargetOnlyKey := slices.Contains(targetOnlyKeys, key)
+		require.NotEqual(t, isSourceKey, isTargetOnlyKey,
+			"override key %q must be classified as exactly one of source-side or target-only", key)
+		if isSourceKey {
+			require.Equal(t, map[string]string{sentKey: value}, keyConfig.SourceOverrides(), key)
+		} else {
+			require.Empty(t, keyConfig.SourceOverrides(), key)
+		}
+	}
+	require.Len(t, defaults, len(sourceKeys)+len(targetOnlyKeys), "a classified key is no longer accepted")
 }
 
 // TestVStreamMemoryBoundsOverride pins the override's key in Map(): vtctldclient's ParseConfigOverrides
@@ -228,4 +362,19 @@ func TestVReplicationMaxRowJSONBytesFlagRejectsNegative(t *testing.T) {
 	err := fs.Parse([]string{"--vreplication-max-row-json-bytes=-1"})
 	require.Error(t, err)
 	require.ErrorContains(t, err, "must be non-negative")
+}
+
+// TestVReplicationConfigCapsParallelReplicationWorkers pins the upper bound:
+// the per-workflow override rejects values above the cap, and the tablet-wide
+// flag value is clamped (each worker holds two MySQL connections per
+// workflow, so an unbounded value could exhaust the target's max_connections).
+func TestVReplicationConfigCapsParallelReplicationWorkers(t *testing.T) {
+	_, err := NewVReplicationConfig(map[string]string{
+		"vreplication-parallel-replication-workers": "65",
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "must be at most 64")
+
+	require.Equal(t, 64, cappedParallelReplicationWorkers(1000))
+	require.Equal(t, 4, cappedParallelReplicationWorkers(4))
 }
