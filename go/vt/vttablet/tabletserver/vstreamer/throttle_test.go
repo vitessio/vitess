@@ -305,8 +305,14 @@ func TestVStreamerFullyThrottledTimeoutReset(t *testing.T) {
 	ts := startThrottleTestStream(t)
 
 	// Throttled with an event waiting, for most of the timeout.
+	throttledCounts := engine.throttledCounts.Get()
 	ts.throttled.Store(true)
 	execStatements(t, []string{"insert into throttle_t1 values (1)"})
+	// The count goes up where the timeout starts: once it has, the timeout
+	// is running, however long the stream took to start.
+	require.Eventually(t, func() bool {
+		return engine.throttledCounts.Get() > throttledCounts
+	}, throttleTestWait, 10*time.Millisecond, "stream not throttled")
 	ts.requireRunning(t, timeout*2/3, "stream gave up before the timeout")
 
 	// Released: the stream sends the row, and the timeout restarts.
