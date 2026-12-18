@@ -372,6 +372,9 @@ func (qe *QueryEngine) Open() error {
 		return err
 	}
 	err = conn.Conn.VerifyMode(qe.strictTransTables)
+	if err == nil {
+		warnUnsupportedLowerCaseTableNames(conn.Conn)
+	}
 	// Recycle needs to happen before error check.
 	// Otherwise, qe.conns.Close will hang.
 	conn.Recycle()
@@ -706,6 +709,24 @@ func (qe *QueryEngine) triggerMysqlWaitTimeoutRefresh() {
 		defer qe.mysqlWaitTimeoutRefreshInFlight.Store(false)
 		qe.refreshMysqlWaitTimeout()
 	}()
+}
+
+// warnUnsupportedLowerCaseTableNames logs a warning when MySQL runs with a
+// lower_case_table_names other than 0, which Vitess does not support. Vitess
+// compares database and table names exactly, as MySQL does with 0. With 1 or 2,
+// MySQL also accepts a name that differs only in case, which the VSchema,
+// routing rules, table ACLs and query rules (denied tables among them) do not
+// match.
+func warnUnsupportedLowerCaseTableNames(conn *connpool.Conn) {
+	value, err := conn.LowerCaseTableNames()
+	if err != nil {
+		log.Warn("Could not read @@global.lower_case_table_names", slog.Any("error", err))
+		return
+	}
+	if value != 0 {
+		log.Warn("MySQL runs with lower_case_table_names other than 0, which Vitess does not support",
+			slog.Int64("lower_case_table_names", value))
+	}
 }
 
 // refreshMysqlWaitTimeout mirrors mysqld's @@global.wait_timeout for the

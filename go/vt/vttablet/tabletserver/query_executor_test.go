@@ -3288,6 +3288,14 @@ func addQueryExecutorSupportedQueries(db *fakesqldb.DB) {
 				{sqltypes.NewVarBinary("0")},
 			},
 		},
+		"select @@global.lower_case_table_names": {
+			Fields: []*querypb.Field{{
+				Type: sqltypes.Int64,
+			}},
+			Rows: [][]sqltypes.Value{
+				{sqltypes.NewInt64(0)},
+			},
+		},
 		"select @@version_comment from dual where 1 != 1": {
 			Fields: []*querypb.Field{{
 				Type: sqltypes.VarChar,

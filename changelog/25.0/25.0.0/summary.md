@@ -30,6 +30,7 @@
         - [CLI Flags](#deprecated-cli-flags)
         - [Legacy streaming-path plan types in query rules](#deprecated-selectstream-rule-plan)
         - [`//` comments](#deprecated-double-slash-comments)
+        - [MySQL servers with `lower_case_table_names` other than 0](#deprecated-lower-case-table-names)
 - **[Minor Changes](#minor-changes)**
     - **[VReplication](#minor-changes-vreplication)**
         - [Default data protection for `_reverse` workflow cancel/complete](#vreplication-reverse-workflow-data-protection)
@@ -446,6 +447,14 @@ Vitess accepts `//` line comments, which are not part of MySQL's syntax. For MyS
 VTGate counts each executed statement that uses a `//` comment under the `DoubleSlashComment` type of the `VtGateWarnings` metric, and logs a throttled warning. The client gets a MySQL warning (`ER_WARN_DEPRECATED_SYNTAX`, 1287) for the statement, which `SHOW WARNINGS` and many drivers show.
 
 **Impact**: Replace `//` comments in queries with `-- `, `#` or `/* */` comments. Use the `VtGateWarnings` metric, the VTGate log, and the warnings that clients receive to find the remaining uses.
+
+#### <a id="deprecated-lower-case-table-names"/>MySQL servers with `lower_case_table_names` other than 0</a>
+
+Vitess supports only MySQL servers that run with `lower_case_table_names=0`, MySQL's default on Linux, and every MySQL server in a Vitess cluster must use it. Vitess compares database and table names exactly, as MySQL does with that setting. With `1` or `2`, MySQL also accepts a name that differs only in case, which the VSchema, routing rules, table ACLs and query rules do not match.
+
+VTTablet now logs a warning when its MySQL server runs with another value. A future release will refuse to serve queries from such a server.
+
+**Impact**: None for servers that run with `lower_case_table_names=0`. A server that runs with `1` or `2` has to be replaced by one that runs with `0`: MySQL only sets `lower_case_table_names` when it initializes its data directory, so this takes a dump and a reload into a new server. Tables keep the lowercase names that `1` stored, so applications have to refer to them in lowercase.
 
 ## <a id="minor-changes"/>Minor Changes</a>
 

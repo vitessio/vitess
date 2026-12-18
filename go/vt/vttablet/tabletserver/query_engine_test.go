@@ -18,7 +18,9 @@ package tabletserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -44,6 +46,7 @@ import (
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/streamlog"
 	"vitess.io/vitess/go/vt/dbconfigs"
+	"vitess.io/vitess/go/vt/log/logtest"
 	"vitess.io/vitess/go/vt/tableacl"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/planbuilder"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/rules"
@@ -88,6 +91,76 @@ func TestStrictMode(t *testing.T) {
 	qe = NewQueryEngine(env, se)
 	require.NoError(t, qe.Open())
 	qe.Close()
+}
+
+// TestLowerCaseTableNamesWarning checks that opening the query engine warns
+// when MySQL runs with a lower_case_table_names other than 0, and that the
+// engine opens either way.
+func TestLowerCaseTableNamesWarning(t *testing.T) {
+	const (
+		query          = "select @@global.lower_case_table_names"
+		unsupportedMsg = "MySQL runs with lower_case_table_names other than 0, which Vitess does not support"
+		readFailedMsg  = "Could not read @@global.lower_case_table_names"
+	)
+	lctnResult := func(value int64) *sqltypes.Result {
+		return &sqltypes.Result{
+			Fields: []*querypb.Field{{Type: sqltypes.Int64}},
+			Rows:   [][]sqltypes.Value{{sqltypes.NewInt64(value)}},
+		}
+	}
+	openQueryEngine := func(t *testing.T, db *fakesqldb.DB) {
+		cfg := tabletenv.NewDefaultConfig()
+		cfg.DB = newDBConfigs(db)
+		env := tabletenv.NewEnv(vtenv.NewTestEnv(), cfg, "TabletServerTest")
+		qe := NewQueryEngine(env, schema.NewEngine(env))
+		require.NoError(t, qe.Open())
+		qe.Close()
+	}
+
+	for _, value := range []int64{1, 2} {
+		t.Run(fmt.Sprintf("lower_case_table_names=%d", value), func(t *testing.T) {
+			db := fakesqldb.New(t)
+			defer db.Close()
+			schematest.AddDefaultQueries(db)
+			db.AddQuery(query, lctnResult(value))
+			logs := logtest.Capture(t, slog.LevelWarn)
+
+			openQueryEngine(t, db)
+
+			record := logs.Record(t, unsupportedMsg)
+			assert.EqualValues(t, value, record["lower_case_table_names"])
+		})
+	}
+
+	t.Run("lower_case_table_names=0", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		defer db.Close()
+		schematest.AddDefaultQueries(db)
+		db.AddQuery(query, lctnResult(0))
+		logs := logtest.Capture(t, slog.LevelWarn)
+
+		openQueryEngine(t, db)
+
+		for _, record := range logs.Records(t) {
+			assert.NotEqual(t, unsupportedMsg, record["msg"])
+			assert.NotEqual(t, readFailedMsg, record["msg"])
+		}
+	})
+
+	t.Run("read fails", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		defer db.Close()
+		schematest.AddDefaultQueries(db)
+		db.AddRejectedQuery(query, errors.New("lower_case_table_names unavailable"))
+		logs := logtest.Capture(t, slog.LevelWarn)
+
+		openQueryEngine(t, db)
+
+		logs.Record(t, readFailedMsg)
+		for _, record := range logs.Records(t) {
+			assert.NotEqual(t, unsupportedMsg, record["msg"])
+		}
+	})
 }
 
 func TestGetPlanPanicDuetoEmptyQuery(t *testing.T) {
