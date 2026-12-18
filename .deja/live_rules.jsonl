@@ -1,0 +1,1 @@
+{"id":"a33730f42e","kind":"rule","text":"Do not suggest /ok-to-test: No milestone","symbols":["/ok-to-test","tabletmanager","459677130d5e09be4aee32ef45b1ca5a12214a97","conclusion=action_required","syscall","syscall.Statfs_t","syscall.Flock","proxy.golang.org"],"date":"2026-12-18","from":"3af812df-9a7f-470c-8175-a71ad75bd11b"}
