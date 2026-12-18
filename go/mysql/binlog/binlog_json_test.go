@@ -22,6 +22,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/mysql/json"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
+	"vitess.io/vitess/go/vt/vterrors"
 )
 
 func jsonObject(entries map[string]*json.Value) *json.Value {
@@ -557,6 +559,98 @@ func TestMarshalJSONToSQL(t *testing.T) {
 			buf := val.MarshalSQLTo(nil)
 			require.NoError(t, err)
 			require.Equal(t, tc.expected, string(buf))
+		})
+	}
+}
+
+func TestParseBinaryJSONTruncated(t *testing.T) {
+	testcases := []struct {
+		name string
+		data []byte
+	}{
+		{
+			name: "string length past data",
+			data: []byte{0x0c, 0x05, 'a'},
+		},
+		{
+			name: "int16 with one byte",
+			data: []byte{0x05, 0x01},
+		},
+		{
+			name: "small object truncated count",
+			data: []byte{0x00, 0x01},
+		},
+		{
+			name: "string varlen past data",
+			data: []byte{0x0c, 0x80},
+		},
+		{
+			name: "small array truncated inline int16 element",
+			data: []byte{0x02, 0x01, 0x00, 0x00, 0x00, 0x05},
+		},
+		{
+			name: "literal missing byte",
+			data: []byte{0x04},
+		},
+		{
+			name: "large object oversized element count",
+			data: []byte{0x01, 0xff, 0xff, 0xff, 0x7f, 0x10, 0x00, 0x00, 0x00},
+		},
+		{
+			name: "large array oversized element count",
+			data: []byte{0x03, 0xff, 0xff, 0xff, 0x7f, 0x10, 0x00, 0x00, 0x00},
+		},
+		{
+			name: "small object truncated key entry",
+			data: []byte{0x00, 0x01, 0x00, 0x0a, 0x00, 0x06, 0x00},
+		},
+		{
+			name: "small array truncated non-inline offset",
+			data: []byte{0x02, 0x01, 0x00, 0x00, 0x00, 0x0c},
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NotPanics(t, func() {
+				_, err := ParseBinaryJSON(tc.data)
+				require.Error(t, err)
+				require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+			})
+		})
+	}
+}
+
+func TestParseBinaryJSONDiffTruncated(t *testing.T) {
+	testcases := []struct {
+		name string
+		data []byte
+	}{
+		{
+			name: "truncated path varlen",
+			data: []byte{byte(jsonDiffOpRemove), 0x80},
+		},
+		{
+			name: "path length exceeds data",
+			data: []byte{byte(jsonDiffOpRemove), 0x05, '$', '.'},
+		},
+		{
+			name: "truncated value varlen",
+			data: []byte{byte(jsonDiffOpReplace), 0x01, '$', 0x80},
+		},
+		{
+			name: "value length exceeds data",
+			data: []byte{byte(jsonDiffOpReplace), 0x01, '$', 0x05, 0x04},
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NotPanics(t, func() {
+				_, err := ParseBinaryJSONDiff(tc.data)
+				require.Error(t, err)
+				require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+			})
 		})
 	}
 }
