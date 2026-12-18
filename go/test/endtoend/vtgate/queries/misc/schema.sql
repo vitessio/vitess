@@ -37,6 +37,13 @@ create table tbl_enum_set
     primary key (id)
 ) Engine = InnoDB;
 
+create table tbl_vbin
+(
+    id bigint,
+    vb varbinary(16),
+    primary key (vb)
+) Engine = InnoDB;
+
 create table all_types
 (
     id                 bigint not null,
