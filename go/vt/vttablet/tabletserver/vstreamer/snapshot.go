@@ -153,6 +153,107 @@ func StartSnapshot(ctx context.Context, cp dbconfigs.Connector, opts SnapshotOpt
 	return snap, nil
 }
 
+// StartLockFreeSnapshot starts a consistent snapshot on one connection
+// without locking any table, so that writes never wait for it. Its position
+// isn't exact: it returns low and high, which bound it. Every transaction in
+// low is in the snapshot, and every transaction in the snapshot is in high.
+//
+// MySQL makes a transaction's rows visible in the engine before it adds the
+// transaction's GTID to gtid_executed, so gtid_executed read after the
+// snapshot can miss a transaction the snapshot sees. A GTID is owned from
+// when it is assigned, before the engine commit, until it is in
+// gtid_executed. So high is gtid_owned, read after the snapshot, and then
+// gtid_executed: each GTID the snapshot sees is in one of the two. Reading
+// gtid_owned first means a GTID that moves from owned to executed in
+// between is still read.
+//
+// The returned Snapshot's Position is low. It needs MySQL's GTID sets; with
+// another flavor, or a gtid_owned it can't parse, it returns an error.
+//
+// pause, if set, is called after low is read and after the snapshot starts,
+// so that tests can widen the window between low and high.
+func StartLockFreeSnapshot(ctx context.Context, cp dbconfigs.Connector, pause func()) (_ *Snapshot, low, high replication.Position, err error) {
+	snap := &Snapshot{cp: cp}
+	ok := false
+	defer func() {
+		if !ok {
+			snap.Close()
+		}
+	}()
+	conn, err := mysqlConnect(ctx, cp)
+	if err != nil {
+		return nil, low, high, err
+	}
+	snap.Conns = append(snap.Conns, conn)
+	stop := KillOnDone(ctx, cp, conn)
+	defer stop()
+
+	if low, err = conn.PrimaryPosition(); err != nil {
+		return nil, low, high, err
+	}
+	if pause != nil {
+		pause()
+	}
+	if err := beginSnapshotTransaction(conn); err != nil {
+		return nil, low, high, err
+	}
+	if pause != nil {
+		pause()
+	}
+	qr, err := conn.ExecuteFetch("select @@global.gtid_owned", 1, false)
+	if err != nil {
+		return nil, low, high, err
+	}
+	if len(qr.Rows) != 1 {
+		return nil, low, high, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "unexpected result for gtid_owned: %v", qr.Rows)
+	}
+	owned := qr.Rows[0][0].ToString()
+	executed, err := conn.PrimaryPosition()
+	if err != nil {
+		return nil, low, high, err
+	}
+	set, isMySQL := executed.GTIDSet.(replication.Mysql56GTIDSet)
+	if !isMySQL {
+		return nil, low, high, vterrors.Errorf(vtrpcpb.Code_UNIMPLEMENTED, "a lock-free snapshot needs MySQL GTIDs, not %T", executed.GTIDSet)
+	}
+	if set, err = addGTIDOwned(set, owned); err != nil {
+		return nil, low, high, err
+	}
+	high = replication.Position{GTIDSet: set}
+	if err := ctx.Err(); err != nil {
+		return nil, low, high, err
+	}
+	snap.Position = low
+	ok = true
+	return snap, low, high, nil
+}
+
+// ParseGTIDOwned parses @@global.gtid_owned, a list of GTIDs each followed
+// by the ID of the thread that owns it, as in "uuid:5#12,uuid:6#14".
+func ParseGTIDOwned(s string) (replication.Mysql56GTIDSet, error) {
+	return addGTIDOwned(replication.Mysql56GTIDSet{}, s)
+}
+
+// addGTIDOwned adds the GTIDs of gtid_owned s to set. Adding them one by one
+// merges adjacent ones into one interval, as Contains expects.
+func addGTIDOwned(set replication.Mysql56GTIDSet, s string) (replication.Mysql56GTIDSet, error) {
+	for part := range strings.SplitSeq(s, ",") {
+		part = strings.TrimSpace(part)
+		if i := strings.IndexByte(part, '#'); i >= 0 {
+			part = part[:i]
+		}
+		if part == "" {
+			continue
+		}
+		gtid, err := replication.ParseMysql56GTID(part)
+		if err != nil {
+			return nil, err
+		}
+		set = set.AddGTID(gtid).(replication.Mysql56GTIDSet)
+	}
+	return set, nil
+}
+
 // Close rolls back each connection's transaction and closes it.
 func (s *Snapshot) Close() {
 	for _, conn := range s.Conns {

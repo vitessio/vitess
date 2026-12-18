@@ -58,10 +58,26 @@ func newChunkEngine(t *testing.T, name string, streamer Streamer, batch int) *En
 }
 
 func newChunkEngineBuffer(t *testing.T, name string, streamer Streamer, batch, buffer int) *Engine {
+	return newChunkEngineMode(t, name, streamer, batch, seedMode{buffer: buffer})
+}
+
+// seedMode is how a chunked seed's later chunks take their snapshots.
+type seedMode struct {
+	// buffer is Config.SeedChunkBuffer; zero restarts the stream for
+	// every chunk.
+	buffer int
+	// lock sets Config.LockChunks.
+	lock bool
+	// widen pauses each lock-free snapshot, so that its window between
+	// low and high holds transactions.
+	widen bool
+}
+
+func newChunkEngineMode(t *testing.T, name string, streamer Streamer, batch int, mode seedMode) *Engine {
 	t.Helper()
 	cfg := testConfig()
 	// Each chunk reads one batch.
-	cfg.SeedChunkDuration, cfg.SeedBatchRows, cfg.SeedChunkBuffer = time.Nanosecond, batch, buffer
+	cfg.SeedChunkDuration, cfg.SeedBatchRows, cfg.SeedChunkBuffer, cfg.LockChunks = time.Nanosecond, batch, mode.buffer, mode.lock
 	return newStatsEngine(t, name, cfg, streamer, scanSumMaintainer{})
 }
 
@@ -104,19 +120,22 @@ func checkSum(t *testing.T, e *Engine, key Key, table, column string) {
 // between chunks, must give the same sum as a snapshot at the same position.
 func TestEngineChunkedSeedUnderWrites(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		buffer int
+		name string
+		mode seedMode
 	}{
-		{"buffered", DefaultConfig().SeedChunkBuffer},
-		// Without a buffer, every chunk restarts the stream.
-		{"restarts", 0},
+		// Lock-free snapshots, with windows that hold transactions.
+		{"lock-free", seedMode{buffer: DefaultConfig().SeedChunkBuffer, widen: true}},
+		{"locked", seedMode{buffer: DefaultConfig().SeedChunkBuffer, lock: true}},
+		// Without a buffer, every chunk takes a locked snapshot and
+		// restarts the stream.
+		{"restarts", seedMode{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			exec(t, "create table mt20 (id bigint primary key, b varchar(10))", "set cte_max_recursion_depth = 100000",
 				"insert into mt20 with recursive s(n) as (select 1 union all select n + 1 from s where n < 20000) select n, 'x' from s")
 			t.Cleanup(func() { exec(t, "drop table if exists mt20") })
 			batch := 97
-			if tc.buffer == 0 {
+			if tc.mode.buffer == 0 {
 				// To find a GTID position, MySQL reads the binlog file
 				// that holds it from the start: keep restarts quick.
 				exec(t, "flush binary logs")
@@ -124,7 +143,7 @@ func TestEngineChunkedSeedUnderWrites(t *testing.T) {
 					batch = 397
 				}
 			}
-			chunkedSeedUnderWrites(t, "mt20", "id", batch, 15000/batch, tc.buffer, func(rng *rand.Rand) string {
+			chunkedSeedUnderWrites(t, "mt20", "id", batch, 15000/batch, tc.mode, func(rng *rand.Rand) string {
 				id := func() int { return 1 + rng.IntN(25000) }
 				switch rng.IntN(4) {
 				case 0:
@@ -193,7 +212,7 @@ func TestEngineChunkedSeedKeyTypes(t *testing.T) {
 				"set cte_max_recursion_depth = 100000",
 				"insert ignore into "+table+" with recursive s(n) as (select 1 union all select n + 1 from s where n < 4000) select n, "+tc.key("n")+" from s")
 			t.Cleanup(func() { exec(t, "drop table if exists "+table) })
-			chunkedSeedUnderWrites(t, table, "n", 53, 2000/53, DefaultConfig().SeedChunkBuffer, func(rng *rand.Rand) string {
+			chunkedSeedUnderWrites(t, table, "n", 53, 2000/53, seedMode{buffer: DefaultConfig().SeedChunkBuffer, widen: true}, func(rng *rand.Rand) string {
 				n := func() string { return strconv.Itoa(1 + rng.IntN(5000)) }
 				// A key without rand(), so that MySQL can look it up.
 				where := func(n string) string { return strings.ReplaceAll(tc.key(n), "rand()", "0") }
@@ -215,8 +234,15 @@ func TestEngineChunkedSeedKeyTypes(t *testing.T) {
 // chunkedSeedUnderWrites seeds table in chunks of batch rows while three
 // writers run write's statements, and checks the instance's sum of column
 // against snapshots, at the snapshots' positions.
-func chunkedSeedUnderWrites(t *testing.T, table, column string, batch, minChunks, buffer int, write func(*rand.Rand) string) {
+func chunkedSeedUnderWrites(t *testing.T, table, column string, batch, minChunks int, mode seedMode, write func(*rand.Rand) string) {
 	t.Helper()
+	var touched, windows atomic.Int64
+	if mode.widen {
+		t.Cleanup(SetLockFreeHooksForTesting(func() { time.Sleep(3 * time.Millisecond) }, func(n, _ int) {
+			windows.Add(1)
+			touched.Add(int64(n))
+		}))
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	var txns atomic.Int64
@@ -247,7 +273,7 @@ func chunkedSeedUnderWrites(t *testing.T, table, column string, batch, minChunks
 	defer stop()
 
 	gs := &gatedStreamer{inner: vse}
-	e := newChunkEngineBuffer(t, "MaintainedChunkedWritesTest_"+strings.NewReplacer("/", "_", "-", "_").Replace(t.Name()), gs, batch, buffer)
+	e := newChunkEngineMode(t, "MaintainedChunkedWritesTest_"+strings.NewReplacer("/", "_", "-", "_").Replace(t.Name()), gs, batch, mode)
 	key := rowCountSpec{table: table}.Key()
 	before := txns.Load()
 	require.NoError(t, e.Add(rowCountSpec{table: table}))
@@ -256,9 +282,21 @@ func chunkedSeedUnderWrites(t *testing.T, table, column string, batch, minChunks
 	chunks, during := e.stats.seedChunks.Get(), txns.Load()-before
 	restarts := e.stats.chunkRestarts.Get()
 	assert.Greater(t, chunks, int64(minChunks))
-	if buffer > 0 {
+	lockFree, fallbacks := e.stats.chunkSnapshots.Counts()["lock-free"], e.stats.chunkSnapshots.Counts()["fallback"]
+	switch {
+	case mode.buffer > 0 && !mode.lock:
+		// Every chunk but the first; a fallback is rare, and still exact.
+		assert.Greater(t, lockFree, (chunks-1)*9/10, "lock-free chunks")
+	default:
+		assert.Zero(t, lockFree, "lock-free chunks")
+	}
+	if mode.widen {
+		assert.Positive(t, touched.Load(), "rows the lock-free windows left out")
+	}
+	switch {
+	case mode.buffer > 0:
 		assert.Zero(t, restarts, "chunks that restarted the stream")
-	} else {
+	default:
 		// All but the first.
 		assert.Equal(t, chunks-1, restarts)
 	}
@@ -288,7 +326,8 @@ func chunkedSeedUnderWrites(t *testing.T, table, column string, batch, minChunks
 	assert.GreaterOrEqual(t, exact, 5)
 	stop()
 	checkSum(t, e, key, table, column)
-	t.Logf("%d chunks, %d restarts; %d writer transactions during the seed, %d in all; %d exact captures", chunks, restarts, during, txns.Load(), exact)
+	t.Logf("%d chunks, %d restarts, %d lock-free, %d fallbacks, %d rows left out by %d windows; %d writer transactions during the seed, %d in all; %d exact captures",
+		chunks, restarts, lockFree, fallbacks, touched.Load(), windows.Load(), during, txns.Load(), exact)
 }
 
 // TestEngineChunkedSeedCompositeKey: with a composite key, a chunk must end
@@ -338,4 +377,74 @@ func TestConfigValidateChunks(t *testing.T) {
 	require.ErrorContains(t, cfg.Validate(), "seed batch rows")
 	cfg.SeedChunkDuration = 0
 	assert.NoError(t, cfg.Validate(), "no batches without chunks")
+}
+
+// TestEngineLockFreeChunkNoBlob: writers with binlog_row_image NOBLOB log
+// before images without a blob column, so a lock-free chunk whose window
+// holds one can't know that row's state at low. It takes a locked snapshot
+// instead, and the seed is still exact.
+func TestEngineLockFreeChunkNoBlob(t *testing.T) {
+	rows := 20000
+	if race.Enabled {
+		// Each fallback waits for the stream, which lags far behind the
+		// writers under the race detector.
+		rows = 4000
+	}
+	exec(t, "create table mt24 (id bigint primary key, note blob)", "set cte_max_recursion_depth = 100000",
+		fmt.Sprintf("insert into mt24 with recursive s(n) as (select 1 union all select n + 1 from s where n < %d) select n, 'x' from s", rows))
+	t.Cleanup(func() { exec(t, "drop table if exists mt24") })
+	firstColumn["mt24"] = "id"
+	var touched atomic.Int64
+	t.Cleanup(SetLockFreeHooksForTesting(func() { time.Sleep(3 * time.Millisecond) }, func(n, _ int) { touched.Add(int64(n)) }))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait() }()
+	for w := range 3 {
+		wg.Go(func() {
+			conn, err := appConnect(context.Background())
+			//nolint:testifylint // require cannot end the test from a goroutine
+			if !assert.NoError(t, err) {
+				return
+			}
+			defer conn.Close()
+			_, err = conn.ExecuteFetch("set session binlog_row_image = 'NOBLOB'", 0, false)
+			//nolint:testifylint // require cannot end the test from a goroutine
+			if !assert.NoError(t, err) {
+				return
+			}
+			rng := rand.New(rand.NewPCG(24, uint64(w)))
+			for ctx.Err() == nil {
+				id := 1 + rng.IntN(rows*5/4)
+				var q string
+				switch rng.IntN(3) {
+				case 0:
+					q = fmt.Sprintf("insert ignore into mt24 values (%d, 'i')", id)
+				case 1:
+					q = fmt.Sprintf("delete from mt24 where id = %d", id)
+				default:
+					// Its before image lacks note, as a delete's does.
+					q = fmt.Sprintf("update mt24 set note = 'u%d' where id = %d", rng.IntN(100), id)
+				}
+				if _, err := conn.ExecuteFetch(q, 0, false); !assert.NoError(t, err, q) {
+					return
+				}
+			}
+		})
+	}
+
+	batch := 97
+	if race.Enabled {
+		batch = 397
+	}
+	e := newChunkEngineMode(t, "MaintainedLockFreeNoBlobTest", vse, batch, seedMode{buffer: DefaultConfig().SeedChunkBuffer, widen: true})
+	key := rowCountSpec{table: "mt24"}.Key()
+	require.NoError(t, e.Add(rowCountSpec{table: "mt24"}))
+	waitServing(t, e, key)
+	counts := e.stats.chunkSnapshots.Counts()
+	assert.Positive(t, counts["fallback"], "chunks that fell back to a locked snapshot")
+	cancel()
+	wg.Wait()
+	checkSum(t, e, key, "mt24", "id")
+	t.Logf("%d chunks: %d lock-free, %d fallbacks; %d rows left out", e.stats.seedChunks.Get(), counts["lock-free"], counts["fallback"], touched.Load())
 }

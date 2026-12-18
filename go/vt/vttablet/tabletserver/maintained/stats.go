@@ -33,6 +33,7 @@ type engineStats struct {
 	reseedsDelayed *stats.Counter
 	seedsThrottled *stats.Counter
 	seedChunks     *stats.Counter
+	chunkSnapshots *stats.CountersWithSingleLabel
 	chunkRestarts  *stats.Counter
 }
 
@@ -50,6 +51,7 @@ func (e *Engine) ExportStats(exp *servenv.Exporter) {
 		reseedsDelayed: exp.NewCounter("MaintainedStateReseedsDelayed", "Maintained-state reseeds held back because the value was invalidated soon after its seed"),
 		seedsThrottled: exp.NewCounter("MaintainedStateSeedsThrottled", "Maintained-state seeds that waited for the tablet throttler before starting"),
 		seedChunks:     exp.NewCounter("MaintainedStateSeedChunks", "Chunks read by chunked maintained-state seeds, each from its own snapshot"),
+		chunkSnapshots: exp.NewCountersWithSingleLabel("MaintainedStateSeedChunkSnapshots", "Snapshots of the chunks after the first, by kind: lock-free, or fallback (locked, after a lock-free one couldn't be used)", "Kind"),
 		chunkRestarts:  exp.NewCounter("MaintainedStateSeedChunkRestarts", "Chunks of chunked maintained-state seeds that restarted the stream, because their buffer could not bring them up to date"),
 	}
 	exp.NewGaugesFuncWithMultiLabels("MaintainedStateInstances", "Maintained-state instances by state", []string{"State"}, e.countByState)
@@ -107,6 +109,12 @@ func (s *engineStats) seedThrottled() {
 func (s *engineStats) seedChunk() {
 	if s != nil {
 		s.seedChunks.Add(1)
+	}
+}
+
+func (s *engineStats) chunkSnapshot(kind string) {
+	if s != nil {
+		s.chunkSnapshots.Add(kind, 1)
 	}
 }
 

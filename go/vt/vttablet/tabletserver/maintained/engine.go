@@ -96,6 +96,10 @@ type Config struct {
 	// date without restarting the stream. A chunk whose buffer outgrows it
 	// restarts the stream; zero restarts it for every chunk.
 	SeedChunkBuffer int
+	// LockChunks makes every chunk of a chunked seed take its snapshot
+	// under a table lock, as the first does. By default the later chunks
+	// take lock-free snapshots (see lockfree.go).
+	LockChunks bool
 }
 
 // DefaultConfig returns the default settings.

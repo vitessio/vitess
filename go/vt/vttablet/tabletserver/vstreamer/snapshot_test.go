@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/mysql/replication"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/vterrors"
 )
@@ -190,4 +191,67 @@ func TestKillOnDoneStop(t *testing.T) {
 	assert.False(t, stop(), "stop after cancel must report that the kill ran")
 	_, err = conn.ExecuteFetch("select 1", 1, false)
 	require.Error(t, err, "the connection must have been killed")
+}
+
+// TestStartLockFreeSnapshot: low holds what was executed before the snapshot,
+// and high also holds a GTID that a session owns but hasn't executed, as a
+// transaction does between its engine commit and its GTID reaching
+// gtid_executed.
+func TestStartLockFreeSnapshot(t *testing.T) {
+	if testing.Short() {
+		t.Skip()
+	}
+	execStatements(t, []string{"create table snap_lf(id int, primary key(id))", "insert into snap_lf values (1)"})
+	t.Cleanup(func() { execStatements(t, []string{"drop table snap_lf"}) })
+
+	cp := env.TabletEnv.Config().DB.DbaWithDB()
+	owner, err := cp.Connect(t.Context())
+	require.NoError(t, err)
+	defer owner.Close()
+	qr, err := owner.ExecuteFetch("select @@global.server_uuid", 1, false)
+	require.NoError(t, err)
+	gtid := qr.Rows[0][0].ToString() + ":1000000"
+	for _, q := range []string{"set gtid_next = '" + gtid + "'", "begin", "insert into snap_lf values (2)"} {
+		_, err := owner.ExecuteFetch(q, 0, false)
+		require.NoError(t, err, q)
+	}
+	defer func() {
+		_, _ = owner.ExecuteFetch("rollback", 0, false)
+		_, _ = owner.ExecuteFetch("set gtid_next = 'automatic'", 0, false)
+	}()
+
+	var pauses int
+	snap, low, high, err := StartLockFreeSnapshot(t.Context(), cp, func() { pauses++ })
+	require.NoError(t, err)
+	defer snap.Close()
+	assert.Equal(t, 2, pauses)
+	assert.True(t, snap.Position.Equal(low))
+	assert.True(t, high.AtLeast(low))
+	owned, err := replication.ParseMysql56GTIDSet(gtid)
+	require.NoError(t, err)
+	assert.False(t, low.GTIDSet.Contains(owned), "low holds %s", gtid)
+	assert.True(t, high.GTIDSet.Contains(owned), "high %v lacks the owned %s", high, gtid)
+
+	// The snapshot reads without the uncommitted row.
+	qr, err = snap.Conns[0].ExecuteFetch("select count(*) from snap_lf", 1, false)
+	require.NoError(t, err)
+	assert.Equal(t, "1", qr.Rows[0][0].ToString())
+}
+
+func TestParseGTIDOwned(t *testing.T) {
+	const a, b = "3e11fa47-71ca-11e1-9e33-c80aa9429562", "3e11fa47-71ca-11e1-9e33-c80aa9429563"
+	for in, want := range map[string]string{
+		"":                                       "",
+		a + ":5#12":                              a + ":5",
+		a + ":5#12," + a + ":6#14," + b + ":2#3": a + ":5-6," + b + ":2",
+		" " + a + ":7#1 ":                        a + ":7",
+	} {
+		got, err := ParseGTIDOwned(in)
+		require.NoError(t, err, in)
+		w, err := replication.ParseMysql56GTIDSet(want)
+		require.NoError(t, err)
+		assert.True(t, got.Contains(w) && w.Contains(got), "%q: got %v, want %v", in, got, w)
+	}
+	_, err := ParseGTIDOwned("not a gtid#1")
+	assert.Error(t, err)
 }

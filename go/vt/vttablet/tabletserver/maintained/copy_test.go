@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -127,7 +128,7 @@ func TestChunkedSeedRouting(t *testing.T) {
 	h.send(keyTxn(t, 6, ins(3), ins(10), ins(50))...)
 
 	// Keys 11..20 at position 6: already where the value is, so merged.
-	requireRestart(t)(in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, 6), intKey(20), false))
+	requireRestart(t)(in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, 6), intKey(20), false, nil))
 	_, reason, c := copyStatus(in)
 	require.NotNil(t, c)
 	assert.Equal(t, ReasonCopying, reason)
@@ -136,7 +137,7 @@ func TestChunkedSeedRouting(t *testing.T) {
 
 	// Keys 21..60 at position 8, which holds 25, 30 and 50: the value is
 	// behind, at 6, so the stream restarts there.
-	requireRestart(t)(in.addChunk(gen, &keySum{sum: 105}, gtidPos(t, 8), intKey(60), false))
+	requireRestart(t)(in.addChunk(gen, &keySum{sum: 105}, gtidPos(t, 8), intKey(60), false, nil))
 	h = restart(t, in)
 	// 20, the value's last key, is deleted where only the value lacks it.
 	h.send(keyTxn(t, 7, ins(25), del(20))...)
@@ -150,7 +151,7 @@ func TestChunkedSeedRouting(t *testing.T) {
 	// The last chunk, keys above 60 at position 10, which holds 70, 99 and
 	// 80. The value, at 9, still needs transaction 10, which moves 30, in
 	// the value, to 80, in the chunk; the chunk already has it.
-	requireRestart(t)(in.addChunk(gen, &keySum{sum: 249}, gtidPos(t, 10), intKey(60), true))
+	requireRestart(t)(in.addChunk(gen, &keySum{sum: 249}, gtidPos(t, 10), intKey(60), true, nil))
 	h = restart(t, in)
 	h.send(keyTxn(t, 10, ins(99), upd(30, 80))...)
 	state, reason, c := copyStatus(in)
@@ -177,7 +178,7 @@ func TestChunkedSeedUnsplittable(t *testing.T) {
 	gen, err := in.startCopy(&keySum{sum: 55}, gtidPos(t, 5), intChunkKey(), intKey(10))
 	require.NoError(t, err)
 	// The chunk is ahead of the value, so not merged yet.
-	requireRestart(t)(in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, 6), intKey(20), false))
+	requireRestart(t)(in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, 6), intKey(20), false, nil))
 	h := restart(t, in)
 	rc := upd(5, 15)
 	// NOBLOB: the after image leaves out the unchanged blob.
@@ -211,7 +212,7 @@ func TestChunkedSeedDDL(t *testing.T) {
 	in := newInstance(rowCountSpec{table: "t1"}, keySumMaintainer{}, "db", nil)
 	gen, err := in.startCopy(&keySum{sum: 55}, gtidPos(t, 5), intChunkKey(), intKey(10))
 	require.NoError(t, err)
-	requireRestart(t)(in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, 6), intKey(20), false))
+	requireRestart(t)(in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, 6), intKey(20), false, nil))
 	h := restart(t, in)
 	h.send(ddlEv(t, 6, "alter table t2 add column c int")...)
 	_, reason, c := copyStatus(in)
@@ -265,7 +266,7 @@ func TestChunkedSeedBuffered(t *testing.T) {
 	h.send(keyTxn(t, 10, upd(45, 8))...)
 
 	// Keys 11..60 at 8: 11..20, 25, 30 and 50.
-	restarted, err := in.addChunk(gen, &keySum{sum: 155 + 25 + 30 + 50}, gtidPos(t, 8), intKey(60), false)
+	restarted, err := in.addChunk(gen, &keySum{sum: 155 + 25 + 30 + 50}, gtidPos(t, 8), intKey(60), false, nil)
 	require.NoError(t, err)
 	assert.False(t, restarted)
 	_, reason, c := copyStatus(in)
@@ -284,7 +285,7 @@ func TestChunkedSeedBuffered(t *testing.T) {
 	in.startChunkBuffer(gen, 1<<20)
 	txn := keyTxn(t, 11, ins(80), ins(9))
 	h.send(txn[:2]...)
-	restarted, err = in.addChunk(gen, &keySum{sum: 70}, gtidPos(t, 10), intKey(60), true)
+	restarted, err = in.addChunk(gen, &keySum{sum: 70}, gtidPos(t, 10), intKey(60), true, nil)
 	require.NoError(t, err)
 	assert.False(t, restarted)
 	h.send(txn[2:]...)
@@ -322,9 +323,96 @@ func TestChunkedSeedBufferFallsBack(t *testing.T) {
 			in.startChunkBuffer(gen, tc.limit)
 			h.send(keyTxn(t, 7, tc.txn)...)
 			h.send(keyTxn(t, 8, ins(40))...)
-			restarted, err := in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, tc.snap), intKey(60), false)
+			restarted, err := in.addChunk(gen, &keySum{sum: 155}, gtidPos(t, tc.snap), intKey(60), false, nil)
 			require.NoError(t, err)
 			assert.True(t, restarted)
+		})
+	}
+}
+
+// TestLockFreeChunk drives a lock-free chunk whose window, between its low
+// position 7 and its high position 10, holds an update, a delete and an
+// insert: the scan leaves those rows out, and the chunk gets their states at
+// 7, so that it is exact at 7. Then the buffer brings it up to date, or, if
+// the buffer outgrew its limit after the window was read, the restarted
+// stream does.
+func TestLockFreeChunk(t *testing.T) {
+	for _, overflow := range []bool{false, true} {
+		name := "buffered"
+		if overflow {
+			name = "restart"
+		}
+		t.Run(name, func(t *testing.T) {
+			in := newInstance(rowCountSpec{table: "t1"}, keySumMaintainer{}, "db", nil)
+			// Keys 1..10 at 5.
+			gen, err := in.startCopy(&keySum{sum: 55}, gtidPos(t, 5), intChunkKey(), intKey(10))
+			require.NoError(t, err)
+			h := restart(t, in)
+			h.send(keyTxn(t, 6, ins(3))...)
+			in.startChunkBuffer(gen, 1<<20)
+			// At 7, the low position, the chunk's range holds 11..20, 25,
+			// 30 and 40.
+			h.send(keyTxn(t, 7, ins(25))...)
+			// The harness takes each event's position, so a restarted
+			// stream needs new events.
+			txns := func() [][]*binlogdatapb.VEvent {
+				return [][]*binlogdatapb.VEvent{
+					keyTxn(t, 8, upd(30, 31)),
+					keyTxn(t, 9, del(40)),
+					keyTxn(t, 10, ins(45)),
+					// After 10, the high position.
+					keyTxn(t, 11, upd(31, 32)),
+					keyTxn(t, 12, ins(50), ins(70)),
+				}
+			}
+			for _, txn := range txns() {
+				h.send(txn...)
+			}
+
+			w, err := in.waitLockFreeWindow(t.Context(), gen, []string{"id"}, gtidPos(t, 7), gtidPos(t, 10), time.Second)
+			require.NoError(t, err)
+			assert.Len(t, w.touched, 4, "30, 31, 40 and 45")
+			var base []int64
+			for _, rc := range w.base {
+				n, err := sqltypes.MakeRowTrusted(keyFields, rc.After)[0].ToInt64()
+				require.NoError(t, err)
+				base = append(base, n)
+			}
+			assert.Equal(t, []int64{30, 40}, base, "the rows that existed at 7")
+			skip, err := w.skip()
+			require.NoError(t, err)
+			for k, want := range map[int64]bool{25: false, 30: true, 31: true, 40: true, 45: true, 50: false} {
+				got, err := skip([]sqltypes.Value{sqltypes.NewInt64(k)})
+				require.NoError(t, err)
+				assert.Equal(t, want, got, "skip %d", k)
+			}
+
+			if overflow {
+				in.mu.Lock()
+				in.copy.buf.drop()
+				in.mu.Unlock()
+			}
+			// The snapshot saw 8 and 9, say: 11..20, 25 and 31. The scan
+			// leaves out 31.
+			restarted, err := in.addChunk(gen, &keySum{sum: 155 + 25}, gtidPos(t, 7), intKey(60), false, w.base)
+			require.NoError(t, err)
+			assert.Equal(t, overflow, restarted)
+			if overflow {
+				// The new stream starts at 7.
+				h = restart(t, in)
+				for _, txn := range txns() {
+					h.send(txn...)
+				}
+			}
+			_, reason, c := copyStatus(in)
+			require.NotNil(t, c, "%s", reason)
+			assert.Nil(t, c.chunk, "brought to 12 and merged")
+			in.mu.Lock()
+			n, pos := in.value.Snapshot().(int64), in.pos
+			in.mu.Unlock()
+			// The value: 1..10, +3. The chunk at 12: 11..20, 25, 32, 45, 50.
+			assert.EqualValues(t, 58+155+25+32+45+50, n)
+			assert.True(t, pos.Equal(gtidPos(t, 12)))
 		})
 	}
 }

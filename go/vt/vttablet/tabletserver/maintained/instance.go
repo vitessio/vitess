@@ -358,6 +358,7 @@ func (in *instance) fields(epoch uint64, fields []*querypb.Field) {
 	}
 	in.streamFields = fields
 	in.bound = true
+	in.chunkBaseLocked()
 }
 
 func (in *instance) row(epoch uint64, rc *binlogdatapb.RowChange) {

@@ -158,6 +158,9 @@ func (in *instance) installBufferedLocked() bool {
 			in.invalidateLocked(ReasonBind)
 			return true
 		}
+		if !in.chunkBaseLocked() {
+			return true
+		}
 	}
 	if replay {
 		for _, t := range b.txns {
@@ -205,6 +208,10 @@ type chunk struct {
 	through keyVal
 	last    bool
 	pending bool
+	// base are the rows a lock-free snapshot left out, at their states at
+	// pos, as row changes that insert them; the chunk gets them once it is
+	// bound to the stream's fields (see lockfree.go).
+	base []*binlogdatapb.RowChange
 }
 
 // copyStoppedError reports that a chunked seed stopped because its instance
@@ -263,14 +270,14 @@ func (in *instance) startCopy(v Value, pos replication.Position, key chunkKey, t
 // addChunk installs the next chunk of the chunked seed gen. Its buffer
 // brings it up to date, if it can; if not, the stream restarts, from the
 // lesser of the chunk's position and the value's, and addChunk reports that.
-func (in *instance) addChunk(gen uint64, v Value, pos replication.Position, through keyVal, last bool) (restarted bool, err error) {
+func (in *instance) addChunk(gen uint64, v Value, pos replication.Position, through keyVal, last bool, base []*binlogdatapb.RowChange) (restarted bool, err error) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	c := in.copy
 	if c == nil || c.gen != gen {
 		return false, in.copyStoppedLocked()
 	}
-	c.chunk = &chunk{value: v, pos: pos, through: through, last: last}
+	c.chunk = &chunk{value: v, pos: pos, through: through, last: last, base: base}
 	if !in.installBufferedLocked() {
 		c.keyIdx = -1
 		in.restartLocked()
@@ -282,6 +289,30 @@ func (in *instance) addChunk(gen uint64, v Value, pos replication.Position, thro
 		in.mergeChunkLocked()
 	}
 	return restarted, nil
+}
+
+// chunkBaseLocked inserts the rows a lock-free snapshot left out into the
+// bound chunk, once. It reports false if that invalidated the instance.
+func (in *instance) chunkBaseLocked() bool {
+	ch := in.chunkLocked()
+	if ch == nil || ch.base == nil {
+		return true
+	}
+	base := ch.base
+	ch.base = nil
+	for _, rc := range base {
+		if in.copyRowLocked(rc, in.replayRowLocked); in.copy == nil {
+			return false
+		}
+	}
+	if ch.pending {
+		ch.pending = false
+		if err := ch.value.CommitPending(); err != nil {
+			in.invalidateLocked(ReasonRow)
+			return false
+		}
+	}
+	return true
 }
 
 // restartLocked starts a new epoch, so the engine restarts the stream for

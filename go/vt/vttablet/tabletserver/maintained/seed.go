@@ -149,7 +149,7 @@ func (e *Engine) seedInstance(ctx context.Context, in *instance) (Value, replica
 			// Nothing is left above the last chunk: it was the last.
 			c.through = through
 		}
-		restarted, err := in.addChunk(gen, v, pos, c.through, c.done)
+		restarted, err := in.addChunk(gen, v, pos, c.through, c.done, c.base)
 		if err != nil {
 			return nil, replication.Position{}, err
 		}
@@ -183,17 +183,28 @@ func (e *Engine) seedValue(ctx context.Context, in *instance, c *chunkScan) (Val
 	}
 
 	table := in.spec.Key().Table
+	var snap *vstreamer.Snapshot
 	if c != nil && c.gen != 0 {
 		// A later chunk of a chunked seed: buffer the changes above the
 		// copied range from before its snapshot on.
 		in.startChunkBuffer(c.gen, e.cfg.SeedChunkBuffer)
+		c.skip, c.base = nil, nil
+		if len(c.pk) > 0 && e.cfg.SeedChunkBuffer > 0 {
+			var err error
+			if snap, err = e.lockFreeSnapshot(ctx, in, c); err != nil {
+				return nil, replication.Position{}, err
+			}
+		}
 	}
-	snap, err := vstreamer.StartSnapshot(ctx, e.cp, vstreamer.SnapshotOptions{
-		Tables:          []string{table},
-		LockWaitTimeout: e.cfg.LockWaitTimeout,
-	})
-	if err != nil {
-		return nil, replication.Position{}, err
+	if snap == nil {
+		var err error
+		snap, err = vstreamer.StartSnapshot(ctx, e.cp, vstreamer.SnapshotOptions{
+			Tables:          []string{table},
+			LockWaitTimeout: e.cfg.LockWaitTimeout,
+		})
+		if err != nil {
+			return nil, replication.Position{}, err
+		}
 	}
 	defer snap.Close()
 	conn := snap.Conns[0]
@@ -215,6 +226,10 @@ func (e *Engine) seedValue(ctx context.Context, in *instance, c *chunkScan) (Val
 			c.key = key
 			if !ok {
 				c.batch = 0
+			} else if !e.cfg.LockChunks {
+				if c.pk, err = lockFreeKeys(conn, e.collEnv, table); err != nil {
+					return nil, replication.Position{}, err
+				}
 			}
 		}
 		if c.batch > 0 {
@@ -252,4 +267,39 @@ func checkNoCascadingFK(conn *mysql.Conn, dbName, table string) error {
 			"table %s has a cascading foreign key (%s), whose changes the binlog doesn't carry", table, qr.Rows[0][0].ToString()))
 	}
 	return nil
+}
+
+// lockFreeSnapshot takes a lock-free snapshot for a later chunk of a chunked
+// seed, and sets c's window from the stream (see lockfree.go). It returns a
+// nil Snapshot if the chunk must take a locked one instead.
+func (e *Engine) lockFreeSnapshot(ctx context.Context, in *instance, c *chunkScan) (*vstreamer.Snapshot, error) {
+	hooks := lockFreeHooks.Load()
+	var pause func()
+	if hooks != nil {
+		pause = hooks.pause
+	}
+	snap, low, high, err := vstreamer.StartLockFreeSnapshot(ctx, e.cp, pause)
+	if err == nil {
+		var w *lockFreeWindow
+		if w, err = in.waitLockFreeWindow(ctx, c.gen, c.pk, low, high, e.cfg.LockWaitTimeout); err == nil {
+			if c.skip, err = w.skip(); err == nil {
+				if hooks != nil && hooks.window != nil {
+					hooks.window(len(w.touched), len(w.base))
+				}
+				c.base = w.base
+				e.stats.chunkSnapshot("lock-free")
+				return snap, nil
+			}
+		}
+		snap.Close()
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if _, stopped := errors.AsType[*copyStoppedError](err); stopped {
+		return nil, err
+	}
+	log.Info("Maintained-state chunk takes a locked snapshot", slog.String("instance", in.spec.Key().String()), slog.Any("reason", err))
+	e.stats.chunkSnapshot("fallback")
+	return nil, nil
 }

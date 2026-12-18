@@ -28,6 +28,7 @@ import (
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/collations/colldata"
 	"vitess.io/vitess/go/sqltypes"
+	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -223,6 +224,14 @@ type chunkScan struct {
 	batch int
 	// deadline is when the chunk stops reading.
 	deadline time.Time
+	// pk is the primary key's columns, if the chunks after the first can
+	// take lock-free snapshots (see lockfree.go).
+	pk []string
+	// skip, for a chunk from a lock-free snapshot, reports whether the scan
+	// leaves a row out, given its primary key's values; base are the states
+	// of those rows at the chunk's position.
+	skip func(pk []sqltypes.Value) (bool, error)
+	base []*binlogdatapb.RowChange
 
 	// Set by scan.
 	// through is the last key the chunk read; it is valid if any row was
@@ -240,7 +249,22 @@ type chunkScan struct {
 // MySQL finds equal to it. It returns a chunkOrderError if not.
 func (c *chunkScan) scan(ctx context.Context, conn *mysql.Conn, table string, exprs []string, fn func([]sqltypes.Value) error) error {
 	n := len(exprs)
-	sel := "select " + strings.Join(exprs, ", ") + ", " + c.key.ident() + " from " + sqlparser.String(sqlparser.NewIdentifierCS(table))
+	extra := []string{c.key.ident()}
+	if c.skip != nil {
+		for _, name := range c.pk {
+			extra = append(extra, sqlparser.String(sqlparser.NewIdentifierCI(name)))
+		}
+	}
+	sel := "select " + strings.Join(exprs, ", ") + ", " + strings.Join(extra, ", ") + " from " + sqlparser.String(sqlparser.NewIdentifierCS(table))
+	// keep reports whether the scan passes a row on: a lock-free chunk
+	// leaves out the rows its window touched.
+	keep := func(row []sqltypes.Value) (bool, error) {
+		if c.skip == nil {
+			return true, nil
+		}
+		skipped, err := c.skip(row[n+1:])
+		return !skipped, err
+	}
 	lo := c.after
 	disorder := func(a, b keyVal) error {
 		return &chunkOrderError{table: table, column: c.key.name, a: c.key.format(a), b: c.key.format(b)}
@@ -287,12 +311,18 @@ func (c *chunkScan) scan(ctx context.Context, conn *mysql.Conn, table string, ex
 			}
 			prev, hasPrev = k, true
 			if c.key.unique {
+				if ok, err := keep(row); !ok || err != nil {
+					return err
+				}
 				return fn(row[:n])
 			}
 			if order != 0 {
 				if err := flush(); err != nil {
 					return err
 				}
+			}
+			if ok, err := keep(row); !ok || err != nil {
+				return err
 			}
 			held = append(held, cloneRow(row[:n]))
 			return nil
@@ -324,6 +354,9 @@ func (c *chunkScan) scan(ctx context.Context, conn *mysql.Conn, table string, ex
 					if err == nil {
 						err = disorder(prev, k)
 					}
+					return err
+				}
+				if ok, err := keep(row); !ok || err != nil {
 					return err
 				}
 				reread++
