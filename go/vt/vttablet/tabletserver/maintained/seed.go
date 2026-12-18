@@ -274,11 +274,11 @@ func checkNoCascadingFK(conn *mysql.Conn, dbName, table string) error {
 // nil Snapshot if the chunk must take a locked one instead.
 func (e *Engine) lockFreeSnapshot(ctx context.Context, in *instance, c *chunkScan) (*vstreamer.Snapshot, error) {
 	hooks := lockFreeHooks.Load()
-	var pause func()
+	opts := vstreamer.LockFreeSnapshotOptions{After: in.chunkBufferStart(c.gen), Wait: e.cfg.LockWaitTimeout}
 	if hooks != nil {
-		pause = hooks.pause
+		opts.Pause = hooks.pause
 	}
-	snap, low, high, err := vstreamer.StartLockFreeSnapshot(ctx, e.cp, pause)
+	snap, low, high, err := vstreamer.StartLockFreeSnapshot(ctx, e.cp, opts)
 	if err == nil {
 		var w *lockFreeWindow
 		if w, err = in.waitLockFreeWindow(ctx, c.gen, c.pk, low, high, e.cfg.LockWaitTimeout); err == nil {

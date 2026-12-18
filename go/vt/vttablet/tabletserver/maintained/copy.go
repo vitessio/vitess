@@ -85,6 +85,17 @@ func (in *instance) startChunkBuffer(gen uint64, limit int) {
 	c.buf = &chunkBuffer{start: in.pos, limit: limit}
 }
 
+// chunkBufferStart returns where the chunked seed gen's buffer started, or
+// a zero position if it has none.
+func (in *instance) chunkBufferStart(gen uint64) replication.Position {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if c := in.copy; c != nil && c.gen == gen && c.buf != nil {
+		return c.buf.start
+	}
+	return replication.Position{}
+}
+
 func (b *chunkBuffer) add(rc *binlogdatapb.RowChange) {
 	if b.unusable {
 		return

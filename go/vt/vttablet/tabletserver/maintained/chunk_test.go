@@ -71,6 +71,10 @@ type seedMode struct {
 	// widen pauses each lock-free snapshot, so that its window between
 	// low and high holds transactions.
 	widen bool
+	// groupCommit delays each binlog group commit and writes from more
+	// connections, so GTIDs stay owned, and commits share groups, while
+	// lock-free snapshots are taken.
+	groupCommit bool
 }
 
 func newChunkEngineMode(t *testing.T, name string, streamer Streamer, batch int, mode seedMode) *Engine {
@@ -125,6 +129,7 @@ func TestEngineChunkedSeedUnderWrites(t *testing.T) {
 	}{
 		// Lock-free snapshots, with windows that hold transactions.
 		{"lock-free", seedMode{buffer: DefaultConfig().SeedChunkBuffer, widen: true}},
+		{"lock-free-group-commit", seedMode{buffer: DefaultConfig().SeedChunkBuffer, groupCommit: true}},
 		{"locked", seedMode{buffer: DefaultConfig().SeedChunkBuffer, lock: true}},
 		// Without a buffer, every chunk takes a locked snapshot and
 		// restarts the stream.
@@ -237,11 +242,21 @@ func TestEngineChunkedSeedKeyTypes(t *testing.T) {
 func chunkedSeedUnderWrites(t *testing.T, table, column string, batch, minChunks int, mode seedMode, write func(*rand.Rand) string) {
 	t.Helper()
 	var touched, windows atomic.Int64
-	if mode.widen {
-		t.Cleanup(SetLockFreeHooksForTesting(func() { time.Sleep(3 * time.Millisecond) }, func(n, _ int) {
+	if mode.widen || mode.groupCommit {
+		pause := func() {}
+		if mode.widen {
+			pause = func() { time.Sleep(3 * time.Millisecond) }
+		}
+		t.Cleanup(SetLockFreeHooksForTesting(pause, func(n, _ int) {
 			windows.Add(1)
 			touched.Add(int64(n))
 		}))
+	}
+	writers := 3
+	if mode.groupCommit {
+		writers = 12
+		exec(t, "set global binlog_group_commit_sync_delay = 2000")
+		t.Cleanup(func() { exec(t, "set global binlog_group_commit_sync_delay = 0") })
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -249,7 +264,7 @@ func chunkedSeedUnderWrites(t *testing.T, table, column string, batch, minChunks
 	go func() {
 		defer close(done)
 		var wg sync.WaitGroup
-		for w := range 3 {
+		for w := range writers {
 			wg.Go(func() {
 				conn, err := appConnect(context.Background())
 				//nolint:testifylint // require cannot end the test from a goroutine
@@ -290,7 +305,7 @@ func chunkedSeedUnderWrites(t *testing.T, table, column string, batch, minChunks
 	default:
 		assert.Zero(t, lockFree, "lock-free chunks")
 	}
-	if mode.widen {
+	if mode.widen || mode.groupCommit {
 		assert.Positive(t, touched.Load(), "rows the lock-free windows left out")
 	}
 	switch {

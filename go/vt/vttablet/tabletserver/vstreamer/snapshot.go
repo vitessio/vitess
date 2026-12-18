@@ -26,6 +26,7 @@ import (
 
 	"vitess.io/vitess/go/mysql"
 	"vitess.io/vitess/go/mysql/replication"
+	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/dbconfigs"
 	"vitess.io/vitess/go/vt/log"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
@@ -170,9 +171,8 @@ func StartSnapshot(ctx context.Context, cp dbconfigs.Connector, opts SnapshotOpt
 // The returned Snapshot's Position is low. It needs MySQL's GTID sets; with
 // another flavor, or a gtid_owned it can't parse, it returns an error.
 //
-// pause, if set, is called after low is read and after the snapshot starts,
-// so that tests can widen the window between low and high.
-func StartLockFreeSnapshot(ctx context.Context, cp dbconfigs.Connector, pause func()) (_ *Snapshot, low, high replication.Position, err error) {
+// See LockFreeSnapshotOptions for opts.
+func StartLockFreeSnapshot(ctx context.Context, cp dbconfigs.Connector, opts LockFreeSnapshotOptions) (_ *Snapshot, low, high replication.Position, err error) {
 	snap := &Snapshot{cp: cp}
 	ok := false
 	defer func() {
@@ -188,17 +188,25 @@ func StartLockFreeSnapshot(ctx context.Context, cp dbconfigs.Connector, pause fu
 	stop := KillOnDone(ctx, cp, conn)
 	defer stop()
 
+	if !opts.After.IsZero() && opts.Wait > 0 {
+		// The result says whether the wait timed out; either way, low is
+		// read next, and the caller checks it against After.
+		q := fmt.Sprintf("select wait_for_executed_gtid_set(%s, %.3f)", sqltypes.EncodeStringSQL(opts.After.GTIDSet.String()), opts.Wait.Seconds())
+		if _, err := conn.ExecuteFetch(q, 1, false); err != nil {
+			return nil, low, high, err
+		}
+	}
 	if low, err = conn.PrimaryPosition(); err != nil {
 		return nil, low, high, err
 	}
-	if pause != nil {
-		pause()
+	if opts.Pause != nil {
+		opts.Pause()
 	}
 	if err := beginSnapshotTransaction(conn); err != nil {
 		return nil, low, high, err
 	}
-	if pause != nil {
-		pause()
+	if opts.Pause != nil {
+		opts.Pause()
 	}
 	qr, err := conn.ExecuteFetch("select @@global.gtid_owned", 1, false)
 	if err != nil {
@@ -226,6 +234,22 @@ func StartLockFreeSnapshot(ctx context.Context, cp dbconfigs.Connector, pause fu
 	snap.Position = low
 	ok = true
 	return snap, low, high, nil
+}
+
+// LockFreeSnapshotOptions configures StartLockFreeSnapshot.
+type LockFreeSnapshotOptions struct {
+	// After, if set, is a position low should include: before it reads
+	// low, StartLockFreeSnapshot waits up to Wait for gtid_executed to
+	// include After. MySQL can send a transaction to binlog streams before
+	// it adds the transaction's GTID to gtid_executed: between its group
+	// commit's sync and commit stages, which on a semi-sync primary include
+	// waiting for a replica's acknowledgment. So a stream's position, read
+	// just before the snapshot, can be ahead of gtid_executed.
+	After replication.Position
+	Wait  time.Duration
+	// Pause, if set, is called after low is read and after the snapshot
+	// starts, so that tests can widen the window between low and high.
+	Pause func()
 }
 
 // ParseGTIDOwned parses @@global.gtid_owned, a list of GTIDs each followed

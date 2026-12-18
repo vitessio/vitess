@@ -19,6 +19,8 @@ package vstreamer
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -221,7 +223,7 @@ func TestStartLockFreeSnapshot(t *testing.T) {
 	}()
 
 	var pauses int
-	snap, low, high, err := StartLockFreeSnapshot(t.Context(), cp, func() { pauses++ })
+	snap, low, high, err := StartLockFreeSnapshot(t.Context(), cp, LockFreeSnapshotOptions{Pause: func() { pauses++ }})
 	require.NoError(t, err)
 	defer snap.Close()
 	assert.Equal(t, 2, pauses)
@@ -236,6 +238,45 @@ func TestStartLockFreeSnapshot(t *testing.T) {
 	qr, err = snap.Conns[0].ExecuteFetch("select count(*) from snap_lf", 1, false)
 	require.NoError(t, err)
 	assert.Equal(t, "1", qr.Rows[0][0].ToString())
+
+	// After: a GTID that never reaches gtid_executed times the wait out,
+	// and low still lacks it.
+	after := replication.Position{GTIDSet: low.GTIDSet.Union(owned)}
+	start := time.Now()
+	snap2, low2, _, err := StartLockFreeSnapshot(t.Context(), cp, LockFreeSnapshotOptions{After: after, Wait: 300 * time.Millisecond})
+	require.NoError(t, err)
+	snap2.Close()
+	assert.GreaterOrEqual(t, time.Since(start), 300*time.Millisecond)
+	assert.False(t, low2.AtLeast(after))
+
+	// The next GTID, executed while the snapshot waits for it, is in low.
+	// (Committing the owned GTID instead would leave a gap in
+	// gtid_executed, which other tests don't expect.)
+	for _, q := range []string{"rollback", "set gtid_next = 'automatic'"} {
+		_, err := owner.ExecuteFetch(q, 0, false)
+		require.NoError(t, err, q)
+	}
+	pos := primaryPosition(t)
+	index := strings.LastIndexByte(pos, '-')
+	last, err := strconv.Atoi(pos[index+1:])
+	require.NoError(t, err, pos)
+	next, err := replication.DecodePosition(pos[:index+1] + strconv.Itoa(last+1))
+	require.NoError(t, err)
+	after = next
+	inserted := make(chan error, 1)
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		_, err := owner.ExecuteFetch("insert into snap_lf values (2)", 0, false)
+		inserted <- err
+	}()
+	snap3, low3, _, err := StartLockFreeSnapshot(t.Context(), cp, LockFreeSnapshotOptions{After: after, Wait: 10 * time.Second})
+	require.NoError(t, <-inserted)
+	require.NoError(t, err)
+	defer snap3.Close()
+	assert.True(t, low3.AtLeast(after), "low %v lacks %v", low3, after)
+	qr, err = snap3.Conns[0].ExecuteFetch("select count(*) from snap_lf", 1, false)
+	require.NoError(t, err)
+	assert.Equal(t, "2", qr.Rows[0][0].ToString())
 }
 
 func TestParseGTIDOwned(t *testing.T) {
