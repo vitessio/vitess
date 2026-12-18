@@ -1591,3 +1591,23 @@ func benchmarkNormalization(b *testing.B, sqls []string) {
 		}
 	}
 }
+
+func TestSystemSchema(t *testing.T) {
+	for _, name := range []string{
+		"information_schema", "INFORMATION_SCHEMA", "Information_Schema",
+		"performance_schema", "PERFORMANCE_SCHEMA",
+		"sys", "SYS",
+		"mysql", "MySQL",
+	} {
+		assert.True(t, SystemSchema(name), name)
+	}
+
+	for _, name := range []string{
+		"", "ks", "mysql2", "sys_", "information-schema",
+		// Unicode case folding matches U+017F (long s) with "s"; MySQL
+		// treats these as ordinary database names.
+		"myſql", "MYſQL", "ſyſ", "ſys", "information_ſchema", "performance_ſchema",
+	} {
+		assert.False(t, SystemSchema(name), name)
+	}
+}
