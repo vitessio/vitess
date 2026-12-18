@@ -180,13 +180,14 @@ func NewFromString(s string) (d Decimal, err error) {
 		}
 		i++
 	}
+	start := i
 next:
 	for i < maxLen {
 		switch {
-		case s[i] == '-':
-			// Negative sign is allowed at the start and at the start
+		case s[i] == '-' || s[i] == '+':
+			// A sign is allowed at the start and at the start
 			// of the exponent.
-			if i != 0 && expPos == -1 && i != expPos+1 {
+			if i != start && i != expPos+1 {
 				break next
 			}
 		case s[i] >= '0' && s[i] <= '9':
@@ -210,19 +211,24 @@ next:
 		i++
 	}
 
+	// fastparse takes a '-' but not a '+'
+	if start < i && s[start] == '+' {
+		start++
+	}
+
 	// If we have a small total string or until the first dot,
 	// we can fast parse it as an integer.
 	var si string
 	switch {
 	case dotPos == -1 && expPos == -1:
-		si = s[:i]
+		si = s[start:i]
 	case expPos == -1:
-		si = s[:dotPos] + s[dotPos+1:i]
+		si = s[start:dotPos] + s[dotPos+1:i]
 		exp -= int64(i - dotPos - 1)
 	case dotPos == -1:
-		si = s[:expPos]
+		si = s[start:expPos]
 	default:
-		si = s[:dotPos] + s[dotPos+1:expPos]
+		si = s[start:dotPos] + s[dotPos+1:expPos]
 		exp -= int64(expPos - dotPos - 1)
 	}
 
@@ -237,7 +243,7 @@ next:
 
 	var expOverflow bool
 	if expPos != -1 {
-		e, _ := fastparse.ParseInt64(s[expPos+1:i], 10)
+		e, _ := fastparse.ParseInt64(strings.TrimPrefix(s[expPos+1:i], "+"), 10)
 		switch {
 		case e > ExponentLimit:
 			e = ExponentLimit

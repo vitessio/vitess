@@ -152,7 +152,13 @@ func (qb *queryBuilder) addPredicate(expr sqlparser.Expr) {
 	}
 
 	for _, exp := range sqlparser.SplitAndExpression(nil, expr) {
-		addPred(exp)
+		// the predicates that need no table, as on a recursive CTE alone, are ANDed in their containers
+		if jp, ok := exp.(*predicates.JoinPredicate); ok {
+			exp = jp.Current()
+		}
+		if exp != nil {
+			addPred(exp)
+		}
 	}
 }
 
@@ -632,6 +638,9 @@ func buildApplyJoin(op *ApplyJoin, qb *queryBuilder) {
 	case qbR.stmt == nil:
 		// do nothing
 	case qb.stmt == nil:
+		if pred != nil {
+			panic(vterrors.VT12001("outer join condition on a recursive CTE reference"))
+		}
 		qb.stmt = qbR.stmt
 	default:
 		qb.joinWith(qbR, pred, op.JoinType)
