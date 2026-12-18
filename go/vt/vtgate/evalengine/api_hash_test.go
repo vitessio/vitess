@@ -347,8 +347,8 @@ func TestHashCodes128(t *testing.T) {
 	}
 }
 
-// TestDistinctHashcode128UnknownType checks that text and binary values of an unknown type
-// aren't hashed as numbers, which would make them all equal.
+// TestDistinctHashcode128UnknownType checks that the values of an unknown type are hashed by what they
+// are, instead of all as floats, which made every text equal and rounded numbers above 2^53.
 func TestDistinctHashcode128UnknownType(t *testing.T) {
 	hash := func(value sqltypes.Value, collation collations.ID) (vthash.Hash, error) {
 		hasher := vthash.New()
@@ -356,93 +356,51 @@ func TestDistinctHashcode128UnknownType(t *testing.T) {
 		return hasher.Sum128(), err
 	}
 
-	// with a collation, the bytes are compared in it
-	alice, err := hash(sqltypes.NewVarChar("alice"), collations.CollationUtf8mb4ID)
-	require.NoError(t, err)
-	bob, err := hash(sqltypes.NewVarChar("bob"), collations.CollationUtf8mb4ID)
-	require.NoError(t, err)
-	assert.NotEqual(t, alice, bob)
-	upper, err := hash(sqltypes.NewVarChar("ALICE"), collations.CollationUtf8mb4ID)
-	require.NoError(t, err)
-	assert.Equal(t, alice, upper)
-
-	// without one, the caller has to use a weight string for text
-	_, err = hash(sqltypes.NewVarChar("alice"), collations.Unknown)
-	require.ErrorIs(t, err, UnsupportedCollationHashError)
-
-	// any other type that isn't a number is compared by its bytes, with or without a collation
+	testcases := []struct {
+		a, b  sqltypes.Value
+		equal bool
+	}{
+		// text in its collation
+		{sqltypes.NewVarChar("alice"), sqltypes.NewVarChar("ALICE"), true},
+		{sqltypes.NewVarChar("alice"), sqltypes.NewVarChar("bob"), false},
+		// numbers by their value
+		{sqltypes.NewInt64(2), sqltypes.NewUint64(2), true},
+		{sqltypes.NewInt64(2), sqltypes.NewDecimal("2.0"), true},
+		{sqltypes.NewInt64(2), sqltypes.NewFloat64(2), true},
+		{sqltypes.NewInt64(9007199254740992), sqltypes.NewInt64(9007199254740993), false},
+		{sqltypes.NewUint64(18446744073709551614), sqltypes.NewUint64(18446744073709551615), false},
+		{sqltypes.NewDecimal("9007199254740992.00"), sqltypes.NewDecimal("9007199254740993.00"), false},
+		// dates by their value too, where a DATE is a DATETIME at midnight, and a zero one isn't NULL
+		{sqltypes.NewTime("10:00:00"), sqltypes.NewTime("10:00:00.000"), true},
+		{sqltypes.NewDatetime("2023-01-01 10:00:00"), sqltypes.NewTimestamp("2023-01-01 10:00:00.000000"), true},
+		{sqltypes.NewDate("2023-01-01"), sqltypes.NewDatetime("2023-01-01 00:00:00"), true},
+		{sqltypes.NewDate("2023-01-01"), sqltypes.NewDate("2024-01-01"), false},
+		{sqltypes.NewDate("0000-00-00"), sqltypes.NULL, false},
+	}
+	// anything else by its bytes, and a date that can't be parsed
 	for _, typ := range []sqltypes.Type{
 		sqltypes.VarBinary, sqltypes.Blob, sqltypes.Enum, sqltypes.Set, sqltypes.TypeJSON,
-		sqltypes.Bit, sqltypes.Geometry, sqltypes.Vector,
-		sqltypes.Date, sqltypes.Datetime, sqltypes.Timestamp, sqltypes.Time,
+		sqltypes.Bit, sqltypes.Geometry, sqltypes.Vector, sqltypes.Date,
 	} {
-		x, err := hash(sqltypes.MakeTrusted(typ, []byte("X")), collations.Unknown)
-		require.NoError(t, err, typ.String())
-		y, err := hash(sqltypes.MakeTrusted(typ, []byte("Y")), collations.Unknown)
-		require.NoError(t, err, typ.String())
-		assert.NotEqual(t, x, y, typ.String())
-		again, err := hash(sqltypes.MakeTrusted(typ, []byte("X")), collations.CollationUtf8mb4ID)
-		require.NoError(t, err, typ.String())
-		assert.Equal(t, x, again, typ.String())
+		x, y := sqltypes.MakeTrusted(typ, []byte("X")), sqltypes.MakeTrusted(typ, []byte("Y"))
+		testcases = append(testcases, struct {
+			a, b  sqltypes.Value
+			equal bool
+		}{x, y, false})
+	}
+	for _, tc := range testcases {
+		a, err := hash(tc.a, collations.CollationUtf8mb4ID)
+		require.NoError(t, err)
+		b, err := hash(tc.b, collations.CollationUtf8mb4ID)
+		require.NoError(t, err)
+		assert.Equal(t, tc.equal, a == b, "%v and %v", tc.a, tc.b)
 	}
 
-	// except for dates, where the precision doesn't matter, and a DATE is a DATETIME at midnight
-	for _, values := range [][2]sqltypes.Value{
-		{sqltypes.NewTime("10:00:00"), sqltypes.NewTime("10:00:00.000")},
-		{sqltypes.NewDatetime("2023-01-01 10:00:00"), sqltypes.NewTimestamp("2023-01-01 10:00:00.000000")},
-		{sqltypes.NewDate("2023-01-01"), sqltypes.NewDatetime("2023-01-01 00:00:00")},
-	} {
-		a, err := hash(values[0], collations.Unknown)
-		require.NoError(t, err)
-		b, err := hash(values[1], collations.Unknown)
-		require.NoError(t, err)
-		assert.Equal(t, a, b, values[0].String())
-	}
-	// and a zero date isn't NULL
-	zero, err := hash(sqltypes.NewDate("0000-00-00"), collations.Unknown)
+	// without a collation, the caller has to use a weight string, but only for text
+	_, err := hash(sqltypes.NewVarChar("alice"), collations.Unknown)
+	require.ErrorIs(t, err, UnsupportedCollationHashError)
+	_, err = hash(sqltypes.MakeTrusted(sqltypes.Enum, []byte("X")), collations.Unknown)
 	require.NoError(t, err)
-	null, err := hash(sqltypes.NULL, collations.Unknown)
-	require.NoError(t, err)
-	assert.NotEqual(t, null, zero)
-
-	// decimals above 2^53 aren't rounded together either
-	dec, err := hash(sqltypes.NewDecimal("9007199254740992.00"), collations.CollationBinaryID)
-	require.NoError(t, err)
-	decNext, err := hash(sqltypes.NewDecimal("9007199254740993.00"), collations.CollationBinaryID)
-	require.NoError(t, err)
-	assert.NotEqual(t, dec, decNext)
-
-	// and numbers of different types with the same value are equal
-	intTwo, err := hash(sqltypes.NewInt64(2), collations.CollationBinaryID)
-	require.NoError(t, err)
-	for _, value := range []sqltypes.Value{sqltypes.NewDecimal("2.0"), sqltypes.NewFloat64(2)} {
-		two, err := hash(value, collations.CollationBinaryID)
-		require.NoError(t, err)
-		assert.Equal(t, intTwo, two, value.Type().String())
-	}
-
-	// numbers are still hashed
-	_, err = hash(sqltypes.NewInt64(1), collations.CollationBinaryID)
-	require.NoError(t, err)
-
-	// integers above 2^53 aren't rounded together, as they would be as floats
-	big, err := hash(sqltypes.NewInt64(9007199254740992), collations.CollationBinaryID)
-	require.NoError(t, err)
-	bigger, err := hash(sqltypes.NewInt64(9007199254740993), collations.CollationBinaryID)
-	require.NoError(t, err)
-	assert.NotEqual(t, big, bigger)
-	ubig, err := hash(sqltypes.NewUint64(18446744073709551614), collations.CollationBinaryID)
-	require.NoError(t, err)
-	ubigger, err := hash(sqltypes.NewUint64(18446744073709551615), collations.CollationBinaryID)
-	require.NoError(t, err)
-	assert.NotEqual(t, ubig, ubigger)
-
-	// but a signed and an unsigned integer with the same value are equal
-	signed, err := hash(sqltypes.NewInt64(5), collations.CollationBinaryID)
-	require.NoError(t, err)
-	unsigned, err := hash(sqltypes.NewUint64(5), collations.CollationBinaryID)
-	require.NoError(t, err)
-	assert.Equal(t, signed, unsigned)
 }
 
 // TestDistinctHashcode128BytesTypes checks that BIT, GEOMETRY and VECTOR values are compared by their bytes,

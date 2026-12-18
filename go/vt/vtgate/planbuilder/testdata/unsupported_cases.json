@@ -565,8 +565,8 @@
     "plan": "VT12001: unsupported: row comparison with an unmergable subquery in a predicate with other subqueries"
   },
   {
-    "comment": "GROUP BY an expression over a recursive CTE with a column list, whose seed selects the same expression",
-    "query": "with recursive c(n, m) as (select id, id + 1 from user where id = 1 union all select t.col, c.m from c join user t on t.id = c.n) select count(*) from c group by n + 1",
+    "comment": "GROUP BY an expression over a recursive CTE with a column list",
+    "query": "with recursive c(n, m) as (select id + 1 as m, id as n from user where id = 1 union all select c.n, t.col from c join user t on t.id = c.m) select count(*) from c group by n + 1",
     "plan": "VT12001: unsupported: expression over recursive CTE columns: n + 1"
   }
 ]

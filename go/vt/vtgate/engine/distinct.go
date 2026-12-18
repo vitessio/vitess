@@ -99,7 +99,7 @@ func (pt *probeTable) hashCodeForRow(inputRow sqltypes.Row) (vthash.Hash, error)
 		value := inputRow[checkCol.Col]
 		byBytes := checkCol.WsCol != nil && *checkCol.WsCol == checkCol.Col
 		if byBytes && sqltypes.IsDateOrTime(value.Type()) {
-			// a recursive CTE's term returns the previous row's date as text, which has the same bytes
+			// a recursive CTE's term can return the same date as text
 			evalengine.HashRawBytes128(&hasher, value)
 			continue
 		}

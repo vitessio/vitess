@@ -245,8 +245,8 @@ func DistinctHashcode128(hash *vthash.Hasher, v sqltypes.Value, collation collat
 		// sqltypes.Unknown would take the float path, which loses precision above 2^53
 		return NullsafeHashcode128(hash, v, collation, sqltypes.Decimal, sqlmode, values)
 	case coerceTo == sqltypes.Unknown && !sqltypes.IsText(v.Type()):
-		// only text needs a collation, or the weight string that the caller has instead. For a MIN or
-		// MAX that VTGate computes, which is never text, that one can be of another row.
+		// only text needs a collation or a weight string, and the weight string next to a MIN or MAX
+		// that VTGate computes can be another row's
 		if sqltypes.IsDateOrTime(v.Type()) {
 			// 10:00:00 and 10:00:00.000 are equal, and so are a DATE and a DATETIME at midnight
 			if e, err := valueToEval(v, collationBinary, nil); err == nil {

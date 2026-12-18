@@ -675,6 +675,12 @@ func (r *Route) AddWSColumn(ctx *plancontext.PlanningContext, offset int, _ bool
 
 	ok, foundOffset := addWSColumnToInput(ctx, r.Source, offset)
 	if !ok {
+		if slices.ContainsFunc(r.Source.GetOrdering(ctx), func(order OrderBy) bool {
+			return r.FindCol(ctx, order.SimplifiedExpr, true) < 0
+		}) {
+			// the derived table would hide a column to order by that isn't selected, so select it first
+			r.planOffsets(ctx)
+		}
 		src := wrapInDerivedProjection(ctx, r.Source)
 		r.Source = src
 		return src.AddWSColumn(ctx, offset, true)
@@ -774,7 +780,7 @@ func isSpecialOrderBy(o OrderBy) bool {
 
 func (r *Route) planOffsets(ctx *plancontext.PlanningContext) Operator {
 	// if operator is returning data from a single shard, we don't need to do anything more
-	if r.IsSingleShard() {
+	if r.IsSingleShard() || len(r.Ordering) > 0 {
 		return nil
 	}
 

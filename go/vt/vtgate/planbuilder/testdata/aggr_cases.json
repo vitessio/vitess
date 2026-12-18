@@ -7522,39 +7522,70 @@
     }
   },
   {
-    "comment": "DISTINCT over an aggregate that vtgate can't type compares it by its weight string, not in the connection's collation",
-    "query": "select distinct m from (select max(name) as m from user group by col) t",
+    "comment": "DISTINCT over aggregates of an unknown type, of another collation, and without a weight string",
+    "query": "select distinct max(u.name), max(u.textcol1), group_concat(u.name), null from user u join user_extra ue on u.col = ue.col group by u.foo",
     "plan": {
       "Type": "Complex",
       "QueryType": "SELECT",
-      "Original": "select distinct m from (select max(name) as m from user group by col) t",
+      "Original": "select distinct max(u.name), max(u.textcol1), group_concat(u.name), null from user u join user_extra ue on u.col = ue.col group by u.foo",
       "Instructions": {
         "OperatorType": "Distinct",
         "Collations": [
-          "(0:1)"
+          "(0:6)",
+          "1: latin1_swedish_ci",
+          "(2:2)",
+          "3"
         ],
-        "ResultColumns": 1,
+        "ResultColumns": 4,
         "Inputs": [
           {
-            "OperatorType": "SimpleProjection",
-            "Columns": "0,2",
+            "OperatorType": "Aggregate",
+            "Variant": "Ordered",
+            "Aggregates": "max(0|6) AS max(u.name), max(1 COLLATE latin1_swedish_ci) AS max(u.textcol1), group_concat(2) AS group_concat(u.name), constant_aggr(null) AS null",
+            "GroupBy": "(4|5)",
             "Inputs": [
               {
-                "OperatorType": "Aggregate",
-                "Variant": "Ordered",
-                "Aggregates": "max(0|2) AS m",
-                "GroupBy": "1",
+                "OperatorType": "Projection",
+                "Expressions": [
+                  ":0 as name",
+                  ":1 as textcol1",
+                  ":0 as name",
+                  "null as null",
+                  ":2 as foo",
+                  ":3 as weight_string(u.foo)",
+                  ":4 as weight_string(u.`name`)"
+                ],
                 "Inputs": [
                   {
-                    "OperatorType": "Route",
-                    "Variant": "Scatter",
-                    "Keyspace": {
-                      "Name": "user",
-                      "Sharded": true
+                    "OperatorType": "Join",
+                    "Variant": "Join",
+                    "JoinColumnIndexes": "L:0,L:1,L:2,L:4,L:5",
+                    "JoinVars": {
+                      "u_col": 3
                     },
-                    "FieldQuery": "select max(`name`) as m, col, weight_string(max(`name`)) from `user` where 1 != 1 group by col",
-                    "OrderBy": "1 ASC",
-                    "Query": "select max(`name`) as m, col, weight_string(max(`name`)) from `user` group by col order by col asc"
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select u.`name`, u.textcol1, u.foo, u.col, weight_string(u.foo), weight_string(u.`name`) from `user` as u where 1 != 1",
+                        "OrderBy": "(2|4) ASC",
+                        "Query": "select u.`name`, u.textcol1, u.foo, u.col, weight_string(u.foo), weight_string(u.`name`) from `user` as u order by u.foo asc"
+                      },
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select 1 from user_extra as ue where 1 != 1",
+                        "Query": "select 1 from user_extra as ue where ue.col = :u_col /* INT16 */"
+                      }
+                    ]
                   }
                 ]
               }
@@ -7563,7 +7594,8 @@
         ]
       },
       "TablesUsed": [
-        "user.user"
+        "user.user",
+        "user.user_extra"
       ]
     }
   }

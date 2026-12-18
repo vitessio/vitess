@@ -37,12 +37,12 @@ func CoerceTo(value sqltypes.Value, typ Type, sqlmode SQLMode) (sqltypes.Value, 
 	return evalToSQLValueWithType(cast, typ), nil
 }
 
-// CastToIntegral converts a number, or text that holds one, to the integral type typ the way MySQL
-// does when it stores the value in a column of that type, so 1.5 becomes 2. A value that MySQL
-// rejects in strict mode, which vttablet enforces by default, is an error. Any other value, such as
-// a BIT, an ENUM or a DATE, and any value for a YEAR, is unsupported, as MySQL converts it by rules
-// of its own.
+// CastToIntegral converts a number, or text that holds one, to an integral type as MySQL does when it
+// stores the value in a column of that type, so 1.5 becomes 2. A value that MySQL rejects in strict
+// mode is an error. MySQL converts other values, such as a BIT or an ENUM, and any value for a YEAR,
+// by rules of their own, so they are unsupported.
 func CastToIntegral(value sqltypes.Value, typ sqltypes.Type) (sqltypes.Value, error) {
+	name, size := integralName(typ)
 	// A decimal keeps integers exact, where a float64 would round them above 2^53.
 	var dec decimal.Decimal
 	var err error
@@ -63,7 +63,6 @@ func CastToIntegral(value sqltypes.Value, typ sqltypes.Type) (sqltypes.Value, er
 	case value.IsText(), value.IsBinary():
 		dec, err = decimal.NewFromString(value.RawStr())
 	default:
-		name, _ := integralName(typ)
 		return sqltypes.Value{}, vterrors.VT12001(fmt.Sprintf("converting %s to %s", value.Type(), name))
 	}
 	if err != nil {
@@ -71,10 +70,9 @@ func CastToIntegral(value sqltypes.Value, typ sqltypes.Type) (sqltypes.Value, er
 	}
 
 	dec = dec.Round(0)
-	_, size := integralName(typ)
 	if sqltypes.IsUnsigned(typ) {
 		u, ok := dec.Uint64()
-		if !ok || dec.Sign() < 0 || bits.Len64(u) > size {
+		if !ok || bits.Len64(u) > size {
 			return sqltypes.Value{}, outOfRangeError(value, typ)
 		}
 		return sqltypes.MakeTrusted(typ, strconv.AppendUint(nil, u, 10)), nil

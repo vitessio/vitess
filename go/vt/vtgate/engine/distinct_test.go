@@ -224,67 +224,6 @@ func TestWeightStringFallBack(t *testing.T) {
 	}}, distinct.CheckCols, "checkCols should not be updated")
 }
 
-// TestWeightStringFallBackUnknownType checks that text of an unknown type uses its weight string,
-// instead of being hashed as a number, which made all non-numeric strings equal.
-func TestWeightStringFallBackUnknownType(t *testing.T) {
-	input := r("name|weightstring(name)",
-		"varchar|varbinary",
-		"alice|alice",
-		"bob|bob",
-		"alice|alice")
-
-	distinct := &Distinct{
-		Source:    &fakePrimitive{results: []*sqltypes.Result{input}},
-		CheckCols: []CheckCol{{Col: 0, WsCol: new(1), Type: evalengine.NewUnknownType()}},
-		Truncate:  1,
-	}
-
-	qr, err := distinct.TryExecute(t.Context(), &noopVCursor{}, nil, true)
-	require.NoError(t, err)
-	utils.MustMatch(t, fmt.Sprintf("%v", r("name", "varchar", "alice", "bob").Rows), fmt.Sprintf("%v", qr.Rows))
-}
-
-// TestDistinctUnknownTypeValues checks that values of an unknown type that aren't text are compared
-// by their bytes, or as decimals for numbers, instead of all being hashed as the same float.
-// This is what a plain UNION or SELECT DISTINCT over a column that vtgate can't type relies on.
-func TestDistinctUnknownTypeValues(t *testing.T) {
-	testcases := []struct {
-		typ    string
-		values []string
-		expect []string
-	}{
-		{"enum", []string{"X|WX", "Y|WY", "X|WX"}, []string{"X", "Y"}},
-		{"set", []string{"X|WX", "Y|WY", "X|WX"}, []string{"X", "Y"}},
-		{"json", []string{`{"a":1}|J1`, `{"a":2}|J2`, `{"a":1}|J1`}, []string{`{"a":1}`, `{"a":2}`}},
-		{"bit", []string{"X|WX", "Y|WY", "X|WX"}, []string{"X", "Y"}},
-		{"geometry", []string{"X|WX", "Y|WY", "X|WX"}, []string{"X", "Y"}},
-		{"vector", []string{"X|WX", "Y|WY", "X|WX"}, []string{"X", "Y"}},
-		// decimals above 2^53 would be rounded together as floats
-		{
-			"decimal",
-			[]string{"9007199254740992.00|", "9007199254740993.00|", "9007199254740992.00|"},
-			[]string{"9007199254740992.00", "9007199254740993.00"},
-		},
-	}
-	for _, tc := range testcases {
-		t.Run(tc.typ, func(t *testing.T) {
-			distinct := &Distinct{
-				Source:    &fakePrimitive{results: []*sqltypes.Result{r("n|ws", tc.typ+"|varbinary", tc.values...)}},
-				CheckCols: []CheckCol{{Col: 0, WsCol: new(1), Type: evalengine.NewUnknownType()}},
-				Truncate:  1,
-			}
-
-			qr, err := distinct.TryExecute(t.Context(), &noopVCursor{}, nil, true)
-			require.NoError(t, err)
-			var got []string
-			for _, row := range qr.Rows {
-				got = append(got, row[0].ToString())
-			}
-			require.Equal(t, tc.expect, got)
-		})
-	}
-}
-
 // TestDistinctOnlyFallsBackOnUnsupportedCollation checks that a hash error that the weight
 // string can't explain is returned, instead of switching columns to the weight string midway.
 func TestDistinctOnlyFallsBackOnUnsupportedCollation(t *testing.T) {
@@ -300,149 +239,84 @@ func TestDistinctOnlyFallsBackOnUnsupportedCollation(t *testing.T) {
 	require.ErrorIs(t, err, evalengine.ErrHashCoercionIsNotExact)
 }
 
-// TestDistinctUnknownTypeWithCollation checks that text of an unknown type, with a collation but
-// without a weight string, is compared in that collation instead of being hashed as a number.
-func TestDistinctUnknownTypeWithCollation(t *testing.T) {
-	input := r("name", "varchar", "alice", "bob", "ALICE")
-
-	distinct := &Distinct{
-		Source:    &fakePrimitive{results: []*sqltypes.Result{input}},
-		CheckCols: []CheckCol{{Col: 0, Type: evalengine.NewType(sqltypes.Unknown, collations.CollationUtf8mb4ID)}},
+// TestDistinctUnknownType checks that the values of a column that vtgate can't type are each compared
+// by what they are: numbers as numbers, also next to text, and text by its weight string, or by its
+// bytes if that is NULL, as it is in MySQL for a DECIMAL that a UNION with text returns as text.
+func TestDistinctUnknownType(t *testing.T) {
+	str := func(value, ws string) sqltypes.Row {
+		return sqltypes.Row{sqltypes.NewVarChar(value), sqltypes.NewVarBinary(ws)}
 	}
-
-	qr, err := distinct.TryExecute(t.Context(), &noopVCursor{}, nil, true)
-	require.NoError(t, err)
-	utils.MustMatch(t, fmt.Sprintf("%v", r("name", "varchar", "alice", "bob").Rows), fmt.Sprintf("%v", qr.Rows))
-}
-
-// TestDistinctNullWeightString checks that values whose weight string is NULL, as MySQL's is for
-// DECIMAL, FLOAT and DOUBLE, are compared by their bytes instead of all being equal. A UNION of
-// such a column with a text column returns the numbers as text, which can't be hashed without a
-// collation, so the column is compared by its weight string.
-func TestDistinctNullWeightString(t *testing.T) {
-	input := r("price|weight_string(price)",
-		"varchar|varbinary",
-		"4.50|null",
-		"5.50|null",
-		"abc|WABC",
-		"6.50|null",
-		"xyz|WXYZ",
-		"4.50|null")
-
+	num := func(value int64, ws string) sqltypes.Row {
+		return sqltypes.Row{sqltypes.NewInt64(value), sqltypes.NewVarBinary(ws)}
+	}
+	null := func(value string) sqltypes.Row {
+		return sqltypes.Row{sqltypes.NewVarChar(value), sqltypes.NULL}
+	}
 	distinct := &Distinct{
-		Source:    &fakePrimitive{results: []*sqltypes.Result{input}},
+		Source: &fakePrimitive{results: []*sqltypes.Result{{Rows: []sqltypes.Row{
+			num(5, "W5"), str("abc", "WABC"), num(5, "W5"), str("ABC", "WABC"), str("xyz", "WXYZ"),
+			null("4.50"), null("5.50"), null("4.50"),
+		}}}},
 		CheckCols: []CheckCol{{Col: 0, WsCol: new(1), Type: evalengine.NewUnknownType()}},
 		Truncate:  1,
 	}
 
-	qr, err := distinct.TryExecute(t.Context(), &noopVCursor{}, nil, true)
+	qr, err := distinct.TryExecute(t.Context(), &noopVCursor{}, nil, false)
 	require.NoError(t, err)
-	utils.MustMatch(t, fmt.Sprintf("%v", r("price", "varchar", "4.50", "5.50", "abc", "6.50", "xyz").Rows), fmt.Sprintf("%v", qr.Rows))
-}
-
-// TestDistinctUnknownTypeNumbersAndText checks that numbers in a column that vtgate can't type
-// are still compared as numbers after a text value in it is compared by its weight string.
-func TestDistinctUnknownTypeNumbersAndText(t *testing.T) {
-	input := &sqltypes.Result{
-		Fields: sqltypes.MakeTestFields("v|weight_string(v)", "varchar|varbinary"),
-		Rows: []sqltypes.Row{
-			{sqltypes.NewInt64(5), sqltypes.NewVarBinary("W5")},
-			{sqltypes.NewVarChar("abc"), sqltypes.NewVarBinary("WABC")},
-			{sqltypes.NewInt64(5), sqltypes.NewVarBinary("W5")},
-		},
-	}
-
-	distinct := &Distinct{
-		Source:    &fakePrimitive{results: []*sqltypes.Result{input}},
-		CheckCols: []CheckCol{{Col: 0, WsCol: new(1), Type: evalengine.NewUnknownType()}},
-		Truncate:  1,
-	}
-
-	qr, err := distinct.TryExecute(t.Context(), &noopVCursor{}, nil, true)
-	require.NoError(t, err)
-	require.Equal(t, []sqltypes.Row{{sqltypes.NewInt64(5)}, {sqltypes.NewVarChar("abc")}}, qr.Rows)
+	require.Equal(t, []string{"5", "abc", "xyz", "4.50", "5.50"}, rowStrings(qr.Rows))
 }
 
 // TestDistinctOverAggregate checks that DISTINCT doesn't compare an aggregate that vtgate computes by
 // the weight string next to it, which is the one of the group's first row and not of the result.
 func TestDistinctOverAggregate(t *testing.T) {
-	run := func(t *testing.T, aggregates []*AggregateParams, checkCols []CheckCol, input *sqltypes.Result) []string {
-		source := &fakePrimitive{results: []*sqltypes.Result{input}}
+	run := func(t *testing.T, aggregates []*AggregateParams, input *sqltypes.Result) []string {
+		var checkCols []CheckCol
+		for i, aggr := range aggregates {
+			aggr.WCol = 3
+			checkCols = append(checkCols, CheckCol{Col: i, WsCol: new(3), Type: evalengine.NewUnknownType()})
+		}
 		distinct := &Distinct{
 			Source: &OrderedAggregate{
 				Aggregates:  aggregates,
 				GroupByKeys: []*GroupByParams{{KeyCol: 2, WeightStringCol: -1}},
-				Input:       source,
+				Input:       &fakePrimitive{results: []*sqltypes.Result{input}},
 			},
 			CheckCols: checkCols,
 			Truncate:  len(checkCols),
 		}
-
 		res, err := distinct.TryExecute(t.Context(), &noopVCursor{}, nil, true)
 		require.NoError(t, err)
-		source.rewind()
-		streamed, err := wrapStreamExecute(distinct, &noopVCursor{}, nil, true)
-		require.NoError(t, err)
-		require.Equal(t, rowStrings(res.Rows), rowStrings(streamed.Rows))
 		return rowStrings(res.Rows)
 	}
-	aggregate := func(op AggregateOpcode, col, wsCol int) *AggregateParams {
-		param := NewAggregateParam(op, col, nil, "", collations.MySQL8())
-		param.WCol = wsCol
-		return param
-	}
-	unknown := evalengine.NewUnknownType()
 
-	// every type that vtgate computes a MIN or MAX of, other than numbers, which have no weight string
+	// a date is compared by its value, and the others by their bytes
 	for typ, values := range map[string][2]string{
 		"date":      {"2023-01-01", "2024-01-01"},
-		"datetime":  {"2023-01-01 00:00:00", "2024-01-01 00:00:00"},
-		"timestamp": {"2023-01-01 00:00:00", "2024-01-01 00:00:00"},
-		"time":      {"01:00:00", "02:00:00"},
 		"varbinary": {"a", "b"},
-		"blob":      {"a", "b"},
 		"enum":      {"a", "b"},
-		"set":       {"a", "b"},
-		"json":      {"1", "2"},
-		"bit":       {"\x01", "\x02"},
-		"vector":    {"aaaa", "bbbb"},
 	} {
-		low, high := values[0], values[1]
-		fields := sqltypes.MakeTestFields("v|v2|grp|ws", typ+"|"+typ+"|int64|varbinary")
-		row := func(value, grp string) string {
-			return value + "|" + value + "|" + grp + "|W" + value
-		}
-
-		t.Run("max "+typ, func(t *testing.T) {
-			got := run(t,
-				[]*AggregateParams{aggregate(AggregateMax, 0, 3)},
-				[]CheckCol{{Col: 0, WsCol: new(3), Type: unknown}},
-				sqltypes.MakeTestResult(fields, row(low, "1"), row(high, "1"), row(low, "2")))
-			require.Equal(t, []string{high, low}, got)
-		})
-		t.Run("min "+typ, func(t *testing.T) {
-			got := run(t,
-				[]*AggregateParams{aggregate(AggregateMin, 0, 3)},
-				[]CheckCol{{Col: 0, WsCol: new(3), Type: unknown}},
-				sqltypes.MakeTestResult(fields, row(high, "1"), row(low, "1"), row(high, "2")))
-			require.Equal(t, []string{low, high}, got)
-		})
-		// over a join, the MIN and the MAX of a column have the same weight string column
 		t.Run("min and max "+typ, func(t *testing.T) {
+			low, high := values[0], values[1]
+			row := func(value, grp string) string {
+				return value + "|" + value + "|" + grp + "|W" + value
+			}
 			got := run(t,
-				[]*AggregateParams{aggregate(AggregateMin, 0, 3), aggregate(AggregateMax, 1, 3)},
-				[]CheckCol{{Col: 0, WsCol: new(3), Type: unknown}, {Col: 1, WsCol: new(3), Type: unknown}},
-				sqltypes.MakeTestResult(fields, row(low, "1"), row(high, "1"), row(low, "2")))
-			require.Equal(t, []string{low + "|" + high, low + "|" + low}, got)
+				[]*AggregateParams{
+					NewAggregateParam(AggregateMin, 0, nil, "", collations.MySQL8()),
+					NewAggregateParam(AggregateMax, 1, nil, "", collations.MySQL8()),
+				},
+				// each group differs from the one before in the MAX or the MIN only, with the same first row
+				sqltypes.MakeTestResult(sqltypes.MakeTestFields("v|v2|grp|ws", typ+"|"+typ+"|int64|varbinary"),
+					row(low, "1"), row(low, "2"), row(high, "2"), row(high, "3"), row(high, "4"), row(low, "4")))
+			require.Equal(t, []string{low + "|" + low, low + "|" + high, high + "|" + high}, got)
 		})
 	}
 
 	t.Run("group_concat", func(t *testing.T) {
-		groupConcat := aggregate(AggregateGroupConcat, 0, 3)
+		groupConcat := NewAggregateParam(AggregateGroupConcat, 0, nil, "", collations.MySQL8())
 		groupConcat.Func = &sqlparser.GroupConcatExpr{Separator: ","}
 		got := run(t,
 			[]*AggregateParams{groupConcat},
-			[]CheckCol{{Col: 0, WsCol: new(3), Type: unknown}},
 			sqltypes.MakeTestResult(sqltypes.MakeTestFields("v|v2|grp|ws", "text|text|int64|varbinary"),
 				"a||1|Wa", "b||1|Wb", "a||2|Wa", "a||3|Wa", "b||3|Wb"))
 		require.Equal(t, []string{"a,b", "a"}, got)

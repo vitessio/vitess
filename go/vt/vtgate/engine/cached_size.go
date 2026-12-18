@@ -950,7 +950,7 @@ func (cached *RecurseCTE) CachedSize(alloc bool) int64 {
 	}
 	size := int64(0)
 	if alloc {
-		size += int64(112)
+		size += int64(128)
 	}
 	// field Seed vitess.io/vitess/go/vt/vtgate/engine.Primitive
 	if cc, ok := cached.Seed.(cachedObject); ok {
@@ -981,9 +981,9 @@ func (cached *RecurseCTE) CachedSize(alloc bool) int64 {
 			size += elem.CachedSize(false)
 		}
 	}
-	// field TermFromCTE map[int]int
-	if cached.TermFromCTE != nil {
-		size += hack.RuntimeMapSize(cached.TermFromCTE)
+	// field TermFromCTE []int
+	{
+		size += hack.RuntimeAllocSize(int64(cap(cached.TermFromCTE)) * int64(8))
 	}
 	return size
 }

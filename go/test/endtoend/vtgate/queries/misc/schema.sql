@@ -98,7 +98,6 @@ create table cte_text
     bin varchar(10) collate utf8mb4_bin,
     lat varchar(10) character set latin1 collate latin1_swedish_ci,
     bt  bit(8),
-    bt2 bit(8),
     pt  point,
     amt decimal(5, 2),
     d   date,

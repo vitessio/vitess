@@ -60,14 +60,9 @@ func (d *Distinct) planOffsets(ctx *plancontext.PlanningContext) Operator {
 	for idx, col := range columns {
 		e := col.Expr
 		typ := checkColType(ctx, e)
-		var wsCol *int
-		if typ.Type() == sqltypes.Unknown || ctx.NeedsWeightString(e) {
-			offset := d.Source.AddWSColumn(ctx, idx, false)
-			wsCol = &offset
-		}
 		d.Columns = append(d.Columns, engine.CheckCol{
 			Col:          idx,
-			WsCol:        wsCol,
+			WsCol:        checkColWS(ctx, d.Source, idx, e, typ),
 			Type:         typ,
 			CollationEnv: ctx.VSchema.Environment().CollationEnv(),
 		})
@@ -75,15 +70,30 @@ func (d *Distinct) planOffsets(ctx *plancontext.PlanningContext) Operator {
 	return nil
 }
 
-// checkColType returns the type that DISTINCT compares an expression's values in. The collation
-// of an unknown type, as for max(col), is the connection's, not the column's, so that type has no
-// collation, and its text is compared by its weight string.
+// checkColType returns the type that DISTINCT compares an expression's values in. An unknown type, as
+// for max(col), has the connection's collation instead of the column's, so it's returned without one
+// and its text is compared by its weight string.
 func checkColType(ctx *plancontext.PlanningContext, expr sqlparser.Expr) evalengine.Type {
 	typ, _ := ctx.TypeForExpr(expr)
-	if typ.Type() == sqltypes.Unknown || typ.Type() == sqltypes.Null {
+	if typ.Type() == sqltypes.Unknown {
 		return evalengine.NewUnknownType()
 	}
 	return typ
+}
+
+// checkColWS returns the offset of the weight string to compare a column of source by, if it needs one.
+// The column's own offset means that it's compared by its bytes.
+func checkColWS(ctx *plancontext.PlanningContext, source Operator, col int, expr sqlparser.Expr, typ evalengine.Type) *int {
+	if typ.Type() != sqltypes.Unknown && !ctx.NeedsWeightString(expr) {
+		return nil
+	}
+	switch expr.(type) {
+	case *sqlparser.Max, *sqlparser.Min:
+	case sqlparser.AggrFunc:
+		// there is no weight string for a value that VTGate computes, as for GROUP_CONCAT
+		return &col
+	}
+	return new(source.AddWSColumn(ctx, col, false))
 }
 
 func (d *Distinct) Clone(inputs []Operator) Operator {

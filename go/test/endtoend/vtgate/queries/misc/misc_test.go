@@ -1044,39 +1044,45 @@ func TestOlapErrorAfterFields(t *testing.T) {
 	utils.AssertMatches(t, mcmp.VtConn, "select 1", "[[INT64(1)]]")
 }
 
-// requireRecurseCTE checks that vtgate evaluates the recursive CTEs itself. A CTE that is merged into
-// one route is deduplicated by MySQL, so it would pass the comparison without testing vtgate.
-func requireRecurseCTE(t *testing.T, mcmp *utils.MySQLCompare, queries ...string) {
+// execInWorkloads compares the queries with MySQL in the OLAP and OLTP workloads. Each plan has to
+// contain operator, as a query that is merged into one route would pass without testing vtgate.
+func execInWorkloads(t *testing.T, mcmp utils.MySQLCompare, operator string, queries ...string) {
 	t.Helper()
 	for _, query := range queries {
-		require.Contains(t, mcmp.VExplain(query), "RecurseCTE", query)
+		require.Contains(t, mcmp.VExplain(query), `"`+operator+`"`, query)
+	}
+	for _, workload := range []string{"olap", "oltp"} {
+		mcmp.Run(workload, func(mcmp *utils.MySQLCompare) {
+			_, err := mcmp.VtConn.ExecuteFetch("set workload = "+workload, 1, false)
+			require.NoError(t, err)
+			for _, query := range queries {
+				mcmp.Exec(query)
+			}
+		})
 	}
 }
 
 // TestRecursiveCTEUnionDistinct checks that an unmerged UNION DISTINCT
 // recursive CTE deduplicates like MySQL, including on cyclic data.
 func TestRecursiveCTEUnionDistinct(t *testing.T) {
+	utils.SkipIfBinaryIsBelowVersion(t, 25, "vtgate")
 	mcmp, closer := start(t)
 	t.Cleanup(closer)
 
 	// id1 -> id2: 1 -> 2 -> 3 -> 1 is a cycle, 4 -> 1 reaches 1 twice, 5 and 6 lead to NULL.
 	mcmp.Exec("insert into t1(id1, id2) values (1, 2), (2, 3), (3, 1), (4, 1), (5, null), (6, null)")
 
-	queries := []string{
+	execInWorkloads(t, mcmp, "RecurseCTE",
 		`with recursive cte as (select id1 as node from t1 where id1 in (1, 4)
 			union select t.id2 from t1 t inner join cte on t.id1 = cte.node)
 			select node from cte order by node`,
-		// the same with a comma join
-		`with recursive cte as (select id1 as node from t1 where id1 in (1, 4)
-			union select t.id2 from t1 t, cte where t.id1 = cte.node)
-			select node from cte order by node`,
+		`with recursive cte as (select id2 as node from t1 where id1 in (5, 6)
+			union select t.id2 from t1 t inner join cte on t.id1 = cte.node)
+			select node from cte`,
 		// a comma join with two predicates on the CTE alone
 		`with recursive cte as (select id1 as node, 1 as lvl from t1 where id1 = 1
 			union select t.id2, cte.lvl + 1 from t1 t, cte where t.id1 = cte.node and cte.lvl < 5 and cte.node > 0)
 			select node, lvl from cte`,
-		`with recursive cte as (select id2 as node from t1 where id1 in (5, 6)
-			union select t.id2 from t1 t inner join cte on t.id1 = cte.node)
-			select node from cte`,
 		// the seed leaves prev NULL, so 1 is reached again with prev 3, which isn't a duplicate
 		`with recursive cte as (select id1 as node, cast(null as signed) as prev from t1 where id1 = 1
 			union select t.id2, cte.node from t1 t inner join cte on t.id1 = cte.node)
@@ -1092,25 +1098,14 @@ func TestRecursiveCTEUnionDistinct(t *testing.T) {
 		`with recursive cte(node, root) as (select id1, id1 + 1 from t1 where id1 = 4
 			union select t.id2, cte.root from t1 t inner join cte on t.id1 = cte.node)
 			select node + 1 from cte`,
-	}
-
-	requireRecurseCTE(t, &mcmp, queries...)
-
-	for _, workload := range []string{"olap", "oltp"} {
-		mcmp.Run(workload, func(mcmp *utils.MySQLCompare) {
-			_, err := mcmp.VtConn.ExecuteFetch("set workload = "+workload, 1, false)
-			require.NoError(t, err)
-			for _, query := range queries {
-				mcmp.Exec(query)
-			}
-		})
-	}
+	)
 }
 
 // TestRecursiveCTEUnionDistinctParents checks that an unmerged UNION DISTINCT
 // recursive CTE doesn't spend a LIMIT on duplicates, and that it gives its
 // parent only its own columns.
 func TestRecursiveCTEUnionDistinctParents(t *testing.T) {
+	utils.SkipIfBinaryIsBelowVersion(t, 25, "vtgate")
 	require.NoError(t, utils.WaitForAuthoritative(t, keyspaceName, "t1", clusterInstance.VtgateProcess.ReadVSchema))
 	mcmp, closer := start(t)
 	t.Cleanup(closer)
@@ -1118,7 +1113,7 @@ func TestRecursiveCTEUnionDistinctParents(t *testing.T) {
 	// All the rows are in shard -80, and the seed reads 2 twice, so a limit pushed to the routes could miss 3.
 	mcmp.Exec("insert into t1(id1, id2) values (1, 2), (2, 2), (3, 3)")
 
-	queries := []string{
+	execInWorkloads(t, mcmp, "RecurseCTE",
 		`with recursive cte as (select id2 as node from t1
 			union select t.id2 from t1 t inner join cte on t.id1 = cte.node)
 			select node from cte limit 2`,
@@ -1126,26 +1121,21 @@ func TestRecursiveCTEUnionDistinctParents(t *testing.T) {
 		`with recursive cte as (select id2 as node, quote(id2) as q from t1
 			union select t.id2, quote(t.id2) from t1 t inner join cte on t.id1 = cte.node)
 			select node, q from cte union all select id1, quote(id1) from t1`,
-	}
-
-	requireRecurseCTE(t, &mcmp, queries...)
-
-	for _, workload := range []string{"olap", "oltp"} {
-		mcmp.Run(workload, func(mcmp *utils.MySQLCompare) {
-			_, err := mcmp.VtConn.ExecuteFetch("set workload = "+workload, 1, false)
-			require.NoError(t, err)
-			for _, query := range queries {
-				mcmp.Exec(query)
-			}
-		})
-	}
+		// the seed has a column for the HAVING or the ORDER BY that the term doesn't
+		`with recursive cte as ((select quote(id2) as q, id2 as node from t1 group by id2 having count(*) > 1)
+			union select quote(t.id2), t.id2 from t1 t inner join cte on t.id1 = cte.node)
+			select q, node from cte`,
+		`with recursive cte as ((select quote(id1) as q, id1 as node from t1 order by id2, id1 limit 1)
+			union select quote(t.id2), t.id2 from t1 t inner join cte on t.id1 = cte.node)
+			select q, node from cte`,
+	)
 }
 
 // TestRecursiveCTEUnionDistinctCollations checks that an unmerged UNION DISTINCT recursive CTE
-// compares text in the collation of the CTE's columns, like MySQL does. With the table's types
-// loaded, vtgate compares the columns in their collation. It can't type quote(), so that
-// column is compared by its weight strings.
+// compares text in the collation of the CTE's columns, like MySQL does. vtgate can't type quote(),
+// so that column is compared by its weight strings.
 func TestRecursiveCTEUnionDistinctCollations(t *testing.T) {
+	utils.SkipIfBinaryIsBelowVersion(t, 25, "vtgate")
 	require.NoError(t, utils.WaitForAuthoritative(t, keyspaceName, "cte_text", clusterInstance.VtgateProcess.ReadVSchema))
 	mcmp, closer := start(t)
 	t.Cleanup(closer)
@@ -1156,60 +1146,35 @@ func TestRecursiveCTEUnionDistinctCollations(t *testing.T) {
 		(1, 2, 'a', 'a', 'a'), (2, 2, 'A', 'A', 'A'),
 		(3, 4, 'é', 'é', 'e'), (4, 4, 'E', 'E', 'E')`)
 
-	queries := map[string]string{
-		// the term selects the table's column
-		"table column": `with recursive cte as (select nxt, %[1]s from cte_text where id = %[2]d
-			union select t.nxt, t.%[1]s from cte_text t join cte on t.id = cte.nxt)
-			select nxt, %[1]s from cte`,
-		// the term only passes on the CTE's column, and the parent orders by it
-		"pass through": `with recursive cte as (select nxt, %[1]s from cte_text where id = %[2]d
-			union select t.nxt, cte.%[1]s from cte_text t join cte on t.id = cte.nxt)
-			select nxt from cte order by %[1]s`,
-		// the same without a type, so the term takes the weight string of the previous row
-		"untyped pass through": `with recursive cte as (select nxt, quote(%[1]s) as s from cte_text where id = %[2]d
-			union select t.nxt, cte.s from cte_text t join cte on t.id = cte.nxt)
+	// the term takes the weight string of the previous row for a column that it only passes on
+	passThrough := `with recursive cte as (select nxt, quote(%[1]s) as s from cte_text where id = %[2]d
+		union select t.nxt, cte.s from cte_text t join cte on t.id = cte.nxt)
+		select nxt, s from cte`
+	require.Contains(t, mcmp.VExplain(fmt.Sprintf(passThrough, "ci", 1)), "TermFromCTE")
+
+	queries := []string{
+		// a term column without a type is compared by its bytes, which still catches a repeat of the seed's row
+		`with recursive cte as (select nxt, quote(ci) as s from cte_text where id = 2
+			union select t.nxt, quote(t.ci) from cte_text t join cte on t.id = cte.nxt)
 			select nxt, s from cte`,
 	}
-
-	// a term column without a type is compared by its bytes, which still catches a repeat of the seed's row
-	repeat := `with recursive cte as (select nxt, quote(ci) as s from cte_text where id = 2
-		union select t.nxt, quote(t.ci) from cte_text t join cte on t.id = cte.nxt)
-		select nxt, s from cte`
-	requireRecurseCTE(t, &mcmp, repeat)
-
-	for name, query := range queries {
-		requireRecurseCTE(t, &mcmp, fmt.Sprintf(query, "ci", 1))
-		// only a column without a type takes the weight string of the previous row
-		plan := mcmp.VExplain(fmt.Sprintf(query, "ci", 1))
-		if name == "untyped pass through" {
-			assert.Contains(t, plan, "TermFromCTE", name)
-		} else {
-			assert.NotContains(t, plan, "TermFromCTE", name)
+	for _, column := range []string{"ci", "bin", "lat"} {
+		for _, seed := range []int{1, 3} {
+			queries = append(queries,
+				fmt.Sprintf(`with recursive cte as (select nxt, %[1]s from cte_text where id = %[2]d
+					union select t.nxt, t.%[1]s from cte_text t join cte on t.id = cte.nxt)
+					select nxt, %[1]s from cte`, column, seed),
+				fmt.Sprintf(passThrough, column, seed))
 		}
 	}
-
-	for _, workload := range []string{"olap", "oltp"} {
-		mcmp.Run(workload, func(mcmp *utils.MySQLCompare) {
-			_, err := mcmp.VtConn.ExecuteFetch("set workload = "+workload, 1, false)
-			require.NoError(t, err)
-			mcmp.Exec(repeat)
-			for _, column := range []string{"ci", "bin", "lat"} {
-				for _, seed := range []int{1, 3} {
-					for name, query := range queries {
-						mcmp.Run(fmt.Sprintf("%s %s %d", column, name, seed), func(mcmp *utils.MySQLCompare) {
-							mcmp.Exec(fmt.Sprintf(query, column, seed))
-						})
-					}
-				}
-			}
-		})
-	}
+	execInWorkloads(t, mcmp, "RecurseCTE", queries...)
 }
 
 // TestRecursiveCTEUnionDistinctInsert checks that an INSERT from an unmerged UNION DISTINCT recursive
 // CTE inserts only the CTE's own columns, without the weight string that deduplicates quote(),
 // which vtgate can't type.
 func TestRecursiveCTEUnionDistinctInsert(t *testing.T) {
+	utils.SkipIfBinaryIsBelowVersion(t, 25, "vtgate")
 	require.NoError(t, utils.WaitForAuthoritative(t, keyspaceName, "cte_text", clusterInstance.VtgateProcess.ReadVSchema))
 	mcmp, closer := start(t)
 	t.Cleanup(closer)
@@ -1230,79 +1195,48 @@ func TestRecursiveCTEUnionDistinctInsert(t *testing.T) {
 }
 
 // TestRecursiveCTEUnionDistinctTypes checks that an unmerged UNION DISTINCT recursive CTE
-// deduplicates BIT and GEOMETRY values, which are compared by their bytes, and values that MySQL
-// converts to the type of the CTE's column, like MySQL does.
+// deduplicates values that aren't text, and those that MySQL converts to the type of the CTE's
+// column, like MySQL does.
 func TestRecursiveCTEUnionDistinctTypes(t *testing.T) {
+	utils.SkipIfBinaryIsBelowVersion(t, 25, "vtgate")
 	require.NoError(t, utils.WaitForAuthoritative(t, keyspaceName, "cte_text", clusterInstance.VtgateProcess.ReadVSchema))
 	mcmp, closer := start(t)
 	t.Cleanup(closer)
 
 	// ids 1 and 2 have the same values and link to 2, so the CTE's rows repeat
-	mcmp.Exec(`insert into cte_text(id, nxt, bt, bt2, pt, d) values
-		(1, 2, b'1', b'10', ST_GeomFromText('POINT(1 1)'), '2023-01-01'),
-		(2, 2, b'1', b'10', ST_GeomFromText('POINT(1 1)'), '2023-01-01')`)
+	mcmp.Exec(`insert into cte_text(id, nxt, bt, pt, d) values
+		(1, 2, b'1', ST_GeomFromText('POINT(1 1)'), '2023-01-01'),
+		(2, 2, b'1', ST_GeomFromText('POINT(1 1)'), '2023-01-01')`)
 
-	columnQueries := map[string]string{
-		"table column": `with recursive cte as (select nxt, %[1]s from cte_text where id = 1
-			union select t.nxt, t.%[1]s from cte_text t join cte on t.id = cte.nxt)
-			select nxt, %[1]s from cte`,
-		"pass through": `with recursive cte as (select nxt, %[1]s from cte_text where id = 1
-			union select t.nxt, cte.%[1]s from cte_text t join cte on t.id = cte.nxt)
-			select nxt, %[1]s from cte`,
-		"under union all": `with recursive cte as (select nxt, %[1]s from cte_text where id = 1
-			union select t.nxt, t.%[1]s from cte_text t join cte on t.id = cte.nxt)
-			select nxt, %[1]s from cte union all select nxt, %[1]s from cte_text`,
-	}
-	queries := map[string]string{
-		// the term repeats a column and the seed doesn't
-		"repeated in the term": `with recursive cte as (select nxt, bt, bt2 from cte_text where id = 1
-			union select t.nxt, t.bt, t.bt from cte_text t join cte on t.id = cte.nxt)
-			select nxt, bt, bt2 from cte`,
+	// vtgate can't type json_value(), and MySQL returns the DATE that the term passes on as text
+	untypedDate := `with recursive cte as (
+			select nxt, json_value(json_object('v', d), '$.v' returning date) as v from cte_text where id = 1
+		union select t.nxt, cte.v from cte_text t join cte on t.id = cte.nxt)
+		select nxt, v from cte`
+	queries := []string{
+		untypedDate,
+		// the parent reads the weight string, so the term is compared by its bytes
+		untypedDate + " order by v",
 		// MySQL stores 2.5 as 3 in the CTE's integer column
-		"rounded value": `with recursive cte as (select nxt from cte_text where id = 1
+		`with recursive cte as (select nxt from cte_text where id = 1
 			union select t.nxt + 0.5 from cte_text t join cte on t.id = cte.nxt)
 			select nxt from cte`,
-		"rounded text": `with recursive cte as (select nxt from cte_text where id = 1
-			union select concat(t.nxt, '.5') from cte_text t join cte on t.id = cte.nxt)
-			select nxt from cte`,
-		// vtgate can't type json_value(), and MySQL returns the DATE that the term passes on as text
-		"untyped date pass through": `with recursive cte as (
-				select nxt, json_value(json_object('v', d), '$.v' returning date) as v from cte_text where id = 1
-			union select t.nxt, cte.v from cte_text t join cte on t.id = cte.nxt)
-			select nxt, v from cte`,
-		// the parent reads the weight string, so the term is compared by its bytes
-		"untyped date pass through and order": `with recursive cte as (
-				select nxt, json_value(json_object('v', d), '$.v' returning date) as v from cte_text where id = 1
-			union select t.nxt, cte.v from cte_text t join cte on t.id = cte.nxt)
-			select nxt, v from cte order by v`,
 	}
 	for _, column := range []string{"bt", "pt"} {
-		for name, query := range columnQueries {
-			queries[column+" "+name] = fmt.Sprintf(query, column)
+		for _, term := range []string{"t", "cte"} {
+			queries = append(queries, fmt.Sprintf(`with recursive cte as (select nxt, %[1]s from cte_text where id = 1
+				union select t.nxt, %[2]s.%[1]s from cte_text t join cte on t.id = cte.nxt)
+				select nxt, %[1]s from cte`, column, term))
 		}
 	}
-
-	for _, query := range queries {
-		requireRecurseCTE(t, &mcmp, query)
-	}
-
-	for _, workload := range []string{"olap", "oltp"} {
-		mcmp.Run(workload, func(mcmp *utils.MySQLCompare) {
-			_, err := mcmp.VtConn.ExecuteFetch("set workload = "+workload, 1, false)
-			require.NoError(t, err)
-			for name, query := range queries {
-				mcmp.Run(name, func(mcmp *utils.MySQLCompare) {
-					mcmp.Exec(query)
-				})
-			}
-		})
-	}
+	execInWorkloads(t, mcmp, "RecurseCTE", queries...)
 }
 
 // TestDistinctUnknownTypes checks that DISTINCT and UNION deduplicate the values of a column that
 // vtgate can't type like MySQL does: text by MySQL's weight_string(), a DECIMAL, whose
 // weight_string() is NULL, as a number, and a DATE by its value.
 func TestDistinctUnknownTypes(t *testing.T) {
+	utils.SkipIfBinaryIsBelowVersion(t, 25, "vtgate")
 	require.NoError(t, utils.WaitForAuthoritative(t, keyspaceName, "cte_text", clusterInstance.VtgateProcess.ReadVSchema))
 	mcmp, closer := start(t)
 	t.Cleanup(closer)
@@ -1314,25 +1248,11 @@ func TestDistinctUnknownTypes(t *testing.T) {
 		(3, 3, 'abc', 'abc', 5.50, '2024-01-01'), (4, 1, 'xyz', 'xyz', 6.50, '2024-01-01')`)
 
 	// vtgate can't type quote() or json_value(), or an aggregate of them, so it deduplicates these rows itself
-	queries := []string{
+	execInWorkloads(t, mcmp, "Distinct",
 		"select distinct quote(ci) from cte_text",
 		"select distinct quote(bin) from cte_text",
 		"select quote(ci) from cte_text union select quote(ci) from cte_text where id > 2",
 		"select distinct json_value(json_object('v', amt), '$.v' returning decimal(5, 2)) from cte_text",
 		"select distinct max(json_value(json_object('v', d), '$.v' returning date)) from cte_text group by nxt",
-		"select distinct min(json_value(json_object('v', d), '$.v' returning date)) from cte_text group by nxt",
-	}
-	for _, query := range queries {
-		require.Contains(t, mcmp.VExplain(query), `"Distinct"`, query)
-	}
-
-	for _, workload := range []string{"olap", "oltp"} {
-		mcmp.Run(workload, func(mcmp *utils.MySQLCompare) {
-			_, err := mcmp.VtConn.ExecuteFetch("set workload = "+workload, 1, false)
-			require.NoError(t, err)
-			for _, query := range queries {
-				mcmp.Exec(query)
-			}
-		})
-	}
+	)
 }

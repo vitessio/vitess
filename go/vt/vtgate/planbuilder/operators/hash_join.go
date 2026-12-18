@@ -132,9 +132,11 @@ func (hj *HashJoin) AddWSColumn(ctx *plancontext.PlanningContext, offset int, un
 	if i < 0 {
 		out = hj.LHS.AddWSColumn(ctx, FromLeftOffset(i), underRoute)
 		out = ToLeftOffset(out)
+		hj.columns.addLeft(wsExpr)
 	} else {
 		out = hj.RHS.AddWSColumn(ctx, FromRightOffset(i), underRoute)
 		out = ToRightOffset(out)
+		hj.columns.addRight(wsExpr)
 	}
 	hj.ColumnOffsets = append(hj.ColumnOffsets, out)
 	return len(hj.ColumnOffsets) - 1

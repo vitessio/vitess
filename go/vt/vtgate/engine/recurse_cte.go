@@ -19,7 +19,6 @@ package engine
 import (
 	"context"
 	"slices"
-	"strconv"
 	"sync"
 
 	"vitess.io/vitess/go/sqltypes"
@@ -38,17 +37,17 @@ type RecurseCTE struct {
 
 	Vars map[string]int
 
-	// CheckCols is set for UNION DISTINCT, to discard rows already produced.
-	// TermCheckCols is the same for the term, where a weight string can be at another offset.
+	// CheckCols is set for UNION DISTINCT, to discard rows already produced. It has the CTE's columns
+	// in order. TermCheckCols is the same for the term, whose weight strings can be at other offsets.
 	CheckCols     []CheckCol
 	TermCheckCols []CheckCol
 
 	// Truncate drops the weight strings that were only needed for the deduplication.
 	Truncate int
 
-	// TermFromCTE maps the term's columns that only pass on a column of the previous row to it.
-	// Each of them has a weight string column in TermCheckCols.
-	TermFromCTE map[int]int
+	// TermFromCTE has the columns that the term only passes on from the previous row. Each of them
+	// has a weight string on both sides.
+	TermFromCTE []int
 }
 
 var _ Primitive = (*RecurseCTE)(nil)
@@ -73,13 +72,11 @@ func (r *RecurseCTE) TryExecute(ctx context.Context, vcursor VCursor, bindVars m
 	recurseRows := res.Rows
 	joinVars := make(map[string]*querypb.BindVariable)
 	loops := 0
-	seedLevel := true
+	parentCols := r.CheckCols
 	for len(recurseRows) > 0 {
 		// copy over the results from the previous recursion
 		theseRows := recurseRows
 		recurseRows = nil
-		parentsFromSeed := seedLevel
-		seedLevel = false
 		for _, row := range theseRows {
 			for k, col := range r.Vars {
 				joinVars[k] = sqltypes.ValueBindVariable(row[col])
@@ -96,7 +93,7 @@ func (r *RecurseCTE) TryExecute(ctx context.Context, vcursor VCursor, bindVars m
 			if err != nil {
 				return nil, err
 			}
-			r.copyFromParent(rresult.Rows, row, parentsFromSeed)
+			r.copyFromParent(rresult.Rows, row, parentCols)
 			if err := r.store(rresult.Rows); err != nil {
 				return nil, err
 			}
@@ -107,6 +104,7 @@ func (r *RecurseCTE) TryExecute(ctx context.Context, vcursor VCursor, bindVars m
 			recurseRows = append(recurseRows, newRows...)
 			res.Rows = append(res.Rows, newRows...)
 		}
+		parentCols = r.TermCheckCols
 	}
 	return r.truncate(res), nil
 }
@@ -126,34 +124,26 @@ func (r *RecurseCTE) TryStreamExecute(ctx context.Context, vcursor VCursor, bind
 	var mu sync.Mutex
 	var recurseRows []sqltypes.Row
 	seed, term := r.newProbeTables(vcursor)
-	// the row that the Term is running for
-	var parent sqltypes.Row
-	var parentIsSeed bool
-	emitFor := func(pt *probeTable, isTerm bool) func(result *sqltypes.Result) error {
-		return func(result *sqltypes.Result) error {
-			mu.Lock()
-			defer mu.Unlock()
-			if isTerm {
-				r.copyFromParent(result.Rows, parent, parentIsSeed)
-				if err := r.store(result.Rows); err != nil {
-					return err
-				}
+	// emit returns the rows not seen before, and keeps them for the next level. The caller holds mu.
+	emit := func(pt *probeTable, result *sqltypes.Result) error {
+		if pt != nil {
+			rows, err := pt.filter(result.Rows)
+			if err != nil {
+				return err
 			}
-			if pt != nil {
-				rows, err := pt.filter(result.Rows)
-				if err != nil {
-					return err
-				}
-				result = &sqltypes.Result{Fields: result.Fields, Rows: rows}
-			}
-			recurseRows = append(recurseRows, result.Rows...)
-			return callback(r.truncate(result))
+			result = &sqltypes.Result{Fields: result.Fields, Rows: rows}
 		}
+		recurseRows = append(recurseRows, result.Rows...)
+		return callback(r.truncate(result))
 	}
 
 	// Stream the seed, emitting its rows and collecting them to drive the first
 	// recursion level.
-	err := vcursor.StreamExecutePrimitive(ctx, r.Seed, bindVars, wantfields, emitFor(seed, false))
+	err := vcursor.StreamExecutePrimitive(ctx, r.Seed, bindVars, wantfields, func(result *sqltypes.Result) error {
+		mu.Lock()
+		defer mu.Unlock()
+		return emit(seed, result)
+	})
 	if err != nil {
 		return err
 	}
@@ -163,13 +153,11 @@ func (r *RecurseCTE) TryStreamExecute(ctx context.Context, vcursor VCursor, bind
 	// would nest a live stream per level and exhaust the connection pool.
 	joinVars := make(map[string]*querypb.BindVariable)
 	loops := 0
-	seedLevel := true
+	parentCols := r.CheckCols
 	for len(recurseRows) > 0 {
 		// copy over the results from the previous recursion
 		theseRows := recurseRows
 		recurseRows = nil
-		parentsFromSeed := seedLevel
-		seedLevel = false
 		for _, row := range theseRows {
 			for k, col := range r.Vars {
 				joinVars[k] = sqltypes.ValueBindVariable(row[col])
@@ -182,19 +170,26 @@ func (r *RecurseCTE) TryStreamExecute(ctx context.Context, vcursor VCursor, bind
 			if loops > maxRecurseDepth {
 				return vterrors.VT09030("")
 			}
-			mu.Lock()
-			parent, parentIsSeed = row, parentsFromSeed
-			mu.Unlock()
-			err := vcursor.StreamExecutePrimitive(ctx, r.Term, combineVars(bindVars, joinVars), false, emitFor(term, true))
+			err := vcursor.StreamExecutePrimitive(ctx, r.Term, combineVars(bindVars, joinVars), false, func(result *sqltypes.Result) error {
+				mu.Lock()
+				defer mu.Unlock()
+				r.copyFromParent(result.Rows, row, parentCols)
+				if err := r.store(result.Rows); err != nil {
+					return err
+				}
+				return emit(term, result)
+			})
 			if err != nil {
 				return err
 			}
 		}
+		parentCols = r.TermCheckCols
 	}
 	return nil
 }
 
-// newProbeTables returns the tables for the seed and the term, which share the rows seen. Both are nil for UNION ALL.
+// newProbeTables returns the tables for the seed and the term, which share the rows seen. Both are
+// nil for UNION ALL.
 func (r *RecurseCTE) newProbeTables(vcursor VCursor) (seed, term *probeTable) {
 	if len(r.CheckCols) == 0 {
 		return nil, nil
@@ -221,36 +216,20 @@ func (r *RecurseCTE) newProbeTables(vcursor VCursor) (seed, term *probeTable) {
 	return seed, term
 }
 
-// copyFromParent takes the term's pass-through columns and their weight strings from the parent row,
-// as :cte_col turns a DATE or an ENUM into text, and weight_string(:cte_col) would use the
+// copyFromParent takes the columns that the term only passes on, and their weight strings, from the
+// parent row. MySQL returns a DATE or an ENUM in a bind variable as text, and its weight string in the
 // connection's collation instead of the column's.
-func (r *RecurseCTE) copyFromParent(rows []sqltypes.Row, parent sqltypes.Row, parentIsSeed bool) {
-	parentCols := r.TermCheckCols
-	if parentIsSeed {
-		parentCols = r.CheckCols
-	}
-	for termCol, cteCol := range r.TermFromCTE {
-		termWs := wsColFor(r.TermCheckCols, termCol)
-		from := wsColFor(parentCols, cteCol)
+func (r *RecurseCTE) copyFromParent(rows []sqltypes.Row, parent sqltypes.Row, parentCols []CheckCol) {
+	for _, col := range r.TermFromCTE {
+		termWs, parentWs := *r.TermCheckCols[col].WsCol, *parentCols[col].WsCol
 		for _, row := range rows {
-			row[termCol], row[termWs] = parent[cteCol], parent[from]
+			row[col], row[termWs] = parent[col], parent[parentWs]
 		}
 	}
 }
 
-func wsColFor(checkCols []CheckCol, col int) int {
-	for _, checkCol := range checkCols {
-		if checkCol.Col == col && checkCol.WsCol != nil {
-			return *checkCol.WsCol
-		}
-	}
-	return -1
-}
-
-// store converts the term's values that aren't integers to the type of the CTE's integer columns,
-// as MySQL stores them, so 1.5 becomes 2, and one that MySQL rejects is an error. An integer is
-// kept as it is, also out of the column's range, a DECIMAL column's scale isn't applied, and a
-// value that isn't a number or text, such as a BIT or an ENUM, or under a YEAR column, is unsupported.
+// store converts the term's values under an integer column as MySQL stores them, so 1.5 becomes 2. An
+// integer is kept as it is, also out of the column's range, and a DECIMAL column's scale isn't applied.
 func (r *RecurseCTE) store(rows []sqltypes.Row) error {
 	for _, checkCol := range r.TermCheckCols {
 		// sqltypes.Unknown has all the flag bits set, so it also looks integral
@@ -309,11 +288,7 @@ func (r *RecurseCTE) description() PrimitiveDescription {
 		other["ResultColumns"] = r.Truncate
 	}
 	if len(r.TermFromCTE) > 0 {
-		fromCTE := make(map[string]int, len(r.TermFromCTE))
-		for termCol, cteCol := range r.TermFromCTE {
-			fromCTE[strconv.Itoa(termCol)] = cteCol
-		}
-		other["TermFromCTE"] = orderedStringIntMap(fromCTE)
+		other["TermFromCTE"] = r.TermFromCTE
 	}
 
 	return PrimitiveDescription{

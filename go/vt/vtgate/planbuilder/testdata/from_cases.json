@@ -4431,6 +4431,7 @@
           "(0:2)",
           "(1:3)"
         ],
+        "ResultColumns": 2,
         "Inputs": [
           {
             "OperatorType": "Join",

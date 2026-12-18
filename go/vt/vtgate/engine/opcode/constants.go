@@ -176,6 +176,13 @@ func (code AggregateOpcode) Nullable() bool {
 func (code AggregateOpcode) ResolveType(t evalengine.Type, env *collations.Environment) evalengine.Type {
 	sqltype := code.SQLType(t.Type())
 	collation := collations.CollationForType(sqltype, env.DefaultConnectionCharset())
+	switch code {
+	case AggregateMin, AggregateMax, AggregateAnyValue:
+		// the result is one of the argument's values, in its collation
+		if t.Collation() != collations.Unknown {
+			collation = t.Collation()
+		}
+	}
 	nullable := code.Nullable()
 	size := t.Size()
 
