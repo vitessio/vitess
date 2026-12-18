@@ -2009,7 +2009,7 @@ func TestCollectShardMetricsOnNewLeaderProbes(t *testing.T) {
 	}
 
 	runThrottler(t, ctx, throttler, 2*time.Minute, func(t *testing.T, ctx context.Context) {
-		require.Eventually(t, throttler.isDormant, throttler.dormantPeriod+3*recentCheckRateLimiterInterval, 50*time.Millisecond)
+		require.Eventually(t, throttler.isDormant, 30*time.Second, 50*time.Millisecond)
 		require.Equal(t, 1, probesCount(ctx, throttler), "a replica probes itself only")
 		require.Zero(t, shardRows(ctx), "a replica reads no shard tablets")
 
@@ -2093,6 +2093,83 @@ func TestNoShardReadOnLeaderRefreshWithReadTablets(t *testing.T) {
 		}, 30*time.Second, 10*time.Millisecond, "the refresh must have applied probes for the same tablets")
 		assert.Never(t, func() bool { return shardReads() > reads }, time.Second, 10*time.Millisecond,
 			"a refresh with every probed tablet already read must not read the shard")
+		cancel()
+	})
+}
+
+// addedTabletTopoServer adds a third replica to the fake shard once added is set.
+type addedTabletTopoServer struct {
+	FakeTopoServer
+	added atomic.Bool
+}
+
+var addedTabletAlias = &topodatapb.TabletAlias{Cell: "fakezone3", Uid: 103}
+
+func (ts *addedTabletTopoServer) GetTabletsByShard(ctx context.Context, keyspace, shard string) ([]*topo.TabletInfo, error) {
+	tablets, err := ts.FakeTopoServer.GetTabletsByShard(ctx, keyspace, shard)
+	if err != nil || !ts.added.Load() {
+		return tablets, err
+	}
+	tablet, err := ts.GetTablet(ctx, addedTabletAlias)
+	if err != nil {
+		return nil, err
+	}
+	return append(tablets, tablet), nil
+}
+
+// A leader's refresh that adds a tablet to tablets already read must read the shard as soon as its probes are
+// applied: one unread probed tablet is enough, the others having metrics must not hold the read back. With the
+// collect and refresh ticks minutes away, only that read can bring the added tablet's metrics. Fails if
+// hasUnreadTablet reports true only when every probed tablet is unread.
+func TestShardReadOnLeaderRefreshThatAddsTablet(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	throttler := newTestThrottler()
+	ts := &addedTabletTopoServer{}
+	throttler.ts = ts
+	throttler.dormantPeriod = time.Second
+	throttler.recentCheckDormantDiff = int64(throttler.dormantPeriod / recentCheckRateLimiterInterval)
+	// The periodic ticks must stay beyond every wait below and the test's deadline, so only the refresh that the
+	// test requests can read the added tablet.
+	throttler.inventoryRefreshInterval = 5 * time.Minute
+	throttler.dormantInventoryRefreshInterval = 5 * time.Minute
+	throttler.dormantCollectInterval = 5 * time.Minute
+	addedAlias := topoproto.TabletAliasString(addedTabletAlias)
+
+	// onOperate runs f on the Operate goroutine, which owns the inventory.
+	onOperate := func(ctx context.Context, f func()) bool {
+		done := make(chan struct{})
+		select {
+		case throttler.serialFuncChan <- func() { f(); close(done) }:
+			<-done
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+
+	runThrottler(t, ctx, throttler, 2*time.Minute, func(t *testing.T, ctx context.Context) {
+		require.Eventually(t, func() bool { return probesCount(ctx, throttler) == 3 }, 30*time.Second, 10*time.Millisecond,
+			"the leader must probe the shard's tablets (see FakeTopoServer.GetTabletsByShard)")
+		require.Eventually(t, throttler.isDormant, 30*time.Second, 50*time.Millisecond)
+		require.Eventually(t, func() bool {
+			unread := true
+			onOperate(ctx, func() { unread = throttler.hasUnreadTablet() })
+			return !unread
+		}, 30*time.Second, 10*time.Millisecond, "the two replicas must have been read before the third is added")
+
+		ts.added.Store(true)
+		onOperate(ctx, func() { throttler.refreshInventory(ctx) })
+		require.Eventually(t, func() bool { return probesCount(ctx, throttler) == 4 }, 30*time.Second, 10*time.Millisecond,
+			"the refresh must probe the added tablet")
+		assert.Eventually(t, func() bool {
+			read := false
+			onOperate(ctx, func() { _, read = throttler.inventory.TabletMetrics[addedAlias] })
+			return read
+		}, 30*time.Second, 10*time.Millisecond,
+			"the added tablet must be read as soon as its probe is applied, not at the next collect tick")
+		assert.True(t, throttler.isDormant(), "the read must not depend on the throttler being active")
 		cancel()
 	})
 }
