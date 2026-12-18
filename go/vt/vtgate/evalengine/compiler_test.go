@@ -1007,6 +1007,48 @@ func TestCompilerSingle(t *testing.T) {
 			expression: `TRIM(TRAILING '0' FROM '1.500')`,
 			result:     `VARCHAR("1.5")`,
 		},
+		{
+			// BIGINT UNSIGNED above MaxInt64 must be NULL, not the empty string
+			// produced by wrapping the count through int64. See vitessio/vitess#22230.
+			expression: "REPEAT('abc', 18446744073709551615)",
+			result:     "NULL",
+		},
+		{
+			expression: "SPACE(18446744073709551615)",
+			result:     "NULL",
+		},
+		{
+			expression: "REPEAT('abc', 0xffffffffffffffff)",
+			result:     "NULL",
+		},
+		{
+			expression: "SPACE(0xffffffffffffffff)",
+			result:     "NULL",
+		},
+		{
+			expression: "REPEAT('abc', column0)",
+			values:     []sqltypes.Value{sqltypes.NewUint64(18446744073709551615)},
+			result:     "NULL",
+		},
+		{
+			expression: "SPACE(column0)",
+			values:     []sqltypes.Value{sqltypes.NewUint64(18446744073709551615)},
+			result:     "NULL",
+		},
+		{
+			expression: "REPEAT('', 18446744073709551615)",
+			result:     `VARCHAR("")`,
+		},
+		{
+			expression: "REPEAT('abc', column0)",
+			values:     []sqltypes.Value{sqltypes.NewUint64(2)},
+			result:     `VARCHAR("abcabc")`,
+		},
+		{
+			expression: "SPACE(column0)",
+			values:     []sqltypes.Value{sqltypes.NewUint64(2)},
+			result:     `VARCHAR("  ")`,
+		},
 	}
 
 	tz, _ := time.LoadLocation("Europe/Madrid")

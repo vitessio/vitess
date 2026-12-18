@@ -1477,6 +1477,19 @@ func (asm *assembler) Fn_REVERSE() {
 	}, "FN REVERSE VARCHAR(SP-1)")
 }
 
+// NullIfSpaceCountOverflow turns SPACE into NULL when its count is an
+// unsigned value above MaxInt64, matching MySQL warning 1301. The jump
+// skips the int64 conversion, which would wrap that count.
+func (asm *assembler) NullIfSpaceCountOverflow(j *jump) {
+	asm.emit(func(env *ExpressionEnv) int {
+		if !unsignedCountOverflows(env.vm.stack[env.vm.sp-1]) {
+			return 1
+		}
+		env.vm.stack[env.vm.sp-1] = nil
+		return j.offset()
+	}, "NULLSPACECOUNT SP-1")
+}
+
 func (asm *assembler) Fn_SPACE(col collations.TypedCollation) {
 	asm.emit(func(env *ExpressionEnv) int {
 		arg := env.vm.stack[env.vm.sp-1].(*evalInt64).i
@@ -2851,6 +2864,26 @@ func (asm *assembler) Fn_MULTICMP_temporal_fallback(f multiComparisonFunc, args 
 		env.vm.sp -= args - 1
 		return 1
 	}, "FN MULTICMP_FALLBACK TEMPORAL(SP-%d)...TEMPORAL(SP-1)", args)
+}
+
+// NullIfRepeatCountOverflow turns REPEAT into NULL when its count is an
+// unsigned value above MaxInt64, matching MySQL warning 1301. An empty
+// source string is not overflow: repeating it still fits in max_allowed_packet.
+// The jump skips the int64 conversion, which would wrap that count, and pops
+// the count the same way Fn_REPEAT does.
+func (asm *assembler) NullIfRepeatCountOverflow(j *jump) {
+	asm.emit(func(env *ExpressionEnv) int {
+		str, ok := env.vm.stack[env.vm.sp-2].(*evalBytes)
+		if ok && len(str.bytes) == 0 {
+			return 1
+		}
+		if !unsignedCountOverflows(env.vm.stack[env.vm.sp-1]) {
+			return 1
+		}
+		env.vm.stack[env.vm.sp-2] = nil
+		env.vm.sp--
+		return j.offset()
+	}, "NULLREPEATCOUNT SP-1")
 }
 
 func (asm *assembler) Fn_REPEAT(base sqltypes.Type, fallback sqltypes.Type) {
