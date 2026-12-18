@@ -183,11 +183,31 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 					return
 				}
 			}
+			// Only make MySQL read-write during the type restore if the primary was
+			// writable before the backup and the shard record still names this tablet
+			// as the primary (e.g. a builtin backup restarts mysqld with super-read-only
+			// enabled and only turns super_read_only back off).
+			dbAction := DBActionNone
+			if originalType == topodatapb.TabletType_PRIMARY && !wasReadOnly {
+				if err := withBudget(func(topoCtx context.Context) error {
+					si, err := tm.TopoServer.GetShard(topoCtx, tablet.Keyspace, tablet.Shard)
+					if err != nil {
+						return err
+					}
+					if si.PrimaryAlias != nil && topoproto.TabletAliasEqual(si.PrimaryAlias, tablet.Alias) {
+						dbAction = DBActionSetReadWrite
+					}
+					return nil
+				}); err != nil {
+					l.Warn("Failed to read shard record; leaving MySQL read_only unchanged", slog.Any("error", err))
+					fail(vterrors.Wrap(err, "failed to verify shard primary before restoring read-write"))
+				}
+			}
 			// Change our type back to the original value.
 			// Original type could be primary so pass in a real value for PrimaryTermStartTime.
 			bgCtx := context.Background()
 			err := withBudget(func(topoCtx context.Context) error {
-				return tm.changeTypeLockedWithTopoContext(bgCtx, topoCtx, originalType, DBActionNone, SemiSyncActionNone)
+				return tm.changeTypeLockedWithTopoContext(bgCtx, topoCtx, originalType, dbAction, SemiSyncActionNone)
 			})
 			// The semi-sync monitor runs only on a primary, so it starts once the
 			// tablet is PRIMARY locally, even if a later step of the change failed.
@@ -197,33 +217,6 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 			if err != nil {
 				fail(vterrors.Wrapf(err, "failed to change tablet type from %v to %v", topodatapb.TabletType_BACKUP, originalType))
 				return
-			}
-			// Only make MySQL read-write after the topo update, if the primary was
-			// writable before the backup and the shard record still names this tablet
-			// as the primary (e.g. a builtin backup restarts mysqld with super-read-only
-			// enabled and only turns super_read_only back off).
-			if originalType == topodatapb.TabletType_PRIMARY && !wasReadOnly {
-				restoreReadWrite := false
-				if err := withBudget(func(topoCtx context.Context) error {
-					si, err := tm.TopoServer.GetShard(topoCtx, tablet.Keyspace, tablet.Shard)
-					if err != nil {
-						return err
-					}
-					restoreReadWrite = si.PrimaryAlias != nil && topoproto.TabletAliasEqual(si.PrimaryAlias, tablet.Alias)
-					return nil
-				}); err != nil {
-					l.Warn("Failed to read shard record; leaving MySQL read_only unchanged", slog.Any("error", err))
-					fail(vterrors.Wrap(err, "failed to verify shard primary before restoring read-write"))
-					return
-				}
-				if restoreReadWrite {
-					if err := withBudget(func(dbCtx context.Context) error {
-						return tm.redoPreparedTransactionsAndSetReadWrite(dbCtx)
-					}); err != nil {
-						fail(vterrors.Wrap(err, "failed to restore primary read-write"))
-						return
-					}
-				}
 			}
 
 			// The steps below run while the backup holds the action lock, so a

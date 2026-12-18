@@ -455,11 +455,13 @@ func TestBackupReleasesActionLockWhenPrimaryRestoreHangs(t *testing.T) {
 			wantErr: context.DeadlineExceeded.Error(),
 		},
 		{
-			// The topo fails every call, so the PRIMARY write never commits; this
-			// doesn't cover a write that committed but couldn't be confirmed.
+			// The tablet record fails every call, so the PRIMARY write never commits;
+			// this doesn't cover a write that committed but couldn't be confirmed.
 			name: "type change after semi-sync enable",
 			hang: func(tm *TabletManager, fake *mysqlctl.FakeMysqlDaemon, factory *memorytopo.Factory) {
-				factory.SetError(errors.New("injected topo failure"))
+				topoErr := errors.New("injected topo failure")
+				factory.AddOperationError(memorytopo.Update, "^tablets/.*/Tablet$", topoErr)
+				factory.AddOperationError(memorytopo.Get, "^tablets/.*/Tablet$", topoErr)
 			},
 			wantErr:      "updating tablet_type",
 			wantSemiSync: true,
@@ -469,7 +471,10 @@ func TestBackupReleasesActionLockWhenPrimaryRestoreHangs(t *testing.T) {
 			useShortRemoteOperationTimeout(t)
 			ctx, tm, fake, qsc, factory := newBackupTest(t, topodatapb.TabletType_PRIMARY)
 			// Lets a restore that never gives up finish, so the tablet can stop.
-			t.Cleanup(func() { factory.SetError(nil) })
+			t.Cleanup(func() {
+				factory.SetError(nil)
+				factory.ClearOperationErrors()
+			})
 			handle := useFakeBackupStorage(t)
 			mysqlctl.BackupRestoreEngineMap[primaryDrainEngine] = &duringBackupEngine{
 				FakeBackupEngine: mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine),
@@ -500,6 +505,7 @@ func TestBackupReleasesActionLockWhenPrimaryRestoreHangs(t *testing.T) {
 			require.NoError(t, tm.lock(ctx))
 			tm.unlock()
 			factory.SetError(nil)
+			factory.ClearOperationErrors()
 			ti, err := tm.TopoServer.GetTablet(ctx, tm.Tablet().Alias)
 			require.NoError(t, err)
 			assert.Equal(t, topodatapb.TabletType_BACKUP, ti.Type)
