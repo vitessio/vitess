@@ -2346,9 +2346,6 @@ func TestApplyChangePartialJSONDiffWithPercent(t *testing.T) {
 		Insert: sqlparser.BuildParsedQuery("insert into t(id, j) values (%a, %a)",
 			":a_id", ":a_j",
 		),
-		Update: sqlparser.BuildParsedQuery("update t set j=%a where id=%a",
-			":a_j", ":b_id",
-		),
 		Delete: sqlparser.BuildParsedQuery("delete from t where id=%a",
 			":b_id",
 		),
@@ -2359,6 +2356,9 @@ func TestApplyChangePartialJSONDiffWithPercent(t *testing.T) {
 		PKReferences:   []string{"id"},
 		WorkflowConfig: &vttablet.VReplicationConfig{},
 	}
+	// A changed primary key gives a DELETE and an INSERT, and the INSERT fills
+	// the diff in with the BEFORE value. TestPlayerPartialJSONPercent covers
+	// the UPDATE path, which fills it in with the column name.
 	rowChange := &binlogdatapb.RowChange{
 		Before: &querypb.Row{
 			Lengths: []int64{1, int64(len(beforeJSON))},
@@ -2366,7 +2366,7 @@ func TestApplyChangePartialJSONDiffWithPercent(t *testing.T) {
 		},
 		After: &querypb.Row{
 			Lengths: []int64{1, int64(len(diff))},
-			Values:  append([]byte("1"), diff...),
+			Values:  append([]byte("2"), diff...),
 		},
 		DataColumns: &binlogdatapb.RowChange_Bitmap{
 			Count: 2,
@@ -2384,9 +2384,9 @@ func TestApplyChangePartialJSONDiffWithPercent(t *testing.T) {
 		return &sqltypes.Result{RowsAffected: 1}, nil
 	})
 	require.NoError(t, err)
-	require.Len(t, executed, 1)
-	assert.Contains(t, executed[0], "100% done")
-	assert.NotContains(t, executed[0], "%!")
+	require.Len(t, executed, 2)
+	assert.Contains(t, executed[1], "100% done")
+	assert.NotContains(t, executed[1], "%!")
 }
 
 func TestApplyChangeChecksJSONSizeBeforeMarshalling(t *testing.T) {

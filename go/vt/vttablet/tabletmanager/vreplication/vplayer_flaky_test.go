@@ -4696,3 +4696,66 @@ func TestPlayerNoStallWhileThrottled(t *testing.T) {
 	}, 30*time.Second, 100*time.Millisecond, "the queued rows were not applied after the throttler allowed again")
 	require.NotContains(t, logs.String(), relayLogIOStalledMsg)
 }
+
+// TestPlayerPartialJSONPercent checks that a '%' in a PARTIAL_JSON diff's path
+// or value reaches the target unchanged: vplayer must not use the generated
+// diff SQL as a printf format string (#20447).
+func TestPlayerPartialJSONPercent(t *testing.T) {
+	if !runPartialJSONTest {
+		t.Skip("Skipping test as binlog_row_value_options=PARTIAL_JSON is not enabled")
+	}
+
+	defer deleteTablet(addTablet(100))
+	execStatements(t, []string{
+		"create table src_pjp (id int, jd json, primary key(id))",
+		fmt.Sprintf("create table %s.dst_pjp (id int, jd json, primary key(id))", vrepldb),
+	})
+	defer execStatements(t, []string{
+		"drop table src_pjp",
+		fmt.Sprintf("drop table %s.dst_pjp", vrepldb),
+	})
+
+	filter := &binlogdatapb.Filter{
+		Rules: []*binlogdatapb.Rule{{
+			Match:  "dst_pjp",
+			Filter: "select * from src_pjp",
+		}},
+	}
+	bls := &binlogdatapb.BinlogSource{
+		Keyspace: env.KeyspaceName,
+		Shard:    env.ShardName,
+		Filter:   filter,
+		OnDdl:    binlogdatapb.OnDDLAction_IGNORE,
+	}
+	cancel, _ := startVReplication(t, bls, "")
+	defer cancel()
+
+	// MySQL logs a diff only when the update fits in the document's space, so
+	// each replacement is no longer than the value it replaces.
+	for _, tc := range []struct {
+		input string
+		query string
+		doc   string
+	}{{
+		input: `insert into src_pjp values (1, '{"a": "aaaaaaaaaaaaaaaaaaaa", "p%s": "bbbbbbbbbb"}')`,
+		query: "/insert into dst_pjp",
+		doc:   `{"a": "aaaaaaaaaaaaaaaaaaaa", "p%s": "bbbbbbbbbb"}`,
+	}, {
+		// A value with printf verbs and a percent-encoded character.
+		input: `update src_pjp set jd = json_replace(jd, '$.a', '100%2F %s %% %d') where id = 1`,
+		query: "/update dst_pjp set jd=JSON_REPLACE",
+		doc:   `{"a": "100%2F %s %% %d", "p%s": "bbbbbbbbbb"}`,
+	}, {
+		// A path with a printf verb.
+		input: `update src_pjp set jd = json_replace(jd, '$."p%s"', 'c%') where id = 1`,
+		query: "/update dst_pjp set jd=JSON_REPLACE",
+		doc:   `{"a": "100%2F %s %% %d", "p%s": "c%"}`,
+	}} {
+		execStatements(t, []string{tc.input})
+		expectDBClientQueries(t, qh.Expect("begin", tc.query).Then(qh.Immediately(
+			"/update _vt.vreplication set pos=",
+			"commit",
+		)))
+		expectData(t, "dst_pjp", [][]string{{"1", tc.doc}})
+	}
+}
