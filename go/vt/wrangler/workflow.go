@@ -438,6 +438,15 @@ func (vrw *VReplicationWorkflow) Cancel() error {
 	if ws.WritesSwitched || len(ws.ReplicaCellsSwitched) > 0 || len(ws.RdonlyCellsSwitched) > 0 {
 		return errors.New(ErrWorkflowPartiallySwitched)
 	}
+	if vrw.ts != nil && vrw.ts.isPartialMigration {
+		partialWritesSwitched, err := workflow.PartialWorkflowWritesSwitched(vrw.ctx, vrw.ts)
+		if err != nil {
+			return err
+		}
+		if partialWritesSwitched {
+			return errors.New(ErrWorkflowPartiallySwitched)
+		}
+	}
 	if _, err := vrw.wr.DropTargets(vrw.ctx, vrw.ws.TargetKeyspace, vrw.ws.Workflow, vrw.params.KeepData, vrw.params.KeepRoutingRules, false); err != nil {
 		return err
 	}

@@ -28,6 +28,7 @@ import (
 	"vitess.io/vitess/go/vt/concurrency"
 	"vitess.io/vitess/go/vt/schema"
 	"vitess.io/vitess/go/vt/schemadiff"
+	"vitess.io/vitess/go/vt/sqlparser"
 
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 )
@@ -179,6 +180,40 @@ func SchemaDefinitionGetTable(sd *tabletmanagerdatapb.SchemaDefinition, table st
 	return nil, false
 }
 
+// DatabaseNamePlaceholder stands in for the tablet's database name in the
+// schema definitions that mysqlctl's GetSchema returns, and in the
+// statements that SchemaDefinitionToSQLStrings builds from them. Tablets
+// and vtctld of different versions exchange it, so its value must not change.
+const DatabaseNamePlaceholder = "{{.DatabaseName}}"
+
+// FillDatabaseNamePlaceholder returns sql, a statement produced by
+// SchemaDefinitionToSQLStrings, with every DatabaseNamePlaceholder replaced
+// by dbName.
+//
+// The statement is derived from SHOW CREATE output on a source tablet, so it
+// can contain user controlled text such as names, comments and default
+// values. It must therefore never be interpreted as a template: only the
+// exact placeholder is substituted and everything else is copied as is.
+// As the result is applied as a script on the destination, it is also
+// verified to still be a single statement.
+func FillDatabaseNamePlaceholder(parser *sqlparser.Parser, sql, dbName string) (string, error) {
+	filled := strings.ReplaceAll(sql, DatabaseNamePlaceholder, dbName)
+	pieces, err := parser.SplitStatementToPieces(filled)
+	if err != nil {
+		return "", fmt.Errorf("could not split copied schema statement: %w", err)
+	}
+	if len(pieces) > 1 {
+		// CopySchemaShard reports this behind advice to remove tables on the
+		// destination, which doesn't apply here, so say where to look.
+		return "", fmt.Errorf("the definition copied from the source must be a single statement"+
+			" but splits into %d once the database name %q is filled in;"+
+			" tables on the destination are not the cause,"+
+			" check the source's definition and the destination's database name: %q",
+			len(pieces), dbName, filled)
+	}
+	return filled, nil
+}
+
 // SchemaDefinitionToSQLStrings converts a SchemaDefinition to an array of SQL strings. The array contains all
 // the SQL statements needed for creating the database, tables, and views - in that order.
 // All SQL statements will have {{.DatabaseName}} in place of the actual db name.
@@ -188,8 +223,10 @@ func SchemaDefinitionToSQLStrings(sd *tabletmanagerdatapb.SchemaDefinition) []st
 
 	// Backtick database name since keyspace names appear in the routing rules, and they might need to be escaped.
 	// We unescape() them first in case we have an explicitly escaped string was specified.
-	createDatabaseSQL := strings.ReplaceAll(sd.DatabaseSchema, "`{{.DatabaseName}}`", "{{.DatabaseName}}")
-	createDatabaseSQL = strings.ReplaceAll(createDatabaseSQL, "{{.DatabaseName}}", sqlescape.EscapeID("{{.DatabaseName}}"))
+	createDatabaseSQL := strings.ReplaceAll(sd.DatabaseSchema,
+		"`"+DatabaseNamePlaceholder+"`", DatabaseNamePlaceholder)
+	createDatabaseSQL = strings.ReplaceAll(createDatabaseSQL,
+		DatabaseNamePlaceholder, sqlescape.EscapeID(DatabaseNamePlaceholder))
 	sqlStrings = append(sqlStrings, createDatabaseSQL)
 
 	for _, td := range sd.TableDefinitions {
@@ -202,7 +239,8 @@ func SchemaDefinitionToSQLStrings(sd *tabletmanagerdatapb.SchemaDefinition) []st
 			lines := strings.Split(td.Schema, "\n")
 			for i, line := range lines {
 				if strings.HasPrefix(line, "CREATE TABLE `") {
-					lines[i] = strings.Replace(line, "CREATE TABLE `", "CREATE TABLE `{{.DatabaseName}}`.`", 1)
+					lines[i] = strings.Replace(line, "CREATE TABLE `",
+						"CREATE TABLE `"+DatabaseNamePlaceholder+"`.`", 1)
 				}
 			}
 			sqlStrings = append(sqlStrings, strings.Join(lines, "\n"))

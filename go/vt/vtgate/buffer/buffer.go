@@ -89,7 +89,7 @@ func init() {
 // To simplify things, we've merged the detection for different MySQL flavors
 // in one function. Supported flavors: MariaDB, MySQL
 func CausedByFailover(err error) bool {
-	log.V(2).Info("Checking error if it is caused by a failover",
+	log.Debug("Checking error if it is caused by a failover",
 		slog.String("error_type", fmt.Sprintf("%T", err)),
 		slog.Any("error", err),
 		slog.String("error_code", vterrors.Code(err).String()))
