@@ -209,3 +209,118 @@ func TestVStreamerThrottledCancel(t *testing.T) {
 	time.Sleep(2 * throttleRetryInterval)
 	require.Equal(t, checks, ts.checks.Load(), "throttler checked after the stream ended")
 }
+
+// setFullyThrottledTimeout sets fullyThrottledTimeout for the test.
+func setFullyThrottledTimeout(t *testing.T, d time.Duration) {
+	t.Helper()
+	orig := fullyThrottledTimeout
+	fullyThrottledTimeout = d
+	t.Cleanup(func() { fullyThrottledTimeout = orig })
+}
+
+// waitHeartbeat waits for a heartbeat whose Throttled field is throttled.
+func (ts *throttleTestStream) waitHeartbeat(t *testing.T, throttled bool) {
+	t.Helper()
+	deadline := time.After(throttleTestWait)
+	for {
+		select {
+		case ev := <-ts.events:
+			if ev.Type == binlogdatapb.VEventType_HEARTBEAT && ev.Throttled == throttled {
+				return
+			}
+		case <-deadline:
+			require.FailNow(t, "timed out waiting for a heartbeat", "throttled: %v", throttled)
+		}
+	}
+}
+
+// requireRunning fails if the stream ends within d.
+func (ts *throttleTestStream) requireRunning(t *testing.T, d time.Duration, msg string) {
+	t.Helper()
+	select {
+	case err := <-ts.done:
+		ts.done <- err // for the cleanup
+		require.FailNow(t, msg, "stream ended: %v", err)
+	case <-time.After(d):
+	}
+}
+
+// requireFullyThrottled waits for the stream to end with the fully-throttled
+// error, and returns when it ended.
+func (ts *throttleTestStream) requireFullyThrottled(t *testing.T) time.Time {
+	t.Helper()
+	select {
+	case err := <-ts.done:
+		ended := time.Now()
+		ts.done <- err // for the cleanup
+		require.ErrorContains(t, err, FullyThrottledErrorPrefix)
+		return ended
+	case <-time.After(throttleTestWait):
+		require.FailNow(t, "stream did not give up while fully throttled")
+	}
+	return time.Time{}
+}
+
+// TestVStreamerThrottledIdle checks that a stream that is idle when it
+// becomes throttled isn't counted as throttled and doesn't reach the
+// fully-throttled timeout, while its heartbeats report that it is
+// throttled; and that once a binlog event is waiting, it is counted and
+// gives up after the timeout.
+func TestVStreamerThrottledIdle(t *testing.T) {
+	timeout := 4 * throttleRetryInterval
+	setFullyThrottledTimeout(t, timeout)
+	ts := startThrottleTestStream(t)
+
+	execStatements(t, []string{"insert into throttle_t1 values (1)"})
+	ts.waitFor(t, binlogdatapb.VEventType_COMMIT, throttleTestWait)
+	// The stream checked the throttler after the commit, before this
+	// heartbeat; it now waits for the next binlog event.
+	ts.waitHeartbeat(t, false)
+
+	throttledCounts := engine.throttledCounts.Get()
+	giveUps := engine.errorCounts.Counts()[fullyThrottledMetricLabel]
+	ts.throttled.Store(true)
+	ts.waitHeartbeat(t, true)
+	ts.requireRunning(t, 3*timeout, "idle stream gave up while throttled")
+	ts.waitHeartbeat(t, true)
+	require.Equal(t, throttledCounts, engine.throttledCounts.Get(), "idle stream counted as throttled")
+
+	// A binlog event is now waiting: the stream takes the one the
+	// throttler let through, then waits on the throttler and gives up.
+	execStatements(t, []string{"insert into throttle_t1 values (2)"})
+	ts.requireFullyThrottled(t)
+	require.Greater(t, engine.throttledCounts.Get(), throttledCounts)
+	require.Equal(t, giveUps+1, engine.errorCounts.Counts()[fullyThrottledMetricLabel])
+}
+
+// TestVStreamerFullyThrottledTimeoutReset checks the fully-throttled timeout's
+// length, and that a check the throttler allows restarts it: a stream
+// throttled, released and throttled again gives up one timeout after it was
+// throttled again, neither earlier nor much later.
+func TestVStreamerFullyThrottledTimeoutReset(t *testing.T) {
+	// Several retry intervals, so that the stream checks the throttler a
+	// few times before giving up.
+	timeout := 12 * throttleRetryInterval
+	setFullyThrottledTimeout(t, timeout)
+	ts := startThrottleTestStream(t)
+
+	// Throttled with an event waiting, for most of the timeout.
+	ts.throttled.Store(true)
+	execStatements(t, []string{"insert into throttle_t1 values (1)"})
+	ts.requireRunning(t, timeout*2/3, "stream gave up before the timeout")
+
+	// Released: the stream sends the row, and the timeout restarts.
+	ts.throttled.Store(false)
+	ts.waitFor(t, binlogdatapb.VEventType_ROW, throttleTestWait)
+
+	// Throttled again.
+	rethrottled := time.Now()
+	ts.throttled.Store(true)
+	execStatements(t, []string{"insert into throttle_t1 values (2)"})
+	// Without the restart, it would give up about a third of a timeout from
+	// now.
+	ts.requireRunning(t, time.Until(rethrottled.Add(timeout-2*throttleRetryInterval)),
+		"stream gave up before a full timeout since it was throttled again")
+	ended := ts.requireFullyThrottled(t)
+	require.Less(t, ended.Sub(rethrottled), timeout*3/2, "stream gave up long after the timeout")
+}

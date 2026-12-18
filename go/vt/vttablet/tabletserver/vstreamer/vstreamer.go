@@ -441,6 +441,14 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 	// the heartbeat timer then keeps running, so that a throttled stream
 	// still sends a heartbeat every HeartbeatTime.
 	retried := false
+	// allowed is set once the throttler has let the next event through, and
+	// cleared when that event is taken. The throttler is checked once per
+	// event, before taking it, and not again while the stream waits for it:
+	// a stream that is idle when it becomes throttled isn't counted as
+	// throttled and doesn't reach the fully-throttled timeout, as with the
+	// forwarding goroutine this replaced. Its heartbeats still report the
+	// throttler's state.
+	allowed := false
 
 	for {
 		if !retried {
@@ -451,29 +459,34 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 
 		throttledEvents := events
 		var throttleRetryC <-chan time.Time
-		if checkResult, ok := vs.throttleCheckOK(ctx); ok {
-			if !throttledSince.IsZero() {
-				throttledSince = time.Time{} // We are no longer fully throttled
-				throttleRetry.Stop()
+		if !allowed {
+			checkResult, ok := vs.throttleCheckOK(ctx)
+			if ok {
+				allowed = true
+				if !throttledSince.IsZero() {
+					throttledSince = time.Time{} // We are no longer fully throttled
+					throttleRetry.Stop()
+				}
+			} else {
+				vs.vse.throttledCounts.Add(1)
+				now := time.Now()
+				if throttledSince.IsZero() {
+					throttledSince = now
+				} else if now.Sub(throttledSince) > fullyThrottledTimeout {
+					vs.vse.errorCounts.Add(fullyThrottledMetricLabel, 1)
+					return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "%s %v, giving up so that we can retry", FullyThrottledErrorPrefix, fullyThrottledTimeout)
+				}
+				attrs := append([]slog.Attr{slog.String("workflow", vs.filter.GetWorkflowName())}, checkResult.LogAttrs()...)
+				logger.Info("vstreamer throttled", attrs...)
+				throttledEvents = nil // Don't take events until the throttler allows it.
+				throttleRetry.Reset(throttleRetryInterval)
+				throttleRetryC = throttleRetry.C
 			}
-		} else {
-			vs.vse.throttledCounts.Add(1)
-			now := time.Now()
-			if throttledSince.IsZero() {
-				throttledSince = now
-			} else if now.Sub(throttledSince) > fullyThrottledTimeout {
-				vs.vse.errorCounts.Add(fullyThrottledMetricLabel, 1)
-				return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "%s %v, giving up so that we can retry", FullyThrottledErrorPrefix, fullyThrottledTimeout)
-			}
-			attrs := append([]slog.Attr{slog.String("workflow", vs.filter.GetWorkflowName())}, checkResult.LogAttrs()...)
-			logger.Info("vstreamer throttled", attrs...)
-			throttledEvents = nil // Don't take events until the throttler allows it.
-			throttleRetry.Reset(throttleRetryInterval)
-			throttleRetryC = throttleRetry.C
 		}
 
 		select {
 		case ev, ok := <-throttledEvents:
+			allowed = false
 			if !ok {
 				select {
 				case err := <-errs:
