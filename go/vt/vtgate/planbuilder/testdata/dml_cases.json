@@ -5529,6 +5529,79 @@
     "skip_e2e": true
   },
   {
+    "comment": "delete with join to a derived table containing a UNION where every source is pinned to the same shard keeps the join",
+    "query": "delete ue from user_extra as ue join (select music.user_id, music.id as seg from music where music.user_id = 5 union select ue2.user_id, ue2.id from user_extra as ue2 where ue2.user_id = 5) as refs on refs.user_id = ue.col where ue.user_id = 5",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "DELETE",
+      "Original": "delete ue from user_extra as ue join (select music.user_id, music.id as seg from music where music.user_id = 5 union select ue2.user_id, ue2.id from user_extra as ue2 where ue2.user_id = 5) as refs on refs.user_id = ue.col where ue.user_id = 5",
+      "Instructions": {
+        "OperatorType": "DMLWithInput",
+        "Offset": [
+          "0:[0 1]"
+        ],
+        "Inputs": [
+          {
+            "OperatorType": "Join",
+            "Variant": "Join",
+            "JoinColumnIndexes": "L:0,L:1",
+            "JoinVars": {
+              "ue_col": 2
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "EqualUnique",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select ue.id, ue.user_id, ue.col from user_extra as ue where 1 != 1",
+                "Query": "select ue.id, ue.user_id, ue.col from user_extra as ue where ue.user_id = 5",
+                "Values": [
+                  "5"
+                ],
+                "Vindex": "user_index"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "EqualUnique",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select 1 from (select music.user_id, music.id as seg from music where 1 != 1 union select ue2.user_id, ue2.id from user_extra as ue2 where 1 != 1) as refs where 1 != 1",
+                "Query": "select 1 from (select music.user_id, music.id as seg from music where music.user_id = 5 and user_id = :ue_col /* INT16 */ union select ue2.user_id, ue2.id from user_extra as ue2 where ue2.user_id = 5 and user_id = :ue_col /* INT16 */) as refs",
+                "Values": [
+                  "5"
+                ],
+                "Vindex": "user_index"
+              }
+            ]
+          },
+          {
+            "OperatorType": "Delete",
+            "Variant": "MultiEqual",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "Query": "delete from user_extra as ue where (ue.id, ue.user_id) in ::dml_vals",
+            "Values": [
+              "dml_vals:1"
+            ],
+            "Vindex": "user_index"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user_extra"
+      ]
+    },
+    "skip_e2e": true
+  },
+  {
     "comment": "sharded delete with limit clause",
     "query": "delete from user limit 10",
     "plan": {
