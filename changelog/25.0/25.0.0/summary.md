@@ -25,6 +25,7 @@
         - [Qualified stars are no longer coalesced by `JOIN ... USING`](#vtgate-qualified-star-join-using)
         - [Log messages are becoming constant, with values in attributes](#log-constant-messages)
         - [gRPC mTLS authorization checks only the verified client certificate and refuses empty entries](#grpc-mtls-verified-leaf)
+        - [Comment directives apply only to their statement](#vtgate-statement-directive-options)
     - **[Deprecations](#deprecations)**
         - [CLI Flags](#deprecated-cli-flags)
         - [Legacy streaming-path plan types in query rules](#deprecated-selectstream-rule-plan)
@@ -61,6 +62,9 @@
         - [`EmergencyReparentShard` can require a position on the new primary](#ers-required-position)
     - **[VTOrc](#minor-changes-vtorc)**
         - [VTOrc can require the last known primary position in an emergency reparent](#vtorc-emergency-reparent-require-primary-position)
+        - [Consistent hash ring to partition shard monitoring across instances](#vtorc-consistent-hash-ring)
+        - [Routine VTOrc `Discovered` poll logs moved to `DEBUG`](#vtorc-routine-discovered-debug)
+        - [VTOrc keeps SQLite temporary storage in memory](#vtorc-sqlite-temp-store-memory)
     - **[VTTablet](#minor-changes-vttablet)**
         - [VTTablet rejects unsupported `sql_mode` values](#vttablet-reject-unsupported-sql-modes)
         - [Consolidator Reject on Waiter Cap](#vttablet-consolidator-reject-on-cap)
@@ -75,6 +79,8 @@
         - [Table ACL: statements whose tables cannot be determined are denied under strict table ACL](#vttablet-table-acl-undetermined-table-set)
         - [Table ACL: reads embedded in non-SELECT statements are now checked](#vttablet-table-acl-embedded-reads)
         - [Tablets outside `--throttle-tablet-types` keep their on-demand heartbeats running](#vttablet-throttler-unprobed-heartbeats)
+        - [Shard-wide topo reads read each cell's `CellInfo` once](#topo-shard-reads-cell-info-once)
+        - [A dormant tablet throttler refreshes its tablet inventory once a minute](#vttablet-throttler-dormant-inventory-refresh)
         - [New `DDLCommitWait` type in the `Waits` timings](#vttablet-ddl-commit-wait-timings)
         - [Replication initialization is serialized with reparents](#vttablet-replication-init-shard-lock)
     - **[VTCtld](#minor-changes-vtctld)**
@@ -83,6 +89,7 @@
         - [Chunked backup/restore for the builtinbackupengine](#backup-chunked-builtin)
         - [Slow clean mysqld shutdowns no longer fail backups](#backup-mysqld-shutdown-timeout)
         - [Parallel S3 downloads during restore](#vttablet-s3-parallel-downloads)
+        - [AWS SDK retry changes in S3 backups and restores](#backup-s3-aws-retry-behavior)
         - [lz4 engine: library upgrade and `--compression-level` mapping](#backup-lz4-v4)
         - [`vtbackup` can refuse backups with errant GTIDs](#vtbackup-errant-gtid-checks)
         - [`vtbackup` stops catching up at the primary's committed position](#vtbackup-stop-at-committed-position)
@@ -374,6 +381,21 @@ With `--grpc-auth-mode=mtls`, `--grpc-auth-mtls-allowed-substrings` is now match
 
 If a server only needs its clients to hold a certificate issued by the `--grpc-ca` CA, `--grpc-ca` without `--grpc-auth-mode=mtls` already requires one on TLS connections; unlike mtls mode, though, it serves the plain-text connections that `--grpc-enable-optional-tls` accepts, without authenticating them. vttestserver can't use this alternative: it passes `--grpc-cert`, `--grpc-key` and `--grpc-ca` to vtcombo only in mtls mode, so to require client certificates it needs mtls mode, with `--grpc-auth-mtls-allowed-substrings` set.
 
+#### <a id="vtgate-statement-directive-options"/>Comment directives apply only to their statement</a>
+
+The execute options that the `WORKLOAD_NAME`, `PRIORITY`, `CONSOLIDATOR` and `QUERY_TIMEOUT_MS` comment directives set now apply only to the statement that carries them, and to the statements that VTGate runs on its behalf, such as lookup vindex queries and savepoints. VTGate used to write them into the session. A `WORKLOAD_NAME` then carried over to every later statement on the same connection, and a statement without directives cleared the `Priority` and `Consolidator` that a gRPC client had set in its session's `Options`.
+
+**Impact**:
+
+- A `WORKLOAD_NAME` directive no longer applies to the later statements of the session.
+- `Priority` and `Consolidator` set in a gRPC session's `Options` are now sent to vttablet with the queries of each statement that doesn't override them with a directive, and an earlier statement's directive no longer replaces the session's `WorkloadName`. VTGate clamps such a `Priority` to the range of the `PRIORITY` directive, and ignores one that it can't parse as an integer.
+- `EXECUTE` of a statement prepared with SQL `PREPARE` runs with all of the prepared text's directives, as a statement prepared over the binary protocol does. It used to get only the text's `WORKLOAD_NAME`.
+- A gRPC session keeps the `WORKLOAD_NAME`, `PRIORITY` and `CONSOLIDATOR` values that an older VTGate wrote into it, and a newer VTGate sends them with each later statement of the session that doesn't override them with a directive. Only an older VTGate clears a `PRIORITY` or `CONSOLIDATOR` value, with the session's next statement that doesn't set it, so once every VTGate runs v25, such a value stays until the client starts a new session. For example, after a single `PRIORITY=0` statement that an older VTGate served, the session's later statements run with priority 0, so the transaction throttler never throttles their transactions.
+
+**Migration**: a client that relied on a `WORKLOAD_NAME` directive carrying over to later statements has to repeat the directive on each statement, or, over gRPC, set `WorkloadName` in its session's `Options`. A gRPC client that uses `WORKLOAD_NAME`, `PRIORITY` or `CONSOLIDATOR` directives should start new sessions, for example by recycling its connection pool, once every VTGate runs v25.
+
+See [#22008](https://github.com/vitessio/vitess/pull/22008) for details.
+
 ### <a id="deprecations"/>Deprecations</a>
 
 #### <a id="deprecated-cli-flags"/>CLI Flags</a>
@@ -426,6 +448,8 @@ VTGate counts each executed statement that uses a `//` comment under the `Double
 **Impact**: Replace `//` comments in queries with `-- `, `#` or `/* */` comments. Use the `VtGateWarnings` metric, the VTGate log, and the warnings that clients receive to find the remaining uses.
 
 ## <a id="minor-changes"/>Minor Changes</a>
+
+### <a id="minor-changes-vreplication"/>VReplication</a>
 
 #### <a id="vreplication-reverse-workflow-data-protection"/>Default data protection for `_reverse` workflow cancel/complete</a>
 
@@ -769,6 +793,42 @@ VTOrc can only require a position that it had observed on the primary before the
 
 See [#21109](https://github.com/vitessio/vitess/issues/21109).
 
+#### <a id="vtorc-consistent-hash-ring"/>Consistent hash ring to partition shard monitoring across instances</a>
+
+VTOrc can now split shard-monitoring responsibility across a pool of instances using rendezvous (highest-random-weight) hashing, so each instance watches only a deterministic slice of the fleet instead of the entire topology. It is controlled by three new flags:
+
+- `--ring-size` (default `1`, disabled): total number of VTOrc instances in the ring.
+- `--ring-index`: this instance's 0-based position in the ring. It is required when `--ring-size` is greater than `1`, and VTOrc refuses to start without it.
+- `--ring-watchers-per-shard` (default `3`): number of instances that watch each shard.
+
+Each shard is watched by the `--ring-watchers-per-shard` highest-ranked instances under rendezvous hashing of `keyspace/shard`, giving that many watchers per shard for HA. Because rendezvous weights are independent of the ring membership, changing the ring by one instance moves a shard between at most one old and one new watcher, so the old and new watcher sets share at least `watchers-per-shard - 1` instances; a change of `m` instances shares at least `watchers-per-shard - m`, and the sets can become disjoint once `m` reaches `watchers-per-shard`. These bounds hold when the larger of the two rings has at least `watchers-per-shard` instances. If it has fewer, every instance watches every shard in both rings, so the sets share only as many watchers as the smaller ring has instances, which can be fewer than the bound says: with 3 watchers per shard, going from 2 instances to 1 shares one.
+
+Changing any ring flag requires restarting the instance, which is offline while it restarts and is not reported healthy by `/debug/health` until its first discovery cycle completes. Translating that set overlap into gap-free live coverage therefore depends on the rollout. All of the guidance below assumes that you restart one instance at a time and wait for `/debug/health` to return 200 before restarting the next. Restarting several instances together can leave shards with no live watcher: growing a ring of 10 to 11 with 3 watchers per shard leaves 8/11 of shards on the same watcher set, so restarting every incumbent at once leaves those shards unwatched until they are back. **With `--ring-watchers-per-shard` set to at least 2, staging the rollout so the instances that will watch a shard under the new size are live before the old watchers stop preserves coverage for any resize:** to grow, start all added indices on the new size before restarting the incumbents onto it (added instances can be started together; the one-at-a-time rule applies to restarting running instances); to shrink, restart every surviving instance onto the new size before removing any old index. If instances are instead restarted in arbitrary order (any one may be offline at a time), at least one watcher survives only when the old and new watcher sets share at least two instances. When the larger of the two rings has at least `watchers-per-shard` instances, that is a change of at most `watchers-per-shard - 2` instances per rollout. When it has fewer, the sets share as many watchers as the smaller ring has instances, so a resize to or from a single instance never qualifies: with 3 watchers per shard, removing index 1 before restarting index 0 in a 2 to 1 shrink leaves every shard unwatched. A StatefulSet cannot follow the shrink order above: its rolling update restarts the highest ordinal first, which is the instance being removed, and an instance restarted with a ring size at or below its index exits at startup. Shrink the ring by one instance per rollout instead: scale the StatefulSet down by one, then roll the remaining instances onto the new size, waiting for `/debug/health` between restarts. Each shard then briefly has up to two fewer watchers than it normally has (the removed instance and the survivor being restarted). A shard normally has `--ring-watchers-per-shard` watchers, or one per instance in a ring smaller than that. So with `--ring-watchers-per-shard=2` a shrink can leave some shards with no watcher, and shrinking a StatefulSet from 2 instances to 1 leaves every shard unwatched while the survivor restarts, whatever the watcher count.
+
+The ring does not fail over between instances. It picks a shard's watchers from the ring flags alone, never from which instances are running, so nothing takes over the shards of an instance that is down. Each of those shards is left with its other watchers, and a shard whose watchers are all down is not watched until one of them is back, whereas without the ring any surviving VTOrc watching the same clusters can recover any shard. Setting `--ring-watchers-per-shard=1` therefore provides no redundancy at all: any restart or failure of the single watcher leaves its shards unwatched until it is back, and a resize leaves the shards that change owner unwatched until their new watcher is running; VTOrc logs a warning at startup in that case. The ranking also ignores cells and zones, so a shard's watchers are not guaranteed to be in different zones. With 12 instances spread evenly over 3 zones and 3 watchers per shard, losing one zone leaves about 1.8% of shards with no watcher, and with 30 instances about 3%. Choose the ring size and `--ring-watchers-per-shard` for the failures you need to survive, such as the loss of a node or a zone.
+
+Ring sizes at or below `--ring-watchers-per-shard` are a no-op (every instance watches every shard); the default `--ring-size=1` preserves the existing behavior of watching the entire topology.
+
+The ring partitions only the per-shard MySQL polling and recovery work, **not topology reads**: every instance still lists all tablets and fetches every shard record from the topology server on each refresh, filtering by ring membership afterward. Topology-server load therefore grows with the ring size rather than shrinking, so size the ring against your topology server's capacity when running many instances. Reducing those reads is planned as a follow-up.
+
+Because each instance only reports its own ring configuration (via the `RingSize`, `RingIndex`, and `RingWatchersPerShard` vars), a misconfiguration — two instances sharing an index, an index that no instance runs, or one instance left on an old ring size — silently lowers the watcher count for some shards without any single instance detecting it. Alert on those vars disagreeing across the pool (every instance should report the same size and watcher count, and together cover each index in `[0, size)`) to catch such drift outside of a rollout.
+
+A shard that no instance watches does not appear in any instance's `TabletsWatchedByShard` var, and the ring vars above do not reveal it either. Each instance publishes in that var one `keyspace.shard` entry for every shard it watches that has at least one tablet: compare the union of those keys across the pool with the shards in your topology that have tablets, and check that each is listed by the expected number of instances. An instance also answers `/api/problems`, `/api/errant-gtids`, `/api/detection-analysis` and `/api/shard-tablet-health-quorum` from the shards it watches only, so a `200` with no entries from one instance does not mean that a shard is healthy; ask an instance that watches it. Every instance in a ring must run with the same `--clusters-to-watch`. The ring chooses a shard's watchers among all instances before that filter applies, so with 6 instances, 3 watchers per shard, and indices 0 to 2 watching only `ks1` while indices 3 to 5 watch only `ks2`, about 5% of the shards of `ks1` have no watcher.
+
+See [#21121](https://github.com/vitessio/vitess/pull/21121) for details.
+
+#### <a id="vtorc-routine-discovered-debug"/>Routine VTOrc `Discovered` poll logs moved to `DEBUG`</a>
+
+Routine `DiscoverInstance` polls (`force_discovery=false`) now log `"Discovered"` at `DEBUG` rather than `INFO`. Forced discoveries during recovery (`force_discovery=true`) remain at `INFO`, discovery failures (`"Failed to discover"`) remain at `ERROR`, and nil-instance warnings (`"DiscoverInstance: instance is nil"`) remain at `WARN`.
+
+Operators who want routine `Discovered` records can pass `--log-level=debug`.
+
+#### <a id="vtorc-sqlite-temp-store-memory"/>VTOrc keeps SQLite temporary storage in memory</a>
+
+VTOrc now sets `PRAGMA temp_store = MEMORY` on its SQLite connections by default so temporary tables and large query sorters (such as `GetDetectionAnalysis`) do not spill to disk when they exceed SQLite's ~2 MiB default cache threshold. Because SQLite allocates this memory outside the Go heap, `GOMEMLIMIT` does not bound it.
+
+The footprint is small for typical topologies. Operators running very large topologies under tight memory limits who want file-backed SQLite temporary storage can opt out by setting `_pragma=temp_store(FILE)` in `--sqlite-data-file`.
+
 ### <a id="minor-changes-vttablet"/>VTTablet</a>
 
 #### <a id="vttablet-reject-unsupported-sql-modes"/>VTTablet rejects unsupported `sql_mode` values</a>
@@ -945,6 +1005,25 @@ While the throttler on such a tablet is being checked, the tablet now asks the p
 Each tablet decides from its own `--throttle-tablet-types` whether the primary probes it, so set the flag to the same value on the primary and on the other tablets of the keyspace. A tablet that lists its own type while the primary does not would ask for heartbeats only once a minute, as before.
 
 See [#20248](https://github.com/vitessio/vitess/issues/20248) for details.
+
+
+#### <a id="topo-shard-reads-cell-info-once"/>Shard-wide topo reads read each cell's `CellInfo` once</a>
+
+`topo.Server.ConnForCell` reads a cell's `CellInfo` from the global topo server on every call, to notice the cell being pointed at another topo server. The reads that span a shard's cells repeated that read for every record: `FindAllTabletAliasesInShard` read it once per cell for the replication graph, and `GetTabletsByShard`, `GetTabletMapForShard`, `GetTabletList` and `GetTabletMap` once more per tablet record, milliseconds apart. They now read each cell's `CellInfo` once per call and connect to the cells from that read: in one `List` of the cells path on topo servers that support it (etcd, Consul), and once per cell on ZooKeeper. `GetTablet` and the other single-record reads are unchanged.
+
+The tablet throttler's inventory refresh, which runs every 10 seconds on every primary while the throttler is checked and once a minute while it is dormant (see [A dormant tablet throttler refreshes its tablet inventory once a minute](#vttablet-throttler-dormant-inventory-refresh)), now reads the shard's tablets with one `GetTabletsByShard`. Its global topo reads per refresh go from `2 + cells + tablets` to 2 on etcd and Consul, whatever the number of cells and tablets: a shard of 4 cells and 4 tablets goes from 10 to 2. On ZooKeeper, which has no `List`, they go to `2 + cells`, and each of these reads first makes a `List` call that fails with `NoImplementation`, counted in `TopologyConnErrors` under `List.global`, as `FindAllShardsInKeyspace` already does.
+
+#### <a id="vttablet-throttler-dormant-inventory-refresh"/>A dormant tablet throttler refreshes its tablet inventory once a minute</a>
+
+The tablet throttler on a primary reads the shard's tablets from the topology server to know which tablets to probe. It did so every 10 seconds for as long as it was enabled, whether or not anything checked it, so a fleet of enabled but idle throttlers was a steady load on the topology servers, the cell-local ones in particular.
+
+The primary now refreshes the inventory every 10 seconds only while the throttler is being checked. Once no check that requests heartbeats has arrived for a minute, the throttler is dormant, as it already is for its metric collection, and it refreshes the inventory once a minute instead. The first check that requests heartbeats after a quiet period, and a promotion or demotion of the tablet, refresh it at once. Online DDL and VReplication checks request heartbeats; the first such check after a quiet period still sees the dormant inventory, up to a minute old, and from then on the migration or workflow runs against an inventory at most 10 seconds old, as before.
+
+Checks that do not request heartbeats (`vtctldclient CheckThrottler` without `--request-heartbeats`, `/throttler/check?s=true`, the throttler's own `vitess` app) do not end dormancy. A shard-scope check of a dormant primary may therefore report tablets up to a minute old, and a replica that was added, removed or changed type can take up to a minute to show in the shard's metrics while nothing wakes the throttler. A change to the throttler configuration's legacy threshold or custom query now takes effect when the tablet applies it rather than at the next refresh.
+
+The new counter `ThrottlerInventoryRefreshes` (`QueryThrottlerDedicatedInventoryRefreshes` for the dedicated query throttler) counts the refreshes that read the topology server, so it increases only on primaries.
+
+See [#22220](https://github.com/vitessio/vitess/pull/22220) and [#21536](https://github.com/vitessio/vitess/issues/21536) for details.
 
 #### <a id="vttablet-ddl-commit-wait-timings"/>New `DDLCommitWait` type in the `Waits` timings</a>
 
@@ -1130,6 +1209,14 @@ The feature is opt-in and disabled by default: set `--s3-backup-download-concurr
 **CPU note (when parallel downloads are enabled):** The SDK transfer manager's dispatch loop busy-spins while a download window is in flight, consuming meaningful CPU even when the workload is network-bound. With `--restore-concurrency=4` (the default), up to 4 busy-spinning goroutines (one per file) compete with decompression for CPU. This is upstream SDK behaviour.
 
 See [#20225](https://github.com/vitessio/vitess/pull/20225) for details.
+
+#### <a id="backup-s3-aws-retry-behavior"/>AWS SDK retry changes in S3 backups and restores</a>
+
+Vitess now uses AWS SDK for Go v2 v1.48.0, which makes AWS's Retry Behavior 2.1 the default ([aws/aws-sdk-go-v2#3416](https://github.com/aws/aws-sdk-go-v2/issues/3416)). S3 backups and restores keep the SDK's previous backoff and retry cost for their S3 requests, with or without `--s3-backup-aws-retries`, so they ride out a short S3 or network interruption as before. Some of their retries do change:
+
+- The clients that fetch AWS credentials from STS, SSO or the container credentials endpoint (ECS, EKS Pod Identity) take Retry Behavior 2.1: after a transient error that is not throttling, such as a connection reset or a 500, their first retry waits 25ms on average instead of about 1s.
+- S3 requests retry an HTTP 429 response as throttling, even when its error code isn't one that the SDK knows as throttling.
+- An S3 request's retry after a timeout takes 5 tokens from the retry bucket instead of 10, like any other retry.
 
 #### <a id="vttls-crl-fail-closed"/>Connections whose certificate revocation cannot be checked against a configured CRL are rejected</a>
 

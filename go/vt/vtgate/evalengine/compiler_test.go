@@ -355,6 +355,35 @@ func TestCompilerSingle(t *testing.T) {
 			typeWanted: evalengine.NewTypeEx(sqltypes.VarChar, collations.CollationUtf8mb4BinID, true, 0, 0, nil),
 		},
 		{
+			expression: "LOWER(UPPER(column0))",
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`["a"]`))},
+			result:     `VARCHAR("[\"a\"]")`,
+			collation:  collations.CollationUtf8mb4BinID,
+		},
+		{
+			expression: "LOWER(column0 COLLATE utf8mb4_bin)",
+			values:     []sqltypes.Value{sqltypes.NewVarChar("ABC")},
+			result:     `VARCHAR("abc")`,
+			collation:  collations.CollationUtf8mb4BinID,
+		},
+		{
+			expression: "UPPER(column0)",
+			values: []sqltypes.Value{
+				sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`["ÿⱥ𐐨"]`)),
+			},
+			result:    `VARCHAR("[\"Ÿⱥ𐐨\"]")`,
+			collation: collations.CollationUtf8mb4BinID,
+		},
+		{
+			// KELVIN SIGN lowers to k, but capital ẞ and DESERET 𐐀 keep their case.
+			expression: "LOWER(column0)",
+			values: []sqltypes.Value{
+				sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte("[\"Ÿ\u212aẞ\U00010400\"]")),
+			},
+			result:    `VARCHAR("[\"ÿkẞ𐐀\"]")`,
+			collation: collations.CollationUtf8mb4BinID,
+		},
+		{
 			expression: "1.0e0 < column0",
 			values:     []sqltypes.Value{sqltypes.NewFloat64(2)},
 			result:     "INT64(1)",

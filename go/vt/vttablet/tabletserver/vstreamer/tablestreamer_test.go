@@ -17,8 +17,12 @@ limitations under the License.
 package vstreamer
 
 import (
+	"context"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -72,4 +76,100 @@ func TestTableStreamer(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, wantStream, gotStream)
 	require.Equal(t, int64(4), engine.tableStreamerNumTables.Get())
+}
+
+// TestTableStreamerHeartbeatWaitsBeforeNextTable verifies that streamQuery waits for
+// its heartbeat goroutine to exit before returning, preventing concurrent send calls
+// or stale heartbeats when tableStreamer transitions to the next table.
+func TestTableStreamerHeartbeatWaitsBeforeNextTable(t *testing.T) {
+	originalInterval := rowStreamertHeartbeatInterval
+	originalHook := rowStreamerBeforeReturn
+	beforeNumTables := engine.tableStreamerNumTables.Get()
+	t.Cleanup(func() {
+		rowStreamertHeartbeatInterval = originalInterval
+		rowStreamerBeforeReturn = originalHook
+		engine.tableStreamerNumTables.Set(beforeNumTables)
+	})
+	rowStreamertHeartbeatInterval = 500 * time.Microsecond
+
+	t.Cleanup(func() {
+		execStatements(t, []string{
+			"drop table if exists t1",
+			"drop table if exists t2",
+		})
+	})
+	execStatements(t, []string{
+		"create table t1(id int primary key, val varchar(128))",
+		"create table t2(id int primary key, val varchar(128))",
+		"insert into t1 values (1, 'a')",
+		"insert into t2 values (1, 'hello')",
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	var (
+		activeSends             atomic.Int32
+		concurrentSend          atomic.Bool
+		t1RowsSeen              atomic.Int32
+		t1HeartbeatCount        atomic.Int32
+		t2Started               atomic.Bool
+		staleHeartbeat          atomic.Bool
+		t1HeartbeatStarted      = make(chan struct{})
+		closeT1HeartbeatStarted sync.Once
+		t2Entered               = make(chan struct{})
+		closeT2Entered          sync.Once
+		waitT1Heartbeat         sync.Once
+	)
+	rowStreamerBeforeReturn = func() {
+		if t1RowsSeen.Load() == 0 {
+			return
+		}
+		waitT1Heartbeat.Do(func() {
+			select {
+			case <-t1HeartbeatStarted:
+			case <-ctx.Done():
+			}
+		})
+	}
+
+	err := engine.StreamTables(ctx, func(resp *binlogdatapb.VStreamTablesResponse) error {
+		if activeSends.Add(1) > 1 {
+			concurrentSend.Store(true)
+		}
+		defer activeSends.Add(-1)
+
+		switch resp.TableName {
+		case "t1":
+			if len(resp.Rows) > 0 {
+				t1RowsSeen.Add(int32(len(resp.Rows)))
+				return nil
+			}
+			if len(resp.Fields) == 0 && t1RowsSeen.Load() == 1 {
+				if t2Started.Load() {
+					staleHeartbeat.Store(true)
+				}
+				t1HeartbeatCount.Add(1)
+				closeT1HeartbeatStarted.Do(func() {
+					close(t1HeartbeatStarted)
+				})
+				select {
+				case <-t2Entered:
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
+		case "t2":
+			t2Started.Store(true)
+			closeT2Entered.Do(func() {
+				close(t2Entered)
+			})
+		}
+		return nil
+	}, nil)
+
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, t1HeartbeatCount.Load(), int32(1), "expected at least one heartbeat while streaming t1")
+	require.True(t, t2Started.Load(), "expected table t2 to be streamed")
+	require.False(t, concurrentSend.Load(), "send must not be called concurrently across tables")
+	require.False(t, staleHeartbeat.Load(), "heartbeat from t1 must not arrive after t2 starts")
 }
