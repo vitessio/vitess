@@ -2916,6 +2916,20 @@
         ""
       ],
       "Needs": []
+    },
+    "maintained_checksum": {
+      "File": "unused.go",
+      "Packages": [
+        "vitess.io/vitess/go/test/endtoend/maintained"
+      ],
+      "Args": [],
+      "Command": [],
+      "Manual": false,
+      "Shard": "vttablet_prscomplex",
+      "Tags": [
+        ""
+      ],
+      "Needs": []
     }
   }
 }
