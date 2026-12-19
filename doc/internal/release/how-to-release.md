@@ -40,6 +40,8 @@ This allows us to test that the release branch can be released and avoid discove
 However, we also proceed to a code freeze the Friday before the GA release. (Assuming GA is on a Tuesday)
 Regarding patch releases, no code freeze is planned.
 
+Patch releases are moving to a GitHub Actions workflow, see [Patch Release Automation](./patch-release-automation.md). Until publishing lands there, the process below still applies to them.
+
 ### Tracking Issue for each Release
 
 For each release, it is recommended to create an issue like [this one](https://github.com/vitessio/vitess/issues/10476) to track the current and past progress of a release.
@@ -134,6 +136,11 @@ On the release day, there are several things to do:
   > - **This does not apply if we are releasing an RC release.** For instance, if we are releasing `v18.0.0-rc1` we want to keep the `v18.0.0` milestone opened as development is not fully done for `v18.0.0`. 
   > - For instance, if we release `v18.0.1`, we must close the `v18.0.1` Milestone as the development cycle for `v18.0.1` is over.
   > - When closing a Milestone, we need to look through all the PRs/Issues in that Milestone and re-assign a newer Milestone to them.
+- **Hand the release branch to the patch release workflow.**
+  > - Applies only to GA releases.
+  > - Add the release branch, for instance `release-18.0`, to `RELEASE_BRANCHES` in the `schedule` job of `.github/workflows/release.yml`, so that it gets a weekly release dry run.
+  > - Add the GitHub App `vitess-releaser` as a bypass actor ("Always allow") of the branch's `require-status-checks-release-18.0` ruleset, so that its patch releases can be pushed.
+  > - More details in [Patch Release Automation](./patch-release-automation.md#repository-settings).
 
 -----
 

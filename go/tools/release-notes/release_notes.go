@@ -195,12 +195,35 @@ func loadMergedPRsAndAuthors(name string) (pris []pullRequestInformation, author
 		return nil, nil, err
 	}
 
-	// Get the full list of distinct PRs authors and sort them
+	return pris, distinctAuthors(pris), nil
+}
+
+// loadPRsAndAuthorsFromFile reads the pull requests of a release from a JSON
+// file instead of asking GitHub for the pull requests of a milestone. The file
+// holds an array with the same fields that `gh pr list --json
+// number,title,labels,author` prints.
+func loadPRsAndAuthorsFromFile(file string) (pris []pullRequestInformation, authors []string, err error) {
+	content, err := os.ReadFile(file)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	err = json.Unmarshal(content, &pris)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cannot parse %s: %w", file, err)
+	}
+
+	return pris, distinctAuthors(pris), nil
+}
+
+// distinctAuthors returns the sorted list of distinct authors of the given
+// pull requests, without the bots: `gh pr list` prints the login of a GitHub
+// App as app/<slug>.
+func distinctAuthors(pris []pullRequestInformation) (authors []string) {
 	authorMap := map[string]bool{}
 	for _, pri := range pris {
 		login := pri.Author.Login
-		if strings.HasPrefix(login, "@app") {
-			// skip the bots
+		if strings.HasPrefix(login, "app/") {
 			continue
 		}
 		if ok := authorMap[login]; !ok {
@@ -209,8 +232,7 @@ func loadMergedPRsAndAuthors(name string) (pris []pullRequestInformation, author
 		}
 	}
 	sort.Strings(authors)
-
-	return
+	return authors
 }
 
 func execCmd(name string, arg ...string) ([]byte, error) {
@@ -290,12 +312,22 @@ func createSortedPrTypeSlice(prPerType prsByType) []sortedPRType {
 	return data
 }
 
-func releaseSummary(summaryFile string) (string, error) {
+// releaseSummary reads the summary of the release. A summary.md usually
+// starts with the same "# Release of Vitess vX.Y.Z" heading that the release
+// notes start with, so that heading is dropped from the summary rather than
+// repeated.
+func releaseSummary(summaryFile, version string) (string, error) {
 	contentSummary, err := os.ReadFile(summaryFile)
 	if err != nil {
 		return "", err
 	}
-	return string(contentSummary), nil
+	summary := string(contentSummary)
+	heading := "# Release of Vitess " + version
+	first, rest, _ := strings.Cut(summary, "\n")
+	if strings.TrimRight(first, " \t\r") == heading {
+		summary = strings.TrimLeft(rest, "\r\n")
+	}
+	return summary, nil
 }
 
 func getStringForPullRequestInfos(prPerType prsByType) (string, error) {
@@ -334,9 +366,10 @@ func groupAndStringifyPullRequest(pris []pullRequestInformation) (string, error)
 }
 
 func main() {
-	var versionName, summaryFile string
+	var versionName, summaryFile, pullRequestsFile string
 	pflag.StringVarP(&versionName, "version", "v", "", "name of the version (has to be the following format: v11.0.0)")
 	pflag.StringVarP(&summaryFile, "summary", "s", "", "readme file on which there is a summary of the release")
+	pflag.StringVar(&pullRequestsFile, "pull-requests", "", "JSON file listing the pull requests of the release, to use instead of the pull requests of the version's milestone")
 	pflag.Parse()
 
 	// The -version flag must be of a valid format.
@@ -365,7 +398,7 @@ func main() {
 
 	// summary of the release
 	if summaryFile != "" {
-		summary, err := releaseSummary(summaryFile)
+		summary, err := releaseSummary(summaryFile, versionName)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -384,7 +417,13 @@ func main() {
 	releaseNotes.KnownIssues = knownIssuesStr
 
 	// changelog with pull requests
-	prs, authors, err := loadMergedPRsAndAuthors(versionName)
+	var prs []pullRequestInformation
+	var authors []string
+	if pullRequestsFile != "" {
+		prs, authors, err = loadPRsAndAuthorsFromFile(pullRequestsFile)
+	} else {
+		prs, authors, err = loadMergedPRsAndAuthors(versionName)
+	}
 	if err != nil {
 		log.Fatal(err)
 	}
