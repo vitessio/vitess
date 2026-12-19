@@ -712,11 +712,12 @@ func (qe *QueryEngine) triggerMysqlWaitTimeoutRefresh() {
 }
 
 // warnUnsupportedLowerCaseTableNames logs a warning when MySQL runs with a
-// lower_case_table_names other than 0, which Vitess does not support. Vitess
-// compares database and table names exactly, as MySQL does with 0. With 1 or 2,
-// MySQL also accepts a name that differs only in case, which the VSchema,
-// routing rules, table ACLs and query rules (denied tables among them) do not
-// match.
+// lower_case_table_names other than 0, which Vitess does not support in
+// production. Vitess compares database and table names exactly, as MySQL does
+// with 0. With 1 or 2, MySQL also accepts a name that differs only in case,
+// which the VSchema, routing rules, table ACLs and query rules (denied tables
+// among them) do not match. It only warns: development setups run with 1 or
+// 2, such as 2 on macOS, MySQL's default there.
 func warnUnsupportedLowerCaseTableNames(conn *connpool.Conn) {
 	value, err := conn.LowerCaseTableNames()
 	if err != nil {
@@ -724,7 +725,7 @@ func warnUnsupportedLowerCaseTableNames(conn *connpool.Conn) {
 		return
 	}
 	if value != 0 {
-		log.Warn("MySQL runs with lower_case_table_names other than 0, which Vitess does not support",
+		log.Warn("MySQL runs with lower_case_table_names other than 0, which Vitess does not support in production",
 			slog.Int64("lower_case_table_names", value))
 	}
 }

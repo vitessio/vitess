@@ -99,7 +99,7 @@ func TestStrictMode(t *testing.T) {
 func TestLowerCaseTableNamesWarning(t *testing.T) {
 	const (
 		query          = "select @@global.lower_case_table_names"
-		unsupportedMsg = "MySQL runs with lower_case_table_names other than 0, which Vitess does not support"
+		unsupportedMsg = "MySQL runs with lower_case_table_names other than 0, which Vitess does not support in production"
 		readFailedMsg  = "Could not read @@global.lower_case_table_names"
 	)
 	lctnResult := func(value int64) *sqltypes.Result {

@@ -18,8 +18,8 @@
 
 ## MySQL configuration
 
-- Vitess supports only `lower_case_table_names=0`, and every MySQL server in a Vitess cluster must use it. Database, table and view names are case-sensitive and compared exactly, as MySQL does with that setting; only `information_schema` matches case-insensitively (ASCII).
-- Behavior under `lower_case_table_names=1` or `2` is not a review finding, and it never holds back a fix, a backport or a release note.
+- In production, Vitess supports only `lower_case_table_names=0`, and every MySQL server in a production Vitess cluster must use it. Database, table and view names are case-sensitive and compared exactly, as MySQL does with that setting; only `information_schema` matches case-insensitively (ASCII).
+- Write and review changes for `lower_case_table_names=0`, even when developing against a MySQL server that runs with `1` or `2`. Behavior under `1` or `2` is not a review finding, and it never holds back a fix, a backport or a release note.
 
 ## Release compatibility
 
