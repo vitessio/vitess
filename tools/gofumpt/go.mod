@@ -1,6 +1,6 @@
 module vitess.io/vitess/tools/gofumpt
 
-go 1.27.5
+go 1.28rc1
 
 tool mvdan.cc/gofumpt
 
