@@ -172,4 +172,6 @@ func TestStreamFetchErrorMidResultSet(t *testing.T) {
 		require.FailNow(t, "CloseResult blocked reading a result set that already ended with an error packet")
 	}
 	require.ErrorContains(t, fetchErr, "Recursive query aborted")
+	// The error packet ended the response, so the connection is still usable.
+	assert.False(t, cConn.IsClosed())
 }

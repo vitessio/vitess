@@ -43,6 +43,12 @@ func (c *Conn) ExecuteStreamFetch(query string) (err error) {
 		return sqlerror.NewSQLError(sqlerror.CRCommandsOutOfSync, sqlerror.SSUnknownSQLState, "streaming query already in progress")
 	}
 
+	// From here on, an error other than a server ERR packet can leave part of
+	// the response unread, so don't let the next command read it.
+	defer func() {
+		c.closeIfOutOfSync(err)
+	}()
+
 	// Reset the OK packet captured from the previous streaming query.
 	c.streamOK = nil
 
@@ -100,7 +106,7 @@ func (c *Conn) ExecuteStreamFetch(query string) (err error) {
 			// Warnings and status flags are ignored.
 			// goto: end
 		} else if isErrorPacket(data) {
-			return ParseErrorPacket(data)
+			return c.parseServerErrorPacket(data)
 		} else {
 			return sqlerror.NewSQLErrorf(sqlerror.CRCommandsOutOfSync, sqlerror.SSUnknownSQLState, "unexpected packet after fields: %v", data)
 		}
@@ -141,19 +147,39 @@ func (c *Conn) FetchNext(in []sqltypes.Value) ([]sqltypes.Value, error) {
 	}
 
 	if c.isEOFPacket(data) {
-		// Warnings and status flags are ignored.
+		// Warnings and status flags are ignored, but the terminator still has
+		// to parse: a truncated one means we can't tell where the response
+		// ends, so close the connection like for a malformed row.
 		c.fields = nil
+		if _, err := c.parseTerminator(data); err != nil {
+			c.Close()
+			return nil, err
+		}
 		return nil, nil
 	} else if isErrorPacket(data) {
 		// An error packet terminates the result set: the server sends nothing
 		// further for this query. Mark the result done so a later CloseResult
 		// does not block reading packets that will never arrive.
 		c.fields = nil
-		return nil, ParseErrorPacket(data)
+		err, ok := parseErrorPacket(data)
+		if !ok {
+			// A truncated ERR packet didn't come from the server as is, so we
+			// can't be sure the response ended here.
+			c.Close()
+		}
+		return nil, err
 	}
 
 	// Regular row.
-	return c.parseRow(data, c.fields, readLenEncStringAsBytes, in)
+	row, err := c.parseRow(data, c.fields, readLenEncStringAsBytes, in)
+	if err != nil {
+		// The rest of the result is still on the socket and we can't trust it
+		// enough to drain it, so end the stream and close the connection.
+		c.fields = nil
+		c.Close()
+		return nil, err
+	}
+	return row, nil
 }
 
 // StreamOKResult returns the OK-packet result of the streaming query started by

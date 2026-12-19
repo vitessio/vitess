@@ -70,6 +70,10 @@ type StatefulConnectionPool struct {
 	// the temp-table idle timeout. Maintained by the connections' mark and
 	// release paths.
 	tempTableUnmanaged atomic.Int64
+
+	// txLost completes the transaction of a connection that is released
+	// because its MySQL connection was lost. Set by the owning TxPool.
+	txLost func(conn *StatefulConnection)
 }
 
 // NewStatefulConnPool creates an ActivePool

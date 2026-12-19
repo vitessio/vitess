@@ -994,3 +994,429 @@ func TestIsZeroDateTime(t *testing.T) {
 		})
 	}
 }
+
+// TestReadQueryResultClosesOnMalformedPacket checks that a client that can't
+// read a query response to its end closes the connection, both through
+// ExecuteFetch and through ExecuteStreamFetch. The rest of the response is left
+// unread on the socket, so a connection that stayed open would hand those
+// packets to the next query as its response.
+func TestReadQueryResultClosesOnMalformedPacket(t *testing.T) {
+	fields := []*querypb.Field{{Name: "c", Type: querypb.Type_VARCHAR}}
+	goodRow := []sqltypes.Value{sqltypes.NewVarChar("abc")}
+
+	writeRaw := func(t *testing.T, c *Conn, payload []byte) {
+		data, pos := c.startEphemeralPacketWithHeader(len(payload))
+		copy(data[pos:], payload)
+		require.NoError(t, c.writeEphemeralPacket())
+	}
+	// A length prefix of 10 followed by only 3 bytes.
+	badRow := []byte{10, 'a', 'b', 'c'}
+
+	tests := []struct {
+		name string
+		// eofOnly is set for cases that only exist without CLIENT_DEPRECATE_EOF.
+		eofOnly bool
+		write   func(t *testing.T, sConn *Conn)
+	}{
+		{
+			// Two bad rows, so a streaming client that drains the result after
+			// the first error stops at the second one.
+			name: "malformed rows",
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
+				require.NoError(t, sConn.writeRow(goodRow))
+				writeRaw(t, sConn, badRow)
+				writeRaw(t, sConn, badRow)
+				require.NoError(t, sConn.writeRow(goodRow))
+				require.NoError(t, sConn.writeEndResult(false, 0, 0, 0))
+			},
+		},
+		{
+			name: "malformed column definition",
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.sendColumnCount(2))
+				// The catalog claims 3 bytes but the packet ends after 1.
+				writeRaw(t, sConn, []byte{3, 'd'})
+				require.NoError(t, sConn.writeColumnDefinition(fields[0]))
+				if sConn.Capabilities&CapabilityClientDeprecateEOF == 0 {
+					require.NoError(t, sConn.writeEOFPacket(sConn.StatusFlags, 0))
+				}
+				require.NoError(t, sConn.writeRow([]sqltypes.Value{goodRow[0], goodRow[0]}))
+				require.NoError(t, sConn.writeEndResult(false, 0, 0, 0))
+			},
+		},
+		{
+			name:    "row instead of EOF after fields",
+			eofOnly: true,
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.sendColumnCount(1))
+				require.NoError(t, sConn.writeColumnDefinition(fields[0]))
+				require.NoError(t, sConn.writeRow(goodRow))
+				require.NoError(t, sConn.writeRow(goodRow))
+				require.NoError(t, sConn.writeEndResult(false, 0, 0, 0))
+			},
+		},
+		{
+			// An ERR packet cut off inside the error code. The client makes the
+			// error up itself, so it can't treat it as the end of the response.
+			name: "truncated ERR packet instead of a result",
+			write: func(t *testing.T, sConn *Conn) {
+				writeRaw(t, sConn, []byte{ErrPacket, 0xd8})
+				require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
+				require.NoError(t, sConn.writeRow(goodRow))
+				require.NoError(t, sConn.writeEndResult(false, 0, 0, 0))
+			},
+		},
+		{
+			name: "truncated ERR packet after a row",
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
+				require.NoError(t, sConn.writeRow(goodRow))
+				writeRaw(t, sConn, []byte{ErrPacket, 0xd8, 0x07})
+				require.NoError(t, sConn.writeRow(goodRow))
+				require.NoError(t, sConn.writeEndResult(false, 0, 0, 0))
+			},
+		},
+		{
+			// A one-byte terminator has no status flags, so the client can't
+			// tell where the response ends.
+			name: "truncated terminator after rows",
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
+				require.NoError(t, sConn.writeRow(goodRow))
+				writeRaw(t, sConn, []byte{EOFPacket})
+				require.NoError(t, sConn.writeRow(goodRow))
+				require.NoError(t, sConn.writeEndResult(false, 0, 0, 0))
+			},
+		},
+		{
+			name: "malformed column count",
+			write: func(t *testing.T, sConn *Conn) {
+				// A column count of 1 with a stray byte after it.
+				writeRaw(t, sConn, []byte{1, 0})
+				require.NoError(t, sConn.writeColumnDefinition(fields[0]))
+				if sConn.Capabilities&CapabilityClientDeprecateEOF == 0 {
+					require.NoError(t, sConn.writeEOFPacket(sConn.StatusFlags, 0))
+				}
+				require.NoError(t, sConn.writeRow(goodRow))
+				require.NoError(t, sConn.writeEndResult(false, 0, 0, 0))
+			},
+		},
+	}
+
+	type mode struct {
+		name string
+		run  func(c *Conn) error
+	}
+	modes := []mode{
+		{"stream", func(c *Conn) error {
+			if err := c.ExecuteStreamFetch("select c from t"); err != nil {
+				return err
+			}
+			// Like DBConnection.ExecuteStreamFetch, read rows until something
+			// goes wrong and then drain the rest with CloseResult.
+			defer c.CloseResult()
+			for {
+				row, err := c.FetchNext(nil)
+				if err != nil {
+					return err
+				}
+				if row == nil {
+					return nil
+				}
+			}
+		}},
+	}
+	for _, wantfields := range []bool{false, true} {
+		modes = append(modes, mode{fmt.Sprintf("fetch/wantfields=%v", wantfields), func(c *Conn) error {
+			_, err := c.ExecuteFetch("select c from t", FETCH_ALL_ROWS, wantfields)
+			return err
+		}})
+	}
+
+	for _, tt := range tests {
+		for _, deprecateEOF := range []bool{false, true} {
+			if deprecateEOF && tt.eofOnly {
+				continue
+			}
+			for _, m := range modes {
+				t.Run(fmt.Sprintf("%s/deprecateEOF=%v/%s", tt.name, deprecateEOF, m.name), func(t *testing.T) {
+					listener, sConn, cConn := createSocketPair(t)
+					t.Cleanup(func() {
+						listener.Close()
+						sConn.Close()
+						cConn.Close()
+					})
+
+					var caps uint32
+					if deprecateEOF {
+						caps = CapabilityClientDeprecateEOF
+					}
+					sConn.Capabilities = caps
+					cConn.Capabilities = caps
+
+					// Queue the whole response before the client asks for it.
+					// It's small enough to sit in the socket buffer, and the
+					// client's COM_QUERY is sequence 0, so the reply starts at 1.
+					sConn.sequence = 1
+					tt.write(t, sConn)
+
+					require.Error(t, m.run(cConn))
+					assert.True(t, cConn.IsClosed(), "connection must be closed after a response it couldn't read")
+
+					// The next query fails with a connection error, which is
+					// what makes the pools throw the connection away.
+					_, err := cConn.ExecuteFetch("select 1", FETCH_ALL_ROWS, false)
+					assert.True(t, sqlerror.IsConnErr(err), "expected a connection error, got %v", err)
+				})
+			}
+		}
+	}
+}
+
+// TestReadQueryResultKeepsConnOnClientRangeServerError checks that an ERR packet
+// from the server keeps the connection open even when its code is in the client
+// range (2000-2999), which a proxy such as vtgate can forward. The ERR packet
+// ends the response, so the connection is still in sync and can be reused.
+func TestReadQueryResultKeepsConnOnClientRangeServerError(t *testing.T) {
+	fields := []*querypb.Field{{Name: "c", Type: querypb.Type_VARCHAR}}
+	row := []sqltypes.Value{sqltypes.NewVarChar("abc")}
+
+	tests := []struct {
+		name  string
+		write func(t *testing.T, sConn *Conn)
+		// eofOnly runs the case only without CapabilityClientDeprecateEOF,
+		// where an EOF packet follows the column definitions.
+		eofOnly bool
+		// maxrows, when set, limits the fetch so the client drains the rest
+		// of the response. Such cases only run in fetch mode.
+		maxrows int
+	}{
+		{
+			name: "error instead of a result",
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.writeErrorPacket(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "lost connection to backend"))
+			},
+		},
+		{
+			name: "error after a row",
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
+				require.NoError(t, sConn.writeRow(row))
+				require.NoError(t, sConn.writeErrorPacket(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "lost connection to backend"))
+			},
+		},
+		{
+			name: "error instead of the EOF after the fields",
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.sendColumnCount(uint64(len(fields))))
+				for _, f := range fields {
+					require.NoError(t, sConn.writeColumnDefinition(f))
+				}
+				require.NoError(t, sConn.writeErrorPacket(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "lost connection to backend"))
+			},
+			eofOnly: true,
+		},
+		{
+			name: "error while draining after maxrows",
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
+				require.NoError(t, sConn.writeRow(row))
+				require.NoError(t, sConn.writeRow(row))
+				require.NoError(t, sConn.writeErrorPacket(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "lost connection to backend"))
+			},
+			maxrows: 1,
+		},
+		{
+			name: "error in a later result while draining after maxrows",
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
+				require.NoError(t, sConn.writeRow(row))
+				require.NoError(t, sConn.writeRow(row))
+				require.NoError(t, sConn.writeEndResult(true, 0, 0, 0))
+				require.NoError(t, sConn.writeErrorPacket(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "lost connection to backend"))
+			},
+			maxrows: 1,
+		},
+	}
+
+	type mode struct {
+		name string
+		run  func(c *Conn, maxrows int) error
+	}
+	modes := []mode{
+		{"stream", func(c *Conn, _ int) error {
+			if err := c.ExecuteStreamFetch("select c from t"); err != nil {
+				return err
+			}
+			defer c.CloseResult()
+			for {
+				r, err := c.FetchNext(nil)
+				if err != nil {
+					return err
+				}
+				if r == nil {
+					return nil
+				}
+			}
+		}},
+		{"fetch", func(c *Conn, maxrows int) error {
+			_, err := c.ExecuteFetch("select c from t", maxrows, true)
+			return err
+		}},
+	}
+
+	for _, tt := range tests {
+		for _, deprecateEOF := range []bool{false, true} {
+			if tt.eofOnly && deprecateEOF {
+				continue
+			}
+			for _, m := range modes {
+				if tt.maxrows != 0 && m.name != "fetch" {
+					continue
+				}
+				maxrows := FETCH_ALL_ROWS
+				if tt.maxrows != 0 {
+					maxrows = tt.maxrows
+				}
+				t.Run(fmt.Sprintf("%s/deprecateEOF=%v/%s", tt.name, deprecateEOF, m.name), func(t *testing.T) {
+					listener, sConn, cConn := createSocketPair(t)
+					t.Cleanup(func() {
+						listener.Close()
+						sConn.Close()
+						cConn.Close()
+					})
+
+					var caps uint32
+					if deprecateEOF {
+						caps = CapabilityClientDeprecateEOF
+					}
+					sConn.Capabilities = caps
+					cConn.Capabilities = caps
+
+					sConn.sequence = 1
+					tt.write(t, sConn)
+
+					err := m.run(cConn, maxrows)
+					require.Error(t, err)
+					var sqlErr *sqlerror.SQLError
+					require.ErrorAs(t, err, &sqlErr)
+					assert.Equal(t, sqlerror.CRServerLost, sqlErr.Number())
+					assert.False(t, cConn.IsClosed(), "an ERR packet ends the response, the connection must stay open")
+
+					// The connection is still in sync, so the next query reads its own response.
+					sConn.sequence = 1
+					require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
+					require.NoError(t, sConn.writeRow(row))
+					require.NoError(t, sConn.writeEndResult(false, 0, 0, 0))
+					res, err := cConn.ExecuteFetch("select c from t", FETCH_ALL_ROWS, false)
+					require.NoError(t, err)
+					require.Len(t, res.Rows, 1)
+					assert.Equal(t, "abc", res.Rows[0][0].ToString())
+				})
+			}
+		}
+	}
+}
+
+// TestReadQueryResultDrainsAllResultsAfterMaxrows checks that hitting maxrows
+// drains the whole response, not just the first result set. A CALL sends its
+// result sets followed by a final OK packet, and a multi-statement query can
+// mix result sets and OK packets. Whatever is left unread would be taken as
+// the next query's response on a connection that stays open.
+func TestReadQueryResultDrainsAllResultsAfterMaxrows(t *testing.T) {
+	fields := []*querypb.Field{{Name: "c", Type: querypb.Type_VARCHAR}}
+	row := []sqltypes.Value{sqltypes.NewVarChar("abc")}
+	writeRaw := func(t *testing.T, c *Conn, payload []byte) {
+		data, pos := c.startEphemeralPacketWithHeader(len(payload))
+		copy(data[pos:], payload)
+		require.NoError(t, c.writeEphemeralPacket())
+	}
+	writeResultSet := func(t *testing.T, c *Conn, rows int, more bool) {
+		require.NoError(t, c.writeFields(&sqltypes.Result{Fields: fields}))
+		for range rows {
+			require.NoError(t, c.writeRow(row))
+		}
+		require.NoError(t, c.writeEndResult(more, 0, 0, 0))
+	}
+
+	tests := []struct {
+		name  string
+		write func(t *testing.T, sConn *Conn)
+		// closed is set when the client can't find the end of the response,
+		// so it must close the connection instead of draining.
+		closed bool
+	}{
+		{
+			name: "CALL with two result sets",
+			write: func(t *testing.T, sConn *Conn) {
+				writeResultSet(t, sConn, 2, true)
+				writeResultSet(t, sConn, 2, true)
+				require.NoError(t, sConn.writeOKPacket(&PacketOK{affectedRows: 7}))
+			},
+		},
+		{
+			name: "result sets and OK packets",
+			write: func(t *testing.T, sConn *Conn) {
+				writeResultSet(t, sConn, 2, true)
+				require.NoError(t, sConn.writeOKPacket(&PacketOK{affectedRows: 7, statusFlags: ServerMoreResultsExists}))
+				writeResultSet(t, sConn, 1, false)
+			},
+		},
+		{
+			// A one-byte terminator has no status flags, so the client can't
+			// tell whether more results follow.
+			name: "truncated terminator",
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
+				require.NoError(t, sConn.writeRow(row))
+				require.NoError(t, sConn.writeRow(row))
+				writeRaw(t, sConn, []byte{EOFPacket})
+				writeResultSet(t, sConn, 1, false)
+			},
+			closed: true,
+		},
+	}
+
+	for _, tt := range tests {
+		for _, deprecateEOF := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/deprecateEOF=%v", tt.name, deprecateEOF), func(t *testing.T) {
+				listener, sConn, cConn := createSocketPair(t)
+				t.Cleanup(func() {
+					listener.Close()
+					sConn.Close()
+					cConn.Close()
+				})
+
+				var caps uint32
+				if deprecateEOF {
+					caps = CapabilityClientDeprecateEOF
+				}
+				sConn.Capabilities = caps
+				cConn.Capabilities = caps
+
+				sConn.sequence = 1
+				tt.write(t, sConn)
+
+				_, err := cConn.ExecuteFetch("call p()", 1, true)
+				if tt.closed {
+					require.Error(t, err)
+					assert.True(t, cConn.IsClosed(), "connection must be closed after a response it couldn't read")
+					return
+				}
+				require.ErrorContains(t, err, "Row count exceeded")
+				require.False(t, cConn.IsClosed(), "the response was drained, the connection must stay open")
+
+				// The next query must read its own response, not what's left of the CALL.
+				sConn.sequence = 1
+				require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
+				require.NoError(t, sConn.writeRow([]sqltypes.Value{sqltypes.NewVarChar("next")}))
+				require.NoError(t, sConn.writeEndResult(false, 0, 0, 0))
+				res, err := cConn.ExecuteFetch("select c from t", FETCH_ALL_ROWS, false)
+				require.NoError(t, err)
+				require.Len(t, res.Rows, 1)
+				assert.Equal(t, "next", res.Rows[0][0].ToString())
+			})
+		}
+	}
+}
