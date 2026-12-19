@@ -298,10 +298,16 @@ func (cached *InExpr) CachedSize(alloc bool) int64 {
 	}
 	size := int64(0)
 	if alloc {
-		size += int64(48)
+		size += int64(80)
 	}
 	// field BinaryExpr vitess.io/vitess/go/vt/vtgate/evalengine.BinaryExpr
 	size += cached.BinaryExpr.CachedSize(false)
+	// field JSONScanLate []int
+	{
+		size += hack.RuntimeAllocSize(int64(cap(cached.JSONScanLate)) * int64(8))
+	}
+	// field declared *vitess.io/vitess/go/vt/vtgate/evalengine.declaredClasses
+	size += cached.declared.CachedSize(true)
 	return size
 }
 
@@ -2196,6 +2202,17 @@ func (cached *builtinYearWeek) CachedSize(alloc bool) int64 {
 	return size
 }
 
+func (cached *compareCaseEQ) CachedSize(alloc bool) int64 {
+	if cached == nil {
+		return int64(0)
+	}
+	size := int64(0)
+	if alloc {
+		size += int64(8)
+	}
+	return size
+}
+
 func (cached *ctype) CachedSize(alloc bool) int64 {
 	if cached == nil {
 		return int64(0)
@@ -2210,6 +2227,26 @@ func (cached *ctype) CachedSize(alloc bool) int64 {
 		size += hack.RuntimeAllocSize(int64(cap(*cached.Values)) * int64(16))
 		for _, elem := range *cached.Values {
 			size += hack.RuntimeAllocSize(int64(len(elem)))
+		}
+	}
+	return size
+}
+
+func (cached *declaredClasses) CachedSize(alloc bool) int64 {
+	if cached == nil {
+		return int64(0)
+	}
+	size := int64(0)
+	if alloc {
+		size += int64(32)
+	}
+	// field leaves []vitess.io/vitess/go/vt/vtgate/evalengine.typedIR
+	{
+		size += hack.RuntimeAllocSize(int64(cap(cached.leaves)) * int64(16))
+		for _, elem := range cached.leaves {
+			if cc, ok := elem.(cachedObject); ok {
+				size += cc.CachedSize(true)
+			}
 		}
 	}
 	return size
