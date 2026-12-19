@@ -1091,7 +1091,7 @@ var keyspaceLockKeepAliveInterval = time.Second
 // keepKeyspaceLocksAlive.
 func keepWorkflowLocksAlive(
 	ctx context.Context, ts *trafficSwitcher, ignoreSourceKeyspace bool,
-) (stop func()) {
+) (func(), error) {
 	keyspaces := []string{ts.TargetKeyspaceName()}
 	if !ignoreSourceKeyspace && ts.SourceKeyspaceName() != ts.TargetKeyspaceName() {
 		keyspaces = append(keyspaces, ts.SourceKeyspaceName())
@@ -1106,15 +1106,26 @@ func keepWorkflowLocksAlive(
 // after it is acquired if the holder does slow work, such as dropping tables,
 // without updating the topo in between.
 //
-// A failed check is logged but not acted on: the caller's next topo update
-// under the lock checks it again and fails. The checks continue, so a check
-// that fails only because the topo is briefly unavailable can still renew the
-// lease once the topo is back.
+// It first checks each lock once, and returns the first failure without
+// starting the checks that follow, so that the caller can stop before it
+// changes anything. A lock can be lost before then: taking a lock renews none
+// of the locks already held, and the wait for it can outlast their lease. With
+// the etcd topo, this first check also renews the leases that are still alive.
+//
+// A failed check after that is logged but not acted on: the caller's next
+// topo update under the lock checks it again and fails. The checks continue,
+// so a check that fails only because the topo is briefly unavailable can still
+// renew the lease once the topo is back.
 //
 // The caller must call stop before it releases the locks. stop cancels an
 // in-flight check rather than wait for it, so that a topo that doesn't answer
 // can't hold up the unlocks, and then waits for the goroutine to return.
-func keepKeyspaceLocksAlive(ctx context.Context, keyspaces ...string) (stop func()) {
+func keepKeyspaceLocksAlive(ctx context.Context, keyspaces ...string) (func(), error) {
+	for _, keyspace := range keyspaces {
+		if err := checkKeyspaceLock(ctx, keyspace); err != nil {
+			return nil, vterrors.Wrapf(err, "failed to check the %s keyspace lock", keyspace)
+		}
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	stopped := make(chan struct{})
 	go func() {
@@ -1148,7 +1159,7 @@ func keepKeyspaceLocksAlive(ctx context.Context, keyspaces ...string) (stop func
 	return func() {
 		cancel()
 		<-stopped
-	}
+	}, nil
 }
 
 // checkKeyspaceLock checks the lock that ctx holds on keyspace, within

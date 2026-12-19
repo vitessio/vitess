@@ -2231,8 +2231,13 @@ func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData,
 	}
 
 	if !dryRun {
-		// Dropping the tables can take longer than the locks' lease.
-		stopKeepAlive := keepWorkflowLocksAlive(ctx, ts, wopts.ignoreSourceKeyspace)
+		// Waiting for the second lock, and dropping the tables, can each take
+		// longer than the locks' lease.
+		var stopKeepAlive func()
+		stopKeepAlive, err = keepWorkflowLocksAlive(ctx, ts, wopts.ignoreSourceKeyspace)
+		if err != nil {
+			return nil, err
+		}
 		defer stopKeepAlive()
 	}
 
@@ -2530,8 +2535,13 @@ func (s *Server) dropSources(ctx context.Context, ts *trafficSwitcher, removalTy
 	}
 
 	if !dryRun {
-		// Dropping the tables can take longer than the locks' lease.
-		stopKeepAlive := keepWorkflowLocksAlive(ctx, ts, wopts.ignoreSourceKeyspace)
+		// Waiting for the second lock, and dropping the tables, can each take
+		// longer than the locks' lease.
+		var stopKeepAlive func()
+		stopKeepAlive, err = keepWorkflowLocksAlive(ctx, ts, wopts.ignoreSourceKeyspace)
+		if err != nil {
+			return nil, err
+		}
 		defer stopKeepAlive()
 	}
 
@@ -2769,7 +2779,11 @@ func (s *Server) finalizeMigrateWorkflow(ctx context.Context, ts *trafficSwitche
 
 	if !dryRun {
 		// Dropping the tables can take longer than the lock's lease.
-		stopKeepAlive := keepKeyspaceLocksAlive(ctx, ts.TargetKeyspaceName())
+		var stopKeepAlive func()
+		stopKeepAlive, err = keepKeyspaceLocksAlive(ctx, ts.TargetKeyspaceName())
+		if err != nil {
+			return nil, err
+		}
 		defer stopKeepAlive()
 	}
 

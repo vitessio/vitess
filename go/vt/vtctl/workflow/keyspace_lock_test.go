@@ -144,6 +144,10 @@ func (l *leaseLock) expired() bool {
 // when they update the denied tables, and leave the workflow's streams and
 // routing rules behind. The Migrate cancel checks no lock after its drops, so
 // it would lose its lock silently, which the test topo counts.
+//
+// It also checks that MoveTablesComplete and MoveTablesCancel change nothing
+// when the source keyspace lock expires while they wait for the target
+// keyspace lock, which another action holds.
 func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 	const (
 		workflowName       = "wf1"
@@ -155,6 +159,9 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 		// does not lose the lock, and the drop outlasts the lease.
 		leaseTTL  = 10 * keepAliveInterval
 		dropDelay = 2 * leaseTTL
+		// lockHold outlasts the lease of the source keyspace lock, which the
+		// run takes just after the target keyspace lock is taken.
+		lockHold = 2 * leaseTTL
 	)
 	defaultInterval := keyspaceLockKeepAliveInterval
 	keyspaceLockKeepAliveInterval = keepAliveInterval
@@ -199,7 +206,12 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 		// frozen is whether the workflow is frozen, as it is after
 		// SwitchTraffic.
 		frozen bool
-		run    func(t *testing.T, ctx context.Context, env *testEnv)
+		// targetLockHeld is whether another action holds the target keyspace
+		// lock for lockHold when the run starts.
+		targetLockHeld bool
+		// leasesLost is how many keyspace locks lose their lease while held.
+		leasesLost int64
+		run        func(t *testing.T, ctx context.Context, env *testEnv)
 	}{
 		{
 			name: "MoveTablesComplete drops the source tables",
@@ -269,6 +281,66 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 					},
 				}, got)
 				requireNoRoutingRules(t, ctx, env)
+			},
+		},
+		{
+			name:           "MoveTablesComplete stops when the source lock expires",
+			frozen:         true,
+			targetLockHeld: true,
+			leasesLost:     1,
+			run: func(t *testing.T, ctx context.Context, env *testEnv) {
+				env.updateTableRoutingRules(t, ctx, nil, []string{tableName},
+					sourceKeyspaceName, targetKeyspaceName, targetKeyspaceName)
+				_, err := env.ws.MoveTablesComplete(ctx,
+					&vtctldatapb.MoveTablesCompleteRequest{
+						TargetKeyspace: targetKeyspaceName,
+						Workflow:       workflowName,
+					})
+				// No query is expected, so a DROP would fail differently.
+				require.ErrorContains(t, err, fmt.Sprintf(
+					"failed to check the %s keyspace lock", sourceKeyspaceName))
+				rr, err := env.ts.GetRoutingRules(ctx)
+				require.NoError(t, err)
+				require.NotEmpty(t, rr.Rules)
+			},
+		},
+		{
+			name:           "MoveTablesCancel stops when the source lock expires",
+			targetLockHeld: true,
+			leasesLost:     1,
+			run: func(t *testing.T, ctx context.Context, env *testEnv) {
+				env.updateTableRoutingRules(t, ctx, nil, []string{tableName},
+					sourceKeyspaceName, targetKeyspaceName, sourceKeyspaceName)
+				// Stopping the workflow, which comes before the DROPs, would
+				// consume this request, or fail on it.
+				targetUIDs := []uint32{
+					startingTargetTabletUID,
+					startingTargetTabletUID + tabletUIDStep,
+				}
+				for _, uid := range targetUIDs {
+					env.tmc.AddUpdateVReplicationWorkflowRequestResponse(uid,
+						&updateVReplicationWorkflowRequestResponse{
+							req: &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{},
+						})
+				}
+				_, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+					Keyspace: targetKeyspaceName,
+					Workflow: workflowName,
+				})
+				// No query is expected, so a DROP would fail differently.
+				require.ErrorContains(t, err, fmt.Sprintf(
+					"failed to check the %s keyspace lock", sourceKeyspaceName))
+				env.tmc.mu.Lock()
+				unconsumed := make(map[uint32]int, len(targetUIDs))
+				for _, uid := range targetUIDs {
+					unconsumed[uid] = len(env.tmc.updateVReplicationWorklowRequests[uid])
+				}
+				env.tmc.mu.Unlock()
+				require.Equal(t, map[uint32]int{targetUIDs[0]: 1, targetUIDs[1]: 1}, unconsumed,
+					"the workflow was stopped")
+				rr, err := env.ts.GetRoutingRules(ctx)
+				require.NoError(t, err)
+				require.NotEmpty(t, rr.Rules)
 			},
 		},
 		{
@@ -352,6 +424,20 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 				env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKeyspaceName, query)
 			}
 
+			if tc.targetLockHeld {
+				// The test environment's topo server keeps this lock for as
+				// long as it is held.
+				_, unlock, err := env.ts.LockKeyspace(ctx, targetKeyspaceName, "other action")
+				require.NoError(t, err)
+				unlocked := make(chan error, 1)
+				time.AfterFunc(lockHold, func() {
+					var err error
+					unlock(&err)
+					unlocked <- err
+				})
+				t.Cleanup(func() { require.NoError(t, <-unlocked) })
+			}
+
 			tc.run(t, ctx, env)
 
 			// Every expected query ran, including the slow drop and the
@@ -365,8 +451,8 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 			}
 			env.tmc.mu.Unlock()
 			require.Empty(t, unexecuted, "unexecuted queries by tablet")
-			require.Zero(t, factory.leasesLost.Load(),
-				"a keyspace lock lost its lease while it was held")
+			require.Equal(t, tc.leasesLost, factory.leasesLost.Load(),
+				"keyspace locks that lost their lease while they were held")
 		})
 	}
 }
@@ -407,9 +493,11 @@ func TestKeepKeyspaceLocksAliveStopCancelsCheck(t *testing.T) {
 		require.NoError(t, err)
 	})
 
-	factory.hang.Store(true)
-	stop := keepKeyspaceLocksAlive(lockCtx, keyspaceName)
+	stop, err := keepKeyspaceLocksAlive(lockCtx, keyspaceName)
+	require.NoError(t, err)
 	t.Cleanup(stop)
+	// Only the checks that follow the first one hang.
+	factory.hang.Store(true)
 	// If the test fails before it releases a hung check, release it before
 	// the stop and unlock above, which wait for it.
 	var releaseOnce sync.Once
