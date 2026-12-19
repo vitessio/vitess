@@ -67,7 +67,6 @@ func TestSetSystemVariableAsString(t *testing.T) {
 		"ExecuteMultiShard ks.-20: select dummy_expr from dual where @@x != dummy_expr {} false false",
 		"SysVar set with (x,'foobar')",
 		"Needs Reserved Conn",
-		"ExecuteMultiShard ks.-20: set x = dummy_expr {} false false",
 	})
 }
 
@@ -726,9 +725,9 @@ func TestSetTable(t *testing.T) {
 		)},
 		disableSetVar: true,
 	}, {
-		// on the reserved-connection path the SET carries the judged value rather than
-		// the expression, so the shard applies exactly what the session stores
-		testName:     "sql_mode applies the judged value to the shard sessions, not the expression",
+		// with shard sessions, no SET reaches them: the judged value is stored,
+		// and each connection catches up on it before its next query
+		testName:     "sql_mode stores the judged value and sends nothing to the shard sessions",
 		mysqlVersion: "8.0.0",
 		setOps: []SetOp{
 			&SysVarReservedConn{
@@ -744,7 +743,6 @@ func TestSetTable(t *testing.T) {
 			`ExecuteMultiShard ks.-20: select @@sql_mode orig, concat('STRICT_TRANS', '_TABLES') new {} false false`,
 			"SysVar set with (sql_mode,'STRICT_TRANS_TABLES')",
 			"Needs Reserved Conn",
-			`ExecuteMultiShard ks.-20: set sql_mode = 'STRICT_TRANS_TABLES' {} false false`,
 		},
 		qr: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("orig|new", "varchar|varchar"),
 			"|STRICT_TRANS_TABLES",

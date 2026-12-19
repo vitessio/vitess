@@ -121,6 +121,7 @@ func (ws *wrappedService) Begin(ctx context.Context, session Session, target *qu
 	err = ws.wrapper(ctx, target, ws.impl, "Begin", opts, func(ctx context.Context, target *querypb.Target, conn QueryService) (bool, error) {
 		var innerErr error
 		state, innerErr = conn.Begin(ctx, session, target, options)
+		state.TabletType = target.TabletType
 		return canRetry(ctx, innerErr), innerErr
 	})
 	return state, wrapFatalTxErrorInVTError(err, true, vterrors.VT15001)
@@ -274,6 +275,7 @@ func (ws *wrappedService) BeginExecute(ctx context.Context, session Session, tar
 	err = ws.wrapper(ctx, target, ws.impl, "BeginExecute", opts, func(ctx context.Context, target *querypb.Target, conn QueryService) (bool, error) {
 		var innerErr error
 		state, qr, innerErr = conn.BeginExecute(ctx, session, target, preQueries, query, bindVars, reservedID, options)
+		state.TabletType = target.TabletType
 		return canRetry(ctx, innerErr) && !inDedicatedConn, innerErr
 	})
 	return state, qr, wrapFatalTxErrorInVTError(err, true, vterrors.VT15001)
@@ -286,6 +288,7 @@ func (ws *wrappedService) BeginStreamExecute(ctx context.Context, session Sessio
 	err = ws.wrapper(ctx, target, ws.impl, "BeginStreamExecute", opts, func(ctx context.Context, target *querypb.Target, conn QueryService) (bool, error) {
 		var innerErr error
 		state, innerErr = conn.BeginStreamExecute(ctx, session, target, preQueries, query, bindVars, reservedID, options, callback)
+		state.TabletType = target.TabletType
 		return canRetry(ctx, innerErr) && !inDedicatedConn, innerErr
 	})
 	return state, wrapFatalTxErrorInVTError(err, true, vterrors.VT15001)
@@ -367,6 +370,7 @@ func (ws *wrappedService) ReserveBeginExecute(ctx context.Context, session Sessi
 	err = ws.wrapper(ctx, target, ws.impl, "ReserveBeginExecute", opts, func(ctx context.Context, target *querypb.Target, conn QueryService) (bool, error) {
 		var err error
 		state, res, err = conn.ReserveBeginExecute(ctx, session, target, preQueries, postBeginQueries, sql, bindVariables, options)
+		state.TabletType = target.TabletType
 		return canRetry(ctx, err), err
 	})
 
@@ -379,6 +383,7 @@ func (ws *wrappedService) ReserveBeginStreamExecute(ctx context.Context, session
 	err = ws.wrapper(ctx, target, ws.impl, "ReserveBeginStreamExecute", opts, func(ctx context.Context, target *querypb.Target, conn QueryService) (bool, error) {
 		var innerErr error
 		state, innerErr = conn.ReserveBeginStreamExecute(ctx, session, target, preQueries, postBeginQueries, sql, bindVariables, options, callback)
+		state.TabletType = target.TabletType
 		return canRetry(ctx, innerErr), innerErr
 	})
 	return state, err
@@ -391,6 +396,7 @@ func (ws *wrappedService) ReserveExecute(ctx context.Context, session Session, t
 	err = ws.wrapper(ctx, target, ws.impl, "ReserveExecute", opts, func(ctx context.Context, target *querypb.Target, conn QueryService) (bool, error) {
 		var err error
 		state, res, err = conn.ReserveExecute(ctx, session, target, preQueries, sql, bindVariables, transactionID, options)
+		state.TabletType = target.TabletType
 		return canRetry(ctx, err) && !inDedicatedConn, err
 	})
 
@@ -404,6 +410,7 @@ func (ws *wrappedService) ReserveStreamExecute(ctx context.Context, session Sess
 	err = ws.wrapper(ctx, target, ws.impl, "ReserveStreamExecute", opts, func(ctx context.Context, target *querypb.Target, conn QueryService) (bool, error) {
 		var innerErr error
 		state, innerErr = conn.ReserveStreamExecute(ctx, session, target, preQueries, sql, bindVariables, transactionID, options, callback)
+		state.TabletType = target.TabletType
 		return canRetry(ctx, innerErr) && !inDedicatedConn, innerErr
 	})
 	return state, err

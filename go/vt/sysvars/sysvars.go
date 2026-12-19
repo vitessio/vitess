@@ -17,6 +17,7 @@ limitations under the License.
 package sysvars
 
 import (
+	"slices"
 	"strings"
 	"sync"
 )
@@ -44,6 +45,10 @@ type SystemVariable struct {
 	SupportSetVar bool
 
 	Case StorageCase
+
+	// Flags marks a variable whose value is a list of flags, such as
+	// optimizer_switch. MySQL merges an assigned list into the current one.
+	Flags bool
 }
 
 type StorageCase int
@@ -209,9 +214,9 @@ var (
 		{Name: "old_passwords"},
 		{Name: "optimizer_prune_level", SupportSetVar: true},
 		{Name: "optimizer_search_depth", SupportSetVar: true},
-		{Name: "optimizer_switch", SupportSetVar: true},
-		{Name: "optimizer_trace"},
-		{Name: "optimizer_trace_features"},
+		{Name: "optimizer_switch", SupportSetVar: true, Flags: true},
+		{Name: "optimizer_trace", Flags: true},
+		{Name: "optimizer_trace_features", Flags: true},
 		{Name: "optimizer_trace_limit"},
 		{Name: "optimizer_trace_max_mem_size"},
 		{Name: "optimizer_trace_offset"},
@@ -349,4 +354,70 @@ func IsVitessAware(sysv string) bool {
 	})
 	_, found := vitessAwareVariableNames[sysv]
 	return found
+}
+
+var flagVariableNames = sync.OnceValue(func() map[string]bool {
+	names := map[string]bool{}
+	for _, v := range UseReservedConn {
+		if v.Flags {
+			names[v.Name] = true
+		}
+	}
+	return names
+})
+
+// MergeFlags returns the value a session stores for the variable name after
+// assigned is set over stored. Both are SQL string literals. MySQL merges a
+// list of flags into the current one, so for a variable with Flags the result
+// keeps each stored flag that assigned doesn't name, and an empty list
+// changes nothing. A list with the default command resets every flag first,
+// so it replaces the stored one.
+func MergeFlags(name, stored, assigned string) string {
+	if !flagVariableNames()[name] {
+		return assigned
+	}
+	storedFlags, ok := flagList(stored)
+	if !ok {
+		return assigned
+	}
+	assignedFlags, ok := flagList(assigned)
+	switch {
+	case !ok || slices.ContainsFunc(assignedFlags, isDefaultFlag):
+		return assigned
+	case len(assignedFlags) == 0:
+		return stored
+	}
+	named := make(map[string]bool, len(assignedFlags))
+	for _, flag := range assignedFlags {
+		named[flagName(flag)] = true
+	}
+	merged := slices.DeleteFunc(storedFlags, func(flag string) bool { return named[flagName(flag)] })
+	return "'" + strings.Join(append(merged, assignedFlags...), ",") + "'"
+}
+
+// flagList splits a quoted list of flags, which may be a binary string. It
+// reports false for a list it can't split without unescaping.
+func flagList(literal string) ([]string, bool) {
+	inner, ok := strings.CutPrefix(strings.TrimPrefix(literal, "_binary"), "'")
+	if !ok {
+		return nil, false
+	}
+	inner, ok = strings.CutSuffix(inner, "'")
+	if !ok || strings.ContainsAny(inner, `'\`) {
+		return nil, false
+	}
+	if inner == "" {
+		return nil, true
+	}
+	return strings.Split(inner, ","), true
+}
+
+// flagName returns a flag's name. MySQL ignores case in flag names.
+func flagName(flag string) string {
+	name, _, _ := strings.Cut(flag, "=")
+	return strings.ToLower(name)
+}
+
+func isDefaultFlag(flag string) bool {
+	return strings.EqualFold(flag, "default")
 }

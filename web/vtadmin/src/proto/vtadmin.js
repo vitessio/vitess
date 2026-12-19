@@ -131784,6 +131784,7 @@ export const query = $root.query = (() => {
          * @property {string|null} [shard] Target shard
          * @property {topodata.TabletType|null} [tablet_type] Target tablet_type
          * @property {string|null} [cell] Target cell
+         * @property {Array.<topodata.TabletType>|null} [tablet_types] Target tablet_types
          * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
          */
 
@@ -131809,6 +131810,7 @@ export const query = $root.query = (() => {
          * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
          */
         const Target = function (properties) {
+            this.tablet_types = [];
             if (properties)
                 for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
                     if (properties[keys[i]] != null && keys[i] !== "__proto__")
@@ -131846,6 +131848,14 @@ export const query = $root.query = (() => {
          * @instance
          */
         Target.prototype.cell = "";
+
+        /**
+         * Target tablet_types.
+         * @member {Array.<topodata.TabletType>} tablet_types
+         * @memberof query.Target
+         * @instance
+         */
+        Target.prototype.tablet_types = $util.emptyArray;
 
         /**
          * Creates a new Target instance using the specified properties.
@@ -131887,6 +131897,8 @@ export const query = $root.query = (() => {
                 writer.uint32(/* id 3, wireType 0 =*/24).int32(message.tablet_type);
             if (message.cell != null && $Object.hasOwnProperty.call(message, "cell") && message.cell !== "")
                 writer.uint32(/* id 4, wireType 2 =*/34).string(message.cell);
+            if (message.tablet_types != null && message.tablet_types.length)
+                writer.uint32(/* id 5, wireType 2 =*/42).int32s(message.tablet_types);
             if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                 for (let i = 0; i < message.$unknowns.length; ++i)
                     writer.raw(message.$unknowns[i]);
@@ -131980,6 +131992,20 @@ export const query = $root.query = (() => {
                             delete message.cell;
                         continue;
                     }
+                case 5: {
+                        if (wireType === 2) {
+                            if (!(message.tablet_types && message.tablet_types.length))
+                                message.tablet_types = [];
+                            reader.int32s(message.tablet_types);
+                            continue;
+                        }
+                        if (wireType !== 0)
+                            break;
+                        if (!(message.tablet_types && message.tablet_types.length))
+                            message.tablet_types = [];
+                        message.tablet_types.push(reader.int32());
+                        continue;
+                    }
                 }
                 reader.skipType(wireType, _depth, tag);
                 if (!reader.discardUnknown) {
@@ -132040,6 +132066,13 @@ export const query = $root.query = (() => {
             if (message.cell != null && $Object.hasOwnProperty.call(message, "cell"))
                 if (!$util.isString(message.cell))
                     return "cell: string expected";
+            if (message.tablet_types != null && $Object.hasOwnProperty.call(message, "tablet_types")) {
+                if (!$Array.isArray(message.tablet_types))
+                    return "tablet_types: array expected";
+                for (let i = 0; i < message.tablet_types.length; ++i)
+                    if (typeof message.tablet_types[i] !== "number" || (message.tablet_types[i] | 0) !== message.tablet_types[i])
+                        return "tablet_types: enum value[] expected";
+            }
             return null;
         };
 
@@ -132120,6 +132153,61 @@ export const query = $root.query = (() => {
             if (object.cell != null)
                 if (typeof object.cell !== "string" || object.cell.length)
                     message.cell = $String(object.cell);
+            if (object.tablet_types) {
+                if (!$Array.isArray(object.tablet_types))
+                    throw $TypeError(".query.Target.tablet_types: array expected");
+                message.tablet_types = [];
+                for (let i = 0; i < object.tablet_types.length; ++i)
+                    switch (object.tablet_types[i]) {
+                    case "UNKNOWN":
+                    case 0:
+                        message.tablet_types[message.tablet_types.length] = 0;
+                        break;
+                    case "PRIMARY":
+                    case 1:
+                        message.tablet_types[message.tablet_types.length] = 1;
+                        break;
+                    case "MASTER":
+                    case 1:
+                        message.tablet_types[message.tablet_types.length] = 1;
+                        break;
+                    case "REPLICA":
+                    case 2:
+                        message.tablet_types[message.tablet_types.length] = 2;
+                        break;
+                    case "RDONLY":
+                    case 3:
+                        message.tablet_types[message.tablet_types.length] = 3;
+                        break;
+                    case "BATCH":
+                    case 3:
+                        message.tablet_types[message.tablet_types.length] = 3;
+                        break;
+                    case "SPARE":
+                    case 4:
+                        message.tablet_types[message.tablet_types.length] = 4;
+                        break;
+                    case "EXPERIMENTAL":
+                    case 5:
+                        message.tablet_types[message.tablet_types.length] = 5;
+                        break;
+                    case "BACKUP":
+                    case 6:
+                        message.tablet_types[message.tablet_types.length] = 6;
+                        break;
+                    case "RESTORE":
+                    case 7:
+                        message.tablet_types[message.tablet_types.length] = 7;
+                        break;
+                    case "DRAINED":
+                    case 8:
+                        message.tablet_types[message.tablet_types.length] = 8;
+                        break;
+                    default:
+                        if (typeof object.tablet_types[i] === "number" && (object.tablet_types[i] | 0) === object.tablet_types[i])
+                            message.tablet_types[message.tablet_types.length] = object.tablet_types[i];
+                    }
+            }
             return message;
         };
 
@@ -132140,6 +132228,8 @@ export const query = $root.query = (() => {
             if (_depth > $util.recursionLimit)
                 throw $Error("max depth exceeded");
             let object = {};
+            if (options.arrays || options.defaults)
+                object.tablet_types = [];
             if (options.defaults) {
                 object.keyspace = "";
                 object.shard = "";
@@ -132154,6 +132244,11 @@ export const query = $root.query = (() => {
                 object.tablet_type = options.enums === $String ? $root.topodata.TabletType[message.tablet_type] === $undefined ? message.tablet_type : $root.topodata.TabletType[message.tablet_type] : message.tablet_type;
             if (message.cell != null && $Object.hasOwnProperty.call(message, "cell"))
                 object.cell = message.cell;
+            if (message.tablet_types && message.tablet_types.length) {
+                object.tablet_types = $Array(message.tablet_types.length);
+                for (let j = 0; j < message.tablet_types.length; ++j)
+                    object.tablet_types[j] = options.enums === $String ? $root.topodata.TabletType[message.tablet_types[j]] === $undefined ? message.tablet_types[j] : $root.topodata.TabletType[message.tablet_types[j]] : message.tablet_types[j];
+            }
             return object;
         };
 

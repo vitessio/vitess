@@ -206,19 +206,31 @@ type QueryService interface {
 }
 
 type TransactionState struct {
-	TransactionID       int64
-	TabletAlias         *topodatapb.TabletAlias
+	TransactionID int64
+	TabletAlias   *topodatapb.TabletAlias
+	// TabletType is the tablet type of the target the call was sent with,
+	// which the tablet accepted. For a target that names a pool of tablet
+	// types, the gateway sends the chosen tablet's own type.
+	TabletType          topodatapb.TabletType
 	SessionStateChanges string
 }
 
 type ReservedState struct {
 	ReservedID  int64
 	TabletAlias *topodatapb.TabletAlias
+	// TabletType is the tablet type of the target the call was sent with,
+	// which the tablet accepted. For a target that names a pool of tablet
+	// types, the gateway sends the chosen tablet's own type.
+	TabletType topodatapb.TabletType
 }
 
 type ReservedTransactionState struct {
-	ReservedID          int64
-	TransactionID       int64
-	TabletAlias         *topodatapb.TabletAlias
+	ReservedID    int64
+	TransactionID int64
+	TabletAlias   *topodatapb.TabletAlias
+	// TabletType is the tablet type of the target the call was sent with,
+	// which the tablet accepted. For a target that names a pool of tablet
+	// types, the gateway sends the chosen tablet's own type.
+	TabletType          topodatapb.TabletType
 	SessionStateChanges string
 }
