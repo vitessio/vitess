@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"vitess.io/vitess/go/mysql/sqlmode"
@@ -82,6 +83,10 @@ type (
 		TargetDestination key.ShardDestination `json:",omitempty"`
 		Expr              string
 		SupportSetVar     bool
+		// Value is Expr as vtgate can evaluate it, set when Expr is a
+		// literal or a bind argument. A SET of a variable the session
+		// already stores evaluates it in vtgate instead of the probe.
+		Value evalengine.Expr `json:"-"`
 	}
 
 	// SysVarSetAware implements the SetOp interface and will write the changes variable into the session
@@ -279,6 +284,33 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		if err != nil {
 			return err
 		}
+		if len(rss) == 0 {
+			return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "no shard for the target of SET %s: %v", svs.Name, svs.TargetDestination)
+		}
+		// A SET of a variable the session already stores is evaluated in
+		// vtgate, so a catch-up of a value MySQL refuses doesn't run before
+		// a corrective SET.
+		localValue, local, err := svs.evaluateLocally(vcursor, env)
+		if err != nil {
+			return err
+		}
+		// In a transaction the target hasn't joined yet, the evaluation on
+		// the target opens the transaction first, with the session's
+		// settings, as the set would carry a value stored before it to the
+		// new transaction, where MySQL may refuse it until the transaction
+		// ends. A value the session already holds sends nothing, so the
+		// target doesn't join the transaction for it.
+		if local && svs.changesStored(vcursor, localValue) && vcursor.Session().InTransaction() && !vcursor.Session().InTransactionOn(rss[:1]) {
+			local = false
+		}
+		// A SET doesn't reach the lock connection, so with one the target
+		// checks the value.
+		if local && len(vcursor.Session().ShardSession()) == 0 && vcursor.Session().LockSession() == nil {
+			// With no connection, the value reaches the connection the next
+			// query reserves in its pre-queries, so it needs no RPC.
+			svs.store(vcursor, localValue)
+			return nil
+		}
 		// A targeted session's SET is evaluated once on the target shard, like
 		// an untargeted one's, and the value is what the SET applies and the
 		// session stores. The session replays the stored text as a connection
@@ -301,46 +333,201 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		// session, so the mark must then stay with it.
 		wasReserved := vcursor.Session().InReservedConn()
 		vcursor.Session().NeedsReservedConn()
-		value, err := svs.evaluateOnShard(ctx, vcursor, env, rss[0])
-		if err != nil {
-			if !wasReserved && len(vcursor.Session().ShardSession()) == 0 {
-				vcursor.Session().ResetReservedConn()
+		storedValue := localValue
+		if !local {
+			value, err := svs.evaluateOnShard(ctx, vcursor, env, rss[0])
+			if err != nil {
+				if !wasReserved && len(vcursor.Session().ShardSession()) == 0 {
+					vcursor.Session().ResetReservedConn()
+				}
+				return err
+			}
+			var buf strings.Builder
+			value.EncodeSQL(&buf)
+			storedValue = buf.String()
+		}
+		target := rss[0].Target
+		// The value is stored before the set, so a transaction on the target
+		// with no reserved connection gets it in its pre-queries. Storing
+		// bumps the settings version, so the other reserved connections get
+		// the value in their next catch-up.
+		restore := vcursor.Session().SetSysVarToSend(svs.Name, storedValue, rss[:1])
+		if restore == nil {
+			return nil
+		}
+		// The expression was evaluated on rss[0] only, so the set runs only
+		// there.
+		if err := vterrors.Aggregate(svs.execSetStatement(ctx, vcursor, rss[:1], env, storedValue)); err != nil {
+			// The statement failed, so the session must not store its value,
+			// unless a transaction with no reserved connection may hold it:
+			// it can't be marked, as sendToConnections explains.
+			if !mayHaveApplied(err) || !vcursor.Session().InTransactionWithoutReservedConn(rss[:1]) {
+				restore()
+			}
+			// With no known outcome, the reserved connection may have applied
+			// it anyway, so its next catch-up sends the session's value.
+			if mayHaveApplied(err) {
+				vcursor.Session().MarkSysVarUncertain(target, svs.Name)
 			}
 			return err
 		}
-		var buf strings.Builder
-		value.EncodeSQL(&buf)
-		storedValue := buf.String()
-		if err := svs.execSetStatement(ctx, vcursor, rss, env, storedValue); err != nil {
-			// the statement failed, so the session must not store its value
-			return err
-		}
-		vcursor.Session().SetSysVar(svs.Name, storedValue)
 		return nil
 	}
-	needReservedConn, storedValue, err := svs.checkAndUpdateSysVar(ctx, vcursor, env)
+	storedValue, ok, err := svs.evaluateLocally(vcursor, env)
 	if err != nil {
 		return err
 	}
-	if !needReservedConn {
-		// setting ignored, same as underlying datastore
-		return nil
+	if !ok {
+		var changed bool
+		changed, storedValue, err = svs.checkAndUpdateSysVar(ctx, vcursor, env)
+		if err != nil || !changed {
+			return err
+		}
 	}
-	// Update existing shard session with new system variable settings.
 	rss := vcursor.Session().ShardSession()
 	if len(rss) == 0 {
+		svs.store(vcursor, storedValue)
 		return nil
 	}
-	value := svs.Expr
-	if svs.Name == "sql_mode" {
-		// The SET carries the judged value, not the expression: evaluating the
-		// expression a second time could apply a value the session never judged.
-		value = storedValue
+	if svs.SupportSetVar && vcursor.CanUseSetVar() && sysvars.IsSafeSetVarValue(storedValue) {
+		// A SET_VAR hint carries the value to a query with no reserved
+		// connection. The reserved connections get the set, so MySQL checks
+		// the value. A transaction with no reserved connection isn't reserved
+		// for it. In a transaction, only the reserved connections already in
+		// it get the set. The others catch up before their next query, so the
+		// set doesn't join them to the transaction. When none is in it, the
+		// first one joins it to check the value, as the probe's shard joined
+		// it on main. The set writes no data, so it counts as a read
+		// for a SINGLE transaction, as the probe does.
+		rss = vcursor.Session().ReservedConnShards()
+		if vcursor.Session().InTransaction() {
+			inTransaction := slices.DeleteFunc(slices.Clone(rss), func(rs *srvtopo.ResolvedShard) bool {
+				return !vcursor.Session().InTransactionOn([]*srvtopo.ResolvedShard{rs})
+			})
+			if len(inTransaction) > 0 {
+				rss = inTransaction
+			} else if len(rss) > 0 {
+				rss = rss[:1]
+			}
+		}
+		if len(rss) == 0 {
+			vcursor.Session().SetSysVar(svs.Name, storedValue)
+			return nil
+		}
+		vcursor.Session().SetExecReadQuery(true)
+		defer vcursor.Session().SetExecReadQuery(false)
+		return svs.sendToConnections(ctx, vcursor, env, rss, storedValue, false)
 	}
-	return svs.execSetStatement(ctx, vcursor, rss, env, value)
+	return svs.sendToConnections(ctx, vcursor, env, rss, storedValue, true)
 }
 
-// execSetStatement executes `set <name> = <value>` on the given shard sessions.
+// sendToConnections stores the value and sends the set to the shard sessions,
+// and returns MySQL's error when one refuses it. The send to every shard
+// session is kept for one release, for a gRPC session that moves to an older
+// vtgate during an upgrade, which doesn't bring a reserved connection up to
+// the session's settings. After that, one connection would do: a transaction
+// first, then the probe's shard, then any reserved connection. The lock
+// connection doesn't get the set, since the lock heartbeat may be running on
+// it. It catches up before its next lock function, which runs even when
+// MySQL refuses the catch-up.
+//
+// The value is stored before the send, so a transaction with no reserved
+// connection gets it in the pre-queries the tablet applies and tracks. A set
+// outside them would stay on the connection when it goes back to the pool. A
+// failed send restores the previous value. A connection that was behind may
+// have applied the value in its catch-up before the set, so the restore
+// marks it. Any other connection may have applied the value unless its own
+// error shows MySQL refused it or the connection was lost, so it is marked.
+// The errors of several shard sessions don't say which shard each came from,
+// so every shard session is marked, unless each one failed with an error
+// that shows it didn't apply the value.
+//
+// A transaction with no reserved connection can't be marked. The tablet
+// applies the session's settings to it with each query, and a restored value
+// that doesn't name the variable leaves it on the new one. So when such a
+// transaction may hold the new value, the value stays stored, as it does
+// when the send succeeds. The connections that accepted it hold it. Each
+// other one gets it with its next query, or is marked under no transaction,
+// so a 1766 in the transaction doesn't clear the mark, and MySQL refuses the
+// value again until a corrective SET or the end of the transaction.
+func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VCursor, env *evalengine.ExpressionEnv, rss []*srvtopo.ResolvedShard, storedValue string, needReservedConn bool) error {
+	// In a transaction, a connection that hasn't joined it yet opens it
+	// first, with the session's settings, as the set would carry a value
+	// stored before it into the connection's catch-up ahead of the new
+	// transaction, where MySQL may refuse it until the transaction ends. A
+	// value the session already holds sends nothing, so no connection joins
+	// the transaction for it.
+	if svs.changesStored(vcursor, storedValue) {
+		if err := openTransactions(ctx, vcursor, rss); err != nil {
+			return err
+		}
+	}
+	restore := vcursor.Session().SetSysVarToSend(svs.Name, storedValue, rss)
+	if needReservedConn {
+		vcursor.Session().NeedsReservedConn()
+	}
+	if restore == nil {
+		return nil
+	}
+	shardErrs := svs.execSetStatement(ctx, vcursor, rss, env, storedValue)
+	shardErr := vterrors.Aggregate(shardErrs)
+	if shardErr == nil {
+		return nil
+	}
+	shardsMayHold := len(shardErrs) < len(rss) || slices.ContainsFunc(shardErrs, mayHaveApplied)
+	kept := shardsMayHold && vcursor.Session().InTransactionWithoutReservedConn(rss)
+	if !kept {
+		restore()
+	}
+	if shardsMayHold {
+		for _, rs := range rss {
+			if kept {
+				vcursor.Session().MarkSysVarKept(rs.Target, svs.Name)
+			} else {
+				vcursor.Session().MarkSysVarUncertain(rs.Target, svs.Name)
+			}
+		}
+	}
+	return shardErr
+}
+
+// changesStored reports whether storing value changes the session's value of
+// the variable. It merges a list of flags as a reserved session stores it: it
+// is reached only in a reserved session, in one the SET reserves before it
+// stores the value, or with a list that starts over with the default command,
+// which replaces the stored one either way.
+func (svs *SysVarReservedConn) changesStored(vcursor VCursor, value string) bool {
+	old, ok := vcursor.Session().GetSysVar(svs.Name)
+	return !ok || sysvars.MergeFlags(svs.Name, old, value) != old
+}
+
+// openTransactions begins the session's transaction on each shard session on
+// rss that hasn't joined it yet.
+func openTransactions(ctx context.Context, vcursor VCursor, rss []*srvtopo.ResolvedShard) error {
+	if !vcursor.Session().InTransaction() {
+		return nil
+	}
+	var open []*srvtopo.ResolvedShard
+	var queries []*querypb.BoundQuery
+	for _, rs := range rss {
+		if !vcursor.Session().InTransactionOn([]*srvtopo.ResolvedShard{rs}) {
+			open = append(open, rs)
+			queries = append(queries, &querypb.BoundQuery{Sql: "select 1 from dual"})
+		}
+	}
+	if len(open) == 0 {
+		return nil
+	}
+	_, errs := vcursor.ExecuteMultiShard(ctx, nil /*primitive*/, open, queries, false /*rollbackOnError*/, false /*canAutocommit*/, false /*fetchLastInsertID*/)
+	return vterrors.Aggregate(errs)
+}
+
+// mayHaveApplied reports whether a set that failed with err may have applied
+// its value: MySQL didn't refuse it, and the connection wasn't lost.
+func mayHaveApplied(err error) bool {
+	return !IsSettingRejection(err) && !wasConnectionClosed(err)
+}
+
 // evaluateOnShard evaluates a targeted SET's expression on the target shard and
 // returns the value the SET applies and the session stores. sql_mode gets the
 // judgment an untargeted SET's value gets, evaluated there.
@@ -363,7 +550,9 @@ func (svs *SysVarReservedConn) evaluateOnShard(ctx context.Context, vcursor VCur
 	return qr.Rows[0][0], nil
 }
 
-func (svs *SysVarReservedConn) execSetStatement(ctx context.Context, vcursor VCursor, rss []*srvtopo.ResolvedShard, env *evalengine.ExpressionEnv, value string) error {
+// execSetStatement executes `set <name> = <value>` on the given shard sessions,
+// and returns the error of each that failed.
+func (svs *SysVarReservedConn) execSetStatement(ctx context.Context, vcursor VCursor, rss []*srvtopo.ResolvedShard, env *evalengine.ExpressionEnv, value string) []error {
 	queries := make([]*querypb.BoundQuery, len(rss))
 	for i := range rss {
 		queries[i] = &querypb.BoundQuery{
@@ -372,13 +561,12 @@ func (svs *SysVarReservedConn) execSetStatement(ctx context.Context, vcursor VCu
 		}
 	}
 	_, errs := vcursor.ExecuteMultiShard(ctx, nil /*primitive*/, rss, queries, false /*rollbackOnError*/, false /*canAutocommit*/, false /*fetchLastInsertID*/)
-	return vterrors.Aggregate(errs)
+	return errs
 }
 
-// checkAndUpdateSysVar evaluates the assignment on a shard and, when it changes the
-// variable's value, stores the evaluated value in the session. It returns whether a
-// reserved connection is needed to apply the change, and the stored value.
-func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor VCursor, res *evalengine.ExpressionEnv) (needReservedConn bool, storedValue string, err error) {
+// checkAndUpdateSysVar evaluates the assignment on a shard. It returns whether it
+// changes the variable's value, and the value to store.
+func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor VCursor, res *evalengine.ExpressionEnv) (changed bool, storedValue string, err error) {
 	sysVarExprValidationQuery := fmt.Sprintf("select %s from dual where @@%s != %s", svs.Expr, svs.Name, svs.Expr)
 	if svs.Name == "sql_mode" {
 		sysVarExprValidationQuery = sqlModeJudgmentQuery(svs.Expr)
@@ -387,11 +575,19 @@ func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor
 	if err != nil {
 		return false, "", err
 	}
+	// The probe writes no data. When the value goes through a SET_VAR hint,
+	// the set that follows counts as a read, so the probe counts as a read
+	// for a SINGLE transaction too. Otherwise the set counts as a write, and
+	// the probe stays a write, so a SINGLE transaction the set would make
+	// cross-shard fails here, before anything is reserved or sent, as on main.
+	if svs.SupportSetVar && vcursor.CanUseSetVar() && sysvars.IsSafeSetVarValue(svs.Expr) {
+		vcursor.Session().SetExecReadQuery(true)
+		defer vcursor.Session().SetExecReadQuery(false)
+	}
 	qr, err := execShard(ctx, nil /*primitive*/, vcursor, sysVarExprValidationQuery, res.BindVars, rss[0], false /* rollbackOnError */, false /* canAutocommit */, false /*fetchLastInsertID*/)
 	if err != nil {
 		return false, "", err
 	}
-	var changed bool
 	var value sqltypes.Value
 	if svs.Name == "sql_mode" {
 		// the judgment query always returns one row; the judgment decides whether
@@ -411,7 +607,35 @@ func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor
 	}
 	var buf strings.Builder
 	value.EncodeSQL(&buf)
-	storedValue = buf.String()
+	return true, buf.String(), nil
+}
+
+// evaluateLocally evaluates Value in vtgate when the session already stores
+// the variable, encoded as the probe encodes MySQL's result, and reports
+// whether it did. A NULL value goes to the probe, which stores nothing for it.
+func (svs *SysVarReservedConn) evaluateLocally(vcursor VCursor, env *evalengine.ExpressionEnv) (storedValue string, ok bool, err error) {
+	if svs.Value == nil {
+		return "", false, nil
+	}
+	if _, stored := vcursor.Session().GetSysVar(svs.Name); !stored {
+		return "", false, nil
+	}
+	res, err := env.Evaluate(svs.Value)
+	if err != nil {
+		return "", false, err
+	}
+	value := res.Value(vcursor.ConnCollation())
+	if value.IsNull() {
+		return "", false, nil
+	}
+	var buf strings.Builder
+	value.EncodeSQL(&buf)
+	return buf.String(), true, nil
+}
+
+// store stores the value in the session, and marks the session reserved when
+// a SET_VAR hint cannot carry it.
+func (svs *SysVarReservedConn) store(vcursor VCursor, storedValue string) {
 	vcursor.Session().SetSysVar(svs.Name, storedValue)
 
 	// If the condition below is true, we want to use reserved connection instead of SET_VAR query hint.
@@ -419,9 +643,7 @@ func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor
 	// hint cannot carry a value that would terminate the comment it lives in.
 	if !svs.SupportSetVar || !vcursor.CanUseSetVar() || !sysvars.IsSafeSetVarValue(storedValue) {
 		vcursor.Session().NeedsReservedConn()
-		return true, storedValue, nil
 	}
-	return false, storedValue, nil
 }
 
 // sqlModeJudgmentQuery selects the session's current sql_mode alongside the assigned

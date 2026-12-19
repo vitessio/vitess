@@ -71,9 +71,18 @@ func (ms *MergeSort) TryStreamExecute(ctx context.Context, vcursor VCursor, bind
 
 	var cancel context.CancelFunc
 	ctx, cancel = context.WithCancel(ctx)
-	defer cancel()
 	gotFields := wantfields
 	handles := make([]*streamHandle, len(ms.Primitives))
+	// Every stream ends before the statement returns: a stream that outlived
+	// it would still write the session the next statement uses.
+	defer func() {
+		cancel()
+		for _, handle := range handles {
+			if handle != nil {
+				<-handle.done
+			}
+		}
+	}()
 	for i, input := range ms.Primitives {
 		handles[i] = runOneStream(ctx, vcursor, input, bindVars, gotFields, ms.FetchLastInsertID)
 		if !ms.ScatterErrorsAsWarnings {
@@ -212,6 +221,8 @@ type streamHandle struct {
 	fieldSeen bool
 	row       chan []sqltypes.Value
 	err       error
+	// done is closed when the stream's goroutine has returned.
+	done chan struct{}
 }
 
 // runOnestream starts a streaming query on one shard, and returns a streamHandle for it.
@@ -225,9 +236,11 @@ func runOneStream(
 	handle := &streamHandle{
 		fields: make(chan []*querypb.Field, 1),
 		row:    make(chan []sqltypes.Value, 10),
+		done:   make(chan struct{}),
 	}
 
 	go func() {
+		defer close(handle.done)
 		defer close(handle.fields)
 		defer close(handle.row)
 

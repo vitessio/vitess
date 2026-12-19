@@ -23,10 +23,12 @@ import (
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/srvtopo"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/vt/vtgate/evalengine"
 
+	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/key"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
@@ -67,7 +69,7 @@ func TestSetSystemVariableAsString(t *testing.T) {
 		"ExecuteMultiShard ks.-20: select dummy_expr from dual where @@x != dummy_expr {} false false",
 		"SysVar set with (x,'foobar')",
 		"Needs Reserved Conn",
-		"ExecuteMultiShard ks.-20: set x = dummy_expr {} false false",
+		"ExecuteMultiShard ks.-20: set x = 'foobar' {} false false",
 	})
 }
 
@@ -298,8 +300,8 @@ func TestSetTable(t *testing.T) {
 			`ResolveDestinations ks [] Destinations:DestinationAnyShard()`,
 			`Needs Reserved Conn`,
 			`ExecuteMultiShard ks.-20: select dummy_expr from dual {} false false`,
-			`ExecuteMultiShard ks.-20: set x = 123456 {} false false`,
 			`SysVar set with (x,123456)`,
+			`ExecuteMultiShard ks.-20: set x = 123456 {} false false`,
 		},
 	}, {
 		// the expression is evaluated on the reserved connection the SET is then
@@ -327,8 +329,8 @@ func TestSetTable(t *testing.T) {
 			`ResolveDestinations ks [] Destinations:DestinationAnyShard()`,
 			`Needs Reserved Conn`,
 			`ExecuteMultiShard ks.-20: select get_lock('x', 0) from dual {} false false`,
-			`ExecuteMultiShard ks.-20: set x = 1 {} false false`,
 			`SysVar set with (x,1)`,
+			`ExecuteMultiShard ks.-20: set x = 1 {} false false`,
 		},
 	}, {
 		// a targeted SET whose evaluation fails must not leave its value in the
@@ -449,8 +451,8 @@ func TestSetTable(t *testing.T) {
 			`ResolveDestinations ks [] Destinations:DestinationAnyShard()`,
 			`Needs Reserved Conn`,
 			`ExecuteMultiShard ks.-20: select @@sql_mode orig, concat('STRICT_TRANS', '_TABLES') new {} false false`,
-			`ExecuteMultiShard ks.-20: set sql_mode = 'STRICT_TRANS_TABLES' {} false false`,
 			`SysVar set with (sql_mode,'STRICT_TRANS_TABLES')`,
+			`ExecuteMultiShard ks.-20: set sql_mode = 'STRICT_TRANS_TABLES' {} false false`,
 		},
 	}, {
 		testName: "sysvar set not modifying setting",
@@ -563,6 +565,7 @@ func TestSetTable(t *testing.T) {
 		},
 		expectedQueryLog: []string{
 			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
+			"SET_VAR can be used",
 			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 'no_zero_date,STRICT_TRANS_TABLES,strict_trans_tables,no_zero_date,NO_ZERO_DATE,STRICT_TRANS_TABLES' new {} false false`,
 		},
 		qr: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("orig|new", "varchar|varchar"),
@@ -620,6 +623,7 @@ func TestSetTable(t *testing.T) {
 		},
 		expectedQueryLog: []string{
 			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
+			"SET_VAR can be used",
 			`ExecuteMultiShard ks.-20: select @@sql_mode orig, '' new {} false false`,
 		},
 		qr: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("orig|new", "varchar|varchar"),
@@ -657,6 +661,7 @@ func TestSetTable(t *testing.T) {
 		},
 		expectedQueryLog: []string{
 			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
+			"SET_VAR can be used",
 			`ExecuteMultiShard ks.-20: select @@sql_mode orig, '' new {} false false`,
 			"SysVar set with (sql_mode,'')",
 			"SET_VAR can be used",
@@ -677,6 +682,7 @@ func TestSetTable(t *testing.T) {
 		},
 		expectedQueryLog: []string{
 			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
+			"SET_VAR can be used",
 			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 'STRICT_TRANS_TABLES' new {} false false`,
 			"SysVar set with (sql_mode,'STRICT_TRANS_TABLES')",
 			"SET_VAR can be used",
@@ -697,6 +703,7 @@ func TestSetTable(t *testing.T) {
 		},
 		expectedQueryLog: []string{
 			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
+			"SET_VAR can be used",
 			`ExecuteMultiShard ks.-20: select @@sql_mode orig, '' new {} false false`,
 			"SysVar set with (sql_mode,'')",
 			"SET_VAR can be used",
@@ -783,6 +790,7 @@ func TestSetTable(t *testing.T) {
 		},
 		expectedQueryLog: []string{
 			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
+			"SET_VAR can be used",
 			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 'REAL_AS_FLOAT,STRICT_TRANS_TABLES' new {} false false`,
 		},
 		// the assignment would not change the value, but it is rejected regardless:
@@ -804,6 +812,7 @@ func TestSetTable(t *testing.T) {
 		},
 		expectedQueryLog: []string{
 			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
+			"SET_VAR can be used",
 			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 1048576 new {} false false`,
 		},
 		expectedError: "setting the NO_BACKSLASH_ESCAPES sql_mode is unsupported",
@@ -823,6 +832,7 @@ func TestSetTable(t *testing.T) {
 		},
 		expectedQueryLog: []string{
 			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
+			"SET_VAR can be used",
 			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 'ansi' new {} false false`,
 		},
 		expectedError: "setting the ANSI sql_mode is unsupported",
@@ -842,6 +852,7 @@ func TestSetTable(t *testing.T) {
 		},
 		expectedQueryLog: []string{
 			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
+			"SET_VAR can be used",
 			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 'IGNORE_SPACE' new {} false false`,
 		},
 		expectedError: "setting the IGNORE_SPACE sql_mode is unsupported",
@@ -861,6 +872,7 @@ func TestSetTable(t *testing.T) {
 		},
 		expectedQueryLog: []string{
 			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
+			"SET_VAR can be used",
 			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 'BOGUS' new {} false false`,
 		},
 		expectedError: "Variable 'sql_mode' can't be set to the value of 'BOGUS'",
@@ -880,6 +892,7 @@ func TestSetTable(t *testing.T) {
 		},
 		expectedQueryLog: []string{
 			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
+			"SET_VAR can be used",
 			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 'STRICT_TRANS_TABLES' new {} false false`,
 		},
 		expectedError: "unexpected result reading sql_mode: 1 fields, 1 rows",
@@ -899,6 +912,7 @@ func TestSetTable(t *testing.T) {
 		},
 		expectedQueryLog: []string{
 			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
+			"SET_VAR can be used",
 			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 'STRICT_TRANS_TABLES' new {} false false`,
 		},
 		expectedError: "unexpected result reading sql_mode: 2 fields, 0 rows",
@@ -916,6 +930,7 @@ func TestSetTable(t *testing.T) {
 		},
 		expectedQueryLog: []string{
 			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
+			"SET_VAR can be used",
 			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 'STRICT_TRANS_TABLES' new {} false false`,
 		},
 		expectedError: "unexpected result reading sql_mode: 2 fields, 2 rows",
@@ -936,6 +951,7 @@ func TestSetTable(t *testing.T) {
 		},
 		expectedQueryLog: []string{
 			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
+			"SET_VAR can be used",
 			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 256 new {} false false`,
 		},
 		expectedError: "sql_mode=0x00000100 is not supported.",
@@ -974,6 +990,7 @@ func TestSetTable(t *testing.T) {
 		},
 		expectedQueryLog: []string{
 			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
+			"SET_VAR can be used",
 			`ExecuteMultiShard ks.-20: select 'x */ select 1 -- ' from dual where @@optimizer_switch != 'x */ select 1 -- ' {} false false`,
 			"SysVar set with (optimizer_switch,'x */ select 1 -- ')",
 			"SET_VAR can be used",
@@ -1033,12 +1050,17 @@ func TestSysVarSetErr(t *testing.T) {
 	}
 
 	// the evaluation succeeds and the SET itself fails: it must not leave its
-	// value in the session, so no "SysVar set with"
+	// value in the session, so the value stored ahead of it is restored. The
+	// error is neither a refusal nor a lost connection, so the reserved
+	// connection is marked.
 	expectedQueryLog := []string{
 		`ResolveDestinations ks [] Destinations:DestinationAnyShard()`,
 		"Needs Reserved Conn",
 		`ExecuteMultiShard ks.-20: select dummy_expr from dual {} false false`,
+		`SysVar set with (x,123456)`,
 		`ExecuteMultiShard ks.-20: set x = 123456 {} false false`,
+		`SysVar restore (x)`,
+		`SysVar uncertain (-20,x)`,
 	}
 
 	set := &Set{
@@ -1055,4 +1077,54 @@ func TestSysVarSetErr(t *testing.T) {
 	_, err := set.TryExecute(t.Context(), vc, map[string]*querypb.BindVariable{}, false)
 	require.EqualError(t, err, "error")
 	vc.ExpectLog(t, expectedQueryLog)
+}
+
+// TestSysVarSetUnresolvedTarget: a targeted SET of a stored variable, with no
+// connection on the target, sends nothing, but still fails on a target that
+// doesn't resolve.
+func TestSysVarSetUnresolvedTarget(t *testing.T) {
+	set := &Set{
+		Ops: []SetOp{&SysVarReservedConn{
+			Name:              "time_zone",
+			Keyspace:          &vindexes.Keyspace{Name: "ks", Sharded: true},
+			TargetDestination: key.DestinationShard("-20"),
+			Expr:              "'+01:00'",
+			Value:             evalengine.NewLiteralString([]byte("+01:00"), collations.SystemCollation),
+		}},
+		Input: &SingleRow{},
+	}
+	vc := &loggingVCursor{
+		shardErr: errors.New("no such shard"),
+		sysVars:  map[string]string{"time_zone": "'+00:00'"},
+	}
+	_, err := set.TryExecute(t.Context(), vc, map[string]*querypb.BindVariable{}, false)
+	require.EqualError(t, err, "no such shard")
+	assert.Equal(t, "'+00:00'", vc.sysVars["time_zone"])
+
+	vc = &loggingVCursor{shards: []string{"-20"}, sysVars: map[string]string{"time_zone": "'+00:00'"}}
+	_, err = set.TryExecute(t.Context(), vc, map[string]*querypb.BindVariable{}, false)
+	require.NoError(t, err)
+	vc.ExpectLog(t, []string{
+		"ResolveDestinations ks [] Destinations:DestinationShard(-20)",
+		"SysVar set with (time_zone,'+01:00')",
+		"Needs Reserved Conn",
+	})
+}
+
+// TestSysVarSetTargetWithNoShard: a targeted SET whose target resolves to no
+// shard fails.
+func TestSysVarSetTargetWithNoShard(t *testing.T) {
+	set := &Set{
+		Ops: []SetOp{&SysVarReservedConn{
+			Name:              "time_zone",
+			Keyspace:          &vindexes.Keyspace{Name: "ks", Sharded: true},
+			TargetDestination: key.DestinationNone{},
+			Expr:              "'+01:00'",
+		}},
+		Input: &SingleRow{},
+	}
+	vc := &loggingVCursor{}
+	_, err := set.TryExecute(t.Context(), vc, map[string]*querypb.BindVariable{}, false)
+	require.ErrorContains(t, err, "no shard for the target of SET time_zone")
+	vc.ExpectLog(t, []string{"ResolveDestinations ks [] Destinations:DestinationNone()"})
 }

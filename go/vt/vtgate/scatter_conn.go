@@ -291,7 +291,10 @@ func (stc *ScatterConn) executeMultiShard(
 
 			switch info.actionNeeded {
 			case nothing:
-				innerqr, err = qs.Execute(ctx, session, rs.Target, queries[i].Sql, queries[i].BindVariables, info.transactionID, info.reservedID, opts)
+				err = catchUpSettings(ctx, primitive, qs, session, rs, info, opts)
+				if err == nil {
+					innerqr, err = qs.Execute(ctx, session, rs.Target, queries[i].Sql, queries[i].BindVariables, info.transactionID, info.reservedID, opts)
+				}
 				if err != nil {
 					retryRequest(func() {
 						// we seem to have lost our connection. it was a reserved connection, let's try to recreate it
@@ -304,10 +307,13 @@ func (stc *ScatterConn) executeMultiShard(
 					})
 				}
 			case begin:
-				var state queryservice.TransactionState
-				state, innerqr, err = qs.BeginExecute(ctx, session, rs.Target, session.SavePoints(), queries[i].Sql, queries[i].BindVariables, reservedID, opts)
-				transactionID = state.TransactionID
-				alias = state.TabletAlias
+				err = catchUpSettings(ctx, primitive, qs, session, rs, info, opts)
+				if err == nil {
+					var state queryservice.TransactionState
+					state, innerqr, err = qs.BeginExecute(ctx, session, rs.Target, session.SavePoints(), queries[i].Sql, queries[i].BindVariables, reservedID, opts)
+					transactionID = state.TransactionID
+					alias = state.TabletAlias
+				}
 				if err != nil {
 					retryRequest(func() {
 						// we seem to have lost our connection. it was a reserved connection, let's try to recreate it
@@ -363,7 +369,7 @@ func triggerLockHeartBeat(session *econtext.SafeSession) bool {
 func (stc *ScatterConn) runLockQuery(ctx context.Context, session *econtext.SafeSession) {
 	rs := &srvtopo.ResolvedShard{Target: session.LockSession.Target, Gateway: stc.gateway}
 	query := &querypb.BoundQuery{Sql: "select 1", BindVariables: nil}
-	_, lockErr := stc.ExecuteLock(ctx, rs, query, session, sqlparser.IsUsedLock)
+	_, lockErr := stc.ExecuteLock(ctx, rs, query, session, sqlparser.IsUsedLock, true /* heartbeat */)
 	if lockErr != nil {
 		log.Warn("Locking heartbeat failed, held locks might be released", slog.Any("error", lockErr))
 	}
@@ -519,11 +525,15 @@ func (stc *ScatterConn) StreamExecuteMulti(
 
 			switch info.actionNeeded {
 			case nothing:
-				err = qs.StreamExecute(ctx, session, rs.Target, query, bindVars[i], transactionID, reservedID, opts, observedCallback)
+				err = catchUpSettings(ctx, primitive, qs, session, rs, info, opts)
+				if err == nil {
+					err = qs.StreamExecute(ctx, session, rs.Target, query, bindVars[i], transactionID, reservedID, opts, observedCallback)
+				}
 				if err != nil {
 					retryRequest(func() {
 						// we seem to have lost our connection. it was a reserved connection, let's try to recreate it
 						info.actionNeeded = reserve
+						info.ignoreOldSession = true
 						var state queryservice.ReservedState
 						state, err = qs.ReserveStreamExecute(ctx, session, rs.Target, session.SetPreQueries(), query, bindVars[i], 0 /*transactionId*/, opts, observedCallback)
 						reservedID = state.ReservedID
@@ -531,14 +541,18 @@ func (stc *ScatterConn) StreamExecuteMulti(
 					})
 				}
 			case begin:
-				var state queryservice.TransactionState
-				state, err = qs.BeginStreamExecute(ctx, session, rs.Target, session.SavePoints(), query, bindVars[i], reservedID, opts, observedCallback)
-				transactionID = state.TransactionID
-				alias = state.TabletAlias
+				err = catchUpSettings(ctx, primitive, qs, session, rs, info, opts)
+				if err == nil {
+					var state queryservice.TransactionState
+					state, err = qs.BeginStreamExecute(ctx, session, rs.Target, session.SavePoints(), query, bindVars[i], reservedID, opts, observedCallback)
+					transactionID = state.TransactionID
+					alias = state.TabletAlias
+				}
 				if err != nil {
 					retryRequest(func() {
 						// we seem to have lost our connection. it was a reserved connection, let's try to recreate it
 						info.actionNeeded = reserveBegin
+						info.ignoreOldSession = true
 						var state queryservice.ReservedTransactionState
 						state, err = qs.ReserveBeginStreamExecute(ctx, session, rs.Target, session.SetPreQueries(), session.SavePoints(), query, bindVars[i], opts, observedCallback)
 						transactionID = state.TransactionID
@@ -820,7 +834,7 @@ func (stc *ScatterConn) multiGoTransaction(
 // It returns an error recorder in which each shard error is recorded positionally,
 // i.e. if rss[2] had an error, then the error recorder will store that error
 // in the second position.
-func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedShard, query *querypb.BoundQuery, session *econtext.SafeSession, lockFuncType sqlparser.LockingFuncType) (*sqltypes.Result, error) {
+func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedShard, query *querypb.BoundQuery, session *econtext.SafeSession, lockFuncType sqlparser.LockingFuncType, heartbeat bool) (*sqltypes.Result, error) {
 	var (
 		qr    *sqltypes.Result
 		err   error
@@ -836,7 +850,7 @@ func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedSha
 	}
 
 	opts = econtext.ExecuteOptions(ctx, session)
-	info, err := lockInfo(rs.Target, session, lockFuncType)
+	info, err := lockInfo(rs.Target, session, lockFuncType, heartbeat)
 	// Lock session is created on alphabetic sorted keyspace.
 	// This error will occur if the existing session target does not match the current target.
 	// This will happen either due to re-sharding or a new keyspace which comes before the existing order.
@@ -853,7 +867,14 @@ func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedSha
 
 	switch info.actionNeeded {
 	case nothing:
-		qr, err = qs.Execute(ctx, session, rs.Target, query.Sql, query.BindVariables, 0 /* transactionID */, reservedID, opts)
+		err = catchUpSettings(ctx, nil, qs, session, rs, info, opts)
+		// A value MySQL refuses doesn't block the lock function, so
+		// release_lock() still releases the lock. The connection keeps its
+		// value of the refused variable, as on main, and stays behind, so the
+		// next lock function tries the catch-up again.
+		if err == nil || engine.IsSettingRejection(err) {
+			qr, err = qs.Execute(ctx, session, rs.Target, query.Sql, query.BindVariables, 0 /* transactionID */, reservedID, opts)
+		}
 		if err != nil && wasConnectionClosed(err) {
 			// TODO: try to acquire lock again.
 			session.ResetLock()
@@ -941,10 +962,11 @@ func actionInfo(ctx context.Context, target *querypb.Target, session *econtext.S
 	// Find and AppendOrUpdate. The higher level functions ensure that no
 	// duplicate (target) tuples can execute
 	// this at the same time.
-	shardSession, err := session.FindAndChangeSessionIfInSingleTxMode(target.Keyspace, target.Shard, target.TabletType, txMode)
+	sessionInfo, err := session.FindAndChangeSessionIfInSingleTxMode(target.Keyspace, target.Shard, target.TabletType, txMode)
 	if err != nil {
 		return nil, nil, err
 	}
+	shardSession := sessionInfo.ShardSession
 
 	shouldReserve := session.InReservedConn() && (shardSession == nil || shardSession.ReservedId == 0)
 	shouldBegin := session.InTransaction() && (shardSession == nil || shardSession.TransactionId == 0) && !autocommit
@@ -967,6 +989,9 @@ func actionInfo(ctx context.Context, target *querypb.Target, session *econtext.S
 		info.reservedID = shardSession.ReservedId
 		info.alias = shardSession.TabletAlias
 		info.rowsAffected = shardSession.RowsAffected
+		info.needsSettingsCatchUp = sessionInfo.NeedsSettingsCatchUp
+		info.settingsVersion = sessionInfo.SettingsVersion
+		info.uncertainSettings = sessionInfo.UncertainSettings
 	}
 	// Set tablet alias for routing if tablet-specific targeting is active
 	if targetAlias := session.GetTargetTabletAlias(); targetAlias != nil {
@@ -982,7 +1007,7 @@ func actionInfo(ctx context.Context, target *querypb.Target, session *econtext.S
 }
 
 // lockInfo looks at the current session, and returns information about what needs to be done for this tablet
-func lockInfo(target *querypb.Target, session *econtext.SafeSession, lockFuncType sqlparser.LockingFuncType) (*shardActionInfo, error) {
+func lockInfo(target *querypb.Target, session *econtext.SafeSession, lockFuncType sqlparser.LockingFuncType, heartbeat bool) (*shardActionInfo, error) {
 	info := &shardActionInfo{actionNeeded: nothing}
 	if session.LockSession != nil {
 		if !proto.Equal(target, session.LockSession.Target) {
@@ -990,6 +1015,14 @@ func lockInfo(target *querypb.Target, session *econtext.SafeSession, lockFuncTyp
 		}
 		info.reservedID = session.LockSession.ReservedId
 		info.alias = session.LockSession.TabletAlias
+		// The heartbeat runs beside the session's statements, so it leaves the
+		// settings to the next lock query.
+		if !heartbeat {
+			lockSession := session.LockSessionInfo()
+			info.needsSettingsCatchUp = lockSession.NeedsSettingsCatchUp
+			info.settingsVersion = lockSession.SettingsVersion
+			info.uncertainSettings = lockSession.UncertainSettings
+		}
 	}
 	// Only GetLock needs to start a reserved connection.
 	// Once in reserved connection, it will be used for other calls as well.
@@ -1012,6 +1045,13 @@ type shardActionInfo struct {
 	// The old reference should be ignored and new shard session should be added to the session.
 	ignoreOldSession bool
 	rowsAffected     bool
+
+	// needsSettingsCatchUp, settingsVersion and uncertainSettings are whether
+	// the reserved connection needs the session's settings, its settings
+	// version and its marks.
+	needsSettingsCatchUp bool
+	settingsVersion      uint64
+	uncertainSettings    map[string]int64
 }
 
 func (sai *shardActionInfo) TransactionID() int64 {
@@ -1045,6 +1085,127 @@ func (sai *shardActionInfo) updateTransactionAndReservedID(txID int64, rID int64
 	newInfo.alias = alias
 	newInfo.rowsAffected = firstTimeRowsAffected
 	return &newInfo
+}
+
+// catchUpSettings brings a reserved connection up to the session's settings
+// before a query runs on it. It sends each variable whose version is above
+// the connection's settings version and each variable the connection is
+// marked uncertain for, then sets the connection's settings version. It
+// runs before a begin, so a stored transaction_isolation applies to the
+// transaction.
+//
+// A reset value that isn't a constant is sent in a set of its own, and the
+// other variables in one combined set. When MySQL refuses the combined set,
+// it applies none of it, and each of its variables is sent alone, once. The
+// query fails with a refusal until the client sends a corrective SET, except
+// a lock function, which ExecuteLock runs anyway. A SET
+// is checked on some of the connections the session holds when it runs, not
+// always on this one, so a refusal here comes from a value stored while the
+// session held no connection, one another connection accepted, or one that
+// shards disagree about. A set with no known outcome
+// marks the connection with each variable it sent, and its next catch-up
+// sends them again.
+func catchUpSettings(ctx context.Context, primitive engine.Primitive, qs queryservice.QueryService, session *econtext.SafeSession, rs *srvtopo.ResolvedShard, info *shardActionInfo, opts *querypb.ExecuteOptions) error {
+	if !info.needsSettingsCatchUp {
+		return nil
+	}
+	if opts.GetFetchLastInsertId() {
+		// The tablet's LAST_INSERT_ID reset and fetch belong to the query.
+		opts = opts.CloneVT()
+		opts.FetchLastInsertId = false
+	}
+	cu := session.SettingsSince(info.settingsVersion, info.uncertainSettings)
+	var refusal error
+	for _, setting := range cu.Settings {
+		if !setting.SendAlone {
+			continue
+		}
+		refusedErr, err := sendSetting(ctx, primitive, qs, session, rs, info, opts, setting)
+		if err != nil {
+			return err
+		}
+		if refusal == nil {
+			refusal = refusedErr
+		}
+	}
+	combined := cu.Combined()
+	switch {
+	case len(combined) == 1:
+		refusedErr, err := sendSetting(ctx, primitive, qs, session, rs, info, opts, combined[0])
+		if err != nil {
+			return err
+		}
+		if refusal == nil {
+			refusal = refusedErr
+		}
+	case len(combined) > 1:
+		_, err := qs.Execute(ctx, session, rs.Target, cu.SQL, nil, info.transactionID, info.reservedID, opts)
+		switch {
+		case err == nil:
+			session.Log(primitive, rs.Target, rs.Gateway, cu.SQL, false, nil)
+			for _, setting := range combined {
+				session.AcceptSetting(info.alias, info.reservedID, setting)
+			}
+		case wasConnectionClosed(err):
+			// the caller drops the connection, and its marks with it
+			return err
+		case !engine.IsSettingRejection(err):
+			names := make([]string, len(combined))
+			for i, setting := range combined {
+				names[i] = setting.Name
+			}
+			session.MarkUncertain(info.alias, info.reservedID, names, info.transactionID)
+			return err
+		default:
+			// MySQL applied none of the set, so each variable goes alone
+			for _, setting := range combined {
+				refusedErr, err := sendSetting(ctx, primitive, qs, session, rs, info, opts, setting)
+				if err != nil {
+					return err
+				}
+				if refusal == nil {
+					refusal = refusedErr
+				}
+			}
+		}
+	}
+	if refusal != nil {
+		// the connection keeps its settings version, and the query doesn't
+		// run, except a lock function, which ExecuteLock runs anyway
+		return refusal
+	}
+	session.RecordSettingsVersion(info.alias, info.reservedID, cu.Version)
+	return nil
+}
+
+// sendSetting sends one setting by itself. It returns MySQL's refusal when
+// the connection doesn't hold the session's value afterwards, and an error
+// that ends the catch-up when the connection was lost or the outcome is
+// unknown, which marks the connection.
+func sendSetting(ctx context.Context, primitive engine.Primitive, qs queryservice.QueryService, session *econtext.SafeSession, rs *srvtopo.ResolvedShard, info *shardActionInfo, opts *querypb.ExecuteOptions, setting econtext.Setting) (refusal, err error) {
+	_, err = qs.Execute(ctx, session, rs.Target, setting.SQL, nil, info.transactionID, info.reservedID, opts)
+	switch {
+	case err == nil:
+		session.Log(primitive, rs.Target, rs.Gateway, setting.SQL, false, nil)
+		session.AcceptSetting(info.alias, info.reservedID, setting)
+		return nil, nil
+	case wasConnectionClosed(err):
+		return nil, err
+	case engine.IsSettingRejection(err):
+		if refused(session, info, setting, err) {
+			return nil, nil
+		}
+		return err, nil
+	default:
+		session.MarkUncertain(info.alias, info.reservedID, []string{setting.Name}, info.transactionID)
+		return nil, err
+	}
+}
+
+// refused records MySQL's refusal of one setting sent alone, and reports
+// whether the connection holds the session's value of it anyway.
+func refused(session *econtext.SafeSession, info *shardActionInfo, setting econtext.Setting, err error) bool {
+	return session.Refused(info.alias, info.reservedID, info.transactionID, info.settingsVersion, setting, engine.SettingErrorCode(err))
 }
 
 type actionNeeded int

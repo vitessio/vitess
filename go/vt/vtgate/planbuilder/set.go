@@ -289,8 +289,78 @@ func buildSetOpReservedConn(s setting) planFunc {
 			TargetDestination: vschema.ShardDestination(),
 			Expr:              value,
 			SupportSetVar:     s.supportSetVar,
+			Value:             localSetValue(expr, s, vschema),
 		}, nil
 	}
+}
+
+// localSetValue returns the value of a SET that vtgate can evaluate the way
+// MySQL evaluates the probe's select: a string or integer or decimal
+// literal, a boolean, or a bind argument. The probe never stores NULL, so
+// NULL keeps the probe. sql_mode is checked on a
+// shard. In a reserved session, a list of flags merges into the variable's
+// current value unless it starts over with the default command, so only such
+// a list is evaluated.
+func localSetValue(expr *sqlparser.SetExpr, s setting, vschema plancontext.VSchema) evalengine.Expr {
+	name := expr.Var.Name.Lowered()
+	if name == sysvars.SQLMode.Name {
+		return nil
+	}
+	flags := sysvars.IsFlags(name)
+	node := expr.Expr
+	switch value := node.(type) {
+	case *sqlparser.Literal:
+		switch value.Type {
+		case sqlparser.StrVal:
+			if s.boolean {
+				switch strings.ToLower(value.Val) {
+				case "on":
+					node = sqlparser.NewIntLiteral("1")
+				case "off":
+					node = sqlparser.NewIntLiteral("0")
+				}
+				break
+			}
+			if flags && !hasDefaultFlag(value.Val) {
+				return nil
+			}
+			node = sqlparser.NewStrLiteral(provideAppliedCase(value.Val, s.storageCase))
+		case sqlparser.IntVal, sqlparser.DecimalVal:
+			if flags {
+				return nil
+			}
+		default:
+			return nil
+		}
+	case sqlparser.BoolVal:
+		if flags {
+			return nil
+		}
+	case *sqlparser.Argument:
+		// the probe applies the storage case to the SQL text, not the value
+		if flags || s.storageCase != sysvars.SCSame {
+			return nil
+		}
+	default:
+		return nil
+	}
+	evalExpr, err := evalengine.Translate(node, &evalengine.Config{
+		Collation:   vschema.ConnCollation(),
+		Environment: vschema.Environment(),
+	})
+	if err != nil {
+		return nil
+	}
+	return evalExpr
+}
+
+func hasDefaultFlag(list string) bool {
+	for flag := range strings.SplitSeq(list, ",") {
+		if strings.EqualFold(strings.TrimSpace(flag), "default") {
+			return true
+		}
+	}
+	return false
 }
 
 func provideAppliedCase(value string, storageCase sysvars.StorageCase) string {

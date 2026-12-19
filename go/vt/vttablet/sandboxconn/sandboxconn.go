@@ -142,6 +142,15 @@ type SandboxConn struct {
 	// this error will only happen once
 	EphemeralShardErr error
 
+	// SQLErrors maps a statement to the errors Execute returns for it, one
+	// per call, in order. A nil error, or none left, runs it as usual.
+	SQLErrors map[string][]error
+
+	// SettingsPool makes the Reserve calls return no reserved ID, as a
+	// tablet does when it runs the query on its settings pool or on the
+	// connection of a transaction the session already has open.
+	SettingsPool bool
+
 	// KeepAliveGoneIDs, when set, makes a reserved-connection keepalive touch
 	// report the listed reserved ids as gone (as the real tablet would when a
 	// reserved connection no longer exists).
@@ -378,6 +387,12 @@ func (sbc *SandboxConn) Execute(ctx context.Context, session queryservice.Sessio
 	sbc.appendToExecuteReservedIDs(reservedID)
 	if err := sbc.getError(); err != nil {
 		return nil, err
+	}
+	if errs := sbc.SQLErrors[query]; len(errs) > 0 {
+		sbc.SQLErrors[query] = errs[1:]
+		if errs[0] != nil {
+			return nil, errs[0]
+		}
 	}
 	if err := sbc.waitForExecDelay(ctx); err != nil {
 		return nil, err
@@ -828,6 +843,9 @@ func (sbc *SandboxConn) HandlePanic(err *error) {
 func (sbc *SandboxConn) ReserveBeginExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, postBeginQueries []string, sql string, bindVariables map[string]*querypb.BindVariable, options *querypb.ExecuteOptions) (queryservice.ReservedTransactionState, *sqltypes.Result, error) {
 	sbc.panicIfNeeded()
 	reservedID := sbc.reserve(ctx, session, target, preQueries, bindVariables, 0, options)
+	if sbc.SettingsPool {
+		reservedID = 0
+	}
 	state, result, err := sbc.BeginExecute(ctx, session, target, postBeginQueries, sql, bindVariables, reservedID, options)
 	if state.TransactionID != 0 {
 		sbc.setTxReservedID(state.TransactionID, reservedID)
@@ -843,6 +861,9 @@ func (sbc *SandboxConn) ReserveBeginExecute(ctx context.Context, session queryse
 func (sbc *SandboxConn) ReserveBeginStreamExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, postBeginQueries []string, sql string, bindVariables map[string]*querypb.BindVariable, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (queryservice.ReservedTransactionState, error) {
 	sbc.panicIfNeeded()
 	reservedID := sbc.reserve(ctx, session, target, preQueries, bindVariables, 0, options)
+	if sbc.SettingsPool {
+		reservedID = 0
+	}
 	state, err := sbc.BeginStreamExecute(ctx, session, target, postBeginQueries, sql, bindVariables, reservedID, options, callback)
 	if state.TransactionID != 0 {
 		sbc.setTxReservedID(state.TransactionID, reservedID)
@@ -858,6 +879,9 @@ func (sbc *SandboxConn) ReserveBeginStreamExecute(ctx context.Context, session q
 func (sbc *SandboxConn) ReserveExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, sql string, bindVariables map[string]*querypb.BindVariable, transactionID int64, options *querypb.ExecuteOptions) (queryservice.ReservedState, *sqltypes.Result, error) {
 	sbc.panicIfNeeded()
 	reservedID := sbc.reserve(ctx, session, target, preQueries, bindVariables, transactionID, options)
+	if sbc.SettingsPool {
+		reservedID = 0
+	}
 	result, err := sbc.Execute(ctx, session, target, sql, bindVariables, transactionID, reservedID, options)
 	if transactionID != 0 {
 		sbc.setTxReservedID(transactionID, reservedID)
@@ -872,6 +896,9 @@ func (sbc *SandboxConn) ReserveExecute(ctx context.Context, session queryservice
 func (sbc *SandboxConn) ReserveStreamExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, sql string, bindVariables map[string]*querypb.BindVariable, transactionID int64, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (queryservice.ReservedState, error) {
 	sbc.panicIfNeeded()
 	reservedID := sbc.reserve(ctx, session, target, preQueries, bindVariables, transactionID, options)
+	if sbc.SettingsPool {
+		reservedID = 0
+	}
 	err := sbc.StreamExecute(ctx, session, target, sql, bindVariables, transactionID, reservedID, options, callback)
 	if transactionID != 0 {
 		sbc.setTxReservedID(transactionID, reservedID)

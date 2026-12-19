@@ -322,7 +322,7 @@ func (vc *VCursorImpl) CloneForMirroring(ctx context.Context) engine.VCursor {
 
 	v := &VCursorImpl{
 		config:         vc.config,
-		SafeSession:    NewAutocommitSession(vc.SafeSession.Session),
+		SafeSession:    vc.SafeSession.autocommitCopy(),
 		keyspace:       vc.keyspace,
 		tabletType:     vc.tabletType,
 		destination:    vc.destination,
@@ -350,7 +350,7 @@ func (vc *VCursorImpl) CloneForMirroring(ctx context.Context) engine.VCursor {
 func (vc *VCursorImpl) CloneForReplicaWarming(ctx context.Context) engine.VCursor {
 	v := &VCursorImpl{
 		config:         vc.config,
-		SafeSession:    NewAutocommitSession(vc.SafeSession.Session),
+		SafeSession:    vc.SafeSession.autocommitCopy(),
 		keyspace:       vc.keyspace,
 		tabletType:     topodatapb.TabletType_REPLICA,
 		destination:    vc.destination,
@@ -953,7 +953,7 @@ func (vc *VCursorImpl) ExecuteMultiShardPerShard(ctx context.Context, primitive 
 	// in the vtgatepb.Session proto, so NewAutocommitSession would drop it and the
 	// EXPLAINs would route through the gateway to another tablet of that type. Carry the
 	// alias over so each EXPLAIN reaches the same tablet the wrapped query would.
-	standaloneSession := NewAutocommitSession(vc.SafeSession.Session)
+	standaloneSession := vc.SafeSession.autocommitCopy()
 	standaloneSession.SetTargetTabletAlias(vc.SafeSession.GetTargetTabletAlias())
 	results, errs := vc.executor.ExecuteMultiShardPerShard(ctx, primitive, rss, commentedShardQueries(queries, vc.marginComments), standaloneSession, false /* autocommit */, vc.observer, false /* fetchLastInsertID */)
 	vc.logShardsQueried(primitive, len(rss))
@@ -994,7 +994,7 @@ func (vc *VCursorImpl) ExecuteStandalone(ctx context.Context, primitive engine.P
 	}
 	// The autocommit flag is always set to false because we currently don't
 	// execute DMLs through ExecuteStandalone.
-	qr, errs := vc.executor.ExecuteMultiShard(ctx, primitive, rss, bqs, NewAutocommitSession(vc.SafeSession.Session), false /* autocommit */, vc.ignoreMaxMemoryRows, vc.observer, fetchLastInsertID)
+	qr, errs := vc.executor.ExecuteMultiShard(ctx, primitive, rss, bqs, vc.SafeSession.autocommitCopy(), false /* autocommit */, vc.ignoreMaxMemoryRows, vc.observer, fetchLastInsertID)
 	vc.logShardsQueried(primitive, len(rss))
 	if qr.InsertIDUpdated() {
 		vc.SetLastInsertID(qr.InsertID)
@@ -1155,6 +1155,72 @@ func (vc *VCursorImpl) SetUDV(key string, value any) error {
 
 func (vc *VCursorImpl) SetSysVar(name string, expr string) {
 	vc.SafeSession.SetSystemVariable(name, expr)
+}
+
+// GetSysVar implements the SessionActions interface
+func (vc *VCursorImpl) GetSysVar(name string) (string, bool) {
+	return vc.SafeSession.GetSystemVariable(name)
+}
+
+// SetSysVarToSend implements the SessionActions interface
+func (vc *VCursorImpl) SetSysVarToSend(name string, expr string, rss []*srvtopo.ResolvedShard) func() {
+	targets := make([]*querypb.Target, len(rss))
+	for i, rs := range rss {
+		targets[i] = rs.Target
+	}
+	return vc.SafeSession.SetSystemVariableToSend(name, expr, targets)
+}
+
+// ReservedConnShards implements the SessionActions interface
+func (vc *VCursorImpl) ReservedConnShards() []*srvtopo.ResolvedShard {
+	targets := vc.SafeSession.ReservedConnTargets()
+	rss := make([]*srvtopo.ResolvedShard, len(targets))
+	for i, target := range targets {
+		rss[i] = &srvtopo.ResolvedShard{Target: target, Gateway: vc.resolver.GetGateway()}
+	}
+	return rss
+}
+
+// InTransactionWithoutReservedConn implements the SessionActions interface
+func (vc *VCursorImpl) InTransactionWithoutReservedConn(rss []*srvtopo.ResolvedShard) bool {
+	targets := make([]*querypb.Target, len(rss))
+	for i, rs := range rss {
+		targets[i] = rs.Target
+	}
+	return vc.SafeSession.InTransactionWithoutReservedConn(targets)
+}
+
+// InTransactionOn implements the SessionActions interface
+func (vc *VCursorImpl) InTransactionOn(rss []*srvtopo.ResolvedShard) bool {
+	targets := make([]*querypb.Target, len(rss))
+	for i, rs := range rss {
+		targets[i] = rs.Target
+	}
+	return vc.SafeSession.InTransactionOn(targets)
+}
+
+// SetExecReadQuery implements the SessionActions interface
+func (vc *VCursorImpl) SetExecReadQuery(value bool) {
+	vc.SafeSession.SetExecReadQuery(value)
+}
+
+// LockSession implements the SessionActions interface
+func (vc *VCursorImpl) LockSession() *srvtopo.ResolvedShard {
+	target := vc.SafeSession.LockSessionTarget()
+	if target == nil {
+		return nil
+	}
+	return &srvtopo.ResolvedShard{Target: target, Gateway: vc.resolver.GetGateway()}
+}
+
+// MarkSysVarUncertain implements the SessionActions interface
+func (vc *VCursorImpl) MarkSysVarUncertain(target *querypb.Target, name string) {
+	vc.SafeSession.MarkSystemVariableUncertain(target, name)
+}
+
+// MarkSysVarKept implements the SessionActions interface
+func (vc *VCursorImpl) MarkSysVarKept(target *querypb.Target, name string) {
+	vc.SafeSession.MarkSystemVariableKept(target, name)
 }
 
 func (vc *VCursorImpl) CheckForReservedConnection(setVarComment string, stmt sqlparser.Statement) {

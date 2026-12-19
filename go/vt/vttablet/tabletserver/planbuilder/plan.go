@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"strings"
 
-	"vitess.io/vitess/go/mysql/sqlmode"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/sysvars"
 	"vitess.io/vitess/go/vt/tableacl"
@@ -465,23 +464,12 @@ func BuildSettingQuery(settings []string, parser *sqlparser.Parser, rejectSubque
 			if sysVar.Scope != sqlparser.SessionScope && sysVar.Scope != sqlparser.NoScope {
 				return "", "", vterrors.Errorf(vtrpcpb.Code_INTERNAL, "[BUG]: session scope expected, got: %s", sysVar.Scope.ToString())
 			}
+			// sysvars.ResetValue explains the names that don't reset with default.
 			resetExpr := sqlparser.Expr(defaultValue)
-			switch sysVar.Name.Lowered() {
-			case sysvars.ForeignKeyChecks, sysvars.UniqueChecks:
-				// MySQL Bug#121262: `SET SESSION foreign_key_checks = DEFAULT` (and
-				// unique_checks) sets the session value to the opposite of the global
-				// value, so `default` would hand the next caller a connection with the
-				// checks off. Restore the global value explicitly, which is what DEFAULT
-				// means for a session variable.
-				resetExpr = &sqlparser.Variable{Scope: sqlparser.GlobalScope, Name: sysVar.Name}
-			case sysvars.SQLMode.Name:
-				// `default` would re-inherit the server's global sql_mode including its
-				// lexer modes, undoing the neutralization every Vitess-created
-				// connection starts with (see sqlmode.NeutralizeSessionQuery); restore
-				// the neutralized global instead
-				resetExpr, err = parser.ParseExpr(sqlmode.NeutralizedGlobalExpr)
+			if reset := sysvars.ResetValue(sysVar.Name.Lowered()); reset != "default" {
+				resetExpr, err = parser.ParseExpr(reset)
 				if err != nil {
-					return "", "", vterrors.Wrapf(err, "[BUG]: failed to parse the sql_mode reset expression")
+					return "", "", vterrors.Wrapf(err, "[BUG]: failed to parse the reset expression for %s", sysVar.Name.Lowered())
 				}
 			}
 			resetSetExprs = append(resetSetExprs, &sqlparser.SetExpr{Var: sysVar, Expr: resetExpr})
