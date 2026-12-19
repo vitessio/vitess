@@ -62,14 +62,16 @@ type VStreamerClient interface {
 
 type externalConnector struct {
 	env        *vtenv.Environment
+	config     *tabletenv.TabletConfig
 	mu         sync.Mutex
 	dbconfigs  map[string]*dbconfigs.DBConfigs
 	connectors map[string]*mysqlConnector
 }
 
-func newExternalConnector(env *vtenv.Environment, dbcfgs map[string]*dbconfigs.DBConfigs) *externalConnector {
+func newExternalConnector(env *vtenv.Environment, config *tabletenv.TabletConfig, dbcfgs map[string]*dbconfigs.DBConfigs) *externalConnector {
 	return &externalConnector{
 		env:        env,
+		config:     config,
 		dbconfigs:  dbcfgs,
 		connectors: make(map[string]*mysqlConnector),
 	}
@@ -89,14 +91,15 @@ func (ec *externalConnector) Get(name string) (*mysqlConnector, error) {
 		return c, nil
 	}
 
-	// Construct
-	config := tabletenv.NewDefaultConfig()
-	config.DB = ec.dbconfigs[name]
-	if config.DB == nil {
-		return nil, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "external mysqlConnector %v not found", name)
+	config, err := ec.newConfig(name)
+	if err != nil {
+		return nil, err
 	}
 	c := &mysqlConnector{}
-	c.env = tabletenv.NewEnv(ec.env, config, name)
+	c.env = &externalEnv{
+		Env:    tabletenv.NewEnv(ec.env, config, name),
+		parent: ec.config,
+	}
 	c.se = schema.NewEngine(c.env)
 	c.vstreamer = vstreamer.NewEngine(c.env, nil, c.se, nil, "")
 	c.vstreamer.InitDBConfig("", "")
@@ -113,7 +116,32 @@ func (ec *externalConnector) Get(name string) (*mysqlConnector, error) {
 	return c, nil
 }
 
+func (ec *externalConnector) newConfig(name string) (*tabletenv.TabletConfig, error) {
+	config := tabletenv.NewDefaultConfig()
+	config.DB = ec.dbconfigs[name]
+	if config.DB == nil {
+		return nil, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "external mysqlConnector %v not found", name)
+	}
+
+	config.SchemaReloadInterval = ec.config.SchemaReloadInterval
+	config.SchemaChangeReloadTimeout = ec.config.SchemaChangeReloadTimeout
+	config.SignalWhenSchemaChange = ec.config.SignalWhenSchemaChange
+
+	return config, nil
+}
+
 // -----------------------------------------------------------
+
+type externalEnv struct {
+	tabletenv.Env
+	parent *tabletenv.TabletConfig
+}
+
+func (e *externalEnv) Config() *tabletenv.TabletConfig {
+	live := *e.Env.Config()
+	live.RowStreamer = e.parent.RowStreamer
+	return &live
+}
 
 type mysqlConnector struct {
 	env       tabletenv.Env
