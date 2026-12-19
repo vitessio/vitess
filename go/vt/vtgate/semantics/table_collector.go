@@ -50,6 +50,11 @@ type (
 		// lastInsertIdWithArgument is used to signal to later stages that we
 		// need to do special handling of the engine primitive
 		lastInsertIdWithArgument bool
+
+		// unresolvedTable is set when a table could not be looked up in the
+		// early phase. Such a table is not in Tables, so Tables cannot tell
+		// whether the statement uses a single unsharded keyspace.
+		unresolvedTable bool
 	}
 )
 
@@ -119,6 +124,7 @@ func (etc *earlyTableCollector) handleTableName(tbl sqlparser.TableName, aet *sq
 	tableInfo, err := etc.getTableInfo(aet, tbl, nil)
 	if err != nil {
 		// this could just be a CTE that we haven't processed, so we'll give it the benefit of the doubt for now
+		etc.unresolvedTable = true
 		return
 	}
 

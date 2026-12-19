@@ -872,10 +872,14 @@ func (nz *normalizer) shouldParameterize() bool {
 	return (nz.inDerived <= 0 || len(nz.onLeave) <= 0) && nz.parameterize
 }
 
-// SystemSchema checks if the given schema is a system schema.
+// SystemSchema checks if the given schema is a system schema. It follows
+// MySQL with lower_case_table_names=0: information_schema matches in any
+// ASCII letter case, the other system schemas only as written. Non-ASCII
+// characters never match, so "myſql" (U+017F) is an ordinary database.
 func SystemSchema(schema string) bool {
-	return strings.EqualFold(schema, "information_schema") ||
-		strings.EqualFold(schema, "performance_schema") ||
-		strings.EqualFold(schema, "sys") ||
-		strings.EqualFold(schema, "mysql")
+	switch schema {
+	case "mysql", "sys", "performance_schema":
+		return true
+	}
+	return EqualFoldASCII(schema, "information_schema")
 }
