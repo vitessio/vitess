@@ -123,12 +123,15 @@ func TestLowerCaseTableNamesCheck(t *testing.T) {
 		require.True(t, ok, "no %s value in %s", exporterName, v.String())
 		return value
 	}
-	openQueryEngine := func(t *testing.T, db *fakesqldb.DB) {
+	newQueryEngine := func(t *testing.T, db *fakesqldb.DB) *QueryEngine {
 		cfg := tabletenv.NewDefaultConfig()
 		cfg.DB = newDBConfigs(db)
 		env := tabletenv.NewEnv(vtenv.NewTestEnv(), cfg, exporterName)
 		qe := NewQueryEngine(env, schema.NewEngine(env))
 		assert.EqualValues(t, -1, gauge(t), "before the engine opens")
+		return qe
+	}
+	openQueryEngine := func(t *testing.T, qe *QueryEngine) {
 		require.NoError(t, qe.Open())
 		qe.Close()
 	}
@@ -141,7 +144,7 @@ func TestLowerCaseTableNamesCheck(t *testing.T) {
 			db.AddQuery(query, lctnResult(value))
 			logs := logtest.Capture(t, slog.LevelWarn)
 
-			openQueryEngine(t, db)
+			openQueryEngine(t, newQueryEngine(t, db))
 
 			record := logs.Record(t, unsupportedMsg)
 			assert.EqualValues(t, value, record["lower_case_table_names"])
@@ -156,7 +159,7 @@ func TestLowerCaseTableNamesCheck(t *testing.T) {
 		db.AddQuery(query, lctnResult(0))
 		logs := logtest.Capture(t, slog.LevelWarn)
 
-		openQueryEngine(t, db)
+		openQueryEngine(t, newQueryEngine(t, db))
 
 		for _, record := range logs.Records(t) {
 			assert.NotEqual(t, unsupportedMsg, record["msg"])
@@ -165,14 +168,21 @@ func TestLowerCaseTableNamesCheck(t *testing.T) {
 		assert.EqualValues(t, 0, gauge(t))
 	})
 
+	// A failed read resets the gauge to -1 rather than leaving the value that
+	// the engine read when it opened before.
 	t.Run("read fails", func(t *testing.T) {
 		db := fakesqldb.New(t)
 		defer db.Close()
 		schematest.AddDefaultQueries(db)
+		db.AddQuery(query, lctnResult(1))
+		qe := newQueryEngine(t, db)
+		openQueryEngine(t, qe)
+		require.EqualValues(t, 1, gauge(t))
+
 		db.AddRejectedQuery(query, errors.New("lower_case_table_names unavailable"))
 		logs := logtest.Capture(t, slog.LevelWarn)
 
-		openQueryEngine(t, db)
+		openQueryEngine(t, qe)
 
 		logs.Record(t, readFailedMsg)
 		for _, record := range logs.Records(t) {
