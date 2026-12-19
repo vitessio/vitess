@@ -567,6 +567,7 @@ func transformApplyJoinPlan(ctx *plancontext.PlanningContext, n *operators.Apply
 func routeToEngineRoute(ctx *plancontext.PlanningContext, op *operators.Route, hints *queryHints) (*engine.Route, error) {
 	rp := newRoutingParams(ctx, op.Routing.OpCode())
 	op.Routing.UpdateRoutingParams(ctx, rp)
+	rp.PreserveINValuesForAnyShard = op.ContainsSpecialUnionInput
 
 	e := &engine.Route{
 		RoutingParameters:       rp,

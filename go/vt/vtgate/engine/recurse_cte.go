@@ -128,24 +128,38 @@ func (r *RecurseCTE) TryStreamExecute(ctx context.Context, vcursor VCursor, bind
 	var recurseRows []sqltypes.Row
 	var currentLevelRows int
 	var callbackErr error
+	var memoryErr error
 	collect := func(result *sqltypes.Result) error {
 		mu.Lock()
 		defer mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			callbackErr = err
+			return err
+		}
+		if memoryErr != nil {
+			// Drain the active seed/term stream after a local buffer failure.
+			// Returning the error here makes ScatterConn roll back earlier
+			// writes in the same transaction.
+			return nil
+		}
 		if callbackErr != nil {
 			return callbackErr
 		}
-		if callbackErr = ctx.Err(); callbackErr != nil {
-			return callbackErr
-		}
 		if vcursor.ExceedsMaxMemoryRows(currentLevelRows + len(recurseRows) + len(result.Rows)) {
-			callbackErr = vterrors.NewErrorf(vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.NetPacketTooLarge, "in-memory row count exceeded allowed limit of %d", vcursor.MaxMemoryRows())
-			return callbackErr
+			memoryErr = vterrors.NewErrorf(vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.NetPacketTooLarge, "in-memory row count exceeded allowed limit of %d", vcursor.MaxMemoryRows())
+			return nil
 		}
 		recurseRows = append(recurseRows, result.Rows...)
 		callbackErr = callback(result)
 		return callbackErr
 	}
 	err := vcursor.StreamExecutePrimitive(ctx, r.Seed, bindVars, wantfields, collect)
+	mu.Lock()
+	deferredErr := memoryErr
+	mu.Unlock()
+	if deferredErr != nil {
+		return deferredErr
+	}
 	if err != nil {
 		mu.Lock()
 		defer mu.Unlock()
@@ -193,6 +207,12 @@ func (r *RecurseCTE) TryStreamExecute(ctx context.Context, vcursor VCursor, bind
 				return vterrors.VT09030("")
 			}
 			err := vcursor.StreamExecutePrimitive(ctx, r.Term, combineVars(bindVars, joinVars), false, collect)
+			mu.Lock()
+			deferredErr := memoryErr
+			mu.Unlock()
+			if deferredErr != nil {
+				return deferredErr
+			}
 			if err != nil {
 				mu.Lock()
 				defer mu.Unlock()

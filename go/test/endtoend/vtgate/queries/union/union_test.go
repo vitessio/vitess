@@ -91,6 +91,7 @@ func TestUnionDistinct(t *testing.T) {
 }
 
 func TestUnionDistinctNumericCoercionLimit(t *testing.T) {
+	utils.SkipIfBinaryIsBelowVersion(t, 25, "vtgate")
 	mcmp, closer := start(t)
 	defer closer()
 
@@ -464,6 +465,39 @@ func TestSerializedUnionStreamMemoryLimit(t *testing.T) {
 	result, err := mcmp.VtConn.ExecuteFetch(override, count*2, true)
 	require.NoError(t, err)
 	require.Len(t, result.Rows, count*2)
+}
+
+// A recursive CTE memory failure must leave an OLAP transaction usable.
+func TestRecursiveStreamMemoryLimitPreservesTransaction(t *testing.T) {
+	utils.SkipIfBinaryIsBelowVersion(t, 25, "vtgate")
+	mcmp, closer := start(t)
+	t.Cleanup(closer)
+	const count = 2001
+	values := make([]string, count)
+	for i := range count {
+		values[i] = fmt.Sprintf("(%d)", i+1)
+	}
+	insert := "insert into ref(id) values " + strings.Join(values, ",")
+	utils.Exec(t, mcmp.MySQLConn, insert)
+	for _, shard := range clusterInstance.Keyspaces[0].Shards {
+		_, err := shard.PrimaryTablet().VttabletProcess.QueryTablet(insert, keyspaceName, true)
+		require.NoError(t, err)
+	}
+	utils.Exec(t, mcmp.VtConn, "set workload = olap")
+	mcmp.Exec("begin")
+	t.Cleanup(func() { mcmp.Exec("rollback") })
+	mcmp.Exec("insert into t1(id1, id2) values (2001, 2001)")
+	query := "with recursive c as (select id from ref union all select u.id1 from t1 u join c on u.id1 = c.id) select id from c"
+	_, err := mcmp.VtConn.ExecuteFetch(query, 20000, true)
+	require.ErrorContains(mcmp.AsT(), err, "in-memory row count exceeded allowed limit of 2000")
+	var mysqlErr *sqlerror.SQLError
+	require.ErrorAs(mcmp.AsT(), err, &mysqlErr)
+	require.Equal(mcmp.AsT(), sqlerror.ERNetPacketTooLarge, mysqlErr.Number())
+	// The memory error must not roll back the earlier write or abort the session.
+	mcmp.AssertMatches("select id2 from t1 where id1 = 2001", "[[INT64(2001)]]")
+	mcmp.Exec("commit")
+	mcmp.AssertMatches("select id2 from t1 where id1 = 2001", "[[INT64(2001)]]")
+	mcmp.Exec("delete from t1 where id1 = 2001")
 }
 
 // A cyclic term must stop at a WHERE depth guard for split recursive seeds,

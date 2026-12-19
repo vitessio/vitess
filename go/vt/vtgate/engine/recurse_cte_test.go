@@ -439,6 +439,26 @@ func TestRecurseCTEMemoryRows(t *testing.T) {
 	}
 }
 
+func TestRecurseCTEStreamDrainsAfterMemoryLimit(t *testing.T) {
+	fields := sqltypes.MakeTestFields("id", "int64")
+	seed := &fakePrimitive{
+		allResultsInOneCall: true,
+		results: []*sqltypes.Result{
+			sqltypes.MakeTestResult(fields, "1", "2"),
+			sqltypes.MakeTestResult(fields, "3", "4"),
+			sqltypes.MakeTestResult(fields, "5", "6"),
+		},
+	}
+	term := &fakePrimitive{results: []*sqltypes.Result{sqltypes.MakeTestResult(fields)}}
+	cte := &RecurseCTE{Seed: seed, Term: term, Vars: map[string]int{"id": 0}}
+	cursor := &recurseMemoryVCursor{noopVCursor: &noopVCursor{}, limit: 2}
+
+	err := cte.TryStreamExecute(t.Context(), cursor, nil, true, func(*sqltypes.Result) error { return nil })
+	require.ErrorContains(t, err, "in-memory row count exceeded allowed limit")
+	require.Equal(t, len(seed.results), seed.curResult, "drain every chunk from the active seed stream")
+	require.Zero(t, term.curResult, "do not start recursive terms after the seed exceeds its budget")
+}
+
 // Scatter callbacks must share one budget and stop delivering rows after any
 // chunk exceeds it, for both the seed and recursive-term streams.
 func TestRecurseCTEConcurrentMemoryRows(t *testing.T) {

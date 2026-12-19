@@ -31,10 +31,12 @@ import (
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/vt/key"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/srvtopo"
+	"vitess.io/vitess/go/vt/vtenv"
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/evalengine"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
@@ -422,6 +424,68 @@ func TestSystemTableTableNameInSingleValueRoutedRewrite(t *testing.T) {
 	})
 }
 
+type noRouteRecordingVindex struct {
+	values []sqltypes.Value
+}
+
+func (*noRouteRecordingVindex) String() string     { return "noRouteRecording" }
+func (*noRouteRecordingVindex) Cost() int          { return 1 }
+func (*noRouteRecordingVindex) IsUnique() bool     { return true }
+func (*noRouteRecordingVindex) NeedsVCursor() bool { return false }
+func (v *noRouteRecordingVindex) Map(_ context.Context, _ vindexes.VCursor, ids []sqltypes.Value) ([]key.ShardDestination, error) {
+	v.values = append(v.values[:0], ids...)
+	destinations := make([]key.ShardDestination, len(ids))
+	for i := range destinations {
+		destinations[i] = key.DestinationNone{}
+	}
+	return destinations, nil
+}
+
+func (*noRouteRecordingVindex) Verify(_ context.Context, _ vindexes.VCursor, ids []sqltypes.Value, _ [][]byte) ([]bool, error) {
+	return make([]bool, len(ids)), nil
+}
+
+func TestSelectINNoRouteReusesVolatileValues(t *testing.T) {
+	valuesAST, err := sqlparser.NewTestParser().ParseExpr("(random_bytes(1), X'02')")
+	require.NoError(t, err)
+	values, err := evalengine.Translate(valuesAST, &evalengine.Config{
+		Environment: vtenv.NewTestEnv(),
+		Collation:   collations.MySQL8().DefaultConnectionCharset(),
+	})
+	require.NoError(t, err)
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			vindex := &noRouteRecordingVindex{}
+			route := NewRoute(IN, &vindexes.Keyspace{Name: "ks", Sharded: true}, "select id from t where id in ::__vals", "")
+			route.Vindex = vindex
+			route.Values = []evalengine.Expr{values}
+			route.NoRoutesSpecialHandling = true
+			route.PreserveINValuesForAnyShard = true
+			var sent map[string]*querypb.BindVariable
+			cursor := &loggingVCursor{
+				shards: []string{"-20"},
+				onExecuteMultiShardFn: func(_ context.Context, _ Primitive, _ []*srvtopo.ResolvedShard, queries []*querypb.BoundQuery, _, _ bool) {
+					sent = queries[0].BindVariables
+				},
+				onStreamExecuteMultiFn: func(_ context.Context, _ Primitive, _ string, _ []*srvtopo.ResolvedShard, vars []map[string]*querypb.BindVariable, _, _ bool, _ func(*sqltypes.Result) error) {
+					sent = vars[0]
+				},
+			}
+			if stream {
+				err = route.TryStreamExecute(t.Context(), cursor, nil, false, func(*sqltypes.Result) error { return nil })
+			} else {
+				_, err = route.TryExecute(t.Context(), cursor, nil, false)
+			}
+			require.NoError(t, err)
+			require.Len(t, vindex.values, 2)
+			require.Len(t, sent[ListVarName].Values, 2)
+			for i, value := range vindex.values {
+				require.True(t, proto.Equal(sqltypes.ValueToProto(value), sent[ListVarName].Values[i]), "fallback value %d differs from value used for routing", i)
+			}
+		})
+	}
+}
+
 func TestSystemTableTableNameInMultiValueStaysUnrouted(t *testing.T) {
 	sel := sysTableNameInRoute()
 	vc := &loggingVCursor{
@@ -761,6 +825,7 @@ func TestSelectINNoRouteBindsFallbackValues(t *testing.T) {
 				route := NewRoute(IN, &vindexes.Keyspace{Name: "ks", Sharded: true}, query, query)
 				route.Vindex, route.Values = tc.vindex, tc.values
 				route.NoRoutesSpecialHandling = true
+				route.PreserveINValuesForAnyShard = true
 				var sent map[string]*querypb.BindVariable
 				cursor := &loggingVCursor{
 					shards: []string{"-20", "20-"},

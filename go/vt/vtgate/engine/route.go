@@ -22,7 +22,6 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -130,34 +129,18 @@ func NewRoute(opcode Opcode, keyspace *vindexes.Keyspace, query, fieldQuery stri
 
 var partialSuccessScatterQueries = stats.NewCounter("PartialSuccessScatterQueries", "Count of partially successful scatter queries")
 
-// anyShard preserves IN lists when no destinations were found. Normal IN
-// routing builds per-shard bind maps, which do not exist on a vindex miss.
+// anyShard sends the already evaluated IN lists when no destinations were
+// found. Normal IN routing builds per-shard bind maps, which do not exist on a
+// vindex miss.
 func (route *Route) anyShard(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable) ([]*srvtopo.ResolvedShard, []map[string]*querypb.BindVariable, error) {
-	if route.NoRoutesSpecialHandling && route.Opcode == IN {
-		env := evalengine.NewExpressionEnv(ctx, bindVars, vcursor)
-		bindVars = sqltypes.CopyBindVariables(bindVars)
-		_, multiColumn := route.Vindex.(vindexes.MultiColumn)
-		for i, expr := range route.Values {
-			value, err := env.Evaluate(expr)
-			if err != nil {
-				return nil, nil, err
-			}
-			values := value.TupleValues()
-			if values == nil {
-				continue
-			}
-			name := ListVarName
-			if multiColumn {
-				name += strconv.Itoa(i)
-			}
-			bindVars[name] = tupleBindVariable(values)
-		}
-	}
 	return route.RoutingParameters.anyShard(ctx, vcursor, bindVars)
 }
 
 // TryExecute performs a non-streaming exec.
 func (route *Route) TryExecute(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, wantfields bool) (*sqltypes.Result, error) {
+	if route.NoRoutesSpecialHandling && route.Opcode == IN {
+		bindVars = sqltypes.CopyBindVariables(bindVars)
+	}
 	rss, bvs, err := route.findRoute(ctx, vcursor, bindVars)
 	if err != nil {
 		return nil, err
@@ -256,6 +239,9 @@ func (route *Route) TryStreamExecute(
 	wantfields bool,
 	callback func(*sqltypes.Result) error,
 ) error {
+	if route.NoRoutesSpecialHandling && route.Opcode == IN {
+		bindVars = sqltypes.CopyBindVariables(bindVars)
+	}
 	if route.QueryTimeout != 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(route.QueryTimeout)*time.Millisecond)
