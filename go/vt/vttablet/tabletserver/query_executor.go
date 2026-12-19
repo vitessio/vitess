@@ -879,11 +879,13 @@ func (qre *QueryExecutor) MessageStream(callback StreamCallback) error {
 //     session or a temporary table's connection alive, and /debug/health runs one. The skip
 //     keys on the tables the statement names, so it also covers a SELECT that names none but
 //     still loads the server, such as one that calls a stored function that reads tables.
+//     A SELECT whose tables the planner can't determine (see Plan.TablesUndetermined) may
+//     read tables its permissions don't name, so it isn't skipped.
 func (qre *QueryExecutor) throttle() error {
 	switch {
 	case qre.plan.PlanID == p.PlanNextval,
 		qre.plan.PlanID == p.PlanSelectLockFunc || qre.plan.KillsConnOnTimeout,
-		qre.plan.StatementType() == sqlparser.StmtSelect && len(qre.plan.Permissions) == 0:
+		qre.plan.StatementType() == sqlparser.StmtSelect && len(qre.plan.Permissions) == 0 && !qre.plan.TablesUndetermined:
 		return nil
 	}
 	return qre.tsv.queryThrottler.Throttle(qre.ctx, qre.targetTabletType, qre.plan.FullQuery, qre.plan.StatementType(), qre.transactionID, qre.options)
@@ -959,10 +961,8 @@ func (qre *QueryExecutor) checkPermissions() error {
 	}
 
 	// Fail closed for a statement whose table set the planner could not
-	// determine (DO, CALL, REPAIR, OPTIMIZE, LOAD DATA, a partially parsed
-	// CREATE TABLE, ALTER TABLE or CREATE INDEX, and a CREATE or ALTER TABLE
-	// that sets a CONNECTION string). Some or all of it is opaque to the
-	// planner, and it can still read or modify tables the permissions
+	// determine (see Plan.TablesUndetermined). Some or all of it is opaque
+	// to the planner, and it can still read or modify tables the permissions
 	// above do not name, so the per-table loop alone would let any
 	// authenticated caller run it under strict table ACL. It runs after the
 	// loop so that a caller is denied on a table the planner did derive by
