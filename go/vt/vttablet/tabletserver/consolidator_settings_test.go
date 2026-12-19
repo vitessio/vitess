@@ -82,11 +82,7 @@ func runConcurrentSelects(t *testing.T, stream bool, query, mysqlQuery string, s
 	var wg sync.WaitGroup
 	errs := make(chan error, 2)
 	start := func(setting *smartconnpool.Setting) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			errs <- run(setting)
-		}()
+		wg.Go(func() { errs <- run(setting) })
 	}
 
 	start(settingA)
