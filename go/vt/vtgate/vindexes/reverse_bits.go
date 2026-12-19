@@ -115,7 +115,7 @@ func (vind *ReverseBits) UnknownParams() []string {
 }
 
 func (vind *ReverseBits) Hash(id sqltypes.Value) ([]byte, error) {
-	num, err := id.ToCastUint64()
+	num, err := numericKeyToUint64(id)
 	if err != nil {
 		return nil, err
 	}

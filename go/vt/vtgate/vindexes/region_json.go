@@ -127,7 +127,7 @@ func (rv *RegionJSON) Map(ctx context.Context, vcursor VCursor, rowsColValues []
 			continue
 		}
 		// Compute hash.
-		hn, err := row[0].ToCastUint64()
+		hn, err := numericKeyToUint64(row[0])
 		if err != nil {
 			destinations = append(destinations, key.DestinationNone{})
 			continue
