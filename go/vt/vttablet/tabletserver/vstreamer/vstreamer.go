@@ -45,6 +45,7 @@ import (
 	"vitess.io/vitess/go/vt/vterrors"
 	vttablet "vitess.io/vitess/go/vt/vttablet/common"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/schema"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle/throttlerapp"
 
 	mysqlbinlog "vitess.io/vitess/go/mysql/binlog"
@@ -423,9 +424,12 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 	defer close(throttlerErrs)
 	throttleEvents := func(throttledEvents chan mysql.BinlogEvent) {
 		throttledTime := atomic.Int64{}
+		// The throttler is checked for every binlog event; keep this stream's own
+		// cache so that streams don't contend on the shared client's mutex.
+		var throttleCache throttle.CheckCache
 		for {
 			// Check throttler.
-			if checkResult, ok := vs.vse.throttlerClient.ThrottleCheckOKOrWaitAppName(ctx, vs.throttlerApp); !ok {
+			if checkResult, ok := vs.vse.throttlerClient.ThrottleCheckOKOrWaitAppNameCached(ctx, vs.throttlerApp, &throttleCache); !ok {
 				// Make sure to leave if context is cancelled.
 				select {
 				case <-ctx.Done():

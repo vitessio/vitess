@@ -139,6 +139,36 @@ func (c *Client) ThrottleCheckOKOrWaitAppName(ctx context.Context, appName throt
 	return checkResult, false
 }
 
+// CheckCache remembers the throttle tick in which its owner last passed a throttler
+// check. The Client already caches a successful check until the next tick, but
+// behind one mutex that every caller of the Client shares; a caller that checks
+// on every binlog event or row keeps a CheckCache to skip that mutex. The zero
+// value is ready to use. A CheckCache is for one caller and one app name, and is
+// not safe for concurrent use.
+type CheckCache struct {
+	lastOKTick int64
+}
+
+// ThrottleCheckOKOrWaitAppNameCached is ThrottleCheckOKOrWaitAppName for a caller
+// that keeps a CheckCache. Like the Client's own cache, it answers OK without a
+// check when this caller passed a check in the current tick. Goroutines may call
+// it concurrently, each with its own CheckCache.
+func (c *Client) ThrottleCheckOKOrWaitAppNameCached(ctx context.Context, appName throttlerapp.Name, cache *CheckCache) (checkResult *CheckResult, throttleCheckOK bool) {
+	// throttleTicks is 0 only before any Client starts the ticker; a check is
+	// never cached then.
+	tick := atomic.LoadInt64(&throttleTicks)
+	if tick > 0 && cache.lastOKTick >= tick {
+		return emptyCheckResult, true
+	}
+	checkResult, throttleCheckOK = c.ThrottleCheckOKOrWaitAppName(ctx, appName)
+	if throttleCheckOK {
+		// Record the tick read before the check: the tick may advance during it,
+		// and an OK must not be cached into a tick the check didn't see.
+		cache.lastOKTick = tick
+	}
+	return checkResult, throttleCheckOK
+}
+
 // ThrottleCheckOKOrWait checks the throttler; if throttler is satisfied, the function returns 'true' immediately,
 // otherwise it briefly sleeps and returns 'false'.
 // The function is not thread safe.
