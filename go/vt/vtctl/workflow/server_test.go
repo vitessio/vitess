@@ -2625,6 +2625,12 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 		query:  fmt.Sprintf("update _vt.vreplication set message = 'FROZEN' where db_name='vt_%s' and workflow='%s'", targetKeyspaceName, workflowName),
 		result: &querypb.QueryResult{},
 	}
+	// Reversing the traffic without reverse replication clears the original
+	// workflow's frozen message, but doesn't start it.
+	unfreezeWFQR := &queryResult{
+		query:  fmt.Sprintf("update _vt.vreplication set message = '' where db_name='vt_%s' and workflow='%s'", targetKeyspaceName, workflowName),
+		result: &querypb.QueryResult{},
+	}
 	freezeReverseWFQR := &queryResult{
 		query:  fmt.Sprintf("update _vt.vreplication set message = 'FROZEN' where db_name='vt_%s' and workflow='%s'", sourceKeyspaceName, ReverseWorkflowName(workflowName)),
 		result: &querypb.QueryResult{},
@@ -2969,6 +2975,11 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 				StartState:   "All Reads Switched. Writes Switched",
 				CurrentState: "Reads Not Switched. Writes Not Switched",
 			},
+			check: func(t *testing.T, env *testEnv, _ error) {
+				for tabletID, queries := range env.tmc.vrQueries {
+					assert.Empty(t, queries, "queries not run on tablet %d", tabletID)
+				}
+			},
 		},
 		{
 			// An older release let SwitchTraffic switch a Materialize
@@ -3243,10 +3254,11 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 					}
 					for i := 0; i < len(tc.targetKeyspace.ShardNames); i++ { // Per stream
 						env.tmc.expectVRQueryResultOnKeyspaceTablets(tc.sourceKeyspace.KeyspaceName, cutoverQR)
-						env.tmc.expectVRQueryResultOnKeyspaceTablets(tc.targetKeyspace.KeyspaceName, deleteWFQR)
-						env.tmc.expectVRQueryResultOnKeyspaceTablets(tc.targetKeyspace.KeyspaceName, createWFQR)
-						env.tmc.expectVRQueryResultOnKeyspaceTablets(tc.targetKeyspace.KeyspaceName, createJournalQR)
 					}
+					env.tmc.expectVRQueryResultOnKeyspaceTablets(tc.targetKeyspace.KeyspaceName, deleteWFQR)
+					env.tmc.expectVRQueryResultOnKeyspaceTablets(tc.targetKeyspace.KeyspaceName, createWFQR)
+					env.tmc.expectVRQueryResultOnKeyspaceTablets(tc.targetKeyspace.KeyspaceName, createJournalQR)
+					env.tmc.expectVRQueryResultOnKeyspaceTablets(tc.targetKeyspace.KeyspaceName, unfreezeWFQR)
 					env.tmc.expectVRQueryResultOnKeyspaceTablets(tc.sourceKeyspace.KeyspaceName, freezeReverseWFQR)
 				}
 			}
@@ -3964,6 +3976,7 @@ func TestMoveTablesTrafficSwitchingDryRun(t *testing.T) {
 				fmt.Sprintf("Switch routing from keyspace %s to keyspace %s", targetKeyspaceName, sourceKeyspaceName),
 				fmt.Sprintf("Routing rules for tables [%s] will be updated", tablesStr),
 				fmt.Sprintf("Switch writes completed, freeze and delete vreplication streams on: [tablet:%d,tablet:%d]", startingSourceTabletUID, startingSourceTabletUID+tabletUIDStep),
+				fmt.Sprintf("Mark original workflow %s as no longer frozen on: [tablet:%d,tablet:%d]", workflowName, startingTargetTabletUID, startingTargetTabletUID+tabletUIDStep),
 				fmt.Sprintf("Mark vreplication streams frozen on: [keyspace:%s;shard:-80;tablet:%d;workflow:%s;dbname:vt_%s,keyspace:%s;shard:80-;tablet:%d;workflow:%s;dbname:vt_%s]",
 					sourceKeyspaceName, startingSourceTabletUID, ReverseWorkflowName(workflowName), sourceKeyspaceName, sourceKeyspaceName, startingSourceTabletUID+tabletUIDStep, ReverseWorkflowName(workflowName), sourceKeyspaceName),
 				"Unlock keyspace " + sourceKeyspaceName,
