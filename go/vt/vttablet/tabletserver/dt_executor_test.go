@@ -37,7 +37,9 @@ import (
 	"vitess.io/vitess/go/vt/log/logtest"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/rules"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/schema"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/tabletenv"
@@ -113,6 +115,42 @@ func TestDTExecutorPrepareResevedConn(t *testing.T) {
 
 	err := txe.Prepare(txid, "aa")
 	require.ErrorContains(t, err, "VT10002: atomic distributed transaction not allowed: cannot prepare the transaction on a reserved connection")
+}
+
+// TestTxExecutorPrepareNotAllowed tests that Prepare says why it refuses a
+// transaction.
+func TestTxExecutorPrepareNotAllowed(t *testing.T) {
+	testcases := []struct {
+		name       string
+		disallowed []int
+		wantErr    string
+	}{{
+		name:       "semi-sync",
+		disallowed: []int{TwoPCAllowed_SemiSync},
+		wantErr:    "VT10002: atomic distributed transaction not allowed: two-pc is enabled, but semi-sync is not",
+	}, {
+		name:       "tablet controls",
+		disallowed: []int{TwoPCAllowed_TabletControls},
+		wantErr:    "VT10002: atomic distributed transaction not allowed: the primary's query service is being disabled",
+	}, {
+		name:       "semi-sync and tablet controls",
+		disallowed: []int{TwoPCAllowed_SemiSync, TwoPCAllowed_TabletControls},
+		wantErr:    "VT10002: atomic distributed transaction not allowed: two-pc is enabled, but semi-sync is not",
+	}}
+	for _, tt := range testcases {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			txe, tsv, _, closer := newTestTxExecutor(t, ctx)
+			t.Cleanup(closer)
+			txid := newTxForPrep(ctx, tsv)
+			for _, reason := range tt.disallowed {
+				tsv.SetTwoPCAllowed(reason, false)
+			}
+			err := txe.Prepare(txid, "aa")
+			require.EqualError(t, err, tt.wantErr)
+			assert.Equal(t, vtrpcpb.Code_ABORTED, vterrors.Code(err))
+		})
+	}
 }
 
 func TestTxExecutorPrepareNotInTx(t *testing.T) {
