@@ -156,6 +156,7 @@ func TestLookupQueries(t *testing.T) {
 // The non-planable lookup resolves IN itself. A miss must still bind the list
 // for any-shard execution and return reference rows in either workload mode.
 func TestReferenceUnionLookupMissINValues(t *testing.T) {
+	utils.SkipIfBinaryIsBelowVersion(t, 25, "vtgate")
 	mcmp, closer := start(t)
 	t.Cleanup(closer)
 	utils.Exec(t, mcmp.MySQLConn, "insert into ref(id) values (100)")

@@ -352,6 +352,18 @@ func mergeOrJoin(ctx *plancontext.PlanningContext, lhs, rhs Operator, joinPredic
 // Panics via checkCrossKeyspacePair if the operation is denied — this follows the
 // planner convention of using panics for control flow on planning errors.
 func checkCrossKeyspaceOp(ctx *plancontext.PlanningContext, lhs, rhs Operator, opType string) {
+	checkCrossKeyspaceOpWithAlternates(ctx, lhs, rhs, opType, true)
+}
+
+// checkCrossKeyspaceOpWithoutAlternates enforces policy against the keyspaces
+// the operators currently route to. It is used when an operation cannot be
+// merged, so a reference copy that was available but not selected cannot
+// exempt the cross-keyspace read.
+func checkCrossKeyspaceOpWithoutAlternates(ctx *plancontext.PlanningContext, lhs, rhs Operator, opType string) {
+	checkCrossKeyspaceOpWithAlternates(ctx, lhs, rhs, opType, false)
+}
+
+func checkCrossKeyspaceOpWithAlternates(ctx *plancontext.PlanningContext, lhs, rhs Operator, opType string, allowAlternates bool) {
 	// Fast path: both sides are direct *Route — two type assertions + pointer comparison, no allocations.
 	if lRoute, ok := lhs.(*Route); ok {
 		if rRoute, ok := rhs.(*Route); ok {
@@ -360,7 +372,11 @@ func checkCrossKeyspaceOp(ctx *plancontext.PlanningContext, lhs, rhs Operator, o
 			if lhsKs == nil || rhsKs == nil || lhsKs == rhsKs {
 				return
 			}
-			checkCrossKeyspacePair(ctx, lhs, rhs, lhsKs, rhsKs, opType)
+			if allowAlternates {
+				checkCrossKeyspacePair(ctx, lhs, rhs, lhsKs, rhsKs, opType)
+			} else {
+				checkCrossKeyspacePolicy(ctx, lhsKs, rhsKs, opType)
+			}
 			return
 		}
 	}
@@ -382,7 +398,11 @@ func checkCrossKeyspaceOp(ctx *plancontext.PlanningContext, lhs, rhs Operator, o
 				continue
 			}
 			checked[pair] = struct{}{}
-			checkCrossKeyspacePair(ctx, lhs, rhs, lhsKs, rhsKs, opType)
+			if allowAlternates {
+				checkCrossKeyspacePair(ctx, lhs, rhs, lhsKs, rhsKs, opType)
+			} else {
+				checkCrossKeyspacePolicy(ctx, lhsKs, rhsKs, opType)
+			}
 		}
 	}
 }

@@ -112,11 +112,10 @@ func mergeUnionInputs(
 	lhsExprs, rhsExprs []sqlparser.SelectExpr,
 	distinct bool,
 ) (Operator, []sqlparser.SelectExpr) {
-	lhsInput, rhsInput := operatorsToRoutes(lhs, rhs)
-	containsSpecialInput := routeContainsSpecialUnionInput(lhsInput) || routeContainsSpecialUnionInput(rhsInput)
 	lhsRoute, rhsRoute := operatorsToRoutes(lhs, rhs)
+	containsSpecialInput := routeContainsSpecialUnionInput(lhsRoute) || routeContainsSpecialUnionInput(rhsRoute)
 	if lhsRoute == nil || rhsRoute == nil {
-		checkCrossKeyspaceOp(ctx, lhs, rhs, "UNION")
+		checkCrossKeyspaceOpWithoutAlternates(ctx, lhs, rhs, "UNION")
 		return nil, nil
 	}
 
@@ -130,7 +129,7 @@ func mergeUnionInputs(
 	}
 
 	// Check cross-keyspace restrictions for UNIONs that cannot be merged.
-	checkCrossKeyspaceOp(ctx, lhs, rhs, "UNION")
+	checkCrossKeyspaceOpWithoutAlternates(ctx, lhs, rhs, "UNION")
 
 	return nil, nil
 }

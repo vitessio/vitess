@@ -138,6 +138,16 @@ func (s *planTestSuite) TestReferenceUnionLookupMissUsesFallbackRoute() {
 	s.Require().True(lookup.SendTo.NoRoutesSpecialHandling)
 }
 
+func (s *planTestSuite) TestReferenceUnionHonorsCrossKeyspacePolicyAfterFailedMerge() {
+	vschema := loadSchema(s.T(), "vschemas/schema.json", true)
+	vschema.Keyspaces["main"].PreventCrossKeyspaceReads = true
+	vw, err := vschemawrapper.NewVschemaWrapper(vtenv.NewTestEnv(), vschema, TestBuilder)
+	s.Require().NoError(err)
+
+	_, err = TestBuilder("select id from source_of_ref where exists (select 1) union all select id from user", vw, vw.CurrentDb())
+	s.Require().ErrorContains(err, "cross-keyspace UNION")
+}
+
 func (s *planTestSuite) TestMixedUnionAllAndDistinctLimitWithoutSchemaTracking() {
 	env := vtenv.NewTestEnv()
 	vschema := loadSchema(s.T(), "vschemas/schema.json", true)
