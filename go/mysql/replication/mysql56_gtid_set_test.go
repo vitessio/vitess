@@ -528,6 +528,22 @@ func TestMysql56GTIDSetAddGTID(t *testing.T) {
 			},
 		},
 		{
+			"Adding a GTID that is in a later interval",
+			Mysql56GTID{Server: sid1, Sequence: 37},
+			Mysql56GTIDSet{
+				sid1: []interval{{20, 30}, {35, 40}, {42, 45}},
+				sid2: []interval{{1, 5}, {50, 50}, {60, 70}},
+			},
+		},
+		{
+			"Extend the last interval",
+			Mysql56GTID{Server: sid2, Sequence: 71},
+			Mysql56GTIDSet{
+				sid1: []interval{{20, 30}, {35, 40}, {42, 45}},
+				sid2: []interval{{1, 5}, {50, 50}, {60, 71}},
+			},
+		},
+		{
 			"Merge intervals",
 			Mysql56GTID{Server: sid1, Sequence: 41},
 			Mysql56GTIDSet{
@@ -561,6 +577,24 @@ func TestMysql56GTIDSetAddGTID(t *testing.T) {
 			assert.Equal(t, gotInplace, set) // ensure mutable
 			assert.Equal(t, tcase.expect, gotInplace)
 		})
+	}
+
+	// Allocation counts differ under the race detector.
+	if !race.Enabled {
+		// Adding each server's next GTID, as a binlog reader does, extends the
+		// last interval without allocating.
+		set := Mysql56GTIDSet{sid1: []interval{{1, 5}, {7, 10}}}
+		gtids := make([]GTID, 200)
+		for i := range gtids {
+			gtids[i] = Mysql56GTID{Server: sid1, Sequence: int64(11 + i)}
+		}
+		next := 0
+		allocs := testing.AllocsPerRun(100, func() {
+			set.AddGTIDInPlace(gtids[next])
+			next++
+		})
+		assert.Zero(t, allocs)
+		assert.Equal(t, Mysql56GTIDSet{sid1: []interval{{1, 5}, {7, 10 + int64(next)}}}, set)
 	}
 }
 

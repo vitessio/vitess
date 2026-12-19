@@ -2134,6 +2134,30 @@ func TestDDLAddColumn(t *testing.T) {
 	ts.Run()
 }
 
+// TestVStreamReloadsSchemaForEachDDL checks that every DDL in a stream reloads
+// the schema engine. The schema engine keeps the position of its last reload,
+// so a stream must not share its own position with it, or a later DDL looks
+// already reloaded. TestSpec reloads the schema engine after each statement
+// group, so this test streams by itself.
+func TestVStreamReloadsSchemaForEachDDL(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() {
+		execStatements(t, []string{"drop table if exists reload_ddl_a", "drop table if exists reload_ddl_b"})
+	})
+	wg, ch := startStream(ctx, t, nil, "", nil)
+	t.Cleanup(func() {
+		cancel()
+		wg.Wait()
+	})
+	for _, table := range []string{"reload_ddl_a", "reload_ddl_b"} {
+		ddl := "create table " + table + "(id int, primary key(id))"
+		execStatements(t, []string{ddl})
+		expectLog(ctx, t, table, ch, [][]string{{`gtid`, `type:DDL statement:"` + ddl + `"`}})
+		// The stream reloads the schema before it sends the DDL event.
+		require.NotNil(t, env.SchemaEngine.GetTable(sqlparser.NewIdentifierCS(table)), "%s is not in the schema engine", table)
+	}
+}
+
 func TestDDLDropColumn(t *testing.T) {
 	execStatement(t, "create table ddl_test2(id int, val1 varbinary(128), val2 varbinary(128), primary key(id))")
 	defer execStatement(t, "drop table ddl_test2")

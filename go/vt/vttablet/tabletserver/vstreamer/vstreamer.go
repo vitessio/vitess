@@ -623,7 +623,10 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 				SequenceNumber: sequenceNumber,
 			})
 		}
-		vs.pos = replication.AppendGTID(vs.pos, gtid)
+		// vs.pos is this stream's own, and every reader but ReloadAtDDL formats it
+		// before the next GTID event, so update it in place: copying it costs an
+		// allocation per server per transaction.
+		vs.pos = replication.AppendGTIDInPlace(vs.pos, gtid)
 		vs.commitParent = commitParent
 		vs.sequenceNumber = sequenceNumber
 		vs.setEventGTID(gtid)
@@ -727,7 +730,12 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 				})
 			}
 			if schema.MustReloadSchemaOnDDL(q.SQL, vs.cp.DBName(), vs.vse.env.Environment().Parser()) {
-				if err := vs.se.ReloadAtDDL(vs.ctx, vs.pos, vs.gtid); err != nil {
+				// The schema engine keeps the position, so give it a copy.
+				pos, err := replication.DecodePosition(replication.EncodePosition(vs.pos))
+				if err != nil {
+					return nil, vterrors.Wrap(err, "failed to copy the position of a DDL encountered in stream")
+				}
+				if err := vs.se.ReloadAtDDL(vs.ctx, pos, vs.gtid); err != nil {
 					return nil, vterrors.Wrap(err, "failed to reload schema after DDL encountered in stream")
 				}
 				if err := vs.rebuildPlans(); err != nil {

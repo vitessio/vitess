@@ -166,6 +166,15 @@ func TestPositionIsNotZero(t *testing.T) {
 }
 
 func TestPositionAppend(t *testing.T) {
+	t.Run("FilePos", func(t *testing.T) {
+		pos := Position{GTIDSet: FilePosGTID{File: "binlog.000001", Pos: 4}}
+		gtid := FilePosGTID{File: "binlog.000001", Pos: 120}
+		want := Position{GTIDSet: gtid}
+
+		assert.Equal(t, want, AppendGTID(pos, gtid))
+		// A FilePos position is a value: only the result has the GTID.
+		assert.Equal(t, want, AppendGTIDInPlace(pos, gtid))
+	})
 	t.Run("MariaDB", func(t *testing.T) {
 		input1 := Position{GTIDSet: MariadbGTIDSet{3: MariadbGTID{Domain: 3, Server: 5555, Sequence: 1234}}}
 		input2 := MariadbGTID{Domain: 3, Server: 5555, Sequence: 1235}
