@@ -101,7 +101,8 @@ func TestUnionDistinctNumericCoercionLimit(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	query := "select distinct id from (select distinct id from ref union all select distinct cast(id1 as double) as id from t1 where id1 = 9007199254740992) dt limit 2"
+	query := "select distinct id from (select distinct id from ref union all select distinct cast(id1 as double) as id from t1) dt limit 2"
+	require.Contains(t, mcmp.VExplain(query), "Concatenate", "the regression must exercise a split UNION in VTGate")
 	for _, workload := range []string{"oltp", "olap"} {
 		mcmp.Run(workload, func(mcmp *utils.MySQLCompare) {
 			utils.Exec(t, mcmp.VtConn, "set workload = "+workload)
