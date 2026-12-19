@@ -288,16 +288,28 @@ func isInline(typ jsonDataType, large bool) bool {
 // The int returned is either an (i) offset into the raw data, (ii) count of elements, or (iii) size of the represented data structure.
 // (This design decision allows a fixed number of bytes to be used for representing object keys and array indices.)
 // readInt also returns the new position (by advancing the position by the number of bytes read).
-func readInt(data []byte, pos int, large bool) (int, int) {
+func readInt(data []byte, pos int, large bool) (int, int, error) {
+	width := 2
 	if large {
-		return int(data[pos]) +
-				int(data[pos+1])<<8 +
-				int(data[pos+2])<<16 +
-				int(data[pos+3])<<24,
-			pos + 4
+		width = 4
+	}
+	if pos < 0 || pos > len(data) || width > len(data)-pos {
+		return 0, 0, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+			"corrupted binary JSON: unexpected end of data reading %d-byte integer at position %d (len %d)", width, pos, len(data))
+	}
+	if large {
+		val := uint32(data[pos]) +
+			uint32(data[pos+1])<<8 +
+			uint32(data[pos+2])<<16 +
+			uint32(data[pos+3])<<24
+		if val > math.MaxInt32 {
+			return 0, 0, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+				"corrupted binary JSON: 32-bit integer %d at position %d overflows max int32", val, pos)
+		}
+		return int(val), pos + 4, nil
 	}
 	return int(data[pos]) +
-		int(data[pos+1])<<8, pos + 2
+		int(data[pos+1])<<8, pos + 2, nil
 }
 
 // readVariableLength implements the logic to decode the length
@@ -319,6 +331,40 @@ func readVariableLength(data []byte, pos int) (int, int) {
 		idx++
 	}
 	return length, pos
+}
+
+// readVariableLengthChecked decodes a variable-length integer like
+// readVariableLength while returning INVALID_ARGUMENT on truncated or
+// overflowing encodings.
+func readVariableLengthChecked(data []byte, pos int) (int, int, error) {
+	var bb byte
+	var length uint64
+	var idx byte
+	startPos := pos
+	for {
+		if pos < 0 || pos >= len(data) {
+			return 0, 0, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+				"corrupted binary JSON: unexpected end of variable-length integer at position %d (len %d)", pos, len(data))
+		}
+		if idx >= 5 {
+			return 0, 0, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+				"corrupted binary JSON: variable-length integer overflows 32 bits at position %d", startPos)
+		}
+		bb = data[pos]
+		pos++
+		length |= uint64(bb&0x7f) << (7 * idx)
+		if length > math.MaxInt32 {
+			return 0, 0, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+				"corrupted binary JSON: variable-length integer %d overflows max int32 at position %d", length, startPos)
+		}
+		// if the high bit is 1, the integer value of the byte will be negative.
+		// high bit of 1 signifies that the next byte is part of the length encoding.
+		if int8(bb) >= 0 {
+			break
+		}
+		idx++
+	}
+	return int(length), pos, nil
 }
 
 var binparserFn [16]func(dataType jsonDataType, data []byte, pos int) (*json.Value, error)
@@ -351,6 +397,10 @@ func binparserNode(typ jsonDataType, data []byte, pos int) (node *json.Value, er
 
 // getElem returns the json value found inside json objects and arrays at the provided position
 func binparserElement(data []byte, pos int, large bool) (*json.Value, int, error) {
+	if pos < 0 || pos >= len(data) {
+		return nil, 0, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+			"corrupted binary JSON: missing element type at position %d (len %d)", pos, len(data))
+	}
 	var elem *json.Value
 	var err error
 	var offset int
@@ -367,9 +417,12 @@ func binparserElement(data []byte, pos int, large bool) (*json.Value, int, error
 			pos += 2
 		}
 	} else {
-		offset, pos = readInt(data, pos, large)
-		if offset >= len(data) { // consistency check, should only come here is there is a bug in the code
-			return nil, 0, fmt.Errorf("unable to decode element: %+v", data)
+		offset, pos, err = readInt(data, pos, large)
+		if err != nil {
+			return nil, 0, err
+		}
+		if offset == 0 || offset >= len(data) { // consistency check, should only come here is there is a bug in the code
+			return nil, 0, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unable to decode element: offset %d out of range (len %d)", offset, len(data))
 		}
 		newData := data[offset:]
 		// newPos ignored because this is an offset into the "extra" section of the buffer
@@ -394,7 +447,14 @@ var binaryIntSizes = map[jsonDataType]int{
 
 func binparserInt(typ jsonDataType, data []byte, pos int) (*json.Value, error) {
 	var val uint64
-	size := binaryIntSizes[typ]
+	size, ok := binaryIntSizes[typ]
+	if !ok {
+		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid int type: %d", typ)
+	}
+	if pos < 0 || pos > len(data) || size > len(data)-pos {
+		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+			"corrupted binary JSON: int value of size %d at position %d exceeds data length %d", size, pos, len(data))
+	}
 	for i := range size {
 		val = val + uint64(data[pos+i])<<(8*i)
 	}
@@ -429,6 +489,10 @@ func binparserInt(typ jsonDataType, data []byte, pos int) (*json.Value, error) {
 }
 
 func binparserLiteral(_ jsonDataType, data []byte, pos int) (node *json.Value, err error) {
+	if pos < 0 || pos >= len(data) {
+		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+			"corrupted binary JSON: missing literal value at position %d (len %d)", pos, len(data))
+	}
 	val := jsonDataLiteral(data[pos])
 	switch val {
 	case jsonNullLiteral:
@@ -455,11 +519,14 @@ func binparserOpaque(_ jsonDataType, data []byte, pos int) (node *json.Value, er
 	if pos >= len(data) {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "opaque JSON field value missing length at position %d", typePos)
 	}
-	length, start := readVariableLength(data, pos)
-	end := start + length
-	if start > len(data) || end > len(data) {
+	length, start, err := readVariableLengthChecked(data, pos)
+	if err != nil {
+		return nil, err
+	}
+	if start > len(data) || length > len(data)-start {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "opaque JSON field value length %d exceeds available bytes", length)
 	}
+	end := start + length
 	switch dataType {
 	case TypeDate:
 		if length < 8 {
@@ -508,6 +575,16 @@ func binparserOpaque(_ jsonDataType, data []byte, pos int) (node *json.Value, er
 		decimalData := data[start:end]
 		precision := decimalData[0]
 		scale := decimalData[1]
+		if precision < 1 || precision > 65 || scale > 30 || scale > precision {
+			return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+				"invalid opaque decimal precision %d and scale %d", precision, scale)
+		}
+		intg := int(precision) - int(scale)
+		packedLen := (intg/9)*4 + dig2bytes[intg%9] + (int(scale)/9)*4 + dig2bytes[int(scale)%9]
+		if packedLen <= 0 || 2+packedLen > len(decimalData) {
+			return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+				"opaque decimal length %d is too short for precision %d and scale %d (need %d)", len(decimalData), precision, scale, 2+packedLen)
+		}
 		metadata := (uint16(precision) << 8) + uint16(scale)
 		val, _, err := CellValue(decimalData, 2, TypeNewDecimal, metadata, &querypb.Field{Type: querypb.Type_DECIMAL}, false)
 		if err != nil {
@@ -525,19 +602,44 @@ func binparserOpaque(_ jsonDataType, data []byte, pos int) (node *json.Value, er
 }
 
 func binparserString(_ jsonDataType, data []byte, pos int) (node *json.Value, err error) {
-	size, pos := readVariableLength(data, pos)
+	size, pos, err := readVariableLengthChecked(data, pos)
+	if err != nil {
+		return nil, err
+	}
+	if pos > len(data) || size > len(data)-pos {
+		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+			"corrupted binary JSON: string length %d at position %d exceeds available bytes %d", size, pos, len(data)-pos)
+	}
 	return json.NewString(string(data[pos : pos+size])), nil
 }
 
 // arrays are stored thus:
 // | type_identifier(one of [2,3]) | elem count | obj size | list of offsets+lengths of values | actual values |
 func binparserArray(typ jsonDataType, data []byte, pos int) (node *json.Value, err error) {
-	var nodes []*json.Value
 	var elem *json.Value
 	var elementCount int
 	large := typ == jsonLargeArray
-	elementCount, pos = readInt(data, pos, large)
-	_, pos = readInt(data, pos, large)
+	elementCount, pos, err = readInt(data, pos, large)
+	if err != nil {
+		return nil, err
+	}
+	_, pos, err = readInt(data, pos, large)
+	if err != nil {
+		return nil, err
+	}
+	// Each element entry in the value table takes 1 type byte + 2/4 inline/offset bytes.
+	minEntryBytes := 3
+	if large {
+		minEntryBytes = 5
+	}
+	if elementCount > (len(data)-pos)/minEntryBytes {
+		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+			"corrupted binary JSON: array element count %d exceeds available bytes %d", elementCount, len(data)-pos)
+	}
+	var nodes []*json.Value
+	if elementCount > 0 {
+		nodes = make([]*json.Value, 0, elementCount)
+	}
 	for range elementCount {
 		elem, pos, err = binparserElement(data, pos, large)
 		if err != nil {
@@ -556,20 +658,41 @@ func binparserObject(typ jsonDataType, data []byte, pos int) (node *json.Value, 
 	large := typ == jsonLargeObject
 	var elementCount int // total number of elements (== keys) in this object map. (element can be another object: recursively handled)
 
-	elementCount, pos = readInt(data, pos, large)
-	_, pos = readInt(data, pos, large)
+	elementCount, pos, err = readInt(data, pos, large)
+	if err != nil {
+		return nil, err
+	}
+	_, pos, err = readInt(data, pos, large)
+	if err != nil {
+		return nil, err
+	}
+	// Each member has a key entry (2/4-byte offset + 2-byte length) and a value entry (1-byte type + 2/4-byte inline/offset).
+	minMemberBytes := 7
+	if large {
+		minMemberBytes = 11
+	}
+	if elementCount > (len(data)-pos)/minMemberBytes {
+		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+			"corrupted binary JSON: object element count %d exceeds available bytes %d", elementCount, len(data)-pos)
+	}
 
 	keys := make([]string, elementCount) // stores all the keys in this object
 	for i := range elementCount {
 		var keyOffset int
 		var keyLength int
-		keyOffset, pos = readInt(data, pos, large)
-		keyLength, pos = readInt(data, pos, false) // keyLength is always a 16-bit int
+		keyOffset, pos, err = readInt(data, pos, large)
+		if err != nil {
+			return nil, err
+		}
+		keyLength, pos, err = readInt(data, pos, false) // keyLength is always a 16-bit int
+		if err != nil {
+			return nil, err
+		}
 
 		keyOffsetStart := keyOffset + 1
 		// check that offsets are not out of bounds (can happen only if there is a bug in the parsing code)
-		if keyOffsetStart >= len(data) || keyOffsetStart+keyLength > len(data) {
-			return nil, fmt.Errorf("unable to decode object elements: %v", data)
+		if keyOffsetStart < 0 || keyOffsetStart > len(data) || keyLength > len(data)-keyOffsetStart {
+			return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unable to decode object elements: key at offset %d length %d exceeds data length %d", keyOffset, keyLength, len(data))
 		}
 		keys[i] = string(data[keyOffsetStart : keyOffsetStart+keyLength])
 	}

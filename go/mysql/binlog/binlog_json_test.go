@@ -22,6 +22,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/mysql/json"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
+	"vitess.io/vitess/go/vt/vterrors"
 )
 
 func jsonObject(entries map[string]*json.Value) *json.Value {
@@ -557,6 +559,92 @@ func TestMarshalJSONToSQL(t *testing.T) {
 			buf := val.MarshalSQLTo(nil)
 			require.NoError(t, err)
 			require.Equal(t, tc.expected, string(buf))
+		})
+	}
+}
+
+func TestParseBinaryJSONTruncated(t *testing.T) {
+	testcases := []struct {
+		name string
+		data []byte
+	}{
+		{
+			name: "string length past data",
+			data: []byte{0x0c, 0x05, 'a'},
+		},
+		{
+			name: "int16 with one byte",
+			data: []byte{0x05, 0x01},
+		},
+		{
+			name: "small object truncated count",
+			data: []byte{0x00, 0x01},
+		},
+		{
+			name: "string varlen past data",
+			data: []byte{0x0c, 0x80},
+		},
+		{
+			name: "small array truncated inline int16 element",
+			data: []byte{0x02, 0x01, 0x00, 0x00, 0x00, 0x05},
+		},
+		{
+			name: "literal missing byte",
+			data: []byte{0x04},
+		},
+		{
+			name: "large object oversized element count",
+			data: []byte{0x01, 0xff, 0xff, 0xff, 0x7f, 0x10, 0x00, 0x00, 0x00},
+		},
+		{
+			name: "large array oversized element count",
+			data: []byte{0x03, 0xff, 0xff, 0xff, 0x7f, 0x10, 0x00, 0x00, 0x00},
+		},
+		{
+			name: "small object truncated key entry",
+			data: []byte{0x00, 0x01, 0x00, 0x0a, 0x00, 0x06, 0x00},
+		},
+		{
+			name: "small array truncated non-inline offset",
+			data: []byte{0x02, 0x01, 0x00, 0x00, 0x00, 0x0c},
+		},
+		{
+			name: "small array zero offset self recursion",
+			data: []byte{2, 1, 0, 7, 0, 2, 0, 0},
+		},
+		{
+			name: "opaque new decimal missing packed payload",
+			data: []byte{15, 246, 2, 3, 2},
+		},
+		{
+			name: "opaque new decimal zero precision",
+			data: []byte{0x0f, 0xf6, 0x02, 0x00, 0x00},
+		},
+		{
+			name: "opaque new decimal scale greater than precision",
+			data: []byte{0x0f, 0xf6, 0x02, 0x02, 0x03},
+		},
+		{
+			name: "opaque legacy decimal missing packed payload",
+			data: []byte{0x0f, 0x00, 0x02, 0x03, 0x02},
+		},
+		{
+			name: "opaque new decimal precision above 65",
+			data: []byte{0x0f, 0xf6, 0x02, 0x42, 0x00},
+		},
+		{
+			name: "opaque new decimal scale above 30",
+			data: []byte{0x0f, 0xf6, 0x02, 0x28, 0x1f},
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NotPanics(t, func() {
+				_, err := ParseBinaryJSON(tc.data)
+				require.Error(t, err)
+				require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+			})
 		})
 	}
 }
