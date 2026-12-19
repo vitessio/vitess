@@ -342,6 +342,29 @@ func (s *planTestSuite) TestDerivedUnionScalarAggregateArmWidth() {
 	}
 }
 
+func (s *planTestSuite) TestUnionLimitDoesNotPushThroughVtgateAggregates() {
+	env := vtenv.NewTestEnv()
+	vschema := loadSchema(s.T(), "vschemas/schema.json", true)
+	vw, err := vschemawrapper.NewVschemaWrapper(env, vschema, TestBuilder)
+	s.Require().NoError(err)
+	for _, query := range []string{
+		"select sum(id) from (select id from ref union all select id from user) t having sum(id) > 0 limit 1",
+		"select sum(id) + 1 from (select id from ref union all select id from user) t limit 1",
+	} {
+		s.Run(query, func() {
+			plan, err := TestBuilder(query, vw, vw.CurrentDb())
+			s.Require().NoError(err)
+			s.Require().NotNil(engine.Find(func(p engine.Primitive) bool { _, ok := p.(*engine.Concatenate); return ok }, plan.Instructions))
+			s.Require().NotNil(engine.Find(func(p engine.Primitive) bool { _, ok := p.(*engine.ScalarAggregate); return ok }, plan.Instructions))
+			routes := routePrimitives(plan.Instructions)
+			s.Require().NotEmpty(routes)
+			for _, route := range routes {
+				s.Require().NotContains(strings.ToLower(route.Query), "limit :__upper_limit", "upper LIMIT must not cap raw aggregate inputs")
+			}
+		})
+	}
+}
+
 // A single-shard arm can retain its LIMIT in an unexpanded Horizon.
 func (s *planTestSuite) TestReferenceUnionArmKeepsLocalLimit() {
 	vschema := loadSchema(s.T(), "vschemas/schema.json", true)

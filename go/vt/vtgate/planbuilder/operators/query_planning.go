@@ -600,11 +600,10 @@ func setUpperLimit(ctx *plancontext.PlanningContext, in *Limit) (Operator, *Appl
 		case *Limit, *Join, *ApplyJoin, *SubQueryContainer, *SubQuery:
 			// Do not cross an arm-local LIMIT or push limits into either side of a join.
 			return SkipChildren
-		case *Aggregator:
-			if len(op.Grouping) > 0 {
-				// we can't push limits down if we have a group by
-				return SkipChildren
-			}
+		case *Filter, *Aggregator:
+			// A VTGate filter must see every input row, and aggregates must
+			// consume all rows before the outer LIMIT is applied.
+			return SkipChildren
 		case *Route:
 			if containsLimit(op.Source) {
 				return SkipChildren

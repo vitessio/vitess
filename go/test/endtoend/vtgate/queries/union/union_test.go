@@ -113,6 +113,32 @@ func TestUnionDistinctNumericCoercionLimit(t *testing.T) {
 	}
 }
 
+func TestUnionAggregateLimitPreservesInputs(t *testing.T) {
+	utils.SkipIfBinaryIsBelowVersion(t, 25, "vtgate")
+	mcmp, closer := start(t)
+	t.Cleanup(closer)
+	insertRef := "insert into ref(id) values (1), (2)"
+	utils.Exec(t, mcmp.MySQLConn, insertRef)
+	for _, shard := range clusterInstance.Keyspaces[0].Shards {
+		_, err := shard.PrimaryTablet().VttabletProcess.QueryTablet(insertRef, keyspaceName, true)
+		require.NoError(t, err)
+	}
+	mcmp.Exec("insert into t1(id1, id2) values (3, 3), (4, 4)")
+	for _, query := range []string{
+		"select sum(id) from (select id from ref union all select id1 as id from t1) t having sum(id) > 0 limit 1",
+		"select sum(id) + 1 from (select id from ref union all select id1 as id from t1) t limit 1",
+	} {
+		for _, workload := range []string{"oltp", "olap"} {
+			utils.Exec(t, mcmp.VtConn, "set workload = "+workload)
+			vtResult, err := mcmp.VtConn.ExecuteFetch(query, 10, true)
+			require.NoError(t, err, query)
+			mysqlResult, err := mcmp.MySQLConn.ExecuteFetch(query, 10, true)
+			require.NoError(t, err, query)
+			utils.CompareVitessAndMySQLResults(t, query, mcmp.VtConn, vtResult, mysqlResult, utils.CompareOptions{})
+		}
+	}
+}
+
 func TestUnionAll(t *testing.T) {
 	mcmp, closer := start(t)
 	defer closer()
