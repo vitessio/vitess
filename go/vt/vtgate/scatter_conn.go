@@ -487,15 +487,14 @@ func (stc *ScatterConn) StreamExecuteMulti(
 					resultsObserver.Observe(reply)
 				}
 
-				err := callback(reply)
-
-				// Mark rows as delivered only after the downstream
-				// callback successfully accepts a result containing rows.
-				if err == nil && reply != nil && len(reply.Rows) > 0 {
+				// Mark rows before invoking the downstream callback.
+				// The callback may consume rows or emit partial results
+				// even when it returns an error.
+				if reply != nil && len(reply.Rows) > 0 {
 					rowsDelivered.Store(true)
 				}
 
-				return err
+				return callback(reply)
 			}
 
 			opts = callOptions
@@ -526,7 +525,7 @@ func (stc *ScatterConn) StreamExecuteMulti(
 				retry := checkAndResetShardSession(info, err, session, rs.Target)
 
 				// Do not retry this shard after rows have been
-				// successfully delivered to the client.
+				// handed to the downstream callback.
 				if rowsDelivered.Load() {
 					return
 				}
