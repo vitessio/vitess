@@ -40,7 +40,12 @@ var (
 	cell            = "zone1"
 	hostname        = "localhost"
 	schemaSQL       = `create table t1 (id bigint primary key, v varchar(32)) engine=InnoDB;
-create table t2 (k char(36) primary key, v varchar(32)) engine=InnoDB;`
+create table t2 (k char(36) primary key, v varchar(32)) engine=InnoDB;
+create table d_control (id bigint primary key, v varchar(32)) engine=InnoDB;
+create table d_skip (id bigint primary key, v varchar(32)) engine=InnoDB;
+create table d_nobinlog (id bigint primary key, v varchar(32)) engine=InnoDB;
+create table d_seed (id bigint primary key, v varchar(32)) engine=InnoDB;
+create table d_errant (id bigint primary key, v varchar(32)) engine=InnoDB;`
 )
 
 func TestMain(m *testing.M) {
@@ -54,7 +59,10 @@ func TestMain(m *testing.M) {
 		}
 		clusterInstance.VtTabletExtraArgs = []string{
 			"--maintained-state",
-			"--maintained-checksum-tables", "t1:100,t2:#16",
+			"--maintained-checksum-tables", "t1:100,t2:#16,d_control:100,d_skip:100,d_nobinlog:100,d_seed:100,d_errant:100",
+			// drift_test.go relies on a refresh to find a write the binlog
+			// doesn't show.
+			"--maintained-state-refresh-interval", refreshInterval.String(),
 		}
 		keyspace := &cluster.Keyspace{Name: keyspaceName, SchemaSQL: schemaSQL}
 		if err := clusterInstance.StartUnshardedKeyspace(*keyspace, 1, false, cell); err != nil {
