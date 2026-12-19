@@ -826,6 +826,12 @@ func (call *builtinSpace) eval(env *ExpressionEnv) (eval, error) {
 		return nil, nil
 	}
 
+	// A BIGINT UNSIGNED or hex count above MaxInt64 wraps through evalToInt64
+	// and becomes an empty string. MySQL returns NULL (warning 1301).
+	if unsignedCountOverflows(arg) {
+		return nil, nil
+	}
+
 	num := evalToInt64(arg).i
 
 	if !validMaxLength(1, num) {
@@ -843,11 +849,17 @@ func (call *builtinSpace) compile(c *compiler) (ctype, error) {
 
 	skip := c.compileNullCheck1(arg)
 
+	// Check the count before compileToInt64. Convert_ui / Convert_xi wrap an
+	// unsigned value above MaxInt64, and Fn_SPACE can no longer tell that
+	// apart from a real negative count.
+	overflow := c.asm.jumpFrom()
+	c.asm.NullIfSpaceCountOverflow(overflow)
+
 	_ = c.compileToInt64(arg, 1)
 
 	col := typedCoercionCollation(sqltypes.VarChar, call.collate)
 	c.asm.Fn_SPACE(col)
-	c.asm.jumpDestination(skip)
+	c.asm.jumpDestination(skip, overflow)
 	return ctype{Type: sqltypes.VarChar, Col: col, Flag: flagNullable}, nil
 }
 
@@ -963,6 +975,14 @@ func (call *builtinRepeat) eval(env *ExpressionEnv) (eval, error) {
 		return newEvalText(nil, text.col), nil
 	}
 
+	// A BIGINT UNSIGNED or hex count above MaxInt64 wraps through evalToInt64
+	// and becomes an empty string. MySQL returns NULL (warning 1301). An empty
+	// input string stays empty: the repeated result is not larger than
+	// max_allowed_packet.
+	if unsignedCountOverflows(arg2) {
+		return nil, nil
+	}
+
 	repeat := evalToInt64(arg2).i
 	negative := false
 	if repeat < 0 {
@@ -979,6 +999,27 @@ func (call *builtinRepeat) eval(env *ExpressionEnv) (eval, error) {
 	}
 
 	return newEvalRaw(tt, b, text.col), nil
+}
+
+// unsignedCountOverflows reports whether a REPEAT or SPACE count is an
+// unsigned value above math.MaxInt64. Converting that value with evalToInt64
+// wraps it to a negative int64, which these functions treat as an empty
+// result. MySQL returns NULL instead.
+//
+// Bit literals are excluded: MySQL reads a 64-bit bit literal as signed.
+func unsignedCountOverflows(e eval) bool {
+	switch e := e.(type) {
+	case *evalUint64:
+		return e.u > uint64(math.MaxInt64)
+	case *evalBytes:
+		if !e.isHexLiteral() {
+			return false
+		}
+		hexNum, ok := e.toNumericHex()
+		return ok && hexNum.u > uint64(math.MaxInt64)
+	default:
+		return false
+	}
 }
 
 func validMaxLength(len, repeat int64) bool {
@@ -1012,10 +1053,17 @@ func (expr *builtinRepeat) compile(c *compiler) (ctype, error) {
 	default:
 		c.asm.Convert_xc(2, sqltypes.VarChar, c.collation, nil)
 	}
+	// Check the count before compileToInt64. Convert_ui / Convert_xi wrap an
+	// unsigned value above MaxInt64, and Fn_REPEAT can no longer tell that
+	// apart from a real negative count. An empty string is left for Fn_REPEAT,
+	// which returns an empty result rather than NULL.
+	overflow := c.asm.jumpFrom()
+	c.asm.NullIfRepeatCountOverflow(overflow)
+
 	_ = c.compileToInt64(repeat, 1)
 
 	c.asm.Fn_REPEAT(tt, repeatType(c.env.MySQLVersion(), tt))
-	c.asm.jumpDestination(skip)
+	c.asm.jumpDestination(skip, overflow)
 	return ctype{Type: sqltypes.VarChar, Col: str.Col, Flag: flagNullable}, nil
 }
 
