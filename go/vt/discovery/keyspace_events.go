@@ -880,7 +880,8 @@ func moveTablesStatusFromShards(
 // is skipped only on a shard where another denied table's writes are routed
 // elsewhere, and a shard that denies only such tables holds the keyspace, as
 // it always has. Rules for other tablet types, such as replica and rdonly
-// reads, say nothing about writes and are ignored.
+// reads, aren't followed as write routes: they only mark the table as a
+// workflow's, which counts it as routed here.
 //
 // It runs under kss.mu on each SrvVSchema update classified as switching, for
 // every shard and every denied table, so each table is resolved once and
