@@ -158,7 +158,9 @@ func (p *Properties) RollbackToSavepoint(savepoint string) error {
 }
 
 // RecordQuery records the query and extract tables against this transaction.
-func (p *Properties) RecordQuery(query string, parser *sqlparser.Parser) {
+// dbName is the tablet's database: a table qualified with it is recorded by its
+// table name, and a table qualified with any other database is not recorded.
+func (p *Properties) RecordQuery(query string, parser *sqlparser.Parser, dbName string) {
 	if p == nil {
 		return
 	}
@@ -168,7 +170,18 @@ func (p *Properties) RecordQuery(query string, parser *sqlparser.Parser) {
 		// we would not be able to block cut-overs on this query.
 		return
 	}
-	tables := sqlparser.ExtractAllTables(stmt)
+	var tables []string
+	seen := make(map[string]struct{})
+	for _, name := range sqlparser.ExtractAllTables(stmt) {
+		if name.Qualifier.NotEmpty() && name.Qualifier.String() != dbName {
+			continue
+		}
+		table := name.Name.String()
+		if _, ok := seen[table]; !ok {
+			seen[table] = struct{}{}
+			tables = append(tables, table)
+		}
+	}
 	p.Queries = append(p.Queries, Query{
 		Sql:    query,
 		Tables: tables,

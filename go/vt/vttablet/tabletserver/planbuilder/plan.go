@@ -367,7 +367,7 @@ func BuildStreaming(env *vtenv.Environment, statement sqlparser.Statement, table
 			plan.NeedsReservedConn = true
 		}
 	}
-	plan.AllTables = lookupAllTables(statement, tables)
+	plan.AllTables = lookupAllTables(statement, tables, dbName)
 	plan.Permissions, plan.TablesUndetermined = BuildPermissions(statement)
 	return plan, nil
 }

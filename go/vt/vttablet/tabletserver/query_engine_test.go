@@ -336,6 +336,53 @@ func TestGetStreamPlanFiltersRulesByAllTables(t *testing.T) {
 	}
 }
 
+// TestDeniedTablesRuleAppliesToEveryTableName verifies that a denied-tables
+// rule, shaped like the one applyDenyList builds, applies to a statement that
+// names the table quoted among other tables or qualified with the tablet's
+// database, on both the execute and the streaming path.
+func TestDeniedTablesRuleAppliesToEveryTableName(t *testing.T) {
+	db := fakesqldb.New(t)
+	t.Cleanup(db.Close)
+	schematest.AddDefaultQueries(db)
+
+	qe := newTestQueryEngine(10*time.Second, true, newDBConfigs(db))
+	qe.se.Open()
+	qe.Open()
+	t.Cleanup(qe.Close)
+
+	const sourceName = "test denied tables"
+	qr := rules.NewQueryRule("enforce denied tables", "denied_table", rules.QRFailRetry)
+	qr.AddTableCond("order")
+	qrs := rules.New()
+	qrs.Add(qr)
+	qe.queryRuleSources.UnRegisterSource(sourceName)
+	qe.queryRuleSources.RegisterSource(sourceName)
+	t.Cleanup(func() { qe.queryRuleSources.UnRegisterSource(sourceName) })
+	require.NoError(t, qe.queryRuleSources.SetRules(sourceName, qrs))
+
+	curSchema := &currentSchema{
+		tables: map[string]*schema.Table{
+			"t1":    {Name: sqlparser.NewIdentifierCS("t1")},
+			"order": {Name: sqlparser.NewIdentifierCS("order")},
+		},
+	}
+	// newDBConfigs names the tablet's database "fakesqldb".
+	for _, sql := range []string{
+		"select * from t1 join `order`",
+		"select * from fakesqldb.`order`",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			plan, err := qe.getPlan(curSchema, sql, false)
+			require.NoError(t, err)
+			assert.NotNil(t, plan.Rules.Find("denied_table"), "getPlan")
+
+			plan, err = qe.getStreamPlan(curSchema, sql)
+			require.NoError(t, err)
+			assert.NotNil(t, plan.Rules.Find("denied_table"), "getStreamPlan")
+		})
+	}
+}
+
 // A rule using the deprecated SelectStream plan name applies to streaming-path
 // plans for every statement shape the pre-v25 streaming planner labeled
 // SelectStream, and never to buffered-execution plans of the same statements.
