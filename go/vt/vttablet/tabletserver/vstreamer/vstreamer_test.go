@@ -639,6 +639,62 @@ func TestVersion(t *testing.T) {
 	mt, err := env.SchemaEngine.GetTableForPos(ctx, sqlparser.NewIdentifierCS("t1"), gtid)
 	require.NoError(t, err)
 	assert.True(t, proto.Equal(mt, dbSchema.Tables[0]))
+
+	// With SkipEmptyTransactions, the rest of a transaction that was sent in
+	// part with its VERSION event is sent too, though it has no rows, and is
+	// not dropped for the next transaction.
+	execStatement(t, "create table version_rows(id int, primary key(id))")
+	defer execStatement(t, "drop table version_rows")
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	batches := make(chan []binlogdatapb.VEventType, 10)
+	pos := primaryPosition(t)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+	wg.Go(func() {
+		options := &binlogdatapb.VStreamOptions{SkipEmptyTransactions: true}
+		filter := &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: "/.*/"}}}
+		_ = engine.Stream(streamCtx, pos, nil, filter, throttlerapp.VStreamerName, func(evs []*binlogdatapb.VEvent) error {
+			var batch []binlogdatapb.VEventType
+			for _, ev := range evs {
+				if ev.Type != binlogdatapb.VEventType_HEARTBEAT {
+					batch = append(batch, ev.Type)
+				}
+			}
+			if len(batch) > 0 {
+				select {
+				case batches <- batch:
+				case <-streamCtx.Done():
+				}
+			}
+			return nil
+		}, options)
+	})
+	execStatements(t, []string{
+		"insert into version_rows values (1)",
+		fmt.Sprintf("insert into _vt.schema_version values(2, '%s', 123, 'create table t1', %v)", gtid, buf.String()),
+		"insert into version_rows values (2)",
+	})
+	var got [][]binlogdatapb.VEventType
+	for len(got) < 4 {
+		select {
+		case batch := <-batches:
+			got = append(got, batch)
+		case <-time.After(30 * time.Second):
+			require.Failf(t, "timeout", "got %v", got)
+		}
+	}
+	rows := []binlogdatapb.VEventType{
+		binlogdatapb.VEventType_BEGIN, binlogdatapb.VEventType_FIELD, binlogdatapb.VEventType_ROW,
+		binlogdatapb.VEventType_GTID, binlogdatapb.VEventType_COMMIT,
+	}
+	assert.Equal(t, [][]binlogdatapb.VEventType{
+		rows,
+		{binlogdatapb.VEventType_BEGIN, binlogdatapb.VEventType_VERSION},
+		{binlogdatapb.VEventType_GTID, binlogdatapb.VEventType_COMMIT},
+		slices.Delete(slices.Clone(rows), 1, 2),
+	}, got)
 }
 
 func TestHistorianStartupRefreshOnNewStream(t *testing.T) {
@@ -2275,6 +2331,224 @@ func TestVStreamFilteredTerminalEventsFlushBufferedState(t *testing.T) {
 
 	cancel()
 	wg.Wait()
+}
+
+// TestVStreamSkipEmptyTransactions checks that with SkipEmptyTransactions a
+// stream holds back transactions that have none of its tables' events (rows
+// query events included), sends one when no transaction was sent for
+// HeartbeatTime, sends the held one when the stream goes idle, so that its
+// position catches up, and never sends positions out of order.
+func TestVStreamSkipEmptyTransactions(t *testing.T) {
+	execStatements(t, []string{
+		"create table skip_empty_a(id int, primary key(id))",
+		"create table skip_empty_b(id int, primary key(id))",
+	})
+	t.Cleanup(func() { execStatements(t, []string{"drop table skip_empty_a", "drop table skip_empty_b"}) })
+
+	pos := primaryPosition(t)
+	filter := &binlogdatapb.Filter{
+		Rules: []*binlogdatapb.Rule{{Match: "skip_empty_a", Filter: "select * from skip_empty_a"}},
+	}
+	options := &binlogdatapb.VStreamOptions{SkipEmptyTransactions: true}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	var (
+		mu         sync.Mutex
+		batches    [][]binlogdatapb.VEventType
+		positions  []replication.Position
+		heartbeats int
+		wg         sync.WaitGroup
+	)
+	t.Cleanup(func() {
+		cancel()
+		wg.Wait()
+	})
+	wg.Go(func() {
+		_ = engine.Stream(ctx, pos, nil, filter, throttlerapp.VStreamerName, func(evs []*binlogdatapb.VEvent) error {
+			mu.Lock()
+			defer mu.Unlock()
+			var batch []binlogdatapb.VEventType
+			for _, ev := range evs {
+				switch ev.Type {
+				case binlogdatapb.VEventType_HEARTBEAT:
+					heartbeats++
+					continue
+				case binlogdatapb.VEventType_GTID:
+					pos, err := replication.DecodePosition(ev.Gtid)
+					if err != nil {
+						return err
+					}
+					positions = append(positions, pos)
+				}
+				batch = append(batch, ev.Type)
+			}
+			if len(batch) > 0 {
+				batches = append(batches, batch)
+			}
+			return nil
+		}, options)
+	})
+	caughtUp := func(end replication.Position) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(positions) > 0 && positions[len(positions)-1].AtLeast(end)
+	}
+
+	// With rows query events, every transaction has one, whatever its tables.
+	// The session's connection is pooled, so turn them off again.
+	rowsQueryOn := checkIfOptionIsSupported(t, "binlog_rows_query_log_events")
+	// write runs queries and waits for the stream to catch up with them, and
+	// returns how long that took.
+	write := func(queries []string) time.Duration {
+		if rowsQueryOn {
+			queries = append([]string{"set @@session.binlog_rows_query_log_events=ON"}, queries...)
+			queries = append(queries, "set @@session.binlog_rows_query_log_events=OFF")
+		}
+		start := time.Now()
+		execStatements(t, queries)
+		end, err := replication.DecodePosition(primaryPosition(t))
+		require.NoError(t, err)
+		// The last transactions are held until the stream is idle for a heartbeat.
+		assert.Eventually(t, func() bool { return caughtUp(end) }, 30*time.Second, 50*time.Millisecond)
+		return time.Since(start)
+	}
+	var queries []string
+	for i := range 20 {
+		if i == 10 {
+			queries = append(queries, "insert into skip_empty_a values (1)")
+		}
+		queries = append(queries, fmt.Sprintf("insert into skip_empty_b values (%d)", i))
+	}
+	elapsed1 := write(queries)
+
+	// A held transaction is dropped when a later one is sent, so an idle
+	// heartbeat must not send it after that later one.
+	queries = nil
+	for i := range 5 {
+		queries = append(queries, fmt.Sprintf("insert into skip_empty_b values (%d)", 100+i))
+	}
+	elapsed2 := write(append(queries, "insert into skip_empty_a values (2)"))
+	mu.Lock()
+	idle := heartbeats
+	mu.Unlock()
+	assert.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return heartbeats > idle
+	}, 30*time.Second, 50*time.Millisecond)
+
+	mu.Lock()
+	for i := 1; i < len(positions); i++ {
+		assert.True(t, positions[i].AtLeast(positions[i-1]), "position %d is before position %d", i, i-1)
+	}
+	var empties, withRows int
+	for _, batch := range batches {
+		if slices.Contains(batch, binlogdatapb.VEventType_ROW) {
+			withRows++
+		} else {
+			empties++
+		}
+	}
+	assert.Equal(t, 2, withRows)
+	// About one empty transaction is sent per HeartbeatTime until the stream
+	// caught up, and one when it went idle; without the option, all 25 would be.
+	maxEmpties := 4 + int((elapsed1+elapsed2)/HeartbeatTime)
+	assert.LessOrEqual(t, empties, maxEmpties, "catching up took %v and %v", elapsed1, elapsed2)
+	assert.Positive(t, empties)
+	mu.Unlock()
+	// The stream reads HeartbeatTime, which the subtest changes.
+	cancel()
+	wg.Wait()
+
+	t.Run("heartbeats inside a transaction", func(t *testing.T) {
+		// Heartbeats in the middle of a transaction, as a throttled stream sends,
+		// send it in parts; the rest of it is sent though it has no rows.
+		saved := HeartbeatTime
+		HeartbeatTime = 100 * time.Millisecond
+		t.Cleanup(func() { HeartbeatTime = saved })
+		assert.Equal(t, streamHeartbeatsInTransaction(t, false), streamHeartbeatsInTransaction(t, true))
+	})
+}
+
+// streamHeartbeatsInTransaction feeds parseEvents an empty transaction, then a
+// transaction with heartbeats inside it, then a statement, and returns the
+// types of the events it sends, without heartbeats.
+func streamHeartbeatsInTransaction(t *testing.T, skipEmpty bool) []binlogdatapb.VEventType {
+	ctx, cancel := context.WithCancel(t.Context())
+	var got []binlogdatapb.VEventType
+	sentOther := make(chan struct{})
+	sentHeartbeat := make(chan struct{}, 100)
+	send := func(evs []*binlogdatapb.VEvent) error {
+		for _, ev := range evs {
+			switch ev.Type {
+			case binlogdatapb.VEventType_HEARTBEAT:
+				select {
+				case sentHeartbeat <- struct{}{}:
+				default:
+				}
+				continue
+			case binlogdatapb.VEventType_OTHER:
+				close(sentOther)
+			}
+			got = append(got, ev.Type)
+		}
+		return nil
+	}
+	options := &binlogdatapb.VStreamOptions{SkipEmptyTransactions: skipEmpty}
+	filter := &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: "/.*/"}}}
+	vs, err := newVStreamer(ctx, env.Dbcfgs.DbaWithDB(), env.SchemaEngine, "", "", filter,
+		&localVSchema{}, throttlerapp.VStreamerName, send, "replicate", engine, options)
+	require.NoError(t, err)
+	events := make(chan mysql.BinlogEvent)
+	done := make(chan error, 1)
+	go func() { done <- vs.parseEvents(ctx, events, make(chan error)) }()
+	var parseErr error
+	stop := sync.OnceFunc(func() {
+		cancel()
+		parseErr = <-done
+	})
+	defer stop()
+	timeout := time.After(30 * time.Second)
+	wait := func(c <-chan struct{}, what string) {
+		select {
+		case <-c:
+		case <-timeout:
+			require.FailNow(t, "timed out waiting for "+what)
+		}
+	}
+	feed := func(ev mysql.BinlogEvent) {
+		select {
+		case events <- ev:
+		case parseErr = <-done:
+			done <- parseErr
+			require.FailNow(t, "parseEvents ended", "%v", parseErr)
+		case <-timeout:
+			require.FailNow(t, "timed out feeding events")
+		}
+	}
+	format := mysql.NewMySQL56BinlogFormat()
+	stream := mysql.NewFakeBinlogStream()
+	begin := mysql.NewQueryEvent(format, stream, mysql.Query{Database: "vttest", SQL: "BEGIN"})
+	feed(mysql.NewFormatDescriptionEvent(format, stream))
+	// An empty transaction.
+	feed(begin)
+	feed(mysql.NewXIDEvent(format, stream))
+	// Heartbeats in the next transaction: of three sent after its BEGIN was
+	// read, one may come before the stream handles it.
+	for len(sentHeartbeat) > 0 {
+		<-sentHeartbeat
+	}
+	feed(begin)
+	for range 3 {
+		wait(sentHeartbeat, "heartbeats")
+	}
+	feed(mysql.NewXIDEvent(format, stream))
+	// A statement, which is sent at once and so drops a held transaction.
+	feed(mysql.NewQueryEvent(format, stream, mysql.Query{Database: "vttest", SQL: "flush privileges"}))
+	wait(sentOther, "the statement")
+	stop()
+	require.NoError(t, parseErr)
+	return got
 }
 
 func TestBuffering(t *testing.T) {

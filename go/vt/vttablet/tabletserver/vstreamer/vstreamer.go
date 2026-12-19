@@ -303,6 +303,49 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 		curSize        int
 	)
 
+	// With skipEmpty, a transaction that has no events for the stream's tables
+	// (only BEGIN, GTID, COMMIT and ROWS_QUERY) is held back instead of sent,
+	// unless no batch outside a transaction was sent for HeartbeatTime. A held
+	// transaction is dropped when a later batch is sent, since a later GTID
+	// event covers its position, and is sent with the next heartbeat when the
+	// stream goes idle.
+	// Only the replicate phase holds transactions: catchup and fastforward
+	// track their position from the GTID events.
+	skipEmpty := vs.phase == "replicate" && vs.options.GetSkipEmptyTransactions()
+	var (
+		heldEmpty []*binlogdatapb.VEvent
+		// lastEndSent is when the stream last sent a batch that was not in the
+		// middle of a transaction.
+		lastEndSent time.Time
+		// partialSent is set when part of the current transaction was sent before
+		// its COMMIT, as a HEARTBEAT, VERSION or full packet does, so that its
+		// remainder is sent even if it holds no rows.
+		partialSent bool
+	)
+	isEmpty := func(vevents []*binlogdatapb.VEvent) bool {
+		for _, vevent := range vevents {
+			switch vevent.Type {
+			case binlogdatapb.VEventType_BEGIN, binlogdatapb.VEventType_GTID,
+				binlogdatapb.VEventType_COMMIT, binlogdatapb.VEventType_ROWS_QUERY:
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	// send sends vevents, which end a transaction when ends is set, and keeps
+	// skipEmpty's state.
+	send := func(vevents []*binlogdatapb.VEvent, ends bool) error {
+		if skipEmpty {
+			heldEmpty = nil
+			partialSent = !ends
+			if ends {
+				lastEndSent = time.Now()
+			}
+		}
+		return vs.send(vevents)
+	}
+
 	// Only the following patterns are possible:
 	// BEGIN->ROWs or Statements->GTID->COMMIT. In the case of large transactions, this can be broken into chunks.
 	// BEGIN->JOURNAL->GTID->COMMIT
@@ -354,16 +397,33 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 			// events we have already buffered (for example GTIDs in a filtered
 			// GTID+DDL stream) would remain buffered until a later heartbeat and
 			// could grow without bound on a busy stream.
+			// A HEARTBEAT or VERSION can come in the middle of a transaction, which
+			// it is when events of the transaction are buffered or were sent. With
+			// BEGIN filtered from the stream, a VERSION reads as outside one, and
+			// the GTID of its transaction can be held; a later GTID covers it.
+			midTransaction := (vevent.Type == binlogdatapb.VEventType_HEARTBEAT ||
+				vevent.Type == binlogdatapb.VEventType_VERSION) &&
+				(len(bufferedEvents) > 0 || partialSent)
 			if shouldBuffer(vevent) {
 				bufferedEvents = append(bufferedEvents, vevent)
 			}
 			vevents := bufferedEvents
 			bufferedEvents = nil
 			curSize = 0
+			if skipEmpty {
+				switch {
+				case vevent.Type == binlogdatapb.VEventType_COMMIT && !partialSent &&
+					isEmpty(vevents) && time.Since(lastEndSent) < HeartbeatTime:
+					heldEmpty = vevents
+					return nil
+				case vevent.Type == binlogdatapb.VEventType_HEARTBEAT && heldEmpty != nil:
+					vevents = append(heldEmpty, vevents...)
+				}
+			}
 			if len(vevents) == 0 {
 				return nil
 			}
-			return vs.send(vevents)
+			return send(vevents, !midTransaction)
 		case binlogdatapb.VEventType_INSERT, binlogdatapb.VEventType_DELETE, binlogdatapb.VEventType_UPDATE, binlogdatapb.VEventType_REPLACE:
 			if !shouldBuffer(vevent) {
 				return nil
@@ -374,7 +434,7 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 				vevents := bufferedEvents
 				bufferedEvents = []*binlogdatapb.VEvent{vevent}
 				curSize = newSize
-				return vs.send(vevents)
+				return send(vevents, false)
 			}
 			curSize += newSize
 			bufferedEvents = append(bufferedEvents, vevent)
@@ -398,7 +458,7 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 				vevents := bufferedEvents
 				bufferedEvents = []*binlogdatapb.VEvent{vevent}
 				curSize = newSize
-				return vs.send(vevents)
+				return send(vevents, false)
 			}
 			curSize += newSize
 			bufferedEvents = append(bufferedEvents, vevent)

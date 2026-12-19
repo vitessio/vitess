@@ -286,7 +286,8 @@ func TestVStreamEvents(t *testing.T) {
 	defer vstreamCancel()
 
 	receivedEvents := make([]*binlogdatapb.VStreamResponse, 0)
-	err := vsm.VStream(vstreamCtx, topodatapb.TabletType_PRIMARY, vgtid, nil, &vtgatepb.VStreamFlags{}, func(events []*binlogdatapb.VEvent) error {
+	flags := &vtgatepb.VStreamFlags{SkipEmptyTransactions: true}
+	err := vsm.VStream(vstreamCtx, topodatapb.TabletType_PRIMARY, vgtid, nil, flags, func(events []*binlogdatapb.VEvent) error {
 		receivedEvents = append(receivedEvents, &binlogdatapb.VStreamResponse{Events: events})
 
 		if len(receivedEvents) == 2 {
@@ -308,6 +309,7 @@ func TestVStreamEvents(t *testing.T) {
 	for _, req := range sbc0.VStreamRequests {
 		require.NotNil(t, req.Options)
 		require.True(t, req.Options.NoTimeouts, "expected VStream request Options.NoTimeouts to be true")
+		require.True(t, req.Options.SkipEmptyTransactions, "the tablet gets the client's SkipEmptyTransactions")
 	}
 }
 

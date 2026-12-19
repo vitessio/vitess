@@ -537,6 +537,10 @@ message VStreamOptions {
   bool no_timeouts = 4;
   // Only stream events for these types. If not provided, the default behavior is to send all event types.
   repeated VEventType event_types = 5;
+  // While replicating, don't send transactions that have no events for the
+  // stream's tables, except about once per heartbeat interval, to keep the
+  // stream's position current.
+  bool skip_empty_transactions = 6;
 }
 
 // VStreamRequest is the payload for VStreamer

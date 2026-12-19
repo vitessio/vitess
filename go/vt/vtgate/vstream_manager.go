@@ -916,6 +916,7 @@ func (vs *vstream) streamFromTablet(ctx context.Context, sgtid *binlogdatapb.Sha
 		// cause copy resume cycles and in doing so adding additional operational complexity, chance for failure
 		// (not all clients support copy resume well if at all), and extended copy/sync execution time.
 		options.NoTimeouts = true
+		options.SkipEmptyTransactions = vs.flags.GetSkipEmptyTransactions()
 
 		// Safe to access sgtid.Gtid here (because it can't change until streaming begins).
 		req := &binlogdatapb.VStreamRequest{
