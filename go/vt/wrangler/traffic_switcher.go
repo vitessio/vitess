@@ -1485,7 +1485,12 @@ func (ts *trafficSwitcher) createReverseVReplication(ctx context.Context) error 
 						// For non-reference tables we return an error if there's no primary
 						// vindex as it's not clear what to do.
 						if len(vtable.ColumnVindexes) > 0 && len(vtable.ColumnVindexes[0].Columns) > 0 {
-							inKeyrange = fmt.Sprintf(" where in_keyrange(%s, '%s.%s', '%s')", sqlparser.String(vtable.ColumnVindexes[0].Columns[0]),
+							// A multi-column vindex needs all of its columns to map a row.
+							cols := make([]string, 0, len(vtable.ColumnVindexes[0].Columns))
+							for _, col := range vtable.ColumnVindexes[0].Columns {
+								cols = append(cols, sqlparser.String(col))
+							}
+							inKeyrange = fmt.Sprintf(" where in_keyrange(%s, '%s.%s', '%s')", strings.Join(cols, ", "),
 								ts.SourceKeyspaceName(), vtable.ColumnVindexes[0].Name, key.KeyRangeString(source.GetShard().KeyRange))
 						} else {
 							return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "no primary vindex found for the %s table in the %s keyspace",

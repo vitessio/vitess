@@ -19,6 +19,7 @@ package wrangler
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -1384,6 +1385,53 @@ func TestTableMigrateCancelDryRun(t *testing.T) {
 	_, dryRunResults, err := tme.wr.SwitchWrites(ctx, tme.targetKeyspace, "test", 1*time.Second, true, false, false, true, true)
 	require.NoError(t, err)
 	require.Empty(t, cmp.Diff(want, *dryRunResults))
+}
+
+// TestCreateReverseVReplicationMultiColumnVindex checks that the reverse
+// streams filter rows with every column of the source table's primary vindex,
+// which a multi-column vindex needs to map a row to a keyspace id.
+func TestCreateReverseVReplicationMultiColumnVindex(t *testing.T) {
+	ctx := t.Context()
+	tme := newTestTableMigrater(ctx, t)
+	defer tme.close(t)
+
+	require.NoError(t, tme.ts.SaveVSchema(ctx, &topo.KeyspaceVSchemaInfo{
+		Name: "ks1",
+		Keyspace: &vschemapb.Keyspace{
+			Sharded: true,
+			Vindexes: map[string]*vschemapb.Vindex{
+				"hash": {Type: "hash"},
+				"mc":   {Type: "multicol", Params: map[string]string{"column_count": "2"}},
+			},
+			Tables: map[string]*vschemapb.Table{
+				"t1": {ColumnVindexes: []*vschemapb.ColumnVindex{{Columns: []string{"c1", "c2"}, Name: "mc"}}},
+				"t2": {ColumnVindexes: []*vschemapb.ColumnVindex{{Column: "c1", Name: "hash"}}},
+			},
+		},
+	}))
+
+	ts, err := tme.wr.buildTrafficSwitcher(ctx, tme.targetKeyspace, "test")
+	require.NoError(t, err)
+
+	for i, sourceShard := range tme.sourceShards {
+		dbclient := tme.dbSourceClients[i]
+		dbclient.addQuery("select id from _vt.vreplication where db_name = 'vt_ks1' and workflow = 'test_reverse'", resultid34, nil)
+		dbclient.addQuery("delete from _vt.vreplication where id in (3, 4)", &sqltypes.Result{}, nil)
+		dbclient.addQuery("delete from _vt.copy_state where vrepl_id in (3, 4)", &sqltypes.Result{}, nil)
+		dbclient.addQuery("delete from _vt.post_copy_action where vrepl_id in (3, 4)", &sqltypes.Result{}, nil)
+		// The filters are in the binlog source, which is a quoted string.
+		t1Filter := fmt.Sprintf(`filter:"select * from `+"`t1`"+` where in_keyrange(c1, c2, \'ks1.mc\', \'%s\')"`, sourceShard)
+		t2Filter := fmt.Sprintf(`filter:"select * from `+"`t2`"+` where in_keyrange(c1, \'ks1.hash\', \'%s\')"`, sourceShard)
+		for j, targetShard := range tme.targetShards {
+			insertRE := fmt.Sprintf("insert into _vt.vreplication.*test_reverse.*%s.*%s.*%s",
+				regexp.QuoteMeta(fmt.Sprintf(`keyspace:"ks2" shard:"%s"`, targetShard)), regexp.QuoteMeta(t1Filter), regexp.QuoteMeta(t2Filter))
+			dbclient.addQueryRE(insertRE, &sqltypes.Result{InsertID: uint64(j + 1)}, nil)
+			dbclient.addQuery(fmt.Sprintf("select * from _vt.vreplication where id = %d", j+1), stoppedResult(j+1), nil)
+		}
+	}
+
+	require.NoError(t, ts.createReverseVReplication(ctx))
+	verifyQueries(t, tme.allDBClients)
 }
 
 func TestTableMigrateNoReverse(t *testing.T) {
