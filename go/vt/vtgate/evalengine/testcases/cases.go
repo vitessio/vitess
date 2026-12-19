@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 
+	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/sqltypes"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 )
@@ -72,6 +73,11 @@ var Cases = []TestCase{
 	{Run: TupleComparisons},
 	{Run: Comparisons},
 	{Run: InStatement},
+	{Run: JSONComparisonDomains},
+	{Run: JSONComparisonDomainsTemporal},
+	{Run: JSONComparisonDomainsColumns, Schema: JSONComparisonDomainsColumns_Schema},
+	{Run: JSONComparisonDomainsNullColumns, Schema: JSONComparisonDomainsNullColumns_Schema},
+	{Run: JSONComparisonDomainsCompositeColumns, Schema: JSONComparisonDomainsCompositeColumns_Schema},
 	{Run: FnField},
 	{Run: FnElt},
 	{Run: FnInsert},
@@ -2081,6 +2087,135 @@ func InStatement(yield Query) {
 		yield(fmt.Sprintf("%s NOT IN (%s, %s)", inputs[1], inputs[0], inputs[2]), nil, false)
 		yield(fmt.Sprintf("%s NOT IN (%s, %s, %s)", inputs[0], inputs[1], inputs[2], inputs[0]), nil, false)
 	})
+}
+
+func JSONComparisonDomains(yield Query) {
+	domain := make([]string, 0, len(inputJSONComparisonDomainJSON)+len(inputJSONComparisonDomainScalars))
+	domain = append(domain, inputJSONComparisonDomainJSON...)
+	domain = append(domain, inputJSONComparisonDomainScalars...)
+
+	for i, l := range domain {
+		for j, a := range domain {
+			for k, b := range domain {
+				// Only yield combinations in which a JSON value participates:
+				// the JSON-free ones are covered by the other generators.
+				jsons := len(inputJSONComparisonDomainJSON)
+				if i >= jsons && j >= jsons && k >= jsons {
+					continue
+				}
+				yield(fmt.Sprintf("%s IN (%s, %s)", l, a, b), nil, false)
+				yield(fmt.Sprintf("%s NOT IN (%s, %s)", l, a, b), nil, false)
+				yield(fmt.Sprintf("CASE %s WHEN %s THEN 1 WHEN %s THEN 2 ELSE 3 END", l, a, b), nil, false)
+			}
+		}
+	}
+}
+
+func JSONComparisonDomainsTemporal(yield Query) {
+	// Only constant operands here; JSONComparisonDomainsColumns covers the
+	// column-position rules with a schema.
+
+	// A declared JSON type participates in domain selection even when the
+	// value is SQL NULL; an untyped NULL stays neutral.
+	yield(`0 IN (CAST(NULL AS JSON), '0')`, nil, false)
+	yield(`CAST('2020-01-01' AS DATE) IN (CAST(NULL AS JSON), '2020-01-01')`, nil, false)
+
+	// The IN domain compares every pair with genuine JSON semantics.
+	yield(`0 IN (JSON_ARRAY(), '0.0')`, nil, false)
+	yield(`0.0 IN (CAST('0' AS JSON))`, nil, false)
+	yield(`'2020-1-1' IN (CAST('"2020-1-1"' AS JSON))`, nil, false)
+	yield(`'B' IN (JSON_ARRAY(), 'b')`, nil, false)
+	yield(`CAST('2020-01-01' AS DATE) IN (JSON_ARRAY(), CAST('2020-01-01' AS DATETIME))`, nil, false)
+	yield(`CAST('2020-01-01' AS DATE) IN (CAST('2020-01-01' AS DATE), JSON_ARRAY())`, nil, false)
+	yield(`(JSON_ARRAY(), 0) IN ((JSON_ARRAY(), '0'))`, nil, false)
+	yield(`YEAR(CAST('2020-01-01' AS DATE)) IN ('2020', JSON_ARRAY())`, nil, false)
+	yield(`YEAR(CAST('2020-01-01' AS DATE)) IN (2020, JSON_ARRAY())`, nil, false)
+
+	// A simple CASE takes its comparison from the base.
+	yield(`CASE CAST('20200101' AS JSON) WHEN CAST('2020-01-01' AS DATE) THEN 1 ELSE 0 END`, nil, false)
+	yield(`CASE CAST('2020-01-01' AS DATE) WHEN CAST('20200101' AS JSON) THEN 1 ELSE 0 END`, nil, false)
+	yield(`CASE CAST('2020-01-01' AS DATE) WHEN CAST('"20200101"' AS JSON) THEN 1 ELSE 0 END`, nil, false)
+	yield(`CASE CAST('2020-01-01 00:00:00' AS DATETIME) WHEN CAST('20200101' AS JSON) THEN 1 ELSE 0 END`, nil, false)
+	yield(`CASE CAST('10:00:00' AS TIME) WHEN CAST('100000' AS JSON) THEN 1 ELSE 0 END`, nil, false)
+}
+
+// JSONComparisonDomainsColumns exercises the column-position rules of the
+// comparison domains.
+func JSONComparisonDomainsColumns(yield Query) {
+	row := []sqltypes.Value{
+		sqltypes.MakeTrusted(sqltypes.Time, []byte(`12:00:00`)),
+		sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`[]`)),
+		sqltypes.MakeTrusted(sqltypes.Date, []byte(`2020-01-01`)),
+		sqltypes.MakeTrusted(sqltypes.VarChar, []byte(`12:00:00`)),
+		sqltypes.MakeTrusted(sqltypes.Int64, []byte(`0`)),
+		sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`99999999`)),
+		sqltypes.MakeTrusted(sqltypes.Int64, []byte(`99999999`)),
+	}
+
+	// IN with a JSON column compares every pair with JSON semantics.
+	yield(`column4 IN (column1, '0')`, row, false)
+	yield(`column2 IN (column1, '2020-1-1')`, row, false)
+	yield(`column0 IN (column1, '12:00:00.0')`, row, false)
+	yield(`column3 IN (column1, '12:00:00')`, row, false)
+
+	// The IN type scan stops at the first element that is not constant for
+	// one execution: a JSON element behind the stopper never selects JSON
+	// comparison, and the stopper's own type still joins the scan.
+	yield(`'12:00:00' IN (column0, JSON_ARRAY())`, row, false)
+	yield(`'12:00:00' IN (JSON_ARRAY(), column0)`, row, false)
+	yield(`'2020-1-1' IN (column2, JSON_ARRAY())`, row, false)
+	yield(`'2020-01-01' IN (JSON_ARRAY(), column2)`, row, false)
+	yield(`0 IN (column6, '0', JSON_ARRAY())`, row, false)
+
+	// A typed JSON SQL NULL keeps steering the domain when child folding
+	// erases the cast.
+	yield(`column0 IN (CAST(NULL AS JSON), '0')`, row, false)
+}
+
+// JSONComparisonDomainsNullColumns exercises declared types of columns and
+// composites whose row values are SQL NULL: only the declaration can steer
+// the comparison domain.
+func JSONComparisonDomainsNullColumns(yield Query) {
+	row := []sqltypes.Value{sqltypes.NULL, sqltypes.NULL}
+
+	yield(`0 IN (column0, '0')`, row, false)
+	yield(`0 IN (COALESCE(column0, NULL), '0')`, row, false)
+}
+
+var JSONComparisonDomainsNullColumns_Schema = []*querypb.Field{
+	{Name: "column0", Type: sqltypes.TypeJSON, ColumnType: "JSON"},
+	{Name: "column1", Type: sqltypes.Date, ColumnType: "DATE"},
+}
+
+// JSONComparisonDomainsCompositeColumns exercises composites whose declared
+// result type differs from the selected child's runtime representation.
+func JSONComparisonDomainsCompositeColumns(yield Query) {
+	row := []sqltypes.Value{
+		sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`[1]`)),
+		sqltypes.NULL,
+		sqltypes.MakeTrusted(sqltypes.Date, []byte(`2020-01-01`)),
+		sqltypes.MakeTrusted(sqltypes.VarChar, []byte(`one`)),
+	}
+
+	yield(`0 IN (COALESCE(column0, column1), '0')`, row, false)
+	yield(`0 IN (COALESCE(column0, JSON_CONTAINS_PATH(column0, column3, '$')), '0')`, row, false)
+}
+
+var JSONComparisonDomainsCompositeColumns_Schema = []*querypb.Field{
+	{Name: "column0", Type: sqltypes.TypeJSON, ColumnType: "JSON"},
+	{Name: "column1", Type: sqltypes.VarChar, ColumnType: "VARCHAR(64)", Charset: uint32(collations.CollationUtf8mb4ID)},
+	{Name: "column2", Type: sqltypes.Date, ColumnType: "DATE"},
+	{Name: "column3", Type: sqltypes.VarChar, ColumnType: "VARCHAR(16)", Charset: uint32(collations.CollationUtf8mb4ID)},
+}
+
+var JSONComparisonDomainsColumns_Schema = []*querypb.Field{
+	{Name: "column0", Type: sqltypes.Time, ColumnType: "TIME"},
+	{Name: "column1", Type: sqltypes.TypeJSON, ColumnType: "JSON"},
+	{Name: "column2", Type: sqltypes.Date, ColumnType: "DATE"},
+	{Name: "column3", Type: sqltypes.VarChar, ColumnType: "VARCHAR(64)", Charset: uint32(collations.CollationUtf8mb4ID)},
+	{Name: "column4", Type: sqltypes.Int64, ColumnType: "BIGINT"},
+	{Name: "column5", Type: sqltypes.TypeJSON, ColumnType: "JSON"},
+	{Name: "column6", Type: sqltypes.Int64, ColumnType: "BIGINT"},
 }
 
 func FnNow(yield Query) {

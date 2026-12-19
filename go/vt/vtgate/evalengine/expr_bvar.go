@@ -121,6 +121,14 @@ func (bvar *BindVariable) compile(c *compiler) (ctype, error) {
 		typ.Col = typedCoercionCollation(bvar.Type, collations.CollationForType(bvar.Type, bvar.Collation))
 	} else if c.dynamicTypes != nil {
 		typ = c.dynamicTypes[bvar.dynamicTypeOffset]
+	} else if c.typeEnv != nil {
+		t, err := bvar.typeof(c.typeEnv)
+		if err != nil {
+			return ctype{}, err
+		}
+		typ = t
+	} else if c.probe != nil {
+		return ctype{}, errProbeUntyped
 	} else {
 		return ctype{}, c.unsupported(bvar)
 	}
@@ -174,6 +182,8 @@ func (bvar *BindVariable) compile(c *compiler) (ctype, error) {
 		c.asm.PushBVar_vector(bvar.Key)
 	case tt == sqltypes.Tuple:
 		c.asm.PushBVar_tuple(bvar.Key)
+		// Its values can be NULL, which can make an IN over it NULL.
+		typ.Flag |= flagNullable
 	default:
 		return ctype{}, vterrors.Errorf(vtrpcpb.Code_UNIMPLEMENTED, "Type is not supported: %s", tt)
 	}
