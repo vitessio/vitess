@@ -418,6 +418,74 @@ func TestJoinStreamExecute(t *testing.T) {
 		"3|c|7|g",
 	))
 }
+func TestJoinStreamExecuteErrorAfterRowsConsumed(t *testing.T) {
+	leftFields := sqltypes.MakeTestFields(
+		"col1|col2|col3",
+		"int64|varchar|varchar",
+	)
+	rightFields := sqltypes.MakeTestFields(
+		"col4|col5|col6",
+		"int64|varchar|varchar",
+	)
+
+	leftPrim := &fakePrimitive{
+		results: []*sqltypes.Result{
+			sqltypes.MakeTestResult(
+				leftFields,
+				"1|a|aa",
+				"2|b|bb",
+			),
+		},
+	}
+
+	rightPrim := &fakePrimitive{
+		results: []*sqltypes.Result{
+			sqltypes.MakeTestResult(rightFields, "4|d|dd"),
+			nil,
+		},
+		sendErr: errors.New("right stream connection lost"),
+	}
+
+	jn := &Join{
+		Opcode: InnerJoin,
+		Left:   leftPrim,
+		Right:  rightPrim,
+		Cols:   []int{-1, -2, 1, 2},
+		Vars: map[string]int{
+			"bv": 1,
+		},
+	}
+
+	var consumedRows []string
+
+	err := jn.TryStreamExecute(
+		t.Context(),
+		&noopVCursor{},
+		map[string]*querypb.BindVariable{},
+		true,
+		func(result *sqltypes.Result) error {
+			if result == nil {
+				return nil
+			}
+
+			for _, row := range result.Rows {
+				consumedRows = append(
+					consumedRows,
+					row[0].ToString(),
+				)
+			}
+
+			// Simulate downstream consumption.
+			result.Rows = nil
+			return nil
+		},
+	)
+
+	require.EqualError(t, err, "right stream connection lost")
+
+	// The first right-side lookup produced a joined row.
+	assert.Equal(t, []string{"1"}, consumedRows)
+}
 
 // TestJoinStreamExecuteEmptyLeft covers the post-stream field path when the
 // left streams its fields but no rows (an empty result set). The fields are
