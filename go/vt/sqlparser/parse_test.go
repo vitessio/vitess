@@ -582,7 +582,8 @@ var validSQL = []struct {
 }, {
 	input: "select a from t",
 }, {
-	input: "select $ from t",
+	input:  "select $ from t",
+	output: "select `$` from t",
 }, {
 	// shift/reduce conflict on CHARSET, should throw an error on shifting which will be ignored as it is a DDL
 	input:      "alter database charset = 'utf16';",
@@ -601,7 +602,8 @@ var validSQL = []struct {
 	input:  "create table t(id int unique key)",
 	output: "create table t (\n\tid int unique key\n)",
 }, {
-	input: "select a.b as a$b from $test$",
+	input:  "select a.b as a$b from $test$",
+	output: "select a.b as a$b from `$test$`",
 }, {
 	input:  "select 1 from t // aa\n",
 	output: "select 1 from t",
@@ -2383,6 +2385,12 @@ var validSQL = []struct {
 }, {
 	input:  "flush no_write_to_binlog slow logs, status, user_resources, relay logs, relay logs for channel s",
 	output: "flush local slow logs, status, user_resources, relay logs, relay logs for channel s",
+}, {
+	// A channel name that is not a plain identifier stays quoted, so that
+	// MySQL reads it as a single name.
+	input: "flush relay logs for channel `'', privileges`",
+}, {
+	input: "flush relay logs for channel `a``b`",
 }, {
 	input: "show binary logs",
 }, {
