@@ -1304,16 +1304,16 @@ func TestWorkflowDelete(t *testing.T) {
 			},
 			expectedTargetQueries: []*queryResult{
 				{
-					query: fmt.Sprintf("delete from _vt.vreplication where db_name = 'vt_%s' and workflow = '%s'",
-						targetKeyspaceName, workflowName),
-					result: &querypb.QueryResult{},
-				},
-				{
 					query:  fmt.Sprintf("drop table `vt_%s`.`%s`", targetKeyspaceName, table1Name),
 					result: &querypb.QueryResult{},
 				},
 				{
 					query:  fmt.Sprintf("drop table `vt_%s`.`%s`", targetKeyspaceName, table2Name),
+					result: &querypb.QueryResult{},
+				},
+				{
+					query: fmt.Sprintf("delete from _vt.vreplication where db_name = 'vt_%s' and workflow = '%s'",
+						targetKeyspaceName, workflowName),
 					result: &querypb.QueryResult{},
 				},
 			},
@@ -3290,7 +3290,7 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 				// up as if we've already switched the traffic.
 				if tc.req.Direction == int32(DirectionBackward) {
 					err := changeKeyspaceRouting(ctx, env.ts, tc.req.TabletTypes, tc.sourceKeyspace.KeyspaceName,
-						tc.targetKeyspace.KeyspaceName, "SwitchTraffic")
+						tc.targetKeyspace.KeyspaceName, "SwitchTraffic", func() error { return nil })
 					require.NoError(t, err)
 				}
 			}
@@ -5238,9 +5238,9 @@ func TestFinalizeMigrateWorkflow(t *testing.T) {
 		{
 			name: "cancel true, keepData false",
 			expectQueries: []string{
-				"delete from _vt.vreplication where db_name = 'vt_target_keyspace' and workflow = 'wf1'",
 				"drop table `vt_target_keyspace`.`t1`",
 				"drop table `vt_target_keyspace`.`t2`",
+				"delete from _vt.vreplication where db_name = 'vt_target_keyspace' and workflow = 'wf1'",
 			},
 			cancel:   true,
 			keepData: false,

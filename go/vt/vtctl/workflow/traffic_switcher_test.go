@@ -735,7 +735,7 @@ func TestDeleteKeyspaceRoutingRulesPreservesUnrelated(t *testing.T) {
 		return nil
 	}))
 
-	err = ts.deleteKeyspaceRoutingRules(ctx)
+	err = ts.deleteKeyspaceRoutingRules(ctx, func() error { return nil })
 	require.NoError(t, err)
 
 	got, err := topotools.GetKeyspaceRoutingRules(ctx, env.ts)

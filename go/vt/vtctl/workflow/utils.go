@@ -886,14 +886,14 @@ func getTenantClause(vrOptions *vtctldatapb.WorkflowOptions,
 }
 
 func changeKeyspaceRouting(ctx context.Context, ts *topo.Server, tabletTypes []topodatapb.TabletType,
-	sourceKeyspace, targetKeyspace, reason string,
+	sourceKeyspace, targetKeyspace, reason string, validateLocks func() error,
 ) error {
 	routes := make(map[string]string)
 	for _, tabletType := range tabletTypes {
 		suffix := getTabletTypeSuffix(tabletType)
 		routes[sourceKeyspace+suffix] = targetKeyspace
 	}
-	if err := updateKeyspaceRoutingRules(ctx, ts, reason, routes); err != nil {
+	if err := updateKeyspaceRoutingRules(ctx, ts, reason, routes, validateLocks); err != nil {
 		return err
 	}
 	return ts.RebuildSrvVSchema(ctx, nil)
@@ -901,10 +901,13 @@ func changeKeyspaceRouting(ctx context.Context, ts *topo.Server, tabletTypes []t
 
 // updateKeyspaceRoutingRules updates the keyspace routing rules for the (effective) source
 // keyspace to the target keyspace.
-func updateKeyspaceRoutingRules(ctx context.Context, ts *topo.Server, reason string, routes map[string]string) error {
+func updateKeyspaceRoutingRules(ctx context.Context, ts *topo.Server, reason string, routes map[string]string, validateLocks func() error) error {
 	update := func() error {
 		return topotools.UpdateKeyspaceRoutingRules(ctx, ts, reason,
 			func(ctx context.Context, rules *map[string]string) error {
+				if err := validateLocks(); err != nil {
+					return err
+				}
 				maps.Copy((*rules), routes)
 				return nil
 			})
