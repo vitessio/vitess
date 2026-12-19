@@ -37,3 +37,13 @@ func TestFullGeneration(t *testing.T) {
 		require.Contains(t, contents, "//go:nocheckptr")
 	}
 }
+
+// TestSharedTypesExtendDefaults checks that the shared types given to sizegen add to the default shared types
+// rather than replace them, so that passing --shared doesn't charge the default ones to every holder again.
+func TestSharedTypesExtendDefaults(t *testing.T) {
+	sizegen := newSizegen(nil, nil, []string{"vitess.io/vitess/go/tools/sizegen/integration.Shared"})
+	for _, name := range defaultSharedTypes {
+		require.True(t, sizegen.shared[name], name)
+	}
+	require.True(t, sizegen.shared["vitess.io/vitess/go/tools/sizegen/integration.Shared"])
+}

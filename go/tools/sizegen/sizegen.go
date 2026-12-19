@@ -81,8 +81,12 @@ type typeState struct {
 	pod       bool // struct with only primitives
 }
 
+// newSizegen returns a sizegen that treats defaultSharedTypes and the shared types as shared.
 func newSizegen(mod *packages.Module, sizes types.Sizes, shared []string) *sizegen {
-	sharedTypes := make(map[string]bool, len(shared))
+	sharedTypes := make(map[string]bool, len(defaultSharedTypes)+len(shared))
+	for _, name := range defaultSharedTypes {
+		sharedTypes[name] = true
+	}
 	for _, name := range shared {
 		sharedTypes[name] = true
 	}
@@ -620,7 +624,7 @@ func main() {
 
 	pflag.StringSliceVar(&patterns, "in", []string{`./go/...`}, "Go packages to load the generator")
 	pflag.StringSliceVar(&generate, "gen", defaultGenTypes, "Typename of the Go struct to generate size info for")
-	pflag.StringSliceVar(&shared, "shared", defaultSharedTypes, "Typename of shared types that are referenced by pointer but not owned, so their size is not counted")
+	pflag.StringSliceVar(&shared, "shared", nil, "Typename of a shared type that is referenced by pointer but not owned, so its size is not counted, in addition to the default shared types")
 	pflag.BoolVar(&verify, "verify", false, "ensure that the generated files are correct")
 	pflag.Parse()
 
@@ -670,7 +674,7 @@ func VerifyFilesOnDisk(result map[string]*jen.File) (errors []error) {
 }
 
 // GenerateSizeHelpers generates the auxiliary code that implements CachedSize helper methods
-// for all the types listed in typePatterns. Pointers to any of the sharedTypes are not followed.
+// for all the types listed in typePatterns. Pointers to defaultSharedTypes and to any of the sharedTypes are not followed.
 func GenerateSizeHelpers(packagePatterns []string, typePatterns []string, sharedTypes []string) (map[string]*jen.File, error) {
 	loaded, err := packages.Load(&packages.Config{
 		Mode: packages.NeedName | packages.NeedTypes | packages.NeedTypesSizes | packages.NeedTypesInfo | packages.NeedDeps | packages.NeedImports | packages.NeedModule,
