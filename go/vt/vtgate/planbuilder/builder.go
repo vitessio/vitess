@@ -47,6 +47,9 @@ type (
 	planResult struct {
 		primitive engine.Primitive
 		tables    []string
+		// queryHints are the hints of the prepared statement that an
+		// EXECUTE runs.
+		queryHints *sqlparser.QueryHints
 	}
 
 	stmtPlanner func(sqlparser.Statement, *sqlparser.ReservedVars, plancontext.VSchema) (*planResult, error)
@@ -108,6 +111,10 @@ func BuildFromStmt(ctx context.Context, query string, stmt sqlparser.Statement, 
 		return nil, err
 	}
 
+	// Classify the statement before planning: planning may rewrite the AST in place, for
+	// example turning a REPLACE into a delete followed by an INSERT.
+	queryType := sqlparser.ASTToStatementType(stmt)
+
 	planResult, err := createInstructionFor(ctx, query, stmt, reservedVars, vschema, cfg)
 	if err != nil {
 		return nil, err
@@ -115,11 +122,17 @@ func BuildFromStmt(ctx context.Context, query string, stmt sqlparser.Statement, 
 
 	var primitive engine.Primitive
 	var tablesUsed []string
+	var queryHints *sqlparser.QueryHints
 	if planResult != nil {
 		primitive = planResult.primitive
 		tablesUsed = planResult.tables
+		queryHints = planResult.queryHints
 	}
-	return engine.NewPlan(query, stmt, primitive, bindVarNeeds, tablesUsed), nil
+	plan := engine.NewPlan(query, queryType, primitive, bindVarNeeds, tablesUsed)
+	if queryHints != nil {
+		plan.QueryHints = *queryHints
+	}
+	return plan, nil
 }
 
 func checkDeniedSetVarHints(stmt sqlparser.Statement, vschema plancontext.VSchema) error {

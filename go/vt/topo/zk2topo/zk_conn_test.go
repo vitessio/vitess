@@ -17,16 +17,177 @@ limitations under the License.
 package zk2topo
 
 import (
+	"log/slog"
+	"net"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/z-division/go-zookeeper/zk"
 
 	"vitess.io/vitess/go/testfiles"
+	"vitess.io/vitess/go/vt/log/logtest"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/zkctl"
+
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
+
+// getConnWithUnusableAuthFile calls getConn on a ZkConn whose address is a
+// listener that never answers, and checks that it fails without dialing and
+// caches no session. It returns getConn's error.
+func getConnWithUnusableAuthFile(t *testing.T) error {
+	t.Helper()
+	listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, listener.Close()) })
+	c := Connect(listener.Addr().String())
+
+	_, getConnErr := c.getConn(t.Context())
+	require.Error(t, getConnErr)
+	c.mu.Lock()
+	cached := c.conn != nil
+	c.mu.Unlock()
+	assert.False(t, cached, "getConn must not cache a session with an unusable auth file")
+
+	// dialZk returns once the TCP connection is up, so a dial would have
+	// left a connection to accept by the time getConn returned. The
+	// deadline only bounds the wait for nothing to arrive, so a short one
+	// cannot flake.
+	require.NoError(t, listener.SetDeadline(time.Now().Add(100*time.Millisecond)))
+	conn, err := listener.Accept()
+	if err == nil {
+		require.NoError(t, conn.Close())
+		require.FailNow(t, "getConn must not dial with an unusable auth file")
+	}
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	return getConnErr
+}
+
+// TestGetConnFailsOnMalformedAuthFile checks that each kind of malformed auth
+// file fails getConn before it dials, with FAILED_PRECONDITION, and that
+// neither the error nor the logs contain the file's contents.
+func TestGetConnFailsOnMalformedAuthFile(t *testing.T) {
+	const (
+		formatHint = "expected format <scheme>:<auth>"
+		digestHint = "expected format digest:<user>:<password> with a non-empty user and password"
+	)
+	tests := []struct {
+		name     string
+		contents string
+		hint     string
+	}{
+		{name: "no scheme", contents: "digest user/secret-sentinel\n", hint: formatHint},
+		{name: "digest without credential", contents: "digest:\n", hint: digestHint},
+		{name: "digest without password", contents: "digest:secret-sentinel\n", hint: digestHint},
+		{name: "digest with empty password", contents: "digest:secret-sentinel:\n", hint: digestHint},
+		// The CR of a CRLF line ending is not a password.
+		{name: "digest with CRLF and empty password", contents: "digest:secret-sentinel:\r\n", hint: digestHint},
+		{name: "digest with empty user", contents: "digest::secret-sentinel\n", hint: digestHint},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setAuthFile(t, tt.contents)
+			// If readAuthFile let the file through, getConn would dial a
+			// listener that never answers and block, so fail fast instead.
+			_, _, readErr := readAuthFile()
+			require.Error(t, readErr, "readAuthFile must reject %q", tt.contents)
+
+			logs := logtest.Capture(t, slog.LevelInfo)
+			err := getConnWithUnusableAuthFile(t)
+			require.ErrorContains(t, err, tt.hint)
+			assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+			assert.NotContains(t, err.Error(), "secret-sentinel")
+
+			record := logs.Record(t, "failed to parse topo-zk-auth-file contents, "+tt.hint)
+			assert.Equal(t, "ERROR", record["level"])
+			assert.Equal(t, authFile, record["path"])
+			assert.NotContains(t, logs.String(), "secret-sentinel")
+		})
+	}
+}
+
+func TestGetConnFailsOnUnreadableAuthFile(t *testing.T) {
+	oldAuthFile := authFile
+	authFile = filepath.Join(t.TempDir(), "does-not-exist")
+	t.Cleanup(func() { authFile = oldAuthFile })
+
+	// A configured but unusable auth file must fail getConn before it
+	// opens a session.
+	err := getConnWithUnusableAuthFile(t)
+	require.ErrorContains(t, err, "failed to read topo-zk-auth-file")
+	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+}
+
+// TestReadAuthFile checks the scheme and credential that readAuthFile returns
+// when no auth file is set, and for well-formed files: trailing line endings,
+// CRLF included, are dropped, so the identity matches
+// `addauth digest <user>:<password>` in zkCli.sh, and the credential keeps
+// any colons in the password.
+func TestReadAuthFile(t *testing.T) {
+	oldAuthFile := authFile
+	t.Cleanup(func() { authFile = oldAuthFile })
+
+	t.Run("not configured", func(t *testing.T) {
+		authFile = ""
+		scheme, auth, err := readAuthFile()
+		require.NoError(t, err)
+		assert.Empty(t, scheme)
+		assert.Empty(t, auth)
+		require.NoError(t, maybeAddAuth(nil, scheme, auth))
+	})
+
+	tests := []struct {
+		name     string
+		contents string
+		scheme   string
+		auth     string
+	}{
+		{name: "digest", contents: "digest:user:pass", scheme: "digest", auth: "user:pass"},
+		{name: "digest with LF", contents: "digest:user:pass\n", scheme: "digest", auth: "user:pass"},
+		{name: "digest with CRLF and colons in password", contents: "digest:user:pa:ss\r\n", scheme: "digest", auth: "user:pa:ss"},
+		{name: "other scheme", contents: "other:credential\r\n", scheme: "other", auth: "credential"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setAuthFile(t, tt.contents)
+
+			scheme, auth, err := readAuthFile()
+			require.NoError(t, err)
+			assert.Equal(t, tt.scheme, scheme)
+			assert.Equal(t, tt.auth, string(auth))
+		})
+	}
+}
+
+func TestACL(t *testing.T) {
+	oldAuthFile := authFile
+	t.Cleanup(func() { authFile = oldAuthFile })
+
+	perms := []int32{PermFile, PermDirectory, zk.PermAdmin | zk.PermDelete | zk.PermRead}
+
+	t.Run("no auth file", func(t *testing.T) {
+		authFile = ""
+		for _, p := range perms {
+			assert.Equal(t, zk.WorldACL(p), ACL(p))
+		}
+	})
+
+	t.Run("auth file", func(t *testing.T) {
+		authFile = filepath.Join(t.TempDir(), "auth")
+		for _, p := range perms {
+			aclv := ACL(p)
+			require.Len(t, aclv, 1)
+			assert.Equal(t, zk.AuthACL(p), aclv)
+			for _, acl := range aclv {
+				assert.NotEqual(t, "world", acl.Scheme, "znode ACL must not grant access to world when auth is configured")
+			}
+		}
+	})
+}
 
 func TestZkConnClosedOnDisconnect(t *testing.T) {
 	if testing.Short() || os.Getenv("CI") == "true" {

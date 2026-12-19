@@ -87,9 +87,8 @@ func tryMergeCTESharded(ctx *plancontext.PlanningContext, seed, term *Route, in 
 }
 
 func mergeCTE(ctx *plancontext.PlanningContext, seed, term *Route, r Routing, in *RecurseCTE, conditions []engine.Condition) *Route {
-	// Evaluate routing with the original recursive predicates on a copy before
-	// committing the merge. A multi-shard route would repeat a replicated seed,
-	// including DISTINCT recursion that only deduplicates within each shard.
+	// A multi-shard route would repeat a replicated seed, including DISTINCT
+	// recursion that only deduplicates within each shard.
 	if routeContainsSpecialUnionInput(seed) {
 		candidate := r.Clone()
 		if routing, ok := candidate.(*ShardedRouting); ok {
@@ -122,7 +121,6 @@ func mergeCTE(ctx *plancontext.PlanningContext, seed, term *Route, r Routing, in
 			ctx.PredTracker.Set(*predicate.JoinPredicateID, predicate.Original)
 		}
 	}
-
 	// Accepted merges retain tracked predicates for subsequent routing rewrites.
 	r = r.Clone().resetRoutingLogic(ctx)
 
@@ -137,7 +135,7 @@ func mergeCTE(ctx *plancontext.PlanningContext, seed, term *Route, r Routing, in
 	return &Route{
 		Routing:                   r,
 		unaryOperator:             newUnaryOp(cte),
-		MergedWith:                []*Route{term},
+		MergedWith:                append([]*Route{term}, seed.MergedWith...),
 		ContainsSpecialUnionInput: routeContainsSpecialUnionInput(seed) || routeContainsSpecialUnionInput(term),
 		Conditions:                conditions,
 	}

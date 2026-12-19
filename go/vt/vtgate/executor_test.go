@@ -22,8 +22,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -39,8 +41,11 @@ import (
 
 	"vitess.io/vitess/go/streamlog"
 	"vitess.io/vitess/go/vt/key"
+	"vitess.io/vitess/go/vt/log/logtest"
+	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/srvtopo"
 	"vitess.io/vitess/go/vt/srvtopo/fakesrvtopo"
+	"vitess.io/vitess/go/vt/topo/topoproto"
 
 	econtext "vitess.io/vitess/go/vt/vtgate/executorcontext"
 
@@ -57,12 +62,14 @@ import (
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/buffer"
 	"vitess.io/vitess/go/vt/vtgate/engine"
 	"vitess.io/vitess/go/vt/vtgate/logstats"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
 	"vitess.io/vitess/go/vt/vtgate/vschemaacl"
 	"vitess.io/vitess/go/vt/vtgate/vtgateservice"
+	"vitess.io/vitess/go/vt/vttablet/sandboxconn"
 )
 
 type fakeResolver struct {
@@ -141,11 +148,18 @@ func TestPlanKey(t *testing.T) {
 }
 
 func TestExecutorResultsExceeded(t *testing.T) {
+	logs := logtest.Capture(t, slog.LevelInfo)
 	executor, _, _, sbclookup, ctx := createExecutorEnv(t)
 
 	save := warnMemoryRows
 	warnMemoryRows = 3
 	defer func() { warnMemoryRows = save }()
+
+	// The logger is throttled and shared by the whole package, so use a fresh
+	// one to make sure the warning is emitted here.
+	savedLogger := exceedMemoryRowsLogger
+	exceedMemoryRowsLogger = logutil.NewThrottledLogger("ExceedMemoryRows", time.Minute)
+	t.Cleanup(func() { exceedMemoryRowsLogger = savedLogger })
 
 	session := econtext.NewSafeSession(&vtgatepb.Session{TargetString: "@primary"})
 
@@ -159,9 +173,24 @@ func TestExecutorResultsExceeded(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, initial, warnings.Counts()["ResultsExceeded"], "warnings count")
 
-	_, err = executorExecSession(ctx, executor, session, "select * from main1", nil)
+	const msg = "query exceeds warning threshold of max memory rows"
+	_, err = executorExecSession(ctx, executor, session, "select * from main1 where name = 'rows-sentinel'", nil)
 	require.NoError(t, err)
 	assert.Equal(t, initial+1, warnings.Counts()["ResultsExceeded"], "warnings count")
+	record := logs.Record(t, msg)
+	assert.Equal(t, "WARN", record["level"])
+	assert.Contains(t, record["query"], "main1")
+	assert.NotContains(t, logs.String(), "rows-sentinel")
+
+	logs.Reset()
+	exceedMemoryRowsLogger = logutil.NewThrottledLogger("ExceedMemoryRows", time.Minute)
+	sbclookup.SetResults([]*sqltypes.Result{result2})
+	err = executor.StreamExecute(ctx, nil, "TestExecutorResultsExceeded", session, "select * from main1 where name = 'rows-sentinel'", nil, false, func(*sqltypes.Result) error { return nil })
+	require.NoError(t, err)
+	record = logs.Record(t, msg)
+	assert.Equal(t, "WARN", record["level"])
+	assert.Contains(t, record["query"], "main1")
+	assert.NotContains(t, logs.String(), "rows-sentinel")
 }
 
 func TestExecutorMaxMemoryRowsExceeded(t *testing.T) {
@@ -1886,16 +1915,315 @@ func TestGetPlanPriority(t *testing.T) {
 
 			logStats := logstats.NewLogStats(ctx, "Test", "", "", nil, streamlog.NewQueryLogConfigForTest())
 
-			plan, _, _, err := r.fetchOrCreatePlan(t.Context(), session, testCase.sql, map[string]*querypb.BindVariable{}, r.config.Normalize, false, logStats, true)
+			plan, vcursor, _, err := r.fetchOrCreatePlan(t.Context(), session, testCase.sql, map[string]*querypb.BindVariable{}, r.config.Normalize, false, logStats, true)
 			if testCase.expectedError != nil {
 				assert.ErrorIs(t, err, testCase.expectedError)
 			} else {
 				require.NoError(t, err)
 				assert.Equal(t, testCase.expectedPriority, plan.QueryHints.Priority)
-				assert.Equal(t, testCase.expectedPriority, session.Options.Priority)
+				assert.Equal(t, testCase.expectedPriority, vcursor.StatementOptions().Priority)
+				assert.Empty(t, session.Options.Priority)
 			}
 		})
 	}
+}
+
+// TestStatementDirectivesApplyToTheirStatement checks that the execute
+// options that a statement's comment directives set apply to that statement
+// only, whether VTGate executes it, streams it or takes an advisory lock for
+// it: the statements before and after it on the session use the session's own
+// options.
+func TestStatementDirectivesApplyToTheirStatement(t *testing.T) {
+	executor, sbc1, _, _, ctx := createExecutorEnv(t)
+	sessionOptions := &querypb.ExecuteOptions{
+		WorkloadName: "app",
+		Priority:     "10",
+		Consolidator: querypb.ExecuteOptions_CONSOLIDATOR_DISABLED,
+	}
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: "@primary", Options: sessionOptions.CloneVT()})
+
+	tests := []struct {
+		sql          string
+		stream       bool
+		workloadName string
+		priority     string
+		consolidator querypb.ExecuteOptions_Consolidator
+	}{{
+		sql:          "select id from user where id = 1",
+		workloadName: "app",
+		priority:     "10",
+		consolidator: querypb.ExecuteOptions_CONSOLIDATOR_DISABLED,
+	}, {
+		sql:          "select /*vt+ WORKLOAD_NAME=report PRIORITY=50 CONSOLIDATOR=enabled */ id from user where id = 1",
+		workloadName: "report",
+		priority:     "50",
+		consolidator: querypb.ExecuteOptions_CONSOLIDATOR_ENABLED,
+	}, {
+		sql:          "select id from user where id = 1",
+		workloadName: "app",
+		priority:     "10",
+		consolidator: querypb.ExecuteOptions_CONSOLIDATOR_DISABLED,
+	}, {
+		sql:          "select /*vt+ WORKLOAD_NAME=stream PRIORITY=40 CONSOLIDATOR=enabled */ id from user where id = 1",
+		stream:       true,
+		workloadName: "stream",
+		priority:     "40",
+		consolidator: querypb.ExecuteOptions_CONSOLIDATOR_ENABLED,
+	}, {
+		sql:          "select id from user where id = 1",
+		stream:       true,
+		workloadName: "app",
+		priority:     "10",
+		consolidator: querypb.ExecuteOptions_CONSOLIDATOR_DISABLED,
+	}, {
+		sql:          "select /*vt+ WORKLOAD_NAME=lock PRIORITY=60 */ get_lock('lock name', 10) from dual",
+		workloadName: "lock",
+		priority:     "60",
+		consolidator: querypb.ExecuteOptions_CONSOLIDATOR_DISABLED,
+	}, {
+		sql:          "select id from user where id = 1",
+		workloadName: "app",
+		priority:     "10",
+		consolidator: querypb.ExecuteOptions_CONSOLIDATOR_DISABLED,
+	}}
+	for _, tc := range tests {
+		sbc1.ClearOptions()
+		var err error
+		if tc.stream {
+			err = executor.StreamExecute(ctx, nil, "TestExecuteStream", session, tc.sql, nil, false, func(*sqltypes.Result) error { return nil })
+		} else {
+			_, err = executorExecSession(ctx, executor, session, tc.sql, nil)
+		}
+		require.NoError(t, err)
+
+		options := sbc1.GetOptions()
+		require.Len(t, options, 1, tc.sql)
+		assert.Equal(t, tc.workloadName, options[0].GetWorkloadName(), tc.sql)
+		assert.Equal(t, tc.priority, options[0].GetPriority(), tc.sql)
+		assert.Equal(t, tc.consolidator, options[0].GetConsolidator(), tc.sql)
+	}
+	assert.Truef(t, proto.Equal(sessionOptions, session.Options), "session options changed to %v", session.Options)
+}
+
+// TestNestedStatementsKeepStatementOptions checks that the statements that
+// VTGate runs on a statement's behalf use the statement's execute options, and
+// that they don't change the options of the statement's own queries.
+func TestNestedStatementsKeepStatementOptions(t *testing.T) {
+	tests := []struct {
+		name string
+		// inTransaction runs sql in a transaction, where a DML that reaches
+		// several shards first takes a savepoint.
+		inTransaction bool
+		sql           string
+		// delayShard1 makes the first shard answer after the statement's
+		// timeout, so that VTGate reverts the DML on the other one.
+		delayShard1 bool
+		// failShard1 makes the DML fail on the first shard, so that VTGate
+		// reverts it on the other one on the statement's own context.
+		failShard1 bool
+		// nested is a query that VTGate runs on the statement's behalf.
+		nested string
+		// timeouts are the authoritative timeouts of the queries that start
+		// with each key.
+		timeouts map[string]int64
+	}{{
+		name:   "lookup vindex insert",
+		sql:    "insert /*vt+ WORKLOAD_NAME=load PRIORITY=50 */ into user(id, v, name) values (1, 2, 'myname')",
+		nested: "insert into name_user_map",
+	}, {
+		name:          "savepoint",
+		inTransaction: true,
+		sql:           "update /*vt+ WORKLOAD_NAME=load PRIORITY=50 */ user set a = 2",
+		nested:        "savepoint",
+	}, {
+		name:          "revert after the statement timed out",
+		inTransaction: true,
+		sql:           "update /*vt+ WORKLOAD_NAME=load PRIORITY=50 QUERY_TIMEOUT_MS=50 */ user set a = 2",
+		delayShard1:   true,
+		nested:        "rollback to",
+		// The revert doesn't get the timeout that the statement ran out of.
+		timeouts: map[string]int64{"update": 50, "rollback to": 0},
+	}, {
+		name:          "revert after a shard failed",
+		inTransaction: true,
+		sql:           "update /*vt+ WORKLOAD_NAME=load PRIORITY=50 QUERY_TIMEOUT_MS=10000 */ user set a = 2",
+		failShard1:    true,
+		nested:        "rollback to",
+		// A revert on the statement's own context keeps its timeout, as the
+		// savepoint does.
+		timeouts: map[string]int64{"update": 10000, "savepoint": 10000, "rollback to": 10000},
+	}}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			executor, sbc1, sbc2, sbclookup, ctx := createExecutorEnv(t)
+			session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: "@primary"})
+			if tc.inTransaction {
+				session = econtext.NewSafeSession(&vtgatepb.Session{TargetString: "@primary"})
+				_, err := executorExecSession(ctx, executor, session, "begin", nil)
+				require.NoError(t, err)
+			}
+			if tc.delayShard1 {
+				sbc1.ExecDelayResponse = time.Second
+			}
+			if tc.failShard1 {
+				sbc1.MustFailExecute[sqlparser.StmtUpdate] = 1
+			}
+
+			_, err := executorExecSession(ctx, executor, session, tc.sql, nil)
+			if tc.delayShard1 || tc.failShard1 {
+				require.ErrorContains(t, err, vterrors.RevertedPartialExec)
+			} else {
+				require.NoError(t, err)
+			}
+
+			var queries []string
+			for _, sbc := range []*sandboxconn.SandboxConn{sbc1, sbc2, sbclookup} {
+				options := sbc.GetOptions()
+				require.Len(t, options, len(sbc.GetQueries()))
+				for i, q := range sbc.GetQueries() {
+					queries = append(queries, q.Sql)
+					assert.Equal(t, "load", options[i].GetWorkloadName(), q.Sql)
+					assert.Equal(t, "50", options[i].GetPriority(), q.Sql)
+					for prefix, timeout := range tc.timeouts {
+						if strings.HasPrefix(q.Sql, prefix) {
+							assert.Equal(t, timeout, options[i].GetAuthoritativeTimeout(), q.Sql)
+						}
+					}
+				}
+			}
+			assert.True(t, slices.ContainsFunc(queries, func(q string) bool { return strings.HasPrefix(q, tc.nested) }), "no %q in %v", tc.nested, queries)
+		})
+	}
+}
+
+// TestCachedPlanUsesRequestHints checks that a request that finds its plan in
+// the cache uses its own comment directives and SQL, not those of the request
+// that built the plan. Requests that share a plan have the same directives
+// today, so the test gives the cached plan other ones.
+func TestCachedPlanUsesRequestHints(t *testing.T) {
+	executor, sbc1, _, _, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: "@primary"})
+	sql := "select /*vt+ WORKLOAD_NAME=report PRIORITY=50 */ id from user where id = 1"
+
+	_, err := executorExecSession(ctx, executor, session, sql, nil)
+	require.NoError(t, err)
+	var plan *engine.Plan
+	require.Eventually(t, func() bool {
+		executor.ForEachPlan(func(p *engine.Plan) bool {
+			if strings.Contains(p.Original, "WORKLOAD_NAME=report") {
+				plan = p
+			}
+			return true
+		})
+		return plan != nil
+	}, 30*time.Second, 10*time.Millisecond)
+	normalized := plan.Original
+	plan.QueryHints = sqlparser.QueryHints{Workload: "other", Priority: "99"}
+	plan.Original = "select /*vt+ WORKLOAD_NAME=other PRIORITY=99 */ id from `user` where id = :id"
+
+	logChan := executor.queryLogger.Subscribe("Test")
+	t.Cleanup(func() { executor.queryLogger.Unsubscribe(logChan) })
+	sbc1.ClearOptions()
+	_, err = executorExecSession(ctx, executor, session, sql, nil)
+	require.NoError(t, err)
+
+	options := sbc1.GetOptions()
+	require.Len(t, options, 1)
+	assert.Equal(t, "report", options[0].GetWorkloadName())
+	assert.Equal(t, "50", options[0].GetPriority())
+	logStats := testQueryLog(t, executor, logChan, "TestExecute", "SELECT", normalized, 1)
+	assert.True(t, logStats.CachedPlan)
+}
+
+// TestPreparedStatementDirectives checks that the comment directives of a
+// prepared statement apply to its execution, and that the session doesn't
+// keep them. VTGate looks up the plan of a binary protocol prepared statement
+// by the statement's text, and plans the prepared text again for each SQL
+// EXECUTE.
+func TestPreparedStatementDirectives(t *testing.T) {
+	t.Run("binary protocol", func(t *testing.T) {
+		executor, sbc1, _, _, ctx := createExecutorEnv(t)
+		session := &vtgatepb.Session{TargetString: "@primary", Autocommit: true}
+		sql := "select /*vt+ WORKLOAD_NAME=report PRIORITY=50 */ id from user where id = :v1"
+		bv := map[string]*querypb.BindVariable{"v1": sqltypes.Int64BindVariable(1)}
+
+		_, _, err := executorPrepare(ctx, executor, session, sql)
+		require.NoError(t, err)
+		options := sbc1.GetOptions()
+		require.Len(t, options, 1)
+		assert.Equal(t, "report", options[0].GetWorkloadName())
+		assert.Equal(t, "50", options[0].GetPriority())
+		require.Eventually(t, func() bool {
+			cached := false
+			executor.ForEachPlan(func(p *engine.Plan) bool {
+				cached = cached || strings.Contains(p.Original, "WORKLOAD_NAME=report")
+				return true
+			})
+			return cached
+		}, 30*time.Second, 10*time.Millisecond)
+
+		logChan := executor.queryLogger.Subscribe("Test")
+		t.Cleanup(func() { executor.queryLogger.Unsubscribe(logChan) })
+		sbc1.ClearOptions()
+		_, err = executor.Execute(ctx, nil, "TestExecute", econtext.NewSafeSession(session), sql, bv, true)
+		require.NoError(t, err)
+
+		options = sbc1.GetOptions()
+		require.Len(t, options, 1)
+		assert.Equal(t, "report", options[0].GetWorkloadName())
+		assert.Equal(t, "50", options[0].GetPriority())
+		logStats := testQueryLog(t, executor, logChan, "TestExecute", "SELECT", sql, 1)
+		assert.True(t, logStats.CachedPlan)
+		assert.Nil(t, session.Options)
+	})
+
+	t.Run("SQL PREPARE and EXECUTE", func(t *testing.T) {
+		executor, sbc1, _, _, ctx := createExecutorEnv(t)
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: "@primary"})
+		for _, sql := range []string{
+			"prepare s1 from 'select /*vt+ WORKLOAD_NAME=a PRIORITY=10 QUERY_TIMEOUT_MS=1000 */ id from user where id = 1'",
+			"prepare s2 from 'select /*vt+ WORKLOAD_NAME=b PRIORITY=20 CONSOLIDATOR=enabled */ id from user where id = 1'",
+			"prepare s3 from 'select /*vt+ WORKLOAD_NAME=c */ id from user where id = ?'",
+			"set @id = 1",
+		} {
+			_, err := executorExecSession(ctx, executor, session, sql, nil)
+			require.NoError(t, err)
+		}
+
+		tests := []struct {
+			sql          string
+			stream       bool
+			workloadName string
+			priority     string
+			consolidator querypb.ExecuteOptions_Consolidator
+			timeout      int64
+		}{
+			{sql: "execute s1", workloadName: "a", priority: "10", timeout: 1000},
+			{sql: "execute s2", workloadName: "b", priority: "20", consolidator: querypb.ExecuteOptions_CONSOLIDATOR_ENABLED},
+			{sql: "execute s1", workloadName: "a", priority: "10", timeout: 1000},
+			{sql: "execute s3 using @id", workloadName: "c"},
+			{sql: "execute s2", stream: true, workloadName: "b", priority: "20", consolidator: querypb.ExecuteOptions_CONSOLIDATOR_ENABLED},
+			{sql: "select id from user where id = 1"},
+		}
+		for _, tc := range tests {
+			sbc1.ClearOptions()
+			var err error
+			if tc.stream {
+				err = executor.StreamExecute(ctx, nil, "TestExecuteStream", session, tc.sql, nil, false, func(*sqltypes.Result) error { return nil })
+			} else {
+				_, err = executorExecSession(ctx, executor, session, tc.sql, nil)
+			}
+			require.NoError(t, err, tc.sql)
+
+			options := sbc1.GetOptions()
+			require.Len(t, options, 1, tc.sql)
+			assert.Equal(t, tc.workloadName, options[0].GetWorkloadName(), tc.sql)
+			assert.Equal(t, tc.priority, options[0].GetPriority(), tc.sql)
+			assert.Equal(t, tc.consolidator, options[0].GetConsolidator(), tc.sql)
+			assert.Equal(t, tc.timeout, options[0].GetAuthoritativeTimeout(), tc.sql)
+		}
+		assert.Nil(t, session.Options)
+	})
 }
 
 func TestPassthroughDDL(t *testing.T) {
@@ -2470,6 +2798,134 @@ func TestExecutorOtherAdmin(t *testing.T) {
 			assert.Emptyf(t, diff, "stmt: %s\ntc: %+v\n-want,+got:\n%s", stmt, tc, diff)
 		}
 	}
+}
+
+// TestExecutorRewritesDoubleSlashComments checks that a statement that vtgate
+// forwards as written reaches the tablet with each "//" comment rewritten to
+// "#/", so that MySQL skips the text that Vitess skipped.
+func TestExecutorRewritesDoubleSlashComments(t *testing.T) {
+	executor, _, _, sbclookup, _ := createExecutorEnv(t)
+
+	_, err := executorExec(t.Context(), executor, &vtgatepb.Session{TargetString: KsTestUnsharded}, "repair table t1 //*x*/ , t2\n", nil)
+	require.NoError(t, err)
+	queries := sbclookup.GetQueries()
+	require.Len(t, queries, 1)
+	assert.Equal(t, "repair table t1 #/*x*/ , t2", queries[0].Sql)
+}
+
+// doubleSlashWarnings returns the warnings in the session that report a
+// deprecated // comment.
+func doubleSlashWarnings(session *vtgatepb.Session) []*querypb.QueryWarning {
+	var found []*querypb.QueryWarning
+	for _, w := range session.Warnings {
+		if w.Code == uint32(sqlerror.ERWarnDeprecatedSyntax) {
+			found = append(found, w)
+		}
+	}
+	return found
+}
+
+// TestExecutorCountsDoubleSlashComments checks that each executed statement
+// that uses a // comment is counted and warned about once, and that preparing
+// a statement is not.
+func TestExecutorCountsDoubleSlashComments(t *testing.T) {
+	executor, _, _, _, _ := createExecutorEnv(t)
+	ctx := t.Context()
+	before := warnings.Counts()["DoubleSlashComment"]
+
+	t.Run("execute", func(t *testing.T) {
+		session := &vtgatepb.Session{TargetString: KsTestUnsharded}
+		_, err := executorExec(ctx, executor, session, "select id from music_user_map where id = 1 // x", nil)
+		require.NoError(t, err)
+		assert.Equal(t, before+1, warnings.Counts()["DoubleSlashComment"])
+		require.Len(t, doubleSlashWarnings(session), 1)
+		assert.Equal(t, "'// comment' is deprecated and will be removed in a future release. Please use '-- ', '#' or '/* */' instead", doubleSlashWarnings(session)[0].Message)
+
+		// The next statement clears the warning.
+		_, err = executorExec(ctx, executor, session, "select id from music_user_map where id = 1 -- x", nil)
+		require.NoError(t, err)
+		assert.Equal(t, before+1, warnings.Counts()["DoubleSlashComment"])
+		assert.Empty(t, doubleSlashWarnings(session))
+	})
+
+	t.Run("show warnings", func(t *testing.T) {
+		session := &vtgatepb.Session{TargetString: KsTestUnsharded}
+		_, err := executorExec(ctx, executor, session, "select id from music_user_map where id = 1 // x", nil)
+		require.NoError(t, err)
+		qr, err := executorExec(ctx, executor, session, "show warnings", nil)
+		require.NoError(t, err)
+		require.Len(t, qr.Rows, 1)
+		assert.Contains(t, qr.Rows[0][2].ToString(), "'// comment' is deprecated")
+
+		// A SHOW that has the comment neither counts nor adds a warning.
+		session = &vtgatepb.Session{TargetString: KsTestUnsharded}
+		before := warnings.Counts()["DoubleSlashComment"]
+		_, err = executorExec(ctx, executor, session, "show warnings // x", nil)
+		require.NoError(t, err)
+		assert.Empty(t, doubleSlashWarnings(session))
+		assert.Equal(t, before+1, warnings.Counts()["DoubleSlashComment"])
+	})
+
+	t.Run("binary protocol prepare", func(t *testing.T) {
+		session := &vtgatepb.Session{TargetString: KsTestUnsharded}
+		before := warnings.Counts()["DoubleSlashComment"]
+		sql := "select id from music_user_map where id = :v1 // x"
+		bv := map[string]*querypb.BindVariable{"v1": sqltypes.Int64BindVariable(1)}
+
+		_, _, err := executorPrepare(ctx, executor, session, sql)
+		require.NoError(t, err)
+		assert.Equal(t, before, warnings.Counts()["DoubleSlashComment"])
+		assert.Empty(t, doubleSlashWarnings(session))
+
+		_, err = executor.Execute(ctx, nil, "TestExecute", econtext.NewSafeSession(session), sql, bv, true)
+		require.NoError(t, err)
+		assert.Equal(t, before+1, warnings.Counts()["DoubleSlashComment"])
+		assert.Len(t, doubleSlashWarnings(session), 1)
+
+		_, err = executor.Execute(ctx, nil, "TestExecute", econtext.NewSafeSession(session), sql, bv, true)
+		require.NoError(t, err)
+		assert.Equal(t, before+2, warnings.Counts()["DoubleSlashComment"])
+	})
+
+	t.Run("SQL prepare", func(t *testing.T) {
+		session := econtext.NewSafeSession(&vtgatepb.Session{TargetString: KsTestUnsharded})
+		before := warnings.Counts()["DoubleSlashComment"]
+
+		// The session keeps the rewritten text, so PREPARE is where the
+		// comment is counted and warned about.
+		_, err := executorExecSession(ctx, executor, session, "prepare p from 'select id from music_user_map where id = ? // x'", nil)
+		require.NoError(t, err)
+		assert.Equal(t, before+1, warnings.Counts()["DoubleSlashComment"])
+		assert.Len(t, doubleSlashWarnings(session.Session), 1)
+
+		_, err = executorExecSession(ctx, executor, session, "set @id = 1", nil)
+		require.NoError(t, err)
+		_, err = executorExecSession(ctx, executor, session, "execute p using @id", nil)
+		require.NoError(t, err)
+		assert.Equal(t, before+1, warnings.Counts()["DoubleSlashComment"])
+		assert.Empty(t, doubleSlashWarnings(session.Session))
+	})
+}
+
+// TestExecutorCountsDoubleSlashCommentsOnceOnRetry checks that a statement
+// that VTGate retries after a denied-tables error is counted once, and that
+// the client gets one warning.
+func TestExecutorCountsDoubleSlashCommentsOnceOnRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		executor, sbc1, _, _, ctx := createExecutorEnv(t)
+		sbc1.EphemeralShardErr = errors.New("enforce denied tables")
+
+		oldTimeout := vschemaWaitTimeout
+		vschemaWaitTimeout = 500 * time.Millisecond
+		t.Cleanup(func() { vschemaWaitTimeout = oldTimeout })
+
+		before := warnings.Counts()["DoubleSlashComment"]
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: "@primary"})
+		_, err := executorExecSession(ctx, executor, session, "select * from user // x", nil)
+		require.NoError(t, err)
+		assert.Equal(t, before+1, warnings.Counts()["DoubleSlashComment"])
+		assert.Len(t, doubleSlashWarnings(session.Session), 1)
+	})
 }
 
 func TestExecutorSavepointInTx(t *testing.T) {
@@ -3717,4 +4173,49 @@ func TestExecutorShowShards(t *testing.T) {
 			assert.Truef(t, tt.want.Equal(got), "Results got - %v", got)
 		})
 	}
+}
+
+// TestExecutorShowIgnoredWhereClause checks that the ignored where clause of
+// SHOW VITESS_SHARDS and SHOW VITESS_TABLETS stays out of the log.
+func TestExecutorShowIgnoredWhereClause(t *testing.T) {
+	logs := logtest.Capture(t, slog.LevelInfo)
+	executor, _, _, _, ctx := createExecutorEnv(t)
+	session := econtext.NewSafeSession(&vtgatepb.Session{TargetString: "@primary"})
+
+	for _, tc := range []struct {
+		query, msg string
+	}{{
+		query: "show vitess_shards where keyspace = 'where-sentinel'",
+		msg:   "SHOW VITESS_SHARDS where clause. Ignoring this (for now).",
+	}, {
+		query: "show vitess_tablets where hostname = 'where-sentinel'",
+		msg:   "SHOW VITESS_TABLETS where clause. Ignoring this (for now).",
+	}} {
+		_, err := executorExecSession(ctx, executor, session, tc.query, nil)
+		require.NoError(t, err, tc.query)
+		record := logs.Record(t, tc.msg)
+		assert.Equal(t, "INFO", record["level"])
+	}
+
+	assert.NotContains(t, logs.String(), "sentinel")
+	assert.NotContains(t, logs.String(), "0x")
+}
+
+func TestExecutorShowReplicationStatusNoResult(t *testing.T) {
+	logs := logtest.Capture(t, slog.LevelInfo)
+	executor, _, replica := createExecutorEnvWithPrimaryReplicaConn(t, t.Context(), 0)
+	replica.SetResults([]*sqltypes.Result{nil})
+	session := econtext.NewSafeSession(&vtgatepb.Session{TargetString: "@primary"})
+
+	_, err := executorExecSession(t.Context(), executor, session, "show vitess_replication_status", nil)
+	require.NoError(t, err)
+
+	// The tablet returned no result and no error, so there's no error to log.
+	record := logs.Record(t, "Could not get replication status")
+	assert.Equal(t, "WARN", record["level"])
+	assert.Equal(t, topoproto.TabletAliasString(replica.Tablet().Alias), record["tablet"])
+	assert.NotEmpty(t, record["tablet_host_port"])
+	assert.NotContains(t, record, "error")
+	assert.NotContains(t, record, "error_code")
+	assert.NotContains(t, logs.String(), "<nil>")
 }

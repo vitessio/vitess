@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vtgate/evalengine"
@@ -28,6 +29,7 @@ import (
 	"vitess.io/vitess/go/vt/log"
 
 	"vitess.io/vitess/go/mysql/sqlerror"
+	"vitess.io/vitess/go/sqlescape"
 	"vitess.io/vitess/go/sqltypes"
 
 	"vitess.io/vitess/go/mysql/collations"
@@ -63,6 +65,16 @@ func encodeString(in string) string {
 	return sqltypes.EncodeStringSQL(in)
 }
 
+// buildAnalyzeTableQuery returns the statement that updates the statistics of
+// dbName.tableName. Both names are escaped before the statement text exists: a
+// table name can hold a back quote, which would otherwise end the identifier and
+// make the rest of the name part of the statement, naming other tables or adding
+// histogram clauses. The statement is built only here, with no package-level
+// template that a caller could fill with names that are not escaped.
+func buildAnalyzeTableQuery(dbName, tableName string) string {
+	return "analyze table " + sqlescape.EscapeID(dbName) + "." + sqlescape.EscapeID(tableName)
+}
+
 func pkColsToGroupByParams(pkCols []int, collationEnv *collations.Environment) []*engine.GroupByParams {
 	res := make([]*engine.GroupByParams, 0, len(pkCols))
 	for _, col := range pkCols {
@@ -96,7 +108,7 @@ func insertVDiffLog(ctx context.Context, dbClient binlogplayer.DBClient, vdiffID
 	query := "insert into _vt.vdiff_log(vdiff_id, message) values (%d, %s)"
 	query = fmt.Sprintf(query, vdiffID, encodeString(message))
 	if _, err := dbClient.ExecuteFetch(query, 1); err != nil {
-		log.Error(fmt.Sprintf("Error inserting into _vt.vdiff_log: %v", err))
+		log.Error("Error inserting into _vt.vdiff_log", slog.Int64("vdiff_id", vdiffID), slog.Any("error", err))
 	}
 }
 

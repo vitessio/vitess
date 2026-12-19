@@ -88,7 +88,8 @@ var (
 	commitMode       = stats.NewTimings("CommitModeTimings", "Commit Mode Time", "mode")
 	commitUnresolved = stats.NewCounter("CommitUnresolved", "Atomic Commit failed to conclude after commit decision is made")
 
-	exceedMemoryRowsLogger = logutil.NewThrottledLogger("ExceedMemoryRows", 1*time.Minute)
+	exceedMemoryRowsLogger    = logutil.NewThrottledLogger("ExceedMemoryRows", 1*time.Minute)
+	doubleSlashCommentsLogger = logutil.NewThrottledLogger("DoubleSlashComments", 1*time.Minute)
 
 	errorTransform errorTransformer = nullErrorTransformer{}
 )
@@ -291,7 +292,10 @@ func (e *Executor) Execute(
 			piiSafeSQL = logStats.StmtType
 		}
 		warningMsg := fmt.Sprintf("%q exceeds warning threshold of max memory rows: %v. Actual memory rows: %v", piiSafeSQL, warnMemoryRows, len(result.Rows))
-		exceedMemoryRowsLogger.Warningf(warningMsg)
+		exceedMemoryRowsLogger.Warn("query exceeds warning threshold of max memory rows",
+			slog.String("query", piiSafeSQL),
+			slog.Int("warn_memory_rows", warnMemoryRows),
+			slog.Int("row_count", len(result.Rows)))
 		safeSession.RecordWarning(&querypb.QueryWarning{
 			Code:    uint32(sqlerror.EROutOfMemory),
 			Message: warningMsg,
@@ -499,7 +503,10 @@ func (e *Executor) StreamExecute(
 			piiSafeSQL = logStats.StmtType
 		}
 		warningMsg := fmt.Sprintf("%q exceeds warning threshold of max memory rows: %v. Actual memory rows: %v", piiSafeSQL, warnMemoryRows, srr.rowsReturned)
-		exceedMemoryRowsLogger.Warningf(warningMsg)
+		exceedMemoryRowsLogger.Warn("query exceeds warning threshold of max memory rows",
+			slog.String("query", piiSafeSQL),
+			slog.Int("warn_memory_rows", warnMemoryRows),
+			slog.Int("row_count", srr.rowsReturned))
 		safeSession.RecordWarning(&querypb.QueryWarning{
 			Code:    uint32(sqlerror.EROutOfMemory),
 			Message: warningMsg,
@@ -697,6 +704,12 @@ func (e *Executor) addNeededBindVars(vcursor *econtext.VCursorImpl, bindVarNeeds
 		val := udvMap[udv]
 		if val == nil {
 			val = sqltypes.NullBindVariable
+		}
+		// The session arrives over the wire with the request, so a
+		// user-defined variable is as caller-controlled as a request bind
+		// variable and gets the same check before it reaches a tablet.
+		if err := sqltypes.ValidateBindVariable(val); err != nil {
+			return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "user-defined variable @%s: %v", udv, err)
 		}
 		bindVars[sqlparser.UserDefinedVariableName+udv] = val
 	}
@@ -954,7 +967,7 @@ func (e *Executor) ShowShards(ctx context.Context, filter *sqlparser.ShowFilter,
 
 		if filter.Filter != nil {
 			// TODO build a query planner I guess? lol that should be fun
-			log.Info(fmt.Sprintf("SHOW VITESS_SHARDS where clause %+v. Ignoring this (for now).", filter.Filter))
+			log.Info("SHOW VITESS_SHARDS where clause. Ignoring this (for now).")
 		}
 
 		return keyspaceFilters, shardFilters
@@ -1038,7 +1051,7 @@ func (e *Executor) ShowTablets(filter *sqlparser.ShowFilter) (*sqltypes.Result, 
 		}
 
 		if filter.Filter != nil {
-			log.Info(fmt.Sprintf("SHOW VITESS_TABLETS where clause: %+v. Ignoring this (for now).", filter.Filter))
+			log.Info("SHOW VITESS_TABLETS where clause. Ignoring this (for now).")
 		}
 
 		return filters
@@ -1117,7 +1130,7 @@ func (e *Executor) ShowVitessReplicationStatus(ctx context.Context, filter *sqlp
 			tabletHostPort := ts.GetTabletHostPort()
 			throttlerStatus, err := getTabletThrottlerStatus(tabletHostPort)
 			if err != nil {
-				log.Warn(fmt.Sprintf("Could not get throttler status from %s: %v", topoproto.TabletAliasString(ts.Tablet.Alias), err))
+				log.Warn("Could not get throttler status", slog.String("tablet", topoproto.TabletAliasString(ts.Tablet.Alias)), slog.Any("error", err))
 			}
 
 			replSourceHost := ""
@@ -1143,7 +1156,14 @@ func (e *Executor) ShowVitessReplicationStatus(ctx context.Context, filter *sqlp
 			}
 			results, err := e.txConn.tabletGateway.Execute(ctx, nil, ts.Target, sql, nil, 0, 0, nil)
 			if err != nil || results == nil {
-				log.Warn(fmt.Sprintf("Could not get replication status from %s: %v", tabletHostPort, err))
+				attrs := []slog.Attr{
+					slog.String("tablet", topoproto.TabletAliasString(ts.Tablet.Alias)),
+					slog.String("tablet_host_port", tabletHostPort),
+				}
+				if err != nil {
+					attrs = append(attrs, slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
+				}
+				log.Warn("Could not get replication status", attrs...)
 			} else if row := results.Named().Row(); row != nil {
 				replSourceHost = row[sourceHostField].ToString()
 				replSourcePort, _ = row[sourcePortField].ToInt64()
@@ -1241,6 +1261,23 @@ func (e *Executor) ParseDestinationTarget(targetString string) (string, topodata
 	return econtext.ParseDestinationTarget(targetString, defaultTabletType, e.VSchema())
 }
 
+// countDoubleSlashComment counts a statement that uses a deprecated //
+// comment and logs it.
+func (e *Executor) countDoubleSlashComment() {
+	warnings.Add("DoubleSlashComment", 1)
+	doubleSlashCommentsLogger.Warn("a statement uses a // comment, which is deprecated and will be removed in a future release; use --, # or /* */ instead")
+}
+
+// doubleSlashCommentWarning is the warning that a client gets for a statement
+// that uses a // comment. It has the shape of MySQL's warning for deprecated
+// syntax.
+func doubleSlashCommentWarning() *querypb.QueryWarning {
+	return &querypb.QueryWarning{
+		Code:    uint32(sqlerror.ERWarnDeprecatedSyntax),
+		Message: "'// comment' is deprecated and will be removed in a future release. Please use '-- ', '#' or '/* */' instead",
+	}
+}
+
 func (e *Executor) fetchOrCreatePlan(
 	ctx context.Context,
 	safeSession *econtext.SafeSession,
@@ -1257,7 +1294,18 @@ func (e *Executor) fetchOrCreatePlan(
 		return nil, nil, nil, vterrors.VT13001("vschema not initialized")
 	}
 
-	query, comments := sqlparser.SplitMarginComments(queryString)
+	// Plans can forward the statement text to MySQL as written, so MySQL must
+	// skip every comment that Vitess skips.
+	queryString, rewritten := e.env.Parser().RewriteDoubleSlashComments(queryString)
+	// Count each executed statement once: a binary protocol prepare is
+	// counted when the statement is executed, and a retry after buffering
+	// shares the statement's logStats. A SQL PREPARE is counted by
+	// PlanPrepareStmt, as the session keeps the rewritten text.
+	if rewritten && isExecutePath && !logStats.DoubleSlashComment {
+		logStats.DoubleSlashComment = true
+		e.countDoubleSlashComment()
+	}
+	query, comments := e.env.Parser().SplitMarginComments(queryString)
 	vcursor, _ = e.newVCursor(safeSession, comments, logStats)
 
 	var setVarComment string
@@ -1271,8 +1319,12 @@ func (e *Executor) fetchOrCreatePlan(
 		plan, logStats.CachedPlan = e.plans.Get(planKey.Hash(), e.epoch.Load())
 	}
 
+	// The request's own hints and normalized SQL. A cached plan holds those
+	// of the request that built it.
+	var qh sqlparser.QueryHints
+	var normalized string
 	if plan == nil {
-		plan, logStats.CachedPlan, stmt, err = e.getCachedOrBuildPlan(ctx, vcursor, query, bindVars, setVarComment, parameterize, planKey, false)
+		plan, logStats.CachedPlan, stmt, qh, normalized, err = e.getCachedOrBuildPlan(ctx, vcursor, query, bindVars, setVarComment, parameterize, planKey, false)
 		if err != nil && preparedPlan && isExecutePath {
 			// The baseline plan failed to build, try to build an optimized plan
 			plan, err = e.tryOptimizedPlan(ctx, vcursor, bindVars, query, setVarComment, parameterize, planKey, plan, err)
@@ -1284,7 +1336,7 @@ func (e *Executor) fetchOrCreatePlan(
 
 	if shouldOptimizePlan(preparedPlan, isExecutePath, plan) {
 		vcursor.SetBindVars(bindVars)
-		optimizedPlan, _, _, err := e.getCachedOrBuildPlan(ctx, vcursor, query, bindVars, setVarComment, parameterize, planKey, true)
+		optimizedPlan, _, _, _, _, err := e.getCachedOrBuildPlan(ctx, vcursor, query, bindVars, setVarComment, parameterize, planKey, true)
 		if err == nil {
 			if sp, ok := optimizedPlan.Instructions.(*engine.PlanSwitcher); ok {
 				sp.Baseline = plan.Instructions
@@ -1295,10 +1347,19 @@ func (e *Executor) fetchOrCreatePlan(
 		}
 	}
 
-	// Apply query hints
-	e.applyQueryHints(vcursor, plan)
+	if preparedPlan {
+		// A prepared statement's plan is looked up by the statement's text,
+		// which may not have been parsed for this request. The key is the
+		// whole text, so the plan's hints and SQL are the request's own.
+		qh, normalized = plan.QueryHints, plan.Original
+	} else if _, ok := stmt.(*sqlparser.ExecuteStmt); ok {
+		// An EXECUTE's plan is built for each request, and holds the hints
+		// of the prepared statement that it runs.
+		qh = plan.QueryHints
+	}
+	e.applyQueryHints(ctx, vcursor, qh)
 
-	logStats.SQL = comments.Leading + plan.Original + comments.Trailing
+	logStats.SQL = comments.Leading + normalized + comments.Trailing
 	logStats.BindVariables = sqltypes.CopyBindVariables(bindVars)
 
 	return plan, vcursor, stmt, nil
@@ -1320,7 +1381,7 @@ func (e *Executor) tryOptimizedPlan(
 	prevErr error,
 ) (*engine.Plan, error) {
 	vcursor.SetBindVars(bindVars)
-	sPlan, _, _, err := e.getCachedOrBuildPlan(ctx, vcursor, baseQuery, bindVars, setVarComment, parameterize, planKey, true)
+	sPlan, _, _, _, _, err := e.getCachedOrBuildPlan(ctx, vcursor, baseQuery, bindVars, setVarComment, parameterize, planKey, true)
 	if err == nil {
 		if sp, ok := sPlan.Instructions.(*engine.PlanSwitcher); ok {
 			sp.BaselineErr = prevErr
@@ -1345,14 +1406,13 @@ func shouldOptimizePlan(preparedPlan, isExecutePath bool, plan *engine.Plan) boo
 		(plan.Type == engine.PlanJoinOp || plan.Type == engine.PlanComplex)
 }
 
-// applyQueryHints applies query hints to the vcursor
-func (e *Executor) applyQueryHints(vcursor *econtext.VCursorImpl, plan *engine.Plan) {
-	qh := plan.QueryHints
+// applyQueryHints applies the request's query hints to the vcursor. The
+// hints that become execute options are applied to the calls that the
+// statement makes, not to the session.
+func (e *Executor) applyQueryHints(ctx context.Context, vcursor *econtext.VCursorImpl, qh sqlparser.QueryHints) {
 	vcursor.SetIgnoreMaxMemoryRows(qh.IgnoreMaxMemoryRows)
-	vcursor.SetConsolidator(qh.Consolidator)
-	vcursor.SetWorkloadName(qh.Workload)
-	vcursor.SetPriority(qh.Priority)
 	vcursor.SetExecQueryTimeout(qh.Timeout)
+	vcursor.SetStatementOptions(ctx, qh)
 }
 
 func (e *Executor) getCachedOrBuildPlan(
@@ -1364,10 +1424,10 @@ func (e *Executor) getCachedOrBuildPlan(
 	parameterize bool,
 	planKey engine.PlanKey,
 	ignoreCache bool,
-) (plan *engine.Plan, cached bool, stmt sqlparser.Statement, err error) {
+) (plan *engine.Plan, cached bool, stmt sqlparser.Statement, qh sqlparser.QueryHints, normalized string, err error) {
 	stmt, reservedVars, err := parseAndValidateQuery(query, e.env.Parser())
 	if err != nil {
-		return nil, false, nil, err
+		return nil, false, nil, qh, "", err
 	}
 
 	preparedPlan := planKey.Query != ""
@@ -1383,7 +1443,7 @@ func (e *Executor) getCachedOrBuildPlan(
 		// statement with NULL field types.
 		switch stmt.(type) {
 		case *sqlparser.PrepareStmt, *sqlparser.ExecuteStmt, *sqlparser.DeallocateStmt:
-			return nil, false, nil, vterrors.NewErrorf(vtrpcpb.Code_UNIMPLEMENTED, vterrors.UnsupportedPS, "This command is not supported in the prepared statement protocol yet")
+			return nil, false, nil, qh, "", vterrors.NewErrorf(vtrpcpb.Code_UNIMPLEMENTED, vterrors.UnsupportedPS, "This command is not supported in the prepared statement protocol yet")
 		}
 	}
 
@@ -1393,9 +1453,9 @@ func (e *Executor) getCachedOrBuildPlan(
 		}
 	}()
 
-	qh, err := sqlparser.BuildQueryHints(stmt)
+	qh, err = sqlparser.BuildQueryHints(stmt)
 	if err != nil {
-		return nil, false, nil, err
+		return nil, false, nil, qh, "", err
 	}
 
 	if qh.ForeignKeyChecks == nil {
@@ -1426,7 +1486,7 @@ func (e *Executor) getCachedOrBuildPlan(
 		vcursor,
 	)
 	if err != nil {
-		return nil, false, nil, err
+		return nil, false, nil, qh, "", err
 	}
 	stmt = rewriteASTResult.AST
 	bindVarNeeds := rewriteASTResult.BindVarNeeds
@@ -1443,10 +1503,10 @@ func (e *Executor) getCachedOrBuildPlan(
 		plan, cached, err = e.plans.GetOrLoad(planKey.Hash(), e.epoch.Load(), func() (*engine.Plan, error) {
 			return e.buildStatement(ctx, vcursor, query, stmt, reservedVars, bindVarNeeds, qh, paramsCount)
 		})
-		return plan, cached, stmt, err
+		return plan, cached, stmt, qh, query, err
 	}
 	plan, err = e.buildStatement(ctx, vcursor, query, stmt, reservedVars, bindVarNeeds, qh, paramsCount)
-	return plan, false, stmt, err
+	return plan, false, stmt, qh, query, err
 }
 
 func buildPlanKey(ctx context.Context, vcursor *econtext.VCursorImpl, query string, setVarComment string) engine.PlanKey {
@@ -1506,7 +1566,11 @@ func (e *Executor) buildStatement(
 
 	plan.ParamsCount = paramsCount
 	plan.Warnings = vcursor.GetAndEmptyWarnings()
-	plan.QueryHints = qh
+	// An EXECUTE has no directives of its own: it runs with those of the
+	// prepared statement, which BuildFromStmt gave the plan.
+	if _, ok := stmt.(*sqlparser.ExecuteStmt); !ok {
+		plan.QueryHints = qh
+	}
 
 	err = e.checkThatPlanIsValid(stmt, plan)
 	return plan, err
@@ -1808,6 +1872,7 @@ func (e *Executor) handlePrepare(ctx context.Context, safeSession *econtext.Safe
 		return nil, 0, err
 	}
 
+	ctx = econtext.WithStatementOptions(ctx, vcursor.StatementOptions())
 	qr, err := plan.Instructions.GetFields(ctx, vcursor, bindVars)
 	logStats.ExecuteTime = time.Since(execStart)
 	if err != nil {
@@ -1885,6 +1950,15 @@ func (e *Executor) ExecuteVStream(ctx context.Context, rss []*srvtopo.ResolvedSh
 }
 
 func (e *Executor) startVStream(ctx context.Context, rss []*srvtopo.ResolvedShard, filter *binlogdatapb.Filter, gtid string, callback func(evs []*binlogdatapb.VEvent) error) error {
+	vs, err := e.newSQLVStream(ctx, rss, filter, gtid, callback)
+	if err != nil {
+		return err
+	}
+	_ = vs.stream(ctx)
+	return nil
+}
+
+func (e *Executor) newSQLVStream(ctx context.Context, rss []*srvtopo.ResolvedShard, filter *binlogdatapb.Filter, gtid string, callback func(evs []*binlogdatapb.VEvent) error) (*vstream, error) {
 	shardGtids := make([]*binlogdatapb.ShardGtid, 0, len(rss))
 	for _, rs := range rss {
 		shardGtid := &binlogdatapb.ShardGtid{
@@ -1899,13 +1973,14 @@ func (e *Executor) startVStream(ctx context.Context, rss []*srvtopo.ResolvedShar
 	}
 	ts, err := e.serv.GetTopoServer()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	vsm := newVStreamManager(e.resolver.resolver, e.serv, e.cell)
-	vs := &vstream{
+	return &vstream{
 		vgtid:              vgtid,
 		tabletType:         topodatapb.TabletType_PRIMARY,
+		callerPrincipal:    vstreamCallerPrincipal(ctx),
 		filter:             filter,
 		send:               callback,
 		resolver:           e.resolver.resolver,
@@ -1916,9 +1991,7 @@ func (e *Executor) startVStream(ctx context.Context, rss []*srvtopo.ResolvedShar
 		eventCh:            make(chan []*binlogdatapb.VEvent),
 		ts:                 ts,
 		copyCompletedShard: make(map[string]struct{}),
-	}
-	_ = vs.stream(ctx)
-	return nil
+	}, nil
 }
 
 func (e *Executor) checkThatPlanIsValid(stmt sqlparser.Statement, plan *engine.Plan) error {
@@ -1992,6 +2065,13 @@ func (e *Executor) PlanPrepareStmt(ctx context.Context, safeSession *econtext.Sa
 	plan, _, _, err := e.fetchOrCreatePlan(ctx, safeSession, query, nil, false, true, lStats, false)
 	if err != nil {
 		return nil, err
+	}
+	// The session keeps the rewritten text of the statement, so this is the
+	// only time that a SQL PREPARE can be counted. Its statement clears the
+	// session warnings before it runs, so the warning stays.
+	if _, rewritten := e.env.Parser().RewriteDoubleSlashComments(query); rewritten {
+		e.countDoubleSlashComment()
+		safeSession.RecordWarning(doubleSlashCommentWarning())
 	}
 	return plan, nil
 }

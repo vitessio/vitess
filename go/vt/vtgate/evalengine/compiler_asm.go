@@ -820,8 +820,10 @@ func (asm *assembler) Convert_TB(offset int) {
 
 func (asm *assembler) Convert_jB(offset int) {
 	asm.emit(func(env *ExpressionEnv) int {
-		arg := env.vm.stack[env.vm.sp-offset].(*evalJSON)
-		env.vm.stack[env.vm.sp-offset] = env.vm.arena.newEvalBool(arg.ToBoolean())
+		arg := env.vm.stack[env.vm.sp-offset]
+		if arg != nil {
+			env.vm.stack[env.vm.sp-offset] = env.vm.arena.newEvalBool(arg.(*evalJSON).ToBoolean())
+		}
 		return 1
 	}, "CONV JSON(SP-%d), BOOL", offset)
 }
@@ -893,7 +895,7 @@ func (asm *assembler) Convert_fB(offset int) {
 func (asm *assembler) Convert_fj(offset int) {
 	asm.emit(func(env *ExpressionEnv) int {
 		arg := env.vm.stack[env.vm.sp-offset].(*evalFloat)
-		env.vm.stack[env.vm.sp-offset] = evalConvert_fj(arg)
+		env.vm.stack[env.vm.sp-offset], env.vm.err = evalConvert_fj(arg)
 		return 1
 	}, "CONV FLOAT64(SP-%d), JSON")
 }
@@ -2703,6 +2705,14 @@ func (asm *assembler) Fn_LUCASE(upcase bool) {
 	}
 }
 
+func (asm *assembler) Fn_LUCASE_j(upcase bool) {
+	asm.emit(func(env *ExpressionEnv) int {
+		arg := env.vm.stack[env.vm.sp-1].(*evalJSON)
+		env.vm.stack[env.vm.sp-1] = env.vm.arena.newEvalText(changeCaseJSON(arg, upcase), collationJSON)
+		return 1
+	}, "FN LUCASE JSON(SP-1)")
+}
+
 func (asm *assembler) Fn_MULTICMP_b(args int, lessThan bool) {
 	asm.adjustStack(-(args - 1))
 
@@ -3089,7 +3099,7 @@ func (asm *assembler) Fn_LTRIM2(col collations.TypedCollation) {
 		str := env.vm.stack[env.vm.sp-2].(*evalBytes)
 		pat := env.vm.stack[env.vm.sp-1].(*evalBytes)
 		str.tt = int16(sqltypes.VarChar)
-		str.bytes = bytes.TrimPrefix(str.bytes, pat.bytes)
+		str.bytes = trimLeftRepeated(str.bytes, pat.bytes)
 		str.col = col
 		env.vm.sp--
 		return 1
@@ -3102,7 +3112,7 @@ func (asm *assembler) Fn_RTRIM2(col collations.TypedCollation) {
 		str := env.vm.stack[env.vm.sp-2].(*evalBytes)
 		pat := env.vm.stack[env.vm.sp-1].(*evalBytes)
 		str.tt = int16(sqltypes.VarChar)
-		str.bytes = bytes.TrimSuffix(str.bytes, pat.bytes)
+		str.bytes = trimRightRepeated(str.bytes, pat.bytes)
 		str.col = col
 		env.vm.sp--
 		return 1
@@ -3115,7 +3125,7 @@ func (asm *assembler) Fn_TRIM2(col collations.TypedCollation) {
 		str := env.vm.stack[env.vm.sp-2].(*evalBytes)
 		pat := env.vm.stack[env.vm.sp-1].(*evalBytes)
 		str.tt = int16(sqltypes.VarChar)
-		str.bytes = bytes.TrimPrefix(bytes.TrimSuffix(str.bytes, pat.bytes), pat.bytes)
+		str.bytes = trimRightRepeated(trimLeftRepeated(str.bytes, pat.bytes), pat.bytes)
 		str.col = col
 		env.vm.sp--
 		return 1

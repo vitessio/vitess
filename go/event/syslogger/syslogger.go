@@ -52,6 +52,7 @@ package syslogger
 
 import (
 	"fmt"
+	"log/slog"
 	"log/syslog"
 	"os"
 	"testing"
@@ -94,65 +95,61 @@ func listener(ev Syslogger) {
 		if writer != nil {
 			err = writer.Emerg(msg)
 		} else {
-			log.Error(msg)
+			log.Error("syslog event", slog.String("syslog_message", msg))
 		}
 	case syslog.LOG_ALERT:
 		if writer != nil {
 			err = writer.Alert(msg)
 		} else {
-			log.Error(msg)
+			log.Error("syslog event", slog.String("syslog_message", msg))
 		}
 	case syslog.LOG_CRIT:
 		if writer != nil {
 			err = writer.Crit(msg)
 		} else {
-			log.Error(msg)
+			log.Error("syslog event", slog.String("syslog_message", msg))
 		}
 	case syslog.LOG_ERR:
 		if writer != nil {
 			err = writer.Err(msg)
 		} else {
-			log.Error(msg)
+			log.Error("syslog event", slog.String("syslog_message", msg))
 		}
 	case syslog.LOG_WARNING:
 		if writer != nil {
 			err = writer.Warning(msg)
 		} else {
-			log.Warn(msg)
+			log.Warn("syslog event", slog.String("syslog_message", msg))
 		}
 	case syslog.LOG_NOTICE:
 		if writer != nil {
 			err = writer.Notice(msg)
 		} else {
-			log.Info(msg)
+			log.Info("syslog event", slog.String("syslog_message", msg))
 		}
 	case syslog.LOG_INFO:
 		if writer != nil {
 			err = writer.Info(msg)
 		} else {
-			log.Info(msg)
+			log.Info("syslog event", slog.String("syslog_message", msg))
 		}
 	case syslog.LOG_DEBUG:
 		if writer != nil {
 			err = writer.Debug(msg)
 		} else {
-			log.Info(msg)
+			log.Info("syslog event", slog.String("syslog_message", msg))
 		}
 	default:
 		err = fmt.Errorf("invalid syslog severity: %v", sev)
 	}
 	if err != nil {
-		log.Error(fmt.Sprintf("can't write syslog event: %v", err))
+		log.Error("can't write syslog event", slog.Any("error", err))
 	}
 }
 
 func init() {
-	// We only want to init syslog when the app is being initialized
-	// Some binaries import the syslog package indirectly leading to
-	// the syslog.New function being called and this might fail if
-	// running inside Docker without the syslog daemon enabled, leading
-	// logging the error which will make glog think there are not --log_dir
-	// flag set as we have not parsed the flags yet.
+	// Connect to syslog when servenv initializes. The connection fails when no syslog daemon runs, for example in
+	// Docker. An error logged before servenv initializes ignores the logging flags.
 	// https://github.com/vitessio/vitess/issues/15120
 	servenv.OnInit(func() {
 		initSyslog()
@@ -168,7 +165,7 @@ func initSyslog() {
 	var err error
 	writer, err = syslog.New(syslog.LOG_INFO|syslog.LOG_USER, os.Args[0])
 	if err != nil {
-		log.Error(fmt.Sprintf("can't connect to syslog: %v", err.Error()))
+		log.Error("can't connect to syslog", slog.Any("error", err))
 		writer = nil
 	}
 

@@ -104,6 +104,16 @@ func TestFKWorkflow(t *testing.T) {
 	targetKs := vc.Cells[cellName].Keyspaces[targetKeyspace]
 	targetTab := targetKs.Shards["0"].Tablets[fmt.Sprintf("%s-%d", cellName, targetTabletId)].Vttablet
 
+	// t1 is created with stats_auto_recalc=0 and only a primary key, so InnoDB never
+	// recalculates its statistics on its own. The copy analyzes it, so the target's
+	// statistics count its rows instead of the empty ones saved at create time.
+	statsQR, statsErr := targetTab.QueryTablet("select n_rows from mysql.innodb_table_stats where database_name = 'vt_"+targetKeyspace+"' and table_name = 't1'", targetKeyspace, false)
+	require.NoError(t, statsErr)
+	require.Len(t, statsQR.Rows, 1)
+	nRows, statsErr := statsQR.Rows[0][0].ToInt64()
+	require.NoError(t, statsErr)
+	require.Positive(t, nRows, "t1 statistics on the target were not updated after the copy")
+
 	// Stop the LoadSimulator while we are testing for workflow error, so that
 	// we don't error out in the LoadSimulator as we will be shutting down source dbServer.
 	if withLoad {
@@ -370,8 +380,37 @@ func testFKCancel(t *testing.T, vc *VitessCluster) {
 		},
 		sourceKeyspace: sourceKeyspace,
 		atomicCopy:     true,
+		// The atomic copy must forward the workflow's config overrides to the source on VStreamTables. With a
+		// fixed 1 byte packet every row closes a packet, which the source's counters show; without the
+		// overrides the tablets' --vstream-packet-size=256 applies and these small tables go out in their
+		// final partial packet, which RowStreamerNumPackets doesn't count.
+		createFlags: []string{"--config-overrides", "vstream-dynamic-packet-size=false,vstream-packet-size=1"},
 	}, testWorkflowFlavor)
+
+	source := vc.getPrimaryTablet(t, sourceKeyspace, "0")
+	packetsBefore, rowsBefore := getRowStreamerCounts(t, source)
+
 	mt.Create()
 	require.NoError(t, waitForWorkflowState(vc, ksWorkflow, binlogdatapb.VReplicationWorkflowState_Running.String()))
+
+	packetsAfter, rowsAfter := getRowStreamerCounts(t, source)
+	require.Greater(t, rowsAfter, rowsBefore, "the atomic copy should have streamed rows from the source")
+	require.Equal(t, rowsAfter-rowsBefore, packetsAfter-packetsBefore,
+		"with the workflow's 1 byte packet size every row should close its own packet on the source")
+
 	mt.Cancel()
+}
+
+// getRowStreamerCounts reads the source tablet's row streamer counters: packets sent, and rows sent.
+func getRowStreamerCounts(t *testing.T, tablet *cluster.VttabletProcess) (packets, rows int64) {
+	for _, c := range []struct {
+		name string
+		dst  *int64
+	}{{"RowStreamerNumPackets", &packets}, {"RowStreamerNumRows", &rows}} {
+		val, err := getDebugVar(t, tablet.Port, []string{c.name})
+		require.NoError(t, err)
+		*c.dst, err = strconv.ParseInt(val, 10, 64)
+		require.NoError(t, err, c.name)
+	}
+	return packets, rows
 }

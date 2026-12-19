@@ -691,25 +691,22 @@ func (s *planTestSuite) TestReferenceLeftJoinCanMergeIntoRightRoute() {
 	}
 }
 
-func (s *planTestSuite) TestReferenceOuterJoinDMLKeepsSingleRoutePlans() {
+func (s *planTestSuite) TestReferenceOuterJoinDMLTargetBehavior() {
 	env := vtenv.NewTestEnv()
 	vschema := loadSchema(s.T(), "vschemas/schema.json", true)
 	vw, err := vschemawrapper.NewVschemaWrapper(env, vschema, TestBuilder)
 	s.Require().NoError(err)
 	s.addPKs(vschema, "user", []string{"user", "music"})
 
-	for _, query := range []string{
-		"update ref r left join user_metadata m on m.user_id = r.id set m.email = 'x'",
-		"update ref_with_source r left join user u on u.id = r.id set r.col = 1",
-	} {
-		s.Run(query, func() {
-			plan, err := TestBuilder(query, vw, vw.CurrentDb())
-			s.Require().NoError(err)
-			update, ok := plan.Instructions.(*engine.Update)
-			s.Require().True(ok)
-			s.Require().Equal(engine.Scatter, update.Opcode)
-		})
-	}
+	query := "update ref r left join user_metadata m on m.user_id = r.id set m.email = 'x'"
+	plan, err := TestBuilder(query, vw, vw.CurrentDb())
+	s.Require().NoError(err)
+	update, ok := plan.Instructions.(*engine.Update)
+	s.Require().True(ok)
+	s.Require().Equal(engine.Scatter, update.Opcode)
+
+	_, err = TestBuilder("update ref_with_source r left join user u on u.id = r.id set r.col = 1", vw, vw.CurrentDb())
+	s.Require().ErrorContains(err, "DML on reference table through a sharded route")
 }
 
 func (s *planTestSuite) TestReferenceOuterJoinHonorsCrossKeyspaceReadPolicy() {
@@ -973,6 +970,31 @@ func (s *planTestSuite) TestViews() {
 	vw.EnableViews = true
 
 	s.testFile("view_cases.json", vw, false)
+
+	// Verify buildDropView returns the expected destinations
+	stmtShard, err := sqlparser.NewTestParser().Parse("drop view `user:-80`.a")
+	s.Require().NoError(err)
+	destShard, _, err := buildDropView(vw, stmtShard.(sqlparser.DDLStatement))
+	s.Require().NoError(err)
+	s.Require().Equal(key.DestinationShard("-80"), destShard)
+
+	stmtKR, err := sqlparser.NewTestParser().Parse("drop view `user[-80]`.a")
+	s.Require().NoError(err)
+	destKR, _, err := buildDropView(vw, stmtKR.(sqlparser.DDLStatement))
+	s.Require().NoError(err)
+	s.Require().Equal("DestinationExactKeyRange(-80)", destKR.String())
+
+	stmtKSID, err := sqlparser.NewTestParser().Parse("drop view `user[80]`.a")
+	s.Require().NoError(err)
+	destKSID, _, err := buildDropView(vw, stmtKSID.(sqlparser.DDLStatement))
+	s.Require().NoError(err)
+	s.Require().Equal(key.DestinationKeyspaceID([]byte{0x80}), destKSID)
+
+	stmtAll, err := sqlparser.NewTestParser().Parse("drop view main.a")
+	s.Require().NoError(err)
+	destAll, _, err := buildDropView(vw, stmtAll.(sqlparser.DDLStatement))
+	s.Require().NoError(err)
+	s.Require().Equal(key.DestinationAllShards{}, destAll)
 }
 
 func (s *planTestSuite) TestOne() {

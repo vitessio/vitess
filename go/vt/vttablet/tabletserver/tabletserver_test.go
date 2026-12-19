@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -41,6 +42,8 @@ import (
 	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/streamlog"
 	"vitess.io/vitess/go/vt/callerid"
+	"vitess.io/vitess/go/vt/log/logtest"
+	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/sidecardb"
 	"vitess.io/vitess/go/vt/vtenv"
 	"vitess.io/vitess/go/vt/vttablet/queryservice"
@@ -60,9 +63,16 @@ import (
 	"vitess.io/vitess/go/vt/tableacl/simpleacl"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/planbuilder"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/querythrottler/registry"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/tabletenv"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle"
+	"vitess.io/vitess/go/vt/vttablet/tmclient"
+	"vitess.io/vitess/go/vt/vttablet/tmclienttest"
 
 	querypb "vitess.io/vitess/go/vt/proto/query"
+	querythrottlerpb "vitess.io/vitess/go/vt/proto/querythrottler"
+	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
@@ -943,6 +953,143 @@ func TestTabletServerStreamExecute(t *testing.T) {
 		executeSQL, err)
 }
 
+// TestTabletServerRewritesDoubleSlashComments checks that a statement that
+// VTTablet sends to MySQL as written has each "//" comment rewritten to "#/",
+// so that MySQL skips the text that Vitess skipped.
+func TestTabletServerRewritesDoubleSlashComments(t *testing.T) {
+	ctx := t.Context()
+	db, tsv := setupTabletServerTest(t, ctx, "")
+	t.Cleanup(tsv.StopService)
+	t.Cleanup(db.Close)
+
+	db.AddQuery("repair table test_table #/*x*/ , t2", &sqltypes.Result{})
+	db.AddRejectedQuery("repair table test_table //*x*/ , t2", errRejected)
+
+	target := querypb.Target{TabletType: topodatapb.TabletType_PRIMARY}
+	_, err := tsv.Execute(ctx, nil, &target, "repair table test_table //*x*/ , t2", nil, 0, 0, nil)
+	require.NoError(t, err)
+	err = tsv.StreamExecute(ctx, nil, &target, "repair table test_table //*x*/ , t2", nil, 0, 0, nil, func(*sqltypes.Result) error { return nil })
+	require.NoError(t, err)
+}
+
+// TestTabletServerRewritesDoubleSlashCommentsInSetupQueries checks that the
+// settings of a reserved connection and the queries run right after BEGIN,
+// which VTTablet sends to MySQL as written, have each "//" comment rewritten
+// to "#/".
+func TestTabletServerRewritesDoubleSlashCommentsInSetupQueries(t *testing.T) {
+	ctx := t.Context()
+	db, tsv := setupTabletServerTest(t, ctx, "")
+	t.Cleanup(tsv.StopService)
+	t.Cleanup(db.Close)
+
+	db.AddQuery("set sql_mode = '' #/ x", &sqltypes.Result{})
+	db.AddRejectedQuery("set sql_mode = '' // x", errRejected)
+	// The settings pool runs the setting rendered from the parsed statement.
+	db.AddQuery("set sql_mode = ''", &sqltypes.Result{})
+	db.AddQuery("savepoint a #/ x", &sqltypes.Result{})
+	db.AddRejectedQuery("savepoint a // x", errRejected)
+	db.AddQuery("select 1 from dual limit 10001", &sqltypes.Result{})
+	// A temporary table needs a reserved connection, which is set up with
+	// the settings as written rather than through the settings pool.
+	db.AddQueryPattern("create temporary table .*", &sqltypes.Result{})
+	db.AddQuery("select @@session.wait_timeout", sqltypes.MakeTestResult(
+		sqltypes.MakeTestFields("@@session.wait_timeout", "int64"),
+		"28800",
+	))
+
+	target := querypb.Target{TabletType: topodatapb.TabletType_PRIMARY}
+	settings := []string{"set sql_mode = '' // x"}
+	postBeginQueries := []string{"savepoint a // x"}
+
+	state, _, err := tsv.ReserveExecute(ctx, nil, &target, settings, "create temporary table temp_t(id int)", nil, 0, nil)
+	require.NoError(t, err)
+	require.NoError(t, tsv.Release(ctx, &target, 0, state.ReservedID))
+
+	txState, _, err := tsv.BeginExecute(ctx, nil, &target, postBeginQueries, "select 1", nil, 0, nil)
+	require.NoError(t, err)
+	_, err = tsv.Rollback(ctx, &target, txState.TransactionID)
+	require.NoError(t, err)
+
+	reservedTxState, _, err := tsv.ReserveBeginExecute(ctx, nil, &target, settings, postBeginQueries, "create temporary table temp_t(id int)", nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, tsv.Release(ctx, &target, reservedTxState.TransactionID, reservedTxState.ReservedID))
+
+	assert.Equal(t, 2, db.GetQueryCalledNum("set sql_mode = '' #/ x"), "query log: %s", db.QueryLog())
+	assert.Positive(t, db.GetQueryCalledNum("savepoint a #/ x"), "query log: %s", db.QueryLog())
+}
+
+// TestTabletServerTxSerializerKeyRewritesDoubleSlashComments checks that hot
+// row protection plans a statement with a "//" comment under the same plan
+// cache entry as its execution, which plans the rewritten text.
+func TestTabletServerTxSerializerKeyRewritesDoubleSlashComments(t *testing.T) {
+	ctx := t.Context()
+	db, tsv := setupTabletServerTest(t, ctx, "")
+	t.Cleanup(tsv.StopService)
+	t.Cleanup(db.Close)
+
+	logStats := tabletenv.NewLogStats(ctx, "TestTxSerializerKey", streamlog.NewQueryLogConfigForTest())
+	key, table := tsv.computeTxSerializerKey(ctx, logStats, "update test_table set name_string = 'x' where pk = 1 // x", nil)
+	assert.Equal(t, "test_table where pk = 1", key)
+	assert.Equal(t, "test_table", table)
+
+	// execute plans the rewritten text without its margin comments. The plan
+	// cache admits a key only once it has been seen before, so plan again
+	// until it does.
+	query, _ := sqlparser.SplitMarginComments("update test_table set name_string = 'x' where pk = 1 #/ x")
+	planKey := PlanCacheKey(tsv.qe.getPlanCacheKey(query, false))
+	assert.Eventually(t, func() bool {
+		tsv.computeTxSerializerKey(ctx, logStats, "update test_table set name_string = 'x' where pk = 1 // x", nil)
+		_, ok := tsv.qe.plans.Get(planKey, tsv.qe.schema.Load().epoch)
+		return ok
+	}, 30*time.Second, 10*time.Millisecond, "the hot row key should plan the rewritten statement")
+}
+
+// TestTabletServerTxSerializerKeyLogsSanitizedQuery checks that the hot row
+// key's error lines log the query as convertAndLogError does, with the bind
+// variables redacted when SanitizeLogMessages is set.
+func TestTabletServerTxSerializerKeyLogsSanitizedQuery(t *testing.T) {
+	bindVars := map[string]*querypb.BindVariable{"other": sqltypes.StringBindVariable("zq7bindvalue")}
+	tests := []struct {
+		msg string
+		sql string
+	}{
+		{msg: "failed to get plan for query", sql: "update test_table set"},
+		{msg: "failed to substitute bind vars in where clause", sql: "update test_table set name_string = 'x' where pk = :pk"},
+	}
+	for _, sanitize := range []bool{true, false} {
+		t.Run(fmt.Sprintf("sanitize=%v", sanitize), func(t *testing.T) {
+			ctx := t.Context()
+			cfg := tabletenv.NewDefaultConfig()
+			cfg.SanitizeLogMessages = sanitize
+			db, tsv := setupTabletServerTestCustom(t, ctx, cfg, "", vtenv.NewTestEnv())
+			t.Cleanup(tsv.StopService)
+			t.Cleanup(db.Close)
+			saved := logComputeRowSerializerKey
+			t.Cleanup(func() { logComputeRowSerializerKey = saved })
+			logStats := tabletenv.NewLogStats(ctx, "TestTxSerializerKey", streamlog.NewQueryLogConfigForTest())
+
+			for _, tt := range tests {
+				t.Run(tt.msg, func(t *testing.T) {
+					logComputeRowSerializerKey = logutil.NewThrottledLogger("ComputeRowSerializerKey", time.Minute)
+					logs := logtest.Capture(t, slog.LevelInfo)
+					key, _ := tsv.computeTxSerializerKey(ctx, logStats, tt.sql, bindVars)
+					assert.Empty(t, key)
+
+					record := logs.Record(t, tt.msg)
+					assert.Equal(t, "ERROR", record["level"])
+					assert.NotContains(t, record, "bind_variables")
+					if sanitize {
+						assert.Equal(t, fmt.Sprintf("Sql: %q, BindVars: {[REDACTED]}", tt.sql), record["query"])
+						assert.NotContains(t, logs.String(), "zq7bindvalue")
+					} else {
+						assert.Equal(t, fmt.Sprintf("Sql: %q, BindVars: {other: \"type:VARCHAR value:\\\"zq7bindvalue\\\"\"}", tt.sql), record["query"])
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestTabletServerStreamExecuteComments(t *testing.T) {
 	ctx := t.Context()
 	db, tsv := setupTabletServerTest(t, ctx, "")
@@ -1793,22 +1940,9 @@ func TestHandleExecUnknownError(t *testing.T) {
 // TestHandlePanicAndSendLogStatsMessageTruncation tests that when an error truncation
 // length is set and a panic occurs, the code in handlePanicAndSendLogStats will
 // truncate the error text in logs, but will not truncate the error text in the
-// error value.
+// error value. With SanitizeLogMessages, the bind variables are redacted from
+// the logs but not from the error value.
 func TestHandlePanicAndSendLogStatsMessageTruncation(t *testing.T) {
-	ctx := t.Context()
-	tl := newTestLogger()
-	defer tl.Close()
-	logStats := tabletenv.NewLogStats(ctx, "TestHandlePanicAndSendLogStatsMessageTruncation", streamlog.NewQueryLogConfigForTest())
-	env, err := vtenv.New(vtenv.Options{
-		MySQLServerVersion: config.DefaultMySQLVersion,
-		TruncateErrLen:     32,
-	})
-	require.NoError(t, err)
-
-	db, tsv := setupTabletServerTestCustom(t, ctx, tabletenv.NewDefaultConfig(), "", env)
-	defer tsv.StopService()
-	defer db.Close()
-
 	longSql := "select * from test_table_loooooooooooooooooooooooooooooooooooong"
 	longBv := map[string]*querypb.BindVariable{
 		"bv1": sqltypes.Int64BindVariable(1111111111),
@@ -1816,25 +1950,62 @@ func TestHandlePanicAndSendLogStatsMessageTruncation(t *testing.T) {
 		"bv3": sqltypes.Int64BindVariable(3333333333),
 		"bv4": sqltypes.Int64BindVariable(4444444444),
 	}
+	literals := []string{"1111111111", "2222222222", "3333333333", "4444444444"}
 
-	defer func() {
-		err := logStats.Error
-		want := "Uncaught panic for Sql: \"select * from test_table_loooooooooooooooooooooooooooooooooooong\", BindVars: {bv1: \"type:INT64 value:\\\"1111111111\\\"\"bv2: \"type:INT64 value:\\\"2222222222\\\"\"bv3: \"type:INT64 value:\\\"3333333333\\\"\"bv4: \"type:INT64 value:\\\"4444444444\\\"\"}"
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), want)
-		want = "Uncaught panic for Sql: \"select * from test_t [TRUNCATED]\", BindVars: {bv1: \"typ [TRUNCATED]"
-		gotWhatWeWant := false
-		for _, log := range tl.getLogs() {
-			if strings.HasPrefix(log, want) {
-				gotWhatWeWant = true
-				break
-			}
-		}
-		assert.True(t, gotWhatWeWant)
-	}()
+	tests := []struct {
+		name           string
+		truncateErrLen int
+		sanitize       bool
+		wantQuery      string
+	}{
+		{
+			name:           "truncated",
+			truncateErrLen: 32,
+			wantQuery:      "Sql: \"select * from test_t [TRUNCATED]\", BindVars: {bv1: \"typ [TRUNCATED]",
+		},
+		{
+			name:      "sanitized",
+			sanitize:  true,
+			wantQuery: "Sql: \"select * from test_table_loooooooooooooooooooooooooooooooooooong\", BindVars: {[REDACTED]}",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			logs := logtest.Capture(t, slog.LevelError)
+			logStats := tabletenv.NewLogStats(ctx, "TestHandlePanicAndSendLogStatsMessageTruncation", streamlog.NewQueryLogConfigForTest())
+			env, err := vtenv.New(vtenv.Options{
+				MySQLServerVersion: config.DefaultMySQLVersion,
+				TruncateErrLen:     tt.truncateErrLen,
+			})
+			require.NoError(t, err)
 
-	defer tsv.handlePanicAndSendLogStats(longSql, longBv, logStats)
-	panic("panic from TestHandlePanicAndSendLogStatsMessageTruncation")
+			cfg := tabletenv.NewDefaultConfig()
+			cfg.SanitizeLogMessages = tt.sanitize
+			db, tsv := setupTabletServerTestCustom(t, ctx, cfg, "", env)
+			defer tsv.StopService()
+			defer db.Close()
+
+			defer func() {
+				err := logStats.Error
+				want := "Uncaught panic for Sql: \"select * from test_table_loooooooooooooooooooooooooooooooooooong\", BindVars: {bv1: \"type:INT64 value:\\\"1111111111\\\"\"bv2: \"type:INT64 value:\\\"2222222222\\\"\"bv3: \"type:INT64 value:\\\"3333333333\\\"\"bv4: \"type:INT64 value:\\\"4444444444\\\"\"}"
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), want)
+				record := logs.Record(t, "Uncaught panic")
+				assert.Equal(t, tt.wantQuery, record["query"])
+				assert.Equal(t, "panic from TestHandlePanicAndSendLogStatsMessageTruncation", record["panic"])
+				assert.Contains(t, record["stack"], "tabletserver_test.go")
+				if tt.sanitize {
+					for _, literal := range literals {
+						assert.NotContains(t, logs.String(), literal)
+					}
+				}
+			}()
+
+			defer tsv.handlePanicAndSendLogStats(longSql, longBv, logStats)
+			panic("panic from TestHandlePanicAndSendLogStatsMessageTruncation")
+		})
+	}
 }
 
 func TestQueryAsString(t *testing.T) {
@@ -1946,8 +2117,8 @@ func TestHandleExecTabletError(t *testing.T) {
 	cfg := tabletenv.NewDefaultConfig()
 	srvTopoCounts := stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type")
 	tsv := NewTabletServer(ctx, vtenv.NewTestEnv(), "TabletServerTest", cfg, memorytopo.NewServer(ctx, ""), &topodatapb.TabletAlias{}, srvTopoCounts)
-	tl := newTestLogger()
-	defer tl.Close()
+	logs := logtest.Capture(t, slog.LevelInfo)
+	ctx = callerid.NewContext(ctx, nil, callerid.NewImmediateCallerID("zq7user"))
 	err := tsv.convertAndLogError(
 		ctx,
 		"select * from test_table",
@@ -1955,11 +2126,53 @@ func TestHandleExecTabletError(t *testing.T) {
 		vterrors.Errorf(vtrpcpb.Code_INTERNAL, "tablet error"),
 		nil,
 	)
-	want := "tablet error"
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), want)
-	want = "Sql: \"select * from test_table\", BindVars: {}"
-	assert.Containsf(t, tl.getLog(0), want, "error log %s, want '%s'", tl.getLog(0), want)
+	require.EqualError(t, err, "tablet error (CallerID: zq7user)")
+	record := logs.Record(t, "Request failed")
+	assert.Equal(t, "tablet error", record["error"])
+	assert.Equal(t, "INTERNAL", record["error_code"])
+	assert.Equal(t, "zq7user", record["user"])
+	assert.Equal(t, "Sql: \"select * from test_table\", BindVars: {}", record["query"])
+}
+
+// TestConvertAndLogErrorLevels checks the level, and the throttled logger, that
+// each error code is logged with.
+func TestConvertAndLogErrorLevels(t *testing.T) {
+	ctx := t.Context()
+	srvTopoCounts := stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type")
+	tsv := NewTabletServer(ctx, vtenv.NewTestEnv(), "TabletServerTest", tabletenv.NewDefaultConfig(), memorytopo.NewServer(ctx, ""), &topodatapb.TabletAlias{}, srvTopoCounts)
+	saved := logPoolFull
+	t.Cleanup(func() { logPoolFull = saved })
+	tests := []struct {
+		code       vtrpcpb.Code
+		wantLevel  string
+		wantLogger string
+	}{
+		{code: vtrpcpb.Code_INTERNAL, wantLevel: "ERROR"},
+		{code: vtrpcpb.Code_RESOURCE_EXHAUSTED, wantLevel: "ERROR", wantLogger: "PoolFull"},
+		{code: vtrpcpb.Code_ABORTED, wantLevel: "WARN"},
+		{code: vtrpcpb.Code_INVALID_ARGUMENT, wantLevel: "INFO"},
+		{code: vtrpcpb.Code_DEADLINE_EXCEEDED, wantLevel: "INFO"},
+		{code: vtrpcpb.Code_FAILED_PRECONDITION},
+		{code: vtrpcpb.Code_ALREADY_EXISTS},
+	}
+	for _, tt := range tests {
+		t.Run(tt.code.String(), func(t *testing.T) {
+			logPoolFull = logutil.NewThrottledLogger("PoolFull", time.Minute)
+			logs := logtest.Capture(t, slog.LevelInfo)
+			_ = tsv.convertAndLogError(ctx, "select 1", nil, vterrors.New(tt.code, "zq7error"), nil)
+			if tt.wantLevel == "" {
+				assert.Empty(t, logs.Records(t))
+				return
+			}
+			record := logs.Record(t, "Request failed")
+			assert.Equal(t, tt.wantLevel, record["level"])
+			if tt.wantLogger == "" {
+				assert.NotContains(t, record, "logger")
+			} else {
+				assert.Equal(t, tt.wantLogger, record["logger"])
+			}
+		})
+	}
 }
 
 func TestTerseErrors(t *testing.T) {
@@ -1969,8 +2182,7 @@ func TestTerseErrors(t *testing.T) {
 	cfg.SanitizeLogMessages = false
 	srvTopoCounts := stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type")
 	tsv := NewTabletServer(ctx, vtenv.NewTestEnv(), "TabletServerTest", cfg, memorytopo.NewServer(ctx, ""), &topodatapb.TabletAlias{}, srvTopoCounts)
-	tl := newTestLogger()
-	defer tl.Close()
+	logs := logtest.Capture(t, slog.LevelInfo)
 
 	sql := "select * from test_table where xyz = :vtg1 order by abc desc"
 	sqlErr := sqlerror.NewSQLError(10, "HY000", "sensitive message")
@@ -1987,9 +2199,15 @@ func TestTerseErrors(t *testing.T) {
 	wantErr := "(errno 10) (sqlstate HY000): Sql: \"select * from test_table where xyz = :vtg1 order by abc desc\", BindVars: {[REDACTED]}"
 	require.EqualErrorf(t, err, wantErr, "error got '%v', want '%s'", err, wantErr)
 
-	// But the log message should NOT be
-	wantLog := "(errno 10) (sqlstate HY000): Sql: \"select * from test_table where xyz = :vtg1 order by abc desc\", BindVars: {vtg1: \"type:VARCHAR value:\\\"this is kinda long eh\\\"\"}"
-	assert.Equalf(t, wantLog, tl.getLog(0), "log got '%s', want '%s'", tl.getLog(0), wantLog)
+	// But the logged query should NOT be, and the MySQL error is not logged at all
+	record := logs.Record(t, "Request failed")
+	assert.Equal(t, "Sql: \"select * from test_table where xyz = :vtg1 order by abc desc\", BindVars: {vtg1: \"type:VARCHAR value:\\\"this is kinda long eh\\\"\"}", record["query"])
+	assert.EqualValues(t, 10, record["mysql_errno"])
+	assert.NotContains(t, record, "errno")
+	assert.Equal(t, "HY000", record["sql_state"])
+	assert.Equal(t, "UNKNOWN", record["error_code"])
+	assert.NotContains(t, record, "error")
+	assert.NotContains(t, logs.String(), "sensitive message")
 }
 
 func TestSanitizeLogMessages(t *testing.T) {
@@ -1999,8 +2217,7 @@ func TestSanitizeLogMessages(t *testing.T) {
 	cfg.SanitizeLogMessages = true
 	srvTopoCounts := stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type")
 	tsv := NewTabletServer(ctx, vtenv.NewTestEnv(), "TabletServerTest", cfg, memorytopo.NewServer(ctx, ""), &topodatapb.TabletAlias{}, srvTopoCounts)
-	tl := newTestLogger()
-	defer tl.Close()
+	logs := logtest.Capture(t, slog.LevelInfo)
 
 	sql := "select * from test_table where xyz = :vtg1 order by abc desc"
 	sqlErr := sqlerror.NewSQLError(10, "HY000", "sensitive message")
@@ -2017,9 +2234,13 @@ func TestSanitizeLogMessages(t *testing.T) {
 	wantErr := "sensitive message (errno 10) (sqlstate HY000): Sql: \"select * from test_table where xyz = :vtg1 order by abc desc\", BindVars: {vtg1: \"type:VARCHAR value:\\\"this is pretty rad my doo, getting swole\\\"\"}"
 	require.EqualErrorf(t, err, wantErr, "error got '%v', want '%s'", err, wantErr)
 
-	// But the log message is sanitized
-	wantLog := "sensitive message (errno 10) (sqlstate HY000): Sql: \"select * from test_table where xyz = :vtg1 order by abc desc\", BindVars: {[REDACTED]}"
-	assert.Equalf(t, wantLog, tl.getLog(0), "log got '%s', want '%s'", tl.getLog(0), wantLog)
+	// But the logged query is sanitized, and the error doesn't carry the query
+	record := logs.Record(t, "Request failed")
+	assert.Equal(t, "sensitive message", record["error"])
+	assert.EqualValues(t, 10, record["mysql_errno"])
+	assert.NotContains(t, record, "errno")
+	assert.Equal(t, "Sql: \"select * from test_table where xyz = :vtg1 order by abc desc\", BindVars: {[REDACTED]}", record["query"])
+	assert.NotContains(t, logs.String(), "getting swole")
 }
 
 func TestTerseErrorsNonSQLError(t *testing.T) {
@@ -2028,8 +2249,7 @@ func TestTerseErrorsNonSQLError(t *testing.T) {
 	cfg.TerseErrors = true
 	srvTopoCounts := stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type")
 	tsv := NewTabletServer(ctx, vtenv.NewTestEnv(), "TabletServerTest", cfg, memorytopo.NewServer(ctx, ""), &topodatapb.TabletAlias{}, srvTopoCounts)
-	tl := newTestLogger()
-	defer tl.Close()
+	logs := logtest.Capture(t, slog.LevelInfo)
 	err := tsv.convertAndLogError(
 		ctx,
 		"select * from test_table",
@@ -2041,7 +2261,7 @@ func TestTerseErrorsNonSQLError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), want)
 	want = "Sql: \"select * from test_table\", BindVars: {}"
-	assert.Containsf(t, tl.getLog(0), want, "error log %s, want '%s'", tl.getLog(0), want)
+	assert.Equal(t, want, logs.Record(t, "Request failed")["query"])
 }
 
 func TestSanitizeLogMessagesNonSQLError(t *testing.T) {
@@ -2051,8 +2271,7 @@ func TestSanitizeLogMessagesNonSQLError(t *testing.T) {
 	cfg.SanitizeLogMessages = true
 	srvTopoCounts := stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type")
 	tsv := NewTabletServer(ctx, vtenv.NewTestEnv(), "TabletServerTest", cfg, memorytopo.NewServer(ctx, ""), &topodatapb.TabletAlias{}, srvTopoCounts)
-	tl := newTestLogger()
-	defer tl.Close()
+	logs := logtest.Capture(t, slog.LevelInfo)
 	err := tsv.convertAndLogError(
 		ctx,
 		"select * from test_table where a = :a",
@@ -2064,7 +2283,7 @@ func TestSanitizeLogMessagesNonSQLError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), want)
 	want = "Sql: \"select * from test_table where a = :a\", BindVars: {[REDACTED]}"
-	assert.Containsf(t, tl.getLog(0), want, "error log %s, want '%s'", tl.getLog(0), want)
+	assert.Equal(t, want, logs.Record(t, "Request failed")["query"])
 }
 
 func TestSanitizeMessagesBindVars(t *testing.T) {
@@ -2074,8 +2293,7 @@ func TestSanitizeMessagesBindVars(t *testing.T) {
 	cfg.SanitizeLogMessages = true
 	srvTopoCounts := stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type")
 	tsv := NewTabletServer(ctx, vtenv.NewTestEnv(), "TabletServerTest", cfg, memorytopo.NewServer(ctx, ""), &topodatapb.TabletAlias{}, srvTopoCounts)
-	tl := newTestLogger()
-	defer tl.Close()
+	logs := logtest.Capture(t, slog.LevelInfo)
 
 	sqlErr := sqlerror.NewSQLError(10, "HY000", "sensitive message")
 	sqlErr.Query = "select * from test_table where a = 1"
@@ -2090,8 +2308,9 @@ func TestSanitizeMessagesBindVars(t *testing.T) {
 	wantErr := "(errno 10) (sqlstate HY000): Sql: \"select * from test_table where a = :a\", BindVars: {[REDACTED]}"
 	require.EqualErrorf(t, err, wantErr, "error got '%v', want '%s'", err, wantErr)
 
-	wantLog := wantErr
-	assert.Equalf(t, wantLog, tl.getLog(0), "log got '%s', want '%s'", tl.getLog(0), wantLog)
+	record := logs.Record(t, "Request failed")
+	assert.Equal(t, "Sql: \"select * from test_table where a = :a\", BindVars: {[REDACTED]}", record["query"])
+	assert.NotContains(t, record, "error")
 }
 
 func TestSanitizeMessagesNoBindVars(t *testing.T) {
@@ -2101,14 +2320,13 @@ func TestSanitizeMessagesNoBindVars(t *testing.T) {
 	cfg.SanitizeLogMessages = true
 	srvTopoCounts := stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type")
 	tsv := NewTabletServer(ctx, vtenv.NewTestEnv(), "TabletServerTest", cfg, memorytopo.NewServer(ctx, ""), &topodatapb.TabletAlias{}, srvTopoCounts)
-	tl := newTestLogger()
-	defer tl.Close()
+	logs := logtest.Capture(t, slog.LevelInfo)
 	err := tsv.convertAndLogError(ctx, "", nil, vterrors.Errorf(vtrpcpb.Code_DEADLINE_EXCEEDED, "sensitive message"), nil)
 	want := "sensitive message"
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), want)
 	want = "Sql: \"\", BindVars: {}"
-	assert.Containsf(t, tl.getLog(0), want, "error log '%s', want '%s'", tl.getLog(0), want)
+	assert.Equal(t, want, logs.Record(t, "Request failed")["query"])
 }
 
 func TestTruncateErrorLen(t *testing.T) {
@@ -2117,8 +2335,7 @@ func TestTruncateErrorLen(t *testing.T) {
 	cfg.TruncateErrorLen = 32
 	srvTopoCounts := stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type")
 	tsv := NewTabletServer(ctx, vtenv.NewTestEnv(), "TabletServerTest", cfg, memorytopo.NewServer(ctx, ""), &topodatapb.TabletAlias{}, srvTopoCounts)
-	tl := newTestLogger()
-	defer tl.Close()
+	logs := logtest.Capture(t, slog.LevelInfo)
 	err := tsv.convertAndLogError(
 		ctx,
 		"select 42 from dual",
@@ -2130,7 +2347,7 @@ func TestTruncateErrorLen(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, want, err.Error())
 	want = "Sql: \"select 42 from dual\", BindVars: {}"
-	assert.Containsf(t, tl.getLog(0), want, "error log %s, want '%s'", tl.getLog(0), want)
+	assert.Equal(t, want, logs.Record(t, "Request failed")["query"])
 }
 
 func TestTruncateMessages(t *testing.T) {
@@ -2146,8 +2363,7 @@ func TestTruncateMessages(t *testing.T) {
 	require.NoError(t, err)
 	srvTopoCounts := stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type")
 	tsv := NewTabletServer(ctx, env, "TabletServerTest", cfg, memorytopo.NewServer(ctx, ""), &topodatapb.TabletAlias{}, srvTopoCounts)
-	tl := newTestLogger()
-	defer tl.Close()
+	logs := logtest.Capture(t, slog.LevelInfo)
 
 	sql := "select * from test_table where xyz = :vtg1 order by abc desc"
 	sqlErr := sqlerror.NewSQLError(10, "HY000", "sensitive message")
@@ -2165,8 +2381,9 @@ func TestTruncateMessages(t *testing.T) {
 	require.EqualErrorf(t, err, wantErr, "error got '%v', want '%s'", err, wantErr)
 
 	// but log *is* truncated, and sanitized
-	wantLog := "sensitive message (errno 10) (sqlstate HY000): Sql: \"select * from test_table where xyz = :vt [TRUNCATED]\", BindVars: {[REDACTED]}"
-	assert.Equalf(t, wantLog, tl.getLog(0), "log got '%s', want '%s'", tl.getLog(0), wantLog)
+	records := logs.Records(t)
+	require.Len(t, records, 1)
+	assert.Equal(t, "Sql: \"select * from test_table where xyz = :vt [TRUNCATED]\", BindVars: {[REDACTED]}", records[0]["query"])
 
 	env.Parser().SetTruncateErrLen(140)
 	err = tsv.convertAndLogError(
@@ -2182,8 +2399,9 @@ func TestTruncateMessages(t *testing.T) {
 	require.EqualErrorf(t, err, wantErr, "error got '%v', want '%s'", err, wantErr)
 
 	// Log not truncated, since our limit is large enough now, but it is still sanitized
-	wantLog = "sensitive message (errno 10) (sqlstate HY000): Sql: \"select * from test_table where xyz = :vtg1 order by abc desc\", BindVars: {[REDACTED]}"
-	assert.Equalf(t, wantLog, tl.getLog(1), "log got '%s', want '%s'", tl.getLog(1), wantLog)
+	records = logs.Records(t)
+	require.Len(t, records, 2)
+	assert.Equal(t, "Sql: \"select * from test_table where xyz = :vtg1 order by abc desc\", BindVars: {[REDACTED]}", records[1]["query"])
 }
 
 func TestTerseErrorsIgnoreFailoverInProgress(t *testing.T) {
@@ -2192,9 +2410,9 @@ func TestTerseErrorsIgnoreFailoverInProgress(t *testing.T) {
 	cfg.TerseErrors = true
 	srvTopoCounts := stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type")
 	tsv := NewTabletServer(ctx, vtenv.NewTestEnv(), "TabletServerTest", cfg, memorytopo.NewServer(ctx, ""), &topodatapb.TabletAlias{}, srvTopoCounts)
-	tl := newTestLogger()
-	defer tl.Close()
-	err := tsv.convertAndLogError(ctx, "select * from test_table where id = :a",
+	logs := logtest.Capture(t, slog.LevelInfo)
+	err := tsv.convertAndLogError(
+		ctx, "select * from test_table where id = :a",
 		map[string]*querypb.BindVariable{"a": sqltypes.Int64BindVariable(1)},
 		sqlerror.NewSQLError(1227, sqlerror.SSClientError, "failover in progress"),
 		nil,
@@ -2203,7 +2421,7 @@ func TestTerseErrorsIgnoreFailoverInProgress(t *testing.T) {
 	require.Truef(t, strings.HasPrefix(got, want), "'failover in progress' text must never be stripped: got = %v, want = %v", got, want)
 
 	// errors during failover aren't logged at all
-	require.Empty(t, tl.getLogs(), "unexpected error log during failover")
+	require.Empty(t, logs.Records(t), "unexpected error log during failover")
 }
 
 var aclJSON1 = `{
@@ -3034,6 +3252,227 @@ func TestDatabaseNameReplaceByKeyspaceNameReserveBeginExecuteMethod(t *testing.T
 	require.NoError(t, err)
 }
 
+// The production shutdown path (servenv OnClose -> StopService) must shut the query
+// throttler down too, or its strategy updater and SrvKeyspace watch leak until exit.
+func TestTabletServerStopServiceShutsDownQueryThrottler(t *testing.T) {
+	ctx := t.Context()
+	db, tsv := setupTabletServerTest(t, ctx, "keyspaceName")
+	t.Cleanup(db.Close)
+
+	tsv.StopService()
+	requireQueryThrottlerShutDown(t, tsv)
+}
+
+// Same, for the Close path used by vtcombo and vtexplain.
+func TestTabletServerCloseShutsDownQueryThrottler(t *testing.T) {
+	ctx := t.Context()
+	db, tsv := setupTabletServerTest(t, ctx, "keyspaceName")
+	t.Cleanup(db.Close)
+	// Close does not stop the health-check ticker that StartService started.
+	t.Cleanup(tsv.StopService)
+
+	require.NoError(t, tsv.Close(ctx))
+	requireQueryThrottlerShutDown(t, tsv)
+}
+
+// requireQueryThrottlerShutDown checks that tsv's query throttler was shut down. A shut-down
+// throttler discards config updates, so enabling throttling must have no effect.
+func requireQueryThrottlerShutDown(t *testing.T, tsv *TabletServer) {
+	t.Helper()
+	enableAlwaysThrottle(t, tsv)
+	err := tsv.queryThrottler.Throttle(t.Context(), topodatapb.TabletType_PRIMARY, nil, sqlparser.StmtSelect, 0, nil)
+	require.NoError(t, err, "the query throttler applied a config update, so it was not shut down")
+}
+
+// CheckThrottler and GetThrottlerStatus must reach the dedicated query throttler for
+// DEDICATED_QUERY_THROTTLER, and the lag throttler otherwise.
+func TestTabletServerThrottlerByType(t *testing.T) {
+	useNoopTabletManagerClient(t)
+	ctx := t.Context()
+	db, tsv := setupTabletServerTest(t, ctx, "keyspaceName")
+	t.Cleanup(tsv.StopService)
+	t.Cleanup(db.Close)
+
+	require.NotSame(t, tsv.lagThrottler, tsv.qThrottler)
+	require.Same(t, tsv.qThrottler, tsv.throttlerByType(tabletmanagerdatapb.ThrottlerType_DEDICATED_QUERY_THROTTLER))
+	require.Same(t, tsv.lagThrottler, tsv.throttlerByType(tabletmanagerdatapb.ThrottlerType_DEFAULT_LAG_THROTTLER))
+
+	// InitDBConfig must reach the dedicated throttler, which needs the keyspace to watch its config.
+	require.Equal(t, "keyspaceName", tsv.GetThrottlerStatus(ctx, tabletmanagerdatapb.ThrottlerType_DEDICATED_QUERY_THROTTLER).Keyspace)
+
+	// Tell the two apart by threshold, which each throttler keeps on its own.
+	tsv.qThrottler.MetricsThreshold.Store(math.Float64bits(42))
+	require.Equal(t, float64(42), tsv.GetThrottlerStatus(ctx, tabletmanagerdatapb.ThrottlerType_DEDICATED_QUERY_THROTTLER).Threshold)
+	require.NotEqual(t, float64(42), tsv.GetThrottlerStatus(ctx, tabletmanagerdatapb.ThrottlerType_DEFAULT_LAG_THROTTLER).Threshold)
+
+	// A throttler that isn't running answers every check with OK, so enable only the dedicated
+	// one: a check that reaches it reports the metric it hasn't collected yet. A primary's
+	// dedicated throttler probes each replica through this same call.
+	dedicatedChecks := stats.GetOrNewCounter("QueryThrottlerDedicatedCheckAnyTotal", "")
+	before := dedicatedChecks.Get()
+	wg := tsv.qThrottler.Enable()
+	t.Cleanup(func() {
+		tsv.qThrottler.Disable()
+		if wg != nil {
+			wg.Wait()
+		}
+	})
+	result := tsv.CheckThrottler(ctx, "test", &throttle.CheckFlags{}, tabletmanagerdatapb.ThrottlerType_DEDICATED_QUERY_THROTTLER)
+	require.Equal(t, tabletmanagerdatapb.CheckThrottlerResponseCode_UNKNOWN_METRIC, result.ResponseCode)
+	result = tsv.CheckThrottler(ctx, "test", &throttle.CheckFlags{}, tabletmanagerdatapb.ThrottlerType_DEFAULT_LAG_THROTTLER)
+	require.True(t, result.IsOK(), "the lag throttler is not running, so it must answer OK")
+
+	// Only a throttler built as the dedicated type records its checks under its own prefix.
+	assert.Eventually(t, func() bool {
+		return dedicatedChecks.Get() > before
+	}, 30*time.Second, 10*time.Millisecond)
+}
+
+// noopTabletManagerClient lets a throttler run in a test. Every call it would make goes to a
+// tablet in the topo, and these tests have none.
+type noopTabletManagerClient struct {
+	tmclient.TabletManagerClient
+}
+
+func (*noopTabletManagerClient) Close() {}
+
+const noopTabletManagerProtocol = "tabletserver-test-noop"
+
+// The factory registry is process-wide and exits on a duplicate, e.g. with -count=2.
+var registerNoopTabletManagerClientOnce sync.Once
+
+// useNoopTabletManagerClient makes new tablet manager clients noopTabletManagerClients for the
+// rest of the test.
+func useNoopTabletManagerClient(t *testing.T) {
+	registerNoopTabletManagerClientOnce.Do(func() {
+		tmclient.RegisterTabletManagerClientFactory(noopTabletManagerProtocol, func() tmclient.TabletManagerClient {
+			return &noopTabletManagerClient{}
+		})
+	})
+	t.Cleanup(tmclienttest.SetProtocol("TabletServerTest", noopTabletManagerProtocol))
+}
+
+// alwaysThrottleStrategy throttles every statement the query throttler evaluates. Its message
+// names the statement type, tablet type, priority and query it was given, so tests can check
+// what each call site passes. Some plans, such as a savepoint's, have no query.
+type alwaysThrottleStrategy struct{}
+
+func (alwaysThrottleStrategy) Evaluate(_ context.Context, _ *querythrottlerpb.Config, tabletType topodatapb.TabletType, parsedQuery *sqlparser.ParsedQuery, statementType sqlparser.StatementType, _ int64, attrs registry.QueryAttributes) registry.ThrottleDecision {
+	query := "<no query>"
+	if parsedQuery != nil {
+		query = parsedQuery.Query
+	}
+	return registry.ThrottleDecision{
+		Throttle: true,
+		Message:  fmt.Sprintf("always throttle %s on %s with priority %d: %s", statementType, tabletType, attrs.Priority, query),
+	}
+}
+func (alwaysThrottleStrategy) Start()                  {}
+func (alwaysThrottleStrategy) Stop()                   {}
+func (alwaysThrottleStrategy) GetStrategyName() string { return "AlwaysThrottle" }
+
+type alwaysThrottleFactory struct{}
+
+func (alwaysThrottleFactory) New(registry.Deps) (registry.ThrottlingStrategyHandler, error) {
+	return alwaysThrottleStrategy{}, nil
+}
+
+// alwaysThrottleStrategyType is not a real strategy; it only selects alwaysThrottleFactory.
+const alwaysThrottleStrategyType = querythrottlerpb.ThrottlingStrategy(1000)
+
+// enableAlwaysThrottle makes tsv's query throttler throttle every statement it evaluates. The
+// tablet server recovers a panic in a query, and some calls still return no error after one, so
+// the test also fails if a query panics while this strategy is enabled.
+func enableAlwaysThrottle(t *testing.T, tsv *TabletServer) {
+	t.Helper()
+	panics := tsv.stats.InternalErrors.Counts()["Panic"]
+	t.Cleanup(func() {
+		assert.Equal(t, panics, tsv.stats.InternalErrors.Counts()["Panic"], "a query panicked while the always-throttle strategy was enabled")
+	})
+	// The registry is process-wide and Register panics on a duplicate, e.g. with -count=2.
+	if _, ok := registry.Get(alwaysThrottleStrategyType); !ok {
+		registry.Register(alwaysThrottleStrategyType, alwaysThrottleFactory{})
+	}
+	tsv.queryThrottler.HandleConfigUpdate(&topodatapb.SrvKeyspace{
+		QueryThrottlerConfig: &querythrottlerpb.Config{Enabled: true, Strategy: alwaysThrottleStrategyType},
+	}, nil)
+}
+
+// The query throttler skips statements whose rejection costs more than running them. A
+// rejection makes vtgate roll back the session's whole transaction, so statements inside one
+// are skipped: on the execute, stream and streamed DML paths, and the statements that
+// BeginExecute and ReserveBeginExecute replay when a shard joins a transaction late. Outside
+// a transaction, statements that take or release an advisory lock and SELECTs that read no
+// table are skipped too. Everything else is still throttled, including on a reserved
+// connection. Sequence fetches are covered by TestQueryExecutorThrottlerSkipsNextval.
+func TestTabletServerQueryThrottlerSkippedStatements(t *testing.T) {
+	ctx := t.Context()
+	db, tsv := setupTabletServerTest(t, ctx, "keyspaceName")
+	t.Cleanup(tsv.StopService)
+	t.Cleanup(db.Close)
+	db.AddQueryPattern(".*", &sqltypes.Result{})
+	target := &querypb.Target{Keyspace: "keyspaceName", TabletType: topodatapb.TabletType_PRIMARY}
+	options := &querypb.ExecuteOptions{Priority: "20"}
+	noop := func(*sqltypes.Result) error { return nil }
+	// The statements read a table, so the no-table skip doesn't hide the case under test.
+	const selectTable = "select * from test_table"
+	const insert = "insert into test_table(pk) values(1)"
+	// VTGate replays savepoints, which the query throttler skips by type whatever the
+	// transaction, so the replayed statements also include one that only the in-transaction
+	// skip lets through.
+	const replayed = "flush logs"
+
+	// Reserve the connection before throttling, since its SET runs outside a transaction.
+	reservedState, _, err := tsv.ReserveExecute(ctx, nil, target, nil, "set sql_mode = ''", nil, 0, options)
+	require.NoError(t, err)
+
+	enableAlwaysThrottle(t, tsv)
+
+	txState, _, err := tsv.BeginExecute(ctx, nil, target, []string{"savepoint a", replayed}, selectTable, nil, 0, options)
+	require.NoError(t, err, "BeginExecute and the statements it replays must not be throttled")
+	_, err = tsv.Execute(ctx, nil, target, selectTable, nil, txState.TransactionID, 0, options)
+	require.NoError(t, err, "a statement inside a transaction must not be throttled")
+	err = tsv.StreamExecute(ctx, nil, target, selectTable, nil, txState.TransactionID, 0, options, noop)
+	require.NoError(t, err, "a streamed statement inside a transaction must not be throttled")
+	err = tsv.StreamExecute(ctx, nil, target, insert, nil, txState.TransactionID, 0, options, noop)
+	require.NoError(t, err, "a streamed DML inside a transaction must not be throttled")
+
+	// get_lock needs a reserved connection, so ReserveBeginExecute takes its reserve-then-begin
+	// path rather than BeginExecute's.
+	reservedTxState, _, err := tsv.ReserveBeginExecute(ctx, nil, target, nil, []string{"savepoint a", replayed}, "select get_lock('a', 1) from dual", nil, options)
+	require.NoError(t, err, "ReserveBeginExecute and the statements it replays must not be throttled")
+	require.NotZero(t, reservedTxState.ReservedID)
+
+	// A lock function that reads a table, and DML that calls one, so that only the lock
+	// function skip applies.
+	_, err = tsv.Execute(ctx, nil, target, "select release_lock('a') from test_table", nil, 0, reservedState.ReservedID, options)
+	require.NoError(t, err, "releasing an advisory lock must not be throttled")
+	_, err = tsv.Execute(ctx, nil, target, "update test_table set name_string = release_lock('a') where pk = 1", nil, 0, 0, options)
+	require.NoError(t, err, "DML that releases an advisory lock must not be throttled")
+	_, err = tsv.Execute(ctx, nil, target, "select @@sql_mode orig, 'STRICT_TRANS_TABLES' new from dual", nil, 0, 0, options)
+	require.NoError(t, err, "a SELECT that names no table, such as the one vtgate runs to check a SET, must not be throttled")
+
+	// Each call site must also pass the statement's type, which alwaysThrottleStrategy names in
+	// its message: Execute, Stream, and Stream's DML path.
+	_, err = tsv.Execute(ctx, nil, target, selectTable, nil, 0, 0, options)
+	require.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(err), "an autocommit statement must be throttled")
+	require.ErrorContains(t, err, "always throttle SELECT on PRIMARY with priority 20: "+selectTable)
+	_, err = tsv.Execute(ctx, nil, target, "flush logs", nil, 0, 0, options)
+	require.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(err), "a statement other than SELECT must be throttled even if it names no table")
+	err = tsv.StreamExecute(ctx, nil, target, selectTable, nil, 0, 0, options, noop)
+	require.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(err), "an autocommit streamed statement must be throttled")
+	require.ErrorContains(t, err, "always throttle SELECT")
+	err = tsv.StreamExecute(ctx, nil, target, insert, nil, 0, 0, options, noop)
+	require.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(err), "an autocommit streamed DML must be throttled")
+	require.ErrorContains(t, err, "always throttle INSERT")
+	_, err = tsv.Execute(ctx, nil, target, selectTable, nil, 0, reservedState.ReservedID, options)
+	require.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(err), "a statement on a reserved connection without a transaction must be throttled")
+	err = tsv.StreamExecute(ctx, nil, target, selectTable, nil, 0, reservedState.ReservedID, options, noop)
+	require.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(err), "a streamed statement on a reserved connection without a transaction must be throttled")
+	err = tsv.StreamExecute(ctx, nil, target, insert, nil, 0, reservedState.ReservedID, options, noop)
+	require.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(err), "a streamed DML on a reserved connection without a transaction must be throttled")
+}
+
 func setupTabletServerTest(t testing.TB, ctx context.Context, keyspaceName string) (*fakesqldb.DB, *TabletServer) {
 	cfg := tabletenv.NewDefaultConfig()
 	return setupTabletServerTestCustom(t, ctx, cfg, keyspaceName, vtenv.NewTestEnv())
@@ -3073,9 +3512,11 @@ func setupFakeDB(t testing.TB) *fakesqldb.DB {
 				mysql.BaseShowTablesRow("msg", false, "vitess_message,vt_ack_wait=30,vt_purge_after=120,vt_batch_size=1,vt_cache_size=10,vt_poller_interval=30"),
 			},
 		})
-	db.AddQuery("show status like 'Innodb_rows_read'", sqltypes.MakeTestResult(sqltypes.MakeTestFields(
-		"Variable_name|Value",
-		"varchar|int64"),
+	db.AddQuery("show status like 'Innodb_rows_read'", sqltypes.MakeTestResult(
+		sqltypes.MakeTestFields(
+			"Variable_name|Value",
+			"varchar|int64",
+		),
 		"Innodb_rows_read|0",
 	))
 
@@ -3343,4 +3784,252 @@ func TestReservedConnKeepAliveBatch(t *testing.T) {
 	_, err = tsv.Execute(queryservice.ContextWithReservedConnKeepAlive(ctx, []int64{1}), nil, &target,
 		"/* keepalive */ select 1", nil, 0, 0, nil)
 	require.Error(t, err, "a not-serving tablet must reject keepalives")
+}
+
+// TestTabletServerValidatesBindVariables pins the tablet's own gate on wire
+// bind variables: a payload that is not a single literal token is rejected
+// with INVALID_ARGUMENT before any query reaches the database, on both the
+// Execute and StreamExecute paths, while a well-formed payload passes through.
+// vttablet builds statements from bind variables with no other validation.
+func TestTabletServerValidatesBindVariables(t *testing.T) {
+	ctx := t.Context()
+	db, tsv := setupTabletServerTest(t, ctx, "")
+	t.Cleanup(tsv.StopService)
+	t.Cleanup(db.Close)
+
+	target := querypb.Target{TabletType: topodatapb.TabletType_PRIMARY}
+	const sql = "select :v from test_table limit 1"
+	malformed := map[string]*querypb.BindVariable{
+		"v": {Type: querypb.Type_HEXVAL, Value: []byte("1; drop table test_table #")},
+	}
+	wellFormed := map[string]*querypb.BindVariable{
+		"v": {Type: querypb.Type_HEXVAL, Value: []byte("x'41'")},
+	}
+	db.AddQuery("select x'41' from test_table limit 1", &sqltypes.Result{})
+
+	t.Run("Execute rejects a malformed payload", func(t *testing.T) {
+		_, err := tsv.Execute(ctx, nil, &target, sql, malformed, 0, 0, nil)
+		require.Error(t, err)
+		assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+		require.ErrorContains(t, err, "v: invalid HEXVAL literal")
+		assert.Zero(t, db.GetQueryCalledNum("select 1; drop table test_table # from test_table limit 1"))
+	})
+	t.Run("StreamExecute rejects a malformed payload", func(t *testing.T) {
+		err := tsv.StreamExecute(ctx, nil, &target, sql, malformed, 0, 0, nil, func(*sqltypes.Result) error { return nil })
+		require.Error(t, err)
+		assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+		require.ErrorContains(t, err, "v: invalid HEXVAL literal")
+		assert.Zero(t, db.GetQueryCalledNum("select 1; drop table test_table # from test_table limit 1"))
+	})
+
+	// The Reserve* entry points reach the same gate. With settings, a
+	// rejected request must not reserve a connection or apply them.
+	settings := []string{"set sql_mode = ''"}
+	db.AddQueryPattern("set sql_mode = ''", &sqltypes.Result{})
+	t.Run("ReserveExecute rejects a malformed payload", func(t *testing.T) {
+		queryLog := db.QueryLog()
+		state, _, err := tsv.ReserveExecute(ctx, nil, &target, settings, sql, malformed, 0, nil)
+		require.Error(t, err)
+		assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+		require.ErrorContains(t, err, "v: invalid HEXVAL literal")
+		assert.Zero(t, state.ReservedID, "no connection should be reserved")
+		assert.Equal(t, queryLog, db.QueryLog(), "nothing should reach MySQL")
+	})
+	t.Run("ReserveStreamExecute rejects a malformed payload", func(t *testing.T) {
+		queryLog := db.QueryLog()
+		state, err := tsv.ReserveStreamExecute(ctx, nil, &target, settings, sql, malformed, 0, nil, func(*sqltypes.Result) error { return nil })
+		require.Error(t, err)
+		assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+		require.ErrorContains(t, err, "v: invalid HEXVAL literal")
+		assert.Zero(t, state.ReservedID, "no connection should be reserved")
+		assert.Equal(t, queryLog, db.QueryLog(), "nothing should reach MySQL")
+	})
+	// The four Begin* entry points validate before anything else, with or
+	// without hot row protection (off here, the default): a rejected request
+	// must not begin a transaction, reserve a connection or apply settings.
+	t.Run("BeginExecute rejects a malformed payload before begin", func(t *testing.T) {
+		queryLog := db.QueryLog()
+		state, _, err := tsv.BeginExecute(ctx, nil, &target, nil, sql, malformed, 0, nil)
+		require.Error(t, err)
+		assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+		require.ErrorContains(t, err, "v: invalid HEXVAL literal")
+		assert.Zero(t, state.TransactionID, "no transaction should be begun")
+		assert.Equal(t, queryLog, db.QueryLog(), "nothing should reach MySQL")
+	})
+	t.Run("BeginStreamExecute rejects a malformed payload before begin", func(t *testing.T) {
+		queryLog := db.QueryLog()
+		state, err := tsv.BeginStreamExecute(ctx, nil, &target, nil, sql, malformed, 0, nil, func(*sqltypes.Result) error { return nil })
+		require.Error(t, err)
+		assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+		require.ErrorContains(t, err, "v: invalid HEXVAL literal")
+		assert.Zero(t, state.TransactionID, "no transaction should be begun")
+		assert.Equal(t, queryLog, db.QueryLog(), "nothing should reach MySQL")
+	})
+	t.Run("ReserveBeginExecute rejects a malformed payload before begin", func(t *testing.T) {
+		queryLog := db.QueryLog()
+		state, _, err := tsv.ReserveBeginExecute(ctx, nil, &target, settings, nil, sql, malformed, nil)
+		require.Error(t, err)
+		assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+		require.ErrorContains(t, err, "v: invalid HEXVAL literal")
+		assert.Zero(t, state.TransactionID, "no transaction should be begun")
+		assert.Zero(t, state.ReservedID, "no connection should be reserved")
+		assert.Equal(t, queryLog, db.QueryLog(), "nothing should reach MySQL")
+	})
+	t.Run("ReserveBeginStreamExecute rejects a malformed payload before begin", func(t *testing.T) {
+		queryLog := db.QueryLog()
+		state, err := tsv.ReserveBeginStreamExecute(ctx, nil, &target, settings, nil, sql, malformed, nil, func(*sqltypes.Result) error { return nil })
+		require.Error(t, err)
+		assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+		require.ErrorContains(t, err, "v: invalid HEXVAL literal")
+		assert.Zero(t, state.TransactionID, "no transaction should be begun")
+		assert.Zero(t, state.ReservedID, "no connection should be reserved")
+		assert.Equal(t, queryLog, db.QueryLog(), "nothing should reach MySQL")
+	})
+
+	t.Run("Execute passes a well-formed payload through", func(t *testing.T) {
+		_, err := tsv.Execute(ctx, nil, &target, sql, wellFormed, 0, 0, nil)
+		require.NoError(t, err)
+		assert.Equal(t, 1, db.GetQueryCalledNum("select x'41' from test_table limit 1"))
+	})
+	t.Run("Execute passes a nested tuple through", func(t *testing.T) {
+		// The shape vtgate's engine sends for composite-key DML and foreign
+		// key cascades: a TUPLE bind variable whose members are tuples.
+		nested := map[string]*querypb.BindVariable{
+			"dml_vals": {
+				Type: querypb.Type_TUPLE,
+				Values: []*querypb.Value{
+					sqltypes.TupleToProto([]sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewVarChar("a")}),
+					sqltypes.TupleToProto([]sqltypes.Value{sqltypes.NewInt64(2), sqltypes.NewVarChar("b")}),
+				},
+			},
+		}
+		const nestedSQL = "select 1 from test_table where (pk, name) in ::dml_vals limit 1"
+		const generated = "select 1 from test_table where (pk, `name`) in ((1, 'a'), (2, 'b')) limit 1"
+		db.AddQuery(generated, &sqltypes.Result{})
+
+		_, err := tsv.Execute(ctx, nil, &target, nestedSQL, nested, 0, 0, nil)
+		require.NoError(t, err)
+		assert.Equal(t, 1, db.GetQueryCalledNum(generated))
+	})
+}
+
+// TestTabletServerValidatesBindVariablesBeforeHotRowProtection pins that with
+// hot row protection enabled, BeginExecute and BeginStreamExecute reject a
+// malformed bind variable before hot row protection builds the serializer key
+// from it and before a transaction is begun. Without the early gate the
+// request still failed in Execute, but only after begin, and after
+// GenerateQuery had recursed into whatever tuple nesting the caller sent.
+func TestTabletServerValidatesBindVariablesBeforeHotRowProtection(t *testing.T) {
+	ctx := t.Context()
+	cfg := tabletenv.NewDefaultConfig()
+	cfg.HotRowProtection.Mode = tabletenv.Enable
+	db, tsv := setupTabletServerTestCustom(t, ctx, cfg, "", vtenv.NewTestEnv())
+	t.Cleanup(tsv.StopService)
+	t.Cleanup(db.Close)
+
+	target := querypb.Target{TabletType: topodatapb.TabletType_PRIMARY}
+
+	// Three levels of tuple nesting: one more than the tablet accepts. It goes
+	// with a list placeholder so that, without the gate, GenerateQuery would
+	// reach the tuple encoder and recurse into it; on a scalar placeholder
+	// FetchBindVar refuses a TUPLE before any encoding happens.
+	inner := sqltypes.TupleToProto([]sqltypes.Value{sqltypes.NewInt64(1)})
+	middle := sqltypes.TupleToProto([]sqltypes.Value{sqltypes.ProtoToValue(inner)})
+	payloads := map[string]struct {
+		sql string
+		bv  *querypb.BindVariable
+	}{
+		"malformed HEXNUM": {
+			sql: "update test_table set name_string = 'x' where pk = :pk",
+			bv:  &querypb.BindVariable{Type: querypb.Type_HEXNUM, Value: []byte("1; drop table test_table #")},
+		},
+		"tuple nested too deep": {
+			sql: "update test_table set name_string = 'x' where pk in ::pk",
+			bv:  &querypb.BindVariable{Type: querypb.Type_TUPLE, Values: []*querypb.Value{middle}},
+		},
+	}
+
+	for name, payload := range payloads {
+		sql := payload.sql
+		bindVars := map[string]*querypb.BindVariable{"pk": payload.bv}
+		t.Run("BeginExecute rejects "+name, func(t *testing.T) {
+			begins := db.GetQueryCalledNum("begin")
+			state, _, err := tsv.BeginExecute(ctx, nil, &target, nil, sql, bindVars, 0, nil)
+			require.Error(t, err)
+			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+			require.ErrorContains(t, err, "pk: ")
+			assert.Zero(t, state.TransactionID, "no transaction should be begun")
+			assert.Equal(t, begins, db.GetQueryCalledNum("begin"), "begin should not reach MySQL")
+		})
+		t.Run("BeginStreamExecute rejects "+name, func(t *testing.T) {
+			begins := db.GetQueryCalledNum("begin")
+			state, err := tsv.BeginStreamExecute(ctx, nil, &target, nil, sql, bindVars, 0, nil, func(*sqltypes.Result) error { return nil })
+			require.Error(t, err)
+			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+			require.ErrorContains(t, err, "pk: ")
+			assert.Zero(t, state.TransactionID, "no transaction should be begun")
+			assert.Equal(t, begins, db.GetQueryCalledNum("begin"), "begin should not reach MySQL")
+		})
+	}
+}
+
+// Exercise both settings entry points through the logger: sanitizing the request
+// query alone must not leave a setting's literals in the error message.
+func TestSanitizeLogMessagesConnectionSettingErrors(t *testing.T) {
+	const secret = "connection_setting_secret_21253"
+	tests := []struct {
+		name        string
+		setting     string
+		buildCode   vtrpcpb.Code
+		reserveCode vtrpcpb.Code
+	}{
+		{"subquery", "set @@sql_select_limit = (select count(*) from t where secret = '" + secret + "')", vtrpcpb.Code_INVALID_ARGUMENT, vtrpcpb.Code_INVALID_ARGUMENT},
+		{"parse error", "set @@sql_select_limit = 1 '" + secret + "'", vtrpcpb.Code_INVALID_ARGUMENT, vtrpcpb.Code_INVALID_ARGUMENT},
+		{"partial DDL", "create table a ignore me " + secret, vtrpcpb.Code_INTERNAL, vtrpcpb.Code_INVALID_ARGUMENT},
+		{"not SET", "select '" + secret + "'", vtrpcpb.Code_INTERNAL, vtrpcpb.Code_INVALID_ARGUMENT},
+		{"non-constant sql_mode", "set sql_mode = concat('" + secret + "', '')", vtrpcpb.Code_UNIMPLEMENTED, vtrpcpb.Code_UNIMPLEMENTED},
+		{"invalid sql_mode", "set sql_mode = '" + secret + "'", vtrpcpb.Code_INVALID_ARGUMENT, vtrpcpb.Code_INVALID_ARGUMENT},
+	}
+	for _, tc := range tests {
+		for _, build := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/build=%t", tc.name, build), func(t *testing.T) {
+				ctx := t.Context()
+				cfg := tabletenv.NewDefaultConfig()
+				cfg.TerseErrors = false
+				cfg.SanitizeLogMessages = true
+				env := vtenv.NewTestEnv()
+				srvTopoCounts := stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type")
+				tsv := NewTabletServer(ctx, env, "TabletServerTest", cfg, memorytopo.NewServer(ctx, ""), &topodatapb.TabletAlias{}, srvTopoCounts)
+				logs := logtest.Capture(t, slog.LevelInfo)
+				// The rejected pre-query is separate from the request SQL that is logged.
+				settings := []string{"set sql_safe_updates = 1", tc.setting}
+				var err error
+				wantCode := tc.reserveCode
+				if build {
+					_, _, err = planbuilder.BuildSettingQuery(settings, env.Parser(), true)
+					wantCode = tc.buildCode
+				} else {
+					err = planbuilder.ValidateSettingsSQLMode(settings, env.Parser(), true)
+				}
+				require.Error(t, err)
+				assert.Equal(t, wantCode, vterrors.Code(err))
+				assert.NotContains(t, err.Error(), secret)
+				if tc.name == "parse error" || tc.name == "not SET" || tc.name == "partial DDL" {
+					assert.Contains(t, err.Error(), "position 2")
+				}
+				if tc.name == "invalid sql_mode" {
+					assert.Equal(t, vterrors.WrongValueForVar, vterrors.ErrState(err))
+				}
+				converted := tsv.convertAndLogError(ctx, "select 1 from dual", nil, err, nil)
+				require.Error(t, converted)
+				assert.Equal(t, wantCode, vterrors.Code(converted))
+				assert.NotContains(t, logs.String(), secret)
+				assert.NotContains(t, logs.String(), tc.setting)
+				records := logs.Records(t)
+				require.Len(t, records, 1)
+				assert.Equal(t, "Request failed", records[0]["msg"])
+				assert.Equal(t, err.Error(), records[0]["error"])
+			})
+		}
+	}
 }
