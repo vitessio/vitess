@@ -596,6 +596,32 @@ func TestPartialMoveTablesCancel(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("refuses cancel for frozen workflow without KeepData even when routing rules are absent", func(t *testing.T) {
+		tme := newTestTablePartialMigrater(ctx, t, shards, shardsToMove, "select * %s")
+		defer tme.stopTablets(t)
+
+		require.NoError(t, tme.ts.SaveShardRoutingRules(ctx, &vschema.ShardRoutingRules{}))
+		require.NoError(t, topotools.SaveRoutingRules(ctx, tme.ts, map[string][]string{}))
+
+		wf, err := tme.wr.NewVReplicationWorkflow(ctx, MoveTablesWorkflow, p)
+		require.NoError(t, err)
+		wf.ts.frozen = true
+
+		err = wf.Cancel()
+		require.EqualError(t, err, ErrWorkflowPartiallySwitched)
+
+		// Cancel with KeepData succeeds without dropping tables.
+		keepParams := *p
+		keepParams.KeepData = true
+		wf.params = &keepParams
+		expectMoveTablesQueries(t, tme, &keepParams)
+		require.NoError(t, wf.Cancel())
+		for _, table := range []string{"t1", "t2"} {
+			require.Zero(t, tme.tmeDB.GetQueryCalledNum(fmt.Sprintf("drop table `vt_ks2`.`%s`", table)))
+			require.True(t, checkIfTableExistInVSchema(ctx, t, tme.ts, "ks2", table))
+		}
+	})
 }
 
 // TestPartialMoveTablesShardSubset is a version of TestPartialMoveTables which uses the --shards option.
