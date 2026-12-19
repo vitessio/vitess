@@ -179,6 +179,12 @@ type QueryEngine struct {
 	// next schema reload retriggers anyway.
 	mysqlWaitTimeoutRefreshInFlight atomic.Bool
 
+	// mysqlLowerCaseTableNames is MySQL's @@global.lower_case_table_names as
+	// the engine last read it when it opened, or -1 before the first read and
+	// after a read that failed. It is exported as the MysqlLowerCaseTableNames
+	// gauge.
+	mysqlLowerCaseTableNames atomic.Int64
+
 	// mu protects the following fields.
 	schemaMu sync.Mutex
 	epoch    uint32
@@ -297,6 +303,7 @@ func NewQueryEngine(env tabletenv.Env, se *schema.Engine) *QueryEngine {
 	qe.maxResultSize.Store(int64(config.Oltp.MaxRows))
 	qe.warnResultSize.Store(int64(config.Oltp.WarnRows))
 	qe.streamBufferSize.Store(int64(config.StreamBufferSize))
+	qe.mysqlLowerCaseTableNames.Store(-1)
 
 	planbuilder.PassthroughDMLs = config.PassthroughDML
 
@@ -306,6 +313,7 @@ func NewQueryEngine(env tabletenv.Env, se *schema.Engine) *QueryEngine {
 	env.Exporter().NewGaugeFunc("WarnResultSize", "Query engine warn result size", qe.warnResultSize.Load)
 	env.Exporter().NewGaugeFunc("StreamBufferSize", "Query engine stream buffer size", qe.streamBufferSize.Load)
 	env.Exporter().NewCounterFunc("TableACLExemptCount", "Query engine table ACL exempt count", qe.tableaclExemptCount.Load)
+	env.Exporter().NewGaugeFunc("MysqlLowerCaseTableNames", "MySQL's lower_case_table_names (Vitess supports only 0 in production), or -1 if it could not be read", qe.mysqlLowerCaseTableNames.Load)
 
 	env.Exporter().NewGaugeFunc("QueryEnginePlanCacheLength", "Query engine query plan cache length", func() int64 {
 		return int64(qe.plans.Len())
@@ -373,7 +381,7 @@ func (qe *QueryEngine) Open() error {
 	}
 	err = conn.Conn.VerifyMode(qe.strictTransTables)
 	if err == nil {
-		warnUnsupportedLowerCaseTableNames(conn.Conn)
+		qe.checkLowerCaseTableNames(conn.Conn)
 	}
 	// Recycle needs to happen before error check.
 	// Otherwise, qe.conns.Close will hang.
@@ -711,19 +719,22 @@ func (qe *QueryEngine) triggerMysqlWaitTimeoutRefresh() {
 	}()
 }
 
-// warnUnsupportedLowerCaseTableNames logs a warning when MySQL runs with a
-// lower_case_table_names other than 0, which Vitess does not support in
-// production. Vitess compares database and table names exactly, as MySQL does
-// with 0. With 1 or 2, MySQL also accepts a name that differs only in case,
-// which the VSchema, routing rules, table ACLs and query rules (denied tables
-// among them) do not match. It only warns: development setups run with 1 or
-// 2, such as 2 on macOS, MySQL's default there.
-func warnUnsupportedLowerCaseTableNames(conn *connpool.Conn) {
+// checkLowerCaseTableNames publishes MySQL's lower_case_table_names in the
+// MysqlLowerCaseTableNames gauge, and logs a warning when it is other than 0,
+// which Vitess does not support in production. Vitess compares database and
+// table names exactly, as MySQL does with 0. With 1 or 2, MySQL also accepts a
+// name that differs only in case, which the VSchema, routing rules, table ACLs
+// and query rules (denied tables among them) do not match. It only warns:
+// development setups run with 1 or 2, such as 2 on macOS, MySQL's default
+// there.
+func (qe *QueryEngine) checkLowerCaseTableNames(conn *connpool.Conn) {
 	value, err := conn.LowerCaseTableNames()
 	if err != nil {
+		qe.mysqlLowerCaseTableNames.Store(-1)
 		log.Warn("Could not read @@global.lower_case_table_names", slog.Any("error", err))
 		return
 	}
+	qe.mysqlLowerCaseTableNames.Store(value)
 	if value != 0 {
 		log.Warn("MySQL runs with lower_case_table_names other than 0, which Vitess does not support in production",
 			slog.Int64("lower_case_table_names", value))

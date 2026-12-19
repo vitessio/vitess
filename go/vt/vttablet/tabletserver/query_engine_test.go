@@ -18,7 +18,9 @@ package tabletserver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"expvar"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
@@ -93,10 +95,11 @@ func TestStrictMode(t *testing.T) {
 	qe.Close()
 }
 
-// TestLowerCaseTableNamesWarning checks that opening the query engine warns
-// when MySQL runs with a lower_case_table_names other than 0, and that the
-// engine opens either way.
-func TestLowerCaseTableNamesWarning(t *testing.T) {
+// TestLowerCaseTableNamesCheck checks that opening the query engine publishes
+// MySQL's lower_case_table_names in the MysqlLowerCaseTableNames gauge (-1
+// before the first read and after a failed read), warns when it is other than
+// 0, and opens either way.
+func TestLowerCaseTableNamesCheck(t *testing.T) {
 	const (
 		query          = "select @@global.lower_case_table_names"
 		unsupportedMsg = "MySQL runs with lower_case_table_names other than 0, which Vitess does not support in production"
@@ -108,11 +111,24 @@ func TestLowerCaseTableNamesWarning(t *testing.T) {
 			Rows:   [][]sqltypes.Value{{sqltypes.NewInt64(value)}},
 		}
 	}
+	// The engine's exporter publishes the gauge under its own name, next to
+	// those of the other engines the package's tests create.
+	const exporterName = "LowerCaseTableNamesTest"
+	gauge := func(t *testing.T) int64 {
+		v := expvar.Get("MysqlLowerCaseTableNames")
+		require.NotNil(t, v)
+		var values map[string]int64
+		require.NoError(t, json.Unmarshal([]byte(v.String()), &values))
+		value, ok := values[exporterName]
+		require.True(t, ok, "no %s value in %s", exporterName, v.String())
+		return value
+	}
 	openQueryEngine := func(t *testing.T, db *fakesqldb.DB) {
 		cfg := tabletenv.NewDefaultConfig()
 		cfg.DB = newDBConfigs(db)
-		env := tabletenv.NewEnv(vtenv.NewTestEnv(), cfg, "TabletServerTest")
+		env := tabletenv.NewEnv(vtenv.NewTestEnv(), cfg, exporterName)
 		qe := NewQueryEngine(env, schema.NewEngine(env))
+		assert.EqualValues(t, -1, gauge(t), "before the engine opens")
 		require.NoError(t, qe.Open())
 		qe.Close()
 	}
@@ -129,6 +145,7 @@ func TestLowerCaseTableNamesWarning(t *testing.T) {
 
 			record := logs.Record(t, unsupportedMsg)
 			assert.EqualValues(t, value, record["lower_case_table_names"])
+			assert.Equal(t, value, gauge(t))
 		})
 	}
 
@@ -145,6 +162,7 @@ func TestLowerCaseTableNamesWarning(t *testing.T) {
 			assert.NotEqual(t, unsupportedMsg, record["msg"])
 			assert.NotEqual(t, readFailedMsg, record["msg"])
 		}
+		assert.EqualValues(t, 0, gauge(t))
 	})
 
 	t.Run("read fails", func(t *testing.T) {
@@ -160,6 +178,7 @@ func TestLowerCaseTableNamesWarning(t *testing.T) {
 		for _, record := range logs.Records(t) {
 			assert.NotEqual(t, unsupportedMsg, record["msg"])
 		}
+		assert.EqualValues(t, -1, gauge(t))
 	})
 }
 
