@@ -16,7 +16,7 @@
 # that all flavors share, and each flavor stage adds a database on top of it.
 # Build one image with --target, e.g. --target mysql84.
 
-ARG image=golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
+ARG image=golang:1.28rc1-bookworm@sha256:25568e26254d95639d0372f9a5832add22a86c4c46366704aae3bef446eae317
 
 # The image the flavor stages build on. By default it is the common stage below;
 # set it to build a flavor on a common image built separately.
