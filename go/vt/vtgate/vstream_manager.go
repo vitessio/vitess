@@ -843,8 +843,8 @@ func (vs *vstream) streamFromTablet(ctx context.Context, sgtid *binlogdatapb.Sha
 		// Create a child context with a stricter timeout when picking a tablet.
 		// This will prevent hanging in the case no tablets are found.
 		tpCtx, tpCancel := context.WithTimeout(ctx, tabletPickerContextTimeout)
-		defer tpCancel()
 		tablet, err := tp.PickForStreaming(tpCtx)
+		tpCancel()
 		if err != nil {
 			return tabletPickerErr(err)
 		}
@@ -868,9 +868,12 @@ func (vs *vstream) streamFromTablet(ctx context.Context, sgtid *binlogdatapb.Sha
 			return vterrors.Wrapf(err, "failed to get tablet connection to %s", tabletAliasString)
 		}
 
+		// The tablet's health stream ends with this attempt, so that a retry
+		// doesn't leave it running until the whole VStream ends.
+		healthCtx, healthCancel := context.WithCancel(ctx)
 		errCh := make(chan error, 1)
 		go func() {
-			_ = tabletConn.StreamHealth(ctx, func(shr *querypb.StreamHealthResponse) error {
+			_ = tabletConn.StreamHealth(healthCtx, func(shr *querypb.StreamHealthResponse) error {
 				var err error
 				switch {
 				case ctx.Err() != nil:
@@ -1174,6 +1177,7 @@ func (vs *vstream) streamFromTablet(ctx context.Context, sgtid *binlogdatapb.Sha
 
 			return nil
 		})
+		healthCancel()
 		// If stream was ended (by a journal event), return nil without checking for error.
 		select {
 		case <-journalDone:

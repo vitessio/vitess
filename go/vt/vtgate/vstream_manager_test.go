@@ -1227,6 +1227,8 @@ func TestVStreamRetriableErrors(t *testing.T) {
 
 			sbc0 := hc.AddTestTablet(cells[0], "1.1.1.1", 1001, ks, "-20", topodatapb.TabletType_REPLICA, true, 1, nil)
 			sbc1 := hc.AddTestTablet(cells[1], "1.1.1.1", 1002, ks, "-20", topodatapb.TabletType_REPLICA, true, 1, nil)
+			sbc0.BlockStreamHealth = true
+			sbc1.BlockStreamHealth = true
 
 			addTabletToSandboxTopo(t, ctx, st, ks, "-20", sbc0.Tablet())
 			addTabletToSandboxTopo(t, ctx, st, ks, "-20", sbc1.Tablet())
@@ -1259,6 +1261,12 @@ func TestVStreamRetriableErrors(t *testing.T) {
 
 				require.Len(t, events, 1)
 				require.Equal(t, commit, events)
+				// The failed attempt's health stream ended, and the retry's runs.
+				assert.Eventually(t, func() bool {
+					started := sbc0.StreamHealthStarted.Load() + sbc1.StreamHealthStarted.Load()
+					ended := sbc0.StreamHealthEnded.Load() + sbc1.StreamHealthEnded.Load()
+					return started == 2 && ended == 1
+				}, 30*time.Second, 10*time.Millisecond)
 
 				return nil
 			})
