@@ -87,6 +87,7 @@ type vstreamer struct {
 	se           *schema.Engine
 	startPos     string
 	filter       *binlogdatapb.Filter
+	tableMatcher *tableRuleMatcher // built from filter on first use: see matchesFilter
 	send         func([]*binlogdatapb.VEvent) error
 	throttlerApp throttlerapp.Name
 
@@ -534,6 +535,14 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 	}
 }
 
+// matchesFilter reports whether the filter has a rule for tableName.
+func (vs *vstreamer) matchesFilter(tableName string) bool {
+	if vs.tableMatcher == nil {
+		vs.tableMatcher = newTableRuleMatcher(vs.filter)
+	}
+	return vs.tableMatcher.matches(tableName)
+}
+
 // parseEvent parses an event from the binlog and converts it to a list of VEvents.
 // The bufferAndTransmit function must be passed if the event is a TransactionPayloadEvent
 // as for larger payloads (> ZstdInMemoryDecompressorMaxSize) the internal events need
@@ -809,7 +818,7 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 			vs.plans[id] = nil
 			return nil, nil
 		}
-		if !ruleMatches(tm.Name, vs.filter) {
+		if !vs.matchesFilter(tm.Name) {
 			return nil, nil
 		}
 
