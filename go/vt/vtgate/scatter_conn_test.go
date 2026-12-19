@@ -657,6 +657,84 @@ func TestReservedConnFail(t *testing.T) {
 	assert.NotEqual(t, oldAlias, session.Session.ShardSessions[0].TabletAlias, "tablet alias should have changed as this is a different tablet")
 }
 
+// lostReservedConnErrors are the errors vtgate gets when the tablet no longer
+// has a session's reserved connection: the MySQL connection is gone, or the
+// tablet's transaction killer closed the idle reserved connection
+// (--queryserver-config-transaction-timeout, or
+// --queryserver-config-olap-transaction-timeout for OLAP sessions; both 30s by
+// default). The second is the message TxPool.GetAndLock returns for a
+// connection the killer released, as it reaches vtgate over gRPC. vtgate
+// retries the statement on a new reserved connection for both.
+var lostReservedConnErrors = []struct {
+	name string
+	err  func(reservedID int64) error
+}{{
+	name: "mysql connection gone",
+	err: func(int64) error {
+		return sqlerror.NewSQLError(sqlerror.CRServerGone, sqlerror.SSUnknownSQLState, "lost connection")
+	},
+}, {
+	name: "tablet timeout killed reserved connection",
+	err: func(reservedID int64) error {
+		return vterrors.Errorf(vtrpcpb.Code_ABORTED, "vttablet: rpc error: code = Aborted desc = transaction %d: ended at 2026-11-29 10:00:00.000 UTC (exceeded timeout: 30s) (CallerID: userData1)", reservedID)
+	},
+}}
+
+// TestReservedConnFailStreaming checks that a streaming query that loses its
+// reserved connection keeps the replacement connection in the session, as
+// the non-streaming path does in TestReservedConnFail.
+func TestReservedConnFailStreaming(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+
+	keyspace := "keyspace"
+	createSandbox(keyspace)
+	hc := discovery.NewFakeHealthCheck(nil)
+	sc := newTestScatterConn(ctx, hc, newSandboxForCells(ctx, []string{"aa"}), "aa")
+	sbc0 := hc.AddTestTablet("aa", "0", 1, keyspace, "0", topodatapb.TabletType_REPLICA, true, 1, nil)
+	res := srvtopo.NewResolver(newSandboxForCells(ctx, []string{"aa"}), sc.gateway, "aa")
+	rss, _, err := res.ResolveDestinations(ctx, keyspace, topodatapb.TabletType_REPLICA, nil, []key.ShardDestination{key.DestinationShard("0")})
+	require.NoError(t, err)
+
+	stream := func(session *econtext.SafeSession) error {
+		errs := sc.StreamExecuteMulti(ctx, nil, "query1", rss, []map[string]*querypb.BindVariable{{}}, session, false,
+			func(*sqltypes.Result) error { return nil }, nullResultsObserver{}, false)
+		return vterrors.Aggregate(errs)
+	}
+
+	for _, lost := range lostReservedConnErrors {
+		t.Run(lost.name+"/reserved connection", func(t *testing.T) {
+			session := econtext.NewSafeSession(&vtgatepb.Session{InReservedConn: true})
+			require.NoError(t, stream(session))
+			require.Len(t, session.ShardSessions, 1)
+			oldRId := session.ShardSessions[0].ReservedId
+
+			sbc0.EphemeralShardErr = lost.err(oldRId)
+			require.NoError(t, stream(session), "the retry on a new reserved connection should succeed")
+			require.Len(t, session.ShardSessions, 1, "the new reserved connection must be kept in the session")
+			assert.NotEqual(t, oldRId, session.ShardSessions[0].ReservedId)
+		})
+
+		t.Run(lost.name+"/reserved connection in transaction", func(t *testing.T) {
+			session := econtext.NewSafeSession(&vtgatepb.Session{InReservedConn: true})
+			require.NoError(t, stream(session))
+			require.Len(t, session.ShardSessions, 1)
+			oldRId := session.ShardSessions[0].ReservedId
+
+			session.Session.InTransaction = true
+			sbc0.EphemeralShardErr = lost.err(oldRId)
+			require.NoError(t, stream(session), "the retry on a new reserved connection should succeed")
+			if assert.Len(t, session.ShardSessions, 1, "the transaction opened by the retry must be kept in the session") {
+				assert.NotEqual(t, oldRId, session.ShardSessions[0].ReservedId)
+				assert.NotZero(t, session.ShardSessions[0].TransactionId)
+			}
+
+			sbc0.CommitCount.Store(0)
+			require.NoError(t, sc.txConn.Commit(ctx, session))
+			assert.EqualValues(t, 1, sbc0.CommitCount.Load(), "commit must reach the transaction opened by the retry")
+		})
+	}
+}
+
 // TestEndActionRollbackMarking pins which shard-error codes mark the
 // transaction for rollback. The DEADLINE_EXCEEDED and CANCELED rows are the
 // contract the tablet's brief-hold wait-out (TxPool.GetAndLock) relies on: a
