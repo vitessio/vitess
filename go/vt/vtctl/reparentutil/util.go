@@ -116,14 +116,6 @@ func ElectNewPrimary(
 		candidates = append(candidates, tablet.Tablet)
 	}
 
-	// There is only one tablet and tolerable replication lag is unspecified,
-	// then we don't need to find the position of the said tablet for sorting.
-	// We can just return the tablet quickly.
-	// This check isn't required, but it saves us an RPC call that is otherwise unnecessary.
-	if len(candidates) == 1 && opts.TolerableReplLag == 0 {
-		return candidates[0].Alias, nil
-	}
-
 	validTablets := make([]*topodatapb.Tablet, 0, len(candidates))
 	tabletPositions := make([]*RelayLogPositions, 0, len(candidates))
 
