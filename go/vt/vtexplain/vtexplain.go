@@ -206,6 +206,13 @@ func Init(ctx context.Context, env *vtenv.Environment, ts *topo.Server, vSchemaS
 		vtgateSession: &vtgatepb.Session{
 			TargetString: "",
 			Autocommit:   true,
+			// Ask the tablets for full field metadata, as VTGate does for
+			// MySQL protocol clients. Without it the tablets strip the
+			// collation from text fields, and merging the column types of a
+			// UNION fails when a text column meets a NULL or numeric one.
+			Options: &querypb.ExecuteOptions{
+				IncludedFields: querypb.ExecuteOptions_ALL,
+			},
 		},
 		env: env,
 	}

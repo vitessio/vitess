@@ -213,3 +213,9 @@ SELECT id FROM orders WHERE id IN (1, "1", 1)
 1 ks_sharded/40-80: select dt.c0 as id, dt.c1 as `name`, weight_string(dt.c0), weight_string(dt.c1) from (select distinct `user`.id, `user`.`name` from `user` where `user`.id = 3) as dt(c0, c1) limit 10001
 
 ----------------------------------------------------------------------
+select name from user where id = 1 union select name from user where id = 3 union select name from user where id = 3
+
+1 ks_sharded/-40: select dt.c0 as `name`, weight_string(dt.c0) from (select distinct `name` from `user` where id = 1) as dt(c0) limit 10001
+1 ks_sharded/40-80: select `name`, weight_string(`name`) from `user` where id = 3 union select `name`, weight_string(`name`) from `user` where id = 3 limit 10001 /* INT64 */
+
+----------------------------------------------------------------------
