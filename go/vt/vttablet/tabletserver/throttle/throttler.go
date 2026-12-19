@@ -190,6 +190,10 @@ type Throttler struct {
 
 	// inventoryRefreshes counts the inventory refreshes that read the topo (leader only); tests use it to observe the pacing.
 	inventoryRefreshes atomic.Int64
+	// inventoryGeneration numbers the inventory refreshes. Each refresh collects in the background and tags its
+	// ClusterProbes with its generation, so updateClusterProbes can drop a refresh's probes that are delivered
+	// after a later refresh's.
+	inventoryGeneration atomic.Uint64
 
 	configSettings   *config.ConfigurationSettings
 	env              tabletenv.Env
@@ -1082,7 +1086,8 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 					}
 				}
 			case probes := <-throttler.clusterProbesChan:
-				// incoming structural update, sparse, as result of refreshInventory()
+				// incoming structural update, sparse, as result of refreshInventory(); probes from a refresh
+				// older than the one applied last are dropped there.
 				throttler.updateClusterProbes(probes)
 			case <-metricsAggregateTicker.C:
 				if throttler.IsOpen() {
@@ -1325,12 +1330,16 @@ func (throttler *Throttler) refreshInventory(ctx context.Context) error {
 	throttler.applyInventoryThresholds()
 
 	clusterSettingsCopy := throttler.configSettings.MySQLStore
+	// Each refresh gets the next generation, taken here rather than in the goroutine so that the order the
+	// refreshes were called in is the order of their generations.
+	generation := throttler.inventoryGeneration.Add(1)
 	// config may dynamically change, but internal structure (config.Settings().MySQLStore.Clusters in our case)
 	// is immutable and can only be _replaced_. Hence, it's safe to read in a goroutine:
 	collect := func() error {
 		clusterProbes := &base.ClusterProbes{
 			IgnoreHostsCount: clusterSettingsCopy.IgnoreHostsCount,
 			TabletProbes:     base.NewProbes(),
+			Generation:       generation,
 		}
 		// self tablet
 		addProbe(throttler.tabletAliasString(), nil, base.SelfScope, &clusterSettingsCopy, clusterProbes.TabletProbes)
@@ -1375,18 +1384,32 @@ func (throttler *Throttler) refreshInventory(ctx context.Context) error {
 
 // synchronous update of inventory
 func (throttler *Throttler) updateClusterProbes(clusterProbes *base.ClusterProbes) error {
-	throttler.inventory.ClustersProbes = clusterProbes.TabletProbes
-	throttler.inventory.IgnoreHostsCount = clusterProbes.IgnoreHostsCount
-	throttler.inventory.IgnoreHostsThreshold = clusterProbes.IgnoreHostsThreshold
+	if clusterProbes.Generation < throttler.inventory.ProbesGeneration {
+		// Collected by a refresh before the one whose probes the inventory holds, and delivered after it: the
+		// collection runs in the background and reads the topo, so a refresh that started as leader can end
+		// after the demotion's refresh has already cleared the shard probes. Applying it would put them back.
+		log.Info("Throttler: dropping cluster probes from an earlier inventory refresh",
+			slog.Uint64("probes_generation", clusterProbes.Generation),
+			slog.Uint64("inventory_generation", throttler.inventory.ProbesGeneration),
+			slog.Int("probes", len(clusterProbes.TabletProbes)))
+	} else {
+		throttler.inventory.ProbesGeneration = clusterProbes.Generation
+		throttler.inventory.ClustersProbes = clusterProbes.TabletProbes
+		throttler.inventory.IgnoreHostsCount = clusterProbes.IgnoreHostsCount
+		throttler.inventory.IgnoreHostsThreshold = clusterProbes.IgnoreHostsThreshold
+	}
 
+	// Pruned on every delivery, the dropped ones too: a metric collected under the previous probes can land after
+	// the inventory's probes were applied and re-create its tablet's entry (see Operate), and dropping a delivery
+	// must not keep that entry until the next applied refresh.
 	for alias := range throttler.inventory.TabletMetrics {
 		if alias == "" {
 			// *this* tablet uses the empty alias to identify itself.
 			continue
 		}
-		if _, found := clusterProbes.TabletProbes[alias]; !found {
+		if _, found := throttler.inventory.ClustersProbes[alias]; !found {
 			// There seems to be a metric stored for some alias, say zone1-0000000102,
-			// but there is no alias for this probe in the new clusterProbes. This
+			// but there is no alias for this probe in the inventory's clusterProbes. This
 			// suggests that the corresponding tablet has been removed, or its type was changed
 			// (e.g. from REPLICA to RDONLY). We should therefore remove this cached metric.
 			delete(throttler.inventory.TabletMetrics, alias)
