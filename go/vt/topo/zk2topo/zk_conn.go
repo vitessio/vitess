@@ -22,6 +22,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"net"
 	"os"
@@ -37,6 +38,9 @@ import (
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/servenv"
 	"vitess.io/vitess/go/vt/utils"
+	"vitess.io/vitess/go/vt/vterrors"
+
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 const (
@@ -71,16 +75,63 @@ var (
 )
 
 func init() {
-	servenv.RegisterFlagsForTopoBinaries(registerFlags)
+	servenv.RegisterFlagsForTopoBinaries(RegisterFlags)
 }
 
-func registerFlags(fs *pflag.FlagSet) {
+// RegisterFlags registers the --topo-zk-* flags on fs. The binaries listed in
+// servenv.RegisterFlagsForTopoBinaries get them from init when they parse
+// their flags with servenv; any other binary that can open a zk2 topo
+// in-process, such as vtctldclient with --server internal, must call it so
+// that it can authenticate and create restricted znodes.
+func RegisterFlags(fs *pflag.FlagSet) {
 	utils.SetFlagIntVar(fs, &maxConcurrency, "topo-zk-max-concurrency", maxConcurrency, "maximum number of pending requests to send to a Zookeeper server.")
 	utils.SetFlagDurationVar(fs, &baseTimeout, "topo-zk-base-timeout", baseTimeout, "zk base timeout (see zk.Connect)")
 	utils.SetFlagStringVar(fs, &certPath, "topo-zk-tls-cert", certPath, "the cert to use to connect to the zk topo server, requires topo-zk-tls-key, enables TLS")
 	utils.SetFlagStringVar(fs, &keyPath, "topo-zk-tls-key", keyPath, "the key to use to connect to the zk topo server, enables TLS")
 	utils.SetFlagStringVar(fs, &caPath, "topo-zk-tls-ca", caPath, "the server ca to use to validate servers when connecting to the zk topo server")
-	utils.SetFlagStringVar(fs, &authFile, "topo-zk-auth-file", authFile, "auth to use when connecting to the zk topo server, file contents should be <scheme>:<auth>, e.g., digest:user:pass")
+	utils.SetFlagStringVar(fs, &authFile, "topo-zk-auth-file", authFile, "auth to use when connecting to the zk topo server, file contents should be <scheme>:<auth>, e.g., digest:user:pass. When set, znodes created by Vitess are accessible only to the authenticated identity; when unset, they are created with a world:anyone ACL")
+}
+
+// ACL returns the ACL list to use for znodes that Vitess creates with the
+// given permissions.
+//
+// When --topo-zk-auth-file is set, the ACL uses the ZooKeeper "auth" scheme,
+// which the server expands to the identities the session authenticated with,
+// so only those identities can access the znode. Without an auth file, the
+// znode is open to every client (world:anyone), as it always has been.
+func ACL(perms int32) []zk.ACL {
+	if authFile != "" {
+		return zk.AuthACL(perms)
+	}
+	return zk.WorldACL(perms)
+}
+
+// AuthFile returns the value of --topo-zk-auth-file, or "" if it is not set.
+// A process that starts another one on the same topology, such as vttestserver
+// starting vtcombo, passes it on, so that both authenticate as the same
+// identity and can use the znodes that the other creates.
+func AuthFile() string {
+	return authFile
+}
+
+// TLSCert returns the value of --topo-zk-tls-cert, or "" if it is not set.
+// A process that starts another one on the same topology passes the TLS flags
+// on too, so that the other dials ZooKeeper the same way, and never sends a
+// credential over a connection that the first would have encrypted.
+func TLSCert() string {
+	return certPath
+}
+
+// TLSKey returns the value of --topo-zk-tls-key, or "" if it is not set. See
+// TLSCert.
+func TLSKey() string {
+	return keyPath
+}
+
+// TLSCA returns the value of --topo-zk-tls-ca, or "" if it is not set. See
+// TLSCert.
+func TLSCA() string {
+	return caPath
 }
 
 // Time returns a time.Time from a ZK int64 milliseconds since Epoch time.
@@ -287,7 +338,7 @@ func (c *ZkConn) withRetry(ctx context.Context, action func(conn *zk.Conn) error
 			c.conn = nil
 		}
 		c.mu.Unlock()
-		log.Info(fmt.Sprintf("zk conn: got ErrConnectionClosed for addr %v: closing", c.addr))
+		log.Info("zk conn: got ErrConnectionClosed: closing", slog.String("zk_address", c.addr))
 		conn.Close()
 	}
 	return
@@ -300,38 +351,86 @@ func (c *ZkConn) getConn(ctx context.Context) (*zk.Conn, error) {
 	defer c.mu.Unlock()
 
 	if c.conn == nil {
+		// Read the auth file before dialing, so that a missing or
+		// malformed file fails without opening a session.
+		scheme, auth, err := readAuthFile()
+		if err != nil {
+			return nil, err
+		}
 		conn, events, err := dialZk(ctx, c.addr)
 		if err != nil {
 			return nil, err
 		}
-		c.conn = conn
 		go c.handleSessionEvents(conn, events)
-		c.maybeAddAuth(ctx)
+		// If an auth file is configured, never use a session that
+		// could not authenticate.
+		if err := maybeAddAuth(conn, scheme, auth); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		c.conn = conn
 	}
 	return c.conn, nil
 }
 
-// maybeAddAuth calls AddAuth if the `-topo-zk-auth-file` flag was specified
-func (c *ZkConn) maybeAddAuth(ctx context.Context) {
+// readAuthFile reads and parses the `--topo-zk-auth-file` flag contents. It
+// returns an empty scheme and auth if the flag was not specified.
+//
+// Trailing CR and LF characters are not part of the credential, so a file
+// saved with CRLF line endings gives the same identity as
+// `addauth <scheme> <auth>` in zkCli.sh. A digest credential must be
+// <user>:<password> with both parts set. Its identity is the user and a hash
+// of the whole credential, so without a password, anyone who knows the user
+// could authenticate as that identity; an empty user is malformed too.
+//
+// Its errors are FAILED_PRECONDITION: the file belongs to the host, not to
+// any request, and it must be fixed before a retry can succeed.
+func readAuthFile() (scheme string, auth []byte, err error) {
 	if authFile == "" {
-		return
+		return "", nil, nil
 	}
 	authInfoBytes, err := os.ReadFile(authFile)
 	if err != nil {
-		log.Error(fmt.Sprintf("failed to read topo-zk-auth-file: %v", err))
-		return
+		log.Error("failed to read topo-zk-auth-file", slog.Any("error", err))
+		return "", nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"failed to read topo-zk-auth-file: %v", err)
 	}
-	authInfo := strings.TrimRight(string(authInfoBytes), "\n")
+	authInfo := strings.TrimRight(string(authInfoBytes), "\r\n")
 	authInfoParts := strings.SplitN(authInfo, ":", 2)
 	if len(authInfoParts) != 2 {
-		log.Error("failed to parse topo-zk-auth-file contents, expected format <scheme>:<auth> but saw: " + authInfo)
-		return
+		log.Error("failed to parse topo-zk-auth-file contents, expected format <scheme>:<auth>", slog.String("path", authFile))
+		return "", nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"failed to parse topo-zk-auth-file %s contents, expected format <scheme>:<auth>",
+			authFile)
 	}
-	err = c.conn.AddAuth(authInfoParts[0], []byte(authInfoParts[1]))
-	if err != nil {
-		log.Error(fmt.Sprintf("failed to add auth from topo-zk-auth-file: %v", err))
-		return
+	if authInfoParts[0] == "digest" {
+		// Without a colon, Cut returns the whole credential as the user and
+		// an empty password.
+		user, password, _ := strings.Cut(authInfoParts[1], ":")
+		if user == "" || password == "" {
+			log.Error("failed to parse topo-zk-auth-file contents, expected format digest:<user>:<password> with a non-empty user and password",
+				slog.String("path", authFile))
+			return "", nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+				"failed to parse topo-zk-auth-file %s contents, expected format digest:<user>:<password> with a non-empty user and password",
+				authFile)
+		}
 	}
+	return authInfoParts[0], []byte(authInfoParts[1]), nil
+}
+
+// maybeAddAuth calls AddAuth on conn with the credential that readAuthFile
+// returned, if the `--topo-zk-auth-file` flag was specified. It returns an
+// error if AddAuth fails, so that the caller does not continue with an
+// unauthenticated session.
+func maybeAddAuth(conn *zk.Conn, scheme string, auth []byte) error {
+	if authFile == "" {
+		return nil
+	}
+	if err := conn.AddAuth(scheme, auth); err != nil {
+		log.Error("failed to add auth from topo-zk-auth-file", slog.Any("error", err))
+		return vterrors.Wrapf(err, "failed to add auth from topo-zk-auth-file")
+	}
+	return nil
 }
 
 // handleSessionEvents is processing events from the session channel.
@@ -350,10 +449,10 @@ func (c *ZkConn) handleSessionEvents(conn *zk.Conn, session <-chan zk.Event) {
 			}
 			c.mu.Unlock()
 			conn.Close()
-			log.Info(fmt.Sprintf("zk conn: session for addr %v ended: %v", c.addr, event))
+			log.Info("zk conn: session ended", slog.String("zk_address", c.addr), slog.String("zk_event", fmt.Sprint(event)))
 			return
 		}
-		log.Info(fmt.Sprintf("zk conn: session for addr %v event: %v", c.addr, event))
+		log.Info("zk conn: session event", slog.String("zk_address", c.addr), slog.String("zk_event", fmt.Sprint(event)))
 	}
 }
 
@@ -372,16 +471,16 @@ func dialZk(ctx context.Context, addr string) (*zk.Conn, <-chan zk.Event, error)
 
 		serverName, _, _ := strings.Cut(addr, ":")
 
-		log.Info(fmt.Sprintf("Using TLS ZK, connecting to %v server name %v", addr, serverName))
+		log.Info("Using TLS ZK, connecting", slog.String("zk_address", addr), slog.String("server_name", serverName))
 		cert, err := tls.LoadX509KeyPair(certPath, keyPath)
 		if err != nil {
-			log.Error(fmt.Sprintf("Unable to load cert %v and key %v, err %v", certPath, keyPath, err))
+			log.Error("Unable to load cert and key", slog.String("cert_path", certPath), slog.String("key_path", keyPath), slog.Any("error", err))
 			os.Exit(1)
 		}
 
 		clientCACert, err := os.ReadFile(caPath)
 		if err != nil {
-			log.Error(fmt.Sprintf("Unable to open ca cert %v, err %v", caPath, err))
+			log.Error("Unable to open ca cert", slog.String("ca_path", caPath), slog.Any("error", err))
 			os.Exit(1)
 		}
 

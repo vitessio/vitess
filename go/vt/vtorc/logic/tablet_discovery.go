@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"strings"
 	"sync"
@@ -45,6 +46,10 @@ import (
 	"vitess.io/vitess/go/vt/vttablet/tmclient"
 )
 
+// ringIndexUnset is the value of --ring-index when the flag is not set.
+// It is only valid while the ring is disabled.
+const ringIndexUnset = -1
+
 var (
 	ts               *topo.Server
 	tmc              tmclient.TabletManagerClient
@@ -58,8 +63,17 @@ var (
 	cellsNoRecoveryValidated atomic.Bool
 	// shardsToWatch is a map storing the shards for a given keyspace that need to be watched.
 	// We store the key range for all the shards that we want to watch.
-	// This is populated by parsing `--clusters_to_watch` flag.
+	// This is populated by parsing `--clusters-to-watch` flag.
 	shardsToWatch map[string][]*topodatapb.KeyRange
+
+	// Consistent hash ring configuration. When ringSize > 1, each VTOrc
+	// instance watches only the keyspace/shards for which it ranks among the
+	// top ringWatchersPerShard instances under rendezvous hashing. Populated
+	// from the --ring-* flags. ringSize defaults to 1 (disabled) so entry
+	// points that do not register these flags via the CLI behave as before.
+	ringSize             = 1
+	ringIndex            = ringIndexUnset
+	ringWatchersPerShard = 3
 
 	// ErrNoPrimaryTablet is a fixed error message.
 	ErrNoPrimaryTablet = errors.New("no primary tablet found")
@@ -84,13 +98,22 @@ func init() {
 		[]string{"Keyspace", "Shard"},
 		getEmergencyReparentShardDisabledStats,
 	)
+	stats.NewGaugeFunc("RingSize", "Configured consistent hash ring size (1 = disabled)", func() int64 {
+		return int64(ringSize)
+	})
+	stats.NewGaugeFunc("RingIndex", "Consistent hash ring index for this VTOrc instance", func() int64 {
+		return int64(ringIndex)
+	})
+	stats.NewGaugeFunc("RingWatchersPerShard", "Number of VTOrc instances that watch each shard under the consistent hash ring", func() int64 {
+		return int64(ringWatchersPerShard)
+	})
 }
 
 // getTabletsWatchedByCellStats returns the number of tablets watched by cell in stats format.
 func getTabletsWatchedByCellStats() map[string]int64 {
 	tabletCountsByCell, err := inst.ReadTabletCountsByCell()
 	if err != nil {
-		log.Error(fmt.Sprintf("Failed to read tablet counts by cell: %+v", err))
+		log.Error("Failed to read tablet counts by cell", slog.Any("error", err))
 	}
 	return tabletCountsByCell
 }
@@ -100,7 +123,7 @@ func getTabletsWatchedByShardStats() map[string]int64 {
 	tabletsWatchedByShard := make(map[string]int64)
 	statsByKS, err := inst.ReadKeyspaceShardStats()
 	if err != nil {
-		log.Error(fmt.Sprintf("Failed to read tablet counts by shard: %+v", err))
+		log.Error("Failed to read tablet counts by shard", slog.Any("error", err))
 	}
 	for _, s := range statsByKS {
 		tabletsWatchedByShard[s.Keyspace+"."+s.Shard] = s.TabletCount
@@ -113,7 +136,7 @@ func getEmergencyReparentShardDisabledStats() map[string]int64 {
 	disabledShards := make(map[string]int64)
 	statsByKS, err := inst.ReadKeyspaceShardStats()
 	if err != nil {
-		log.Error(fmt.Sprintf("Failed to read tablet counts by shard: %+v", err))
+		log.Error("Failed to read tablet counts by shard", slog.Any("error", err))
 	}
 	for _, s := range statsByKS {
 		if s.DisableEmergencyReparent {
@@ -128,6 +151,9 @@ func RegisterFlags(fs *pflag.FlagSet) {
 	utils.SetFlagStringSliceVar(fs, &clustersToWatch, "clusters-to-watch", clustersToWatch, "Comma-separated list of keyspaces or keyspace/keyranges that this instance will monitor and repair. Defaults to all clusters in the topology. Example: \"ks1,ks2/-80\"")
 	utils.SetFlagStringSliceVar(fs, &cellsNoRecovery, "cells-no-recovery", cellsNoRecovery, "Comma-separated list of cells in which VTOrc skips recovery actions when the analyzed tablet is in one of these cells. For ClusterHasNoPrimary (no primary exists in the shard), recovery is suppressed only when every cell that has tablets in the shard is listed; a partial deny-list lets the initial election proceed. Detection still happens and discovery still spans all cells. Cells are validated against the topology at startup. Example: \"cell1,cell2\"")
 	utils.SetFlagDurationVar(fs, &shutdownWaitTime, "shutdown-wait-time", shutdownWaitTime, "Maximum time to wait for VTOrc to release all the locks that it is holding before shutting down on SIGTERM")
+	utils.SetFlagIntVar(fs, &ringSize, "ring-size", 1, "Total number of VTOrc instances in the consistent hash ring. 1 (the default) disables partitioning and watches the full fleet. When greater than --ring-watchers-per-shard, each shard is watched by only the top --ring-watchers-per-shard instances chosen by rendezvous hashing, reducing per-instance load.")
+	utils.SetFlagIntVar(fs, &ringIndex, "ring-index", ringIndexUnset, "Zero-based ordinal of this VTOrc instance within the consistent hash ring. Required when --ring-size is greater than 1, and then must be in the range [0, ring-size).")
+	utils.SetFlagIntVar(fs, &ringWatchersPerShard, "ring-watchers-per-shard", 3, "Number of VTOrc instances that watch each shard (the rendezvous-hashing top-k). Must be >= 1. Defaults to 3 for three-way coverage. Ring sizes <= this value watch the full fleet.")
 }
 
 // validateCellsNoRecovery ensures every cell passed to --cells-no-recovery
@@ -150,7 +176,7 @@ func validateCellsNoRecovery(ctx context.Context) error {
 	}
 	knownCells, err := ts.GetKnownCells(ctx)
 	if err != nil {
-		log.Warn(fmt.Sprintf("failed to get known cells while validating --cells-no-recovery, skipping validation: %v", err))
+		log.Warn("failed to get known cells while validating --cells-no-recovery, skipping validation", slog.Any("error", err))
 		return nil
 	}
 	knownCellSet := make(map[string]struct{}, len(knownCells))
@@ -166,7 +192,7 @@ func validateCellsNoRecovery(ctx context.Context) error {
 	return nil
 }
 
-// initializeShardsToWatch parses the --clusters_to_watch flag-value
+// initializeShardsToWatch parses the --clusters-to-watch flag-value
 // into a map of keyspace/shards.
 func initializeShardsToWatch() error {
 	shardsToWatch = make(map[string][]*topodatapb.KeyRange)
@@ -179,7 +205,7 @@ func initializeShardsToWatch() error {
 			// Validate keyspace/shard parses.
 			k, s, err := topoproto.ParseKeyspaceShard(ks)
 			if err != nil {
-				log.Error(fmt.Sprintf("Could not parse keyspace/shard %q: %+v", ks, err))
+				log.Error("Could not parse keyspace/shard", slog.String("keyspace_shard", ks), slog.Any("error", err))
 				continue
 			}
 			if !key.IsValidKeyRange(s) {
@@ -207,6 +233,9 @@ func initializeShardsToWatch() error {
 
 // shouldWatchTablet checks if the given tablet is part of the watch list.
 func shouldWatchTablet(tablet *topodatapb.Tablet) bool {
+	if ringSize > 1 && !isInRingSegment(tablet.GetKeyspace(), tablet.GetShard(), ringIndex, ringSize, ringWatchersPerShard) {
+		return false
+	}
 	// If we are watching all keyspaces, then we want to watch this tablet too.
 	if len(shardsToWatch) == 0 {
 		return true
@@ -228,6 +257,47 @@ func shouldWatchTablet(tablet *topodatapb.Tablet) bool {
 	return false
 }
 
+// validateRingConfig checks the --ring-* flag values. It is separated
+// from OpenTabletDiscovery so it can be unit-tested without starting discovery.
+func validateRingConfig(ringSize, ringIndex, watchersPerShard int) error {
+	if ringSize < 1 {
+		return fmt.Errorf("--ring-size must be >= 1, got %d", ringSize)
+	}
+	if ringIndex == ringIndexUnset {
+		if ringSize > 1 {
+			return fmt.Errorf("--ring-index must be set when --ring-size is greater than 1, got --ring-size %d", ringSize)
+		}
+	} else if ringIndex < 0 || ringIndex >= ringSize {
+		return fmt.Errorf("--ring-index %d is out of range [0, %d)", ringIndex, ringSize)
+	}
+	if watchersPerShard < 1 {
+		return fmt.Errorf("--ring-watchers-per-shard must be >= 1, got %d", watchersPerShard)
+	}
+	return nil
+}
+
+// logRingConfig emits an Info log summarising the current ring configuration.
+func logRingConfig() {
+	if ringSize <= 1 {
+		return
+	}
+	if ringSize <= ringWatchersPerShard {
+		log.Info("VTOrc ring: no partitioning effect (ring-size <= watchers-per-shard), every instance watches every shard",
+			slog.Int("ring_size", ringSize),
+			slog.Int("ring_index", ringIndex),
+			slog.Int("watchers_per_shard", ringWatchersPerShard))
+		return
+	}
+	if ringWatchersPerShard < 2 {
+		log.Warn("VTOrc ring: --ring-watchers-per-shard provides no redundancy; each shard is watched by a single instance, so any restart or failure of that instance leaves its shards unwatched until it is back, and a resize leaves the shards that change owner unwatched until their new watcher is running. Set it to >= 2 for high availability.",
+			slog.Int("watchers_per_shard", ringWatchersPerShard))
+	}
+	log.Info("VTOrc ring: each instance watches ~watchers_per_shard/ring_size of the fleet",
+		slog.Int("ring_size", ringSize),
+		slog.Int("ring_index", ringIndex),
+		slog.Int("watchers_per_shard", ringWatchersPerShard))
+}
+
 // OpenTabletDiscovery opens the vitess topo if enables and returns a ticker
 // channel for polling.
 func OpenTabletDiscovery() <-chan time.Time {
@@ -235,14 +305,20 @@ func OpenTabletDiscovery() <-chan time.Time {
 	tmc = inst.InitializeTMC()
 	// Clear existing cache and perform a new refresh.
 	if _, err := db.ExecVTOrc("DELETE FROM vitess_tablet"); err != nil {
-		log.Error(err.Error())
+		log.Error("Failed to clear vitess_tablet", slog.Any("error", err))
 	}
-	// Parse --clusters_to_watch into a filter.
+	// Parse --clusters-to-watch into a filter.
 	err := initializeShardsToWatch()
 	if err != nil {
-		log.Error(fmt.Sprintf("Error parsing --clusters-to-watch: %v", err))
+		log.Error("Error parsing --clusters-to-watch", slog.Any("error", err))
 		os.Exit(1)
 	}
+	// Validate the consistent hash ring flags.
+	if err := validateRingConfig(ringSize, ringIndex, ringWatchersPerShard); err != nil {
+		log.Error("Invalid VTOrc ring configuration", slog.Any("error", err))
+		os.Exit(1)
+	}
+	logRingConfig()
 	// We refresh all information from the topo once before we start the ticks to do
 	// it on a timer.
 	ctx, cancel := context.WithTimeout(context.Background(), topo.RemoteOperationTimeout)
@@ -252,11 +328,11 @@ func OpenTabletDiscovery() <-chan time.Time {
 	// cell; exit if the topo is reachable and the cell is absent. If the
 	// topo is unreachable, validation is skipped with a warning.
 	if err := validateCellsNoRecovery(ctx); err != nil {
-		log.Error(err.Error())
+		log.Error("--cells-no-recovery validation failed, shutting down", slog.Any("error", err))
 		os.Exit(1)
 	}
 	if err := refreshAllInformation(ctx); err != nil {
-		log.Error(fmt.Sprintf("failed to initialize topo information: %+v", err))
+		log.Error("failed to initialize topo information", slog.Any("error", err))
 	}
 	return time.Tick(config.GetTopoInformationRefreshDuration())
 }
@@ -275,7 +351,7 @@ func getAllTablets(ctx context.Context, cells []string) (tabletsByCell map[strin
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
-				log.Error(fmt.Sprintf("Failed to load tablets from cell %s: %+v", cell, err))
+				log.Error("Failed to load tablets from cell", slog.String("cell", cell), slog.Any("error", err))
 				failedCells = append(failedCells, cell)
 			} else {
 				tabletsByCell[cell] = tablets
@@ -313,7 +389,7 @@ func refreshTabletsUsing(ctx context.Context, loader func(*topodatapb.TabletAlia
 		return nil
 	}
 	if len(failedCells) > 0 {
-		log.Error("Got partial topo result. Failed cells: " + strings.Join(failedCells, ", "))
+		log.Error("Got partial topo result", slog.Any("failed_cells", failedCells))
 	}
 
 	// Update each cell that provided a response. This ensures only cells that provided a
@@ -352,7 +428,7 @@ func forceRefreshAllTabletsInShard(ctx context.Context, keyspace, shard string, 
 // refreshTabletInfoOfShard only refreshes the tablet records from the topo-server for all the tablets
 // of the given keyspace-shard.
 func refreshTabletInfoOfShard(ctx context.Context, keyspace, shard string) {
-	log.Info(fmt.Sprintf("refresh of tablet records of shard - %v/%v", keyspace, shard))
+	log.Info("refresh of tablet records of shard", slog.String("keyspace", keyspace), slog.String("shard", shard))
 	refreshTabletsInKeyspaceShard(ctx, keyspace, shard, func(*topodatapb.TabletAlias) {
 		// No-op
 		// We only want to refresh the tablet information for the given shard
@@ -362,7 +438,7 @@ func refreshTabletInfoOfShard(ctx context.Context, keyspace, shard string) {
 func refreshTabletsInKeyspaceShard(ctx context.Context, keyspace, shard string, loader func(*topodatapb.TabletAlias), forceRefresh bool, tabletsToIgnore []*topodatapb.TabletAlias) {
 	tablets, err := getShardTabletsByCell(ctx, keyspace, shard, nil)
 	if err != nil {
-		log.Error(fmt.Sprintf("Error fetching tablets for keyspace/shard %v/%v: %v", keyspace, shard, err))
+		log.Error("Error fetching tablets for keyspace/shard", slog.String("keyspace", keyspace), slog.String("shard", shard), slog.Any("error", err))
 		return
 	}
 	query := "SELECT alias FROM vitess_tablet WHERE keyspace = ? AND shard = ?"
@@ -388,14 +464,14 @@ func refreshTablets(tablets []*topo.TabletInfo, query string, args []any, loader
 		latestInstances[tabletAliasString] = true
 		old, err := inst.ReadTablet(tablet.Alias)
 		if err != nil && err != inst.ErrTabletAliasNil {
-			log.Error(err.Error())
+			log.Error("Failed to read tablet", slog.String("tablet", tabletAliasString), slog.Any("error", err))
 			continue
 		}
 		if !forceRefresh && proto.Equal(tablet, old) {
 			continue
 		}
 		if err := inst.SaveTablet(tablet); err != nil {
-			log.Error(err.Error())
+			log.Error("Failed to save tablet", slog.String("tablet", tabletAliasString), slog.Any("error", err))
 			continue
 		}
 		wg.Go(func() {
@@ -406,7 +482,7 @@ func refreshTablets(tablets []*topo.TabletInfo, query string, args []any, loader
 			}
 			loader(tablet.Alias)
 		})
-		log.Info(fmt.Sprintf("Discovered: %v", tablet))
+		log.Info("Discovered tablet", inst.TabletLogAttrs(tablet)...)
 	}
 	wg.Wait()
 
@@ -422,11 +498,11 @@ func refreshTablets(tablets []*topo.TabletInfo, query string, args []any, loader
 		return nil
 	})
 	if err != nil {
-		log.Error(err.Error())
+		log.Error("Failed to read tablets to forget", slog.Any("error", err))
 	}
 	for _, tabletAlias := range toForget {
 		if err := inst.ForgetInstance(tabletAlias); err != nil {
-			log.Error(err.Error())
+			log.Error("Failed to forget instance", slog.String("tablet", topoproto.TabletAliasString(tabletAlias)), slog.Any("error", err))
 		}
 	}
 }

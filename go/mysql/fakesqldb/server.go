@@ -20,6 +20,7 @@ package fakesqldb
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path"
 	"regexp"
@@ -406,10 +407,16 @@ func (db *DB) HandleQuery(c *mysql.Conn, query string, callback func(*sqltypes.R
 	// ordered expectations nor with per-test query registration. It counts in
 	// GetQueryCalledNum so coverage tests can assert it ran, but stays out of the
 	// query log, which tests use to assert the queries they are actually about.
-	if strings.EqualFold(query, sqlmode.NeutralizeSessionQuery) {
+	if sqlmode.IsSessionSetupQuery(query) {
 		db.mu.Lock()
 		db.queryCalled[strings.ToLower(query)]++
+		// A test can still reject a setup statement, to stand in for a server
+		// that does not accept it.
+		err, rejected := db.rejectedData[strings.ToLower(query)]
 		db.mu.Unlock()
+		if rejected {
+			return err
+		}
 		return callback(&sqltypes.Result{})
 	}
 
@@ -432,7 +439,7 @@ func (db *DB) HandleQuery(c *mysql.Conn, query string, callback func(*sqltypes.R
 
 		// log error
 		if err := callback(&sqltypes.Result{}); err != nil {
-			log.Error(fmt.Sprintf("callback failed : %v", err))
+			log.Error("callback failed", slog.Any("error", err))
 		}
 		return nil
 	}
@@ -445,7 +452,7 @@ func (db *DB) HandleQuery(c *mysql.Conn, query string, callback func(*sqltypes.R
 
 		// log error
 		if err := callback(&sqltypes.Result{}); err != nil {
-			log.Error(fmt.Sprintf("callback failed : %v", err))
+			log.Error("callback failed", slog.Any("error", err))
 		}
 		return nil
 	}
@@ -490,7 +497,7 @@ func (db *DB) HandleQuery(c *mysql.Conn, query string, callback func(*sqltypes.R
 	parser := sqlparser.NewTestParser()
 	err = fmt.Errorf("fakesqldb:: query: '%s' is not supported on %v",
 		parser.TruncateForUI(query), db.name)
-	log.Error("Query not found: " + parser.TruncateForUI(query))
+	log.Error("Query not found", slog.String("query", parser.TruncateForUI(query)))
 
 	return err
 }

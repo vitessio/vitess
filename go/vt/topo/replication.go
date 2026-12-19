@@ -18,7 +18,7 @@ package topo
 
 import (
 	"context"
-	"fmt"
+	"log/slog"
 	"path"
 
 	"google.golang.org/protobuf/proto"
@@ -94,7 +94,7 @@ func UpdateShardReplicationRecord(ctx context.Context, ts *Server, keyspace, sha
 		for _, node := range (*sr).Nodes {
 			if proto.Equal(node.TabletAlias, tabletAlias) {
 				if found {
-					log.Warn(fmt.Sprintf("Found a second ShardReplication_Node for tablet %v, deleting it", tabletAlias))
+					log.Warn("Found a second ShardReplication_Node for tablet, deleting it", slog.String("tablet", topoproto.TabletAliasString(tabletAlias)))
 					modified = true
 					continue
 				}
@@ -232,7 +232,13 @@ func (ts *Server) UpdateShardReplicationFields(ctx context.Context, cell, keyspa
 
 // GetShardReplication returns the ShardReplicationInfo object.
 func (ts *Server) GetShardReplication(ctx context.Context, cell, keyspace, shard string) (*ShardReplicationInfo, error) {
-	conn, err := ts.ConnForCell(ctx, cell)
+	return ts.getShardReplication(ctx, cell, keyspace, shard, ts.readerForCell)
+}
+
+// getShardReplication reads a ShardReplication through the connection that
+// connForCell returns for the cell.
+func (ts *Server) getShardReplication(ctx context.Context, cell, keyspace, shard string, connForCell connForCellFunc) (*ShardReplicationInfo, error) {
+	conn, err := connForCell(ctx, cell)
 	if err != nil {
 		return nil, err
 	}

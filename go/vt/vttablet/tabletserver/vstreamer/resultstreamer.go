@@ -19,6 +19,7 @@ package vstreamer
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"vitess.io/vitess/go/sqltypes"
@@ -50,13 +51,15 @@ type resultStreamer struct {
 func newResultStreamer(ctx context.Context, cp dbconfigs.Connector, query string, send func(*binlogdatapb.VStreamResultsResponse) error, vse *Engine) *resultStreamer {
 	ctx, cancel := context.WithCancel(ctx)
 	return &resultStreamer{
-		ctx:     ctx,
-		cancel:  cancel,
-		cp:      cp,
-		query:   query,
-		send:    send,
-		vse:     vse,
-		pktsize: DefaultPacketSizer(vttablet.VStreamerUseDynamicPacketSize, vttablet.VStreamerDefaultPacketSize),
+		ctx:    ctx,
+		cancel: cancel,
+		cp:     cp,
+		query:  query,
+		send:   send,
+		vse:    vse,
+		// VStreamResults reuses no row pool, so the memory bounds (and their
+		// packet-size cap) do not apply to it.
+		pktsize: DefaultPacketSizer(vttablet.VStreamerUseDynamicPacketSize, vttablet.VStreamerDefaultPacketSize, false),
 	}
 }
 
@@ -111,7 +114,7 @@ func (rs *resultStreamer) Stream() error {
 
 		// check throttler.
 		if _, ok := rs.vse.throttlerClient.ThrottleCheckOKOrWaitAppName(rs.ctx, throttlerapp.ResultStreamerName); !ok {
-			logger.Infof("throttled.")
+			logger.Info("resultstreamer throttled", slog.String("table", rs.tableName.String()))
 			continue
 		}
 

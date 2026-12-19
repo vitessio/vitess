@@ -88,6 +88,7 @@ func TestMain(m *testing.M) {
 type testEnv struct {
 	ws                             *Server
 	ts                             *topo.Server
+	topoFactory                    *memorytopo.Factory
 	tmc                            *testTMClient
 	sourceKeyspace, targetKeyspace *testKeyspace
 	// Keyed first by keyspace name, then tablet UID.
@@ -97,8 +98,10 @@ type testEnv struct {
 
 func newTestEnv(t *testing.T, ctx context.Context, cell string, sourceKeyspace, targetKeyspace *testKeyspace) *testEnv {
 	t.Helper()
+	ts, topoFactory := memorytopo.NewServerAndFactory(ctx, cell)
 	env := &testEnv{
-		ts:             memorytopo.NewServer(ctx, cell),
+		ts:             ts,
+		topoFactory:    topoFactory,
 		sourceKeyspace: sourceKeyspace,
 		targetKeyspace: targetKeyspace,
 		tablets:        make(map[string]map[int]*topodatapb.Tablet),
@@ -280,8 +283,11 @@ type testTMClient struct {
 	updateVReplicationWorklowRequests  map[uint32][]*updateVReplicationWorkflowRequestResponse
 	applySchemaRequests                map[uint32][]*applySchemaRequestResponse
 	primaryPositions                   map[uint32]string
+	primaryPositionErrors              map[uint32]error
 	vdiffRequests                      map[uint32]*vdiffRequestResponse
 	refreshStateErrors                 map[uint32]error
+	// How long each RefreshState call takes. Set it before use.
+	refreshStateDelay time.Duration
 
 	// Stack of ReadVReplicationWorkflowsResponse to return, in order, for each shard
 	readVReplicationWorkflowsResponses       map[string][]*tabletmanagerdatapb.ReadVReplicationWorkflowsResponse
@@ -290,6 +296,9 @@ type testTMClient struct {
 	env     *testEnv    // For access to the env config from tmc methods.
 	reverse atomic.Bool // Are we reversing traffic?
 	frozen  atomic.Bool // Are the workflows frozen?
+	// workflowType, when set, is the type that ReadVReplicationWorkflow
+	// reports instead of the default.
+	workflowType *binlogdatapb.VReplicationWorkflowType
 
 	// Can be used to return an error if an unexpected request is made or
 	// an expected request is NOT made.
@@ -351,6 +360,9 @@ func (tmc *testTMClient) ReadVReplicationWorkflow(ctx context.Context, tablet *t
 	workflowType := binlogdatapb.VReplicationWorkflowType_MoveTables
 	if strings.Contains(req.Workflow, "lookup") {
 		workflowType = binlogdatapb.VReplicationWorkflowType_CreateLookupIndex
+	}
+	if tmc.workflowType != nil {
+		workflowType = *tmc.workflowType
 	}
 	res := &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
 		Workflow:     req.Workflow,
@@ -566,9 +578,8 @@ func (tmc *testTMClient) expectValidateVReplicationPermissionsResponse(tabletID 
 // Note: ONLY breaks up change.SQL into individual statements and executes it. Does NOT fully implement ApplySchema.
 func (tmc *testTMClient) ApplySchema(ctx context.Context, tablet *topodatapb.Tablet, change *tmutils.SchemaChange) (*tabletmanagerdatapb.SchemaChangeResult, error) {
 	tmc.mu.Lock()
-	defer tmc.mu.Unlock()
-
 	if requests, ok := tmc.applySchemaRequests[tablet.Alias.Uid]; ok {
+		defer tmc.mu.Unlock()
 		if len(requests) == 0 {
 			return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unexpected ApplySchema request on tablet %s: got %+v",
 				topoproto.TabletAliasString(tablet.Alias), change)
@@ -592,6 +603,8 @@ func (tmc *testTMClient) ApplySchema(ctx context.Context, tablet *topodatapb.Tab
 		tmc.applySchemaRequests[tablet.Alias.Uid] = tmc.applySchemaRequests[tablet.Alias.Uid][1:]
 		return expect.res, expect.err
 	}
+	// ExecuteFetchAsDba takes the lock too.
+	tmc.mu.Unlock()
 
 	stmts := strings.SplitSeq(change.SQL, ";")
 
@@ -718,7 +731,27 @@ func (tmc *testTMClient) ReadVReplicationWorkflows(ctx context.Context, tablet *
 
 	workflowKey := tmc.GetWorkflowKey(tablet.Keyspace, tablet.Shard)
 	if resp := tmc.getVReplicationWorkflowsResponse(workflowKey); resp != nil {
-		return resp, nil
+		if len(req.IncludeIds) == 0 {
+			return resp, nil
+		}
+		// Honor the id filter like a tablet does: a queued response holds every
+		// stream of the shard, and the caller may only ask for some of them.
+		filtered := &tabletmanagerdatapb.ReadVReplicationWorkflowsResponse{}
+		for _, wf := range resp.Workflows {
+			var streams []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream
+			for _, stream := range wf.Streams {
+				if slices.Contains(req.IncludeIds, stream.Id) {
+					streams = append(streams, stream)
+				}
+			}
+			if len(streams) == 0 {
+				continue
+			}
+			wf = proto.Clone(wf).(*tabletmanagerdatapb.ReadVReplicationWorkflowResponse)
+			wf.Streams = streams
+			filtered.Workflows = append(filtered.Workflows, wf)
+		}
+		return filtered, nil
 	}
 	workflowType := binlogdatapb.VReplicationWorkflowType_MoveTables
 	if len(req.IncludeWorkflows) > 0 {
@@ -817,9 +850,21 @@ func (tmc *testTMClient) setPrimaryPosition(tablet *topodatapb.Tablet, position 
 	tmc.primaryPositions[tablet.Alias.Uid] = position
 }
 
+func (tmc *testTMClient) setPrimaryPositionError(tablet *topodatapb.Tablet, err error) {
+	tmc.mu.Lock()
+	defer tmc.mu.Unlock()
+	if tmc.primaryPositionErrors == nil {
+		tmc.primaryPositionErrors = make(map[uint32]error)
+	}
+	tmc.primaryPositionErrors[tablet.Alias.Uid] = err
+}
+
 func (tmc *testTMClient) PrimaryPosition(ctx context.Context, tablet *topodatapb.Tablet) (string, error) {
 	tmc.mu.Lock()
 	defer tmc.mu.Unlock()
+	if err := tmc.primaryPositionErrors[tablet.Alias.Uid]; err != nil {
+		return "", err
+	}
 	if tmc.primaryPositions != nil && tmc.primaryPositions[tablet.Alias.Uid] != "" {
 		return tmc.primaryPositions[tablet.Alias.Uid], nil
 	}
@@ -845,6 +890,13 @@ func (tmc *testTMClient) SetRefreshStateError(tablet *topodatapb.Tablet, err err
 }
 
 func (tmc *testTMClient) RefreshState(ctx context.Context, tablet *topodatapb.Tablet) error {
+	if tmc.refreshStateDelay > 0 {
+		select {
+		case <-time.After(tmc.refreshStateDelay):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	tmc.mu.Lock()
 	defer tmc.mu.Unlock()
 
@@ -890,6 +942,9 @@ func (tmc *testTMClient) ReloadSchema(ctx context.Context, tablet *topodatapb.Ta
 }
 
 func (tmc *testTMClient) UpdateSequenceTables(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.UpdateSequenceTablesRequest) (*tabletmanagerdatapb.UpdateSequenceTablesResponse, error) {
+	tmc.mu.Lock()
+	defer tmc.mu.Unlock()
+
 	expect := tmc.updateSequenceTablesRequests[tablet.Alias.Uid]
 	if expect == nil {
 		return nil, nil
@@ -909,6 +964,10 @@ func (tmc *testTMClient) UpdateSequenceTables(ctx context.Context, tablet *topod
 }
 
 func (tmc *testTMClient) GetMaxValueForSequences(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.GetMaxValueForSequencesRequest) (*tabletmanagerdatapb.GetMaxValueForSequencesResponse, error) {
+	// The targets are asked concurrently, and share the request.
+	tmc.mu.Lock()
+	defer tmc.mu.Unlock()
+
 	expect := tmc.getMaxValueForSequencesRequests[tablet.Alias.Uid]
 	if expect == nil {
 		return &tabletmanagerdatapb.GetMaxValueForSequencesResponse{

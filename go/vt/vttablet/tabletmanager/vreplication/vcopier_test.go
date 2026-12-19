@@ -19,9 +19,12 @@ package vreplication
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,8 +38,12 @@ import (
 
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/binlog/binlogplayer"
+	"vitess.io/vitess/go/vt/log/logtest"
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
+	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	qh "vitess.io/vitess/go/vt/vttablet/tabletmanager/vreplication/queryhistory"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle/throttlerapp"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/vstreamer"
 )
 
@@ -719,13 +726,16 @@ func TestPlayerCopyTables(t *testing.T) {
 
 func testPlayerCopyTables(t *testing.T) {
 	defer deleteTablet(addTablet(100))
+	logs := logtest.Capture(t, slog.LevelInfo)
 
 	execStatements(t, []string{
 		"create table ast1(id int, primary key(id))",
 		"create table src1(id int, val varchar(128), d decimal(8,0), j json, primary key(id))",
 		"insert into src1 values(2, 'bbb', 1, '{\"foo\": \"bar\"}'), (1, 'aaa', 0, JSON_ARRAY(123456789012345678901234567890, \"abcd\")), (3, 'ccc', 2, 'null'), (4, 'ddd', 3, '{\"name\": \"matt\", \"size\": null}'), (5, 'eee', 4, null)",
 		fmt.Sprintf("create table %s.ast1(id int, primary key(id))", vrepldb),
-		fmt.Sprintf("create table %s.dst1(id int, val varchar(128), val2 varchar(128), d decimal(8,0), j json, primary key(id))", vrepldb),
+		// InnoDB never recalculates the statistics of a table created with
+		// stats_auto_recalc=0, so the copy has to analyze it.
+		fmt.Sprintf("create table %s.dst1(id int, val varchar(128), val2 varchar(128), d decimal(8,0), j json, primary key(id)) stats_auto_recalc=0", vrepldb),
 		"create table yes(id int, val varchar(128), primary key(id))",
 		fmt.Sprintf("create table %s.yes(id int, val varchar(128), primary key(id))", vrepldb),
 		"create table no(id int, val varchar(128), primary key(id))",
@@ -791,9 +801,14 @@ func testPlayerCopyTables(t *testing.T) {
 		"insert into dst1(id,val,val2,d,j) values (1,'aaa','aaa',0,JSON_ARRAY(123456789012345678901234567890, _utf8mb4'abcd')), (2,'bbb','bbb',1,JSON_OBJECT(_utf8mb4'foo', _utf8mb4'bar')), (3,'ccc','ccc',2,CAST(_utf8mb4'null' as JSON)), (4,'ddd','ddd',3,JSON_OBJECT(_utf8mb4'name', _utf8mb4'matt', _utf8mb4'size', null)), (5,'eee','eee',4,null)",
 		`/insert into _vt.copy_state \(lastpk, vrepl_id, table_name\) values \(_binary'fields:{name:"id" type:INT32 charset:63 flags:53251} rows:{lengths:1 values:"5"}'.*`,
 		"commit",
-		// copy of dst1 is done: delete from copy_state.
+		// copy of dst1 is done: analyze it, as it has stats_auto_recalc=0, and delete from copy_state.
+		// ast1 and yes don't have it, so they aren't analyzed.
+		fmt.Sprintf("analyze table `%s`.`dst1`", vrepldb),
 		"/delete cs, pca from _vt.copy_state as cs left join _vt.post_copy_action as pca on cs.vrepl_id=pca.vrepl_id and cs.table_name=pca.table_name.*dst1",
-		// The next FF executes and updates the position before copying.
+		// The next FF executes and updates the position before copying. Source and target share
+		// one MySQL here, so the FF first streams the binlogged ANALYZE TABLE, an OTHER event,
+		// which updates the position outside of a transaction.
+		"/update _vt.vreplication set pos=",
 		"begin",
 		"/update _vt.vreplication set pos=",
 		"commit",
@@ -811,7 +826,33 @@ func testPlayerCopyTables(t *testing.T) {
 	})
 	expectData(t, "yes", [][]string{})
 	validateCopyRowCountStat(t, 5)
+
+	var copying []any
+	finished := make(map[any]map[string]any)
+	for _, record := range logs.Records(t) {
+		switch record["msg"] {
+		case "Copying table":
+			assert.Equal(t, "test", record["workflow"])
+			assert.EqualValues(t, qr.InsertID, record["stream_id"])
+			copying = append(copying, record["table"])
+		case "Copy of the table finished":
+			finished[record["table"]] = record
+		}
+	}
+	assert.Equal(t, []any{"ast1", "dst1", "yes"}, copying)
+	require.Contains(t, finished, "dst1")
+	assert.Equal(t, "test", finished["dst1"]["workflow"])
+	assert.EqualValues(t, qr.InsertID, finished["dst1"]["stream_id"])
+	assert.Contains(t, finished["dst1"]["last_pk"], `values:\"5\"`)
+
 	ctx, cancel := context.WithCancel(t.Context())
+
+	// The analyzed dst1 has statistics for its five rows, instead of the empty ones InnoDB saved at create time.
+	statsQuery := fmt.Sprintf("select n_rows from mysql.innodb_table_stats where database_name = '%s' and table_name = 'dst1'", vrepldb)
+	statsQR, err := env.Mysqld.FetchSuperQuery(ctx, statsQuery)
+	require.NoError(t, err)
+	require.Len(t, statsQR.Rows, 1)
+	assert.Equal(t, "5", statsQR.Rows[0][0].ToString())
 
 	type logTestCase struct {
 		name string
@@ -865,7 +906,8 @@ func testPlayerCopyBigTable(t *testing.T) {
 	execStatements(t, []string{
 		"create table src(id int, val varchar(128), primary key(id))",
 		"insert into src values(1, 'aaa'), (2, 'bbb')",
-		fmt.Sprintf("create table %s.dst(id int, val varchar(128), primary key(id))", vrepldb),
+		// With stats_auto_recalc=0, every copy cycle ends by analyzing the table.
+		fmt.Sprintf("create table %s.dst(id int, val varchar(128), primary key(id)) stats_auto_recalc=0", vrepldb),
 	})
 	defer execStatements(t, []string{
 		"drop table src",
@@ -930,6 +972,8 @@ func testPlayerCopyBigTable(t *testing.T) {
 		"/update _vt.vreplication set state='Copying'",
 		"insert into dst(id,val) values (1,'aaa')",
 		`/insert into _vt.copy_state \(lastpk, vrepl_id, table_name\) values \(_binary'fields:{name:"id" type:INT32 charset:63 flags:53251} rows:{lengths:1 values:"1"}'.*`,
+		// The copy phase duration ends the first cycle, which analyzes what it copied.
+		fmt.Sprintf("analyze table `%s`.`dst`", vrepldb),
 		// The next catchup executes the new row insert, but will be a no-op.
 		"insert into dst(id,val) select 3, 'ccc' from dual where (3) <= (1)",
 		// fastForward has nothing to add. Just saves position.
@@ -949,7 +993,8 @@ func testPlayerCopyBigTable(t *testing.T) {
 		upd1.Then(upd3.Eventually())
 		return upd3
 	}).Then(qh.Eventually(
-		// Wrap-up.
+		// Wrap-up: the last cycle analyzes the table too.
+		fmt.Sprintf("analyze table `%s`.`dst`", vrepldb),
 		"/delete cs, pca from _vt.copy_state as cs left join _vt.post_copy_action as pca on cs.vrepl_id=pca.vrepl_id and cs.table_name=pca.table_name.*dst",
 		// Copy is done. Go into running state.
 		// All tables copied. Final catch up followed by Running state.
@@ -1130,6 +1175,10 @@ func testPlayerCopyTableContinuation(t *testing.T) {
 	defer execStatements(t, []string{
 		"drop table src1",
 		fmt.Sprintf("drop table %s.dst1", vrepldb),
+		"drop table copied",
+		fmt.Sprintf("drop table %s.copied", vrepldb),
+		"drop table not_copied",
+		fmt.Sprintf("drop table %s.not_copied", vrepldb),
 	})
 
 	filter := &binlogdatapb.Filter{
@@ -1980,4 +2029,373 @@ func testCopyInvisibleColumns(t *testing.T) {
 		{"1", "10", "100", "1000"},
 		{"2", "20", "200", "2000"},
 	})
+}
+
+// TestPlayerCopyRetryClearsKeptError makes the copy phase fail with a
+// retryable error until the test has seen three copy errors, then lets a retry
+// copy the rows, and reads the committed stream row on a separate connection
+// while the controller retries. The kept error must stay visible until a retry
+// has copied rows, and that retry must clear it before the copy phase ends. In
+// the regular copy, each retry's catch-up and fast-forward save a position
+// before the copy fails again, and neither may clear it. The atomic case
+// resumes an atomic copy that an earlier run started, as after a restart. The
+// controller fails an atomic copy on any copy error only in the run that
+// started it, the one whose in-memory state is Copying, so it retries the copy
+// errors of a run that resumes one. In the "one packet" cases, every row
+// arrives in the table's last packet, so the retry commits them only after its
+// last packet arrives.
+func TestPlayerCopyRetryClearsKeptError(t *testing.T) {
+	t.Run("retry succeeds", func(t *testing.T) {
+		testPlayerCopyRetryClearsKeptError(t, false, false)
+	})
+	t.Run("retry succeeds in one packet", func(t *testing.T) {
+		testPlayerCopyRetryClearsKeptError(t, false, true)
+	})
+	t.Run("atomic retry succeeds", func(t *testing.T) {
+		testPlayerCopyRetryClearsKeptError(t, true, false)
+	})
+	t.Run("atomic retry succeeds in one packet", func(t *testing.T) {
+		testPlayerCopyRetryClearsKeptError(t, true, true)
+	})
+}
+
+func testPlayerCopyRetryClearsKeptError(t *testing.T, atomicCopy, onePacket bool) {
+	defer deleteTablet(addTablet(100))
+
+	// Long enough for the poller to see each error before the next retry.
+	savedRetryDelay := vttablet.DefaultVReplicationConfig.RetryDelay
+	defer func() { vttablet.DefaultVReplicationConfig.RetryDelay = savedRetryDelay }()
+	vttablet.DefaultVReplicationConfig.RetryDelay = 100 * time.Millisecond
+
+	savedWaitRetryTime := waitRetryTime
+	defer func() { waitRetryTime = savedWaitRetryTime }()
+	waitRetryTime = 10 * time.Millisecond
+
+	// One insert worker commits each packet's rows before the next packet
+	// arrives, which the check for a clear in the middle of the copy relies on.
+	savedWorkers := vttablet.DefaultVReplicationConfig.ParallelInsertWorkers
+	defer func() { vttablet.DefaultVReplicationConfig.ParallelInsertWorkers = savedWorkers }()
+	vttablet.DefaultVReplicationConfig.ParallelInsertWorkers = 1
+
+	const triggerErr = "retryable copy failure"
+	// Each row is larger than the vstreamer packet size, so each one is sent
+	// in its own packet and the copy has more rows to stream after the first
+	// ones are copied. Small rows all fit in one packet.
+	rowSize := 2 * vttablet.VStreamerDefaultPacketSize
+	if onePacket {
+		rowSize = 10
+	}
+	execStatements(t, []string{
+		"create table src(id int, val longblob, primary key(id))",
+		fmt.Sprintf("insert into src values(1, repeat('a', %d)), (2, repeat('b', %d)), (3, repeat('c', %d))", rowSize, rowSize, rowSize),
+		fmt.Sprintf("create table %s.dst(id int, val longblob, primary key(id))", vrepldb),
+		// SIGNAL 45000 is not an unrecoverable error, so the controller retries.
+		fmt.Sprintf("create trigger %s.dst_fail before insert on %s.dst for each row signal sqlstate '45000' set message_text='%s'", vrepldb, vrepldb, triggerErr),
+	})
+	defer execStatements(t, []string{
+		"drop table src",
+		fmt.Sprintf("drop table %s.dst", vrepldb),
+	})
+
+	bls := &binlogdatapb.BinlogSource{
+		Keyspace: env.KeyspaceName,
+		Shard:    env.ShardName,
+		Filter: &binlogdatapb.Filter{
+			Rules: []*binlogdatapb.Rule{{
+				Match:  "dst",
+				Filter: "select * from src",
+			}},
+		},
+		OnDdl: binlogdatapb.OnDDLAction_IGNORE,
+	}
+
+	// Samples of the committed stream row, read on a separate connection, by
+	// a poller and right before each packet of rows reaches the copier, which
+	// is after the retry's catch-up and fast-forward.
+	type sample struct {
+		at, state, message string
+		rows               int64
+	}
+	var (
+		mu      sync.Mutex
+		samples []sample
+		id      int64
+	)
+	takeSample := func() {
+		mu.Lock()
+		streamID := id
+		mu.Unlock()
+		if streamID == 0 {
+			return
+		}
+		qr, err := env.Mysqld.FetchSuperQuery(context.Background(), fmt.Sprintf(
+			"select now(6), state, ifnull(message, ''), (select count(*) from %s.dst) from _vt.vreplication where id=%d", vrepldb, streamID))
+		if err != nil || len(qr.Rows) != 1 {
+			return
+		}
+		rows, _ := qr.Rows[0][3].ToInt64()
+		mu.Lock()
+		defer mu.Unlock()
+		samples = append(samples, sample{qr.Rows[0][0].ToString(), qr.Rows[0][1].ToString(), qr.Rows[0][2].ToString(), rows})
+	}
+	vstreamRowsSendHook = func(context.Context) { takeSample() }
+	defer func() { vstreamRowsSendHook = nil }()
+	stopPoller := make(chan struct{})
+	var pollerDone sync.WaitGroup
+	pollerDone.Go(func() {
+		for {
+			select {
+			case <-stopPoller:
+				return
+			case <-time.After(5 * time.Millisecond):
+				takeSample()
+			}
+		}
+	})
+
+	state := binlogdatapb.VReplicationWorkflowState_Init
+	subType := binlogdatapb.VReplicationWorkflowSubType_None
+	if atomicCopy {
+		// An atomic copy streams every table in the source database.
+		qr, err := env.Mysqld.FetchSuperQuery(t.Context(), fmt.Sprintf(
+			"select table_name from information_schema.tables"+
+				" where table_schema = '%s' and table_type = 'BASE TABLE'",
+			env.KeyspaceName))
+		require.NoError(t, err)
+		require.Len(t, qr.Rows, 1, "tables in the source database: %v", qr.Rows)
+		// The stream starts once its copy state is in place, below.
+		state = binlogdatapb.VReplicationWorkflowState_Stopped
+		subType = binlogdatapb.VReplicationWorkflowSubType_AtomicCopy
+	}
+	query := binlogplayer.CreateVReplicationState("test", bls, "", state,
+		playerEngine.dbName, 0, subType)
+	qr, err := playerEngine.Exec(query)
+	require.NoError(t, err)
+	if atomicCopy {
+		// An atomic copy deletes a table's copy state by the source table's
+		// name, which MoveTables keeps on the target.
+		execStatements(t, []string{fmt.Sprintf(
+			"insert into _vt.copy_state(vrepl_id, table_name) values (%d, 'src')", qr.InsertID)})
+		_, err := playerEngine.Exec(fmt.Sprintf(
+			"update _vt.vreplication set state='Copying' where id = %d", qr.InsertID))
+		require.NoError(t, err)
+	}
+	mu.Lock()
+	id = int64(qr.InsertID)
+	mu.Unlock()
+	defer func() {
+		_, err := playerEngine.Exec(fmt.Sprintf("delete from _vt.vreplication where id = %d", qr.InsertID))
+		require.NoError(t, err)
+		// The stream may have been retrying, so skip to the deletes.
+		timeout := time.After(recvTimeout)
+		for {
+			select {
+			case got := <-globalDBQueries:
+				if strings.HasPrefix(got, "delete from _vt.post_copy_action") {
+					drainQuietDBQueries(t)
+					return
+				}
+			case <-timeout:
+				require.FailNow(t, "the stream was not deleted")
+			}
+		}
+	}()
+
+	// Drain the query log, which the stream would otherwise block on, count
+	// the copy errors the stream writes, and see whether it clears the kept
+	// error before the copy phase ends, when the stream switches to Running.
+	clearQuery := fmt.Sprintf("update _vt.vreplication set message='' where id=%d", qr.InsertID)
+	timeout := time.After(30 * time.Second)
+	copyErrors := 0
+	clearedBeforeRunning := false
+	for done := false; !done; {
+		var got string
+		select {
+		case got = <-globalDBQueries:
+		case <-timeout:
+			require.FailNow(t, "timed out", "copy errors: %d", copyErrors)
+		}
+		switch {
+		case strings.HasPrefix(got, "update _vt.vreplication set message=") && strings.Contains(got, triggerErr):
+			copyErrors++
+			if copyErrors == 3 {
+				execStatements(t, []string{fmt.Sprintf("drop trigger %s.dst_fail", vrepldb)})
+			}
+		case got == clearQuery:
+			clearedBeforeRunning = true
+		case strings.HasPrefix(got, "update _vt.vreplication set state='Running'"):
+			done = true
+		}
+	}
+	close(stopPoller)
+	pollerDone.Wait()
+	takeSample()
+
+	mu.Lock()
+	defer mu.Unlock()
+	slices.SortStableFunc(samples, func(a, b sample) int { return strings.Compare(a.at, b.at) })
+	errorSeen, clearedMidCopy := false, false
+	for i, s := range samples {
+		if strings.Contains(s.message, triggerErr) {
+			errorSeen = true
+			continue
+		}
+		if !errorSeen {
+			continue
+		}
+		if s.rows == 0 {
+			require.FailNow(t, "the kept error was cleared before the retry copied rows",
+				"sample %d: state=%q message=%q rows=%d", i, s.state, s.message, s.rows)
+		}
+		if s.state == binlogdatapb.VReplicationWorkflowState_Copying.String() &&
+			s.message == "" && s.rows < 3 {
+			clearedMidCopy = true
+		}
+	}
+	require.True(t, errorSeen, "the copy error was never visible")
+	last := samples[len(samples)-1]
+	// The retry clears the kept error once it has copied rows: with a packet
+	// per row, before it has copied them all, as the sample taken before the
+	// last packet shows. Either way, it clears it before the copy phase ends,
+	// and the stream ends up Running with no message.
+	if !onePacket {
+		require.True(t, clearedMidCopy, "the retry did not clear the kept error while copying rows")
+	}
+	require.True(t, clearedBeforeRunning,
+		"the retry did not clear the kept error before the copy phase ended")
+	require.Equal(t, binlogdatapb.VReplicationWorkflowState_Running.String(), last.state)
+	require.Empty(t, last.message)
+	require.EqualValues(t, 3, last.rows)
+}
+
+// appThrottleChecker is a throttleChecker that denies, while deny is set, the
+// checks of the apps whose name starts with app, and allows all others.
+type appThrottleChecker struct {
+	fakeThrottleChecker
+	app throttlerapp.Name
+}
+
+func (f *appThrottleChecker) ThrottleCheckOKOrWaitAppName(ctx context.Context, appName throttlerapp.Name) (*throttle.CheckResult, bool) {
+	if !strings.HasPrefix(appName.String(), f.app.String()) {
+		return &throttle.CheckResult{
+			ResponseCode: tabletmanagerdatapb.CheckThrottlerResponseCode_OK,
+			AppName:      appName.String(),
+		}, true
+	}
+	return f.fakeThrottleChecker.ThrottleCheckOKOrWaitAppName(ctx, appName)
+}
+
+// TestPlayerCopyRetryThrottledClearsKeptError makes the copy phase fail with
+// a retryable error, then denies the vcopier's throttler checks. The retry's
+// copy then waits on the throttler without copying rows, for as long as the
+// throttling lasts, so it must clear the kept error once it is throttled:
+// time_throttled and component_throttled explain why the stream does not
+// progress.
+func TestPlayerCopyRetryThrottledClearsKeptError(t *testing.T) {
+	defer deleteTablet(addTablet(100))
+
+	savedRetryDelay := vttablet.DefaultVReplicationConfig.RetryDelay
+	defer func() { vttablet.DefaultVReplicationConfig.RetryDelay = savedRetryDelay }()
+	vttablet.DefaultVReplicationConfig.RetryDelay = 100 * time.Millisecond
+
+	savedWaitRetryTime := waitRetryTime
+	defer func() { waitRetryTime = savedWaitRetryTime }()
+	waitRetryTime = 10 * time.Millisecond
+
+	setGlobalThrottledCount(t)
+	throttler := &appThrottleChecker{app: throttlerapp.VCopierName}
+	savedThrottlerClient := playerEngine.throttlerClient
+	defer func() { playerEngine.throttlerClient = savedThrottlerClient }()
+	playerEngine.throttlerClient = throttler
+
+	const triggerErr = "retryable copy failure"
+	execStatements(t, []string{
+		"create table src(id int, val varbinary(128), primary key(id))",
+		"insert into src values(1, 'a'), (2, 'b'), (3, 'c')",
+		fmt.Sprintf("create table %s.dst(id int, val varbinary(128), primary key(id))", vrepldb),
+		// SIGNAL 45000 is not an unrecoverable error, so the controller retries.
+		fmt.Sprintf("create trigger %s.dst_fail before insert on %s.dst for each row signal sqlstate '45000' set message_text='%s'", vrepldb, vrepldb, triggerErr),
+	})
+	defer execStatements(t, []string{
+		"drop table src",
+		fmt.Sprintf("drop table %s.dst", vrepldb),
+	})
+
+	bls := &binlogdatapb.BinlogSource{
+		Keyspace: env.KeyspaceName,
+		Shard:    env.ShardName,
+		Filter: &binlogdatapb.Filter{
+			Rules: []*binlogdatapb.Rule{{
+				Match:  "dst",
+				Filter: "select * from src",
+			}},
+		},
+		OnDdl: binlogdatapb.OnDDLAction_IGNORE,
+	}
+	query := binlogplayer.CreateVReplicationState("test", bls, "", binlogdatapb.VReplicationWorkflowState_Init, playerEngine.dbName, 0, 0)
+	qr, err := playerEngine.Exec(query)
+	require.NoError(t, err)
+	defer func() {
+		_, err := playerEngine.Exec(fmt.Sprintf("delete from _vt.vreplication where id = %d", qr.InsertID))
+		require.NoError(t, err)
+		// The stream may have been retrying, so skip to the deletes.
+		timeout := time.After(recvTimeout)
+		for {
+			select {
+			case got := <-globalDBQueries:
+				if strings.HasPrefix(got, "delete from _vt.post_copy_action") {
+					drainQuietDBQueries(t)
+					return
+				}
+			case <-timeout:
+				require.FailNow(t, "the stream was not deleted")
+			}
+		}
+	}()
+	defer throttler.deny.Store(false)
+
+	streamRow := func() (message, component string, rows int64) {
+		qr, err := env.Mysqld.FetchSuperQuery(t.Context(), fmt.Sprintf(
+			"select ifnull(message, ''), component_throttled, (select count(*) from %s.dst) from _vt.vreplication where id=%d", vrepldb, qr.InsertID))
+		require.NoError(t, err)
+		require.Len(t, qr.Rows, 1)
+		rows, err = qr.Rows[0][2].ToInt64()
+		require.NoError(t, err)
+		return qr.Rows[0][0].ToString(), qr.Rows[0][1].ToString(), rows
+	}
+
+	// Drain the query log, which the stream would otherwise block on. Once
+	// the copy has failed twice, so that the kept error has been through a
+	// retry, deny the vcopier's checks: the next retry's catch-up and
+	// fast-forward still run, and its copy then waits on the throttler.
+	timeout := time.After(15 * time.Second)
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	copyErrors := 0
+	for {
+		select {
+		case got := <-globalDBQueries:
+			if strings.HasPrefix(got, "update _vt.vreplication set message=") && strings.Contains(got, triggerErr) {
+				copyErrors++
+				if copyErrors == 2 {
+					message, _, _ := streamRow()
+					require.Contains(t, message, triggerErr)
+					throttler.deny.Store(true)
+				}
+			}
+		case <-tick.C:
+			if !throttler.deny.Load() {
+				continue
+			}
+			message, component, rows := streamRow()
+			require.Zero(t, rows)
+			if component == throttlerapp.VCopierName.String() && message == "" {
+				return
+			}
+		case <-timeout:
+			message, component, rows := streamRow()
+			require.FailNow(t, "the throttled retry did not clear the kept error",
+				"copy errors: %d, message: %q, component_throttled: %q, rows: %d", copyErrors, message, component, rows)
+		}
+	}
 }

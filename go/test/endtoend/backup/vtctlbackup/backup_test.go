@@ -30,6 +30,15 @@ func TestBuiltinBackup(t *testing.T) {
 	TestBackup(t, BuiltinBackup, "xbstream", 0, nil, nil)
 }
 
+// compressionVariantTests are the tests that the compression variants below
+// run. TestReplicaBackup takes a backup through the variant's compressor and
+// restores replica2 from it, and vtctlBackup checks the restore stats to
+// confirm that a decompressor processed the data. What TestPrimaryBackup adds
+// on top (allow-primary gating, restoring to a backup timestamp, init SQL
+// queries, PRS, tablet deletion) does not depend on compression and stays
+// covered by TestBuiltinBackup under the default engine.
+var compressionVariantTests = []string{"TestReplicaBackup"}
+
 func TestBuiltinBackupWithZstdCompression(t *testing.T) {
 	defer setDefaultCompressionFlag()
 	defer setDefaultCommonArgs()
@@ -40,7 +49,7 @@ func TestBuiltinBackupWithZstdCompression(t *testing.T) {
 		ExternalDecompressorCmd: "zstd -d",
 	}
 
-	TestBackup(t, BuiltinBackup, "xbstream", 0, cDetails, []string{"TestReplicaBackup", "TestPrimaryBackup"})
+	TestBackup(t, BuiltinBackup, "xbstream", 0, cDetails, compressionVariantTests)
 }
 
 func TestBuiltinBackupWithExternalZstdCompression(t *testing.T) {
@@ -53,7 +62,7 @@ func TestBuiltinBackupWithExternalZstdCompression(t *testing.T) {
 		ExternalDecompressorCmd: "zstd -d",
 	}
 
-	TestBackup(t, BuiltinBackup, "xbstream", 0, cDetails, []string{"TestReplicaBackup", "TestPrimaryBackup"})
+	TestBackup(t, BuiltinBackup, "xbstream", 0, cDetails, compressionVariantTests)
 }
 
 func TestBuiltinBackupWithExternalZstdCompressionAndManifestedDecompressor(t *testing.T) {
@@ -67,7 +76,7 @@ func TestBuiltinBackupWithExternalZstdCompressionAndManifestedDecompressor(t *te
 		ManifestExternalDecompressorCmd: "zstd -d",
 	}
 
-	TestBackup(t, BuiltinBackup, "xbstream", 0, cDetails, []string{"TestReplicaBackup", "TestPrimaryBackup"})
+	TestBackup(t, BuiltinBackup, "xbstream", 0, cDetails, compressionVariantTests)
 }
 
 // TestBuiltinBackupChunked uses a low chunk threshold and chunk size (4MiB each) to force
@@ -80,6 +89,26 @@ func TestBuiltinBackupChunked(t *testing.T) {
 		getDefaultCommonArgs(),
 		"--builtinbackup-file-chunk-threshold", strconv.Itoa(chunkSizeBytes),
 		"--builtinbackup-file-chunk-size", strconv.Itoa(chunkSizeBytes),
+	)
+
+	code, err := LaunchCluster(BuiltinBackup, "xbstream", 0, nil)
+	require.NoErrorf(t, err, "setup failed with status code %d", code)
+	defer TearDownCluster()
+
+	t.Run("TestChunkedBackup", chunkedBackup)
+}
+
+// TestBuiltinBackupChunkedDirect is TestBuiltinBackupChunked with the chunks restored with
+// --builtinbackup-restore-write-mode=direct. This verifies that MySQL can start successfully and
+// read back rows from files written with O_DIRECT.
+func TestBuiltinBackupChunkedDirect(t *testing.T) {
+	defer setDefaultCommonArgs()
+	const chunkSizeBytes = 4194304 // 4MiB
+	commonTabletArg = append(
+		getDefaultCommonArgs(),
+		"--builtinbackup-file-chunk-threshold", strconv.Itoa(chunkSizeBytes),
+		"--builtinbackup-file-chunk-size", strconv.Itoa(chunkSizeBytes),
+		"--builtinbackup-restore-write-mode", "direct",
 	)
 
 	code, err := LaunchCluster(BuiltinBackup, "xbstream", 0, nil)

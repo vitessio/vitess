@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path"
 	"sync"
@@ -145,13 +146,15 @@ func setTMClientProtocol(protocol string) (reset func()) {
 	case nil:
 		reset = func() { setTMClientProtocol(oldVal) }
 	default:
-		log.Error(fmt.Sprintf("failed to get string value for flag %q: %v", tmclientProtocolFlagName, err))
+		log.Error("failed to get string value for flag", slog.String("flag", tmclientProtocolFlagName), slog.Any("error", err))
 		reset = func() {}
 	}
 
 	if err := fs.Set(tmclientProtocolFlagName, protocol); err != nil {
-		msg := "failed to set flag %q to %q: %v"
-		log.Error(fmt.Sprintf(msg, tmclientProtocolFlagName, protocol, err))
+		log.Error("failed to set flag",
+			slog.String("flag", tmclientProtocolFlagName),
+			slog.String("protocol", protocol),
+			slog.Any("error", err))
 		reset = func() {}
 	}
 
@@ -193,6 +196,8 @@ type TabletManagerClient struct {
 		EventJitter   time.Duration
 		ErrorAfter    time.Duration
 	}
+	// BackupRequests records the requests received by Backup, keyed by tablet alias.
+	BackupRequests map[string]*tabletmanagerdatapb.BackupRequest
 	// Backing Up - keyed by tablet alias.
 	TabletsBackupState map[string]bool
 	// keyed by tablet alias.
@@ -439,6 +444,10 @@ func (stream *backupStreamAdapter) Send(msg *logutilpb.Event) error {
 	}
 }
 
+// backupRequestsLock guards BackupRequests. It is not a field because tests
+// copy TabletManagerClient by value.
+var backupRequestsLock sync.Mutex
+
 // Backup is part of the tmclient.TabletManagerClient interface.
 func (fake *TabletManagerClient) Backup(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.BackupRequest) (logutil.EventStream, error) {
 	if tablet.Type == topodatapb.TabletType_PRIMARY && !req.AllowPrimary {
@@ -446,6 +455,13 @@ func (fake *TabletManagerClient) Backup(ctx context.Context, tablet *topodatapb.
 	}
 
 	key := topoproto.TabletAliasString(tablet.Alias)
+	backupRequestsLock.Lock()
+	if fake.BackupRequests == nil {
+		fake.BackupRequests = make(map[string]*tabletmanagerdatapb.BackupRequest)
+	}
+	fake.BackupRequests[key] = req.CloneVT()
+	backupRequestsLock.Unlock()
+
 	testdata, ok := fake.Backups[key]
 	if !ok {
 		return nil, fmt.Errorf("no Backup fake result set for %s", key)
@@ -458,12 +474,12 @@ func (fake *TabletManagerClient) Backup(ctx context.Context, tablet *topodatapb.
 	go func() {
 		if testdata.EventInterval == 0 {
 			testdata.EventInterval = 10 * time.Millisecond
-			log.Warn(fmt.Sprintf("testutil.TabletManagerClient.Backup faked with no event interval for %s, defaulting to %s", key, testdata.EventInterval))
+			log.Warn("testutil.TabletManagerClient.Backup faked with no event interval, defaulting", slog.String("tablet", key), slog.Duration("event_interval", testdata.EventInterval))
 		}
 
 		if testdata.EventJitter == 0 {
 			testdata.EventJitter = time.Millisecond
-			log.Warn(fmt.Sprintf("testutil.TabletManagerClient.Backup faked with no event jitter for %s, defaulting to %s", key, testdata.EventJitter))
+			log.Warn("testutil.TabletManagerClient.Backup faked with no event jitter, defaulting", slog.String("tablet", key), slog.Duration("event_jitter", testdata.EventJitter))
 		}
 
 		errCtx, errCancel := context.WithCancel(context.Background())
@@ -1194,12 +1210,12 @@ func (fake *TabletManagerClient) RestoreFromBackup(ctx context.Context, tablet *
 	go func() {
 		if testdata.EventInterval == 0 {
 			testdata.EventInterval = 10 * time.Millisecond
-			log.Warn(fmt.Sprintf("testutil.TabletManagerClient.RestoreFromBackup faked with no event interval for %s, defaulting to %s", key, testdata.EventInterval))
+			log.Warn("testutil.TabletManagerClient.RestoreFromBackup faked with no event interval, defaulting", slog.String("tablet", key), slog.Duration("event_interval", testdata.EventInterval))
 		}
 
 		if testdata.EventJitter == 0 {
 			testdata.EventJitter = time.Millisecond
-			log.Warn(fmt.Sprintf("testutil.TabletManagerClient.RestoreFromBackup faked with no event jitter for %s, defaulting to %s", key, testdata.EventJitter))
+			log.Warn("testutil.TabletManagerClient.RestoreFromBackup faked with no event jitter, defaulting", slog.String("tablet", key), slog.Duration("event_jitter", testdata.EventJitter))
 		}
 
 		errCtx, errCancel := context.WithCancel(context.Background())

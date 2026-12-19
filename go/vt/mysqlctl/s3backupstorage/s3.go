@@ -32,6 +32,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"os"
@@ -246,7 +247,7 @@ func (bh *S3BackupHandle) AddFile(ctx context.Context, filename string, filesize
 		return nil, err
 	}
 
-	bh.bs.params.Logger.Infof("Using S3 upload part size: %s", humanize.IBytes(uint64(partSizeBytes)))
+	bh.bs.params.Logger.Info("Using S3 upload part size", slog.String("file_name", filename), slog.Int64("part_size_bytes", partSizeBytes))
 
 	reader, writer := io.Pipe()
 	bh.handleAddFile(ctx, filename, partSizeBytes, reader, func(err error) {
@@ -506,7 +507,7 @@ func (s3ServerSideEncryption *S3ServerSideEncryption) init() error {
 		sseCustomerKeyFile := after
 		base64CodedKey, err := os.ReadFile(sseCustomerKeyFile)
 		if err != nil {
-			log.Error(err.Error())
+			log.Error("Error reading the S3 SSE-C customer key file", slog.Any("error", err))
 			return err
 		}
 
@@ -553,7 +554,7 @@ func newS3BackupStorage() *S3BackupStorage {
 
 // ListBackups is part of the backupstorage.BackupStorage interface.
 func (bs *S3BackupStorage) ListBackups(ctx context.Context, dir string) ([]backupstorage.BackupHandle, error) {
-	log.Info(fmt.Sprintf("ListBackups: [s3] dir: %v, bucket: %v", dir, bucket))
+	log.Info("ListBackups: [s3]", slog.String("dir", dir), slog.String("bucket", bucket))
 	c, err := bs.client()
 	if err != nil {
 		return nil, err
@@ -565,7 +566,7 @@ func (bs *S3BackupStorage) ListBackups(ctx context.Context, dir string) ([]backu
 	} else {
 		searchPrefix = objName(dir, "")
 	}
-	log.Info("objName: " + searchPrefix)
+	log.Info("objName", slog.String("search_prefix", searchPrefix))
 
 	query := &s3.ListObjectsV2Input{
 		Bucket:    &bucket,
@@ -609,7 +610,7 @@ func (bs *S3BackupStorage) ListBackups(ctx context.Context, dir string) ([]backu
 
 // StartBackup is part of the backupstorage.BackupStorage interface.
 func (bs *S3BackupStorage) StartBackup(ctx context.Context, dir, name string) (backupstorage.BackupHandle, error) {
-	log.Info(fmt.Sprintf("StartBackup: [s3] dir: %v, name: %v, bucket: %v", dir, name, bucket))
+	log.Info("StartBackup: [s3]", slog.String("dir", dir), slog.String("backup_name", name), slog.String("bucket", bucket))
 	c, err := bs.client()
 	if err != nil {
 		return nil, err
@@ -626,7 +627,7 @@ func (bs *S3BackupStorage) StartBackup(ctx context.Context, dir, name string) (b
 
 // RemoveBackup is part of the backupstorage.BackupStorage interface.
 func (bs *S3BackupStorage) RemoveBackup(ctx context.Context, dir, name string) error {
-	log.Info(fmt.Sprintf("RemoveBackup: [s3] dir: %v, name: %v, bucket: %v", dir, name, bucket))
+	log.Info("RemoveBackup: [s3]", slog.String("dir", dir), slog.String("backup_name", name), slog.String("bucket", bucket))
 
 	c, err := bs.client()
 	if err != nil {
@@ -702,6 +703,55 @@ func getLogLevel() aws.ClientLogMode {
 	return l
 }
 
+// legacyRetryCost is what a retry after a non-timeout error took from the
+// retry token bucket before aws-sdk-go-v2 v1.48.0 (the now deprecated
+// retry.DefaultRetryCost). A retry after a timeout took 10, but the SDK no
+// longer tells timeouts apart, so they now cost 5 as well.
+const legacyRetryCost = 5
+
+// withLegacyRetryBackoff keeps the retry timing and, apart from timeouts, the
+// retry cost that aws-sdk-go-v2 used before v1.48.0 made Retry Behavior 2.1
+// the default. Under 2.1 the first retry after a transient error, such as a
+// connection reset or a 500, waits 25ms on average instead of about 1s, and
+// each such retry takes 14 tokens instead of 5 from the bucket that the
+// client shares across a whole backup or restore. A request that runs out of
+// attempts fails its file, and with the xtrabackup engine the whole backup or
+// restore, so it is worth riding out a short S3 outage.
+func withLegacyRetryBackoff(o *retry.StandardOptions) {
+	o.Backoff = retry.NewExponentialJitterBackoff(o.MaxBackoff)
+	o.RetryCost = legacyRetryCost
+}
+
+// configureRetryer sets the retryer of the S3 client. With
+// --s3-backup-aws-retries it also retries closed connection errors. Without
+// it, the retry mode and max attempts come from the AWS config
+// (AWS_RETRY_MODE, AWS_MAX_ATTEMPTS, ...), as they did before: the client has
+// resolved the mode by the time it applies these options, and it wraps the
+// retryer with the max attempts after them. This replaces whatever retryer
+// the client resolved, so it also replaces one passed with
+// config.WithRetryer, which Vitess does not use.
+func configureRetryer(o *s3.Options) {
+	if retryCount >= 0 {
+		o.RetryMaxAttempts = retryCount
+		o.Retryer = &ClosedConnectionRetryer{
+			awsRetryer: retry.NewStandard(func(so *retry.StandardOptions) {
+				so.MaxAttempts = retryCount
+				withLegacyRetryBackoff(so)
+			}),
+		}
+		return
+	}
+
+	switch o.RetryMode {
+	case aws.RetryModeAdaptive:
+		o.Retryer = retry.NewAdaptiveMode(func(ao *retry.AdaptiveModeOptions) {
+			ao.StandardOptions = append(ao.StandardOptions, withLegacyRetryBackoff)
+		})
+	default:
+		o.Retryer = retry.NewStandard(withLegacyRetryBackoff)
+	}
+}
+
 func (bs *S3BackupStorage) client() (*s3.Client, error) {
 	bs.mu.Lock()
 	defer bs.mu.Unlock()
@@ -723,15 +773,8 @@ func (bs *S3BackupStorage) client() (*s3.Client, error) {
 		options := []func(options *s3.Options){
 			func(o *s3.Options) {
 				o.UsePathStyle = forcePath
-				if retryCount >= 0 {
-					o.RetryMaxAttempts = retryCount
-					o.Retryer = &ClosedConnectionRetryer{
-						awsRetryer: retry.NewStandard(func(options *retry.StandardOptions) {
-							options.MaxAttempts = retryCount
-						}),
-					}
-				}
 			},
+			configureRetryer,
 		}
 		if endpoint != "" {
 			options = append(options, s3.WithEndpointResolverV2(newEndpointResolver()))

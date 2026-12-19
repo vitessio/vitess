@@ -58,6 +58,35 @@ func TestCreateTableDiff(t *testing.T) {
 			to:   "create table t (id int primary key)",
 		},
 		{
+			// SERIAL is an alias for BIGINT UNSIGNED NOT NULL AUTO_INCREMENT UNIQUE, and
+			// MySQL keeps its unique key as a key of the table
+			name: "serial is identical to its expansion",
+			from: "create table t (id serial)",
+			to:   "create table t (id bigint unsigned not null auto_increment, unique key id (id))",
+		},
+		{
+			name: "serial with another key is identical to its expansion",
+			from: "create table t (id serial, b int, key b_idx (b))",
+			to:   "create table t (id bigint unsigned not null auto_increment, b int, unique key id (id), key b_idx (b))",
+		},
+		{
+			// MySQL adds SERIAL's key where the column is defined, so it is named
+			// ahead of the table's own unnamed keys
+			name: "serial with an unnamed key on the same column is identical to its expansion",
+			from: "create table t (id serial, x int, unique key (id, x))",
+			to:   "create table t (id bigint unsigned not null auto_increment, x int, unique key id (id), unique key id_2 (id, x))",
+		},
+		{
+			name: "serial primary key is identical to its expansion",
+			from: "create table t (id serial primary key)",
+			to:   "create table t (id bigint unsigned not null auto_increment, primary key (id), unique key id (id))",
+		},
+		{
+			name: "serial default value is identical to its expansion",
+			from: "create table t (id int serial default value)",
+			to:   "create table t (id int not null auto_increment, unique key id (id))",
+		},
+		{
 			name: "identical 2",
 			from: "create table t (id int, primary key(id))",
 			to:   "create table t (id int, primary key(id))",
@@ -2507,11 +2536,13 @@ func TestCreateTableDiff(t *testing.T) {
 
 func TestValidate(t *testing.T) {
 	tt := []struct {
-		name      string
-		from      string
-		to        string
-		alter     string
-		expectErr error
+		name  string
+		from  string
+		to    string
+		alter string
+		// subsequent, if set, is an ALTER TABLE applied as a subsequent diff of alter.
+		subsequent string
+		expectErr  error
 	}{
 		// columns
 		{
@@ -2525,6 +2556,25 @@ func TestValidate(t *testing.T) {
 			from:      "create table t (id int primary key, id varchar(10))",
 			alter:     "alter table t add column i int",
 			expectErr: &ApplyDuplicateColumnError{Table: "t", Column: "id"},
+		},
+
+		{
+			name:      "multiple auto_increment columns",
+			from:      "create table t (id int auto_increment, i2 int auto_increment, primary key (id), key (i2))",
+			alter:     "alter table t engine=innodb",
+			expectErr: &MultipleAutoIncrementColumnsError{Table: "t"},
+		},
+		{
+			name:      "multiple auto_increment columns via serial",
+			from:      "create table t (id serial, id2 serial)",
+			alter:     "alter table t engine=innodb",
+			expectErr: &MultipleAutoIncrementColumnsError{Table: "t"},
+		},
+		{
+			name:      "multiple auto_increment columns via serial default value",
+			from:      "create table t (id int auto_increment primary key)",
+			alter:     "alter table t add column s int serial default value",
+			expectErr: &MultipleAutoIncrementColumnsError{Table: "t"},
 		},
 		{
 			name:  "matching utf8mb3 column and charset",
@@ -2767,6 +2817,78 @@ func TestValidate(t *testing.T) {
 			from:      "create table t (id int, i int, primary key (id, i)) partition by hash (i) partitions 4",
 			alter:     "alter table t add unique key id_idx(id)",
 			expectErr: &MissingPartitionColumnInUniqueKeyError{Table: "t", Column: "i", UniqueKey: "id_idx"},
+		},
+		{
+			// SERIAL's implicit unique key must cover the partitioning columns too
+			name:      "add serial column to a table partitioned by another column",
+			from:      "create table t (id int primary key, x int) partition by hash(id)",
+			alter:     "alter table t add column s serial",
+			expectErr: &MissingPartitionColumnInUniqueKeyError{Table: "t", Column: "id", UniqueKey: "s"},
+		},
+		{
+			// SERIAL's implicit unique key covers a foreign key added in the same ALTER
+			name:  "serial unique key covers a foreign key in the same alter",
+			from:  "create table t (id int primary key)",
+			alter: "alter table t add column s serial, add constraint f foreign key (s) references parent(id)",
+			to:    "create table t (id int primary key, s bigint unsigned not null auto_increment, unique key s (s), constraint f foreign key (s) references parent(id))",
+		},
+		{
+			// SERIAL DEFAULT VALUE's implicit unique key is added with its column
+			name:  "add serial default value column",
+			from:  "create table t (id int primary key)",
+			alter: "alter table t add column s int serial default value",
+			to:    "create table t (id int primary key, s int not null auto_increment, unique key s (s))",
+		},
+		{
+			name:      "add nullable serial default value column",
+			from:      "create table t (id int primary key)",
+			alter:     "alter table t add column s int serial default value null",
+			expectErr: &UnsupportedNullableSerialColumnError{Table: "t", Column: "s"},
+		},
+		{
+			name:      "modify primary key column to null serial default value",
+			from:      "create table t (id int primary key)",
+			alter:     "alter table t modify column id int null serial default value",
+			expectErr: &NullablePrimaryKeyColumnError{Table: "t", Column: "id"},
+		},
+		{
+			// MySQL names the new key s_2
+			name:  "add serial default value column named like a key",
+			from:  "create table t (id int primary key, x int, key s (x))",
+			alter: "alter table t add column s int serial default value",
+			to:    "create table t (id int primary key, x int, s int not null auto_increment, unique key s_2 (s), key s (x))",
+		},
+		{
+			// MySQL error 1061, since it names the column's key first
+			name:      "add serial default value column and then a key named like it",
+			from:      "create table t (id int primary key, x int)",
+			alter:     "alter table t add column s int serial default value, add key S (x)",
+			expectErr: &DuplicateKeyNameError{Table: "t", Key: "S"},
+		},
+		{
+			name:      "modify column to serial and then add a key named like it",
+			from:      "create table t (id int primary key, s int, x int)",
+			alter:     "alter table t modify column s serial, add unique key s (x)",
+			expectErr: &DuplicateKeyNameError{Table: "t", Key: "s"},
+		},
+		{
+			// MySQL names the column's key s_2
+			name:  "add a key and then a serial default value column named like it",
+			from:  "create table t (id int primary key, x int)",
+			alter: "alter table t add key s (x), add column s int serial default value",
+			to:    "create table t (id int primary key, x int, s int not null auto_increment, unique key s_2 (s), key s (x))",
+		},
+		{
+			name:  "add serial column named like a key",
+			from:  "create table t (id int primary key, x int, key s (x))",
+			alter: "alter table t add column s serial",
+			to:    "create table t (id int primary key, x int, s bigint unsigned not null auto_increment, unique key s_2 (s), key s (x))",
+		},
+		{
+			name:  "modify column to serial default value on its own key",
+			from:  "create table t (id int primary key, s int, key s (s))",
+			alter: "alter table t modify column s int serial default value",
+			to:    "create table t (id int primary key, s int not null auto_increment, unique key s_2 (s), key s (s))",
 		},
 		{
 			name:      "add multiple keys, multi columns, missing column",
@@ -3062,6 +3184,21 @@ func TestValidate(t *testing.T) {
 			alter: "alter table t drop constraint f",
 			to:    "create table t (id int primary key, i int, key i_idx (i))",
 		},
+		// partitions
+		{
+			name:  "add partition",
+			from:  "create table t (id int primary key) partition by range (id) (partition p1 values less than (10))",
+			alter: "alter table t add partition (partition p2 values less than (20) engine = innodb)",
+			to:    "create table t (id int primary key) partition by range (id) (partition p1 values less than (10), partition p2 values less than (20) engine = innodb)",
+		},
+		// subsequent diffs
+		{
+			name:       "subsequent diff",
+			from:       "create table t (id int)",
+			alter:      "alter table t add column s serial",
+			subsequent: "alter table t modify column id int primary key",
+			to:         "create table t (id int primary key, s bigint unsigned not null auto_increment, unique key s (s))",
+		},
 	}
 	hints := DiffHints{}
 	env := NewTestEnv()
@@ -3080,7 +3217,24 @@ func TestValidate(t *testing.T) {
 			from, err := NewCreateTableEntity(env, fromCreateTable)
 			require.NoError(t, err)
 			a := &AlterTableEntityDiff{from: from, alterTable: alterTable}
+			alterTables := []*sqlparser.AlterTable{alterTable}
+			if ts.subsequent != "" {
+				stmt, err = env.Parser().ParseStrictDDL(ts.subsequent)
+				require.NoError(t, err)
+				subsequentAlterTable, ok := stmt.(*sqlparser.AlterTable)
+				require.True(t, ok)
+				a.SetSubsequentDiff(&AlterTableEntityDiff{from: from, alterTable: subsequentAlterTable})
+				alterTables = append(alterTables, subsequentAlterTable)
+			}
+			clones := make([]*sqlparser.AlterTable, len(alterTables))
+			for i, alterTable := range alterTables {
+				clones[i] = sqlparser.Clone(alterTable)
+			}
 			applied, err := from.Apply(a)
+			// Apply must leave the diff unchanged.
+			for i, alterTable := range alterTables {
+				assert.Truef(t, sqlparser.Equals.RefOfAlterTable(clones[i], alterTable), "diff modified by Apply: %s", sqlparser.String(alterTable))
+			}
 			if ts.expectErr != nil {
 				appliedCanonicalStatementString := ""
 				if applied != nil {
@@ -3400,6 +3554,54 @@ func TestNormalize(t *testing.T) {
 			to:   "CREATE TABLE `t` (\n\t`id` tinyint(1),\n\t`b` tinyint(1),\n\tPRIMARY KEY (`id`)\n)",
 		},
 		{
+			// SERIAL is an alias for BIGINT UNSIGNED NOT NULL AUTO_INCREMENT UNIQUE, and
+			// MySQL keeps its unique key as a key of the table
+			name: "normalize serial",
+			from: "create table t (id serial)",
+			to:   "CREATE TABLE `t` (\n\t`id` bigint unsigned NOT NULL AUTO_INCREMENT,\n\tUNIQUE KEY `id` (`id`)\n)",
+		},
+		{
+			// an inline UNIQUE is the same key
+			name: "normalize serial unique",
+			from: "create table t (id serial unique)",
+			to:   "CREATE TABLE `t` (\n\t`id` bigint unsigned NOT NULL AUTO_INCREMENT,\n\tUNIQUE KEY `id` (`id`)\n)",
+		},
+		{
+			name: "normalize serial primary key",
+			from: "create table t (id serial primary key)",
+			to:   "CREATE TABLE `t` (\n\t`id` bigint unsigned NOT NULL AUTO_INCREMENT,\n\tPRIMARY KEY (`id`),\n\tUNIQUE KEY `id` (`id`)\n)",
+		},
+		{
+			// SERIAL DEFAULT VALUE is an alias for NOT NULL AUTO_INCREMENT UNIQUE,
+			// and the column keeps its own type
+			name: "normalize serial default value",
+			from: "create table t (id int serial default value)",
+			to:   "CREATE TABLE `t` (\n\t`id` int NOT NULL AUTO_INCREMENT,\n\tUNIQUE KEY `id` (`id`)\n)",
+		},
+		{
+			// SERIAL DEFAULT VALUE overrides an earlier NULL, as in MySQL
+			name: "normalize serial default value after null",
+			from: "create table t (id int null serial default value)",
+			to:   "CREATE TABLE `t` (\n\t`id` int NOT NULL AUTO_INCREMENT,\n\tUNIQUE KEY `id` (`id`)\n)",
+		},
+		{
+			// MySQL never names an implicit key PRIMARY
+			name: "normalize serial named primary",
+			from: "create table t (id int, `primary` serial, primary key (id))",
+			to:   "CREATE TABLE `t` (\n\t`id` int,\n\t`primary` bigint unsigned NOT NULL AUTO_INCREMENT,\n\tPRIMARY KEY (`id`),\n\tUNIQUE KEY `primary_2` (`primary`)\n)",
+		},
+		{
+			// a key before a column stays there, so MySQL still names the column's key y_2
+			name: "normalize key before a column with a unique key",
+			from: "create table t (id int primary key, x int, key y (x), y int unique)",
+			to:   "CREATE TABLE `t` (\n\t`id` int,\n\t`x` int,\n\tPRIMARY KEY (`id`),\n\tKEY `y` (`x`),\n\t`y` int UNIQUE\n)",
+		},
+		{
+			name: "normalize serial default value primary key",
+			from: "create table t (id int serial default value primary key)",
+			to:   "CREATE TABLE `t` (\n\t`id` int NOT NULL AUTO_INCREMENT,\n\tPRIMARY KEY (`id`),\n\tUNIQUE KEY `id` (`id`)\n)",
+		},
+		{
 			name: "normalize text types with length information: implicit utf8mb4",
 			from: "create table t (id int primary key, t63_utf8mb4 text(63), t64_utf8mb4 text(64))",
 			to:   "CREATE TABLE `t` (\n\t`id` int,\n\t`t63_utf8mb4` tinytext,\n\t`t64_utf8mb4` text,\n\tPRIMARY KEY (`id`)\n)",
@@ -3558,6 +3760,64 @@ func TestIndexesCoveringForeignKeyColumns(t *testing.T) {
 				indexesNames = append(indexesNames, index.Info.Name.String())
 			}
 			assert.Equal(t, ts.indexes, indexesNames)
+		})
+	}
+}
+
+// TestValidateSerialColumns tests that invalid or unsupported SERIAL columns are rejected.
+func TestValidateSerialColumns(t *testing.T) {
+	tt := []struct {
+		name      string
+		from      string
+		expectErr error
+	}{
+		{
+			name:      "nullable serial default value",
+			from:      "create table t (id int serial default value null)",
+			expectErr: &UnsupportedNullableSerialColumnError{Table: "t", Column: "id"},
+		},
+		{
+			name:      "nullable serial",
+			from:      "create table t (id serial null)",
+			expectErr: &UnsupportedNullableSerialColumnError{Table: "t", Column: "id"},
+		},
+		{
+			// MySQL error 1171
+			name:      "null serial default value primary key",
+			from:      "create table t (id int null serial default value primary key)",
+			expectErr: &NullablePrimaryKeyColumnError{Table: "t", Column: "id"},
+		},
+		{
+			name:      "null serial default value in table primary key",
+			from:      "create table t (id int null serial default value, primary key (id))",
+			expectErr: &NullablePrimaryKeyColumnError{Table: "t", Column: "id"},
+		},
+		{
+			name:      "null serial default value key",
+			from:      "create table t (id int null serial default value key)",
+			expectErr: &NullablePrimaryKeyColumnError{Table: "t", Column: "id"},
+		},
+		{
+			// MySQL error 1061
+			name:      "serial default value with a key named like the column",
+			from:      "create table t (id int serial default value, unique key id (id))",
+			expectErr: &DuplicateKeyNameError{Table: "t", Key: "id"},
+		},
+		{
+			name:      "serial with a key named like the column",
+			from:      "create table t (x int, unique key ID (x), id serial)",
+			expectErr: &DuplicateKeyNameError{Table: "t", Key: "ID"},
+		},
+		{
+			name: "serial default value named primary",
+			from: "create table t (`primary` int serial default value, id int, primary key (id))",
+		},
+	}
+	env := NewTestEnv()
+	for _, ts := range tt {
+		t.Run(ts.name, func(t *testing.T) {
+			_, err := NewCreateTableEntityFromSQL(env, ts.from)
+			assert.Equal(t, ts.expectErr, err)
 		})
 	}
 }

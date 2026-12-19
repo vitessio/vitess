@@ -680,47 +680,59 @@ func TestHealthCheckErrorOnPrimaryAfterExternalReparent(t *testing.T) {
 	mustMatch(t, health, a, "unexpected result")
 }
 
+// TestHealthCheckVerifiesTabletAlias covers removal without broadcasting a current-stream mismatch.
 func TestHealthCheckVerifiesTabletAlias(t *testing.T) {
-	ctx := utils.LeakCheckContext(t)
+	for _, tabletType := range []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_PRIMARY} {
+		t.Run(tabletType.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				ts := memorytopo.NewServer(ctx, "cell")
+				t.Cleanup(func() { ts.Close() })
+				hc := createTestHc(ctx, ts)
+				t.Cleanup(func() { hc.Close() })
 
-	ts := memorytopo.NewServer(ctx, "cell")
-	defer ts.Close()
-	hc := createTestHc(ctx, ts)
-	defer hc.Close()
+				tablet := createTestTablet(0, "cell", "a")
+				tablet.Type = tabletType
+				target := &querypb.Target{Keyspace: "k", Shard: "s", TabletType: tabletType}
+				input := make(chan *querypb.StreamHealthResponse)
+				fc := createFakeConn(tablet, input)
+				hc.AddTablet(tablet)
+				registered := hc.registeredHealthCheck(tablet.Alias)
+				require.NotNil(t, registered)
 
-	tablet := createTestTablet(0, "cell", "a")
-	input := make(chan *querypb.StreamHealthResponse, 1)
-	fc := createFakeConn(tablet, input)
-	resultChan := hc.Subscribe("TestHealthCheckVerifiesTabletAlias")
+				input <- &querypb.StreamHealthResponse{
+					Target: target, TabletAlias: tablet.Alias, Serving: true,
+					PrimaryTermStartTimestamp: 10,
+					RealtimeStats:             &querypb.RealtimeStats{ReplicationLagSeconds: 1},
+				}
+				synctest.Wait()
+				require.Len(t, hc.GetHealthyTabletStats(target), 1)
 
-	hc.AddTablet(tablet)
+				// Subscribe after the valid update so only mismatch-related notifications remain.
+				resultChan := hc.Subscribe(t.Name())
+				t.Cleanup(func() { hc.Unsubscribe(resultChan) })
 
-	// Immediately after AddTablet() there will be the first notification.
-	want := &TabletHealth{
-		Tablet:               tablet,
-		Target:               &querypb.Target{Keyspace: "k", Shard: "s"},
-		Serving:              false,
-		PrimaryTermStartTime: 0,
-	}
-	result := <-resultChan
-	mustMatch(t, want, result, "Wrong TabletHealth data")
+				input <- &querypb.StreamHealthResponse{
+					Target: target, TabletAlias: &topodatapb.TabletAlias{Uid: 20, Cell: "cellb"}, Serving: true,
+					PrimaryTermStartTimestamp: 10,
+					RealtimeStats:             &querypb.RealtimeStats{ReplicationLagSeconds: 1},
+				}
+				select {
+				case err := <-fc.cbErrCh:
+					require.ErrorContains(t, err, "health stats mismatch")
+				case <-resultChan:
+					require.FailNow(t, "mismatched health response was broadcast before the callback error")
+				}
+				synctest.Wait()
+				// If both channels were ready, select may have received the error first.
+				assert.Empty(t, resultChan, "mismatched health response was broadcast")
 
-	input <- &querypb.StreamHealthResponse{
-		Target:                    &querypb.Target{Keyspace: "k", Shard: "s", TabletType: topodatapb.TabletType_PRIMARY},
-		TabletAlias:               &topodatapb.TabletAlias{Uid: 20, Cell: "cellb"},
-		Serving:                   true,
-		PrimaryTermStartTimestamp: 10,
-		RealtimeStats:             &querypb.RealtimeStats{ReplicationLagSeconds: 1, CpuUsage: 0.2},
-	}
-
-	ticker := time.NewTicker(1 * time.Second)
-	select {
-	case err := <-fc.cbErrCh:
-		assert.Contains(t, err.Error(), "health stats mismatch", "wrong error")
-	case <-resultChan:
-		require.Fail(t, "StreamHealth should have returned a health stats mismatch error")
-	case <-ticker.C:
-		require.Fail(t, "Timed out waiting for StreamHealth to return a health stats mismatch error")
+				require.ErrorIs(t, registered.ctx.Err(), context.Canceled)
+				assert.Nil(t, hc.registeredHealthCheck(tablet.Alias))
+				assert.Empty(t, hc.GetTabletStats(target))
+				assert.Empty(t, hc.GetHealthyTabletStats(target))
+			})
+		})
 	}
 }
 
@@ -1115,6 +1127,94 @@ func TestStaleUpdateFromCanceledCheckConn(t *testing.T) {
 	})
 }
 
+// TestStaleDeleteFromReplacedCheckConn covers replacement survival after a stale error.
+func TestStaleDeleteFromReplacedCheckConn(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		tabletType    topodatapb.TabletType
+		changeAddress bool
+	}{
+		{name: "replica at new address", tabletType: topodatapb.TabletType_REPLICA, changeAddress: true},
+		{name: "primary at new address", tabletType: topodatapb.TabletType_PRIMARY, changeAddress: true},
+		{name: "same tablet record", tabletType: topodatapb.TabletType_REPLICA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				ts := memorytopo.NewServer(ctx, "cell")
+				t.Cleanup(func() { ts.Close() })
+				hc := createTestHc(ctx, ts)
+				t.Cleanup(func() { hc.Close() })
+
+				target := &querypb.Target{Keyspace: "k", Shard: "s", TabletType: tc.tabletType}
+				oldTablet := createTestTablet(0, "cell", "a")
+				oldTablet.Type = tc.tabletType
+				oldInput := make(chan *querypb.StreamHealthResponse)
+				oldConn := createFakeConn(oldTablet, oldInput)
+				oldConn.releaseOnCallbackError = make(chan struct{})
+				releaseOldConn := sync.OnceFunc(func() { close(oldConn.releaseOnCallbackError) })
+				t.Cleanup(releaseOldConn)
+
+				response := func(alias *topodatapb.TabletAlias, lag uint32) *querypb.StreamHealthResponse {
+					return &querypb.StreamHealthResponse{
+						TabletAlias:               alias,
+						Target:                    target,
+						Serving:                   true,
+						PrimaryTermStartTimestamp: 10,
+						RealtimeStats:             &querypb.RealtimeStats{ReplicationLagSeconds: lag},
+					}
+				}
+				hc.AddTablet(oldTablet)
+				oldInput <- response(oldTablet.Alias, 1)
+				synctest.Wait()
+				require.Len(t, hc.GetHealthyTabletStats(target), 1)
+				oldHealthCheck := hc.registeredHealthCheck(oldTablet.Alias)
+				require.NotNil(t, oldHealthCheck)
+
+				oldInput <- response(&topodatapb.TabletAlias{Cell: "cell", Uid: 1}, 1)
+				require.ErrorContains(t, <-oldConn.cbErrCh, "health stats mismatch")
+
+				newTablet := createTestTablet(0, "cell", "a")
+				newTablet.Type = tc.tabletType
+				if tc.changeAddress {
+					newTablet.PortMap["vt"] = 5
+					newTablet.PortMap["grpc"] = 6
+				} else {
+					newTablet = oldTablet
+				}
+				newInput := make(chan *querypb.StreamHealthResponse)
+				createFakeConn(newTablet, newInput)
+				hc.ReplaceTablet(oldTablet, newTablet)
+				newInput <- response(newTablet.Alias, 1)
+				synctest.Wait()
+				require.Len(t, hc.GetHealthyTabletStats(target), 1)
+
+				replacement := hc.registeredHealthCheck(newTablet.Alias)
+				require.NotNil(t, replacement)
+				require.NotSame(t, oldHealthCheck, replacement)
+
+				releaseOldConn()
+				synctest.Wait()
+				oldHealth := oldHealthCheck.SimpleCopy()
+				require.ErrorIs(t, oldHealth.LastError, context.Canceled)
+				assert.Nil(t, oldHealth.Conn)
+
+				registered := hc.registeredHealthCheck(newTablet.Alias)
+				require.Same(t, replacement, registered, "stale mismatch deregistered the replacement")
+				require.NoError(t, replacement.ctx.Err(), "stale mismatch canceled the replacement")
+				require.Len(t, hc.GetTabletStats(target), 1)
+				require.Len(t, hc.GetHealthyTabletStats(target), 1)
+
+				newInput <- response(newTablet.Alias, 2)
+				synctest.Wait()
+				stats := hc.GetTabletStats(target)
+				require.Len(t, stats, 1)
+				assert.EqualValues(t, 2, stats[0].Stats.ReplicationLagSeconds)
+			})
+		})
+	}
+}
+
 // When an external primary failover is performed,
 // the demoted primary will advertise itself as a `PRIMARY`
 // tablet until it recognizes that it was demoted,
@@ -1313,6 +1413,37 @@ func TestGetHealthyTablets(t *testing.T) {
 	<-resultChan
 	// check it's there
 	a = hc.GetHealthyTabletStats(&querypb.Target{Keyspace: "k", Shard: "s", TabletType: topodatapb.TabletType_REPLICA})
+	mustMatch(t, want, a, "unexpected result")
+
+	// Grow the lag 1s per update, less than 3% each time, past a 2m high
+	// watermark. Each update must refresh the healthy list, so the tablet
+	// shows its latest lag and leaves the list once that lag is above 2m.
+	prevHighLag := GetHighReplicationLagMinServing()
+	t.Cleanup(func() { SetHighReplicationLagMinServing(prevHighLag) })
+	SetHighReplicationLagMinServing(2 * time.Minute)
+	replicaTarget := &querypb.Target{Keyspace: "k", Shard: "s", TabletType: topodatapb.TabletType_REPLICA}
+	for lag := uint32(36); lag <= 125; lag++ {
+		input <- &querypb.StreamHealthResponse{
+			TabletAlias:   tablet.Alias,
+			Target:        replicaTarget,
+			Serving:       true,
+			RealtimeStats: &querypb.RealtimeStats{ReplicationLagSeconds: lag, CpuUsage: 0.2},
+		}
+		<-resultChan
+		a = hc.GetHealthyTabletStats(replicaTarget)
+		if lag > 120 {
+			assert.Empty(t, a, "tablet with %ds of lag must not be healthy", lag)
+			continue
+		}
+		require.Len(t, a, 1, "tablet with %ds of lag must be healthy", lag)
+		assert.Equal(t, lag, a[0].Stats.ReplicationLagSeconds,
+			"healthy list has %ds of lag, want %ds", a[0].Stats.ReplicationLagSeconds, lag)
+	}
+
+	// Send the 35s update again so the steps below start from the list they expect.
+	input <- shr
+	<-resultChan
+	a = hc.GetHealthyTabletStats(replicaTarget)
 	mustMatch(t, want, a, "unexpected result")
 
 	// add a second tablet
@@ -1921,7 +2052,8 @@ type fakeConn struct {
 	// releaseOnCancel, if non-nil, parks a canceled stream until the channel
 	// is closed and then makes it return ctx.Err() like a real gRPC stream,
 	// instead of returning nil right away.
-	releaseOnCancel chan struct{}
+	releaseOnCancel        chan struct{}
+	releaseOnCallbackError chan struct{}
 
 	mu       sync.Mutex
 	canceled bool
@@ -1956,6 +2088,9 @@ func (fc *fakeConn) StreamHealth(ctx context.Context, callback func(shr *querypb
 				select {
 				case fc.cbErrCh <- err:
 				case <-ctx.Done():
+				}
+				if fc.releaseOnCallbackError != nil {
+					<-fc.releaseOnCallbackError
 				}
 				return err
 			}
@@ -2027,4 +2162,100 @@ func deleteCellsAlias(t *testing.T, ts *topo.Server, alias string) {
 	if err := ts.DeleteCellsAlias(t.Context(), alias); err != nil {
 		t.Logf("DeleteCellsAlias(%s) failed: %v", alias, err)
 	}
+}
+
+// TestGetHealthyTabletStatsDoesNotBlockOnHealthCheckLock verifies that routing
+// reads do not wait on hc.mu, which health updates hold while recomputing the
+// healthy lists (including topo lookups for cell aliases).
+func TestGetHealthyTabletStatsDoesNotBlockOnHealthCheckLock(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+	ts := memorytopo.NewServer(ctx, "cell")
+	defer ts.Close()
+	hc := createTestHc(ctx, ts)
+	defer hc.Close()
+
+	tablet := createTestTablet(0, "cell", "a")
+	tablet.Type = topodatapb.TabletType_PRIMARY
+	input := make(chan *querypb.StreamHealthResponse)
+	createFakeConn(tablet, input)
+	hc.AddTablet(tablet)
+	input <- &querypb.StreamHealthResponse{
+		TabletAlias:               tablet.Alias,
+		Target:                    &querypb.Target{Keyspace: "k", Shard: "s", TabletType: topodatapb.TabletType_PRIMARY},
+		Serving:                   true,
+		PrimaryTermStartTimestamp: 10,
+		RealtimeStats:             &querypb.RealtimeStats{},
+	}
+	target := &querypb.Target{Keyspace: "k", Shard: "s", TabletType: topodatapb.TabletType_PRIMARY}
+	require.Eventually(t, func() bool {
+		return len(hc.GetHealthyTabletStats(target)) == 1
+	}, 30*time.Second, time.Millisecond)
+
+	hc.mu.Lock()
+	result := make(chan []*TabletHealth, 1)
+	go func() { result <- hc.GetHealthyTabletStats(target) }()
+	var ths []*TabletHealth
+	// assert, not require: a failure must still reach Unlock, or hc.Close deadlocks.
+	returned := assert.Eventually(t, func() bool {
+		select {
+		case ths = <-result:
+			return true
+		default:
+			return false
+		}
+	}, 30*time.Second, time.Millisecond, "GetHealthyTabletStats blocked while hc.mu was held")
+	hc.mu.Unlock()
+
+	require.True(t, returned)
+	require.Len(t, ths, 1)
+	assert.True(t, topoproto.TabletAliasEqual(tablet.Alias, ths[0].Tablet.Alias))
+}
+
+// TestGetHealthyTabletStatsReturnsCopy pins that callers own the result. The
+// published list is shared by lock-free readers, and the gateway shuffles the
+// result and runs slices.DeleteFunc on it.
+func TestGetHealthyTabletStatsReturnsCopy(t *testing.T) {
+	bhc := newBenchHealthCheck(t, 3)
+	target := &querypb.Target{Keyspace: "k", Shard: "s", TabletType: topodatapb.TabletType_REPLICA}
+
+	clear(bhc.hc.GetHealthyTabletStats(target))
+
+	ths := bhc.hc.GetHealthyTabletStats(target)
+	require.Len(t, ths, 3)
+	for _, th := range ths {
+		require.NotNil(t, th)
+	}
+}
+
+// TestGetHealthyTabletStatsDuringHealthUpdates runs lock-free readers against the
+// primary replacement and replica recompute publish paths, so -race covers them.
+func TestGetHealthyTabletStatsDuringHealthUpdates(t *testing.T) {
+	bhc := newBenchHealthCheck(t, 3)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var empty atomic.Int64
+	var wg sync.WaitGroup
+	for _, tabletType := range []topodatapb.TabletType{topodatapb.TabletType_PRIMARY, topodatapb.TabletType_REPLICA} {
+		target := &querypb.Target{Keyspace: "k", Shard: "s", TabletType: tabletType}
+		for range 4 {
+			wg.Go(func() {
+				for ctx.Err() == nil {
+					ths := bhc.hc.GetHealthyTabletStats(target)
+					if len(ths) == 0 {
+						empty.Add(1)
+					}
+					for _, th := range ths {
+						_ = th.Stats.ReplicationLagSeconds
+					}
+				}
+			})
+		}
+	}
+	for n := range uint32(2000) {
+		require.True(t, bhc.send(ctx, int(n)%len(bhc.tablets), n%5))
+	}
+	cancel()
+	wg.Wait()
+	assert.Zero(t, empty.Load(), "a reader saw an empty healthy list")
 }

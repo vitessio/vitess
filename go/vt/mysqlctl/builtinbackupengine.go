@@ -26,20 +26,24 @@ import (
 	"hash"
 	"hash/crc32"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/spf13/pflag"
 	"golang.org/x/sync/errgroup"
 
 	"vitess.io/vitess/go/fileutil"
+	"vitess.io/vitess/go/flagutil"
 	"vitess.io/vitess/go/ioutil"
 	"vitess.io/vitess/go/mysql"
 	"vitess.io/vitess/go/mysql/replication"
@@ -71,6 +75,10 @@ const (
 	// returns a vtrpc.Code_FAILED_PRECONDITION error is considered fatal and we will
 	// not retry.
 	maxRetriesPerFile = 1
+
+	// Values of --builtinbackup-restore-write-mode.
+	restoreWriteModeBuffered = "buffered"
+	restoreWriteModeDirect   = "direct"
 )
 
 var (
@@ -79,6 +87,9 @@ var (
 	// not retry.
 	maxFileCloseRetries = 20
 	openFile            = os.OpenFile
+	fallocate           = fallocateFile
+	// probeWriteAt writes the block that checkDirectIO writes with O_DIRECT.
+	probeWriteAt = (*os.File).WriteAt
 
 	// BuiltinBackupMysqldTimeout is how long ExecuteBackup should wait for response from mysqld.Shutdown.
 	// It can later be extended for other calls to mysqld during backup functions.
@@ -104,9 +115,18 @@ var (
 	// When empty, the default OS temp dir is assumed.
 	builtinIncrementalRestorePath = ""
 
+	// Controls how chunks of chunked files are written to disk during restores.
+	builtinBackupRestoreWriteMode = flagutil.NewStringEnum("builtinbackup-restore-write-mode", restoreWriteModeBuffered, []string{restoreWriteModeBuffered, restoreWriteModeDirect})
+
 	backupFileChunkThreshold uint64                          // 0 means chunking is disabled
 	backupFileChunkSize      uint64 = 1 * 1024 * 1024 * 1024 // 1 GiB
 	minBackupFileChunkSize   uint64 = 4 * 1024 * 1024        // 4 MiB minimum to prevent the accidental allocation of a huge amount of files
+
+	// backupFileChunkSizeMultiple is what chunk sizes must be a multiple of, so that chunks start at
+	// offsets that restores can write with O_DIRECT. It is larger than directIOAlignment so that the
+	// last bytes of a file, which are written through the page cache, never share a memory page with
+	// the previous chunk, which another worker writes with O_DIRECT, whatever the page size is.
+	backupFileChunkSizeMultiple uint64 = 1024 * 1024
 
 	errRestoreFatal = errors.New("fatal restore error")
 )
@@ -155,6 +175,12 @@ type builtinBackupManifest struct {
 	// FileEntries contains all the files in the backup
 	FileEntries []FileEntry
 
+	// BinlogFileEntries contains the source's binlogs, when the backup includes them.
+	// They are kept out of FileEntries so that older versions, which fail on an
+	// unknown Base, restore the data and ignore them. Their storage names continue
+	// FileEntries' indices.
+	BinlogFileEntries []FileEntry `json:",omitempty"`
+
 	// SkipCompress is true if the backup files were NOT run through gzip.
 	// The field is expressed as a negative because it will come through as
 	// false for backups that were created before the field existed, and those
@@ -199,6 +225,10 @@ type FileEntry struct {
 	// Chunks, when non-empty, indicates this file was split into chunks for
 	// parallel backup/restore. Each chunk is independently compressed and hashed.
 	Chunks []FileChunk `json:",omitempty"`
+
+	// ModTime is the source file's modification time. It is only set for binlogs,
+	// which mysqld expires by mtime (binlog_expire_logs_seconds).
+	ModTime time.Time `json:",omitzero"`
 
 	// RetryCount specifies how many times we retried restoring/backing up this FileEntry.
 	// If we fail to restore/backup this FileEntry, we will retry up to maxRetriesPerFile times.
@@ -260,29 +290,56 @@ func registerBuiltinBackupEngineFlags(fs *pflag.FlagSet) {
 	fs.UintVar(&builtinBackupFileWriteBufferSize, "builtinbackup-file-write-buffer-size", builtinBackupFileWriteBufferSize, "write files using an IO buffer of this many bytes. Golang defaults are used when set to 0.")
 	fs.StringVar(&builtinIncrementalRestorePath, "builtinbackup-incremental-restore-path", builtinIncrementalRestorePath, "the directory where incremental restore files, namely binlog files, are extracted to. In k8s environments, this should be set to a directory that is shared between the vttablet and mysqld pods. The path should exist. When empty, the default OS temp dir is assumed.")
 	fs.Uint64Var(&backupFileChunkThreshold, "builtinbackup-file-chunk-threshold", backupFileChunkThreshold, "Files larger than this size (in bytes) are split into chunks for parallel backup/restore. 0 disables chunking.")
-	fs.Uint64Var(&backupFileChunkSize, "builtinbackup-file-chunk-size", backupFileChunkSize, "Size of each chunk (in bytes) when splitting large files for parallel backup/restore.")
+	fs.Uint64Var(&backupFileChunkSize, "builtinbackup-file-chunk-size", backupFileChunkSize, "Size of each chunk (in bytes) when splitting large files for parallel backup/restore. Must be a multiple of 1MiB (1048576), so that every chunk can be restored with --builtinbackup-restore-write-mode=direct.")
+	fs.Var(builtinBackupRestoreWriteMode, "builtinbackup-restore-write-mode", "How chunks of chunked files are written to disk during restores: 'buffered' writes through the page cache, 'direct' uses O_DIRECT to bypass it. Direct mode requires Linux, a filesystem that supports O_DIRECT and fallocate, and a backup taken with a --builtinbackup-file-chunk-size that is a multiple of 1MiB (1048576); otherwise the restore fails before the existing data is removed. Incremental backups are always restored buffered.")
 }
+
+// errInvalidBinlogEntry is returned for a stripped binlog whose name is not binlog.<seq>.
+var errInvalidBinlogEntry = vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid binlog entry name")
 
 // fullPath returns the full path of the entry, based on its type.
 // It validates that the resolved path does not escape the base directory
 // via path traversal (e.g. "../../" sequences in fe.Name).
 func (fe *FileEntry) fullPath(cnf *Mycnf) (string, error) {
-	// find the root to use
-	var root string
+	if fe.Base == backupBinlogStripped {
+		seq, ok := strings.CutPrefix(fe.Name, "binlog.")
+		if !ok || !binlogSeqRE.MatchString(seq) {
+			return "", errInvalidBinlogEntry
+		}
+		basename, _, err := binlogLocation(cnf)
+		if err != nil {
+			return "", err
+		}
+		return path.Join(fe.ParentPath, basename+"."+seq), nil
+	}
+
+	root, err := fe.rootDir(cnf)
+	if err != nil {
+		return "", err
+	}
+	return fileutil.SafePathJoin(path.Join(fe.ParentPath, root), fe.Name)
+}
+
+// rootDir returns the directory that the entry is restored under, before fe.ParentPath is applied.
+func (fe *FileEntry) rootDir(cnf *Mycnf) (string, error) {
 	switch fe.Base {
 	case backupInnodbDataHomeDir:
-		root = cnf.InnodbDataHomeDir
+		return cnf.InnodbDataHomeDir, nil
 	case backupInnodbLogGroupHomeDir:
-		root = cnf.InnodbLogGroupHomeDir
+		return cnf.InnodbLogGroupHomeDir, nil
 	case backupData:
-		root = cnf.DataDir
+		return cnf.DataDir, nil
 	case backupBinlogDir:
-		root = filepath.Dir(cnf.BinLogPath)
+		return filepath.Dir(cnf.BinLogPath), nil
+	case backupBinlogStripped:
+		basename, _, err := binlogLocation(cnf)
+		if err != nil {
+			return "", err
+		}
+		return filepath.Dir(basename), nil
 	default:
 		return "", vterrors.Errorf(vtrpcpb.Code_UNKNOWN, "unknown base: %v", fe.Base)
 	}
-
-	return fileutil.SafePathJoin(path.Join(fe.ParentPath, root), fe.Name)
 }
 
 // open attempts to open the file
@@ -311,11 +368,25 @@ func (fe *FileEntry) open(cnf *Mycnf, readOnly bool) (*os.File, error) {
 // ExecuteBackup runs a backup based on given params. This could be a full or incremental backup.
 // The function returns a BackupResult that indicates the usability of the backup, and an overall error.
 func (be *BuiltinBackupEngine) ExecuteBackup(ctx context.Context, params BackupParams, bh backupstorage.BackupHandle) (BackupResult, error) {
-	params.Logger.Infof("Executing Backup at %v for keyspace/shard %v/%v on tablet %v, concurrency: %v, compress: %v, incrementalFromPos: %v",
-		params.BackupTime, params.Keyspace, params.Shard, params.TabletAlias, params.Concurrency, backupStorageCompress, params.IncrementalFromPos)
+	attrs := []slog.Attr{
+		slog.Time("backup_time", params.BackupTime),
+		slog.String("keyspace", params.Keyspace),
+		slog.String("shard", params.Shard),
+		slog.String("tablet", params.TabletAlias),
+		slog.Int("concurrency", params.Concurrency),
+		slog.Bool("compress", backupStorageCompress),
+	}
+	if params.IncrementalFromPos != "" {
+		attrs = append(attrs, slog.String("incremental_from_pos", params.IncrementalFromPos))
+	}
+	params.Logger.Info("Executing Backup", attrs...)
 
 	if backupFileChunkThreshold > 0 && backupFileChunkSize < minBackupFileChunkSize {
 		return BackupUnusable, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "builtinbackup-file-chunk-size must be >= %d", minBackupFileChunkSize)
+	}
+	// Chunks start at multiples of the chunk size, see backupFileChunkSizeMultiple.
+	if backupFileChunkThreshold > 0 && backupFileChunkSize%backupFileChunkSizeMultiple != 0 {
+		return BackupUnusable, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "builtinbackup-file-chunk-size must be a multiple of %d", backupFileChunkSizeMultiple)
 	}
 	if backupFileChunkThreshold > 0 && backupFileChunkSize > math.MaxInt64 {
 		return BackupUnusable, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "builtinbackup-file-chunk-size exceeds maximum allowed value of %d", int64(math.MaxInt64))
@@ -361,14 +432,14 @@ func (be *BuiltinBackupEngine) executeIncrementalBackup(ctx context.Context, par
 	var fromBackupName string
 	if params.IncrementalFromPos == AutoIncrementalFromPos {
 		// User has supplied "auto".
-		params.Logger.Infof("auto evaluating incremental_from_pos")
+		params.Logger.Info("auto evaluating incremental_from_pos")
 		backupName, pos, err := findLatestSuccessfulBackupPosition(ctx, params, bh.Name())
 		if err != nil {
 			return BackupUnusable, err
 		}
 		fromBackupName = backupName
 		params.IncrementalFromPos = replication.EncodePosition(pos)
-		params.Logger.Infof("auto evaluated incremental_from_pos: %s", params.IncrementalFromPos)
+		params.Logger.Info("auto evaluated incremental_from_pos", slog.String("incremental_from_pos", params.IncrementalFromPos))
 	}
 
 	if _, _, err := replication.DecodePositionMySQL56(params.IncrementalFromPos); err != nil {
@@ -380,7 +451,7 @@ func (be *BuiltinBackupEngine) executeIncrementalBackup(ctx context.Context, par
 		}
 		fromBackupName = backupName
 		params.IncrementalFromPos = replication.EncodePosition(pos)
-		params.Logger.Infof("evaluated incremental_from_pos using backup name %q: %s", backupName, params.IncrementalFromPos)
+		params.Logger.Info("evaluated incremental_from_pos using backup name", slog.String("backup_name", backupName), slog.String("incremental_from_pos", params.IncrementalFromPos))
 	}
 
 	// params.IncrementalFromPos is a string. We want to turn that into a MySQL GTID
@@ -477,7 +548,7 @@ func (be *BuiltinBackupEngine) executeIncrementalBackup(ctx context.Context, par
 	if resp.FirstTimestampBinlog == "" || resp.LastTimestampBinlog == "" {
 		return BackupUnusable, vterrors.Errorf(vtrpcpb.Code_ABORTED, "empty binlog name in response. Request=%v, Response=%v", req, resp)
 	}
-	log.Info(fmt.Sprintf("ReadBinlogFilesTimestampsResponse: %+v", resp))
+	log.Info("ReadBinlogFilesTimestampsResponse", slog.String("response", resp.String()))
 	incrDetails := &IncrementalBackupDetails{
 		FirstTimestamp:       FormatRFC3339(protoutil.TimeFromProto(resp.FirstTimestamp).UTC()),
 		FirstTimestampBinlog: filepath.Base(resp.FirstTimestampBinlog),
@@ -514,7 +585,7 @@ func (be *BuiltinBackupEngine) executeFullBackup(ctx context.Context, params Bac
 	semiSyncSource, semiSyncReplica := params.Mysqld.SemiSyncEnabled(ctx)
 
 	// See if we need to restart replication after backup.
-	params.Logger.Infof("getting current replication status")
+	params.Logger.Info("getting current replication status")
 	replicaStatus, err := params.Mysqld.ReplicationStatus(ctx)
 	switch err {
 	case nil:
@@ -526,6 +597,12 @@ func (be *BuiltinBackupEngine) executeFullBackup(ctx context.Context, params Bac
 		return BackupUnusable, vterrors.Wrap(err, "can't get replica status")
 	}
 
+	if params.IncludeBinlogs {
+		if err := checkBinlogsBackupable(ctx, params.Mysqld, params.Cnf); err != nil {
+			return BackupUnusable, err
+		}
+	}
+
 	// get the read-only flag
 	readOnly, err := params.Mysqld.IsReadOnly(ctx)
 	if err != nil {
@@ -535,19 +612,19 @@ func (be *BuiltinBackupEngine) executeFullBackup(ctx context.Context, params Bac
 	if err != nil {
 		return BackupUnusable, vterrors.Wrap(err, "can't get super_read_only status")
 	}
-	log.Info(fmt.Sprintf("Flag values during full backup, read_only: %v, super_read_only:%t", readOnly, superReadOnly))
+	log.Info("Flag values during full backup", slog.Bool("read_only", readOnly), slog.Bool("super_read_only", superReadOnly))
 
 	// get the replication position
 	if sourceIsPrimary {
 		// No need to set read_only because super_read_only will implicitly set read_only to true as well.
 		if !superReadOnly {
-			params.Logger.Infof("Enabling super_read_only on primary prior to backup")
+			params.Logger.Info("Enabling super_read_only on primary prior to backup")
 			if _, err = params.Mysqld.SetSuperReadOnly(ctx, true); err != nil {
 				return BackupUnusable, vterrors.Wrap(err, "failed to enable super_read_only")
 			}
 			defer func() {
 				// Resetting super_read_only back to its original value
-				params.Logger.Infof("resetting mysqld super_read_only to %v", superReadOnly)
+				params.Logger.Info("resetting mysqld super_read_only", slog.Bool("super_read_only", superReadOnly))
 				if _, err := params.Mysqld.SetSuperReadOnly(ctx, false); err != nil {
 					log.Error("Failed to set super_read_only back to its original value")
 				}
@@ -568,7 +645,7 @@ func (be *BuiltinBackupEngine) executeFullBackup(ctx context.Context, params Bac
 		}
 		replicationPosition = replicaStatus.Position
 	}
-	params.Logger.Infof("using replication position: %v", replicationPosition)
+	params.Logger.Info("using replication position", slog.String("position", replication.EncodePosition(replicationPosition)))
 
 	gtidPurgedPosition, err := params.Mysqld.GetGTIDPurged(ctx)
 	if err != nil {
@@ -610,38 +687,68 @@ func (be *BuiltinBackupEngine) executeFullBackup(ctx context.Context, params Bac
 		backupResult = BackupUsable
 	}
 
+	// alsoFailed returns a new error with the backup's code that reports the
+	// backup's error and then a failure to restore mysqld's state, so that the
+	// backup's error doesn't read as the restore failure's cause.
+	alsoFailed := func(err error) error {
+		return vterrors.Errorf(vterrors.Code(backupErr), "%s; restoring mysqld's state afterwards also failed: %s", backupErr, err)
+	}
+
+	// restoreErr reports a failure to restore mysqld's state after the backup.
+	// If the backup failed too, the restore's failure is reported with its
+	// error, except when ctx is done: the steps below that use it then fail
+	// because of that, so only the backup's error, usually the reason ctx is
+	// done, is returned, and the restore's is logged.
+	restoreErr := func(err error) error {
+		switch {
+		case backupErr == nil:
+			return err
+		case ctx.Err() != nil:
+			params.Logger.Error("failed to restore mysqld's state after the backup failed", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
+			return backupErr
+		default:
+			return alsoFailed(err)
+		}
+	}
+
 	// Try to restart mysqld, use background context in case we timed out the original context
 	err = params.Mysqld.Start(context.Background(), params.Cnf)
 	if err != nil {
-		return backupResult, vterrors.Wrap(err, "can't restart mysqld")
+		err = vterrors.Wrap(err, "can't restart mysqld")
+		// The restart doesn't use ctx, so its failure is always reported.
+		if backupErr != nil {
+			return backupResult, alsoFailed(err)
+		}
+		return backupResult, err
 	}
 
 	// Resetting super_read_only back to its original value
-	params.Logger.Infof("resetting mysqld super_read_only to %v", superReadOnly)
+	params.Logger.Info("resetting mysqld super_read_only", slog.Bool("super_read_only", superReadOnly))
 	if _, err := params.Mysqld.SetSuperReadOnly(ctx, superReadOnly); err != nil {
-		return backupResult, err
+		return backupResult, restoreErr(err)
 	}
 
 	// Restore original mysqld state that we saved above.
 	if semiSyncSource || semiSyncReplica {
 		// Only do this if one of them was on, since both being off could mean
 		// the plugin isn't even loaded, and the server variables don't exist.
-		params.Logger.Infof("restoring semi-sync settings from before backup: primary=%v, replica=%v",
-			semiSyncSource, semiSyncReplica)
+		params.Logger.Info("restoring semi-sync settings from before backup",
+			slog.Bool("semi_sync_primary", semiSyncSource),
+			slog.Bool("semi_sync_replica", semiSyncReplica))
 		err := params.Mysqld.SetSemiSyncEnabled(ctx, semiSyncSource, semiSyncReplica)
 		if err != nil {
-			return backupResult, err
+			return backupResult, restoreErr(err)
 		}
 	}
 	if replicaStartRequired {
-		params.Logger.Infof("restarting mysql replication")
+		params.Logger.Info("restarting mysql replication")
 		if err := params.Mysqld.StartReplication(ctx, params.HookExtraEnv); err != nil {
-			return backupResult, vterrors.Wrap(err, "cannot restart replica")
+			return backupResult, restoreErr(vterrors.Wrap(err, "cannot restart replica"))
 		}
 
 		// this should be quick, but we might as well just wait
 		if err := WaitForReplicationStart(ctx, params.Mysqld, replicationStartDeadline); err != nil {
-			return backupResult, vterrors.Wrap(err, "replica is not restarting")
+			return backupResult, restoreErr(vterrors.Wrap(err, "replica is not restarting"))
 		}
 
 		// Wait for a reliable value for ReplicationLagSeconds from ReplicationStatus()
@@ -659,16 +766,16 @@ func (be *BuiltinBackupEngine) executeFullBackup(ctx context.Context, params Bac
 		pos, err := getPrimaryPosition(remoteCtx, tmc, params.TopoServer, params.Keyspace, params.Shard)
 		// If we are unable to get the primary's position, return error.
 		if err != nil {
-			return backupResult, err
+			return backupResult, restoreErr(err)
 		}
 		if !replicationPosition.Equal(pos) {
 			for {
 				if err := ctx.Err(); err != nil {
-					return backupResult, err
+					return backupResult, restoreErr(err)
 				}
 				status, err := params.Mysqld.ReplicationStatus(ctx)
 				if err != nil {
-					return backupResult, err
+					return backupResult, restoreErr(err)
 				}
 				newPos := status.Position
 				if !newPos.Equal(replicationPosition) {
@@ -709,11 +816,17 @@ func (be *BuiltinBackupEngine) backupFiles(
 		fes, _, err = binlogFilesToBackup(params.Cnf, binlogFiles)
 	} else {
 		fes, _, err = findFilesToBackup(params.Cnf)
+		if err == nil && params.IncludeBinlogs {
+			// Appended last, so their indices (storage names) follow the data files'.
+			var binlogs []FileEntry
+			binlogs, err = binlogFilesForFullBackup(params.Cnf)
+			fes = append(fes, binlogs...)
+		}
 	}
 	if err != nil {
 		return vterrors.Wrap(err, "can't find files to backup")
 	}
-	params.Logger.Infof("found %v files to backup", len(fes))
+	params.Logger.Info("found files to backup", slog.Int("file_count", len(fes)))
 
 	// Build a flat work list. For large files that exceed the chunk threshold,
 	// we split them into chunks that participate as individual work items in the
@@ -788,6 +901,12 @@ func (be *BuiltinBackupEngine) backupFiles(
 	// Backup the MANIFEST file and apply retry logic.
 	var manifestErr error
 	for currentRetry := 0; currentRetry <= maxRetriesPerFile; currentRetry++ {
+		// Verify the position before each attempt makes the backup complete, since a
+		// reparent during a failed attempt can lose GTIDs that the backup holds. A
+		// failed check is not retried.
+		if err := params.verifyPosition(ctx, backupPosition); err != nil {
+			return err
+		}
 		manifestErr = be.backupManifest(ctx, params, bh, backupPosition, purgedPosition, fromPosition, fromBackupName, serverUUID, mysqlVersion, incrDetails, fes, currentRetry)
 		if manifestErr == nil || hasErrorCode(manifestErr, vtrpcpb.Code_FAILED_PRECONDITION) {
 			break
@@ -853,7 +972,7 @@ func (be *BuiltinBackupEngine) backupWorkItems(ctx context.Context, workItems []
 			select {
 			// Skip work if the context has been cancelled (e.g. another goroutine failed).
 			case <-ctxCancel.Done():
-				params.Logger.Errorf("Context canceled or timed out during %q backup", fe.Name)
+				params.Logger.Error("Context canceled or timed out during backup", slog.String("file", fe.Name))
 				bh.RecordError(wi.name, vterrors.Errorf(vtrpcpb.Code_CANCELED, "context canceled"))
 				return nil
 			default:
@@ -960,31 +1079,66 @@ func (bp *backupPipe) HashString() string {
 	return hex.EncodeToString(bp.crc32.Sum(nil))
 }
 
-func (bp *backupPipe) ReportProgress(ctx context.Context, period time.Duration, logger logutil.Logger, restore bool, retryStr string) {
-	messageStr := "restoring"
-	if !restore {
-		messageStr = "backing up"
+// attemptAttrs returns the attempt number, counting from 1, and the maximum
+// number of attempts, for a file that has been retried retry times.
+func attemptAttrs(retry int) []slog.Attr {
+	return []slog.Attr{slog.Int("attempt", retry+1), slog.Int("max_attempts", maxRetriesPerFile+1)}
+}
+
+// fileAttrs returns file, then attrs, then the attempt attributes for retry.
+func fileAttrs(file string, retry int, attrs ...slog.Attr) []slog.Attr {
+	all := make([]slog.Attr, 0, len(attrs)+3)
+	all = append(all, slog.String("file", file))
+	all = append(all, attrs...)
+	return append(all, attemptAttrs(retry)...)
+}
+
+// ReportProgress logs the progress of the copy every period, and its outcome
+// when it ends. attempt holds the attempt attributes, if the copy has any.
+func (bp *backupPipe) ReportProgress(ctx context.Context, period time.Duration, logger logutil.Logger, restore bool, attempt []slog.Attr) {
+	attrs := func(more ...slog.Attr) []slog.Attr {
+		all := make([]slog.Attr, 0, 1+len(attempt)+len(more))
+		all = append(all, slog.String("file", bp.filename))
+		all = append(all, attempt...)
+		return append(all, more...)
 	}
 	tick := time.NewTicker(period)
 	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			logger.Infof("Canceled %s of %q file %s", messageStr, bp.filename, retryStr)
+			if restore {
+				logger.Info("Canceled restoring file", attrs()...)
+			} else {
+				logger.Info("Canceled backing up file", attrs()...)
+			}
 			return
 		case <-bp.done:
-			logger.Infof("Completed %s %q %s", messageStr, bp.filename, retryStr)
+			if restore {
+				logger.Info("Completed restoring file", attrs()...)
+			} else {
+				logger.Info("Completed backing up file", attrs()...)
+			}
 			return
 		case <-bp.failed:
-			logger.Infof("Failed %s %q %s", messageStr, bp.filename, retryStr)
+			if restore {
+				logger.Info("Failed restoring file", attrs()...)
+			} else {
+				logger.Info("Failed backing up file", attrs()...)
+			}
 			return
 		case <-tick.C:
-			written := float64(atomic.LoadInt64(&bp.nn))
-			if bp.maxSize == 0 {
-				logger.Infof("%s %q %s: %.02fkb", messageStr, bp.filename, retryStr, written/1024.0)
+			written := atomic.LoadInt64(&bp.nn)
+			progress := []slog.Attr{slog.Int64("written_bytes", written)}
+			if bp.maxSize != 0 {
+				progress = append(progress,
+					slog.Int64("total_bytes", bp.maxSize),
+					slog.Float64("percent", 100.0*float64(written)/float64(bp.maxSize)))
+			}
+			if restore {
+				logger.Info("restoring file progress", attrs(progress...)...)
 			} else {
-				maxSize := float64(bp.maxSize)
-				logger.Infof("%s %q %s: %.02f%% (%.02f/%.02fkb)", messageStr, bp.filename, retryStr, 100.0*written/maxSize, written/1024.0, maxSize/1024.0)
+				logger.Info("backing up file progress", attrs(progress...)...)
 			}
 		}
 	}
@@ -1014,7 +1168,10 @@ func (be *BuiltinBackupEngine) backupFile(ctx context.Context, params BackupPara
 	defer func() {
 		closeSourceAt := time.Now()
 		if err := closeWithRetry(ctx, params.Logger, source, fe.Name); err != nil {
-			params.Logger.Infof("Failed to close %s source file during backup: %v", fe.Name, err)
+			params.Logger.Info("Failed to close source file during backup",
+				slog.String("file", fe.Name),
+				slog.Any("error", err),
+				slog.String("error_code", vterrors.Code(err).String()))
 			return
 		}
 		params.Stats.Scope(stats.Operation("Source:Close")).TimedIncrement(time.Since(closeSourceAt))
@@ -1049,15 +1206,17 @@ func (be *BuiltinBackupEngine) backupFile(ctx context.Context, params BackupPara
 		dataSize = fi.Size()
 	}
 
-	retryStr := retryToString(fe.RetryCount)
 	br := newBackupReader(label, dataSize, sourceReader)
-	go br.ReportProgress(cancelableCtx, builtinBackupProgress, params.Logger, false /*restore*/, retryStr)
+	go br.ReportProgress(cancelableCtx, builtinBackupProgress, params.Logger, false /*restore*/, attemptAttrs(fe.RetryCount))
 
 	// Open the destination file for writing, and a buffer.
 	if chunkIndex >= 0 {
-		params.Logger.Infof("Backing up chunk %d of file %v (offset=%d, size=%d) %s", chunkIndex, fe.Name, fe.Chunks[chunkIndex].Offset, fe.Chunks[chunkIndex].Size, retryStr)
+		params.Logger.Info("Backing up chunk of file", fileAttrs(fe.Name, fe.RetryCount,
+			slog.Int("chunk", chunkIndex),
+			slog.Int64("offset", fe.Chunks[chunkIndex].Offset),
+			slog.Int64("size", fe.Chunks[chunkIndex].Size))...)
 	} else {
-		params.Logger.Infof("Backing up file: %v %s", fe.Name, retryStr)
+		params.Logger.Info("Backing up file", fileAttrs(fe.Name, fe.RetryCount)...)
 	}
 	openDestAt := time.Now()
 	dest, err := bh.AddFile(ctx, name, dataSize)
@@ -1070,7 +1229,11 @@ func (be *BuiltinBackupEngine) backupFile(ctx context.Context, params BackupPara
 		closeDestAt := time.Now()
 		if rerr := closeWithRetry(ctx, params.Logger, dest, fe.Name); rerr != nil {
 			rerr = vterrors.Wrapf(rerr, "failed to close destination file (%v) %v", name, fe.Name)
-			params.Logger.Error(rerr)
+			params.Logger.Error("failed to close destination file",
+				slog.String("file_name", name),
+				slog.String("file", fe.Name),
+				slog.Any("error", rerr),
+				slog.String("error_code", vterrors.Code(rerr).String()))
 			finalErr = errors.Join(finalErr, rerr)
 			return
 		}
@@ -1112,11 +1275,14 @@ func (be *BuiltinBackupEngine) backupFile(ctx context.Context, params BackupPara
 
 			closer := ioutil.NewTimeoutCloser(cancelableCtx, compressor, closeTimeout)
 			defer func() {
-				params.Logger.Infof("Closing compressor for file: %s %s", label, retryStr)
+				params.Logger.Info("Closing compressor for file", fileAttrs(label, fe.RetryCount)...)
 				closeCompressorAt := time.Now()
 				if cerr := closeWithRetry(ctx, params.Logger, closer, "compressor"); cerr != nil {
 					cerr = vterrors.Wrapf(cerr, "failed to close compressor %v", label)
-					params.Logger.Error(cerr)
+					params.Logger.Error("failed to close compressor",
+						slog.String("file", label),
+						slog.Any("error", cerr),
+						slog.String("error_code", vterrors.Code(cerr).String()))
 					createAndCopyErr = errors.Join(createAndCopyErr, cerr)
 					return
 				}
@@ -1163,13 +1329,13 @@ func (be *BuiltinBackupEngine) backupManifest(
 	currentAttempt int,
 ) (finalErr error) {
 	retryStr := retryToString(currentAttempt)
-	params.Logger.Infof("Backing up file %s %s", backupManifestFileName, retryStr)
+	params.Logger.Info("Backing up file", fileAttrs(backupManifestFileName, currentAttempt)...)
 	defer func() {
-		state := "Completed"
 		if finalErr != nil {
-			state = "Failed"
+			params.Logger.Info("Failed backing up file", fileAttrs(backupManifestFileName, currentAttempt)...)
+		} else {
+			params.Logger.Info("Completed backing up file", fileAttrs(backupManifestFileName, currentAttempt)...)
 		}
-		params.Logger.Infof("%s backing up %s %s", state, backupManifestFileName, retryStr)
 	}()
 
 	// Creating this function allows us to ensure we always close the writer no matter what,
@@ -1192,6 +1358,13 @@ func (be *BuiltinBackupEngine) backupManifest(
 			hostname = ""
 		}
 
+		// Binlog entries were appended after the data files; keep them out of
+		// FileEntries so that older versions can still restore the data.
+		n := len(fes)
+		for n > 0 && fes[n-1].Base == backupBinlogStripped {
+			n--
+		}
+
 		// JSON-encode and write the MANIFEST
 		bm := &builtinBackupManifest{
 			// Common base fields
@@ -1212,9 +1385,11 @@ func (be *BuiltinBackupEngine) backupManifest(
 			MySQLVersion:       mysqlVersion,
 			UpgradeSafe:        params.UpgradeSafe,
 			IncrementalDetails: incrDetails,
+			IncludesBinlogs:    n < len(fes),
 
 			// Builtin-specific fields
-			FileEntries:          fes,
+			FileEntries:          fes[:n],
+			BinlogFileEntries:    fes[n:],
 			SkipCompress:         !backupStorageCompress,
 			CompressionEngine:    CompressionEngineName,
 			ExternalDecompressor: ManifestExternalDecompressorCmd,
@@ -1244,7 +1419,7 @@ func (be *BuiltinBackupEngine) executeRestoreFullBackup(ctx context.Context, par
 		return err
 	}
 
-	params.Logger.Infof("Restore: copying %v files", len(bm.FileEntries))
+	params.Logger.Info("Restore: copying files", slog.Int("file_count", len(bm.FileEntries)))
 
 	if _, err := be.restoreFiles(ctx, params, bh, bm); err != nil {
 		// don't delete the file here because that is how we detect an interrupted restore
@@ -1258,7 +1433,7 @@ func (be *BuiltinBackupEngine) executeRestoreFullBackup(ctx context.Context, par
 // that fall within params.RestoreToPos.GTIDSet. The rest (typically a suffix of the last binary log) are discarded.
 // The underlying mysql database is expected to be up and running.
 func (be *BuiltinBackupEngine) executeRestoreIncrementalBackup(ctx context.Context, params RestoreParams, bh backupstorage.BackupHandle, bm builtinBackupManifest) error {
-	params.Logger.Infof("Restoring incremental backup to position: %v", bm.Position)
+	params.Logger.Info("Restoring incremental backup to position", slog.String("position", replication.EncodePosition(bm.Position)))
 	createdDir, err := be.restoreFiles(ctx, params, bh, bm)
 	defer os.RemoveAll(createdDir)
 	mysqld, ok := params.Mysqld.(*Mysqld)
@@ -1282,13 +1457,13 @@ func (be *BuiltinBackupEngine) executeRestoreIncrementalBackup(ctx context.Conte
 			return vterrors.Wrapf(err, "failed to apply binlog file %v", binlogFile)
 		}
 		defer os.Remove(binlogFile)
-		params.Logger.Infof("Applied binlog file: %v", binlogFile)
+		params.Logger.Info("Applied binlog file", slog.String("path", binlogFile))
 	}
 	if err != nil {
 		// don't delete the file here because that is how we detect an interrupted restore
 		return vterrors.Wrap(err, "failed to restore files")
 	}
-	params.Logger.Infof("Restored incremental backup files to: %v", createdDir)
+	params.Logger.Info("Restored incremental backup files", slog.String("dir", createdDir))
 
 	return nil
 }
@@ -1300,6 +1475,24 @@ func (be *BuiltinBackupEngine) ExecuteRestore(ctx context.Context, params Restor
 	bm, err := be.restoreManifest(ctx, params, bh)
 	if err != nil {
 		return nil, err
+	}
+	// Copying the binlogs follows BinlogFileEntries, while what the restore does after
+	// mysqld starts follows IncludesBinlogs, and only a full backup includes binlogs.
+	// Refuse a corrupt or hand-edited manifest that disagrees, rather than install
+	// binlogs that the restore then removes, or points mysqld's index at.
+	if bm.IncludesBinlogs != (len(bm.BinlogFileEntries) > 0) || (bm.Incremental && bm.IncludesBinlogs) {
+		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "invalid %s: IncludesBinlogs is %t with %d binlog entries, in an incremental backup: %t",
+			backupManifestFileName, bm.IncludesBinlogs, len(bm.BinlogFileEntries), bm.Incremental)
+	}
+
+	// A restore that can't be done in direct write mode fails here, while mysqld and its data
+	// are still in place.
+	if restoreWithDirectIO(bm) {
+		fes := append(slices.Clip(bm.FileEntries), bm.BinlogFileEntries...)
+		if err := checkDirectRestore(params.Cnf, fes); err != nil {
+			return nil, err
+		}
+		logDirectRestore(params.Logger, fes)
 	}
 
 	// mark restore as in progress
@@ -1315,26 +1508,26 @@ func (be *BuiltinBackupEngine) ExecuteRestore(ctx context.Context, params Restor
 	if err != nil {
 		return nil, err
 	}
-	params.Logger.Infof("Restore: returning replication position %v", bm.Position)
+	params.Logger.Info("Restore: returning replication position", slog.String("position", replication.EncodePosition(bm.Position)))
 	return &bm.BackupManifest, nil
 }
 
 func (be *BuiltinBackupEngine) restoreManifest(ctx context.Context, params RestoreParams, bh backupstorage.BackupHandle) (bm builtinBackupManifest, finalErr error) {
 	var retryCount int
 	defer func() {
-		state := "Completed"
 		if finalErr != nil {
-			state = "Failed"
+			params.Logger.Info("Failed restoring file", fileAttrs(backupManifestFileName, retryCount)...)
+		} else {
+			params.Logger.Info("Completed restoring file", fileAttrs(backupManifestFileName, retryCount)...)
 		}
-		params.Logger.Infof("%s restoring %s %s", state, backupManifestFileName, retryToString(retryCount))
 	}()
 
 	for ; retryCount <= maxRetriesPerFile; retryCount++ {
-		params.Logger.Infof("Restoring file %s %s", backupManifestFileName, retryToString(retryCount))
+		params.Logger.Info("Restoring file", fileAttrs(backupManifestFileName, retryCount)...)
 		if finalErr = getBackupManifestInto(ctx, bh, &bm); finalErr == nil || vterrors.Code(finalErr) == vtrpcpb.Code_FAILED_PRECONDITION {
 			break
 		}
-		params.Logger.Infof("Failed restoring %s %s", backupManifestFileName, retryToString(retryCount))
+		params.Logger.Info("Failed restoring file", fileAttrs(backupManifestFileName, retryCount)...)
 	}
 	return
 }
@@ -1345,7 +1538,7 @@ func (be *BuiltinBackupEngine) restoreFiles(ctx context.Context, params RestoreP
 	// For optimization, we are replacing pargzip with pgzip, so newBuiltinDecompressor doesn't have to compare and print warning for every file
 	// since newBuiltinDecompressor is helper method and does not hold any state, it was hard to do it in that method itself.
 	if bm.CompressionEngine == PargzipCompressor {
-		params.Logger.Warningf(`engine "pargzip" doesn't support decompression, using "pgzip" instead`)
+		params.Logger.Warn(`engine "pargzip" doesn't support decompression, using "pgzip" instead`)
 		bm.CompressionEngine = PgzipCompressor
 		defer func() {
 			bm.CompressionEngine = PargzipCompressor
@@ -1359,10 +1552,15 @@ func (be *BuiltinBackupEngine) restoreFiles(ctx context.Context, params RestoreP
 		}
 	}
 	fes := bm.FileEntries
+	if len(bm.BinlogFileEntries) > 0 {
+		// Binlog entries were stored after the data files, so their storage names
+		// continue FileEntries' indices; restore them in the same pass.
+		fes = append(slices.Clip(bm.FileEntries), bm.BinlogFileEntries...)
+	}
 
 	// For chunked files, we pre-create the files at the right size, each chunk then only writes to the right offset.
 	// This is done to prevent them from being truncated when retries happen.
-	if err := createChunkedDestinations(ctx, fes, params.Cnf, createdDir, params.Logger); err != nil {
+	if err := createChunkedDestinations(ctx, fes, params.Cnf, createdDir, restoreWithDirectIO(bm), params.Logger); err != nil {
 		return "", err
 	}
 
@@ -1401,6 +1599,11 @@ func (be *BuiltinBackupEngine) restoreFiles(ctx context.Context, params RestoreP
 			return "", err
 		}
 	}
+	if len(bm.BinlogFileEntries) > 0 {
+		if err := finishBinlogRestore(params.Cnf, fes[len(bm.FileEntries):]); err != nil {
+			return "", err
+		}
+	}
 	return createdDir, nil
 }
 
@@ -1434,10 +1637,19 @@ func validateChunkMetadata(fe *FileEntry, fileIndex int) (int64, error) {
 	return expectedOffset, nil
 }
 
+// restoreWithDirectIO reports whether the chunks of bm are restored with O_DIRECT. Incremental
+// backups are always restored buffered: their binlogs are written to a temporary directory and
+// read back once, so O_DIRECT gains nothing there, and that directory may not support it.
+func restoreWithDirectIO(bm builtinBackupManifest) bool {
+	return builtinBackupRestoreWriteMode.String() == restoreWriteModeDirect && !bm.Incremental
+}
+
 // createChunkedDestinations pre-creates and pre-sizes destination files for chunked
 // entries. This is called once before any restore pass so that restoreFileEntries can
-// always open them with O_WRONLY (no truncation), making retries safe.
-func createChunkedDestinations(ctx context.Context, fes []FileEntry, cnf *Mycnf, createdDir string, logger logutil.Logger) error {
+// always open them with O_WRONLY (no truncation), making retries safe. When direct is
+// set, the files are preallocated for O_DIRECT writes; checkDirectRestore already
+// checked that they can be.
+func createChunkedDestinations(ctx context.Context, fes []FileEntry, cnf *Mycnf, createdDir string, direct bool, logger logutil.Logger) error {
 	for i := range fes {
 		fe := &fes[i]
 		if len(fe.Chunks) == 0 {
@@ -1455,7 +1667,7 @@ func createChunkedDestinations(ctx context.Context, fes []FileEntry, cnf *Mycnf,
 		if err != nil {
 			return vterrors.Wrapf(err, "can't create destination for chunked file %v", fe.Name)
 		}
-		if err := dest.Truncate(totalSize); err != nil {
+		if err := sizeChunkedDestination(dest, totalSize, direct); err != nil {
 			closeWithRetry(ctx, logger, dest, fe.Name)
 			return vterrors.Wrapf(err, "can't pre-size chunked file %v", fe.Name)
 		}
@@ -1464,6 +1676,134 @@ func createChunkedDestinations(ctx context.Context, fes []FileEntry, cnf *Mycnf,
 		}
 	}
 	return nil
+}
+
+// logDirectRestore logs how many of the files in fes are restored with O_DIRECT. Only chunked files
+// are, so direct write mode has no effect on a backup without them, which it warns about.
+func logDirectRestore(logger logutil.Logger, fes []FileEntry) {
+	var files, chunks int
+	for _, fe := range fes {
+		if len(fe.Chunks) > 0 {
+			files++
+			chunks += len(fe.Chunks)
+		}
+	}
+	if files == 0 {
+		logger.Warningf("--builtinbackup-restore-write-mode=direct has no effect: none of the %d files of the backup is chunked, so they are all written buffered", len(fes))
+		return
+	}
+	logger.Infof("Restoring %d of %d files with O_DIRECT, in %d chunks; the other files are written buffered", files, len(fes), chunks)
+}
+
+// checkDirectRestore checks that the chunked files in fes can be restored in direct write mode,
+// before the restore changes anything: that their chunks are aligned, and that the directories
+// they are restored under support O_DIRECT and fallocate. Each of those root directories is
+// probed once, with a scratch file.
+func checkDirectRestore(cnf *Mycnf, fes []FileEntry) error {
+	var roots []string
+	for i := range fes {
+		fe := &fes[i]
+		if len(fe.Chunks) == 0 {
+			continue
+		}
+		if err := checkChunksAligned(fe); err != nil {
+			return err
+		}
+		root, err := fe.rootDir(cnf)
+		if err != nil {
+			return vterrors.Wrapf(err, "can't get the directory of chunked file %v", fe.Name)
+		}
+		if !slices.Contains(roots, root) {
+			roots = append(roots, root)
+		}
+	}
+	for _, root := range roots {
+		if err := probeDirectIO(root); err != nil {
+			return vterrors.Wrapf(err, "can't restore chunked files under %v with O_DIRECT", root)
+		}
+	}
+	return nil
+}
+
+// probeDirectIO checks that files in dir, which it creates if needed, can be opened with O_DIRECT
+// and preallocated, using a scratch file that it removes.
+func probeDirectIO(dir string) (err error) {
+	if err := os2.MkdirAll(dir); err != nil {
+		return vterrors.Wrapf(err, "can't create directory %v", dir)
+	}
+	f, err := os.CreateTemp(dir, ".direct-io-probe-*")
+	if err != nil {
+		return vterrors.Wrapf(err, "can't create a scratch file in %v", dir)
+	}
+	defer func() {
+		if cleanupErr := errors.Join(f.Close(), os.Remove(f.Name())); cleanupErr != nil && err == nil {
+			err = vterrors.Wrapf(cleanupErr, "can't remove scratch file %v", f.Name())
+		}
+	}()
+	if err := checkDirectIO(f.Name()); err != nil {
+		return err
+	}
+	return sizeChunkedDestination(f, directIOAlignment, true)
+}
+
+// directModeErrorf returns the error of a restore that can't be done in direct write mode. It is
+// a FAILED_PRECONDITION, so that the restore is not retried.
+func directModeErrorf(format string, args ...any) error {
+	return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "can't restore with --builtinbackup-restore-write-mode=direct, use --builtinbackup-restore-write-mode=buffered instead: %s", fmt.Sprintf(format, args...))
+}
+
+// checkChunksAligned checks that every chunk of fe starts at a multiple of backupFileChunkSizeMultiple,
+// as in backups taken with a chunk size that is a multiple of it, so that the chunks can be restored
+// with O_DIRECT whatever the page size is.
+func checkChunksAligned(fe *FileEntry) error {
+	multiple := int64(backupFileChunkSizeMultiple)
+	for _, c := range fe.Chunks {
+		if c.Offset%multiple != 0 {
+			return directModeErrorf("chunk %v of %v starts at offset %d, which is not a multiple of %d", c.StorageName, fe.Name, c.Offset, multiple)
+		}
+	}
+	return nil
+}
+
+// checkDirectIO checks that the file at path can be opened with O_DIRECT, and written with it in
+// blocks of directIOAlignment, by writing one block at its start.
+func checkDirectIO(path string) (err error) {
+	f, err := openForDirectWrite(path)
+	if vterrors.Code(err) == vtrpcpb.Code_UNIMPLEMENTED {
+		return directModeErrorf("%v", err)
+	}
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+
+	// A device whose logical blocks are larger than directIOAlignment rejects the write with EINVAL.
+	if _, err := probeWriteAt(f, alignedBuffer(directIOAlignment), 0); err != nil {
+		if errors.Is(err, syscall.EINVAL) {
+			return directModeErrorf("O_DIRECT writes of %d bytes are not supported: %v", directIOAlignment, err)
+		}
+		return err
+	}
+	return nil
+}
+
+// sizeChunkedDestination extends the destination of a chunked file to its final size. In direct
+// write mode the blocks are preallocated, because ext4 only lets O_DIRECT writes to the same file
+// run concurrently when they land on allocated blocks; writes into holes serialize on the inode
+// lock.
+func sizeChunkedDestination(dest *os.File, size int64, direct bool) error {
+	if !direct {
+		return dest.Truncate(size)
+	}
+	err := fallocate(dest, size)
+	if vterrors.Code(err) == vtrpcpb.Code_UNIMPLEMENTED {
+		return directModeErrorf("%v", err)
+	}
+	return err
 }
 
 // restoreWorkItem represents a single unit of restore work: either a chunk of a
@@ -1526,7 +1866,7 @@ func (be *BuiltinBackupEngine) restoreFileEntries(ctx context.Context, fes []Fil
 		g.Go(func() error {
 			select {
 			case <-ctx.Done():
-				params.Logger.Errorf("Context canceled or timed out during %q restore", wi.fe.Name)
+				params.Logger.Error("Context canceled or timed out during restore", slog.String("file", wi.fe.Name))
 				bh.RecordError(wi.name, vterrors.Errorf(vtrpcpb.Code_CANCELED, "context canceled"))
 				return nil
 			default:
@@ -1534,10 +1874,14 @@ func (be *BuiltinBackupEngine) restoreFileEntries(ctx context.Context, fes []Fil
 
 			var err error
 			if wi.chunk != nil {
-				params.Logger.Infof("Restoring chunk %s of file %v (offset=%d, size=%d)", wi.name, wi.fe.Name, wi.chunk.Offset, wi.chunk.Size)
+				params.Logger.Info("Restoring chunk of file",
+					slog.String("file_name", wi.name),
+					slog.String("file", wi.fe.Name),
+					slog.Int64("offset", wi.chunk.Offset),
+					slog.Int64("size", wi.chunk.Size))
 				err = be.restoreFileChunk(ctx, params, bh, wi.chunk, bm, wi.destPath)
 			} else {
-				params.Logger.Infof("Copying file %v: %v %s", wi.name, wi.fe.Name, retryToString(wi.fe.RetryCount))
+				params.Logger.Info("Copying file", fileAttrs(wi.fe.Name, wi.fe.RetryCount, slog.String("file_name", wi.name))...)
 				err = be.restoreFile(ctx, params, bh, wi.fe, bm, wi.name)
 			}
 
@@ -1597,12 +1941,15 @@ func createDecompressor(ctx context.Context, bm builtinBackupManifest, reader io
 	wrappedReader := ioutil.NewMeteredReader(decompressor, decompressStats.TimedIncrementBytes)
 
 	cleanup := func() error {
-		params.Logger.Infof("closing decompressor for %s", name)
+		params.Logger.Info("closing decompressor", slog.String("file_name", name))
 		closeAt := time.Now()
 		cerr := closeWithRetry(ctx, params.Logger, closer, "decompressor")
 		if cerr != nil {
 			cerr = vterrors.Wrapf(cerr, "failed to close decompressor %v", name)
-			params.Logger.Error(cerr)
+			params.Logger.Error("failed to close decompressor",
+				slog.String("file_name", name),
+				slog.Any("error", cerr),
+				slog.String("error_code", vterrors.Code(cerr).String()))
 		}
 		params.Stats.Scope(stats.Operation("Decompressor:Close")).TimedIncrement(time.Since(closeAt))
 		return cerr
@@ -1629,15 +1976,17 @@ func (be *BuiltinBackupEngine) restoreFile(ctx context.Context, params RestorePa
 	defer func() {
 		closeSourceAt := time.Now()
 		if err := closeWithRetry(ctx, params.Logger, source, fe.Name); err != nil {
-			params.Logger.Errorf("Failed to close source file %s during restore: %v", name, err)
+			params.Logger.Error("Failed to close source file during restore",
+				slog.String("file_name", name),
+				slog.Any("error", err),
+				slog.String("error_code", vterrors.Code(err).String()))
 			return
 		}
 		params.Stats.Scope(stats.Operation("Source:Close")).TimedIncrement(time.Since(closeSourceAt))
 	}()
 
-	retryStr := retryToString(fe.RetryCount)
 	br := newBackupReader(fe.Name, 0, timedSource)
-	go br.ReportProgress(ctx, builtinBackupProgress, params.Logger, true, retryStr)
+	go br.ReportProgress(ctx, builtinBackupProgress, params.Logger, true, attemptAttrs(fe.RetryCount))
 	defer func() {
 		if err := br.Close(finalErr == nil); err != nil {
 			finalErr = vterrors.Wrap(finalErr, "failed to close the source reader")
@@ -1657,7 +2006,10 @@ func (be *BuiltinBackupEngine) restoreFile(ctx context.Context, params RestorePa
 		closeDestAt := time.Now()
 		if cerr := closeWithRetry(ctx, params.Logger, dest, fe.Name); cerr != nil {
 			finalErr = errors.Join(finalErr, vterrors.Wrap(cerr, "failed to close destination file"))
-			params.Logger.Errorf("Failed to close destination file %s during restore: %v", dest.Name(), cerr)
+			params.Logger.Error("Failed to close destination file during restore",
+				slog.String("path", dest.Name()),
+				slog.Any("error", cerr),
+				slog.String("error_code", vterrors.Code(cerr).String()))
 			return
 		}
 		params.Stats.Scope(stats.Operation("Destination:Close")).TimedIncrement(time.Since(closeDestAt))
@@ -1709,6 +2061,21 @@ func (w *offsetWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// flushWriter is a buffered writer, either a bufio.Writer or a directIOWriter.
+type flushWriter interface {
+	io.Writer
+	Flush() error
+}
+
+// openChunkDestination opens the pre-sized destination file of a chunk for writing, with O_DIRECT
+// when direct is set.
+func openChunkDestination(destPath string, direct bool) (*os.File, error) {
+	if direct {
+		return openForDirectWrite(destPath)
+	}
+	return openFile(destPath, os.O_WRONLY, 0o644)
+}
+
 // restoreFileChunk restores a single chunk of a large file. The destination
 // file has been pre-created and pre-sized by createChunkedDestinations; this
 // function opens it for pwrite and closes it when done.
@@ -1716,8 +2083,10 @@ func (be *BuiltinBackupEngine) restoreFileChunk(ctx context.Context, params Rest
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	// checkDirectRestore already checked that direct write mode can be used.
+	direct := restoreWithDirectIO(bm)
 	openDestAt := time.Now()
-	dest, err := openFile(destPath, os.O_WRONLY, 0o644)
+	dest, err := openChunkDestination(destPath, direct)
 	if err != nil {
 		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "can't open destination for chunk %v: %v", chunk.StorageName, err)
 	}
@@ -1726,7 +2095,10 @@ func (be *BuiltinBackupEngine) restoreFileChunk(ctx context.Context, params Rest
 		closeDestAt := time.Now()
 		if cerr := closeWithRetry(ctx, params.Logger, dest, chunk.StorageName); cerr != nil {
 			if finalErr != nil {
-				params.Logger.Errorf("Chunk %s had prior error before close failure: %v", chunk.StorageName, finalErr)
+				params.Logger.Error("Chunk had prior error before close failure",
+					slog.String("file_name", chunk.StorageName),
+					slog.Any("error", finalErr),
+					slog.String("error_code", vterrors.Code(finalErr).String()))
 			}
 			// Overwrite (not join) so that closeWithRetry's FAILED_PRECONDITION code
 			// propagates through the dispatch's vterrors.Code() check, ensuring the
@@ -1750,14 +2122,17 @@ func (be *BuiltinBackupEngine) restoreFileChunk(ctx context.Context, params Rest
 	defer func() {
 		closeSourceAt := time.Now()
 		if err := closeWithRetry(ctx, params.Logger, source, chunk.StorageName); err != nil {
-			params.Logger.Errorf("Failed to close source chunk %s during restore: %v", chunk.StorageName, err)
+			params.Logger.Error("Failed to close source chunk during restore",
+				slog.String("file_name", chunk.StorageName),
+				slog.Any("error", err),
+				slog.String("error_code", vterrors.Code(err).String()))
 			return
 		}
 		params.Stats.Scope(stats.Operation("Source:Close")).TimedIncrement(time.Since(closeSourceAt))
 	}()
 
 	br := newBackupReader(chunk.StorageName, 0, timedSource)
-	go br.ReportProgress(ctx, builtinBackupProgress, params.Logger, true, "")
+	go br.ReportProgress(ctx, builtinBackupProgress, params.Logger, true, nil)
 	defer func() {
 		if err := br.Close(finalErr == nil); err != nil {
 			finalErr = errors.Join(finalErr, vterrors.Wrap(err, "failed to close source reader"))
@@ -1781,7 +2156,12 @@ func (be *BuiltinBackupEngine) restoreFileChunk(ctx context.Context, params Rest
 	ow := &offsetWriter{f: dest, offset: chunk.Offset}
 	writeStats := params.Stats.Scope(stats.Operation("Destination:Write"))
 	timedDest := ioutil.NewMeteredWriter(ow, writeStats.TimedIncrementBytes)
-	bufferedDest := bufio.NewWriterSize(timedDest, int(builtinBackupFileWriteBufferSize))
+	var bufferedDest flushWriter
+	if direct {
+		bufferedDest = newDirectIOWriter(dest, timedDest, int(builtinBackupFileWriteBufferSize))
+	} else {
+		bufferedDest = bufio.NewWriterSize(timedDest, int(builtinBackupFileWriteBufferSize))
+	}
 
 	if _, err := io.Copy(bufferedDest, reader); err != nil {
 		return vterrors.Wrapf(err, "failed to copy chunk %v", chunk.StorageName)
@@ -1879,7 +2259,11 @@ func closeWithRetry(ctx context.Context, logger logutil.Logger, file io.Closer, 
 			// providers so we consider it permanent at this point. We return a
 			// FAILED_PRECONDITION code which tells the upper layers not to retry as we
 			// now cannot be sure that this backup would be usable when it finishes.
-			logger.Errorf("Failed to close %s file %s after %d attempts, giving up: %v", fileType, name, maxFileCloseRetries, err)
+			logger.Error("Failed to close file after the maximum number of attempts, giving up",
+				slog.String("file_type", fileType),
+				slog.String("file", name),
+				slog.Int("max_retries", maxFileCloseRetries),
+				slog.Any("error", err))
 			return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "failed to close the %s file after %d attempts, giving up", fileType, maxFileCloseRetries)
 		}
 		select {
@@ -1893,6 +2277,12 @@ func closeWithRetry(ctx context.Context, logger logutil.Logger, file io.Closer, 
 			}
 		}
 		retries++
-		logger.Errorf("Failed to close %s file %s, will perform retry %d of %d in %v: %v", fileType, name, retries, maxFileCloseRetries, backoff, err)
+		logger.Error("Failed to close file, will retry",
+			slog.String("file_type", fileType),
+			slog.String("file", name),
+			slog.Int("retry", retries),
+			slog.Int("max_retries", maxFileCloseRetries),
+			slog.Duration("retry_delay", backoff),
+			slog.Any("error", err))
 	}
 }
