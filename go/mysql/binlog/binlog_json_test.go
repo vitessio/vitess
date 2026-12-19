@@ -17,11 +17,13 @@ limitations under the License.
 package binlog
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/mysql/json"
+	"vitess.io/vitess/go/race"
 )
 
 func jsonObject(entries map[string]*json.Value) *json.Value {
@@ -557,6 +559,72 @@ func TestMarshalJSONToSQL(t *testing.T) {
 			buf := val.MarshalSQLTo(nil)
 			require.NoError(t, err)
 			require.Equal(t, tc.expected, string(buf))
+		})
+	}
+}
+
+// TestAppendJSONDiff runs real binary diffs through ParseBinaryJSONDiff and
+// then AppendJSONDiff. Their paths and values contain '%' and "%s", so the test
+// fails if the generator ever writes user data before the base column
+// placeholder, or if the diff is used as a printf format string.
+func TestAppendJSONDiff(t *testing.T) {
+	// Each diff op is: the op, the path length and path, then (except for
+	// REMOVE) the value length and a binary JSON string value. All lengths
+	// here are below 128 bytes.
+	op := func(op jsonDiffOp, path, value string) []byte {
+		b := append([]byte{byte(op), byte(len(path))}, path...)
+		if op == jsonDiffOpRemove {
+			return b
+		}
+		b = append(b, byte(len(value)+2), jsonString, byte(len(value)))
+		return append(b, value...)
+	}
+	base := []byte("`c1`")
+
+	testcases := []struct {
+		name     string
+		data     []byte
+		expected string
+	}{
+		{
+			name: "one op",
+			data: op(jsonDiffOpReplace, `$."a%sb"`, "100% done %s %2F"),
+			expected: "JSON_REPLACE(`c1`, _utf8mb4'$.\"a%sb\"', " +
+				"CAST(JSON_QUOTE(_utf8mb4'100% done %s %2F') as JSON))",
+		},
+		{
+			name: "nested ops",
+			data: append(append(op(jsonDiffOpInsert, `$.p%s`, "%s"),
+				op(jsonDiffOpReplace, `$.q`, "%%")...),
+				op(jsonDiffOpRemove, `$.r%d`, "")...),
+			expected: "JSON_REMOVE(JSON_REPLACE(JSON_INSERT(`c1`, _utf8mb4'$.p%s', " +
+				"CAST(JSON_QUOTE(_utf8mb4'%s') as JSON)), _utf8mb4'$.q', " +
+				"CAST(JSON_QUOTE(_utf8mb4'%%') as JSON)), _utf8mb4'$.r%d')",
+		},
+		{
+			// A JSON null document has no placeholder, so it is appended
+			// unchanged.
+			name:     "null document",
+			data:     []byte{jsonLiteral, jsonNullLiteral},
+			expected: "CAST(_utf8mb4'null' as JSON)",
+		},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			diff, err := ParseBinaryJSONDiff(tc.data)
+			require.NoError(t, err)
+			got := AppendJSONDiff([]byte("prefix "), diff.Raw(), base)
+			require.Equal(t, "prefix "+tc.expected, string(got))
+
+			// The result is allocated once, at its final size, even when the
+			// base is large (such as a BEFORE value).
+			if !race.Enabled {
+				largeBase := []byte(strings.Repeat("x", 4096))
+				allocs := testing.AllocsPerRun(10, func() {
+					AppendJSONDiff(nil, diff.Raw(), largeBase)
+				})
+				require.Equal(t, 1.0, allocs)
+			}
 		})
 	}
 }
