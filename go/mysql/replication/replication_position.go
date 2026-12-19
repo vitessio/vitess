@@ -18,7 +18,6 @@ package replication
 
 import (
 	"encoding/json"
-	"fmt"
 	"strings"
 
 	"vitess.io/vitess/go/vt/proto/vtrpc"
@@ -164,7 +163,12 @@ func EncodePosition(rp Position) string {
 	if rp.GTIDSet == nil {
 		return ""
 	}
-	return fmt.Sprintf("%s/%s", rp.GTIDSet.Flavor(), rp.GTIDSet.String())
+	// A vstreamer encodes its position on every transaction, so build a MySQL 5.6
+	// position in one allocation.
+	if set, ok := rp.GTIDSet.(Mysql56GTIDSet); ok {
+		return set.stringWithPrefix(Mysql56FlavorID + "/")
+	}
+	return rp.GTIDSet.Flavor() + "/" + rp.GTIDSet.String()
 }
 
 // DecodePosition converts a string in the format returned by

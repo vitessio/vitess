@@ -165,24 +165,38 @@ func sortSIDs(sids []SID) {
 
 // String implements GTIDSet.
 func (set Mysql56GTIDSet) String() string {
-	var buf strings.Builder
-	for i, sid := range set.SIDs() {
+	return set.stringWithPrefix("")
+}
+
+// stringWithPrefix returns prefix followed by the set in the form String
+// returns. A vstreamer formats its position on every transaction, so this
+// formats into stack buffers, which hold a position of up to 8 single-interval
+// SIDs, and allocates only the result.
+func (set Mysql56GTIDSet) stringWithPrefix(prefix string) string {
+	var sidStack [8]SID
+	sids := sidStack[:0]
+	for sid := range set {
+		sids = append(sids, sid)
+	}
+	sortSIDs(sids)
+
+	var stack [512]byte
+	buf := append(stack[:0], prefix...)
+	for i, sid := range sids {
 		if i != 0 {
-			buf.WriteByte(',')
+			buf = append(buf, ',')
 		}
-		buf.WriteString(sid.String())
-
+		buf = sid.appendTo(buf)
 		for _, interval := range set[sid] {
-			buf.WriteByte(':')
-			buf.WriteString(strconv.FormatInt(interval.start, 10))
-
+			buf = append(buf, ':')
+			buf = strconv.AppendInt(buf, interval.start, 10)
 			if interval.end != interval.start {
-				buf.WriteByte('-')
-				buf.WriteString(strconv.FormatInt(interval.end, 10))
+				buf = append(buf, '-')
+				buf = strconv.AppendInt(buf, interval.end, 10)
 			}
 		}
 	}
-	return buf.String()
+	return string(buf)
 }
 
 // Last returns the last gtid as string
