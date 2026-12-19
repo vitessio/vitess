@@ -252,3 +252,49 @@ func TestChunkScanReadsBack(t *testing.T) {
 	var disorder *chunkOrderError
 	require.ErrorAs(t, scan(k), &disorder)
 }
+
+// TestKeyCursor checks the scan's cursor over a unique key: it accepts keys
+// in increasing order from lo, compares integers as numbers, other keys with
+// the key's collation, and reports a key that isn't above the one before.
+func TestKeyCursor(t *testing.T) {
+	disorder := func(a, b keyVal) error { return fmt.Errorf("disorder %s %s", a.v.ToString(), b.v.ToString()) }
+	text := chunkKey{name: "c", env: collations.MySQL8(), coll: collations.CollationUtf8mb4ID, text: colldata.Lookup(collations.CollationUtf8mb4ID), unique: true}
+	at := func(k keyVal) *keyVal { return &k }
+	cases := []struct {
+		name string
+		key  chunkKey
+		lo   *keyVal
+		keys []sqltypes.Value
+		want string
+	}{
+		{name: "ints", key: intChunkKey(), keys: []sqltypes.Value{sqltypes.NewInt64(-5), sqltypes.NewInt64(9), sqltypes.NewInt64(10), sqltypes.NewInt64(100)}},
+		{name: "ints after lo", key: intChunkKey(), lo: at(intKey(9)), keys: []sqltypes.Value{sqltypes.NewInt64(10), sqltypes.NewInt64(11)}},
+		{name: "int at lo", key: intChunkKey(), lo: at(intKey(9)), keys: []sqltypes.Value{sqltypes.NewInt64(9)}, want: "disorder 9 9"},
+		{name: "ints down", key: intChunkKey(), keys: []sqltypes.Value{sqltypes.NewInt64(10), sqltypes.NewInt64(9)}, want: "disorder 10 9"},
+		{name: "unsigned", key: intChunkKey(), keys: []sqltypes.Value{sqltypes.NewUint64(9), sqltypes.NewUint64(1 << 63), sqltypes.NewUint64(1<<64 - 1)}},
+		{name: "unsigned down", key: intChunkKey(), keys: []sqltypes.Value{sqltypes.NewUint64(1 << 63), sqltypes.NewUint64(9)}, want: "disorder 9223372036854775808 9"},
+		{name: "text", key: text, keys: []sqltypes.Value{sqltypes.NewVarChar("a"), sqltypes.NewVarChar("B"), sqltypes.NewVarChar("c")}},
+		{name: "text equal", key: text, keys: []sqltypes.Value{sqltypes.NewVarChar("a"), sqltypes.NewVarChar("A")}, want: "disorder a A"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cur := &keyCursor{k: tc.key, disorder: disorder}
+			cur.reset(tc.lo)
+			var err error
+			for _, k := range tc.keys {
+				// The scan reuses a row's buffer: the cursor mustn't keep it.
+				buf := []byte(k.ToString())
+				if err = cur.next(sqltypes.MakeTrusted(k.Type(), buf)); err != nil {
+					break
+				}
+				clear(buf)
+			}
+			if tc.want != "" {
+				require.EqualError(t, err, tc.want)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.keys[len(tc.keys)-1].ToString(), cur.key().v.ToString())
+		})
+	}
+}

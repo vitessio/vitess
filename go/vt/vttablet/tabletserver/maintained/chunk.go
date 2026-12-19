@@ -18,17 +18,22 @@ package maintained
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"vitess.io/vitess/go/hack"
 	"vitess.io/vitess/go/mysql"
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/collations/colldata"
+	"vitess.io/vitess/go/mysql/fastparse"
 	"vitess.io/vitess/go/sqltypes"
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
+	querypb "vitess.io/vitess/go/vt/proto/query"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -249,26 +254,44 @@ type chunkScan struct {
 // MySQL finds equal to it. It returns a chunkOrderError if not.
 func (c *chunkScan) scan(ctx context.Context, conn *mysql.Conn, table string, exprs []string, fn func([]sqltypes.Value) error) error {
 	n := len(exprs)
-	extra := []string{c.key.ident()}
+	// The scan reads the chunk key, and the primary key for skip, from the
+	// columns that exprs already select where it can, and selects the others
+	// after them: each column a row carries costs MySQL and the scan time.
+	cols := slices.Clone(exprs)
+	column := func(name string) int {
+		ident := sqlparser.String(sqlparser.NewIdentifierCI(name))
+		if i := slices.Index(cols, ident); i >= 0 {
+			return i
+		}
+		cols = append(cols, ident)
+		return len(cols) - 1
+	}
+	keyAt := column(c.key.name)
+	var pkAt []int
 	if c.skip != nil {
 		for _, name := range c.pk {
-			extra = append(extra, sqlparser.String(sqlparser.NewIdentifierCI(name)))
+			pkAt = append(pkAt, column(name))
 		}
 	}
-	sel := "select " + strings.Join(exprs, ", ") + ", " + strings.Join(extra, ", ") + " from " + sqlparser.String(sqlparser.NewIdentifierCS(table))
+	sel := "select " + strings.Join(cols, ", ") + " from " + sqlparser.String(sqlparser.NewIdentifierCS(table))
 	// keep reports whether the scan passes a row on: a lock-free chunk
 	// leaves out the rows its window touched.
+	pk := make([]sqltypes.Value, len(pkAt))
 	keep := func(row []sqltypes.Value) (bool, error) {
 		if c.skip == nil {
 			return true, nil
 		}
-		skipped, err := c.skip(row[n+1:])
+		for i, at := range pkAt {
+			pk[i] = row[at]
+		}
+		skipped, err := c.skip(pk)
 		return !skipped, err
 	}
 	lo := c.after
 	disorder := func(a, b keyVal) error {
 		return &chunkOrderError{table: table, column: c.key.name, a: c.key.format(a), b: c.key.format(b)}
 	}
+	cur := &keyCursor{k: c.key, disorder: disorder}
 	for {
 		where := ""
 		if lo != nil {
@@ -294,9 +317,22 @@ func (c *chunkScan) scan(ctx context.Context, conn *mysql.Conn, table string, ex
 			held = held[:0]
 			return nil
 		}
+		if c.key.unique {
+			cur.reset(lo)
+		}
 		err := scanQuery(ctx, conn, q, func(row []sqltypes.Value) error {
 			got++
-			k, err := c.key.parse(row[n])
+			if c.key.unique {
+				// A unique key's rows pass on as they come.
+				if err := cur.next(row[keyAt]); err != nil {
+					return err
+				}
+				if ok, err := keep(row); !ok || err != nil {
+					return err
+				}
+				return fn(row[:n])
+			}
+			k, err := c.key.parse(row[keyAt])
 			if err != nil {
 				return err
 			}
@@ -310,12 +346,6 @@ func (c *chunkScan) scan(ctx context.Context, conn *mysql.Conn, table string, ex
 				}
 			}
 			prev, hasPrev = k, true
-			if c.key.unique {
-				if ok, err := keep(row); !ok || err != nil {
-					return err
-				}
-				return fn(row[:n])
-			}
 			if order != 0 {
 				if err := flush(); err != nil {
 					return err
@@ -329,6 +359,9 @@ func (c *chunkScan) scan(ctx context.Context, conn *mysql.Conn, table string, ex
 		})
 		if err != nil {
 			return err
+		}
+		if c.key.unique && got > 0 {
+			prev = cur.key()
 		}
 		if got < c.batch {
 			// The end of the table.
@@ -346,7 +379,7 @@ func (c *chunkScan) scan(ctx context.Context, conn *mysql.Conn, table string, ex
 			want, reread := len(held), 0
 			held = held[:0]
 			err := scanQuery(ctx, conn, sel+" where "+c.key.ident()+" = "+c.key.format(prev), func(row []sqltypes.Value) error {
-				k, err := c.key.parse(row[n])
+				k, err := c.key.parse(row[keyAt])
 				if err != nil {
 					return err
 				}
@@ -378,6 +411,84 @@ func (c *chunkScan) scan(ctx context.Context, conn *mysql.Conn, table string, ex
 			return nil
 		}
 	}
+}
+
+// keyCursor follows a unique chunk key through a scan's rows, and checks
+// that each is above the one before, without allocating per row: it copies
+// the last key's bytes into a buffer it reuses, and compares integers as
+// numbers. A scan reads every row of a table, so this matters.
+type keyCursor struct {
+	k        chunkKey
+	disorder func(a, b keyVal) error
+	has      bool
+	typ      querypb.Type
+	last     []byte
+	// i or u is the last key's value, for an integer key.
+	i int64
+	u uint64
+}
+
+// reset starts the cursor after lo, or at the table's start if lo is nil.
+func (cur *keyCursor) reset(lo *keyVal) {
+	cur.has = lo != nil
+	if !cur.has {
+		return
+	}
+	cur.typ = lo.v.Type()
+	cur.last = append(cur.last[:0], lo.v.Raw()...)
+	cur.i, cur.u = 0, 0
+	if sqltypes.IsSigned(cur.typ) {
+		cur.i, _ = fastparse.ParseInt64(hack.String(cur.last), 10)
+	} else if sqltypes.IsUnsigned(cur.typ) {
+		cur.u, _ = fastparse.ParseUint64(hack.String(cur.last), 10)
+	}
+}
+
+// next moves the cursor to v, the next row's key.
+func (cur *keyCursor) next(v sqltypes.Value) error {
+	if v.IsNull() {
+		return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "the chunk key %s is NULL", cur.k.name)
+	}
+	raw, t := v.Raw(), v.Type()
+	if cur.k.trimSpace {
+		raw = bytes.TrimRight(raw, " ")
+	}
+	order := 1
+	var i int64
+	var u uint64
+	var err error
+	switch {
+	case sqltypes.IsSigned(t):
+		if i, err = fastparse.ParseInt64(hack.String(raw), 10); err != nil {
+			return err
+		}
+		if cur.has && t == cur.typ {
+			order = cmp.Compare(i, cur.i)
+		}
+	case sqltypes.IsUnsigned(t):
+		if u, err = fastparse.ParseUint64(hack.String(raw), 10); err != nil {
+			return err
+		}
+		if cur.has && t == cur.typ {
+			order = cmp.Compare(u, cur.u)
+		}
+	}
+	if cur.has && (t != cur.typ || !sqltypes.IsIntegral(t)) {
+		if order, err = cur.k.compare(keyVal{v: sqltypes.MakeTrusted(t, raw)}, keyVal{v: sqltypes.MakeTrusted(cur.typ, cur.last)}); err != nil {
+			return err
+		}
+	}
+	if cur.has && order <= 0 {
+		return cur.disorder(cur.key(), keyVal{v: sqltypes.MakeTrusted(t, bytes.Clone(raw))})
+	}
+	cur.has, cur.typ, cur.i, cur.u = true, t, i, u
+	cur.last = append(cur.last[:0], raw...)
+	return nil
+}
+
+// key returns a copy of the cursor's key.
+func (cur *keyCursor) key() keyVal {
+	return keyVal{v: sqltypes.MakeTrusted(cur.typ, bytes.Clone(cur.last))}
 }
 
 func cloneRow(row []sqltypes.Value) []sqltypes.Value {

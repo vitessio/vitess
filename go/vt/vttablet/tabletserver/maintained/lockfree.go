@@ -257,10 +257,12 @@ func (in *instance) lockFreeWindowLocked(pk []string, low, high replication.Posi
 }
 
 // skip returns a filter for the chunk's scan, which reports whether a row,
-// given its primary key's values, is one the window leaves out.
+// given its primary key's values, is one the window leaves out. It returns
+// nil if the window touched no rows, so that the scan needn't read the
+// primary key for it.
 func (w *lockFreeWindow) skip() (func(pk []sqltypes.Value) (bool, error), error) {
 	if len(w.touched) == 0 {
-		return func([]sqltypes.Value) (bool, error) { return false, nil }, nil
+		return nil, nil
 	}
 	h, err := rowhash.New(w.cols, rowhash.ModeExact)
 	if err != nil {
