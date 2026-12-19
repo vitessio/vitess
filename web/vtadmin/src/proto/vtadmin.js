@@ -117199,6 +117199,684 @@ export const tabletmanagerdata = $root.tabletmanagerdata = (() => {
         return GetMaxValueForSequencesResponse;
     })();
 
+    tabletmanagerdata.MaintainedCaptureRequest = (function() {
+
+        /**
+         * Properties of a MaintainedCaptureRequest.
+         * @typedef {Object} tabletmanagerdata.MaintainedCaptureRequest.$Properties
+         * @property {string|null} [key] MaintainedCaptureRequest key
+         * @property {string|null} [position] MaintainedCaptureRequest position
+         * @property {vttime.Duration.$Properties|null} [timeout] MaintainedCaptureRequest timeout
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a MaintainedCaptureRequest.
+         * @memberof tabletmanagerdata
+         * @interface IMaintainedCaptureRequest
+         * @augments tabletmanagerdata.MaintainedCaptureRequest.$Properties
+         * @deprecated Use tabletmanagerdata.MaintainedCaptureRequest.$Properties instead.
+         */
+
+        /**
+         * Shape of a MaintainedCaptureRequest.
+         * @typedef {tabletmanagerdata.MaintainedCaptureRequest.$Properties} tabletmanagerdata.MaintainedCaptureRequest.$Shape
+         */
+
+        /**
+         * Constructs a new MaintainedCaptureRequest.
+         * @memberof tabletmanagerdata
+         * @classdesc Represents a MaintainedCaptureRequest.
+         * @constructor
+         * @param {tabletmanagerdata.MaintainedCaptureRequest.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const MaintainedCaptureRequest = function (properties) {
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * MaintainedCaptureRequest key.
+         * @member {string} key
+         * @memberof tabletmanagerdata.MaintainedCaptureRequest
+         * @instance
+         */
+        MaintainedCaptureRequest.prototype.key = "";
+
+        /**
+         * MaintainedCaptureRequest position.
+         * @member {string} position
+         * @memberof tabletmanagerdata.MaintainedCaptureRequest
+         * @instance
+         */
+        MaintainedCaptureRequest.prototype.position = "";
+
+        /**
+         * MaintainedCaptureRequest timeout.
+         * @member {vttime.Duration.$Properties|null|undefined} timeout
+         * @memberof tabletmanagerdata.MaintainedCaptureRequest
+         * @instance
+         */
+        MaintainedCaptureRequest.prototype.timeout = null;
+
+        /**
+         * Creates a new MaintainedCaptureRequest instance using the specified properties.
+         * @function create
+         * @memberof tabletmanagerdata.MaintainedCaptureRequest
+         * @static
+         * @param {tabletmanagerdata.MaintainedCaptureRequest.$Properties=} [properties] Properties to set
+         * @returns {tabletmanagerdata.MaintainedCaptureRequest} MaintainedCaptureRequest instance
+         * @type {{
+         *   (properties: tabletmanagerdata.MaintainedCaptureRequest.$Shape): tabletmanagerdata.MaintainedCaptureRequest & tabletmanagerdata.MaintainedCaptureRequest.$Shape;
+         *   (properties?: tabletmanagerdata.MaintainedCaptureRequest.$Properties): tabletmanagerdata.MaintainedCaptureRequest;
+         * }}
+         */
+        MaintainedCaptureRequest.create = function(properties) {
+            return new MaintainedCaptureRequest(properties);
+        };
+
+        /**
+         * Encodes the specified MaintainedCaptureRequest message. Does not implicitly {@link tabletmanagerdata.MaintainedCaptureRequest.verify|verify} messages.
+         * @function encode
+         * @memberof tabletmanagerdata.MaintainedCaptureRequest
+         * @static
+         * @param {tabletmanagerdata.MaintainedCaptureRequest.$Properties} message MaintainedCaptureRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        MaintainedCaptureRequest.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.key != null && $Object.hasOwnProperty.call(message, "key") && message.key !== "")
+                writer.uint32(/* id 1, wireType 2 =*/10).string(message.key);
+            if (message.position != null && $Object.hasOwnProperty.call(message, "position") && message.position !== "")
+                writer.uint32(/* id 2, wireType 2 =*/18).string(message.position);
+            if (message.timeout != null && $Object.hasOwnProperty.call(message, "timeout"))
+                $root.vttime.Duration.encode(message.timeout, writer.uint32(/* id 3, wireType 2 =*/26).fork(), _depth + 1).ldelim();
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified MaintainedCaptureRequest message, length delimited. Does not implicitly {@link tabletmanagerdata.MaintainedCaptureRequest.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof tabletmanagerdata.MaintainedCaptureRequest
+         * @static
+         * @param {tabletmanagerdata.MaintainedCaptureRequest.$Properties} message MaintainedCaptureRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        MaintainedCaptureRequest.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a MaintainedCaptureRequest message from the specified reader or buffer.
+         * @function decode
+         * @memberof tabletmanagerdata.MaintainedCaptureRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.MaintainedCaptureRequest & tabletmanagerdata.MaintainedCaptureRequest.$Shape} MaintainedCaptureRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        MaintainedCaptureRequest.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message, value;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.tabletmanagerdata.MaintainedCaptureRequest();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                let wireType = tag & 7;
+                switch (tag >>>= 3) {
+                case 1: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.key = value;
+                        else
+                            delete message.key;
+                        continue;
+                    }
+                case 2: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.position = value;
+                        else
+                            delete message.position;
+                        continue;
+                    }
+                case 3: {
+                        if (wireType !== 2)
+                            break;
+                        message.timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.timeout);
+                        continue;
+                    }
+                }
+                reader.skipType(wireType, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a MaintainedCaptureRequest message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof tabletmanagerdata.MaintainedCaptureRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.MaintainedCaptureRequest & tabletmanagerdata.MaintainedCaptureRequest.$Shape} MaintainedCaptureRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        MaintainedCaptureRequest.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a MaintainedCaptureRequest message.
+         * @function verify
+         * @memberof tabletmanagerdata.MaintainedCaptureRequest
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        MaintainedCaptureRequest.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            if (message.key != null && $Object.hasOwnProperty.call(message, "key"))
+                if (!$util.isString(message.key))
+                    return "key: string expected";
+            if (message.position != null && $Object.hasOwnProperty.call(message, "position"))
+                if (!$util.isString(message.position))
+                    return "position: string expected";
+            if (message.timeout != null && $Object.hasOwnProperty.call(message, "timeout")) {
+                let error = $root.vttime.Duration.verify(message.timeout, _depth + 1);
+                if (error)
+                    return "timeout." + error;
+            }
+            return null;
+        };
+
+        /**
+         * Creates a MaintainedCaptureRequest message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof tabletmanagerdata.MaintainedCaptureRequest
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {tabletmanagerdata.MaintainedCaptureRequest} MaintainedCaptureRequest
+         */
+        MaintainedCaptureRequest.fromObject = function (object, _depth) {
+            if (object instanceof $root.tabletmanagerdata.MaintainedCaptureRequest)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".tabletmanagerdata.MaintainedCaptureRequest: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let message = new $root.tabletmanagerdata.MaintainedCaptureRequest();
+            if (object.key != null)
+                if (typeof object.key !== "string" || object.key.length)
+                    message.key = $String(object.key);
+            if (object.position != null)
+                if (typeof object.position !== "string" || object.position.length)
+                    message.position = $String(object.position);
+            if (object.timeout != null) {
+                if (!$util.isObject(object.timeout))
+                    throw $TypeError(".tabletmanagerdata.MaintainedCaptureRequest.timeout: object expected");
+                message.timeout = $root.vttime.Duration.fromObject(object.timeout, _depth + 1);
+            }
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a MaintainedCaptureRequest message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof tabletmanagerdata.MaintainedCaptureRequest
+         * @static
+         * @param {tabletmanagerdata.MaintainedCaptureRequest} message MaintainedCaptureRequest
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        MaintainedCaptureRequest.toObject = function (message, options, _depth) {
+            if (!options)
+                options = {};
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let object = {};
+            if (options.defaults) {
+                object.key = "";
+                object.position = "";
+                object.timeout = null;
+            }
+            if (message.key != null && $Object.hasOwnProperty.call(message, "key"))
+                object.key = message.key;
+            if (message.position != null && $Object.hasOwnProperty.call(message, "position"))
+                object.position = message.position;
+            if (message.timeout != null && $Object.hasOwnProperty.call(message, "timeout"))
+                object.timeout = $root.vttime.Duration.toObject(message.timeout, options, _depth + 1);
+            return object;
+        };
+
+        /**
+         * Converts this MaintainedCaptureRequest to JSON.
+         * @function toJSON
+         * @memberof tabletmanagerdata.MaintainedCaptureRequest
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        MaintainedCaptureRequest.prototype.toJSON = function() {
+            return MaintainedCaptureRequest.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for MaintainedCaptureRequest
+         * @function getTypeUrl
+         * @memberof tabletmanagerdata.MaintainedCaptureRequest
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        MaintainedCaptureRequest.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/tabletmanagerdata.MaintainedCaptureRequest";
+        };
+
+        return MaintainedCaptureRequest;
+    })();
+
+    tabletmanagerdata.MaintainedCaptureResponse = (function() {
+
+        /**
+         * Properties of a MaintainedCaptureResponse.
+         * @typedef {Object} tabletmanagerdata.MaintainedCaptureResponse.$Properties
+         * @property {string|null} [key] MaintainedCaptureResponse key
+         * @property {string|null} [position] MaintainedCaptureResponse position
+         * @property {Uint8Array|null} [value] MaintainedCaptureResponse value
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a MaintainedCaptureResponse.
+         * @memberof tabletmanagerdata
+         * @interface IMaintainedCaptureResponse
+         * @augments tabletmanagerdata.MaintainedCaptureResponse.$Properties
+         * @deprecated Use tabletmanagerdata.MaintainedCaptureResponse.$Properties instead.
+         */
+
+        /**
+         * Shape of a MaintainedCaptureResponse.
+         * @typedef {tabletmanagerdata.MaintainedCaptureResponse.$Properties} tabletmanagerdata.MaintainedCaptureResponse.$Shape
+         */
+
+        /**
+         * Constructs a new MaintainedCaptureResponse.
+         * @memberof tabletmanagerdata
+         * @classdesc Represents a MaintainedCaptureResponse.
+         * @constructor
+         * @param {tabletmanagerdata.MaintainedCaptureResponse.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const MaintainedCaptureResponse = function (properties) {
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * MaintainedCaptureResponse key.
+         * @member {string} key
+         * @memberof tabletmanagerdata.MaintainedCaptureResponse
+         * @instance
+         */
+        MaintainedCaptureResponse.prototype.key = "";
+
+        /**
+         * MaintainedCaptureResponse position.
+         * @member {string} position
+         * @memberof tabletmanagerdata.MaintainedCaptureResponse
+         * @instance
+         */
+        MaintainedCaptureResponse.prototype.position = "";
+
+        /**
+         * MaintainedCaptureResponse value.
+         * @member {Uint8Array} value
+         * @memberof tabletmanagerdata.MaintainedCaptureResponse
+         * @instance
+         */
+        MaintainedCaptureResponse.prototype.value = $util.newBuffer([]);
+
+        /**
+         * Creates a new MaintainedCaptureResponse instance using the specified properties.
+         * @function create
+         * @memberof tabletmanagerdata.MaintainedCaptureResponse
+         * @static
+         * @param {tabletmanagerdata.MaintainedCaptureResponse.$Properties=} [properties] Properties to set
+         * @returns {tabletmanagerdata.MaintainedCaptureResponse} MaintainedCaptureResponse instance
+         * @type {{
+         *   (properties: tabletmanagerdata.MaintainedCaptureResponse.$Shape): tabletmanagerdata.MaintainedCaptureResponse & tabletmanagerdata.MaintainedCaptureResponse.$Shape;
+         *   (properties?: tabletmanagerdata.MaintainedCaptureResponse.$Properties): tabletmanagerdata.MaintainedCaptureResponse;
+         * }}
+         */
+        MaintainedCaptureResponse.create = function(properties) {
+            return new MaintainedCaptureResponse(properties);
+        };
+
+        /**
+         * Encodes the specified MaintainedCaptureResponse message. Does not implicitly {@link tabletmanagerdata.MaintainedCaptureResponse.verify|verify} messages.
+         * @function encode
+         * @memberof tabletmanagerdata.MaintainedCaptureResponse
+         * @static
+         * @param {tabletmanagerdata.MaintainedCaptureResponse.$Properties} message MaintainedCaptureResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        MaintainedCaptureResponse.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.key != null && $Object.hasOwnProperty.call(message, "key") && message.key !== "")
+                writer.uint32(/* id 1, wireType 2 =*/10).string(message.key);
+            if (message.position != null && $Object.hasOwnProperty.call(message, "position") && message.position !== "")
+                writer.uint32(/* id 2, wireType 2 =*/18).string(message.position);
+            if (message.value != null && $Object.hasOwnProperty.call(message, "value") && message.value.length)
+                writer.uint32(/* id 3, wireType 2 =*/26).bytes(message.value);
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified MaintainedCaptureResponse message, length delimited. Does not implicitly {@link tabletmanagerdata.MaintainedCaptureResponse.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof tabletmanagerdata.MaintainedCaptureResponse
+         * @static
+         * @param {tabletmanagerdata.MaintainedCaptureResponse.$Properties} message MaintainedCaptureResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        MaintainedCaptureResponse.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a MaintainedCaptureResponse message from the specified reader or buffer.
+         * @function decode
+         * @memberof tabletmanagerdata.MaintainedCaptureResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.MaintainedCaptureResponse & tabletmanagerdata.MaintainedCaptureResponse.$Shape} MaintainedCaptureResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        MaintainedCaptureResponse.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message, value;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.tabletmanagerdata.MaintainedCaptureResponse();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                let wireType = tag & 7;
+                switch (tag >>>= 3) {
+                case 1: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.key = value;
+                        else
+                            delete message.key;
+                        continue;
+                    }
+                case 2: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.position = value;
+                        else
+                            delete message.position;
+                        continue;
+                    }
+                case 3: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.bytes()).length)
+                            message.value = value;
+                        else
+                            delete message.value;
+                        continue;
+                    }
+                }
+                reader.skipType(wireType, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a MaintainedCaptureResponse message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof tabletmanagerdata.MaintainedCaptureResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.MaintainedCaptureResponse & tabletmanagerdata.MaintainedCaptureResponse.$Shape} MaintainedCaptureResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        MaintainedCaptureResponse.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a MaintainedCaptureResponse message.
+         * @function verify
+         * @memberof tabletmanagerdata.MaintainedCaptureResponse
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        MaintainedCaptureResponse.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            if (message.key != null && $Object.hasOwnProperty.call(message, "key"))
+                if (!$util.isString(message.key))
+                    return "key: string expected";
+            if (message.position != null && $Object.hasOwnProperty.call(message, "position"))
+                if (!$util.isString(message.position))
+                    return "position: string expected";
+            if (message.value != null && $Object.hasOwnProperty.call(message, "value"))
+                if (!(message.value && typeof message.value.length === "number" || $util.isString(message.value)))
+                    return "value: buffer expected";
+            return null;
+        };
+
+        /**
+         * Creates a MaintainedCaptureResponse message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof tabletmanagerdata.MaintainedCaptureResponse
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {tabletmanagerdata.MaintainedCaptureResponse} MaintainedCaptureResponse
+         */
+        MaintainedCaptureResponse.fromObject = function (object, _depth) {
+            if (object instanceof $root.tabletmanagerdata.MaintainedCaptureResponse)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".tabletmanagerdata.MaintainedCaptureResponse: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let message = new $root.tabletmanagerdata.MaintainedCaptureResponse();
+            if (object.key != null)
+                if (typeof object.key !== "string" || object.key.length)
+                    message.key = $String(object.key);
+            if (object.position != null)
+                if (typeof object.position !== "string" || object.position.length)
+                    message.position = $String(object.position);
+            if (object.value != null)
+                if (object.value.length)
+                    if (typeof object.value === "string")
+                        $util.base64.decode(object.value, message.value = $util.newBuffer($util.base64.length(object.value)), 0);
+                    else if (object.value.length >= 0)
+                        message.value = object.value;
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a MaintainedCaptureResponse message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof tabletmanagerdata.MaintainedCaptureResponse
+         * @static
+         * @param {tabletmanagerdata.MaintainedCaptureResponse} message MaintainedCaptureResponse
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        MaintainedCaptureResponse.toObject = function (message, options, _depth) {
+            if (!options)
+                options = {};
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let object = {};
+            if (options.defaults) {
+                object.key = "";
+                object.position = "";
+                if (options.bytes === $String)
+                    object.value = "";
+                else {
+                    object.value = [];
+                    if (options.bytes !== $Array)
+                        object.value = $util.newBuffer(object.value);
+                }
+            }
+            if (message.key != null && $Object.hasOwnProperty.call(message, "key"))
+                object.key = message.key;
+            if (message.position != null && $Object.hasOwnProperty.call(message, "position"))
+                object.position = message.position;
+            if (message.value != null && $Object.hasOwnProperty.call(message, "value"))
+                object.value = options.bytes === $String ? $util.base64.encode(message.value, 0, message.value.length) : options.bytes === $Array ? $Array.prototype.slice.call(message.value) : message.value;
+            return object;
+        };
+
+        /**
+         * Converts this MaintainedCaptureResponse to JSON.
+         * @function toJSON
+         * @memberof tabletmanagerdata.MaintainedCaptureResponse
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        MaintainedCaptureResponse.prototype.toJSON = function() {
+            return MaintainedCaptureResponse.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for MaintainedCaptureResponse
+         * @function getTypeUrl
+         * @memberof tabletmanagerdata.MaintainedCaptureResponse
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        MaintainedCaptureResponse.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/tabletmanagerdata.MaintainedCaptureResponse";
+        };
+
+        return MaintainedCaptureResponse;
+    })();
+
     return tabletmanagerdata;
 })();
 
@@ -186975,6 +187653,2126 @@ export const vtctldata = $root.vtctldata = (() => {
         };
 
         return CleanupSchemaMigrationResponse;
+    })();
+
+    vtctldata.CompareTableChecksumsRequest = (function() {
+
+        /**
+         * Properties of a CompareTableChecksumsRequest.
+         * @typedef {Object} vtctldata.CompareTableChecksumsRequest.$Properties
+         * @property {string|null} [keyspace] CompareTableChecksumsRequest keyspace
+         * @property {string|null} [shard] CompareTableChecksumsRequest shard
+         * @property {string|null} [table] CompareTableChecksumsRequest table
+         * @property {vttime.Duration.$Properties|null} [wait_timeout] CompareTableChecksumsRequest wait_timeout
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a CompareTableChecksumsRequest.
+         * @memberof vtctldata
+         * @interface ICompareTableChecksumsRequest
+         * @augments vtctldata.CompareTableChecksumsRequest.$Properties
+         * @deprecated Use vtctldata.CompareTableChecksumsRequest.$Properties instead.
+         */
+
+        /**
+         * Shape of a CompareTableChecksumsRequest.
+         * @typedef {vtctldata.CompareTableChecksumsRequest.$Properties} vtctldata.CompareTableChecksumsRequest.$Shape
+         */
+
+        /**
+         * Constructs a new CompareTableChecksumsRequest.
+         * @memberof vtctldata
+         * @classdesc Represents a CompareTableChecksumsRequest.
+         * @constructor
+         * @param {vtctldata.CompareTableChecksumsRequest.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const CompareTableChecksumsRequest = function (properties) {
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * CompareTableChecksumsRequest keyspace.
+         * @member {string} keyspace
+         * @memberof vtctldata.CompareTableChecksumsRequest
+         * @instance
+         */
+        CompareTableChecksumsRequest.prototype.keyspace = "";
+
+        /**
+         * CompareTableChecksumsRequest shard.
+         * @member {string} shard
+         * @memberof vtctldata.CompareTableChecksumsRequest
+         * @instance
+         */
+        CompareTableChecksumsRequest.prototype.shard = "";
+
+        /**
+         * CompareTableChecksumsRequest table.
+         * @member {string} table
+         * @memberof vtctldata.CompareTableChecksumsRequest
+         * @instance
+         */
+        CompareTableChecksumsRequest.prototype.table = "";
+
+        /**
+         * CompareTableChecksumsRequest wait_timeout.
+         * @member {vttime.Duration.$Properties|null|undefined} wait_timeout
+         * @memberof vtctldata.CompareTableChecksumsRequest
+         * @instance
+         */
+        CompareTableChecksumsRequest.prototype.wait_timeout = null;
+
+        /**
+         * Creates a new CompareTableChecksumsRequest instance using the specified properties.
+         * @function create
+         * @memberof vtctldata.CompareTableChecksumsRequest
+         * @static
+         * @param {vtctldata.CompareTableChecksumsRequest.$Properties=} [properties] Properties to set
+         * @returns {vtctldata.CompareTableChecksumsRequest} CompareTableChecksumsRequest instance
+         * @type {{
+         *   (properties: vtctldata.CompareTableChecksumsRequest.$Shape): vtctldata.CompareTableChecksumsRequest & vtctldata.CompareTableChecksumsRequest.$Shape;
+         *   (properties?: vtctldata.CompareTableChecksumsRequest.$Properties): vtctldata.CompareTableChecksumsRequest;
+         * }}
+         */
+        CompareTableChecksumsRequest.create = function(properties) {
+            return new CompareTableChecksumsRequest(properties);
+        };
+
+        /**
+         * Encodes the specified CompareTableChecksumsRequest message. Does not implicitly {@link vtctldata.CompareTableChecksumsRequest.verify|verify} messages.
+         * @function encode
+         * @memberof vtctldata.CompareTableChecksumsRequest
+         * @static
+         * @param {vtctldata.CompareTableChecksumsRequest.$Properties} message CompareTableChecksumsRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        CompareTableChecksumsRequest.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.keyspace != null && $Object.hasOwnProperty.call(message, "keyspace") && message.keyspace !== "")
+                writer.uint32(/* id 1, wireType 2 =*/10).string(message.keyspace);
+            if (message.shard != null && $Object.hasOwnProperty.call(message, "shard") && message.shard !== "")
+                writer.uint32(/* id 2, wireType 2 =*/18).string(message.shard);
+            if (message.table != null && $Object.hasOwnProperty.call(message, "table") && message.table !== "")
+                writer.uint32(/* id 3, wireType 2 =*/26).string(message.table);
+            if (message.wait_timeout != null && $Object.hasOwnProperty.call(message, "wait_timeout"))
+                $root.vttime.Duration.encode(message.wait_timeout, writer.uint32(/* id 4, wireType 2 =*/34).fork(), _depth + 1).ldelim();
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified CompareTableChecksumsRequest message, length delimited. Does not implicitly {@link vtctldata.CompareTableChecksumsRequest.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof vtctldata.CompareTableChecksumsRequest
+         * @static
+         * @param {vtctldata.CompareTableChecksumsRequest.$Properties} message CompareTableChecksumsRequest message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        CompareTableChecksumsRequest.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a CompareTableChecksumsRequest message from the specified reader or buffer.
+         * @function decode
+         * @memberof vtctldata.CompareTableChecksumsRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {vtctldata.CompareTableChecksumsRequest & vtctldata.CompareTableChecksumsRequest.$Shape} CompareTableChecksumsRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        CompareTableChecksumsRequest.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message, value;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.vtctldata.CompareTableChecksumsRequest();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                let wireType = tag & 7;
+                switch (tag >>>= 3) {
+                case 1: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.keyspace = value;
+                        else
+                            delete message.keyspace;
+                        continue;
+                    }
+                case 2: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.shard = value;
+                        else
+                            delete message.shard;
+                        continue;
+                    }
+                case 3: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.table = value;
+                        else
+                            delete message.table;
+                        continue;
+                    }
+                case 4: {
+                        if (wireType !== 2)
+                            break;
+                        message.wait_timeout = $root.vttime.Duration.decode(reader, reader.size(), $undefined, _depth + 1, message.wait_timeout);
+                        continue;
+                    }
+                }
+                reader.skipType(wireType, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a CompareTableChecksumsRequest message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof vtctldata.CompareTableChecksumsRequest
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {vtctldata.CompareTableChecksumsRequest & vtctldata.CompareTableChecksumsRequest.$Shape} CompareTableChecksumsRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        CompareTableChecksumsRequest.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a CompareTableChecksumsRequest message.
+         * @function verify
+         * @memberof vtctldata.CompareTableChecksumsRequest
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        CompareTableChecksumsRequest.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            if (message.keyspace != null && $Object.hasOwnProperty.call(message, "keyspace"))
+                if (!$util.isString(message.keyspace))
+                    return "keyspace: string expected";
+            if (message.shard != null && $Object.hasOwnProperty.call(message, "shard"))
+                if (!$util.isString(message.shard))
+                    return "shard: string expected";
+            if (message.table != null && $Object.hasOwnProperty.call(message, "table"))
+                if (!$util.isString(message.table))
+                    return "table: string expected";
+            if (message.wait_timeout != null && $Object.hasOwnProperty.call(message, "wait_timeout")) {
+                let error = $root.vttime.Duration.verify(message.wait_timeout, _depth + 1);
+                if (error)
+                    return "wait_timeout." + error;
+            }
+            return null;
+        };
+
+        /**
+         * Creates a CompareTableChecksumsRequest message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof vtctldata.CompareTableChecksumsRequest
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {vtctldata.CompareTableChecksumsRequest} CompareTableChecksumsRequest
+         */
+        CompareTableChecksumsRequest.fromObject = function (object, _depth) {
+            if (object instanceof $root.vtctldata.CompareTableChecksumsRequest)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".vtctldata.CompareTableChecksumsRequest: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let message = new $root.vtctldata.CompareTableChecksumsRequest();
+            if (object.keyspace != null)
+                if (typeof object.keyspace !== "string" || object.keyspace.length)
+                    message.keyspace = $String(object.keyspace);
+            if (object.shard != null)
+                if (typeof object.shard !== "string" || object.shard.length)
+                    message.shard = $String(object.shard);
+            if (object.table != null)
+                if (typeof object.table !== "string" || object.table.length)
+                    message.table = $String(object.table);
+            if (object.wait_timeout != null) {
+                if (!$util.isObject(object.wait_timeout))
+                    throw $TypeError(".vtctldata.CompareTableChecksumsRequest.wait_timeout: object expected");
+                message.wait_timeout = $root.vttime.Duration.fromObject(object.wait_timeout, _depth + 1);
+            }
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a CompareTableChecksumsRequest message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof vtctldata.CompareTableChecksumsRequest
+         * @static
+         * @param {vtctldata.CompareTableChecksumsRequest} message CompareTableChecksumsRequest
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        CompareTableChecksumsRequest.toObject = function (message, options, _depth) {
+            if (!options)
+                options = {};
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let object = {};
+            if (options.defaults) {
+                object.keyspace = "";
+                object.shard = "";
+                object.table = "";
+                object.wait_timeout = null;
+            }
+            if (message.keyspace != null && $Object.hasOwnProperty.call(message, "keyspace"))
+                object.keyspace = message.keyspace;
+            if (message.shard != null && $Object.hasOwnProperty.call(message, "shard"))
+                object.shard = message.shard;
+            if (message.table != null && $Object.hasOwnProperty.call(message, "table"))
+                object.table = message.table;
+            if (message.wait_timeout != null && $Object.hasOwnProperty.call(message, "wait_timeout"))
+                object.wait_timeout = $root.vttime.Duration.toObject(message.wait_timeout, options, _depth + 1);
+            return object;
+        };
+
+        /**
+         * Converts this CompareTableChecksumsRequest to JSON.
+         * @function toJSON
+         * @memberof vtctldata.CompareTableChecksumsRequest
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        CompareTableChecksumsRequest.prototype.toJSON = function() {
+            return CompareTableChecksumsRequest.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for CompareTableChecksumsRequest
+         * @function getTypeUrl
+         * @memberof vtctldata.CompareTableChecksumsRequest
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        CompareTableChecksumsRequest.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/vtctldata.CompareTableChecksumsRequest";
+        };
+
+        return CompareTableChecksumsRequest;
+    })();
+
+    vtctldata.TableChecksum = (function() {
+
+        /**
+         * Properties of a TableChecksum.
+         * @typedef {Object} vtctldata.TableChecksum.$Properties
+         * @property {topodata.TabletAlias.$Properties|null} [tablet_alias] TableChecksum tablet_alias
+         * @property {string|null} [position] TableChecksum position
+         * @property {string|null} [sum] TableChecksum sum
+         * @property {number|Long|null} [rows] TableChecksum rows
+         * @property {string|null} [coverage] TableChecksum coverage
+         * @property {Array.<string>|null} [excluded_columns] TableChecksum excluded_columns
+         * @property {string|null} [bucket_column] TableChecksum bucket_column
+         * @property {number|Long|null} [bucket_width] TableChecksum bucket_width
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a TableChecksum.
+         * @memberof vtctldata
+         * @interface ITableChecksum
+         * @augments vtctldata.TableChecksum.$Properties
+         * @deprecated Use vtctldata.TableChecksum.$Properties instead.
+         */
+
+        /**
+         * Shape of a TableChecksum.
+         * @typedef {vtctldata.TableChecksum.$Properties} vtctldata.TableChecksum.$Shape
+         */
+
+        /**
+         * Constructs a new TableChecksum.
+         * @memberof vtctldata
+         * @classdesc Represents a TableChecksum.
+         * @constructor
+         * @param {vtctldata.TableChecksum.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const TableChecksum = function (properties) {
+            this.excluded_columns = [];
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * TableChecksum tablet_alias.
+         * @member {topodata.TabletAlias.$Properties|null|undefined} tablet_alias
+         * @memberof vtctldata.TableChecksum
+         * @instance
+         */
+        TableChecksum.prototype.tablet_alias = null;
+
+        /**
+         * TableChecksum position.
+         * @member {string} position
+         * @memberof vtctldata.TableChecksum
+         * @instance
+         */
+        TableChecksum.prototype.position = "";
+
+        /**
+         * TableChecksum sum.
+         * @member {string} sum
+         * @memberof vtctldata.TableChecksum
+         * @instance
+         */
+        TableChecksum.prototype.sum = "";
+
+        /**
+         * TableChecksum rows.
+         * @member {number|Long} rows
+         * @memberof vtctldata.TableChecksum
+         * @instance
+         */
+        TableChecksum.prototype.rows = $util.Long ? $util.Long.fromBits(0,0,false) : 0;
+
+        /**
+         * TableChecksum coverage.
+         * @member {string} coverage
+         * @memberof vtctldata.TableChecksum
+         * @instance
+         */
+        TableChecksum.prototype.coverage = "";
+
+        /**
+         * TableChecksum excluded_columns.
+         * @member {Array.<string>} excluded_columns
+         * @memberof vtctldata.TableChecksum
+         * @instance
+         */
+        TableChecksum.prototype.excluded_columns = $util.emptyArray;
+
+        /**
+         * TableChecksum bucket_column.
+         * @member {string} bucket_column
+         * @memberof vtctldata.TableChecksum
+         * @instance
+         */
+        TableChecksum.prototype.bucket_column = "";
+
+        /**
+         * TableChecksum bucket_width.
+         * @member {number|Long} bucket_width
+         * @memberof vtctldata.TableChecksum
+         * @instance
+         */
+        TableChecksum.prototype.bucket_width = $util.Long ? $util.Long.fromBits(0,0,true) : 0;
+
+        /**
+         * Creates a new TableChecksum instance using the specified properties.
+         * @function create
+         * @memberof vtctldata.TableChecksum
+         * @static
+         * @param {vtctldata.TableChecksum.$Properties=} [properties] Properties to set
+         * @returns {vtctldata.TableChecksum} TableChecksum instance
+         * @type {{
+         *   (properties: vtctldata.TableChecksum.$Shape): vtctldata.TableChecksum & vtctldata.TableChecksum.$Shape;
+         *   (properties?: vtctldata.TableChecksum.$Properties): vtctldata.TableChecksum;
+         * }}
+         */
+        TableChecksum.create = function(properties) {
+            return new TableChecksum(properties);
+        };
+
+        /**
+         * Encodes the specified TableChecksum message. Does not implicitly {@link vtctldata.TableChecksum.verify|verify} messages.
+         * @function encode
+         * @memberof vtctldata.TableChecksum
+         * @static
+         * @param {vtctldata.TableChecksum.$Properties} message TableChecksum message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        TableChecksum.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.tablet_alias != null && $Object.hasOwnProperty.call(message, "tablet_alias"))
+                $root.topodata.TabletAlias.encode(message.tablet_alias, writer.uint32(/* id 1, wireType 2 =*/10).fork(), _depth + 1).ldelim();
+            if (message.position != null && $Object.hasOwnProperty.call(message, "position") && message.position !== "")
+                writer.uint32(/* id 2, wireType 2 =*/18).string(message.position);
+            if (message.sum != null && $Object.hasOwnProperty.call(message, "sum") && message.sum !== "")
+                writer.uint32(/* id 3, wireType 2 =*/26).string(message.sum);
+            if (message.rows != null && $Object.hasOwnProperty.call(message, "rows") && (typeof message.rows === "object" ? message.rows.low || message.rows.high : message.rows !== 0))
+                writer.uint32(/* id 4, wireType 0 =*/32).int64(message.rows);
+            if (message.coverage != null && $Object.hasOwnProperty.call(message, "coverage") && message.coverage !== "")
+                writer.uint32(/* id 5, wireType 2 =*/42).string(message.coverage);
+            if (message.excluded_columns != null && message.excluded_columns.length)
+                for (let i = 0; i < message.excluded_columns.length; ++i)
+                    writer.uint32(/* id 6, wireType 2 =*/50).string(message.excluded_columns[i]);
+            if (message.bucket_column != null && $Object.hasOwnProperty.call(message, "bucket_column") && message.bucket_column !== "")
+                writer.uint32(/* id 7, wireType 2 =*/58).string(message.bucket_column);
+            if (message.bucket_width != null && $Object.hasOwnProperty.call(message, "bucket_width") && (typeof message.bucket_width === "object" ? message.bucket_width.low || message.bucket_width.high : message.bucket_width !== 0))
+                writer.uint32(/* id 8, wireType 0 =*/64).uint64(message.bucket_width);
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified TableChecksum message, length delimited. Does not implicitly {@link vtctldata.TableChecksum.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof vtctldata.TableChecksum
+         * @static
+         * @param {vtctldata.TableChecksum.$Properties} message TableChecksum message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        TableChecksum.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a TableChecksum message from the specified reader or buffer.
+         * @function decode
+         * @memberof vtctldata.TableChecksum
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {vtctldata.TableChecksum & vtctldata.TableChecksum.$Shape} TableChecksum
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        TableChecksum.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message, value;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.vtctldata.TableChecksum();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                let wireType = tag & 7;
+                switch (tag >>>= 3) {
+                case 1: {
+                        if (wireType !== 2)
+                            break;
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
+                        continue;
+                    }
+                case 2: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.position = value;
+                        else
+                            delete message.position;
+                        continue;
+                    }
+                case 3: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.sum = value;
+                        else
+                            delete message.sum;
+                        continue;
+                    }
+                case 4: {
+                        if (wireType !== 0)
+                            break;
+                        if (typeof (value = reader.int64()) === "object" ? value.low || value.high : value !== 0)
+                            message.rows = value;
+                        else
+                            delete message.rows;
+                        continue;
+                    }
+                case 5: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.coverage = value;
+                        else
+                            delete message.coverage;
+                        continue;
+                    }
+                case 6: {
+                        if (wireType !== 2)
+                            break;
+                        if (!(message.excluded_columns && message.excluded_columns.length))
+                            message.excluded_columns = [];
+                        message.excluded_columns.push(reader.stringVerify());
+                        continue;
+                    }
+                case 7: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.bucket_column = value;
+                        else
+                            delete message.bucket_column;
+                        continue;
+                    }
+                case 8: {
+                        if (wireType !== 0)
+                            break;
+                        if (typeof (value = reader.uint64()) === "object" ? value.low || value.high : value !== 0)
+                            message.bucket_width = value;
+                        else
+                            delete message.bucket_width;
+                        continue;
+                    }
+                }
+                reader.skipType(wireType, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a TableChecksum message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof vtctldata.TableChecksum
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {vtctldata.TableChecksum & vtctldata.TableChecksum.$Shape} TableChecksum
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        TableChecksum.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a TableChecksum message.
+         * @function verify
+         * @memberof vtctldata.TableChecksum
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        TableChecksum.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            if (message.tablet_alias != null && $Object.hasOwnProperty.call(message, "tablet_alias")) {
+                let error = $root.topodata.TabletAlias.verify(message.tablet_alias, _depth + 1);
+                if (error)
+                    return "tablet_alias." + error;
+            }
+            if (message.position != null && $Object.hasOwnProperty.call(message, "position"))
+                if (!$util.isString(message.position))
+                    return "position: string expected";
+            if (message.sum != null && $Object.hasOwnProperty.call(message, "sum"))
+                if (!$util.isString(message.sum))
+                    return "sum: string expected";
+            if (message.rows != null && $Object.hasOwnProperty.call(message, "rows"))
+                if (!$util.isInteger(message.rows) && !(message.rows && $util.isInteger(message.rows.low) && $util.isInteger(message.rows.high)))
+                    return "rows: integer|Long expected";
+            if (message.coverage != null && $Object.hasOwnProperty.call(message, "coverage"))
+                if (!$util.isString(message.coverage))
+                    return "coverage: string expected";
+            if (message.excluded_columns != null && $Object.hasOwnProperty.call(message, "excluded_columns")) {
+                if (!$Array.isArray(message.excluded_columns))
+                    return "excluded_columns: array expected";
+                for (let i = 0; i < message.excluded_columns.length; ++i)
+                    if (!$util.isString(message.excluded_columns[i]))
+                        return "excluded_columns: string[] expected";
+            }
+            if (message.bucket_column != null && $Object.hasOwnProperty.call(message, "bucket_column"))
+                if (!$util.isString(message.bucket_column))
+                    return "bucket_column: string expected";
+            if (message.bucket_width != null && $Object.hasOwnProperty.call(message, "bucket_width"))
+                if (!$util.isInteger(message.bucket_width) && !(message.bucket_width && $util.isInteger(message.bucket_width.low) && $util.isInteger(message.bucket_width.high)))
+                    return "bucket_width: integer|Long expected";
+            return null;
+        };
+
+        /**
+         * Creates a TableChecksum message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof vtctldata.TableChecksum
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {vtctldata.TableChecksum} TableChecksum
+         */
+        TableChecksum.fromObject = function (object, _depth) {
+            if (object instanceof $root.vtctldata.TableChecksum)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".vtctldata.TableChecksum: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let message = new $root.vtctldata.TableChecksum();
+            if (object.tablet_alias != null) {
+                if (!$util.isObject(object.tablet_alias))
+                    throw $TypeError(".vtctldata.TableChecksum.tablet_alias: object expected");
+                message.tablet_alias = $root.topodata.TabletAlias.fromObject(object.tablet_alias, _depth + 1);
+            }
+            if (object.position != null)
+                if (typeof object.position !== "string" || object.position.length)
+                    message.position = $String(object.position);
+            if (object.sum != null)
+                if (typeof object.sum !== "string" || object.sum.length)
+                    message.sum = $String(object.sum);
+            if (object.rows != null)
+                if (typeof object.rows === "object" ? object.rows.low || object.rows.high : $Number(object.rows) !== 0)
+                    if ($util.Long)
+                        message.rows = $util.Long.fromValue(object.rows, false);
+                    else if (typeof object.rows === "string")
+                        message.rows = $parseInt(object.rows, 10);
+                    else if (typeof object.rows === "number")
+                        message.rows = object.rows;
+                    else if (typeof object.rows === "object")
+                        message.rows = new $util.LongBits(object.rows.low >>> 0, object.rows.high >>> 0).toNumber();
+            if (object.coverage != null)
+                if (typeof object.coverage !== "string" || object.coverage.length)
+                    message.coverage = $String(object.coverage);
+            if (object.excluded_columns) {
+                if (!$Array.isArray(object.excluded_columns))
+                    throw $TypeError(".vtctldata.TableChecksum.excluded_columns: array expected");
+                message.excluded_columns = $Array(object.excluded_columns.length);
+                for (let i = 0; i < object.excluded_columns.length; ++i)
+                    message.excluded_columns[i] = $String(object.excluded_columns[i]);
+            }
+            if (object.bucket_column != null)
+                if (typeof object.bucket_column !== "string" || object.bucket_column.length)
+                    message.bucket_column = $String(object.bucket_column);
+            if (object.bucket_width != null)
+                if (typeof object.bucket_width === "object" ? object.bucket_width.low || object.bucket_width.high : $Number(object.bucket_width) !== 0)
+                    if ($util.Long)
+                        message.bucket_width = $util.Long.fromValue(object.bucket_width, true);
+                    else if (typeof object.bucket_width === "string")
+                        message.bucket_width = $parseInt(object.bucket_width, 10);
+                    else if (typeof object.bucket_width === "number")
+                        message.bucket_width = object.bucket_width;
+                    else if (typeof object.bucket_width === "object")
+                        message.bucket_width = new $util.LongBits(object.bucket_width.low >>> 0, object.bucket_width.high >>> 0).toNumber(true);
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a TableChecksum message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof vtctldata.TableChecksum
+         * @static
+         * @param {vtctldata.TableChecksum} message TableChecksum
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        TableChecksum.toObject = function (message, options, _depth) {
+            if (!options)
+                options = {};
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let object = {};
+            if (options.arrays || options.defaults)
+                object.excluded_columns = [];
+            if (options.defaults) {
+                object.tablet_alias = null;
+                object.position = "";
+                object.sum = "";
+                if ($util.Long) {
+                    let long = new $util.Long(0, 0, false);
+                    object.rows = options.longs === $String ? long.toString() : options.longs === $Number ? long.toNumber() : typeof $BigInt !== "undefined" && options.longs === $BigInt ? long.toBigInt() : long;
+                } else
+                    object.rows = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
+                object.coverage = "";
+                object.bucket_column = "";
+                if ($util.Long) {
+                    let long = new $util.Long(0, 0, true);
+                    object.bucket_width = options.longs === $String ? long.toString() : options.longs === $Number ? long.toNumber() : typeof $BigInt !== "undefined" && options.longs === $BigInt ? long.toBigInt() : long;
+                } else
+                    object.bucket_width = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
+            }
+            if (message.tablet_alias != null && $Object.hasOwnProperty.call(message, "tablet_alias"))
+                object.tablet_alias = $root.topodata.TabletAlias.toObject(message.tablet_alias, options, _depth + 1);
+            if (message.position != null && $Object.hasOwnProperty.call(message, "position"))
+                object.position = message.position;
+            if (message.sum != null && $Object.hasOwnProperty.call(message, "sum"))
+                object.sum = message.sum;
+            if (message.rows != null && $Object.hasOwnProperty.call(message, "rows"))
+                if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
+                    object.rows = typeof message.rows === "number" ? $BigInt(message.rows) : $util.Long.fromBits(message.rows.low >>> 0, message.rows.high >>> 0, false).toBigInt();
+                else if (typeof message.rows === "number")
+                    object.rows = options.longs === $String ? $String(message.rows) : message.rows;
+                else
+                    object.rows = options.longs === $String ? $util.Long.prototype.toString.call(message.rows) : options.longs === $Number ? new $util.LongBits(message.rows.low >>> 0, message.rows.high >>> 0).toNumber() : message.rows;
+            if (message.coverage != null && $Object.hasOwnProperty.call(message, "coverage"))
+                object.coverage = message.coverage;
+            if (message.excluded_columns && message.excluded_columns.length) {
+                object.excluded_columns = $Array(message.excluded_columns.length);
+                for (let j = 0; j < message.excluded_columns.length; ++j)
+                    object.excluded_columns[j] = message.excluded_columns[j];
+            }
+            if (message.bucket_column != null && $Object.hasOwnProperty.call(message, "bucket_column"))
+                object.bucket_column = message.bucket_column;
+            if (message.bucket_width != null && $Object.hasOwnProperty.call(message, "bucket_width"))
+                if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
+                    object.bucket_width = typeof message.bucket_width === "number" ? $BigInt(message.bucket_width) : $util.Long.fromBits(message.bucket_width.low >>> 0, message.bucket_width.high >>> 0, true).toBigInt();
+                else if (typeof message.bucket_width === "number")
+                    object.bucket_width = options.longs === $String ? $String(message.bucket_width) : message.bucket_width;
+                else
+                    object.bucket_width = options.longs === $String ? $util.Long.prototype.toString.call(message.bucket_width) : options.longs === $Number ? new $util.LongBits(message.bucket_width.low >>> 0, message.bucket_width.high >>> 0).toNumber(true) : message.bucket_width;
+            return object;
+        };
+
+        /**
+         * Converts this TableChecksum to JSON.
+         * @function toJSON
+         * @memberof vtctldata.TableChecksum
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        TableChecksum.prototype.toJSON = function() {
+            return TableChecksum.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for TableChecksum
+         * @function getTypeUrl
+         * @memberof vtctldata.TableChecksum
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        TableChecksum.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/vtctldata.TableChecksum";
+        };
+
+        return TableChecksum;
+    })();
+
+    vtctldata.TableChecksumBucketDiff = (function() {
+
+        /**
+         * Properties of a TableChecksumBucketDiff.
+         * @typedef {Object} vtctldata.TableChecksumBucketDiff.$Properties
+         * @property {string|null} [lo] TableChecksumBucketDiff lo
+         * @property {string|null} [hi] TableChecksumBucketDiff hi
+         * @property {string|null} [primary_sum] TableChecksumBucketDiff primary_sum
+         * @property {number|Long|null} [primary_rows] TableChecksumBucketDiff primary_rows
+         * @property {string|null} [replica_sum] TableChecksumBucketDiff replica_sum
+         * @property {number|Long|null} [replica_rows] TableChecksumBucketDiff replica_rows
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a TableChecksumBucketDiff.
+         * @memberof vtctldata
+         * @interface ITableChecksumBucketDiff
+         * @augments vtctldata.TableChecksumBucketDiff.$Properties
+         * @deprecated Use vtctldata.TableChecksumBucketDiff.$Properties instead.
+         */
+
+        /**
+         * Shape of a TableChecksumBucketDiff.
+         * @typedef {vtctldata.TableChecksumBucketDiff.$Properties} vtctldata.TableChecksumBucketDiff.$Shape
+         */
+
+        /**
+         * Constructs a new TableChecksumBucketDiff.
+         * @memberof vtctldata
+         * @classdesc Represents a TableChecksumBucketDiff.
+         * @constructor
+         * @param {vtctldata.TableChecksumBucketDiff.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const TableChecksumBucketDiff = function (properties) {
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * TableChecksumBucketDiff lo.
+         * @member {string} lo
+         * @memberof vtctldata.TableChecksumBucketDiff
+         * @instance
+         */
+        TableChecksumBucketDiff.prototype.lo = "";
+
+        /**
+         * TableChecksumBucketDiff hi.
+         * @member {string} hi
+         * @memberof vtctldata.TableChecksumBucketDiff
+         * @instance
+         */
+        TableChecksumBucketDiff.prototype.hi = "";
+
+        /**
+         * TableChecksumBucketDiff primary_sum.
+         * @member {string} primary_sum
+         * @memberof vtctldata.TableChecksumBucketDiff
+         * @instance
+         */
+        TableChecksumBucketDiff.prototype.primary_sum = "";
+
+        /**
+         * TableChecksumBucketDiff primary_rows.
+         * @member {number|Long} primary_rows
+         * @memberof vtctldata.TableChecksumBucketDiff
+         * @instance
+         */
+        TableChecksumBucketDiff.prototype.primary_rows = $util.Long ? $util.Long.fromBits(0,0,false) : 0;
+
+        /**
+         * TableChecksumBucketDiff replica_sum.
+         * @member {string} replica_sum
+         * @memberof vtctldata.TableChecksumBucketDiff
+         * @instance
+         */
+        TableChecksumBucketDiff.prototype.replica_sum = "";
+
+        /**
+         * TableChecksumBucketDiff replica_rows.
+         * @member {number|Long} replica_rows
+         * @memberof vtctldata.TableChecksumBucketDiff
+         * @instance
+         */
+        TableChecksumBucketDiff.prototype.replica_rows = $util.Long ? $util.Long.fromBits(0,0,false) : 0;
+
+        /**
+         * Creates a new TableChecksumBucketDiff instance using the specified properties.
+         * @function create
+         * @memberof vtctldata.TableChecksumBucketDiff
+         * @static
+         * @param {vtctldata.TableChecksumBucketDiff.$Properties=} [properties] Properties to set
+         * @returns {vtctldata.TableChecksumBucketDiff} TableChecksumBucketDiff instance
+         * @type {{
+         *   (properties: vtctldata.TableChecksumBucketDiff.$Shape): vtctldata.TableChecksumBucketDiff & vtctldata.TableChecksumBucketDiff.$Shape;
+         *   (properties?: vtctldata.TableChecksumBucketDiff.$Properties): vtctldata.TableChecksumBucketDiff;
+         * }}
+         */
+        TableChecksumBucketDiff.create = function(properties) {
+            return new TableChecksumBucketDiff(properties);
+        };
+
+        /**
+         * Encodes the specified TableChecksumBucketDiff message. Does not implicitly {@link vtctldata.TableChecksumBucketDiff.verify|verify} messages.
+         * @function encode
+         * @memberof vtctldata.TableChecksumBucketDiff
+         * @static
+         * @param {vtctldata.TableChecksumBucketDiff.$Properties} message TableChecksumBucketDiff message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        TableChecksumBucketDiff.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.lo != null && $Object.hasOwnProperty.call(message, "lo") && message.lo !== "")
+                writer.uint32(/* id 1, wireType 2 =*/10).string(message.lo);
+            if (message.hi != null && $Object.hasOwnProperty.call(message, "hi") && message.hi !== "")
+                writer.uint32(/* id 2, wireType 2 =*/18).string(message.hi);
+            if (message.primary_sum != null && $Object.hasOwnProperty.call(message, "primary_sum") && message.primary_sum !== "")
+                writer.uint32(/* id 3, wireType 2 =*/26).string(message.primary_sum);
+            if (message.primary_rows != null && $Object.hasOwnProperty.call(message, "primary_rows") && (typeof message.primary_rows === "object" ? message.primary_rows.low || message.primary_rows.high : message.primary_rows !== 0))
+                writer.uint32(/* id 4, wireType 0 =*/32).int64(message.primary_rows);
+            if (message.replica_sum != null && $Object.hasOwnProperty.call(message, "replica_sum") && message.replica_sum !== "")
+                writer.uint32(/* id 5, wireType 2 =*/42).string(message.replica_sum);
+            if (message.replica_rows != null && $Object.hasOwnProperty.call(message, "replica_rows") && (typeof message.replica_rows === "object" ? message.replica_rows.low || message.replica_rows.high : message.replica_rows !== 0))
+                writer.uint32(/* id 6, wireType 0 =*/48).int64(message.replica_rows);
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified TableChecksumBucketDiff message, length delimited. Does not implicitly {@link vtctldata.TableChecksumBucketDiff.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof vtctldata.TableChecksumBucketDiff
+         * @static
+         * @param {vtctldata.TableChecksumBucketDiff.$Properties} message TableChecksumBucketDiff message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        TableChecksumBucketDiff.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a TableChecksumBucketDiff message from the specified reader or buffer.
+         * @function decode
+         * @memberof vtctldata.TableChecksumBucketDiff
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {vtctldata.TableChecksumBucketDiff & vtctldata.TableChecksumBucketDiff.$Shape} TableChecksumBucketDiff
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        TableChecksumBucketDiff.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message, value;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.vtctldata.TableChecksumBucketDiff();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                let wireType = tag & 7;
+                switch (tag >>>= 3) {
+                case 1: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.lo = value;
+                        else
+                            delete message.lo;
+                        continue;
+                    }
+                case 2: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.hi = value;
+                        else
+                            delete message.hi;
+                        continue;
+                    }
+                case 3: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.primary_sum = value;
+                        else
+                            delete message.primary_sum;
+                        continue;
+                    }
+                case 4: {
+                        if (wireType !== 0)
+                            break;
+                        if (typeof (value = reader.int64()) === "object" ? value.low || value.high : value !== 0)
+                            message.primary_rows = value;
+                        else
+                            delete message.primary_rows;
+                        continue;
+                    }
+                case 5: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.replica_sum = value;
+                        else
+                            delete message.replica_sum;
+                        continue;
+                    }
+                case 6: {
+                        if (wireType !== 0)
+                            break;
+                        if (typeof (value = reader.int64()) === "object" ? value.low || value.high : value !== 0)
+                            message.replica_rows = value;
+                        else
+                            delete message.replica_rows;
+                        continue;
+                    }
+                }
+                reader.skipType(wireType, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a TableChecksumBucketDiff message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof vtctldata.TableChecksumBucketDiff
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {vtctldata.TableChecksumBucketDiff & vtctldata.TableChecksumBucketDiff.$Shape} TableChecksumBucketDiff
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        TableChecksumBucketDiff.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a TableChecksumBucketDiff message.
+         * @function verify
+         * @memberof vtctldata.TableChecksumBucketDiff
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        TableChecksumBucketDiff.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            if (message.lo != null && $Object.hasOwnProperty.call(message, "lo"))
+                if (!$util.isString(message.lo))
+                    return "lo: string expected";
+            if (message.hi != null && $Object.hasOwnProperty.call(message, "hi"))
+                if (!$util.isString(message.hi))
+                    return "hi: string expected";
+            if (message.primary_sum != null && $Object.hasOwnProperty.call(message, "primary_sum"))
+                if (!$util.isString(message.primary_sum))
+                    return "primary_sum: string expected";
+            if (message.primary_rows != null && $Object.hasOwnProperty.call(message, "primary_rows"))
+                if (!$util.isInteger(message.primary_rows) && !(message.primary_rows && $util.isInteger(message.primary_rows.low) && $util.isInteger(message.primary_rows.high)))
+                    return "primary_rows: integer|Long expected";
+            if (message.replica_sum != null && $Object.hasOwnProperty.call(message, "replica_sum"))
+                if (!$util.isString(message.replica_sum))
+                    return "replica_sum: string expected";
+            if (message.replica_rows != null && $Object.hasOwnProperty.call(message, "replica_rows"))
+                if (!$util.isInteger(message.replica_rows) && !(message.replica_rows && $util.isInteger(message.replica_rows.low) && $util.isInteger(message.replica_rows.high)))
+                    return "replica_rows: integer|Long expected";
+            return null;
+        };
+
+        /**
+         * Creates a TableChecksumBucketDiff message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof vtctldata.TableChecksumBucketDiff
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {vtctldata.TableChecksumBucketDiff} TableChecksumBucketDiff
+         */
+        TableChecksumBucketDiff.fromObject = function (object, _depth) {
+            if (object instanceof $root.vtctldata.TableChecksumBucketDiff)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".vtctldata.TableChecksumBucketDiff: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let message = new $root.vtctldata.TableChecksumBucketDiff();
+            if (object.lo != null)
+                if (typeof object.lo !== "string" || object.lo.length)
+                    message.lo = $String(object.lo);
+            if (object.hi != null)
+                if (typeof object.hi !== "string" || object.hi.length)
+                    message.hi = $String(object.hi);
+            if (object.primary_sum != null)
+                if (typeof object.primary_sum !== "string" || object.primary_sum.length)
+                    message.primary_sum = $String(object.primary_sum);
+            if (object.primary_rows != null)
+                if (typeof object.primary_rows === "object" ? object.primary_rows.low || object.primary_rows.high : $Number(object.primary_rows) !== 0)
+                    if ($util.Long)
+                        message.primary_rows = $util.Long.fromValue(object.primary_rows, false);
+                    else if (typeof object.primary_rows === "string")
+                        message.primary_rows = $parseInt(object.primary_rows, 10);
+                    else if (typeof object.primary_rows === "number")
+                        message.primary_rows = object.primary_rows;
+                    else if (typeof object.primary_rows === "object")
+                        message.primary_rows = new $util.LongBits(object.primary_rows.low >>> 0, object.primary_rows.high >>> 0).toNumber();
+            if (object.replica_sum != null)
+                if (typeof object.replica_sum !== "string" || object.replica_sum.length)
+                    message.replica_sum = $String(object.replica_sum);
+            if (object.replica_rows != null)
+                if (typeof object.replica_rows === "object" ? object.replica_rows.low || object.replica_rows.high : $Number(object.replica_rows) !== 0)
+                    if ($util.Long)
+                        message.replica_rows = $util.Long.fromValue(object.replica_rows, false);
+                    else if (typeof object.replica_rows === "string")
+                        message.replica_rows = $parseInt(object.replica_rows, 10);
+                    else if (typeof object.replica_rows === "number")
+                        message.replica_rows = object.replica_rows;
+                    else if (typeof object.replica_rows === "object")
+                        message.replica_rows = new $util.LongBits(object.replica_rows.low >>> 0, object.replica_rows.high >>> 0).toNumber();
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a TableChecksumBucketDiff message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof vtctldata.TableChecksumBucketDiff
+         * @static
+         * @param {vtctldata.TableChecksumBucketDiff} message TableChecksumBucketDiff
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        TableChecksumBucketDiff.toObject = function (message, options, _depth) {
+            if (!options)
+                options = {};
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let object = {};
+            if (options.defaults) {
+                object.lo = "";
+                object.hi = "";
+                object.primary_sum = "";
+                if ($util.Long) {
+                    let long = new $util.Long(0, 0, false);
+                    object.primary_rows = options.longs === $String ? long.toString() : options.longs === $Number ? long.toNumber() : typeof $BigInt !== "undefined" && options.longs === $BigInt ? long.toBigInt() : long;
+                } else
+                    object.primary_rows = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
+                object.replica_sum = "";
+                if ($util.Long) {
+                    let long = new $util.Long(0, 0, false);
+                    object.replica_rows = options.longs === $String ? long.toString() : options.longs === $Number ? long.toNumber() : typeof $BigInt !== "undefined" && options.longs === $BigInt ? long.toBigInt() : long;
+                } else
+                    object.replica_rows = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
+            }
+            if (message.lo != null && $Object.hasOwnProperty.call(message, "lo"))
+                object.lo = message.lo;
+            if (message.hi != null && $Object.hasOwnProperty.call(message, "hi"))
+                object.hi = message.hi;
+            if (message.primary_sum != null && $Object.hasOwnProperty.call(message, "primary_sum"))
+                object.primary_sum = message.primary_sum;
+            if (message.primary_rows != null && $Object.hasOwnProperty.call(message, "primary_rows"))
+                if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
+                    object.primary_rows = typeof message.primary_rows === "number" ? $BigInt(message.primary_rows) : $util.Long.fromBits(message.primary_rows.low >>> 0, message.primary_rows.high >>> 0, false).toBigInt();
+                else if (typeof message.primary_rows === "number")
+                    object.primary_rows = options.longs === $String ? $String(message.primary_rows) : message.primary_rows;
+                else
+                    object.primary_rows = options.longs === $String ? $util.Long.prototype.toString.call(message.primary_rows) : options.longs === $Number ? new $util.LongBits(message.primary_rows.low >>> 0, message.primary_rows.high >>> 0).toNumber() : message.primary_rows;
+            if (message.replica_sum != null && $Object.hasOwnProperty.call(message, "replica_sum"))
+                object.replica_sum = message.replica_sum;
+            if (message.replica_rows != null && $Object.hasOwnProperty.call(message, "replica_rows"))
+                if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
+                    object.replica_rows = typeof message.replica_rows === "number" ? $BigInt(message.replica_rows) : $util.Long.fromBits(message.replica_rows.low >>> 0, message.replica_rows.high >>> 0, false).toBigInt();
+                else if (typeof message.replica_rows === "number")
+                    object.replica_rows = options.longs === $String ? $String(message.replica_rows) : message.replica_rows;
+                else
+                    object.replica_rows = options.longs === $String ? $util.Long.prototype.toString.call(message.replica_rows) : options.longs === $Number ? new $util.LongBits(message.replica_rows.low >>> 0, message.replica_rows.high >>> 0).toNumber() : message.replica_rows;
+            return object;
+        };
+
+        /**
+         * Converts this TableChecksumBucketDiff to JSON.
+         * @function toJSON
+         * @memberof vtctldata.TableChecksumBucketDiff
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        TableChecksumBucketDiff.prototype.toJSON = function() {
+            return TableChecksumBucketDiff.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for TableChecksumBucketDiff
+         * @function getTypeUrl
+         * @memberof vtctldata.TableChecksumBucketDiff
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        TableChecksumBucketDiff.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/vtctldata.TableChecksumBucketDiff";
+        };
+
+        return TableChecksumBucketDiff;
+    })();
+
+    vtctldata.TableChecksumComparison = (function() {
+
+        /**
+         * Properties of a TableChecksumComparison.
+         * @typedef {Object} vtctldata.TableChecksumComparison.$Properties
+         * @property {topodata.TabletAlias.$Properties|null} [tablet_alias] TableChecksumComparison tablet_alias
+         * @property {vtctldata.TableChecksumComparison.Result|null} [result] TableChecksumComparison result
+         * @property {string|null} [reason] TableChecksumComparison reason
+         * @property {vtctldata.TableChecksum.$Properties|null} [checksum] TableChecksumComparison checksum
+         * @property {Array.<vtctldata.TableChecksumBucketDiff.$Properties>|null} [bucket_diffs] TableChecksumComparison bucket_diffs
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a TableChecksumComparison.
+         * @memberof vtctldata
+         * @interface ITableChecksumComparison
+         * @augments vtctldata.TableChecksumComparison.$Properties
+         * @deprecated Use vtctldata.TableChecksumComparison.$Properties instead.
+         */
+
+        /**
+         * Shape of a TableChecksumComparison.
+         * @typedef {vtctldata.TableChecksumComparison.$Properties} vtctldata.TableChecksumComparison.$Shape
+         */
+
+        /**
+         * Constructs a new TableChecksumComparison.
+         * @memberof vtctldata
+         * @classdesc Represents a TableChecksumComparison.
+         * @constructor
+         * @param {vtctldata.TableChecksumComparison.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const TableChecksumComparison = function (properties) {
+            this.bucket_diffs = [];
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * TableChecksumComparison tablet_alias.
+         * @member {topodata.TabletAlias.$Properties|null|undefined} tablet_alias
+         * @memberof vtctldata.TableChecksumComparison
+         * @instance
+         */
+        TableChecksumComparison.prototype.tablet_alias = null;
+
+        /**
+         * TableChecksumComparison result.
+         * @member {vtctldata.TableChecksumComparison.Result} result
+         * @memberof vtctldata.TableChecksumComparison
+         * @instance
+         */
+        TableChecksumComparison.prototype.result = 0;
+
+        /**
+         * TableChecksumComparison reason.
+         * @member {string} reason
+         * @memberof vtctldata.TableChecksumComparison
+         * @instance
+         */
+        TableChecksumComparison.prototype.reason = "";
+
+        /**
+         * TableChecksumComparison checksum.
+         * @member {vtctldata.TableChecksum.$Properties|null|undefined} checksum
+         * @memberof vtctldata.TableChecksumComparison
+         * @instance
+         */
+        TableChecksumComparison.prototype.checksum = null;
+
+        /**
+         * TableChecksumComparison bucket_diffs.
+         * @member {Array.<vtctldata.TableChecksumBucketDiff.$Properties>} bucket_diffs
+         * @memberof vtctldata.TableChecksumComparison
+         * @instance
+         */
+        TableChecksumComparison.prototype.bucket_diffs = $util.emptyArray;
+
+        /**
+         * Creates a new TableChecksumComparison instance using the specified properties.
+         * @function create
+         * @memberof vtctldata.TableChecksumComparison
+         * @static
+         * @param {vtctldata.TableChecksumComparison.$Properties=} [properties] Properties to set
+         * @returns {vtctldata.TableChecksumComparison} TableChecksumComparison instance
+         * @type {{
+         *   (properties: vtctldata.TableChecksumComparison.$Shape): vtctldata.TableChecksumComparison & vtctldata.TableChecksumComparison.$Shape;
+         *   (properties?: vtctldata.TableChecksumComparison.$Properties): vtctldata.TableChecksumComparison;
+         * }}
+         */
+        TableChecksumComparison.create = function(properties) {
+            return new TableChecksumComparison(properties);
+        };
+
+        /**
+         * Encodes the specified TableChecksumComparison message. Does not implicitly {@link vtctldata.TableChecksumComparison.verify|verify} messages.
+         * @function encode
+         * @memberof vtctldata.TableChecksumComparison
+         * @static
+         * @param {vtctldata.TableChecksumComparison.$Properties} message TableChecksumComparison message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        TableChecksumComparison.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.tablet_alias != null && $Object.hasOwnProperty.call(message, "tablet_alias"))
+                $root.topodata.TabletAlias.encode(message.tablet_alias, writer.uint32(/* id 1, wireType 2 =*/10).fork(), _depth + 1).ldelim();
+            if (message.result != null && $Object.hasOwnProperty.call(message, "result") && message.result !== 0)
+                writer.uint32(/* id 2, wireType 0 =*/16).int32(message.result);
+            if (message.reason != null && $Object.hasOwnProperty.call(message, "reason") && message.reason !== "")
+                writer.uint32(/* id 3, wireType 2 =*/26).string(message.reason);
+            if (message.checksum != null && $Object.hasOwnProperty.call(message, "checksum"))
+                $root.vtctldata.TableChecksum.encode(message.checksum, writer.uint32(/* id 4, wireType 2 =*/34).fork(), _depth + 1).ldelim();
+            if (message.bucket_diffs != null && message.bucket_diffs.length)
+                for (let i = 0; i < message.bucket_diffs.length; ++i)
+                    $root.vtctldata.TableChecksumBucketDiff.encode(message.bucket_diffs[i], writer.uint32(/* id 5, wireType 2 =*/42).fork(), _depth + 1).ldelim();
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified TableChecksumComparison message, length delimited. Does not implicitly {@link vtctldata.TableChecksumComparison.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof vtctldata.TableChecksumComparison
+         * @static
+         * @param {vtctldata.TableChecksumComparison.$Properties} message TableChecksumComparison message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        TableChecksumComparison.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a TableChecksumComparison message from the specified reader or buffer.
+         * @function decode
+         * @memberof vtctldata.TableChecksumComparison
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {vtctldata.TableChecksumComparison & vtctldata.TableChecksumComparison.$Shape} TableChecksumComparison
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        TableChecksumComparison.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message, value;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.vtctldata.TableChecksumComparison();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                let wireType = tag & 7;
+                switch (tag >>>= 3) {
+                case 1: {
+                        if (wireType !== 2)
+                            break;
+                        message.tablet_alias = $root.topodata.TabletAlias.decode(reader, reader.size(), $undefined, _depth + 1, message.tablet_alias);
+                        continue;
+                    }
+                case 2: {
+                        if (wireType !== 0)
+                            break;
+                        if (value = reader.int32())
+                            message.result = value;
+                        else
+                            delete message.result;
+                        continue;
+                    }
+                case 3: {
+                        if (wireType !== 2)
+                            break;
+                        if ((value = reader.stringVerify()).length)
+                            message.reason = value;
+                        else
+                            delete message.reason;
+                        continue;
+                    }
+                case 4: {
+                        if (wireType !== 2)
+                            break;
+                        message.checksum = $root.vtctldata.TableChecksum.decode(reader, reader.size(), $undefined, _depth + 1, message.checksum);
+                        continue;
+                    }
+                case 5: {
+                        if (wireType !== 2)
+                            break;
+                        if (!(message.bucket_diffs && message.bucket_diffs.length))
+                            message.bucket_diffs = [];
+                        message.bucket_diffs.push($root.vtctldata.TableChecksumBucketDiff.decode(reader, reader.size(), $undefined, _depth + 1));
+                        continue;
+                    }
+                }
+                reader.skipType(wireType, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a TableChecksumComparison message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof vtctldata.TableChecksumComparison
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {vtctldata.TableChecksumComparison & vtctldata.TableChecksumComparison.$Shape} TableChecksumComparison
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        TableChecksumComparison.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a TableChecksumComparison message.
+         * @function verify
+         * @memberof vtctldata.TableChecksumComparison
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        TableChecksumComparison.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            if (message.tablet_alias != null && $Object.hasOwnProperty.call(message, "tablet_alias")) {
+                let error = $root.topodata.TabletAlias.verify(message.tablet_alias, _depth + 1);
+                if (error)
+                    return "tablet_alias." + error;
+            }
+            if (message.result != null && $Object.hasOwnProperty.call(message, "result"))
+                if (typeof message.result !== "number" || (message.result | 0) !== message.result)
+                    return "result: enum value expected";
+            if (message.reason != null && $Object.hasOwnProperty.call(message, "reason"))
+                if (!$util.isString(message.reason))
+                    return "reason: string expected";
+            if (message.checksum != null && $Object.hasOwnProperty.call(message, "checksum")) {
+                let error = $root.vtctldata.TableChecksum.verify(message.checksum, _depth + 1);
+                if (error)
+                    return "checksum." + error;
+            }
+            if (message.bucket_diffs != null && $Object.hasOwnProperty.call(message, "bucket_diffs")) {
+                if (!$Array.isArray(message.bucket_diffs))
+                    return "bucket_diffs: array expected";
+                for (let i = 0; i < message.bucket_diffs.length; ++i) {
+                    let error = $root.vtctldata.TableChecksumBucketDiff.verify(message.bucket_diffs[i], _depth + 1);
+                    if (error)
+                        return "bucket_diffs." + error;
+                }
+            }
+            return null;
+        };
+
+        /**
+         * Creates a TableChecksumComparison message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof vtctldata.TableChecksumComparison
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {vtctldata.TableChecksumComparison} TableChecksumComparison
+         */
+        TableChecksumComparison.fromObject = function (object, _depth) {
+            if (object instanceof $root.vtctldata.TableChecksumComparison)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".vtctldata.TableChecksumComparison: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let message = new $root.vtctldata.TableChecksumComparison();
+            if (object.tablet_alias != null) {
+                if (!$util.isObject(object.tablet_alias))
+                    throw $TypeError(".vtctldata.TableChecksumComparison.tablet_alias: object expected");
+                message.tablet_alias = $root.topodata.TabletAlias.fromObject(object.tablet_alias, _depth + 1);
+            }
+            if (object.result !== 0 && (typeof object.result !== "string" || $root.vtctldata.TableChecksumComparison.Result[object.result] !== 0))
+                switch (object.result) {
+                case "UNKNOWN":
+                case 0:
+                    message.result = 0;
+                    break;
+                case "MATCH":
+                case 1:
+                    message.result = 1;
+                    break;
+                case "MISMATCH":
+                case 2:
+                    message.result = 2;
+                    break;
+                case "INCOMPARABLE":
+                case 3:
+                    message.result = 3;
+                    break;
+                case "ERROR":
+                case 4:
+                    message.result = 4;
+                    break;
+                default:
+                    if (typeof object.result === "number" && (object.result | 0) === object.result)
+                        message.result = object.result;
+                }
+            if (object.reason != null)
+                if (typeof object.reason !== "string" || object.reason.length)
+                    message.reason = $String(object.reason);
+            if (object.checksum != null) {
+                if (!$util.isObject(object.checksum))
+                    throw $TypeError(".vtctldata.TableChecksumComparison.checksum: object expected");
+                message.checksum = $root.vtctldata.TableChecksum.fromObject(object.checksum, _depth + 1);
+            }
+            if (object.bucket_diffs) {
+                if (!$Array.isArray(object.bucket_diffs))
+                    throw $TypeError(".vtctldata.TableChecksumComparison.bucket_diffs: array expected");
+                message.bucket_diffs = $Array(object.bucket_diffs.length);
+                for (let i = 0; i < object.bucket_diffs.length; ++i) {
+                    if (!$util.isObject(object.bucket_diffs[i]))
+                        throw $TypeError(".vtctldata.TableChecksumComparison.bucket_diffs: object expected");
+                    message.bucket_diffs[i] = $root.vtctldata.TableChecksumBucketDiff.fromObject(object.bucket_diffs[i], _depth + 1);
+                }
+            }
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a TableChecksumComparison message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof vtctldata.TableChecksumComparison
+         * @static
+         * @param {vtctldata.TableChecksumComparison} message TableChecksumComparison
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        TableChecksumComparison.toObject = function (message, options, _depth) {
+            if (!options)
+                options = {};
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let object = {};
+            if (options.arrays || options.defaults)
+                object.bucket_diffs = [];
+            if (options.defaults) {
+                object.tablet_alias = null;
+                object.result = options.enums === $String ? "UNKNOWN" : 0;
+                object.reason = "";
+                object.checksum = null;
+            }
+            if (message.tablet_alias != null && $Object.hasOwnProperty.call(message, "tablet_alias"))
+                object.tablet_alias = $root.topodata.TabletAlias.toObject(message.tablet_alias, options, _depth + 1);
+            if (message.result != null && $Object.hasOwnProperty.call(message, "result"))
+                object.result = options.enums === $String ? $root.vtctldata.TableChecksumComparison.Result[message.result] === $undefined ? message.result : $root.vtctldata.TableChecksumComparison.Result[message.result] : message.result;
+            if (message.reason != null && $Object.hasOwnProperty.call(message, "reason"))
+                object.reason = message.reason;
+            if (message.checksum != null && $Object.hasOwnProperty.call(message, "checksum"))
+                object.checksum = $root.vtctldata.TableChecksum.toObject(message.checksum, options, _depth + 1);
+            if (message.bucket_diffs && message.bucket_diffs.length) {
+                object.bucket_diffs = $Array(message.bucket_diffs.length);
+                for (let j = 0; j < message.bucket_diffs.length; ++j)
+                    object.bucket_diffs[j] = $root.vtctldata.TableChecksumBucketDiff.toObject(message.bucket_diffs[j], options, _depth + 1);
+            }
+            return object;
+        };
+
+        /**
+         * Converts this TableChecksumComparison to JSON.
+         * @function toJSON
+         * @memberof vtctldata.TableChecksumComparison
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        TableChecksumComparison.prototype.toJSON = function() {
+            return TableChecksumComparison.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for TableChecksumComparison
+         * @function getTypeUrl
+         * @memberof vtctldata.TableChecksumComparison
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        TableChecksumComparison.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/vtctldata.TableChecksumComparison";
+        };
+
+        /**
+         * Result enum.
+         * @name vtctldata.TableChecksumComparison.Result
+         * @enum {number}
+         * @property {number} UNKNOWN=0 UNKNOWN value
+         * @property {number} MATCH=1 MATCH value
+         * @property {number} MISMATCH=2 MISMATCH value
+         * @property {number} INCOMPARABLE=3 INCOMPARABLE value
+         * @property {number} ERROR=4 ERROR value
+         */
+        TableChecksumComparison.Result = (function() {
+            const valuesById = $Object.create(null), values = $Object.create(valuesById);
+            values[valuesById[0] = "UNKNOWN"] = 0;
+            values[valuesById[1] = "MATCH"] = 1;
+            values[valuesById[2] = "MISMATCH"] = 2;
+            values[valuesById[3] = "INCOMPARABLE"] = 3;
+            values[valuesById[4] = "ERROR"] = 4;
+            return values;
+        })();
+
+        return TableChecksumComparison;
+    })();
+
+    vtctldata.CompareTableChecksumsResponse = (function() {
+
+        /**
+         * Properties of a CompareTableChecksumsResponse.
+         * @typedef {Object} vtctldata.CompareTableChecksumsResponse.$Properties
+         * @property {vtctldata.TableChecksum.$Properties|null} [primary] CompareTableChecksumsResponse primary
+         * @property {Array.<vtctldata.TableChecksumComparison.$Properties>|null} [replicas] CompareTableChecksumsResponse replicas
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+
+        /**
+         * Properties of a CompareTableChecksumsResponse.
+         * @memberof vtctldata
+         * @interface ICompareTableChecksumsResponse
+         * @augments vtctldata.CompareTableChecksumsResponse.$Properties
+         * @deprecated Use vtctldata.CompareTableChecksumsResponse.$Properties instead.
+         */
+
+        /**
+         * Shape of a CompareTableChecksumsResponse.
+         * @typedef {vtctldata.CompareTableChecksumsResponse.$Properties} vtctldata.CompareTableChecksumsResponse.$Shape
+         */
+
+        /**
+         * Constructs a new CompareTableChecksumsResponse.
+         * @memberof vtctldata
+         * @classdesc Represents a CompareTableChecksumsResponse.
+         * @constructor
+         * @param {vtctldata.CompareTableChecksumsResponse.$Properties=} [properties] Properties to set
+         * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+         */
+        const CompareTableChecksumsResponse = function (properties) {
+            this.replicas = [];
+            if (properties)
+                for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        };
+
+        /**
+         * CompareTableChecksumsResponse primary.
+         * @member {vtctldata.TableChecksum.$Properties|null|undefined} primary
+         * @memberof vtctldata.CompareTableChecksumsResponse
+         * @instance
+         */
+        CompareTableChecksumsResponse.prototype.primary = null;
+
+        /**
+         * CompareTableChecksumsResponse replicas.
+         * @member {Array.<vtctldata.TableChecksumComparison.$Properties>} replicas
+         * @memberof vtctldata.CompareTableChecksumsResponse
+         * @instance
+         */
+        CompareTableChecksumsResponse.prototype.replicas = $util.emptyArray;
+
+        /**
+         * Creates a new CompareTableChecksumsResponse instance using the specified properties.
+         * @function create
+         * @memberof vtctldata.CompareTableChecksumsResponse
+         * @static
+         * @param {vtctldata.CompareTableChecksumsResponse.$Properties=} [properties] Properties to set
+         * @returns {vtctldata.CompareTableChecksumsResponse} CompareTableChecksumsResponse instance
+         * @type {{
+         *   (properties: vtctldata.CompareTableChecksumsResponse.$Shape): vtctldata.CompareTableChecksumsResponse & vtctldata.CompareTableChecksumsResponse.$Shape;
+         *   (properties?: vtctldata.CompareTableChecksumsResponse.$Properties): vtctldata.CompareTableChecksumsResponse;
+         * }}
+         */
+        CompareTableChecksumsResponse.create = function(properties) {
+            return new CompareTableChecksumsResponse(properties);
+        };
+
+        /**
+         * Encodes the specified CompareTableChecksumsResponse message. Does not implicitly {@link vtctldata.CompareTableChecksumsResponse.verify|verify} messages.
+         * @function encode
+         * @memberof vtctldata.CompareTableChecksumsResponse
+         * @static
+         * @param {vtctldata.CompareTableChecksumsResponse.$Properties} message CompareTableChecksumsResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        CompareTableChecksumsResponse.encode = function (message, writer, _depth) {
+            if (!writer)
+                writer = $Writer.create();
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            if (message.primary != null && $Object.hasOwnProperty.call(message, "primary"))
+                $root.vtctldata.TableChecksum.encode(message.primary, writer.uint32(/* id 1, wireType 2 =*/10).fork(), _depth + 1).ldelim();
+            if (message.replicas != null && message.replicas.length)
+                for (let i = 0; i < message.replicas.length; ++i)
+                    $root.vtctldata.TableChecksumComparison.encode(message.replicas[i], writer.uint32(/* id 2, wireType 2 =*/18).fork(), _depth + 1).ldelim();
+            if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                for (let i = 0; i < message.$unknowns.length; ++i)
+                    writer.raw(message.$unknowns[i]);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified CompareTableChecksumsResponse message, length delimited. Does not implicitly {@link vtctldata.CompareTableChecksumsResponse.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof vtctldata.CompareTableChecksumsResponse
+         * @static
+         * @param {vtctldata.CompareTableChecksumsResponse.$Properties} message CompareTableChecksumsResponse message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        CompareTableChecksumsResponse.encodeDelimited = function(message, writer) {
+            return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+        };
+
+        /**
+         * Decodes a CompareTableChecksumsResponse message from the specified reader or buffer.
+         * @function decode
+         * @memberof vtctldata.CompareTableChecksumsResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {vtctldata.CompareTableChecksumsResponse & vtctldata.CompareTableChecksumsResponse.$Shape} CompareTableChecksumsResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        CompareTableChecksumsResponse.decode = function (reader, length, _end, _depth, _target) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $Reader.recursionLimit)
+                throw $Error("max depth exceeded");
+            let end, message, value;
+            if (length === $undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw $RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = _target || new $root.vtctldata.CompareTableChecksumsResponse();
+            while (reader.pos < end) {
+                let start = reader.pos;
+                let tag = reader.tag();
+                if (tag === _end) {
+                    _end = $undefined;
+                    break;
+                }
+                let wireType = tag & 7;
+                switch (tag >>>= 3) {
+                case 1: {
+                        if (wireType !== 2)
+                            break;
+                        message.primary = $root.vtctldata.TableChecksum.decode(reader, reader.size(), $undefined, _depth + 1, message.primary);
+                        continue;
+                    }
+                case 2: {
+                        if (wireType !== 2)
+                            break;
+                        if (!(message.replicas && message.replicas.length))
+                            message.replicas = [];
+                        message.replicas.push($root.vtctldata.TableChecksumComparison.decode(reader, reader.size(), $undefined, _depth + 1));
+                        continue;
+                    }
+                }
+                reader.skipType(wireType, _depth, tag);
+                if (!reader.discardUnknown) {
+                    $util.makeProp(message, "$unknowns", false);
+                    (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                }
+            }
+            if (length !== $undefined) {
+                if (reader.pos !== end)
+                    throw $RangeError("index out of range");
+                reader.len = length;
+            }
+            if (_end !== $undefined)
+                throw $Error("missing end group");
+            return message;
+        };
+
+        /**
+         * Decodes a CompareTableChecksumsResponse message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof vtctldata.CompareTableChecksumsResponse
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {vtctldata.CompareTableChecksumsResponse & vtctldata.CompareTableChecksumsResponse.$Shape} CompareTableChecksumsResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        CompareTableChecksumsResponse.decodeDelimited = function(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.size());
+        };
+
+        /**
+         * Verifies a CompareTableChecksumsResponse message.
+         * @function verify
+         * @memberof vtctldata.CompareTableChecksumsResponse
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        CompareTableChecksumsResponse.verify = function (message, _depth) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                return "max depth exceeded";
+            if (message.primary != null && $Object.hasOwnProperty.call(message, "primary")) {
+                let error = $root.vtctldata.TableChecksum.verify(message.primary, _depth + 1);
+                if (error)
+                    return "primary." + error;
+            }
+            if (message.replicas != null && $Object.hasOwnProperty.call(message, "replicas")) {
+                if (!$Array.isArray(message.replicas))
+                    return "replicas: array expected";
+                for (let i = 0; i < message.replicas.length; ++i) {
+                    let error = $root.vtctldata.TableChecksumComparison.verify(message.replicas[i], _depth + 1);
+                    if (error)
+                        return "replicas." + error;
+                }
+            }
+            return null;
+        };
+
+        /**
+         * Creates a CompareTableChecksumsResponse message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof vtctldata.CompareTableChecksumsResponse
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {vtctldata.CompareTableChecksumsResponse} CompareTableChecksumsResponse
+         */
+        CompareTableChecksumsResponse.fromObject = function (object, _depth) {
+            if (object instanceof $root.vtctldata.CompareTableChecksumsResponse)
+                return object;
+            if (!$util.isObject(object))
+                throw $TypeError(".vtctldata.CompareTableChecksumsResponse: object expected");
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let message = new $root.vtctldata.CompareTableChecksumsResponse();
+            if (object.primary != null) {
+                if (!$util.isObject(object.primary))
+                    throw $TypeError(".vtctldata.CompareTableChecksumsResponse.primary: object expected");
+                message.primary = $root.vtctldata.TableChecksum.fromObject(object.primary, _depth + 1);
+            }
+            if (object.replicas) {
+                if (!$Array.isArray(object.replicas))
+                    throw $TypeError(".vtctldata.CompareTableChecksumsResponse.replicas: array expected");
+                message.replicas = $Array(object.replicas.length);
+                for (let i = 0; i < object.replicas.length; ++i) {
+                    if (!$util.isObject(object.replicas[i]))
+                        throw $TypeError(".vtctldata.CompareTableChecksumsResponse.replicas: object expected");
+                    message.replicas[i] = $root.vtctldata.TableChecksumComparison.fromObject(object.replicas[i], _depth + 1);
+                }
+            }
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a CompareTableChecksumsResponse message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof vtctldata.CompareTableChecksumsResponse
+         * @static
+         * @param {vtctldata.CompareTableChecksumsResponse} message CompareTableChecksumsResponse
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        CompareTableChecksumsResponse.toObject = function (message, options, _depth) {
+            if (!options)
+                options = {};
+            if (_depth === $undefined)
+                _depth = 0;
+            if (_depth > $util.recursionLimit)
+                throw $Error("max depth exceeded");
+            let object = {};
+            if (options.arrays || options.defaults)
+                object.replicas = [];
+            if (options.defaults)
+                object.primary = null;
+            if (message.primary != null && $Object.hasOwnProperty.call(message, "primary"))
+                object.primary = $root.vtctldata.TableChecksum.toObject(message.primary, options, _depth + 1);
+            if (message.replicas && message.replicas.length) {
+                object.replicas = $Array(message.replicas.length);
+                for (let j = 0; j < message.replicas.length; ++j)
+                    object.replicas[j] = $root.vtctldata.TableChecksumComparison.toObject(message.replicas[j], options, _depth + 1);
+            }
+            return object;
+        };
+
+        /**
+         * Converts this CompareTableChecksumsResponse to JSON.
+         * @function toJSON
+         * @memberof vtctldata.CompareTableChecksumsResponse
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        CompareTableChecksumsResponse.prototype.toJSON = function() {
+            return CompareTableChecksumsResponse.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the type url for CompareTableChecksumsResponse
+         * @function getTypeUrl
+         * @memberof vtctldata.CompareTableChecksumsResponse
+         * @static
+         * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns {string} The type url
+         */
+        CompareTableChecksumsResponse.getTypeUrl = function(prefix) {
+            if (prefix === $undefined)
+                prefix = "type.googleapis.com";
+            return prefix + "/vtctldata.CompareTableChecksumsResponse";
+        };
+
+        return CompareTableChecksumsResponse;
     })();
 
     vtctldata.CompleteSchemaMigrationRequest = (function() {

@@ -45656,6 +45656,264 @@ export namespace tabletmanagerdata {
         /** Shape of a GetMaxValueForSequencesResponse. */
         type $Shape = tabletmanagerdata.GetMaxValueForSequencesResponse.$Properties;
     }
+
+    /**
+     * Properties of a MaintainedCaptureRequest.
+     * @deprecated Use tabletmanagerdata.MaintainedCaptureRequest.$Properties instead.
+     */
+    interface IMaintainedCaptureRequest extends tabletmanagerdata.MaintainedCaptureRequest.$Properties {
+    }
+
+    /** Represents a MaintainedCaptureRequest. */
+    class MaintainedCaptureRequest {
+
+        /**
+         * Constructs a new MaintainedCaptureRequest.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: tabletmanagerdata.MaintainedCaptureRequest.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /** MaintainedCaptureRequest key. */
+        key: string;
+
+        /** MaintainedCaptureRequest position. */
+        position: string;
+
+        /** MaintainedCaptureRequest timeout. */
+        timeout?: (vttime.Duration.$Properties|null);
+
+        /**
+         * Creates a new MaintainedCaptureRequest instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns MaintainedCaptureRequest instance
+         */
+        static create(properties: tabletmanagerdata.MaintainedCaptureRequest.$Shape): tabletmanagerdata.MaintainedCaptureRequest & tabletmanagerdata.MaintainedCaptureRequest.$Shape;
+        static create(properties?: tabletmanagerdata.MaintainedCaptureRequest.$Properties): tabletmanagerdata.MaintainedCaptureRequest;
+
+        /**
+         * Encodes the specified MaintainedCaptureRequest message. Does not implicitly {@link tabletmanagerdata.MaintainedCaptureRequest.verify|verify} messages.
+         * @param message MaintainedCaptureRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: tabletmanagerdata.MaintainedCaptureRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified MaintainedCaptureRequest message, length delimited. Does not implicitly {@link tabletmanagerdata.MaintainedCaptureRequest.verify|verify} messages.
+         * @param message MaintainedCaptureRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: tabletmanagerdata.MaintainedCaptureRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a MaintainedCaptureRequest message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.MaintainedCaptureRequest & tabletmanagerdata.MaintainedCaptureRequest.$Shape} MaintainedCaptureRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): tabletmanagerdata.MaintainedCaptureRequest & tabletmanagerdata.MaintainedCaptureRequest.$Shape;
+
+        /**
+         * Decodes a MaintainedCaptureRequest message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.MaintainedCaptureRequest & tabletmanagerdata.MaintainedCaptureRequest.$Shape} MaintainedCaptureRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): tabletmanagerdata.MaintainedCaptureRequest & tabletmanagerdata.MaintainedCaptureRequest.$Shape;
+
+        /**
+         * Verifies a MaintainedCaptureRequest message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a MaintainedCaptureRequest message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns MaintainedCaptureRequest
+         */
+        static fromObject(object: { [k: string]: any }): tabletmanagerdata.MaintainedCaptureRequest;
+
+        /**
+         * Creates a plain object from a MaintainedCaptureRequest message. Also converts values to other types if specified.
+         * @param message MaintainedCaptureRequest
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: tabletmanagerdata.MaintainedCaptureRequest, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this MaintainedCaptureRequest to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for MaintainedCaptureRequest
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace MaintainedCaptureRequest {
+
+        /** Properties of a MaintainedCaptureRequest. */
+        interface $Properties {
+
+            /** MaintainedCaptureRequest key */
+            key?: (string|null);
+
+            /** MaintainedCaptureRequest position */
+            position?: (string|null);
+
+            /** MaintainedCaptureRequest timeout */
+            timeout?: (vttime.Duration.$Properties|null);
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a MaintainedCaptureRequest. */
+        type $Shape = tabletmanagerdata.MaintainedCaptureRequest.$Properties;
+    }
+
+    /**
+     * Properties of a MaintainedCaptureResponse.
+     * @deprecated Use tabletmanagerdata.MaintainedCaptureResponse.$Properties instead.
+     */
+    interface IMaintainedCaptureResponse extends tabletmanagerdata.MaintainedCaptureResponse.$Properties {
+    }
+
+    /** Represents a MaintainedCaptureResponse. */
+    class MaintainedCaptureResponse {
+
+        /**
+         * Constructs a new MaintainedCaptureResponse.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: tabletmanagerdata.MaintainedCaptureResponse.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /** MaintainedCaptureResponse key. */
+        key: string;
+
+        /** MaintainedCaptureResponse position. */
+        position: string;
+
+        /** MaintainedCaptureResponse value. */
+        value: Uint8Array;
+
+        /**
+         * Creates a new MaintainedCaptureResponse instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns MaintainedCaptureResponse instance
+         */
+        static create(properties: tabletmanagerdata.MaintainedCaptureResponse.$Shape): tabletmanagerdata.MaintainedCaptureResponse & tabletmanagerdata.MaintainedCaptureResponse.$Shape;
+        static create(properties?: tabletmanagerdata.MaintainedCaptureResponse.$Properties): tabletmanagerdata.MaintainedCaptureResponse;
+
+        /**
+         * Encodes the specified MaintainedCaptureResponse message. Does not implicitly {@link tabletmanagerdata.MaintainedCaptureResponse.verify|verify} messages.
+         * @param message MaintainedCaptureResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: tabletmanagerdata.MaintainedCaptureResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified MaintainedCaptureResponse message, length delimited. Does not implicitly {@link tabletmanagerdata.MaintainedCaptureResponse.verify|verify} messages.
+         * @param message MaintainedCaptureResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: tabletmanagerdata.MaintainedCaptureResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a MaintainedCaptureResponse message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {tabletmanagerdata.MaintainedCaptureResponse & tabletmanagerdata.MaintainedCaptureResponse.$Shape} MaintainedCaptureResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): tabletmanagerdata.MaintainedCaptureResponse & tabletmanagerdata.MaintainedCaptureResponse.$Shape;
+
+        /**
+         * Decodes a MaintainedCaptureResponse message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {tabletmanagerdata.MaintainedCaptureResponse & tabletmanagerdata.MaintainedCaptureResponse.$Shape} MaintainedCaptureResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): tabletmanagerdata.MaintainedCaptureResponse & tabletmanagerdata.MaintainedCaptureResponse.$Shape;
+
+        /**
+         * Verifies a MaintainedCaptureResponse message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a MaintainedCaptureResponse message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns MaintainedCaptureResponse
+         */
+        static fromObject(object: { [k: string]: any }): tabletmanagerdata.MaintainedCaptureResponse;
+
+        /**
+         * Creates a plain object from a MaintainedCaptureResponse message. Also converts values to other types if specified.
+         * @param message MaintainedCaptureResponse
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: tabletmanagerdata.MaintainedCaptureResponse, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this MaintainedCaptureResponse to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for MaintainedCaptureResponse
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace MaintainedCaptureResponse {
+
+        /** Properties of a MaintainedCaptureResponse. */
+        interface $Properties {
+
+            /** MaintainedCaptureResponse key */
+            key?: (string|null);
+
+            /** MaintainedCaptureResponse position */
+            position?: (string|null);
+
+            /** MaintainedCaptureResponse value */
+            value?: (Uint8Array|null);
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a MaintainedCaptureResponse. */
+        type $Shape = tabletmanagerdata.MaintainedCaptureResponse.$Properties;
+    }
 }
 
 /** Namespace binlogdata. */
@@ -69688,6 +69946,730 @@ export namespace vtctldata {
 
         /** Shape of a CleanupSchemaMigrationResponse. */
         type $Shape = vtctldata.CleanupSchemaMigrationResponse.$Properties;
+    }
+
+    /**
+     * Properties of a CompareTableChecksumsRequest.
+     * @deprecated Use vtctldata.CompareTableChecksumsRequest.$Properties instead.
+     */
+    interface ICompareTableChecksumsRequest extends vtctldata.CompareTableChecksumsRequest.$Properties {
+    }
+
+    /** Represents a CompareTableChecksumsRequest. */
+    class CompareTableChecksumsRequest {
+
+        /**
+         * Constructs a new CompareTableChecksumsRequest.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: vtctldata.CompareTableChecksumsRequest.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /** CompareTableChecksumsRequest keyspace. */
+        keyspace: string;
+
+        /** CompareTableChecksumsRequest shard. */
+        shard: string;
+
+        /** CompareTableChecksumsRequest table. */
+        table: string;
+
+        /** CompareTableChecksumsRequest wait_timeout. */
+        wait_timeout?: (vttime.Duration.$Properties|null);
+
+        /**
+         * Creates a new CompareTableChecksumsRequest instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns CompareTableChecksumsRequest instance
+         */
+        static create(properties: vtctldata.CompareTableChecksumsRequest.$Shape): vtctldata.CompareTableChecksumsRequest & vtctldata.CompareTableChecksumsRequest.$Shape;
+        static create(properties?: vtctldata.CompareTableChecksumsRequest.$Properties): vtctldata.CompareTableChecksumsRequest;
+
+        /**
+         * Encodes the specified CompareTableChecksumsRequest message. Does not implicitly {@link vtctldata.CompareTableChecksumsRequest.verify|verify} messages.
+         * @param message CompareTableChecksumsRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: vtctldata.CompareTableChecksumsRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified CompareTableChecksumsRequest message, length delimited. Does not implicitly {@link vtctldata.CompareTableChecksumsRequest.verify|verify} messages.
+         * @param message CompareTableChecksumsRequest message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: vtctldata.CompareTableChecksumsRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a CompareTableChecksumsRequest message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {vtctldata.CompareTableChecksumsRequest & vtctldata.CompareTableChecksumsRequest.$Shape} CompareTableChecksumsRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): vtctldata.CompareTableChecksumsRequest & vtctldata.CompareTableChecksumsRequest.$Shape;
+
+        /**
+         * Decodes a CompareTableChecksumsRequest message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {vtctldata.CompareTableChecksumsRequest & vtctldata.CompareTableChecksumsRequest.$Shape} CompareTableChecksumsRequest
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): vtctldata.CompareTableChecksumsRequest & vtctldata.CompareTableChecksumsRequest.$Shape;
+
+        /**
+         * Verifies a CompareTableChecksumsRequest message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a CompareTableChecksumsRequest message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns CompareTableChecksumsRequest
+         */
+        static fromObject(object: { [k: string]: any }): vtctldata.CompareTableChecksumsRequest;
+
+        /**
+         * Creates a plain object from a CompareTableChecksumsRequest message. Also converts values to other types if specified.
+         * @param message CompareTableChecksumsRequest
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: vtctldata.CompareTableChecksumsRequest, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this CompareTableChecksumsRequest to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for CompareTableChecksumsRequest
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace CompareTableChecksumsRequest {
+
+        /** Properties of a CompareTableChecksumsRequest. */
+        interface $Properties {
+
+            /** CompareTableChecksumsRequest keyspace */
+            keyspace?: (string|null);
+
+            /** CompareTableChecksumsRequest shard */
+            shard?: (string|null);
+
+            /** CompareTableChecksumsRequest table */
+            table?: (string|null);
+
+            /** CompareTableChecksumsRequest wait_timeout */
+            wait_timeout?: (vttime.Duration.$Properties|null);
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a CompareTableChecksumsRequest. */
+        type $Shape = vtctldata.CompareTableChecksumsRequest.$Properties;
+    }
+
+    /**
+     * Properties of a TableChecksum.
+     * @deprecated Use vtctldata.TableChecksum.$Properties instead.
+     */
+    interface ITableChecksum extends vtctldata.TableChecksum.$Properties {
+    }
+
+    /** Represents a TableChecksum. */
+    class TableChecksum {
+
+        /**
+         * Constructs a new TableChecksum.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: vtctldata.TableChecksum.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /** TableChecksum tablet_alias. */
+        tablet_alias?: (topodata.TabletAlias.$Properties|null);
+
+        /** TableChecksum position. */
+        position: string;
+
+        /** TableChecksum sum. */
+        sum: string;
+
+        /** TableChecksum rows. */
+        rows: (number|Long);
+
+        /** TableChecksum coverage. */
+        coverage: string;
+
+        /** TableChecksum excluded_columns. */
+        excluded_columns: string[];
+
+        /** TableChecksum bucket_column. */
+        bucket_column: string;
+
+        /** TableChecksum bucket_width. */
+        bucket_width: (number|Long);
+
+        /**
+         * Creates a new TableChecksum instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns TableChecksum instance
+         */
+        static create(properties: vtctldata.TableChecksum.$Shape): vtctldata.TableChecksum & vtctldata.TableChecksum.$Shape;
+        static create(properties?: vtctldata.TableChecksum.$Properties): vtctldata.TableChecksum;
+
+        /**
+         * Encodes the specified TableChecksum message. Does not implicitly {@link vtctldata.TableChecksum.verify|verify} messages.
+         * @param message TableChecksum message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: vtctldata.TableChecksum.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified TableChecksum message, length delimited. Does not implicitly {@link vtctldata.TableChecksum.verify|verify} messages.
+         * @param message TableChecksum message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: vtctldata.TableChecksum.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a TableChecksum message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {vtctldata.TableChecksum & vtctldata.TableChecksum.$Shape} TableChecksum
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): vtctldata.TableChecksum & vtctldata.TableChecksum.$Shape;
+
+        /**
+         * Decodes a TableChecksum message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {vtctldata.TableChecksum & vtctldata.TableChecksum.$Shape} TableChecksum
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): vtctldata.TableChecksum & vtctldata.TableChecksum.$Shape;
+
+        /**
+         * Verifies a TableChecksum message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a TableChecksum message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns TableChecksum
+         */
+        static fromObject(object: { [k: string]: any }): vtctldata.TableChecksum;
+
+        /**
+         * Creates a plain object from a TableChecksum message. Also converts values to other types if specified.
+         * @param message TableChecksum
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: vtctldata.TableChecksum, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this TableChecksum to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for TableChecksum
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace TableChecksum {
+
+        /** Properties of a TableChecksum. */
+        interface $Properties {
+
+            /** TableChecksum tablet_alias */
+            tablet_alias?: (topodata.TabletAlias.$Properties|null);
+
+            /** TableChecksum position */
+            position?: (string|null);
+
+            /** TableChecksum sum */
+            sum?: (string|null);
+
+            /** TableChecksum rows */
+            rows?: (number|Long|null);
+
+            /** TableChecksum coverage */
+            coverage?: (string|null);
+
+            /** TableChecksum excluded_columns */
+            excluded_columns?: (string[]|null);
+
+            /** TableChecksum bucket_column */
+            bucket_column?: (string|null);
+
+            /** TableChecksum bucket_width */
+            bucket_width?: (number|Long|null);
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a TableChecksum. */
+        type $Shape = vtctldata.TableChecksum.$Properties;
+    }
+
+    /**
+     * Properties of a TableChecksumBucketDiff.
+     * @deprecated Use vtctldata.TableChecksumBucketDiff.$Properties instead.
+     */
+    interface ITableChecksumBucketDiff extends vtctldata.TableChecksumBucketDiff.$Properties {
+    }
+
+    /** Represents a TableChecksumBucketDiff. */
+    class TableChecksumBucketDiff {
+
+        /**
+         * Constructs a new TableChecksumBucketDiff.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: vtctldata.TableChecksumBucketDiff.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /** TableChecksumBucketDiff lo. */
+        lo: string;
+
+        /** TableChecksumBucketDiff hi. */
+        hi: string;
+
+        /** TableChecksumBucketDiff primary_sum. */
+        primary_sum: string;
+
+        /** TableChecksumBucketDiff primary_rows. */
+        primary_rows: (number|Long);
+
+        /** TableChecksumBucketDiff replica_sum. */
+        replica_sum: string;
+
+        /** TableChecksumBucketDiff replica_rows. */
+        replica_rows: (number|Long);
+
+        /**
+         * Creates a new TableChecksumBucketDiff instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns TableChecksumBucketDiff instance
+         */
+        static create(properties: vtctldata.TableChecksumBucketDiff.$Shape): vtctldata.TableChecksumBucketDiff & vtctldata.TableChecksumBucketDiff.$Shape;
+        static create(properties?: vtctldata.TableChecksumBucketDiff.$Properties): vtctldata.TableChecksumBucketDiff;
+
+        /**
+         * Encodes the specified TableChecksumBucketDiff message. Does not implicitly {@link vtctldata.TableChecksumBucketDiff.verify|verify} messages.
+         * @param message TableChecksumBucketDiff message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: vtctldata.TableChecksumBucketDiff.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified TableChecksumBucketDiff message, length delimited. Does not implicitly {@link vtctldata.TableChecksumBucketDiff.verify|verify} messages.
+         * @param message TableChecksumBucketDiff message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: vtctldata.TableChecksumBucketDiff.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a TableChecksumBucketDiff message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {vtctldata.TableChecksumBucketDiff & vtctldata.TableChecksumBucketDiff.$Shape} TableChecksumBucketDiff
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): vtctldata.TableChecksumBucketDiff & vtctldata.TableChecksumBucketDiff.$Shape;
+
+        /**
+         * Decodes a TableChecksumBucketDiff message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {vtctldata.TableChecksumBucketDiff & vtctldata.TableChecksumBucketDiff.$Shape} TableChecksumBucketDiff
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): vtctldata.TableChecksumBucketDiff & vtctldata.TableChecksumBucketDiff.$Shape;
+
+        /**
+         * Verifies a TableChecksumBucketDiff message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a TableChecksumBucketDiff message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns TableChecksumBucketDiff
+         */
+        static fromObject(object: { [k: string]: any }): vtctldata.TableChecksumBucketDiff;
+
+        /**
+         * Creates a plain object from a TableChecksumBucketDiff message. Also converts values to other types if specified.
+         * @param message TableChecksumBucketDiff
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: vtctldata.TableChecksumBucketDiff, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this TableChecksumBucketDiff to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for TableChecksumBucketDiff
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace TableChecksumBucketDiff {
+
+        /** Properties of a TableChecksumBucketDiff. */
+        interface $Properties {
+
+            /** TableChecksumBucketDiff lo */
+            lo?: (string|null);
+
+            /** TableChecksumBucketDiff hi */
+            hi?: (string|null);
+
+            /** TableChecksumBucketDiff primary_sum */
+            primary_sum?: (string|null);
+
+            /** TableChecksumBucketDiff primary_rows */
+            primary_rows?: (number|Long|null);
+
+            /** TableChecksumBucketDiff replica_sum */
+            replica_sum?: (string|null);
+
+            /** TableChecksumBucketDiff replica_rows */
+            replica_rows?: (number|Long|null);
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a TableChecksumBucketDiff. */
+        type $Shape = vtctldata.TableChecksumBucketDiff.$Properties;
+    }
+
+    /**
+     * Properties of a TableChecksumComparison.
+     * @deprecated Use vtctldata.TableChecksumComparison.$Properties instead.
+     */
+    interface ITableChecksumComparison extends vtctldata.TableChecksumComparison.$Properties {
+    }
+
+    /** Represents a TableChecksumComparison. */
+    class TableChecksumComparison {
+
+        /**
+         * Constructs a new TableChecksumComparison.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: vtctldata.TableChecksumComparison.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /** TableChecksumComparison tablet_alias. */
+        tablet_alias?: (topodata.TabletAlias.$Properties|null);
+
+        /** TableChecksumComparison result. */
+        result: vtctldata.TableChecksumComparison.Result;
+
+        /** TableChecksumComparison reason. */
+        reason: string;
+
+        /** TableChecksumComparison checksum. */
+        checksum?: (vtctldata.TableChecksum.$Properties|null);
+
+        /** TableChecksumComparison bucket_diffs. */
+        bucket_diffs: vtctldata.TableChecksumBucketDiff.$Properties[];
+
+        /**
+         * Creates a new TableChecksumComparison instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns TableChecksumComparison instance
+         */
+        static create(properties: vtctldata.TableChecksumComparison.$Shape): vtctldata.TableChecksumComparison & vtctldata.TableChecksumComparison.$Shape;
+        static create(properties?: vtctldata.TableChecksumComparison.$Properties): vtctldata.TableChecksumComparison;
+
+        /**
+         * Encodes the specified TableChecksumComparison message. Does not implicitly {@link vtctldata.TableChecksumComparison.verify|verify} messages.
+         * @param message TableChecksumComparison message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: vtctldata.TableChecksumComparison.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified TableChecksumComparison message, length delimited. Does not implicitly {@link vtctldata.TableChecksumComparison.verify|verify} messages.
+         * @param message TableChecksumComparison message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: vtctldata.TableChecksumComparison.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a TableChecksumComparison message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {vtctldata.TableChecksumComparison & vtctldata.TableChecksumComparison.$Shape} TableChecksumComparison
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): vtctldata.TableChecksumComparison & vtctldata.TableChecksumComparison.$Shape;
+
+        /**
+         * Decodes a TableChecksumComparison message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {vtctldata.TableChecksumComparison & vtctldata.TableChecksumComparison.$Shape} TableChecksumComparison
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): vtctldata.TableChecksumComparison & vtctldata.TableChecksumComparison.$Shape;
+
+        /**
+         * Verifies a TableChecksumComparison message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a TableChecksumComparison message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns TableChecksumComparison
+         */
+        static fromObject(object: { [k: string]: any }): vtctldata.TableChecksumComparison;
+
+        /**
+         * Creates a plain object from a TableChecksumComparison message. Also converts values to other types if specified.
+         * @param message TableChecksumComparison
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: vtctldata.TableChecksumComparison, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this TableChecksumComparison to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for TableChecksumComparison
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace TableChecksumComparison {
+
+        /** Properties of a TableChecksumComparison. */
+        interface $Properties {
+
+            /** TableChecksumComparison tablet_alias */
+            tablet_alias?: (topodata.TabletAlias.$Properties|null);
+
+            /** TableChecksumComparison result */
+            result?: (vtctldata.TableChecksumComparison.Result|null);
+
+            /** TableChecksumComparison reason */
+            reason?: (string|null);
+
+            /** TableChecksumComparison checksum */
+            checksum?: (vtctldata.TableChecksum.$Properties|null);
+
+            /** TableChecksumComparison bucket_diffs */
+            bucket_diffs?: (vtctldata.TableChecksumBucketDiff.$Properties[]|null);
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a TableChecksumComparison. */
+        type $Shape = vtctldata.TableChecksumComparison.$Properties;
+
+        /** Result enum. */
+        enum Result {
+
+            /** UNKNOWN value */
+            UNKNOWN = 0,
+
+            /** MATCH value */
+            MATCH = 1,
+
+            /** MISMATCH value */
+            MISMATCH = 2,
+
+            /** INCOMPARABLE value */
+            INCOMPARABLE = 3,
+
+            /** ERROR value */
+            ERROR = 4
+        }
+    }
+
+    /**
+     * Properties of a CompareTableChecksumsResponse.
+     * @deprecated Use vtctldata.CompareTableChecksumsResponse.$Properties instead.
+     */
+    interface ICompareTableChecksumsResponse extends vtctldata.CompareTableChecksumsResponse.$Properties {
+    }
+
+    /** Represents a CompareTableChecksumsResponse. */
+    class CompareTableChecksumsResponse {
+
+        /**
+         * Constructs a new CompareTableChecksumsResponse.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: vtctldata.CompareTableChecksumsResponse.$Properties);
+
+        /** Unknown fields preserved while decoding when enabled */
+        $unknowns?: Uint8Array[];
+
+        /** CompareTableChecksumsResponse primary. */
+        primary?: (vtctldata.TableChecksum.$Properties|null);
+
+        /** CompareTableChecksumsResponse replicas. */
+        replicas: vtctldata.TableChecksumComparison.$Properties[];
+
+        /**
+         * Creates a new CompareTableChecksumsResponse instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns CompareTableChecksumsResponse instance
+         */
+        static create(properties: vtctldata.CompareTableChecksumsResponse.$Shape): vtctldata.CompareTableChecksumsResponse & vtctldata.CompareTableChecksumsResponse.$Shape;
+        static create(properties?: vtctldata.CompareTableChecksumsResponse.$Properties): vtctldata.CompareTableChecksumsResponse;
+
+        /**
+         * Encodes the specified CompareTableChecksumsResponse message. Does not implicitly {@link vtctldata.CompareTableChecksumsResponse.verify|verify} messages.
+         * @param message CompareTableChecksumsResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encode(message: vtctldata.CompareTableChecksumsResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified CompareTableChecksumsResponse message, length delimited. Does not implicitly {@link vtctldata.CompareTableChecksumsResponse.verify|verify} messages.
+         * @param message CompareTableChecksumsResponse message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        static encodeDelimited(message: vtctldata.CompareTableChecksumsResponse.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a CompareTableChecksumsResponse message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns {vtctldata.CompareTableChecksumsResponse & vtctldata.CompareTableChecksumsResponse.$Shape} CompareTableChecksumsResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): vtctldata.CompareTableChecksumsResponse & vtctldata.CompareTableChecksumsResponse.$Shape;
+
+        /**
+         * Decodes a CompareTableChecksumsResponse message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns {vtctldata.CompareTableChecksumsResponse & vtctldata.CompareTableChecksumsResponse.$Shape} CompareTableChecksumsResponse
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): vtctldata.CompareTableChecksumsResponse & vtctldata.CompareTableChecksumsResponse.$Shape;
+
+        /**
+         * Verifies a CompareTableChecksumsResponse message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a CompareTableChecksumsResponse message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns CompareTableChecksumsResponse
+         */
+        static fromObject(object: { [k: string]: any }): vtctldata.CompareTableChecksumsResponse;
+
+        /**
+         * Creates a plain object from a CompareTableChecksumsResponse message. Also converts values to other types if specified.
+         * @param message CompareTableChecksumsResponse
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        static toObject(message: vtctldata.CompareTableChecksumsResponse, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this CompareTableChecksumsResponse to JSON.
+         * @returns JSON object
+         */
+        toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the type url for CompareTableChecksumsResponse
+         * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+         * @returns The type url
+         */
+        static getTypeUrl(prefix?: string): string;
+    }
+
+    namespace CompareTableChecksumsResponse {
+
+        /** Properties of a CompareTableChecksumsResponse. */
+        interface $Properties {
+
+            /** CompareTableChecksumsResponse primary */
+            primary?: (vtctldata.TableChecksum.$Properties|null);
+
+            /** CompareTableChecksumsResponse replicas */
+            replicas?: (vtctldata.TableChecksumComparison.$Properties[]|null);
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+        }
+
+        /** Shape of a CompareTableChecksumsResponse. */
+        type $Shape = vtctldata.CompareTableChecksumsResponse.$Properties;
     }
 
     /**
