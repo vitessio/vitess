@@ -390,6 +390,12 @@ func (mysqld *vtcomboMysqld) SetSemiSyncEnabled(ctx context.Context, source, rep
 	return nil
 }
 
+// ReadSemiSyncEnabled reports the logical tablet's semi-sync state. The shared
+// MySQL instance's source-side state must not cause a replica to fence writes.
+func (mysqld *vtcomboMysqld) ReadSemiSyncEnabled(context.Context) (source, replica bool, err error) {
+	return false, false, nil
+}
+
 // SemiSyncExtensionLoaded implements the MysqlDaemon interface
 func (mysqld *vtcomboMysqld) SemiSyncExtensionLoaded(ctx context.Context) (mysql.SemiSyncType, error) {
 	return mysql.SemiSyncTypeSource, nil
