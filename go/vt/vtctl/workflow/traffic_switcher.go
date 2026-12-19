@@ -712,6 +712,17 @@ func (ts *trafficSwitcher) switchTableReads(ctx context.Context, cells []string,
 	return nil
 }
 
+// clearReverseVReplicationMessage removes the temporary freeze without starting
+// the streams when ReverseTraffic completes with reverse replication disabled.
+func (ts *trafficSwitcher) clearReverseVReplicationMessage(ctx context.Context) error {
+	return ts.ForAllSources(func(source *MigrationSource) error {
+		query := fmt.Sprintf("update _vt.vreplication set message='' where db_name=%s and workflow=%s",
+			encodeString(source.GetPrimary().DbName()), encodeString(ts.ReverseWorkflowName()))
+		_, err := ts.VReplicationExec(ctx, source.GetPrimary().GetAlias(), query)
+		return err
+	})
+}
+
 func (ts *trafficSwitcher) startReverseVReplication(ctx context.Context) error {
 	return ts.ForAllSources(func(source *MigrationSource) error {
 		query := fmt.Sprintf("update _vt.vreplication set state='Running', message='' where db_name=%s and workflow=%s",
@@ -950,9 +961,20 @@ func (ts *trafficSwitcher) createReverseVReplication(ctx context.Context) error 
 		reverseBls := reverseBlses[target][uid]
 		ts.Logger().Infof("Creating reverse workflow vreplication stream on tablet %s: workflow %s, startPos %s",
 			source.GetPrimary().GetAlias(), ts.ReverseWorkflowName(), target.Position)
-		_, err := ts.VReplicationExec(ctx, source.GetPrimary().GetAlias(),
-			binlogplayer.CreateVReplicationState(ts.ReverseWorkflowName(), reverseBls, target.Position,
-				binlogdatapb.VReplicationWorkflowState_Stopped, source.GetPrimary().DbName(), ts.workflowType, ts.workflowSubType))
+		var query string
+		if strings.HasSuffix(ts.WorkflowName(), reverseSuffix) {
+			// ReverseTraffic replaces the original workflow's frozen streams.
+			// Keep them frozen even if a lock is lost before the journal and we
+			// cannot safely cancel the migration. Starting them clears the message.
+			ig := vreplication.NewInsertGeneratorWithMessage(binlogdatapb.VReplicationWorkflowState_Stopped,
+				source.GetPrimary().DbName(), Frozen)
+			ig.AddRow(ts.ReverseWorkflowName(), reverseBls, target.Position, "", "", ts.workflowType, ts.workflowSubType, false, "")
+			query = ig.String()
+		} else {
+			query = binlogplayer.CreateVReplicationState(ts.ReverseWorkflowName(), reverseBls, target.Position,
+				binlogdatapb.VReplicationWorkflowState_Stopped, source.GetPrimary().DbName(), ts.workflowType, ts.workflowSubType)
+		}
+		_, err := ts.VReplicationExec(ctx, source.GetPrimary().GetAlias(), query)
 		if err != nil {
 			return err
 		}
