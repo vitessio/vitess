@@ -1635,14 +1635,15 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 	if ts.workflowType != binlogdatapb.VReplicationWorkflowType_CreateLookupIndex {
 		// Return an error if the write workflow traffic is switched.
 		if state.WritesSwitched {
-			return nil, ErrWorkflowDeleteWritesSwitched
+			err = ErrWorkflowDeleteWritesSwitched
+			return nil, err
 		}
 		// If only reads have been switched, then we can delete the
 		// workflow and its related artifacts.
 	}
 
 	if state.WorkflowType == TypeMigrate {
-		_, err := s.finalizeMigrateWorkflow(ctx, ts, "", true, keepData, req.GetKeepRoutingRules(), false)
+		_, err = s.finalizeMigrateWorkflow(ctx, ts, "", true, keepData, req.GetKeepRoutingRules(), false)
 		if err != nil {
 			return nil, err
 		}
@@ -1675,12 +1676,13 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 	// all of the tenant's data that we had copied.
 	if ts.IsMultiTenantMigration() {
 		if ts.workflowType != binlogdatapb.VReplicationWorkflowType_MoveTables { // Should never happen
-			return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "unsupported workflow type %q for multi-tenant migration",
+			err = vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "unsupported workflow type %q for multi-tenant migration",
 				ts.workflowType)
+			return nil, err
 		}
 		// We need to delete the rows that the target tables would have for the tenant.
 		if !keepData {
-			if err := s.deleteTenantData(ctx, ts, req.DeleteBatchSize); err != nil {
+			if err = s.deleteTenantData(ctx, ts, req.DeleteBatchSize); err != nil {
 				return nil, vterrors.Wrapf(err, "failed to fully delete all migrated data for tenant %s, please retry the operation",
 					ts.options.TenantId)
 			}
@@ -1689,7 +1691,7 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 
 	// Cleanup related data and artifacts. There are none for a LookupVindex workflow.
 	if ts.workflowType != binlogdatapb.VReplicationWorkflowType_CreateLookupIndex {
-		if _, err := s.dropTargets(ctx, ts, keepData, req.GetKeepRoutingRules(), false, opts...); err != nil {
+		if _, err = s.dropTargets(ctx, ts, keepData, req.GetKeepRoutingRules(), false, opts...); err != nil {
 			if topo.IsErrType(err, topo.NoNode) {
 				return nil, vterrors.Wrapf(err, "%s keyspace does not exist", req.GetKeyspace())
 			}
