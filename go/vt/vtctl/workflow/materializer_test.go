@@ -3715,6 +3715,192 @@ func TestKeyRangesEqualOptimization(t *testing.T) {
 	}
 }
 
+// TestMoveTablesPrimaryVindexParamsDiffer tests that a MoveTables between
+// two sharded keyspaces with the same shard layout copies from every source
+// shard with an in_keyrange filter when the source and target primary vindexes
+// have the same type but different params. The params change the keyspace id
+// of each row: the row (1, 1) maps to 166b40b4166b40b4 (-80) with the default
+// column vindexes and to d4640536d4640536 (80-) with xxhash. So a target shard
+// can need rows from any source shard.
+func TestMoveTablesPrimaryVindexParamsDiffer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	workflow := "testwf"
+	sourceKs := "sourceks"
+	targetKs := "targetks"
+	table := "t1"
+	shards := []string{"-80", "80-"}
+	multicolVSchema := func(params map[string]string) *vschemapb.Keyspace {
+		return &vschemapb.Keyspace{
+			Sharded: true,
+			Vindexes: map[string]*vschemapb.Vindex{
+				"mc": {Type: "multicol", Params: params},
+			},
+			Tables: map[string]*vschemapb.Table{
+				table: {
+					ColumnVindexes: []*vschemapb.ColumnVindex{{
+						Columns: []string{"tenant", "id"},
+						Name:    "mc",
+					}},
+				},
+			},
+		}
+	}
+	ms := &vtctldatapb.MaterializeSettings{
+		Workflow:              workflow,
+		MaterializationIntent: vtctldatapb.MaterializationIntent_MOVETABLES,
+		SourceKeyspace:        sourceKs,
+		TargetKeyspace:        targetKs,
+		Cell:                  "cell",
+		TableSettings: []*vtctldatapb.TableMaterializeSettings{{
+			TargetTable:      table,
+			SourceExpression: "select * from " + table,
+		}},
+	}
+	env := newTestMaterializerEnv(t, ctx, ms, shards, shards)
+	defer env.close()
+	require.NoError(t, env.ws.ts.SaveVSchema(ctx, &topo.KeyspaceVSchemaInfo{
+		Name:     sourceKs,
+		Keyspace: multicolVSchema(map[string]string{"column_count": "2"}),
+	}))
+	require.NoError(t, env.ws.ts.SaveVSchema(ctx, &topo.KeyspaceVSchemaInfo{
+		Name:     targetKs,
+		Keyspace: multicolVSchema(map[string]string{"column_count": "2", "column_vindex": "xxhash,xxhash"}),
+	}))
+
+	// Target shards are in the order of the shards slice, with UIDs starting
+	// at 200 and increasing by 10.
+	for i, targetShard := range shards {
+		uid := uint32(200 + i*10)
+		env.tmc.expectFetchAsAllPrivsQuery(int(uid), getNonEmptyTable, &sqltypes.Result{})
+		var sources []*binlogdatapb.BinlogSource
+		for _, sourceShard := range shards {
+			sources = append(sources, &binlogdatapb.BinlogSource{
+				Keyspace: sourceKs,
+				Shard:    sourceShard,
+				Filter: &binlogdatapb.Filter{
+					Rules: []*binlogdatapb.Rule{{
+						Match:  table,
+						Filter: fmt.Sprintf("select * from %s where in_keyrange(tenant, id, '%s.mc', '%s')", table, targetKs, targetShard),
+					}},
+				},
+			})
+		}
+		env.tmc.expectCreateVReplicationWorkflowRequest(uid, &createVReplicationWorkflowRequestResponse{
+			req: &tabletmanagerdatapb.CreateVReplicationWorkflowRequest{
+				Workflow:     workflow,
+				WorkflowType: binlogdatapb.VReplicationWorkflowType_MoveTables,
+				Cells:        []string{"cell"},
+				BinlogSource: sources,
+				Options:      "{}",
+			},
+		})
+	}
+
+	mz := &materializer{
+		ctx:          ctx,
+		ts:           env.ws.ts,
+		sourceTs:     env.ws.ts,
+		tmc:          env.tmc,
+		ms:           ms,
+		workflowType: binlogdatapb.VReplicationWorkflowType_MoveTables,
+		env:          vtenv.NewTestEnv(),
+	}
+	err := mz.createWorkflowStreams(&tabletmanagerdatapb.CreateVReplicationWorkflowRequest{
+		Workflow:     workflow,
+		Cells:        []string{"cell"},
+		WorkflowType: binlogdatapb.VReplicationWorkflowType_MoveTables,
+		Options:      "{}",
+	})
+	require.NoError(t, err)
+}
+
+// TestPrimaryVindexesDiffer tests that primary vindexes of the same type
+// differ when their params differ, since params can change the keyspace id
+// that a vindex maps a row to. Vindexes that need a vcursor are the exception.
+func TestPrimaryVindexesDiffer(t *testing.T) {
+	keyspace := func(vindexType string, params map[string]string, columns ...string) *vschemapb.Keyspace {
+		return &vschemapb.Keyspace{
+			Sharded: true,
+			Vindexes: map[string]*vschemapb.Vindex{
+				"vdx": {Type: vindexType, Params: params},
+			},
+			Tables: map[string]*vschemapb.Table{
+				"t1": {
+					ColumnVindexes: []*vschemapb.ColumnVindex{{
+						Columns: columns,
+						Name:    "vdx",
+					}},
+				},
+			},
+		}
+	}
+	testCases := []struct {
+		name           string
+		source, target *vschemapb.Keyspace
+		want           bool
+	}{
+		{
+			name:   "same type, no params",
+			source: keyspace("xxhash", nil, "c1"),
+			target: keyspace("xxhash", map[string]string{}, "c1"),
+			want:   false,
+		},
+		{
+			name:   "same type, same params",
+			source: keyspace("cfc", map[string]string{"hash": "md5", "offsets": "[1,2]"}, "c1"),
+			target: keyspace("cfc", map[string]string{"hash": "md5", "offsets": "[1,2]"}, "c1"),
+			want:   false,
+		},
+		{
+			name:   "cfc with different offsets",
+			source: keyspace("cfc", map[string]string{"hash": "md5", "offsets": "[1,2]"}, "c1"),
+			target: keyspace("cfc", map[string]string{"hash": "md5", "offsets": "[2,4]"}, "c1"),
+			want:   true,
+		},
+		{
+			name:   "numeric_static_map with different maps",
+			source: keyspace("numeric_static_map", map[string]string{"json": `{"1": 2}`}, "c1"),
+			target: keyspace("numeric_static_map", map[string]string{"json": `{"1": 3}`}, "c1"),
+			want:   true,
+		},
+		{
+			name:   "multicol with same params",
+			source: keyspace("multicol", map[string]string{"column_count": "2", "column_vindex": "xxhash,xxhash"}, "c1", "c2"),
+			target: keyspace("multicol", map[string]string{"column_count": "2", "column_vindex": "xxhash,xxhash"}, "c1", "c2"),
+			want:   false,
+		},
+		{
+			// VStreamer cannot evaluate an in_keyrange filter on a vindex that
+			// needs a vcursor, so lookup vindexes are compared by type only.
+			name:   "lookup_unique with different params",
+			source: keyspace("lookup_unique", map[string]string{"table": "lkp", "from": "c1", "to": "keyspace_id"}, "c1"),
+			target: keyspace("lookup_unique", map[string]string{"table": "lkp2", "from": "c1", "to": "keyspace_id", "autocommit": "true"}, "c1"),
+			want:   false,
+		},
+		{
+			name:   "multicol with different column vindexes",
+			source: keyspace("multicol", map[string]string{"column_count": "2"}, "c1", "c2"),
+			target: keyspace("multicol", map[string]string{"column_count": "2", "column_vindex": "xxhash,xxhash"}, "c1", "c2"),
+			want:   true,
+		},
+		{
+			name:   "multicol with different column bytes",
+			source: keyspace("multicol", map[string]string{"column_count": "2", "column_bytes": "1,7"}, "c1", "c2"),
+			target: keyspace("multicol", map[string]string{"column_count": "2", "column_bytes": "4,4"}, "c1", "c2"),
+			want:   true,
+		},
+	}
+	ms := &vtctldatapb.MaterializeSettings{
+		TableSettings: []*vtctldatapb.TableMaterializeSettings{{TargetTable: "t1"}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, primaryVindexesDiffer(ms, tc.source, tc.target))
+		})
+	}
+}
+
 func TestValidateEmptyTables(t *testing.T) {
 	ctx := t.Context()
 	ts := memorytopo.NewServer(ctx, "zone1")
