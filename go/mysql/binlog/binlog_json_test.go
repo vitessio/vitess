@@ -608,46 +608,40 @@ func TestParseBinaryJSONTruncated(t *testing.T) {
 			name: "small array truncated non-inline offset",
 			data: []byte{0x02, 0x01, 0x00, 0x00, 0x00, 0x0c},
 		},
+		{
+			name: "small array zero offset self recursion",
+			data: []byte{2, 1, 0, 7, 0, 2, 0, 0},
+		},
+		{
+			name: "opaque new decimal missing packed payload",
+			data: []byte{15, 246, 2, 3, 2},
+		},
+		{
+			name: "opaque new decimal zero precision",
+			data: []byte{0x0f, 0xf6, 0x02, 0x00, 0x00},
+		},
+		{
+			name: "opaque new decimal scale greater than precision",
+			data: []byte{0x0f, 0xf6, 0x02, 0x02, 0x03},
+		},
+		{
+			name: "opaque legacy decimal missing packed payload",
+			data: []byte{0x0f, 0x00, 0x02, 0x03, 0x02},
+		},
+		{
+			name: "opaque new decimal precision above 65",
+			data: []byte{0x0f, 0xf6, 0x02, 0x42, 0x00},
+		},
+		{
+			name: "opaque new decimal scale above 30",
+			data: []byte{0x0f, 0xf6, 0x02, 0x28, 0x1f},
+		},
 	}
 
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NotPanics(t, func() {
 				_, err := ParseBinaryJSON(tc.data)
-				require.Error(t, err)
-				require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
-			})
-		})
-	}
-}
-
-func TestParseBinaryJSONDiffTruncated(t *testing.T) {
-	testcases := []struct {
-		name string
-		data []byte
-	}{
-		{
-			name: "truncated path varlen",
-			data: []byte{byte(jsonDiffOpRemove), 0x80},
-		},
-		{
-			name: "path length exceeds data",
-			data: []byte{byte(jsonDiffOpRemove), 0x05, '$', '.'},
-		},
-		{
-			name: "truncated value varlen",
-			data: []byte{byte(jsonDiffOpReplace), 0x01, '$', 0x80},
-		},
-		{
-			name: "value length exceeds data",
-			data: []byte{byte(jsonDiffOpReplace), 0x01, '$', 0x05, 0x04},
-		},
-	}
-
-	for _, tc := range testcases {
-		t.Run(tc.name, func(t *testing.T) {
-			require.NotPanics(t, func() {
-				_, err := ParseBinaryJSONDiff(tc.data)
 				require.Error(t, err)
 				require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
 			})

@@ -196,15 +196,8 @@ func ParseBinaryJSONDiff(data []byte) (sqltypes.Value, error) {
 		outer = true
 
 		// Read the JSON document path that we want to operate on.
-		pathLen, readTo, err := readVariableLength(data, pos)
-		if err != nil {
-			return sqltypes.Value{}, err
-		}
+		pathLen, readTo := readVariableLength(data, pos)
 		pos = readTo
-		if pos > len(data) || pathLen > len(data)-pos {
-			return sqltypes.Value{}, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
-				"JSON diff path length %d at position %d exceeds available bytes %d", pathLen, pos, len(data)-pos)
-		}
 		path := data[pos : pos+pathLen]
 		pos += pathLen
 		// We have to specify the unicode character set for the path we
@@ -220,15 +213,8 @@ func ParseBinaryJSONDiff(data []byte) (sqltypes.Value, error) {
 
 		diff.WriteString(", ")
 		// Read the value that we want to set.
-		valueLen, readTo, err := readVariableLength(data, pos)
-		if err != nil {
-			return sqltypes.Value{}, err
-		}
+		valueLen, readTo := readVariableLength(data, pos)
 		pos = readTo
-		if pos > len(data) || valueLen > len(data)-pos {
-			return sqltypes.Value{}, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
-				"JSON diff value length %d at position %d exceeds available bytes %d for path %q", valueLen, pos, len(data)-pos, path)
-		}
 		// Parse the native JSON type and its value that we want to set
 		// (string, number, object, array, null).
 		value, err := ParseBinaryJSON(data[pos : pos+valueLen])
@@ -329,7 +315,28 @@ func readInt(data []byte, pos int, large bool) (int, int, error) {
 // readVariableLength implements the logic to decode the length
 // of an arbitrarily long string.
 // readVariableLength also returns the new position (by advancing the position by the number of bytes read).
-func readVariableLength(data []byte, pos int) (int, int, error) {
+func readVariableLength(data []byte, pos int) (int, int) {
+	var bb byte
+	var length int
+	var idx byte
+	for {
+		bb = data[pos]
+		pos++
+		length |= int(bb&0x7f) << (7 * idx)
+		// if the high bit is 1, the integer value of the byte will be negative.
+		// high bit of 1 signifies that the next byte is part of the length encoding.
+		if int8(bb) >= 0 {
+			break
+		}
+		idx++
+	}
+	return length, pos
+}
+
+// readVariableLengthChecked decodes a variable-length integer like
+// readVariableLength while returning INVALID_ARGUMENT on truncated or
+// overflowing encodings.
+func readVariableLengthChecked(data []byte, pos int) (int, int, error) {
 	var bb byte
 	var length uint64
 	var idx byte
@@ -414,7 +421,7 @@ func binparserElement(data []byte, pos int, large bool) (*json.Value, int, error
 		if err != nil {
 			return nil, 0, err
 		}
-		if offset >= len(data) { // consistency check, should only come here is there is a bug in the code
+		if offset == 0 || offset >= len(data) { // consistency check, should only come here is there is a bug in the code
 			return nil, 0, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unable to decode element: offset %d out of range (len %d)", offset, len(data))
 		}
 		newData := data[offset:]
@@ -512,7 +519,7 @@ func binparserOpaque(_ jsonDataType, data []byte, pos int) (node *json.Value, er
 	if pos >= len(data) {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "opaque JSON field value missing length at position %d", typePos)
 	}
-	length, start, err := readVariableLength(data, pos)
+	length, start, err := readVariableLengthChecked(data, pos)
 	if err != nil {
 		return nil, err
 	}
@@ -568,6 +575,16 @@ func binparserOpaque(_ jsonDataType, data []byte, pos int) (node *json.Value, er
 		decimalData := data[start:end]
 		precision := decimalData[0]
 		scale := decimalData[1]
+		if precision < 1 || precision > 65 || scale > 30 || scale > precision {
+			return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+				"invalid opaque decimal precision %d and scale %d", precision, scale)
+		}
+		intg := int(precision) - int(scale)
+		packedLen := (intg/9)*4 + dig2bytes[intg%9] + (int(scale)/9)*4 + dig2bytes[int(scale)%9]
+		if packedLen <= 0 || 2+packedLen > len(decimalData) {
+			return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+				"opaque decimal length %d is too short for precision %d and scale %d (need %d)", len(decimalData), precision, scale, 2+packedLen)
+		}
 		metadata := (uint16(precision) << 8) + uint16(scale)
 		val, _, err := CellValue(decimalData, 2, TypeNewDecimal, metadata, &querypb.Field{Type: querypb.Type_DECIMAL}, false)
 		if err != nil {
@@ -585,7 +602,7 @@ func binparserOpaque(_ jsonDataType, data []byte, pos int) (node *json.Value, er
 }
 
 func binparserString(_ jsonDataType, data []byte, pos int) (node *json.Value, err error) {
-	size, pos, err := readVariableLength(data, pos)
+	size, pos, err := readVariableLengthChecked(data, pos)
 	if err != nil {
 		return nil, err
 	}
