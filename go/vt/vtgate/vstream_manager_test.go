@@ -44,6 +44,7 @@ import (
 	"vitess.io/vitess/go/vt/log/logtest"
 	"vitess.io/vitess/go/vt/srvtopo"
 	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttablet/sandboxconn"
@@ -1083,6 +1084,107 @@ func TestVStreamsMetricsErrors(t *testing.T) {
 
 	require.Equal(t, int64(1), errorCounts["TestVStream.-20.PRIMARY"])
 	require.LessOrEqual(t, errorCounts["TestVStream.20-40.PRIMARY"], int64(1))
+}
+
+// TestStreamEndedByClient checks which stream errors are counted in VStreamsEndedWithErrors. A done context that
+// reaches the stream through a topo read, such as the reshard check's FindAllShardsInKeyspace, arrives as a topo
+// error rather than Go's context error, and must not count either: topo.Interrupted always, topo.Timeout only when
+// the stream's context is done, because the topo backends also return it for their own server-side timeouts.
+func TestStreamEndedByClient(t *testing.T) {
+	live := t.Context()
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, cancelExpired := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	t.Cleanup(cancelExpired)
+
+	reshardCheck := func(code topo.ErrorCode) error {
+		return vterrors.Wrapf(topo.NewError(code, "/keyspaces/ks/shards"), "failed to determine if keyspace ks has been resharded")
+	}
+	tests := []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want bool
+	}{
+		{"context canceled", cancelled, vterrors.Wrapf(context.Canceled, "stream"), true},
+		{"context deadline exceeded", expired, vterrors.Wrapf(context.DeadlineExceeded, "stream"), true},
+		{"topo interrupted", cancelled, reshardCheck(topo.Interrupted), true},
+		{"topo timeout, stream context expired", expired, reshardCheck(topo.Timeout), true},
+		{"topo timeout, stream context live", live, reshardCheck(topo.Timeout), false},
+		{"other error", live, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "Invalid arg message"), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, streamEndedByClient(tt.ctx, tt.err))
+		})
+	}
+}
+
+// TestVStreamsMetricsReshardCheckTopoErrors checks the call site of streamEndedByClient: a stream whose reshard check
+// fails with the topo error that a topo read returns for a cancelled context, as an etcd List does, is not counted in
+// VStreamsEndedWithErrors, while a topo.Timeout with the stream's context still live is.
+func TestVStreamsMetricsReshardCheckTopoErrors(t *testing.T) {
+	// Each case uses its own cell, not used by any other test in this package, because the exporter reuses
+	// metrics by name per cell and TestVStreamsMetricsCallerIDLabel registers some with an extra label.
+	tests := []struct {
+		name      string
+		cell      string
+		keyspace  string
+		err       error
+		wantErr   string
+		wantCount int64
+	}{
+		{
+			name:      "interrupted is the client's",
+			cell:      "ai",
+			keyspace:  "TestVStreamReshardInterrupted",
+			err:       topo.NewError(topo.Interrupted, "shards"),
+			wantErr:   "interrupted: shards",
+			wantCount: 0,
+		},
+		{
+			name:      "timeout with a live context counts",
+			cell:      "aj",
+			keyspace:  "TestVStreamReshardTimeout",
+			err:       topo.NewError(topo.Timeout, "shards"),
+			wantErr:   "deadline exceeded: shards",
+			wantCount: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			_ = createSandbox(tt.keyspace)
+			ts, factory := memorytopo.NewServerAndFactory(ctx, tt.cell)
+			st := &sandboxTopo{topoServer: ts}
+			require.NoError(t, ts.CreateKeyspace(ctx, tt.keyspace, &topodatapb.Keyspace{}))
+			require.NoError(t, ts.CreateShard(ctx, tt.keyspace, "-"))
+			hc := discovery.NewFakeHealthCheck(nil)
+			vsm := newTestVStreamManager(ctx, hc, st, tt.cell)
+			vsm.vstreamsEndedWithErrors.ResetAll()
+			sbc := hc.AddTestTablet(tt.cell, "1.1.1.1", 1001, tt.keyspace, "-", topodatapb.TabletType_PRIMARY, true, 1, nil)
+			addTabletToSandboxTopo(t, ctx, st, tt.keyspace, "-", sbc.Tablet())
+
+			// The reshard check's FindAllShardsInKeyspace lists this path.
+			factory.AddOperationError(memorytopo.List, "keyspaces/"+tt.keyspace+"/shards", tt.err)
+
+			vgtid := &binlogdatapb.VGtid{
+				ShardGtids: []*binlogdatapb.ShardGtid{{
+					Keyspace: tt.keyspace,
+					Shard:    "-",
+					Gtid:     "pos",
+				}},
+			}
+			err := vsm.VStream(ctx, topodatapb.TabletType_PRIMARY, vgtid, nil, &vtgatepb.VStreamFlags{}, func(events []*binlogdatapb.VEvent) error {
+				return nil
+			})
+			require.ErrorContains(t, err, tt.wantErr)
+			counts := vsm.vstreamsEndedWithErrors.Counts()
+			// startOneStream initializes the key at 0, so it is present whether or not the stream was counted.
+			require.Contains(t, counts, tt.keyspace+".-.PRIMARY")
+			assert.Equal(t, tt.wantCount, counts[tt.keyspace+".-.PRIMARY"])
+		})
+	}
 }
 
 func TestVStreamErrorInCallback(t *testing.T) {

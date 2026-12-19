@@ -509,6 +509,46 @@ func newLeaselessServer(t *testing.T, root string, keysOnly bool) *Server {
 	return s
 }
 
+// TestEtcd2TopoListErrors checks that List reports the etcd client's errors as
+// topo errors, as Get and ListDir do, so that callers can match on the topo
+// error type.
+func TestEtcd2TopoListErrors(t *testing.T) {
+	clientAddr, _ := startEtcd(t, testfiles.GoVtTopoEtcd2topoPort, testfiles.GoVtTopoEtcd2topoPeerPort)
+
+	// Use the etcd2topo connection directly: the topo.Server layer
+	// (StatsConn) returns a done context's own error before it reaches
+	// the backend, which is not what this test is about.
+	conn, err := NewServer(clientAddr, "/test-list-errors")
+	require.NoError(t, err)
+	t.Cleanup(conn.Close)
+
+	ctx := t.Context()
+	_, err = conn.Create(ctx, "dir/key", []byte("value"))
+	require.NoError(t, err)
+
+	t.Run("cancelled context", func(t *testing.T) {
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		_, err := conn.List(cancelled, "dir")
+		require.Error(t, err)
+		assert.True(t, topo.IsErrType(err, topo.Interrupted), "expected topo.Interrupted, got %v", err)
+	})
+
+	t.Run("expired deadline", func(t *testing.T) {
+		expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+		t.Cleanup(cancel)
+		_, err := conn.List(expired, "dir")
+		require.Error(t, err)
+		assert.True(t, topo.IsErrType(err, topo.Timeout), "expected topo.Timeout, got %v", err)
+	})
+
+	t.Run("missing prefix", func(t *testing.T) {
+		_, err := conn.List(ctx, "missing")
+		require.Error(t, err)
+		assert.True(t, topo.IsErrType(err, topo.NoNode), "expected topo.NoNode, got %v", err)
+	})
+}
+
 // TestEtcd2TopoListDirEphemeralWithoutKeysOnlyLeases checks that a full
 // ListDir reports a held lock as ephemeral when keys-only reads return no
 // lease, as on etcd 3.7+ servers.
