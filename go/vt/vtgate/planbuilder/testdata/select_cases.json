@@ -5337,7 +5337,8 @@
         "Vindex": "user_index"
       },
       "TablesUsed": [
-        "user.music"
+        "user.music",
+        "user.user"
       ]
     }
   },
