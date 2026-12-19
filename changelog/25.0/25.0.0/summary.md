@@ -1043,7 +1043,7 @@ See [#21802](https://github.com/vitessio/vitess/pull/21802) for details.
 
 Vitess supports only `lower_case_table_names=0` in production, MySQL's default on Linux, and every MySQL server in a production Vitess cluster has to use it. Vitess compares database and table names exactly, as MySQL does with that setting. With `1` or `2`, MySQL also accepts a name that differs only in case, which the VSchema, routing rules, table ACLs and query rules do not match.
 
-VTTablet now logs a warning when its MySQL server runs with another value. The new `MysqlLowerCaseTableNames` gauge reports the value, so operators can find the tablets whose MySQL server runs with `1` or `2`; it is `-1` while VTTablet has not read the value or could not read it. VTTablet only warns, because development setups, such as local clusters on macOS, often run with `1` or `2`:
+VTTablet now logs a warning when its MySQL server runs with another value. The new `MysqlLowerCaseTableNames` gauge reports the value, so operators can find the tablets whose MySQL server runs with `1` or `2`; it is `-1` while VTTablet has not read the value or could not read it. VTTablet only warns, because some development setups, such as local clusters on macOS, run with `1` or `2`:
 
 - With `2`, MySQL stores names as they are written and compares them in lowercase. It is MySQL's default on macOS, where MySQL refuses to initialize a data directory with `0` on a case-insensitive volume, which APFS volumes are by default.
 - With `1`, MySQL stores names in lowercase and compares them in lowercase. It is MySQL's default on Windows, and it works on any file system, so macOS setups can use it instead of `2`.

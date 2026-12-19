@@ -725,8 +725,8 @@ func (qe *QueryEngine) triggerMysqlWaitTimeoutRefresh() {
 // table names exactly, as MySQL does with 0. With 1 or 2, MySQL also accepts a
 // name that differs only in case, which the VSchema, routing rules, table ACLs
 // and query rules (denied tables among them) do not match. It only warns:
-// development setups run with 1 or 2, such as 2 on macOS, MySQL's default
-// there.
+// some development setups run with 1 or 2, such as local clusters on macOS,
+// where 2 is MySQL's default.
 func (qe *QueryEngine) checkLowerCaseTableNames(conn *connpool.Conn) {
 	value, err := conn.LowerCaseTableNames()
 	if err != nil {
