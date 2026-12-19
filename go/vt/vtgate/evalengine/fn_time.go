@@ -742,7 +742,8 @@ func (call *builtinFromUnixtime) compile(c *compiler) (ctype, error) {
 		prec = maxTimePrec
 		c.asm.Fn_FROM_UNIXTIME_f()
 	case sqltypes.Decimal:
-		prec = arg.Size
+		// a column typed from its field has its total digits as its size
+		prec = min(arg.Scale, maxTimePrec)
 		c.asm.Fn_FROM_UNIXTIME_d()
 	case sqltypes.Datetime, sqltypes.Date, sqltypes.Time, sqltypes.Timestamp:
 		prec = arg.Size
