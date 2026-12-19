@@ -3095,11 +3095,7 @@ func (s *Server) WorkflowSwitchTraffic(ctx context.Context, req *vtctldatapb.Wor
 		if ts.IsMultiTenantMigration() {
 			// Multi-tenant migrations use keyspace routing rules, so we need to update the state
 			// using them.
-			sourceKs, targetKs := ts.sourceKeyspace, ts.targetKeyspace
-			if TrafficSwitchDirection(req.Direction) == DirectionBackward {
-				sourceKs, targetKs = targetKs, sourceKs
-			}
-			err = updateKeyspaceRoutingState(ctx, ts.TopoServer(), sourceKs, targetKs, currentState)
+			err = updateKeyspaceRoutingState(ctx, ts.TopoServer(), ts.sourceKeyspace, ts.targetKeyspace, currentState)
 		}
 		if err != nil {
 			resp.CurrentState = fmt.Sprintf("Error reloading workflow state after switching traffic: %v", err)
@@ -3271,7 +3267,7 @@ func (s *Server) switchReads(ctx context.Context, req *vtctldatapb.WorkflowSwitc
 	if ts.MigrationType() == binlogdatapb.MigrationType_TABLES {
 		switch {
 		case ts.IsMultiTenantMigration():
-			err := sw.switchKeyspaceReads(ctx, roTabletTypes)
+			err := sw.switchKeyspaceReads(ctx, roTabletTypes, direction)
 			if err != nil {
 				return defaultErrorHandler(ts.Logger(), fmt.Sprintf("failed to switch read traffic, from source keyspace %s to target keyspace %s, workflow %s",
 					ts.SourceKeyspaceName(), ts.TargetKeyspaceName(), ts.WorkflowName()), err)
