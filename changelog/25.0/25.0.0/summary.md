@@ -40,6 +40,8 @@
         - [VStream: `before_data_columns` bitmap for partial before images](#vstream-before-data-columns)
         - [Copied tables whose statistics aren't recalculated automatically are analyzed](#vreplication-analyze-stats-auto-recalc)
         - [Bounded memory for VStreamRows streams](#vreplication-vstream-memory-bounds)
+        - [VStream: opt-in `skip_empty_transactions` flag](#vstream-skip-empty-transactions)
+        - [Experimental: vstreams can share one binary log connection per tablet](#vttablet-vstream-shared-binlog-reader)
     - **[VTGate](#minor-changes-vtgate)**
         - [Ingress bytes in query LogStats](#vtgate-logstats-ingress-bytes)
         - [New controls for cross-keyspace reads](#vtgate-cross-keyspace-reads)
@@ -527,6 +529,31 @@ The row streams behind VReplication copies and VDiffs (`VStreamRows`, `VStreamTa
 This is controlled by the new `vttablet` flag `--vstream-memory-bounds`, on by default. `--vstream-memory-bounds=false` restores the previous behavior. On the source side it can also be set per workflow with `Workflow update --config-overrides vstream-memory-bounds=false`; a workflow that benefited from packets above 16 times the base can instead raise `vstream-packet-size` the same way. A workflow's config overrides are sent to every tablet it streams from and to, and a tablet rejects a key it does not know: a source on an earlier release fails the copy or the replication with an error naming the key (on v24 and earlier that surfaces as an "uncaught panic" error from the nil streamer). So set `vstream-memory-bounds` only once every source and target tablet runs a release that has it. A VDiff does not carry the workflow's overrides: its streams follow the tablets' `--vstream-memory-bounds` and `--vstream-packet-size` alone. The same goes for the copy phase of a VTGate `VStream`, which copies each table through the same row streamer and so also gets the sender's trim and the cap; VTGate sends no config overrides, so only the source tablets' flags apply to it.
 
 See [#20954](https://github.com/vitessio/vitess/issues/20954) for details.
+
+#### <a id="vstream-skip-empty-transactions"/>VStream: opt-in `skip_empty_transactions` flag</a>
+
+A VStream receives a BEGIN, GTID and COMMIT for every transaction on its shards, including the ones that have no rows for the stream's tables. A client that opens one VStream per table of a keyspace with many tables mostly receives these empty transactions, and VTGate and the tablets spend most of their time sending them.
+
+With the new `skip_empty_transactions` field of `VStreamFlags` (or of `VStreamOptions`, for clients of the tablet's VStream API), the tablet skips the transactions that have no events for the stream once the stream is past any copy phase and replicates from the binary log. The tablet still sends an empty transaction when the stream has sent nothing for about a second, so the position of an idle stream keeps advancing. During a copy phase, the stream receives every transaction, as before.
+
+The flag is off by default. A VTGate from an earlier release doesn't pass it to the tablets, and a tablet from an earlier release ignores it. In both cases, the stream receives every transaction.
+
+See [#22564](https://github.com/vitessio/vitess/pull/22564) for details.
+
+#### <a id="vttablet-vstream-shared-binlog-reader"/>Experimental: vstreams can share one binary log connection per tablet</a>
+
+Each vstream on a tablet opens its own binary log dump connection and reads every event in it. With many vstreams, such as one VStream per table, `mysqld`, the network and the tablet all do the same work once per vstream.
+
+With the new experimental `vttablet` flag `--vstream-shared-binlog-reader`, the vstreams that replicate from a tablet at a MySQL GTID position share one binary log connection once they reach the same position. This applies to vstreams in their replication phase, including VTGate VStreams, the source streams of VReplication workflows and Online DDL migrations, and the tablet's schema tracker and message manager. The catchup and fast-forward steps of a copy keep their own connections. A vstream that is behind the shared reader reads over its own connection until it catches up, then joins the reader.
+
+- The shared reader goes at the pace of its slowest vstream that still takes events, so a vstream that is throttled or slow to consume its events slows every vstream on the reader until the reader detaches it.
+- When the reader has waited 10 seconds for a vstream to take an event while other vstreams wait for events, it detaches that vstream. The vstream ends with an `UNAVAILABLE` error, which VTGate and VReplication retry. When no vstream waits for events, as when all of them are throttled, the reader waits.
+- An error on the shared connection, such as a lost connection to `mysqld`, ends every vstream on the reader.
+- The new `VStreamerSharedBinlogSubscribers` gauge reports the number of vstreams on the reader. The new `VStreamerSharedBinlogDetached` counter reports the number of vstreams it detached.
+
+The flag is off by default. With it off, each vstream reads over its own connection, as before.
+
+See [#22564](https://github.com/vitessio/vitess/pull/22564) for details.
 
 ### <a id="minor-changes-vtgate"/>VTGate</a>
 
