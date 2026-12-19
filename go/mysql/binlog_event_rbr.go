@@ -50,6 +50,37 @@ const (
 // read the next 2 bytes as a collation ID.
 const readTwoByteCollationID = 252
 
+// TableMapName implements BinlogEvent.TableMapName(). It reads the same
+// layout as TableMap, up to the table name.
+func (ev binlogEvent) TableMapName(f BinlogFormat) (database, table []byte, err error) {
+	data := ev.Bytes()[f.HeaderLength:]
+	pos := 6
+	if f.HeaderSize(eTableMapEvent) == 6 {
+		pos = 4
+	}
+	pos += 2 // flags
+	if database, pos, err = readTableMapName(data, pos); err != nil {
+		return nil, nil, err
+	}
+	if table, _, err = readTableMapName(data, pos); err != nil {
+		return nil, nil, err
+	}
+	return database, table, nil
+}
+
+// readTableMapName reads a TABLE_MAP_EVENT name at pos: a length byte, the
+// name, and a 0 byte. It returns the name and the position after the 0 byte.
+func readTableMapName(data []byte, pos int) (name []byte, next int, err error) {
+	if pos >= len(data) {
+		return nil, 0, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "expected name length at position %v (data=%v)", pos, data)
+	}
+	end := pos + 1 + int(data[pos])
+	if end >= len(data) {
+		return nil, 0, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "name at position %v overruns the event (data=%v)", pos, data)
+	}
+	return data[pos+1 : end], end + 1, nil
+}
+
 // TableMap implements BinlogEvent.TableMap().
 //
 // Expected format (L = total length of event data):

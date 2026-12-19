@@ -3457,3 +3457,84 @@ func TestEventGTIDAcrossBinlogRotation(t *testing.T) {
 		seen[gtid] = true
 	}
 }
+
+// TestTableMapRejectedTableCache checks that the TABLE_MAP events of a table
+// the filter rejects, and of a table with a plan, are skipped after reading
+// only their names, and that an id reused for another table is parsed again:
+// one of the keyspace's tables gets its FIELD event.
+func TestTableMapRejectedTableCache(t *testing.T) {
+	ctx := t.Context()
+	execStatements(t, []string{"create table accepted (id int primary key)"})
+	t.Cleanup(func() { execStatements(t, []string{"drop table accepted"}) })
+	require.NoError(t, engine.se.Reload(ctx))
+	pos, err := replication.DecodePosition(primaryPosition(t))
+	require.NoError(t, err)
+	format := mysql.NewMySQL56BinlogFormat()
+	vs := &vstreamer{
+		ctx: ctx,
+		se:  engine.se,
+		cp:  env.Dbcfgs.AppWithDB(),
+		vse: engine,
+		pos: pos,
+		filter: &binlogdatapb.Filter{
+			Rules: []*binlogdatapb.Rule{{Match: "accepted", Filter: "select * from accepted"}},
+		},
+		vschema:  engine.lvschema,
+		plans:    make(map[uint64]*streamerPlan),
+		rejected: make(map[uint64]string),
+		format:   format,
+	}
+	keyspaceDB := vs.cp.DBName()
+	stream := mysql.NewFakeBinlogStream()
+	// tableMap returns a TABLE_MAP event; with corrupt set, the names parse but
+	// the column definitions don't.
+	tableMap := func(id uint64, database, name string, corrupt bool) mysql.BinlogEvent {
+		ev := mysql.NewTableMapEvent(format, stream, id, &mysql.TableMap{
+			Database:  database,
+			Name:      name,
+			Types:     []byte{mysqlbinlog.TypeLong},
+			CanBeNull: mysql.NewServerBitmap(1),
+			Metadata:  []uint16{0},
+		})
+		if !corrupt {
+			return ev
+		}
+		raw := slices.Clone(ev.Bytes())
+		// The metadata length follows the id, flags, names and the one column type.
+		raw[int(format.HeaderLength)+6+2+1+len(database)+1+1+len(name)+1+1+1] = 5
+		return mysql.NewMysql56BinlogEvent(raw)
+	}
+	parse := func(ev mysql.BinlogEvent) []*binlogdatapb.VEvent {
+		t.Helper()
+		vevents, err := vs.parseEvent(ev, nil)
+		require.NoError(t, err)
+		return vevents
+	}
+
+	_, err = vs.parseEvent(tableMap(6, keyspaceDB, "rejected", true), nil)
+	require.Error(t, err, "a table seen for the first time is parsed")
+
+	assert.Empty(t, parse(tableMap(7, keyspaceDB, "rejected", false)))
+	assert.Equal(t, map[uint64]string{7: "rejected"}, vs.rejected)
+	assert.Empty(t, parse(tableMap(7, keyspaceDB, "rejected", true)), "the rejection is cached")
+
+	// The id now names a table of another database.
+	assert.Empty(t, parse(tableMap(7, "other_db", "rejected", false)))
+	assert.Empty(t, vs.rejected)
+	assert.Contains(t, vs.plans, uint64(7))
+	assert.Nil(t, vs.plans[7])
+
+	// The id now names an accepted table, as after a MySQL restart.
+	assert.Empty(t, parse(tableMap(8, keyspaceDB, "rejected", false)))
+	vevents := parse(tableMap(8, keyspaceDB, "accepted", false))
+	require.Len(t, vevents, 1)
+	assert.Equal(t, binlogdatapb.VEventType_FIELD, vevents[0].Type)
+	assert.Equal(t, "accepted", vevents[0].FieldEvent.TableName)
+	assert.Empty(t, vs.rejected)
+	assert.Empty(t, parse(tableMap(8, keyspaceDB, "accepted", true)), "the plan is cached")
+
+	for id := range uint64(maxRejectedTables + 1) {
+		parse(tableMap(100+id, keyspaceDB, "rejected", false))
+	}
+	assert.Len(t, vs.rejected, 1, "the cache is cleared when full")
+}

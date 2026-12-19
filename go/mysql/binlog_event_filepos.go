@@ -258,6 +258,10 @@ func (ev filePosFakeEvent) TableMap(BinlogFormat) (*TableMap, error) {
 	return nil, nil
 }
 
+func (ev filePosFakeEvent) TableMapName(BinlogFormat) (database, table []byte, err error) {
+	return nil, nil, nil
+}
+
 func (ev filePosFakeEvent) Rows(BinlogFormat, *TableMap) (Rows, error) {
 	return Rows{}, nil
 }

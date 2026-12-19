@@ -91,9 +91,15 @@ type vstreamer struct {
 	send         func([]*binlogdatapb.VEvent) error
 	throttlerApp throttlerapp.Name
 
-	vevents        chan *localVSchema
-	vschema        *localVSchema
-	plans          map[uint64]*streamerPlan
+	vevents chan *localVSchema
+	vschema *localVSchema
+	plans   map[uint64]*streamerPlan
+	// rejected holds the names of the keyspace's tables whose TABLE_MAP events
+	// the filter rejected, by table id, so that later TABLE_MAP events for them
+	// are skipped without parsing their column definitions. MySQL reuses a table
+	// id for another table after a restart, so a rejection holds only while the
+	// names match. It is cleared when it reaches maxRejectedTables entries.
+	rejected       map[uint64]string
 	journalTableID uint64
 	versionTableID uint64
 
@@ -123,6 +129,11 @@ type vstreamer struct {
 
 	eventTypesToStream map[binlogdatapb.VEventType]bool
 }
+
+// maxRejectedTables bounds vstreamer.rejected, which costs about 60 bytes an
+// entry. MySQL assigns a new table id whenever a table is reopened, so a
+// long-running stream can see many ids for one table.
+const maxRejectedTables = 4096
 
 // streamerPlan extends the original plan to also include
 // the TableMap, which comes from the binlog. It's used
@@ -176,6 +187,7 @@ func newVStreamer(ctx context.Context, cp dbconfigs.Connector, se *schema.Engine
 		vevents:      make(chan *localVSchema, 1),
 		vschema:      vschema,
 		plans:        make(map[uint64]*streamerPlan),
+		rejected:     make(map[uint64]string),
 		phase:        phase,
 		vse:          vse,
 		options:      options,
@@ -776,7 +788,9 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 		// will generate a new plan and FIELD event.
 		id := ev.TableID(vs.format)
 
-		tm, err := ev.TableMap(vs.format)
+		// Most TABLE_MAP events are for a table seen before. Read only the
+		// names to check the cached decision; the comparisons don't allocate.
+		database, name, err := ev.TableMapName(vs.format)
 		if err != nil {
 			return nil, vterrors.Wrapf(err, "failed to parse table map from binlog event: %#v", ev)
 		}
@@ -785,16 +799,29 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 			// Usually the vstreamer will also error out when this happens, and vstreamer re-initializes its table map.
 			// But if the vstreamer is not aware of the restart, we could get an id that matches one in the cache, but
 			// is for a different table. We then invalidate and recompute the plan for this id.
-			isInternal := tm.Database == sidecar.GetName()
+			isInternal := string(database) == sidecar.GetName()
 			if plan == nil ||
-				(plan.Table.Name == tm.Name && isInternal == plan.IsInternal) {
+				(plan.Table.Name == string(name) && isInternal == plan.IsInternal) {
 				return nil, nil
 			}
 			vs.plans[id] = nil
 			log.Info("table map changed",
 				slog.Uint64("id", id),
 				slog.String("from", plan.Table.Name),
-				slog.String("to", tm.Name))
+				slog.String("to", string(name)))
+		}
+		if rejected, ok := vs.rejected[id]; ok {
+			// A rejection is only cached for a table of the keyspace's database.
+			inKeyspace := len(database) == 0 || string(database) == vs.cp.DBName()
+			if inKeyspace && rejected == string(name) {
+				return nil, nil
+			}
+			delete(vs.rejected, id)
+		}
+
+		tm, err := ev.TableMap(vs.format)
+		if err != nil {
+			return nil, vterrors.Wrapf(err, "failed to parse table map from binlog event: %#v", ev)
 		}
 
 		// The database connector `vs.cp` points to the keyspace's database.
@@ -814,6 +841,10 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 			return nil, nil
 		}
 		if !ruleMatches(tm.Name, vs.filter) {
+			if len(vs.rejected) >= maxRejectedTables {
+				clear(vs.rejected)
+			}
+			vs.rejected[id] = tm.Name
 			return nil, nil
 		}
 
