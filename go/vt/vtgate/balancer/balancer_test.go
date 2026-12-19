@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/vt/discovery"
 	querypb "vitess.io/vitess/go/vt/proto/query"
@@ -366,5 +367,27 @@ func TestTopologyChanged(t *testing.T) {
 		assert.Equalf(t, ALLOCATION/2, totalAllocation, "totalAllocation mismatch %s", b.print())
 		assert.Equalf(t, ALLOCATION/4, allocation[th.Tablet.Alias.Uid], "allocation mismatch %s, cell %s", b.print(), allTablets[0].Tablet.Alias.Cell)
 		assert.Equalf(t, "b", th.Tablet.Alias.Cell, "shuffle promoted wrong tablet from cell %s", allTablets[0].Tablet.Alias.Cell)
+	}
+}
+
+// A prefer-cell balancer whose own cell is missing from the vtgate cells still
+// picks a tablet, whether or not that cell has tablets of its own.
+func TestPreferCellPickLocalCellNotInVtgateCells(t *testing.T) {
+	target := &querypb.Target{Keyspace: "k", Shard: "s", TabletType: topodatapb.TabletType_REPLICA}
+
+	for _, tabletCells := range [][]string{{"zone1", "zone2"}, {"zone1", "zone2", "zone3"}} {
+		b, err := NewTabletBalancer(ModePreferCell, "zone3", []string{"zone1", "zone2"})
+		require.NoError(t, err)
+
+		var tablets []*discovery.TabletHealth
+		for _, cell := range tabletCells {
+			tablets = append(tablets, createTestTablet(cell))
+		}
+
+		var picked *discovery.TabletHealth
+		require.NotPanics(t, func() {
+			picked = b.Pick(target, tablets)
+		})
+		assert.Contains(t, tablets, picked)
 	}
 }
