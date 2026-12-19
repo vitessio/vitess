@@ -7531,5 +7531,216 @@
         "user.user"
       ]
     }
+  },
+  {
+    "comment": "empty nullable write target must not use reference route for UPDATE",
+    "query": "update ref r left join (user u join user_extra ue on ue.user_id = u.id and 1 = 0) on u.col = r.col set u.col = 1",
+    "plan": {
+      "Type": "Local",
+      "QueryType": "UPDATE",
+      "Original": "update ref r left join (user u join user_extra ue on ue.user_id = u.id and 1 = 0) on u.col = r.col set u.col = 1",
+      "Instructions": {
+        "OperatorType": "Update",
+        "Variant": "None",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "Query": "update ref as r left join (`user` as u, user_extra as ue) on u.col = r.col and (1 = 0 and ue.user_id = u.id) set u.col = 1"
+      },
+      "TablesUsed": [
+        "user.ref",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "empty nullable write target must not use reference route for DELETE",
+    "query": "delete u from ref r left join (user u join user_extra ue on ue.user_id = u.id and 1 = 0) on u.col = r.col",
+    "plan": {
+      "Type": "Local",
+      "QueryType": "DELETE",
+      "Original": "delete u from ref r left join (user u join user_extra ue on ue.user_id = u.id and 1 = 0) on u.col = r.col",
+      "Instructions": {
+        "OperatorType": "Delete",
+        "Variant": "None",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "Query": "delete u from ref as r left join (`user` as u, user_extra as ue) on u.col = r.col and (1 = 0 and ue.user_id = u.id)"
+      },
+      "TablesUsed": [
+        "user.ref",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "INSERT SELECT cannot scatter replicated reference rows",
+    "query": "insert into user_extra(user_id, col) select u.id, e.id from ref u left join (user e join user_extra ue on ue.user_id = e.id) on e.col = u.col",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "INSERT",
+      "Original": "insert into user_extra(user_id, col) select u.id, e.id from ref u left join (user e join user_extra ue on ue.user_id = e.id) on e.col = u.col",
+      "Instructions": {
+        "OperatorType": "Insert",
+        "Variant": "Select",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "AutoIncrement": "select next :n /* INT64 */ values from seq:Offset(2)",
+        "InputAsNonStreaming": true,
+        "VindexOffsetFromSelect": {
+          "user_index": "[0]"
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Join",
+            "Variant": "LeftJoin",
+            "JoinColumnIndexes": "L:0,R:0",
+            "JoinVars": {
+              "u_col": 1
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Reference",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select u.id, u.col from ref as u where 1 != 1",
+                "Query": "select u.id, u.col from ref as u lock in share mode"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.id from `user` as e, user_extra as ue where 1 != 1",
+                "Query": "select e.id from `user` as e, user_extra as ue where e.col = :u_col and ue.user_id = e.id lock in share mode"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.ref",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "cross-keyspace INSERT SELECT cannot scatter replicated reference rows",
+    "query": "insert into main.unsharded(id, col) select r.id, e.id from user.ref as r left join (user.user as e join user.user_extra as ue on ue.user_id = e.id and e.id != 2) on r.col = e.col",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "INSERT",
+      "Original": "insert into main.unsharded(id, col) select r.id, e.id from user.ref as r left join (user.user as e join user.user_extra as ue on ue.user_id = e.id and e.id != 2) on r.col = e.col",
+      "Instructions": {
+        "OperatorType": "Insert",
+        "Variant": "Select",
+        "Keyspace": {
+          "Name": "main",
+          "Sharded": false
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Join",
+            "Variant": "LeftJoin",
+            "JoinColumnIndexes": "L:0,R:0",
+            "JoinVars": {
+              "r_col": 1
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Reference",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select r.id, r.col from ref as r where 1 != 1",
+                "Query": "select r.id, r.col from ref as r lock in share mode"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.id from `user` as e, user_extra as ue where 1 != 1",
+                "Query": "select e.id from `user` as e, user_extra as ue where e.id != 2 and e.col = :r_col and ue.user_id = e.id lock in share mode"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "main.unsharded",
+        "user.ref",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "empty nullable input still updates preserved rows on all shards",
+    "query": "update user u left join (user e join user_extra ue on ue.user_id = e.id and ue.col = null) on e.id = u.id set u.col = 1",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "UPDATE",
+      "Original": "update user u left join (user e join user_extra ue on ue.user_id = e.id and ue.col = null) on e.id = u.id set u.col = 1",
+      "Instructions": {
+        "OperatorType": "Update",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "Query": "update `user` as u left join (`user` as e, user_extra as ue) on e.id = u.id and (ue.col = null and ue.user_id = e.id) set u.col = 1"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "preserved-side DELETE filter retains point routing with empty nullable input",
+    "query": "delete u from user u left join (user e join user_extra ue on ue.user_id = e.id and ue.col = null) on e.id = u.id where u.id = 7",
+    "plan": {
+      "Type": "MultiShard",
+      "QueryType": "DELETE",
+      "Original": "delete u from user u left join (user e join user_extra ue on ue.user_id = e.id and ue.col = null) on e.id = u.id where u.id = 7",
+      "Instructions": {
+        "OperatorType": "Delete",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "KsidLength": 1,
+        "KsidVindex": "user_index",
+        "OwnedVindexQuery": "select u.Id, u.`Name`, u.Costly from `user` as u left join (`user` as e, user_extra as ue) on e.id = u.id and (ue.col = null and ue.user_id = e.id) where u.id = 7 for update",
+        "Query": "delete u from `user` as u left join (`user` as e, user_extra as ue) on e.id = u.id and (ue.col = null and ue.user_id = e.id) where u.id = 7",
+        "Values": [
+          "7"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
   }
 ]
