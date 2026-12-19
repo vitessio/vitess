@@ -173,9 +173,10 @@ type Store[K cachekey, V cacheval] struct {
 	tailUpdate   bool
 	doorkeeper   bool
 
-	mlock       sync.Mutex
-	readCounter atomic.Uint32
-	open        atomic.Bool
+	mlock           sync.Mutex
+	readCounter     atomic.Uint32
+	open            atomic.Bool
+	maintenanceDone chan struct{}
 }
 
 func NewStore[K cachekey, V cacheval](maxsize int64, doorkeeper bool) *Store[K, V] {
@@ -208,7 +209,7 @@ func NewStore[K cachekey, V cacheval](maxsize int64, doorkeeper bool) *Store[K, 
 		s.shards = append(s.shards, NewShard[K, V](uint(dequeSize), doorkeeper))
 	}
 
-	go s.maintenance()
+	s.startMaintenance()
 	s.open.Store(true)
 	return s
 }
@@ -218,7 +219,12 @@ func (s *Store[K, V]) EnsureOpen() {
 		return
 	}
 	s.writebuf = make(chan WriteBufItem[K, V], s.writebufsize)
-	go s.maintenance()
+	s.startMaintenance()
+}
+
+func (s *Store[K, V]) startMaintenance() {
+	s.maintenanceDone = make(chan struct{})
+	go s.maintenance(s.writebuf, s.maintenanceDone)
 }
 
 func (s *Store[K, V]) getFromShard(key K, hash uint64, shard *Shard[K, V], epoch uint32) (V, bool) {
@@ -506,6 +512,18 @@ func (s *Store[K, V]) drainRead() {
 	s.readCounter.Store(0)
 }
 
+// isMapped reports whether the entry's shard still maps its key to this entry.
+// A NEW for an entry that a Delete or Close already dropped from the hashmap
+// must not be admitted, even if the Delete's REMOVE hasn't been processed yet.
+func (s *Store[K, V]) isMapped(entry *Entry[K, V]) bool {
+	_, index := s.index(entry.key)
+	shard := s.shards[index]
+	shard.mu.RLock()
+	defer shard.mu.RUnlock()
+	exist, ok := shard.get(entry.key)
+	return ok && exist == entry
+}
+
 func (s *Store[K, V]) maintenanceItem(item WriteBufItem[K, V]) {
 	s.mlock.Lock()
 	defer s.mlock.Unlock()
@@ -518,7 +536,7 @@ func (s *Store[K, V]) maintenanceItem(item WriteBufItem[K, V]) {
 	// lock free because store API never read/modify entry metadata
 	switch item.code {
 	case NEW:
-		if entry.removed {
+		if entry.removed || !s.isMapped(entry) {
 			return
 		}
 		evicted := s.policy.Set(entry)
@@ -552,9 +570,10 @@ func (s *Store[K, V]) maintenanceItem(item WriteBufItem[K, V]) {
 	}
 }
 
-func (s *Store[K, V]) maintenance() {
+func (s *Store[K, V]) maintenance(writebuf <-chan WriteBufItem[K, V], done chan<- struct{}) {
 	tick := time.NewTicker(500 * time.Millisecond)
 	defer tick.Stop()
+	defer close(done)
 
 	for {
 		select {
@@ -563,7 +582,7 @@ func (s *Store[K, V]) maintenance() {
 			s.policy.UpdateThreshold()
 			s.mlock.Unlock()
 
-		case item, ok := <-s.writebuf:
+		case item, ok := <-writebuf:
 			if !ok {
 				return
 			}
@@ -593,10 +612,41 @@ func (s *Store[K, V]) Close() {
 		panic("theine.Store: double close")
 	}
 
-	for _, s := range s.shards {
-		s.mu.Lock()
-		clear(s.hashmap)
-		s.mu.Unlock()
-	}
 	close(s.writebuf)
+	<-s.maintenanceDone
+
+	// Entries left in the policy can no longer be looked up, but they would still
+	// win admission against new entries for the same keys after EnsureOpen.
+	s.mlock.Lock()
+	defer s.mlock.Unlock()
+
+	// A Get, Set or Delete that found an entry before the hashmaps are cleared can
+	// still hand it to the policy after EnsureOpen. Unlink the old entries from the
+	// SLRU so late reads and updates ignore them; a late NEW is rejected because the
+	// entry is no longer mapped.
+	for _, l := range []*List[K, V]{s.policy.slru.probation, s.policy.slru.protected} {
+		for e := l.Front(); e != nil; e = l.Front() {
+			l.remove(e)
+		}
+	}
+	s.policy.reset()
+	for {
+		if _, ok := s.readbuf.Pop(); !ok {
+			break
+		}
+	}
+	s.readCounter.Store(0)
+	s.tailUpdate = false
+
+	for _, shard := range s.shards {
+		shard.mu.Lock()
+		clear(shard.hashmap)
+		shard.deque.Clear()
+		shard.qlen = 0
+		shard.counter = 0
+		if shard.doorkeeper != nil {
+			shard.doorkeeper.Reset()
+		}
+		shard.mu.Unlock()
+	}
 }
