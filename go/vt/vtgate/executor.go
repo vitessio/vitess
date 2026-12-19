@@ -1432,6 +1432,10 @@ func (e *Executor) getCachedOrBuildPlan(
 	if err != nil {
 		return nil, false, nil, err
 	}
+	if execStmt, ok := stmt.(*sqlparser.ExecuteStmt); ok {
+		// An EXECUTE has no comments of its own, so its QUERY_TIMEOUT_MS comes from the statement it runs.
+		qh.Timeout = e.preparedStatementTimeout(vcursor, execStmt)
+	}
 
 	if qh.ForeignKeyChecks == nil {
 		qh.ForeignKeyChecks = vcursor.SafeSession.ForeignKeyChecks()
@@ -1482,6 +1486,24 @@ func (e *Executor) getCachedOrBuildPlan(
 	}
 	plan, err = e.buildStatement(ctx, vcursor, query, stmt, reservedVars, bindVarNeeds, qh, paramsCount)
 	return plan, false, stmt, err
+}
+
+// preparedStatementTimeout returns the QUERY_TIMEOUT_MS directive of the statement that execStmt runs, or nil if it
+// has none. An unknown statement or one that doesn't parse returns nil, and planning the EXECUTE reports the error.
+func (e *Executor) preparedStatementTimeout(vcursor *econtext.VCursorImpl, execStmt *sqlparser.ExecuteStmt) *int {
+	prepareData := vcursor.GetPrepareData(execStmt.Name.Lowered())
+	if prepareData == nil {
+		return nil
+	}
+	stmt, err := e.env.Parser().Parse(prepareData.GetPrepareStatement())
+	if err != nil {
+		return nil
+	}
+	qh, err := sqlparser.BuildQueryHints(stmt)
+	if err != nil {
+		return nil
+	}
+	return qh.Timeout
 }
 
 func buildPlanKey(ctx context.Context, vcursor *econtext.VCursorImpl, query string, setVarComment string) engine.PlanKey {

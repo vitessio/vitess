@@ -201,6 +201,28 @@ func TestQueryTimeoutStreaming(t *testing.T) {
 	require.ErrorContains(t, err, "DeadlineExceeded")
 }
 
+// TestQueryTimeoutPreparedStatement checks that an EXECUTE of a SQL PREPARE
+// takes its timeout from the QUERY_TIMEOUT_MS of the statement that it runs,
+// over the session's query_timeout, whether the query is streamed or not.
+func TestQueryTimeoutPreparedStatement(t *testing.T) {
+	mcmp, closer := start(t)
+	defer closer()
+
+	utils.Exec(t, mcmp.VtConn, "insert into t1(id1, id2) values (1,2)")
+	utils.Exec(t, mcmp.VtConn, "set query_timeout = 100")
+	utils.Exec(t, mcmp.VtConn, "prepare longer from 'select /*vt+ QUERY_TIMEOUT_MS=500 */ sleep(0.2) from t1 where id1 = 1'")
+	utils.Exec(t, mcmp.VtConn, "prepare shorter from 'select /*vt+ QUERY_TIMEOUT_MS=20 */ sleep(0.08) from t1 where id1 = 1'")
+	for _, workload := range []string{"oltp", "olap"} {
+		t.Run(workload, func(t *testing.T) {
+			utils.Exec(t, mcmp.VtConn, "set workload = "+workload)
+			// sleep takes seconds, so 0.2 is 200ms, past the session's 100ms
+			utils.Exec(t, mcmp.VtConn, "execute longer")
+			_, err := utils.ExecAllowError(t, mcmp.VtConn, "execute shorter")
+			require.ErrorContains(t, err, "DeadlineExceeded")
+		})
+	}
+}
+
 // TestOverallQueryTimeout tests that the query timeout is applied to the overall execution of a query
 // and not just individual routes.
 func TestOverallQueryTimeout(t *testing.T) {
