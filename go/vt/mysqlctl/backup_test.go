@@ -1112,9 +1112,12 @@ func TestExecuteBackupInitSQL(t *testing.T) {
 			Logger: logutil.NewMemoryLogger(),
 		}
 
-		err := ExecuteBackupInitSQL(t.Context(), params)
+		reset, err := ExecuteBackupInitSQL(t.Context(), params)
 		require.NoError(t, err)
 		assert.False(t, superReadOnlyDuringQueries, "super_read_only should be disabled during query execution")
+		assert.False(t, mysqld.SuperReadOnly.Load(), "super_read_only should remain disabled until the caller resets it")
+		require.NotNil(t, reset)
+		require.NoError(t, reset())
 		assert.True(t, mysqld.SuperReadOnly.Load(), "super_read_only should be reset to true after queries complete")
 	})
 
@@ -1139,8 +1142,9 @@ func TestExecuteBackupInitSQL(t *testing.T) {
 			Logger: logutil.NewMemoryLogger(),
 		}
 
-		err := ExecuteBackupInitSQL(t.Context(), params)
+		reset, err := ExecuteBackupInitSQL(t.Context(), params)
 		require.NoError(t, err)
+		assert.Nil(t, reset)
 		assert.False(t, mysqld.SuperReadOnly.Load(), "super_read_only should remain false")
 	})
 
@@ -1170,8 +1174,11 @@ func TestExecuteBackupInitSQL(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel() // Cancel immediately to simulate parent context cancellation
 
-		err := ExecuteBackupInitSQL(ctx, params)
+		reset, err := ExecuteBackupInitSQL(ctx, params)
 		require.NoError(t, err) // Should not error because FailOnError is false
+		if reset != nil {
+			require.NoError(t, reset())
+		}
 
 		// Check that the appropriate log message was generated.
 		found := false
@@ -1197,7 +1204,10 @@ func TestExecuteBackupInitSQL(t *testing.T) {
 			}
 
 			ctx := t.Context()
-			err := ExecuteBackupInitSQL(ctx, tc.params)
+			reset, err := ExecuteBackupInitSQL(ctx, tc.params)
+			if reset != nil {
+				require.NoError(t, reset())
+			}
 
 			if tc.wantErr {
 				require.Error(t, err)

@@ -666,6 +666,85 @@ func TestBackupPrimaryWithoutReplicationConfiguration(t *testing.T) {
 	assert.Len(t, handle.EndBackupCalls, 1)
 }
 
+// TestBackupInitSQLReadOnlyReset checks that init SQL cleanup restores replicas
+// but never makes a tablet promoted during the queries read-only again.
+func TestBackupInitSQLReadOnlyReset(t *testing.T) {
+	for _, engineMode := range []string{backupModeOnline, backupModeOffline} {
+		t.Run(engineMode, func(t *testing.T) {
+			for _, tc := range []struct {
+				name     string
+				promote  bool
+				queryErr error
+				cancel   bool
+			}{
+				{name: "replica"},
+				{name: "promoted", promote: true},
+				{name: "replica query failure", queryErr: errors.New("injected init SQL failure")},
+				{name: "promoted query failure", promote: true, queryErr: errors.New("injected init SQL failure")},
+				{name: "replica canceled", queryErr: context.Canceled, cancel: true},
+				{name: "promoted canceled", promote: true, queryErr: context.Canceled, cancel: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+					useFakeBackupStorage(t)
+					engine := mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine)
+					engine.ShouldDrainForBackupReturn = engineMode == backupModeOffline
+					_, err := fake.SetSuperReadOnly(ctx, true)
+					require.NoError(t, err)
+					backupCtx, cancel := context.WithCancel(ctx)
+					t.Cleanup(cancel)
+					const query = "OPTIMIZE TABLE t"
+					fake.ExpectedExecuteSuperQueryList = []string{query}
+					if tc.queryErr != nil {
+						fake.ExecuteSuperQueryErrorMap = map[string]error{query: tc.queryErr}
+					}
+					ranQueries := false
+					fake.ExecuteSuperQueryListCallback = func() {
+						fake.ExecuteSuperQueryListCallback = nil
+						ranQueries = true
+						assert.False(t, fake.SuperReadOnly.Load())
+						if tc.promote {
+							_, err := tm.PromoteReplica(ctx, true)
+							require.NoError(t, err)
+							require.Equal(t, topodatapb.TabletType_PRIMARY, tm.Tablet().Type)
+						}
+						if tc.cancel {
+							cancel()
+						}
+					}
+
+					err = tm.Backup(backupCtx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{
+						// Allow the draining engine to back up a tablet promoted
+						// during initialization, independently of admission checks.
+						AllowPrimary: true,
+						BackupEngine: new(primaryDrainEngine),
+						InitSql: &tabletmanagerdatapb.BackupRequest_InitSQL{
+							Queries:     []string{query},
+							TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA},
+							Timeout:     &vttime.Duration{Seconds: 30},
+							FailOnError: true,
+						},
+					})
+					if tc.queryErr != nil {
+						require.ErrorContains(t, err, tc.queryErr.Error())
+						assert.Empty(t, engine.ExecuteBackupCalls)
+					} else {
+						require.NoError(t, err)
+						assert.Len(t, engine.ExecuteBackupCalls, 1)
+					}
+					assert.True(t, ranQueries)
+					assert.Equal(t, !tc.promote, fake.SuperReadOnly.Load())
+					readOnly, err := fake.IsReadOnly(ctx)
+					require.NoError(t, err)
+					assert.Equal(t, !tc.promote, readOnly)
+					require.NoError(t, tm.lock(ctx))
+					tm.unlock()
+				})
+			}
+		})
+	}
+}
+
 // TestBackupBeginsBeforeInitSQL checks that a backup begins before its init SQL
 // queries run: a backup refused because another one is running runs none of
 // them, the tablet reports the backup while they run, and a backup whose init
