@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"runtime"
 	"slices"
 	"strconv"
@@ -1219,13 +1220,102 @@ func shardCustomer(t *testing.T, testReverse bool, cells []*Cell, sourceCellOrAl
 			switchReads(t, workflowType, cellNames, ksWorkflow, true)
 			printShardPositions(vc, ksShards)
 
-			// A ReverseTraffic that fails, here because the reverse workflow
-			// cannot catch up, must leave the workflow in place.
+			// ReverseTraffic refuses a stopped reverse workflow, before it
+			// stops writes.
 			reverseWorkflow := workflow + "_reverse"
 			err = vc.VtctldClient.ExecuteCommand("Workflow", "--keyspace", defaultSourceKs, "stop", "--workflow", reverseWorkflow)
 			require.NoError(t, err)
 			out, err := vc.VtctldClient.ExecuteCommandWithOutput(workflowType, "--workflow", workflow, "--target-keyspace", defaultTargetKs,
 				"ReverseTraffic", "--tablet-types=primary", "--timeout=10s")
+			require.Error(t, err)
+			require.Contains(t, out, "workflow is stopped")
+			err = vc.VtctldClient.ExecuteCommand("Workflow", "--keyspace", defaultSourceKs, "start", "--workflow", reverseWorkflow)
+			require.NoError(t, err)
+			require.NoError(t, waitForWorkflowState(vc, defaultSourceKs+"."+reverseWorkflow, binlogdatapb.VReplicationWorkflowState_Running.String()))
+
+			// A ReverseTraffic that fails, here because the reverse workflow
+			// cannot catch up, must leave the workflow in place. We lock the
+			// customer table on the source primary, which the reverse workflow
+			// replicates into, and write a row to the target so that it cannot
+			// apply it. The reverse workflow is blocked on the table lock, so we
+			// run ReverseTraffic in a goroutine. --timeout only starts in the
+			// catch-up wait, after the steps before it, so we keep the table
+			// locked until vtctld logs that it is canceling the switch, which it
+			// does once that wait has timed out.
+			productConn, err := productTab.TabletConn(defaultSourceKs, true)
+			require.NoError(t, err)
+			defer productConn.Close()
+			execQuery(t, productConn, "lock table customer read")
+			// Unlock the table only once, and return any error so that we assert on
+			// it outside the sync.Once: a failed assertion inside it would exit the
+			// goroutine, which sync.Once does not expect.
+			var unlockOnce sync.Once
+			var unlockErr error
+			unlockTable := func() error {
+				unlockOnce.Do(func() {
+					_, unlockErr = productConn.ExecuteFetch("unlock tables", 1, false)
+				})
+				return unlockErr
+			}
+			defer func() {
+				assert.NoError(t, unlockTable())
+			}()
+			_, err = execVtgateQuery(vtgateConn, defaultTargetKs, "insert into customer(cid, name) values(2000, 'reverseCatchupCustomer')")
+			require.NoError(t, err)
+			vtctldLog, err := os.ReadFile(vc.Vtctld.ErrorLog)
+			require.NoError(t, err)
+			vtctldLogOffset := len(vtctldLog)
+			cancelStarted := fmt.Sprintf("cancelMigration (%s): starting", reverseWorkflow)
+			reverseTimeout := 10 * time.Second
+			// --timeout bounds each phase of the switch, so we also bound the whole
+			// command, which otherwise defaults to an hour.
+			reverseActionTimeout := reverseTimeout + defaultTimeout
+			reverseCtx, killReverse := context.WithCancel(context.Background())
+			reverseDone := make(chan struct{})
+			var reverseOut string
+			var reverseErr error
+			go func() {
+				defer close(reverseDone)
+				reverseOut, reverseErr = vc.VtctldClient.ExecuteCommandWithOutputContext(reverseCtx, workflowType, "--workflow", workflow,
+					"--target-keyspace", defaultTargetKs, "ReverseTraffic", "--tablet-types=primary", "--timeout", reverseTimeout.String(),
+					"--action-timeout", reverseActionTimeout.String())
+			}()
+			// If the test fails before the command exits, kill it and wait for it,
+			// before the table is unlocked.
+			defer func() {
+				killReverse()
+				<-reverseDone
+			}()
+			canceling := false
+			waitDeadline := time.After(reverseTimeout + defaultTimeout)
+		waitForCancel:
+			for {
+				select {
+				case <-reverseDone:
+					break waitForCancel
+				case <-waitDeadline:
+					break waitForCancel
+				case <-time.After(100 * time.Millisecond):
+					if vtctldLog, rerr := os.ReadFile(vc.Vtctld.ErrorLog); rerr == nil && len(vtctldLog) > vtctldLogOffset &&
+						strings.Contains(string(vtctldLog[vtctldLogOffset:]), cancelStarted) {
+						canceling = true
+						break waitForCancel
+					}
+				}
+			}
+			require.NoError(t, unlockTable())
+			// The command exits by its --action-timeout at the latest. If it does not,
+			// we kill it and fail.
+			select {
+			case <-reverseDone:
+			case <-time.After(reverseActionTimeout + defaultTimeout):
+				killReverse()
+				<-reverseDone
+				require.FailNow(t, "ReverseTraffic did not finish", "it did not exit within its action timeout of %v and was killed: %s",
+					reverseActionTimeout, reverseOut)
+			}
+			out, err = reverseOut, reverseErr
+			require.True(t, canceling, "ReverseTraffic did not cancel the switch after its catch-up wait timed out: %s", out)
 			require.Error(t, err)
 			require.Contains(t, out, "failed to sync up replication between the source and target")
 			out, err = vc.VtctldClient.ExecuteCommandWithOutput("Workflow", "--keyspace", defaultTargetKs, "show", "--workflow", workflow)
@@ -1239,6 +1329,9 @@ func shardCustomer(t *testing.T, testReverse bool, cells []*Cell, sourceCellOrAl
 			}
 			// Canceling the switch restarted the reverse workflow.
 			require.NoError(t, waitForWorkflowState(vc, defaultSourceKs+"."+reverseWorkflow, binlogdatapb.VReplicationWorkflowState_Running.String()))
+			// Remove the row we wrote, as later checks count the customer rows.
+			_, err = execVtgateQuery(vtgateConn, defaultTargetKs, "delete from customer where cid = 2000")
+			require.NoError(t, err)
 
 			switchWrites(t, workflowType, ksWorkflow, true)
 
