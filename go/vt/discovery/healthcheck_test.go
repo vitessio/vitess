@@ -2057,6 +2057,8 @@ type fakeConn struct {
 
 	mu       sync.Mutex
 	canceled bool
+	// healthCalls counts the calls to StreamHealth.
+	healthCalls atomic.Int64
 }
 
 func createFakeConn(tablet *topodatapb.Tablet, c chan *querypb.StreamHealthResponse) *fakeConn {
@@ -2075,6 +2077,7 @@ func createFakeConn(tablet *topodatapb.Tablet, c chan *querypb.StreamHealthRespo
 
 // StreamHealth implements queryservice.QueryService.
 func (fc *fakeConn) StreamHealth(ctx context.Context, callback func(shr *querypb.StreamHealthResponse) error) error {
+	fc.healthCalls.Add(1)
 	if fc.fixedResult != nil {
 		return callback(fc.fixedResult)
 	}
