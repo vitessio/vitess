@@ -1128,10 +1128,19 @@ func keepWorkflowLocksAlive(
 // of the locks already held, and the wait for it can outlast their lease. With
 // the etcd topo, this first check also renews the leases that are still alive.
 //
-// A failed check after that is logged but not acted on: the caller's next
-// topo update under the lock checks it again and fails. The checks continue,
-// so a check that fails only because the topo is briefly unavailable can still
-// renew the lease once the topo is back.
+// A failed check after that is logged but, on purpose, not acted on. With the
+// etcd topo, the checks continue, so a check that fails only because etcd is
+// briefly unavailable can still renew the lease once etcd is back, and the
+// lease is lost for good only once the checks have failed for about a lease
+// TTL. The action then carries on without the lock: the DROPs in flight, the
+// tables that each shard has still to drop, and its later steps up to the
+// first topo update that checks the lock, such as the denied tables update,
+// which fails. Some cleanups, such as a Reshard's and a Migrate's, make no
+// such update, and their unlock fails instead, which unlockKeyspace returns.
+// Cancelling the action once the lease is gone would stop its remaining steps
+// sooner, but not the DROPs in flight. Those steps touch only the workflow's
+// own tables, shards and streams, and the vschema update is version checked,
+// so they are left to finish, and the lost lock is reported at the end.
 //
 // The caller must call stop before it releases the locks. stop cancels an
 // in-flight check rather than wait for it, so that a topo that doesn't answer
