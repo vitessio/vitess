@@ -18,7 +18,11 @@ package tabletserver
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"expvar"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -44,6 +48,7 @@ import (
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/streamlog"
 	"vitess.io/vitess/go/vt/dbconfigs"
+	"vitess.io/vitess/go/vt/log/logtest"
 	"vitess.io/vitess/go/vt/tableacl"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/planbuilder"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/rules"
@@ -88,6 +93,103 @@ func TestStrictMode(t *testing.T) {
 	qe = NewQueryEngine(env, se)
 	require.NoError(t, qe.Open())
 	qe.Close()
+}
+
+// TestLowerCaseTableNamesCheck checks that opening the query engine publishes
+// MySQL's lower_case_table_names in the MysqlLowerCaseTableNames gauge (-1
+// before the first read and after a failed read), warns when it is other than
+// 0, and opens either way.
+func TestLowerCaseTableNamesCheck(t *testing.T) {
+	const (
+		query          = "select @@global.lower_case_table_names"
+		unsupportedMsg = "MySQL runs with lower_case_table_names other than 0, which Vitess does not support in production"
+		readFailedMsg  = "Could not read @@global.lower_case_table_names"
+	)
+	lctnResult := func(value int64) *sqltypes.Result {
+		return &sqltypes.Result{
+			Fields: []*querypb.Field{{Type: sqltypes.Int64}},
+			Rows:   [][]sqltypes.Value{{sqltypes.NewInt64(value)}},
+		}
+	}
+	// The engine's exporter publishes the gauge under its own name, next to
+	// those of the other engines the package's tests create.
+	const exporterName = "LowerCaseTableNamesTest"
+	gauge := func(t *testing.T) int64 {
+		v := expvar.Get("MysqlLowerCaseTableNames")
+		require.NotNil(t, v)
+		var values map[string]int64
+		require.NoError(t, json.Unmarshal([]byte(v.String()), &values))
+		value, ok := values[exporterName]
+		require.True(t, ok, "no %s value in %s", exporterName, v.String())
+		return value
+	}
+	newQueryEngine := func(t *testing.T, db *fakesqldb.DB) *QueryEngine {
+		cfg := tabletenv.NewDefaultConfig()
+		cfg.DB = newDBConfigs(db)
+		env := tabletenv.NewEnv(vtenv.NewTestEnv(), cfg, exporterName)
+		qe := NewQueryEngine(env, schema.NewEngine(env))
+		assert.EqualValues(t, -1, gauge(t), "before the engine opens")
+		return qe
+	}
+	openQueryEngine := func(t *testing.T, qe *QueryEngine) {
+		require.NoError(t, qe.Open())
+		qe.Close()
+	}
+
+	for _, value := range []int64{1, 2} {
+		t.Run(fmt.Sprintf("lower_case_table_names=%d", value), func(t *testing.T) {
+			db := fakesqldb.New(t)
+			defer db.Close()
+			schematest.AddDefaultQueries(db)
+			db.AddQuery(query, lctnResult(value))
+			logs := logtest.Capture(t, slog.LevelWarn)
+
+			openQueryEngine(t, newQueryEngine(t, db))
+
+			record := logs.Record(t, unsupportedMsg)
+			assert.EqualValues(t, value, record["lower_case_table_names"])
+			assert.Equal(t, value, gauge(t))
+		})
+	}
+
+	t.Run("lower_case_table_names=0", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		defer db.Close()
+		schematest.AddDefaultQueries(db)
+		db.AddQuery(query, lctnResult(0))
+		logs := logtest.Capture(t, slog.LevelWarn)
+
+		openQueryEngine(t, newQueryEngine(t, db))
+
+		for _, record := range logs.Records(t) {
+			assert.NotEqual(t, unsupportedMsg, record["msg"])
+			assert.NotEqual(t, readFailedMsg, record["msg"])
+		}
+		assert.EqualValues(t, 0, gauge(t))
+	})
+
+	// A failed read resets the gauge to -1 rather than leaving the value that
+	// the engine read when it opened before.
+	t.Run("read fails", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		defer db.Close()
+		schematest.AddDefaultQueries(db)
+		db.AddQuery(query, lctnResult(1))
+		qe := newQueryEngine(t, db)
+		openQueryEngine(t, qe)
+		require.EqualValues(t, 1, gauge(t))
+
+		db.AddRejectedQuery(query, errors.New("lower_case_table_names unavailable"))
+		logs := logtest.Capture(t, slog.LevelWarn)
+
+		openQueryEngine(t, qe)
+
+		logs.Record(t, readFailedMsg)
+		for _, record := range logs.Records(t) {
+			assert.NotEqual(t, unsupportedMsg, record["msg"])
+		}
+		assert.EqualValues(t, -1, gauge(t))
+	})
 }
 
 func TestGetPlanPanicDuetoEmptyQuery(t *testing.T) {

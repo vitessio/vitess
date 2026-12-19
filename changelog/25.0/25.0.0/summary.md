@@ -83,6 +83,7 @@
         - [A dormant tablet throttler refreshes its tablet inventory once a minute](#vttablet-throttler-dormant-inventory-refresh)
         - [New `DDLCommitWait` type in the `Waits` timings](#vttablet-ddl-commit-wait-timings)
         - [Replication initialization is serialized with reparents](#vttablet-replication-init-shard-lock)
+        - [Warning for MySQL servers with `lower_case_table_names` other than 0](#vttablet-lower-case-table-names-warning)
     - **[VTCtld](#minor-changes-vtctld)**
         - [MySQL version-aware reparent candidate election](#vtctld-version-aware-reparent)
     - **[Backup/Restore](#minor-changes-backup)**
@@ -1037,6 +1038,28 @@ See [#21887](https://github.com/vitessio/vitess/pull/21887) for details.
 A replica now initializes replication at startup, and after a restore, under the shard lock, so a tablet that restarts or finishes a restore while an `EmergencyReparentShard` holds the shard lock no longer reconnects to the old primary. If another operation holds the lock for longer than the new `--init-replication-lock-wait` flag (default `1s`), the replica leaves replication unchanged and stays `NOT_SERVING` until VTOrc, a reparent or an operator starts replication; VTOrc has been required since v16. Replicas that restart together contend for the lock as well. The new `ReplicationInitDeferred` gauge is `1` while a replica waits this way. A longer wait lets replicas that restart together take turns, but a reparent that holds the lock can wait as long for the tablet's RPCs, so keep it well below the reparent's `--wait-replicas-timeout`. A tablet that waits out a reparent also initializes right after the reparent releases the lock, while the shard record can still name the old primary until the new primary publishes itself ([#21670](https://github.com/vitessio/vitess/issues/21670)): it then fails to start if the old primary doesn't answer, or can replicate from it if it does.
 
 See [#21802](https://github.com/vitessio/vitess/pull/21802) for details.
+
+#### <a id="vttablet-lower-case-table-names-warning"/>Warning for MySQL servers with `lower_case_table_names` other than 0</a>
+
+Vitess supports only `lower_case_table_names=0` in production, MySQL's default on Linux, and every MySQL server in a production Vitess cluster has to use it. Vitess compares database and table names exactly, as MySQL does with that setting. With `1` or `2`, MySQL also accepts a name that differs only in case, which the VSchema, routing rules, table ACLs and query rules do not match.
+
+VTTablet now logs a warning when its MySQL server runs with another value. The new `MysqlLowerCaseTableNames` gauge reports the value, so operators can find the tablets whose MySQL server runs with `1` or `2`; it is `-1` while VTTablet has not read the value or could not read it. VTTablet only warns, because some development setups, such as local clusters on macOS, run with `1` or `2`:
+
+- With `2`, MySQL stores names as they are written and compares them in lowercase. It is MySQL's default on macOS, where MySQL refuses to initialize a data directory with `0` on a case-insensitive volume, which APFS volumes are by default.
+- With `1`, MySQL stores names in lowercase and compares them in lowercase. It is MySQL's default on Windows, and it works on any file system, so macOS setups can use it instead of `2`.
+
+A development cluster that runs with `1` or `2` may appear to work, but Vitess behaves differently there than it does with `0`, and developers need to be aware of the differences:
+
+- A query can spell a database or table name in a different case. MySQL accepts it, but the VSchema, routing rules, table ACLs and query rules don't match it, so a table ACL or query rule written for the table doesn't apply to that query.
+- Table aliases are case-insensitive.
+
+`lower_case_table_names=0` is the only setting that Vitess supports in production. Make every change, whether to Vitess or to an application and its schema, with `0` in mind, not `1` or `2`, and don't rely on how a development cluster with `1` or `2` behaves.
+
+To run a macOS development cluster with `0`, put `VTDATAROOT` on a case-sensitive APFS volume and set `lower_case_table_names=0` in a file that `EXTRA_MY_CNF` names.
+
+**Impact**: None for servers that run with `lower_case_table_names=0`. A production server that runs with `1` or `2` should be replaced by one that runs with `0`: MySQL only sets `lower_case_table_names` when it initializes its data directory, so this takes a dump and a reload into a new server. Tables keep the lowercase names that `1` stored, so applications have to refer to them in lowercase.
+
+See [#22560](https://github.com/vitessio/vitess/pull/22560) for details.
 
 ### <a id="minor-changes-vtctld"/>VTCtld</a>
 

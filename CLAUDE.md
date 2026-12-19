@@ -16,6 +16,11 @@
 - Use the applicable `vtrpcpb.Code`.
 - Use `vterrors.Wrapf` to add context to an error.
 
+## MySQL configuration
+
+- In production, Vitess supports only `lower_case_table_names=0`, and every MySQL server in a production Vitess cluster must use it. Database, table and view names are case-sensitive and compared exactly, as MySQL does with that setting; only `information_schema` matches case-insensitively (ASCII).
+- Write and review changes for `lower_case_table_names=0`, even when developing against a MySQL server that runs with `1` or `2`. Behavior under `1` or `2` is not a review finding, and it never holds back a fix, a backport or a release note.
+
 ## Release compatibility
 
 - Changes must remain compatible with Vitess versions one major release before and one major release after the current version.
