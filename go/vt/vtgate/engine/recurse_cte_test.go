@@ -25,11 +25,92 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/sqltypes"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/vterrors"
 )
+
+func TestRecurseCTECoercesTermRowsToSeedTypes(t *testing.T) {
+	fields := sqltypes.MakeTestFields("n", "int64")
+	for _, mode := range []string{"execute", "stream", "transaction stream"} {
+		for _, wantFields := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/wantfields=%t", mode, wantFields), func(t *testing.T) {
+				seed := &fakePrimitive{results: []*sqltypes.Result{sqltypes.MakeTestResult(fields, "1")}}
+				term := &fakePrimitive{results: []*sqltypes.Result{
+					{Fields: fields, Rows: []sqltypes.Row{{sqltypes.NewDecimal("1.5")}}},
+					sqltypes.MakeTestResult(fields),
+				}}
+				cte := &RecurseCTE{Seed: seed, Term: term, Vars: map[string]int{"n": 0}}
+				cursor := &noopVCursor{inTx: mode == "transaction stream"}
+				var got *sqltypes.Result
+				var err error
+				if mode == "execute" {
+					got, err = cte.TryExecute(t.Context(), cursor, nil, wantFields)
+				} else {
+					got, err = wrapStreamExecute(cte, cursor, nil, wantFields)
+				}
+				require.NoError(t, err)
+				want := sqltypes.MakeTestResult(fields, "1", "2")
+				if !wantFields {
+					want.Fields = nil
+				}
+				expectResult(t, got, want)
+			})
+		}
+	}
+}
+
+func TestRecurseCTEEnforcesSeedStringWidth(t *testing.T) {
+	fields := []*querypb.Field{{
+		Name:         "n",
+		Type:         sqltypes.Char,
+		Charset:      uint32(collations.CollationUtf8mb4ID),
+		ColumnLength: 4, // CHAR(1) uses four bytes in utf8mb4.
+	}}
+	for _, tc := range []struct {
+		name       string
+		sqlMode    string
+		wantErr    bool
+		wantString string
+	}{
+		{name: "strict", sqlMode: "STRICT_TRANS_TABLES", wantErr: true},
+		{name: "non-strict", wantString: "a"},
+	} {
+		for _, mode := range []string{"execute", "stream"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				seed := &fakePrimitive{results: []*sqltypes.Result{{Fields: fields, Rows: []sqltypes.Row{{sqltypes.MakeTrusted(sqltypes.Char, []byte("1"))}}}}}
+				term := &fakePrimitive{results: []*sqltypes.Result{
+					{Fields: fields, Rows: []sqltypes.Row{{sqltypes.NewVarChar("ab")}}},
+					sqltypes.MakeTestResult(fields),
+				}}
+				cte := &RecurseCTE{Seed: seed, Term: term, Vars: map[string]int{"n": 0}}
+				cursor := &recurseSQLModeVCursor{noopVCursor: &noopVCursor{}, mode: tc.sqlMode}
+				var got *sqltypes.Result
+				var err error
+				if mode == "execute" {
+					got, err = cte.TryExecute(t.Context(), cursor, nil, true)
+				} else {
+					got, err = wrapStreamExecute(cte, cursor, nil, true)
+				}
+				if tc.wantErr {
+					require.ErrorContains(t, err, "Data too long for column 'n'")
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, tc.wantString, got.Rows[1][0].ToString())
+			})
+		}
+	}
+}
+
+type recurseSQLModeVCursor struct {
+	*noopVCursor
+	mode string
+}
+
+func (v *recurseSQLModeVCursor) SQLMode() string { return v.mode }
 
 func TestRecurseDualQuery(t *testing.T) {
 	// Test that the RecurseCTE primitive works as expected.

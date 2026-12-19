@@ -441,6 +441,38 @@ func TestRecursiveUnionAllSeedReturnedOnceWithEmptyTerm(t *testing.T) {
 	}
 }
 
+func TestRecursiveUnionAllCoercesTermToSeedType(t *testing.T) {
+	utils.SkipIfBinaryIsBelowVersion(t, 25, "vtgate")
+	mcmp, closer := start(t)
+	t.Cleanup(closer)
+
+	utils.Exec(t, mcmp.MySQLConn, "insert into ref(id) values (1)")
+	for _, shard := range clusterInstance.Keyspaces[0].Shards {
+		_, err := shard.PrimaryTablet().VttabletProcess.QueryTablet("insert into ref(id) values (1)", keyspaceName, true)
+		require.NoError(t, err)
+	}
+	mcmp.Exec("insert into t1(id1, id2, name) values (1, 1, 'ab')")
+
+	for _, workload := range []string{"oltp", "olap"} {
+		mcmp.Run(workload, func(mcmp *utils.MySQLCompare) {
+			utils.Exec(t, mcmp.VtConn, "set workload = "+workload)
+			numericQuery := "with recursive c as (select id from ref union all select u.id1 + 0.5 from c join t1 u on u.id1 = c.id where c.id < 2) select id from c order by id"
+			require.Contains(t, mcmp.VExplain(numericQuery), "RecurseCTE", "the regression must exercise VTGate recursion")
+			mcmp.AssertMatches(numericQuery, "[[INT64(1)] [INT64(2)]]")
+
+			widthQuery := "with recursive c as (select cast(id as char(1)) as n from ref union all select u.name from c join t1 u on u.id1 = cast(c.n as unsigned) where c.n = '1') select n from c"
+			require.Contains(t, mcmp.VExplain(widthQuery), "RecurseCTE", "the regression must exercise VTGate recursion")
+			_, vtErr := mcmp.VtConn.ExecuteFetch(widthQuery, 100, true)
+			_, mysqlErr := mcmp.MySQLConn.ExecuteFetch(widthQuery, 100, true)
+			var vtSQLError, mysqlSQLError *sqlerror.SQLError
+			require.ErrorAs(t, vtErr, &vtSQLError)
+			require.ErrorAs(t, mysqlErr, &mysqlSQLError)
+			assert.Equal(t, sqlerror.ERDataTooLong, vtSQLError.Number())
+			assert.Equal(t, mysqlSQLError.Number(), vtSQLError.Number())
+		})
+	}
+}
+
 // Each arm fits the configured 2000-row budget; buffering both in a serialized
 // OLAP session must fail before retaining their combined 2002 rows.
 func TestSerializedUnionStreamMemoryLimit(t *testing.T) {

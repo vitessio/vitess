@@ -20,10 +20,16 @@ import (
 	"context"
 	"sync"
 
+	"vitess.io/vitess/go/mysql/collations"
+	"vitess.io/vitess/go/mysql/collations/charset"
+	"vitess.io/vitess/go/mysql/collations/colldata"
+	"vitess.io/vitess/go/mysql/sqlerror"
+	mysqlsqlmode "vitess.io/vitess/go/mysql/sqlmode"
 	"vitess.io/vitess/go/sqltypes"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vtgate/evalengine"
 )
 
 // RecurseCTE is used to represent recursive CTEs
@@ -52,7 +58,9 @@ var _ Primitive = (*RecurseCTE)(nil)
 const maxRecurseDepth = 1000
 
 func (r *RecurseCTE) TryExecute(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, wantfields bool) (*sqltypes.Result, error) {
-	res, err := vcursor.ExecutePrimitive(ctx, r.Seed, bindVars, wantfields)
+	// Seed fields define the recursive CTE's output types, even when the outer
+	// caller does not request field metadata.
+	res, err := vcursor.ExecutePrimitive(ctx, r.Seed, bindVars, true)
 	if err != nil {
 		return nil, err
 	}
@@ -99,12 +107,18 @@ func (r *RecurseCTE) TryExecute(ctx context.Context, vcursor VCursor, bindVars m
 			if err != nil {
 				return nil, err
 			}
+			if err := r.coerceRows(vcursor, res.Fields, rresult.Rows); err != nil {
+				return nil, err
+			}
 			if vcursor.ExceedsMaxMemoryRows(len(res.Rows) + len(rresult.Rows)) {
 				return nil, vterrors.NewErrorf(vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.NetPacketTooLarge, "in-memory row count exceeded allowed limit of %d", vcursor.MaxMemoryRows())
 			}
 			recurseRows = append(recurseRows, rresult.Rows...)
 			res.Rows = append(res.Rows, rresult.Rows...)
 		}
+	}
+	if !wantfields {
+		res.Fields = nil
 	}
 	return res, nil
 }
@@ -129,6 +143,9 @@ func (r *RecurseCTE) TryStreamExecute(ctx context.Context, vcursor VCursor, bind
 	var currentLevelRows int
 	var callbackErr error
 	var memoryErr error
+	var coerceErr error
+	var seedFields []*querypb.Field
+	inSeed := true
 	collect := func(result *sqltypes.Result) error {
 		mu.Lock()
 		defer mu.Unlock()
@@ -142,23 +159,50 @@ func (r *RecurseCTE) TryStreamExecute(ctx context.Context, vcursor VCursor, bind
 			// writes in the same transaction.
 			return nil
 		}
+		if coerceErr != nil {
+			return nil
+		}
 		if callbackErr != nil {
 			return callbackErr
+		}
+		if inSeed && result.Fields != nil {
+			seedFields = result.Fields
+		}
+		if !inSeed {
+			if err := r.coerceRows(vcursor, seedFields, result.Rows); err != nil {
+				coerceErr = err
+				return nil
+			}
 		}
 		if vcursor.ExceedsMaxMemoryRows(currentLevelRows + len(recurseRows) + len(result.Rows)) {
 			memoryErr = vterrors.NewErrorf(vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.NetPacketTooLarge, "in-memory row count exceeded allowed limit of %d", vcursor.MaxMemoryRows())
 			return nil
 		}
 		recurseRows = append(recurseRows, result.Rows...)
-		callbackErr = callback(result)
+		out := result
+		if !wantfields && result.Fields != nil {
+			if len(result.Rows) == 0 {
+				return nil
+			}
+			out = &sqltypes.Result{Rows: result.Rows, RowsAffected: result.RowsAffected, InsertID: result.InsertID}
+		}
+		callbackErr = callback(out)
 		return callbackErr
 	}
-	err := vcursor.StreamExecutePrimitive(ctx, r.Seed, bindVars, wantfields, collect)
+	err := vcursor.StreamExecutePrimitive(ctx, r.Seed, bindVars, true, collect)
+	inSeed = false
 	mu.Lock()
 	deferredErr := memoryErr
+	deferredCoerceErr := coerceErr
 	mu.Unlock()
 	if deferredErr != nil {
 		return deferredErr
+	}
+	if deferredCoerceErr != nil {
+		return deferredCoerceErr
+	}
+	if callbackErr != nil {
+		return callbackErr
 	}
 	if err != nil {
 		mu.Lock()
@@ -167,6 +211,9 @@ func (r *RecurseCTE) TryStreamExecute(ctx context.Context, vcursor VCursor, bind
 			return callbackErr
 		}
 		return err
+	}
+	if callbackErr != nil {
+		return callbackErr
 	}
 
 	// Expand each recursion level iteratively, mirroring the buffered path. Only
@@ -209,9 +256,13 @@ func (r *RecurseCTE) TryStreamExecute(ctx context.Context, vcursor VCursor, bind
 			err := vcursor.StreamExecutePrimitive(ctx, r.Term, combineVars(bindVars, joinVars), false, collect)
 			mu.Lock()
 			deferredErr := memoryErr
+			deferredCoerceErr := coerceErr
 			mu.Unlock()
 			if deferredErr != nil {
 				return deferredErr
+			}
+			if deferredCoerceErr != nil {
+				return deferredCoerceErr
 			}
 			if err != nil {
 				mu.Lock()
@@ -224,6 +275,75 @@ func (r *RecurseCTE) TryStreamExecute(ctx context.Context, vcursor VCursor, bind
 		}
 	}
 	return nil
+}
+
+func (r *RecurseCTE) coerceRows(vcursor VCursor, fields []*querypb.Field, rows []sqltypes.Row) error {
+	if len(fields) == 0 && len(rows) > 0 {
+		return errWrongNumberOfColumnsInSelect
+	}
+	parsedSQLMode, _ := mysqlsqlmode.Parse(vcursor.SQLMode())
+	strict := parsedSQLMode.Expand()&(mysqlsqlmode.StrictTransTables|mysqlsqlmode.StrictAllTables) != 0
+	mode := evalengine.ParseSQLMode(vcursor.SQLMode())
+	for _, row := range rows {
+		if len(row) != len(fields) {
+			return errWrongNumberOfColumnsInSelect
+		}
+		for i, value := range row {
+			field := fields[i]
+			coerced, err := evalengine.CoerceTo(value, evalengine.NewTypeFromField(field), mode)
+			if err != nil {
+				return err
+			}
+			coerced, err = coerceRecurseCTEWidth(vcursor, field, coerced, strict)
+			if err != nil {
+				return err
+			}
+			row[i] = coerced
+		}
+	}
+	return nil
+}
+
+func coerceRecurseCTEWidth(vcursor VCursor, field *querypb.Field, value sqltypes.Value, strict bool) (sqltypes.Value, error) {
+	if value.IsNull() || field.ColumnLength == 0 || !sqltypes.IsTextOrBinary(field.Type) {
+		return value, nil
+	}
+	maxLength := int(field.ColumnLength)
+	if sqltypes.IsText(field.Type) {
+		if collation := colldata.Lookup(collations.ID(field.Charset)); collation != nil {
+			maxWidth := collation.Charset().MaxWidth()
+			if maxWidth > 1 {
+				maxLength /= maxWidth
+			}
+		}
+	}
+	raw := value.Raw()
+	length := len(raw)
+	if sqltypes.IsText(field.Type) {
+		if collation := colldata.Lookup(collations.ID(field.Charset)); collation != nil {
+			length = charset.Length(collation.Charset(), raw)
+		}
+	}
+	if length <= maxLength {
+		return value, nil
+	}
+	if strict {
+		return sqltypes.Value{}, sqlerror.NewSQLErrorf(sqlerror.ERDataTooLong, sqlerror.SSDataTooLong, "Data too long for column '%s' at row 1", field.Name)
+	}
+	if sqltypes.IsText(field.Type) {
+		if collation := colldata.Lookup(collations.ID(field.Charset)); collation != nil {
+			raw = charset.Slice(collation.Charset(), raw, 0, maxLength)
+		} else {
+			raw = raw[:maxLength]
+		}
+	} else {
+		raw = raw[:maxLength]
+	}
+	vcursor.Session().RecordWarning(&querypb.QueryWarning{
+		Code:    uint32(sqlerror.ERWarnDataTruncated),
+		Message: "Data truncated for column '" + field.Name + "' at row 1",
+	})
+	return sqltypes.MakeTrusted(field.Type, raw), nil
 }
 
 // Keep work independent of memory policy and its per-query override. A newly

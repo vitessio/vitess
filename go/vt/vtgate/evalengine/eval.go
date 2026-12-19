@@ -99,6 +99,8 @@ func evalToSQLValueWithType(e eval, resultType Type) sqltypes.Value {
 			return sqltypes.MakeTrusted(tt, strconv.AppendUint(nil, e.u, 10))
 		case *evalFloat:
 			return sqltypes.MakeTrusted(tt, strconv.AppendInt(nil, int64(e.f), 10))
+		case *evalDecimal:
+			return sqltypes.MakeTrusted(tt, strconv.AppendInt(nil, decimalToInt64(e.dec), 10))
 		}
 	case sqltypes.IsUnsigned(tt):
 		switch e := e.(type) {
@@ -108,6 +110,8 @@ func evalToSQLValueWithType(e eval, resultType Type) sqltypes.Value {
 			return sqltypes.MakeTrusted(tt, strconv.AppendUint(nil, e.u, 10))
 		case *evalFloat:
 			return sqltypes.MakeTrusted(tt, strconv.AppendUint(nil, uint64(e.f), 10))
+		case *evalDecimal:
+			return sqltypes.MakeTrusted(tt, strconv.AppendUint(nil, e.toUint64().u, 10))
 		}
 	case sqltypes.IsFloat(tt):
 		switch e := e.(type) {
