@@ -300,6 +300,11 @@
     "plan": "VT12001: unsupported: unmergable subquery can not be inside complex expression"
   },
   {
+    "comment": "correlated EXISTS in an OR with columns that can't all be fed to the route the subquery merges with",
+    "query": "select u.id from user u join music m on u.col = m.col join user_extra ue on m.foo = ue.col where u.col = 1 or m.col = 2 or exists (select 1 from user x where x.id = ue.user_id)",
+    "plan": "VT12001: unsupported: unmergable subquery can not be inside complex expression"
+  },
+  {
     "comment": "multi-shard union",
     "query": "select 1 from music union (select id from user union all select name from unsharded)",
     "plan": "VT12001: unsupported: nesting of UNIONs on the right-hand side"
