@@ -826,6 +826,9 @@ func hasDistinctBeforeRoute(ctx *plancontext.PlanningContext, op Operator) bool 
 }
 
 func unionRoutesDeduplicate(ctx *plancontext.PlanningContext, op Operator) bool {
+	if union, ok := op.(*Union); ok && !unionArmCoercionPreservesDistinct(ctx, union) {
+		return false
+	}
 	// A VTGate projection can collapse distinct input rows by evaluating an
 	// expression or dropping columns. DISTINCT below it does not justify a
 	// route-local LIMIT for a DISTINCT above it.
@@ -842,6 +845,62 @@ func unionRoutesDeduplicate(ctx *plancontext.PlanningContext, op Operator) bool 
 	for _, input := range inputs {
 		if !unionRoutesDeduplicate(ctx, input) {
 			return false
+		}
+	}
+	return true
+}
+
+// unionArmCoercionPreservesDistinct reports whether coercing each UNION arm to
+// the common output type is one-to-one. A route-local DISTINCT can cap its rows
+// before an outer LIMIT only when coercion cannot collapse distinct values
+// within that arm (for example, BIGINT to DOUBLE is lossy above 2^53).
+func unionArmCoercionPreservesDistinct(ctx *plancontext.PlanningContext, union *Union) bool {
+	if len(union.Sources) < 2 {
+		return true
+	}
+	if ctx == nil || ctx.VSchema == nil {
+		return false
+	}
+
+	var typesByArm [][]evalengine.Type
+	var aggregators []evalengine.TypeAggregator
+	collationEnv := ctx.VSchema.Environment().CollationEnv()
+	for armIdx, source := range union.Sources {
+		columns := source.GetColumns(ctx)
+		if len(columns) == 0 {
+			return false
+		}
+		if typesByArm == nil {
+			typesByArm = make([][]evalengine.Type, len(union.Sources))
+			aggregators = make([]evalengine.TypeAggregator, len(columns))
+		} else if len(columns) != len(aggregators) {
+			return false
+		}
+		typesByArm[armIdx] = make([]evalengine.Type, len(columns))
+		for columnIdx, column := range columns {
+			typ, found := ctx.TypeForExpr(column.Expr)
+			if !found || !typ.Valid() || typ.Type() == sqltypes.Unknown {
+				return false
+			}
+			typesByArm[armIdx][columnIdx] = typ
+			if err := aggregators[columnIdx].Add(typ, collationEnv); err != nil {
+				return false
+			}
+		}
+	}
+
+	for columnIdx, aggregator := range aggregators {
+		commonType := aggregator.Type()
+		if !commonType.Valid() || commonType.Type() == sqltypes.Unknown {
+			return false
+		}
+		for _, armTypes := range typesByArm {
+			armType := armTypes[columnIdx]
+			// Exact SQL type and collation matches are conservative: any type
+			// conversion can change equality, so it must not justify a row cap.
+			if armType.Type() != commonType.Type() || armType.Collation() != commonType.Collation() {
+				return false
+			}
 		}
 	}
 	return true

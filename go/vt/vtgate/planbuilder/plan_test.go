@@ -473,25 +473,31 @@ func (s *planTestSuite) TestDistinctUnionLimitIsPushedIntoLocalRoute() {
 	s.Require().NoError(err)
 	s.addPKs(vschema, "user", []string{"user", "music"})
 
-	for _, query := range []string{
-		"select id from user union select id from music limit 10",
-		"select id from user union select 3 limit 10",
-		"select col from user union select col from unsharded limit 5",
-		"select col % 2 from (select col from user union select col from unsharded) dt limit 2",
+	for _, tc := range []struct {
+		query     string
+		pushLimit bool
+	}{
+		{query: "select id from user union select id from music limit 10", pushLimit: true},
+		{query: "select id from user union select 3 limit 10", pushLimit: true},
+		{query: "select col from user union select col from unsharded limit 5"},
+		{query: "select col % 2 from (select col from user union select col from unsharded) dt limit 2"},
 	} {
-		plan, err := TestBuilder(query, vw, vw.CurrentDb())
-		s.Require().NoError(err, query)
+		plan, err := TestBuilder(tc.query, vw, vw.CurrentDb())
+		s.Require().NoError(err, tc.query)
 		routes := routePrimitives(plan.Instructions)
-		s.Require().NotEmpty(routes, query)
+		s.Require().NotEmpty(routes, tc.query)
 		for _, route := range routes {
-			s.Require().Contains(strings.ToLower(route.Query), "limit", query)
+			if tc.pushLimit {
+				s.Require().Contains(strings.ToLower(route.Query), "limit :__upper_limit", tc.query)
+			} else {
+				s.Require().NotContains(strings.ToLower(route.Query), "limit :__upper_limit", tc.query)
+			}
 		}
 	}
 }
 
-// Plain column projections preserve the UNION's distinct rows, even before
-// the derived projection has populated its requested columns.
-func (s *planTestSuite) TestOuterDistinctPassThroughUnionKeepsArmLimits() {
+// Outer DISTINCT cannot cap arm rows when UNION coercion may change equality.
+func (s *planTestSuite) TestOuterDistinctPassThroughUnionWithUnprovenCoercionDoesNotCap() {
 	for _, tracked := range []bool{false, true} {
 		env := vtenv.NewTestEnv()
 		vschema := loadSchema(s.T(), "vschemas/schema.json", true)
@@ -514,7 +520,7 @@ func (s *planTestSuite) TestOuterDistinctPassThroughUnionKeepsArmLimits() {
 			routes := routePrimitives(plan.Instructions)
 			s.Require().NotEmpty(routes, query)
 			for _, route := range routes {
-				s.Require().Contains(strings.ToLower(route.Query), "limit :__upper_limit", "tracking=%t query=%s route=%s", tracked, query, route.Query)
+				s.Require().NotContains(strings.ToLower(route.Query), "limit :__upper_limit", "tracking=%t query=%s route=%s", tracked, query, route.Query)
 			}
 		}
 	}
@@ -541,6 +547,22 @@ func (s *planTestSuite) TestOuterDistinctOverUnionAllDoesNotPushLimitIntoArms() 
 	s.Require().NotEmpty(orderedRoutes)
 	for _, route := range orderedRoutes {
 		s.Require().NotContains(strings.ToLower(route.Query), "limit :__upper_limit")
+	}
+}
+
+func (s *planTestSuite) TestOuterDistinctUnionCoercionDoesNotPushLimitIntoArms() {
+	vschema := loadSchema(s.T(), "vschemas/schema.json", true)
+	vw, err := vschemawrapper.NewVschemaWrapper(vtenv.NewTestEnv(), vschema, TestBuilder)
+	s.Require().NoError(err)
+	s.addPKs(vschema, "user", []string{"user", "music"})
+
+	query := "select distinct id from (select distinct id from user union all select distinct cast(id as double) as id from music) dt limit 2"
+	plan, err := TestBuilder(query, vw, vw.CurrentDb())
+	s.Require().NoError(err)
+	routes := routePrimitives(plan.Instructions)
+	s.Require().NotEmpty(routes)
+	for _, route := range routes {
+		s.Require().NotContains(strings.ToLower(route.Query), "limit :__upper_limit", query)
 	}
 }
 

@@ -448,6 +448,7 @@ func TestConcatenateCoercesBitValues(t *testing.T) {
 	}{
 		{"BIT16", []byte{1, 2}, "258"},
 		{"BIT64", []byte{1, 2, 3, 4, 5, 6, 7, 8}, "72623859790382856"},
+		{"BIT64HighBit", []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, "18446744073709551615"},
 	} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/stream=%v", tc.name, stream), func(t *testing.T) {
@@ -467,7 +468,7 @@ func TestConcatenateCoercesBitValues(t *testing.T) {
 					result, err = concatenate.TryExecute(t.Context(), &noopVCursor{}, nil, true)
 				}
 				require.NoError(t, err)
-				require.Equal(t, sqltypes.Int64, result.Fields[0].Type)
+				require.Equal(t, sqltypes.Decimal, result.Fields[0].Type)
 				require.Len(t, result.Rows, 2)
 				// Streaming UNION ALL may deliver its arms in either order.
 				require.ElementsMatch(t, []string{tc.want, "3"}, []string{result.Rows[0][0].ToString(), result.Rows[1][0].ToString()})

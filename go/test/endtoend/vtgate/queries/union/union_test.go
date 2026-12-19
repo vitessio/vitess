@@ -90,6 +90,27 @@ func TestUnionDistinct(t *testing.T) {
 	}
 }
 
+func TestUnionDistinctNumericCoercionLimit(t *testing.T) {
+	mcmp, closer := start(t)
+	defer closer()
+
+	mcmp.Exec("insert into t1(id1, id2) values (9007199254740992, 9007199254740992), (9007199254740993, 9007199254740993), (9007199254740994, 9007199254740994)")
+	utils.Exec(t, mcmp.MySQLConn, "insert into ref(id) values (9007199254740992), (9007199254740993), (9007199254740994)")
+	for _, shard := range clusterInstance.Keyspaces[0].Shards {
+		_, err := shard.PrimaryTablet().VttabletProcess.QueryTablet("insert into ref(id) values (9007199254740992), (9007199254740993), (9007199254740994)", keyspaceName, true)
+		require.NoError(t, err)
+	}
+
+	query := "select distinct id from (select distinct id from ref union all select distinct cast(id1 as double) as id from t1 where id1 = 9007199254740992) dt limit 2"
+	for _, workload := range []string{"oltp", "olap"} {
+		mcmp.Run(workload, func(mcmp *utils.MySQLCompare) {
+			utils.Exec(t, mcmp.VtConn, "set workload = "+workload)
+			result := mcmp.Exec(query)
+			assert.Len(t, result.Rows, 2, "DISTINCT must see values after UNION type coercion before applying LIMIT")
+		})
+	}
+}
+
 func TestUnionAll(t *testing.T) {
 	mcmp, closer := start(t)
 	defer closer()
