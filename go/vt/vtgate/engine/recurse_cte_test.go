@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/mysql/collations"
+	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/sqltypes"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
@@ -86,7 +87,7 @@ func TestRecurseCTEEnforcesSeedStringWidth(t *testing.T) {
 					sqltypes.MakeTestResult(fields),
 				}}
 				cte := &RecurseCTE{Seed: seed, Term: term, Vars: map[string]int{"n": 0}}
-				cursor := &recurseSQLModeVCursor{noopVCursor: &noopVCursor{}, mode: tc.sqlMode}
+				cursor := &recurseSQLModeVCursor{loggingVCursor: &loggingVCursor{}, mode: tc.sqlMode}
 				var got *sqltypes.Result
 				var err error
 				if mode == "execute" {
@@ -100,13 +101,17 @@ func TestRecurseCTEEnforcesSeedStringWidth(t *testing.T) {
 				}
 				require.NoError(t, err)
 				require.Equal(t, tc.wantString, got.Rows[1][0].ToString())
+				if !tc.wantErr {
+					require.Len(t, cursor.warnings, 1)
+					require.Equal(t, uint32(sqlerror.ERWarnDataTruncated), cursor.warnings[0].Code)
+				}
 			})
 		}
 	}
 }
 
 type recurseSQLModeVCursor struct {
-	*noopVCursor
+	*loggingVCursor
 	mode string
 }
 
