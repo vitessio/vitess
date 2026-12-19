@@ -453,7 +453,7 @@ func TestLogValue(t *testing.T) {
 					require.ErrorIs(t, resolved, tt.err, "resolved")
 				}
 
-				// The text handlers and glog print the %+v format, as they do for
+				// The text handlers and fmt print the %+v format, as they do for
 				// an error that is not an slog.LogValuer.
 				for name, newHandler := range textHandlers {
 					var buf bytes.Buffer
@@ -461,7 +461,7 @@ func TestLogValue(t *testing.T) {
 					want := logLine(h, &buf, slog.String("error", fmt.Sprintf("%+v", tt.err)))
 					assert.Equal(t, want, logLine(h, &buf, slog.Any("error", tt.err)), name)
 				}
-				assert.Equal(t, "error="+fmt.Sprintf("%+v", tt.err), fmt.Sprint(slog.Any("error", tt.err)), "glog")
+				assert.Equal(t, "error="+fmt.Sprintf("%+v", tt.err), fmt.Sprint(slog.Any("error", tt.err)), "fmt")
 			})
 		}
 	}

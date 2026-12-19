@@ -26,7 +26,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"text/template"
 	"time"
 
 	"golang.org/x/exp/maps"
@@ -201,9 +200,10 @@ func (s *Server) CheckReshardingJournalExistsOnTablet(ctx context.Context, table
 // tablet type and one with the cells where shard reads have not been switched
 // for the given tablet type.
 //
-// This function is for use in Reshard, and "switched reads" is defined as if
-// any one of the source shards has the query service disabled in its tablet
-// control record.
+// This function is for use in Reshard, and reads count as switched in a cell
+// once the SrvKeyspace partition for the tablet type no longer references the
+// given shard, or once the shard's own tablet control record has the query
+// service disabled.
 func (s *Server) GetCellsWithShardReadsSwitched(
 	ctx context.Context,
 	keyspace string,
@@ -223,9 +223,8 @@ func (s *Server) GetCellsWithShardReadsSwitched(
 
 		// Checking one shard is enough.
 		var (
-			shardServedTypes []string
-			found            bool
-			noControls       bool
+			found                bool
+			queryServiceDisabled bool
 		)
 
 		for _, partition := range srvks.GetPartitions() {
@@ -244,24 +243,19 @@ func (s *Server) GetCellsWithShardReadsSwitched(
 
 			// It is possible that there are no tablet controls if the target
 			// shards are not yet serving, or once reads and writes are both
-			// switched.
-			if len(partition.GetShardTabletControls()) == 0 {
-				noControls = true
-				break
-			}
-
+			// switched. It is also possible that there are tablet controls
+			// for other shards only, if another workflow in the keyspace has
+			// switched its reads. In both cases the query service is not
+			// disabled for this shard.
 			for _, tabletControl := range partition.GetShardTabletControls() {
 				if key.KeyRangeEqual(tabletControl.GetKeyRange(), si.GetKeyRange()) {
-					if !tabletControl.GetQueryServiceDisabled() {
-						shardServedTypes = append(shardServedTypes, si.ShardName())
-					}
-
+					queryServiceDisabled = tabletControl.GetQueryServiceDisabled()
 					break
 				}
 			}
 		}
 
-		if found && (len(shardServedTypes) > 0 || noControls) {
+		if found && !queryServiceDisabled {
 			cellsNotSwitched = append(cellsNotSwitched, cell)
 		} else {
 			cellsSwitched = append(cellsSwitched, cell)
@@ -1489,6 +1483,9 @@ func (s *Server) MoveTablesComplete(ctx context.Context, req *vtctldatapb.MoveTa
 	if err != nil {
 		return nil, err
 	}
+	if err := validateMigrationWorkflowType(ts, "Complete"); err != nil {
+		return nil, err
+	}
 
 	// Lock the workflow while we complete it.
 	lockName := fmt.Sprintf("%s/%s", ts.TargetKeyspaceName(), ts.WorkflowName())
@@ -1643,6 +1640,9 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 		if state.WritesSwitched {
 			return nil, ErrWorkflowDeleteWritesSwitched
 		}
+		if err := s.ensurePartialWorkflowDeleteAllowed(ctx, ts, keepData, req.GetKeepRoutingRules(), req.GetIgnoreSourceKeyspace()); err != nil {
+			return nil, err
+		}
 		// If only reads have been switched, then we can delete the
 		// workflow and its related artifacts.
 	}
@@ -1728,6 +1728,127 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 	})
 	response.Details = details
 	return response, nil
+}
+
+// ensurePartialWorkflowDeleteAllowed refuses deleting a switched partial workflow
+// unless one of these cleanups is requested:
+//   - --ignore-source-keyspace, --keep-data and --keep-routing-rules, which
+//     only removes the workflow from the target and leaves the tables and all
+//     routing rules as they are, so it is allowed even when the source keyspace
+//     still exists (e.g. when only the moved shard's source tablets are gone).
+//   - --ignore-source-keyspace and --keep-data once the source keyspace is gone,
+//     which also removes the workflow's routing rules.
+func (s *Server) ensurePartialWorkflowDeleteAllowed(ctx context.Context, ts *trafficSwitcher, keepData, keepRoutingRules, ignoreSourceKeyspace bool) error {
+	if ts.workflowType == binlogdatapb.VReplicationWorkflowType_CreateLookupIndex || !ts.isPartialMigration {
+		return nil
+	}
+	partialWritesSwitched, err := PartialWorkflowWritesSwitched(ctx, ts)
+	if err != nil {
+		return err
+	}
+	if !partialWritesSwitched {
+		return nil
+	}
+	// Complete refuses partial workflows and the _reverse workflow cannot be
+	// canceled once the source is unavailable, so these are the only ways left
+	// to remove a switched partial workflow. keepData keeps the live target
+	// tables intact in both cases.
+	if ignoreSourceKeyspace && keepData && keepRoutingRules {
+		return nil
+	}
+	if ignoreSourceKeyspace {
+		sourceTopo := s.ts
+		if ts.ExternalTopo() != nil {
+			sourceTopo = ts.ExternalTopo()
+		}
+		// Note: GetKeyspace confirms the source keyspace is absent right now, but
+		// does not reserve the name against concurrent recreation (a recreated
+		// source keyspace is a known residual race). Requiring --keep-data
+		// ensures nothing destructive happens to the live target tables.
+		_, err = sourceTopo.GetKeyspace(ctx, ts.SourceKeyspaceName())
+		if topo.IsErrType(err, topo.NoNode) {
+			if keepData {
+				return nil
+			}
+			return fmt.Errorf(
+				"source keyspace %s no longer exists; re-run with --keep-data to remove the workflow and its routing rules while keeping the live target tables: %w",
+				ts.SourceKeyspaceName(), ErrWorkflowDeleteWritesSwitched)
+		}
+		if err != nil {
+			return vterrors.Wrapf(err, "failed to check source keyspace %s", ts.SourceKeyspaceName())
+		}
+		// The source keyspace still exists, so the shared routing rules must stay.
+		return fmt.Errorf(
+			"source keyspace %s still exists; re-run with --keep-data and --keep-routing-rules to remove the workflow while keeping the live target tables and the routing rules: %w",
+			ts.SourceKeyspaceName(), ErrWorkflowDeleteWritesSwitched)
+	}
+	return ErrWorkflowDeleteWritesSwitched
+}
+
+// PartialWorkflowWritesSwitched reports whether write traffic for any shard or
+// table of a partial MoveTables workflow is currently routed to its target
+// keyspace, so deleting the workflow would drop live serving tables.
+func PartialWorkflowWritesSwitched(ctx context.Context, ts ITrafficSwitcher) (bool, error) {
+	srr, err := topotools.GetShardRoutingRules(ctx, ts.TopoServer())
+	if err != nil {
+		return false, err
+	}
+	// Check only this workflow's target shards (not all ShardsAlreadySwitched,
+	// which spans the whole keyspace) and match TargetShards so this still works
+	// when --ignore-source-keyspace leaves ts.Sources() empty.
+	for _, si := range ts.TargetShards() {
+		if srr[topotools.GetShardRoutingRuleKey(ts.SourceKeyspaceName(), si.ShardName())] == ts.TargetKeyspaceName() {
+			return true, nil
+		}
+	}
+	// A workflow created with --source-shards covering every shard (or inspected
+	// with --ignore-source-keyspace) can be marked partial even when
+	// SwitchTraffic updated table routing rules instead of shard routing rules.
+	if ts.MigrationType() == binlogdatapb.MigrationType_TABLES {
+		// The legacy MoveTables Create never writes the source self-routing rule
+		// for primary traffic, so from the _reverse workflow's side its leftover
+		// table rules look the same as switched ones. When the shard routing
+		// rules already send all of this _reverse workflow's target shards to its
+		// source keyspace, which is what a partial SwitchTraffic leaves after the
+		// cutover, the shard rules are what route the writes and they are not on
+		// this workflow's target.
+		if reverseTargetShardsRoutedToSource(srr, ts) {
+			return false, nil
+		}
+		rules, err := topotools.GetRoutingRules(ctx, ts.TopoServer())
+		if err != nil {
+			return false, err
+		}
+		for _, table := range ts.Tables() {
+			sourceRuleKey := fmt.Sprintf("%s.%s", ts.SourceKeyspaceName(), table)
+			targetRoute := fmt.Sprintf("%s.%s", ts.TargetKeyspaceName(), table)
+			if rr := rules[sourceRuleKey]; len(rr) > 0 && rr[0] == targetRoute {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// reverseTargetShardsRoutedToSource reports whether ts is a _reverse workflow
+// and the shard routing rules send every one of its target shards to its
+// source keyspace. Only checking that the workflow doesn't cover the whole
+// keyspace is not enough, as the legacy --shards flag can make a full workflow
+// look partial.
+func reverseTargetShardsRoutedToSource(srr map[string]string, ts ITrafficSwitcher) bool {
+	if !strings.HasSuffix(ts.WorkflowName(), reverseSuffix) {
+		return false
+	}
+	targetShards := ts.TargetShards()
+	if len(targetShards) == 0 {
+		return false
+	}
+	for _, si := range targetShards {
+		if srr[topotools.GetShardRoutingRuleKey(ts.TargetKeyspaceName(), si.ShardName())] != ts.SourceKeyspaceName() {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) WorkflowStatus(ctx context.Context, req *vtctldatapb.WorkflowStatusRequest) (*vtctldatapb.WorkflowStatusResponse, error) {
@@ -2781,6 +2902,22 @@ func (s *Server) finalizeMigrateWorkflow(ctx context.Context, ts *trafficSwitche
 	return sw.logs(), nil
 }
 
+// validateMigrationWorkflowType allows only the workflow types that have
+// traffic to switch: MoveTables, Reshard and Migrate (whose SwitchTraffic and
+// Complete are handled separately by the callers). Other types, such as
+// Materialize, CreateLookupIndex and OnlineDDL, replicate into tables that are
+// not a migration target: switching or completing them would route the
+// table's traffic onto the copy and freeze the streams, and the denied tables
+// that the switch sets would outlive a later Materialize cancel. An
+// allow-list also refuses any workflow type added later by default.
+func validateMigrationWorkflowType(ts *trafficSwitcher, action string) error {
+	switch ts.workflowType {
+	case binlogdatapb.VReplicationWorkflowType_MoveTables, binlogdatapb.VReplicationWorkflowType_Reshard, binlogdatapb.VReplicationWorkflowType_Migrate:
+		return nil
+	}
+	return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid action for %s workflow: %s", ts.workflowType.String(), action)
+}
+
 // WorkflowSwitchTraffic switches traffic in the direction passed for specified tablet types.
 func (s *Server) WorkflowSwitchTraffic(ctx context.Context, req *vtctldatapb.WorkflowSwitchTrafficRequest) (*vtctldatapb.WorkflowSwitchTrafficResponse, error) {
 	span, ctx := trace.NewSpan(ctx, "workflow.Server.WorkflowSwitchTraffic")
@@ -2832,6 +2969,18 @@ func (s *Server) WorkflowSwitchTraffic(ctx context.Context, req *vtctldatapb.Wor
 	}
 	if err := validateMoveTablesSourceKeyspace(ts); err != nil {
 		return nil, err
+	}
+	// Allow only an explicit backward request: a workflow whose traffic an
+	// older release already switched must still be able to reverse it. Any
+	// other direction value, including one that is neither forward nor
+	// backward, would reach the forward switch, so it is checked. A backward
+	// request for a _reverse workflow is checked too, since the redirect below
+	// would load the original workflow and switch it forward. The name is used
+	// because getWorkflowState does not set IsReverse for CreateLookupIndex.
+	if direction != DirectionBackward || strings.HasSuffix(req.Workflow, reverseSuffix) {
+		if err := validateMigrationWorkflowType(ts, "SwitchTraffic"); err != nil {
+			return nil, err
+		}
 	}
 
 	if startState.WorkflowType == TypeMigrate {
@@ -3640,10 +3789,11 @@ func (s *Server) CopySchemaShard(ctx context.Context, sourceTabletAlias *topodat
 // Thus it should be used only for changes that can be applied on a live instance without causing issues;
 // it shouldn't be used for anything that will require a pivot.
 // The SQL statement string is expected to have {{.DatabaseName}} in place of the actual db name.
+// That placeholder is substituted literally: the statement is never interpreted as a template.
 func (s *Server) applySQLShard(ctx context.Context, tabletInfo *topo.TabletInfo, change string) error {
-	filledChange, err := fillStringTemplate(change, map[string]string{"DatabaseName": tabletInfo.DbName()})
+	filledChange, err := tmutils.FillDatabaseNamePlaceholder(s.env.Parser(), change, tabletInfo.DbName())
 	if err != nil {
-		return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "fillStringTemplate failed: %v", err)
+		return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "failed to fill in the database name: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, DefaultTimeout)
 	defer cancel()
@@ -3656,16 +3806,6 @@ func (s *Server) applySQLShard(ctx context.Context, tabletInfo *topo.TabletInfo,
 		SQLMode:          vreplication.SQLMode,
 	})
 	return err
-}
-
-// fillStringTemplate returns the string template filled.
-func fillStringTemplate(tmpl string, vars any) (string, error) {
-	myTemplate := template.Must(template.New("").Parse(tmpl))
-	var data strings.Builder
-	if err := myTemplate.Execute(&data, vars); err != nil {
-		return "", err
-	}
-	return data.String(), nil
 }
 
 func (s *Server) MigrateCreate(ctx context.Context, req *vtctldatapb.MigrateCreateRequest) (*vtctldatapb.WorkflowStatusResponse, error) {
@@ -3728,6 +3868,13 @@ func (s *Server) WorkflowMirrorTraffic(ctx context.Context, req *vtctldatapb.Wor
 	// arises, reject everything but basic MoveTables.
 	if startState.WorkflowType != TypeMoveTables {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid action for %s workflow: MirrorTraffic", string(startState.WorkflowType))
+	}
+	// getWorkflowState reports every MigrationType_TABLES workflow as
+	// MoveTables, Materialize included, so check the stored type as well. A
+	// zero percent stays allowed, as it removes mirror rules that an older
+	// release let such a workflow write.
+	if ts.workflowType != binlogdatapb.VReplicationWorkflowType_MoveTables && req.Percent != 0 {
+		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid action for %s workflow: MirrorTraffic", ts.workflowType.String())
 	}
 	if startState.IsReverse {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid action for reverse workflow: MirrorTraffic")
