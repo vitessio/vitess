@@ -112,6 +112,8 @@ func mergeUnionInputs(
 	lhsExprs, rhsExprs []sqlparser.SelectExpr,
 	distinct bool,
 ) (Operator, []sqlparser.SelectExpr) {
+	lhsInput, rhsInput := operatorsToRoutes(lhs, rhs)
+	containsSpecialInput := routeContainsSpecialUnionInput(lhsInput) || routeContainsSpecialUnionInput(rhsInput)
 	lhsRoute, rhsRoute := operatorsToRoutes(lhs, rhs)
 	if lhsRoute == nil || rhsRoute == nil {
 		checkCrossKeyspaceOp(ctx, lhs, rhs, "UNION")
@@ -119,9 +121,11 @@ func mergeUnionInputs(
 	}
 
 	if op, exprs := mergeUnionRoutings(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct); op != nil {
+		markSpecialUnionInput(op, containsSpecialInput)
 		return op, exprs
 	}
 	if op, exprs := tryAlternateUnionMerge(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct); op != nil {
+		markSpecialUnionInput(op, containsSpecialInput)
 		return op, exprs
 	}
 
@@ -167,6 +171,37 @@ func mergeUnionRoutings(
 	}
 
 	return nil, nil
+}
+
+func routeContainsSpecialUnionInput(route *Route) bool {
+	if route == nil {
+		return false
+	}
+	if route.ContainsSpecialUnionInput {
+		return true
+	}
+	switch route.Routing.(type) {
+	case *AnyShardRouting, *DualRouting:
+		return true
+	}
+	return false
+}
+
+func markSpecialUnionInput(op Operator, needed bool) {
+	if !needed {
+		return
+	}
+	route, ok := op.(*Route)
+	if !ok {
+		return
+	}
+	sharded, ok := route.Routing.(*ShardedRouting)
+	if !ok {
+		return
+	}
+	if _, isLookupVindex := sharded.SelectedVindex().(vindexes.Lookup); isLookupVindex {
+		route.ContainsSpecialUnionInput = true
+	}
 }
 
 // tryMergeNoneUnion merges a union pairing in which at least one side has a
