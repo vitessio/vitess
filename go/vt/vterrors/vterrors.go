@@ -16,9 +16,11 @@ limitations under the License.
 
 // Package vterrors provides simple error handling primitives for Vitess
 //
-// In all Vitess code, errors should be propagated using vterrors.Wrapf()
-// and not fmt.Errorf(). This makes sure that stacktraces are kept and
-// propagated correctly.
+// In Vitess code, errors should be propagated using vterrors.Wrapf(), which
+// records a stack trace at the point it is called. Errors wrapped with
+// vterrors.Wrapf() support errors.Is and errors.As, and Code and ErrState
+// follow fmt.Errorf("%w") wrappers and errors.Join, so both styles of
+// wrapping keep an error's code and state.
 //
 // # New errors should be created using vterrors.New or vterrors.Errorf
 //
@@ -261,47 +263,35 @@ func (f *fundamental) Format(s fmt.State, verb rune) {
 	}
 }
 
-// Code returns the error code if it's a vtError.
-// If err is nil, it returns ok.
+// Code returns the code of the first error in err's tree that has one, as
+// errors.As finds it: vterrors.Wrap and fmt.Errorf("%w") wrappers and
+// errors.Join are all followed. A tree without a code reports CANCELED or
+// DEADLINE_EXCEEDED when it contains the matching context error, and UNKNOWN
+// otherwise. If err is nil, it returns OK.
 func Code(err error) vtrpcpb.Code {
 	if err == nil {
 		return vtrpcpb.Code_OK
 	}
-	if err, ok := err.(ErrorWithCode); ok {
-		return err.ErrorCode()
+	var ec ErrorWithCode
+	if errors.As(err, &ec) {
+		return ec.ErrorCode()
 	}
-
-	cause := Cause(err)
-	if cause != err && cause != nil {
-		// If we did not find an error code at the outer level, let's find the cause and check it's code
-		return Code(cause)
-	}
-
-	// Handle some special cases.
-	switch err {
-	case context.Canceled:
+	switch {
+	case errors.Is(err, context.Canceled):
 		return vtrpcpb.Code_CANCELED
-	case context.DeadlineExceeded:
+	case errors.Is(err, context.DeadlineExceeded):
 		return vtrpcpb.Code_DEADLINE_EXCEEDED
 	}
 	return vtrpcpb.Code_UNKNOWN
 }
 
-// ErrState returns the error state if it's a vtError.
-// If err is nil, it returns Undefined.
+// ErrState returns the state of the first error in err's tree that has one,
+// as errors.As finds it. If err is nil or no error in its tree has a state,
+// it returns Undefined.
 func ErrState(err error) State {
-	if err == nil {
-		return Undefined
-	}
-
-	if err, ok := err.(ErrorWithState); ok {
-		return err.ErrorState()
-	}
-
-	cause := Cause(err)
-	if cause != err && cause != nil {
-		// If we did not find an error state at the outer level, let's find the cause and check it's state
-		return ErrState(cause)
+	var es ErrorWithState
+	if errors.As(err, &es) {
+		return es.ErrorState()
 	}
 	return Undefined
 }
@@ -354,6 +344,9 @@ type wrapping struct {
 
 func (w *wrapping) Error() string { return w.msg + ": " + w.cause.Error() }
 func (w *wrapping) Cause() error  { return w.cause }
+
+// Unwrap lets errors.Is and errors.As see through vterrors.Wrap.
+func (w *wrapping) Unwrap() error { return w.cause }
 
 // LogValue implements slog.LogValuer.
 func (w *wrapping) LogValue() slog.Value {

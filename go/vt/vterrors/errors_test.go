@@ -318,6 +318,81 @@ func TestCode(t *testing.T) {
 	}
 }
 
+func TestCodeFollowsNativeWrapping(t *testing.T) {
+	notFound := New(vtrpcpb.Code_NOT_FOUND, "row missing")
+	testcases := []struct {
+		name string
+		in   error
+		want vtrpcpb.Code
+	}{{
+		name: "fmt.Errorf %w",
+		in:   fmt.Errorf("ctx: %w", notFound),
+		want: vtrpcpb.Code_NOT_FOUND,
+	}, {
+		name: "fmt.Errorf %w around Wrapf",
+		in:   fmt.Errorf("outer: %w", Wrapf(notFound, "inner")),
+		want: vtrpcpb.Code_NOT_FOUND,
+	}, {
+		name: "Wrapf around fmt.Errorf %w",
+		in:   Wrapf(fmt.Errorf("inner: %w", notFound), "outer"),
+		want: vtrpcpb.Code_NOT_FOUND,
+	}, {
+		name: "errors.Join",
+		in:   errors.Join(errors.New("plain"), notFound),
+		want: vtrpcpb.Code_NOT_FOUND,
+	}, {
+		name: "outermost code wins",
+		in:   fmt.Errorf("ctx: %w", Wrapf(VT09001("t"), "inner")),
+		want: vtrpcpb.Code_FAILED_PRECONDITION,
+	}, {
+		name: "fmt.Errorf %w around context.Canceled",
+		in:   fmt.Errorf("ctx: %w", context.Canceled),
+		want: vtrpcpb.Code_CANCELED,
+	}, {
+		name: "fmt.Errorf %w around context.DeadlineExceeded",
+		in:   fmt.Errorf("ctx: %w", context.DeadlineExceeded),
+		want: vtrpcpb.Code_DEADLINE_EXCEEDED,
+	}, {
+		name: "code beats a context error deeper in the tree",
+		in:   errors.Join(New(vtrpcpb.Code_ABORTED, "aborted"), context.Canceled),
+		want: vtrpcpb.Code_ABORTED,
+	}, {
+		name: "fmt.Errorf %v does not wrap",
+		in:   fmt.Errorf("ctx: %v", notFound),
+		want: vtrpcpb.Code_UNKNOWN,
+	}}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, Code(tc.in))
+		})
+	}
+}
+
+func TestErrStateFollowsNativeWrapping(t *testing.T) {
+	err := VT03001("x")
+	assert.Equal(t, SyntaxError, ErrState(err))
+	assert.Equal(t, SyntaxError, ErrState(fmt.Errorf("ctx: %w", err)))
+	assert.Equal(t, SyntaxError, ErrState(Wrapf(fmt.Errorf("ctx: %w", err), "outer")))
+	assert.Equal(t, SyntaxError, ErrState(errors.Join(errors.New("plain"), err)))
+	assert.Equal(t, Undefined, ErrState(fmt.Errorf("ctx: %w", errors.New("plain"))))
+	assert.Equal(t, Undefined, ErrState(nil))
+}
+
+func TestWrapSupportsErrorsIsAndAs(t *testing.T) {
+	sentinel := errors.New("sentinel")
+	wrapped := Wrapf(sentinel, "ctx")
+	require.ErrorIs(t, wrapped, sentinel)
+	assert.Same(t, sentinel, errors.Unwrap(wrapped))
+	require.ErrorIs(t, Wrapf(context.Canceled, "ctx"), context.Canceled)
+
+	vtErr, ok := errors.AsType[*VitessError](Wrapf(VT03001("x"), "ctx"))
+	require.True(t, ok)
+	assert.Equal(t, "VT03001", vtErr.ID)
+
+	_, ok = errors.AsType[*fundamental](VT03001("x"))
+	assert.True(t, ok, "errors.As sees the error a VitessError carries")
+}
+
 func TestWrapping(t *testing.T) {
 	err1 := Errorf(vtrpcpb.Code_UNAVAILABLE, "foo")
 	err2 := Wrapf(err1, "bar")
