@@ -263,6 +263,17 @@ func (vs *vstreamer) replicate(ctx context.Context) error {
 		return wrapError(err, vs.pos, vs.vse)
 	}
 
+	if sharedBinlogReader && vs.phase == "replicate" && canShare(vs.pos) {
+		ctx, cancel := context.WithCancel(vs.ctx)
+		events, errs, wait := vs.startSharedSource(ctx)
+		defer func() {
+			cancel()
+			wait()
+		}()
+		err := vs.parseEvents(ctx, events, errs)
+		return wrapError(err, vs.pos, vs.vse)
+	}
+
 	conn, err := binlog.NewBinlogConnection(vs.cp)
 	if err != nil {
 		return wrapError(err, vs.pos, vs.vse)

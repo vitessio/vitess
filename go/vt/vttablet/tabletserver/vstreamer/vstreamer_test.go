@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,6 +41,7 @@ import (
 	"vitess.io/vitess/go/mysql/fakesqldb"
 	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/vt/dbconfigs"
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/sqlparser"
@@ -2549,6 +2551,273 @@ func streamHeartbeatsInTransaction(t *testing.T, skipEmpty bool) []binlogdatapb.
 	stop()
 	require.NoError(t, parseErr)
 	return got
+}
+
+// TestVStreamSharedBinlogReader checks that vstreams share one binary log
+// reader once they reach its position, that each gets every row of its table
+// once, that a stalled vstream is detached only while others wait for events,
+// that the reader stops with its last vstream, and that a reader error ends
+// every vstream that shares it.
+func TestVStreamSharedBinlogReader(t *testing.T) {
+	savedShared, savedStall, savedJoin :=
+		sharedBinlogReader, sharedReaderStallTimeout, sharedReaderJoinInterval
+	sharedBinlogReader = true
+	sharedReaderStallTimeout = time.Second
+	sharedReaderJoinInterval = 0
+	execStatements(t, []string{
+		"create table shared_a(id int, primary key(id))",
+		"create table shared_b(id int, primary key(id))",
+	})
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		wg.Wait()
+		sharedBinlogReader, sharedReaderStallTimeout, sharedReaderJoinInterval =
+			savedShared, savedStall, savedJoin
+		execStatements(t, []string{"drop table shared_a", "drop table shared_b"})
+	})
+	hub := engine.binlogHub
+	subscribers := func() int64 { return hub.subscribers.Get() }
+
+	// stream streams the rows of table from pos until ctx ends, and keeps the
+	// ids it gets and the error it ends with.
+	type result struct {
+		mu  sync.Mutex
+		ids []string
+		err chan error
+	}
+	stream := func(ctx context.Context, table, pos string, beforeSend func()) *result {
+		res := &result{err: make(chan error, 1)}
+		filter := &binlogdatapb.Filter{
+			Rules: []*binlogdatapb.Rule{{Match: table, Filter: "select * from " + table}},
+		}
+		wg.Go(func() {
+			send := func(evs []*binlogdatapb.VEvent) error {
+				if beforeSend != nil {
+					beforeSend()
+				}
+				res.mu.Lock()
+				defer res.mu.Unlock()
+				for _, ev := range evs {
+					if ev.Type == binlogdatapb.VEventType_ROW {
+						for _, change := range ev.RowEvent.RowChanges {
+							res.ids = append(res.ids, string(change.After.Values))
+						}
+					}
+				}
+				return nil
+			}
+			res.err <- engine.Stream(ctx, pos, nil, filter, throttlerapp.VStreamerName, send, nil)
+		})
+		return res
+	}
+	ids := func(res *result) []string {
+		res.mu.Lock()
+		defer res.mu.Unlock()
+		return slices.Clone(res.ids)
+	}
+	insert := func(table string, from, to int) []string {
+		var want []string
+		for id := from; id <= to; id++ {
+			execStatements(t, []string{fmt.Sprintf("insert into %s values (%d)", table, id)})
+			want = append(want, strconv.Itoa(id))
+		}
+		return want
+	}
+	// insertUntil inserts rows into table from id from, one transaction at a
+	// time, until joined reports true.
+	insertUntil := func(table string, from int, joined func() bool) []string {
+		var want []string
+		deadline := time.Now().Add(30 * time.Second)
+		for id := from; !joined(); id++ {
+			require.True(t, time.Now().Before(deadline), "the vstream never joined the reader")
+			want = append(want, insert(table, id, id)...)
+		}
+		return want
+	}
+	// stalled returns a send hook that blocks until the returned func is called.
+	stalled := func() (func(), func()) {
+		release := make(chan struct{})
+		var once sync.Once
+		releaseFunc := func() { once.Do(func() { close(release) }) }
+		t.Cleanup(releaseFunc)
+		return func() { <-release }, releaseFunc
+	}
+	eventually := func(condition func() bool) {
+		t.Helper()
+		assert.Eventually(t, condition, 30*time.Second, 10*time.Millisecond)
+	}
+	ended := func(res *result) error {
+		select {
+		case err := <-res.err:
+			return err
+		case <-time.After(30 * time.Second):
+			require.FailNow(t, "the vstream did not end")
+			return nil
+		}
+	}
+	stopped := func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return hub.reader == nil && subscribers() == 0
+	}
+
+	// A vstream doesn't join a reader that hasn't read the start of the binary
+	// log yet: the reader can still fail on its start position.
+	start, err := replication.DecodePosition(primaryPosition(t))
+	require.NoError(t, err)
+	unread := &binlogHub{subscribers: stats.NewGauge("", ""), reader: &sharedReader{pos: start}}
+	assert.Nil(t, unread.join(unread.reader, start))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	// Two vstreams from the same position share the reader. The second joins
+	// once the reader has read the start of the binary log, or else at the
+	// start of a transaction.
+	pos := primaryPosition(t)
+	streamA := stream(ctx, "shared_a", pos, nil)
+	eventually(func() bool { return subscribers() == 1 })
+	streamB := stream(ctx, "shared_b", pos, nil)
+	wantA := insertUntil("shared_a", 1, func() bool { return subscribers() == 2 })
+	wantA = append(wantA, insert("shared_a", len(wantA)+1, len(wantA)+5)...)
+	wantB := insert("shared_b", 1, 5)
+
+	// A vstream from a position the reader is past reads over a connection of
+	// its own until it catches up, then joins at the start of a transaction.
+	streamC := stream(ctx, "shared_a", pos, nil)
+	joinedC := func() bool { return subscribers() == 3 }
+	wantA = append(wantA, insertUntil("shared_a", len(wantA)+1, joinedC)...)
+	wantA = append(wantA, insert("shared_a", len(wantA)+1, len(wantA)+3)...)
+	eventually(func() bool {
+		return len(ids(streamA)) == len(wantA) && len(ids(streamB)) == len(wantB) &&
+			len(ids(streamC)) == len(wantA)
+	})
+	assert.Equal(t, wantA, ids(streamA))
+	assert.Equal(t, wantB, ids(streamB))
+	assert.Equal(t, wantA, ids(streamC))
+
+	// A vstream that stops taking events is detached while the others wait
+	// for events.
+	stalledSend, release := stalled()
+	streamD := stream(ctx, "shared_b", primaryPosition(t), stalledSend)
+	eventually(func() bool { return subscribers() == 4 })
+	detached := hub.detached.Get()
+	wantB = append(wantB, insert("shared_b", 6, 45)...)
+	eventually(func() bool { return hub.detached.Get() == detached+1 })
+	release()
+	require.ErrorContains(t, ended(streamD), "fell behind the shared binary log reader")
+	eventually(func() bool { return len(ids(streamB)) == len(wantB) })
+	assert.Equal(t, wantB, ids(streamB))
+	assert.EqualValues(t, 3, subscribers())
+
+	// A slow vstream that keeps taking events is not detached: the reader
+	// waits for it while the others wait for events. In each burst, it sends
+	// a one-row transaction for a quarter of the stall timeout while a
+	// transaction of 40 rows fills its buffer.
+	slowSend := func() { <-time.After(sharedReaderStallTimeout / 4) }
+	streamI := stream(ctx, "shared_b", primaryPosition(t), slowSend)
+	eventually(func() bool { return subscribers() == 4 })
+	var wantI []string
+	for range 2 {
+		next := len(wantB) + 1
+		rows := insert("shared_b", next, next)
+		queries := []string{"begin"}
+		for id := next + 1; id <= next+40; id++ {
+			queries = append(queries, fmt.Sprintf("insert into shared_b values (%d)", id))
+			rows = append(rows, strconv.Itoa(id))
+		}
+		execStatements(t, append(queries, "commit"))
+		wantB = append(wantB, rows...)
+		wantI = append(wantI, rows...)
+		eventually(func() bool { return len(ids(streamI)) == len(wantI) })
+	}
+	assert.Equal(t, detached+1, hub.detached.Get())
+	assert.Equal(t, wantI, ids(streamI))
+	assert.EqualValues(t, 4, subscribers())
+
+	// The reader stops when the last vstream leaves.
+	cancel()
+	wg.Wait()
+	assert.True(t, stopped())
+
+	// Vstreams that stop reading while no other waits hold the reader back
+	// rather than being detached, as when every vstream is throttled. They
+	// stop two transactions apart, so their buffers fill at different events.
+	ctx, cancel = context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	beforeSend, release := stalled()
+	var stallE, stallE2, blockedE, blockedE2 atomic.Bool
+	stallIf := func(stall, blocked *atomic.Bool) func() {
+		return func() {
+			if stall.Load() {
+				blocked.Store(true)
+				beforeSend()
+			}
+		}
+	}
+	pos = primaryPosition(t)
+	streamE := stream(ctx, "shared_b", pos, stallIf(&stallE, &blockedE))
+	eventually(func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return hub.reader != nil && hub.reader.formatEvent != nil
+	})
+	streamE2 := stream(ctx, "shared_b", pos, stallIf(&stallE2, &blockedE2))
+	eventually(func() bool { return subscribers() == 2 })
+	detached = hub.detached.Get()
+	stallE.Store(true)
+	wantE2 := insert("shared_b", 20001, 20002)
+	eventually(func() bool { return blockedE.Load() && len(ids(streamE2)) == len(wantE2) })
+	stallE2.Store(true)
+	insert("shared_b", 20003, 20004)
+	eventually(blockedE2.Load)
+	wantA = insert("shared_a", 10001, 10040)
+	assert.Never(t, func() bool { return hub.detached.Get() != detached },
+		3*sharedReaderStallTimeout, 10*time.Millisecond)
+
+	// A vstream that read past the held-back reader joins it, and skips the
+	// transactions it already has when the reader goes on. It tries to join
+	// after it read them all.
+	sharedReaderJoinInterval = 300 * time.Millisecond
+	streamF := stream(ctx, "shared_a", pos, nil)
+	wantA = append(wantA, insertUntil("shared_a", 10041, func() bool { return subscribers() == 3 })...)
+	// Both are detached together, not a stall timeout apart.
+	eventually(func() bool { return hub.detached.Get() > detached })
+	assert.Eventually(t, func() bool { return hub.detached.Get() == detached+2 },
+		sharedReaderStallTimeout/2, 10*time.Millisecond)
+	release()
+	require.ErrorContains(t, ended(streamE), "fell behind the shared binary log reader")
+	require.ErrorContains(t, ended(streamE2), "fell behind the shared binary log reader")
+	next := 10001 + len(wantA)
+	wantA = append(wantA, insert("shared_a", next, next+2)...)
+	eventually(func() bool { return len(ids(streamF)) >= len(wantA) })
+	assert.Equal(t, wantA, ids(streamF))
+	cancel()
+	wg.Wait()
+	assert.True(t, stopped())
+
+	// A reader error ends every vstream that shares it.
+	ctx, cancel = context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	pos = primaryPosition(t)
+	streamG := stream(ctx, "shared_a", pos, nil)
+	eventually(func() bool { return subscribers() == 1 })
+	streamH := stream(ctx, "shared_b", pos, nil)
+	insertUntil("shared_a", 100001, func() bool { return subscribers() == 2 })
+	// Kill the reader's dump thread. MySQL ends the dump threads of closed
+	// connections, such as H's own, only when it next sends them an event,
+	// so kill them all.
+	qr, err := env.Mysqld.FetchSuperQuery(t.Context(),
+		"select id from information_schema.processlist where command like 'Binlog Dump%'")
+	require.NoError(t, err)
+	require.NotEmpty(t, qr.Rows)
+	for _, row := range qr.Rows {
+		// It may have ended by itself meanwhile.
+		_ = env.Mysqld.ExecuteSuperQuery(t.Context(), "kill "+row[0].ToString())
+	}
+	require.Error(t, ended(streamG))
+	require.Error(t, ended(streamH))
+	assert.True(t, stopped())
 }
 
 func TestBuffering(t *testing.T) {
