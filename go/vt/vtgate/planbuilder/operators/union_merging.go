@@ -113,20 +113,23 @@ func mergeUnionInputs(
 	distinct bool,
 ) (Operator, []sqlparser.SelectExpr) {
 	lhsRoute, rhsRoute := operatorsToRoutes(lhs, rhs)
+	containsSpecialInput := routeContainsSpecialUnionInput(lhsRoute) || routeContainsSpecialUnionInput(rhsRoute)
 	if lhsRoute == nil || rhsRoute == nil {
-		checkCrossKeyspaceOp(ctx, lhs, rhs, "UNION")
+		checkCrossKeyspaceOpWithoutAlternates(ctx, lhs, rhs, "UNION")
 		return nil, nil
 	}
 
-	if op, exprs := mergeUnionRoutings(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct); op != nil {
+	if op, exprs := mergeUnionRoutings(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct, containsSpecialInput); op != nil {
+		markSpecialUnionInput(op, containsSpecialInput)
 		return op, exprs
 	}
-	if op, exprs := tryAlternateUnionMerge(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct); op != nil {
+	if op, exprs := tryAlternateUnionMerge(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct, containsSpecialInput); op != nil {
+		markSpecialUnionInput(op, containsSpecialInput)
 		return op, exprs
 	}
 
 	// Check cross-keyspace restrictions for UNIONs that cannot be merged.
-	checkCrossKeyspaceOp(ctx, lhs, rhs, "UNION")
+	checkCrossKeyspaceOpWithoutAlternates(ctx, lhs, rhs, "UNION")
 
 	return nil, nil
 }
@@ -138,10 +141,15 @@ func mergeUnionRoutings(
 	lhsRoute, rhsRoute *Route,
 	lhsExprs, rhsExprs []sqlparser.SelectExpr,
 	distinct bool,
+	containsSpecialInput bool,
 ) (Operator, []sqlparser.SelectExpr) {
 	routingA, routingB := lhsRoute.Routing, rhsRoute.Routing
 	sameKeyspace := routingA.Keyspace() == routingB.Keyspace()
 	a, b := getRoutingType(routingA), getRoutingType(routingB)
+	if !distinct && containsSpecialInput &&
+		((a == sharded && !isSingleShardRouting(routingA)) || (b == sharded && !isSingleShardRouting(routingB))) {
+		return nil, nil
+	}
 
 	// a none routing resolves to no shards at execution time, so its side of the
 	// union contributes no rows. None pairings must be decided before the dual
@@ -237,6 +245,100 @@ func tryMergeNoneUnion(
 	return createMergedUnion(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct, routing, nil)
 }
 
+func isSingleShardRouting(routing Routing) bool {
+	return routing.OpCode().IsSingleShard()
+}
+
+func routeContainsSpecialUnionInput(route *Route) bool {
+	if route == nil {
+		return false
+	}
+	if route.ContainsSpecialUnionInput {
+		return true
+	}
+	switch route.Routing.(type) {
+	case *AnyShardRouting, *DualRouting:
+		return true
+	}
+	return false
+}
+
+func hasUnionOperator(op Operator) bool {
+	if op == nil {
+		return false
+	}
+	if _, ok := op.(*Union); ok {
+		return true
+	}
+	return slices.ContainsFunc(op.Inputs(), hasUnionOperator)
+}
+
+func knownOutputOffset(ctx *plancontext.PlanningContext, op Operator, expr sqlparser.Expr) (int, bool) {
+	selectExprs, ok := outputSelectExprs(ctx, op)
+	if !ok {
+		return -1, false
+	}
+	for offset, selectExpr := range selectExprs {
+		switch selectExpr := selectExpr.(type) {
+		case *sqlparser.StarExpr:
+			return -1, false
+		case *sqlparser.AliasedExpr:
+			if sqlparser.Equals.Expr(expr, selectExpr.Expr) || ctx.SemTable.EqualsExprWithDeps(expr, selectExpr.Expr) {
+				return offset, true
+			}
+			if col, isColumn := expr.(*sqlparser.ColName); isColumn && col.Qualifier.IsEmpty() && col.Name.EqualString(selectExpr.ColumnName()) {
+				return offset, true
+			}
+		}
+	}
+	return -1, false
+}
+
+func outputSelectExprs(ctx *plancontext.PlanningContext, op Operator) ([]sqlparser.SelectExpr, bool) {
+	switch op := op.(type) {
+	case *Projection:
+		return op.GetSelectExprs(ctx), true
+	case *Horizon:
+		return queryOutputSelectExprs(op.Query)
+	case *Union:
+		return op.unionColumns, true
+	case *Filter:
+		return outputSelectExprs(ctx, op.Source)
+	case *Distinct:
+		return outputSelectExprs(ctx, op.Source)
+	case *Limit:
+		return outputSelectExprs(ctx, op.Source)
+	case *Ordering:
+		return outputSelectExprs(ctx, op.Source)
+	case *LockAndComment:
+		return outputSelectExprs(ctx, op.Source)
+	}
+	return nil, false
+}
+
+func queryOutputSelectExprs(query sqlparser.TableStatement) ([]sqlparser.SelectExpr, bool) {
+	switch query := query.(type) {
+	case *sqlparser.Select:
+		if query.SelectExprs == nil {
+			return nil, false
+		}
+		return query.SelectExprs.Exprs, true
+	case *sqlparser.Union:
+		return queryOutputSelectExprs(query.Left)
+	default:
+		return nil, false
+	}
+}
+
+func markSpecialUnionInput(op Operator, contains bool) {
+	if !contains {
+		return
+	}
+	if route, ok := op.(*Route); ok {
+		route.ContainsSpecialUnionInput = true
+	}
+}
+
 // tryAlternateUnionMerge retries a declined cross-keyspace pairing by moving
 // one side onto the reference copies of its tables in the other side's
 // keyspace. The move mutates the moved side's tables in place, so all
@@ -247,6 +349,7 @@ func tryAlternateUnionMerge(
 	lhsRoute, rhsRoute *Route,
 	lhsExprs, rhsExprs []sqlparser.SelectExpr,
 	distinct bool,
+	containsSpecialInput bool,
 ) (Operator, []sqlparser.SelectExpr) {
 	lhsKs, rhsKs := lhsRoute.Routing.Keyspace(), rhsRoute.Routing.Keyspace()
 	if lhsKs == nil || rhsKs == nil || lhsKs == rhsKs {
@@ -270,7 +373,7 @@ func tryAlternateUnionMerge(
 
 	if canRewrite(lhsRoute) {
 		if rewritten, undo := rewriteRouteToAlternate(ctx, lhsRoute, rhsKs); rewritten != nil {
-			if op, exprs := mergeUnionRoutings(ctx, rewritten, rhsRoute, lhsExprs, rhsExprs, distinct); op != nil {
+			if op, exprs := mergeUnionRoutings(ctx, rewritten, rhsRoute, lhsExprs, rhsExprs, distinct, containsSpecialInput); op != nil {
 				return op, exprs
 			}
 			undo()
@@ -278,7 +381,7 @@ func tryAlternateUnionMerge(
 	}
 	if canRewrite(rhsRoute) {
 		if rewritten, undo := rewriteRouteToAlternate(ctx, rhsRoute, lhsKs); rewritten != nil {
-			if op, exprs := mergeUnionRoutings(ctx, lhsRoute, rewritten, lhsExprs, rhsExprs, distinct); op != nil {
+			if op, exprs := mergeUnionRoutings(ctx, lhsRoute, rewritten, lhsExprs, rhsExprs, distinct, containsSpecialInput); op != nil {
 				return op, exprs
 			}
 			undo()

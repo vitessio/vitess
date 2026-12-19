@@ -225,8 +225,11 @@ func (ta *typeAggregation) result() sqltypes.Type {
 	if ta.bit == ta.total {
 		return sqltypes.Bit
 	} else if ta.bit > 0 {
-		ta.signed += ta.bit
-		ta.signedMax = sqltypes.Int64
+		// BIT is unsigned and can hold the full uint64 range. Treating it as a
+		// signed BIGINT would overflow when a high-bit BIT(64) value is combined
+		// with any signed integer type.
+		ta.unsigned += ta.bit
+		ta.unsignedMax = sqltypes.Uint64
 	}
 
 	if ta.year == ta.total {

@@ -111,6 +111,10 @@ type RoutingParameters struct {
 	// Opcode is the execution opcode.
 	Opcode Opcode
 
+	// PreserveINValuesForAnyShard keeps evaluated IN lists for Route's fallback
+	// when a lookup miss requires execution on an arbitrary shard.
+	PreserveINValuesForAnyShard bool
+
 	// Keyspace specifies the keyspace to send the query to.
 	Keyspace *vindexes.Keyspace
 
@@ -463,15 +467,23 @@ func (rp *RoutingParameters) in(ctx context.Context, vcursor VCursor, bindVars m
 	if err != nil {
 		return nil, nil, err
 	}
-	rss, values, err := resolveShards(ctx, vcursor, rp.Vindex.(vindexes.SingleColumn), rp.Keyspace, value.TupleValues())
+	values := value.TupleValues()
+	rss, shardValues, err := resolveShards(ctx, vcursor, rp.Vindex.(vindexes.SingleColumn), rp.Keyspace, values)
 	if err != nil {
 		return nil, nil, err
 	}
-	return rss, shardVars(bindVars, values), nil
+	// Keep the original evaluated IN list available if a lookup miss requires
+	// the any-shard fallback. The per-shard variables below replace it when a
+	// destination is found. Route copies bindVars before calling findRoute, so
+	// this does not mutate the caller's variables.
+	if rp.PreserveINValuesForAnyShard && values != nil {
+		bindVars[ListVarName] = tupleBindVariable(values)
+	}
+	return rss, shardVars(bindVars, shardValues), nil
 }
 
 func (rp *RoutingParameters) inMultiCol(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable) ([]*srvtopo.ResolvedShard, []map[string]*querypb.BindVariable, error) {
-	rowColValues, isSingleVal, err := generateRowColValues(ctx, vcursor, bindVars, rp.Values)
+	rowColValues, isSingleVal, inputValues, err := generateRowColValues(ctx, vcursor, bindVars, rp.Values)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -479,6 +491,16 @@ func (rp *RoutingParameters) inMultiCol(ctx context.Context, vcursor VCursor, bi
 	rss, mapVals, err := resolveShardsMultiCol(ctx, vcursor, rp.Vindex.(vindexes.MultiColumn), rp.Keyspace, rowColValues, true /* shardIdsNeeded */)
 	if err != nil {
 		return nil, nil, err
+	}
+	// Preserve evaluated list expressions for the no-destination fallback.
+	// Shard-specific values returned by resolveShardsMultiCol overwrite these
+	// entries on the normal routed path.
+	if rp.PreserveINValuesForAnyShard {
+		for col, values := range inputValues {
+			if _, singleValue := isSingleVal[col]; !singleValue {
+				bindVars[ListVarName+strconv.Itoa(col)] = tupleBindVariable(values)
+			}
+		}
 	}
 	return rss, shardVarsMultiCol(bindVars, mapVals, isSingleVal), nil
 }
@@ -677,26 +699,23 @@ func shardVarsMultiCol(bv map[string]*querypb.BindVariable, mapVals [][][]*query
 	return shardVars
 }
 
-func generateRowColValues(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, values []evalengine.Expr) ([][]sqltypes.Value, map[int]any, error) {
+func generateRowColValues(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, values []evalengine.Expr) ([][]sqltypes.Value, map[int]any, [][]sqltypes.Value, error) {
 	// gather values from all the column in the vindex
 	var multiColValues [][]sqltypes.Value
-	var lv []sqltypes.Value
+	inputValues := make([][]sqltypes.Value, len(values))
 	isSingleVal := map[int]any{}
 	env := evalengine.NewExpressionEnv(ctx, bindVars, vcursor)
 	for colIdx, rvalue := range values {
 		result, err := env.Evaluate(rvalue)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
-		lv = result.TupleValues()
+		lv := result.TupleValues()
 		if lv == nil {
-			v, err := env.Evaluate(rvalue)
-			if err != nil {
-				return nil, nil, err
-			}
 			isSingleVal[colIdx] = nil
-			lv = []sqltypes.Value{v.Value(vcursor.ConnCollation())}
+			lv = []sqltypes.Value{result.Value(vcursor.ConnCollation())}
 		}
+		inputValues[colIdx] = lv
 		multiColValues = append(multiColValues, lv)
 	}
 
@@ -715,7 +734,7 @@ func generateRowColValues(ctx context.Context, vcursor VCursor, bindVars map[str
 	for idx := 1; idx < len(multiColValues); idx++ {
 		rowColValues = buildRowColValues(rowColValues, multiColValues[idx])
 	}
-	return rowColValues, isSingleVal, nil
+	return rowColValues, isSingleVal, inputValues, nil
 }
 
 // buildRowColValues will take [1,2][1,3] as left input and [4,5] as right input

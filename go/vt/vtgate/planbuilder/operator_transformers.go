@@ -567,11 +567,13 @@ func transformApplyJoinPlan(ctx *plancontext.PlanningContext, n *operators.Apply
 func routeToEngineRoute(ctx *plancontext.PlanningContext, op *operators.Route, hints *queryHints) (*engine.Route, error) {
 	rp := newRoutingParams(ctx, op.Routing.OpCode())
 	op.Routing.UpdateRoutingParams(ctx, rp)
+	rp.PreserveINValuesForAnyShard = op.ContainsSpecialUnionInput
 
 	e := &engine.Route{
-		RoutingParameters:   rp,
-		TruncateColumnCount: op.ResultColumns,
-		FetchLastInsertID:   ctx.SemTable.ShouldFetchLastInsertID(),
+		RoutingParameters:       rp,
+		TruncateColumnCount:     op.ResultColumns,
+		FetchLastInsertID:       ctx.SemTable.ShouldFetchLastInsertID(),
+		NoRoutesSpecialHandling: op.ContainsSpecialUnionInput,
 	}
 	if hints != nil {
 		e.ScatterErrorsAsWarnings = hints.scatterErrorsAsWarnings
@@ -1081,9 +1083,11 @@ func transformRecurseCTE(ctx *plancontext.PlanningContext, op *operators.Recurse
 		return nil, err
 	}
 	return &engine.RecurseCTE{
-		Seed: seed,
-		Term: term,
-		Vars: op.Vars,
+		Seed:                 seed,
+		Term:                 term,
+		Vars:                 op.Vars,
+		Distinct:             op.Distinct,
+		ScaleWorkLimitBySeed: op.SeedMergeRejected,
 	}, nil
 }
 
