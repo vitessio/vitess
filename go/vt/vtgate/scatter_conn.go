@@ -375,7 +375,9 @@ func checkAndResetShardSession(info *shardActionInfo, err error, session *econte
 		if wasConnectionClosed(err) {
 			retry = shard
 		}
-		if requireNewQS(err, target) {
+		// A session pinned to a tablet alias can't move to another tablet,
+		// so it fails until the tablet is back.
+		if requireNewQS(err, target) && session.GetTargetTabletAlias() == nil {
 			retry = newQS
 		}
 	}
@@ -398,15 +400,18 @@ func getQueryService(ctx context.Context, rs *srvtopo.ResolvedShard, info *shard
 		return qs, err
 	}
 	// If the session info has only reserved connection and no transaction then we will route it through gateway
-	// Otherwise, we will fail.
-	if info.reservedID == 0 || info.transactionID != 0 {
+	// Otherwise, we will fail. A session pinned to a tablet alias can't move
+	// to another tablet either, so it fails until the tablet is back.
+	if info.reservedID == 0 || info.transactionID != 0 || session.GetTargetTabletAlias() != nil {
 		return nil, err
 	}
 	err = session.ResetShard(info.alias)
 	if err != nil {
 		return nil, err
 	}
-	// Returning rs.Gateway will make the gateway to choose new healthy tablet for the targeted tablet type.
+	// The reserved connection is gone with its tablet, so reserve a new one
+	// on whichever healthy tablet the gateway picks for the target.
+	info.reserveAgain()
 	return rs.Gateway, nil
 }
 
@@ -1012,6 +1017,20 @@ type shardActionInfo struct {
 	// The old reference should be ignored and new shard session should be added to the session.
 	ignoreOldSession bool
 	rowsAffected     bool
+}
+
+// reserveAgain makes the action reserve a new connection in place of the
+// lost one, and record it as a new shard session.
+func (sai *shardActionInfo) reserveAgain() {
+	switch sai.actionNeeded {
+	case nothing:
+		sai.actionNeeded = reserve
+	case begin:
+		sai.actionNeeded = reserveBegin
+	}
+	sai.reservedID = 0
+	sai.alias = nil
+	sai.ignoreOldSession = true
 }
 
 func (sai *shardActionInfo) TransactionID() int64 {
