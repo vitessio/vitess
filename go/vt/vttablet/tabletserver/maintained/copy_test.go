@@ -332,6 +332,72 @@ func TestChunkedSeedBufferFallsBack(t *testing.T) {
 	}
 }
 
+// TestLockFreeWaitProgress checks how long a lock-free chunk waits for the
+// stream to pass its high position, 9: past the stall timeout while the
+// stream delivers the rows of a large transaction, but no longer than that
+// once it stops, and never past the wait.
+func TestLockFreeWaitProgress(t *testing.T) {
+	const stall = 100 * time.Millisecond
+	cases := []struct {
+		name string
+		wait time.Duration
+		// rows of transaction 8 arrive every 40 ms; commit says whether it
+		// commits, and 9 follows.
+		rows   int
+		commit bool
+		want   string
+	}{
+		{name: "progress", wait: 5 * time.Second, rows: 10, commit: true},
+		{name: "stalled", wait: 5 * time.Second, want: "made no progress"},
+		{name: "deadline", wait: 300 * time.Millisecond, rows: 20, want: "within 300ms"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := newInstance(rowCountSpec{table: "t1"}, keySumMaintainer{}, "db", nil)
+			gen, err := in.startCopy(&keySum{sum: 55}, gtidPos(t, 5), intChunkKey(), intKey(10))
+			require.NoError(t, err)
+			h := restart(t, in)
+			h.send(keyTxn(t, 6, ins(3))...)
+			in.startChunkBuffer(gen, newBufferBudget(1<<20))
+			h.send(keyTxn(t, 7, ins(25))...)
+
+			type result struct {
+				err  error
+				took time.Duration
+			}
+			done := make(chan result, 1)
+			low, high := gtidPos(t, 7), gtidPos(t, 9)
+			go func() {
+				start := time.Now()
+				_, err := in.waitLockFreeWindow(t.Context(), gen, []string{"id"}, low, high, tc.wait, stall)
+				done <- result{err, time.Since(start)}
+			}()
+			if tc.rows > 0 {
+				h.send(&binlogdatapb.VEvent{Type: binlogdatapb.VEventType_BEGIN})
+				for i := range tc.rows {
+					time.Sleep(40 * time.Millisecond)
+					h.send(&binlogdatapb.VEvent{Type: binlogdatapb.VEventType_ROW, RowEvent: &binlogdatapb.RowEvent{TableName: "t1", RowChanges: []*binlogdatapb.RowChange{ins(int64(100 + i))}}})
+				}
+				if tc.commit {
+					h.send(gtidEv(t, 8), &binlogdatapb.VEvent{Type: binlogdatapb.VEventType_COMMIT})
+					h.send(keyTxn(t, 9, ins(200))...)
+				}
+			}
+			r := <-done
+			if tc.want == "" {
+				require.NoError(t, r.err)
+				assert.Greater(t, r.took, 2*stall, "it waited past the stall timeout while rows arrived")
+				return
+			}
+			require.ErrorIs(t, r.err, errLockFreeUnusable)
+			require.ErrorContains(t, r.err, tc.want)
+			if tc.name == "stalled" {
+				assert.Less(t, r.took, tc.wait/2, "a stalled stream doesn't hold the snapshot for the whole wait")
+			}
+		})
+	}
+}
+
 // TestLockFreeChunk drives a lock-free chunk whose window, between its low
 // position 7 and its high position 10, holds an update, a delete and an
 // insert: the scan leaves those rows out, and the chunk gets their states at
@@ -371,7 +437,7 @@ func TestLockFreeChunk(t *testing.T) {
 				h.send(txn...)
 			}
 
-			w, err := in.waitLockFreeWindow(t.Context(), gen, []string{"id"}, gtidPos(t, 7), gtidPos(t, 10), time.Second)
+			w, err := in.waitLockFreeWindow(t.Context(), gen, []string{"id"}, gtidPos(t, 7), gtidPos(t, 10), time.Second, time.Second)
 			require.NoError(t, err)
 			assert.Len(t, w.touched, 4, "30, 31, 40 and 45")
 			var base []int64

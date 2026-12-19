@@ -110,6 +110,10 @@ type instance struct {
 	// takeApplied, so the engine can tell a stream that made progress from
 	// one that failed straight away.
 	applied bool
+	// rows counts the row events the stream delivered, so that a lock-free
+	// chunk waiting for a position can tell a stream that is working through
+	// a large transaction from one that stalled.
+	rows uint64
 
 	// epoch counts installs; see installLocked.
 	epoch uint64
@@ -371,6 +375,7 @@ func (in *instance) row(epoch uint64, rc *binlogdatapb.RowChange) {
 	if !in.streamingLocked() {
 		return
 	}
+	in.rows++
 	if !in.bound {
 		in.invalidateLocked(ReasonNoFields)
 		return

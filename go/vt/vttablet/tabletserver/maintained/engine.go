@@ -97,6 +97,11 @@ type Config struct {
 	// engine's seeds. A chunk whose buffer runs out of it takes a locked
 	// snapshot or restarts the stream; zero restarts it for every chunk.
 	SeedChunkBuffer int
+	// SeedStreamWait bounds how long a lock-free chunk waits for the stream
+	// to pass its snapshot's high position, while its snapshot is open. The
+	// chunk gives up sooner if the stream makes no progress for
+	// LockWaitTimeout, and then takes a locked snapshot.
+	SeedStreamWait time.Duration
 	// LockChunks makes every chunk of a chunked seed take its snapshot
 	// under a table lock, as the first does. By default the later chunks
 	// take lock-free snapshots (see lockfree.go).
@@ -116,6 +121,7 @@ func DefaultConfig() Config {
 		SeedChunkDuration:  10 * time.Second,
 		SeedBatchRows:      10000,
 		SeedChunkBuffer:    64 << 20,
+		SeedStreamWait:     30 * time.Second,
 		CheckpointInterval: 5 * time.Minute,
 	}
 }
@@ -141,6 +147,8 @@ func (c Config) Validate() error {
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "checkpoint interval %v is not positive", c.CheckpointInterval)
 	case c.RefreshInterval < 0:
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "refresh interval %v is negative", c.RefreshInterval)
+	case c.SeedStreamWait < c.LockWaitTimeout:
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "seed stream wait %v is below the lock wait timeout %v", c.SeedStreamWait, c.LockWaitTimeout)
 	case c.SeedChunkBuffer < 0:
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "seed chunk buffer %d is negative", c.SeedChunkBuffer)
 	case c.SeedChunkDuration > 0 && c.SeedBatchRows < 2:

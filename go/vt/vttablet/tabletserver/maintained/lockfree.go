@@ -112,13 +112,23 @@ type lockFreeWindow struct {
 	base []*binlogdatapb.RowChange
 }
 
-// waitLockFreeWindow waits, for at most wait, for the stream to pass high,
-// and then reads the window of the chunked seed gen's lock-free chunk from its
-// buffer. It returns errLockFreeUnusable if it can't.
-func (in *instance) waitLockFreeWindow(ctx context.Context, gen uint64, pk []string, low, high replication.Position, wait time.Duration) (*lockFreeWindow, error) {
+// waitLockFreeWindow waits for the stream to pass high, and then reads the
+// window of the chunked seed gen's lock-free chunk from its buffer. It waits
+// for at most wait, and gives up sooner if the stream makes no progress, no
+// new position and no row events, for stall: a stream working through a
+// large transaction keeps the chunk waiting, and a stalled one doesn't. It
+// returns errLockFreeUnusable if it can't.
+func (in *instance) waitLockFreeWindow(ctx context.Context, gen uint64, pk []string, low, high replication.Position, wait, stall time.Duration) (*lockFreeWindow, error) {
+	start := time.Now()
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
-	for {
+	// Row events don't wake waiters, so check for them this often.
+	poll := time.NewTicker(max(stall/4, 10*time.Millisecond))
+	defer poll.Stop()
+	var lastPos replication.Position
+	var lastRows uint64
+	lastProgress := start
+	for first := true; ; first = false {
 		in.mu.Lock()
 		c := in.copy
 		if c == nil || c.gen != gen {
@@ -135,14 +145,18 @@ func (in *instance) waitLockFreeWindow(ctx context.Context, gen uint64, pk []str
 			in.mu.Unlock()
 			return w, err
 		}
-		ch := in.changed
+		at, rows, ch := in.pos, in.rows, in.changed
 		in.mu.Unlock()
+		now := time.Now()
+		if first || rows != lastRows || !at.Equal(lastPos) {
+			lastPos, lastRows, lastProgress = at, rows, now
+		} else if now.Sub(lastProgress) >= stall {
+			return nil, fmt.Errorf("%w: the stream made no progress toward the snapshot's high position %v for %v; it is at %v", errLockFreeUnusable, high, stall, at)
+		}
 		select {
 		case <-ch:
+		case <-poll.C:
 		case <-timer.C:
-			in.mu.Lock()
-			at := in.pos
-			in.mu.Unlock()
 			return nil, fmt.Errorf("%w: the stream didn't reach the snapshot's high position %v within %v; it is at %v", errLockFreeUnusable, high, wait, at)
 		case <-ctx.Done():
 			return nil, ctx.Err()

@@ -283,7 +283,7 @@ func (e *Engine) lockFreeSnapshot(ctx context.Context, in *instance, c *chunkSca
 	snap, low, high, err := vstreamer.StartLockFreeSnapshot(ctx, e.cp, opts)
 	if err == nil {
 		var w *lockFreeWindow
-		if w, err = in.waitLockFreeWindow(ctx, c.gen, c.pk, low, high, e.cfg.LockWaitTimeout); err == nil {
+		if w, err = in.waitLockFreeWindow(ctx, c.gen, c.pk, low, high, e.cfg.SeedStreamWait, e.cfg.LockWaitTimeout); err == nil {
 			if c.skip, err = w.skip(); err == nil {
 				if hooks != nil && hooks.window != nil {
 					hooks.window(len(w.touched), len(w.base))

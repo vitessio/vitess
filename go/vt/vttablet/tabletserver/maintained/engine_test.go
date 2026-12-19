@@ -505,6 +505,7 @@ func TestConfigValidate(t *testing.T) {
 		func(c *Config) { c.MinRetryDelay = 0 },
 		func(c *Config) { c.MaxRetryDelay = c.MinRetryDelay / 2 },
 		func(c *Config) { c.MaxStreamFailures = 0 },
+		func(c *Config) { c.SeedStreamWait = c.LockWaitTimeout / 2 },
 	} {
 		c := DefaultConfig()
 		mutate(&c)
