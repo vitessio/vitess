@@ -55,6 +55,7 @@
         - [MySQL-faithful validation and rejection of unsupported `sql_mode` values](#vtgate-sql-mode-rejection)
         - [New `VEXPLAIN MYSQLPLAN` statement](#vtgate-vexplain-mysqlplan)
         - [VStream metrics report live streams and can include the caller](#vtgate-vstream-metrics)
+        - [The plan cache charges plans their own size](#vtgate-plan-cache-shared-size)
     - **[Reparent](#minor-changes-reparent)**
         - [`EmergencyReparentShard` no longer waits on replicas that cannot win the election](#ers-lagging-relay-log-wait)
         - [`EmergencyReparentShard` can explicitly recover from split brain](#ers-allow-split-brain-promotion)
@@ -728,6 +729,10 @@ Like a plain `EXPLAIN`, the per-shard `EXPLAIN FORMAT=JSON` queries `VEXPLAIN MY
 `VStreamsCount` now also drops streams that end without an error, such as a shard stream ended by a resharding journal event. Previously those streams were counted as active forever.
 
 The new `--vstream-metrics-include-caller` flag adds a `CallerID` label to `VStreamsCreated`, `VStreamsCount`, `VStreamsEventsStreamed`, `VStreamsEndedWithErrors`, `VStreamsLag`, and `VStreamsTransactionsChunked`, so each streaming application can be monitored separately. The label is set to the principal of the effective caller ID in the `VStreamRequest`, or to the MySQL user for SQL `VSTREAM`; streams without one get an empty `CallerID`. The `VStreamRequest` principal is set by the client and is not authenticated by VTGate. Each distinct principal adds a series per keyspace, shard, and tablet type, and the counters keep their series until VTGate restarts, so the number of series grows with the distinct principals seen over the process lifetime, not only those of open streams. For example, if each client instance sets its own principal, the number of series grows with every instance that has connected, so consider the cardinality before enabling the flag. The flag is off by default, and the metrics keep their existing labels when it is off.
+
+#### <a id="vtgate-plan-cache-shared-size"/>The plan cache charges plans their own size</a>
+
+VTGate weighs each cached plan against `--gate-query-cache-memory`. It used to charge a plan about 58 KB for each reference to the process-wide collation environment, which the plan doesn't own. Plans with ordering, grouping, aggregation, hash joins, or `COLLATE` or `CONVERT` expressions hold such references, so for many workloads the cache filled up, and evicted plans, while the memory it actually used stayed well below the limit. Plans are now charged only for what they own, so the same limit holds many more plans, and the memory that the cache uses can grow up to the configured value, as intended. It can go slightly past it, because a plan is weighed once, when it is stored, and expressions compiled for new argument types afterwards add to it. If you raised `--gate-query-cache-memory` to make up for a low plan cache hit ratio, check that VTGate's memory limits leave room for a cache of that size before upgrading, or lower the flag.
 
 ### <a id="minor-changes-reparent"/>Reparent</a>
 
