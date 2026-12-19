@@ -199,6 +199,18 @@ func run(cmd *cobra.Command, args []string) (err error) {
 		ts = memorytopo.NewServer(ctx, tpb.Cells...)
 	}
 	defer ts.Close()
+	// Close the tablet managers before ts.Close, also when run returns early, for example because InitTabletMap
+	// failed after creating some tablets, or because the OnClose hooks below timed out. The tablets are closed only
+	// once, and the wait for a close still in progress is bounded by --onclose-timeout.
+	defer func() {
+		timeout, err := cmd.Flags().GetDuration("onclose-timeout")
+		if err != nil || timeout <= 0 {
+			timeout = 10 * time.Second
+		}
+		if !vtcombo.CloseTabletsWithin(timeout) {
+			log.Warn("Timed out waiting for the tablet managers to close before closing the topo server", slog.Duration("timeout", timeout))
+		}
+	}()
 
 	// attempt to load any routing rules specified by tpb
 	if err := vtcombo.InitRoutingRules(ctx, ts, tpb.GetRoutingRules()); err != nil {
@@ -255,6 +267,9 @@ func run(cmd *cobra.Command, args []string) (err error) {
 
 		return fmt.Errorf("initTabletMapProto failed: %w", err)
 	}
+	// Close the tablet managers in an OnClose hook, as vttablet does, so that it is done before RunDefault returns
+	// and the deferred ts.Close runs: their shard sync loops use the topo server. OnClose hooks run in parallel.
+	servenv.OnClose(vtcombo.CloseTablets)
 
 	globalCreateDb = func(ctx context.Context, ks *vttestpb.Keyspace) error {
 		// Check if we're recreating a keyspace that was previously deleted by looking

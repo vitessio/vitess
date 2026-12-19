@@ -168,6 +168,8 @@ func CreateTablet(
 	if tabletType == topodatapb.TabletType_PRIMARY {
 		// Semi-sync has to be set to false, since we have 1 single backing MySQL
 		if err := tm.ChangeType(ctx, topodatapb.TabletType_PRIMARY /* semi-sync */, false); err != nil {
+			// The tablet is not in tabletMap yet, so CloseTablets would not close it.
+			tm.Close()
 			return fmt.Errorf("TabletExternallyReparented failed on primary %v: %v", topoproto.TabletAliasString(alias), err)
 		}
 	}
@@ -280,6 +282,43 @@ func InitTabletMap(
 
 	return uid, nil
 }
+
+// CloseTablets closes the tablet managers of all tablets, as vttablet does in an OnClose hook. vtcombo registers it
+// with servenv.OnClose, so that it runs before the topo server is closed: a primary's shard sync loop would
+// otherwise read through the closed server. The tablets are closed in parallel, because each tm.Close writes its
+// tablet record and the OnClose hooks share one --onclose-timeout. It closes them once; see CloseTabletsWithin for
+// the call that vtcombo defers before ts.Close.
+func CloseTablets() {
+	closeTabletsOnce.Do(func() {
+		defer close(closeTabletsDone)
+		var wg sync.WaitGroup
+		// snapshotTablets takes tabletMapMu: DeleteKs can still unregister tablets while the hooks run.
+		for _, tablet := range snapshotTablets() {
+			wg.Go(tablet.tm.Close)
+		}
+		wg.Wait()
+	})
+}
+
+// CloseTabletsWithin starts CloseTablets if no call has, and waits at most timeout for it to finish. vtcombo defers
+// it before ts.Close, so that the tablets are closed first also when run returns early: when InitTabletMap failed
+// after creating some tablets, or when the OnClose hooks timed out. The bound keeps a tm.Close that hangs from
+// keeping vtcombo from exiting, which --onclose-timeout already prevents for the hook. It reports whether the tablets
+// were closed in time.
+func CloseTabletsWithin(timeout time.Duration) bool {
+	go CloseTablets()
+	select {
+	case <-closeTabletsDone:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
+var (
+	closeTabletsOnce sync.Once
+	closeTabletsDone = make(chan struct{})
+)
 
 // DeleteKs deletes keyspace, shards and tablets with mysql databases
 func DeleteKs(

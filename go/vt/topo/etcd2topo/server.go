@@ -94,12 +94,15 @@ func registerEtcd2TopoFlags(fs *pflag.FlagSet) {
 	utils.SetFlagStringVar(fs, &serverCaPath, "topo-etcd-tls-ca", serverCaPath, "path to the ca to use to validate the server cert when connecting to the etcd topo server")
 }
 
-// checkClosed returns context.Canceled if the server has been closed.
-// This mimics the pattern used for context cancellation which gets converted
-// to topo.Interrupted by convertError().
-func (s *Server) checkClosed() error {
+// checkClosed returns topo.ConnectionClosed if the server has been closed.
+// Watches that were running when Close ran end with the same error. It is
+// deliberately not topo.Interrupted: srvtopo reads Interrupted as the
+// caller's own cancellation and stops watching, whereas a watch that lost
+// its connection should be started again on the connection that replaces
+// it, which is what srvtopo does for any other error.
+func (s *Server) checkClosed(nodePath string) error {
 	if s.cli == nil {
-		return context.Canceled
+		return topo.NewError(topo.ConnectionClosed, nodePath)
 	}
 	return nil
 }

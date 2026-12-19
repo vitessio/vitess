@@ -20,11 +20,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -263,4 +265,82 @@ func TestConnForCellNewConnKeepsReadOnly(t *testing.T) {
 			assert.NoError(t, err, "a write through the %s connection was rejected", cell)
 		}
 	})
+}
+
+// gatedCellInfoFactory wraps a memorytopo factory so that reading zone1's CellInfo through the global connection
+// pauses after the read, until the test releases it, and so that it counts the cell connections it creates.
+type gatedCellInfoFactory struct {
+	*memorytopo.Factory
+	read      chan struct{}
+	release   chan struct{}
+	cellConns atomic.Int32
+}
+
+func (f *gatedCellInfoFactory) Create(cell, serverAddr, root string) (topo.Conn, error) {
+	conn, err := f.Factory.Create(cell, serverAddr, root)
+	if err != nil {
+		return conn, err
+	}
+	if cell != topo.GlobalCell {
+		f.cellConns.Add(1)
+		return conn, nil
+	}
+	return &gatedGlobalConn{Conn: conn, f: f}, nil
+}
+
+type gatedGlobalConn struct {
+	topo.Conn
+	f *gatedCellInfoFactory
+}
+
+func (c *gatedGlobalConn) Get(ctx context.Context, filePath string) ([]byte, topo.Version, error) {
+	contents, version, err := c.Conn.Get(ctx, filePath)
+	if filePath == path.Join(topo.CellsPath, "zone1", topo.CellInfoFile) {
+		c.f.read <- struct{}{}
+		<-c.f.release
+	}
+	return contents, version, err
+}
+
+// TestConnForCellClosedDuringLookup verifies that a ConnForCell that has already read the cell's CellInfo when the
+// server is closed returns topo.Interrupted and creates no connection: Close has already closed the cell connections,
+// so a connection created afterwards would never be closed.
+func TestConnForCellClosedDuringLookup(t *testing.T) {
+	ctx := t.Context()
+	_, memFactory := memorytopo.NewServerAndFactory(ctx, "zone1")
+	f := &gatedCellInfoFactory{Factory: memFactory, read: make(chan struct{}, 1), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(f.release) }) }
+	// Don't leave the lookup blocked if the test fails before it releases it.
+	t.Cleanup(release)
+	ts, err := topo.NewWithFactory(f, "", "")
+	require.NoError(t, err)
+
+	type result struct {
+		conn topo.Conn
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		conn, err := ts.ConnForCell(ctx, "zone1")
+		done <- result{conn, err}
+	}()
+	select {
+	case <-f.read:
+	case <-time.After(30 * time.Second):
+		t.Fatal("ConnForCell did not read the CellInfo within 30s")
+	}
+
+	ts.Close()
+	release()
+
+	var r result
+	select {
+	case r = <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("ConnForCell did not return within 30s")
+	}
+	assert.Nil(t, r.conn)
+	assert.True(t, topo.IsErrType(r.err, topo.Interrupted), "expected topo.Interrupted, got %v", r.err)
+	assert.Zero(t, f.cellConns.Load(), "ConnForCell created a cell connection after Close")
 }

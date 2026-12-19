@@ -25,8 +25,19 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/mysql/fakesqldb"
+	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/vt/dbconfigs"
 	"vitess.io/vitess/go/vt/grpcclient"
+	"vitess.io/vitess/go/vt/mysqlctl"
+	"vitess.io/vitess/go/vt/servenv"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
+	"vitess.io/vitess/go/vt/vttablet/tabletmanager"
+	"vitess.io/vitess/go/vt/vttablet/tabletmanager/semisyncmonitor"
+	"vitess.io/vitess/go/vt/vttablet/tabletservermock"
+
+	// Registers the default tablet manager client protocol, which the tablet manager needs to start.
+	_ "vitess.io/vitess/go/vt/vttablet/grpctmclient"
 
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
@@ -445,4 +456,71 @@ func TestInternalTabletManagerClient_TabletNotFoundErrors(t *testing.T) {
 			assert.Contains(t, err.Error(), "cannot find tablet")
 		})
 	}
+}
+
+// TestCloseTabletsBeforeTopoServerClose checks the shutdown order that vtcombo's OnClose hook sets up: CloseTablets
+// stops the tablet managers before the topo server is closed. A primary's shard sync loop watches the shard on the
+// global topo connection. When the server is closed, that watch ends with topo.ConnectionClosed, and a loop that is
+// still running then syncs the shard record through the closed server and dereferences its nil global connection.
+// Without the CloseTablets call below, this test crashes.
+func TestCloseTabletsBeforeTopoServerClose(t *testing.T) {
+	ctx := t.Context()
+	ts, factory := memorytopo.NewServerAndFactory(ctx, "cell1")
+	require.NoError(t, ts.CreateKeyspace(ctx, "ks", &topodatapb.Keyspace{}))
+
+	db := fakesqldb.New(t)
+	db.AddQueryPattern("SET @@.*", &sqltypes.Result{})
+	db.AddQueryPattern("BEGIN", &sqltypes.Result{})
+	db.AddQueryPattern("COMMIT", &sqltypes.Result{})
+	mysqld := mysqlctl.NewFakeMysqlDaemon(db)
+	mysqld.MysqlPort.Store(1)
+	tm := &tabletmanager.TabletManager{
+		BatchCtx:            ctx,
+		TopoServer:          ts,
+		MysqlDaemon:         mysqld,
+		DBConfigs:           &dbconfigs.DBConfigs{},
+		SemiSyncMonitor:     semisyncmonitor.CreateTestSemiSyncMonitor(db, servenv.NewExporter("TestCloseTabletsBeforeTopoServerClose", "")),
+		QueryServiceControl: tabletservermock.NewController(),
+	}
+	alias := &topodatapb.TabletAlias{Cell: "cell1", Uid: 100}
+	require.NoError(t, tm.Start(&topodatapb.Tablet{
+		Alias:    alias,
+		Hostname: "localhost",
+		PortMap:  map[string]int32{"vt": 8100, "grpc": 9100},
+		Keyspace: "ks",
+		Shard:    "0",
+		Type:     topodatapb.TabletType_REPLICA,
+	}, nil))
+
+	watches := func() int64 { return factory.GetCallStats().Counts()["Watch"] }
+	watchesBefore := watches()
+	require.NoError(t, tm.ChangeType(ctx, topodatapb.TabletType_PRIMARY, false))
+	// The shard sync loop records the new primary in the shard record, then starts watching it.
+	require.Eventually(t, func() bool {
+		si, err := ts.GetShard(ctx, "ks", "0")
+		return err == nil && si.PrimaryAlias.GetUid() == alias.Uid && watches() > watchesBefore
+	}, 30*time.Second, 10*time.Millisecond, "the primary's shard sync loop did not start watching the shard")
+
+	tabletMapMu.Lock()
+	oldTabletMap := tabletMap
+	tabletMap = map[uint32]*comboTablet{alias.Uid: {alias: alias, keyspace: "ks", shard: "0", tm: tm}}
+	tabletMapMu.Unlock()
+	t.Cleanup(func() {
+		tabletMapMu.Lock()
+		defer tabletMapMu.Unlock()
+		tabletMap = oldTabletMap
+	})
+	// CloseTablets runs once per process: give this test its own run, and leave a fresh one for any other test.
+	closeTabletsOnce, closeTabletsDone = sync.Once{}, make(chan struct{})
+	t.Cleanup(func() { closeTabletsOnce, closeTabletsDone = sync.Once{}, make(chan struct{}) })
+
+	CloseTablets()
+	// CloseTablets must return only once the tablet managers are closed: tm.Close records the shutdown time.
+	ti, err := ts.GetTablet(ctx, alias)
+	require.NoError(t, err)
+	require.NotNil(t, ti.TabletShutdownTime, "CloseTablets returned before the tablet manager was closed")
+	ts.Close()
+
+	// Give a shard sync loop that is still running time to react to the closed watch and crash the test.
+	assert.Never(t, func() bool { return false }, 2*time.Second, 50*time.Millisecond)
 }

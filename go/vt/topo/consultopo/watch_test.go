@@ -85,3 +85,111 @@ func TestWatchPollTimeout(t *testing.T) {
 	require.NotNil(t, got)
 	require.True(t, topo.IsErrType(got.Err, topo.Timeout), "expected a topo.Timeout error, got %v", got.Err)
 }
+
+// newHangingConsul returns a fake Consul that answers the initial read of
+// root/file and never answers a long poll, so that a watch sits in a poll
+// until something ends it. The returned channel receives one value for each
+// long poll the fake receives.
+func newHangingConsul(t *testing.T) (*Server, <-chan struct{}) {
+	polls := make(chan struct{}, 10)
+	consul := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("index") != "" {
+			polls <- struct{}{}
+			<-r.Context().Done()
+			return
+		}
+		w.Header().Set("X-Consul-Index", "5")
+		w.Header().Set("X-Consul-KnownLeader", "true")
+		w.Header().Set("X-Consul-LastContact", "0")
+		_ = json.NewEncoder(w).Encode([]*api.KVPair{{
+			Key:         "root/file",
+			Value:       []byte("contents"),
+			CreateIndex: 5,
+			ModifyIndex: 5,
+		}})
+	}))
+	t.Cleanup(consul.Close)
+
+	cfg := api.DefaultConfig()
+	cfg.Address = strings.TrimPrefix(consul.URL, "http://")
+	client, err := api.NewClient(cfg)
+	require.NoError(t, err)
+	return &Server{
+		client: client,
+		kv:     client.KV(),
+		root:   "root",
+		locks:  make(map[string]*lockInstance),
+		closed: make(chan struct{}),
+	}, polls
+}
+
+// requireClosedError requires err to be topo.ConnectionClosed, and not
+// topo.Interrupted, which srvtopo would treat as its own cancellation and not
+// retry.
+func requireClosedError(t *testing.T, err error, what string) {
+	t.Helper()
+	require.True(t, topo.IsErrType(err, topo.ConnectionClosed), "%s: unexpected error %v", what, err)
+	require.False(t, topo.IsErrType(err, topo.Interrupted), "%s: a closed connection must not look like a cancelled watch, got %v", what, err)
+}
+
+// TestWatchEndsOnClose verifies that closing the server ends a watch that is
+// in the middle of a long poll: the poll is cancelled, the watch sends
+// topo.ConnectionClosed and closes its channel. Before, Close set the client
+// to nil and the watch's next poll dereferenced it.
+func TestWatchEndsOnClose(t *testing.T) {
+	s, polls := newHangingConsul(t)
+
+	current, changes, err := s.Watch(t.Context(), "file")
+	require.NoError(t, err)
+	require.Equal(t, "contents", string(current.Contents))
+
+	// Wait for the watch to be inside its long poll before closing, so that
+	// the test exercises the cancellation of an in-flight poll.
+	select {
+	case <-polls:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the watch did not start a long poll within 30s")
+	}
+
+	s.Close()
+
+	select {
+	case wd, ok := <-changes:
+		require.True(t, ok, "Watch channel closed without a final notification")
+		requireClosedError(t, wd.Err, "Watch")
+	case <-time.After(30 * time.Second):
+		t.Fatal("Watch did not notify within 30s of Close")
+	}
+	_, ok := <-changes
+	require.False(t, ok, "Watch channel should be closed after the final notification")
+}
+
+// TestCallsAfterCloseReturnError verifies that a closed server refuses new
+// work with topo.ConnectionClosed instead of panicking on a nil client or a
+// nil locks map.
+func TestCallsAfterCloseReturnError(t *testing.T) {
+	s, _ := newHangingConsul(t)
+	s.Close()
+	s.Close() // idempotent
+
+	ctx := t.Context()
+	_, err := s.Create(ctx, "file", []byte("contents"))
+	requireClosedError(t, err, "Create")
+	_, err = s.Update(ctx, "file", []byte("contents"), ConsulVersion(5))
+	requireClosedError(t, err, "Update")
+	err = s.Delete(ctx, "file", ConsulVersion(5))
+	requireClosedError(t, err, "Delete")
+	_, err = s.LockName(ctx, "dir", "contents")
+	requireClosedError(t, err, "LockName")
+	_, err = s.NewLeaderParticipation("election", "id")
+	requireClosedError(t, err, "NewLeaderParticipation")
+	_, _, err = s.Get(ctx, "file")
+	requireClosedError(t, err, "Get")
+	require.ErrorContains(t, err, "root/file", "the error names the full node path")
+	_, err = s.List(t.Context(), "")
+	requireClosedError(t, err, "List")
+	_, err = s.ListDir(t.Context(), "", false)
+	requireClosedError(t, err, "ListDir")
+	_, _, err = s.Watch(t.Context(), "file")
+	requireClosedError(t, err, "Watch")
+}
