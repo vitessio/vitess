@@ -18722,7 +18722,7 @@ yydefault:
 		yyDollar = yyS[yypt-3 : yypt+1]
 //line sql.y:5227
 		{
-			yyVAL.str = " " + string(yyDollar[1].str) + " " + string(yyDollar[2].str) + " " + yyDollar[3].identifierCI.String()
+			yyVAL.str = " " + string(yyDollar[1].str) + " " + string(yyDollar[2].str) + " " + String(yyDollar[3].identifierCI)
 		}
 	case 969:
 		yyDollar = yyS[yypt-0 : yypt+1]

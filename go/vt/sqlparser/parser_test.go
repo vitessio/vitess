@@ -169,6 +169,23 @@ func TestSplitStatementToPieces(t *testing.T) {
 		// Create procedure with definer id at_id.
 		input:     "create DEFINER=`root`@`localhost` procedure p1 (in country CHAR(3))  begin declare abc DECIMAL(14,2); DECLARE def DECIMAL(14,2); end",
 		lenWanted: 1,
+	}, {
+		// MySQL reads a MariaDB executable comment as a plain comment, so
+		// the quote in it does not open a string.
+		input:     "select 1; /*M! ' */ create table a (id int); create table b (id int); create table c (id int) /*'*/",
+		output:    "select 1; /*M! ' */ create table a (id int); create table b (id int); create table c (id int) /*'*/",
+		lenWanted: 4,
+	}, {
+		// MySQL ends a MariaDB executable comment at its first */, without
+		// nesting, so the ; after it ends the statement.
+		input:     "select 1 /*M! /* */; select 2 /* */",
+		output:    "select 1 /*M! /* */; select 2 /* */",
+		lenWanted: 2,
+	}, {
+		// The comment ends the procedure's text, but does not make the
+		// procedure incomplete, so the ; still ends it.
+		input:     "select 1; create procedure p1() select 1 /*M!*/; create table a (id int)",
+		lenWanted: 3,
 	},
 	}
 

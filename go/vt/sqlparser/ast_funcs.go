@@ -1168,13 +1168,54 @@ func containEscapableChars(s string, at AtCount) bool {
 	return false
 }
 
+// mysqlNeedsQuoting reports whether MySQL needs a name quoted that the Vitess
+// keyword table and containEscapableChars let through: a word that MySQL
+// reserves but that isn't a Vitess keyword, or a name that starts with '$'.
+// master_ssl_verify_server_cert is reserved on 8.0 only. dual is left out,
+// since a table named dual has to stay unquoted to mean the dummy table;
+// formatIDQuotingDual quotes it where it can't mean the dummy table.
+// MySQL 8.4 rejects an unquoted name that starts with '$' and holds another
+// '$', and both 8.0 and 8.4 warn about every unquoted name that starts with
+// '$'. It switches on the length first, since formatID calls it for every
+// identifier.
+func mysqlNeedsQuoting(s string) bool {
+	if s != "" && s[0] == '$' {
+		return true
+	}
+	switch len(s) {
+	case 4:
+		return strings.EqualFold(s, "cube")
+	case 6:
+		return strings.EqualFold(s, "except")
+	case 9:
+		return strings.EqualFold(s, "intersect")
+	case 15:
+		return strings.EqualFold(s, "io_before_gtids")
+	case 29:
+		return strings.EqualFold(s, "master_ssl_verify_server_cert")
+	}
+	return false
+}
+
+// formatIDQuotingDual writes a savepoint name or an unqualified FLUSH TABLES
+// name as formatID does, and also quotes dual. formatID leaves dual unquoted so
+// that a table named dual keeps meaning the dummy table, but these names never
+// mean the dummy table, and MySQL rejects dual unquoted.
+func formatIDQuotingDual(buf *TrackedBuffer, name string) {
+	if buf.escape != escapeNoIdentifiers && strings.EqualFold(name, "dual") {
+		writeEscapedString(buf, name)
+		return
+	}
+	formatID(buf, name, NoAt)
+}
+
 func formatID(buf *TrackedBuffer, original string, at AtCount) {
 	if buf.escape == escapeNoIdentifiers {
 		buf.WriteString(original)
 		return
 	}
 	_, isKeyword := keywordLookupTable.LookupString(original)
-	if buf.escape == escapeAllIdentifiers || isKeyword || containEscapableChars(original, at) {
+	if buf.escape == escapeAllIdentifiers || isKeyword || containEscapableChars(original, at) || mysqlNeedsQuoting(original) {
 		writeEscapedString(buf, original)
 	} else {
 		buf.WriteString(original)
