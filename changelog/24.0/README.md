@@ -1,4 +1,6 @@
 ## v24.0
+* **[24.0.7](24.0.7)**
+
 * **[24.0.6](24.0.6)**
 	* [Changelog](24.0.6/changelog.md)
 	* [Release Notes](24.0.6/release_notes.md)

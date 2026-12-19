@@ -21111,7 +21111,7 @@ yydefault:
 		var yyLOCAL string
 //line sql.y:5422
 		{
-			yyLOCAL = " " + string(yyDollar[1].str()) + " " + string(yyDollar[2].str()) + " " + yyDollar[3].identifierCI().String()
+			yyLOCAL = " " + string(yyDollar[1].str()) + " " + string(yyDollar[2].str()) + " " + String(yyDollar[3].identifierCI())
 		}
 		yyVAL.setstr(yyLOCAL)
 	case 1009:
