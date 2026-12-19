@@ -18,7 +18,6 @@ package workflow
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -40,7 +39,8 @@ import (
 
 // leaseFactory creates memorytopo connections whose locks expire when they are
 // not checked for longer than ttl, as with the etcd topo, where a lock's lease
-// is renewed only when the lock is checked.
+// is renewed only when the lock is checked. Checking or releasing an expired
+// lock fails with topo.NoNode, as with etcd.
 type leaseFactory struct {
 	*memorytopo.Factory
 	ttl time.Duration
@@ -100,7 +100,7 @@ func (l *leaseLock) Check(ctx context.Context) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.expired() {
-		return errors.New("lease expired")
+		return topo.NewError(topo.NoNode, "lease")
 	}
 	l.renewed = time.Now()
 	return nil
@@ -116,7 +116,7 @@ func (l *leaseLock) Unlock(ctx context.Context) error {
 		return err
 	}
 	if expired {
-		return errors.New("lease expired")
+		return topo.NewError(topo.NoNode, "lease")
 	}
 	return nil
 }
@@ -147,7 +147,9 @@ func (l *leaseLock) expired() bool {
 //
 // It also checks that MoveTablesComplete and MoveTablesCancel change nothing
 // when the source keyspace lock expires while they wait for the target
-// keyspace lock, which another action holds.
+// keyspace lock, which another action holds, and that MoveTablesComplete,
+// MoveTablesCancel and the Migrate cancel return an error when their locks
+// expire because the keep-alive's checks stall.
 func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 	const (
 		workflowName       = "wf1"
@@ -190,6 +192,54 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 			result: &querypb.QueryResult{},
 		}
 	}
+	// slowDeleteStreams is a deleteStreams that outlasts the locks' lease. It
+	// comes after the last topo update that checks the locks.
+	slowDeleteStreams := func(keyspace, workflow string) *queryResult {
+		query := deleteStreams(keyspace, workflow)
+		query.beforeReturnHook = slowDrop(keyspace).beforeReturnHook
+		return query
+	}
+	// drop is a DROP TABLE of the table in keyspace.
+	drop := func(keyspace string) *queryResult {
+		query := slowDrop(keyspace)
+		query.beforeReturnHook = nil
+		return query
+	}
+	// expectMigrateWorkflow makes the target tablets report the workflow as a
+	// Migrate workflow.
+	expectMigrateWorkflow := func(env *testEnv) {
+		stream := &tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
+			Id: 1,
+			Bls: &binlogdatapb.BinlogSource{
+				Keyspace: sourceKeyspaceName,
+				Shard:    "0",
+				Filter: &binlogdatapb.Filter{
+					Rules: []*binlogdatapb.Rule{{Match: tableName}},
+				},
+			},
+		}
+		env.tmc.expectReadVReplicationWorkflowRequestOnTargetTablets(
+			&readVReplicationWorkflowRequestResponse{
+				req: &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{
+					Workflow: workflowName,
+				},
+				res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
+					Workflow:     workflowName,
+					WorkflowType: binlogdatapb.VReplicationWorkflowType_Migrate,
+					Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
+						stream,
+					},
+				},
+			})
+	}
+	// requireLostLockError checks that err reports the lost lock on the
+	// target keyspace, which is released first, rather than a missing
+	// keyspace.
+	requireLostLockError := func(t *testing.T, err error) {
+		require.ErrorContains(t, err, fmt.Sprintf(
+			"failed to release the %s keyspace lock", targetKeyspaceName))
+		require.NotContains(t, err.Error(), "does not exist")
+	}
 
 	// requireNoRoutingRules checks that the workflow's routing rules, which
 	// are deleted after the tables are dropped, are gone.
@@ -209,6 +259,10 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 		// targetLockHeld is whether another action holds the target keyspace
 		// lock for lockHold when the run starts.
 		targetLockHeld bool
+		// keepAliveStalled is whether the keep-alive checks the locks only
+		// once, at the start, as when the topo doesn't answer the checks that
+		// follow.
+		keepAliveStalled bool
 		// leasesLost is how many keyspace locks lose their lease while held.
 		leasesLost int64
 		run        func(t *testing.T, ctx context.Context, env *testEnv)
@@ -299,6 +353,7 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 				// No query is expected, so a DROP would fail differently.
 				require.ErrorContains(t, err, fmt.Sprintf(
 					"failed to check the %s keyspace lock", sourceKeyspaceName))
+				require.NotContains(t, err.Error(), "failed to release")
 				rr, err := env.ts.GetRoutingRules(ctx)
 				require.NoError(t, err)
 				require.NotEmpty(t, rr.Rules)
@@ -330,6 +385,7 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 				// No query is expected, so a DROP would fail differently.
 				require.ErrorContains(t, err, fmt.Sprintf(
 					"failed to check the %s keyspace lock", sourceKeyspaceName))
+				require.NotContains(t, err.Error(), "failed to release")
 				env.tmc.mu.Lock()
 				unconsumed := make(map[uint32]int, len(targetUIDs))
 				for _, uid := range targetUIDs {
@@ -350,26 +406,7 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 				slowDrop(targetKeyspaceName),
 			},
 			run: func(t *testing.T, ctx context.Context, env *testEnv) {
-				env.tmc.expectReadVReplicationWorkflowRequestOnTargetTablets(
-					&readVReplicationWorkflowRequestResponse{
-						req: &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{
-							Workflow: workflowName,
-						},
-						res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
-							Workflow:     workflowName,
-							WorkflowType: binlogdatapb.VReplicationWorkflowType_Migrate,
-							Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{{
-								Id: 1,
-								Bls: &binlogdatapb.BinlogSource{
-									Keyspace: sourceKeyspaceName,
-									Shard:    "0",
-									Filter: &binlogdatapb.Filter{
-										Rules: []*binlogdatapb.Rule{{Match: tableName}},
-									},
-								},
-							}},
-						},
-					})
+				expectMigrateWorkflow(env)
 				got, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
 					Keyspace: targetKeyspaceName,
 					Workflow: workflowName,
@@ -382,11 +419,78 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 				}, got)
 			},
 		},
+		{
+			name: "Migrate cancel reports a lost lock",
+			targetQueries: []*queryResult{
+				deleteStreams(targetKeyspaceName, workflowName),
+				slowDrop(targetKeyspaceName),
+			},
+			keepAliveStalled: true,
+			leasesLost:       1,
+			run: func(t *testing.T, ctx context.Context, env *testEnv) {
+				expectMigrateWorkflow(env)
+				_, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+					Keyspace: targetKeyspaceName,
+					Workflow: workflowName,
+				})
+				// No topo update after the drop checks the lock, so only the
+				// failed unlock shows that the lock was lost.
+				requireLostLockError(t, err)
+			},
+		},
+		{
+			name: "MoveTablesComplete reports a lost lock",
+			sourceQueries: []*queryResult{
+				drop(sourceKeyspaceName),
+				slowDeleteStreams(sourceKeyspaceName, ReverseWorkflowName(workflowName)),
+			},
+			targetQueries: []*queryResult{
+				deleteStreams(targetKeyspaceName, workflowName),
+			},
+			frozen:           true,
+			keepAliveStalled: true,
+			leasesLost:       2,
+			run: func(t *testing.T, ctx context.Context, env *testEnv) {
+				env.updateTableRoutingRules(t, ctx, nil, []string{tableName},
+					sourceKeyspaceName, targetKeyspaceName, targetKeyspaceName)
+				_, err := env.ws.MoveTablesComplete(ctx,
+					&vtctldatapb.MoveTablesCompleteRequest{
+						TargetKeyspace: targetKeyspaceName,
+						Workflow:       workflowName,
+					})
+				requireLostLockError(t, err)
+			},
+		},
+		{
+			name: "MoveTablesCancel reports a lost lock",
+			sourceQueries: []*queryResult{
+				slowDeleteStreams(sourceKeyspaceName, ReverseWorkflowName(workflowName)),
+			},
+			targetQueries: []*queryResult{
+				drop(targetKeyspaceName),
+			},
+			keepAliveStalled: true,
+			leasesLost:       2,
+			run: func(t *testing.T, ctx context.Context, env *testEnv) {
+				env.updateTableRoutingRules(t, ctx, nil, []string{tableName},
+					sourceKeyspaceName, targetKeyspaceName, sourceKeyspaceName)
+				_, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+					Keyspace: targetKeyspaceName,
+					Workflow: workflowName,
+				})
+				requireLostLockError(t, err)
+			},
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 			t.Cleanup(cancel)
+			if tc.keepAliveStalled {
+				interval := keyspaceLockKeepAliveInterval
+				keyspaceLockKeepAliveInterval = time.Hour
+				t.Cleanup(func() { keyspaceLockKeepAliveInterval = interval })
+			}
 
 			sourceKeyspace := &testKeyspace{
 				KeyspaceName: sourceKeyspaceName,

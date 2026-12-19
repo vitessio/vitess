@@ -1075,6 +1075,22 @@ func processWorkflowActionOptions(opts []WorkflowActionOption) workflowActionOpt
 	return options
 }
 
+// unlockKeyspace releases the lock on keyspace with unlock, which reads and
+// sets err, the caller's result. If the caller succeeded but the release
+// fails, as it does when the lock was lost, it wraps the error to say so. The
+// wrap also keeps a lost lock's topo.NoNode, which the etcd and zk topos
+// return, from being taken for a missing keyspace: vterrors.Wrapf hides it
+// from topo.IsErrType.
+func unlockKeyspace(unlock func(*error), keyspace string, err *error) {
+	actionErr := *err
+	unlock(err)
+	if actionErr == nil && *err != nil {
+		*err = vterrors.Wrapf(*err,
+			"failed to release the %s keyspace lock, which may have been lost while it was held",
+			keyspace)
+	}
+}
+
 // keyspaceLockKeepAliveInterval is how often keepKeyspaceLocksAlive checks the
 // keyspace locks. It must be well below the lock's lease TTL, which with the
 // etcd topo is --topo-etcd-lease-ttl (30s by default). The topo API doesn't
