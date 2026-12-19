@@ -28,9 +28,12 @@ import (
 
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
+	"vitess.io/vitess/go/vt/vterrors"
 
 	querypb "vitess.io/vitess/go/vt/proto/query"
+	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 const (
@@ -843,5 +846,65 @@ func deleteTablet(t *testing.T, te *pickerTestEnv, tablet *topodatapb.Tablet) {
 	{ // This is not automatically removed from shard replication, which results in log spam and log error
 		err := topo.DeleteTabletReplicationData(t.Context(), te.topoServ, tablet)
 		require.NoError(t, err, "failed to automatically remove from shard replication: %v", err)
+	}
+}
+
+func TestValidateTabletSelectionPreference(t *testing.T) {
+	tests := []struct {
+		name         string
+		preference   tabletmanagerdatapb.TabletSelectionPreference
+		allowUnknown bool
+		wantErr      string
+	}{
+		{
+			name:       "any",
+			preference: tabletmanagerdatapb.TabletSelectionPreference_ANY,
+		},
+		{
+			name:       "in order",
+			preference: tabletmanagerdatapb.TabletSelectionPreference_INORDER,
+		},
+		{
+			name:         "any, unknown allowed",
+			preference:   tabletmanagerdatapb.TabletSelectionPreference_ANY,
+			allowUnknown: true,
+		},
+		{
+			name:         "in order, unknown allowed",
+			preference:   tabletmanagerdatapb.TabletSelectionPreference_INORDER,
+			allowUnknown: true,
+		},
+		{
+			name:         "unknown, allowed",
+			preference:   tabletmanagerdatapb.TabletSelectionPreference_UNKNOWN,
+			allowUnknown: true,
+		},
+		{
+			name:       "unknown, not allowed",
+			preference: tabletmanagerdatapb.TabletSelectionPreference_UNKNOWN,
+			wantErr:    "invalid tablet selection preference: UNKNOWN",
+		},
+		{
+			name:       "not in the enum",
+			preference: tabletmanagerdatapb.TabletSelectionPreference(2),
+			wantErr:    "invalid tablet selection preference: 2",
+		},
+		{
+			name:         "not in the enum, unknown allowed",
+			preference:   tabletmanagerdatapb.TabletSelectionPreference(2),
+			allowUnknown: true,
+			wantErr:      "invalid tablet selection preference: 2",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateTabletSelectionPreference(tt.preference, tt.allowUnknown)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, tt.wantErr)
+			require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+		})
 	}
 }

@@ -39,6 +39,7 @@ import (
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/trace"
 	"vitess.io/vitess/go/vt/concurrency"
+	"vitess.io/vitess/go/vt/discovery"
 	"vitess.io/vitess/go/vt/key"
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/logutil"
@@ -620,6 +621,11 @@ func (s *Server) LookupVindexCreate(ctx context.Context, req *vtctldatapb.Lookup
 	span.Annotate("cells", req.Cells)
 	span.Annotate("tablet_types", req.TabletTypes)
 
+	// Validate this before we make any vschema changes.
+	if err := discovery.ValidateTabletSelectionPreference(req.TabletSelectionPreference, false); err != nil {
+		return nil, err
+	}
+
 	lv := newLookupVindex(s)
 
 	ms, sourceVSchema, targetVSchema, cancelFunc, err := lv.prepareCreate(ctx, req.Workflow, req.Keyspace, req.Vindex, req.ContinueAfterCopyWithOwner)
@@ -810,6 +816,9 @@ func (s *Server) LookupVindexInternalize(ctx context.Context, req *vtctldatapb.L
 // Materialize performs the steps needed to materialize a list of
 // tables based on the materialization specs.
 func (s *Server) Materialize(ctx context.Context, ms *vtctldatapb.MaterializeSettings) error {
+	if err := discovery.ValidateTabletSelectionPreference(ms.TabletSelectionPreference, false); err != nil {
+		return err
+	}
 	mz := &materializer{
 		ctx:      ctx,
 		ts:       s.ts,
@@ -1101,6 +1110,10 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 			return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "exclude_tables requires all_tables or an explicit list of tables to include")
 		}
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "either all_tables or an explicit list of tables to include must be specified")
+	}
+	// Validate this before we make any vschema changes.
+	if err := discovery.ValidateTabletSelectionPreference(req.TabletSelectionPreference, false); err != nil {
+		return nil, err
 	}
 
 	var (
@@ -1557,6 +1570,10 @@ func (s *Server) ReshardCreate(ctx context.Context, req *vtctldatapb.ReshardCrea
 	span.Annotate("cells", req.Cells)
 	span.Annotate("tablet_types", req.TabletTypes)
 	span.Annotate("on_ddl", req.OnDdl)
+
+	if err := discovery.ValidateTabletSelectionPreference(req.TabletSelectionPreference, false); err != nil {
+		return nil, err
+	}
 
 	keyspace := req.Keyspace
 	cells := req.Cells
@@ -2120,6 +2137,14 @@ func (s *Server) WorkflowUpdate(ctx context.Context, req *vtctldatapb.WorkflowUp
 	span.Annotate("state", req.TabletRequest.State)
 	span.Annotate("config_overrides", req.TabletRequest.ConfigOverrides)
 	span.Annotate("shards", req.TabletRequest.Shards)
+
+	// Validate this here so that we fail before we update any of the
+	// tablets. UNKNOWN means that the existing preference is kept.
+	if req.TabletRequest.TabletSelectionPreference != nil {
+		if err := discovery.ValidateTabletSelectionPreference(req.TabletRequest.GetTabletSelectionPreference(), true); err != nil {
+			return nil, err
+		}
+	}
 
 	vx := vexec.NewVExec(req.Keyspace, req.TabletRequest.Workflow, s.ts, s.tmc, s.env.Parser())
 	vx.SetShardSubset(req.TabletRequest.Shards)
