@@ -316,6 +316,7 @@ func mergeOrJoin(ctx *plancontext.PlanningContext, lhs, rhs Operator, joinPredic
 			checkCrossKeyspacePolicy(ctx, left.Routing.Keyspace(), right.Routing.Keyspace(), "JOIN")
 		}
 	}
+	checkCrossKeyspaceOpWithoutAlternates(ctx, lhs, rhs, "JOIN")
 
 	if len(joinPredicates) > 0 && requiresSwitchingSides(ctx, rhs) {
 		if !joinType.IsCommutative() || requiresSwitchingSides(ctx, lhs) {
