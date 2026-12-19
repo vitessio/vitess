@@ -17,6 +17,8 @@ limitations under the License.
 package vtgate
 
 import (
+	"context"
+	"fmt"
 	"log/slog"
 	"sync"
 	"testing"
@@ -26,6 +28,7 @@ import (
 
 	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/streamlog"
 	"vitess.io/vitess/go/test/utils"
 	"vitess.io/vitess/go/vt/concurrency"
 	"vitess.io/vitess/go/vt/discovery"
@@ -35,9 +38,14 @@ import (
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtgatepb "vitess.io/vitess/go/vt/proto/vtgate"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
+	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/srvtopo"
+	"vitess.io/vitess/go/vt/topo/topoproto"
+	"vitess.io/vitess/go/vt/vtenv"
 	"vitess.io/vitess/go/vt/vterrors"
 	econtext "vitess.io/vitess/go/vt/vtgate/executorcontext"
+	"vitess.io/vitess/go/vt/vtgate/logstats"
+	"vitess.io/vitess/go/vt/vttablet/sandboxconn"
 )
 
 // This file uses the sandbox_test framework.
@@ -803,4 +811,841 @@ func TestActionInfoWithTabletAlias(t *testing.T) {
 		assert.Equal(t, nothing, info.actionNeeded)
 		assert.Nil(t, info.alias)
 	})
+}
+
+// settingsEnv is an executor over the TestExecutor keyspace with a primary on
+// every shard, and a replica and an rdonly tablet on -20.
+type settingsEnv struct {
+	ctx       context.Context
+	executor  *Executor
+	primaries map[string]*sandboxconn.SandboxConn
+	replica   *sandboxconn.SandboxConn
+	rdonly    *sandboxconn.SandboxConn
+	lookup    *sandboxconn.SandboxConn
+}
+
+func newSettingsEnv(t *testing.T) *settingsEnv {
+	ctx, cancel := context.WithCancel(t.Context())
+	cell := "aa"
+	hc := discovery.NewFakeHealthCheck(nil)
+
+	// Other tests leave keyspaces in the sandbox registry, and one that sorts
+	// first would take the lock functions, so this env sees only its own.
+	sandboxMu.Lock()
+	saved := ksToSandbox
+	ksToSandbox = map[string]*sandbox{}
+	sandboxMu.Unlock()
+	t.Cleanup(func() {
+		sandboxMu.Lock()
+		ksToSandbox = saved
+		sandboxMu.Unlock()
+	})
+
+	s := createSandbox(KsTestSharded)
+	s.VSchema = executorVSchema
+	sb := createSandbox(KsTestUnsharded)
+	sb.VSchema = unshardedVSchema
+
+	serv := newSandboxForCells(ctx, []string{cell})
+	resolver := newTestResolver(ctx, hc, serv, cell)
+	env := &settingsEnv{ctx: ctx, primaries: map[string]*sandboxconn.SandboxConn{}}
+	for _, shard := range []string{"-20", "20-40", "40-60", "60-80", "80-a0", "a0-c0", "c0-e0", "e0-"} {
+		env.primaries[shard] = hc.AddTestTablet(cell, shard, 1, KsTestSharded, shard, topodatapb.TabletType_PRIMARY, true, 1, nil)
+	}
+	env.replica = hc.AddTestTablet(cell, "-20-replica", 1, KsTestSharded, "-20", topodatapb.TabletType_REPLICA, true, 1, nil)
+	env.rdonly = hc.AddTestTablet(cell, "-20-rdonly", 1, KsTestSharded, "-20", topodatapb.TabletType_RDONLY, true, 1, nil)
+	env.lookup = hc.AddTestTablet(cell, "0", 1, KsTestUnsharded, "0", topodatapb.TabletType_PRIMARY, true, 1, nil)
+
+	vtEnv, err := vtenv.New(vtenv.Options{MySQLServerVersion: "8.0.30"})
+	require.NoError(t, err)
+	env.executor = NewExecutor(ctx, vtEnv, serv, cell, resolver, createExecutorConfig(), false, DefaultPlanCache(), nil, querypb.ExecuteOptions_Gen4, NewDynamicViperConfig())
+	env.executor.SetQueryLogger(streamlog.New[*logstats.LogStats]("VTGate", queryLogBufferSize))
+	key.AnyShardPicker = DestinationAnyShardPickerFirstShard{}
+
+	t.Cleanup(func() {
+		env.executor.Close()
+		cancel()
+	})
+	return env
+}
+
+func (env *settingsEnv) exec(t *testing.T, session *econtext.SafeSession, sql string) {
+	t.Helper()
+	_, err := env.executor.Execute(env.ctx, nil, "TestSettingsCatchup", session, sql, nil, false)
+	require.NoError(t, err, sql)
+}
+
+func (env *settingsEnv) execErr(session *econtext.SafeSession, sql string) error {
+	_, err := env.executor.Execute(env.ctx, nil, "TestSettingsCatchup", session, sql, nil, false)
+	return err
+}
+
+func (env *settingsEnv) streamExec(t *testing.T, session *econtext.SafeSession, sql string) {
+	t.Helper()
+	err := env.executor.StreamExecute(env.ctx, nil, "TestSettingsCatchup", session, sql, nil, false, func(*sqltypes.Result) error { return nil })
+	require.NoError(t, err, sql)
+}
+
+// sentQuery is a statement a sandbox received through Execute, with the
+// reserved ID it ran on.
+type sentQuery struct {
+	sql        string
+	reservedID int64
+}
+
+// sent returns the statements sbc received through Execute since the last
+// call, and forgets them.
+func sent(sbc *sandboxconn.SandboxConn) []sentQuery {
+	queries := sbc.GetQueries()
+	ids := sbc.GetExecuteReservedIDs()
+	out := make([]sentQuery, len(queries))
+	for i, q := range queries {
+		out[i] = sentQuery{sql: q.Sql}
+		if i < len(ids) {
+			out[i].reservedID = ids[i]
+		}
+	}
+	sbc.ClearQueries()
+	sbc.ExecuteReservedIDs = nil
+	return out
+}
+
+func assertSent(t *testing.T, sbc *sandboxconn.SandboxConn, want ...sentQuery) {
+	t.Helper()
+	if len(want) == 0 {
+		want = []sentQuery{}
+	}
+	assert.Equal(t, want, sent(sbc))
+}
+
+func sqls(queries []sentQuery) []string {
+	out := make([]string, len(queries))
+	for i, q := range queries {
+		out[i] = q.sql
+	}
+	return out
+}
+
+// reservedSession returns a session that already uses reserved
+// connections, as one does after it created a temporary table.
+func reservedSession(target string) *econtext.SafeSession {
+	return econtext.NewAutocommitSession(&vtgatepb.Session{
+		TargetString:         target,
+		EnableSystemSettings: true,
+		InReservedConn:       true,
+	})
+}
+
+func evalResult(value string) *sqltypes.Result {
+	return sqltypes.MakeTestResult(sqltypes.MakeTestFields("v", "varchar"), value)
+}
+
+func shardSessionFor(t *testing.T, session *econtext.SafeSession, shard string, tabletType topodatapb.TabletType) *vtgatepb.Session_ShardSession {
+	t.Helper()
+	for _, ss := range session.ShardSessions {
+		if ss.Target.Shard == shard && ss.Target.TabletType == tabletType {
+			return ss
+		}
+	}
+	require.Failf(t, "no shard session", "%s@%s", shard, tabletType)
+	return nil
+}
+
+// behindReplica returns a session whose -20 replica connection missed a
+// targeted SET of time_zone under @rdonly, with the session targeting the
+// replica again, and the replica's reserved ID.
+func behindReplica(t *testing.T, env *settingsEnv) (*econtext.SafeSession, int64) {
+	t.Helper()
+	session := reservedSession(KsTestSharded + ":-20@replica")
+	env.exec(t, session, "select 1 from user")
+	replicaID := shardSessionFor(t, session, "-20", topodatapb.TabletType_REPLICA).ReservedId
+	env.exec(t, session, "use `"+KsTestSharded+":-20@rdonly`")
+	env.rdonly.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+	env.exec(t, session, "set time_zone = '+01:00'")
+	env.exec(t, session, "use `"+KsTestSharded+":-20@replica`")
+	sent(env.replica)
+	sent(env.rdonly)
+	return session, replicaID
+}
+
+// setTimeZoneOn20to40 changes the session's time_zone with a SET targeted at
+// 20-40, then targets the keyspace again.
+func setTimeZoneOn20to40(t *testing.T, env *settingsEnv, session *econtext.SafeSession, value string) {
+	t.Helper()
+	env.exec(t, session, "use `"+KsTestSharded+":20-40`")
+	env.primaries["20-40"].SetResults([]*sqltypes.Result{evalResult(value)})
+	env.exec(t, session, "set time_zone = '"+value+"'")
+	env.exec(t, session, "use "+KsTestSharded)
+}
+
+// TestTargetedSetCatchUp: a SET under @rdonly reaches the replica connection
+// the session reserved earlier before its next query.
+func TestTargetedSetCatchUp(t *testing.T) {
+	env := newSettingsEnv(t)
+	session := reservedSession(KsTestSharded + ":-20@replica")
+
+	env.exec(t, session, "select 1 from user")
+	replicaID := shardSessionFor(t, session, "-20", topodatapb.TabletType_REPLICA).ReservedId
+	require.NotZero(t, replicaID)
+
+	env.exec(t, session, "use `"+KsTestSharded+":-20@rdonly`")
+	env.exec(t, session, "select 1 from user")
+	sent(env.replica)
+	sent(env.rdonly)
+
+	env.rdonly.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+	env.exec(t, session, "set time_zone = '+01:00'")
+	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+	rdonlyID := shardSessionFor(t, session, "-20", topodatapb.TabletType_RDONLY).ReservedId
+	assertSent(t, env.rdonly,
+		sentQuery{sql: "select '+01:00' from dual", reservedID: rdonlyID},
+		sentQuery{sql: "set time_zone = '+01:00'", reservedID: rdonlyID},
+	)
+	assertSent(t, env.replica)
+
+	env.exec(t, session, "use `"+KsTestSharded+":-20@replica`")
+	env.exec(t, session, "select 1 from user")
+	assertSent(t, env.replica,
+		sentQuery{sql: "set time_zone = '+01:00'", reservedID: replicaID},
+		sentQuery{sql: "select 1 from `user`", reservedID: replicaID},
+	)
+	assert.Equal(t, replicaID, shardSessionFor(t, session, "-20", topodatapb.TabletType_REPLICA).ReservedId)
+
+	env.exec(t, session, "select 1 from user")
+	assertSent(t, env.replica, sentQuery{sql: "select 1 from `user`", reservedID: replicaID})
+
+	// storing the value moved the session past the version the rdonly
+	// connection recorded, so it repeats the settings once
+	env.exec(t, session, "use `"+KsTestSharded+":-20@rdonly`")
+	env.exec(t, session, "select 1 from user")
+	assertSent(t, env.rdonly,
+		sentQuery{sql: "set time_zone = '+01:00'", reservedID: rdonlyID},
+		sentQuery{sql: "select 1 from `user`", reservedID: rdonlyID},
+	)
+}
+
+// TestTargetedSetCatchUpAcrossShardsAndKeyspaces: a SET targeted at one shard
+// reaches the connections the session holds on other shards and in other
+// keyspaces before their next query.
+func TestTargetedSetCatchUpAcrossShardsAndKeyspaces(t *testing.T) {
+	env := newSettingsEnv(t)
+	session := reservedSession(KsTestSharded + ":-20")
+
+	env.exec(t, session, "select 1 from user")
+	firstID := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY).ReservedId
+	env.exec(t, session, "use "+KsTestUnsharded)
+	env.exec(t, session, "select 1 from main1")
+	lookupID := shardSessionFor(t, session, "0", topodatapb.TabletType_PRIMARY).ReservedId
+	sent(env.primaries["-20"])
+	sent(env.lookup)
+
+	setTimeZoneOn20to40(t, env, session, "+01:00")
+	assertSent(t, env.primaries["-20"])
+	assertSent(t, env.lookup)
+
+	env.exec(t, session, "select 1 from user")
+	assertSent(t, env.primaries["-20"],
+		sentQuery{sql: "set time_zone = '+01:00'", reservedID: firstID},
+		sentQuery{sql: "select 1 from `user`", reservedID: firstID},
+	)
+
+	env.exec(t, session, "use "+KsTestUnsharded)
+	env.exec(t, session, "select 1 from main1")
+	assertSent(t, env.lookup,
+		sentQuery{sql: "set time_zone = '+01:00'", reservedID: lookupID},
+		sentQuery{sql: "select 1 from main1", reservedID: lookupID},
+	)
+}
+
+// TestUntargetedSetCatchUp is #21015: an untargeted SET sends nothing to the
+// session's connections, so none can fail it, and each catches up on its
+// next query. A connection whose catch-up fails fails that query, which is
+// not sent, stays behind on the same reservation, and catches up once the
+// failure clears.
+func TestUntargetedSetCatchUp(t *testing.T) {
+	for _, tc := range []struct {
+		name, set, probe, probeFields, probeTypes, probeRow, settings string
+		// hint is the SET_VAR hint the session adds to a select
+		hint string
+	}{{
+		name:        "sql_mode",
+		set:         "set sql_mode = 'STRICT_TRANS_TABLES'",
+		probe:       "select @@sql_mode orig, 'STRICT_TRANS_TABLES' new",
+		probeFields: "orig|new", probeTypes: "varchar|varchar", probeRow: "|STRICT_TRANS_TABLES",
+		settings: "set sql_mode = 'STRICT_TRANS_TABLES'",
+		hint:     "/*+ SET_VAR(sql_mode = 'STRICT_TRANS_TABLES') */ ",
+	}, {
+		name:        "time_zone",
+		set:         "set time_zone = '+01:00'",
+		probe:       "select '+01:00' from dual where @@time_zone != '+01:00'",
+		probeFields: "v", probeTypes: "varchar", probeRow: "+01:00",
+		settings: "set time_zone = '+01:00'",
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newSettingsEnv(t)
+			session := reservedSession(KsTestSharded)
+			first, other := env.primaries["-20"], env.primaries["40-60"]
+
+			env.exec(t, session, "select 1 from user where id = 1")
+			env.exec(t, session, "select 1 from user where id = 3")
+			firstID := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY).ReservedId
+			otherID := shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).ReservedId
+			sent(first)
+			sent(other)
+
+			first.SetResults([]*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields(tc.probeFields, tc.probeTypes), tc.probeRow)})
+			other.MustFailExecute[sqlparser.StmtSet] = 1
+			env.exec(t, session, tc.set)
+			assertSent(t, first, sentQuery{sql: tc.probe, reservedID: firstID})
+			assertSent(t, other)
+
+			require.ErrorContains(t, env.execErr(session, "select 1 from user where id = 3"), "failed query: "+tc.settings)
+			assertSent(t, other, sentQuery{sql: tc.settings, reservedID: otherID})
+			ss := shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY)
+			assert.Equal(t, otherID, ss.ReservedId)
+			assert.Zero(t, ss.SettingsVersion)
+
+			env.exec(t, session, "select 1 from user where id = 3")
+			assertSent(t, other,
+				sentQuery{sql: tc.settings, reservedID: otherID},
+				sentQuery{sql: "select " + tc.hint + "1 from `user` where id = 3", reservedID: otherID},
+			)
+
+			env.exec(t, session, "select 1 from user where id = 1")
+			assertSent(t, first,
+				sentQuery{sql: tc.settings, reservedID: firstID},
+				sentQuery{sql: "select " + tc.hint + "1 from `user` where id = 1", reservedID: firstID},
+			)
+		})
+	}
+}
+
+// TestCatchUpLostConnection: a connection lost during its catch-up is
+// reserved again with the session's settings as pre-queries, and records the
+// session's version.
+func TestCatchUpLostConnection(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, oldID := behindReplica(t, env)
+
+	env.replica.EphemeralShardErr = sqlerror.NewSQLError(sqlerror.CRServerGone, sqlerror.SSUnknownSQLState, "lost connection")
+	env.exec(t, session, "select 1 from user")
+
+	ss := shardSessionFor(t, session, "-20", topodatapb.TabletType_REPLICA)
+	assert.NotEqual(t, oldID, ss.ReservedId)
+	assert.Equal(t, session.SettingsVersion, ss.SettingsVersion)
+	assertSent(t, env.replica,
+		sentQuery{sql: "set time_zone = '+01:00'", reservedID: oldID},
+		// the new reservation's pre-query, then the select, once
+		sentQuery{sql: "set time_zone = '+01:00'"},
+		sentQuery{sql: "select 1 from `user`", reservedID: ss.ReservedId},
+	)
+	assert.Len(t, session.ShardSessions, 2)
+}
+
+// TestCatchUpThenQueryFails: a catch-up that succeeds is recorded even when
+// the query after it fails.
+func TestCatchUpThenQueryFails(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, replicaID := behindReplica(t, env)
+
+	env.replica.MustFailExecute[sqlparser.StmtSelect] = 1
+	require.ErrorContains(t, env.execErr(session, "select 1 from user"), "failed query: select 1 from `user`")
+	assertSent(t, env.replica,
+		sentQuery{sql: "set time_zone = '+01:00'", reservedID: replicaID},
+		sentQuery{sql: "select 1 from `user`", reservedID: replicaID},
+	)
+	assert.Equal(t, session.SettingsVersion, shardSessionFor(t, session, "-20", topodatapb.TabletType_REPLICA).SettingsVersion)
+
+	env.exec(t, session, "select 1 from user")
+	assertSent(t, env.replica, sentQuery{sql: "select 1 from `user`", reservedID: replicaID})
+}
+
+// TestCatchUpVersions: a shard session without a version, as an older vtgate
+// leaves it, catches up once in a session whose settings a newer vtgate
+// changed, and not at all in a session at version 0.
+func TestCatchUpVersions(t *testing.T) {
+	env := newSettingsEnv(t)
+	newSession := func(version uint64) *econtext.SafeSession {
+		return econtext.NewSafeSession(&vtgatepb.Session{
+			Autocommit:           true,
+			TargetString:         KsTestSharded + ":-20@replica",
+			EnableSystemSettings: true,
+			InReservedConn:       true,
+			SystemVariables:      map[string]string{"time_zone": "'+01:00'"},
+			SettingsVersion:      version,
+			ShardSessions: []*vtgatepb.Session_ShardSession{{
+				Target:      &querypb.Target{Keyspace: KsTestSharded, Shard: "-20", TabletType: topodatapb.TabletType_REPLICA},
+				TabletAlias: env.replica.Tablet().Alias,
+				ReservedId:  7,
+			}},
+		})
+	}
+
+	session := newSession(3)
+	env.exec(t, session, "select 1 from user")
+	env.exec(t, session, "select 1 from user")
+	assertSent(t, env.replica,
+		sentQuery{sql: "set time_zone = '+01:00'", reservedID: 7},
+		sentQuery{sql: "select 1 from `user`", reservedID: 7},
+		sentQuery{sql: "select 1 from `user`", reservedID: 7},
+	)
+
+	env.exec(t, newSession(0), "select 1 from user")
+	assertSent(t, env.replica, sentQuery{sql: "select 1 from `user`", reservedID: 7})
+}
+
+// TestCatchUpStreaming: a streaming query catches up a behind connection.
+func TestCatchUpStreaming(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, _ := behindReplica(t, env)
+
+	env.streamExec(t, session, "select 1 from user")
+	assert.Equal(t, []string{"set time_zone = '+01:00'", "select 1 from `user`"}, sqls(sent(env.replica)))
+	assert.Equal(t, session.SettingsVersion, shardSessionFor(t, session, "-20", topodatapb.TabletType_REPLICA).SettingsVersion)
+
+	env.streamExec(t, session, "select 1 from user")
+	assert.Equal(t, []string{"select 1 from `user`"}, sqls(sent(env.replica)))
+}
+
+// TestCatchUpStreamingUnion runs a UNION whose two sources stream in parallel
+// over the same behind connections, for the race detector: both read and
+// record the connection's version on one shard session.
+func TestCatchUpStreamingUnion(t *testing.T) {
+	env := newSettingsEnv(t)
+	for _, sbc := range env.primaries {
+		sbc.RequireQueriesLocking()
+	}
+	session := reservedSession(KsTestSharded)
+	env.exec(t, session, "select 1 from user")
+	require.Len(t, session.ShardSessions, 8)
+	setTimeZoneOn20to40(t, env, session, "+01:00")
+	for _, sbc := range env.primaries {
+		sent(sbc)
+	}
+
+	env.streamExec(t, session, "(select id from user limit 10) union all (select id from music limit 10)")
+	require.Len(t, session.ShardSessions, 8)
+	for shard, sbc := range env.primaries {
+		ss := shardSessionFor(t, session, shard, topodatapb.TabletType_PRIMARY)
+		assert.Equal(t, session.SettingsVersion, ss.SettingsVersion, shard)
+		got := sqls(sent(sbc))
+		assert.Equal(t, "set time_zone = '+01:00'", got[0], shard)
+		assert.Contains(t, got, "select id from `user` limit 10", shard)
+		assert.Contains(t, got, "select id from music limit 10", shard)
+	}
+}
+
+// TestCatchUpMirroredSource runs a mirrored query whose source catches up a
+// behind connection while the mirror clones the session, for the race
+// detector.
+func TestCatchUpMirroredSource(t *testing.T) {
+	saved := sandboxMirrorRules
+	setSandboxMirrorRules(fmt.Sprintf(`{"rules": [{"from_table": "%s.main1", "to_table": "%s.user", "percent": 100}]}`, KsTestUnsharded, KsTestSharded))
+	t.Cleanup(func() { setSandboxMirrorRules(saved) })
+	env := newSettingsEnv(t)
+	session := reservedSession(KsTestUnsharded)
+	// reserve through a table that is not mirrored
+	env.exec(t, session, "select id from simple")
+	lookupID := shardSessionFor(t, session, "0", topodatapb.TabletType_PRIMARY).ReservedId
+
+	for _, value := range []string{"+01:00", "+02:00", "+03:00"} {
+		env.lookup.SetResults([]*sqltypes.Result{evalResult(value)})
+		env.exec(t, session, "set time_zone = '"+value+"'")
+		sent(env.lookup)
+
+		env.exec(t, session, "select id from main1")
+		assertSent(t, env.lookup,
+			sentQuery{sql: "set time_zone = '" + value + "'", reservedID: lookupID},
+			sentQuery{sql: "select id from main1", reservedID: lookupID},
+		)
+	}
+}
+
+// TestCatchUpBeforeBegin: a behind connection catches up before the
+// transaction begins on it, so a stored transaction setting applies to it.
+func TestCatchUpBeforeBegin(t *testing.T) {
+	env := newSettingsEnv(t)
+	session := reservedSession(KsTestSharded + ":-20")
+	first := env.primaries["-20"]
+	env.exec(t, session, "select 1 from user")
+	firstID := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY).ReservedId
+	env.exec(t, session, "use `"+KsTestSharded+":20-40`")
+	env.primaries["20-40"].SetResults([]*sqltypes.Result{evalResult("READ-COMMITTED")})
+	env.exec(t, session, "set transaction_isolation = 'READ-COMMITTED'")
+	env.exec(t, session, "use `"+KsTestSharded+":-20`")
+	sent(first)
+
+	env.exec(t, session, "begin")
+	env.exec(t, session, "select 1 from user")
+	assertSent(t, first,
+		sentQuery{sql: "set transaction_isolation = 'READ-COMMITTED'", reservedID: firstID},
+		sentQuery{sql: "select 1 from `user`", reservedID: firstID},
+	)
+	assert.EqualValues(t, 1, first.BeginCount.Load())
+	ss := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY)
+	assert.NotZero(t, ss.TransactionId)
+	assert.Equal(t, session.SettingsVersion, ss.SettingsVersion)
+	env.exec(t, session, "commit")
+}
+
+// TestCatchUpFailsBeforeBegin: a catch-up that fails before a begin leaves
+// the connection behind, so the next query catches it up before it begins.
+func TestCatchUpFailsBeforeBegin(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		t.Run(fmt.Sprintf("streaming=%v", streaming), func(t *testing.T) {
+			env := newSettingsEnv(t)
+			session := reservedSession(KsTestSharded + ":-20")
+			first := env.primaries["-20"]
+			env.exec(t, session, "select 1 from user")
+			firstID := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY).ReservedId
+			env.exec(t, session, "use `"+KsTestSharded+":20-40`")
+			env.primaries["20-40"].SetResults([]*sqltypes.Result{evalResult("READ-COMMITTED")})
+			env.exec(t, session, "set transaction_isolation = 'READ-COMMITTED'")
+			env.exec(t, session, "use `"+KsTestSharded+":-20`")
+			sent(first)
+
+			query := func() error {
+				if streaming {
+					return env.executor.StreamExecute(env.ctx, nil, "TestSettingsCatchup", session, "select 1 from user", nil, false, func(*sqltypes.Result) error { return nil })
+				}
+				return env.execErr(session, "select 1 from user")
+			}
+			env.exec(t, session, "begin")
+			first.MustFailExecute[sqlparser.StmtSet] = 1
+			require.ErrorContains(t, query(), "failed query: set transaction_isolation")
+			assert.Zero(t, first.BeginCount.Load())
+			ss := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY)
+			assert.Equal(t, firstID, ss.ReservedId)
+			assert.Less(t, ss.SettingsVersion, session.SettingsVersion)
+
+			sent(first)
+			require.NoError(t, query())
+			assert.Equal(t, "set transaction_isolation = 'READ-COMMITTED'", sent(first)[0].sql)
+			assert.EqualValues(t, 1, first.BeginCount.Load())
+			assert.Equal(t, session.SettingsVersion, shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY).SettingsVersion)
+			env.exec(t, session, "commit")
+		})
+	}
+}
+
+// TestCatchUpInTransaction: a behind connection that holds a transaction
+// catches up inside it, and the transaction commits once per shard.
+func TestCatchUpInTransaction(t *testing.T) {
+	env := newSettingsEnv(t)
+	session := reservedSession(KsTestSharded)
+	first, other := env.primaries["-20"], env.primaries["40-60"]
+	env.exec(t, session, "begin")
+	env.exec(t, session, "insert into user_extra(user_id) values (1)")
+	env.exec(t, session, "insert into user_extra(user_id) values (3)")
+	otherID := shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).ReservedId
+	require.NotZero(t, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).TransactionId)
+
+	env.exec(t, session, "use `"+KsTestSharded+":-20`")
+	first.SetResults([]*sqltypes.Result{evalResult("READ-COMMITTED")})
+	env.exec(t, session, "set transaction_isolation = 'READ-COMMITTED'")
+	sent(other)
+
+	env.exec(t, session, "use "+KsTestSharded)
+	env.exec(t, session, "update user_extra set extra = 1 where user_id = 3")
+	assertSent(t, other,
+		sentQuery{sql: "set transaction_isolation = 'READ-COMMITTED'", reservedID: otherID},
+		sentQuery{sql: "update user_extra set extra = 1 where user_id = 3", reservedID: otherID},
+	)
+	env.exec(t, session, "commit")
+	assert.EqualValues(t, 1, first.CommitCount.Load())
+	assert.EqualValues(t, 1, other.CommitCount.Load())
+}
+
+// TestSetWithTransactionOnAnotherConnection is a SET under @primary while the
+// replica connection holds a transaction: nothing reaches that transaction,
+// and the replica catches up on its first use after the commit.
+func TestSetWithTransactionOnAnotherConnection(t *testing.T) {
+	env := newSettingsEnv(t)
+	session := reservedSession(KsTestSharded + ":-20@replica")
+	env.exec(t, session, "begin")
+	env.exec(t, session, "select 1 from user")
+	replicaID := shardSessionFor(t, session, "-20", topodatapb.TabletType_REPLICA).ReservedId
+
+	env.exec(t, session, "use `"+KsTestSharded+":-20@primary`")
+	env.primaries["-20"].SetResults([]*sqltypes.Result{evalResult("+01:00")})
+	env.exec(t, session, "set time_zone = '+01:00'")
+	assertSent(t, env.replica, sentQuery{sql: "select 1 from `user`", reservedID: replicaID})
+	env.exec(t, session, "commit")
+	// the reservation outlives the transaction
+	replicaID = shardSessionFor(t, session, "-20", topodatapb.TabletType_REPLICA).ReservedId
+	require.NotZero(t, replicaID)
+
+	env.exec(t, session, "use `"+KsTestSharded+":-20@replica`")
+	env.exec(t, session, "select 1 from user")
+	assertSent(t, env.replica,
+		sentQuery{sql: "set time_zone = '+01:00'", reservedID: replicaID},
+		sentQuery{sql: "select 1 from `user`", reservedID: replicaID},
+	)
+}
+
+// TestCatchUpPinnedAlias: a SET under a pinned tablet alias runs on that
+// tablet, and the connection on another tablet catches up on its own alias.
+func TestCatchUpPinnedAlias(t *testing.T) {
+	env := newSettingsEnv(t)
+	session := reservedSession(KsTestSharded + ":-20@rdonly")
+	env.exec(t, session, "select 1 from user")
+	rdonlyID := shardSessionFor(t, session, "-20", topodatapb.TabletType_RDONLY).ReservedId
+
+	env.exec(t, session, "use `"+KsTestSharded+":-20@replica|"+topoproto.TabletAliasString(env.replica.Tablet().Alias)+"`")
+	env.exec(t, session, "select 1 from user")
+	replicaID := shardSessionFor(t, session, "-20", topodatapb.TabletType_REPLICA).ReservedId
+	sent(env.replica)
+	sent(env.rdonly)
+
+	env.replica.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+	env.exec(t, session, "set time_zone = '+01:00'")
+	assertSent(t, env.replica,
+		sentQuery{sql: "select '+01:00' from dual", reservedID: replicaID},
+		sentQuery{sql: "set time_zone = '+01:00'", reservedID: replicaID},
+	)
+	assertSent(t, env.rdonly)
+
+	env.exec(t, session, "use `"+KsTestSharded+":-20@rdonly`")
+	env.exec(t, session, "select 1 from user")
+	assertSent(t, env.rdonly,
+		sentQuery{sql: "set time_zone = '+01:00'", reservedID: rdonlyID},
+		sentQuery{sql: "select 1 from `user`", reservedID: rdonlyID},
+	)
+}
+
+// TestCatchUpLockSession: the lock heartbeat leaves the lock connection
+// behind, the next lock query catches it up, so MySQL derives a lock name from
+// time_zone as vtgate does, and a lost connection during the catch-up releases
+// the locks.
+func TestCatchUpLockSession(t *testing.T) {
+	env := newSettingsEnv(t)
+	session := reservedSession(KsTestSharded)
+	first := env.primaries["-20"]
+
+	env.exec(t, session, "select get_lock('a', 1) from dual")
+	require.NotNil(t, session.LockSession)
+	lockID := session.LockSession.ReservedId
+	require.NotZero(t, lockID)
+
+	setTimeZoneOn20to40(t, env, session, "+01:00")
+	sent(first)
+
+	env.executor.scatterConn.runLockQuery(env.ctx, session)
+	assertSent(t, first, sentQuery{sql: "select 1", reservedID: lockID})
+	assert.NotEqual(t, session.SettingsVersion, session.LockSession.SettingsVersion)
+
+	// a user variable keeps the planner from folding the name
+	env.exec(t, session, "set @epoch = 0")
+	// the first result answers the catch-up
+	first.SetResults([]*sqltypes.Result{{}, sqltypes.MakeTestResult(sqltypes.MakeTestFields("l", "int64"), "1")})
+	env.exec(t, session, "select get_lock(from_unixtime(@epoch), 1) from dual")
+	assertSent(t, first,
+		sentQuery{sql: "set time_zone = '+01:00'", reservedID: lockID},
+		sentQuery{sql: "select get_lock(from_unixtime(:__vtudvepoch), 1) from dual", reservedID: lockID},
+	)
+	assert.Contains(t, session.AdvisoryLock, "1970-01-01 01:00:00")
+	assert.Equal(t, session.SettingsVersion, session.LockSession.SettingsVersion)
+
+	env.exec(t, session, "use `"+KsTestSharded+":20-40`")
+	// the 20-40 connection catches up on +01:00 before the evaluation
+	env.primaries["20-40"].SetResults([]*sqltypes.Result{{}, evalResult("+02:00")})
+	env.exec(t, session, "set time_zone = '+02:00'")
+	env.exec(t, session, "use "+KsTestSharded)
+	sent(first)
+
+	first.EphemeralShardErr = sqlerror.NewSQLError(sqlerror.CRServerGone, sqlerror.SSUnknownSQLState, "lost connection")
+	require.ErrorContains(t, env.execErr(session, "select is_used_lock('a') from dual"), "held locks released")
+	assert.Nil(t, session.LockSession)
+	assertSent(t, first, sentQuery{sql: "set time_zone = '+02:00'", reservedID: lockID})
+}
+
+// TestLockHeartbeatBesideCatchUp runs the lock heartbeat beside SETs and lock
+// queries that catch up the lock connection, for the race detector: the
+// heartbeat reads no settings version.
+func TestLockHeartbeatBesideCatchUp(t *testing.T) {
+	env := newSettingsEnv(t)
+	session := reservedSession(KsTestSharded)
+	env.exec(t, session, "select get_lock('a', 1) from dual")
+	rs := &srvtopo.ResolvedShard{Target: session.LockSession.Target, Gateway: env.executor.scatterConn.gateway}
+	query := &querypb.BoundQuery{Sql: "select is_used_lock('a') from dual"}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 200 {
+			env.executor.scatterConn.runLockQuery(env.ctx, session)
+		}
+	})
+	wg.Go(func() {
+		for i := range 200 {
+			session.SetSystemVariable("time_zone", fmt.Sprintf("'+%02d:00'", i%12))
+			_, err := env.executor.scatterConn.ExecuteLock(env.ctx, rs, query, session, sqlparser.IsUsedLock, false /* heartbeat */)
+			assert.NoError(t, err)
+		}
+	})
+	wg.Wait()
+	assert.Equal(t, session.SettingsVersion, session.LockSession.SettingsVersion)
+}
+
+// requireSentBefore checks that got holds want, and right before it the
+// catch-up SET on the same reserved connection.
+func requireSentBefore(t *testing.T, got []sentQuery, settings string, want sentQuery) {
+	t.Helper()
+	for i, q := range got {
+		if q == want {
+			require.Positive(t, i, "no catch-up before %v in %v", want, got)
+			require.Equal(t, sentQuery{sql: settings, reservedID: want.reservedID}, got[i-1], "in %v", got)
+			return
+		}
+	}
+	require.Failf(t, "not sent", "%v in %v", want, got)
+}
+
+// TestCatchUpPreSession: a reserved connection in PreSessions, which a
+// consistent lookup vindex insert uses, catches up before its next query.
+func TestCatchUpPreSession(t *testing.T) {
+	env := newSettingsEnv(t)
+	session := reservedSession(KsTestSharded)
+	first := env.primaries["-20"]
+
+	env.exec(t, session, "insert into t1(id, unq_col) values (1, 1)")
+	require.Len(t, session.PreSessions, 1)
+	preID := session.PreSessions[0].ReservedId
+	require.NotZero(t, preID)
+
+	setTimeZoneOn20to40(t, env, session, "+01:00")
+	sent(first)
+
+	// the sandbox hands out a new reserved ID at commit, so the catch-up is
+	// checked against the ID the session held before the insert
+	env.exec(t, session, "insert into t1(id, unq_col) values (1, 1)")
+	require.Len(t, session.PreSessions, 1)
+	assert.Equal(t, session.SettingsVersion, session.PreSessions[0].SettingsVersion)
+	requireSentBefore(t, sent(first), "set time_zone = '+01:00'",
+		sentQuery{sql: "insert into t1_lkp_idx(unq_col, keyspace_id) values (:_unq_col_0, :keyspace_id_0)", reservedID: preID})
+}
+
+// TestCatchUpPostSession: a reserved connection in PostSessions, which a
+// consistent lookup vindex delete uses, catches up before its next query.
+func TestCatchUpPostSession(t *testing.T) {
+	env := newSettingsEnv(t)
+	session := reservedSession(KsTestSharded)
+	first := env.primaries["-20"]
+	row := sqltypes.MakeTestResult(sqltypes.MakeTestFields("id|unq_col", "int64|int64"), "1|1")
+
+	first.SetResults([]*sqltypes.Result{row})
+	env.exec(t, session, "delete from t1 where id = 1")
+	require.Len(t, session.PostSessions, 1)
+	postID := session.PostSessions[0].ReservedId
+	require.NotZero(t, postID)
+
+	setTimeZoneOn20to40(t, env, session, "+01:00")
+	sent(first)
+
+	// the shard session that runs the select catches up on the first result
+	first.SetResults([]*sqltypes.Result{{}, row})
+	// the sandbox hands out a new reserved ID at commit, so the catch-up is
+	// checked against the ID the session held before the delete
+	env.exec(t, session, "delete from t1 where id = 1")
+	require.Len(t, session.PostSessions, 1)
+	assert.Equal(t, session.SettingsVersion, session.PostSessions[0].SettingsVersion)
+	requireSentBefore(t, sent(first), "set time_zone = '+01:00'",
+		sentQuery{sql: "delete from t1_lkp_idx where unq_col = :unq_col and keyspace_id = :keyspace_id", reservedID: postID})
+}
+
+// BenchmarkActionInfoReservedShardSession measures the query-path lookup of
+// a reserved shard session.
+func BenchmarkActionInfoReservedShardSession(b *testing.B) {
+	target := &querypb.Target{Keyspace: KsTestSharded, Shard: "-20", TabletType: topodatapb.TabletType_PRIMARY}
+	session := econtext.NewSafeSession(&vtgatepb.Session{
+		InReservedConn:  true,
+		SystemVariables: map[string]string{"time_zone": "'+01:00'"},
+		ShardSessions: []*vtgatepb.Session_ShardSession{{
+			Target:      target,
+			TabletAlias: &topodatapb.TabletAlias{Cell: "aa", Uid: 1},
+			ReservedId:  7,
+		}},
+	})
+	for b.Loop() {
+		if _, _, err := actionInfo(b.Context(), target, session, false, vtgatepb.TransactionMode_MULTI); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// TestCatchUpStreamingLostConnection: a streaming query whose catch-up loses
+// the connection reserves again, and the session keeps the replacement and
+// its version, so the next query reuses it.
+func TestCatchUpStreamingLostConnection(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, oldID := behindReplica(t, env)
+	reserves := env.replica.ReserveCount.Load()
+
+	env.replica.EphemeralShardErr = sqlerror.NewSQLError(sqlerror.CRServerGone, sqlerror.SSUnknownSQLState, "lost connection")
+	env.streamExec(t, session, "select 1 from user")
+	assert.Equal(t, reserves+1, env.replica.ReserveCount.Load())
+	ss := shardSessionFor(t, session, "-20", topodatapb.TabletType_REPLICA)
+	assert.NotEqual(t, oldID, ss.ReservedId)
+	assert.NotZero(t, ss.ReservedId)
+	assert.Equal(t, session.SettingsVersion, ss.SettingsVersion)
+	assert.Len(t, session.ShardSessions, 2)
+	sent(env.replica)
+
+	env.streamExec(t, session, "select 1 from user")
+	assert.Equal(t, reserves+1, env.replica.ReserveCount.Load(), "the replacement is reused")
+	assert.Equal(t, []string{"select 1 from `user`"}, sqls(sent(env.replica)))
+}
+
+// TestCatchUpStreamingLostConnectionBegin: a streaming query that begins a
+// transaction on a behind connection and loses it during the catch-up
+// reserves and begins again, and the session keeps the replacement, so the
+// commit reaches its transaction.
+func TestCatchUpStreamingLostConnectionBegin(t *testing.T) {
+	env := newSettingsEnv(t)
+	session := reservedSession(KsTestSharded + ":-20")
+	first := env.primaries["-20"]
+	env.exec(t, session, "select 1 from user")
+	oldID := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY).ReservedId
+	setTimeZoneOn20to40(t, env, session, "+01:00")
+	env.exec(t, session, "use `"+KsTestSharded+":-20`")
+	reserves := first.ReserveCount.Load()
+
+	env.exec(t, session, "begin")
+	first.EphemeralShardErr = sqlerror.NewSQLError(sqlerror.CRServerGone, sqlerror.SSUnknownSQLState, "lost connection")
+	env.streamExec(t, session, "select 1 from user")
+	assert.Equal(t, reserves+1, first.ReserveCount.Load())
+	ss := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY)
+	assert.NotEqual(t, oldID, ss.ReservedId)
+	assert.NotZero(t, ss.TransactionId)
+	assert.Equal(t, session.SettingsVersion, ss.SettingsVersion)
+
+	env.streamExec(t, session, "select 1 from user")
+	assert.Equal(t, reserves+1, first.ReserveCount.Load(), "the replacement is reused")
+	env.exec(t, session, "commit")
+	assert.EqualValues(t, 1, first.CommitCount.Load())
+}
+
+func TestLockSessionServesTarget(t *testing.T) {
+	pool := []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY}
+	target := func(shard, cell string, tabletType topodatapb.TabletType, tabletTypes ...topodatapb.TabletType) *querypb.Target {
+		return &querypb.Target{Keyspace: "ks", Shard: shard, Cell: cell, TabletType: tabletType, TabletTypes: tabletTypes}
+	}
+	rdonlyLock := target("-80", "zone1", topodatapb.TabletType_RDONLY)
+	for _, tc := range []struct {
+		name   string
+		lock   *querypb.Target
+		target *querypb.Target
+		serves bool
+	}{
+		{name: "same single type", lock: rdonlyLock, target: target("-80", "zone1", topodatapb.TabletType_RDONLY), serves: true},
+		{name: "other single type in the pool", lock: rdonlyLock, target: target("-80", "zone1", topodatapb.TabletType_REPLICA)},
+		{name: "pool with the lock's type", lock: rdonlyLock, target: target("-80", "zone1", topodatapb.TabletType_REPLICA, pool...), serves: true},
+		{name: "pool without the lock's type", lock: target("-80", "zone1", topodatapb.TabletType_PRIMARY), target: target("-80", "zone1", topodatapb.TabletType_REPLICA, pool...)},
+		{name: "pool on another shard", lock: rdonlyLock, target: target("80-", "zone1", topodatapb.TabletType_REPLICA, pool...)},
+		{name: "pool in another cell", lock: rdonlyLock, target: target("-80", "zone2", topodatapb.TabletType_REPLICA, pool...)},
+		{name: "pool in another keyspace", lock: rdonlyLock, target: &querypb.Target{Keyspace: "other", Shard: "-80", Cell: "zone1", TabletType: topodatapb.TabletType_REPLICA, TabletTypes: pool}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.serves, lockSessionServesTarget(tc.lock, tc.target))
+		})
+	}
 }

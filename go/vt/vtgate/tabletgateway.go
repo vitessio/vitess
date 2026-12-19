@@ -355,16 +355,24 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 	var err error
 	invalidTablets := make(map[string]bool)
 
-	if len(discovery.AllowedTabletTypes) > 0 {
-		var match bool
-		if slices.Contains(discovery.AllowedTabletTypes, target.TabletType) {
-			match = true
+	// The target-string parser accepts only a supported pool, but a target can
+	// reach the gateway by other paths. Refuse any other list here, before the
+	// balancer keys an allocation by it.
+	if len(target.TabletTypes) > 0 && !topoproto.IsSupportedTabletTypePool(target.TabletTypes) {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unsupported tablet type pool %s: only replica,rdonly is supported", topoproto.MakeStringTypeCSV(target.TabletTypes))
+	}
+	tabletTypes := allowedTabletTypes(target)
+	if len(tabletTypes) == 0 {
+		requested := target.TabletType.String()
+		if len(target.TabletTypes) > 0 {
+			requested = topoproto.MakeStringTypeCSV(target.TabletTypes)
 		}
-		if !match {
-			return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "requested tablet type %v is not part of the allowed tablet types for this vtgate: %+v", target.TabletType.String(), discovery.AllowedTabletTypes)
-		}
+		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "requested tablet type %v is not part of the allowed tablet types for this vtgate: %+v", requested, discovery.AllowedTabletTypes)
 	}
 
+	// errTarget is the target errors report: the target sent to the last
+	// tablet tried, which names that tablet's own type for a pool.
+	errTarget := target
 	bufferedOnce := false
 	for i := 0; i < gw.retryCount+1; i++ {
 		// Check if we should buffer PRIMARY queries which failed due to an ongoing failover.
@@ -391,7 +399,7 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 			}
 		}
 
-		tablets := gw.hc.GetHealthyTabletStats(target)
+		tablets := gw.healthyTablets(target, tabletTypes)
 		if len(tablets) == 0 {
 			// if we have a keyspace event watcher, check if the reason why our primary is not available is that it's currently being resharded
 			// or if a reparent operation is in progress.
@@ -417,8 +425,14 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 				}
 			}
 
-			// fail fast if there is no tablet
 			err = vterrors.Errorf(vtrpcpb.Code_UNAVAILABLE, "no healthy tablet available for '%s'", target.String())
+			// A pool's tablet types are read one at a time, so a tablet that
+			// changes type between the reads can be in neither list. Read
+			// them again while the retries last.
+			if len(target.TabletTypes) > 0 {
+				continue
+			}
+			// fail fast if there is no tablet
 			break
 		}
 
@@ -435,23 +449,25 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 		// execute
 		if th.Conn == nil {
 			err = vterrors.VT14003(tabletLastUsed)
-			invalidTablets[topoproto.TabletAliasString(tabletLastUsed.Alias)] = true
+			invalidTablets[invalidTabletKey(th)] = true
 			continue
 		}
 
 		gw.updateDefaultConnCollation(tabletLastUsed)
 
+		tabletTarget := targetForTabletType(target, th.Target.TabletType)
+		errTarget = tabletTarget
 		startTime := time.Now()
 		var canRetry bool
-		canRetry, err = inner(ctx, target, th.Conn)
-		gw.updateStats(target, startTime, err)
+		canRetry, err = inner(ctx, tabletTarget, th.Conn)
+		gw.updateStats(tabletTarget, startTime, err)
 		if canRetry {
-			invalidTablets[topoproto.TabletAliasString(tabletLastUsed.Alias)] = true
+			invalidTablets[invalidTabletKey(th)] = true
 			continue
 		}
 		break
 	}
-	return NewShardError(err, target)
+	return NewShardError(err, errTarget)
 }
 
 // getBalancerTablet selects a tablet for the given query target, using the configured balancer if enabled. Otherwise, it will
@@ -465,7 +481,7 @@ func (gw *TabletGateway) getBalancerTablet(target *querypb.Target, tablets []*di
 	// Filter out the tablets that we've tried before (if any)
 	if len(invalidTablets) > 0 {
 		tablets = slices.DeleteFunc(tablets, func(t *discovery.TabletHealth) bool {
-			_, isInvalid := invalidTablets[topoproto.TabletAliasString(t.Tablet.Alias)]
+			_, isInvalid := invalidTablets[invalidTabletKey(t)]
 			return isInvalid
 		})
 
@@ -501,6 +517,115 @@ func (gw *TabletGateway) getBalancerTablet(target *querypb.Target, tablets []*di
 	// check above).
 	gw.shuffleTablets(gw.localCell, tablets)
 	return tablets[0]
+}
+
+// allowedTabletTypes returns the tablet types target may be served from: its
+// pool if it names one, and otherwise its tablet type, less any type this
+// vtgate's --allowed-tablet-types excludes.
+func allowedTabletTypes(target *querypb.Target) []topodatapb.TabletType {
+	tabletTypes := []topodatapb.TabletType{target.TabletType}
+	if len(target.TabletTypes) > 0 {
+		tabletTypes = target.TabletTypes
+	}
+	if len(discovery.AllowedTabletTypes) == 0 {
+		return tabletTypes
+	}
+	var allowed []topodatapb.TabletType
+	for _, tabletType := range tabletTypes {
+		if slices.Contains(discovery.AllowedTabletTypes, tabletType) {
+			allowed = append(allowed, tabletType)
+		}
+	}
+	return allowed
+}
+
+// healthyTablets returns the healthy tablets for target's keyspace and shard
+// whose type is in tabletTypes. For a target that names a pool, the tablets
+// of every type form one list, so the balancer picks across all of them.
+//
+// The healthcheck filters each tablet type by replication lag on its own, and
+// keeps the --min-number-serving-vttablets least lagged tablets of a type even
+// past --discovery-low-replication-lag. So if more than one type has healthy
+// tablets, the merged list is filtered again as a whole: otherwise lagging
+// tablets of one type would serve the pool alongside fresh tablets of the
+// other. Each type's list already holds every tablet the filter over the
+// merged list keeps.
+func (gw *TabletGateway) healthyTablets(target *querypb.Target, tabletTypes []topodatapb.TabletType) []*discovery.TabletHealth {
+	if len(target.TabletTypes) == 0 {
+		return gw.hc.GetHealthyTabletStats(target)
+	}
+	var tablets []*discovery.TabletHealth
+	typesWithTablets := 0
+	for _, tabletType := range tabletTypes {
+		healthy := gw.hc.GetHealthyTabletStats(targetForTabletType(target, tabletType))
+		if len(healthy) == 0 {
+			continue
+		}
+		typesWithTablets++
+		tablets = append(tablets, healthy...)
+	}
+	if typesWithTablets < 2 {
+		return tablets
+	}
+	// A tablet that changes type while the lists above are read can be
+	// listed under both types: the healthcheck adds it to the new type's
+	// list before it removes it from the old type's, and the lists are read
+	// without its lock. Keep it once, so the lag filter and the balancer
+	// don't count it twice, with the type of its current health.
+	position := make(map[tabletUID]int, len(tablets))
+	deduped := tablets[:0]
+	for _, th := range tablets {
+		uid := tabletUID{cell: th.Tablet.Alias.Cell, uid: th.Tablet.Alias.Uid}
+		if i, ok := position[uid]; ok {
+			deduped[i] = gw.currentEntry(deduped[i], th)
+			continue
+		}
+		position[uid] = len(deduped)
+		deduped = append(deduped, th)
+	}
+	return discovery.FilterStatsByReplicationLag(deduped)
+}
+
+// currentEntry returns whichever of a tablet's two entries, earlier and
+// later, has the type of the tablet's current health. If the healthcheck no
+// longer has the tablet, it returns the later entry.
+func (gw *TabletGateway) currentEntry(earlier, later *discovery.TabletHealth) *discovery.TabletHealth {
+	current, err := gw.hc.GetTabletHealthByAlias(earlier.Tablet.Alias)
+	if err == nil && earlier.Target.GetTabletType() == current.Target.GetTabletType() {
+		return earlier
+	}
+	return later
+}
+
+// invalidTabletKey is the key withRetry excludes a tablet by after a failed
+// try: its alias and the type it was tried under. A pool can list a tablet
+// under its old type, after it changed type and before the healthcheck moved
+// it, and the tablet then rejects that type. Under its new type, the tablet
+// can still serve the pool, so a retry can pick it again.
+func invalidTabletKey(th *discovery.TabletHealth) string {
+	return topoproto.TabletAliasString(th.Tablet.Alias) + "/" + th.Target.GetTabletType().String()
+}
+
+// tabletUID identifies a tablet by its alias.
+type tabletUID struct {
+	cell string
+	uid  uint32
+}
+
+// targetForTabletType returns the target to send to a tablet of type
+// tabletType. vttablet only accepts its own tablet type, so for a target that
+// names a pool, it returns a copy that names tabletType and no pool. Other
+// targets are returned as they are.
+func targetForTabletType(target *querypb.Target, tabletType topodatapb.TabletType) *querypb.Target {
+	if len(target.GetTabletTypes()) == 0 {
+		return target
+	}
+	return &querypb.Target{
+		Keyspace:   target.Keyspace,
+		Shard:      target.Shard,
+		TabletType: tabletType,
+		Cell:       target.Cell,
+	}
 }
 
 // withShardError adds shard information to errors returned from the inner QueryService.
@@ -585,7 +710,11 @@ func NewShardError(in error, target *querypb.Target) error {
 		return nil
 	}
 	if target != nil {
-		return vterrors.Wrapf(in, "target: %s.%s.%s", target.Keyspace, target.Shard, topoproto.TabletTypeLString(target.TabletType))
+		tabletType := topoproto.TabletTypeLString(target.TabletType)
+		if len(target.TabletTypes) > 0 {
+			tabletType = topoproto.MakeStringTypeCSV(target.TabletTypes)
+		}
+		return vterrors.Wrapf(in, "target: %s.%s.%s", target.Keyspace, target.Shard, tabletType)
 	}
 	return in
 }

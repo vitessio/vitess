@@ -79,6 +79,11 @@ message Session {
     bool read_only = 5;
     // rows_affected tracks if any query has modified the rows.
     bool rows_affected = 6;
+    // settings_version is the Session.settings_version whose system
+    // variables the reserved connection last received in full. vtgate runs
+    // the session's settings on a reserved connection whose value differs
+    // before running a query on it.
+    uint64 settings_version = 7;
   }
   // shard_sessions keep track of per-shard transaction info.
   repeated ShardSession shard_sessions = 2;
@@ -162,6 +167,10 @@ message Session {
   string migration_context = 27;
 
   bool error_until_rollback = 28;
+
+  // settings_version counts the changes to the MySQL variables in
+  // system_variables.
+  uint64 settings_version = 29;
 }
 
 // PrepareData keeps the prepared statement and other information related for execution of it.

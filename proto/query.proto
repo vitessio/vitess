@@ -36,6 +36,12 @@ message Target {
   // cell is used for routing queries between vtgate and vttablets. It
   // is not used when Target is part of the Session sent by the client.
   string cell = 4;
+  // tablet_types, when set, lets vtgate serve this target from the
+  // healthy tablets of any of these types, as one pool. tablet_type holds
+  // the first of them, which vtgate uses for routing rules and shard
+  // partitions. vtgate never sends tablet_types to vttablet: it sets
+  // tablet_type to the chosen tablet's type and clears this field first.
+  repeated topodata.TabletType tablet_types = 5;
 }
 
 // VTGateCallerID is sent by VTGate to VTTablet to describe the

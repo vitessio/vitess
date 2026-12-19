@@ -315,29 +315,13 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 			// the statement failed, so the session must not store its value
 			return err
 		}
+		// Storing bumps the settings version, so every reserved connection
+		// catches up on its next query, this one included.
 		vcursor.Session().SetSysVar(svs.Name, storedValue)
 		return nil
 	}
-	needReservedConn, storedValue, err := svs.checkAndUpdateSysVar(ctx, vcursor, env)
-	if err != nil {
-		return err
-	}
-	if !needReservedConn {
-		// setting ignored, same as underlying datastore
-		return nil
-	}
-	// Update existing shard session with new system variable settings.
-	rss := vcursor.Session().ShardSession()
-	if len(rss) == 0 {
-		return nil
-	}
-	value := svs.Expr
-	if svs.Name == "sql_mode" {
-		// The SET carries the judged value, not the expression: evaluating the
-		// expression a second time could apply a value the session never judged.
-		value = storedValue
-	}
-	return svs.execSetStatement(ctx, vcursor, rss, env, value)
+	// Reserved connections catch up on their next query.
+	return svs.checkAndUpdateSysVar(ctx, vcursor, env)
 }
 
 // execSetStatement executes `set <name> = <value>` on the given shard sessions.
@@ -376,20 +360,20 @@ func (svs *SysVarReservedConn) execSetStatement(ctx context.Context, vcursor VCu
 }
 
 // checkAndUpdateSysVar evaluates the assignment on a shard and, when it changes the
-// variable's value, stores the evaluated value in the session. It returns whether a
-// reserved connection is needed to apply the change, and the stored value.
-func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor VCursor, res *evalengine.ExpressionEnv) (needReservedConn bool, storedValue string, err error) {
+// variable's value, stores the evaluated value in the session, and marks the session
+// reserved when a SET_VAR hint cannot carry it.
+func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor VCursor, res *evalengine.ExpressionEnv) error {
 	sysVarExprValidationQuery := fmt.Sprintf("select %s from dual where @@%s != %s", svs.Expr, svs.Name, svs.Expr)
 	if svs.Name == "sql_mode" {
 		sysVarExprValidationQuery = sqlModeJudgmentQuery(svs.Expr)
 	}
 	rss, _, err := vcursor.ResolveDestinations(ctx, svs.Keyspace.Name, nil, []key.ShardDestination{key.DestinationKeyspaceID{0}})
 	if err != nil {
-		return false, "", err
+		return err
 	}
 	qr, err := execShard(ctx, nil /*primitive*/, vcursor, sysVarExprValidationQuery, res.BindVars, rss[0], false /* rollbackOnError */, false /* canAutocommit */, false /*fetchLastInsertID*/)
 	if err != nil {
-		return false, "", err
+		return err
 	}
 	var changed bool
 	var value sqltypes.Value
@@ -398,7 +382,7 @@ func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor
 		// the value changed, and a malformed result is an error rather than "no change"
 		changed, value, err = sqlModeChangedValue(qr)
 		if err != nil {
-			return false, "", err
+			return err
 		}
 	} else {
 		changed = len(qr.Rows) > 0
@@ -407,11 +391,11 @@ func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor
 		}
 	}
 	if !changed {
-		return false, "", nil
+		return nil
 	}
 	var buf strings.Builder
 	value.EncodeSQL(&buf)
-	storedValue = buf.String()
+	storedValue := buf.String()
 	vcursor.Session().SetSysVar(svs.Name, storedValue)
 
 	// If the condition below is true, we want to use reserved connection instead of SET_VAR query hint.
@@ -419,9 +403,8 @@ func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor
 	// hint cannot carry a value that would terminate the comment it lives in.
 	if !svs.SupportSetVar || !vcursor.CanUseSetVar() || !sysvars.IsSafeSetVarValue(storedValue) {
 		vcursor.Session().NeedsReservedConn()
-		return true, storedValue, nil
 	}
-	return false, storedValue, nil
+	return nil
 }
 
 // sqlModeJudgmentQuery selects the session's current sql_mode alongside the assigned
