@@ -19,7 +19,9 @@ package wrangler
 import (
 	"context"
 	"testing"
+	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/sqltypes"
@@ -27,10 +29,12 @@ import (
 	"vitess.io/vitess/go/vt/mysqlctl/tmutils"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttablet/tmclient"
 )
 
@@ -244,6 +248,7 @@ func TestApplySQLShardTemplateSyntax(t *testing.T) {
 			err := wr.applySQLShard(t.Context(), tablet, tc.sql)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
+				assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
 				require.Empty(t, tmc.applied)
 				return
 			}
@@ -251,4 +256,55 @@ func TestApplySQLShardTemplateSyntax(t *testing.T) {
 			require.Equal(t, []string{tc.want}, tmc.applied)
 		})
 	}
+}
+
+type copySchemaTMClient struct {
+	applySchemaRecorderTMClient
+	schemas map[uint32]*tabletmanagerdatapb.SchemaDefinition
+}
+
+func (tmc *copySchemaTMClient) GetSchema(ctx context.Context, tablet *topodatapb.Tablet, request *tabletmanagerdatapb.GetSchemaRequest) (*tabletmanagerdatapb.SchemaDefinition, error) {
+	return tmc.schemas[tablet.Alias.Uid], nil
+}
+
+// TestCopySchemaShardRefusedDefinition confirms that CopySchemaShard refuses
+// a copied table definition that is more than one statement without applying
+// it, and reports the refusal as a failed precondition: the source's
+// definition must change before a retry can succeed.
+func TestCopySchemaShardRefusedDefinition(t *testing.T) {
+	ctx := t.Context()
+	ts := memorytopo.NewServer(ctx, "cell1")
+	for _, ks := range []string{"ks", "ks2"} {
+		require.NoError(t, ts.CreateKeyspace(ctx, ks, &topodatapb.Keyspace{}))
+		require.NoError(t, ts.CreateShard(ctx, ks, "0"))
+	}
+
+	source := &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "cell1", Uid: 100}, Keyspace: "ks", Shard: "0", Type: topodatapb.TabletType_PRIMARY}
+	dest := &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "cell1", Uid: 200}, Keyspace: "ks2", Shard: "0", Type: topodatapb.TabletType_PRIMARY}
+	require.NoError(t, ts.CreateTablet(ctx, source))
+	require.NoError(t, ts.CreateTablet(ctx, dest))
+	_, err := ts.UpdateShardFields(ctx, "ks2", "0", func(si *topo.ShardInfo) error {
+		si.PrimaryAlias = dest.Alias
+		return nil
+	})
+	require.NoError(t, err)
+
+	tmc := &copySchemaTMClient{schemas: map[uint32]*tabletmanagerdatapb.SchemaDefinition{
+		100: {
+			DatabaseSchema: "CREATE DATABASE {{.DatabaseName}}",
+			TableDefinitions: []*tabletmanagerdatapb.TableDefinition{{
+				Name:   "t1",
+				Schema: "CREATE TABLE `t1` (\n  `id` bigint NOT NULL\n) ENGINE=InnoDB COMMENT=''; SELECT 1; -- '",
+				Type:   tmutils.TableBaseTable,
+			}},
+		},
+		200: {},
+	}}
+	wr := New(vtenv.NewTestEnv(), logutil.NewConsoleLogger(), ts, tmc)
+
+	err = wr.CopySchemaShard(ctx, source.Alias, []string{"/.*/"}, nil, false, "ks2", "0", time.Second, true)
+	require.ErrorContains(t, err, "tables on the destination are not the cause")
+	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+	// Only the CREATE DATABASE statement, which precedes the table, is applied.
+	assert.Equal(t, []string{"CREATE DATABASE `vt_ks2`"}, tmc.applied)
 }
