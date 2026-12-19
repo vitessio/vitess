@@ -510,6 +510,44 @@ func detectErrantGTIDs(instance *Instance, tablet *topodatapb.Tablet) (err error
 	return err
 }
 
+// ReadTabletAliasesInBackend returns the set of tablet aliases that currently
+// have a row in the backend's vitess_tablet table.
+func ReadTabletAliasesInBackend() (map[string]bool, error) {
+	present := make(map[string]bool)
+	err := db.QueryVTOrc(`SELECT alias FROM vitess_tablet`, nil, func(m sqlutils.RowMap) error {
+		present[m.GetString("alias")] = true
+		return nil
+	})
+	return present, err
+}
+
+// ReconcileErrantGTIDGauge deletes the errant-GTID gauge series in keys that no
+// longer have a vitess_tablet row. keys must be snapshotted before present is
+// read, so a series created while reading is not deleted by mistake; present is
+// the alias set the caller already read from the backend, so a tick needs only
+// one backend read to reconcile every gauge. It runs on every CheckAndRecover
+// tick, so a series recreated by a poll that was in flight when a tablet was
+// forgotten is cleaned up on the next tick.
+func ReconcileErrantGTIDGauge(keys []string, present map[string]bool) {
+	for _, alias := range keys {
+		if !present[alias] {
+			currentErrantGTIDCount.Delete(alias)
+		}
+	}
+}
+
+// SetErrantGTIDCountForTest sets the CurrentErrantGTIDCount gauge for an
+// alias directly. Tests in other packages use it to seed the gauge, which
+// production code only writes while polling a tablet.
+func SetErrantGTIDCountForTest(alias string, value int64) {
+	currentErrantGTIDCount.Set(alias, value)
+}
+
+// ErrantGTIDGaugeCounts returns the CurrentErrantGTIDCount gauge's series.
+func ErrantGTIDGaugeCounts() map[string]int64 {
+	return currentErrantGTIDCount.Counts()
+}
+
 // sourceIsPrimary returns true if the instance's replication source is the given primary.
 func sourceIsPrimary(instance *Instance, primaryInstance *Instance) bool {
 	if instance.SourceHost == "" {

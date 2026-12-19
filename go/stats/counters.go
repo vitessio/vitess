@@ -80,6 +80,12 @@ func (c *counters) set(name string, value int64) {
 	c.getOrCreate(name).Store(value)
 }
 
+func (c *counters) delete(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.counts, key)
+}
+
 func (c *counters) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -333,6 +339,19 @@ func (g *GaugesWithSingleLabel) Set(name string, value int64) {
 	g.set(name, value)
 }
 
+// Delete removes the gauge series for the given label value entirely, so it
+// is no longer exported, instead of being exported at 0.
+//
+// Pull-based backends (Prometheus, /debug/vars) drop the series. Push-based
+// backends (statsd, opentsdb) only stop sending updates, so a statsd server
+// can keep reporting the gauge's last value.
+func (g *GaugesWithSingleLabel) Delete(name string) {
+	if g.labelCombined {
+		name = StatsAllStr
+	}
+	g.delete(name)
+}
+
 // SyncGaugesWithSingleLabel is a GaugesWithSingleLabel that proactively pushes
 // stats to push-based backends when Set is called.
 type SyncGaugesWithSingleLabel struct {
@@ -400,6 +419,13 @@ func (mg *GaugesWithMultiLabels) Set(names []string, value int64) {
 // specific keys.
 func (mg *GaugesWithMultiLabels) ResetKey(key string) {
 	mg.set(key, 0)
+}
+
+// DeleteKey deletes the gauge series with the given key entirely, so it is no
+// longer exported, instead of being exported at 0. The key must be one of the
+// keys returned by Counts().
+func (mg *GaugesWithMultiLabels) DeleteKey(key string) {
+	mg.delete(key)
 }
 
 // GaugesFuncWithMultiLabels is a wrapper around CountersFuncWithMultiLabels
