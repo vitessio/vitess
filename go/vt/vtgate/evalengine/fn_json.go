@@ -132,8 +132,6 @@ func (call *builtinJSONExtract) compile(c *compiler) (ctype, error) {
 		return ctype{}, err
 	}
 
-	// Handle `NULL` arguments
-	nullable := doct.nullable()
 	skip := c.compileNullCheck1(doct)
 
 	jt, err := c.compileParseJSON("JSON_EXTRACT", doct, 1)
@@ -144,13 +142,9 @@ func (call *builtinJSONExtract) compile(c *compiler) (ctype, error) {
 	staticPaths := make([]staticPath, 0, len(call.Arguments[1:]))
 
 	for _, arg := range call.Arguments[1:] {
-		argType, err := arg.compile(c)
+		_, err := arg.compile(c)
 		if err != nil {
 			return ctype{}, err
-		}
-
-		if !nullable {
-			nullable = argType.nullable()
 		}
 
 		if arg.constant() {
@@ -170,11 +164,8 @@ func (call *builtinJSONExtract) compile(c *compiler) (ctype, error) {
 	c.asm.Fn_JSON_EXTRACT(len(call.Arguments[1:]), staticPaths)
 	c.asm.jumpDestination(skip)
 
-	if nullable {
-		// If any argument is nullable, the result is nullable too
-		jt.Flag |= flagNullable
-	}
-
+	// A path that matches nothing returns NULL.
+	jt.Flag |= flagNullable
 	return jt, nil
 }
 
@@ -347,7 +338,7 @@ func (call *builtinJSONObject) compile(c *compiler) (ctype, error) {
 		if err != nil {
 			return ctype{}, err
 		}
-		_, err = c.compileArgToJSON(val, 1)
+		_, err = c.compileArgToJSON(call.Arguments[i+1], val, 1)
 		if err != nil {
 			return ctype{}, err
 		}
@@ -379,7 +370,7 @@ func (call *builtinJSONArray) compile(c *compiler) (ctype, error) {
 			return ctype{}, err
 		}
 
-		_, err = c.compileArgToJSON(tt, 1)
+		_, err = c.compileArgToJSON(arg, tt, 1)
 		if err != nil {
 			return ctype{}, err
 		}
@@ -404,7 +395,10 @@ func (call *builtinJSONDepth) eval(env *ExpressionEnv) (eval, error) {
 }
 
 func (call *builtinJSONDepth) compile(c *compiler) (ctype, error) {
-	return ctype{}, c.unsupported(call)
+	if c.typeEnv == nil {
+		return ctype{}, c.unsupported(call)
+	}
+	return c.typeOnlyCall(call.Arguments, 0, ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagNullable})
 }
 
 func (call *builtinJSONLength) eval(env *ExpressionEnv) (eval, error) {
@@ -446,7 +440,10 @@ func (call *builtinJSONLength) eval(env *ExpressionEnv) (eval, error) {
 }
 
 func (call *builtinJSONLength) compile(c *compiler) (ctype, error) {
-	return ctype{}, c.unsupported(call)
+	if c.typeEnv == nil {
+		return ctype{}, c.unsupported(call)
+	}
+	return c.typeOnlyCall(call.Arguments, 0, ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagNullable})
 }
 
 func (call *builtinJSONContainsPath) eval(env *ExpressionEnv) (eval, error) {
@@ -494,10 +491,16 @@ func (call *builtinJSONContainsPath) compile(c *compiler) (ctype, error) {
 	}
 
 	if !call.Arguments[1].constant() {
+		if c.typeEnv != nil {
+			return c.typeOnlyCall(call.Arguments, 1, ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagNullable})
+		}
 		return ctype{}, c.unsupported(call)
 	}
 
 	if !slice.All(call.Arguments[2:], func(expr IR) bool { return expr.constant() }) {
+		if c.typeEnv != nil {
+			return c.typeOnlyCall(call.Arguments, 1, ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagNullable})
+		}
 		return ctype{}, c.unsupported(call)
 	}
 
@@ -527,7 +530,7 @@ func (call *builtinJSONContainsPath) compile(c *compiler) (ctype, error) {
 
 	c.asm.jumpDestination(skip)
 
-	return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagIsBoolean | flagNullable}, nil
+	return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagNullable}, nil
 }
 
 type jsonMatch int8

@@ -47,7 +47,7 @@ func (call *builtinCeil) eval(env *ExpressionEnv) (eval, error) {
 
 	switch num := arg.(type) {
 	case *evalInt64, *evalUint64:
-		return num, nil
+		return evalBooleanToNumber(num), nil
 	case *evalDecimal:
 		dec := num.dec
 		dec = dec.Ceil()
@@ -83,7 +83,7 @@ func (call *builtinFloor) eval(env *ExpressionEnv) (eval, error) {
 
 	switch num := arg.(type) {
 	case *evalInt64, *evalUint64:
-		return num, nil
+		return evalBooleanToNumber(num), nil
 	case *evalDecimal:
 		dec := num.dec
 		dec = dec.Floor()
@@ -127,7 +127,7 @@ func (call *builtinAbs) eval(env *ExpressionEnv) (eval, error) {
 			}
 			return newEvalInt64(-num.i), nil
 		}
-		return num, nil
+		return evalBooleanToNumber(num), nil
 	case *evalDecimal:
 		return newEvalDecimalWithPrec(num.dec.Abs(), num.length), nil
 	default:
