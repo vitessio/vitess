@@ -790,6 +790,7 @@ func (vs *vstream) streamFromTablet(ctx context.Context, sgtid *binlogdatapb.Sha
 	var journalDone chan struct{}
 	ignoreTablets := make([]*topodatapb.TabletAlias, 0)
 	labelValues := vs.metricLabelValues(sgtid)
+	aligningStreamsErr := "error aligning streams across " + sgtid.Keyspace + "/" + sgtid.Shard
 	streamLag, endStreamLag := vs.vsm.vstreamsLagTracker.register(labelValues)
 	defer endStreamLag()
 
@@ -941,6 +942,8 @@ func (vs *vstream) streamFromTablet(ctx context.Context, sgtid *binlogdatapb.Sha
 		var txLockHeld bool
 		var inTransaction bool
 		var accumulatedSize int
+		// Build the error messages once, not once per batch of events.
+		sendingEventsErr := "error sending event batch from tablet " + tabletAliasString
 
 		defer func() {
 			if txLockHeld {
@@ -974,9 +977,6 @@ func (vs *vstream) streamFromTablet(ctx context.Context, sgtid *binlogdatapb.Sha
 				return io.EOF
 			default:
 			}
-
-			aligningStreamsErr := fmt.Sprintf("error aligning streams across %s/%s", sgtid.Keyspace, sgtid.Shard)
-			sendingEventsErr := "error sending event batch from tablet " + tabletAliasString
 
 			sendevents := make([]*binlogdatapb.VEvent, 0, len(events))
 			for i, event := range events {
