@@ -1214,6 +1214,108 @@ func TestStreamExecuteMultiReservedConnLostMidStream(t *testing.T) {
 	assert.Equal(t, int32(0), conn.reserveCount.Load())
 }
 
+func TestStreamExecuteMultiReservedConnLostAfterRowsConsumed(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+
+	keyspace := "TestStreamExecuteMultiReservedConnLostAfterRowsConsumed"
+	createSandbox(keyspace)
+
+	hc := discovery.NewFakeHealthCheck(nil)
+	sc := newTestScatterConn(
+		ctx,
+		hc,
+		newSandboxForCells(ctx, []string{"aa"}),
+		"aa",
+	)
+
+	conn := &midStreamLossConn{
+		streamErr: sqlerror.NewSQLError(
+			sqlerror.CRServerGone,
+			sqlerror.SSUnknownSQLState,
+			"lost connection",
+		),
+	}
+
+	hc.AddFakeTablet(
+		"aa",
+		"0",
+		1,
+		keyspace,
+		"0",
+		topodatapb.TabletType_REPLICA,
+		true,
+		1,
+		nil,
+		func(tablet *topodatapb.Tablet) queryservice.QueryService {
+			conn.SandboxConn = sandboxconn.NewSandboxConn(tablet)
+			return conn
+		},
+	)
+
+	tablet := conn.Tablet()
+	target := &querypb.Target{
+		Keyspace:   keyspace,
+		Shard:      "0",
+		TabletType: topodatapb.TabletType_REPLICA,
+		Cell:       "aa",
+	}
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{
+		InReservedConn: true,
+		ShardSessions: []*vtgatepb.Session_ShardSession{{
+			Target:      target,
+			TabletAlias: tablet.Alias,
+			ReservedId:  123,
+		}},
+	})
+
+	rss := []*srvtopo.ResolvedShard{{
+		Target:  target,
+		Gateway: sc.gateway,
+	}}
+
+	// Simulate failure after the first result batch.
+	conn.failNext.Store(true)
+
+	var consumedRows []string
+
+	errs := sc.StreamExecuteMulti(
+		ctx,
+		nil,
+		"select id from test_table",
+		rss,
+		[]map[string]*querypb.BindVariable{nil},
+		session,
+		false,
+		func(reply *sqltypes.Result) error {
+			if reply == nil {
+				return nil
+			}
+
+			for _, row := range reply.Rows {
+				consumedRows = append(consumedRows, row[0].ToString())
+			}
+
+			// Simulate a downstream primitive consuming the rows.
+			reply.Rows = nil
+
+			return nil
+		},
+		nullResultsObserver{},
+		false,
+	)
+
+	require.Len(t, errs, 1)
+	require.Error(t, errs[0])
+	assert.Contains(t, errs[0].Error(), "lost connection")
+
+	// Rows were consumed by the downstream callback.
+	assert.Equal(t, []string{"1"}, consumedRows)
+
+	// VTGate must not retry after rows have been consumed.
+	assert.Equal(t, int32(0), conn.reserveCount.Load())
+}
+
 func TestStreamExecuteMultiBeginStreamExecuteUnavailableMidStream(t *testing.T) {
 	ctx := utils.LeakCheckContext(t)
 

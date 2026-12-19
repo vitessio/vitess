@@ -507,6 +507,9 @@ func (stc *ScatterConn) StreamExecuteMulti(
 				if reply != nil {
 					resultsObserver.Observe(reply)
 
+					// Mark rows before invoking the downstream callback.
+					// The callback may consume rows or emit partial results
+					// even when it returns an error.
 					if len(reply.Rows) > 0 {
 						rowsDelivered.Store(true)
 					}
