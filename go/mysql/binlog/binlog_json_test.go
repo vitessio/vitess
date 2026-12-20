@@ -236,6 +236,16 @@ func TestBinaryJSON(t *testing.T) {
 			expected: json.NewNumber("123456789.1234", json.NumberTypeDecimal),
 		},
 		{
+			name:     `decimal with precision > 65`,
+			data:     []byte{15, 246, 34, 70, 0, 0x80, 0x0f, 0x42, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+			expected: json.NewNumber("1000000000000000000000000000000000000000000000000000000000000000000000", json.NumberTypeDecimal),
+		},
+		{
+			name:     `decimal with scale > 30`,
+			data:     []byte{15, 246, 16, 31, 31, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},
+			expected: json.NewNumber("0.0000000000000000000000000000001", json.NumberTypeDecimal),
+		},
+		{
 			name:     `small decimal "1.99"`,
 			data:     []byte{15, 246, 4, 3, 2, 0x81, 0x63},
 			expected: json.NewNumber("1.99", json.NumberTypeDecimal),
@@ -629,12 +639,8 @@ func TestParseBinaryJSONTruncated(t *testing.T) {
 			data: []byte{0x0f, 0x00, 0x02, 0x03, 0x02},
 		},
 		{
-			name: "opaque new decimal precision above 65",
-			data: []byte{0x0f, 0xf6, 0x02, 0x42, 0x00},
-		},
-		{
-			name: "opaque new decimal scale above 30",
-			data: []byte{0x0f, 0xf6, 0x02, 0x28, 0x1f},
+			name: "opaque new decimal precision 70 missing packed payload",
+			data: []byte{0x0f, 0xf6, 0x02, 0x46, 0x00},
 		},
 	}
 

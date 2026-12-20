@@ -575,7 +575,7 @@ func binparserOpaque(_ jsonDataType, data []byte, pos int) (node *json.Value, er
 		decimalData := data[start:end]
 		precision := decimalData[0]
 		scale := decimalData[1]
-		if precision < 1 || precision > 65 || scale > 30 || scale > precision {
+		if precision < 1 || scale > precision {
 			return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
 				"invalid opaque decimal precision %d and scale %d", precision, scale)
 		}
