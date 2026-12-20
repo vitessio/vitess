@@ -1298,12 +1298,14 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 			if cerr := s.dropArtifacts(ctx, false, &switcher{s: s, ts: ts}); cerr != nil {
 				err = vterrors.Wrapf(err, "failed to cleanup workflow artifacts: %v", cerr)
 			}
-			if vschema.Sharded || origVSchema == nil {
-				// We don't modify the vschema for sharded keyspaces, so there's nothing to restore.
-				return
+			// We don't modify the vschema for sharded keyspaces, so there's nothing to restore.
+			if !vschema.Sharded && origVSchema != nil {
+				if cerr := s.ts.SaveVSchema(ctx, origVSchema); cerr != nil {
+					err = vterrors.Wrapf(err, "failed to restore original target vschema: %v", cerr)
+				}
 			}
-			if cerr := s.ts.SaveVSchema(ctx, origVSchema); cerr != nil {
-				err = vterrors.Wrapf(err, "failed to restore original target vschema: %v", cerr)
+			if cerr := s.ts.RebuildSrvVSchema(ctx, nil); cerr != nil {
+				err = vterrors.Wrapf(err, "failed to rebuild SrvVSchema: %v", cerr)
 			}
 		}
 	}()
@@ -2592,6 +2594,11 @@ func (s *Server) buildTrafficSwitcher(ctx context.Context, targetKeyspace, workf
 
 func (s *Server) dropRelatedArtifacts(ctx context.Context, keepRoutingRules bool, sw iswitcher, opts ...WorkflowActionOption) error {
 	wopts := processWorkflowActionOptions(opts)
+	// Remove mirror rules first so a failure here leaves the workflow streams
+	// in place and the operation can be retried.
+	if err := sw.deleteMirrorRules(ctx); err != nil {
+		return err
+	}
 	if !wopts.ignoreSourceKeyspace {
 		if err := sw.dropSourceReverseVReplicationStreams(ctx); err != nil {
 			return err
@@ -2607,9 +2614,6 @@ func (s *Server) dropRelatedArtifacts(ctx context.Context, keepRoutingRules bool
 		if err := sw.deleteKeyspaceRoutingRules(ctx); err != nil {
 			return err
 		}
-	}
-	if err := sw.deleteMirrorRules(ctx); err != nil {
-		return err
 	}
 
 	return nil
@@ -2693,7 +2697,11 @@ func (s *Server) dropSources(ctx context.Context, ts *trafficSwitcher, removalTy
 
 func (s *Server) dropArtifacts(ctx context.Context, keepRoutingRules bool, sw iswitcher, opts ...WorkflowActionOption) error {
 	wopts := processWorkflowActionOptions(opts)
-
+	// Remove mirror rules first so a failure here leaves the workflow streams
+	// in place and the operation can be retried.
+	if err := sw.deleteMirrorRules(ctx); err != nil {
+		return err
+	}
 	if !wopts.ignoreSourceKeyspace {
 		if err := sw.dropSourceReverseVReplicationStreams(ctx); err != nil {
 			return err
@@ -2712,9 +2720,6 @@ func (s *Server) dropArtifacts(ctx context.Context, keepRoutingRules bool, sw is
 		if err := sw.deleteKeyspaceRoutingRules(ctx); err != nil {
 			return err
 		}
-	}
-	if err := sw.deleteMirrorRules(ctx); err != nil {
-		return err
 	}
 
 	return nil

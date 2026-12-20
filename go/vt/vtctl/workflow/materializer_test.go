@@ -38,6 +38,7 @@ import (
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
+	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vtenv"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
 
@@ -1186,6 +1187,10 @@ func TestMoveTablesCreateShardedVSchemaRollback(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	require.NoError(t, topotools.SaveMirrorRules(ctx, env.topoServ, map[string]map[string]float32{
+		ms.SourceKeyspace + ".t1": {ms.TargetKeyspace + ".t1": 100},
+	}))
+
 	env.tmc.expectFetchAsAllPrivsQuery(startingTargetTabletUID, getNonEmptyTable, &sqltypes.Result{})
 
 	sourceDeleteQuery := fmt.Sprintf(sqlDeleteWorkflow, encodeString("vt_sourceks"), encodeString(ReverseWorkflowName(ms.Workflow)))
@@ -1231,6 +1236,11 @@ func TestMoveTablesCreateShardedVSchemaRollback(t *testing.T) {
 	got, err := env.ws.ts.GetVSchema(ctx, ms.TargetKeyspace)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(got.Keyspace, targetVSchema), "got: %v, want: %v", got.Keyspace, targetVSchema)
+
+	srvVSchema, err := env.ws.ts.GetSrvVSchema(ctx, env.cell)
+	require.NoError(t, err)
+	require.Empty(t, srvVSchema.GetMirrorRules().GetRules())
+	require.Empty(t, srvVSchema.GetRoutingRules().GetRules())
 }
 
 func TestMoveTablesCreateUnshardedVSchemaRollback(t *testing.T) {

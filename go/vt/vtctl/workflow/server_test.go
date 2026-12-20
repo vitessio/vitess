@@ -5645,3 +5645,45 @@ func TestMigrateAllowsSourceEqualsTarget(t *testing.T) {
 	})
 	require.NotContains(t, err.Error(), "source and target keyspace must be different for MoveTables workflows")
 }
+
+type failingMirrorRuleSwitcher struct {
+	switcherDryRun
+	deleteMirrorRulesErr error
+	droppedSourceStreams bool
+	droppedTargetStreams bool
+}
+
+func (f *failingMirrorRuleSwitcher) deleteMirrorRules(context.Context) error {
+	return f.deleteMirrorRulesErr
+}
+
+func (f *failingMirrorRuleSwitcher) dropSourceReverseVReplicationStreams(context.Context) error {
+	f.droppedSourceStreams = true
+	return nil
+}
+
+func (f *failingMirrorRuleSwitcher) dropTargetVReplicationStreams(context.Context) error {
+	f.droppedTargetStreams = true
+	return nil
+}
+
+func TestDropArtifactsDeletesMirrorRulesBeforeStreams(t *testing.T) {
+	s := &Server{}
+	wantErr := errors.New("mirror rules topo error")
+
+	t.Run("dropArtifacts", func(t *testing.T) {
+		sw := &failingMirrorRuleSwitcher{deleteMirrorRulesErr: wantErr}
+		err := s.dropArtifacts(t.Context(), false, sw)
+		require.ErrorIs(t, err, wantErr)
+		assert.False(t, sw.droppedSourceStreams, "source reverse streams must not be deleted when deleteMirrorRules fails")
+		assert.False(t, sw.droppedTargetStreams, "target streams must not be deleted when deleteMirrorRules fails")
+	})
+
+	t.Run("dropRelatedArtifacts", func(t *testing.T) {
+		sw := &failingMirrorRuleSwitcher{deleteMirrorRulesErr: wantErr}
+		err := s.dropRelatedArtifacts(t.Context(), false, sw)
+		require.ErrorIs(t, err, wantErr)
+		assert.False(t, sw.droppedSourceStreams, "source reverse streams must not be deleted when deleteMirrorRules fails")
+		assert.False(t, sw.droppedTargetStreams, "target streams must not be deleted when deleteMirrorRules fails")
+	})
+}
