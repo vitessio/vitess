@@ -479,8 +479,8 @@ func (ts *trafficSwitcher) removeMirrorRulesFromMap(mrs map[string]map[string]fl
 }
 
 // deleteMirrorRules removes any mirror rules created for this workflow's tables
-// from the global topology without disturbing mirror rules belonging to other
-// workflows.
+// from the global topology and rebuilds per-cell SrvVSchema without disturbing
+// mirror rules belonging to other workflows.
 func (ts *trafficSwitcher) deleteMirrorRules(ctx context.Context) error {
 	if ts.SourceKeyspaceName() == "" || ts.TargetKeyspaceName() == "" {
 		return nil
@@ -492,7 +492,12 @@ func (ts *trafficSwitcher) deleteMirrorRules(ctx context.Context) error {
 	if removed := ts.removeMirrorRulesFromMap(mrs, mirrorTabletTypes); removed == 0 {
 		return nil
 	}
-	return topotools.SaveMirrorRules(ctx, ts.TopoServer(), mrs)
+	if err := topotools.SaveMirrorRules(ctx, ts.TopoServer(), mrs); err != nil {
+		return err
+	}
+	// Publish the removal to every cell before the caller deletes the workflow
+	// streams; if a later cleanup step fails there is no workflow left to retry.
+	return ts.TopoServer().RebuildSrvVSchema(ctx, nil)
 }
 
 func (ts *trafficSwitcher) deleteShardRoutingRules(ctx context.Context) error {

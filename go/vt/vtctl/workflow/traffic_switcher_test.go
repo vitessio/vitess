@@ -701,6 +701,10 @@ func TestDeleteMirrorRulesPreservesUnrelated(t *testing.T) {
 			"anotherks.unrelated": 25,
 		},
 	}, got)
+
+	srvVSchema, err := env.ts.GetSrvVSchema(ctx, defaultCellName)
+	require.NoError(t, err)
+	require.Equal(t, got, topotools.GetMirrorRulesMap(srvVSchema.GetMirrorRules()))
 }
 
 func TestDeleteShardRoutingRulesPreservesUnrelated(t *testing.T) {
