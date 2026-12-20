@@ -75,8 +75,9 @@ func (m *percentBasedMirror) TryExecute(ctx context.Context, vcursor VCursor, bi
 	mirrorCtx, mirrorCtxCancel := context.WithCancel(ctx)
 	defer mirrorCtxCancel()
 
+	mirrorVCursor := vcursor.CloneForMirroring(mirrorCtx)
+
 	go func() {
-		mirrorVCursor := vcursor.CloneForMirroring(mirrorCtx)
 		targetStartTime := time.Now()
 		_, targetErr := mirrorVCursor.ExecutePrimitive(mirrorCtx, m.target, bindVars, wantfields)
 		mirrorCh <- mirrorResult{
@@ -121,8 +122,9 @@ func (m *percentBasedMirror) TryStreamExecute(ctx context.Context, vcursor VCurs
 	mirrorCtx, mirrorCtxCancel := context.WithCancel(ctx)
 	defer mirrorCtxCancel()
 
+	mirrorVCursor := vcursor.CloneForMirroring(mirrorCtx)
+
 	go func() {
-		mirrorVCursor := vcursor.CloneForMirroring(mirrorCtx)
 		mirrorStartTime := time.Now()
 		targetErr := mirrorVCursor.StreamExecutePrimitive(mirrorCtx, m.target, bindVars, wantfields, func(_ *sqltypes.Result) error {
 			return nil
