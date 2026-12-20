@@ -18,6 +18,7 @@ package workflow
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"strconv"
@@ -36,6 +37,7 @@ import (
 	vtctldatapb "vitess.io/vitess/go/vt/proto/vtctldata"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
 )
@@ -705,6 +707,63 @@ func TestDeleteMirrorRulesPreservesUnrelated(t *testing.T) {
 	srvVSchema, err := env.ts.GetSrvVSchema(ctx, defaultCellName)
 	require.NoError(t, err)
 	require.Equal(t, got, topotools.GetMirrorRulesMap(srvVSchema.GetMirrorRules()))
+}
+
+func TestDeleteMirrorRulesRebuildsOnRetry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	workflowName := "wf1"
+	tableName := "t1"
+	sourceKeyspaceName := "sourceks"
+	targetKeyspaceName := "targetks"
+
+	sourceKeyspace := &testKeyspace{
+		KeyspaceName: sourceKeyspaceName,
+		ShardNames:   []string{"0"},
+	}
+	targetKeyspace := &testKeyspace{
+		KeyspaceName: targetKeyspaceName,
+		ShardNames:   []string{"0"},
+	}
+
+	env := newTestEnv(t, ctx, defaultCellName, sourceKeyspace, targetKeyspace)
+	defer env.close()
+	env.tmc.schema = map[string]*tabletmanagerdatapb.SchemaDefinition{
+		tableName: {
+			TableDefinitions: []*tabletmanagerdatapb.TableDefinition{
+				{
+					Name:   tableName,
+					Schema: fmt.Sprintf("CREATE TABLE %s (id BIGINT, name VARCHAR(64), PRIMARY KEY (id))", tableName),
+				},
+			},
+		},
+	}
+
+	ts, _, err := env.ws.getWorkflowState(ctx, targetKeyspaceName, workflowName)
+	require.NoError(t, err)
+
+	rules := map[string]map[string]float32{
+		sourceKeyspaceName + "." + tableName: {targetKeyspaceName + "." + tableName: 100},
+	}
+	require.NoError(t, topotools.SaveMirrorRules(ctx, env.ts, rules))
+	require.NoError(t, env.ts.RebuildSrvVSchema(ctx, nil))
+
+	rebuildErr := errors.New("cell unavailable")
+	env.topoFactory.AddOperationError(memorytopo.Update, topo.SrvVSchemaFile, rebuildErr)
+
+	// First attempt: the global save succeeds but the per-cell rebuild fails.
+	require.ErrorContains(t, ts.deleteMirrorRules(ctx), rebuildErr.Error())
+	got, err := topotools.GetMirrorRules(ctx, env.ts)
+	require.NoError(t, err)
+	require.Empty(t, got)
+	srv, err := env.ts.GetSrvVSchema(ctx, defaultCellName)
+	require.NoError(t, err)
+	require.NotEmpty(t, srv.GetMirrorRules().GetRules())
+
+	// Retry: nothing is left to remove globally, but the rebuild must still run
+	// and fail, rather than report success and let the caller delete the streams.
+	require.ErrorContains(t, ts.deleteMirrorRules(ctx), rebuildErr.Error())
 }
 
 func TestDeleteShardRoutingRulesPreservesUnrelated(t *testing.T) {

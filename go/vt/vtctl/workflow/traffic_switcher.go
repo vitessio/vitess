@@ -489,14 +489,14 @@ func (ts *trafficSwitcher) deleteMirrorRules(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if removed := ts.removeMirrorRulesFromMap(mrs, mirrorTabletTypes); removed == 0 {
-		return nil
+	if removed := ts.removeMirrorRulesFromMap(mrs, mirrorTabletTypes); removed > 0 {
+		if err := topotools.SaveMirrorRules(ctx, ts.TopoServer(), mrs); err != nil {
+			return err
+		}
 	}
-	if err := topotools.SaveMirrorRules(ctx, ts.TopoServer(), mrs); err != nil {
-		return err
-	}
-	// Publish the removal to every cell before the caller deletes the workflow
-	// streams; if a later cleanup step fails there is no workflow left to retry.
+	// Always publish to every cell before the caller deletes the workflow streams:
+	// a previous attempt may have saved the global rules but failed this rebuild,
+	// and once the streams are gone the operation can no longer be retried.
 	return ts.TopoServer().RebuildSrvVSchema(ctx, nil)
 }
 
