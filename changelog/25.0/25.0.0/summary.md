@@ -532,28 +532,11 @@ See [#20954](https://github.com/vitessio/vitess/issues/20954) for details.
 
 #### <a id="vstream-skip-empty-transactions"/>VStream: opt-in `skip_empty_transactions` flag</a>
 
-A VStream receives a BEGIN, GTID and COMMIT for every transaction on its shards, including the ones that have no rows for the stream's tables. A client that opens one VStream per table of a keyspace with many tables mostly receives these empty transactions, and VTGate and the tablets spend most of their time sending them.
-
-With the new `skip_empty_transactions` field of `VStreamFlags` (or of `VStreamOptions`, for clients of the tablet's VStream API), the tablet skips the transactions that have no events for the stream once the stream is past any copy phase and replicates from the binary log. The tablet still sends an empty transaction when the stream has sent nothing for about a second, so the position of an idle stream keeps advancing. During a copy phase, the stream receives every transaction, as before.
-
-The flag is off by default. A VTGate from an earlier release doesn't pass it to the tablets, and a tablet from an earlier release ignores it. In both cases, the stream receives every transaction.
-
-See [#22564](https://github.com/vitessio/vitess/pull/22564) for details.
+The new `skip_empty_transactions` VStream flag tells the tablet to skip transactions that have no events for the stream. It still sends about one a second, so the stream's position keeps advancing. This mainly helps clients that open one VStream per table. It is off by default. See [#22564](https://github.com/vitessio/vitess/pull/22564) for the details and trade-offs.
 
 #### <a id="vttablet-vstream-shared-binlog-reader"/>Experimental: vstreams can share one binary log connection per tablet</a>
 
-Each vstream on a tablet opens its own binary log dump connection and reads every event in it. With many vstreams, such as one VStream per table, `mysqld`, the network and the tablet all do the same work once per vstream.
-
-With the new experimental `vttablet` flag `--vstream-shared-binlog-reader`, the vstreams that replicate from a tablet at a MySQL GTID position share one binary log connection once they reach the same position. This applies to vstreams in their replication phase, including VTGate VStreams, the source streams of VReplication workflows and Online DDL migrations, and the tablet's schema tracker and message manager. The catchup and fast-forward steps of a copy keep their own connections. A vstream that is behind the shared reader reads over its own connection until it catches up, then joins the reader.
-
-- The shared reader goes at the pace of its slowest vstream that still takes events, so a vstream that is throttled or slow to consume its events slows every vstream on the reader until the reader detaches it.
-- When the reader has waited 10 seconds for a vstream to take an event while other vstreams wait for events, it detaches that vstream. The vstream ends with an `UNAVAILABLE` error, which VTGate and VReplication retry. When no vstream waits for events, as when all of them are throttled, the reader waits.
-- An error on the shared connection, such as a lost connection to `mysqld`, ends every vstream on the reader.
-- The new `VStreamerSharedBinlogSubscribers` gauge reports the number of vstreams on the reader. The new `VStreamerSharedBinlogDetached` counter reports the number of vstreams it detached.
-
-The flag is off by default. With it off, each vstream reads over its own connection, as before.
-
-See [#22564](https://github.com/vitessio/vitess/pull/22564) for details.
+With the new experimental `vttablet` flag `--vstream-shared-binlog-reader`, the vstreams that replicate from a tablet share one binary log connection, rather than each opening its own. It is off by default. See [#22564](https://github.com/vitessio/vitess/pull/22564) for the details and trade-offs.
 
 ### <a id="minor-changes-vtgate"/>VTGate</a>
 
