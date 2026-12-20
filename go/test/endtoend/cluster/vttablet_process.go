@@ -52,8 +52,9 @@ import (
 const vttabletStateTimeout = 60 * time.Second
 
 // VttabletSharedBinlogReader runs the vttablets of a suite with the opt-in
-// shared binary log reader, if their binary has the flag. A suite that compares
-// builds with and without the reader turns it off.
+// shared binary log reader, if their binary has the flag. A suite turns it off
+// when it compares builds with and without the reader, or when the reader only
+// slows it down.
 var VttabletSharedBinlogReader = true
 
 // sharedBinlogReaderFlags caches, per vttablet binary, whether it has the

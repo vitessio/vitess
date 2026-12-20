@@ -69,6 +69,9 @@ var (
 
 func TestMain(m *testing.M) {
 	flag.Parse()
+	// The shared binary log reader slows this suite down, and Online DDL
+	// adds little coverage of it.
+	cluster.VttabletSharedBinlogReader = false
 
 	exitcode, err := func() (int, error) {
 		clusterInstance = cluster.NewCluster(cell, hostname)
