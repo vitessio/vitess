@@ -310,6 +310,10 @@ func TestVStreamEvents(t *testing.T) {
 		require.NotNil(t, req.Options)
 		require.True(t, req.Options.NoTimeouts, "expected VStream request Options.NoTimeouts to be true")
 		require.True(t, req.Options.SkipEmptyTransactions, "the tablet gets the client's SkipEmptyTransactions")
+		// FromVtgate makes the tablet check its throttler as vstreamer:vtgate-vstream and
+		// rowstreamer:vtgate-vstream for this stream, so that it can be throttled or exempted apart from
+		// VReplication workflows (see issue #21673).
+		require.True(t, req.Options.FromVtgate, "expected VStream request Options.FromVtgate to be true")
 	}
 }
 

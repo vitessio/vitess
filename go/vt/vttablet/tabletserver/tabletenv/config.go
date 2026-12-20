@@ -977,32 +977,30 @@ func (c *TabletConfig) verifyUnmanagedTabletConfig() error {
 	// Replication fixes should be disabled for Unmanaged tablets.
 	mysqlctl.DisableActiveReparents = true
 
-	return c.checkConnectionForExternalMysql()
+	// VerifyUnmanagedConnection tests the connection once the tablet's
+	// config file and DB.InitWithSocket have resolved its settings.
+	return nil
 }
 
-// Test connectivity of external mysql
-func (c *TabletConfig) checkConnectionForExternalMysql() error {
-	params := mysql.ConnParams{
-		Host:       c.DB.Host,
-		Port:       c.DB.Port,
-		DbName:     c.DB.DBName,
-		Uname:      c.DB.App.User,
-		Pass:       c.DB.App.Password,
-		UnixSocket: c.DB.Socket,
-		SslMode:    c.DB.SslMode,
-		SslCa:      c.DB.SslCa,
-		SslCaPath:  c.DB.SslCaPath,
-		SslCert:    c.DB.SslCert,
-		SslKey:     c.DB.SslKey,
-	}
-
-	conn, err := mysql.Connect(context.Background(), &params)
+// VerifyUnmanagedConnection checks that an unmanaged tablet can reach its
+// MySQL server as the app user. Call it after DB.InitWithSocket, which
+// resolves the app user's connection settings, the minimal TLS version
+// included, from the flags and the tablet's config file. Like the
+// tablet's own connections, it waits as long as --db-connect-timeout-ms
+// allows, without a limit by default.
+func (c *TabletConfig) VerifyUnmanagedConnection(ctx context.Context) error {
+	params, err := c.DB.AppWithDB().MysqlParams()
 	if err != nil {
 		return err
 	}
-
+	// The tablet's connections use the keyspace's database, which the
+	// tablet manager sets later, so connect without one.
+	params.DbName = ""
+	conn, err := mysql.Connect(ctx, params)
+	if err != nil {
+		return err
+	}
 	defer conn.Close()
-
 	return conn.Ping()
 }
 

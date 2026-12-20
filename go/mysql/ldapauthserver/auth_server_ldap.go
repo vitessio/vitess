@@ -17,6 +17,7 @@ limitations under the License.
 package ldapauthserver
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -31,6 +32,7 @@ import (
 	"vitess.io/vitess/go/mysql"
 	"vitess.io/vitess/go/netutil"
 	"vitess.io/vitess/go/vt/log"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttls"
 
 	querypb "vitess.io/vitess/go/vt/proto/query"
@@ -63,22 +65,9 @@ func Init(ldapAuthConfigFile, ldapAuthConfigString, ldapAuthMethod string) {
 		log.Error("Invalid mysql_ldap_auth_method value: only support mysql_clear_password or dialog")
 		os.Exit(1)
 	}
-	ldapAuthServer := &AuthServerLdap{
-		Client:       &ClientImpl{},
-		ServerConfig: ServerConfig{},
-	}
-
-	data := []byte(ldapAuthConfigString)
-	if ldapAuthConfigFile != "" {
-		var err error
-		data, err = os.ReadFile(ldapAuthConfigFile)
-		if err != nil {
-			log.Error("Failed to read mysql_ldap_auth_config_file", slog.Any("error", err))
-			os.Exit(1)
-		}
-	}
-	if err := json.Unmarshal(data, ldapAuthServer); err != nil {
-		log.Error("Error parsing AuthServerLdap config", slog.Any("error", err))
+	ldapAuthServer, err := loadAuthServerLdap(ldapAuthConfigFile, ldapAuthConfigString)
+	if err != nil {
+		log.Error("Failed to load the AuthServerLdap config", slog.Any("error", err))
 		os.Exit(1)
 	}
 
@@ -95,6 +84,37 @@ func Init(ldapAuthConfigFile, ldapAuthConfigString, ldapAuthMethod string) {
 
 	ldapAuthServer.methods = []mysql.AuthMethod{authMethod}
 	mysql.RegisterAuthServer("ldap", ldapAuthServer)
+}
+
+// loadAuthServerLdap reads the AuthServerLdap config from configFile, or
+// from configString when configFile is empty, and checks its minimal TLS
+// version, so that VTGate fails at startup rather than at each login, and
+// warns there about the deprecated TLSv1.2.
+func loadAuthServerLdap(configFile, configString string) (*AuthServerLdap, error) {
+	ldapAuthServer := &AuthServerLdap{
+		Client:       &ClientImpl{},
+		ServerConfig: ServerConfig{},
+	}
+
+	data := []byte(configString)
+	if configFile != "" {
+		var err error
+		data, err = os.ReadFile(configFile)
+		if err != nil {
+			return nil, vterrors.Wrapf(err, "failed to read mysql_ldap_auth_config_file")
+		}
+	}
+	if err := json.Unmarshal(data, ldapAuthServer); err != nil {
+		return nil, vterrors.Wrapf(err, "error parsing AuthServerLdap config")
+	}
+	tlsMinVersion, err := vttls.TLSVersionToNumber(ldapAuthServer.LdapTLSMinVersion)
+	if err != nil {
+		return nil, vterrors.Wrapf(err, "invalid LdapTLSMinVersion in AuthServerLdap config")
+	}
+	if tlsMinVersion < tls.VersionTLS13 {
+		vttls.WarnDeprecatedTLSMinVersion("LdapTLSMinVersion")
+	}
+	return ldapAuthServer, nil
 }
 
 // AuthMethods returns the list of registered auth methods
@@ -234,29 +254,43 @@ type ClientImpl struct {
 // Connect calls ldap.Dial and then upgrades the connection to TLS
 // This must be called before any other methods
 func (lci *ClientImpl) Connect(network string, config *ServerConfig) error {
+	// Build the TLS config before dialing, so that a refusal leaves no
+	// connection behind.
+	tlsConfig, err := ldapTLSConfig(config)
+	if err != nil {
+		return err
+	}
 	conn, err := ldap.Dial(network, config.LdapServer)
 	if err != nil {
 		return err
 	}
 	lci.Conn = conn
 	// Reconnect with TLS ... why don't we simply DialTLS directly?
-	serverName, _, err := netutil.SplitHostPort(config.LdapServer)
-	if err != nil {
-		return err
-	}
-
-	tlsVersion, err := vttls.TLSVersionToNumber(config.LdapTLSMinVersion)
-	if err != nil {
-		return err
-	}
-
-	tlsConfig, err := vttls.ClientConfig(vttls.VerifyIdentity, config.LdapCert, config.LdapKey, config.LdapCA, config.LdapCRL, serverName, tlsVersion)
-	if err != nil {
-		return err
-	}
 	err = conn.StartTLS(tlsConfig)
 	if err != nil {
 		return err
 	}
 	return nil
+}
+
+// ldapTLSConfig returns the TLS config that Connect upgrades its
+// connection with. The deprecated LdapTLSMinVersion TLSv1.2 lowers its
+// floor for servers without TLS 1.3; one that has it still negotiates
+// TLS 1.3.
+func ldapTLSConfig(config *ServerConfig) (*tls.Config, error) {
+	tlsMinVersion, err := vttls.TLSVersionToNumber(config.LdapTLSMinVersion)
+	if err != nil {
+		return nil, err
+	}
+	serverName, _, err := netutil.SplitHostPort(config.LdapServer)
+	if err != nil {
+		return nil, err
+	}
+	tlsConfig, err := vttls.ClientConfig(vttls.VerifyIdentity, config.LdapCert,
+		config.LdapKey, config.LdapCA, config.LdapCRL, serverName)
+	if err != nil {
+		return nil, err
+	}
+	tlsConfig.MinVersion = tlsMinVersion
+	return tlsConfig, nil
 }

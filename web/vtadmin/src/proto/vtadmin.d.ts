@@ -48940,6 +48940,9 @@ export namespace binlogdata {
         /** VStreamOptions event_types. */
         event_types: binlogdata.VEventType[];
 
+        /** VStreamOptions from_vtgate. */
+        from_vtgate: boolean;
+
         /** VStreamOptions skip_empty_transactions. */
         skip_empty_transactions: boolean;
 
@@ -49041,6 +49044,9 @@ export namespace binlogdata {
 
             /** VStreamOptions event_types */
             event_types?: (binlogdata.VEventType[]|null);
+
+            /** VStreamOptions from_vtgate */
+            from_vtgate?: (boolean|null);
 
             /** VStreamOptions skip_empty_transactions */
             skip_empty_transactions?: (boolean|null);
