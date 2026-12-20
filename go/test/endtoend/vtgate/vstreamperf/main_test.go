@@ -93,6 +93,9 @@ func TestMain(m *testing.M) {
 	if !*enabled {
 		os.Exit(m.Run())
 	}
+	// The runs compare builds, and turn the shared reader on with
+	// -vttablet-args.
+	cluster.VttabletSharedBinlogReader = false
 	os.Exit(func() int {
 		clusterInstance = cluster.NewCluster(cell, "localhost")
 		defer clusterInstance.Teardown()
