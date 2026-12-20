@@ -160,26 +160,24 @@ func (c *Concatenate) execSources(ctx context.Context, vcursor VCursor, bindVars
 
 func (c *Concatenate) parallelExec(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, _ bool) ([]*sqltypes.Result, error) {
 	results := make([]*sqltypes.Result, len(c.Sources))
-	var outerErr error
+	g, ctx := errgroup.WithContext(ctx)
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	var wg sync.WaitGroup
 	for i, source := range c.Sources {
 		currIndex, currSource := i, source
 		vars := copyBindVars(bindVars)
-		wg.Go(func() {
+		g.Go(func() error {
 			result, err := vcursor.ExecutePrimitive(ctx, currSource, vars, true)
 			if err != nil {
-				outerErr = err
-				cancel()
+				return err
 			}
 			results[currIndex] = result
+			return nil
 		})
 	}
-	wg.Wait()
-	return results, outerErr
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
 func (c *Concatenate) sequentialExec(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, _ bool) ([]*sqltypes.Result, error) {
