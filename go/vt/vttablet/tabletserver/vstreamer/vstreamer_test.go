@@ -2583,7 +2583,9 @@ func TestVStreamSharedBinlogReader(t *testing.T) {
 	type result struct {
 		mu  sync.Mutex
 		ids []string
-		err chan error
+		// positions are the positions of the transactions it got.
+		positions []string
+		err       chan error
 	}
 	stream := func(ctx context.Context, table, pos string, beforeSend func()) *result {
 		res := &result{err: make(chan error, 1)}
@@ -2598,10 +2600,13 @@ func TestVStreamSharedBinlogReader(t *testing.T) {
 				res.mu.Lock()
 				defer res.mu.Unlock()
 				for _, ev := range evs {
-					if ev.Type == binlogdatapb.VEventType_ROW {
+					switch ev.Type {
+					case binlogdatapb.VEventType_ROW:
 						for _, change := range ev.RowEvent.RowChanges {
 							res.ids = append(res.ids, string(change.After.Values))
 						}
+					case binlogdatapb.VEventType_GTID:
+						res.positions = append(res.positions, ev.Gtid)
 					}
 				}
 				return nil
@@ -2661,12 +2666,30 @@ func TestVStreamSharedBinlogReader(t *testing.T) {
 		return hub.reader == nil && subscribers() == 0
 	}
 
-	// A vstream doesn't join a reader that hasn't read the start of the binary
-	// log yet: the reader can still fail on its start position.
+	// other returns pos with the transactions from..to of another server.
+	other := func(pos replication.Position, from, to int64) replication.Position {
+		for seq := from; seq <= to; seq++ {
+			pos = replication.AppendGTID(pos, replication.Mysql56GTID{Server: replication.SID{1}, Sequence: seq})
+		}
+		return pos
+	}
+	// Until a reader has read the start of the binary log, it can still fail on
+	// its start position, so only a vstream at that position joins it.
 	start, err := replication.DecodePosition(primaryPosition(t))
 	require.NoError(t, err)
 	unread := &binlogHub{subscribers: stats.NewGauge("", ""), reader: &sharedReader{pos: start}}
-	assert.Nil(t, unread.join(unread.reader, start))
+	assert.Nil(t, unread.join(unread.reader, other(start, 1, 1)))
+	assert.NotNil(t, unread.join(unread.reader, copyPosition(start)))
+	// Once it has, a vstream joins it unless the vstream lacks transactions it
+	// read, or has more than sharedReaderJoinAhead that it hasn't read.
+	read := &binlogHub{subscribers: stats.NewGauge("", ""), reader: &sharedReader{
+		pos:         other(start, 1, 1),
+		formatEvent: mysql.NewFormatDescriptionEvent(mysql.NewMySQL56BinlogFormat(), mysql.NewFakeBinlogStream()),
+	}}
+	assert.Nil(t, read.join(read.reader, start))
+	assert.NotNil(t, read.join(read.reader, copyPosition(read.reader.pos)))
+	assert.NotNil(t, read.join(read.reader, other(read.reader.pos, 2, sharedReaderJoinAhead+1)))
+	assert.Nil(t, read.join(read.reader, other(read.reader.pos, 2, sharedReaderJoinAhead+2)))
 
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
@@ -2771,27 +2794,79 @@ func TestVStreamSharedBinlogReader(t *testing.T) {
 	stallE2.Store(true)
 	insert("shared_b", 20003, 20004)
 	eventually(blockedE2.Load)
-	wantA = insert("shared_a", 10001, 10040)
+	wantA = insert("shared_a", 10001, 10040+sharedReaderJoinAhead)
 	assert.Never(t, func() bool { return hub.detached.Get() != detached },
 		3*sharedReaderStallTimeout, 10*time.Millisecond)
 
-	// A vstream that read past the held-back reader joins it, and skips the
-	// transactions it already has when the reader goes on. It tries to join
-	// after it read them all.
-	sharedReaderJoinInterval = 300 * time.Millisecond
-	streamF := stream(ctx, "shared_a", pos, nil)
-	wantA = append(wantA, insertUntil("shared_a", 10041, func() bool { return subscribers() == 3 })...)
-	// Both are detached together, not a stall timeout apart.
+	// A vstream far ahead of the held-back reader doesn't join it, and so
+	// doesn't wait for it: it reads over a connection of its own.
+	aheadCtx, aheadCancel := context.WithCancel(ctx)
+	streamAhead := stream(aheadCtx, "shared_a", primaryPosition(t), nil)
+	next := 10001 + len(wantA)
+	wantAhead := insert("shared_a", next, next+2)
+	eventually(func() bool { return len(ids(streamAhead)) == len(wantAhead) })
+	assert.Equal(t, wantAhead, ids(streamAhead))
+	assert.EqualValues(t, 2, subscribers())
+	assert.Equal(t, detached, hub.detached.Get())
+	aheadCancel()
+	require.NoError(t, ended(streamAhead))
+	wantA = append(wantA, wantAhead...)
+
+	// A vstream a little ahead of the held-back reader joins it, and skips
+	// the transactions it has. It waits for events, so the vstreams that hold
+	// the reader back are detached, both together, not a stall timeout apart.
+	hub.mu.Lock()
+	heldPos := copyPosition(hub.reader.pos)
+	hub.mu.Unlock()
+	primaryPos, err := replication.DecodePosition(primaryPosition(t))
+	require.NoError(t, err)
+	unreadByReader := primaryPos.GTIDSet.(replication.Mysql56GTIDSet).
+		Difference(heldPos.GTIDSet.(replication.Mysql56GTIDSet)).String()
+	sid, intervals, ok := strings.Cut(unreadByReader, ":")
+	require.True(t, ok, unreadByReader)
+	require.NotContains(t, unreadByReader, ",")
+	first, _, _ := strings.Cut(intervals, "-")
+	firstSeq, err := strconv.ParseInt(first, 10, 64)
+	require.NoError(t, err)
+	server, err := replication.ParseSID(sid)
+	require.NoError(t, err)
+	// nearPos is heldPos and the next two transactions the reader reads.
+	nearPos := heldPos
+	for seq := firstSeq; seq < firstSeq+2; seq++ {
+		nearPos = replication.AppendGTID(nearPos, replication.Mysql56GTID{Server: server, Sequence: seq})
+	}
+	streamF := stream(ctx, "shared_a", replication.EncodePosition(nearPos), nil)
+	eventually(func() bool { return subscribers() == 3 })
 	eventually(func() bool { return hub.detached.Get() > detached })
 	assert.Eventually(t, func() bool { return hub.detached.Get() == detached+2 },
 		sharedReaderStallTimeout/2, 10*time.Millisecond)
 	release()
 	require.ErrorContains(t, ended(streamE), "fell behind the shared binary log reader")
 	require.ErrorContains(t, ended(streamE2), "fell behind the shared binary log reader")
-	next := 10001 + len(wantA)
+	next = 10001 + len(wantA)
 	wantA = append(wantA, insert("shared_a", next, next+2)...)
-	eventually(func() bool { return len(ids(streamF)) >= len(wantA) })
-	assert.Equal(t, wantA, ids(streamF))
+	// F gets every row after its position, which is past the rows the reader
+	// sent before it was held back.
+	eventually(func() bool {
+		got := ids(streamF)
+		return len(got) > 0 && got[len(got)-1] == wantA[len(wantA)-1]
+	})
+	gotF := ids(streamF)
+	require.GreaterOrEqual(t, len(wantA), len(gotF))
+	assert.Equal(t, wantA[len(wantA)-len(gotF):], gotF)
+	assert.Subset(t, gotF, wantAhead)
+	// F skips the rest of the transaction the reader was held back in, and
+	// the two after it, which are all in its position: its first transaction
+	// is the one after them.
+	streamF.mu.Lock()
+	positionsF := slices.Clone(streamF.positions)
+	streamF.mu.Unlock()
+	require.NotEmpty(t, positionsF)
+	firstF, err := replication.DecodePosition(positionsF[0])
+	require.NoError(t, err)
+	require.True(t, firstF.AtLeast(nearPos), positionsF[0])
+	assert.EqualValues(t, 1, firstF.GTIDSet.(replication.Mysql56GTIDSet).
+		Difference(nearPos.GTIDSet.(replication.Mysql56GTIDSet)).Count(), positionsF[0])
 	cancel()
 	wg.Wait()
 	assert.True(t, stopped())

@@ -41,9 +41,12 @@ import (
 // the vstreams that replicate share one connection: a reader sends each event
 // to every vstream that has joined it.
 //
-// A vstream joins the reader when its position contains the reader's, and
-// skips the transactions it already has. Until then, it reads over a
-// connection of its own, and tries to join at the start of a transaction.
+// A vstream joins the reader when its position contains the reader's and is
+// at most sharedReaderJoinAhead transactions ahead of it, and skips the
+// transactions it already has. Otherwise, as when it is behind the reader, or
+// far ahead of a reader that started at an older position, it reads over a
+// connection of its own, and tries again at the start of a transaction, at
+// most every sharedReaderJoinInterval.
 //
 // The reader goes at the pace of its slowest vstream that takes events, so a
 // throttled vstream slows every vstream on the reader. When the reader has
@@ -62,6 +65,10 @@ const (
 	// The events are shared, so the buffers don't multiply memory by the
 	// number of vstreams.
 	sharedReaderBuffer = 64
+	// sharedReaderJoinAhead is the most transactions a vstream can be ahead of
+	// the reader and join it, which bounds how many transactions it waits for
+	// the reader to read.
+	sharedReaderJoinAhead = 100
 )
 
 var (
@@ -82,7 +89,8 @@ func init() {
 func registerSharedBinlogReaderFlags(fs *pflag.FlagSet) {
 	utils.SetFlagBoolVar(fs, &sharedBinlogReader, "vstream-shared-binlog-reader", sharedBinlogReader,
 		"Experimental: let the vstreams that replicate from this tablet share one binary log "+
-			"connection, rather than each open its own, once they reach the same position. "+
+			"connection, rather than each open its own, once they reach the same position "+
+			"or are just ahead of it. "+
 			"Requires MySQL GTIDs.")
 }
 
@@ -205,12 +213,28 @@ func (h *binlogHub) subscribe(cp dbconfigs.Connector, pos replication.Position,
 }
 
 // join adds a subscription at pos to a running reader, or returns nil if pos
-// lacks transactions the reader read. It also returns nil until the reader has
-// a FORMAT_DESCRIPTION_EVENT: before then, the reader can still fail on its
-// start position, as when it was purged, which the joiner must not share. The
-// caller holds h.mu.
+// lacks transactions the reader read, or has more than sharedReaderJoinAhead
+// that it hasn't. Until the reader has a FORMAT_DESCRIPTION_EVENT, it can
+// still fail on its start position, as when it was purged, so only a vstream
+// at that position, which would fail the same way, joins it. The caller holds
+// h.mu.
 func (h *binlogHub) join(reader *sharedReader, pos replication.Position) *subscription {
-	if reader.formatEvent == nil || !pos.AtLeast(reader.pos) {
+	if !pos.AtLeast(reader.pos) {
+		return nil
+	}
+	set, ok := pos.GTIDSet.(replication.Mysql56GTIDSet)
+	if !ok {
+		return nil
+	}
+	readerSet, ok := reader.pos.GTIDSet.(replication.Mysql56GTIDSet)
+	if !ok {
+		return nil
+	}
+	ahead := set.Difference(readerSet).Count()
+	if ahead > sharedReaderJoinAhead {
+		return nil
+	}
+	if reader.formatEvent == nil && ahead > 0 {
 		return nil
 	}
 	return h.add(reader, pos)
