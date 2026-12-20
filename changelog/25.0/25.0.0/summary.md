@@ -79,6 +79,7 @@
         - [Table ACL: statements whose tables cannot be determined are denied under strict table ACL](#vttablet-table-acl-undetermined-table-set)
         - [Table ACL: reads embedded in non-SELECT statements are now checked](#vttablet-table-acl-embedded-reads)
         - [Tablets outside `--throttle-tablet-types` keep their on-demand heartbeats running](#vttablet-throttler-unprobed-heartbeats)
+        - [Throttler rules can target VTGate VStreams separately from VReplication workflows](#vttablet-throttler-vtgate-vstream-app)
         - [Shard-wide topo reads read each cell's `CellInfo` once](#topo-shard-reads-cell-info-once)
         - [A dormant tablet throttler refreshes its tablet inventory once a minute](#vttablet-throttler-dormant-inventory-refresh)
         - [New `DDLCommitWait` type in the `Waits` timings](#vttablet-ddl-commit-wait-timings)
@@ -1006,6 +1007,21 @@ Each tablet decides from its own `--throttle-tablet-types` whether the primary p
 
 See [#20248](https://github.com/vitessio/vitess/issues/20248) for details.
 
+#### <a id="vttablet-throttler-vtgate-vstream-app"/>Throttler rules can target VTGate VStreams separately from VReplication workflows</a>
+
+VTGate VStreams and VReplication workflows (MoveTables, Reshard, Materialize, Online DDL) used to check the source tablet's throttler under the same app names, `vstreamer` and `rowstreamer`, so a rule for those names applied to both. VTGate VStreams now check as `vstreamer:vtgate-vstream` and `rowstreamer:vtgate-vstream`, so a rule for the new `vtgate-vstream` app applies to them alone. For example, to exempt them while workflows stay throttled:
+
+```sh
+vtctldclient UpdateThrottlerConfig --throttle-app vtgate-vstream --throttle-app-exempt --throttle-app-duration 8760h <keyspace>
+```
+
+Existing rules for `vstreamer` and `rowstreamer` still apply to VTGate VStreams. Things to be aware of:
+
+- A fractional `--throttle-app-ratio` rule for `vstreamer` or `rowstreamer` now denies fewer VTGate VStream checks: about 50% instead of about 75% at ratio 0.5. The default ratio of 1 is unaffected.
+- VTGate VStreams exempted through `vtgate-vstream` no longer keep on-demand heartbeats running, and no longer appear in `GetThrottlerStatus`.
+- The new names are used only once both VTGate and the source VTTablet include this change.
+
+See [#21673](https://github.com/vitessio/vitess/issues/21673) and [#21872](https://github.com/vitessio/vitess/pull/21872) for details.
 
 #### <a id="topo-shard-reads-cell-info-once"/>Shard-wide topo reads read each cell's `CellInfo` once</a>
 
