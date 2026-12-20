@@ -89,8 +89,9 @@ func TestVStreamWithTablesToSkipCopyFlag(t *testing.T) {
 		},
 	}
 	flags := &vtgatepb.VStreamFlags{
-		TablesToCopy:         []string{"product", "customer"},
-		TransactionChunkSize: 1024, // 1KB - test chunking for all transactions
+		TablesToCopy:          []string{"product", "customer"},
+		TransactionChunkSize:  1024, // 1KB - test chunking for all transactions
+		SkipEmptyTransactions: true,
 	}
 	id := 0
 	vtgateConn := vc.GetVTGateConn(t)
@@ -308,6 +309,7 @@ func TestVStreamLaggingDDLRowEvents(t *testing.T) {
 		}},
 		FieldEventMode: binlogdatapb.Filter_ERR_ON_MISMATCH,
 	}
+	flags := &vtgatepb.VStreamFlags{SkipEmptyTransactions: true}
 	startVGTID := &binlogdatapb.VGtid{
 		ShardGtids: []*binlogdatapb.ShardGtid{{
 			Keyspace: defaultSourceKs,
@@ -316,7 +318,7 @@ func TestVStreamLaggingDDLRowEvents(t *testing.T) {
 		}},
 	}
 
-	reader, err := vstreamConn.VStream(ctx, topodatapb.TabletType_PRIMARY, startVGTID, filter, nil)
+	reader, err := vstreamConn.VStream(ctx, topodatapb.TabletType_PRIMARY, startVGTID, filter, flags)
 	require.NoError(t, err)
 	var resumeVGTID *binlogdatapb.VGtid
 	for resumeVGTID == nil {
@@ -355,7 +357,7 @@ func TestVStreamLaggingDDLRowEvents(t *testing.T) {
 	// We use eventually here as it's still possible that the schema tracker's stream encounters an error and
 	// pauses for a few seconds before restarting.
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		reader, err = vstreamConn.VStream(streamCtx, topodatapb.TabletType_PRIMARY, resumeVGTID, filter, nil)
+		reader, err = vstreamConn.VStream(streamCtx, topodatapb.TabletType_PRIMARY, resumeVGTID, filter, flags)
 		assert.NoError(c, err)
 	}, 30*time.Second, 500*time.Millisecond)
 	deadline := time.Now().Add(1 * time.Minute)
@@ -441,8 +443,9 @@ func testVStreamWithFailover(t *testing.T, failover bool) {
 		}},
 	}
 	flags := &vtgatepb.VStreamFlags{
-		HeartbeatInterval:    3600,
-		TransactionChunkSize: 1024, // 1KB - test chunking for all transactions
+		HeartbeatInterval:     3600,
+		TransactionChunkSize:  1024, // 1KB - test chunking for all transactions
+		SkipEmptyTransactions: true,
 	}
 	done := atomic.Bool{}
 	done.Store(false)
@@ -713,9 +716,10 @@ func testVStreamStopOnReshardFlag(t *testing.T, stopOnReshard bool, baseTabletID
 		}},
 	}
 	flags := &vtgatepb.VStreamFlags{
-		HeartbeatInterval:    3600,
-		StopOnReshard:        stopOnReshard,
-		TransactionChunkSize: 1024, // 1KB - test chunking for all transactions
+		HeartbeatInterval:     3600,
+		StopOnReshard:         stopOnReshard,
+		TransactionChunkSize:  1024, // 1KB - test chunking for all transactions
+		SkipEmptyTransactions: true,
 	}
 	var done, streamEnded, stopInserts atomic.Bool
 
@@ -880,7 +884,8 @@ func testVStreamCopyMultiKeyspaceReshard(t *testing.T, baseTabletID int) numEven
 		}},
 	}
 	flags := &vtgatepb.VStreamFlags{
-		TransactionChunkSize: 1024, // 1KB - test chunking for all transactions
+		TransactionChunkSize:  1024, // 1KB - test chunking for all transactions
+		SkipEmptyTransactions: true,
 	}
 	var done, stopInserts, reshardDone atomic.Bool
 
@@ -1103,6 +1108,7 @@ func TestMultiVStreamsKeyspaceReshard(t *testing.T) {
 	flags := &vtgatepb.VStreamFlags{
 		IncludeReshardJournalEvents: true,
 		TransactionChunkSize:        1024, // 1KB - test chunking for all transactions
+		SkipEmptyTransactions:       true,
 	}
 	journalEvents := 0
 
@@ -1320,8 +1326,9 @@ func TestMultiVStreamsKeyspaceStopOnReshard(t *testing.T) {
 		}},
 	}
 	flags := &vtgatepb.VStreamFlags{
-		StopOnReshard:        true,
-		TransactionChunkSize: 1024, // 1KB - test chunking for all transactions
+		StopOnReshard:         true,
+		TransactionChunkSize:  1024, // 1KB - test chunking for all transactions
+		SkipEmptyTransactions: true,
 	}
 
 	// Stream events but stop once we have a VGTID with positions for the old/original shards.
@@ -1610,12 +1617,13 @@ func TestVStreamHeartbeats(t *testing.T) {
 			flags: &vtgatepb.VStreamFlags{
 				StreamKeyspaceHeartbeats: true,
 				TransactionChunkSize:     1024, // 1KB - test chunking for all transactions
+				SkipEmptyTransactions:    true,
 			},
 			expectedHeartbeats: numExpectedHeartbeats,
 		},
 		{
 			name:               "With Keyspace Heartbeats Off",
-			flags:              nil,
+			flags:              &vtgatepb.VStreamFlags{SkipEmptyTransactions: true},
 			expectedHeartbeats: 0,
 		},
 	}
@@ -1778,7 +1786,8 @@ func runVStreamAndGetNumOfRowEvents(t *testing.T, ctx context.Context, vstreamCo
 		ctx, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
 		reader, err := vstreamConn.VStream(ctx, topodatapb.TabletType_PRIMARY, vgtid, filter, &vtgatepb.VStreamFlags{
-			TransactionChunkSize: 1024, // 1KB - test chunking for all transactions
+			TransactionChunkSize:  1024, // 1KB - test chunking for all transactions
+			SkipEmptyTransactions: true,
 		})
 		require.NoError(t, err)
 		for {
