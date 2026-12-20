@@ -32,22 +32,11 @@ import (
 
 	"vitess.io/vitess/go/mysql"
 	"vitess.io/vitess/go/protoutil"
-<<<<<<< HEAD
-||||||| parent of 9e5807138c (throttle: don't let a closed throttler's SrvKeyspace listener enable it (#21900))
-	"vitess.io/vitess/go/stats"
-=======
 	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/vt/dbconfigs"
 	"vitess.io/vitess/go/vt/srvtopo"
->>>>>>> 9e5807138c (throttle: don't let a closed throttler's SrvKeyspace listener enable it (#21900))
 	"vitess.io/vitess/go/vt/topo"
-<<<<<<< HEAD
-||||||| parent of 9e5807138c (throttle: don't let a closed throttler's SrvKeyspace listener enable it (#21900))
-	"vitess.io/vitess/go/vt/topo/topoproto"
-=======
 	"vitess.io/vitess/go/vt/topo/memorytopo"
-	"vitess.io/vitess/go/vt/topo/topoproto"
->>>>>>> 9e5807138c (throttle: don't let a closed throttler's SrvKeyspace listener enable it (#21900))
 	"vitess.io/vitess/go/vt/vtenv"
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttablet/grpctmclient"
@@ -1417,34 +1406,6 @@ func TestRace(t *testing.T) {
 	runThrottler(t, ctx, throttler, 5*time.Second, nil)
 }
 
-<<<<<<< HEAD
-||||||| parent of 9e5807138c (throttle: don't let a closed throttler's SrvKeyspace listener enable it (#21900))
-// TestRefreshInventoryReadsShardTabletsOnce checks that the primary's
-// inventory refresh reads the shard's tablets with one GetTabletsByShard,
-// which reads each cell's CellInfo once, rather than a GetTablet per
-// tablet, which reads the tablet's cell's CellInfo every time.
-func TestRefreshInventoryReadsShardTabletsOnce(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), waitForProbesTimeout)
-	defer cancel()
-
-	ts := &stimulateTopoServer{}
-	throttler := newTestThrottler()
-	throttler.ts = ts
-	throttler.isLeader.Store(true)
-
-	require.NoError(t, throttler.refreshInventory(ctx))
-	select {
-	case probes := <-throttler.clusterProbesChan:
-		// This tablet, and the two replicas of the fake GetTabletsByShard.
-		assert.Len(t, probes.TabletProbes, 3)
-	case <-ctx.Done():
-		require.FailNow(t, "waiting for cluster probes", ctx.Err())
-	}
-	assert.Equal(t, 1, ts.listReads, "GetTabletsByShard reads")
-	assert.Empty(t, ts.tabletReads, "GetTablet reads")
-}
-
-=======
 // TestEnableClosedThrottler checks that Enable does nothing while the throttler isn't open.
 func TestEnableClosedThrottler(t *testing.T) {
 	throttler := newTestThrottler()
@@ -1472,7 +1433,7 @@ func newMemoryTopoThrottler(t *testing.T) (*Throttler, *topo.Server) {
 	env := tabletenv.NewEnv(vtenv.NewTestEnv(), cfg, t.Name())
 	srvTopoServer := srvtopo.NewResilientServer(ctx, ts, stats.NewCountersWithSingleLabel("", "", "Operation"))
 	tabletTypeFunc := func() topodatapb.TabletType { return topodatapb.TabletType_REPLICA }
-	throttler := NewThrottler(env, srvTopoServer, ts, tabletAlias, &FakeHeartbeatWriter{}, tabletTypeFunc, DefaultTabletThrottler)
+	throttler := NewThrottler(env, srvTopoServer, ts, tabletAlias, &FakeHeartbeatWriter{}, tabletTypeFunc, "ThrottlerPool")
 	throttler.InitDBConfig("ks", "0")
 	t.Cleanup(throttler.Close)
 	return throttler, ts
@@ -1731,32 +1692,6 @@ func TestCloseWhileOpenReadsThrottlerConfig(t *testing.T) {
 	})
 }
 
-// TestRefreshInventoryReadsShardTabletsOnce checks that the primary's
-// inventory refresh reads the shard's tablets with one GetTabletsByShard,
-// which reads each cell's CellInfo once, rather than a GetTablet per
-// tablet, which reads the tablet's cell's CellInfo every time.
-func TestRefreshInventoryReadsShardTabletsOnce(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), waitForProbesTimeout)
-	defer cancel()
-
-	ts := &stimulateTopoServer{}
-	throttler := newTestThrottler()
-	throttler.ts = ts
-	throttler.isLeader.Store(true)
-
-	require.NoError(t, throttler.refreshInventory(ctx))
-	select {
-	case probes := <-throttler.clusterProbesChan:
-		// This tablet, and the two replicas of the fake GetTabletsByShard.
-		assert.Len(t, probes.TabletProbes, 3)
-	case <-ctx.Done():
-		require.FailNow(t, "waiting for cluster probes", ctx.Err())
-	}
-	assert.Equal(t, 1, ts.listReads, "GetTabletsByShard reads")
-	assert.Empty(t, ts.tabletReads, "GetTablet reads")
-}
-
->>>>>>> 9e5807138c (throttle: don't let a closed throttler's SrvKeyspace listener enable it (#21900))
 // TestProbes enables a throttler for a few seconds, and afterwards expects to find probes and metrics.
 func TestProbesWhileOperating(t *testing.T) {
 	ctx := context.Background() // for development, replace with	ctx := utils.LeakCheckContext(t)

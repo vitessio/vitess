@@ -418,27 +418,6 @@ func (throttler *Throttler) WatchSrvKeyspaceCallback(ctx context.Context, srvks 
 	return true
 }
 
-<<<<<<< HEAD
-||||||| parent of 9e5807138c (throttle: don't let a closed throttler's SrvKeyspace listener enable it (#21900))
-// applyInventoryThresholds derives the inventory default threshold of every metric, including the legacy
-// single threshold and custom query, and converges them with the throttler config. It runs on every inventory
-// refresh and whenever a config is applied, so a threshold change takes effect at once rather than at the next
-// refresh, which a dormant throttler paces at dormantInventoryRefreshInterval.
-func (throttler *Throttler) applyInventoryThresholds() {
-	metricNameUsedAsDefault := throttler.metricNameUsedAsDefault()
-	metricsThreshold := throttler.GetMetricsThreshold()
-	for metricName, selfMetric := range base.RegisteredSelfMetrics {
-		threshold := selfMetric.DefaultThreshold()
-		if (metricName == metricNameUsedAsDefault || metricName == base.DefaultMetricName) && metricsThreshold != 0 {
-			// backwards compatibility to v20:
-			threshold = metricsThreshold
-		}
-		throttler.metricThresholds.Set(inventoryPrefix+metricName.String(), threshold, cache.DefaultExpiration)
-	}
-	throttler.convergeMetricThresholds()
-}
-
-=======
 // applyListenerThrottlerConfig applies a config change that the SrvKeyspace listener of an Open received, unless
 // Close cancelled ctx, the context of that Open. It returns false if it didn't apply the change. It checks ctx under
 // initMutex, under which Close cancels it, so that a closed throttler doesn't apply the change, and the next Open
@@ -453,25 +432,6 @@ func (throttler *Throttler) applyListenerThrottlerConfig(ctx context.Context, th
 	return true
 }
 
-// applyInventoryThresholds derives the inventory default threshold of every metric, including the legacy
-// single threshold and custom query, and converges them with the throttler config. It runs on every inventory
-// refresh and whenever a config is applied, so a threshold change takes effect at once rather than at the next
-// refresh, which a dormant throttler paces at dormantInventoryRefreshInterval.
-func (throttler *Throttler) applyInventoryThresholds() {
-	metricNameUsedAsDefault := throttler.metricNameUsedAsDefault()
-	metricsThreshold := throttler.GetMetricsThreshold()
-	for metricName, selfMetric := range base.RegisteredSelfMetrics {
-		threshold := selfMetric.DefaultThreshold()
-		if (metricName == metricNameUsedAsDefault || metricName == base.DefaultMetricName) && metricsThreshold != 0 {
-			// backwards compatibility to v20:
-			threshold = metricsThreshold
-		}
-		throttler.metricThresholds.Set(inventoryPrefix+metricName.String(), threshold, cache.DefaultExpiration)
-	}
-	throttler.convergeMetricThresholds()
-}
-
->>>>>>> 9e5807138c (throttle: don't let a closed throttler's SrvKeyspace listener enable it (#21900))
 // convergeMetricThresholds looks at metric thresholds as defined by:
 //   - inventory (also includes changes to throttler.MetricsThreshold). This always includes all known metrics
 //     ie lag, threads_running, etc...
@@ -960,26 +920,10 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 				if throttler.IsOpen() {
 					go throttler.expireThrottledApps()
 				}
-<<<<<<< HEAD
-			case throttlerConfig := <-throttler.throttlerConfigChan:
-				throttler.applyThrottlerConfig(ctx, throttlerConfig)
-||||||| parent of 9e5807138c (throttle: don't let a closed throttler's SrvKeyspace listener enable it (#21900))
-			case <-heartbeatLeaseC:
-				if throttler.IsOpen() {
-					throttler.requestHeartbeats()
-				}
-			case throttlerConfig := <-throttler.throttlerConfigChan:
-				throttler.applyThrottlerConfig(ctx, throttlerConfig)
-=======
-			case <-heartbeatLeaseC:
-				if throttler.IsOpen() {
-					throttler.requestHeartbeats()
-				}
 			case change := <-throttler.throttlerConfigChan:
 				// This may be the Operate loop of a later Enable, and the throttler may have been closed and opened
 				// again since the listener passed the change on. Then the change isn't applied.
 				throttler.applyListenerThrottlerConfig(change.ctx, change.config)
->>>>>>> 9e5807138c (throttle: don't let a closed throttler's SrvKeyspace listener enable it (#21900))
 			case f := <-throttler.serialFuncChan:
 				// Used in unit testing to serialize operations and avoid race conditions
 				f()
