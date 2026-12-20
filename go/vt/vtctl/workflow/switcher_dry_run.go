@@ -51,6 +51,11 @@ func (dr *switcherDryRun) deleteRoutingRules(ctx context.Context) error {
 	return nil
 }
 
+func (dr *switcherDryRun) deleteMirrorRules(ctx context.Context) error {
+	dr.drLog.Log("Mirror rules for participating tables will be deleted")
+	return nil
+}
+
 func (dr *switcherDryRun) deleteShardRoutingRules(ctx context.Context) error {
 	if dr.ts.isPartialMigration {
 		dr.drLog.Log("Shard routing rules for participating shards will be deleted")

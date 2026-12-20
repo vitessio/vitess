@@ -607,6 +607,11 @@ func TestMoveTablesComplete(t *testing.T) {
 				require.NoError(t, err)
 				require.Zero(t, rr.Rules)
 
+				// Confirm that we have no mirror rules.
+				mr, err := env.ts.GetMirrorRules(ctx)
+				require.NoError(t, err)
+				require.Zero(t, mr.Rules)
+
 				// Confirm that we have no shard tablet controls, which is where
 				// DeniedTables live.
 				for _, keyspace := range []*testKeyspace{tc.sourceKeyspace, tc.targetKeyspace} {
@@ -1453,6 +1458,160 @@ func TestWorkflowDelete(t *testing.T) {
 			},
 			wantErr: fmt.Sprintf("failed to lock the %s workflow: deadline exceeded: internal/named_locks/%s", lockName, lockName),
 		},
+		{
+			name: "delete workflow removes mirror rules and preserves unrelated",
+			sourceKeyspace: &testKeyspace{
+				KeyspaceName: sourceKeyspaceName,
+				ShardNames:   []string{"0"},
+			},
+			targetKeyspace: &testKeyspace{
+				KeyspaceName: targetKeyspaceName,
+				ShardNames:   []string{"-80", "80-"},
+			},
+			req: &vtctldatapb.WorkflowDeleteRequest{
+				Keyspace: targetKeyspaceName,
+				Workflow: workflowName,
+				KeepData: ptr.Of(false),
+			},
+			preFunc: func(t *testing.T, env *testEnv) {
+				mirrorRules := map[string]map[string]float32{
+					sourceKeyspaceName + "." + table1Name:              {targetKeyspaceName + "." + table1Name: 100},
+					sourceKeyspaceName + "." + table1Name + "@replica": {targetKeyspaceName + "." + table1Name: 100},
+					sourceKeyspaceName + "." + table1Name + "@rdonly":  {targetKeyspaceName + "." + table1Name: 100},
+					sourceKeyspaceName + "." + table2Name:              {targetKeyspaceName + "." + table2Name: 50},
+					"otherks.other":                                    {"anotherks.other": 25},
+				}
+				require.NoError(t, topotools.SaveMirrorRules(ctx, env.ts, mirrorRules))
+				require.NoError(t, env.ts.RebuildSrvVSchema(ctx, []string{defaultCellName}))
+			},
+			postFunc: func(t *testing.T, env *testEnv) {
+				mrMap, err := topotools.GetMirrorRules(ctx, env.ts)
+				require.NoError(t, err)
+				require.Equal(t, map[string]map[string]float32{
+					"otherks.other": {"anotherks.other": 25},
+				}, mrMap)
+
+				srvVSchema, err := env.ts.GetSrvVSchema(ctx, defaultCellName)
+				require.NoError(t, err)
+				require.Equal(t, map[string]map[string]float32{
+					"otherks.other": {"anotherks.other": 25},
+				}, topotools.GetMirrorRulesMap(srvVSchema.GetMirrorRules()))
+
+				rr, err := env.ts.GetRoutingRules(ctx)
+				require.NoError(t, err)
+				require.Zero(t, rr.Rules)
+			},
+			expectedSourceQueries: []*queryResult{
+				{
+					query: fmt.Sprintf("delete from _vt.vreplication where db_name = 'vt_%s' and workflow = '%s'",
+						sourceKeyspaceName, ReverseWorkflowName(workflowName)),
+					result: &querypb.QueryResult{},
+				},
+			},
+			expectedTargetQueries: []*queryResult{
+				{
+					query:  fmt.Sprintf("drop table `vt_%s`.`%s`", targetKeyspaceName, table1Name),
+					result: &querypb.QueryResult{},
+				},
+				{
+					query:  fmt.Sprintf("drop table `vt_%s`.`%s`", targetKeyspaceName, table2Name),
+					result: &querypb.QueryResult{},
+				},
+				{
+					query:  fmt.Sprintf("drop table `vt_%s`.`%s`", targetKeyspaceName, table3Name),
+					result: &querypb.QueryResult{},
+				},
+			},
+			want: &vtctldatapb.WorkflowDeleteResponse{
+				Summary: fmt.Sprintf("Successfully cancelled the %s workflow in the %s keyspace",
+					workflowName, targetKeyspaceName),
+				Details: []*vtctldatapb.WorkflowDeleteResponse_TabletInfo{
+					{
+						Tablet:  &topodatapb.TabletAlias{Cell: defaultCellName, Uid: startingTargetTabletUID},
+						Deleted: true,
+					},
+					{
+						Tablet:  &topodatapb.TabletAlias{Cell: defaultCellName, Uid: startingTargetTabletUID + tabletUIDStep},
+						Deleted: true,
+					},
+				},
+			},
+		},
+		{
+			name: "delete workflow with keep routing rules still removes mirror rules",
+			sourceKeyspace: &testKeyspace{
+				KeyspaceName: sourceKeyspaceName,
+				ShardNames:   []string{"0"},
+			},
+			targetKeyspace: &testKeyspace{
+				KeyspaceName: targetKeyspaceName,
+				ShardNames:   []string{"-80", "80-"},
+			},
+			req: &vtctldatapb.WorkflowDeleteRequest{
+				Keyspace:         targetKeyspaceName,
+				Workflow:         workflowName,
+				KeepData:         ptr.Of(false),
+				KeepRoutingRules: true,
+			},
+			preFunc: func(t *testing.T, env *testEnv) {
+				env.updateTableRoutingRules(t, ctx, nil, []string{table1Name, table2Name, table3Name},
+					sourceKeyspaceName, targetKeyspaceName, sourceKeyspaceName)
+				mirrorRules := map[string]map[string]float32{
+					sourceKeyspaceName + "." + table1Name:              {targetKeyspaceName + "." + table1Name: 100},
+					sourceKeyspaceName + "." + table1Name + "@replica": {targetKeyspaceName + "." + table1Name: 100},
+				}
+				require.NoError(t, topotools.SaveMirrorRules(ctx, env.ts, mirrorRules))
+				require.NoError(t, env.ts.RebuildSrvVSchema(ctx, []string{defaultCellName}))
+			},
+			postFunc: func(t *testing.T, env *testEnv) {
+				mr, err := env.ts.GetMirrorRules(ctx)
+				require.NoError(t, err)
+				require.Empty(t, mr.Rules)
+
+				srvVSchema, err := env.ts.GetSrvVSchema(ctx, defaultCellName)
+				require.NoError(t, err)
+				require.Empty(t, srvVSchema.GetMirrorRules().GetRules())
+
+				rr, err := topotools.GetRoutingRules(ctx, env.ts)
+				require.NoError(t, err)
+				require.NotEmpty(t, rr)
+			},
+			expectedSourceQueries: []*queryResult{
+				{
+					query: fmt.Sprintf("delete from _vt.vreplication where db_name = 'vt_%s' and workflow = '%s'",
+						sourceKeyspaceName, ReverseWorkflowName(workflowName)),
+					result: &querypb.QueryResult{},
+				},
+			},
+			expectedTargetQueries: []*queryResult{
+				{
+					query:  fmt.Sprintf("drop table `vt_%s`.`%s`", targetKeyspaceName, table1Name),
+					result: &querypb.QueryResult{},
+				},
+				{
+					query:  fmt.Sprintf("drop table `vt_%s`.`%s`", targetKeyspaceName, table2Name),
+					result: &querypb.QueryResult{},
+				},
+				{
+					query:  fmt.Sprintf("drop table `vt_%s`.`%s`", targetKeyspaceName, table3Name),
+					result: &querypb.QueryResult{},
+				},
+			},
+			want: &vtctldatapb.WorkflowDeleteResponse{
+				Summary: fmt.Sprintf("Successfully cancelled the %s workflow in the %s keyspace",
+					workflowName, targetKeyspaceName),
+				Details: []*vtctldatapb.WorkflowDeleteResponse_TabletInfo{
+					{
+						Tablet:  &topodatapb.TabletAlias{Cell: defaultCellName, Uid: startingTargetTabletUID},
+						Deleted: true,
+					},
+					{
+						Tablet:  &topodatapb.TabletAlias{Cell: defaultCellName, Uid: startingTargetTabletUID + tabletUIDStep},
+						Deleted: true,
+					},
+				},
+			},
+		},
 	}
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1501,6 +1660,11 @@ func TestWorkflowDelete(t *testing.T) {
 				rr, err := env.ts.GetRoutingRules(ctx)
 				require.NoError(t, err)
 				require.Zero(t, rr.Rules)
+
+				// Confirm that we have no mirror rules.
+				mr, err := env.ts.GetMirrorRules(ctx)
+				require.NoError(t, err)
+				require.Zero(t, mr.Rules)
 
 				// Confirm that we have no shard tablet controls, which is where
 				// DeniedTables live.

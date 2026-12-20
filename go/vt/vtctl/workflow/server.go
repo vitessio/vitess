@@ -2608,6 +2608,9 @@ func (s *Server) dropRelatedArtifacts(ctx context.Context, keepRoutingRules bool
 			return err
 		}
 	}
+	if err := sw.deleteMirrorRules(ctx); err != nil {
+		return err
+	}
 
 	return nil
 }
@@ -2709,6 +2712,9 @@ func (s *Server) dropArtifacts(ctx context.Context, keepRoutingRules bool, sw is
 		if err := sw.deleteKeyspaceRoutingRules(ctx); err != nil {
 			return err
 		}
+	}
+	if err := sw.deleteMirrorRules(ctx); err != nil {
+		return err
 	}
 
 	return nil

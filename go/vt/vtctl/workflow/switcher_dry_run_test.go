@@ -368,3 +368,22 @@ func TestChangeRouting(t *testing.T) {
 	assert.Contains(t, drLog.logs[4], "shard:-80")
 	assert.Contains(t, drLog.logs[4], "shard:80-")
 }
+
+func TestDeleteMirrorRulesDryRun(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	env, ts := newTrafficSwitcherEnv(t, []string{"t1", "t2"}, "sourceks", []string{"0"}, "targetks", []string{"-80", "80-"}, "wf1")
+	defer env.close()
+
+	drLog := NewLogRecorder()
+	dr := switcherDryRun{
+		ts:    ts,
+		drLog: drLog,
+	}
+
+	err := dr.deleteMirrorRules(ctx)
+	require.NoError(t, err)
+	require.Len(t, drLog.logs, 1)
+	assert.Contains(t, drLog.logs[0], "Mirror rules")
+}
