@@ -1542,8 +1542,9 @@ func runPlannedReparentOp(ctx context.Context, analysisEntry *inst.DetectionAnal
 		analyzedTablet.Keyspace,
 		analyzedTablet.Shard,
 		reparentutil.PlannedReparentOptions{
-			WaitReplicasTimeout: config.GetWaitReplicasTimeout(),
-			TolerableReplLag:    config.GetTolerableReplicationLag(),
+			WaitReplicasTimeout:     config.GetWaitReplicasTimeout(),
+			TolerableReplLag:        config.GetTolerableReplicationLag(),
+			AllowCrossCellPromotion: !config.GetPreventCrossCellFailover(),
 		},
 	)
 
