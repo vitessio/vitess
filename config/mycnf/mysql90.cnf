@@ -37,3 +37,8 @@ super-read-only
 # Replication parameters to ensure reparents are fast.
 replica_net_timeout = 8
 
+# Accept only TLS 1.3, as every TLS connection that Vitess configures does:
+# hybrid post-quantum key exchange exists only in TLS 1.3. A server built
+# against OpenSSL older than 1.1.1 lacks TLS 1.3 and then offers no TLS at
+# all; override tls_version for it in an extra my.cnf.
+tls_version = TLSv1.3
