@@ -456,17 +456,17 @@ func (pr *PlannedReparenter) checkPrimaryElectContainsAllPositions(
 				return
 			}
 
-			// InitPrimary, which performInitialPromotion uses, does NOT apply the
-			// relay log: any received-but-unapplied transactions the elect holds are
-			// discarded at promotion, so the history that actually survives is its
-			// executed position. Key the elect on Position (executed) and every peer
-			// on RelayLogPosition (Combined = received), so the dominance check proves
-			// what the elect will truly retain contains everything a peer could lose —
-			// elect.Executed >= peer.Combined — rather than crediting the elect with
-			// transactions InitPrimary is about to drop. performPotentialPromotion
-			// promotes with PromoteReplica, which may apply the relay log, so for it
-			// this is conservative: an elect that has not applied what it received is
-			// refused, and EmergencyReparentShard is the way out.
+			// Key the elect on Position (executed) and every peer on
+			// RelayLogPosition (Combined = received), so that the dominance check
+			// proves elect.Executed >= peer.Combined: what the elect retains contains
+			// everything a peer could lose. Crediting the elect with its received
+			// position is not safe, so this is required and not only conservative.
+			// InitPrimary, which performInitialPromotion uses, does not apply the
+			// relay log. Neither does Mysqld.Promote, which PromoteReplica reaches in
+			// performPotentialPromotion, on release-24.0, and this vtctld can run
+			// against those tablets. An elect that has not applied what it received
+			// discards those transactions at promotion. It can be retried once it has
+			// applied them, or the shard recovered with EmergencyReparentShard.
 			encoded := status.RelayLogPosition
 			if encoded == "" {
 				// MariaDB reports no relay-log GTID position (ParseMariadbReplicationStatus
@@ -770,11 +770,10 @@ func (pr *PlannedReparenter) performPotentialPromotion(
 
 	// DemotePrimary reports the executed position, which leaves out the transactions that a replica has
 	// received but not applied. Promoting the primary-elect discards the ones that it has not received
-	// itself, so compare the received positions of the other tablets as well. If the primary-elect is behind
-	// because it has not applied its relay log, the check refuses too, and EmergencyReparentShard, which waits
-	// for relay logs to be applied, is the way out.
+	// itself, so compare the received positions of the other tablets as well. If the primary-elect has received
+	// transactions that it has not applied, the check refuses too, and the error says how to proceed.
 	if err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, primaryElectExplicit); err != nil {
-		return err
+		return vterrors.Wrapf(err, "primary-elect %v is compared by its executed position with the received position of every other tablet; if it has received transactions that it has not applied yet, retry PlannedReparentShard once it has applied them, or recover the shard with EmergencyReparentShard", primaryElectAliasStr)
 	}
 
 	// Check that we still have the topology lock.

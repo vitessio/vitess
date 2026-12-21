@@ -2942,7 +2942,8 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 		{
 			// The primary-elect has received transactions 11-12 along with every other replica, but has not applied
 			// them. The primary-elect is compared by its executed position, which does not credit it with the
-			// transactions in its own relay log, so PRS refuses and leaves the failover to EmergencyReparentShard.
+			// transactions in its own relay log, so PRS refuses. The error says that a retry works once the relay logs
+			// are applied, because the primary-elect already holds those transactions.
 			name: "refuses: the primary-elect has received transactions that it has not applied",
 			tmc: &testutil.TabletManagerClient{
 				DemotePrimaryResults: restoreTestDemoteResults("zone1-0000000100", "zone1-0000000101", "zone1-0000000102"),
@@ -2966,7 +2967,7 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 				"zone1-0000000102": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}}},
 			},
 			shouldErr:        true,
-			errShouldContain: "contains transactions not found in primary-elect",
+			errShouldContain: "retry PlannedReparentShard once it has applied them",
 		},
 		{
 			// DemotePrimary on a file-position tablet returns that tablet's own binlog
