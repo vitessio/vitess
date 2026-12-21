@@ -1959,6 +1959,41 @@ func TestPlannedReparenter_performInitialPromotion(t *testing.T) {
 			expectedErr: "contains transactions not found in primary-elect",
 		},
 		{
+			// The primary-elect is the only tablet, so no peer can be ahead of it. It has
+			// received 1-11..1-12 but not applied them (for example it is still
+			// replicating from an external source). InitPrimary does not apply the relay
+			// log, so the guard must refuse on the elect's own unapplied backlog.
+			name: "primary-elect with an unapplied backlog and no peer is rejected",
+			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000200": {Position: &replicationdatapb.Status{Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10", RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-12"}},
+				},
+				InitPrimaryResults: map[string]struct {
+					Result string
+					Error  error
+				}{
+					"zone1-0000000200": {Result: "should not be reached", Error: nil},
+				},
+			},
+			ev:       &events.Reparent{},
+			keyspace: "testkeyspace",
+			shard:    "-",
+			primaryElect: &topodatapb.Tablet{
+				Alias: &topodatapb.TabletAlias{
+					Cell: "zone1",
+					Uid:  200,
+				},
+			},
+			tabletMap: map[string]*topo.TabletInfo{
+				"zone1-0000000200": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 200}}},
+			},
+			shouldErr:   true,
+			expectedErr: "has received transactions that it has not applied",
+		},
+		{
 			// A uniform MariaDB shard. MariaDB reports its executed position in
 			// Position but leaves RelayLogPosition empty (ParseMariadbReplicationStatus),
 			// so keying the peer on RelayLogPosition alone would decode to a zero
