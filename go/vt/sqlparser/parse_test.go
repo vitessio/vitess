@@ -2502,6 +2502,19 @@ var validSQL = []struct {
 	input:  "show engine next status",
 	output: "show engine `next` status",
 }, {
+	// function names, which Vitess reads as keywords
+	input:  "show engine extract status",
+	output: "show engine `extract` status",
+}, {
+	input:  "show engine SubStr status",
+	output: "show engine `SubStr` status",
+}, {
+	input:  "show engine substring mutex",
+	output: "show engine `substring` mutex",
+}, {
+	input:  "show engine now logs",
+	output: "show engine `now` logs",
+}, {
 	// a quoted all is an engine named all, not every engine
 	input: "show engine `all` status",
 }, {
