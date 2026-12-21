@@ -57,6 +57,16 @@ func TestBinaryJSON(t *testing.T) {
 			expected: jsonObject(map[string]*json.Value{"a": json.NewNumber("2", json.NumberTypeSigned)}),
 		},
 		{
+			name:     `object {"": 1}`,
+			data:     []byte{0, 1, 0, 11, 0, 11, 0, 0, 0, 5, 1, 0},
+			expected: jsonObject(map[string]*json.Value{"": json.NewNumber("1", json.NumberTypeSigned)}),
+		},
+		{
+			name:     `object {"": true}`,
+			data:     []byte{0, 1, 0, 11, 0, 11, 0, 0, 0, 4, 1, 0},
+			expected: jsonObject(map[string]*json.Value{"": json.ValueTrue}),
+		},
+		{
 			name:     `nested object {"asdf":{"foo":123}}`,
 			data:     []byte{0, 1, 0, 29, 0, 11, 0, 4, 0, 0, 15, 0, 97, 115, 100, 102, 1, 0, 14, 0, 11, 0, 3, 0, 5, 123, 0, 102, 111, 111},
 			expected: jsonObject(map[string]*json.Value{"asdf": jsonObject(map[string]*json.Value{"foo": json.NewNumber("123", json.NumberTypeSigned)})}),
