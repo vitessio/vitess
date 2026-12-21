@@ -5484,8 +5484,7 @@ func TestMigrateAllowsSourceEqualsTarget(t *testing.T) {
 
 // TestWorkflowSwitchTrafficReportsMultiTenantReloadError verifies that when
 // reloading the state of a multi-tenant migration fails after its traffic has
-// switched, the response reports the error instead of vtctld panicking on the
-// missing state.
+// switched, the response reports the reload error.
 func TestWorkflowSwitchTrafficReportsMultiTenantReloadError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -5495,8 +5494,6 @@ func TestWorkflowSwitchTrafficReportsMultiTenantReloadError(t *testing.T) {
 	createKeyspaceShardsAndPrimaries(t, ctx, ts, defaultCellName, "targetks", []string{"0"}, 200, true)
 	require.NoError(t, ts.RebuildSrvVSchema(ctx, nil))
 
-	// Fail reading the mirror rules once the switch has rebuilt the
-	// SrvVSchema, which only the state reload after the switch does.
 	var rebuiltAfterSwitch atomic.Bool
 	factory.mu.Lock()
 	factory.onUpdate = func(ctx context.Context, cell, filePath string) {
