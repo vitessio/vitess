@@ -1727,12 +1727,7 @@ func (call *builtinUnixTimestamp) compile(c *compiler) (ctype, error) {
 
 func (call *builtinUnixTimestamp) resultType(c *compiler, arg ctype) ctype {
 	switch arg.Type {
-	case sqltypes.Decimal:
-		if arg.Scale <= 0 {
-			return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: arg.Flag}
-		}
-		return ctype{Type: sqltypes.Decimal, Size: decimalSizeBase + arg.Scale, Scale: arg.Scale, Col: collationNumeric, Flag: arg.Flag}
-	case sqltypes.Datetime, sqltypes.Time, sqltypes.Timestamp:
+	case sqltypes.Datetime, sqltypes.Time, sqltypes.Decimal, sqltypes.Timestamp:
 		if arg.Size == 0 {
 			return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: arg.Flag}
 		}

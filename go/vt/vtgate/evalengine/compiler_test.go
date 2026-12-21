@@ -1736,56 +1736,59 @@ func TestNegateUint64Type(t *testing.T) {
 		{`COALESCE(-column0, 1e0) + 1e0`, big, `FLOAT64(-9.223372036854776e18)`, "", sqltypes.Float64},
 		{`COALESCE(-column0, 1e0) + 1e0`, sqltypes.NULL, `FLOAT64(2)`, "", sqltypes.Float64},
 		{`UNIX_TIMESTAMP(-column0) + 1`, small, `INT64(1)`, "", sqltypes.Int64},
-		{`UNIX_TIMESTAMP(CAST(column0 AS DECIMAL(20, 0))) + 1`, small, `INT64(1)`, "", sqltypes.Int64},
+		{`UNIX_TIMESTAMP(CAST(column0 AS DECIMAL(20, 0))) + 1`, small, `DECIMAL(1)`, `INT64(1)`, sqltypes.Decimal},
 		{`UNIX_TIMESTAMP(CAST(column0 AS DECIMAL(20, 2))) + 1`, small, `DECIMAL(1.00)`, "", sqltypes.Decimal},
 		// A date before 1970 returns zero, which must have the declared type in the VM.
 		{`UNIX_TIMESTAMP(CAST(column0 AS DECIMAL(20, 2))) + 1`, sqltypes.NewUint64(19000101000000), `DECIMAL(1)`, `INT64(1)`, sqltypes.Decimal},
+		{`UNIX_TIMESTAMP(CASE WHEN column0 THEN CAST(19000101000000 AS DECIMAL(20, 2)) ELSE 0 END)`, small, `DECIMAL(0)`, `INT64(0)`, sqltypes.Decimal},
 		// MySQL types this literal as BIGINT, so it is not negated as a UINT64.
 		{`IF(column0, -9223372036854775808, 1)`, small, `INT64(-9223372036854775808)`, "", sqltypes.Int64},
 	}
 
 	venv := vtenv.NewTestEnv()
-	for _, tc := range testCases {
-		t.Run(tc.expression+" "+tc.value.String(), func(t *testing.T) {
-			expr, err := venv.Parser().ParseExpr(tc.expression)
-			require.NoError(t, err)
+	for _, noFolding := range []bool{false, true} {
+		for _, tc := range testCases {
+			t.Run(fmt.Sprintf("%s %s noFolding=%t", tc.expression, tc.value.String(), noFolding), func(t *testing.T) {
+				expr, err := venv.Parser().ParseExpr(tc.expression)
+				require.NoError(t, err)
 
-			fields := makeFields([]sqltypes.Value{big})
-			translated, err := evalengine.Translate(expr, &evalengine.Config{
-				ResolveColumn:     evalengine.FieldResolver(fields).Column,
-				Collation:         collations.CollationUtf8mb4ID,
-				Environment:       venv,
-				NoConstantFolding: true,
+				fields := makeFields([]sqltypes.Value{big})
+				translated, err := evalengine.Translate(expr, &evalengine.Config{
+					ResolveColumn:     evalengine.FieldResolver(fields).Column,
+					Collation:         collations.CollationUtf8mb4ID,
+					Environment:       venv,
+					NoConstantFolding: noFolding,
+				})
+				require.NoError(t, err)
+				untyped, ok := translated.(*evalengine.UntypedExpr)
+				require.True(t, ok)
+
+				env := evalengine.EmptyExpressionEnv(venv)
+				env.Row = []sqltypes.Value{tc.value}
+				env.Fields = fields
+
+				typ, err := env.TypeOf(untyped)
+				require.NoError(t, err)
+				wantType := sqltypes.Decimal
+				if tc.typ != sqltypes.Null {
+					wantType = tc.typ
+				}
+				assert.Equal(t, wantType, typ.Type())
+
+				interpreted, err := env.EvaluateAST(untyped)
+				require.NoError(t, err)
+				astResult := tc.result
+				if tc.astResult != "" {
+					astResult = tc.astResult
+				}
+				assert.Equal(t, astResult, interpreted.String())
+
+				compiled, err := untyped.Compile(env)
+				require.NoError(t, err)
+				res, err := env.EvaluateVM(compiled)
+				require.NoError(t, err)
+				assert.Equal(t, tc.result, res.String())
 			})
-			require.NoError(t, err)
-			untyped, ok := translated.(*evalengine.UntypedExpr)
-			require.True(t, ok)
-
-			env := evalengine.EmptyExpressionEnv(venv)
-			env.Row = []sqltypes.Value{tc.value}
-			env.Fields = fields
-
-			typ, err := env.TypeOf(untyped)
-			require.NoError(t, err)
-			wantType := sqltypes.Decimal
-			if tc.typ != sqltypes.Null {
-				wantType = tc.typ
-			}
-			assert.Equal(t, wantType, typ.Type())
-
-			interpreted, err := env.EvaluateAST(untyped)
-			require.NoError(t, err)
-			astResult := tc.result
-			if tc.astResult != "" {
-				astResult = tc.astResult
-			}
-			assert.Equal(t, astResult, interpreted.String())
-
-			compiled, err := untyped.Compile(env)
-			require.NoError(t, err)
-			res, err := env.EvaluateVM(compiled)
-			require.NoError(t, err)
-			assert.Equal(t, tc.result, res.String())
-		})
+		}
 	}
 }
