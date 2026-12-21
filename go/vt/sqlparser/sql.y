@@ -526,7 +526,7 @@ func markBindVariable(yylex yyLexer, bvar string) {
 %type <namedWindow> named_window
 %type <namedWindows> named_windows_list named_windows_list_opt
 %type <insertAction> insert_or_replace
-%type <str> explain_synonyms
+%type <str> explain_synonyms show_engine_name show_engine_action
 %type <partitionOption> partitions_options_opt partitions_options_beginning
 %type <partitionDefinitionOptions> partition_definition_attribute_list_opt
 %type <subPartition> subpartition_opt
@@ -4705,9 +4705,9 @@ show_statement:
   {
     $$ = &Show{&ShowOther{Command: string($2) + " " + string($3)}}
   }
-| SHOW ENGINE ddl_skip_to_end
+| SHOW ENGINE show_engine_name show_engine_action
   {
-    $$ = &Show{&ShowOther{Command: string($2)}}
+    $$ = &Show{&ShowOther{Command: showEngineCommand + " " + $3 + " " + $4}}
   }
 | SHOW FUNCTION CODE table_name
   {
@@ -5217,6 +5217,42 @@ local_opt:
 | NO_WRITE_TO_BINLOG
   {
     $$ = true
+  }
+
+/*
+ * The engine name of SHOW ENGINE, formatted for the SQL that VTTablet sends
+ * to MySQL: a name, quoted where formatID quotes it, or ALL.
+ */
+show_engine_name:
+  sql_id
+  {
+    $$ = String($1)
+  }
+| STRING
+  {
+    $$ = String(NewIdentifierCI($1))
+  }
+| ALL
+  {
+    $$ = "all"
+  }
+
+show_engine_action:
+  STATUS
+  {
+    $$ = "status"
+  }
+| LOGS
+  {
+    $$ = "logs"
+  }
+| ci_identifier
+  {
+    if !$1.EqualString("mutex") {
+      yylex.Error("expected STATUS, MUTEX or LOGS")
+      return 1
+    }
+    $$ = "mutex"
   }
 
 for_channel_opt:

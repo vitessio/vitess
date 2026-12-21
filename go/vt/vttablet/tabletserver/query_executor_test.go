@@ -81,9 +81,6 @@ func TestQueryExecutorRefusesVersionedCommentInClientText(t *testing.T) {
 		streamWant string
 	}{
 		{query: "show /*!99999 select 1 */ grants", planWant: "OtherRead", streamWant: "show grants"},
-		// The grammar's catch-all SHOW rules skip the rest of the statement,
-		// so Execute forwards the text as written.
-		{query: "show engine innodb /*!99999 select 1 */ status", planWant: "OtherRead", streamWant: "show engine"},
 		{query: "repair /*!99999 select 1 */ table test_table", planWant: "OtherAdmin"},
 		{query: "alter table test_table /*!99999 select 1 */ foo", planWant: "DDL", inTxErr: "DDL statement executed inside a transaction"},
 		// The parser reads this as a partial DDL, so VTTablet sends it as
@@ -138,6 +135,51 @@ func TestQueryExecutorRefusesVersionedCommentInClientText(t *testing.T) {
 			require.NoError(t, err)
 
 			assert.Zero(t, db.GetQueryCalledNum(tcase.query), "query log: %s", db.QueryLog())
+		})
+	}
+}
+
+// TestQueryExecutorSendsShowEngineAsParsed checks that VTTablet sends SHOW
+// ENGINE as generated from the parsed statement, not as the client wrote it,
+// so that it doesn't refuse the versioned comment in the form that Percona
+// Toolkit and innotop send.
+func TestQueryExecutorSendsShowEngineAsParsed(t *testing.T) {
+	testcases := []struct {
+		query string
+		want  string
+	}{
+		{query: "show /*!40100 ENGINE*/ INNODB STATUS", want: "show engine INNODB status"},
+		{query: "show engine innodb /*!99999 select 1 */ status", want: "show engine innodb status"},
+		{query: "show engine all mutex /*M! , 1 */", want: "show engine all mutex"},
+		{query: "show engine /*!99999 memory */ memory status", want: "show engine `memory` status"},
+	}
+	for _, tcase := range testcases {
+		t.Run(tcase.query, func(t *testing.T) {
+			db := setUpQueryExecutorTest(t)
+			t.Cleanup(db.Close)
+			db.AddQuery(tcase.want, &sqltypes.Result{})
+			ctx := t.Context()
+			tsv := newTestTabletServer(ctx, noFlags, db)
+			t.Cleanup(tsv.StopService)
+
+			qre := newTestQueryExecutor(ctx, tsv, tcase.query, 0)
+			assert.Equal(t, "OtherRead", qre.plan.PlanID.String())
+			_, err := qre.Execute()
+			require.NoError(t, err)
+
+			target := tsv.sm.Target()
+			err = tsv.StreamExecute(ctx, target, tcase.query, nil, 0, 0, nil, func(*sqltypes.Result) error { return nil })
+			require.NoError(t, err)
+
+			state, err := tsv.Begin(ctx, target, nil)
+			require.NoError(t, err)
+			qre = newTestQueryExecutor(ctx, tsv, tcase.query, state.TransactionID)
+			_, err = qre.Execute()
+			require.NoError(t, err)
+			_, err = tsv.Rollback(ctx, target, state.TransactionID)
+			require.NoError(t, err)
+
+			assert.Equal(t, 3, db.GetQueryCalledNum(tcase.want), "query log: %s", db.QueryLog())
 		})
 	}
 }

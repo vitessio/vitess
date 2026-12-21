@@ -2369,6 +2369,18 @@ func (ty ShowCommandType) ToString() string {
 	}
 }
 
+// showEngineCommand starts the Command of the ShowOther that a SHOW ENGINE
+// statement parses to. The grammar reads the whole statement into that
+// Command: the engine name, quoted where needed, and the action.
+const showEngineCommand = "engine"
+
+// IsShowEngine reports whether node holds a SHOW ENGINE statement. Unlike
+// the other ShowOther commands, which skip the rest of the statement, it
+// formats as the whole statement.
+func (node *ShowOther) IsShowEngine() bool {
+	return strings.HasPrefix(node.Command, showEngineCommand+" ")
+}
+
 // isShowOtherCommand reports whether name, a word of a SHOW statement that
 // ShowOther keeps as its command, is a plain word. ShowOther writes its command
 // back unquoted, so a back-quoted identifier holding anything else, such as a ';'

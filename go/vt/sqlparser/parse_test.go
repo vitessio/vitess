@@ -2383,8 +2383,22 @@ var (
 		input:  "show schemas like '%'",
 		output: "show databases like '%'",
 	}, {
-		input:  "show engine INNODB",
-		output: "show engine",
+		input: "show engine INNODB status",
+	}, {
+		input: "show engine innodb mutex",
+	}, {
+		input:  "show engine innodb LOGS",
+		output: "show engine innodb logs",
+	}, {
+		input: "show engine all status",
+	}, {
+		input:  "show engine memory status",
+		output: "show engine `memory` status",
+	}, {
+		input:  "show engine 'innodb' status",
+		output: "show engine innodb status",
+	}, {
+		input: "show engine `innodb; insert into t values (1); -- ` status",
 	}, {
 		input: "show engines",
 	}, {
@@ -4340,6 +4354,12 @@ func TestInvalid(t *testing.T) {
 	}, {
 		input: "show binary `logs; drop table t`",
 		err:   "unknown SHOW command",
+	}, {
+		input: "show engine innodb",
+		err:   "syntax error at position 19",
+	}, {
+		input: "show engine innodb foo",
+		err:   "expected STATUS, MUTEX or LOGS at position 23 near 'foo'",
 	},
 	}
 
