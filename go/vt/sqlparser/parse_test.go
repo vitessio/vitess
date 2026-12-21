@@ -2469,14 +2469,64 @@ var validSQL = []struct {
 	output: "show databases like '%'",
 }, {
 	input:  "show engine INNODB status",
-	output: "show engine innodb status",
+	output: "show engine `INNODB` status",
 }, {
 	input:  "show engine INNODB mutex",
-	output: "show engine innodb mutex",
+	output: "show engine `INNODB` mutex",
+}, {
+	input:  "show engine innodb LOGS",
+	output: "show engine `innodb` logs",
+}, {
+	input: "show engine all status",
+}, {
+	input:  "show engine ALL mutex",
+	output: "show engine all mutex",
+}, {
+	input: "show engine all logs",
+}, {
+	input:  "show engine memory status",
+	output: "show engine `memory` status",
+}, {
+	input:  "show engine csv status",
+	output: "show engine `csv` status",
+}, {
+	input:  "show engine status status",
+	output: "show engine `status` status",
+}, {
+	input:  "show engine mutex mutex",
+	output: "show engine `mutex` mutex",
+}, {
+	input:  "show engine logs logs",
+	output: "show engine `logs` logs",
+}, {
+	input:  "show engine next status",
+	output: "show engine `next` status",
+}, {
+	// a quoted all is an engine named all, not every engine
+	input: "show engine `all` status",
+}, {
+	input:  "show engine 'all' status",
+	output: "show engine `all` status",
+}, {
+	input:  "show engine 'innodb' status",
+	output: "show engine `innodb` status",
+}, {
+	input:  "show engine \"innodb\" status",
+	output: "show engine `innodb` status",
+}, {
+	// MySQL reserves except, so it has to stay quoted
+	input: "show engine `except` status",
+}, {
+	input: "show engine `innodb ` status",
+}, {
+	input:  "show engine 'a`b' status",
+	output: "show engine `a``b` status",
+}, {
+	input:  "show /*!40100 ENGINE*/ INNODB STATUS",
+	output: "show engine `INNODB` status",
 }, {
 	// an engine name is written as an identifier, so it cannot end the statement
-	input:  "show engine `innodb; insert into t values (1); -- ` status",
-	output: "show engine `innodb; insert into t values (1); -- ` status",
+	input: "show engine `innodb; insert into t values (1); -- ` status",
 }, {
 	input: "show engines",
 }, {
@@ -4417,6 +4467,36 @@ func TestInvalid(t *testing.T) {
 		err   string
 	}{
 		{
+			input: "show engine innodb",
+			err:   "syntax error at position 19",
+		}, {
+			input: "show engine all",
+			err:   "syntax error at position 16",
+		}, {
+			input: "show engine innodb mutexes",
+			err:   "syntax error at position 27 near 'mutexes'",
+		}, {
+			input: "show engine '' status",
+			err:   "empty engine name at position 15",
+		}, {
+			input: "show engine select status",
+			err:   "syntax error at position 19 near 'select'",
+		}, {
+			input: "show engine innodb status like 'x'",
+			err:   "syntax error at position 31 near 'like'",
+		}, {
+			input: "show engine innodb mutex status",
+			err:   "syntax error at position 32 near 'status'",
+		}, {
+			input: "show engine innodb.x status",
+			err:   "syntax error at position 20",
+		}, {
+			input: "show engine N'innodb' status",
+			err:   "syntax error at position 22 near 'innodb'",
+		}, {
+			input: "show engine 'inno' 'db' status",
+			err:   "syntax error at position 24 near 'db'",
+		}, {
 			input: "select a, b from (select * from tbl) sort by a",
 			err:   "syntax error",
 		}, {

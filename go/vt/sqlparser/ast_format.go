@@ -2434,8 +2434,15 @@ func (node *ShowCreate) Format(buf *TrackedBuffer) {
 
 // Format formats the node.
 func (node *ShowEngine) Format(buf *TrackedBuffer) {
-	buf.astPrintf(node, "show engine ")
-	formatID(buf, node.EngineName, NoAt)
+	buf.literal("show engine ")
+	if node.All {
+		buf.literal("all")
+	} else {
+		// Always back-quoted: MySQL reads a back-quoted name as that name
+		// whatever it holds, while a bare one could be a word that it
+		// reserves, or ALL.
+		writeEscapedString(buf, node.EngineName)
+	}
 	buf.astPrintf(node, " %s", node.Action)
 }
 

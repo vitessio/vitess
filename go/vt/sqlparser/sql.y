@@ -529,7 +529,7 @@ func markBindVariable(yylex yyLexer, bvar string) {
 %type <namedWindow> named_window
 %type <namedWindows> named_windows_list named_windows_list_opt
 %type <insertAction> insert_or_replace
-%type <str> explain_synonyms
+%type <str> explain_synonyms show_engine_name show_engine_action
 %type <partitionOption> partitions_options_opt partitions_options_beginning
 %type <partitionDefinitionOptions> partition_definition_attribute_list_opt
 %type <subPartition> subpartition_opt
@@ -4848,13 +4848,13 @@ show_statement:
   {
     $$ = &Show{&ShowBasic{Command: Events, DbName: $3, Filter: $4}}
   }
-| SHOW ENGINE ci_identifier STATUS
+| SHOW ENGINE ALL show_engine_action
   {
-    $$ = &Show{&ShowEngine{EngineName: $3.Lowered(), Action: "status"}}
+    $$ = &Show{&ShowEngine{All: true, Action: $4}}
   }
-| SHOW ENGINE ci_identifier MUTEX
+| SHOW ENGINE show_engine_name show_engine_action
   {
-    $$ = &Show{&ShowEngine{EngineName: $3.Lowered(), Action: "mutex"}}
+    $$ = &Show{&ShowEngine{EngineName: $3, Action: $4}}
   }
 | SHOW FUNCTION CODE table_name
   {
@@ -5536,6 +5536,62 @@ local_opt:
 | NO_WRITE_TO_BINLOG
   {
     $$ = true
+  }
+
+/*
+ * The engine name of SHOW ENGINE: a name, a word that MySQL doesn't reserve,
+ * or a string.
+ */
+show_engine_name:
+  sql_id
+  {
+    $$ = $1.String()
+  }
+| STRING
+  {
+    if $1 == "" {
+      yylex.Error("empty engine name")
+      return 1
+    }
+    $$ = $1
+  }
+/*
+ * Words that MySQL doesn't reserve, but that Vitess can't take as an
+ * identifier everywhere.
+ */
+| ESCAPE
+  {
+    $$ = string($1)
+  }
+| NEXT
+  {
+    $$ = string($1)
+  }
+| OFF
+  {
+    $$ = string($1)
+  }
+| SAVEPOINT
+  {
+    $$ = string($1)
+  }
+| SQL_NO_CACHE
+  {
+    $$ = string($1)
+  }
+
+show_engine_action:
+  STATUS
+  {
+    $$ = "status"
+  }
+| MUTEX
+  {
+    $$ = "mutex"
+  }
+| LOGS
+  {
+    $$ = "logs"
   }
 
 for_channel_opt:

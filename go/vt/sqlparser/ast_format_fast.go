@@ -3164,7 +3164,14 @@ func (node *ShowCreate) FormatFast(buf *TrackedBuffer) {
 // FormatFast formats the node.
 func (node *ShowEngine) FormatFast(buf *TrackedBuffer) {
 	buf.WriteString("show engine ")
-	formatID(buf, node.EngineName, NoAt)
+	if node.All {
+		buf.WriteString("all")
+	} else {
+		// Always back-quoted: MySQL reads a back-quoted name as that name
+		// whatever it holds, while a bare one could be a word that it
+		// reserves, or ALL.
+		writeEscapedString(buf, node.EngineName)
+	}
 	buf.WriteByte(' ')
 	buf.WriteString(node.Action)
 }
