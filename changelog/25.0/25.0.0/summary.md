@@ -28,6 +28,7 @@
         - [gRPC mTLS authorization checks only the verified client certificate and refuses empty entries](#grpc-mtls-verified-leaf)
         - [Comment directives apply only to their statement](#vtgate-statement-directive-options)
         - [Versioned comments in statements sent to MySQL as written are refused](#vttablet-forwarded-versioned-comments)
+        - [Cross-shard recursive CTEs with `UNION DISTINCT` drop duplicate rows](#vtgate-recursive-cte-union-distinct)
     - **[Deprecations](#deprecations)**
         - [CLI Flags](#deprecated-cli-flags)
         - [Legacy streaming-path plan types in query rules](#deprecated-selectstream-rule-plan)
@@ -451,6 +452,30 @@ VTTablet now refuses a statement that it sends to MySQL as the client wrote it w
 **Migration**: remove the versioned comment from such statements, or write it out as the statement MySQL should run. Remove it from direct DDL that Vitess parses only partially before you upgrade the first VTTablet. The refusal is in VTTablet and takes effect once VTTablet is upgraded. The parser changes take effect in each of VTGate and VTTablet as soon as it is upgraded.
 
 See [#22540](https://github.com/vitessio/vitess/pull/22540) for details.
+
+#### <a id="vtgate-recursive-cte-union-distinct"/>Cross-shard recursive CTEs with `UNION DISTINCT` drop duplicate rows</a>
+
+A recursive CTE written with `UNION` or `UNION DISTINCT` that VTGate can't send to MySQL as a single query, because its parts go to different shards, used to run as if it were written with `UNION ALL`. It returned duplicate rows, and on data with a cycle it failed with `VT09030` where MySQL returns a result. VTGate now drops the rows it has already returned, as MySQL does.
+
+**Impact**: VTGate compares the rows by the types of the CTE's columns, which it can't do for every column, and it now fails such a CTE with `VT12001` instead of returning rows that could be wrong. That happens when:
+
+- a column of the non-recursive part has a type that VTGate doesn't know, as every column of a table has with `--schema-change-signal=false` unless the VSchema gives its type, or is `NULL`, `FLOAT`, `BIT`, `ENUM`, `SET`, `JSON`, a geometry or a vector;
+- a text column of the non-recursive part is anything but a column of a table, or is in another character set than the connection's;
+- the non-recursive part is itself a `UNION`;
+- the CTE's `UNION` has a `LIMIT` of its own, which VTGate would otherwise drop;
+- the recursive part has an outer join on the CTE, whose `ON` clause VTGate would otherwise drop;
+- the `WHERE` clause of the recursive part uses the CTE, which VTGate only supports in a `JOIN ... ON` so far;
+- the recursive part returns a value of another kind than its column, such as a `DECIMAL` for an integer column or a `DATETIME` for a `DATE` column, or computes one from a column of the CTE, which reaches MySQL as a literal and can give the result another type, as `coalesce(t.d, cte.d)` over a `DATE` comes back as text.
+
+Where these statements ran before, they returned the rows of a `UNION ALL`, and those with an outer join on the CTE ignored its `ON` clause.
+
+Text that differs only in trailing spaces stays on separate rows, also in a collation that ignores them, as with every `DISTINCT` that VTGate runs itself ([#21540](https://github.com/vitessio/vitess/issues/21540)).
+
+A `LIMIT` or an `EXISTS` over a CTE that VTGate deduplicates no longer ends its recursion early. A CTE of more than 1,000 rows, which fails with `VT09030` when it's read in full, now fails under them too, except under a plain `LIMIT` in the `OLAP` workload outside a transaction.
+
+**Migration**: a CTE that can't produce duplicate rows returns the same rows when it's written with `UNION ALL`, which runs as it did, before and after the upgrade.
+
+See [#20903](https://github.com/vitessio/vitess/issues/20903) for details.
 
 ### <a id="deprecations"/>Deprecations</a>
 
