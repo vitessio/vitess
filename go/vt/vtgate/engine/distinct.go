@@ -75,20 +75,52 @@ func (pt *probeTable) hashCodeForRow(inputRow sqltypes.Row) (vthash.Hash, error)
 			return vthash.Hash{}, vterrors.VT13001("index out of range in row when creating the DISTINCT hash code")
 		}
 		col := inputRow[checkCol.Col]
-		err := evalengine.NullsafeHashcode128(&hasher, col, checkCol.Type.Collation(), checkCol.Type.Type(), pt.sqlmode, checkCol.Type.Values())
-		if err != nil {
-			if err != evalengine.UnsupportedCollationHashError || checkCol.WsCol == nil {
-				return vthash.Hash{}, err
-			}
-			checkCol = checkCol.SwitchToWeightString()
+		if checkCol.Type.Type() == sqltypes.Unknown && !col.IsNull() {
+			// the unknown type would be hashed as a float, so the column takes a type from its first value
+			checkCol.Type = evalengine.NewType(distinctType(col.Type()), checkCol.Type.Collation())
 			pt.checkCols[i] = checkCol
-			err = evalengine.NullsafeHashcode128(&hasher, inputRow[checkCol.Col], checkCol.Type.Collation(), checkCol.Type.Type(), pt.sqlmode, checkCol.Type.Values())
-			if err != nil {
-				return vthash.Hash{}, err
+		}
+		err := evalengine.NullsafeHashcode128(&hasher, col, checkCol.Type.Collation(), checkCol.Type.Type(), pt.sqlmode, checkCol.Type.Values())
+		if err == evalengine.UnsupportedCollationHashError && checkCol.WsCol != nil {
+			// a number or a date that a UNION made text of has no weight string, or not that of its text
+			if ws := inputRow[*checkCol.WsCol]; !ws.IsNull() && !comparesAsWritten(col) {
+				// a weight string can have the bytes of another text, that of U+3131 is 11 in utf8mb4_general_ci
+				hasher.Write8(1)
+				col = ws
 			}
+			err = evalengine.NullsafeHashcode128(&hasher, col, collations.CollationBinaryID, sqltypes.VarBinary, pt.sqlmode, nil)
+		}
+		if err != nil {
+			return vthash.Hash{}, err
 		}
 	}
 	return hasher.Sum128(), nil
+}
+
+// distinctType returns the type to hash a column of unknown type by when its first value is of type typ.
+// It is wide enough for the later values, a join can return an integer in one row and a decimal in the next.
+func distinctType(typ sqltypes.Type) sqltypes.Type {
+	switch {
+	case sqltypes.IsIntegral(typ):
+		return sqltypes.Decimal
+	case typ == sqltypes.Date:
+		return sqltypes.Datetime
+	case typ == sqltypes.Bit, typ == sqltypes.Geometry, typ == sqltypes.Vector:
+		return sqltypes.VarBinary
+	}
+	return typ
+}
+
+// comparesAsWritten returns whether v is written as MySQL writes a decimal, a date or a time. No collation holds
+// two different texts of these characters equal, unless they differ by trailing spaces, so it can be compared with
+// the text that a UNION made of such a value.
+func comparesAsWritten(v sqltypes.Value) bool {
+	for _, c := range v.Raw() {
+		if (c < '0' || c > '9') && c != '-' && c != '.' && c != ':' && c != ' ' {
+			return false
+		}
+	}
+	return true
 }
 
 func newProbeTable(checkCols []CheckCol, collationEnv *collations.Environment) *probeTable {
@@ -189,16 +221,6 @@ func (d *Distinct) description() PrimitiveDescription {
 	return PrimitiveDescription{
 		Other:        other,
 		OperatorType: "Distinct",
-	}
-}
-
-// SwitchToWeightString returns a new CheckCol that works on the weight string column instead
-func (cc CheckCol) SwitchToWeightString() CheckCol {
-	return CheckCol{
-		Col:          *cc.WsCol,
-		WsCol:        nil,
-		Type:         evalengine.NewType(sqltypes.VarBinary, collations.CollationBinaryID),
-		CollationEnv: cc.CollationEnv,
 	}
 }
 
