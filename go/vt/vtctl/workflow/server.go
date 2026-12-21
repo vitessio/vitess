@@ -535,6 +535,11 @@ func (s *Server) getWorkflowState(ctx context.Context, targetKeyspace, workflowN
 		if state.IsReverse {
 			shard = ts.TargetShards()[0]
 		} else {
+			if len(ts.SourceShards()) == 0 {
+				return nil, nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+					"cannot read the state of workflow %s.%s without its source shards: --ignore-source-keyspace is only supported for MoveTables workflows",
+					targetKeyspace, workflowName)
+			}
 			shard = ts.SourceShards()[0]
 		}
 
