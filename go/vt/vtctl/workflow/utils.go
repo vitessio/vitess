@@ -365,23 +365,9 @@ type targetShardResult struct {
 //
 // It returns ErrNoStreams if there are no targets found for the workflow.
 func BuildTargets(ctx context.Context, ts *topo.Server, tmc tmclient.TabletManagerClient, targetKeyspace string, workflow string) (*TargetInfo, error) {
-	tgtInfo, _, _, err := buildTargets(ctx, ts, tmc, targetKeyspace, workflow)
-	return tgtInfo, err
-}
-
-// buildTargets collects workflow targets in parallel and also returns every
-// shard in targetKeyspace and its primary tablet by shard name, so callers can
-// reuse them without reading them again.
-func buildTargets(
-	ctx context.Context,
-	ts *topo.Server,
-	tmc tmclient.TabletManagerClient,
-	targetKeyspace string,
-	workflow string,
-) (*TargetInfo, map[string]*topo.ShardInfo, map[string]*topo.TabletInfo, error) {
 	targetShards, err := ts.FindAllShardsInKeyspace(ctx, targetKeyspace, nil)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 
 	shardNames := slices.Sorted(maps.Keys(targetShards))
@@ -390,14 +376,14 @@ func buildTargets(
 		targetShard := targetShards[shardName]
 		if targetShard.PrimaryAlias == nil {
 			// This can happen if bad inputs are given.
-			return nil, nil, nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "shard %v/%v doesn't have a primary set", targetKeyspace, targetShard)
+			return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "shard %v/%v doesn't have a primary set", targetKeyspace, targetShard)
 		}
 		shards[i] = targetShard
 	}
 
 	primaries, err := ts.GetPrimaryTablets(ctx, shards)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 
 	workflows := make([]*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, len(primaries))
@@ -418,7 +404,7 @@ func buildTargets(
 		})
 	}
 	if err := eg.Wait(); err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 
 	results := make([]targetShardResult, len(shardNames))
@@ -434,9 +420,11 @@ func buildTargets(
 	}
 	tgtInfo, err := aggregateTargets(targetKeyspace, workflow, results)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
-	return tgtInfo, targetShards, targetPrimaries, nil
+	tgtInfo.shards = targetShards
+	tgtInfo.primaries = targetPrimaries
+	return tgtInfo, nil
 }
 
 // aggregateTargets folds per-shard workflow reads in deterministic order into TargetInfo.

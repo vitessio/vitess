@@ -2529,22 +2529,17 @@ func extractSourceMetadata(targets map[string]*MigrationTarget) (sourceMetadata,
 	return meta, nil
 }
 
-// resolveSourceShards returns ShardInfo records for sourceShardNames using the
-// cheapest authoritative source: target shards for intra-keyspace workflows,
-// GetShard for single-shard sources, or a single FindAllShardsInKeyspace with
-// per-shard GetShard fallback for any missing shard.
+// resolveSourceShards returns the shard records of sourceShardNames, taking
+// them from knownShards when it holds them.
 func resolveSourceShards(
 	ctx context.Context,
 	sourceTopo *topo.Server,
-	sourceKeyspace, targetKeyspace, externalCluster string,
+	sourceKeyspace string,
 	sourceShardNames []string,
-	allTargetShards map[string]*topo.ShardInfo,
+	knownShards map[string]*topo.ShardInfo,
 ) ([]*topo.ShardInfo, error) {
-	var shardMap map[string]*topo.ShardInfo
-	switch {
-	case sourceKeyspace == targetKeyspace && externalCluster == "":
-		shardMap = allTargetShards
-	case len(sourceShardNames) > 1:
+	shardMap := knownShards
+	if shardMap == nil && len(sourceShardNames) > 1 {
 		var err error
 		shardMap, err = sourceTopo.FindAllShardsInKeyspace(ctx, sourceKeyspace, nil)
 		if err != nil {
@@ -2590,25 +2585,9 @@ func migrationTypeForSources(
 	return binlogdatapb.MigrationType_SHARDS
 }
 
-// reusePrimaries returns, for each of shards, its primary from cached when
-// the cached tablet is still the shard's primary, along with the indexes of
-// the shards whose primary is not in cached and must be read.
-func reusePrimaries(shardNames []string, shards []*topo.ShardInfo, cached map[string]*topo.TabletInfo) ([]*topo.TabletInfo, []int) {
-	primaries := make([]*topo.TabletInfo, len(shards))
-	var unread []int
-	for i, shard := range shards {
-		if primary, ok := cached[shardNames[i]]; ok && topoproto.TabletAliasEqual(primary.Alias, shard.PrimaryAlias) {
-			primaries[i] = primary
-			continue
-		}
-		unread = append(unread, i)
-	}
-	return primaries, unread
-}
-
 func (s *Server) buildTrafficSwitcher(ctx context.Context, targetKeyspace, workflowName string, opts ...WorkflowActionOption) (*trafficSwitcher, error) {
 	wopts := processWorkflowActionOptions(opts)
-	tgtInfo, allTargetShards, allTargetPrimaries, err := buildTargets(ctx, s.ts, s.tmc, targetKeyspace, workflowName)
+	tgtInfo, err := BuildTargets(ctx, s.ts, s.tmc, targetKeyspace, workflowName)
 	if err != nil {
 		s.Logger().Infof("Error building targets: %s", err)
 		return nil, err
@@ -2663,7 +2642,12 @@ func (s *Server) buildTrafficSwitcher(ctx context.Context, targetKeyspace, workf
 		return ts, nil
 	}
 
-	sourceShards, err := resolveSourceShards(ctx, sourceTopo, ts.sourceKeyspace, ts.targetKeyspace, ts.externalCluster, meta.sourceShardNames, allTargetShards)
+	sameKeyspace := ts.sourceKeyspace == ts.targetKeyspace && ts.externalCluster == ""
+	var knownShards map[string]*topo.ShardInfo
+	if sameKeyspace {
+		knownShards = tgtInfo.shards
+	}
+	sourceShards, err := resolveSourceShards(ctx, sourceTopo, ts.sourceKeyspace, meta.sourceShardNames, knownShards)
 	if err != nil {
 		return nil, err
 	}
@@ -2674,28 +2658,24 @@ func (s *Server) buildTrafficSwitcher(ctx context.Context, targetKeyspace, workf
 		}
 	}
 
-	var cachedPrimaries map[string]*topo.TabletInfo
-	if ts.sourceKeyspace == ts.targetKeyspace && ts.externalCluster == "" {
-		cachedPrimaries = allTargetPrimaries
-	}
-	sourcePrimaries, unreadIndexes := reusePrimaries(meta.sourceShardNames, sourceShards, cachedPrimaries)
-	unreadShards := make([]*topo.ShardInfo, len(unreadIndexes))
-	for j, i := range unreadIndexes {
-		unreadShards[j] = sourceShards[i]
-	}
-
+	sourcePrimaries := make([]*topo.TabletInfo, len(sourceShards))
 	var sourceVSchema *topo.KeyspaceVSchemaInfo
 	eg, egCtx := errgroup.WithContext(ctx)
-	eg.Go(func() error {
-		primaries, err := sourceTopo.GetPrimaryTablets(egCtx, unreadShards)
-		if err != nil {
+	if sameKeyspace {
+		for i, shardName := range meta.sourceShardNames {
+			primary, ok := tgtInfo.primaries[shardName]
+			if !ok {
+				return nil, vterrors.Errorf(vtrpcpb.Code_UNAVAILABLE, "source shard %s/%s was not in the shard listing of keyspace %s",
+					ts.sourceKeyspace, shardName, ts.sourceKeyspace)
+			}
+			sourcePrimaries[i] = primary
+		}
+	} else {
+		eg.Go(func() (err error) {
+			sourcePrimaries, err = sourceTopo.GetPrimaryTablets(egCtx, sourceShards)
 			return err
-		}
-		for j, i := range unreadIndexes {
-			sourcePrimaries[i] = primaries[j]
-		}
-		return nil
-	})
+		})
+	}
 	eg.Go(func() error {
 		vs, err := sourceTopo.GetVSchema(egCtx, ts.sourceKeyspace)
 		if err != nil {
