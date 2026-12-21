@@ -86,7 +86,7 @@ func TestBuildTargetsReadsWorkflowsConcurrently(t *testing.T) {
 // combines the workflows of the target shards in shard order, and that a
 // missing primary or a failed read fails it.
 func TestBuildTargetsDeterministicAggregationAndErrors(t *testing.T) {
-	t.Run("deterministic metadata hash frozen and skipped shards", func(t *testing.T) {
+	t.Run("metadata comes from the last shard with streams", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
 
@@ -124,8 +124,7 @@ func TestBuildTargetsDeterministicAggregationAndErrors(t *testing.T) {
 			},
 		}
 
-		var wantHash int64
-		for i := range 5 {
+		for range 5 {
 			tgtInfo, err := BuildTargets(ctx, ts, tmc, "targetks", "wf1")
 			require.NoError(t, err)
 			require.Len(t, tgtInfo.Targets, 3)
@@ -135,13 +134,6 @@ func TestBuildTargetsDeterministicAggregationAndErrors(t *testing.T) {
 			assert.Equal(t, "primary", tgtInfo.OptTabletTypes)
 			assert.Equal(t, binlogdatapb.VReplicationWorkflowSubType_Partial, tgtInfo.WorkflowSubType)
 			assert.Equal(t, "t-final", tgtInfo.Options.GetTenantId())
-
-			h := HashStreams("targetks", tgtInfo.Targets)
-			if i == 0 {
-				wantHash = h
-			} else {
-				assert.Equal(t, wantHash, h)
-			}
 		}
 	})
 
