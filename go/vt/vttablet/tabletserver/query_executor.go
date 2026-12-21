@@ -1691,9 +1691,7 @@ func (qre *QueryExecutor) execCallProc() (*sqltypes.Result, error) {
 // connection open, and this policy is what then closes it. Skipped only for a
 // connection something else already closed — a kill that had to escalate to
 // the connection, or a reconnect that already failed — since that loss is not
-// this policy's to report. A connection the server dropped mid-query comes
-// back with the client-side flag still clear, and is discarded here like any
-// other.
+// this policy's to report.
 func (qre *QueryExecutor) discardPooledConnAfterCall(conn *connpool.PooledConn) {
 	if conn.Conn.IsClosed() {
 		return
