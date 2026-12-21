@@ -38,6 +38,7 @@ var Cases = []TestCase{
 	{Run: JSONArray},
 	{Run: JSONObject},
 	{Run: CharsetConversionOperators},
+	{Run: MultiByteNumericText},
 	{Run: CaseExprWithPredicate},
 	{Run: CaseExprWithValue},
 	{Run: If},
@@ -308,6 +309,42 @@ func CharsetConversionOperators(yield Query) {
 				yield(fmt.Sprintf("HEX(CONVERT(%s %s USING %s))", pfx, lhs, rhs), nil, false)
 			}
 		}
+	}
+}
+
+// MultiByteNumericText reads numbers from text in a character set whose
+// smallest character is wider than one byte, which MySQL decodes character by
+// character before it reads the number.
+func MultiByteNumericText(yield Query) {
+	values := []string{
+		`_utf16le X'2B003100'`,
+		`_utf16le X'310035002E003500'`,
+		`_utf16le X'2B31'`,
+		`_utf16 X'002D0032'`,
+		`_utf16 X'0031'`,
+		`_utf16 X'0030'`,
+		`_utf16 X'00310032'`,
+		`_ucs2 X'00310032'`,
+		`_utf32 X'0000003100000032'`,
+		`_utf16 X'00310065'`,
+		`_utf16 X'00310066'`,
+		`CONVERT('12.5e1' USING utf16)`,
+		`CONVERT('ff' USING utf32)`,
+		`CONVERT(REPEAT('1', 200) USING utf16)`,
+		`CONVERT(REPEAT('1', 200) USING utf32)`,
+		`CAST('-7' AS CHAR CHARACTER SET utf16)`,
+	}
+	for _, v := range values {
+		yield(fmt.Sprintf("CAST(%s AS DOUBLE)", v), nil, false)
+		yield(fmt.Sprintf("CAST(%s AS SIGNED)", v), nil, false)
+		yield(fmt.Sprintf("CAST(%s AS UNSIGNED)", v), nil, false)
+		yield(fmt.Sprintf("CAST(%s AS DECIMAL(30, 4))", v), nil, false)
+		yield(fmt.Sprintf("%s + 0", v), nil, false)
+		yield(fmt.Sprintf("IF(%s, 'y', 'n')", v), nil, false)
+		yield(fmt.Sprintf("%s AND 1", v), nil, false)
+		yield(fmt.Sprintf("NOT %s", v), nil, false)
+		yield(fmt.Sprintf("CONV(%s, 10, 2)", v), nil, false)
+		yield(fmt.Sprintf("CONV(%s, 16, 10)", v), nil, false)
 	}
 }
 

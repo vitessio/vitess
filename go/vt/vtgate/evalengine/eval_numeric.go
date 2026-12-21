@@ -251,7 +251,7 @@ func evalToDecimal(e eval, m, d int32) *evalDecimal {
 			}
 			return bit.toDecimal(m, d)
 		}
-		dec, _ := decimal.NewFromString(e.numericText())
+		dec, _ := decimal.NewFromString(e.decimalText())
 		return newEvalDecimal(dec, m, d)
 	case *evalJSON:
 		switch e.Type() {

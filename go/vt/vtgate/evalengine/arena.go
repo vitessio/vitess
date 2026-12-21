@@ -145,6 +145,7 @@ func (a *Arena) newEvalBytesEmpty() *evalBytes {
 	}
 	b := &a.aBytes[len(a.aBytes)-1]
 	b.flag = 0
+	b.encoded = false
 	return b
 }
 

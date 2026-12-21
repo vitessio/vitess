@@ -29,10 +29,17 @@ import (
 )
 
 type evalBytes struct {
-	tt    int16
-	flag  typeFlag
-	col   collations.TypedCollation
-	bytes []byte
+	tt   int16
+	flag typeFlag
+	// encoded marks bytes that the evalengine itself produced in the
+	// character set of col: a character set introducer, CONVERT ... USING
+	// or CAST ... CHARACTER SET. Only those bytes are known to be in that
+	// character set. Values read from a tablet are typed with the column's
+	// schema collation, but MySQL sends them in the connection character
+	// set, so their bytes must not be decoded by col.
+	encoded bool
+	col     collations.TypedCollation
+	bytes   []byte
 }
 
 var (
@@ -96,6 +103,9 @@ func evalToVarchar(e eval, col collations.ID, convert bool) (*evalBytes, error) 
 			if err != nil {
 				return nil, err
 			}
+			out := newEvalText(bytes, typedcol)
+			out.encoded = true
+			return out, nil
 		}
 	} else {
 		bytes = e.ToRawBytes()
@@ -160,24 +170,66 @@ func (e *evalBytes) string() string {
 	return hack.String(e.bytes)
 }
 
-// numericText returns the characters MySQL reads when it converts this value to
-// a number. For a character set whose smallest character is wider than one byte
-// (the UTF-16 variants, UCS-2 and UTF-32) MySQL decodes the text through latin1
-// before reading the number: my_strntod, my_strntoull10rnd and str2my_decimal
-// all go through latin1, so the characters are decoded rather than read as raw
-// bytes, and one with no latin1 form becomes '?', which ends the number. For
-// every other character set the raw bytes are already what MySQL reads, so the
-// interleaved NUL bytes of fixed-width text do not stop the parse at the first
-// byte.
+// maxNumericTextBytes is how many bytes of multi-byte text MySQL decodes
+// before it reads a DOUBLE or an integer from it: my_strntod_mb2_or_mb4 and
+// my_strntoull10rnd_mb2_or_mb4 copy the characters into a 256 byte buffer and
+// cut longer input to 255 bytes.
+const maxNumericTextBytes = 255
+
+// numericText returns the characters MySQL reads when it converts this value
+// to a DOUBLE or an integer, including in a boolean context.
 func (e *evalBytes) numericText() string {
-	raw := e.bytes
-	if col := colldata.Lookup(e.col.Collation); col != nil {
-		switch cs := col.Charset(); cs.(type) {
-		case charset.Charset_utf16, charset.Charset_utf16le, charset.Charset_ucs2, charset.Charset_utf32:
-			raw, _ = charset.Convert(nil, charset.Charset_latin1{}, raw, cs)
-		}
+	return e.decodeNumeric(maxNumericTextBytes, 'e')
+}
+
+// decimalText returns the characters MySQL reads when it converts this value
+// to a DECIMAL. str2my_decimal converts all of the text, without the 255 byte
+// cut of the DOUBLE and integer paths.
+func (e *evalBytes) decimalText() string {
+	return e.decodeNumeric(len(e.bytes), 'e')
+}
+
+// convText returns the characters MySQL reads in CONV. my_strntoll and
+// my_strntoull read digits up to base 36, so letters past 'e' are digits too.
+func (e *evalBytes) convText() string {
+	return e.decodeNumeric(len(e.bytes), 0x7f)
+}
+
+// decodeNumeric returns the text a number is read from. MySQL decodes text in
+// a character set whose smallest character is wider than one byte (the UTF-16
+// variants, UCS-2 and UTF-32) character by character before it reads a number,
+// and stops at the first character that cannot be part of one. Every other
+// character set is read as raw bytes. Only bytes the evalengine encoded itself
+// are decoded; see evalBytes.encoded.
+func (e *evalBytes) decodeNumeric(maxBytes int, last rune) string {
+	if !e.encoded {
+		return hack.String(e.bytes)
 	}
-	return hack.String(raw)
+	col := colldata.Lookup(e.col.Collation)
+	if col == nil {
+		return hack.String(e.bytes)
+	}
+	cs := col.Charset()
+	switch cs.(type) {
+	case charset.Charset_utf16, charset.Charset_utf16le, charset.Charset_ucs2, charset.Charset_utf32:
+	default:
+		return hack.String(e.bytes)
+	}
+
+	src := e.bytes
+	if len(src) > maxBytes {
+		src = src[:maxBytes]
+	}
+	var out []byte
+	for len(src) > 0 {
+		cp, width, ok := cs.DecodeRune(src)
+		if !ok || cp == 0 || cp > last {
+			break
+		}
+		out = append(out, byte(cp))
+		src = src[width:]
+	}
+	return hack.String(out)
 }
 
 func (e *evalBytes) withCollation(col collations.TypedCollation) *evalBytes {
