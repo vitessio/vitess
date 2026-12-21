@@ -421,10 +421,8 @@ func (s *Server) getWorkflowState(ctx context.Context, targetKeyspace, workflowN
 	return ts, state, nil
 }
 
-// loadWorkflowState reads the traffic and mirroring state of the workflow of
-// ts from the routing rules and serving graphs. It reads the shard that shows
-// whether writes have switched again, because the shard records in ts predate
-// any traffic switch.
+// loadWorkflowState returns the current traffic and mirroring state of the
+// workflow of ts.
 func (s *Server) loadWorkflowState(ctx context.Context, ts *trafficSwitcher) (*State, error) {
 	targetKeyspace := ts.TargetKeyspaceName()
 	workflowName := ts.WorkflowName()
@@ -1868,8 +1866,8 @@ func (s *Server) WorkflowStatus(ctx context.Context, req *vtctldatapb.WorkflowSt
 	return s.workflowStatus(ctx, ts, req.Shards)
 }
 
-// workflowStatus returns the status of the workflow of ts on the given target
-// shards, or on all of them if shards is empty.
+// workflowStatus returns the status of the workflow of ts, listing the streams
+// of only the given target shards when shards is not empty.
 func (s *Server) workflowStatus(ctx context.Context, ts *trafficSwitcher, shards []string) (*vtctldatapb.WorkflowStatusResponse, error) {
 	keyspace := ts.TargetKeyspaceName()
 	workflowName := ts.WorkflowName()
