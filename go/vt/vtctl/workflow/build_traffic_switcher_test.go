@@ -326,6 +326,40 @@ func TestBuildTrafficSwitcherSourceResolution(t *testing.T) {
 		assert.Equal(t, 1, factory.getCount("keyspaces/sourceks/shards/80-/Shard"))
 	})
 
+	t.Run("source shard created after the shard listing fails with UNAVAILABLE", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		ts, _ := newRecordingTopo(t, ctx, defaultCellName)
+		createKeyspaceShardsAndPrimaries(t, ctx, ts, defaultCellName, "ks", []string{"-80", "80-"}, 200, false)
+
+		createSourceShard := sync.OnceValue(func() error {
+			if err := ts.CreateShard(ctx, "ks", "0"); err != nil {
+				return err
+			}
+			_, err := ts.UpdateShardFields(ctx, "ks", "0", func(si *topo.ShardInfo) error {
+				si.PrimaryAlias = &topodatapb.TabletAlias{Cell: defaultCellName, Uid: 100}
+				return nil
+			})
+			return err
+		})
+		tmc := &hookTMClient{
+			onReadWorkflow: func(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
+				if err := createSourceShard(); err != nil {
+					return nil, err
+				}
+				resp := makeWorkflowResponse(req.Workflow, "ks", []string{"0"}, []string{"t1"})
+				resp.WorkflowType = binlogdatapb.VReplicationWorkflowType_Reshard
+				return resp, nil
+			},
+		}
+		ws := NewServer(vtenv.NewTestEnv(), ts, tmc)
+
+		_, err := ws.buildTrafficSwitcher(ctx, "ks", "reshard_wf")
+		require.ErrorContains(t, err, "source shard ks/0 was not in the shard listing of keyspace ks")
+		assert.Equal(t, vtrpcpb.Code_UNAVAILABLE, vterrors.Code(err))
+	})
+
 	t.Run("external cluster reads from external topo even when keyspace name matches target", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
