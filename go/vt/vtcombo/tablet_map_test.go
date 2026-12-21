@@ -17,7 +17,10 @@ limitations under the License.
 package vtcombo
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -25,12 +28,18 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/grpcclient"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
+	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vttablet/queryservice"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver"
 
+	querypb "vitess.io/vitess/go/vt/proto/query"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vschemapb "vitess.io/vitess/go/vt/proto/vschema"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 func TestInitRoutingRules(t *testing.T) {
@@ -443,6 +452,126 @@ func TestInternalTabletManagerClient_TabletNotFoundErrors(t *testing.T) {
 			err := tt.errGen()
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "cannot find tablet")
+		})
+	}
+}
+
+type fakeStreamController struct {
+	tabletserver.Controller
+	qs queryservice.QueryService
+}
+
+func (f *fakeStreamController) QueryService() queryservice.QueryService {
+	return f.qs
+}
+
+type fakeStreamQueryService struct {
+	queryservice.QueryService
+	tabletErr error
+}
+
+func (f *fakeStreamQueryService) runStream(callback func(*sqltypes.Result) error) error {
+	if f.tabletErr != nil {
+		return f.tabletErr
+	}
+	return callback(&sqltypes.Result{})
+}
+
+func (f *fakeStreamQueryService) StreamExecute(_ context.Context, _ queryservice.Session, _ *querypb.Target, _ string, _ map[string]*querypb.BindVariable, _, _ int64, _ *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) error {
+	return f.runStream(callback)
+}
+
+func (f *fakeStreamQueryService) BeginStreamExecute(_ context.Context, _ queryservice.Session, _ *querypb.Target, _ []string, _ string, _ map[string]*querypb.BindVariable, _ int64, _ *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (queryservice.TransactionState, error) {
+	return queryservice.TransactionState{}, f.runStream(callback)
+}
+
+func (f *fakeStreamQueryService) ReserveBeginStreamExecute(_ context.Context, _ queryservice.Session, _ *querypb.Target, _, _ []string, _ string, _ map[string]*querypb.BindVariable, _ *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (queryservice.ReservedTransactionState, error) {
+	return queryservice.ReservedTransactionState{}, f.runStream(callback)
+}
+
+func (f *fakeStreamQueryService) ReserveStreamExecute(_ context.Context, _ queryservice.Session, _ *querypb.Target, _ []string, _ string, _ map[string]*querypb.BindVariable, _ int64, _ *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (queryservice.ReservedState, error) {
+	return queryservice.ReservedState{}, f.runStream(callback)
+}
+
+func (f *fakeStreamQueryService) MessageStream(_ context.Context, _ *querypb.Target, _ string, callback func(*sqltypes.Result) error) error {
+	return f.runStream(callback)
+}
+
+func TestInternalTabletConn_StreamCallbackErrors(t *testing.T) {
+	ctx := t.Context()
+	callbackSentinel := errors.New("caller callback error")
+	tabletErr := vterrors.New(vtrpcpb.Code_ABORTED, "tablet aborted")
+
+	methods := []struct {
+		name string
+		call func(itc *internalTabletConn, cb func(*sqltypes.Result) error) error
+	}{
+		{
+			name: "StreamExecute",
+			call: func(itc *internalTabletConn, cb func(*sqltypes.Result) error) error {
+				return itc.StreamExecute(ctx, nil, nil, "SELECT 1", nil, 0, 0, nil, cb)
+			},
+		},
+		{
+			name: "BeginStreamExecute",
+			call: func(itc *internalTabletConn, cb func(*sqltypes.Result) error) error {
+				_, err := itc.BeginStreamExecute(ctx, nil, nil, nil, "SELECT 1", nil, 0, nil, cb)
+				return err
+			},
+		},
+		{
+			name: "ReserveBeginStreamExecute",
+			call: func(itc *internalTabletConn, cb func(*sqltypes.Result) error) error {
+				_, err := itc.ReserveBeginStreamExecute(ctx, nil, nil, nil, nil, "SELECT 1", nil, nil, cb)
+				return err
+			},
+		},
+		{
+			name: "ReserveStreamExecute",
+			call: func(itc *internalTabletConn, cb func(*sqltypes.Result) error) error {
+				_, err := itc.ReserveStreamExecute(ctx, nil, nil, nil, "SELECT 1", nil, 0, nil, cb)
+				return err
+			},
+		},
+		{
+			name: "MessageStream",
+			call: func(itc *internalTabletConn, cb func(*sqltypes.Result) error) error {
+				return itc.MessageStream(ctx, nil, "msg", cb)
+			},
+		},
+	}
+
+	for _, m := range methods {
+		t.Run(m.name+"/callback_io_EOF_returns_nil", func(t *testing.T) {
+			itc := &internalTabletConn{
+				tablet: &comboTablet{
+					qsc: &fakeStreamController{qs: &fakeStreamQueryService{}},
+				},
+			}
+			err := m.call(itc, func(*sqltypes.Result) error { return io.EOF })
+			require.NoError(t, err)
+		})
+
+		t.Run(m.name+"/callback_error_returned_unwrapped", func(t *testing.T) {
+			itc := &internalTabletConn{
+				tablet: &comboTablet{
+					qsc: &fakeStreamController{qs: &fakeStreamQueryService{}},
+				},
+			}
+			err := m.call(itc, func(*sqltypes.Result) error { return callbackSentinel })
+			assert.ErrorIs(t, err, callbackSentinel)
+		})
+
+		t.Run(m.name+"/tablet_error_converted_via_grpc", func(t *testing.T) {
+			itc := &internalTabletConn{
+				tablet: &comboTablet{
+					qsc: &fakeStreamController{qs: &fakeStreamQueryService{tabletErr: tabletErr}},
+				},
+			}
+			err := m.call(itc, func(*sqltypes.Result) error { return nil })
+			require.Error(t, err)
+			assert.Equal(t, vtrpcpb.Code_ABORTED, vterrors.Code(err))
+			assert.Contains(t, err.Error(), "tablet aborted")
 		})
 	}
 }
