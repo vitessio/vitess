@@ -387,7 +387,8 @@ func (pr *PlannedReparenter) performInitialPromotion(
 // position the elect does not contain, including a position that is incomparable
 // with the elect's (divergent GTID history). It also fails closed on file-position
 // (non-GTID) tablets, whose per-tablet binlog coordinates cannot be compared across
-// tablets to establish containment.
+// tablets to establish containment. It also returns an error if the elect has received
+// transactions that it has not applied, whether or not another tablet holds them.
 //
 // performInitialPromotion calls it because no primary has ever existed, and performPotentialPromotion calls it
 // after it has demoted every tablet, because DemotePrimary reports only executed positions.
@@ -410,10 +411,11 @@ func (pr *PlannedReparenter) checkPrimaryElectContainsAllPositions(
 	defer posCancel()
 
 	var (
-		mu        sync.Mutex
-		wg        sync.WaitGroup
-		rec       concurrency.AllErrorRecorder
-		positions = make(map[string]replication.Position, len(tabletMap))
+		mu            sync.Mutex
+		wg            sync.WaitGroup
+		rec           concurrency.AllErrorRecorder
+		positions     = make(map[string]replication.Position, len(tabletMap))
+		electReceived replication.Position
 	)
 
 	for alias, tabletInfo := range tabletMap {
@@ -465,8 +467,10 @@ func (pr *PlannedReparenter) checkPrimaryElectContainsAllPositions(
 			// relay log. Neither does Mysqld.Promote, which PromoteReplica reaches in
 			// performPotentialPromotion, on release-24.0, and this vtctld can run
 			// against those tablets. An elect that has not applied what it received
-			// discards those transactions at promotion. It can be retried once it has
-			// applied them, or the shard recovered with EmergencyReparentShard.
+			// discards those transactions at promotion, even when no peer holds them,
+			// so its own received position is kept to check that it has applied them.
+			// It can be retried once it has applied them, or the shard recovered with
+			// EmergencyReparentShard.
 			encoded := status.RelayLogPosition
 			if encoded == "" {
 				// MariaDB reports no relay-log GTID position (ParseMariadbReplicationStatus
@@ -478,17 +482,25 @@ func (pr *PlannedReparenter) checkPrimaryElectContainsAllPositions(
 				// when Position is too, so the fallback is a no-op there.
 				encoded = status.Position
 			}
-			if alias == primaryElectAliasStr {
-				encoded = status.Position
-			}
-			pos, err := replication.DecodePosition(encoded)
+			received, err := replication.DecodePosition(encoded)
 			if err != nil {
 				rec.RecordError(vterrors.Wrapf(err, "cannot decode replication position (%v) for tablet %v", encoded, alias))
 				return
 			}
+			pos := received
+			if alias == primaryElectAliasStr {
+				pos, err = replication.DecodePosition(status.Position)
+				if err != nil {
+					rec.RecordError(vterrors.Wrapf(err, "cannot decode replication position (%v) for tablet %v", status.Position, alias))
+					return
+				}
+			}
 
 			mu.Lock()
 			positions[alias] = pos
+			if alias == primaryElectAliasStr {
+				electReceived = received
+			}
 			mu.Unlock()
 		}(alias, tabletInfo.Tablet)
 	}
@@ -499,7 +511,15 @@ func (pr *PlannedReparenter) checkPrimaryElectContainsAllPositions(
 		return rec.Error()
 	}
 
-	return verifyPrimaryElectDominates(primaryElectAliasStr, positions, primaryElectExplicit)
+	if err := verifyPrimaryElectDominates(primaryElectAliasStr, positions, primaryElectExplicit); err != nil {
+		return err
+	}
+
+	if electExecuted := positions[primaryElectAliasStr]; !electExecuted.AtLeast(electReceived) {
+		return vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "primary-elect %v has received transactions that it has not applied (executed position: %v, received position: %v)", primaryElectAliasStr, electExecuted, electReceived)
+	}
+
+	return nil
 }
 
 // verifyPrimaryElectDominates returns an error unless the primary-elect's
