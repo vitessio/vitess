@@ -385,6 +385,16 @@
     "plan": "VT12001: unsupported: DML on reference table through a sharded route"
   },
   {
+    "comment": "reference table delete with join on a derived union that keeps its join",
+    "query": "delete r from user.ref r join (select col as c from user union all select col from user) s on s.c = r.col",
+    "plan": "VT12001: unsupported: DML on reference table through a sharded route"
+  },
+  {
+    "comment": "reference table update with joins on a derived union that keeps its join",
+    "query": "update user u join (select 1 as c from dual union all select 2 from dual) s on s.c = u.id join ref_with_source r on r.id = u.col set r.col = 5",
+    "plan": "VT12001: unsupported: DML on reference table through a sharded route"
+  },
+  {
     "comment": "group_concat unsupported when needs full evaluation at vtgate with more than 1 column",
     "query": "select group_concat(user.col1, music.col2) x from user join music on user.col = music.col order by x",
     "plan": "VT12001: unsupported: group_concat with more than 1 column"

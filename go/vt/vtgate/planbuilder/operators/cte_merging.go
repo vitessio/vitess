@@ -78,6 +78,13 @@ func tryMergeCTESharded(ctx *plancontext.PlanningContext, seed, term *Route, in 
 }
 
 func mergeCTE(ctx *plancontext.PlanningContext, seed, term *Route, r Routing, in *RecurseCTE, conditions []engine.Condition) *Route {
+	// The copies of a predicate pushed into a UNION cannot be restored, so the RecurseCTE that binds them is kept.
+	for _, predicate := range in.Predicates {
+		if predicate.JoinPredicateID != nil && ctx.PredTracker.HasCopies(*predicate.JoinPredicateID) {
+			return nil
+		}
+	}
+
 	in.Def.Merged = true
 	hz := in.Horizon
 	hz.Source = term.Source

@@ -280,7 +280,7 @@ func tryPushSubQueryInJoin(
 	// TODO: we need to check dependencies and break apart all expressions in the subquery, not just the merge predicates
 	deps := semantics.EmptyTableSet()
 	for _, predicate := range inner.GetMergePredicates() {
-		deps = deps.Merge(ctx.SemTable.RecursiveDeps(predicate))
+		deps = deps.Merge(joinSideDeps(ctx, predicate))
 	}
 	deps = deps.Remove(innerID)
 
