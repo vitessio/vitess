@@ -469,9 +469,8 @@ func TestBuildTrafficSwitcherValidationErrorsBeforeSourceIO(t *testing.T) {
 			factory.resetCounts()
 
 			_, err := ws.buildTrafficSwitcher(ctx, "targetks", "wf1")
-			require.Error(t, err)
+			require.ErrorContains(t, err, tc.wantErr)
 			assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
-			assert.ErrorContains(t, err, tc.wantErr)
 			assert.Zero(t, factory.listCount("keyspaces/sourceks/shards"))
 			assert.Zero(t, factory.getCountWithPrefix("keyspaces/sourceks/"))
 			assert.Zero(t, factory.getCountWithPrefix("keyspaces/ks1/"))
@@ -502,9 +501,8 @@ func TestBuildTrafficSwitcherValidationErrorsBeforeSourceIO(t *testing.T) {
 		factory.resetCounts()
 
 		_, err = ws.buildTrafficSwitcher(ctx, "targetks", "wf1")
-		require.Error(t, err)
+		require.ErrorContains(t, err, "source shard sourceks/80- currently has no primary tablet")
 		assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
-		assert.ErrorContains(t, err, "source shard sourceks/80- currently has no primary tablet")
 		assert.Zero(t, factory.getCount("keyspaces/sourceks/VSchema"))
 		assert.Zero(t, factory.getCount("tablets/cell-0000000100/Tablet"))
 	})
