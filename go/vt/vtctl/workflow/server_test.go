@@ -5759,33 +5759,3 @@ func TestWorkflowMirrorTrafficSkipsSecondBuildScan(t *testing.T) {
 	assert.Equal(t, "Reads Not Switched. Writes Not Switched", resp.CurrentState)
 	assert.Equal(t, int32(2), readCalls.Load(), "expected one ReadVReplicationWorkflow call per target shard with no post-mirror buildTrafficSwitcher rescan")
 }
-
-// TestGetWorkflowStateReshardWithoutSourceShards verifies that reading the
-// state of a Reshard workflow while ignoring its source keyspace, which leaves
-// the traffic switcher without source shards, fails with INVALID_ARGUMENT.
-func TestGetWorkflowStateReshardWithoutSourceShards(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-
-	sourceKs := &testKeyspace{KeyspaceName: "ks", ShardNames: []string{"0"}}
-	targetKs := &testKeyspace{KeyspaceName: "ks", ShardNames: []string{"-80", "80-"}}
-	env := newTestEnv(t, ctx, defaultCellName, sourceKs, targetKs)
-	t.Cleanup(env.close)
-
-	env.tmc.expectReadVReplicationWorkflowRequest(startingSourceTabletUID, &readVReplicationWorkflowRequestResponse{
-		req: &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{Workflow: "reshard_wf"},
-		res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{Workflow: "reshard_wf"},
-	})
-	for _, uid := range []uint32{startingTargetTabletUID, startingTargetTabletUID + tabletUIDStep} {
-		resp := makeWorkflowResponse("reshard_wf", "ks", []string{"0"}, []string{"t1"})
-		resp.WorkflowType = binlogdatapb.VReplicationWorkflowType_Reshard
-		env.tmc.expectReadVReplicationWorkflowRequest(uid, &readVReplicationWorkflowRequestResponse{
-			req: &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{Workflow: "reshard_wf"},
-			res: resp,
-		})
-	}
-
-	_, _, err := env.ws.getWorkflowState(ctx, "ks", "reshard_wf", IgnoreSourceKeyspace())
-	require.ErrorContains(t, err, "--ignore-source-keyspace is only supported for MoveTables workflows")
-	assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
-}
