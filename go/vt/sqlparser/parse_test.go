@@ -2547,7 +2547,7 @@ var validSQL = []struct {
 	input:  "show /*!40100 ENGINE*/ INNODB STATUS",
 	output: "show engine `INNODB` status",
 }, {
-	// an engine name is written as an identifier, so it cannot end the statement
+	// a back-quoted engine name stays quoted, so it cannot end the statement
 	input: "show engine `innodb; insert into t values (1); -- ` status",
 }, {
 	input: "show engines",
@@ -4481,6 +4481,41 @@ func TestParallelValid(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// TestShowEngineKeywordNames checks that SHOW ENGINE takes each of the words in
+// show_engine_keyword_name as an engine name. MySQL accepts them there, but
+// Vitess reads them as keywords that sql_id doesn't take.
+func TestShowEngineKeywordNames(t *testing.T) {
+	names := []string{
+		"cast",
+		"curdate",
+		"curtime",
+		"escape",
+		"extract",
+		"json_length",
+		"next",
+		"now",
+		"off",
+		"postpone",
+		"revert",
+		"savepoint",
+		"sql_cache",
+		"sql_no_cache",
+		"sql_tsi_microsecond",
+		"substring",
+		"sysdate",
+		"vstream",
+	}
+
+	parser := NewTestParser()
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			stmt, err := parser.Parse("show engine " + name + " status")
+			require.NoError(t, err)
+			assert.Equal(t, "show engine `"+name+"` status", String(stmt))
+		})
+	}
 }
 
 func TestInvalid(t *testing.T) {
