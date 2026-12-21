@@ -376,7 +376,7 @@ func BuildTargets(ctx context.Context, ts *topo.Server, tmc tmclient.TabletManag
 		targetShard := targetShards[shardName]
 		if targetShard.PrimaryAlias == nil {
 			// This can happen if bad inputs are given.
-			return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "shard %v/%v doesn't have a primary set", targetKeyspace, targetShard)
+			return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "shard %s/%s doesn't have a primary set", targetKeyspace, shardName)
 		}
 		shards[i] = targetShard
 	}

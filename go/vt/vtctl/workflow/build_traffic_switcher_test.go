@@ -160,8 +160,6 @@ func TestBuildTargetsDeterministicAggregationAndErrors(t *testing.T) {
 			})
 			require.NoError(t, err)
 		}
-		firstMissing, err := ts.GetShard(ctx, "targetks", "40-80")
-		require.NoError(t, err)
 		factory.resetCounts()
 
 		var tmcCalls atomic.Int32
@@ -172,10 +170,9 @@ func TestBuildTargetsDeterministicAggregationAndErrors(t *testing.T) {
 			},
 		}
 
-		_, err = BuildTargets(ctx, ts, tmc, "targetks", "wf1")
-		require.Error(t, err)
+		_, err := BuildTargets(ctx, ts, tmc, "targetks", "wf1")
+		require.ErrorContains(t, err, "shard targetks/40-80 doesn't have a primary set")
 		assert.Equal(t, vtrpcpb.Code_INTERNAL, vterrors.Code(err))
-		assert.ErrorContains(t, err, fmt.Sprintf("shard targetks/%v doesn't have a primary set", firstMissing))
 		assert.Zero(t, tmcCalls.Load())
 		assert.Zero(t, factory.getCountWithPrefix("tablets/"))
 	})
