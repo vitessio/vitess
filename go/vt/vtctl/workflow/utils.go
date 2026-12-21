@@ -360,12 +360,6 @@ type targetShardResult struct {
 	workflow *tabletmanagerdatapb.ReadVReplicationWorkflowResponse
 }
 
-// shardReadConcurrency returns how many target primaries buildTargets reads
-// the workflow from at once, as set by --topo-read-concurrency.
-func shardReadConcurrency() int {
-	return max(1, int(topo.DefaultReadConcurrency))
-}
-
 // BuildTargets collects MigrationTargets and other metadata (see TargetInfo)
 // from a workflow in the target keyspace.
 //
@@ -408,7 +402,6 @@ func buildTargets(
 
 	workflows := make([]*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, len(primaries))
 	eg, egCtx := errgroup.WithContext(ctx)
-	eg.SetLimit(shardReadConcurrency())
 	for i, primary := range primaries {
 		eg.Go(func() error {
 			if err := egCtx.Err(); err != nil {

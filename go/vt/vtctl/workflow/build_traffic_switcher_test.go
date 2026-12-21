@@ -41,17 +41,6 @@ import (
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
-// setTopoReadConcurrency sets topo.DefaultReadConcurrency to limit until the
-// test ends.
-func setTopoReadConcurrency(t *testing.T, limit int64) {
-	t.Helper()
-	prev := topo.DefaultReadConcurrency
-	topo.DefaultReadConcurrency = limit
-	t.Cleanup(func() {
-		topo.DefaultReadConcurrency = prev
-	})
-}
-
 // recordPeak raises peak to current if current is higher.
 func recordPeak(peak *atomic.Int32, current int32) {
 	for {
@@ -62,88 +51,35 @@ func recordPeak(peak *atomic.Int32, current int32) {
 	}
 }
 
-// TestBuildTargetsBoundedConcurrency verifies that BuildTargets reads the
-// workflow from at most topo.DefaultReadConcurrency target primaries at once.
-func TestBuildTargetsBoundedConcurrency(t *testing.T) {
+// TestBuildTargetsReadsWorkflowsConcurrently verifies that BuildTargets reads
+// the workflow from every target primary at once.
+func TestBuildTargetsReadsWorkflowsConcurrently(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
-	setTopoReadConcurrency(t, 3)
-
-	shards := []string{
-		"-10", "10-20", "20-30", "30-40",
-		"40-50", "50-60", "60-70", "70-80",
-		"80-a0", "a0-c0", "c0-e0", "e0-",
-	}
+	shards := []string{"-40", "40-80", "80-c0", "c0-"}
 	ts, _ := newRecordingTopo(t, ctx, defaultCellName)
 	createKeyspaceShardsAndPrimaries(t, ctx, ts, defaultCellName, "targetks", shards, 200, true)
 
-	var (
-		active       atomic.Int32
-		peak         atomic.Int32
-		reachedLimit = make(chan struct{})
-		releaseOnce  sync.Once
-	)
-
+	var inFlight atomic.Int32
+	allInFlight := make(chan struct{})
 	tmc := &hookTMClient{
 		onReadWorkflow: func(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
-			cur := active.Add(1)
-			defer active.Add(-1)
-			recordPeak(&peak, cur)
-			if cur == 3 {
-				releaseOnce.Do(func() { close(reachedLimit) })
+			if inFlight.Add(1) == int32(len(shards)) {
+				close(allInFlight)
 			}
 			select {
-			case <-reachedLimit:
+			case <-allInFlight:
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
-
 			return makeWorkflowResponse(req.Workflow, "sourceks", []string{"0"}, []string{"t1"}), nil
 		},
 	}
 
 	tgtInfo, err := BuildTargets(ctx, ts, tmc, "targetks", "wf1")
 	require.NoError(t, err)
-	require.Len(t, tgtInfo.Targets, len(shards))
-	assert.Equal(t, int32(3), peak.Load(), "expected concurrent execution capped at topo.DefaultReadConcurrency")
-	for _, shard := range shards {
-		assert.Contains(t, tgtInfo.Targets, shard)
-	}
-}
-
-// TestBuildTargetsClampsNonPositiveConcurrency verifies that BuildTargets
-// reads one target primary at a time when topo.DefaultReadConcurrency is zero
-// or negative.
-func TestBuildTargetsClampsNonPositiveConcurrency(t *testing.T) {
-	for _, limit := range []int64{0, -1} {
-		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-			defer cancel()
-
-			shards := []string{"-40", "40-80", "80-"}
-			ts, _ := newRecordingTopo(t, ctx, defaultCellName)
-			createKeyspaceShardsAndPrimaries(t, ctx, ts, defaultCellName, "targetks", shards, 200, true)
-
-			setTopoReadConcurrency(t, limit)
-			assert.Equal(t, 1, shardReadConcurrency())
-
-			var active, peak atomic.Int32
-			tmc := &hookTMClient{
-				onReadWorkflow: func(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
-					cur := active.Add(1)
-					defer active.Add(-1)
-					recordPeak(&peak, cur)
-					return makeWorkflowResponse(req.Workflow, "sourceks", []string{"0"}, []string{"t1"}), nil
-				},
-			}
-
-			tgtInfo, err := BuildTargets(ctx, ts, tmc, "targetks", "wf1")
-			require.NoError(t, err)
-			require.Len(t, tgtInfo.Targets, len(shards))
-			assert.Equal(t, int32(1), peak.Load())
-		})
-	}
+	assert.Len(t, tgtInfo.Targets, len(shards))
 }
 
 // TestBuildTargetsDeterministicAggregationAndErrors verifies that BuildTargets
@@ -272,8 +208,6 @@ func TestBuildTargetsDeterministicAggregationAndErrors(t *testing.T) {
 	t.Run("worker error cancels siblings", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
-
-		setTopoReadConcurrency(t, 4)
 
 		ts, _ := newRecordingTopo(t, ctx, defaultCellName)
 		createKeyspaceShardsAndPrimaries(t, ctx, ts, defaultCellName, "targetks", []string{"-40", "40-80", "80-c0", "c0-"}, 200, true)
