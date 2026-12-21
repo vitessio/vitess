@@ -397,7 +397,8 @@ func BuildTargets(ctx context.Context, ts *topo.Server, tmc tmclient.TabletManag
 				Workflow: workflow,
 			})
 			if err != nil {
-				return err
+				return vterrors.Wrapf(err, "failed to read workflow %s on primary %s of shard %s/%s",
+					workflow, topoproto.TabletAliasString(primary.Alias), targetKeyspace, primary.Shard)
 			}
 			workflows[i] = wf
 			return nil

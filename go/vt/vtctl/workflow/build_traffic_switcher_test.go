@@ -234,7 +234,7 @@ func TestBuildTargetsDeterministicAggregationAndErrors(t *testing.T) {
 		}
 
 		_, err := BuildTargets(ctx, ts, tmc, "targetks", "wf1")
-		require.ErrorIs(t, err, wantErr)
+		require.EqualError(t, err, "failed to read workflow wf1 on primary cell-0000000201 of shard targetks/40-80: "+wantErr.Error())
 		select {
 		case <-siblingCanceled:
 		default:
