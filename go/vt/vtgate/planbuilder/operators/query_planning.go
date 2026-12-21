@@ -19,6 +19,7 @@ package operators
 import (
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 
 	"vitess.io/vitess/go/slice"
@@ -135,16 +136,32 @@ func tryMergeApplyJoin(in *ApplyJoin, ctx *plancontext.PlanningContext) (_ Opera
 		return col.Original
 	})
 
-	// The copies of a predicate pushed into a UNION cannot be restored, so the join that binds them is kept.
+	// The copies of a predicate pushed into a UNION cannot be restored, so the join that binds them is kept,
+	// unless every source of the UNION is pinned to one shard without them: there the copies are dropped.
+	// The recursion table of a CTE is a table only once the whole CTE merges, so its join is kept too.
+	rhs := in.RHS
 	for _, col := range in.JoinPredicates.columns {
-		if col.JoinPredicateID != nil && len(col.LHSExprs) > 0 && ctx.PredTracker.HasCopies(*col.JoinPredicateID) {
+		if !bindsCopies(ctx, col) {
+			continue
+		}
+		if readsRecursionTable(ctx, col) || !pinnedWithoutJoinPredicates(in.RHS) || !routedByVindex(in.LHS) ||
+			!in.JoinType.IsInner() && joinsUnion(in.RHS) {
 			debugNoRewrite("apply join merge blocked: join predicate was copied into a UNION")
 			return in, NoRewrite
 		}
+		rhs = onPinned(in.RHS)
+	}
+
+	// The merged query takes the WHERE clause of the right side as its own, where the predicates of the joins
+	// inside it reject rows that an outer join preserves. A join is inside it only because it dropped its copies.
+	// The join of a DELETE or UPDATE with its target is kept as well: VTTablet adds a LIMIT to the merged statement.
+	if !in.JoinType.IsInner() && droppedCopies(ctx, in.RHS) || TableID(in).IsOverlapping(ctx.SemTable.DMLTargets) && droppedCopies(ctx, in) {
+		debugNoRewrite("apply join merge blocked: outer join or DML over a join that dropped the copies of its predicate")
+		return in, NoRewrite
 	}
 
 	jm := newJoinMerge(preds, in.JoinType)
-	r := jm.mergeJoinInputs(ctx, in.LHS, in.RHS)
+	r := jm.mergeJoinInputs(ctx, in.LHS, rhs)
 	if r == nil {
 		// Specific failure reason already logged by mergeJoinInputs
 		return in, NoRewrite
@@ -170,6 +187,17 @@ func tryMergeApplyJoin(in *ApplyJoin, ctx *plancontext.PlanningContext) (_ Opera
 			}
 			original[id] = oldExpr
 			ctx.PredTracker.Set(id, col.Original)
+			if !bindsCopies(ctx, col) {
+				continue
+			}
+			for _, copied := range ctx.PredTracker.Copies(id) {
+				oldExpr, err := ctx.PredTracker.Get(copied)
+				if err != nil {
+					panic(err)
+				}
+				original[copied] = oldExpr
+				ctx.PredTracker.Skip(copied)
+			}
 		}
 	}
 
@@ -208,6 +236,76 @@ func tryMergeApplyJoin(in *ApplyJoin, ctx *plancontext.PlanningContext) (_ Opera
 	}
 
 	return r, Rewrote(success)
+}
+
+// bindsCopies reports whether the join binds an argument of the predicate that was copied into the sources of a UNION.
+func bindsCopies(ctx *plancontext.PlanningContext, col applyJoinColumn) bool {
+	return col.JoinPredicateID != nil && len(col.LHSExprs) > 0 && ctx.PredTracker.HasCopies(*col.JoinPredicateID)
+}
+
+func readsRecursionTable(ctx *plancontext.PlanningContext, col applyJoinColumn) bool {
+	return slices.ContainsFunc(col.LHSExprs, func(lhs BindVarExpr) bool {
+		for _, ts := range ctx.SemTable.RecursiveDeps(lhs.Expr).Constituents() {
+			if _, ok := ctx.SemTable.Tables[ts.TableOffset()].(*semantics.CTETable); ok {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// joinsUnion reports whether an inner join under the operator has a UNION on one of its sides. The predicate of
+// that join goes into the WHERE clause of the merged query, where it rejects rows that an outer join preserves.
+func joinsUnion(op Operator) bool {
+	if _, ok := op.(*Union); ok {
+		return false
+	}
+	if aj, ok := op.(*ApplyJoin); ok && aj.JoinType.IsInner() {
+		return containsUnion(aj)
+	}
+	return slices.ContainsFunc(op.Inputs(), joinsUnion)
+}
+
+// droppedCopies reports whether a join under the operator was merged into its route by dropping copies.
+func droppedCopies(ctx *plancontext.PlanningContext, op Operator) bool {
+	if aj, ok := op.(*ApplyJoin); ok && slices.ContainsFunc(aj.JoinPredicates.columns, func(col applyJoinColumn) bool {
+		return bindsCopies(ctx, col)
+	}) {
+		return true
+	}
+	return slices.ContainsFunc(op.Inputs(), func(input Operator) bool {
+		return droppedCopies(ctx, input)
+	})
+}
+
+// pinnedWithoutJoinPredicates reports whether the operator is a route pinned to one shard by a routing that
+// has seen no join predicate, so that it reaches that shard with or without the copies under it.
+func pinnedWithoutJoinPredicates(op Operator) bool {
+	route, ok := op.(*Route)
+	if !ok {
+		return false
+	}
+	if route.Pinned != nil {
+		return true
+	}
+	tr, ok := route.Routing.(*ShardedRouting)
+	return ok && tr.RouteOpCode == engine.EqualUnique && !tr.hasJoinPredicates()
+}
+
+// routedByVindex reports whether the operator is a route that a vindex sends to its shards. Any other route, of a
+// reference table or of no table, has rows also where the pin of a UNION resolves to no shard.
+func routedByVindex(op Operator) bool {
+	route, ok := op.(*Route)
+	return ok && getRoutingType(route.Routing) == sharded
+}
+
+// onPinned returns the route as routed by what pins it without join predicates.
+func onPinned(op Operator) *Route {
+	route := *op.(*Route)
+	if route.Pinned != nil {
+		route.Routing, route.Pinned = route.Pinned.Clone(), nil
+	}
+	return &route
 }
 
 func tryPushDelete(in *Delete) (Operator, *ApplyResult) {

@@ -53,11 +53,11 @@ func (jm *joinMerger) mergeJoinInputs(ctx *plancontext.PlanningContext, lhs, rhs
 			debugNoRewrite("apply join merge blocked: dual routing with non-inner join type %s and multi-shard routing %s", jm.joinType.ToString(), newRouting.OpCode().String())
 			return nil
 		}
-		return jm.merge(ctx, lhsRoute, rhsRoute, newRouting)
+		return jm.mergeWithDual(ctx, lhsRoute, rhsRoute, newRouting, rhsRoute)
 
 	// If a dual is on the right side.
 	case b == dual:
-		return jm.merge(ctx, lhsRoute, rhsRoute, routingA)
+		return jm.mergeWithDual(ctx, lhsRoute, rhsRoute, routingA, lhsRoute)
 
 	// As both are reference route. We need to merge the alternates as well.
 	case a == anyShard && b == anyShard && sameKeyspace:
@@ -101,6 +101,14 @@ func (jm *joinMerger) mergeJoinInputs(ctx *plancontext.PlanningContext, lhs, rhs
 		}
 		return nil
 	}
+}
+
+func (jm *joinMerger) mergeWithDual(ctx *plancontext.PlanningContext, lhs, rhs *Route, r Routing, other *Route) *Route {
+	merged := jm.merge(ctx, lhs, rhs, r)
+	if jm.joinType.IsInner() {
+		merged.Pinned = other.Pinned
+	}
+	return merged
 }
 
 func mergeAnyShardRoutings(ctx *plancontext.PlanningContext, a, b *AnyShardRouting, joinPredicates []sqlparser.Expr, joinType sqlparser.JoinType) *AnyShardRouting {
