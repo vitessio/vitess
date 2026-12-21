@@ -1049,7 +1049,7 @@ If a MySQL server behind Vitess runs with `1` or `2` instead, Vitess's behavior 
 
 To run a macOS development cluster with `0`, put `VTDATAROOT` on a case-sensitive APFS volume and set `lower_case_table_names=0` in a file that `EXTRA_MY_CNF` names.
 
-**Impact**: None for servers that run with `lower_case_table_names=0`. A production server that runs with `1` or `2` should be replaced by one that runs with `0`: MySQL only sets `lower_case_table_names` when it initializes its data directory, so this takes a dump and a reload into a new server. Tables keep the lowercase names that `1` stored, so applications have to refer to them in lowercase.
+**Impact**: None for servers that run with `lower_case_table_names=0`. A production server that runs with `1` or `2` should be replaced by one that runs with `0`: MySQL only sets `lower_case_table_names` when it initializes its data directory, so this requires a dump and a reload into a new server. Tables keep the lowercase names that `1` stored, so applications have to refer to them in lowercase.
 
 See [#22560](https://github.com/vitessio/vitess/pull/22560) for details.
 
