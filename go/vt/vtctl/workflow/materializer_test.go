@@ -3870,7 +3870,7 @@ func TestMoveTablesCreateFindsPreviousJournal(t *testing.T) {
 	t.Cleanup(env.close)
 
 	// The migration ID of stream 1 on each target shard of targetks.
-	const wantID = int64(4528384173335605428)
+	const wantID = "4528384173335605428"
 
 	env.tmc.expectVRQuery(startingSourceTabletUID, fmt.Sprintf(sqlDeleteWorkflow, encodeString("vt_sourceks"), encodeString(ReverseWorkflowName(ms.Workflow))), &sqltypes.Result{})
 	for i := range targetShards {
@@ -3885,7 +3885,7 @@ func TestMoveTablesCreateFindsPreviousJournal(t *testing.T) {
 		onVReplicationExec: func(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
 			if id, ok := strings.CutPrefix(query, "select val from _vt.resharding_journal where id="); ok {
 				checkedIDs = append(checkedIDs, id)
-				if id != fmt.Sprint(wantID) {
+				if id != wantID {
 					return &querypb.QueryResult{}, nil
 				}
 				return sqltypes.ResultToProto3(sqltypes.MakeTestResult(sqltypes.MakeTestFields("val", "varbinary"), "")), nil
@@ -3900,5 +3900,5 @@ func TestMoveTablesCreateFindsPreviousJournal(t *testing.T) {
 		TargetKeyspace: ms.TargetKeyspace,
 		IncludeTables:  []string{"t1"},
 	})
-	require.ErrorContains(t, err, fmt.Sprintf("found an entry from a previous run for migration id %d", wantID), "checked ids: %v", checkedIDs)
+	require.ErrorContains(t, err, "found an entry from a previous run for migration id "+wantID, "checked ids: %v", checkedIDs)
 }
