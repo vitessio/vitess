@@ -2449,8 +2449,7 @@ func (s *Server) deleteTenantData(ctx context.Context, ts *trafficSwitcher, batc
 	})
 }
 
-// sourceMetadata holds what every stream of a workflow must agree on about
-// its source.
+// sourceMetadata describes the source of the streams of a workflow.
 type sourceMetadata struct {
 	// sourceKeyspace is the keyspace the streams copy from.
 	sourceKeyspace string
@@ -2471,8 +2470,7 @@ type sourceMetadata struct {
 	sourceShardNames []string
 }
 
-// extractSourceMetadata validates all target streams in deterministic order and
-// returns the shared source settings and deduplicated sorted source shard names.
+// extractSourceMetadata returns the source of the streams of targets.
 func extractSourceMetadata(targets map[string]*MigrationTarget) (sourceMetadata, error) {
 	var (
 		meta      sourceMetadata
@@ -2549,10 +2547,8 @@ func resolveSourceShards(
 	return shards, nil
 }
 
-// migrationTypeForSources classifies a workflow as TABLES or SHARDS based on
-// its source and target keyspaces, external cluster, and the overlap between
-// the source shards it read and its target shards. A workflow within one
-// keyspace that read no source shards is a SHARDS migration.
+// migrationTypeForSources returns whether a workflow moves tables or reshards.
+// A workflow within one keyspace with no sourceShardNames reshards.
 func migrationTypeForSources(
 	sourceKeyspace, targetKeyspace, externalCluster string,
 	sourceShardNames []string,

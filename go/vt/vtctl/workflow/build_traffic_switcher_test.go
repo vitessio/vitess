@@ -394,8 +394,9 @@ func TestBuildTrafficSwitcherSourceResolution(t *testing.T) {
 }
 
 // TestBuildTrafficSwitcherValidationErrorsBeforeSourceIO verifies that
-// buildTrafficSwitcher rejects inconsistent streams and source shards without
-// a primary before it reads from the source keyspace.
+// buildTrafficSwitcher rejects inconsistent streams before it reads from the
+// source keyspace, and source shards without a primary before it reads their
+// tablets.
 func TestBuildTrafficSwitcherValidationErrorsBeforeSourceIO(t *testing.T) {
 	testCases := []struct {
 		name      string

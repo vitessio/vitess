@@ -345,7 +345,7 @@ func shouldInclude(table string, excludes []string) bool {
 	return !slices.Contains(excludes, table)
 }
 
-// targetShardResult holds what buildTargets read for one target shard.
+// targetShardResult holds what BuildTargets read for one target shard.
 type targetShardResult struct {
 	// shardName is the name of the target shard.
 	shardName string
