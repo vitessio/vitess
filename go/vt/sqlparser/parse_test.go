@@ -2518,22 +2518,31 @@ var validSQL = []struct {
 	// a quoted all is an engine named all, not every engine
 	input: "show engine `all` status",
 }, {
-	input:  "show engine 'all' status",
-	output: "show engine `all` status",
+	input: "show engine 'all' status",
 }, {
-	input:  "show engine 'innodb' status",
-	output: "show engine `innodb` status",
+	// a string stays a string
+	input: "show engine 'innodb' status",
 }, {
 	input:  "show engine \"innodb\" status",
-	output: "show engine `innodb` status",
+	output: "show engine 'innodb' status",
+}, {
+	// MySQL reports an unknown engine for an empty name
+	input: "show engine '' status",
+}, {
+	input:  "show engine \"\" mutex",
+	output: "show engine '' mutex",
+}, {
+	input:  "show engine 'inno''db' logs",
+	output: "show engine 'inno\\'db' logs",
+}, {
+	input: "show engine 'innodb\\0' status",
 }, {
 	// MySQL reserves except, so it has to stay quoted
 	input: "show engine `except` status",
 }, {
 	input: "show engine `innodb ` status",
 }, {
-	input:  "show engine 'a`b' status",
-	output: "show engine `a``b` status",
+	input: "show engine 'a`b' status",
 }, {
 	input:  "show /*!40100 ENGINE*/ INNODB STATUS",
 	output: "show engine `INNODB` status",
@@ -4488,9 +4497,6 @@ func TestInvalid(t *testing.T) {
 		}, {
 			input: "show engine innodb mutexes",
 			err:   "syntax error at position 27 near 'mutexes'",
-		}, {
-			input: "show engine '' status",
-			err:   "empty engine name at position 15",
 		}, {
 			input: "show engine select status",
 			err:   "syntax error at position 19 near 'select'",

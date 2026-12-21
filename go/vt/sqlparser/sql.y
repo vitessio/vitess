@@ -4856,6 +4856,10 @@ show_statement:
   {
     $$ = &Show{&ShowEngine{EngineName: $3, Action: $4}}
   }
+| SHOW ENGINE STRING show_engine_action
+  {
+    $$ = &Show{&ShowEngine{EngineName: $3, NameIsString: true, Action: $4}}
+  }
 | SHOW FUNCTION CODE table_name
   {
     $$ = &Show{&ShowBasic{Command: FunctionC, Tbl: $4}}
@@ -5539,21 +5543,13 @@ local_opt:
   }
 
 /*
- * The engine name of SHOW ENGINE: a name, a word that MySQL doesn't reserve,
- * or a string.
+ * The engine name of SHOW ENGINE written as an identifier: a name, a word that
+ * Vitess doesn't reserve, or one of the keywords below.
  */
 show_engine_name:
   sql_id
   {
     $$ = $1.String()
-  }
-| STRING
-  {
-    if $1 == "" {
-      yylex.Error("empty engine name")
-      return 1
-    }
-    $$ = $1
   }
 | show_engine_keyword_name
 

@@ -2043,7 +2043,10 @@ type (
 		All bool
 		// EngineName is the engine name as the client wrote it.
 		EngineName string
-		Action     string // "status", "mutex" or "logs"
+		// NameIsString is set when the client wrote the engine name as a
+		// string rather than as an identifier.
+		NameIsString bool
+		Action       string // "status", "mutex" or "logs"
 	}
 
 	// ShowGrants represents SHOW GRANTS [FOR user_or_role [USING role, ...]].
