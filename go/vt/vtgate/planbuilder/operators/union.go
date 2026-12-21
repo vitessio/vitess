@@ -123,7 +123,7 @@ func (u *Union) predicatePerSource(ctx *plancontext.PlanningContext, expr sqlpar
 			// Create a new JoinPredicate for each source to keep tracking working
 			// We can't use `*JoinPredicate.Clone` here as that would update the tracker and overwrite
 			// the expression for the original predicate
-			predicate = ctx.PredTracker.NewJoinPredicate(jp.Current())
+			predicate = ctx.PredTracker.NewCopy(jp)
 		}
 
 		predicate = sqlparser.CopyOnRewrite(predicate, nil, func(cursor *sqlparser.CopyOnWriteCursor) {
@@ -159,6 +159,8 @@ func (u *Union) GetSelectFor(source int) *sqlparser.Select {
 		case *Horizon:
 			return getFirstSelect(op.Query)
 		case *Route:
+			src = op.Source
+		case *Filter:
 			src = op.Source
 		default:
 			panic(vterrors.VT13001("expected all sources of the UNION to be horizons"))
