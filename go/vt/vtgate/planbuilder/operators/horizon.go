@@ -129,7 +129,10 @@ func (h *Horizon) AddWSColumn(ctx *plancontext.PlanningContext, offset int, unde
 		panic(errNoNewColumns)
 	}
 	wsOffset := len(cols)
-	sel.AddSelectExpr(aeWrap(weightStringFor(cols[offset].Expr)))
+	// a clone of this operator shares the query
+	query := *sel
+	query.SelectExprs = &sqlparser.SelectExprs{Exprs: append(slices.Clone(sel.GetColumns()), aeWrap(weightStringFor(cols[offset].Expr)))}
+	h.Query = &query
 	return wsOffset
 }
 

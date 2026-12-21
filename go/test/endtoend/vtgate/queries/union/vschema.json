@@ -64,6 +64,14 @@
           "name": "hash"
         }
       ]
+    },
+    "t3": {
+      "column_vindexes": [
+        {
+          "column": "id",
+          "name": "hash"
+        }
+      ]
     }
   }
 }

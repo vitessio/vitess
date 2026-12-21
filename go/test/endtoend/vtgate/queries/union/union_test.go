@@ -17,6 +17,7 @@ limitations under the License.
 package union
 
 import (
+	"fmt"
 	"testing"
 
 	"vitess.io/vitess/go/test/endtoend/utils"
@@ -32,7 +33,7 @@ func start(t *testing.T) (utils.MySQLCompare, func()) {
 	deleteAll := func() {
 		_, _ = utils.ExecAllowError(t, mcmp.VtConn, "set workload = oltp")
 
-		tables := []string{"t1", "t1_id2_idx", "t2", "t2_id4_idx"}
+		tables := []string{"t1", "t1_id2_idx", "t2", "t2_id4_idx", "t3", "uks_union.u1"}
 		for _, table := range tables {
 			_, _ = mcmp.ExecAndIgnore("delete from " + table)
 		}
@@ -153,4 +154,39 @@ func TestUnion(t *testing.T) {
 	mcmp.AssertMatches(`(SELECT 1,'a') ORDER BY 1`, `[[INT64(1) VARCHAR("a")]]`)
 	mcmp.AssertMatches(`(SELECT 1,'a' order by 1) union (SELECT 1,'a' ORDER BY 1)`, `[[INT64(1) VARCHAR("a")]]`)
 	mcmp.AssertMatches(`(SELECT id2,'a' from t1 where id1 = 1) union (SELECT 'a',id2 from t1 where id1 = 2)`, `[[VARCHAR("1") VARCHAR("a")] [VARCHAR("a") VARCHAR("2")]]`)
+}
+
+// TestUnionLimit tests that a LIMIT above a UNION doesn't cut off rows that the operators between them still need.
+func TestUnionLimit(t *testing.T) {
+	mcmp, closer := start(t)
+	defer closer()
+
+	// MySQL reads the tables by their primary keys, which is not the order that the queries ask for
+	for i := 1; i <= 20; i++ {
+		kind, name := "z", "z"
+		if i > 15 {
+			kind, name = []string{"m", "a"}[i%2], []string{"B", "a"}[i%2]
+		}
+		mcmp.Exec(fmt.Sprintf("insert into t1(id1, id2) values (%d, %d)", i, 100-i))
+		mcmp.Exec(fmt.Sprintf("insert into t2(id3, id4) values (%d, %d)", i, 90-i))
+		mcmp.Exec(fmt.Sprintf("insert into t3(id, kind, name) values (%d, '%s', '%s')", i, kind, name))
+		mcmp.Exec(fmt.Sprintf("insert into uks_union.u1(id1, id2, kind, name) values (%d, %d, '%s', '%s')", i, 95-i, kind, name))
+	}
+
+	for _, workload := range []string{"oltp", "olap"} {
+		mcmp.Run(workload, func(mcmp *utils.MySQLCompare) {
+			utils.Exec(t, mcmp.VtConn, "set workload = "+workload)
+			mcmp.AssertMatches("select id2 from t1 union all select id2 from uks_union.u1 order by id2 limit 4",
+				"[[INT64(75)] [INT64(76)] [INT64(77)] [INT64(78)]]")
+			mcmp.AssertMatches("select id2 from t1 union select id4 from t2 order by id2 limit 4",
+				"[[INT64(70)] [INT64(71)] [INT64(72)] [INT64(73)]]")
+			mcmp.AssertMatchesNoOrder("select distinct x from (select id2 div 10 as x from t1 union all select id2 div 10 from uks_union.u1) as t limit 3",
+				"[[INT64(9)] [INT64(8)] [INT64(7)]]")
+			mcmp.AssertMatches("select name as n, id from t3 union all select name, id1 from uks_union.u1 order by n, id limit 5",
+				`[[VARCHAR("a") INT64(17)] [VARCHAR("a") INT64(17)] [VARCHAR("a") INT64(19)] [VARCHAR("a") INT64(19)] [VARCHAR("B") INT64(16)]]`)
+			// a UNION orders an ENUM as text, and a shard orders it by the position of the member
+			mcmp.AssertMatches("select kind as k, id from t3 union all select kind, id1 from uks_union.u1 order by k, id limit 4",
+				`[[VARCHAR("a") INT64(17)] [VARCHAR("a") INT64(17)] [VARCHAR("a") INT64(19)] [VARCHAR("a") INT64(19)]]`)
+		})
+	}
 }

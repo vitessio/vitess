@@ -4477,6 +4477,60 @@
     }
   },
   {
+    "comment": "query that needs a hash join - a LIMIT above it does not limit the rows of either side",
+    "query": "select u.id, w.r from (select id, col from user limit 10) u join (select id, rank() over (partition by id order by col) r from user) w on u.col = w.r limit 5",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select u.id, w.r from (select id, col from user limit 10) u join (select id, rank() over (partition by id order by col) r from user) w on u.col = w.r limit 5",
+      "Instructions": {
+        "OperatorType": "Limit",
+        "Count": "5",
+        "Inputs": [
+          {
+            "OperatorType": "Join",
+            "Variant": "HashJoin",
+            "Collation": "binary",
+            "ComparisonType": "INT64",
+            "JoinColumnIndexes": "-1,2",
+            "Predicate": "u.col = w.r",
+            "Inputs": [
+              {
+                "OperatorType": "Limit",
+                "Count": "10",
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select u.id, u.col from (select id, col from `user` where 1 != 1) as u where 1 != 1",
+                    "Query": "select u.id, u.col from (select id, col from `user`) as u limit 10"
+                  }
+                ]
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select w.id, w.r from (select id, rank() over (partition by id order by col asc) as r from `user` where 1 != 1) as w where 1 != 1",
+                "Query": "select w.id, w.r from (select id, rank() over (partition by id order by col asc) as r from `user`) as w"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
     "comment": "unexpanded columns are fine if we can push down into single route",
     "query": "select x from (select t.*, 1 as x from unsharded t union select t.*, 1 as x from unsharded t) as x",
     "plan": {

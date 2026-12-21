@@ -18,6 +18,7 @@ package operators
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -37,6 +38,9 @@ type Union struct {
 
 	unionColumns              []sqlparser.SelectExpr
 	unionColumnsAsAlisedExprs []*sqlparser.AliasedExpr
+
+	// The offset of the weight string of each column that has one
+	weightStrings map[int]int
 }
 
 func newUnion(srcs []Operator, sourceSelects [][]sqlparser.SelectExpr, columns []sqlparser.SelectExpr, distinct bool) *Union {
@@ -56,6 +60,7 @@ func (u *Union) Clone(inputs []Operator) Operator {
 	newOp := *u
 	newOp.Sources = inputs
 	newOp.Selects = slices.Clone(u.Selects)
+	newOp.weightStrings = maps.Clone(u.weightStrings)
 	return &newOp
 }
 
@@ -167,7 +172,7 @@ func (u *Union) GetSelectFor(source int) *sqlparser.Select {
 }
 
 func (u *Union) AddWSColumn(ctx *plancontext.PlanningContext, offset int, underRoute bool) int {
-	outputOffset, err := u.addWeightStringToOffset(ctx, offset)
+	outputOffset, err := u.addWeightStringToOffset(ctx, offset, underRoute)
 	if err != nil {
 		panic(err)
 	}
@@ -207,7 +212,7 @@ func (u *Union) AddColumn(ctx *plancontext.PlanningContext, reuse bool, gb bool,
 			panic(vterrors.VT13001("could not find the argument to the weight_string function: " + sqlparser.String(wsArg)))
 		}
 
-		offset, err := u.addWeightStringToOffset(ctx, argIdx)
+		offset, err := u.addWeightStringToOffset(ctx, argIdx, false)
 		if err != nil {
 			panic(err)
 		}
@@ -296,9 +301,50 @@ func (u *Union) addConstantToUnion(ctx *plancontext.PlanningContext, aexpr *sqlp
 	return
 }
 
-func (u *Union) addWeightStringToOffset(ctx *plancontext.PlanningContext, argIdx int) (outputOffset int, err error) {
+// canAddWSColumn returns false if a source is still a UNION in the AST, which can't take another column.
+func (u *Union) canAddWSColumn() bool {
+	for _, source := range u.Sources {
+		switch source := source.(type) {
+		case *Horizon:
+			if _, isUnion := source.Query.(*sqlparser.Union); isUnion {
+				return false
+			}
+		case *Union:
+			if !source.canAddWSColumn() {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (u *Union) addWeightStringToOffset(ctx *plancontext.PlanningContext, argIdx int, underRoute bool) (outputOffset int, err error) {
+	if offset, found := u.weightStrings[argIdx]; found {
+		return offset, nil
+	}
+
+	if u.weightStrings == nil {
+		u.weightStrings = make(map[int]int)
+		if !underRoute {
+			// Each column of a derived table has a weight string of its own, so the offsets of the sources line up.
+			// A lock would not reach the rows inside of it.
+			for _, src := range u.Sources {
+				if distinct, isDistinct := src.(*Distinct); isDistinct {
+					src = distinct.Source
+				}
+				if route, isRoute := src.(*Route); isRoute && route.Lock == sqlparser.NoLock {
+					route.Source = wrapInDerivedProjection(ctx, route.Source)
+				}
+			}
+		}
+	}
+
 	for i, src := range u.Sources {
-		thisOffset := src.AddWSColumn(ctx, argIdx, false)
+		thisOffset := src.AddWSColumn(ctx, argIdx, underRoute)
+		if distinct, isDistinct := src.(*Distinct); isDistinct && !underRoute {
+			// the weight strings that it adds for itself have no counterpart in the other sources
+			distinct.ResultColumns = max(distinct.ResultColumns, thisOffset+1)
+		}
 
 		// all offsets for the newly added ws need to line up
 		if i == 0 {
@@ -309,6 +355,7 @@ func (u *Union) addWeightStringToOffset(ctx *plancontext.PlanningContext, argIdx
 			}
 		}
 	}
+	u.weightStrings[argIdx] = outputOffset
 	return
 }
 

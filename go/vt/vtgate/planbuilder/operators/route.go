@@ -695,10 +695,13 @@ func addWSColumnToInput(ctx *plancontext.PlanningContext, source Operator, offse
 	case *Aggregator:
 		return true, op.AddWSColumn(ctx, offset, true)
 	case *Union:
+		if !op.canAddWSColumn() {
+			return false, -1
+		}
 		cloned := slice.Map(op.Sources, func(src Operator) Operator {
 			return Clone(src)
 		})
-		wsOffset, err := op.addWeightStringToOffset(ctx, offset)
+		wsOffset, err := op.addWeightStringToOffset(ctx, offset, true)
 		if err != nil {
 			op.Sources = cloned
 			return false, -1
@@ -792,7 +795,7 @@ func (r *Route) planOffsets(ctx *plancontext.PlanningContext) Operator {
 		offset := r.AddColumn(ctx, true, false, aeWrap(order.SimplifiedExpr))
 
 		o := RouteOrdering{
-			AST:       order.Inner.Expr,
+			AST:       order.SimplifiedExpr,
 			Offset:    offset,
 			WOffset:   -1,
 			Direction: order.Inner.Direction,
