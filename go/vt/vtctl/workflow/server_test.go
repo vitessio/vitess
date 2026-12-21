@@ -5671,7 +5671,7 @@ func TestDropArtifactsDeletesMirrorRulesBeforeStreams(t *testing.T) {
 	s := &Server{}
 	wantErr := errors.New("mirror rules topo error")
 
-	t.Run("dropArtifacts", func(t *testing.T) {
+	t.Run("deleteMirrorRules failure stops before deleting streams", func(t *testing.T) {
 		sw := &failingMirrorRuleSwitcher{deleteMirrorRulesErr: wantErr}
 		err := s.dropArtifacts(t.Context(), false, sw)
 		require.ErrorIs(t, err, wantErr)
@@ -5679,11 +5679,92 @@ func TestDropArtifactsDeletesMirrorRulesBeforeStreams(t *testing.T) {
 		assert.False(t, sw.droppedTargetStreams, "target streams must not be deleted when deleteMirrorRules fails")
 	})
 
-	t.Run("dropRelatedArtifacts", func(t *testing.T) {
+	t.Run("skipMirrorRules deletes streams without touching mirror rules", func(t *testing.T) {
 		sw := &failingMirrorRuleSwitcher{deleteMirrorRulesErr: wantErr}
-		err := s.dropRelatedArtifacts(t.Context(), false, sw)
-		require.ErrorIs(t, err, wantErr)
-		assert.False(t, sw.droppedSourceStreams, "source reverse streams must not be deleted when deleteMirrorRules fails")
-		assert.False(t, sw.droppedTargetStreams, "target streams must not be deleted when deleteMirrorRules fails")
+		// keepRoutingRules=true skips the routing-rule cleanup, which is not
+		// under test here and needs a fully populated switcher.
+		err := s.dropArtifacts(t.Context(), true, sw, skipMirrorRules())
+		require.NoError(t, err)
+		assert.True(t, sw.droppedSourceStreams)
+		assert.True(t, sw.droppedTargetStreams)
 	})
+}
+
+// TestWorkflowDeleteStopsMirroringBeforeDroppingTargetTables verifies that
+// WorkflowDelete removes the workflow's mirror rules before it drops the
+// target tables. If the mirror-rule cleanup fails, the cancel must fail
+// before any table is dropped, so that mirrored reads never hit tables that
+// no longer exist (the orphaned-rules state from issue #22352), and the
+// workflow remains available for a retry.
+func TestWorkflowDeleteStopsMirroringBeforeDroppingTargetTables(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	workflowName := "wf1"
+	tableName := "t1"
+	sourceKeyspaceName := "sourceks"
+	targetKeyspaceName := "targetks"
+	sourceKeyspace := &testKeyspace{
+		KeyspaceName: sourceKeyspaceName,
+		ShardNames:   []string{"0"},
+	}
+	targetKeyspace := &testKeyspace{
+		KeyspaceName: targetKeyspaceName,
+		ShardNames:   []string{"0"},
+	}
+	env := newTestEnv(t, ctx, defaultCellName, sourceKeyspace, targetKeyspace)
+	defer env.close()
+	env.tmc.schema = map[string]*tabletmanagerdatapb.SchemaDefinition{
+		tableName: {
+			TableDefinitions: []*tabletmanagerdatapb.TableDefinition{{
+				Name:   tableName,
+				Schema: fmt.Sprintf("CREATE TABLE %s (id BIGINT, name VARCHAR(64), PRIMARY KEY (id))", tableName),
+			}},
+		},
+	}
+
+	require.NoError(t, topotools.SaveMirrorRules(ctx, env.ts, map[string]map[string]float32{
+		sourceKeyspaceName + "." + tableName:              {targetKeyspaceName + "." + tableName: 100},
+		sourceKeyspaceName + "." + tableName + "@replica": {targetKeyspaceName + "." + tableName: 100},
+		sourceKeyspaceName + "." + tableName + "@rdonly":  {targetKeyspaceName + "." + tableName: 100},
+	}))
+
+	// Make the per-cell SrvVSchema rebuild fail so that deleteMirrorRules
+	// fails. No drop table queries are expected below: the cancel must fail
+	// before it reaches removeTargetTables.
+	rebuildErr := errors.New("cell unavailable")
+	env.topoFactory.AddOperationError(memorytopo.Update, topo.SrvVSchemaFile, rebuildErr)
+
+	_, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+		Keyspace: targetKeyspaceName,
+		Workflow: workflowName,
+		KeepData: ptr.Of(false),
+	})
+	require.ErrorContains(t, err, rebuildErr.Error())
+	require.NotContains(t, err.Error(), "does not expect any more queries")
+	require.NotContains(t, err.Error(), "drop table")
+
+	// The workflow's streams were not deleted, so the cancel can be retried:
+	// gathering the workflow state still finds the stream and its copy
+	// progress.
+	env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKeyspaceName, &queryResult{
+		query:  "/select distinct table_name from _vt.copy_state cs, _vt.vreplication vr where vr.id = cs.vrepl_id and vr.id = \\d+",
+		result: &querypb.QueryResult{},
+	})
+	env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKeyspaceName, &queryResult{
+		query:  "/select vrepl_id, table_name, lastpk from _vt.copy_state where vrepl_id in \\(\\d+\\)",
+		result: &querypb.QueryResult{},
+	})
+	_, err = env.ws.WorkflowStatus(ctx, &vtctldatapb.WorkflowStatusRequest{
+		Keyspace: targetKeyspaceName,
+		Workflow: workflowName,
+	})
+	require.NoError(t, err)
+
+	// The global mirror rules were still removed before the rebuild failed;
+	// only the per-cell SrvVSchema copies may be stale until a rebuild
+	// succeeds.
+	mrs, err := topotools.GetMirrorRules(ctx, env.ts)
+	require.NoError(t, err)
+	require.Empty(t, mrs)
 }

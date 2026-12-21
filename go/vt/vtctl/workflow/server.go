@@ -1295,7 +1295,16 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 					err = vterrors.Wrapf(err, "failed to cleanup denied table entries: %v", cerr)
 				}
 			}
-			if cerr := s.dropArtifacts(ctx, false, &switcher{s: s, ts: ts}); cerr != nil {
+			// Remove any mirror rules for the workflow's tables, e.g. orphaned ones
+			// left behind by a previously cancelled workflow for the same tables.
+			// Unlike cancel and complete, this rollback cannot be retried, so a
+			// failure here is recorded and the rest of the cleanup continues; the
+			// rebuild below still publishes the updated rules to the cells when it
+			// succeeds.
+			if cerr := ts.deleteMirrorRules(ctx); cerr != nil {
+				err = vterrors.Wrapf(err, "failed to cleanup mirror rules: %v", cerr)
+			}
+			if cerr := s.dropArtifacts(ctx, false, &switcher{s: s, ts: ts}, skipMirrorRules()); cerr != nil {
 				err = vterrors.Wrapf(err, "failed to cleanup workflow artifacts: %v", cerr)
 			}
 			// We don't modify the vschema for sharded keyspaces, so there's nothing to restore.
@@ -2379,6 +2388,15 @@ func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData,
 		return nil, err
 	}
 
+	// Remove the mirror rules before we drop the target tables and denied tables
+	// so that vtgate stops mirroring reads to them as soon as possible; once the
+	// tables are gone, mirrored reads fail with "table doesn't exist" until the
+	// rules are removed. A failure here leaves the tables in place and the
+	// operation can be retried.
+	if err := sw.deleteMirrorRules(ctx); err != nil {
+		return nil, err
+	}
+
 	if !keepData {
 		switch ts.MigrationType() {
 		case binlogdatapb.MigrationType_TABLES:
@@ -2594,11 +2612,6 @@ func (s *Server) buildTrafficSwitcher(ctx context.Context, targetKeyspace, workf
 
 func (s *Server) dropRelatedArtifacts(ctx context.Context, keepRoutingRules bool, sw iswitcher, opts ...WorkflowActionOption) error {
 	wopts := processWorkflowActionOptions(opts)
-	// Remove mirror rules first so a failure here leaves the workflow streams
-	// in place and the operation can be retried.
-	if err := sw.deleteMirrorRules(ctx); err != nil {
-		return err
-	}
 	if !wopts.ignoreSourceKeyspace {
 		if err := sw.dropSourceReverseVReplicationStreams(ctx); err != nil {
 			return err
@@ -2699,8 +2712,10 @@ func (s *Server) dropArtifacts(ctx context.Context, keepRoutingRules bool, sw is
 	wopts := processWorkflowActionOptions(opts)
 	// Remove mirror rules first so a failure here leaves the workflow streams
 	// in place and the operation can be retried.
-	if err := sw.deleteMirrorRules(ctx); err != nil {
-		return err
+	if !wopts.skipMirrorRules {
+		if err := sw.deleteMirrorRules(ctx); err != nil {
+			return err
+		}
 	}
 	if !wopts.ignoreSourceKeyspace {
 		if err := sw.dropSourceReverseVReplicationStreams(ctx); err != nil {

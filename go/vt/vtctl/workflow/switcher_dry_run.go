@@ -29,6 +29,7 @@ import (
 
 	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/topotools"
 
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
@@ -52,7 +53,20 @@ func (dr *switcherDryRun) deleteRoutingRules(ctx context.Context) error {
 }
 
 func (dr *switcherDryRun) deleteMirrorRules(ctx context.Context) error {
-	dr.drLog.Log("Mirror rules for participating tables will be deleted")
+	if dr.ts.SourceKeyspaceName() == "" || dr.ts.TargetKeyspaceName() == "" {
+		return nil
+	}
+	// Only log when there is something to delete: Reshard workflows and
+	// MoveTables workflows that never mirrored traffic have no mirror rules.
+	// GetMirrorRules returns a copy of the rules, so removing from it here
+	// changes nothing.
+	mrs, err := topotools.GetMirrorRules(ctx, dr.ts.TopoServer())
+	if err != nil {
+		return err
+	}
+	if dr.ts.removeMirrorRulesFromMap(mrs, mirrorTabletTypes) > 0 {
+		dr.drLog.Log("Mirror rules for participating tables will be deleted")
+	}
 	return nil
 }
 
