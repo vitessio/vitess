@@ -582,8 +582,7 @@ var validSQL = []struct {
 }, {
 	input: "select a from t",
 }, {
-	input:  "select $ from t",
-	output: "select `$` from t",
+	input: "select $ from t",
 }, {
 	// shift/reduce conflict on CHARSET, should throw an error on shifting which will be ignored as it is a DDL
 	input:      "alter database charset = 'utf16';",
@@ -602,8 +601,7 @@ var validSQL = []struct {
 	input:  "create table t(id int unique key)",
 	output: "create table t (\n\tid int unique key\n)",
 }, {
-	input:  "select a.b as a$b from $test$",
-	output: "select a.b as a$b from `$test$`",
+	input: "select a.b as a$b from $test$",
 }, {
 	input:  "select 1 from t // aa\n",
 	output: "select 1 from t",
