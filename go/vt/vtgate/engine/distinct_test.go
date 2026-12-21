@@ -193,13 +193,13 @@ func TestWeightStringFallBack(t *testing.T) {
 	checkCols := []CheckCol{{
 		Col:   0,
 		WsCol: &offsetOne,
-		Type:  evalengine.NewType(sqltypes.VarBinary, collations.CollationBinaryID),
+		Type:  evalengine.NewUnknownType(),
 	}}
 	input := r("myid|weightstring(myid)",
 		"varchar|varbinary",
 		"monkey|monkey",
 		"horse|horse",
-		"horse|horse")
+		"Horse|horse")
 
 	distinct := &Distinct{
 		Source:    &fakePrimitive{results: []*sqltypes.Result{input}},
@@ -218,6 +218,31 @@ func TestWeightStringFallBack(t *testing.T) {
 	utils.MustMatch(t, []CheckCol{{
 		Col:   0,
 		WsCol: &offsetOne,
-		Type:  evalengine.NewType(sqltypes.VarBinary, collations.CollationBinaryID),
+		Type:  evalengine.NewUnknownType(),
 	}}, distinct.CheckCols, "checkCols should not be updated")
+}
+
+func TestDistinctUnknownType(t *testing.T) {
+	// as floats the three numbers are the same, as integers the last one is the first
+	input := &sqltypes.Result{
+		Fields: sqltypes.MakeTestFields("myid", "int64"),
+		Rows: []sqltypes.Row{
+			{sqltypes.NULL},
+			{sqltypes.NewInt64(9007199254740992)},
+			{sqltypes.NewInt64(9007199254740993)},
+			{sqltypes.NewFloat64(9007199254740992)},
+		},
+	}
+
+	distinct := &Distinct{
+		Source:    &fakePrimitive{results: []*sqltypes.Result{input}},
+		CheckCols: []CheckCol{{Col: 0, Type: evalengine.NewUnknownType()}},
+	}
+
+	qr, err := distinct.TryExecute(t.Context(), &noopVCursor{}, nil, true)
+	require.NoError(t, err)
+
+	got := fmt.Sprintf("%v", qr.Rows)
+	expected := fmt.Sprintf("%v", r("myid", "int64", "null", "9007199254740992", "9007199254740993").Rows)
+	utils.MustMatch(t, expected, got)
 }
