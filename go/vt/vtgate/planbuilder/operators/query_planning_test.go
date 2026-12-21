@@ -22,7 +22,47 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"vitess.io/vitess/go/vt/sqlparser"
+	"vitess.io/vitess/go/vt/vtgate/engine"
+	"vitess.io/vitess/go/vt/vtgate/planbuilder/operators/predicates"
+	"vitess.io/vitess/go/vt/vtgate/vindexes"
 )
+
+func TestPinnedWithoutJoinPredicates(t *testing.T) {
+	ks := &vindexes.Keyspace{Name: "ks", Sharded: true}
+	joinPredicate := predicates.NewTracker().NewJoinPredicate(sqlparser.NewColName("id"))
+	tests := []struct {
+		name     string
+		routing  Routing
+		expected bool
+	}{
+		{
+			name:     "one shard",
+			routing:  &ShardedRouting{keyspace: ks, RouteOpCode: engine.EqualUnique},
+			expected: true,
+		},
+		{
+			name:     "one shard chosen by a join predicate",
+			routing:  &ShardedRouting{keyspace: ks, RouteOpCode: engine.EqualUnique, SeenPredicates: []sqlparser.Expr{joinPredicate}},
+			expected: false,
+		},
+		{
+			name:     "every shard",
+			routing:  &ShardedRouting{keyspace: ks, RouteOpCode: engine.Scatter},
+			expected: false,
+		},
+		{
+			name:     "any shard",
+			routing:  &AnyShardRouting{keyspace: ks},
+			expected: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, pinnedWithoutJoinPredicates(&Route{Routing: tt.routing}))
+		})
+	}
+}
 
 func TestMergeOffsetExpressions(t *testing.T) {
 	tests := []struct {
