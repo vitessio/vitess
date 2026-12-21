@@ -446,58 +446,45 @@ func TestVersionedCommentParsing(t *testing.T) {
 	}
 }
 
-// TestFormatIDQuotesMySQLReservedWords checks that every word MySQL reserves,
-// and every name that starts with '$', is quoted when Vitess formats it as an
-// identifier, since MySQL rejects or warns about them unquoted.
-func TestFormatIDQuotesMySQLReservedWords(t *testing.T) {
+// TestSavepointAndFlushQuoteMySQLReservedNames checks that savepoint names and
+// FLUSH TABLES names keep their backticks when MySQL needs them: every word
+// that MySQL reserves, and every name that starts with '$'. Vitess sends these
+// statements to MySQL as it formats them.
+func TestSavepointAndFlushQuoteMySQLReservedNames(t *testing.T) {
 	file, err := os.Open(path.Join("testdata", "mysql_keywords.txt"))
 	require.NoError(t, err)
 	t.Cleanup(func() { file.Close() })
 
+	var quoted []string
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		word, reserved, ok := strings.Cut(scanner.Text(), "\t")
-		// dual stays unquoted, so that "from dual" keeps meaning the dummy table.
-		if !ok || reserved != "1" || strings.EqualFold(word, "dual") {
-			continue
-		}
-		for _, name := range []string{word, strings.ToLower(word)} {
-			assert.Equal(t, "savepoint `"+name+"`", String(&Savepoint{Name: NewIdentifierCI(name)}))
+		if ok && reserved == "1" {
+			quoted = append(quoted, word, strings.ToLower(word))
 		}
 	}
 	require.NoError(t, scanner.Err())
+	quoted = append(quoted, "$", "$$", "$a$", "$a$b", "$a")
 
-	for _, name := range []string{"$", "$$", "$a$", "$a$b", "$a"} {
-		assert.Equal(t, "savepoint `"+name+"`", String(&Savepoint{Name: NewIdentifierCI(name)}))
+	check := func(want string, node SQLNode) {
+		t.Helper()
+		assert.Equal(t, want, String(node))
+		buf := NewTrackedBuffer(nil)
+		node.Format(buf)
+		assert.Equal(t, want, buf.String())
+	}
+	for _, name := range quoted {
+		q := "`" + name + "`"
+		check("savepoint "+q, &Savepoint{Name: NewIdentifierCI(name)})
+		check("rollback to "+q, &SRollback{Name: NewIdentifierCI(name)})
+		check("release savepoint "+q, &Release{Name: NewIdentifierCI(name)})
+		check("flush tables "+q+", "+q+"."+q, &Flush{TableNames: TableNames{
+			NewTableName(name),
+			NewTableNameWithQualifier(name, name),
+		}})
 	}
 	for _, name := range []string{"a$", "a$b", "_$"} {
-		assert.Equal(t, "savepoint "+name, String(&Savepoint{Name: NewIdentifierCI(name)}))
-	}
-}
-
-// TestSavepointAndFlushQuoteDual checks that a savepoint name or an unqualified
-// FLUSH TABLES name dual is quoted, since there it never means the dummy table
-// and MySQL rejects it unquoted, while FROM dual stays unquoted.
-func TestSavepointAndFlushQuoteDual(t *testing.T) {
-	parser := NewTestParser()
-	for _, tc := range []struct {
-		input, output string
-	}{
-		{"savepoint `dual`", "savepoint `dual`"},
-		{"rollback to `DUAL`", "rollback to `DUAL`"},
-		{"release savepoint `dual`", "release savepoint `dual`"},
-		{"flush tables `dual`, t, `cube`, db.dual", "flush tables `dual`, t, `cube`, db.dual"},
-		{"savepoint s", "savepoint s"},
-		{"select 1 from dual", "select 1 from dual"},
-	} {
-		t.Run(tc.input, func(t *testing.T) {
-			stmt, err := parser.Parse(tc.input)
-			require.NoError(t, err)
-			assert.Equal(t, tc.output, String(stmt))
-
-			buf := NewTrackedBuffer(nil)
-			stmt.Format(buf)
-			assert.Equal(t, tc.output, buf.String())
-		})
+		check("savepoint "+name, &Savepoint{Name: NewIdentifierCI(name)})
+		check("flush tables "+name, &Flush{TableNames: TableNames{NewTableName(name)}})
 	}
 }

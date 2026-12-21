@@ -353,11 +353,11 @@ func (node *Flush) FormatFast(buf *TrackedBuffer) {
 		prefix := " "
 		for _, tableName := range node.TableNames {
 			buf.WriteString(prefix)
-			if tableName.Qualifier.IsEmpty() {
-				formatIDQuotingDual(buf, tableName.Name.String())
-			} else {
-				tableName.FormatFast(buf)
+			if tableName.Qualifier.NotEmpty() {
+				formatIDForMySQL(buf, tableName.Qualifier.String())
+				buf.WriteString(".")
 			}
+			formatIDForMySQL(buf, tableName.Name.String())
 			prefix = ", "
 		}
 		if node.ForExport {
@@ -1589,19 +1589,19 @@ func (node *Rollback) FormatFast(buf *TrackedBuffer) {
 // FormatFast formats the node.
 func (node *SRollback) FormatFast(buf *TrackedBuffer) {
 	buf.WriteString("rollback to ")
-	formatIDQuotingDual(buf, node.Name.String())
+	formatIDForMySQL(buf, node.Name.String())
 }
 
 // FormatFast formats the node.
 func (node *Savepoint) FormatFast(buf *TrackedBuffer) {
 	buf.WriteString("savepoint ")
-	formatIDQuotingDual(buf, node.Name.String())
+	formatIDForMySQL(buf, node.Name.String())
 }
 
 // FormatFast formats the node.
 func (node *Release) FormatFast(buf *TrackedBuffer) {
 	buf.WriteString("release savepoint ")
-	formatIDQuotingDual(buf, node.Name.String())
+	formatIDForMySQL(buf, node.Name.String())
 }
 
 // FormatFast formats the node.

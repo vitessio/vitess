@@ -1159,20 +1159,17 @@ func containEscapableChars(s string, at AtCount) bool {
 // mysqlNeedsQuoting reports whether MySQL needs a name quoted that the Vitess
 // keyword table and containEscapableChars let through: a word that MySQL
 // reserves but that isn't a Vitess keyword, or a name that starts with '$'.
-// master_ssl_verify_server_cert is reserved on 8.0 only. dual is left out,
-// since a table named dual has to stay unquoted to mean the dummy table;
-// formatIDQuotingDual quotes it where it can't mean the dummy table.
-// MySQL 8.4 rejects an unquoted name that starts with '$' and holds another
-// '$', and both 8.0 and 8.4 warn about every unquoted name that starts with
-// '$'. It switches on the length first, since formatID calls it for every
-// identifier.
+// master_ssl_verify_server_cert is reserved on 8.0 only. formatID leaves dual
+// unquoted, so that a table named dual keeps meaning the dummy table. MySQL
+// 8.4 rejects an unquoted name that starts with '$' and holds another '$',
+// and both 8.0 and 8.4 warn about every unquoted name that starts with '$'.
 func mysqlNeedsQuoting(s string) bool {
 	if s != "" && s[0] == '$' {
 		return true
 	}
 	switch len(s) {
 	case 4:
-		return strings.EqualFold(s, "cube")
+		return strings.EqualFold(s, "cube") || strings.EqualFold(s, "dual")
 	case 6:
 		return strings.EqualFold(s, "except")
 	case 9:
@@ -1185,12 +1182,12 @@ func mysqlNeedsQuoting(s string) bool {
 	return false
 }
 
-// formatIDQuotingDual writes a savepoint name or an unqualified FLUSH TABLES
-// name as formatID does, and also quotes dual. formatID leaves dual unquoted so
-// that a table named dual keeps meaning the dummy table, but these names never
-// mean the dummy table, and MySQL rejects dual unquoted.
-func formatIDQuotingDual(buf *TrackedBuffer, name string) {
-	if buf.escape != escapeNoIdentifiers && strings.EqualFold(name, "dual") {
+// formatIDForMySQL writes a savepoint name or a part of a FLUSH TABLES name
+// as formatID does, and also quotes a name that mysqlNeedsQuoting reports.
+// Vitess sends these statements to MySQL as it formats them, so such a name
+// has to keep its backticks for MySQL to accept it.
+func formatIDForMySQL(buf *TrackedBuffer, name string) {
+	if buf.escape != escapeNoIdentifiers && mysqlNeedsQuoting(name) {
 		writeEscapedString(buf, name)
 		return
 	}
@@ -1203,7 +1200,7 @@ func formatID(buf *TrackedBuffer, original string, at AtCount) {
 		return
 	}
 	_, isKeyword := keywordLookupTable.LookupString(original)
-	if buf.escape == escapeAllIdentifiers || isKeyword || containEscapableChars(original, at) || mysqlNeedsQuoting(original) {
+	if buf.escape == escapeAllIdentifiers || isKeyword || containEscapableChars(original, at) {
 		writeEscapedString(buf, original)
 	} else {
 		buf.WriteString(original)
