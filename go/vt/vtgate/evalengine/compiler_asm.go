@@ -4364,9 +4364,17 @@ func (asm *assembler) Fn_UNIX_TIMESTAMP0() {
 	}, "FN UNIX_TIMESTAMP")
 }
 
-func (asm *assembler) Fn_UNIX_TIMESTAMP1() {
+func (asm *assembler) Fn_UNIX_TIMESTAMP1(typ sqltypes.Type) {
 	asm.emit(func(env *ExpressionEnv) int {
 		res := dateTimeUnixTimestamp(env, env.vm.stack[env.vm.sp-1])
+		// The result type also depends on the value, and later instructions rely on typ.
+		if res.SQLType() != typ {
+			if typ == sqltypes.Decimal {
+				res = res.toDecimal(0, 0)
+			} else {
+				env.vm.err = errDeoptimize
+			}
+		}
 		env.vm.stack[env.vm.sp-1] = res
 		return 1
 	}, "FN UNIX_TIMESTAMP (SP-1)")

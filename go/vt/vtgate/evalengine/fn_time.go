@@ -1719,31 +1719,41 @@ func (call *builtinUnixTimestamp) compile(c *compiler) (ctype, error) {
 	}
 	skip := c.compileNullCheck1(arg)
 
-	c.asm.Fn_UNIX_TIMESTAMP1()
+	ct := call.resultType(c, arg)
+	c.asm.Fn_UNIX_TIMESTAMP1(ct.Type)
 	c.asm.jumpDestination(skip)
+	return ct, nil
+}
+
+func (call *builtinUnixTimestamp) resultType(c *compiler, arg ctype) ctype {
 	switch arg.Type {
-	case sqltypes.Datetime, sqltypes.Time, sqltypes.Decimal, sqltypes.Timestamp:
-		if arg.Size == 0 {
-			return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: arg.Flag}, nil
+	case sqltypes.Decimal:
+		if arg.Scale <= 0 {
+			return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: arg.Flag}
 		}
-		return ctype{Type: sqltypes.Decimal, Size: decimalSizeBase + arg.Size, Scale: arg.Size, Col: collationNumeric, Flag: arg.Flag}, nil
+		return ctype{Type: sqltypes.Decimal, Size: decimalSizeBase + arg.Scale, Scale: arg.Scale, Col: collationNumeric, Flag: arg.Flag}
+	case sqltypes.Datetime, sqltypes.Time, sqltypes.Timestamp:
+		if arg.Size == 0 {
+			return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: arg.Flag}
+		}
+		return ctype{Type: sqltypes.Decimal, Size: decimalSizeBase + arg.Size, Scale: arg.Size, Col: collationNumeric, Flag: arg.Flag}
 	case sqltypes.Date, sqltypes.Int64, sqltypes.Uint64:
-		return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: arg.Flag}, nil
+		return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: arg.Flag}
 	case sqltypes.VarChar, sqltypes.VarBinary:
 		if arg.isHexOrBitLiteral() {
-			return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: arg.Flag}, nil
+			return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: arg.Flag}
 		}
 		if lit, ok := call.Arguments[0].(*Literal); ok {
 			if dt := evalToDateTime(lit.inner, -1, time.Now(), c.sqlmode.AllowZeroDate()); dt != nil {
 				if dt.prec == 0 {
-					return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: arg.Flag}, nil
+					return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: arg.Flag}
 				}
-				return ctype{Type: sqltypes.Decimal, Size: decimalSizeBase + int32(dt.prec), Scale: int32(dt.prec), Col: collationNumeric, Flag: arg.Flag}, nil
+				return ctype{Type: sqltypes.Decimal, Size: decimalSizeBase + int32(dt.prec), Scale: int32(dt.prec), Col: collationNumeric, Flag: arg.Flag}
 			}
 		}
 		fallthrough
 	default:
-		return ctype{Type: sqltypes.Decimal, Size: decimalSizeBase + maxTimePrec, Scale: maxTimePrec, Col: collationNumeric, Flag: arg.Flag}, nil
+		return ctype{Type: sqltypes.Decimal, Size: decimalSizeBase + maxTimePrec, Scale: maxTimePrec, Col: collationNumeric, Flag: arg.Flag}
 	}
 }
 

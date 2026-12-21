@@ -1709,7 +1709,8 @@ func TestJSONColumnDecimals(t *testing.T) {
 // TestNegateUint64Type checks that a negated UINT64 column is reported as
 // DECIMAL and that both evaluators return DECIMAL values for it, including
 // when COALESCE falls back to an integer because the column is NULL, and
-// FLOAT64 values when COALESCE aggregates it with a double.
+// FLOAT64 values when COALESCE aggregates it with a double. It also checks that
+// UNIX_TIMESTAMP of a DECIMAL can be used in arithmetic without a panic.
 func TestNegateUint64Type(t *testing.T) {
 	big := sqltypes.NewUint64(math.MaxInt64 + 2)
 	small := sqltypes.NewUint64(1)
@@ -1719,7 +1720,7 @@ func TestNegateUint64Type(t *testing.T) {
 		value      sqltypes.Value
 		result     string
 		// astResult is set where the AST evaluator differs: it only sees
-		// runtime values, so a NULL argument carries no DECIMAL type there.
+		// runtime values, not the DECIMAL type that is declared for them.
 		astResult string
 		// typ is set where the expression is not typed as DECIMAL.
 		typ sqltypes.Type
@@ -1735,6 +1736,10 @@ func TestNegateUint64Type(t *testing.T) {
 		{`COALESCE(-column0, 1e0) + 1e0`, big, `FLOAT64(-9.223372036854776e18)`, "", sqltypes.Float64},
 		{`COALESCE(-column0, 1e0) + 1e0`, sqltypes.NULL, `FLOAT64(2)`, "", sqltypes.Float64},
 		{`UNIX_TIMESTAMP(-column0) + 1`, small, `INT64(1)`, "", sqltypes.Int64},
+		{`UNIX_TIMESTAMP(CAST(column0 AS DECIMAL(20, 0))) + 1`, small, `INT64(1)`, "", sqltypes.Int64},
+		{`UNIX_TIMESTAMP(CAST(column0 AS DECIMAL(20, 2))) + 1`, small, `DECIMAL(1.00)`, "", sqltypes.Decimal},
+		// A date before 1970 returns zero, which must have the declared type in the VM.
+		{`UNIX_TIMESTAMP(CAST(column0 AS DECIMAL(20, 2))) + 1`, sqltypes.NewUint64(19000101000000), `DECIMAL(1)`, `INT64(1)`, sqltypes.Decimal},
 		// MySQL types this literal as BIGINT, so it is not negated as a UINT64.
 		{`IF(column0, -9223372036854775808, 1)`, small, `INT64(-9223372036854775808)`, "", sqltypes.Int64},
 	}
