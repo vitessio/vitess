@@ -51,7 +51,6 @@ import (
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
-	vschemapb "vitess.io/vitess/go/vt/proto/vschema"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
@@ -1079,76 +1078,6 @@ func checkIfTableExistInVSchema(ctx context.Context, t *testing.T, ts *topo.Serv
 	return ok
 }
 
-// recordingTopoFactory wraps a memorytopo factory so tests can intercept
-// topo reads and observe topo writes.
-type recordingTopoFactory struct {
-	*memorytopo.Factory
-	mu sync.Mutex
-
-	// onGet runs before each Get and fails the read if it returns an error.
-	onGet func(ctx context.Context, cell, filePath string) error
-
-	// onUpdate runs after each successful Update.
-	onUpdate func(ctx context.Context, cell, filePath string)
-}
-
-// newRecordingTopo returns a topo server backed by a recordingTopoFactory.
-func newRecordingTopo(t *testing.T, ctx context.Context, cells ...string) (*topo.Server, *recordingTopoFactory) {
-	t.Helper()
-	baseTS, memFactory := memorytopo.NewServerAndFactory(ctx, cells...)
-	t.Cleanup(baseTS.Close)
-	factory := &recordingTopoFactory{Factory: memFactory}
-	ts, err := topo.NewWithFactory(factory, "", "")
-	require.NoError(t, err)
-	t.Cleanup(ts.Close)
-	return ts, factory
-}
-
-func (f *recordingTopoFactory) Create(cell, serverAddr, root string) (topo.Conn, error) {
-	conn, err := f.Factory.Create(cell, serverAddr, root)
-	if err != nil {
-		return nil, err
-	}
-	return &recordingTopoConn{
-		Conn:    conn,
-		cell:    cell,
-		factory: f,
-	}, nil
-}
-
-// recordingTopoConn routes topo operations through the hooks of its factory.
-type recordingTopoConn struct {
-	topo.Conn
-	cell    string
-	factory *recordingTopoFactory
-}
-
-func (c *recordingTopoConn) Get(ctx context.Context, filePath string) ([]byte, topo.Version, error) {
-	c.factory.mu.Lock()
-	hook := c.factory.onGet
-	c.factory.mu.Unlock()
-
-	if hook != nil {
-		if err := hook(ctx, c.cell, filePath); err != nil {
-			return nil, nil, err
-		}
-	}
-	return c.Conn.Get(ctx, filePath)
-}
-
-func (c *recordingTopoConn) Update(ctx context.Context, filePath string, contents []byte, version topo.Version) (topo.Version, error) {
-	v, err := c.Conn.Update(ctx, filePath, contents, version)
-	if err == nil {
-		c.factory.mu.Lock()
-		hook := c.factory.onUpdate
-		c.factory.mu.Unlock()
-		if hook != nil {
-			hook(ctx, c.cell, filePath)
-		}
-	}
-	return v, err
-}
-
 // hookTMClient overrides selected TabletManagerClient calls and passes the
 // rest to the embedded client.
 type hookTMClient struct {
@@ -1173,57 +1102,6 @@ func (h *hookTMClient) VReplicationExec(ctx context.Context, tablet *topodatapb.
 		return h.onVReplicationExec(ctx, tablet, query)
 	}
 	return h.TabletManagerClient.VReplicationExec(ctx, tablet, query)
-}
-
-// createKeyspaceShardsAndPrimaries creates keyspace with one primary tablet
-// per shard, numbered from startUID.
-func createKeyspaceShardsAndPrimaries(
-	t *testing.T,
-	ctx context.Context,
-	ts *topo.Server,
-	cell string,
-	keyspace string,
-	shardNames []string,
-	startUID uint32,
-	serving bool,
-) {
-	t.Helper()
-	err := ts.CreateKeyspace(ctx, keyspace, &topodatapb.Keyspace{})
-	if err != nil && !topo.IsErrType(err, topo.NodeExists) {
-		require.NoError(t, err)
-	}
-	require.NoError(t, ts.SaveVSchema(ctx, &topo.KeyspaceVSchemaInfo{
-		Name: keyspace,
-		Keyspace: &vschemapb.Keyspace{
-			Sharded: len(shardNames) > 1 || (len(shardNames) == 1 && shardNames[0] != "0" && shardNames[0] != "-"),
-		},
-	}))
-
-	for i, shardName := range shardNames {
-		krs, err := key.ParseShardingSpec(shardName)
-		require.NoError(t, err)
-		require.Len(t, krs, 1)
-
-		tablet := &topodatapb.Tablet{
-			Alias: &topodatapb.TabletAlias{
-				Cell: cell,
-				Uid:  startUID + uint32(i),
-			},
-			Keyspace: keyspace,
-			Shard:    shardName,
-			KeyRange: krs[0],
-			Type:     topodatapb.TabletType_PRIMARY,
-			Hostname: "localhost",
-			PortMap:  map[string]int32{"vt": int32(startUID) + int32(i)},
-		}
-		require.NoError(t, ts.InitTablet(ctx, tablet, false, true, false))
-		_, err = ts.UpdateShardFields(ctx, keyspace, shardName, func(si *topo.ShardInfo) error {
-			si.PrimaryAlias = tablet.Alias
-			si.IsPrimaryServing = serving
-			return nil
-		})
-		require.NoError(t, err)
-	}
 }
 
 // makeWorkflowResponse returns a MoveTables workflow with one stream per
