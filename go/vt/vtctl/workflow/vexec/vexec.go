@@ -34,6 +34,7 @@ import (
 	"vitess.io/vitess/go/vt/vttablet/tmclient"
 
 	querypb "vitess.io/vitess/go/vt/proto/query"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 const (
@@ -215,47 +216,61 @@ func (vx *VExec) execCallback(ctx context.Context, callback func(context.Context
 	return results, allErrors.AggrError(vterrors.Aggregate)
 }
 
+// initialize resolves the primary tablet of every targeted shard. It returns an
+// error, and leaves the instance without targets, if any of them cannot be
+// resolved.
 func (vx *VExec) initialize(ctx context.Context) error {
 	vx.primaries = nil
 
-	getShardsCtx, getShardsCancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
-	defer getShardsCancel()
-
-	shards, err := common.GetShards(getShardsCtx, vx.ts, vx.keyspace, vx.shardSubset)
+	shards, err := vx.getTargetShards(ctx)
 	if err != nil {
 		return err
 	}
 
-	primaries := make([]*topo.TabletInfo, 0, len(shards))
-
 	for _, shard := range shards {
-		ctx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
-		defer cancel()
-
-		si, err := vx.ts.GetShard(ctx, vx.keyspace, shard)
-		if err != nil {
-			return err
+		if !shard.HasPrimary() {
+			return fmt.Errorf("%w %s/%s", ErrNoShardPrimary, vx.keyspace, shard.ShardName())
 		}
+	}
 
-		if si.PrimaryAlias == nil {
-			return fmt.Errorf("%w %s/%s", ErrNoShardPrimary, vx.keyspace, shard)
-		}
+	ctx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	defer cancel()
 
-		primary, err := vx.ts.GetTablet(ctx, si.PrimaryAlias)
-		if err != nil {
-			return err
-		}
-
-		if primary == nil {
-			return fmt.Errorf("%w %s/%s: tablet %v not found", ErrNoShardPrimary, vx.keyspace, shard, topoproto.TabletAliasString(si.PrimaryAlias))
-		}
-
-		primaries = append(primaries, primary)
+	primaries, err := vx.ts.GetPrimaryTablets(ctx, shards)
+	if err != nil {
+		return err
 	}
 
 	vx.primaries = primaries
 
 	return nil
+}
+
+// getTargetShards returns the records of the shards in the shard subset, or of
+// every shard in the keyspace if there is no subset.
+func (vx *VExec) getTargetShards(ctx context.Context) ([]*topo.ShardInfo, error) {
+	ctx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	defer cancel()
+
+	names, err := common.GetShards(ctx, vx.ts, vx.keyspace, vx.shardSubset)
+	if err != nil {
+		return nil, err
+	}
+
+	records, err := vx.ts.FindAllShardsInKeyspace(ctx, vx.keyspace, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	shards := make([]*topo.ShardInfo, 0, len(names))
+	for _, name := range names {
+		shard, ok := records[name]
+		if !ok {
+			return nil, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "no shard record found for shard %s/%s", vx.keyspace, name)
+		}
+		shards = append(shards, shard)
+	}
+	return shards, nil
 }
 
 // getPlanner returns an appropriate implementation of a QueryPlanner, depending
