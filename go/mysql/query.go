@@ -1232,9 +1232,9 @@ func (c *Conn) writePrepare(fld []*querypb.Field, prepare *PrepareData) error {
 	return nil
 }
 
-func (c *Conn) writeBinaryRow(fields []*querypb.Field, row []sqltypes.Value) error {
+func (c *Conn) writeBinaryRow(row []sqltypes.Value) error {
 	length := 0
-	nullBitMapLen := (len(fields) + 7 + 2) / 8
+	nullBitMapLen := (len(row) + 7 + 2) / 8
 	for _, val := range row {
 		if !val.IsNull() {
 			l, err := val2MySQLLen(val)
@@ -1276,7 +1276,7 @@ func (c *Conn) writeBinaryRow(fields []*querypb.Field, row []sqltypes.Value) err
 // writeBinaryRows sends the rows of a Result with binary form.
 func (c *Conn) writeBinaryRows(result *sqltypes.Result) error {
 	for _, row := range result.Rows {
-		if err := c.writeBinaryRow(result.Fields, row); err != nil {
+		if err := c.writeBinaryRow(row); err != nil {
 			return err
 		}
 	}
