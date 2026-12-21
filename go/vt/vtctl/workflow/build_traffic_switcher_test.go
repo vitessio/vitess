@@ -281,17 +281,18 @@ func TestBuildTrafficSwitcherSourceResolution(t *testing.T) {
 		assert.Equal(t, len(sourceShards)+len(targetShards), factory.getCountWithPrefix("tablets/"))
 	})
 
-	t.Run("single source shard uses GetShard without FindAllShardsInKeyspace", func(t *testing.T) {
+	t.Run("partial source reads only its shards by name", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
 
 		ts, factory := newRecordingTopo(t, ctx, defaultCellName)
-		createKeyspaceShardsAndPrimaries(t, ctx, ts, defaultCellName, "sourceks", []string{"0"}, 100, true)
+		createKeyspaceShardsAndPrimaries(t, ctx, ts, defaultCellName, "sourceks", []string{"-40", "40-80", "80-c0", "c0-"}, 100, true)
 		createKeyspaceShardsAndPrimaries(t, ctx, ts, defaultCellName, "targetks", []string{"-80", "80-"}, 200, true)
 
+		workflowShards := []string{"-40", "40-80"}
 		tmc := &hookTMClient{
 			onReadWorkflow: func(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
-				return makeWorkflowResponse(req.Workflow, "sourceks", []string{"0"}, []string{"t1"}), nil
+				return makeWorkflowResponse(req.Workflow, "sourceks", workflowShards, []string{"t1"}), nil
 			},
 		}
 		ws := NewServer(vtenv.NewTestEnv(), ts, tmc)
@@ -300,36 +301,15 @@ func TestBuildTrafficSwitcherSourceResolution(t *testing.T) {
 		sw, err := ws.buildTrafficSwitcher(ctx, "targetks", "mt_wf")
 		require.NoError(t, err)
 		assert.Equal(t, binlogdatapb.MigrationType_TABLES, sw.MigrationType())
-		assert.Len(t, sw.sources, 1)
+		assert.Len(t, sw.sources, len(workflowShards))
 		assert.Zero(t, factory.listCount("keyspaces/sourceks/shards"))
-		assert.Equal(t, 1, factory.getCount("keyspaces/sourceks/shards/0/Shard"))
-	})
-
-	t.Run("multi-shard source uses one FindAllShardsInKeyspace and zero GetShard", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer cancel()
-
-		ts, factory := newRecordingTopo(t, ctx, defaultCellName)
-		sourceShards := []string{"-40", "40-80", "80-c0", "c0-"}
-		createKeyspaceShardsAndPrimaries(t, ctx, ts, defaultCellName, "sourceks", sourceShards, 100, true)
-		createKeyspaceShardsAndPrimaries(t, ctx, ts, defaultCellName, "targetks", []string{"-80", "80-"}, 200, true)
-
-		tmc := &hookTMClient{
-			onReadWorkflow: func(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
-				return makeWorkflowResponse(req.Workflow, "sourceks", sourceShards, []string{"t1"}), nil
-			},
+		assert.Equal(t, len(workflowShards), factory.getCountWithPrefix("keyspaces/sourceks/shards/"))
+		for _, shard := range workflowShards {
+			assert.Equal(t, 1, factory.getCount("keyspaces/sourceks/shards/"+shard+"/Shard"))
 		}
-		ws := NewServer(vtenv.NewTestEnv(), ts, tmc)
-		factory.resetCounts()
-
-		sw, err := ws.buildTrafficSwitcher(ctx, "targetks", "mt_wf")
-		require.NoError(t, err)
-		assert.Len(t, sw.sources, len(sourceShards))
-		assert.Equal(t, 1, factory.listCount("keyspaces/sourceks/shards"))
-		assert.Zero(t, factory.getCountWithPrefix("keyspaces/sourceks/shards/"))
 	})
 
-	t.Run("multi-shard source missing shard falls back to GetShard preserving NoNode", func(t *testing.T) {
+	t.Run("missing source shard fails with NoNode", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
 
@@ -348,7 +328,6 @@ func TestBuildTrafficSwitcherSourceResolution(t *testing.T) {
 		_, err := ws.buildTrafficSwitcher(ctx, "targetks", "mt_wf")
 		require.Error(t, err)
 		assert.True(t, topo.IsErrType(err, topo.NoNode), "expected topo.NoNode, got %v", err)
-		assert.Equal(t, 1, factory.listCount("keyspaces/sourceks/shards"))
 		assert.Equal(t, 1, factory.getCount("keyspaces/sourceks/shards/80-/Shard"))
 	})
 
@@ -388,7 +367,7 @@ func TestBuildTrafficSwitcherSourceResolution(t *testing.T) {
 		require.Len(t, sw.sources, 2)
 		assert.Equal(t, uint32(500), sw.sources["-80"].GetPrimary().Alias.Uid)
 		assert.Equal(t, uint32(501), sw.sources["80-"].GetPrimary().Alias.Uid)
-		assert.Equal(t, 1, extFactory.listCount("keyspaces/sameks/shards"))
+		assert.Equal(t, 2, extFactory.getCountWithPrefix("keyspaces/sameks/shards/"))
 	})
 
 	t.Run("ignoreSourceKeyspace skips source reads and classifies a workflow within one keyspace as SHARDS", func(t *testing.T) {

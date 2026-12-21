@@ -2538,26 +2538,20 @@ func resolveSourceShards(
 	sourceShardNames []string,
 	knownShards map[string]*topo.ShardInfo,
 ) ([]*topo.ShardInfo, error) {
-	shardMap := knownShards
-	if shardMap == nil && len(sourceShardNames) > 1 {
-		var err error
-		shardMap, err = sourceTopo.FindAllShardsInKeyspace(ctx, sourceKeyspace, nil)
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	shards := make([]*topo.ShardInfo, len(sourceShardNames))
+	eg, egCtx := errgroup.WithContext(ctx)
 	for i, shardName := range sourceShardNames {
-		if si, ok := shardMap[shardName]; ok {
+		if si, ok := knownShards[shardName]; ok {
 			shards[i] = si
 			continue
 		}
-		si, err := sourceTopo.GetShard(ctx, sourceKeyspace, shardName)
-		if err != nil {
-			return nil, err
-		}
-		shards[i] = si
+		eg.Go(func() (err error) {
+			shards[i], err = sourceTopo.GetShard(egCtx, sourceKeyspace, shardName)
+			return err
+		})
+	}
+	if err := eg.Wait(); err != nil {
+		return nil, err
 	}
 	return shards, nil
 }
