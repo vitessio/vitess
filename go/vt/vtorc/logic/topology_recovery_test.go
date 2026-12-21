@@ -2782,107 +2782,131 @@ func TestRecoverErrantGTIDDetectedDrainsWithoutSemiSync(t *testing.T) {
 }
 
 // TestRecoverIncapacitatedPrimaryCrossCell verifies that the planned reparent run for an
-// IncapacitatedPrimary promotes a replica in another cell when --prevent-cross-cell-failover
-// is false (the default) and ERS is disabled.
+// IncapacitatedPrimary honors --prevent-cross-cell-failover when ERS is disabled.
 func TestRecoverIncapacitatedPrimaryCrossCell(t *testing.T) {
-	require.False(t, config.GetPreventCrossCellFailover(), "test assumes the default --prevent-cross-cell-failover=false")
-	prevERS := config.ERSEnabled()
-	config.SetERSEnabled(false)
-	t.Cleanup(func() { config.SetERSEnabled(prevERS) })
-
-	oldTs, oldTmc := ts, tmc
-	t.Cleanup(func() {
-		ts = oldTs
-		tmc = oldTmc
-	})
-
-	db.ClearVTOrcDatabase()
-	t.Cleanup(db.ClearVTOrcDatabase)
-
-	const keyspace, shard = "ks_incap_xcell", "0"
-	primaryAlias := &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}
-	replicaAlias := &topodatapb.TabletAlias{Cell: "zone2", Uid: 101}
-	primaryTablet := &topodatapb.Tablet{
-		Alias:                primaryAlias,
-		Hostname:             "localhost",
-		MysqlHostname:        "localhost",
-		MysqlPort:            6709,
-		Keyspace:             keyspace,
-		Shard:                shard,
-		Type:                 topodatapb.TabletType_PRIMARY,
-		PrimaryTermStartTime: &vttimepb.Time{Seconds: 1},
-		PortMap:              map[string]int32{"vt": 15000, "grpc": 16000},
-	}
-	replicaTablet := &topodatapb.Tablet{
-		Alias:         replicaAlias,
-		Hostname:      "localhost",
-		MysqlHostname: "localhost",
-		MysqlPort:     6710,
-		Keyspace:      keyspace,
-		Shard:         shard,
-		Type:          topodatapb.TabletType_REPLICA,
-		PortMap:       map[string]int32{"vt": 15001, "grpc": 16001},
-	}
-	require.NoError(t, inst.SaveTablet(primaryTablet))
-	require.NoError(t, inst.SaveTablet(replicaTablet))
-
-	ctx := t.Context()
-	ts = memorytopo.NewServer(ctx, "zone1", "zone2")
-	t.Cleanup(ts.Close)
-	require.NoError(t, ts.CreateKeyspace(ctx, keyspace, &topodatapb.Keyspace{DurabilityPolicy: policy.DurabilityNone}))
-	require.NoError(t, ts.CreateShard(ctx, keyspace, shard))
-	require.NoError(t, ts.CreateTablet(ctx, primaryTablet))
-	require.NoError(t, ts.CreateTablet(ctx, replicaTablet))
-	_, err := ts.UpdateShardFields(ctx, keyspace, shard, func(si *topo.ShardInfo) error {
-		si.PrimaryAlias = primaryAlias
-		si.PrimaryTermStartTime = primaryTablet.PrimaryTermStartTime
-		return nil
-	})
-	require.NoError(t, err)
-
-	const primaryKey, replicaKey = "zone1-0000000100", "zone2-0000000101"
-	pos := replication.EncodePosition(replication.MustParsePosition("MySQL56", "16b1039f-22b6-11ed-b765-0a43f95f28a3:1"))
-	fakeTmc := &testutil.TabletManagerClient{
-		PingResults: map[string]error{primaryKey: nil},
-		GetGlobalStatusVarsResults: map[string]struct {
-			Statuses map[string]string
-			Error    error
-		}{primaryKey: {Statuses: map[string]string{}}, replicaKey: {Statuses: map[string]string{}}},
-		FullStatusResult: &replicationdatapb.FullStatus{
-			PrimaryStatus:     &replicationdatapb.PrimaryStatus{Position: pos},
-			ReplicationStatus: &replicationdatapb.Status{Position: pos},
+	tests := []struct {
+		name                     string
+		preventCrossCellFailover bool
+		wantSuccess              bool
+		wantSuccessor            string
+	}{
+		{
+			name:                     "cross-cell allowed promotes zone2 replica",
+			preventCrossCellFailover: false,
+			wantSuccess:              true,
+			wantSuccessor:            "zone2-0000000101",
 		},
-		PrimaryPositionResults: map[string]struct {
-			Position string
-			Error    error
-		}{primaryKey: {Position: pos}},
-		SetReplicationSourceResults: map[string]error{primaryKey: nil, replicaKey: nil},
-		DemotePrimaryResults: map[string]struct {
-			Status *replicationdatapb.PrimaryStatus
-			Error  error
-		}{primaryKey: {Status: &replicationdatapb.PrimaryStatus{Position: pos}}},
-		WaitForPositionResults:         map[string]map[string]error{replicaKey: {pos: nil}},
-		PopulateReparentJournalResults: map[string]error{replicaKey: nil},
-		PromoteReplicaResults: map[string]struct {
-			Result string
-			Error  error
-		}{replicaKey: {Result: pos}},
+		{
+			name:                     "cross-cell prevented skips zone2 replica",
+			preventCrossCellFailover: true,
+			wantSuccess:              false,
+			wantSuccessor:            "<nil>",
+		},
 	}
-	tmc = fakeTmc
 
-	analysis := &inst.DetectionAnalysis{
-		Analysis:              inst.IncapacitatedPrimary,
-		AnalyzedInstanceAlias: primaryAlias,
-		AnalyzedKeyspace:      keyspace,
-		AnalyzedShard:         shard,
-		LastCheckValid:        true,
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			prevPrevent := config.GetPreventCrossCellFailover()
+			config.SetPreventCrossCellFailover(tc.preventCrossCellFailover)
+			t.Cleanup(func() { config.SetPreventCrossCellFailover(prevPrevent) })
+
+			prevERS := config.ERSEnabled()
+			config.SetERSEnabled(false)
+			t.Cleanup(func() { config.SetERSEnabled(prevERS) })
+
+			oldTs, oldTmc := ts, tmc
+			t.Cleanup(func() {
+				ts = oldTs
+				tmc = oldTmc
+			})
+
+			db.ClearVTOrcDatabase()
+			t.Cleanup(db.ClearVTOrcDatabase)
+
+			const keyspace, shard = "ks_incap_xcell", "0"
+			primaryAlias := &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}
+			replicaAlias := &topodatapb.TabletAlias{Cell: "zone2", Uid: 101}
+			primaryTablet := &topodatapb.Tablet{
+				Alias:                primaryAlias,
+				Hostname:             "localhost",
+				MysqlHostname:        "localhost",
+				MysqlPort:            6709,
+				Keyspace:             keyspace,
+				Shard:                shard,
+				Type:                 topodatapb.TabletType_PRIMARY,
+				PrimaryTermStartTime: &vttimepb.Time{Seconds: 1},
+				PortMap:              map[string]int32{"vt": 15000, "grpc": 16000},
+			}
+			replicaTablet := &topodatapb.Tablet{
+				Alias:         replicaAlias,
+				Hostname:      "localhost",
+				MysqlHostname: "localhost",
+				MysqlPort:     6710,
+				Keyspace:      keyspace,
+				Shard:         shard,
+				Type:          topodatapb.TabletType_REPLICA,
+				PortMap:       map[string]int32{"vt": 15001, "grpc": 16001},
+			}
+			require.NoError(t, inst.SaveTablet(primaryTablet))
+			require.NoError(t, inst.SaveTablet(replicaTablet))
+
+			ctx := t.Context()
+			ts = memorytopo.NewServer(ctx, "zone1", "zone2")
+			t.Cleanup(ts.Close)
+			require.NoError(t, ts.CreateKeyspace(ctx, keyspace, &topodatapb.Keyspace{DurabilityPolicy: policy.DurabilityNone}))
+			require.NoError(t, ts.CreateShard(ctx, keyspace, shard))
+			require.NoError(t, ts.CreateTablet(ctx, primaryTablet))
+			require.NoError(t, ts.CreateTablet(ctx, replicaTablet))
+			_, err := ts.UpdateShardFields(ctx, keyspace, shard, func(si *topo.ShardInfo) error {
+				si.PrimaryAlias = primaryAlias
+				si.PrimaryTermStartTime = primaryTablet.PrimaryTermStartTime
+				return nil
+			})
+			require.NoError(t, err)
+
+			const primaryKey, replicaKey = "zone1-0000000100", "zone2-0000000101"
+			pos := replication.EncodePosition(replication.MustParsePosition("MySQL56", "16b1039f-22b6-11ed-b765-0a43f95f28a3:1"))
+			fakeTmc := &testutil.TabletManagerClient{
+				PingResults: map[string]error{primaryKey: nil},
+				GetGlobalStatusVarsResults: map[string]struct {
+					Statuses map[string]string
+					Error    error
+				}{primaryKey: {Statuses: map[string]string{}}, replicaKey: {Statuses: map[string]string{}}},
+				FullStatusResult: &replicationdatapb.FullStatus{
+					PrimaryStatus:     &replicationdatapb.PrimaryStatus{Position: pos},
+					ReplicationStatus: &replicationdatapb.Status{Position: pos},
+				},
+				PrimaryPositionResults: map[string]struct {
+					Position string
+					Error    error
+				}{primaryKey: {Position: pos}},
+				SetReplicationSourceResults: map[string]error{primaryKey: nil, replicaKey: nil},
+				DemotePrimaryResults: map[string]struct {
+					Status *replicationdatapb.PrimaryStatus
+					Error  error
+				}{primaryKey: {Status: &replicationdatapb.PrimaryStatus{Position: pos}}},
+				WaitForPositionResults:         map[string]map[string]error{replicaKey: {pos: nil}},
+				PopulateReparentJournalResults: map[string]error{replicaKey: nil},
+				PromoteReplicaResults: map[string]struct {
+					Result string
+					Error  error
+				}{replicaKey: {Result: pos}},
+			}
+			tmc = fakeTmc
+
+			analysis := &inst.DetectionAnalysis{
+				Analysis:              inst.IncapacitatedPrimary,
+				AnalyzedInstanceAlias: primaryAlias,
+				AnalyzedKeyspace:      keyspace,
+				AnalyzedShard:         shard,
+				LastCheckValid:        true,
+			}
+			attempted, topologyRecovery, err := recoverIncapacitatedPrimary(ctx, analysis, log.NewPrefixedLogger("test"))
+			require.NoError(t, err)
+			require.True(t, attempted)
+			require.NotNil(t, topologyRecovery)
+			assert.Equal(t, tc.wantSuccess, topologyRecovery.IsSuccessful)
+			assert.Equal(t, tc.wantSuccessor, topoproto.TabletAliasString(topologyRecovery.SuccessorAlias))
+		})
 	}
-	attempted, topologyRecovery, err := recoverIncapacitatedPrimary(ctx, analysis, log.NewPrefixedLogger("test"))
-	require.NoError(t, err)
-	require.True(t, attempted)
-	require.NotNil(t, topologyRecovery)
-	assert.True(t, topologyRecovery.IsSuccessful,
-		"the planned reparent should promote the replica in zone2")
-	assert.Equal(t, replicaKey, topoproto.TabletAliasString(topologyRecovery.SuccessorAlias),
-		"the cross-cell replica should be promoted when --prevent-cross-cell-failover is false")
 }
