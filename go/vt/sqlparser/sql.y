@@ -526,7 +526,7 @@ func markBindVariable(yylex yyLexer, bvar string) {
 %type <namedWindow> named_window
 %type <namedWindows> named_windows_list named_windows_list_opt
 %type <insertAction> insert_or_replace
-%type <str> explain_synonyms show_engine_name show_engine_action
+%type <str> explain_synonyms show_engine_name show_engine_keyword_name show_engine_action
 %type <partitionOption> partitions_options_opt partitions_options_beginning
 %type <partitionDefinitionOptions> partition_definition_attribute_list_opt
 %type <subPartition> subpartition_opt
@@ -5240,26 +5240,34 @@ show_engine_name:
   {
     $$ = "all"
   }
+| show_engine_keyword_name
+  {
+    $$ = formatShowEngineName($1)
+  }
+
+/*
+ * Words that MySQL accepts as an engine name, but that Vitess reads as a
+ * keyword that sql_id doesn't take, such as function names.
+ */
+show_engine_keyword_name:
+  CAST
+| CURDATE
+| CURTIME
 | ESCAPE
-  {
-    $$ = formatShowEngineName(string($1))
-  }
+| EXTRACT
+| JSON_LENGTH
 | NEXT
-  {
-    $$ = formatShowEngineName(string($1))
-  }
+| NOW
 | OFF
-  {
-    $$ = formatShowEngineName(string($1))
-  }
+| POSTPONE
+| REVERT
 | SAVEPOINT
-  {
-    $$ = formatShowEngineName(string($1))
-  }
+| SQL_CACHE
 | SQL_NO_CACHE
-  {
-    $$ = formatShowEngineName(string($1))
-  }
+| SQL_TSI_MICROSECOND
+| SUBSTRING
+| SYSDATE
+| VSTREAM
 
 show_engine_action:
   STATUS
