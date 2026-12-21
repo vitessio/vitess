@@ -62,6 +62,38 @@ func TestWrapInVT15001(t *testing.T) {
 	}
 }
 
+// beginStreamTestQueryService simulates an unreserved begin stream that
+// sends rows and subsequently fails with an UNAVAILABLE error.
+type beginStreamTestQueryService struct {
+	QueryService
+	beginStreamCalls int
+}
+
+func (f *beginStreamTestQueryService) BeginStreamExecute(
+	ctx context.Context,
+	session Session,
+	target *querypb.Target,
+	preQueries []string,
+	query string,
+	bindVars map[string]*querypb.BindVariable,
+	reservedID int64,
+	options *querypb.ExecuteOptions,
+	callback func(*sqltypes.Result) error,
+) (TransactionState, error) {
+	f.beginStreamCalls++
+
+	if err := callback(&sqltypes.Result{
+		Rows: [][]sqltypes.Value{{}},
+	}); err != nil {
+		return TransactionState{}, err
+	}
+
+	return TransactionState{}, vterrors.New(
+		vtrpcpb.Code_UNAVAILABLE,
+		"stream connection lost",
+	)
+}
+
 // reservedStreamTestQueryService simulates a reserved stream that sends rows
 // and subsequently fails with an UNAVAILABLE error.
 type reservedStreamTestQueryService struct {
@@ -205,4 +237,47 @@ func TestReserveBeginStreamExecuteDoesNotRetryAfterRowsDelivered(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorContains(t, err, "stream connection lost")
 	require.Equal(t, 1, fake.reserveBeginStreamCalls)
+}
+
+func TestBeginStreamExecuteDoesNotRetryAfterRowsDelivered(t *testing.T) {
+	ctx := context.Background()
+	fake := &beginStreamTestQueryService{}
+
+	wrapper := func(
+		ctx context.Context,
+		target *querypb.Target,
+		conn QueryService,
+		name string,
+		opts WrapOpts,
+		inner func(context.Context, *querypb.Target, QueryService) (bool, error),
+	) error {
+		canRetry, err := inner(ctx, target, conn)
+
+		if canRetry {
+			_, err = inner(ctx, target, conn)
+		}
+
+		require.False(t, canRetry, "must not retry after rows were delivered")
+		return err
+	}
+
+	ws := Wrap(fake, wrapper)
+
+	_, err := ws.BeginStreamExecute(
+		ctx,
+		nil,
+		nil,
+		nil,
+		"select 1",
+		nil,
+		0, // reservedID = 0: unreserved connection
+		nil,
+		func(*sqltypes.Result) error {
+			return nil
+		},
+	)
+
+	require.Error(t, err)
+	require.ErrorContains(t, err, "stream connection lost")
+	require.Equal(t, 1, fake.beginStreamCalls)
 }

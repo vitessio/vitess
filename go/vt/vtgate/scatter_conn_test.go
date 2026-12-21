@@ -22,10 +22,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/test/utils"
@@ -38,8 +40,12 @@ import (
 	vtgatepb "vitess.io/vitess/go/vt/proto/vtgate"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/srvtopo"
+	"vitess.io/vitess/go/vt/vtenv"
 	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vtgate/engine"
+	"vitess.io/vitess/go/vt/vtgate/evalengine"
 	econtext "vitess.io/vitess/go/vt/vtgate/executorcontext"
+	"vitess.io/vitess/go/vt/vtgate/vindexes"
 	"vitess.io/vitess/go/vt/vttablet/queryservice"
 	"vitess.io/vitess/go/vt/vttablet/sandboxconn"
 )
@@ -968,6 +974,7 @@ type midStreamLossConn struct {
 	failBeforeFirstRow     atomic.Bool
 	failBeginAfterFirstRow atomic.Bool
 
+	streamCount       atomic.Int32
 	reserveCount      atomic.Int32
 	beginCount        atomic.Int32
 	reserveBeginCount atomic.Int32
@@ -986,6 +993,7 @@ func (c *midStreamLossConn) StreamExecute(
 	options *querypb.ExecuteOptions,
 	callback func(*sqltypes.Result) error,
 ) error {
+	c.streamCount.Add(1)
 	// Simulate connection loss before delivering any rows.
 	if c.failBeforeFirstRow.CompareAndSwap(true, false) {
 		return c.streamErr
@@ -1828,7 +1836,7 @@ func TestStreamExecuteMultiBeginStreamExecuteLostMidStream(t *testing.T) {
 		Cell:       "aa",
 	}
 
-	// Existing reserved connection, but no active transaction.
+	// The session is starting a transaction on an existing reserved connection.
 	// This makes actionInfo select the "begin" action.
 	session := econtext.NewSafeSession(&vtgatepb.Session{
 		InTransaction: true,
@@ -1990,4 +1998,277 @@ func TestStreamExecuteMultiBeginStreamExecuteLostBeforeFirstRowRetries(t *testin
 	// Begin is called once, followed by one ReserveBegin retry.
 	assert.Equal(t, int32(1), conn.beginCount.Load())
 	assert.Equal(t, int32(1), conn.reserveBeginCount.Load())
+}
+
+func TestJoinStreamExecuteDoesNotRetryAfterRowsConsumed(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+
+	keyspace := "TestJoinStreamExecuteDoesNotRetryAfterRowsConsumed"
+	createSandbox(keyspace)
+
+	hc := discovery.NewFakeHealthCheck(nil)
+	sc := newTestScatterConn(
+		ctx,
+		hc,
+		newSandboxForCells(ctx, []string{"aa"}),
+		"aa",
+	)
+
+	conn := &midStreamLossConn{
+		streamErr: sqlerror.NewSQLError(
+			sqlerror.CRServerGone,
+			sqlerror.SSUnknownSQLState,
+			"lost connection",
+		),
+	}
+
+	hc.AddFakeTablet(
+		"aa", "0", 1, keyspace, "0",
+		topodatapb.TabletType_REPLICA,
+		true, 1, nil,
+		func(tablet *topodatapb.Tablet) queryservice.QueryService {
+			conn.SandboxConn = sandboxconn.NewSandboxConn(tablet)
+			return conn
+		},
+	)
+	tablet := conn.Tablet()
+
+	target := &querypb.Target{
+		Keyspace:   keyspace,
+		Shard:      "0",
+		TabletType: topodatapb.TabletType_REPLICA,
+		Cell:       "aa",
+	}
+
+	rss := []*srvtopo.ResolvedShard{{
+		Target:  target,
+		Gateway: sc.gateway,
+	}}
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{
+		InReservedConn: true,
+		ShardSessions: []*vtgatepb.Session_ShardSession{{
+			Target:      target,
+			TabletAlias: tablet.Alias,
+			ReservedId:  123,
+		}},
+	})
+	vcursor := &retryTestVCursor{
+		sc:      sc,
+		session: session,
+		rss:     rss,
+	}
+
+	leftFields := sqltypes.MakeTestFields("col1|col2", "int64|varchar")
+	left := engine.NewRowsPrimitive(
+		[][]sqltypes.Value{
+			sqltypes.MakeTestResult(leftFields, "1|a").Rows[0],
+		},
+		leftFields,
+	)
+
+	right := engine.NewRoute(
+		engine.ByDestination,
+		&vindexes.Keyspace{Name: keyspace, Sharded: true},
+		"select id from test_table",
+		"",
+	)
+	right.TargetDestination = key.DestinationShard("0")
+
+	join := &engine.Join{
+		Opcode: engine.InnerJoin,
+		Left:   left,
+		Right:  right,
+		Cols:   []int{-1, 1},
+		Vars:   map[string]int{"bv": 1},
+	}
+
+	conn.failNext.Store(true)
+
+	var consumedRows []string
+	err := join.TryStreamExecute(
+		ctx,
+		vcursor,
+		nil,
+		true,
+		func(result *sqltypes.Result) error {
+			if result == nil {
+				return nil
+			}
+			for _, row := range result.Rows {
+				consumedRows = append(consumedRows, row[0].ToString()+"|"+row[1].ToString())
+			}
+			result.Rows = nil
+			return nil
+		},
+	)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "lost connection")
+	assert.Equal(t, []string{"1|1"}, consumedRows)
+	assert.Equal(t, int32(1), conn.streamCount.Load())
+}
+
+func TestLimitStreamExecuteDoesNotRetryAfterRowsConsumed(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+
+	keyspace := "TestLimitStreamExecuteDoesNotRetryAfterRowsConsumed"
+	createSandbox(keyspace)
+
+	hc := discovery.NewFakeHealthCheck(nil)
+	sc := newTestScatterConn(
+		ctx,
+		hc,
+		newSandboxForCells(ctx, []string{"aa"}),
+		"aa",
+	)
+
+	conn := &midStreamLossConn{
+		streamErr: sqlerror.NewSQLError(
+			sqlerror.CRServerGone,
+			sqlerror.SSUnknownSQLState,
+			"lost connection",
+		),
+	}
+
+	hc.AddFakeTablet(
+		"aa", "0", 1, keyspace, "0",
+		topodatapb.TabletType_REPLICA,
+		true, 1, nil,
+		func(tablet *topodatapb.Tablet) queryservice.QueryService {
+			conn.SandboxConn = sandboxconn.NewSandboxConn(tablet)
+			return conn
+		},
+	)
+	tablet := conn.Tablet()
+
+	target := &querypb.Target{
+		Keyspace:   keyspace,
+		Shard:      "0",
+		TabletType: topodatapb.TabletType_REPLICA,
+		Cell:       "aa",
+	}
+
+	rss := []*srvtopo.ResolvedShard{{
+		Target:  target,
+		Gateway: sc.gateway,
+	}}
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{
+		InReservedConn: true,
+		ShardSessions: []*vtgatepb.Session_ShardSession{{
+			Target:      target,
+			TabletAlias: tablet.Alias,
+			ReservedId:  123,
+		}},
+	})
+
+	vcursor := &retryTestVCursor{
+		sc:      sc,
+		session: session,
+		rss:     rss,
+	}
+
+	route := engine.NewRoute(
+		engine.ByDestination,
+		&vindexes.Keyspace{Name: keyspace, Sharded: true},
+		"select id from test_table",
+		"",
+	)
+	route.TargetDestination = key.DestinationShard("0")
+
+	limit := &engine.Limit{
+		Count: evalengine.NewLiteralInt(10),
+		Input: route,
+	}
+
+	conn.failNext.Store(true)
+
+	var consumedRows []string
+	err := limit.TryStreamExecute(
+		ctx,
+		vcursor,
+		nil,
+		true,
+		func(result *sqltypes.Result) error {
+			if result == nil {
+				return nil
+			}
+			for _, row := range result.Rows {
+				consumedRows = append(consumedRows, row[0].ToString())
+			}
+			result.Rows = nil
+			return nil
+		},
+	)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "lost connection")
+	assert.Equal(t, []string{"1"}, consumedRows)
+	assert.Equal(t, int32(1), conn.streamCount.Load())
+}
+
+type retryTestVCursor struct {
+	engine.VCursor
+	sc      *ScatterConn
+	session *econtext.SafeSession
+	rss     []*srvtopo.ResolvedShard
+}
+
+func (vc *retryTestVCursor) StreamExecutePrimitive(
+	ctx context.Context,
+	primitive engine.Primitive,
+	bindVars map[string]*querypb.BindVariable,
+	wantfields bool,
+	callback func(*sqltypes.Result) error,
+) error {
+	return primitive.TryStreamExecute(ctx, vc, bindVars, wantfields, callback)
+}
+
+func (vc *retryTestVCursor) ResolveDestinations(
+	ctx context.Context,
+	keyspace string,
+	ids []*querypb.Value,
+	destinations []key.ShardDestination,
+) ([]*srvtopo.ResolvedShard, [][]*querypb.Value, error) {
+	return vc.rss, nil, nil
+}
+
+func (vc *retryTestVCursor) StreamExecuteMulti(
+	ctx context.Context,
+	primitive engine.Primitive,
+	query string,
+	rss []*srvtopo.ResolvedShard,
+	bindVars []map[string]*querypb.BindVariable,
+	rollbackOnError, autocommit, fetchLastInsertID bool,
+	callback func(*sqltypes.Result) error,
+) []error {
+	return vc.sc.StreamExecuteMulti(
+		ctx,
+		primitive,
+		query,
+		rss,
+		bindVars,
+		vc.session,
+		autocommit,
+		callback,
+		nullResultsObserver{},
+		fetchLastInsertID,
+	)
+}
+
+func (vc *retryTestVCursor) ConnCollation() collations.ID {
+	return collations.MySQL8().DefaultConnectionCharset()
+}
+
+func (vc *retryTestVCursor) TimeZone() *time.Location {
+	return time.UTC
+}
+
+func (vc *retryTestVCursor) SQLMode() string {
+	return ""
+}
+
+func (vc *retryTestVCursor) Environment() *vtenv.Environment {
+	return vtenv.NewTestEnv()
 }
