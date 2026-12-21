@@ -404,9 +404,8 @@ VTTablet now refuses a statement that it sends to MySQL as the client wrote it w
 
 - These statements fail when they contain `/*!` or `/*M!`, even inside a quoted string or identifier: the `SHOW` forms that VTTablet sends as written, such as the `SHOW /*!40100 ENGINE*/ INNODB STATUS` that Percona Toolkit and innotop send; `OPTIMIZE` and `REPAIR`, for example with `/*!40000 NO_WRITE_TO_BINLOG */`; `DO`; `LOAD DATA`; DDL that Vitess parses only partially; `UNLOCK TABLES` sent straight to VTTablet; and reserved-connection settings that a gRPC client writes itself.
 - Statements that Vitess sends as SQL generated from the parse are unaffected, including the versioned comments in mysqldump output (`/*!40000 ALTER TABLE … DISABLE KEYS */`, `/*!50001 CREATE … VIEW … */`, `/*!50100 PARTITION BY … */`, `SELECT /*!40001 SQL_NO_CACHE */` and `/*!40101 SET … */`).
-- Names that start with `$`, and the words `cube`, `except`, `intersect`, `io_before_gtids` and `master_ssl_verify_server_cert`, are now backtick-quoted in the SQL that Vitess generates, since MySQL rejects or warns about them unquoted. A result column named after an expression that uses such a name shows the backticks, for example `` `$a` + 1 `` for `$a + 1`.
 
-**Migration**: remove the versioned comment from such statements, or write it out as the statement MySQL should run. The change is in VTTablet, so it takes effect once VTTablet is upgraded.
+**Migration**: remove the versioned comment from such statements, or write it out as the statement MySQL should run. The refusal is in VTTablet and takes effect once VTTablet is upgraded. The parser changes take effect in each of VTGate and VTTablet as soon as it is upgraded.
 
 See [#22540](https://github.com/vitessio/vitess/pull/22540) for details.
 
