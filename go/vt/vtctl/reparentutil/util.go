@@ -176,29 +176,6 @@ func ElectNewPrimary(
 		return nil, vterrors.Errorf(vtrpc.Code_INTERNAL, "cannot find a tablet to reparent to%v", reasonsToInvalidate.String())
 	}
 
-	// Prefer valid candidates in the previous primary's cell and only fall back
-	// to other cells when none remain in-cell.
-	if opts.AllowCrossCellPromotion && primaryCell != "" {
-		inCellTablets := make([]*topodatapb.Tablet, 0, len(validTablets))
-		inCellPositions := make([]*RelayLogPositions, 0, len(tabletPositions))
-		inCellVersions := make([]mysqlctl.ServerVersion, 0, len(mysqlVersions))
-		inCellFlavors := make([]mysqlctl.MySQLFlavor, 0, len(mysqlFlavors))
-		for i, t := range validTablets {
-			if t.Alias.Cell == primaryCell {
-				inCellTablets = append(inCellTablets, t)
-				inCellPositions = append(inCellPositions, tabletPositions[i])
-				inCellVersions = append(inCellVersions, mysqlVersions[i])
-				inCellFlavors = append(inCellFlavors, mysqlFlavors[i])
-			}
-		}
-		if len(inCellTablets) > 0 {
-			validTablets = inCellTablets
-			tabletPositions = inCellPositions
-			mysqlVersions = inCellVersions
-			mysqlFlavors = inCellFlavors
-		}
-	}
-
 	// Use buffer-pool data for tiebreaking only if every valid tablet has it. A missing
 	// entry (e.g. MariaDB, which doesn't expose Innodb_buffer_pool_pages_data) appended as
 	// a zero would unfairly outrank a legitimately low value. We gate on validTablets
@@ -248,6 +225,28 @@ func ElectNewPrimary(
 	}
 
 	elected := validTablets[0]
+
+	// On the catch-up path, prefer a valid candidate in the previous primary's
+	// cell that preserves the sorter's promotion-rule and version-compatibility
+	// choices. On the no-catch-up path, keep the position-first winner so we
+	// never pick a lagging in-cell replica over an ahead cross-cell one.
+	if opts.AllowCrossCellPromotion && primaryCell != "" && !promotesWithoutCatchUp && elected.Alias.Cell != primaryCell {
+		electedRule := policy.PromotionRule(opts.durability, elected)
+		for i := 1; i < len(validTablets); i++ {
+			t := validTablets[i]
+			if t.Alias.Cell != primaryCell {
+				continue
+			}
+			if policy.PromotionRule(opts.durability, t) != electedRule {
+				continue
+			}
+			if len(mysqlVersions) != 0 && mysqlVersions[i].CompareForReplication(mysqlVersions[0]) != 0 {
+				continue
+			}
+			elected = t
+			break
+		}
+	}
 
 	// On the no-catch-up path we ordered by position, so we may have elected a
 	// more-advanced candidate over a lower (more broadly compatible) MySQL version. Warn
