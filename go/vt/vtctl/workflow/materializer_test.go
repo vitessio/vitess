@@ -3848,3 +3848,57 @@ func TestMoveTablesCreateReusesTrafficSwitcher(t *testing.T) {
 
 	assert.Equal(t, int32(len(targetShards)), readWorkflowCalls.Load(), "expected one ReadVReplicationWorkflow call per target shard with no redundant scan")
 }
+
+// TestMoveTablesCreateFindsPreviousJournal verifies that MoveTablesCreate
+// refuses to continue when a source primary holds a resharding journal entry
+// for the migration ID that SwitchTraffic would journal for the new streams.
+func TestMoveTablesCreateFindsPreviousJournal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	ms := &vtctldatapb.MaterializeSettings{
+		Workflow:       "workflow",
+		SourceKeyspace: "sourceks",
+		TargetKeyspace: "targetks",
+		TableSettings: []*vtctldatapb.TableMaterializeSettings{{
+			TargetTable:      "t1",
+			SourceExpression: "select * from t1",
+		}},
+	}
+	targetShards := []string{"-80", "80-"}
+	env := newTestMaterializerEnv(t, ctx, ms, []string{"0"}, targetShards)
+	t.Cleanup(env.close)
+
+	// The migration ID of stream 1 on each target shard of targetks.
+	const wantID = int64(4528384173335605428)
+
+	env.tmc.expectVRQuery(startingSourceTabletUID, fmt.Sprintf(sqlDeleteWorkflow, encodeString("vt_sourceks"), encodeString(ReverseWorkflowName(ms.Workflow))), &sqltypes.Result{})
+	for i := range targetShards {
+		uid := startingTargetTabletUID + i*tabletUIDStep
+		env.tmc.expectFetchAsAllPrivsQuery(uid, getNonEmptyTable, &sqltypes.Result{})
+		env.tmc.expectVRQuery(uid, fmt.Sprintf(sqlDeleteWorkflow, encodeString("vt_targetks"), encodeString(ms.Workflow)), &sqltypes.Result{})
+	}
+
+	var checkedIDs []string
+	env.ws.tmc = &hookTMClient{
+		TabletManagerClient: env.tmc,
+		onVReplicationExec: func(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
+			if id, ok := strings.CutPrefix(query, "select val from _vt.resharding_journal where id="); ok {
+				checkedIDs = append(checkedIDs, id)
+				if id != fmt.Sprint(wantID) {
+					return &querypb.QueryResult{}, nil
+				}
+				return sqltypes.ResultToProto3(sqltypes.MakeTestResult(sqltypes.MakeTestFields("val", "varbinary"), "")), nil
+			}
+			return env.tmc.VReplicationExec(ctx, tablet, query)
+		},
+	}
+
+	_, err := env.ws.MoveTablesCreate(ctx, &vtctldatapb.MoveTablesCreateRequest{
+		Workflow:       ms.Workflow,
+		SourceKeyspace: ms.SourceKeyspace,
+		TargetKeyspace: ms.TargetKeyspace,
+		IncludeTables:  []string{"t1"},
+	})
+	require.ErrorContains(t, err, fmt.Sprintf("found an entry from a previous run for migration id %d", wantID), "checked ids: %v", checkedIDs)
+}
