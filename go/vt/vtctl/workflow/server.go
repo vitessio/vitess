@@ -551,11 +551,6 @@ func (s *Server) loadWorkflowState(ctx context.Context, ts *trafficSwitcher) (*S
 		if state.IsReverse {
 			shards = ts.TargetShards()
 		}
-		if len(shards) == 0 {
-			return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
-				"cannot read the state of workflow %s.%s without its source shards: --ignore-source-keyspace is only supported for MoveTables workflows",
-				targetKeyspace, workflowName)
-		}
 		shard := slices.MinFunc(shards, func(a, b *topo.ShardInfo) int {
 			return cmp.Compare(a.ShardName(), b.ShardName())
 		})
