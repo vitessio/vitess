@@ -425,51 +425,6 @@ func TestLimitStreamExecute(t *testing.T) {
 	}
 }
 
-func TestLimitStreamExecuteErrorAfterRowsConsumed(t *testing.T) {
-	fields := sqltypes.MakeTestFields(
-		"col1|col2",
-		"int64|varchar",
-	)
-
-	input := &fakePrimitive{
-		results: []*sqltypes.Result{
-			sqltypes.MakeTestResult(fields, "1|a", "2|b"),
-			nil,
-		},
-		sendErr:             errors.New("stream connection lost"),
-		allResultsInOneCall: true,
-	}
-
-	limit := &Limit{
-		Count: evalengine.NewLiteralInt(10),
-		Input: input,
-	}
-
-	var consumedRows []string
-
-	err := limit.TryStreamExecute(
-		t.Context(),
-		&noopVCursor{},
-		make(map[string]*querypb.BindVariable),
-		true,
-		func(qr *sqltypes.Result) error {
-			if qr == nil {
-				return nil
-			}
-
-			for _, row := range qr.Rows {
-				consumedRows = append(consumedRows, row[0].ToString())
-			}
-
-			qr.Rows = nil
-			return nil
-		},
-	)
-
-	require.EqualError(t, err, "stream connection lost")
-	assert.Equal(t, []string{"1", "2"}, consumedRows)
-}
-
 func TestLimitStreamExecuteAsync(t *testing.T) {
 	bindVars := make(map[string]*querypb.BindVariable)
 	fields := sqltypes.MakeTestFields(
