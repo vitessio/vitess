@@ -447,13 +447,15 @@ func TestBackupReleasesActionLockWhenPrimaryRestoreHangs(t *testing.T) {
 		hang         func(tm *TabletManager, fake *mysqlctl.FakeMysqlDaemon, factory *memorytopo.Factory)
 		wantErr      string
 		wantSemiSync bool
+		wantTopoType topodatapb.TabletType
 	}{
 		{
 			name: "semi-sync enable",
 			hang: func(tm *TabletManager, fake *mysqlctl.FakeMysqlDaemon, factory *memorytopo.Factory) {
 				tm.MysqlDaemon = &stalledSemiSyncMysqlDaemon{FakeMysqlDaemon: fake}
 			},
-			wantErr: context.DeadlineExceeded.Error(),
+			wantErr:      context.DeadlineExceeded.Error(),
+			wantTopoType: topodatapb.TabletType_BACKUP,
 		},
 		{
 			// The tablet record fails every call, so the PRIMARY write never commits;
@@ -466,6 +468,27 @@ func TestBackupReleasesActionLockWhenPrimaryRestoreHangs(t *testing.T) {
 			},
 			wantErr:      "updating tablet_type",
 			wantSemiSync: true,
+			wantTopoType: topodatapb.TabletType_BACKUP,
+		},
+		{
+			// SetReadOnly runs after the topo type has been updated to PRIMARY;
+			// if it hangs past its budget, the tablet stays BACKUP and non-serving
+			// locally while its topo record says PRIMARY, and releases the lock.
+			name: "read-write restore",
+			hang: func(tm *TabletManager, fake *mysqlctl.FakeMysqlDaemon, factory *memorytopo.Factory) {
+				fake.ReadOnly = true
+				fake.SetReadOnlyFunc = func(ctx context.Context, on bool) error {
+					if !on {
+						<-ctx.Done()
+						return ctx.Err()
+					}
+					fake.ReadOnly = on
+					return nil
+				}
+			},
+			wantErr:      context.DeadlineExceeded.Error(),
+			wantSemiSync: true,
+			wantTopoType: topodatapb.TabletType_PRIMARY,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -509,7 +532,7 @@ func TestBackupReleasesActionLockWhenPrimaryRestoreHangs(t *testing.T) {
 			factory.ClearOperationErrors()
 			ti, err := tm.TopoServer.GetTablet(ctx, tm.Tablet().Alias)
 			require.NoError(t, err)
-			assert.Equal(t, topodatapb.TabletType_BACKUP, ti.Type)
+			assert.Equal(t, tc.wantTopoType, ti.Type)
 		})
 	}
 }
@@ -730,6 +753,15 @@ func TestBackupRestoresPrimaryReadWrite(t *testing.T) {
 		useFakeBackupStorage(t)
 		fake.ReadOnly = false
 		fake.SuperReadOnly.Store(false)
+		readWriteCleared := false
+		fake.SetReadOnlyFunc = func(ctx context.Context, on bool) error {
+			if !on {
+				readWriteCleared = true
+				assert.False(t, qsc.IsServing(), "query service must not be serving before read_only is cleared")
+			}
+			fake.ReadOnly = on
+			return nil
+		}
 		mysqlctl.BackupRestoreEngineMap[primaryDrainEngine] = &duringBackupEngine{
 			FakeBackupEngine: mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine),
 			during: func() {
@@ -742,6 +774,7 @@ func TestBackupRestoresPrimaryReadWrite(t *testing.T) {
 
 		err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{AllowPrimary: true, BackupEngine: new(primaryDrainEngine)})
 		require.NoError(t, err)
+		assert.True(t, readWriteCleared, "SetReadOnly(false) should be called")
 		assert.False(t, fake.SuperReadOnly.Load(), "super_read_only should be false")
 		assert.False(t, fake.ReadOnly, "read_only should be false")
 		assert.Equal(t, topodatapb.TabletType_PRIMARY, tm.Tablet().Type)
