@@ -5481,3 +5481,69 @@ func TestMigrateAllowsSourceEqualsTarget(t *testing.T) {
 	})
 	require.NotContains(t, err.Error(), "source and target keyspace must be different for MoveTables workflows")
 }
+
+// TestWorkflowSwitchTrafficReportsMultiTenantReloadError verifies that when
+// reloading the state of a multi-tenant migration fails after its traffic has
+// switched, the response reports the error instead of vtctld panicking on the
+// missing state.
+func TestWorkflowSwitchTrafficReportsMultiTenantReloadError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	ts, factory := newRecordingTopo(t, ctx, defaultCellName)
+	createKeyspaceShardsAndPrimaries(t, ctx, ts, defaultCellName, "sourceks", []string{"0"}, 100, true)
+	createKeyspaceShardsAndPrimaries(t, ctx, ts, defaultCellName, "targetks", []string{"0"}, 200, true)
+	require.NoError(t, ts.RebuildSrvVSchema(ctx, nil))
+
+	// Fail reading the mirror rules once the switch has rebuilt the
+	// SrvVSchema, which only the state reload after the switch does.
+	var rebuiltAfterSwitch atomic.Bool
+	factory.mu.Lock()
+	factory.onUpdate = func(ctx context.Context, cell, filePath string) {
+		if cell == defaultCellName && filePath == topo.SrvVSchemaFile {
+			rebuiltAfterSwitch.Store(true)
+		}
+	}
+	factory.onGet = func(ctx context.Context, cell, filePath string) error {
+		if filePath == topo.MirrorRulesFile && rebuiltAfterSwitch.Load() {
+			return errors.New("injected mirror rules reload error")
+		}
+		return nil
+	}
+	factory.mu.Unlock()
+
+	baseEnv := newTestEnv(t, ctx, defaultCellName,
+		&testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}},
+		&testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"0"}},
+	)
+	t.Cleanup(baseEnv.close)
+	baseEnv.tmc.expectVRQueryResultOnKeyspaceTablets("targetks", &queryResult{
+		query:  "select vrepl_id, table_name, lastpk from _vt.copy_state where vrepl_id in (1) and id in (select max(id) from _vt.copy_state where vrepl_id in (1) group by vrepl_id, table_name)",
+		result: &querypb.QueryResult{},
+	})
+	baseEnv.tmc.expectVRQueryResultOnKeyspaceTablets("sourceks", &queryResult{
+		query:  "/select val from _vt.resharding_journal.*",
+		result: &querypb.QueryResult{},
+	})
+
+	tmc := &hookTMClient{
+		TabletManagerClient: baseEnv.tmc,
+		onReadWorkflow: func(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
+			resp := makeWorkflowResponse(req.Workflow, "sourceks", []string{"0"}, []string{"t1"})
+			resp.Options = `{"tenant_id":"1"}`
+			return resp, nil
+		},
+	}
+	ws := NewServer(vtenv.NewTestEnv(), ts, tmc)
+
+	resp, err := ws.WorkflowSwitchTraffic(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
+		Keyspace:    "targetks",
+		Workflow:    "mt_tenant_wf",
+		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA},
+		Direction:   int32(DirectionForward),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Contains(t, resp.CurrentState, "Error reloading workflow state after switching traffic:")
+	assert.Contains(t, resp.CurrentState, "injected mirror rules reload error")
+}
