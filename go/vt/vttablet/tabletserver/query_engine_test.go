@@ -168,15 +168,16 @@ func TestLowerCaseTableNamesCheck(t *testing.T) {
 		assert.EqualValues(t, 0, gauge(t))
 	})
 
-	// A failed read resets the gauge to -1 rather than leaving the value that
-	// the engine read when it opened before.
+	// A failed read resets the gauge to -1 rather than leaving the value of an
+	// earlier read. The engine starts with the gauge at 1 instead of being
+	// opened twice, as reopening a QueryEngine races with the plan cache's
+	// maintenance goroutine from the first open (#22255).
 	t.Run("read fails", func(t *testing.T) {
 		db := fakesqldb.New(t)
 		defer db.Close()
 		schematest.AddDefaultQueries(db)
-		db.AddQuery(query, lctnResult(1))
 		qe := newQueryEngine(t, db)
-		openQueryEngine(t, qe)
+		qe.mysqlLowerCaseTableNames.Store(1)
 		require.EqualValues(t, 1, gauge(t))
 
 		db.AddRejectedQuery(query, errors.New("lower_case_table_names unavailable"))
