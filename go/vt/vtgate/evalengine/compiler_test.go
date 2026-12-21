@@ -1734,6 +1734,9 @@ func TestNegateUint64Type(t *testing.T) {
 		{`COALESCE(-column0, 1) + 1`, sqltypes.NULL, `DECIMAL(2)`, `INT64(2)`, sqltypes.Null},
 		{`COALESCE(-column0, 1e0) + 1e0`, big, `FLOAT64(-9.223372036854776e18)`, "", sqltypes.Float64},
 		{`COALESCE(-column0, 1e0) + 1e0`, sqltypes.NULL, `FLOAT64(2)`, "", sqltypes.Float64},
+		{`UNIX_TIMESTAMP(-column0) + 1`, small, `INT64(1)`, "", sqltypes.Int64},
+		// MySQL types this literal as BIGINT, so it is not negated as a UINT64.
+		{`IF(column0, -9223372036854775808, 1)`, small, `INT64(-9223372036854775808)`, "", sqltypes.Int64},
 	}
 
 	venv := vtenv.NewTestEnv()

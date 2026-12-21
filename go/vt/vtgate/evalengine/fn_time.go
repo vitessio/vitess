@@ -1653,6 +1653,9 @@ func dateTimeUnixTimestamp(env *ExpressionEnv, date eval) evalNumeric {
 			case *evalInt64, *evalUint64:
 				return newEvalInt64(0)
 			case *evalDecimal:
+				if d.length == 0 {
+					return newEvalInt64(0)
+				}
 				prec = d.length
 			case *evalBytes:
 				if d.isHexOrBitLiteral() {
