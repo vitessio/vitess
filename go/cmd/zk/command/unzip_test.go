@@ -1,0 +1,50 @@
+/*
+Copyright 2026 The Vitess Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package command
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+// TestUnzipArgs checks that unzip accepts the documented form with a
+// destination path, still accepts the archive alone, and rejects calls
+// with no archive or with extra arguments.
+func TestUnzipArgs(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr bool
+	}{
+		{name: "archive only", args: []string{"zktree.zip"}},
+		{name: "archive and root", args: []string{"zktree.zip", "/"}},
+		{name: "archive and prefix", args: []string{"zktree.zip", "/zk/prefix"}},
+		{name: "no arguments", args: []string{}, wantErr: true},
+		{name: "too many arguments", args: []string{"zktree.zip", "/", "extra"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := Unzip.Args(Unzip, tt.args)
+			if tt.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}

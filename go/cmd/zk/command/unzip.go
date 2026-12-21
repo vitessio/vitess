@@ -30,10 +30,12 @@ import (
 )
 
 var Unzip = &cobra.Command{
-	Use: "unzip <archive> <path>",
+	Use: "unzip <archive> [<path>]",
 	Example: `zk unzip zktree.zip /
 zk unzip zktree.zip /zk/prefix`,
-	Args: cobra.ExactArgs(1),
+	// The destination path is optional. With only the archive, the tree is
+	// restored at its original paths.
+	Args: cobra.RangeArgs(1, 2),
 	RunE: commandUnzip,
 }
 
