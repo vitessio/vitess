@@ -3590,6 +3590,14 @@ func addTabletServerSupportedQueries(db *fakesqldb.DB) {
 				{sqltypes.NewVarBinary("0")},
 			},
 		},
+		"select @@global.lower_case_table_names": {
+			Fields: []*querypb.Field{{
+				Type: sqltypes.Int64,
+			}},
+			Rows: [][]sqltypes.Value{
+				{sqltypes.NewInt64(0)},
+			},
+		},
 		"select @@global.wait_timeout": {
 			Fields: []*querypb.Field{{
 				Type: sqltypes.Uint64,
