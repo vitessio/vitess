@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"path"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -388,6 +389,49 @@ func TestBuildTrafficSwitcherSourceResolution(t *testing.T) {
 		assert.Equal(t, binlogdatapb.MigrationType_SHARDS, sw.MigrationType())
 		assert.Zero(t, factory.getCount("keyspaces/ks/VSchema"))
 	})
+}
+
+// TestBuildTrafficSwitcherReadsSourceShardsConcurrently verifies that
+// buildTrafficSwitcher reads the records of all source shards of another
+// keyspace at once.
+func TestBuildTrafficSwitcherReadsSourceShardsConcurrently(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	sourceShards := []string{"-40", "40-80", "80-c0", "c0-"}
+	ts, factory := newRecordingTopo(t, ctx, defaultCellName)
+	createKeyspaceShardsAndPrimaries(t, ctx, ts, defaultCellName, "sourceks", sourceShards, 100, true)
+	createKeyspaceShardsAndPrimaries(t, ctx, ts, defaultCellName, "targetks", []string{"0"}, 200, true)
+
+	var inFlight atomic.Int32
+	allInFlight := make(chan struct{})
+	factory.mu.Lock()
+	factory.onGet = func(ctx context.Context, cell, filePath string) error {
+		if !strings.HasPrefix(filePath, "keyspaces/sourceks/shards/") {
+			return nil
+		}
+		if inFlight.Add(1) == int32(len(sourceShards)) {
+			close(allInFlight)
+		}
+		select {
+		case <-allInFlight:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	factory.mu.Unlock()
+
+	tmc := &hookTMClient{
+		onReadWorkflow: func(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
+			return makeWorkflowResponse(req.Workflow, "sourceks", sourceShards, []string{"t1"}), nil
+		},
+	}
+	ws := NewServer(vtenv.NewTestEnv(), ts, tmc)
+
+	sw, err := ws.buildTrafficSwitcher(ctx, "targetks", "wf1")
+	require.NoError(t, err)
+	assert.Len(t, sw.sources, len(sourceShards))
 }
 
 // TestBuildTrafficSwitcherValidationErrorsBeforeSourceIO verifies that
