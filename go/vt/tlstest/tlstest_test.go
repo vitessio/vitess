@@ -19,6 +19,7 @@ package tlstest
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -63,8 +64,7 @@ func testClientServer(t *testing.T, combineCerts bool) {
 		clientServerKeyPairs.ServerKey,
 		clientServerKeyPairs.ClientCA,
 		clientServerKeyPairs.ClientCRL,
-		serverCA,
-		tls.VersionTLS12)
+		serverCA)
 	require.NoError(t, err)
 	clientConfig, err := vttls.ClientConfig(
 		vttls.VerifyIdentity,
@@ -72,8 +72,7 @@ func testClientServer(t *testing.T, combineCerts bool) {
 		clientServerKeyPairs.ClientKey,
 		clientServerKeyPairs.ServerCA,
 		clientServerKeyPairs.ServerCRL,
-		clientServerKeyPairs.ServerName,
-		tls.VersionTLS12)
+		clientServerKeyPairs.ServerName)
 	require.NoError(t, err)
 
 	// Create a TLS server listener.
@@ -87,12 +86,21 @@ func testClientServer(t *testing.T, combineCerts bool) {
 
 	//
 	// Positive case: accept on server side, connect a client, send data.
+	// The connection uses TLS 1.3 with Go's default post-quantum hybrid
+	// key exchange, which a TLS 1.2 connection could not.
 	//
 	var clientEG errgroup.Group
 	clientEG.Go(func() error {
 		conn, err := tls.DialWithDialer(dialer, "tcp", addr, clientConfig)
 		if err != nil {
 			return err
+		}
+		state := conn.ConnectionState()
+		if state.Version != tls.VersionTLS13 {
+			return fmt.Errorf("got %s, want TLS 1.3", tls.VersionName(state.Version))
+		}
+		if state.CurveID != tls.X25519MLKEM768 {
+			return fmt.Errorf("got key exchange %s, want %s", state.CurveID, tls.X25519MLKEM768)
 		}
 
 		_, _ = conn.Write([]byte{42})
@@ -125,8 +133,7 @@ func testClientServer(t *testing.T, combineCerts bool) {
 		clientServerKeyPairs.ServerKey,
 		clientServerKeyPairs.ServerCA,
 		clientServerKeyPairs.ServerCRL,
-		clientServerKeyPairs.ServerName,
-		tls.VersionTLS12)
+		clientServerKeyPairs.ServerName)
 	require.NoError(t, err)
 
 	var serverEG errgroup.Group
@@ -147,19 +154,60 @@ func testClientServer(t *testing.T, combineCerts bool) {
 		return nil
 	})
 
-	// When using TLS 1.2, the Dial will fail.
-	// With TLS 1.3, the Dial will succeed and the first Read will fail.
+	// The client finishes its side of a TLS 1.3 handshake before the
+	// server checks its certificate, so the Dial usually succeeds and
+	// the first Read fails.
 	clientConn, err := tls.DialWithDialer(dialer, "tcp", addr, badClientConfig)
-	if err != nil {
-		assert.ErrorContains(t, err, "certificate required")
-		return
+	if err == nil {
+		defer clientConn.Close()
+		require.NoError(t, serverEG.Wait())
+		data := make([]byte, 1)
+		_, err = clientConn.Read(data)
 	}
+	require.ErrorContains(t, err, "certificate required")
 
+	//
+	// Negative cases: a peer that offers only TLS 1.2 is refused, by the
+	// server and by the client.
+	//
+	tls12Client := clientConfig.Clone()
+	tls12Client.MinVersion = tls.VersionTLS12
+	tls12Client.MaxVersion = tls.VersionTLS12
+	serverEG.Go(func() error {
+		conn, err := listener.Accept()
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		if err := conn.(*tls.Conn).Handshake(); err == nil {
+			return errors.New("the server accepted a TLS 1.2 client")
+		}
+		return nil
+	})
+	_, err = tls.DialWithDialer(dialer, "tcp", addr, tls12Client)
+	require.ErrorContains(t, err, "protocol version not supported")
 	require.NoError(t, serverEG.Wait())
 
-	data := make([]byte, 1)
-	_, err = clientConn.Read(data)
-	require.ErrorContains(t, err, "certificate required", "Dial or first Read was expected to fail with 'certificate required'")
+	tls12Server := serverConfig.Clone()
+	tls12Server.MinVersion = tls.VersionTLS12
+	tls12Server.MaxVersion = tls.VersionTLS12
+	tls12Listener, err := tls.Listen("tcp", "127.0.0.1:0", tls12Server)
+	require.NoError(t, err)
+	defer tls12Listener.Close()
+	serverEG.Go(func() error {
+		conn, err := tls12Listener.Accept()
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		if err := conn.(*tls.Conn).Handshake(); err == nil {
+			return errors.New("a TLS 1.3 client completed a handshake with a TLS 1.2 server")
+		}
+		return nil
+	})
+	_, err = tls.DialWithDialer(dialer, "tcp", tls12Listener.Addr().String(), clientConfig)
+	require.ErrorContains(t, err, "protocol version not supported")
+	require.NoError(t, serverEG.Wait())
 }
 
 func getServerConfigWithoutCombinedCerts(keypairs ClientServerKeyPairs) (*tls.Config, error) {
@@ -168,8 +216,7 @@ func getServerConfigWithoutCombinedCerts(keypairs ClientServerKeyPairs) (*tls.Co
 		keypairs.ServerKey,
 		keypairs.ClientCA,
 		keypairs.ClientCRL,
-		"",
-		tls.VersionTLS12)
+		"")
 }
 
 func getServerConfigWithCombinedCerts(keypairs ClientServerKeyPairs) (*tls.Config, error) {
@@ -178,8 +225,7 @@ func getServerConfigWithCombinedCerts(keypairs ClientServerKeyPairs) (*tls.Confi
 		keypairs.ServerKey,
 		keypairs.ClientCA,
 		keypairs.ClientCRL,
-		keypairs.ServerCA,
-		tls.VersionTLS12)
+		keypairs.ServerCA)
 }
 
 func getClientConfig(keypairs ClientServerKeyPairs) (*tls.Config, error) {
@@ -189,8 +235,7 @@ func getClientConfig(keypairs ClientServerKeyPairs) (*tls.Config, error) {
 		keypairs.ClientKey,
 		keypairs.ServerCA,
 		keypairs.ServerCRL,
-		keypairs.ServerName,
-		tls.VersionTLS12)
+		keypairs.ServerName)
 }
 
 func testServerTLSConfigCaching(t *testing.T, getServerConfig func(ClientServerKeyPairs) (*tls.Config, error)) {
@@ -270,8 +315,7 @@ func testNumberOfCertsWithOrWithoutCombining(t *testing.T, numCertsExpected int,
 		clientServerKeyPairs.ServerKey,
 		clientServerKeyPairs.ClientCA,
 		clientServerKeyPairs.ClientCRL,
-		serverCA,
-		tls.VersionTLS12)
+		serverCA)
 	require.NoError(t, err)
 	assert.Len(t, serverConfig.Certificates[0].Certificate, numCertsExpected)
 }
@@ -331,8 +375,7 @@ func TestClientServerWithRevokedServerCert(t *testing.T) {
 		clientServerKeyPairs.RevokedServerKey,
 		clientServerKeyPairs.ClientCA,
 		clientServerKeyPairs.ClientCRL,
-		"",
-		tls.VersionTLS12)
+		"")
 	require.NoError(t, err)
 
 	clientConfig, err := vttls.ClientConfig(
@@ -341,8 +384,7 @@ func TestClientServerWithRevokedServerCert(t *testing.T) {
 		clientServerKeyPairs.ClientKey,
 		clientServerKeyPairs.ServerCA,
 		clientServerKeyPairs.ServerCRL,
-		clientServerKeyPairs.RevokedServerName,
-		tls.VersionTLS12)
+		clientServerKeyPairs.RevokedServerName)
 	require.NoError(t, err)
 
 	assertTLSHandshakeFails(t, serverConfig, clientConfig)
@@ -352,8 +394,7 @@ func TestClientServerWithRevokedServerCert(t *testing.T) {
 		clientServerKeyPairs.RevokedServerKey,
 		clientServerKeyPairs.ClientCA,
 		clientServerKeyPairs.CombinedCRL,
-		"",
-		tls.VersionTLS12)
+		"")
 	require.NoError(t, err)
 
 	clientConfig, err = vttls.ClientConfig(
@@ -362,8 +403,7 @@ func TestClientServerWithRevokedServerCert(t *testing.T) {
 		clientServerKeyPairs.ClientKey,
 		clientServerKeyPairs.ServerCA,
 		clientServerKeyPairs.CombinedCRL,
-		clientServerKeyPairs.RevokedServerName,
-		tls.VersionTLS12)
+		clientServerKeyPairs.RevokedServerName)
 	require.NoError(t, err)
 
 	assertTLSHandshakeFails(t, serverConfig, clientConfig)
@@ -381,8 +421,7 @@ func TestClientServerWithRevokedClientCert(t *testing.T) {
 		clientServerKeyPairs.ServerKey,
 		clientServerKeyPairs.ClientCA,
 		clientServerKeyPairs.ClientCRL,
-		"",
-		tls.VersionTLS12)
+		"")
 	require.NoError(t, err)
 
 	clientConfig, err := vttls.ClientConfig(
@@ -391,8 +430,7 @@ func TestClientServerWithRevokedClientCert(t *testing.T) {
 		clientServerKeyPairs.RevokedClientKey,
 		clientServerKeyPairs.ServerCA,
 		clientServerKeyPairs.ServerCRL,
-		clientServerKeyPairs.ServerName,
-		tls.VersionTLS12)
+		clientServerKeyPairs.ServerName)
 	require.NoError(t, err)
 
 	assertTLSHandshakeFails(t, serverConfig, clientConfig)
@@ -404,8 +442,7 @@ func TestClientServerWithRevokedClientCert(t *testing.T) {
 		clientServerKeyPairs.ServerKey,
 		clientServerKeyPairs.ClientCA,
 		clientServerKeyPairs.CombinedCRL,
-		"",
-		tls.VersionTLS12)
+		"")
 	require.NoError(t, err)
 
 	clientConfig, err = vttls.ClientConfig(
@@ -414,8 +451,7 @@ func TestClientServerWithRevokedClientCert(t *testing.T) {
 		clientServerKeyPairs.RevokedClientKey,
 		clientServerKeyPairs.ServerCA,
 		clientServerKeyPairs.CombinedCRL,
-		clientServerKeyPairs.ServerName,
-		tls.VersionTLS12)
+		clientServerKeyPairs.ServerName)
 	require.NoError(t, err)
 
 	assertTLSHandshakeFails(t, serverConfig, clientConfig)

@@ -319,6 +319,11 @@ func TestPrimaryKeyEquivalentColumns(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			require.NoError(t, env.Mysqld.ExecuteSuperQuery(ctx, tt.ddl))
+			// Drop the table, so that tests that copy every source table, such
+			// as atomic copies, don't stream it.
+			t.Cleanup(func() {
+				require.NoError(t, env.Mysqld.ExecuteSuperQuery(ctx, "drop table "+tt.table))
+			})
 			conn, err := env.Mysqld.GetDbaConnection(ctx)
 			require.NoError(t, err, "could not connect to mysqld: %v", err)
 			defer conn.Close()

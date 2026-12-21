@@ -19,6 +19,7 @@ package experimental
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -28,6 +29,19 @@ import (
 
 	vtadminpb "vitess.io/vitess/go/vt/proto/vtadmin"
 )
+
+// debugVarsClient fetches tablets' /debug/vars. The tablet URL template
+// uses https by default, and its connections require TLS 1.3, as the S3
+// and gRPC clients' do.
+var debugVarsClient = newDebugVarsClient()
+
+// newDebugVarsClient clones http.DefaultTransport to keep its proxy,
+// timeout and HTTP/2 settings, and sets only the minimal TLS version.
+func newDebugVarsClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13}
+	return &http.Client{Transport: transport}
+}
 
 // TabletDebugVarsPassthrough makes a passthrough request to a tablet's
 // /debug/vars route, after looking up the tablet via VTAdmin's GetTablet
@@ -70,7 +84,7 @@ func getDebugVars(ctx context.Context, api *vtadminhttp.API, tablet *vtadminpb.T
 		return nil, err
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := debugVarsClient.Do(req)
 	if err != nil {
 		return nil, err
 	}

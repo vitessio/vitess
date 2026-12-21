@@ -17,16 +17,11 @@ limitations under the License.
 package command
 
 import (
-	"strings"
-
 	"github.com/spf13/cobra"
-	"github.com/spf13/pflag"
 
 	"vitess.io/vitess/go/acl"
 	"vitess.io/vitess/go/cmd/zk/internal/zkfs"
 	"vitess.io/vitess/go/vt/log"
-	"vitess.io/vitess/go/vt/logutil"
-	"vitess.io/vitess/go/vt/servenv"
 	"vitess.io/vitess/go/vt/topo/zk2topo"
 )
 
@@ -45,11 +40,9 @@ there are some slight differences in flag handling.
 Pass the address of the cluster with --server, for example
 zk --server localhost:2181 ls /`,
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-			if err := log.Init(cmd.Flags()); err != nil {
+			if err := log.Init(); err != nil {
 				return err
 			}
-
-			logutil.PurgeLogs()
 
 			// Connect to the server.
 			fs = &zkfs.FS{
@@ -57,9 +50,6 @@ zk --server localhost:2181 ls /`,
 			}
 
 			return nil
-		},
-		PersistentPostRun: func(cmd *cobra.Command, args []string) {
-			logutil.Flush()
 		},
 	}
 )
@@ -71,16 +61,10 @@ func init() {
 	fs.StringVar(&server, "server", server, "server(s) to connect to")
 
 	log.RegisterFlags(fs)
-	logutil.RegisterFlags(fs)
 	acl.RegisterFlags(fs)
 
-	// zk2topo registers its connection flags (--topo-zk-tls-*,
-	// --topo-zk-auth-file, ...) for "zk" through servenv. Only take those:
-	// the other servenv flags (config files, pprof, --version) are not
-	// wired up in this tool.
-	servenv.GetFlagSetFor("zk").VisitAll(func(f *pflag.Flag) {
-		if strings.HasPrefix(f.Name, "topo-zk-") {
-			fs.AddFlag(f)
-		}
-	})
+	// The --topo-zk-* flags, so that the tool can authenticate with
+	// --topo-zk-auth-file and read and write znodes restricted to that
+	// identity. Persistent, so that every subcommand accepts them.
+	zk2topo.RegisterFlags(fs)
 }
