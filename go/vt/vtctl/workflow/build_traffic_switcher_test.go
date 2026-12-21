@@ -505,59 +505,6 @@ func TestBuildTrafficSwitcherValidationErrorsBeforeSourceIO(t *testing.T) {
 	})
 }
 
-// TestBuildTrafficSwitcherSourceResolutionCancelsSiblings verifies that a
-// failed source VSchema read cancels the source primary reads in flight.
-func TestBuildTrafficSwitcherSourceResolutionCancelsSiblings(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-
-	sourceShards := []string{"-40", "40-80", "80-c0", "c0-"}
-	ts, factory := newRecordingTopo(t, ctx, defaultCellName)
-	createKeyspaceShardsAndPrimaries(t, ctx, ts, defaultCellName, "sourceks", sourceShards, 100, true)
-	createKeyspaceShardsAndPrimaries(t, ctx, ts, defaultCellName, "targetks", []string{"0"}, 200, true)
-
-	wantErr := errors.New("source vschema failed")
-	siblingStarted := make(chan struct{})
-	siblingCanceled := make(chan struct{})
-	var startOnce, cancelOnce sync.Once
-
-	factory.mu.Lock()
-	factory.onGet = func(ctx context.Context, cell, filePath string) error {
-		switch filePath {
-		case "tablets/cell-0000000100/Tablet":
-			startOnce.Do(func() { close(siblingStarted) })
-			<-ctx.Done()
-			cancelOnce.Do(func() { close(siblingCanceled) })
-			return ctx.Err()
-		case "keyspaces/sourceks/VSchema":
-			select {
-			case <-siblingStarted:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-			return wantErr
-		default:
-			return nil
-		}
-	}
-	factory.mu.Unlock()
-
-	tmc := &hookTMClient{
-		onReadWorkflow: func(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
-			return makeWorkflowResponse(req.Workflow, "sourceks", sourceShards, []string{"t1"}), nil
-		},
-	}
-	ws := NewServer(vtenv.NewTestEnv(), ts, tmc)
-
-	_, err := ws.buildTrafficSwitcher(ctx, "targetks", "mt_wf")
-	require.ErrorIs(t, err, wantErr)
-	select {
-	case <-siblingCanceled:
-	default:
-		require.Fail(t, "expected the in-flight source primary read to be canceled")
-	}
-}
-
 // TestBuildTrafficSwitcherReadsCellInfoOncePerKeyspace verifies that
 // buildTrafficSwitcher reads the CellInfo of the primaries' cell once for the
 // target keyspace and once for the source keyspace, rather than once per

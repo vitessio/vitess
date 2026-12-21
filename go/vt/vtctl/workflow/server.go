@@ -2641,10 +2641,9 @@ func (s *Server) buildTrafficSwitcher(ctx context.Context, targetKeyspace, workf
 		}
 	}
 
-	sourcePrimaries := make([]*topo.TabletInfo, len(sourceShards))
-	var sourceVSchema *topo.KeyspaceVSchemaInfo
-	eg, egCtx := errgroup.WithContext(ctx)
+	var sourcePrimaries []*topo.TabletInfo
 	if sameKeyspace {
+		sourcePrimaries = make([]*topo.TabletInfo, len(sourceShards))
 		for i, shardName := range meta.sourceShardNames {
 			primary, ok := tgtInfo.primaries[shardName]
 			if !ok {
@@ -2654,20 +2653,13 @@ func (s *Server) buildTrafficSwitcher(ctx context.Context, targetKeyspace, workf
 			sourcePrimaries[i] = primary
 		}
 	} else {
-		eg.Go(func() (err error) {
-			sourcePrimaries, err = sourceTopo.GetPrimaryTablets(egCtx, sourceShards)
-			return err
-		})
-	}
-	eg.Go(func() error {
-		vs, err := sourceTopo.GetVSchema(egCtx, ts.sourceKeyspace)
+		sourcePrimaries, err = sourceTopo.GetPrimaryTablets(ctx, sourceShards)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		sourceVSchema = vs
-		return nil
-	})
-	if err := eg.Wait(); err != nil {
+	}
+	sourceVSchema, err := sourceTopo.GetVSchema(ctx, ts.sourceKeyspace)
+	if err != nil {
 		return nil, err
 	}
 

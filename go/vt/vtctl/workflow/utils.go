@@ -390,9 +390,6 @@ func BuildTargets(ctx context.Context, ts *topo.Server, tmc tmclient.TabletManag
 	eg, egCtx := errgroup.WithContext(ctx)
 	for i, primary := range primaries {
 		eg.Go(func() error {
-			if err := egCtx.Err(); err != nil {
-				return err
-			}
 			wf, err := tmc.ReadVReplicationWorkflow(egCtx, primary.Tablet, &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{
 				Workflow: workflow,
 			})
