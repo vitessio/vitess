@@ -6161,10 +6161,6 @@ expression:
  {
     $$ = &AssignmentExpr{Left: $1, Right: $3}
  }
-| expression MEMBER OF openb expression closeb %prec '='
-  {
-    $$ = &MemberOfExpr{Value: $1, JSONArr: $5}
-  }
 
 null_or_unknown:
   NULL
@@ -6244,6 +6240,10 @@ bit_expr IN col_tuple
 | bit_expr NOT regexp_symbol bit_expr
   {
 	 $$ = &ComparisonExpr{Left: $1, Operator: NotRegexpOp, Right: $4}
+  }
+| bit_expr MEMBER OF openb expression closeb
+  {
+    $$ = &MemberOfExpr{Value: $1, JSONArr: $5}
   }
 | bit_expr %prec EXPRESSION_PREC_SETTER
  {
