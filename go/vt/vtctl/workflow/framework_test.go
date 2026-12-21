@@ -1156,6 +1156,9 @@ type hookTMClient struct {
 
 	// onReadWorkflow replaces ReadVReplicationWorkflow when set.
 	onReadWorkflow func(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error)
+
+	// onVReplicationExec replaces VReplicationExec when set.
+	onVReplicationExec func(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error)
 }
 
 func (h *hookTMClient) ReadVReplicationWorkflow(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
@@ -1163,6 +1166,13 @@ func (h *hookTMClient) ReadVReplicationWorkflow(ctx context.Context, tablet *top
 		return h.onReadWorkflow(ctx, tablet, req)
 	}
 	return h.TabletManagerClient.ReadVReplicationWorkflow(ctx, tablet, req)
+}
+
+func (h *hookTMClient) VReplicationExec(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
+	if h.onVReplicationExec != nil {
+		return h.onVReplicationExec(ctx, tablet, query)
+	}
+	return h.TabletManagerClient.VReplicationExec(ctx, tablet, query)
 }
 
 // createKeyspaceShardsAndPrimaries creates keyspace with one primary tablet

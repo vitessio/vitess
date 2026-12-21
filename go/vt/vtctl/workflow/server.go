@@ -17,6 +17,7 @@ limitations under the License.
 package workflow
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -413,7 +414,20 @@ func (s *Server) getWorkflowState(ctx context.Context, targetKeyspace, workflowN
 		s.Logger().Errorf("buildTrafficSwitcher failed: %v", err)
 		return nil, nil, err
 	}
+	state, err := s.loadWorkflowState(ctx, ts)
+	if err != nil {
+		return nil, nil, err
+	}
+	return ts, state, nil
+}
 
+// loadWorkflowState reads the traffic and mirroring state of the workflow of
+// ts from the routing rules and serving graphs. It reads the shard that shows
+// whether writes have switched again, because the shard records in ts predate
+// any traffic switch.
+func (s *Server) loadWorkflowState(ctx context.Context, ts *trafficSwitcher) (*State, error) {
+	targetKeyspace := ts.TargetKeyspaceName()
+	workflowName := ts.WorkflowName()
 	state := &State{
 		Workflow:           workflowName,
 		SourceKeyspace:     ts.SourceKeyspaceName(),
@@ -423,7 +437,7 @@ func (s *Server) getWorkflowState(ctx context.Context, targetKeyspace, workflowN
 
 	if ts.workflowType == binlogdatapb.VReplicationWorkflowType_CreateLookupIndex {
 		// Nothing left to do.
-		return ts, state, nil
+		return state, nil
 	}
 
 	var sourceKeyspace string
@@ -443,12 +457,14 @@ func (s *Server) getWorkflowState(ctx context.Context, targetKeyspace, workflowN
 	} else {
 		sourceKeyspace = state.SourceKeyspace
 	}
+
+	var err error
 	if ts.MigrationType() == binlogdatapb.MigrationType_TABLES {
 		state.WorkflowType = TypeMoveTables
 
 		// We assume a consistent state, so only choose routing rule for one table.
 		if len(ts.Tables()) == 0 {
-			return nil, nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "no tables in workflow %s.%s", targetKeyspace, workflowName)
+			return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "no tables in workflow %s.%s", targetKeyspace, workflowName)
 		}
 		table := ts.Tables()[0]
 
@@ -456,12 +472,12 @@ func (s *Server) getWorkflowState(ctx context.Context, targetKeyspace, workflowN
 			// Deduce which traffic has been switched by looking at the current keyspace routing rules.
 			err := updateKeyspaceRoutingState(ctx, ts.TopoServer(), sourceKeyspace, targetKeyspace, state)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 		} else if ts.isPartialMigration { // shard level traffic switching is all or nothing
 			shardRoutingRules, err := s.ts.GetShardRoutingRules(ctx)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 
 			rules := shardRoutingRules.Rules
@@ -478,15 +494,15 @@ func (s *Server) getWorkflowState(ctx context.Context, targetKeyspace, workflowN
 		} else {
 			state.RdonlyCellsSwitched, state.RdonlyCellsNotSwitched, err = s.GetCellsWithTableReadsSwitched(ctx, sourceKeyspace, targetKeyspace, table, topodatapb.TabletType_RDONLY)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			state.ReplicaCellsSwitched, state.ReplicaCellsNotSwitched, err = s.GetCellsWithTableReadsSwitched(ctx, sourceKeyspace, targetKeyspace, table, topodatapb.TabletType_REPLICA)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			globalRules, err := topotools.GetRoutingRules(ctx, ts.TopoServer())
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			for _, table := range ts.Tables() {
 				// If a rule for the primary tablet type exists for any table and points to the target keyspace,
@@ -501,7 +517,7 @@ func (s *Server) getWorkflowState(ctx context.Context, targetKeyspace, workflowN
 		}
 		mirrorRules, err := topotools.GetMirrorRules(ctx, ts.TopoServer())
 		if err != nil {
-			return nil, nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "failed to get mirror rules: %v", err)
+			return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "failed to get mirror rules: %v", err)
 		}
 		for _, table := range ts.Tables() {
 			// If a rule for the primary tablet type exists (= no @primary
@@ -531,21 +547,29 @@ func (s *Server) getWorkflowState(ctx context.Context, targetKeyspace, workflowN
 		state.WorkflowType = TypeReshard
 
 		// We assume a consistent state, so only choose one shard.
-		var shard *topo.ShardInfo
+		shards := ts.SourceShards()
 		if state.IsReverse {
-			shard = ts.TargetShards()[0]
-		} else {
-			shard = ts.SourceShards()[0]
+			shards = ts.TargetShards()
+		}
+		if len(shards) == 0 {
+			return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "no shards found for workflow %s.%s", targetKeyspace, ts.WorkflowName())
+		}
+		shard := slices.MinFunc(shards, func(a, b *topo.ShardInfo) int {
+			return cmp.Compare(a.ShardName(), b.ShardName())
+		})
+		shard, err = s.ts.GetShard(ctx, targetKeyspace, shard.ShardName())
+		if err != nil {
+			return nil, err
 		}
 
 		state.RdonlyCellsSwitched, state.RdonlyCellsNotSwitched, err = s.GetCellsWithShardReadsSwitched(ctx, targetKeyspace, shard, topodatapb.TabletType_RDONLY)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 
 		state.ReplicaCellsSwitched, state.ReplicaCellsNotSwitched, err = s.GetCellsWithShardReadsSwitched(ctx, targetKeyspace, shard, topodatapb.TabletType_REPLICA)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 
 		if !shard.IsPrimaryServing {
@@ -556,7 +580,7 @@ func (s *Server) getWorkflowState(ctx context.Context, targetKeyspace, workflowN
 		state.WorkflowType = TypeMigrate
 	}
 
-	return ts, state, nil
+	return state, nil
 }
 
 func validateMoveTablesSourceKeyspace(ts *trafficSwitcher) error {
@@ -1330,25 +1354,15 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 		}
 	}
 
-	tabletShards, err := s.collectTargetStreams(ctx, mz)
-	if err != nil {
-		return nil, err
-	}
-
-	migrationID, err := getMigrationID(targetKeyspace, tabletShards)
-	if err != nil {
-		return nil, err
-	}
-
 	if mz.ms.ExternalCluster == "" {
-		exists, tablets, err := s.checkIfPreviousJournalExists(ctx, mz, migrationID)
+		exists, tablets, err := s.checkIfPreviousJournalExists(ctx, mz, ts.id)
 		if err != nil {
 			return nil, err
 		}
 		if exists {
-			s.Logger().Errorf("Found a previous journal entry for %d", migrationID)
+			s.Logger().Errorf("Found a previous journal entry for %d", ts.id)
 			msg := fmt.Sprintf("found an entry from a previous run for migration id %d in _vt.resharding_journal on tablets %s, ",
-				migrationID, strings.Join(tablets, ","))
+				ts.id, strings.Join(tablets, ","))
 			msg += fmt.Sprintf("please review and delete it before proceeding and then start the workflow using: MoveTables --workflow %s --target-keyspace %s start",
 				req.Workflow, req.TargetKeyspace)
 			return nil, vterrors.New(vtrpcpb.Code_INTERNAL, msg)
@@ -1364,11 +1378,7 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 	for _, shard := range mz.targetShards {
 		targetShards = append(targetShards, shard.ShardName())
 	}
-	return s.WorkflowStatus(ctx, &vtctldatapb.WorkflowStatusRequest{
-		Keyspace: targetKeyspace,
-		Workflow: req.Workflow,
-		Shards:   targetShards,
-	})
+	return s.workflowStatus(ctx, ts, targetShards)
 }
 
 func validateRoutingRuleFlags(req *vtctldatapb.MoveTablesCreateRequest, mz *materializer) error {
@@ -1852,13 +1862,26 @@ func reverseTargetShardsRoutedToSource(srr map[string]string, ts ITrafficSwitche
 }
 
 func (s *Server) WorkflowStatus(ctx context.Context, req *vtctldatapb.WorkflowStatusRequest) (*vtctldatapb.WorkflowStatusResponse, error) {
-	ts, state, err := s.getWorkflowState(ctx, req.Keyspace, req.Workflow)
+	ts, err := s.buildTrafficSwitcher(ctx, req.Keyspace, req.Workflow)
 	if err != nil {
+		s.Logger().Errorf("buildTrafficSwitcher failed: %v", err)
 		return nil, vterrors.Wrapf(err, "failed to get workflow state for %s.%s workflow", req.Keyspace, req.Workflow)
+	}
+	return s.workflowStatus(ctx, ts, req.Shards)
+}
+
+// workflowStatus returns the status of the workflow of ts on the given target
+// shards, or on all of them if shards is empty.
+func (s *Server) workflowStatus(ctx context.Context, ts *trafficSwitcher, shards []string) (*vtctldatapb.WorkflowStatusResponse, error) {
+	keyspace := ts.TargetKeyspaceName()
+	workflowName := ts.WorkflowName()
+	state, err := s.loadWorkflowState(ctx, ts)
+	if err != nil {
+		return nil, vterrors.Wrapf(err, "failed to get workflow state for %s.%s workflow", keyspace, workflowName)
 	}
 	copyProgress, err := s.getCopyProgress(ctx, ts)
 	if err != nil {
-		return nil, vterrors.Wrapf(err, "failed to get copy progress for %s.%s workflow", req.Keyspace, req.Workflow)
+		return nil, vterrors.Wrapf(err, "failed to get copy progress for %s.%s workflow", keyspace, workflowName)
 	}
 	resp := &vtctldatapb.WorkflowStatusResponse{
 		TrafficState: state.String(),
@@ -1896,7 +1919,7 @@ func (s *Server) WorkflowStatus(ctx context.Context, req *vtctldatapb.WorkflowSt
 		}
 	}
 
-	workflow, err := s.GetWorkflow(ctx, req.Keyspace, req.Workflow, false, req.Shards)
+	workflow, err := s.GetWorkflow(ctx, keyspace, workflowName, false, shards)
 	if err != nil {
 		return nil, err
 	}
@@ -1917,12 +1940,12 @@ func (s *Server) WorkflowStatus(ctx context.Context, req *vtctldatapb.WorkflowSt
 		}
 		// We want to use target keyspace/shard as the map key for the
 		// response, e.g. customer/-80.
-		ksShard := fmt.Sprintf("%s/%s", req.Keyspace, keyParts[0])
+		ksShard := fmt.Sprintf("%s/%s", keyspace, keyParts[0])
 		resp.ShardStreams[ksShard] = &vtctldatapb.WorkflowStatusResponse_ShardStreams{}
 		resp.ShardStreams[ksShard].Streams = make([]*vtctldatapb.WorkflowStatusResponse_ShardStreamState, len(streams))
 		for i, st := range streams {
 			info := []string{}
-			ts := &vtctldatapb.WorkflowStatusResponse_ShardStreamState{}
+			streamState := &vtctldatapb.WorkflowStatusResponse_ShardStreamState{}
 			if st.State == binlogdatapb.VReplicationWorkflowState_Error.String() {
 				info = append(info, st.Message)
 			} else if st.Position == "" {
@@ -1942,13 +1965,13 @@ func (s *Server) WorkflowStatus(ctx context.Context, req *vtctldatapb.WorkflowSt
 					info = append(info, fmt.Sprintf("; Tx time: %s.", time.Unix(st.TransactionTimestamp.Seconds, 0).Format(time.ANSIC)))
 				}
 			}
-			ts.Id = int32(st.Id)
-			ts.Tablet = st.Tablet
-			ts.SourceShard = fmt.Sprintf("%s/%s", st.BinlogSource.Keyspace, st.BinlogSource.Shard)
-			ts.Position = st.Position
-			ts.Status = st.State
-			ts.Info = strings.Join(info, "; ")
-			resp.ShardStreams[ksShard].Streams[i] = ts
+			streamState.Id = int32(st.Id)
+			streamState.Tablet = st.Tablet
+			streamState.SourceShard = fmt.Sprintf("%s/%s", st.BinlogSource.Keyspace, st.BinlogSource.Shard)
+			streamState.Position = st.Position
+			streamState.Status = st.State
+			streamState.Info = strings.Join(info, "; ")
+			resp.ShardStreams[ksShard].Streams[i] = streamState
 		}
 	}
 
@@ -2191,34 +2214,6 @@ func (s *Server) addTablesToVSchema(ctx context.Context, sourceKeyspace string, 
 		}
 	}
 	return nil
-}
-
-func (s *Server) collectTargetStreams(ctx context.Context, mz *materializer) ([]string, error) {
-	var shardTablets []string
-	var mu sync.Mutex
-	err := forAllShards(mz.targetShards, func(target *topo.ShardInfo) error {
-		var err error
-		targetPrimary, err := s.ts.GetTablet(ctx, target.PrimaryAlias)
-		if err != nil {
-			return vterrors.Wrapf(err, "GetTablet(%v) failed", target.PrimaryAlias)
-		}
-		res, err := s.tmc.ReadVReplicationWorkflow(ctx, targetPrimary.Tablet, &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{
-			Workflow: mz.ms.Workflow,
-		})
-		if err != nil {
-			return vterrors.Wrapf(err, "failed to read vreplication workflow on %+v", targetPrimary.Tablet)
-		}
-		for _, stream := range res.Streams {
-			mu.Lock()
-			shardTablets = append(shardTablets, fmt.Sprintf("%s:%d", target.ShardName(), stream.Id))
-			mu.Unlock()
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return shardTablets, nil
 }
 
 func (s *Server) checkIfPreviousJournalExists(ctx context.Context, mz *materializer, migrationID int64) (bool, []string, error) {
@@ -3091,7 +3086,7 @@ func (s *Server) WorkflowSwitchTraffic(ctx context.Context, req *vtctldatapb.Wor
 		// as a string.
 		resp.StartState = startState.String()
 		s.Logger().Infof("Before reloading workflow state after switching traffic: %+v\n", resp.StartState)
-		_, currentState, err := s.getWorkflowState(ctx, ts.targetKeyspace, ts.workflow)
+		currentState, err := s.loadWorkflowState(ctx, ts)
 		if err == nil && ts.IsMultiTenantMigration() {
 			// Multi-tenant migrations use keyspace routing rules, so we need to update the state
 			// using them.
@@ -3933,11 +3928,9 @@ func (s *Server) WorkflowMirrorTraffic(ctx context.Context, req *vtctldatapb.Wor
 	resp.Summary = fmt.Sprintf("%s was successful for workflow %s.%s", cmd, req.Keyspace, req.Workflow)
 	// Reload the state after the MirrorTraffic operation
 	// and return that as a string.
-	keyspace := req.Keyspace
-	workflow := req.Workflow
 	resp.StartState = startState.String()
 	s.Logger().Infof("Before reloading workflow state after mirror traffic: %+v\n", resp.StartState)
-	_, currentState, err := s.getWorkflowState(ctx, keyspace, workflow)
+	currentState, err := s.loadWorkflowState(ctx, ts)
 	if err != nil {
 		resp.CurrentState = fmt.Sprintf("Error reloading workflow state after mirror traffic: %v", err)
 	} else {
