@@ -552,14 +552,17 @@ func (s *Server) loadWorkflowState(ctx context.Context, ts *trafficSwitcher) (*S
 			shards = ts.TargetShards()
 		}
 		if len(shards) == 0 {
-			return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "no shards found for workflow %s.%s", targetKeyspace, ts.WorkflowName())
+			return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+				"cannot read the state of workflow %s.%s without its source shards: --ignore-source-keyspace is only supported for MoveTables workflows",
+				targetKeyspace, workflowName)
 		}
 		shard := slices.MinFunc(shards, func(a, b *topo.ShardInfo) int {
 			return cmp.Compare(a.ShardName(), b.ShardName())
 		})
-		shard, err = s.ts.GetShard(ctx, targetKeyspace, shard.ShardName())
+		shardName := shard.ShardName()
+		shard, err = s.ts.GetShard(ctx, targetKeyspace, shardName)
 		if err != nil {
-			return nil, err
+			return nil, vterrors.Wrapf(err, "failed to read shard %s/%s", targetKeyspace, shardName)
 		}
 
 		state.RdonlyCellsSwitched, state.RdonlyCellsNotSwitched, err = s.GetCellsWithShardReadsSwitched(ctx, targetKeyspace, shard, topodatapb.TabletType_RDONLY)

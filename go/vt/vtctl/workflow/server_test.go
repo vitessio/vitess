@@ -5762,8 +5762,7 @@ func TestWorkflowMirrorTrafficSkipsSecondBuildScan(t *testing.T) {
 
 // TestGetWorkflowStateReshardWithoutSourceShards verifies that reading the
 // state of a Reshard workflow while ignoring its source keyspace, which leaves
-// the traffic switcher without source shards, returns an error instead of
-// panicking.
+// the traffic switcher without source shards, fails with INVALID_ARGUMENT.
 func TestGetWorkflowStateReshardWithoutSourceShards(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -5787,7 +5786,6 @@ func TestGetWorkflowStateReshardWithoutSourceShards(t *testing.T) {
 	}
 
 	_, _, err := env.ws.getWorkflowState(ctx, "ks", "reshard_wf", IgnoreSourceKeyspace())
-	require.Error(t, err)
-	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
-	assert.ErrorContains(t, err, "no shards found for workflow ks.reshard_wf")
+	require.ErrorContains(t, err, "--ignore-source-keyspace is only supported for MoveTables workflows")
+	assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
 }
