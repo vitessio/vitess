@@ -2865,6 +2865,183 @@
     "plan": "VT12001: unsupported: cross-shard recursive CTE with a column of the CTE in ORDER BY, GROUP BY, PARTITION BY, LIMIT, MATCH or VALUES: cte.id"
   },
   {
+    "comment": "Recursive CTE that cannot be merged, with literal values as its seed and a recursive part routed by a column of the CTE",
+    "query": "with recursive cte as (select 1 as id union all select e.col from cte join user e on e.id = cte.id where cte.id < 10) select id from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select 1 as id union all select e.col from cte join user e on e.id = cte.id where cte.id < 10) select id from cte",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "JoinVars": {
+          "cte_id": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Reference",
+            "Keyspace": {
+              "Name": "main",
+              "Sharded": false
+            },
+            "FieldQuery": "select 1 as id from dual where 1 != 1",
+            "Query": "select 1 as id from dual"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select e.col from `user` as e where 1 != 1",
+            "Query": "select e.col from `user` as e where :cte_id < 10 and e.id = :cte_id",
+            "Values": [
+              ":cte_id"
+            ],
+            "Vindex": "user_index"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, with a reference table as its seed and a recursive part routed by an expression over a column of the CTE in the second column of its vindex",
+    "query": "with recursive cte as (select id, col from ref where id = 1 union all select m.colc, m.cola from cte join multicol_tbl m on m.colc > cte.col and m.cola = 1 and m.colb = cte.id + 1) select id, col from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select id, col from ref where id = 1 union all select m.colc, m.cola from cte join multicol_tbl m on m.colc > cte.col and m.cola = 1 and m.colb = cte.id + 1) select id, col from cte",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "JoinVars": {
+          "cte_col": 1,
+          "cte_id": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Reference",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select id, col from ref where 1 != 1",
+            "Query": "select id, col from ref where id = 1"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select m.colc, m.cola from multicol_tbl as m where 1 != 1",
+            "Query": "select m.colc, m.cola from multicol_tbl as m where m.colc > :cte_col and m.cola = 1 and m.colb = :cte_id + 1",
+            "Values": [
+              "1",
+              ":cte_id + 1"
+            ],
+            "Vindex": "multicolIdx"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.multicol_tbl",
+        "user.ref"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, with literal values as its seed and a recursive part routed by one of the two columns of the CTE in a tuple",
+    "query": "with recursive cte as (select 1 as id, 2 as col union all select e.col, e.id from cte join user e on (e.col, e.id) in ((cte.col, cte.id))) select id, col from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select 1 as id, 2 as col union all select e.col, e.id from cte join user e on (e.col, e.id) in ((cte.col, cte.id))) select id, col from cte",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "JoinVars": {
+          "cte_col": 1,
+          "cte_id": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Reference",
+            "Keyspace": {
+              "Name": "main",
+              "Sharded": false
+            },
+            "FieldQuery": "select 1 as id, 2 as col from dual where 1 != 1",
+            "Query": "select 1 as id, 2 as col from dual"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "MultiEqual",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select e.col, e.id from `user` as e where 1 != 1",
+            "Query": "select e.col, e.id from `user` as e where (e.col, e.id) in ((:cte_col, :cte_id))",
+            "Values": [
+              "(:cte_id)"
+            ],
+            "Vindex": "user_index"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, joined to a derived table",
+    "query": "with recursive cte as (select 1 as id, 2 as col union all select s.id, s.col from cte join (select id, col from ref) s on cte.id < 10 and s.id = cte.col) select id, col from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select 1 as id, 2 as col union all select s.id, s.col from cte join (select id, col from ref) s on cte.id < 10 and s.id = cte.col) select id, col from cte",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "JoinVars": {
+          "cte_col": 1,
+          "cte_id": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Reference",
+            "Keyspace": {
+              "Name": "main",
+              "Sharded": false
+            },
+            "FieldQuery": "select 1 as id, 2 as col from dual where 1 != 1",
+            "Query": "select 1 as id, 2 as col from dual"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Reference",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select s.id, s.col from (select id, col from ref where 1 != 1) as s where 1 != 1",
+            "Query": "select s.id, s.col from (select id, col from ref where id = :cte_col) as s where :cte_id < 10"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.ref"
+      ]
+    }
+  },
+  {
     "comment": "Merge into a single dual route",
     "query": "WITH RECURSIVE cte AS (SELECT 1 as n UNION ALL SELECT n + 1 FROM cte WHERE n < 5) SELECT n FROM cte",
     "plan": {
@@ -3735,6 +3912,80 @@
       },
       "TablesUsed": [
         "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Query that can be merged, with literal values as its seed and a recursive part routed by a bind variable",
+    "query": "with recursive cte as (select 1 as id union all select e.col from cte join user e on e.id = :id and e.col = cte.id) select id from cte",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select 1 as id union all select e.col from cte join user e on e.id = :id and e.col = cte.id) select id from cte",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "with recursive cte as (select 1 as id from dual where 1 != 1 union all select e.col from cte, `user` as e where 1 != 1) select id from cte where 1 != 1",
+        "Query": "with recursive cte as (select 1 as id from dual union all select e.col from cte, `user` as e where e.id = :id and e.col = cte.id) select id from cte",
+        "Values": [
+          ":id"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Query that can be merged, joined to a table with a predicate on the CTE alone",
+    "query": "with recursive cte as (select id, col from user where id = 6 union all select e.id, e.col from cte join user e on e.col = cte.col and e.id = 6 and cte.id < 10) select id, col from cte",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select id, col from user where id = 6 union all select e.id, e.col from cte join user e on e.col = cte.col and e.id = 6 and cte.id < 10) select id, col from cte",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "with recursive cte as (select id, col from `user` where 1 != 1 union all select e.id, e.col from cte, `user` as e where 1 != 1) select id, col from cte where 1 != 1",
+        "Query": "with recursive cte as (select id, col from `user` where id = 6 union all select e.id, e.col from cte, `user` as e where cte.id < 10 and e.col = cte.col and e.id = 6) select id, col from cte",
+        "Values": [
+          "6"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Query that can be merged, joined to a derived table on an aggregated column",
+    "query": "with recursive cte as (select 1 as id, 2 as col union all select s.id, s.c from cte join (select id, count(*) as c from ref group by id) s on s.c = cte.col) select id, col from cte",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select 1 as id, 2 as col union all select s.id, s.c from cte join (select id, count(*) as c from ref group by id) s on s.c = cte.col) select id, col from cte",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Reference",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "with recursive cte as (select 1 as id, 2 as col from dual where 1 != 1 union all select s.id, s.c from cte, (select id, count(*) as c from ref where 1 != 1 group by id) as s where 1 != 1) select id, col from cte where 1 != 1",
+        "Query": "with recursive cte as (select 1 as id, 2 as col from dual union all select s.id, s.c from cte, (select id, count(*) as c from ref group by id) as s where s.c = cte.col) select id, col from cte"
+      },
+      "TablesUsed": [
+        "user.ref"
       ]
     }
   },

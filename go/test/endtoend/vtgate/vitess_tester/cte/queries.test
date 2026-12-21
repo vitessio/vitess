@@ -80,6 +80,26 @@ WITH RECURSIVE paths AS (SELECT src, dst, 1 AS hops
 SELECT *
 FROM paths;
 
+# Recursive CTE using literal values, joined with a normal table on its primary key
+WITH RECURSIVE paths AS (SELECT 10 AS id, 0 AS hops
+                         UNION ALL
+                         SELECT e.dst, paths.hops + 1
+                         FROM paths
+                                  INNER JOIN edges e ON e.id = paths.id
+                         WHERE paths.hops < 3)
+SELECT *
+FROM paths;
+
+# Recursive CTE using literal values, joined with a derived table
+WITH RECURSIVE paths AS (SELECT 1 AS node, 0 AS hops
+                         UNION ALL
+                         SELECT e.dst, paths.hops + 1
+                         FROM paths
+                                  INNER JOIN (SELECT src, dst FROM edges) AS e ON e.src = paths.node
+                         WHERE paths.hops < 2)
+SELECT *
+FROM paths;
+
 # Recursive CTE used in a derived table outside the CTE definition
 WITH RECURSIVE emp_cte AS (SELECT id, name, manager_id
                            FROM employees
