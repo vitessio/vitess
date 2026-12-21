@@ -127,6 +127,50 @@ func TestQueryExecutorRefusesVersionedCommentInClientText(t *testing.T) {
 	}
 }
 
+// TestQueryExecutorSendsShowEngineAsParsed checks that VTTablet sends SHOW
+// ENGINE as generated from the parsed statement, not as the client wrote it,
+// so that it doesn't refuse the versioned comment in the form that Percona
+// Toolkit and innotop send.
+func TestQueryExecutorSendsShowEngineAsParsed(t *testing.T) {
+	testcases := []struct {
+		query string
+		want  string
+	}{
+		{query: "show /*!40100 ENGINE*/ INNODB STATUS", want: "show engine innodb status"},
+		{query: "show engine innodb /*!99999 select 1 */ status", want: "show engine innodb status"},
+		{query: "show engine innodb mutex /*M! , 1 */", want: "show engine innodb mutex"},
+	}
+	for _, tcase := range testcases {
+		t.Run(tcase.query, func(t *testing.T) {
+			db := setUpQueryExecutorTest(t)
+			t.Cleanup(db.Close)
+			db.AddQuery(tcase.want, &sqltypes.Result{})
+			ctx := t.Context()
+			tsv := newTestTabletServer(ctx, noFlags, db)
+			t.Cleanup(tsv.StopService)
+
+			qre := newTestQueryExecutor(ctx, tsv, tcase.query, 0)
+			assert.Equal(t, "OtherRead", qre.plan.PlanID.String())
+			_, err := qre.Execute()
+			require.NoError(t, err)
+
+			qre = newTestQueryExecutorStreaming(ctx, tsv, tcase.query, 0)
+			require.NoError(t, qre.Stream(func(*sqltypes.Result) error { return nil }))
+
+			target := tsv.sm.Target()
+			state, err := tsv.Begin(ctx, nil, target, nil)
+			require.NoError(t, err)
+			qre = newTestQueryExecutor(ctx, tsv, tcase.query, state.TransactionID)
+			_, err = qre.Execute()
+			require.NoError(t, err)
+			_, err = tsv.Rollback(ctx, target, state.TransactionID)
+			require.NoError(t, err)
+
+			assert.Equal(t, 3, db.GetQueryCalledNum(tcase.want), "query log: %s", db.QueryLog())
+		})
+	}
+}
+
 // TestCheckForwardedText checks which comment markers make VTTablet refuse
 // text that it would send to MySQL as written.
 func TestCheckForwardedText(t *testing.T) {
