@@ -213,6 +213,7 @@ func TestBuildTargetsDeterministicAggregationAndErrors(t *testing.T) {
 		siblingStarted := make(chan struct{})
 		siblingCanceled := make(chan struct{})
 		var startOnce, cancelOnce sync.Once
+		var siblingErr error
 		tmc := &hookTMClient{
 			onReadWorkflow: func(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
 				if tablet.Shard == "40-80" {
@@ -225,7 +226,10 @@ func TestBuildTargetsDeterministicAggregationAndErrors(t *testing.T) {
 				}
 				startOnce.Do(func() { close(siblingStarted) })
 				<-ctx.Done()
-				cancelOnce.Do(func() { close(siblingCanceled) })
+				cancelOnce.Do(func() {
+					siblingErr = ctx.Err()
+					close(siblingCanceled)
+				})
 				return nil, ctx.Err()
 			},
 		}
@@ -234,6 +238,7 @@ func TestBuildTargetsDeterministicAggregationAndErrors(t *testing.T) {
 		require.EqualError(t, err, "failed to read workflow wf1 on primary cell-0000000201 of shard targetks/40-80: "+wantErr.Error())
 		select {
 		case <-siblingCanceled:
+			require.ErrorIs(t, siblingErr, context.Canceled)
 		default:
 			require.Fail(t, "expected in-flight sibling workflow read to be canceled")
 		}
