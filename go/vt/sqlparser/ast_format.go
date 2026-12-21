@@ -256,11 +256,11 @@ func (node *Flush) Format(buf *TrackedBuffer) {
 		prefix := " "
 		for _, tableName := range node.TableNames {
 			buf.literal(prefix)
-			if tableName.Qualifier.IsEmpty() {
-				formatIDQuotingDual(buf, tableName.Name.String())
-			} else {
-				buf.astPrintf(node, "%v", tableName)
+			if tableName.Qualifier.NotEmpty() {
+				formatIDForMySQL(buf, tableName.Qualifier.String())
+				buf.literal(".")
 			}
+			formatIDForMySQL(buf, tableName.Name.String())
 			prefix = ", "
 		}
 		if node.ForExport {
@@ -1218,19 +1218,19 @@ func (node *Rollback) Format(buf *TrackedBuffer) {
 // Format formats the node.
 func (node *SRollback) Format(buf *TrackedBuffer) {
 	buf.literal("rollback to ")
-	formatIDQuotingDual(buf, node.Name.String())
+	formatIDForMySQL(buf, node.Name.String())
 }
 
 // Format formats the node.
 func (node *Savepoint) Format(buf *TrackedBuffer) {
 	buf.literal("savepoint ")
-	formatIDQuotingDual(buf, node.Name.String())
+	formatIDForMySQL(buf, node.Name.String())
 }
 
 // Format formats the node.
 func (node *Release) Format(buf *TrackedBuffer) {
 	buf.literal("release savepoint ")
-	formatIDQuotingDual(buf, node.Name.String())
+	formatIDForMySQL(buf, node.Name.String())
 }
 
 // Format formats the node.
