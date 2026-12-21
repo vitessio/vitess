@@ -272,6 +272,29 @@ func TestTxPoolTransactionIsolation(t *testing.T) {
 	requireLogs(t, db.QueryLog(), "begin")
 }
 
+func TestTxPoolLostConnectionAutocommitCompletesAsCommit(t *testing.T) {
+	ctx := t.Context()
+
+	db, txPool, _, closer := setup(t)
+	t.Cleanup(closer)
+
+	conn, _, _, err := txPool.Begin(ctx, &querypb.ExecuteOptions{TransactionIsolation: querypb.ExecuteOptions_AUTOCOMMIT}, false, 0, nil)
+	require.NoError(t, err)
+
+	db.CloseAllConnections()
+	require.NoError(t, db.WaitForClose(5*time.Second))
+	_, err = conn.Exec(ctx, "select 1", 1, false, false)
+	require.Error(t, err)
+	require.True(t, conn.IsClosed())
+
+	// MySQL committed each statement of an autocommit transaction, so losing
+	// the connection completes it as a commit, not a rollback.
+	commits, rollbacks := conclusionCount(txPool, "commit"), conclusionCount(txPool, "rollback")
+	conn.Unlock()
+	require.Equal(t, commits+1, conclusionCount(txPool, "commit"))
+	require.Equal(t, rollbacks, conclusionCount(txPool, "rollback"))
+}
+
 func TestTxPoolAutocommit(t *testing.T) {
 	ctx := t.Context()
 

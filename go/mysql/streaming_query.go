@@ -143,6 +143,10 @@ func (c *Conn) FetchNext(in []sqltypes.Value) ([]sqltypes.Value, error) {
 
 	data, err := c.ReadPacket()
 	if err != nil {
+		// The response is half read, so we can't tell where it ends. Mark the
+		// result done and close the connection so it isn't reused.
+		c.fields = nil
+		c.Close()
 		return nil, err
 	}
 

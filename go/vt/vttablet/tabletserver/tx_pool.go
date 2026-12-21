@@ -97,6 +97,11 @@ func NewTxPool(env tabletenv.Env, limiter txlimiter.TxLimiter) *TxPool {
 			"Number of stateful connections reclaimed by the temp-table idle timer"),
 	}
 	axp.scp.txLost = func(conn *StatefulConnection) {
+		// MySQL already committed each statement of an autocommit transaction.
+		if conn.IsInTransaction() && conn.TxProperties().Autocommit {
+			axp.txComplete(conn, tx.TxCommit)
+			return
+		}
 		axp.txComplete(conn, tx.TxRollback)
 	}
 	// Careful: conns also exports name+"xxx" vars,
@@ -411,15 +416,15 @@ func (tp *TxPool) Rollback(ctx context.Context, txConn *StatefulConnection) erro
 	if !txConn.IsInTransaction() {
 		return nil
 	}
+	if txConn.TxProperties().Autocommit {
+		tp.txComplete(txConn, tx.TxCommit)
+		return nil
+	}
 	if txConn.IsClosed() {
 		// The connection was lost mid-transaction, so there's nothing to roll
 		// back on MySQL, but the transaction still has to be completed to give
 		// its limiter slot back and reach the transaction log.
 		tp.txComplete(txConn, tx.TxRollback)
-		return nil
-	}
-	if txConn.TxProperties().Autocommit {
-		tp.txComplete(txConn, tx.TxCommit)
 		return nil
 	}
 	defer tp.txComplete(txConn, tx.TxRollback)

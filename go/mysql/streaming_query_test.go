@@ -117,6 +117,43 @@ func TestExecuteStreamFetchNoOKResultForRows(t *testing.T) {
 	assert.Nil(t, okRes, "a row-returning streaming query must not expose an OK result")
 }
 
+// TestStreamFetchReadErrorClosesConn verifies that a read error while fetching
+// rows leaves the response half read, so the connection is closed.
+func TestStreamFetchReadErrorClosesConn(t *testing.T) {
+	listener, sConn, cConn := createSocketPair(t)
+	t.Cleanup(func() {
+		listener.Close()
+		sConn.Close()
+		cConn.Close()
+	})
+
+	result := &sqltypes.Result{
+		Fields: []*querypb.Field{{Type: querypb.Type_INT64, Name: "n"}},
+	}
+
+	wg := sync.WaitGroup{}
+	var fetchErr error
+	wg.Go(func() {
+		if fetchErr = cConn.ExecuteStreamFetch("select n from t"); fetchErr != nil {
+			return
+		}
+		_, fetchErr = cConn.FetchNext(nil)
+	})
+
+	data, err := sConn.readEphemeralPacket()
+	require.NoError(t, err)
+	require.EqualValues(t, ComQuery, data[0])
+	sConn.recycleReadPacket()
+	require.NoError(t, sConn.writeFields(result))
+	require.NoError(t, sConn.FlushWriteBuffer())
+	// The server goes away before it sends any row.
+	sConn.Close()
+
+	wg.Wait()
+	require.Error(t, fetchErr)
+	assert.True(t, cConn.IsClosed())
+}
+
 // TestStreamFetchErrorMidResultSet verifies that an error packet received while
 // fetching rows ends the result set: an ERR packet terminates the resultset on
 // the wire, so a subsequent CloseResult must not try to read further packets.
