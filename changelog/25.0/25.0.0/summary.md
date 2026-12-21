@@ -1048,10 +1048,12 @@ VTTablet now logs a warning when its MySQL server runs with another value. The n
 - With `2`, MySQL stores names as they are written and compares them in lowercase. It is MySQL's default on macOS, where MySQL refuses to initialize a data directory with `0` on a case-insensitive volume, which APFS volumes are by default.
 - With `1`, MySQL stores names in lowercase and compares them in lowercase. It is MySQL's default on Windows, and it works on any file system, so macOS setups can use it instead of `2`.
 
-A development cluster that runs with `1` or `2` may appear to work, but Vitess behaves differently there than it does with `0`, and developers need to be aware of the differences:
+A development cluster that runs with `1` or `2` may appear to work, but it doesn't behave like a production cluster that runs with `0`:
 
-- A query can spell a database or table name in a different case. MySQL accepts it, but the VSchema, routing rules, table ACLs and query rules don't match it, so a table ACL or query rule written for the table doesn't apply to that query.
-- Table aliases are case-insensitive.
+- When VTGate plans a query itself, as it does for queries on a sharded keyspace, it compares database names, table names and aliases exactly, as MySQL does with `0`. If the table is called `users`, `select * from Users` fails.
+- When VTGate sends a query to MySQL unchanged, as it does for most queries on an unsharded keyspace, MySQL compares the names. With `1` or `2`, MySQL accepts `Users` for a table called `users`, but Vitess doesn't treat them as the same name: table ACLs and query rules written for `users` don't apply to a query that says `Users`.
+
+So a query that works on a development cluster can fail in production, and on a development cluster a name spelled in a different case can get past table ACLs and query rules.
 
 `lower_case_table_names=0` is the only setting that Vitess supports in production. Make every change, whether to Vitess or to an application and its schema, with `0` in mind, not `1` or `2`, and don't rely on how a development cluster with `1` or `2` behaves.
 
