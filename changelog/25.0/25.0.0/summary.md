@@ -1041,11 +1041,11 @@ See [#21802](https://github.com/vitessio/vitess/pull/21802) for details.
 
 #### <a id="vttablet-lower-case-table-names-warning"/>Warning for MySQL servers with `lower_case_table_names` other than 0</a>
 
-Vitess matches database names, table names and table aliases the way MySQL does with `lower_case_table_names=0`, MySQL's default on Linux, and `0` is the only setting that Vitess supports in production. Every MySQL server in a production Vitess cluster has to use it.
+Toward its clients, Vitess behaves like a MySQL server that runs with `lower_case_table_names=0`: it matches database names, table names and table aliases exactly. Toward its own MySQL servers, it assumes that they run with `0` as well. `0`, MySQL's default on Linux, is the only setting that Vitess supports in production, and every MySQL server in a production Vitess cluster has to use it.
 
 VTTablet now logs a warning when its MySQL server runs with another value. The new `MysqlLowerCaseTableNames` gauge reports the value, so operators can find those tablets; it is `-1` while VTTablet has not read the value or could not read it. VTTablet only warns, because some development setups run with `1` or `2`, such as local clusters on macOS, where `2` is MySQL's default and MySQL refuses to initialize a data directory with `0` on a case-insensitive volume.
 
-With `1` or `2`, a development cluster may appear to work, but what Vitess does with a name spelled in a different case is unsupported: a statement can fail, or reach MySQL and match the table anyway, and table ACLs and query rules written for the table may not apply to it. Make every change, whether to Vitess or to an application and its schema, for `0`, and don't rely on how a development cluster with `1` or `2` behaves.
+With `1` or `2`, the assumption doesn't hold and Vitess's behavior is undefined, on any cluster. For example, DDL that spells a table name in a different case can alter the table when it should fail, and table ACLs and query rules written for a table may not apply to a query that spells its name in a different case. A cluster in that state may appear to work. It happens most often by accident on a development cluster, such as a local cluster on macOS. Make every change, whether to Vitess or to an application and its schema, for `0`, and don't rely on how a cluster with `1` or `2` behaves.
 
 To run a macOS development cluster with `0`, put `VTDATAROOT` on a case-sensitive APFS volume and set `lower_case_table_names=0` in a file that `EXTRA_MY_CNF` names.
 
