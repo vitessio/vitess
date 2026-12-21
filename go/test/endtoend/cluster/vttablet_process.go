@@ -61,14 +61,25 @@ var VttabletSharedBinlogReader = true
 // --vstream-shared-binlog-reader flag.
 var sharedBinlogReaderFlags sync.Map
 
+// sharedBinlogReaderFlagTimeout bounds the wait for a vttablet binary's --help,
+// since a stand-in binary, as in the unit tests, may not exit on --help.
+const sharedBinlogReaderFlagTimeout = 10 * time.Second
+
 // hasSharedBinlogReaderFlag reports whether the vttablet binary has the
 // --vstream-shared-binlog-reader flag. The upgrade and downgrade tests run
-// earlier releases, which refuse it.
+// earlier releases, which refuse it. A binary gets the flag only if its --help
+// output lists it within sharedBinlogReaderFlagTimeout.
 func hasSharedBinlogReaderFlag(binary string) bool {
 	if has, ok := sharedBinlogReaderFlags.Load(binary); ok {
 		return has.(bool)
 	}
-	help, err := exec.Command(binary, "--help").CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), sharedBinlogReaderFlagTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "--help")
+	// Don't wait on output pipes that a child of the binary still holds once the
+	// binary has exited or been killed.
+	cmd.WaitDelay = time.Second
+	help, err := cmd.CombinedOutput()
 	if err != nil {
 		log.Error("Failed to read the flags of the vttablet binary", slog.String("binary", binary), slog.Any("error", err))
 	}
