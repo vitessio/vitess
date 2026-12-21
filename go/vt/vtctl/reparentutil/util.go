@@ -226,15 +226,21 @@ func ElectNewPrimary(
 
 	elected := validTablets[0]
 
-	// On the catch-up path, prefer a valid candidate in the previous primary's
-	// cell that preserves the sorter's promotion-rule and version-compatibility
-	// choices. On the no-catch-up path, keep the position-first winner so we
-	// never pick a lagging in-cell replica over an ahead cross-cell one.
-	if opts.AllowCrossCellPromotion && primaryCell != "" && !promotesWithoutCatchUp && elected.Alias.Cell != primaryCell {
+	// Prefer a valid candidate in the previous primary's cell that preserves the
+	// sorter's promotion-rule and version-compatibility choices. On the
+	// no-catch-up path, require equal Combined and Executed positions so we never
+	// pick a lagging in-cell replica over an ahead cross-cell one, while still
+	// staying in-cell on a tie.
+	if opts.AllowCrossCellPromotion && primaryCell != "" && elected.Alias.Cell != primaryCell {
 		electedRule := policy.PromotionRule(opts.durability, elected)
 		for i := 1; i < len(validTablets); i++ {
 			t := validTablets[i]
 			if t.Alias.Cell != primaryCell {
+				continue
+			}
+			if promotesWithoutCatchUp &&
+				(!tabletPositions[i].Combined.Equal(tabletPositions[0].Combined) ||
+					!tabletPositions[i].Executed.Equal(tabletPositions[0].Executed)) {
 				continue
 			}
 			if policy.PromotionRule(opts.durability, t) != electedRule {

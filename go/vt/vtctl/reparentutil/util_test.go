@@ -1462,11 +1462,16 @@ func TestElectNewPrimary(t *testing.T) {
 		{
 			name: "prefers in-cell replica over ahead cross-cell replica when cross cell allowed",
 			tmc: &chooseNewPrimaryTestTMClient{
-				// zone1-102 (cross-cell) is ahead of zone2-201 (in-cell), so without
-				// in-cell preference it would be selected first.
+				// zone1-102 (cross-cell) is ahead of both in-cell replicas, so
+				// without in-cell preference it would be selected first.
+				// zone2-199 has a lower UID than zone2-201 but lags behind it,
+				// ensuring we pick the best in-cell candidate (zone2-201).
 				replicationStatuses: map[string]*replicationdatapb.Status{
-					"zone2-0000000201": {
+					"zone2-0000000199": {
 						Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1",
+					},
+					"zone2-0000000201": {
+						Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-3",
 					},
 					"zone1-0000000102": {
 						Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5",
@@ -1488,6 +1493,15 @@ func TestElectNewPrimary(t *testing.T) {
 							Uid:  200,
 						},
 						Type: topodatapb.TabletType_PRIMARY,
+					},
+				},
+				"laggingInCellReplica": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone2",
+							Uid:  199,
+						},
+						Type: topodatapb.TabletType_REPLICA,
 					},
 				},
 				"inCellReplica": {
@@ -1565,6 +1579,55 @@ func TestElectNewPrimary(t *testing.T) {
 			expected: &topodatapb.TabletAlias{
 				Cell: "zone1",
 				Uid:  102,
+			},
+		},
+		{
+			name: "no clear primary: prefers in-cell replica tied on position with cross-cell replica",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationStatuses: map[string]*replicationdatapb.Status{
+					"zone2-0000000201": {
+						Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5",
+					},
+					"zone1-0000000102": {
+						Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5",
+					},
+				},
+			},
+			allowCrossCellPromotion: true,
+			shardInfo: topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+				PrimaryAlias: &topodatapb.TabletAlias{
+					Cell: "zone2",
+					Uid:  200,
+				},
+				PrimaryTermStartTime: &vttime.Time{Seconds: 100},
+			}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"inCellReplica": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone2",
+							Uid:  201,
+						},
+						Type: topodatapb.TabletType_REPLICA,
+					},
+				},
+				"crossCellReplica": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone1",
+							Uid:  102,
+						},
+						Type: topodatapb.TabletType_REPLICA,
+					},
+				},
+			},
+			avoidPrimaryAlias: &topodatapb.TabletAlias{
+				Cell: "zone2",
+				Uid:  200,
+			},
+			expected: &topodatapb.TabletAlias{
+				Cell: "zone2",
+				Uid:  201,
 			},
 		},
 		{
