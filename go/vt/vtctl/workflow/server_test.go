@@ -5489,54 +5489,42 @@ func TestWorkflowSwitchTrafficReportsMultiTenantReloadError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
-	ts, factory := newRecordingTopo(t, ctx, defaultCellName)
-	createKeyspaceShardsAndPrimaries(t, ctx, ts, defaultCellName, "sourceks", []string{"0"}, 100, true)
-	createKeyspaceShardsAndPrimaries(t, ctx, ts, defaultCellName, "targetks", []string{"0"}, 200, true)
-	require.NoError(t, ts.RebuildSrvVSchema(ctx, nil))
-
-	var rebuiltAfterSwitch atomic.Bool
-	factory.mu.Lock()
-	factory.onUpdate = func(ctx context.Context, cell, filePath string) {
-		if cell == defaultCellName && filePath == topo.SrvVSchemaFile {
-			rebuiltAfterSwitch.Store(true)
-		}
-	}
-	factory.onGet = func(ctx context.Context, cell, filePath string) error {
-		if filePath == topo.MirrorRulesFile && rebuiltAfterSwitch.Load() {
-			return errors.New("injected mirror rules reload error")
-		}
-		return nil
-	}
-	factory.mu.Unlock()
-
-	baseEnv := newTestEnv(t, ctx, defaultCellName,
+	env := newTestEnv(t, ctx, defaultCellName,
 		&testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}},
 		&testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"0"}},
 	)
-	t.Cleanup(baseEnv.close)
-	baseEnv.tmc.expectVRQueryResultOnKeyspaceTablets("targetks", &queryResult{
-		query:  "select vrepl_id, table_name, lastpk from _vt.copy_state where vrepl_id in (1) and id in (select max(id) from _vt.copy_state where vrepl_id in (1) group by vrepl_id, table_name)",
-		result: &querypb.QueryResult{},
-	})
-	baseEnv.tmc.expectVRQueryResultOnKeyspaceTablets("sourceks", &queryResult{
-		query:  "/select val from _vt.resharding_journal.*",
-		result: &querypb.QueryResult{},
-	})
+	t.Cleanup(env.close)
+	require.NoError(t, env.ts.SaveVSchema(ctx, &topo.KeyspaceVSchemaInfo{
+		Name: "targetks",
+		Keyspace: &vschemapb.Keyspace{
+			MultiTenantSpec: &vschemapb.MultiTenantSpec{TenantIdColumnName: "tenant_id", TenantIdColumnType: querypb.Type_INT64},
+		},
+	}))
+	for range lockTablesCycles {
+		env.tmc.expectVRQuery(startingSourceTabletUID, "LOCK TABLES `t1` READ", &sqltypes.Result{})
+	}
 
 	tmc := &hookTMClient{
-		TabletManagerClient: baseEnv.tmc,
+		TabletManagerClient: env.tmc,
 		onReadWorkflow: func(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
 			resp := makeWorkflowResponse(req.Workflow, "sourceks", []string{"0"}, []string{"t1"})
 			resp.Options = `{"tenant_id":"1"}`
 			return resp, nil
 		},
+		onVReplicationExec: func(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
+			lastSwitchStep := strings.Contains(query, "message = 'FROZEN'")
+			if lastSwitchStep {
+				env.topoFactory.AddOperationError(memorytopo.Get, topo.MirrorRulesFile, errors.New("injected mirror rules reload error"))
+			}
+			return &querypb.QueryResult{}, nil
+		},
 	}
-	ws := NewServer(vtenv.NewTestEnv(), ts, tmc)
+	ws := NewServer(vtenv.NewTestEnv(), env.ts, tmc)
 
 	resp, err := ws.WorkflowSwitchTraffic(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
 		Keyspace:    "targetks",
 		Workflow:    "mt_tenant_wf",
-		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA},
+		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
 		Direction:   int32(DirectionForward),
 	})
 	require.NoError(t, err)

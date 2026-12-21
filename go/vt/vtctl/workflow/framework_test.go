@@ -1079,8 +1079,8 @@ func checkIfTableExistInVSchema(ctx context.Context, t *testing.T, ts *topo.Serv
 	return ok
 }
 
-// recordingTopoFactory wraps a memorytopo factory so tests can intercept
-// topo reads and observe topo writes.
+// recordingTopoFactory wraps a memorytopo factory so tests can count and
+// intercept topo reads.
 type recordingTopoFactory struct {
 	*memorytopo.Factory
 	mu sync.Mutex
@@ -1093,9 +1093,6 @@ type recordingTopoFactory struct {
 
 	// onGet runs before each Get and fails the read if it returns an error.
 	onGet func(ctx context.Context, cell, filePath string) error
-
-	// onUpdate runs after each successful Update.
-	onUpdate func(ctx context.Context, cell, filePath string)
 }
 
 // newRecordingTopo returns a topo server backed by a recordingTopoFactory.
@@ -1188,19 +1185,6 @@ func (c *recordingTopoConn) List(ctx context.Context, filePathPrefix string) ([]
 	c.factory.lists[filePathPrefix]++
 	c.factory.mu.Unlock()
 	return c.Conn.List(ctx, filePathPrefix)
-}
-
-func (c *recordingTopoConn) Update(ctx context.Context, filePath string, contents []byte, version topo.Version) (topo.Version, error) {
-	v, err := c.Conn.Update(ctx, filePath, contents, version)
-	if err == nil {
-		c.factory.mu.Lock()
-		hook := c.factory.onUpdate
-		c.factory.mu.Unlock()
-		if hook != nil {
-			hook(ctx, c.cell, filePath)
-		}
-	}
-	return v, err
 }
 
 // hookTMClient overrides selected TabletManagerClient calls and passes the
