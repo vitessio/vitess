@@ -2453,14 +2453,169 @@ func (s *Server) deleteTenantData(ctx context.Context, ts *trafficSwitcher, batc
 	})
 }
 
+// sourceMetadata holds what every stream of a workflow must agree on about
+// its source.
+type sourceMetadata struct {
+	// sourceKeyspace is the keyspace the streams copy from.
+	sourceKeyspace string
+
+	// sourceTimeZone is the time zone of the source keyspace.
+	sourceTimeZone string
+
+	// targetTimeZone is the time zone of the target keyspace.
+	targetTimeZone string
+
+	// externalCluster names the external cluster of the source keyspace, if any.
+	externalCluster string
+
+	// tables are the sorted tables the streams copy.
+	tables []string
+
+	// sourceShardNames are the sorted, distinct shards the streams copy from.
+	sourceShardNames []string
+}
+
+// extractSourceMetadata validates all target streams in deterministic order and
+// returns the shared source settings and deduplicated sorted source shard names.
+func extractSourceMetadata(targets map[string]*MigrationTarget) (sourceMetadata, error) {
+	var (
+		meta      sourceMetadata
+		tablesSet bool
+	)
+	sourceShardSet := make(map[string]struct{})
+
+	targetShardNames := maps.Keys(targets)
+	slices.Sort(targetShardNames)
+	for _, targetShardName := range targetShardNames {
+		target := targets[targetShardName]
+		streamIDs := maps.Keys(target.Sources)
+		slices.Sort(streamIDs)
+		for _, streamID := range streamIDs {
+			bls := target.Sources[streamID]
+			if meta.sourceKeyspace == "" {
+				meta.sourceKeyspace = bls.Keyspace
+				meta.sourceTimeZone = bls.SourceTimeZone
+				meta.targetTimeZone = bls.TargetTimeZone
+				meta.externalCluster = bls.ExternalCluster
+			} else if meta.sourceKeyspace != bls.Keyspace {
+				return sourceMetadata{}, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "source keyspaces are mismatched across streams: %v vs %v", meta.sourceKeyspace, bls.Keyspace)
+			}
+
+			if bls.Filter == nil || bls.Filter.Rules == nil {
+				return sourceMetadata{}, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "missing filters for %s/%s", bls.Keyspace, bls.Shard)
+			}
+
+			var tables []string
+			for _, rule := range bls.Filter.Rules {
+				tables = append(tables, rule.Match)
+			}
+			slices.Sort(tables)
+			if !tablesSet {
+				meta.tables = tables
+				tablesSet = true
+			} else if !slices.Equal(meta.tables, tables) {
+				return sourceMetadata{}, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "table lists are mismatched across streams: %v vs %v", meta.tables, tables)
+			}
+
+			sourceShardSet[bls.Shard] = struct{}{}
+		}
+	}
+
+	meta.sourceShardNames = maps.Keys(sourceShardSet)
+	slices.Sort(meta.sourceShardNames)
+	return meta, nil
+}
+
+// resolveSourceShards returns ShardInfo records for sourceShardNames using the
+// cheapest authoritative source: target shards for intra-keyspace workflows,
+// GetShard for single-shard sources, or a single FindAllShardsInKeyspace with
+// per-shard GetShard fallback for any missing shard.
+func resolveSourceShards(
+	ctx context.Context,
+	sourceTopo *topo.Server,
+	sourceKeyspace, targetKeyspace, externalCluster string,
+	sourceShardNames []string,
+	allTargetShards map[string]*topo.ShardInfo,
+) ([]*topo.ShardInfo, error) {
+	var shardMap map[string]*topo.ShardInfo
+	switch {
+	case sourceKeyspace == targetKeyspace && externalCluster == "":
+		shardMap = allTargetShards
+	case len(sourceShardNames) > 1:
+		var err error
+		shardMap, err = sourceTopo.FindAllShardsInKeyspace(ctx, sourceKeyspace, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	shards := make([]*topo.ShardInfo, len(sourceShardNames))
+	for i, shardName := range sourceShardNames {
+		if si, ok := shardMap[shardName]; ok {
+			shards[i] = si
+			continue
+		}
+		si, err := sourceTopo.GetShard(ctx, sourceKeyspace, shardName)
+		if err != nil {
+			return nil, err
+		}
+		shards[i] = si
+	}
+	return shards, nil
+}
+
+// migrationTypeForSources classifies a workflow as TABLES or SHARDS based on
+// its source and target keyspaces, external cluster, and the overlap between
+// the source shards it read and its target shards. A workflow within one
+// keyspace that read no source shards is a SHARDS migration.
+func migrationTypeForSources(
+	sourceKeyspace, targetKeyspace, externalCluster string,
+	sourceShardNames []string,
+	targets map[string]*MigrationTarget,
+) binlogdatapb.MigrationType {
+	if sourceKeyspace != targetKeyspace || externalCluster != "" {
+		return binlogdatapb.MigrationType_TABLES
+	}
+	// TODO(sougou): for shard migration, validate that source and target combined
+	// keyranges match.
+	for _, sourceShard := range sourceShardNames {
+		if _, ok := targets[sourceShard]; ok {
+			// If shards are overlapping, then this is a table migration.
+			return binlogdatapb.MigrationType_TABLES
+		}
+	}
+	return binlogdatapb.MigrationType_SHARDS
+}
+
+// reusePrimaries returns, for each of shards, its primary from cached when
+// the cached tablet is still the shard's primary, along with the indexes of
+// the shards whose primary is not in cached and must be read.
+func reusePrimaries(shardNames []string, shards []*topo.ShardInfo, cached map[string]*topo.TabletInfo) ([]*topo.TabletInfo, []int) {
+	primaries := make([]*topo.TabletInfo, len(shards))
+	var unread []int
+	for i, shard := range shards {
+		if primary, ok := cached[shardNames[i]]; ok && topoproto.TabletAliasEqual(primary.Alias, shard.PrimaryAlias) {
+			primaries[i] = primary
+			continue
+		}
+		unread = append(unread, i)
+	}
+	return primaries, unread
+}
+
 func (s *Server) buildTrafficSwitcher(ctx context.Context, targetKeyspace, workflowName string, opts ...WorkflowActionOption) (*trafficSwitcher, error) {
 	wopts := processWorkflowActionOptions(opts)
-	tgtInfo, err := BuildTargets(ctx, s.ts, s.tmc, targetKeyspace, workflowName)
+	tgtInfo, allTargetShards, allTargetPrimaries, err := buildTargets(ctx, s.ts, s.tmc, targetKeyspace, workflowName)
 	if err != nil {
 		s.Logger().Infof("Error building targets: %s", err)
 		return nil, err
 	}
 	targets, frozen, optCells, optTabletTypes := tgtInfo.Targets, tgtInfo.Frozen, tgtInfo.OptCells, tgtInfo.OptTabletTypes
+
+	meta, err := extractSourceMetadata(targets)
+	if err != nil {
+		return nil, err
+	}
 
 	ts := &trafficSwitcher{
 		ws:              s,
@@ -2469,8 +2624,13 @@ func (s *Server) buildTrafficSwitcher(ctx context.Context, targetKeyspace, workf
 		reverseWorkflow: ReverseWorkflowName(workflowName),
 		id:              HashStreams(targetKeyspace, targets),
 		targets:         targets,
-		sources:         make(map[string]*MigrationSource),
+		sources:         make(map[string]*MigrationSource, len(meta.sourceShardNames)),
 		targetKeyspace:  targetKeyspace,
+		sourceKeyspace:  meta.sourceKeyspace,
+		sourceTimeZone:  meta.sourceTimeZone,
+		targetTimeZone:  meta.targetTimeZone,
+		externalCluster: meta.externalCluster,
+		tables:          meta.tables,
 		frozen:          frozen,
 		optCells:        optCells,
 		optTabletTypes:  optTabletTypes,
@@ -2479,84 +2639,19 @@ func (s *Server) buildTrafficSwitcher(ctx context.Context, targetKeyspace, workf
 		options:         tgtInfo.Options,
 	}
 	s.Logger().Infof("Migration ID for workflow %s: %d", workflowName, ts.id)
+
 	sourceTopo := s.ts
-
-	// Build the sources.
-	for _, target := range targets {
-		for _, bls := range target.Sources {
-			if ts.sourceKeyspace == "" {
-				ts.sourceKeyspace = bls.Keyspace
-				ts.sourceTimeZone = bls.SourceTimeZone
-				ts.targetTimeZone = bls.TargetTimeZone
-				ts.externalCluster = bls.ExternalCluster
-				if ts.externalCluster != "" {
-					externalTopo, err := s.ts.OpenExternalVitessClusterServer(ctx, ts.externalCluster)
-					if err != nil {
-						return nil, err
-					}
-					sourceTopo = externalTopo
-					ts.externalTopo = externalTopo
-				}
-			} else if ts.sourceKeyspace != bls.Keyspace {
-				return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "source keyspaces are mismatched across streams: %v vs %v", ts.sourceKeyspace, bls.Keyspace)
-			}
-
-			if bls.Filter == nil || bls.Filter.Rules == nil {
-				return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "missing filters for %s/%s", bls.Keyspace, bls.Shard)
-			}
-
-			if ts.tables == nil {
-				for _, rule := range bls.Filter.Rules {
-					ts.tables = append(ts.tables, rule.Match)
-				}
-				sort.Strings(ts.tables)
-			} else {
-				var tables []string
-				for _, rule := range bls.Filter.Rules {
-					tables = append(tables, rule.Match)
-				}
-				sort.Strings(tables)
-				if !slices.Equal(ts.tables, tables) {
-					return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "table lists are mismatched across streams: %v vs %v", ts.tables, tables)
-				}
-			}
-
-			if wopts.ignoreSourceKeyspace {
-				continue
-			}
-			if _, ok := ts.sources[bls.Shard]; ok {
-				continue
-			}
-			sourcesi, err := sourceTopo.GetShard(ctx, bls.Keyspace, bls.Shard)
-			if err != nil {
-				return nil, err
-			}
-			if sourcesi.PrimaryAlias == nil {
-				return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "source shard %s/%s currently has no primary tablet",
-					bls.Keyspace, bls.Shard)
-			}
-			sourcePrimary, err := sourceTopo.GetTablet(ctx, sourcesi.PrimaryAlias)
-			if err != nil {
-				return nil, err
-			}
-			ts.sources[bls.Shard] = NewMigrationSource(sourcesi, sourcePrimary)
+	if ts.externalCluster != "" {
+		externalTopo, err := s.ts.OpenExternalVitessClusterServer(ctx, ts.externalCluster)
+		if err != nil {
+			return nil, err
 		}
+		sourceTopo = externalTopo
+		ts.externalTopo = externalTopo
 	}
-	if ts.sourceKeyspace != ts.targetKeyspace || ts.externalCluster != "" {
-		ts.migrationType = binlogdatapb.MigrationType_TABLES
-	} else {
-		// TODO(sougou): for shard migration, validate that source and target combined
-		// keyranges match.
-		ts.migrationType = binlogdatapb.MigrationType_SHARDS
-		for sourceShard := range ts.sources {
-			if _, ok := ts.targets[sourceShard]; ok {
-				// If shards are overlapping, then this is a table migration.
-				ts.migrationType = binlogdatapb.MigrationType_TABLES
-				break
-			}
-		}
-	}
+
 	if wopts.ignoreSourceKeyspace {
+		ts.migrationType = migrationTypeForSources(ts.sourceKeyspace, ts.targetKeyspace, ts.externalCluster, nil, targets)
 		// We cannot build the source schema then.
 		// And since we cannot compare the source and target shards we rely on
 		// the workflow sub type, which is set when creating a partial MoveTables
@@ -2564,23 +2659,69 @@ func (s *Server) buildTrafficSwitcher(ctx context.Context, targetKeyspace, workf
 		ts.isPartialMigration = ts.workflowSubType == binlogdatapb.VReplicationWorkflowSubType_Partial
 		return ts, nil
 	}
-	vs, err := sourceTopo.GetVSchema(ctx, ts.sourceKeyspace)
+
+	sourceShards, err := resolveSourceShards(ctx, sourceTopo, ts.sourceKeyspace, ts.targetKeyspace, ts.externalCluster, meta.sourceShardNames, allTargetShards)
 	if err != nil {
 		return nil, err
 	}
-	ts.sourceKSSchema, err = vindexes.BuildKeyspaceSchema(vs.Keyspace, ts.sourceKeyspace, s.env.Parser())
+	for i, shardName := range meta.sourceShardNames {
+		if sourceShards[i].PrimaryAlias == nil {
+			return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "source shard %s/%s currently has no primary tablet",
+				ts.sourceKeyspace, shardName)
+		}
+	}
+
+	var cachedPrimaries map[string]*topo.TabletInfo
+	if ts.sourceKeyspace == ts.targetKeyspace && ts.externalCluster == "" {
+		cachedPrimaries = allTargetPrimaries
+	}
+	sourcePrimaries, unreadIndexes := reusePrimaries(meta.sourceShardNames, sourceShards, cachedPrimaries)
+	unreadShards := make([]*topo.ShardInfo, len(unreadIndexes))
+	for j, i := range unreadIndexes {
+		unreadShards[j] = sourceShards[i]
+	}
+
+	var sourceVSchema *topo.KeyspaceVSchemaInfo
+	eg, egCtx := errgroup.WithContext(ctx)
+	eg.Go(func() error {
+		primaries, err := sourceTopo.GetPrimaryTablets(egCtx, unreadShards)
+		if err != nil {
+			return err
+		}
+		for j, i := range unreadIndexes {
+			sourcePrimaries[i] = primaries[j]
+		}
+		return nil
+	})
+	eg.Go(func() error {
+		vs, err := sourceTopo.GetVSchema(egCtx, ts.sourceKeyspace)
+		if err != nil {
+			return err
+		}
+		sourceVSchema = vs
+		return nil
+	})
+	if err := eg.Wait(); err != nil {
+		return nil, err
+	}
+
+	for i, shardName := range meta.sourceShardNames {
+		ts.sources[shardName] = NewMigrationSource(sourceShards[i], sourcePrimaries[i])
+	}
+	ts.migrationType = migrationTypeForSources(ts.sourceKeyspace, ts.targetKeyspace, ts.externalCluster, meta.sourceShardNames, targets)
+
+	ts.sourceKSSchema, err = vindexes.BuildKeyspaceSchema(sourceVSchema.Keyspace, ts.sourceKeyspace, s.env.Parser())
 	if err != nil {
 		return nil, err
 	}
 
-	sourceShards, targetShards := ts.getSourceAndTargetShardsNames()
-
-	ts.isPartialMigration, err = ts.isPartialMoveTables(sourceShards, targetShards)
+	sourceShardNames, targetShardNames := ts.getSourceAndTargetShardsNames()
+	ts.isPartialMigration, err = ts.isPartialMoveTables(sourceShardNames, targetShardNames)
 	if err != nil {
 		return nil, err
 	}
 	if ts.isPartialMigration {
-		s.Logger().Infof("Migration is partial, for shards %+v", sourceShards)
+		s.Logger().Infof("Migration is partial, for shards %+v", sourceShardNames)
 	}
 	return ts, nil
 }

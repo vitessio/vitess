@@ -31,6 +31,7 @@ import (
 	"strings"
 	"sync"
 
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/encoding/prototext"
 
 	"vitess.io/vitess/go/mysql/sqlerror"
@@ -344,21 +345,114 @@ func shouldInclude(table string, excludes []string) bool {
 	return !slices.Contains(excludes, table)
 }
 
+// targetShardResult holds what buildTargets read for one target shard.
+type targetShardResult struct {
+	// shardName is the name of the target shard.
+	shardName string
+
+	// shard is the target shard record.
+	shard *topo.ShardInfo
+
+	// primary is the primary tablet of the target shard.
+	primary *topo.TabletInfo
+
+	// workflow is the workflow as read from the primary tablet.
+	workflow *tabletmanagerdatapb.ReadVReplicationWorkflowResponse
+}
+
+// shardReadConcurrency returns how many target primaries buildTargets reads
+// the workflow from at once, as set by --topo-read-concurrency.
+func shardReadConcurrency() int {
+	return max(1, int(topo.DefaultReadConcurrency))
+}
+
 // BuildTargets collects MigrationTargets and other metadata (see TargetInfo)
 // from a workflow in the target keyspace.
 //
 // It returns ErrNoStreams if there are no targets found for the workflow.
 func BuildTargets(ctx context.Context, ts *topo.Server, tmc tmclient.TabletManagerClient, targetKeyspace string, workflow string) (*TargetInfo, error) {
+	tgtInfo, _, _, err := buildTargets(ctx, ts, tmc, targetKeyspace, workflow)
+	return tgtInfo, err
+}
+
+// buildTargets collects workflow targets in parallel and also returns every
+// shard in targetKeyspace and its primary tablet by shard name, so callers can
+// reuse them without reading them again.
+func buildTargets(
+	ctx context.Context,
+	ts *topo.Server,
+	tmc tmclient.TabletManagerClient,
+	targetKeyspace string,
+	workflow string,
+) (*TargetInfo, map[string]*topo.ShardInfo, map[string]*topo.TabletInfo, error) {
 	targetShards, err := ts.FindAllShardsInKeyspace(ctx, targetKeyspace, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 
+	shardNames := slices.Sorted(maps.Keys(targetShards))
+	shards := make([]*topo.ShardInfo, len(shardNames))
+	for i, shardName := range shardNames {
+		targetShard := targetShards[shardName]
+		if targetShard.PrimaryAlias == nil {
+			// This can happen if bad inputs are given.
+			return nil, nil, nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "shard %v/%v doesn't have a primary set", targetKeyspace, targetShard)
+		}
+		shards[i] = targetShard
+	}
+
+	primaries, err := ts.GetPrimaryTablets(ctx, shards)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	workflows := make([]*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, len(primaries))
+	eg, egCtx := errgroup.WithContext(ctx)
+	eg.SetLimit(shardReadConcurrency())
+	for i, primary := range primaries {
+		eg.Go(func() error {
+			if err := egCtx.Err(); err != nil {
+				return err
+			}
+			wf, err := tmc.ReadVReplicationWorkflow(egCtx, primary.Tablet, &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{
+				Workflow: workflow,
+			})
+			if err != nil {
+				return err
+			}
+			workflows[i] = wf
+			return nil
+		})
+	}
+	if err := eg.Wait(); err != nil {
+		return nil, nil, nil, err
+	}
+
+	results := make([]targetShardResult, len(shardNames))
+	targetPrimaries := make(map[string]*topo.TabletInfo, len(shardNames))
+	for i, shardName := range shardNames {
+		results[i] = targetShardResult{
+			shardName: shardName,
+			shard:     shards[i],
+			primary:   primaries[i],
+			workflow:  workflows[i],
+		}
+		targetPrimaries[shardName] = primaries[i]
+	}
+	tgtInfo, err := aggregateTargets(targetKeyspace, workflow, results)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return tgtInfo, targetShards, targetPrimaries, nil
+}
+
+// aggregateTargets folds per-shard workflow reads in deterministic order into TargetInfo.
+func aggregateTargets(targetKeyspace, workflow string, results []targetShardResult) (*TargetInfo, error) {
 	var (
 		frozen          bool
 		optCells        string
 		optTabletTypes  string
-		targets         = make(map[string]*MigrationTarget, len(targetShards))
+		targets         = make(map[string]*MigrationTarget, len(results))
 		workflowType    binlogdatapb.VReplicationWorkflowType
 		workflowSubType binlogdatapb.VReplicationWorkflowSubType
 		options         vtctldatapb.WorkflowOptions
@@ -368,32 +462,16 @@ func BuildTargets(ctx context.Context, ts *topo.Server, tmc tmclient.TabletManag
 	// stream. For example, if we're splitting -80 to [-40,40-80], only those
 	// two target shards will have vreplication streams, and the other shards in
 	// the target keyspace will not.
-	for targetShardName, targetShard := range targetShards {
-		if targetShard.PrimaryAlias == nil {
-			// This can happen if bad inputs are given.
-			return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "shard %v/%v doesn't have a primary set", targetKeyspace, targetShard)
-		}
-
-		primary, err := ts.GetTablet(ctx, targetShard.PrimaryAlias)
-		if err != nil {
-			return nil, err
-		}
-
-		wf, err := tmc.ReadVReplicationWorkflow(ctx, primary.Tablet, &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{
-			Workflow: workflow,
-		})
-		if err != nil {
-			return nil, err
-		}
-
+	for _, res := range results {
+		wf := res.workflow
 		if wf == nil || len(wf.Streams) < 1 {
 			continue
 		}
 
 		target := &MigrationTarget{
-			si:      targetShard,
-			primary: primary,
-			Sources: make(map[int32]*binlogdatapb.BinlogSource),
+			si:      res.shard,
+			primary: res.primary,
+			Sources: make(map[int32]*binlogdatapb.BinlogSource, len(wf.Streams)),
 		}
 
 		optCells = wf.Cells
@@ -414,7 +492,7 @@ func BuildTargets(ctx context.Context, ts *topo.Server, tmc tmclient.TabletManag
 			target.Sources[stream.Id] = stream.Bls
 		}
 
-		targets[targetShardName] = target
+		targets[res.shardName] = target
 	}
 
 	if len(targets) == 0 {
