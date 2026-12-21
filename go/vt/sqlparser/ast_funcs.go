@@ -2371,8 +2371,18 @@ func (ty ShowCommandType) ToString() string {
 
 // showEngineCommand starts the Command of the ShowOther that a SHOW ENGINE
 // statement parses to. The grammar reads the whole statement into that
-// Command: the engine name, quoted where needed, and the action.
+// Command: ALL or the back-quoted engine name, and the action.
 const showEngineCommand = "engine"
+
+// formatShowEngineName returns an engine name of SHOW ENGINE back-quoted.
+// MySQL reads a back-quoted name as that name whatever it holds, while a
+// bare one could be a word that it reserves, or ALL, which names every
+// engine.
+func formatShowEngineName(name string) string {
+	buf := NewTrackedBuffer(nil)
+	writeEscapedString(buf, name)
+	return buf.String()
+}
 
 // IsShowEngine reports whether node holds a SHOW ENGINE statement. Unlike
 // the other ShowOther commands, which skip the rest of the statement, it

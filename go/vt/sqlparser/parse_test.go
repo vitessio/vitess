@@ -2383,22 +2383,58 @@ var (
 		input:  "show schemas like '%'",
 		output: "show databases like '%'",
 	}, {
-		input: "show engine INNODB status",
+		input:  "show engine INNODB status",
+		output: "show engine `INNODB` status",
 	}, {
-		input: "show engine innodb mutex",
+		input:  "show engine innodb mutex",
+		output: "show engine `innodb` mutex",
 	}, {
 		input:  "show engine innodb LOGS",
-		output: "show engine innodb logs",
+		output: "show engine `innodb` logs",
 	}, {
 		input: "show engine all status",
+	}, {
+		input:  "show engine ALL mutex",
+		output: "show engine all mutex",
+	}, {
+		input: "show engine all logs",
 	}, {
 		input:  "show engine memory status",
 		output: "show engine `memory` status",
 	}, {
+		input:  "show engine status status",
+		output: "show engine `status` status",
+	}, {
+		input:  "show engine logs logs",
+		output: "show engine `logs` logs",
+	}, {
+		input:  "show engine next status",
+		output: "show engine `next` status",
+	}, {
+		// A quoted all is an engine named all, not every engine.
+		input: "show engine `all` status",
+	}, {
+		input:  "show engine 'all' status",
+		output: "show engine `all` status",
+	}, {
 		input:  "show engine 'innodb' status",
-		output: "show engine innodb status",
+		output: "show engine `innodb` status",
+	}, {
+		input:  "show engine \"innodb\" status",
+		output: "show engine `innodb` status",
+	}, {
+		input:  "show engine `except` status",
+		output: "show engine `except` status",
+	}, {
+		input: "show engine `innodb ` status",
+	}, {
+		input:  "show engine 'a`b' status",
+		output: "show engine `a``b` status",
 	}, {
 		input: "show engine `innodb; insert into t values (1); -- ` status",
+	}, {
+		input:  "show /*!40100 ENGINE*/ INNODB STATUS",
+		output: "show engine `INNODB` status",
 	}, {
 		input: "show engines",
 	}, {
@@ -4360,6 +4396,21 @@ func TestInvalid(t *testing.T) {
 	}, {
 		input: "show engine innodb foo",
 		err:   "expected STATUS, MUTEX or LOGS at position 23 near 'foo'",
+	}, {
+		input: "show engine all",
+		err:   "syntax error at position 16",
+	}, {
+		input: "show engine '' status",
+		err:   "empty engine name at position 15",
+	}, {
+		input: "show engine select status",
+		err:   "syntax error at position 19 near 'select'",
+	}, {
+		input: "show engine innodb status like 'x'",
+		err:   "syntax error at position 31 near 'like'",
+	}, {
+		input: "show engine innodb.x status",
+		err:   "syntax error at position 20",
 	},
 	}
 

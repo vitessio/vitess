@@ -5221,20 +5221,44 @@ local_opt:
 
 /*
  * The engine name of SHOW ENGINE, formatted for the SQL that VTTablet sends
- * to MySQL: a name, quoted where formatID quotes it, or ALL.
+ * to MySQL: ALL, or a name, always back-quoted.
  */
 show_engine_name:
   sql_id
   {
-    $$ = String($1)
+    $$ = formatShowEngineName($1.String())
   }
 | STRING
   {
-    $$ = String(NewIdentifierCI($1))
+    if $1 == "" {
+      yylex.Error("empty engine name")
+      return 1
+    }
+    $$ = formatShowEngineName($1)
   }
 | ALL
   {
     $$ = "all"
+  }
+| ESCAPE
+  {
+    $$ = formatShowEngineName(string($1))
+  }
+| NEXT
+  {
+    $$ = formatShowEngineName(string($1))
+  }
+| OFF
+  {
+    $$ = formatShowEngineName(string($1))
+  }
+| SAVEPOINT
+  {
+    $$ = formatShowEngineName(string($1))
+  }
+| SQL_NO_CACHE
+  {
+    $$ = formatShowEngineName(string($1))
   }
 
 show_engine_action:
