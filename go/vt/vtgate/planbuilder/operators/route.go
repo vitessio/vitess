@@ -695,6 +695,9 @@ func addWSColumnToInput(ctx *plancontext.PlanningContext, source Operator, offse
 	case *Aggregator:
 		return true, op.AddWSColumn(ctx, offset, true)
 	case *Union:
+		if !op.canAddWSColumn() {
+			return false, -1
+		}
 		cloned := slice.Map(op.Sources, func(src Operator) Operator {
 			return Clone(src)
 		})

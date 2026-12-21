@@ -18,6 +18,7 @@ package operators
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -37,6 +38,9 @@ type Union struct {
 
 	unionColumns              []sqlparser.SelectExpr
 	unionColumnsAsAlisedExprs []*sqlparser.AliasedExpr
+
+	// The offset of the weight string of each column that has one
+	weightStrings map[int]int
 }
 
 func newUnion(srcs []Operator, sourceSelects [][]sqlparser.SelectExpr, columns []sqlparser.SelectExpr, distinct bool) *Union {
@@ -56,6 +60,7 @@ func (u *Union) Clone(inputs []Operator) Operator {
 	newOp := *u
 	newOp.Sources = inputs
 	newOp.Selects = slices.Clone(u.Selects)
+	newOp.weightStrings = maps.Clone(u.weightStrings)
 	return &newOp
 }
 
@@ -296,7 +301,28 @@ func (u *Union) addConstantToUnion(ctx *plancontext.PlanningContext, aexpr *sqlp
 	return
 }
 
+// canAddWSColumn returns false if a source is still a UNION in the AST, which can't take another column.
+func (u *Union) canAddWSColumn() bool {
+	for _, source := range u.Sources {
+		switch source := source.(type) {
+		case *Horizon:
+			if _, isUnion := source.Query.(*sqlparser.Union); isUnion {
+				return false
+			}
+		case *Union:
+			if !source.canAddWSColumn() {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (u *Union) addWeightStringToOffset(ctx *plancontext.PlanningContext, argIdx int) (outputOffset int, err error) {
+	if offset, found := u.weightStrings[argIdx]; found {
+		return offset, nil
+	}
+
 	for i, src := range u.Sources {
 		thisOffset := src.AddWSColumn(ctx, argIdx, false)
 
@@ -309,6 +335,11 @@ func (u *Union) addWeightStringToOffset(ctx *plancontext.PlanningContext, argIdx
 			}
 		}
 	}
+
+	if u.weightStrings == nil {
+		u.weightStrings = make(map[int]int)
+	}
+	u.weightStrings[argIdx] = outputOffset
 	return
 }
 
