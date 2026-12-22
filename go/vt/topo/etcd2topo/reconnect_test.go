@@ -32,6 +32,7 @@ import (
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
@@ -49,6 +50,8 @@ type fakeEtcd struct {
 	// stalled handles a linearizable read on the member without a leader.
 	stalled func(ctx context.Context, key string) error
 
+	grpcServer *grpc.Server
+
 	mu sync.Mutex
 	// clients holds the address of each connection, in order of first use.
 	clients []string
@@ -57,11 +60,10 @@ type fakeEtcd struct {
 func newFakeEtcd(t *testing.T, stalled func(ctx context.Context, key string) error) *fakeEtcd {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	f := &fakeEtcd{addr: listener.Addr().String(), stalled: stalled}
-	server := grpc.NewServer()
-	etcdserverpb.RegisterKVServer(server, f)
-	go server.Serve(listener)
-	t.Cleanup(server.Stop)
+	f := &fakeEtcd{addr: listener.Addr().String(), stalled: stalled, grpcServer: grpc.NewServer()}
+	etcdserverpb.RegisterKVServer(f.grpcServer, f)
+	go f.grpcServer.Serve(listener)
+	t.Cleanup(f.grpcServer.Stop)
 	return f
 }
 
@@ -328,4 +330,24 @@ func TestConnResetterDialOptions(t *testing.T) {
 	for _, endpoint := range []string{"unix:///tmp/etcd.sock", "unixs:///tmp/etcd.sock", "unix:etcd.sock"} {
 		assert.Empty(t, newConnResetter().dialOptions([]string{"localhost:2379", endpoint}), endpoint)
 	}
+}
+
+// TestCallWithoutConnection checks that a call times out, rather than panics, when
+// etcd has become unreachable and the call can't get a connection.
+func TestCallWithoutConnection(t *testing.T) {
+	etcd := newFakeEtcd(t, func(context.Context, string) error { return nil })
+	server := newResettingClient(t, etcd, time.Hour)
+	// Without an earlier connection, there is nothing to compare the call with.
+	connect(t, server)
+
+	etcd.grpcServer.Stop()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	// Until the client notices, a call can still start on the old connection.
+	require.True(t, server.cli.ActiveConnection().WaitForStateChange(ctx, connectivity.Ready))
+
+	ctx, cancel = context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	_, _, err := server.Get(ctx, "key")
+	require.True(t, topo.IsErrType(err, topo.Timeout), "unexpected error: %v", err)
 }
