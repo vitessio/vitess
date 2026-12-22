@@ -129,10 +129,10 @@ func TestTxPoolLostConnectionCompletesTransaction(t *testing.T) {
 	conn, _, _, err := txPool.Begin(ctxWithCallerID, &querypb.ExecuteOptions{}, false, 0, nil)
 	require.NoError(t, err)
 
-	// MySQL goes away while the transaction runs a query, so the query
-	// returns with the connection already closed.
-	db.CloseAllConnections()
-	require.NoError(t, db.WaitForClose(5*time.Second))
+	// MySQL goes away while the transaction runs a query: the server closes
+	// the connection once it has the query, so the client fails reading the
+	// result and closes its side, as it would against a real server.
+	db.EnableShouldClose()
 	_, err = conn.Exec(ctx, "select 1", 1, false, false)
 	require.Error(t, err)
 	require.True(t, conn.IsClosed())
@@ -181,8 +181,7 @@ func TestTxPoolRollbackAndReleaseLostConnectionCompletesTransaction(t *testing.T
 	conn, _, _, err := txPool.Begin(ctxWithCallerID, &querypb.ExecuteOptions{}, false, 0, nil)
 	require.NoError(t, err)
 
-	db.CloseAllConnections()
-	require.NoError(t, db.WaitForClose(5*time.Second))
+	db.EnableShouldClose()
 	_, err = conn.Exec(ctx, "select 1", 1, false, false)
 	require.Error(t, err)
 	require.True(t, conn.IsClosed())
@@ -299,8 +298,7 @@ func TestTxPoolLostConnectionAutocommitCompletesAsCommit(t *testing.T) {
 			conn, _, _, err := txPool.Begin(ctx, &querypb.ExecuteOptions{TransactionIsolation: querypb.ExecuteOptions_AUTOCOMMIT}, false, 0, nil)
 			require.NoError(t, err)
 
-			db.CloseAllConnections()
-			require.NoError(t, db.WaitForClose(5*time.Second))
+			db.EnableShouldClose()
 			_, err = conn.Exec(ctx, "select 1", 1, false, false)
 			require.Error(t, err)
 			require.True(t, conn.IsClosed())
