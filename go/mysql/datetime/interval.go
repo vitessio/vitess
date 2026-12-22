@@ -277,7 +277,12 @@ func (itv *Interval) inRange() bool {
 // the values for the interval.
 // E.g. if our interval type wants HOUR:MINUTE:SECOND and we have [1, 1]
 // as input fields, the resulting interval is '1min1sec'
+// If there are no fields at all, the resulting interval is zero.
 func (itv *Interval) setFromFields(fields []int, unit IntervalType) bool {
+	if len(fields) == 0 {
+		return true
+	}
+
 	parts := unit.PartCount()
 	if parts == 1 {
 		unit.setter()(itv, fields[0])
