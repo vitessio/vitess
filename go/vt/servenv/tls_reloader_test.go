@@ -408,6 +408,56 @@ func TestTLSReloaderKeepsRevocationsAlreadyInForceWhenTheCRLFileIsAnotherCAs(t *
 	require.NoError(t, res.serverErr)
 }
 
+// TestTLSReloaderFallbackKeepsWhatAnEarlierFailedReloadApplied checks that the
+// CRLs a reload of every file that made no config applied are the ones the next
+// failed reload keeps, and that a reload that succeeds starts the list over. A
+// rotation can fail more than once in a row, and a CRL file that holds another
+// CA's CRL on the second try must not admit the client the first try revoked.
+func TestTLSReloaderFallbackKeepsWhatAnEarlierFailedReloadApplied(t *testing.T) {
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	otherCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
+	files := liveTLSFiles(t)
+	installTLSFiles(t, files, certs)
+	// A CRL of another CA, which revokes none of the clients of certs.
+	copyFile(t, files.CRL, otherCerts.ClientCRL)
+	key, err := os.ReadFile(files.Key)
+	require.NoError(t, err)
+
+	var sink configSink
+	reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
+	require.NoError(t, err)
+	revoked := func() tlsHandshakeResult {
+		config, err := vttls.ClientConfig(vttls.VerifyIdentity, certs.RevokedClientCert, certs.RevokedClientKey, certs.ServerCA, "", certs.ServerName)
+		require.NoError(t, err)
+		return tryTLSHandshake(t, sink.current(), config)
+	}
+	require.NoError(t, revoked().serverErr, "the client must be accepted before a CRL revokes it for this test to be meaningful")
+
+	// The key is unusable, and the CRL file now revokes the client: this reload
+	// makes no config, and applies the CRL.
+	require.NoError(t, os.WriteFile(files.Key, nil, 0o600))
+	copyFile(t, files.CRL, certs.ClientCRL)
+	require.Error(t, reloader.Reload(false))
+	require.ErrorContains(t, revoked().serverErr, "Certificate revoked", "the failed reload must apply the CRL the file holds")
+
+	// The next failed reload finds another CA's CRL in the file, which revokes
+	// nobody of certs: what the first one applied must stay in force.
+	copyFile(t, files.CRL, otherCerts.ClientCRL)
+	require.Error(t, reloader.Reload(false))
+	require.ErrorContains(t, revoked().serverErr, "Certificate revoked", "a second failed reload must keep what the first one applied")
+
+	// A reload that succeeds builds the config from the files alone, and starts
+	// the list over.
+	require.NoError(t, os.WriteFile(files.Key, key, 0o600))
+	require.NoError(t, reloader.Reload(false))
+	require.NoError(t, revoked().serverErr, "a reload that succeeds must check clients against the CRL file alone")
+
+	// So a failed reload after it has nothing of the CRLs from before to keep.
+	require.NoError(t, os.WriteFile(files.Key, nil, 0o600))
+	require.Error(t, reloader.Reload(false))
+	require.NoError(t, revoked().serverErr, "a reload that succeeded must have dropped the CRLs applied before it")
+}
+
 // TestTLSReloaderReloadCRLRefusesACRLTheCADoesNotValidate checks that
 // ReloadCRL validates the CRL under the CA the config was built from,
 // rather than under no CA or the CA file on disk, and keeps the previous
