@@ -215,7 +215,8 @@ func lookupTables(tableExprs sqlparser.TableExprs, tables map[string]*schema.Tab
 	return singleTable
 }
 
-// lookupAllTables returns the schema tables of every table name in stmt, each once.
+// lookupAllTables returns the schema tables that the table expressions of stmt
+// name, each once. See sqlparser.ExtractAllTables for the names it covers.
 func lookupAllTables(stmt sqlparser.Statement, tables map[string]*schema.Table, dbName string) (allTables []*schema.Table) {
 	seen := make(map[*schema.Table]struct{})
 	for _, name := range sqlparser.ExtractAllTables(stmt) {

@@ -434,8 +434,8 @@ func tableNames(tables []*schema.Table) (names []string) {
 }
 
 // TestPlanTableNames verifies that a plan names every table of the tablet's
-// database that the statement uses, whether the name was quoted or qualified
-// with that database, and no table of another database.
+// database in the statement's table expressions, whether the name was quoted or
+// qualified with that database, and no table of another database.
 func TestPlanTableNames(t *testing.T) {
 	const dbName = "vt_ks"
 	tables := make(map[string]*schema.Table)
@@ -457,9 +457,16 @@ func TestPlanTableNames(t *testing.T) {
 		{"select * from t1 join vt_ks.t1", []string{"t1"}},
 		{"select * from vt_ks.`order`", []string{"order"}},
 		{"select * from other.`order`", nil},
+		// Database names compare exactly: VT_KS is another database.
+		{"select * from VT_KS.`order`", nil},
 		{"select * from `order` union select * from `order`", []string{"order"}},
 		{"select (select 1 from `order`)", []string{"order"}},
 		{"with x as (select 1 from `order`) select * from x", []string{"order"}},
+		// The CTE reads the table it is named after.
+		{"with `order` as (select id from `order`) select id from `order`", []string{"order"}},
+		// Known over-match: a CTE counts as the table of the same name, even
+		// when the statement doesn't read that table.
+		{"with `order` as (select id from t1) select id from `order`", []string{"t1", "order"}},
 		{"update vt_ks.`order` set id = 1", []string{"order"}},
 		{"insert into t1 select * from `order`", []string{"t1", "order"}},
 		{"delete from t1 where id in (select id from vt_ks.`order`)", []string{"t1", "order"}},

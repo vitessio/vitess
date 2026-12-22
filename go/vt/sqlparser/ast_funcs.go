@@ -3413,8 +3413,10 @@ func Clone[K SQLNode](x K) K {
 	return CloneSQLNode(x).(K)
 }
 
-// ExtractAllTables returns the table names in the statement, in the order of
-// first appearance, as parsed: qualifier included, never flattened to text.
+// ExtractAllTables returns the names in the statement's table expressions, in
+// the order of first appearance, as parsed: qualifier included, never flattened
+// to text. References to a CTE are included. Tables that a statement names
+// outside a table expression, like the target of a DDL, are not.
 // It drops only names that are written the same, so t and db.t are both
 // returned even when db is the current database.
 func ExtractAllTables(stmt Statement) []TableName {

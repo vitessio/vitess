@@ -987,6 +987,7 @@ func TestPrepareTxRecordsTablesForCutOver(t *testing.T) {
 		Dtid: "aa",
 		Queries: []string{
 			"insert into t1 select * from `order`",
+			"update `key` set id = 1",
 			"update fakesqldb.t2 join t1 on t2.id = t1.id set t2.id = 1",
 			"delete from other.t3",
 		},
@@ -994,7 +995,7 @@ func TestPrepareTxRecordsTablesForCutOver(t *testing.T) {
 	require.False(t, failed)
 	require.NoError(t, err)
 
-	for _, table := range []string{"t1", "order", "t2"} {
+	for _, table := range []string{"t1", "order", "key", "t2"} {
 		assert.False(t, te.preparedPool.IsEmptyForTable(table), table)
 	}
 	assert.True(t, te.preparedPool.IsEmptyForTable("t3"))

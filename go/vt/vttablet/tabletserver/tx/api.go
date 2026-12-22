@@ -171,16 +171,11 @@ func (p *Properties) RecordQuery(query string, parser *sqlparser.Parser, dbName 
 		return
 	}
 	var tables []string
-	seen := make(map[string]struct{})
 	for _, name := range sqlparser.ExtractAllTables(stmt) {
 		if name.Qualifier.NotEmpty() && name.Qualifier.String() != dbName {
 			continue
 		}
-		table := name.Name.String()
-		if _, ok := seen[table]; !ok {
-			seen[table] = struct{}{}
-			tables = append(tables, table)
-		}
+		tables = append(tables, name.Name.String())
 	}
 	p.Queries = append(p.Queries, Query{
 		Sql:    query,
