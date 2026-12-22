@@ -391,6 +391,33 @@ func TestTLSReloaderReloadsPeriodically(t *testing.T) {
 	}, 30*time.Second, 10*time.Millisecond)
 }
 
+// TestTLSReloaderReportsChecksOfUnchangedFiles checks that the gauge of the
+// last successful load of the files keeps up with the reloads that find
+// them unchanged, as the reloads of the process's clients do: the gauge is
+// there to tell a reload loop that stopped reading the files from one that
+// has simply not been given anything new.
+func TestTLSReloaderReportsChecksOfUnchangedFiles(t *testing.T) {
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	files := liveTLSFiles(t)
+	installTLSFiles(t, files, certs)
+
+	var sink configSink
+	reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
+	require.NoError(t, err)
+	before := tlsReloadSuccessTimestamp.Counts()[t.Name()]
+	require.NotZero(t, before, "the load at startup must set the gauge")
+
+	reloader.Start(t.Context(), nil, true, 10*time.Millisecond)
+	t.Cleanup(reloader.Stop)
+
+	// The gauge has a resolution of a second, so a check only stands out
+	// from the one before it once a second has passed.
+	assert.Eventually(t, func() bool {
+		return tlsReloadSuccessTimestamp.Counts()[t.Name()] > before
+	}, 30*time.Second, 10*time.Millisecond, "a reload that found the files unchanged must still set the gauge")
+	assert.Equal(t, 1, sink.count(), "a reload that found the files unchanged must not hand over a new config")
+}
+
 func TestTLSReloaderSkipsUnchangedFilesUnlessForced(t *testing.T) {
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	files := liveTLSFiles(t)

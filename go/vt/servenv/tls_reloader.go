@@ -37,7 +37,7 @@ import (
 )
 
 var (
-	tlsReloadSuccessTimestamp = stats.NewGaugesWithSingleLabel("TLSReloadSuccessTimestamp", "Unix time of the last successful load of the TLS files of a server, or of the process's clients", "Server")
+	tlsReloadSuccessTimestamp = stats.NewGaugesWithSingleLabel("TLSReloadSuccessTimestamp", "Unix time of the last successful load of the TLS files of a server, or of the process's clients, including a check that found them unchanged", "Server")
 	tlsReloadErrors           = stats.NewCountersWithSingleLabel("TLSReloadErrors", "Number of failed reloads of the TLS files of a server, or of the process's clients", "Server")
 	tlsCertNotAfter           = stats.NewGaugesWithSingleLabel("TLSCertNotAfter", "Unix time at which the certificate a server presents expires", "Server")
 )
@@ -176,6 +176,12 @@ func (r *TLSReloader) Reload(force bool) error {
 		return r.failed(err)
 	}
 	if !force && fingerprint == r.fingerprint {
+		// Reading the files successfully is what the gauge reports, and a
+		// check that found them unchanged is one: what an alert on the
+		// gauge going stale is about is the reload no longer reading them,
+		// not nobody having rotated them. The reloads of the process's
+		// clients report the same way.
+		tlsReloadSuccessTimestamp.Set(r.name, time.Now().Unix())
 		return nil
 	}
 
