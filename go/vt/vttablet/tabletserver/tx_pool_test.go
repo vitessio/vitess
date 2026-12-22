@@ -273,26 +273,46 @@ func TestTxPoolTransactionIsolation(t *testing.T) {
 }
 
 func TestTxPoolLostConnectionAutocommitCompletesAsCommit(t *testing.T) {
-	ctx := t.Context()
+	// Unlock goes through txLost, RollbackAndRelease goes through Rollback,
+	// which is the path execAutocommit takes.
+	releases := []struct {
+		name    string
+		release func(ctx context.Context, txPool *TxPool, conn *StatefulConnection)
+	}{{
+		name: "Unlock",
+		release: func(_ context.Context, _ *TxPool, conn *StatefulConnection) {
+			conn.Unlock()
+		},
+	}, {
+		name: "RollbackAndRelease",
+		release: func(ctx context.Context, txPool *TxPool, conn *StatefulConnection) {
+			txPool.RollbackAndRelease(ctx, conn)
+		},
+	}}
+	for _, tc := range releases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
 
-	db, txPool, _, closer := setup(t)
-	t.Cleanup(closer)
+			db, txPool, _, closer := setup(t)
+			t.Cleanup(closer)
 
-	conn, _, _, err := txPool.Begin(ctx, &querypb.ExecuteOptions{TransactionIsolation: querypb.ExecuteOptions_AUTOCOMMIT}, false, 0, nil)
-	require.NoError(t, err)
+			conn, _, _, err := txPool.Begin(ctx, &querypb.ExecuteOptions{TransactionIsolation: querypb.ExecuteOptions_AUTOCOMMIT}, false, 0, nil)
+			require.NoError(t, err)
 
-	db.CloseAllConnections()
-	require.NoError(t, db.WaitForClose(5*time.Second))
-	_, err = conn.Exec(ctx, "select 1", 1, false, false)
-	require.Error(t, err)
-	require.True(t, conn.IsClosed())
+			db.CloseAllConnections()
+			require.NoError(t, db.WaitForClose(5*time.Second))
+			_, err = conn.Exec(ctx, "select 1", 1, false, false)
+			require.Error(t, err)
+			require.True(t, conn.IsClosed())
 
-	// MySQL committed each statement of an autocommit transaction, so losing
-	// the connection completes it as a commit, not a rollback.
-	commits, rollbacks := conclusionCount(txPool, "commit"), conclusionCount(txPool, "rollback")
-	conn.Unlock()
-	require.Equal(t, commits+1, conclusionCount(txPool, "commit"))
-	require.Equal(t, rollbacks, conclusionCount(txPool, "rollback"))
+			// MySQL committed each statement of an autocommit transaction, so losing
+			// the connection completes it as a commit, not a rollback.
+			commits, rollbacks := conclusionCount(txPool, "commit"), conclusionCount(txPool, "rollback")
+			tc.release(ctx, txPool, conn)
+			require.Equal(t, commits+1, conclusionCount(txPool, "commit"))
+			require.Equal(t, rollbacks, conclusionCount(txPool, "rollback"))
+		})
+	}
 }
 
 func TestTxPoolAutocommit(t *testing.T) {
