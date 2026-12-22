@@ -60,6 +60,26 @@
     }
   },
   {
+    "comment": "create procedure keeps the parentheses around an assignment",
+    "query": "create procedure p2 () begin select if((@v := 0) = 0, @v, 1); end",
+    "plan": {
+      "Type": "DirectDDL",
+      "QueryType": "DDL",
+      "Original": "create procedure p2 () begin select if((@v := 0) = 0, @v, 1); end",
+      "Instructions": {
+        "OperatorType": "DDL",
+        "Keyspace": {
+          "Name": "main",
+          "Sharded": false
+        },
+        "Query": "create procedure p2 () begin select if((@v := 0) = 0, @v, 1) from dual; end;"
+      },
+      "TablesUsed": [
+        "main.p2"
+      ]
+    }
+  },
+  {
     "comment": "simple drop procedure",
     "query": "drop procedure p1",
     "plan": {

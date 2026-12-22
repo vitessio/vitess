@@ -38,6 +38,8 @@ func readable(node Expr) string {
 		return fmt.Sprintf("(%s %s %s)", readable(node.Left), node.Operator.ToString(), readable(node.Right))
 	case *IsExpr:
 		return fmt.Sprintf("(%s %s)", readable(node.Left), node.Right.ToString())
+	case *AssignmentExpr:
+		return fmt.Sprintf("(%s := %s)", readable(node.Left), readable(node.Right))
 	default:
 		return String(node)
 	}
@@ -106,6 +108,29 @@ func TestIsPrecedence(t *testing.T) {
 	}
 }
 
+func TestAssignmentPrecedence(t *testing.T) {
+	validSQL := []struct {
+		input  string
+		output string
+	}{{
+		input:  "select @a := 1 or 0",
+		output: "(@a := (1 or 0))",
+	}, {
+		input:  "select @a := 1 xor 0",
+		output: "(@a := (1 xor 0))",
+	}, {
+		input:  "select @a := 1 and 0",
+		output: "(@a := (1 and 0))",
+	}}
+	parser := NewTestParser()
+	for _, tcase := range validSQL {
+		tree, err := parser.Parse(tcase.input)
+		require.NoError(t, err)
+		expr := readable(tree.(*Select).SelectExprs.Exprs[0].(*AliasedExpr).Expr)
+		assert.Equalf(t, tcase.output, expr, "Parse: \n%s, want: \n%s", expr, tcase.output)
+	}
+}
+
 func TestParens(t *testing.T) {
 	tests := []struct {
 		in, expected string
@@ -149,6 +174,9 @@ func TestParens(t *testing.T) {
 		{in: "1 not like ('a' is null)", expected: "1 not like ('a' is null)"},
 		{in: ":vtg1 not like (:vtg2 is null)", expected: ":vtg1 not like (:vtg2 is null)"},
 		{in: "a and b member of (c)", expected: "a and b member of (c)"},
+		{in: "(@a := 0) = 0", expected: "(@a := 0) = 0"},
+		{in: "(@a := 1) or 0", expected: "(@a := 1) or 0"},
+		{in: "@a := 1 or 0", expected: "@a := 1 or 0"},
 		{
 			in:       "foo is null and (bar = true or cast('1448364' as unsigned) member of (baz))",
 			expected: "foo is null and (bar = true or cast('1448364' as unsigned) member of (baz))",
@@ -185,6 +213,49 @@ func TestRandom(t *testing.T) {
 		// Then the unparsing should be the same as the input query
 		outputOfParseResult := String(parsedInput)
 		require.Equal(t, outputOfParseResult, inputQ)
+	}
+}
+
+func TestRandomAssignment(t *testing.T) {
+	// TestRandom compares strings, which does not catch a dropped parenthesis when the printed text reparses into a
+	// different tree that prints the same text, e.g. `(@v := 1) is null` printed as `@v := 1 is null`.
+	// This test wraps random subexpressions in `@v := ...` and compares the reparsed tree with the generated one.
+	// `:=` is kept out of random_expr.go because VTGate rejects it, and that generator also feeds the end-to-end tests.
+	g := NewGenerator(5)
+	endBy := time.Now().Add(1 * time.Second)
+
+	parser := NewTestParser()
+	for !time.Now().After(endBy) {
+		// Given a random expression, parsed once so that it has the shape the parser produces (e.g. for negative numbers)
+		randomExpr, err := parser.ParseExpr(String(g.Expression(ExprGeneratorConfig{})))
+		require.NoError(t, err)
+
+		// with some subexpressions assigned to a user variable
+		assignedExpr := Rewrite(randomExpr, func(cursor *Cursor) bool {
+			switch expr := cursor.Node().(type) {
+			case *Subquery:
+				// the parser records the text of select expressions, so an assignment added in there never compares equal
+				return false
+			case ValTuple:
+				// a tuple cannot be assigned to a variable
+			case Expr:
+				if g.randomBool(0.2) {
+					cursor.Replace(&AssignmentExpr{
+						Left:  NewVariableExpression("v", SingleAt),
+						Right: expr,
+					})
+				}
+			}
+			return true
+		}, nil).(Expr)
+		inputQ := String(assignedExpr)
+
+		// When it's parsed
+		parsedExpr, err := parser.ParseExpr(inputQ)
+		require.NoError(t, err, inputQ)
+
+		// Then the parsed tree should be the tree that was printed
+		require.Truef(t, Equals.Expr(assignedExpr, parsedExpr), "%s parsed as %s", inputQ, readable(parsedExpr))
 	}
 }
 
