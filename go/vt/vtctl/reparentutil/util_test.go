@@ -1631,6 +1631,60 @@ func TestElectNewPrimary(t *testing.T) {
 			},
 		},
 		{
+			// Both replicas have executed 1-5, but the cross-cell replica has received
+			// 1-7 in its relay log. On the no-clear-primary path the in-cell replica must
+			// not be preferred, since promoting it without catching up could lose 6-7.
+			name: "no clear primary: skips in-cell replica tied on executed but behind on relay log",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationStatuses: map[string]*replicationdatapb.Status{
+					"zone2-0000000201": {
+						Position:         "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5",
+						RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5",
+					},
+					"zone1-0000000102": {
+						Position:         "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5",
+						RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-7",
+					},
+				},
+			},
+			allowCrossCellPromotion: true,
+			shardInfo: topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+				PrimaryAlias: &topodatapb.TabletAlias{
+					Cell: "zone2",
+					Uid:  200,
+				},
+				PrimaryTermStartTime: &vttime.Time{Seconds: 100},
+			}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"inCellReplica": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone2",
+							Uid:  201,
+						},
+						Type: topodatapb.TabletType_REPLICA,
+					},
+				},
+				"crossCellReplica": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone1",
+							Uid:  102,
+						},
+						Type: topodatapb.TabletType_REPLICA,
+					},
+				},
+			},
+			avoidPrimaryAlias: &topodatapb.TabletAlias{
+				Cell: "zone2",
+				Uid:  200,
+			},
+			expected: &topodatapb.TabletAlias{
+				Cell: "zone1",
+				Uid:  102,
+			},
+		},
+		{
 			name: "mixed versions: preserves compatible cross-cell replica over newer in-cell replica",
 			tmc: &chooseNewPrimaryTestTMClient{
 				replicationStatuses: map[string]*replicationdatapb.Status{

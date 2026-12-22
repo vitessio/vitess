@@ -238,9 +238,7 @@ func ElectNewPrimary(
 			if t.Alias.Cell != primaryCell {
 				continue
 			}
-			if promotesWithoutCatchUp &&
-				(!tabletPositions[i].Combined.Equal(tabletPositions[0].Combined) ||
-					!tabletPositions[i].Executed.Equal(tabletPositions[0].Executed)) {
+			if promotesWithoutCatchUp && !tabletPositions[i].Equal(tabletPositions[0]) {
 				continue
 			}
 			if policy.PromotionRule(opts.durability, t) != electedRule {
