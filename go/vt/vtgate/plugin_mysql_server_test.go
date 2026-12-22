@@ -1715,12 +1715,19 @@ func TestShutdownDrainKeepsHeartbeatUntilDrained(t *testing.T) {
 
 // TestShutdownDrainReloadsTLSConfigWithoutTheListener checks what
 // --mysql-server-drain-onterm leaves running behind it: shutdown clears the
-// listeners before its clients drain, and stops the TLS reloader only once
-// the drain is over, so a reload that publishes a config in that window,
-// which is where a --tls-reload-interval check or a reload already reading
-// the files lands, has no srv.tcpListener to store it on. It also checks that
-// shutdown leaves no reload running, which is what moved Stop to after the
-// drain: a SIGHUP once shutdown has returned must reload nothing.
+// listeners before its clients drain, and stops the TLS reloader only once the
+// drain is over, so a reload that publishes a config in that window, which is
+// where a --tls-reload-interval check or a reload already reading the files
+// lands, has no srv.tcpListener to store it on.
+//
+// It rotates the certificate of a server with a client still draining, as the
+// panic was reported with --tls-reload-interval, and it asks for that reload
+// with a SIGHUP rather than a call to Reload, so that what the drain is shown
+// to leave running is the reloader itself: with Stop moved to before the drain
+// that SIGHUP is left unanswered. That the config reaches the listener rather
+// than the field srv no longer holds is then checked once the drain has closed
+// the listener for good, and a SIGHUP after the shutdown has returned must
+// reload nothing, which is what Stop is for.
 func TestShutdownDrainReloadsTLSConfigWithoutTheListener(t *testing.T) {
 	origDrain := mysqlDrainOnTerm
 	mysqlDrainOnTerm = true
@@ -1730,6 +1737,32 @@ func TestShutdownDrainReloadsTLSConfigWithoutTheListener(t *testing.T) {
 	tlstest.CreateCA(root)
 	tlstest.CreateCRL(root, tlstest.CA)
 	tlstest.CreateSignedCert(root, tlstest.CA, "01", "server", "server.example.com")
+	// An unrelated certificate to rotate to, of which the first one is kept a
+	// copy, so that the files can be rotated back to what the server started
+	// with, and on to it again, as a rotation replaces them.
+	other := t.TempDir()
+	tlstest.CreateCA(other)
+	tlstest.CreateSignedCert(other, tlstest.CA, "02", "server", "server.example.com")
+	first := t.TempDir()
+
+	copyPair := func(from, to string) {
+		for _, name := range []string{"server-cert.pem", "server-key.pem"} {
+			b, err := os.ReadFile(path.Join(from, name))
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path.Join(to, name), b, 0o600))
+		}
+	}
+	rotate := func(from string) { copyPair(from, root) }
+	certOf := func(dir string) []byte {
+		b, err := os.ReadFile(path.Join(dir, "server-cert.pem"))
+		require.NoError(t, err)
+		block, _ := pem.Decode(b)
+		require.NotNil(t, block)
+		return block.Bytes
+	}
+	// Keep what the server starts with, so that the files can be rotated back
+	// to it, and on to the other pair again.
+	copyPair(root, first)
 
 	listener, err := mysql.NewListener("tcp", "127.0.0.1:", mysql.NewAuthServerNone(), &testHandler{}, 0, 0, false, false, 0, 0, false)
 	require.NoError(t, err)
@@ -1741,19 +1774,35 @@ func TestShutdownDrainReloadsTLSConfigWithoutTheListener(t *testing.T) {
 	require.NoError(t, initTLSConfig(t.Context(), srv,
 		path.Join(root, "server-cert.pem"), path.Join(root, "server-key.pem"),
 		path.Join(root, "ca-cert.pem"), path.Join(root, "ca-crl.pem"), "",
-		false, "TLSv1.3", false))
+		false, "TLSv1.3", true))
 	// The shutdown below stops the reloader; stopping it again is nothing.
 	t.Cleanup(func() { srv.tlsReloader.Stop() })
-	stored := func() *tls.Config { return listener.TLSConfig.Load().(*tls.Config) }
+	stored := func() []byte {
+		return listener.TLSConfig.Load().(*tls.Config).Certificates[0].Certificate[0]
+	}
+	// sighup hands the reloader a SIGHUP the way the signal package does, which
+	// drops a signal rather than waiting for a receiver: once nothing is reading
+	// the channel, as after the reloader is stopped, the test has no more reason
+	// to wait for one than a real SIGHUP has.
+	sighup := func() {
+		select {
+		case srv.sigChan <- syscall.SIGHUP:
+		default:
+		}
+	}
 
-	// That a SIGHUP does reach the listener here: what the test asks for
-	// after the shutdown is a reload that stops, not one that never happened.
-	loaded := stored()
-	srv.sigChan <- syscall.SIGHUP
-	assert.Eventually(t, func() bool { return stored() != loaded }, 30*time.Second, 10*time.Millisecond, "a SIGHUP must reload the CRL of a running server")
+	// That a SIGHUP does reload the files of a running server and hand the
+	// config to the listener: what the drain asks for below is a reload that
+	// happens, not one that never did.
+	rotate(other)
+	sighup()
+	assert.Eventually(t, func() bool { return bytes.Equal(stored(), certOf(other)) },
+		30*time.Second, 10*time.Millisecond,
+		"a SIGHUP must reload the files of a running server and hand them to the listener")
 
 	// A client is still connected, so the drain waits for it as it does in a
-	// deployment, and by the time it waits it has cleared srv.tcpListener.
+	// deployment, and by the time it waits it has closed the listener and
+	// cleared srv.tcpListener.
 	shutdown := make(chan struct{})
 	go func() {
 		defer close(shutdown)
@@ -1768,7 +1817,21 @@ func TestShutdownDrainReloadsTLSConfigWithoutTheListener(t *testing.T) {
 		return false
 	}, 30*time.Second, 10*time.Millisecond, "shutdown must close the listener")
 
-	// The client disconnects, and the drain ends.
+	// The reload of the drain, on the reloader's own: the certificate goes back
+	// to the one the server started with, and the SIGHUP is what a running
+	// --tls-reload-on-sighup or --tls-reload-interval server does with it.
+	select {
+	case <-shutdown:
+		require.FailNow(t, "the drain must still be waiting for its last client")
+	default:
+	}
+	rotate(first)
+	sighup()
+	assert.Eventually(t, func() bool { return bytes.Equal(stored(), certOf(first)) },
+		30*time.Second, 10*time.Millisecond,
+		"a reload during the drain must reach the listener; the reloader is stopped only once the drain is over")
+
+	// The client disconnects, and the drain ends with the listener cleared.
 	vh.mu.Lock()
 	delete(vh.connections, 1)
 	vh.mu.Unlock()
@@ -1779,21 +1842,23 @@ func TestShutdownDrainReloadsTLSConfigWithoutTheListener(t *testing.T) {
 	}
 	require.Nil(t, srv.tcpListener, "shutdown must have cleared the listener")
 
-	// A reload publishing a config in that window stores it on the listener it
-	// was given rather than on the one srv no longer holds.
-	before := stored()
+	// A reload publishing a config now, with srv.tcpListener provably cleared,
+	// stores it on the listener it was given.
+	rotate(other)
+	before := listener.TLSConfig.Load()
 	var reloadErr error
 	require.NotPanics(t, func() {
 		reloadErr = srv.tlsReloader.Reload(true)
-	}, "a reload that publishes a config while clients drain must not use the listener shutdown cleared")
+	}, "a reload that publishes a config after shutdown cleared the listener must not use it")
 	require.NoError(t, reloadErr, "the reload of the server's own files must load")
-	assert.NotSame(t, before, stored(), "the config it published must reach the listener")
+	assert.NotSame(t, before, listener.TLSConfig.Load(), "the config it published must reach the listener")
+	assert.Equal(t, certOf(other), stored(), "and it must be the one the files hold")
 
 	// And nothing reloads behind the shutdown.
-	reloaded := stored()
-	srv.sigChan <- syscall.SIGHUP
+	published := listener.TLSConfig.Load()
+	sighup()
 	assert.Never(t, func() bool {
-		return stored() != reloaded
+		return listener.TLSConfig.Load() != published
 	}, 500*time.Millisecond, 10*time.Millisecond, "a SIGHUP after the shutdown has returned must reload nothing")
 }
 
