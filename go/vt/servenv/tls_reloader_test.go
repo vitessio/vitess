@@ -532,12 +532,14 @@ func TestTLSReloaderReadsTheFilesAgainWhenTheyChangeUnderIt(t *testing.T) {
 	require.NoError(t, res.serverErr, "the config handed over must trust the CA that was loaded")
 }
 
-// TestTLSReloaderNeverLoadsHalfRotatedFiles checks that a reload that meets
-// the files midway through a rotation reads them again rather than building
-// a config out of a certificate and a key that were never together: the
-// rotation costs the reload reads, not a failed reload, and the config it
-// hands over completes a handshake, which a certificate with another
-// certificate's key would not.
+// TestTLSReloaderNeverLoadsHalfRotatedFiles checks that a reload that meets the
+// files midway through a rotation reads them again rather than building a
+// config out of a certificate and a key that were never together, and that the
+// config it hands over completes a handshake, which a certificate with another
+// certificate's key would not. It is the half-rotated *read* that is refused
+// here; a rotation that is still in progress when the next read comes is a set
+// of files that make no config, and that reload fails with the previous config
+// in place, as TestTLSReloaderKeepsConfigOnError checks.
 func TestTLSReloaderNeverLoadsHalfRotatedFiles(t *testing.T) {
 	oldCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
 	newCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
