@@ -222,6 +222,56 @@ func TestServerConfigRereadsCAForCRLs(t *testing.T) {
 	require.ErrorContains(t, res.serverErr, "Certificate revoked: CommonName="+clientCA.Subject.CommonName)
 }
 
+// TestServerConfigWithCRLKeepsTheConfig checks that ServerConfigWithCRL,
+// with which a server reloads its CRL alone, hands back the config it was
+// given with nothing but its CRLs added: a config that lowered the TLS 1.3
+// requirement because its setting asks for the deprecated TLSv1.2 must keep
+// that floor, and its certificate, CA and client-authentication mode must
+// stay as they were, or the first SIGHUP of a server with a CRL file would
+// rebuild them. The config it was given stays as it was, too.
+func TestServerConfigWithCRLKeepsTheConfig(t *testing.T) {
+	root := t.TempDir()
+	certs := tlstest.CreateClientServerCertPairs(root)
+	caPEM, err := os.ReadFile(certs.ClientCA)
+	require.NoError(t, err)
+
+	// Without a CRL, so that the revoked client below is accepted by the
+	// config ServerConfigWithCRL started from and refused by the one it
+	// returns.
+	config, err := ServerConfig(certs.ServerCert, certs.ServerKey, certs.ClientCA, "", certs.ServerCA)
+	require.NoError(t, err)
+	// What a caller whose setting asks for the deprecated TLSv1.2 gives.
+	config.MinVersion = tls.VersionTLS12
+
+	withCRL, err := ServerConfigWithCRL(config, caPEM, certs.ClientCRL)
+	require.NoError(t, err)
+
+	require.Equal(t, uint16(tls.VersionTLS12), withCRL.MinVersion, "a CRL-only reload must keep the floor of the config it reloaded")
+	require.Equal(t, config.Certificates, withCRL.Certificates, "a CRL-only reload must keep the certificate")
+	require.Equal(t, config.ClientAuth, withCRL.ClientAuth, "a CRL-only reload must keep how clients are authenticated")
+	require.Equal(t, config.ClientCAs, withCRL.ClientCAs, "a CRL-only reload must keep the CAs of the clients it trusts")
+
+	// The floor of the returned config is really TLS 1.2, and its CRLs
+	// really apply, both through handshakes.
+	clientOf := func(cert, key string, maxVersion uint16) *tls.Config {
+		clientConfig, err := ClientConfig(VerifyIdentity, cert, key, certs.ServerCA, "", certs.ServerName)
+		require.NoError(t, err)
+		clientConfig.MinVersion, clientConfig.MaxVersion = tls.VersionTLS12, maxVersion
+		return clientConfig
+	}
+	res := handshake(t, withCRL, clientOf(certs.ClientCert, certs.ClientKey, tls.VersionTLS12))
+	require.NoError(t, res.clientErr)
+	require.NoError(t, res.serverErr, "a TLS 1.2 client must still be served by the reloaded config")
+
+	res = handshake(t, withCRL, clientOf(certs.RevokedClientCert, certs.RevokedClientKey, tls.VersionTLS13))
+	require.ErrorContains(t, res.serverErr, "Certificate revoked: CommonName="+certs.RevokedClientName)
+
+	// And the config that was handed in is unchanged: no CRL, TLS 1.2.
+	res = handshake(t, config, clientOf(certs.RevokedClientCert, certs.RevokedClientKey, tls.VersionTLS13))
+	require.NoError(t, res.clientErr)
+	require.NoError(t, res.serverErr, "the config handed to ServerConfigWithCRL must stay as it was")
+}
+
 // TestClientConfigCRL checks the revocation of server certificates by
 // a client configured with a CRL, through real TLS handshakes: in
 // every SSL mode, on resumed sessions, and against the chain that the

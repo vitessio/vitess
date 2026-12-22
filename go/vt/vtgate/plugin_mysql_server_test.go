@@ -400,8 +400,11 @@ func TestInitTLSConfigReloadsTheCRLAloneByDefault(t *testing.T) {
 
 // TestInitTLSConfigFloorWithoutServerCA and TestInitTLSConfigFloorWithServerCA
 // check the floor of the listener's TLS config, on startup and after a
-// reload on SIGHUP: the deprecated TLSv1.2 lowers it, with a deprecation
-// warning at startup, and the other settings keep TLS 1.3.
+// reload on SIGHUP with --tls-reload-on-sighup both on and off: the
+// deprecated TLSv1.2 lowers it, with a deprecation warning at startup, and
+// the other settings keep TLS 1.3. Without that flag SIGHUP reloads the CRL
+// alone, which rebuilds the config the process started with, so that path
+// has to keep the floor too.
 func TestInitTLSConfigFloorWithoutServerCA(t *testing.T) {
 	testInitTLSConfigFloor(t, false)
 }
@@ -414,19 +417,24 @@ func testInitTLSConfigFloor(t *testing.T, serverCA bool) {
 	for version, wantMinVersion := range map[string]uint16{
 		"": tls.VersionTLS13, "TLSv1.3": tls.VersionTLS13, "TLSv1.2": tls.VersionTLS12,
 	} {
-		t.Run("version="+version, func(t *testing.T) {
-			testInitTLSConfigFloorVersion(t, serverCA, version, wantMinVersion)
-		})
+		for _, reloadAllOnSIGHUP := range []bool{true, false} {
+			t.Run(fmt.Sprintf("version=%s/reloadAllOnSIGHUP=%t", version, reloadAllOnSIGHUP), func(t *testing.T) {
+				testInitTLSConfigFloorVersion(t, serverCA, version, wantMinVersion, reloadAllOnSIGHUP)
+			})
+		}
 	}
 }
 
-func testInitTLSConfigFloorVersion(t *testing.T, serverCA bool, version string, wantMinVersion uint16) {
+func testInitTLSConfigFloorVersion(t *testing.T, serverCA bool, version string, wantMinVersion uint16, reloadAllOnSIGHUP bool) {
 	synctest.Test(t, func(t *testing.T) {
 		// Create the certs.
 		ctx := utils.LeakCheckContext(t)
 
 		root := t.TempDir()
 		tlstest.CreateCA(root)
+		// The CRL file is what makes a SIGHUP without
+		// --tls-reload-on-sighup do anything at all: it reloads the CRL
+		// alone, and nothing else, under the CA it loaded.
 		tlstest.CreateCRL(root, tlstest.CA)
 		tlstest.CreateSignedCert(root, tlstest.CA, "01", "server", "server.example.com")
 
@@ -439,7 +447,7 @@ func testInitTLSConfigFloorVersion(t *testing.T, serverCA bool, version string, 
 		srv := &mysqlServer{tcpListener: &mysql.Listener{}}
 		err := initTLSConfig(ctx, srv, path.Join(root, "server-cert.pem"),
 			path.Join(root, "server-key.pem"), path.Join(root, "ca-cert.pem"),
-			path.Join(root, "ca-crl.pem"), serverCACert, true, version, true)
+			path.Join(root, "ca-crl.pem"), serverCACert, true, version, reloadAllOnSIGHUP)
 		require.NoError(t, err)
 		t.Cleanup(srv.tlsReloader.Stop)
 
