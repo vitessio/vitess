@@ -4295,7 +4295,7 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 				}{
 					"zone1-0000000200": {
 						Position: &replicationdatapb.Status{
-							Position:             "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+							Position:              "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
 							ReplicationLagUnknown: true,
 						},
 					},
@@ -4438,6 +4438,57 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 			opts:     PlannedReparentOptions{NewPrimaryAlias: restoreTestAlias(200)},
 			assertTMC: func(t *testing.T, tmc tmclient.TabletManagerClient) {
 				assert.Equal(t, []string{"zone1-0000000200"}, tmc.(*callRecordingTMC).promotedAliases())
+			},
+		},
+		{
+			// The shard record can lag behind the tablets after a failover: the record still names the old
+			// primary, which has restarted into a restore, while another tablet is already PRIMARY. There is
+			// a healthy primary to demote, so PRS must do a normal graceful reparent instead of refusing.
+			name: "success: the tablet that the shard record names as primary is restoring but another tablet is primary",
+			tmc: newCallRecordingTMC(&testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000300": {
+						Position: &replicationdatapb.Status{
+							Position: restoreTestDemotePosition,
+						},
+					},
+				},
+				GetGlobalStatusVarsResults: restoreTestStatusVars("zone1-0000000200", "zone1-0000000300"),
+				PrimaryPositionResults: map[string]struct {
+					Position string
+					Error    error
+				}{"zone1-0000000200": {Position: restoreTestDemotePosition}},
+				DemotePrimaryResults: restoreTestDemoteResults("zone1-0000000200"),
+				SetReplicationSourceResults: map[string]error{
+					"zone1-0000000200": nil,
+					"zone1-0000000300": nil,
+				},
+				WaitForPositionResults: map[string]map[string]error{
+					"zone1-0000000300": {restoreTestDemotePosition: nil},
+				},
+				PromoteReplicaResults: map[string]struct {
+					Result string
+					Error  error
+				}{"zone1-0000000300": {Result: "reparent journal position"}},
+				PopulateReparentJournalResults: map[string]error{"zone1-0000000300": nil},
+			}),
+			shards: restoreTestShard(100),
+			tablets: []*topodatapb.Tablet{
+				restoreTestTablet(100, topodatapb.TabletType_RESTORE),
+				restoreTestTablet(200, topodatapb.TabletType_PRIMARY),
+				restoreTestTablet(300, topodatapb.TabletType_REPLICA),
+			},
+			ev:       &events.Reparent{},
+			keyspace: "testkeyspace",
+			shard:    "-",
+			opts:     PlannedReparentOptions{NewPrimaryAlias: restoreTestAlias(300)},
+			assertTMC: func(t *testing.T, tmc tmclient.TabletManagerClient) {
+				rec := tmc.(*callRecordingTMC)
+				assert.Equal(t, []string{"zone1-0000000200"}, rec.demotedAliases())
+				assert.Equal(t, []string{"zone1-0000000300"}, rec.promotedAliases())
 			},
 		},
 		{
