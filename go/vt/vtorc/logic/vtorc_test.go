@@ -241,3 +241,42 @@ func TestDiscoverInstanceLogs(t *testing.T) {
 		assert.Contains(t, record["last_sql_error"], "row-value-sentinel")
 	})
 }
+
+// TestRefreshAllInformationMissingWatchedKeyspace checks that a keyspace in
+// --clusters-to-watch that does not exist in the topology does not fail the
+// refresh of the healthy watched keyspaces, so the first discovery cycle
+// completes and the health check passes.
+func TestRefreshAllInformationMissingWatchedKeyspace(t *testing.T) {
+	oldTs := ts
+	oldClustersToWatch := clustersToWatch
+	oldShardsToWatch := shardsToWatch
+	t.Cleanup(func() {
+		ts = oldTs
+		clustersToWatch = oldClustersToWatch
+		shardsToWatch = oldShardsToWatch
+		process.FirstDiscoveryCycleComplete.Store(false)
+		db.ClearVTOrcDatabase()
+	})
+	db.ClearVTOrcDatabase()
+	process.FirstDiscoveryCycleComplete.Store(false)
+
+	// ks1 exists with shard "-"; ks2 is watched but was never created.
+	ts = memorytopo.NewServer(t.Context(), cell1)
+	require.NoError(t, ts.CreateKeyspace(t.Context(), "ks1", &topodatapb.Keyspace{}))
+	require.NoError(t, ts.CreateShard(t.Context(), "ks1", "-"))
+	clustersToWatch = []string{"ks1", "ks2"}
+	require.NoError(t, initializeShardsToWatch())
+
+	err := refreshAllInformation(t.Context())
+	require.NoError(t, err, "a missing watched keyspace failed the whole refresh")
+	assert.True(t, process.FirstDiscoveryCycleComplete.Load())
+	_, discoveredOnce := process.HealthTest()
+	assert.True(t, discoveredOnce)
+
+	// The healthy watched keyspace and its shard are still refreshed.
+	_, err = inst.ReadKeyspace("ks1")
+	require.NoError(t, err)
+	shards, err := inst.ReadShardNames("ks1")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"-"}, shards)
+}
