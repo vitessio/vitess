@@ -46,7 +46,8 @@ var (
 // builds a new config whenever it is told to, on SIGHUP or on a
 // timer, and hands it to a sink, which stores it where the server's
 // handshakes load it from. A config is never changed once handed
-// over. A reload that fails leaves the previous config in place.
+// over. A reload that fails leaves the previous config in place, and
+// still applies the CRL the CRL file holds; see failedReload.
 type TLSReloader struct {
 	name          string
 	files         vttls.ServerTLSFiles
@@ -170,7 +171,9 @@ func (r *TLSReloader) Stop() {
 
 // load builds the first config from the files, reading each of them once and
 // recording the digest of what it read, so that a later check still notices
-// a file that changed in between.
+// a file that changed in between. Unlike a reload, a failed load is only a
+// failed load: there is no previous config to hand a new CRL over, and the
+// caller starts the process with the error.
 //
 // The load at startup reads once because a file can hold something that is
 // only there for the reading: a deployment that hands a process
@@ -187,12 +190,18 @@ func (r *TLSReloader) load() error {
 	if err != nil {
 		return r.failed(err)
 	}
-	return r.build(contents, fingerprint)
+	if err := r.build(contents, fingerprint); err != nil {
+		return r.failed(err)
+	}
+	return nil
 }
 
 // Reload builds a new config from the files and hands it to the sink.
 // Unless force is set, it does nothing when the files are the same as
-// the ones the current config was built from.
+// the ones the current config was built from. A reload that produces no
+// config still applies the CRLs the CRL file holds, so that a certificate,
+// key or CA file that cannot be used does not hold back revocation; see
+// failedReload.
 func (r *TLSReloader) Reload(force bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -202,7 +211,7 @@ func (r *TLSReloader) Reload(force bool) error {
 	// key because the files were replaced while they were read.
 	contents, fingerprint, err := r.readStable(r.files)
 	if err != nil {
-		return r.failed(err)
+		return r.failedReload(err)
 	}
 	if !force && fingerprint == r.fingerprint {
 		// Reading the files successfully is what the gauge reports, and a
@@ -214,18 +223,22 @@ func (r *TLSReloader) Reload(force bool) error {
 		return nil
 	}
 
-	return r.build(contents, fingerprint)
+	if err := r.build(contents, fingerprint); err != nil {
+		return r.failedReload(err)
+	}
+	return nil
 }
 
 // build hands the sink the config of contents, whose fingerprint is
 // recorded with it. The contents are what the files hold, since a reload
 // built them out of reads that agreed on them: a config that cannot be built
 // from them is a set of files no reload can use, and the previous config
-// stays in place until the files change again.
+// stays in place until the files change again. Its error is the raw one, for
+// the caller to report as a failed load or a failed reload.
 func (r *TLSReloader) build(contents vttls.ServerFileContents, fingerprint [sha256.Size]byte) error {
 	config, err := vttls.ServerConfigFromContents(contents)
 	if err != nil {
-		return r.failed(err)
+		return err
 	}
 	// vttls.ServerConfigFromContents requires TLS 1.3, and only a setting
 	// that asks for the deprecated TLSv1.2 lowers that floor: the floor is
@@ -259,10 +272,23 @@ func (r *TLSReloader) publish(config *tls.Config, ca vttls.TLSFileContents, fing
 // ReloadCRL hands the sink the current config with the CRLs that the
 // CRL file holds now, validated under the CA file the config was built
 // from. The certificate, key and CA stay as they were loaded. It does
-// nothing for a server without a CRL file.
+// nothing for a server without a CRL file. A reload of every file that
+// produced no config applies the CRL the same way, see Reload.
 func (r *TLSReloader) ReloadCRL() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err := r.reloadCRL(); err != nil {
+		return r.failed(err)
+	}
+	return nil
+}
+
+// reloadCRL hands the sink the current config with the CRLs the CRL file
+// holds now. It does nothing for a server without a CRL file, and reports
+// its error unwrapped and uncounted, for the caller to report as a failed
+// CRL reload, or, for a reload of every file that has already reported
+// itself, as a line in the log. The caller holds r.mu.
+func (r *TLSReloader) reloadCRL() error {
 	if r.files.CRL == "" {
 		return nil
 	}
@@ -271,11 +297,11 @@ func (r *TLSReloader) ReloadCRL() error {
 	// it is read is read again rather than failing the reload.
 	crl, err := r.readCRL()
 	if err != nil {
-		return r.failed(err)
+		return err
 	}
 	config, err := vttls.ServerConfigWithCRL(r.config, r.ca, crl)
 	if err != nil {
-		return r.failed(err)
+		return err
 	}
 	r.sink(config)
 	r.config = config
@@ -292,6 +318,28 @@ func (r *TLSReloader) failed(err error) error {
 	tlsReloadErrors.Add(r.name, 1)
 	err = vterrors.Wrapf(err, "cannot load the %s server's TLS config from cert %s, key %s, ca %s, crl %s, server-ca %s; the previous config stays in place", r.name, r.files.Cert, r.files.Key, r.files.CA, r.files.CRL, r.files.ServerCA)
 	log.Error("Cannot load a server's TLS config; the previous config stays in place", slog.String("server", r.name), slog.Any("error", err))
+	return err
+}
+
+// failedReload reports err as a reload of every file that produced no config,
+// and then applies the CRLs the CRL file holds to the config in use. An
+// unusable certificate, key or CA file must not hold back revocation: without
+// this, a rotation that leaves one of them unusable stops a new CRL from being
+// applied until the files are fixed or the process restarts, which is less
+// than Vitess did before these files could be reloaded, where a SIGHUP
+// reloaded the CRL alone whatever else was wrong. The CRL is validated under
+// the CA already in use, as a reload of the CRL alone validates it.
+//
+// What it returns is the reload's own error, counted once as a failed reload,
+// whatever the CRL reload does: a config that could not be built is what the
+// operator needs to hear about, and a CRL that cannot be applied is its own
+// line in the log. The caller holds r.mu.
+func (r *TLSReloader) failedReload(err error) error {
+	err = r.failed(err)
+	if crlErr := r.reloadCRL(); crlErr != nil {
+		log.Error("Cannot reload a server's CRL after its TLS config failed to load",
+			slog.String("server", r.name), slog.String("crl", r.files.CRL), slog.Any("error", crlErr))
+	}
 	return err
 }
 

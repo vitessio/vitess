@@ -245,6 +245,58 @@ func TestTLSReloaderReloadsTheCRLAloneOnSignal(t *testing.T) {
 	require.ErrorContains(t, res.serverErr, "Certificate revoked", "the server must check clients against the reloaded CRL")
 }
 
+// TestTLSReloaderAppliesTheCRLWhenAReloadOfEveryFileFails checks that a reload
+// of every file, as --tls-reload-on-sighup and --tls-reload-interval ask for,
+// still applies the CRL the CRL file holds when it cannot build a config out of
+// the files, and counts that reload as a failure. A key that cannot be used
+// must not be a reason to keep accepting a client the CRL revokes: a SIGHUP
+// without --tls-reload-on-sighup refuses that client whatever else is wrong with
+// the files, so reloading every file would otherwise make revocation weaker
+// than it was before these files could be reloaded at all.
+func TestTLSReloaderAppliesTheCRLWhenAReloadOfEveryFileFails(t *testing.T) {
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	otherCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
+	files := liveTLSFiles(t)
+	installTLSFiles(t, files, certs)
+	// A CRL of another CA, which revokes none of the clients of certs.
+	copyFile(t, files.CRL, otherCerts.ClientCRL)
+
+	var sink configSink
+	reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
+	require.NoError(t, err)
+	signals := make(chan os.Signal, 1)
+	reloader.Start(t.Context(), signals, true, 0)
+	t.Cleanup(reloader.Stop)
+	client := func(cert, key string) *tls.Config {
+		config, err := vttls.ClientConfig(vttls.VerifyIdentity, cert, key, certs.ServerCA, "", certs.ServerName)
+		require.NoError(t, err)
+		return config
+	}
+	res := tryTLSHandshake(t, sink.current(), client(certs.RevokedClientCert, certs.RevokedClientKey))
+	require.NoError(t, res.serverErr, "the client must be accepted before the CRL revokes it for this test to be meaningful")
+
+	// The CRL now revokes a client of certs, and the key file is left empty, as
+	// a rotation that wrote the CRL and was still writing the key would leave
+	// it. No reload of every file makes a config out of that.
+	copyFile(t, files.CRL, certs.ClientCRL)
+	require.NoError(t, os.WriteFile(files.Key, nil, 0o600))
+
+	errorsBefore := tlsReloadErrors.Counts()[t.Name()]
+	signals <- syscall.SIGHUP
+	assert.Eventually(t, func() bool {
+		return sink.count() == 2
+	}, 30*time.Second, 10*time.Millisecond,
+		"a reload that cannot build a config must still hand over the current config with the CRL the file holds")
+
+	res = tryTLSHandshake(t, sink.current(), client(certs.RevokedClientCert, certs.RevokedClientKey))
+	require.ErrorContains(t, res.serverErr, "Certificate revoked", "the failed reload must not hold back the new CRL")
+	res = tryTLSHandshake(t, sink.current(), client(certs.ClientCert, certs.ClientKey))
+	require.NoError(t, res.serverErr, "the server must keep the CA it was built with")
+	require.Equal(t, readCert(t, certs.ServerCert).Raw, sink.leaf(), "the server must keep serving the certificate it had")
+	assert.Equal(t, errorsBefore+1, tlsReloadErrors.Counts()[t.Name()],
+		"the failed reload must be counted once, whatever the CRL reload does")
+}
+
 // TestTLSReloaderReloadCRLRefusesACRLTheCADoesNotValidate checks that
 // ReloadCRL validates the CRL under the CA the config was built from,
 // rather than under no CA or the CA file on disk, and keeps the previous
@@ -476,14 +528,17 @@ func TestTLSReloaderReadsEachFileOnceAtStartup(t *testing.T) {
 	require.NoError(t, res.serverErr, "the certificate and the key the server loaded must belong together")
 
 	// A reload cannot read that key again, whatever it does: it fails, counts
-	// that failure, and leaves the loaded config in place. What a file that
-	// gives its contents once costs a process is the reloading of it, not the
-	// starting of it.
+	// that failure, and leaves the certificate, key and CA of the load in use.
+	// What a file that gives its contents once costs a process is the reloading
+	// of them, not the starting of it. The CRL of the CRL file is still applied
+	// to that config, as for any failed reload.
 	errorsBefore := tlsReloadErrors.Counts()[t.Name()]
 	require.Error(t, reloader.Reload(true))
 	require.Equal(t, errorsBefore+1, tlsReloadErrors.Counts()[t.Name()])
-	require.Equal(t, 1, sink.count(), "a failed reload must leave the config of the load in place")
-	require.Equal(t, readCert(t, certs.ServerCert).Raw, sink.leaf())
+	require.Equal(t, readCert(t, certs.ServerCert).Raw, sink.leaf(),
+		"a failed reload must leave the certificate of the load in place")
+	res = tryTLSHandshake(t, sink.current(), client)
+	require.NoError(t, res.serverErr, "the certificate and the key the server loaded must still be the ones in use")
 }
 
 // TestTLSReloaderReadsTheFilesAgainWhenTheyChangeUnderIt checks that a CA
@@ -703,6 +758,7 @@ func TestTLSReloaderGivesUpOnFilesThatNeverStopChanging(t *testing.T) {
 	reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
 	require.NoError(t, err)
 	errorsBefore := tlsReloadErrors.Counts()[t.Name()]
+	handoversBefore := sink.count()
 
 	// The certificate is replaced before every read after the first, so that no
 	// two reads in a row hold the same contents.
@@ -720,8 +776,13 @@ func TestTLSReloaderGivesUpOnFilesThatNeverStopChanging(t *testing.T) {
 	require.ErrorContains(t, err, "kept changing")
 	require.Positive(t, reads, "the reload must have read the files again and again")
 	assert.Equal(t, errorsBefore+1, tlsReloadErrors.Counts()[t.Name()], "a reload that gave up counts as a failed reload")
-	require.Equal(t, 1, sink.count(), "a reload that gave up must leave the previous config in place")
-	require.Equal(t, readCert(t, oldCerts.ServerCert).Raw, sink.leaf())
+	// The one config it hands over is the previous one with the CRL of the CRL
+	// file, which a failed reload still applies; none of the contents it could
+	// not agree on reaches the server.
+	require.Equal(t, handoversBefore+1, sink.count(),
+		"a reload that gave up hands over nothing but the previous config with its CRL")
+	require.Equal(t, readCert(t, oldCerts.ServerCert).Raw, sink.leaf(),
+		"a reload that gave up must leave the previous config in place")
 
 	// Once the files hold still, the next reload reads them and uses them.
 	reloader.testHook = nil
@@ -740,13 +801,18 @@ func TestTLSReloaderKeepsConfigOnError(t *testing.T) {
 	reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
 	require.NoError(t, err)
 	errorsBefore := tlsReloadErrors.Counts()[t.Name()]
+	handoversBefore := sink.count()
 
 	// The certificate is replaced before its key, as a rotation that
 	// writes the files one at a time does.
 	copyFile(t, files.Cert, newCerts.ServerCert)
 	err = reloader.Reload(false)
 	require.ErrorContains(t, err, "the previous config stays in place")
-	require.Equal(t, 1, sink.count())
+	// What the failed reload hands over is the previous config with the CRL of
+	// the CRL file, which it still applies; no half-rotated certificate reaches
+	// the server. TestTLSReloaderAppliesTheCRLWhenAReloadOfEveryFileFails is
+	// that CRL in full.
+	require.Equal(t, handoversBefore+1, sink.count())
 	require.Equal(t, readCert(t, oldCerts.ServerCert).Raw, sink.leaf())
 	require.Equal(t, errorsBefore+1, tlsReloadErrors.Counts()[t.Name()])
 
