@@ -1713,6 +1713,90 @@ func TestShutdownDrainKeepsHeartbeatUntilDrained(t *testing.T) {
 		"the heartbeat must be cancelled only after all client connections have drained")
 }
 
+// TestShutdownDrainReloadsTLSConfigWithoutTheListener checks what
+// --mysql-server-drain-onterm leaves running behind it: shutdown clears the
+// listeners before its clients drain, and stops the TLS reloader only once
+// the drain is over, so a reload that publishes a config in that window,
+// which is where a --tls-reload-interval check or a reload already reading
+// the files lands, has no srv.tcpListener to store it on. It also checks that
+// shutdown leaves no reload running, which is what moved Stop to after the
+// drain: a SIGHUP once shutdown has returned must reload nothing.
+func TestShutdownDrainReloadsTLSConfigWithoutTheListener(t *testing.T) {
+	origDrain := mysqlDrainOnTerm
+	mysqlDrainOnTerm = true
+	t.Cleanup(func() { mysqlDrainOnTerm = origDrain })
+
+	root := t.TempDir()
+	tlstest.CreateCA(root)
+	tlstest.CreateCRL(root, tlstest.CA)
+	tlstest.CreateSignedCert(root, tlstest.CA, "01", "server", "server.example.com")
+
+	listener, err := mysql.NewListener("tcp", "127.0.0.1:", mysql.NewAuthServerNone(), &testHandler{}, 0, 0, false, false, 0, 0, false)
+	require.NoError(t, err)
+	defer listener.Close()
+
+	vh := &vtgateHandler{connections: map[uint32]*mysql.Conn{}}
+	vh.connections[1] = &mysql.Conn{ConnectionID: 1}
+	srv := &mysqlServer{tcpListener: listener, vtgateHandle: vh}
+	require.NoError(t, initTLSConfig(t.Context(), srv,
+		path.Join(root, "server-cert.pem"), path.Join(root, "server-key.pem"),
+		path.Join(root, "ca-cert.pem"), path.Join(root, "ca-crl.pem"), "",
+		false, "TLSv1.3", false))
+	// The shutdown below stops the reloader; stopping it again is nothing.
+	t.Cleanup(func() { srv.tlsReloader.Stop() })
+	stored := func() *tls.Config { return listener.TLSConfig.Load().(*tls.Config) }
+
+	// That a SIGHUP does reach the listener here: what the test asks for
+	// after the shutdown is a reload that stops, not one that never happened.
+	loaded := stored()
+	srv.sigChan <- syscall.SIGHUP
+	assert.Eventually(t, func() bool { return stored() != loaded }, 30*time.Second, 10*time.Millisecond, "a SIGHUP must reload the CRL of a running server")
+
+	// A client is still connected, so the drain waits for it as it does in a
+	// deployment, and by the time it waits it has cleared srv.tcpListener.
+	shutdown := make(chan struct{})
+	go func() {
+		defer close(shutdown)
+		srv.shutdownMysqlProtocolAndDrain()
+	}()
+	assert.Eventually(t, func() bool {
+		conn, err := net.Dial("tcp", listener.Addr().String())
+		if err != nil {
+			return true
+		}
+		_ = conn.Close()
+		return false
+	}, 30*time.Second, 10*time.Millisecond, "shutdown must close the listener")
+
+	// The client disconnects, and the drain ends.
+	vh.mu.Lock()
+	delete(vh.connections, 1)
+	vh.mu.Unlock()
+	select {
+	case <-shutdown:
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "the drain must end once its last client has disconnected")
+	}
+	require.Nil(t, srv.tcpListener, "shutdown must have cleared the listener")
+
+	// A reload publishing a config in that window stores it on the listener it
+	// was given rather than on the one srv no longer holds.
+	before := stored()
+	var reloadErr error
+	require.NotPanics(t, func() {
+		reloadErr = srv.tlsReloader.Reload(true)
+	}, "a reload that publishes a config while clients drain must not use the listener shutdown cleared")
+	require.NoError(t, reloadErr, "the reload of the server's own files must load")
+	assert.NotSame(t, before, stored(), "the config it published must reach the listener")
+
+	// And nothing reloads behind the shutdown.
+	reloaded := stored()
+	srv.sigChan <- syscall.SIGHUP
+	assert.Never(t, func() bool {
+		return stored() != reloaded
+	}, 500*time.Millisecond, 10*time.Millisecond, "a SIGHUP after the shutdown has returned must reload nothing")
+}
+
 func TestComBinlogDumpGTID(t *testing.T) {
 	// Save and restore original flag values
 	originalBinlogDumpEnabled := enableBinlogDump.Get()

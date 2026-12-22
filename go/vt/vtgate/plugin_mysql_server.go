@@ -1846,13 +1846,19 @@ func initTLSConfig(
 	if err != nil {
 		return err
 	}
+	// The listener is captured here rather than read off srv when a reload
+	// hands a config over: shutdown clears srv.tcpListener and stops the
+	// reloader only once its clients have drained, so a reload that
+	// publishes a config in that window would store it on a nil listener
+	// and panic in the middle of a graceful shutdown.
+	tcpListener := srv.tcpListener
 	// The deprecated TLSv1.2 setting lowers the floor for clients without
 	// TLS 1.3; one that has it still negotiates TLS 1.3. The reloader keeps
 	// that floor for every config it builds on a later reload.
 	reloader, err := servenv.NewTLSReloader("mysql", vttls.ServerTLSFiles{
 		Cert: mysqlSslCert, Key: mysqlSslKey, CA: mysqlSslCa, CRL: mysqlSslCrl, ServerCA: mysqlSslServerCA,
 	}, tlsMinVersion, func(config *tls.Config) {
-		srv.tcpListener.TLSConfig.Store(config)
+		tcpListener.TLSConfig.Store(config)
 	})
 	if err != nil {
 		return err
