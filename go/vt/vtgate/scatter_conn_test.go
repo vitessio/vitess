@@ -1322,6 +1322,10 @@ func TestStreamExecuteMultiReservedConnLostAfterRowsConsumed(t *testing.T) {
 
 	// VTGate must not retry after rows have been consumed.
 	assert.Equal(t, int32(0), conn.reserveCount.Load())
+
+	// The failed reserved shard session must be removed.
+	assert.Empty(t, session.ShardSessions,
+		"dead reserved connection must be removed even when retry is skipped")
 }
 
 func TestStreamExecuteMultiReservedConnLostOnOneShardRetriesOtherShard(t *testing.T) {
@@ -1779,6 +1783,10 @@ func TestStreamExecuteMultiReservedConnUnavailableMidStream(t *testing.T) {
 
 	// No retry should occur after the first row was delivered.
 	assert.Equal(t, int32(0), conn.reserveCount.Load())
+
+	// The failed reserved shard session must be removed.
+	assert.Empty(t, session.ShardSessions,
+		"dead reserved connection must be removed even when retry is skipped")
 }
 
 func TestStreamExecuteMultiBeginStreamExecuteLostMidStream(t *testing.T) {

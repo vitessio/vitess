@@ -543,12 +543,13 @@ func (stc *ScatterConn) StreamExecuteMulti(
 			}
 
 			retryRequest := func(exec func()) {
+				retry := checkAndResetShardSession(ctx, info, err, session, rs.Target, qs)
+
 				// Do not retry this shard after rows have been delivered.
+				// The failed shard session must still be cleaned up first.
 				if rowsDelivered.Load() {
 					return
 				}
-
-				retry := checkAndResetShardSession(ctx, info, err, session, rs.Target, qs)
 
 				switch retry {
 				case newQS:
