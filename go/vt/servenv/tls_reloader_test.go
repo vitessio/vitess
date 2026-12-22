@@ -611,6 +611,123 @@ func TestTLSReloaderServesTheChainOfTheServerCAFile(t *testing.T) {
 	requireChain(newRoot, newCerts)
 }
 
+// TestTLSReloaderNoticesAChangeToAnyOneFile checks that a reload which is not
+// forced, which is what a --tls-reload-interval check is, notices that the
+// files changed when only one of them changed. The digest a check compares is
+// of all five files together: a file left out of it would have its rotations
+// missed until a SIGHUP or a restart, however the interval is set. A file that
+// changed with nothing else around it makes no config on its own, so a reload
+// that noticed the change may report that; what none of them may do is report
+// no change at all.
+func TestTLSReloaderNoticesAChangeToAnyOneFile(t *testing.T) {
+	for _, changed := range []struct {
+		file    string
+		install func(t *testing.T, files vttls.ServerTLSFiles, certs tlstest.ClientServerKeyPairs)
+	}{
+		{"certificate", func(t *testing.T, files vttls.ServerTLSFiles, certs tlstest.ClientServerKeyPairs) {
+			copyFile(t, files.Cert, certs.ServerCert)
+		}},
+		{"key", func(t *testing.T, files vttls.ServerTLSFiles, certs tlstest.ClientServerKeyPairs) {
+			copyFile(t, files.Key, certs.ServerKey)
+		}},
+		{"ca", func(t *testing.T, files vttls.ServerTLSFiles, certs tlstest.ClientServerKeyPairs) {
+			copyFile(t, files.CA, certs.ClientCA)
+		}},
+		{"crl", func(t *testing.T, files vttls.ServerTLSFiles, certs tlstest.ClientServerKeyPairs) {
+			copyFile(t, files.CRL, certs.ClientCRL)
+		}},
+		{"server-ca", func(t *testing.T, files vttls.ServerTLSFiles, certs tlstest.ClientServerKeyPairs) {
+			copyFile(t, files.ServerCA, certs.ServerCA)
+		}},
+	} {
+		t.Run(changed.file, func(t *testing.T) {
+			oldCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
+			newCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
+			files := liveTLSFiles(t)
+			installTLSFiles(t, files, oldCerts)
+
+			var sink configSink
+			reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
+			require.NoError(t, err)
+			configs, errorsBefore := sink.count(), tlsReloadErrors.Counts()[t.Name()]
+
+			changed.install(t, files, newCerts)
+
+			_ = reloader.Reload(false)
+			noticed := sink.count() > configs || tlsReloadErrors.Counts()[t.Name()] > errorsBefore
+			assert.True(t, noticed, "a reload that is not forced must notice a change to the %s file alone", changed.file)
+		})
+	}
+}
+
+// TestTLSReloaderNoticesAChangeToTheServerCAFileAlone checks that an unforced
+// reload notices a change to the server CA file alone, and hands over a config
+// that presents it: that file is the chain the server presents with its own
+// certificate, so a CA rotated in it has to reach the next connection without
+// any other file changing.
+func TestTLSReloaderNoticesAChangeToTheServerCAFileAlone(t *testing.T) {
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	otherCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
+	files := liveTLSFiles(t)
+	installTLSFiles(t, files, certs)
+
+	var sink configSink
+	reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
+	require.NoError(t, err)
+	require.Equal(t, 1, sink.count())
+	require.Equal(t, readCert(t, certs.ServerCA).Raw, sink.current().Certificates[0].Certificate[1],
+		"the server must start by presenting the server CA file")
+
+	copyFile(t, files.ServerCA, otherCerts.ServerCA)
+	require.NoError(t, reloader.Reload(false))
+	require.Equal(t, 2, sink.count(), "a reload must notice a change to the server CA file alone")
+	require.Equal(t, readCert(t, certs.ServerCert).Raw, sink.leaf(), "the server keeps its own certificate")
+	require.Equal(t, readCert(t, otherCerts.ServerCA).Raw, sink.current().Certificates[0].Certificate[1],
+		"the config handed over must present the server CA that was loaded")
+}
+
+// TestTLSReloaderGivesUpOnFilesThatNeverStopChanging checks that a reload gives
+// up rather than reading forever when the files never hold still: it reports
+// that, counts the failure, and leaves the previous config in place for as long
+// as they keep changing. Giving up is not sticky: once the files hold still,
+// the next reload reads them and uses them.
+func TestTLSReloaderGivesUpOnFilesThatNeverStopChanging(t *testing.T) {
+	oldCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
+	newCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
+	files := liveTLSFiles(t)
+	installTLSFiles(t, files, oldCerts)
+
+	var sink configSink
+	reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
+	require.NoError(t, err)
+	errorsBefore := tlsReloadErrors.Counts()[t.Name()]
+
+	// The certificate is replaced before every read after the first, so that no
+	// two reads in a row hold the same contents.
+	var reads int
+	reloader.testHook = func() {
+		reads++
+		if reads%2 == 1 {
+			copyFile(t, files.Cert, newCerts.ServerCert)
+			return
+		}
+		copyFile(t, files.Cert, oldCerts.ServerCert)
+	}
+
+	err = reloader.Reload(true)
+	require.ErrorContains(t, err, "kept changing")
+	require.Positive(t, reads, "the reload must have read the files again and again")
+	assert.Equal(t, errorsBefore+1, tlsReloadErrors.Counts()[t.Name()], "a reload that gave up counts as a failed reload")
+	require.Equal(t, 1, sink.count(), "a reload that gave up must leave the previous config in place")
+	require.Equal(t, readCert(t, oldCerts.ServerCert).Raw, sink.leaf())
+
+	// Once the files hold still, the next reload reads them and uses them.
+	reloader.testHook = nil
+	installTLSFiles(t, files, newCerts)
+	require.NoError(t, reloader.Reload(false))
+	require.Equal(t, readCert(t, newCerts.ServerCert).Raw, sink.leaf())
+}
+
 func TestTLSReloaderKeepsConfigOnError(t *testing.T) {
 	oldCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
 	newCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
