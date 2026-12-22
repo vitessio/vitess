@@ -2041,7 +2041,12 @@ func (srv *mysqlServer) shutdownMysqlProtocolAndDrain() {
 		signal.Stop(srv.sigChan)
 	}
 	if srv.tlsReloader != nil {
-		srv.tlsReloader.Stop()
+		// Stopping waits for a reload already reading the files to finish,
+		// and a reload that catches them changing reads them again, so it
+		// is left to after the listeners are closed and the clients drained:
+		// a reload only stores a config for handshakes to pick up, and no
+		// handshake of a server that is shutting down is to be served.
+		defer srv.tlsReloader.Stop()
 	}
 	setListenerToNil := func() {
 		srv.tcpListener = nil
