@@ -30,7 +30,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -54,6 +53,7 @@ import (
 	"vitess.io/vitess/go/vt/proto/topodata"
 	"vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/sqlparser"
+	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttablet/tabletconn"
 )
@@ -916,70 +916,49 @@ func checkTabletType(alias string, tabletType topodata.TabletType) error {
 }
 
 func doNotDemoteNewlyPromotedPrimaryIfReparentingDuringBackup(t *testing.T) {
-	var wg sync.WaitGroup
-	wg.Add(2)
+	require.NoError(t, checkTabletType(primary.Alias, topodata.TabletType_PRIMARY))
 
-	// checkType runs the tablet-type check in a goroutine and records the first
-	// error so the test goroutine can assert on it after wg.Wait().
-	var (
-		mu      sync.Mutex
-		typeErr error
-	)
-	checkType := func(alias string, tabletType topodata.TabletType) bool {
-		err := checkTabletType(alias, tabletType)
-		if err != nil {
-			mu.Lock()
-			if typeErr == nil {
-				typeErr = err
-			}
-			mu.Unlock()
+	// Start an online backup on replica1. The Backup command blocks until the
+	// backup finishes, so run it in a goroutine and wait until the tablet
+	// reports the backup running before asking PRS to promote it.
+	backupErrCh := make(chan error, 1)
+	go func() {
+		backupErrCh <- localCluster.VtctldClientProcess.ExecuteCommand("Backup", replica1.Alias)
+	}()
+
+	require.Eventually(t, func() bool {
+		vars := replica1.VttabletProcess.GetVars()
+		if vars == nil {
 			return false
 		}
-		return true
+		running, ok := vars["BackupIsRunning"].(map[string]any)
+		if !ok {
+			return false
+		}
+		return running["online"] == float64(1)
+	}, 30*time.Second, 10*time.Millisecond, "replica1 did not report its online backup running")
+
+	out, err := localCluster.VtctldClientProcess.ExecuteCommandWithOutput(
+		"PlannedReparentShard",
+		"--new-primary", replica1.Alias,
+		fmt.Sprintf("%s/%s", keyspaceName, shardName),
+	)
+	require.Error(t, err, "PlannedReparentShard should be refused while replica1 is taking a backup:\n%s", out)
+	assert.Contains(t, out, "is taking a backup")
+
+	// The refused reparent must leave the primary unchanged.
+	shard, err := localCluster.VtctldClientProcess.GetShard(keyspaceName, shardName)
+	require.NoError(t, err)
+	assert.Equal(t, primary.Alias, topoproto.TabletAliasString(shard.GetShard().GetPrimaryAlias()))
+	require.NoError(t, checkTabletType(primary.Alias, topodata.TabletType_PRIMARY))
+	require.NoError(t, checkTabletType(replica1.Alias, topodata.TabletType_REPLICA))
+
+	select {
+	case err := <-backupErrCh:
+		require.NoError(t, err, "backup on replica1 failed")
+	case <-time.After(timeout):
+		t.Fatal("timed out waiting for the backup on replica1 to finish")
 	}
-
-	// Start the backup on a replica
-	go func() {
-		defer wg.Done()
-		// ensure this is a primary first
-		if !checkType(primary.Alias, topodata.TabletType_PRIMARY) {
-			return
-		}
-
-		// now backup
-		err := localCluster.VtctldClientProcess.ExecuteCommand("Backup", replica1.Alias)
-		if !assert.NoError(t, err) {
-			return
-		}
-	}()
-
-	// Perform a graceful reparent operation
-	go func() {
-		defer wg.Done()
-		// ensure this is a primary first
-		if !checkType(primary.Alias, topodata.TabletType_PRIMARY) {
-			return
-		}
-
-		// now reparent
-		_, err := localCluster.VtctldClientProcess.ExecuteCommandWithOutput(
-			"PlannedReparentShard",
-			"--new-primary", replica1.Alias,
-			fmt.Sprintf("%s/%s", keyspaceName, shardName),
-		)
-		if !assert.NoError(t, err) {
-			return
-		}
-
-		// check that we reparented
-		checkType(replica1.Alias, topodata.TabletType_PRIMARY)
-	}()
-
-	wg.Wait()
-	require.NoError(t, typeErr)
-
-	// check that this is still a primary
-	require.NoError(t, checkTabletType(replica1.Alias, topodata.TabletType_PRIMARY))
 }
 
 // test_backup will:
