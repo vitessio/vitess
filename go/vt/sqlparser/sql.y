@@ -5590,6 +5590,14 @@ show_engine_action:
   {
     $$ = "logs"
   }
+/*
+ * Not in MySQL. Servers with the MyRocks storage engine have it, for
+ * SHOW ENGINE ROCKSDB TRANSACTION STATUS.
+ */
+| TRANSACTION STATUS
+  {
+    $$ = "transaction status"
+  }
 
 for_channel_opt:
   {

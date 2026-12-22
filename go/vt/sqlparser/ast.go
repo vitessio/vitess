@@ -2036,7 +2036,8 @@ type (
 		Host *string
 	}
 
-	// ShowEngine represents SHOW ENGINE {ALL | engine_name} {STATUS | MUTEX | LOGS}.
+	// ShowEngine represents
+	// SHOW ENGINE {ALL | engine_name} {STATUS | MUTEX | LOGS | TRANSACTION STATUS}.
 	ShowEngine struct {
 		// All is set for SHOW ENGINE ALL, which names every engine. A quoted
 		// `all` is an engine named all, in EngineName.
@@ -2046,7 +2047,7 @@ type (
 		// NameIsString is set when the client wrote the engine name as a
 		// string rather than as an identifier.
 		NameIsString bool
-		Action       string // "status", "mutex" or "logs"
+		Action       string // "status", "mutex", "logs" or "transaction status"
 	}
 
 	// ShowGrants represents SHOW GRANTS [FOR user_or_role [USING role, ...]].
