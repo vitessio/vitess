@@ -164,6 +164,37 @@ func TestServerTLSFilesReadNamesTheCause(t *testing.T) {
 	require.ErrorContains(t, err, "is a directory")
 }
 
+// TestServerConfigNamesTheCauseOfAMismatchedPair checks that a server
+// certificate presented with the chain of --grpc-server-ca, or of its MySQL
+// equivalent, next to a key that is not its own says what is wrong with that
+// pair. Merging the two files is the one branch of a server's config that
+// discards the reason crypto/tls gave for the pair it could not make, and an
+// operator told only which three files were read has to work out that the
+// certificate and the key are what do not match.
+func TestServerConfigNamesTheCauseOfAMismatchedPair(t *testing.T) {
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	other := tlstest.CreateClientServerCertPairs(t.TempDir())
+
+	cert, err := os.ReadFile(certs.ServerCert)
+	require.NoError(t, err)
+	key, err := os.ReadFile(other.ServerKey)
+	require.NoError(t, err)
+	serverCA, err := os.ReadFile(certs.ServerCA)
+	require.NoError(t, err)
+
+	// The cause belongs to crypto/tls, so take it from the call that meets it
+	// rather than from a wording this test would then depend on.
+	_, cause := tls.X509KeyPair(append(append([]byte{}, cert...), serverCA...), key)
+	require.Error(t, cause, "a certificate of one pair and the key of another must make no key pair for this test to be meaningful")
+
+	_, err = ServerConfig(certs.ServerCert, other.ServerKey, "", "", certs.ServerCA)
+	require.ErrorContains(t, err, "failed to load and merge tls certificate with CA")
+	require.ErrorContains(t, err, certs.ServerCert)
+	require.ErrorContains(t, err, other.ServerKey)
+	require.ErrorContains(t, err, certs.ServerCA)
+	require.ErrorContains(t, err, cause.Error(), "the error must say what is wrong with the certificate and the key")
+}
+
 // TestServerConfigRereadsFiles checks that ServerConfig picks
 // up a server certificate, key, client CA and CRL that were replaced
 // on disk, under the same paths, by ones from an unrelated CA.

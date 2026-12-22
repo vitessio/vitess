@@ -350,7 +350,11 @@ func ServerConfigFromContents(files ServerFileContents) (*tls.Config, error) {
 		chain = append(chain, files.ServerCA.Contents...)
 		certificate, err = tls.X509KeyPair(chain, files.Key.Contents)
 		if err != nil {
-			err = vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to load and merge tls certificate with CA, ca %s, cert %s, key: %s", files.ServerCA.Path, files.Cert.Path, files.Key.Path)
+			// The cause, as for the pair without the server CA below: a
+			// certificate next to a key that is not its own says so here, and
+			// an operator told only which files were read has to work out that
+			// the two do not belong together.
+			err = vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to load and merge tls certificate with CA, ca %s, cert %s, key: %s: %v", files.ServerCA.Path, files.Cert.Path, files.Key.Path, err)
 		}
 	} else {
 		certificate, err = tls.X509KeyPair(files.Cert.Contents, files.Key.Contents)
