@@ -36,8 +36,9 @@ type clientFilesKey struct {
 	cert, key, ca string
 }
 
-// clientFiles is what was loaded from the files of a clientFilesKey,
-// all from reads of them that agree.
+// clientFiles is what was loaded from the files of a clientFilesKey: the
+// first load from one read of each file, a reload from reads of them that
+// agree.
 type clientFiles struct {
 	certificates []tls.Certificate
 	roots        *x509.CertPool
@@ -96,9 +97,8 @@ func CachedFilesGeneration() uint64 {
 	return cachedFilesGeneration.Load()
 }
 
-// loadClientFiles returns what the files of k hold, read on the first
-// call for k and again by every ReloadCachedFiles that finds them
-// changed.
+// loadClientFiles returns what the files of k hold, read on the first call
+// for k and again by every ReloadCachedFiles that finds them changed.
 func loadClientFiles(k clientFilesKey) (*clientFiles, error) {
 	if f, ok := cachedClientFiles.Load(k); ok {
 		return f.(*clientFiles), nil
@@ -109,7 +109,14 @@ func loadClientFiles(k clientFilesKey) (*clientFiles, error) {
 		return f.(*clientFiles), nil
 	}
 
-	contents, err := k.readConsistently()
+	// The first load reads each file once, as Vitess did before its files
+	// could be reloaded, because a file may hold something that is read once
+	// and then holds nothing: a key from `--tablet-grpc-key <(vault kv get
+	// -field=key secret/tls)` is empty on the second read, and the two reads
+	// of readConsistently would agree on the empty file. Only a reload needs
+	// two reads that agree, and it can afford to require them: a file it
+	// cannot read again has already given what it holds to the config in use.
+	contents, err := k.read()
 	if err != nil {
 		return nil, err
 	}
@@ -121,10 +128,11 @@ func loadClientFiles(k clientFilesKey) (*clientFiles, error) {
 	return f, nil
 }
 
-// readConsistently reads the files of k until two reads in a row agree,
-// so that the contents it returns are of one set of files, rather than,
-// say, the old key pair and the new CA of a rotation that replaced the
-// files between the reads.
+// readConsistently reads the files of k until two reads in a row agree, so
+// that the contents it returns are of one set of files, rather than, say, the
+// old key pair and the new CA of a rotation that replaced the files between
+// the reads. ReloadCachedFiles reads this way; the load at startup does not,
+// see loadClientFiles.
 func (k clientFilesKey) readConsistently() (clientFileContents, error) {
 	contents, err := k.read()
 	if err != nil {

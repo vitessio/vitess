@@ -62,9 +62,10 @@ type TLSReloader struct {
 	config *tls.Config
 	ca     vttls.TLSFileContents
 
-	// testHook, when set, runs on every read Reload makes of the files
-	// after the first, so a test can change the files in that window.
-	// Nil outside tests.
+	// testHook, when set, runs on every read a reload makes of the files
+	// after the first, so a test can change the files in that window. It
+	// never runs on the load at startup, which reads the files once. Nil
+	// outside tests.
 	testHook func()
 
 	cancel context.CancelFunc
@@ -75,6 +76,12 @@ type TLSReloader struct {
 // for two reads in a row that hold the same contents, before giving up and
 // keeping the previous config.
 const maxReadAttempts = 5
+
+// readServerTLSFiles reads the files a server's TLS config is built from.
+// Tests replace it to hand out a file that holds something only once.
+var readServerTLSFiles = func(files vttls.ServerTLSFiles) (vttls.ServerFileContents, error) {
+	return files.Read()
+}
 
 // NewTLSReloader loads the TLS config of the server that name
 // identifies in logs and metrics from files and hands it to sink.
@@ -92,7 +99,7 @@ func NewTLSReloader(name string, files vttls.ServerTLSFiles, minTLSVersion uint1
 		minTLSVersion: minTLSVersion,
 		sink:          sink,
 	}
-	if err := r.Reload(true); err != nil {
+	if err := r.load(); err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -161,6 +168,28 @@ func (r *TLSReloader) Stop() {
 	<-r.done
 }
 
+// load builds the first config from the files, reading each of them once and
+// recording the digest of what it read, so that a later check still notices
+// a file that changed in between.
+//
+// The load at startup reads once because a file can hold something that is
+// only there for the reading: a deployment that hands a process
+// `--grpc-key <(vault kv get -field=key secret/tls)`, or the equivalent for
+// any other of these files, gets a config out of it, as Vitess did before
+// these files could be reloaded. Such a file holds nothing on the next read,
+// and two reads of it agree on nothing. A reload cannot read it again
+// whatever a reload does, and fails with the previous config in place.
+func (r *TLSReloader) load() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	contents, fingerprint, err := r.read(r.files)
+	if err != nil {
+		return r.failed(err)
+	}
+	return r.build(contents, fingerprint)
+}
+
 // Reload builds a new config from the files and hands it to the sink.
 // Unless force is set, it does nothing when the files are the same as
 // the ones the current config was built from.
@@ -185,12 +214,17 @@ func (r *TLSReloader) Reload(force bool) error {
 		return nil
 	}
 
+	return r.build(contents, fingerprint)
+}
+
+// build hands the sink the config of contents, whose fingerprint is
+// recorded with it. The contents are what the files hold, since a reload
+// built them out of reads that agreed on them: a config that cannot be built
+// from them is a set of files no reload can use, and the previous config
+// stays in place until the files change again.
+func (r *TLSReloader) build(contents vttls.ServerFileContents, fingerprint [sha256.Size]byte) error {
 	config, err := vttls.ServerConfigFromContents(contents)
 	if err != nil {
-		// The contents are what the files hold, since two reads agreed
-		// on them: a config that cannot be built from them is a set of
-		// files no reload can use, and the previous config stays in
-		// place until the files change again.
 		return r.failed(err)
 	}
 	// vttls.ServerConfigFromContents requires TLS 1.3, and only a setting
@@ -274,7 +308,8 @@ func (r *TLSReloader) readCRL() (vttls.TLSFileContents, error) {
 // readStable reads files until two reads in a row hold the same contents,
 // so that the contents it returns are of one set of files rather than of
 // two that were each half-replaced, and a certificate is never paired with
-// another certificate's key. It gives up after maxReadAttempts reads.
+// another certificate's key. Only a reload reads this way, never the load at
+// startup, see load. It gives up after maxReadAttempts reads.
 func (r *TLSReloader) readStable(files vttls.ServerTLSFiles) (vttls.ServerFileContents, [sha256.Size]byte, error) {
 	// Only the digest of the read before the current one is kept: what two
 	// reads agreed on is what the later of them holds.
@@ -300,7 +335,7 @@ func (r *TLSReloader) readStable(files vttls.ServerTLSFiles) (vttls.ServerFileCo
 
 // read reads files and digests what they hold.
 func (r *TLSReloader) read(files vttls.ServerTLSFiles) (vttls.ServerFileContents, [sha256.Size]byte, error) {
-	contents, err := files.Read()
+	contents, err := readServerTLSFiles(files)
 	if err != nil {
 		return vttls.ServerFileContents{}, [sha256.Size]byte{}, err
 	}

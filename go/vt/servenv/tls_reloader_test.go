@@ -435,6 +435,57 @@ func TestTLSReloaderSkipsUnchangedFilesUnlessForced(t *testing.T) {
 	require.Equal(t, 2, sink.count(), "a forced reload must hand over a new config")
 }
 
+// TestTLSReloaderReadsEachFileOnceAtStartup checks that the load at startup
+// reads a server's files once, and once only, as Vitess read them before they
+// could be reloaded. A deployment can hand a process a file that holds what it
+// has only for the reading, a key from `--grpc-key <(vault kv get -field=key
+// secret/tls)`, and the process has to start with it: read a second time, that
+// file holds nothing, and two reads of it agree on nothing. Only a reload reads
+// the files twice, to build its config out of one set of files.
+func TestTLSReloaderReadsEachFileOnceAtStartup(t *testing.T) {
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	files := liveTLSFiles(t)
+	installTLSFiles(t, files, certs)
+	loaded, err := files.Read()
+	require.NoError(t, err)
+
+	var reads int
+	original := readServerTLSFiles
+	readServerTLSFiles = func(vttls.ServerTLSFiles) (vttls.ServerFileContents, error) {
+		reads++
+		if reads > 1 {
+			// The key has given what it held, as a key from a pipe has once it
+			// has been read.
+			drained := loaded
+			drained.Key.Contents = nil
+			return drained, nil
+		}
+		return loaded, nil
+	}
+	t.Cleanup(func() { readServerTLSFiles = original })
+
+	var sink configSink
+	reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
+	require.NoError(t, err, "a key that holds what it has only for the reading must still load the server")
+	require.Equal(t, 1, reads, "the load at startup must read the files once")
+	require.Equal(t, readCert(t, certs.ServerCert).Raw, sink.leaf())
+	client, err := vttls.ClientConfig(vttls.VerifyIdentity, certs.ClientCert, certs.ClientKey, certs.ServerCA, "", certs.ServerName)
+	require.NoError(t, err)
+	res := tryTLSHandshake(t, sink.current(), client)
+	require.NoError(t, res.clientErr)
+	require.NoError(t, res.serverErr, "the certificate and the key the server loaded must belong together")
+
+	// A reload cannot read that key again, whatever it does: it fails, counts
+	// that failure, and leaves the loaded config in place. What a file that
+	// gives its contents once costs a process is the reloading of it, not the
+	// starting of it.
+	errorsBefore := tlsReloadErrors.Counts()[t.Name()]
+	require.Error(t, reloader.Reload(true))
+	require.Equal(t, errorsBefore+1, tlsReloadErrors.Counts()[t.Name()])
+	require.Equal(t, 1, sink.count(), "a failed reload must leave the config of the load in place")
+	require.Equal(t, readCert(t, certs.ServerCert).Raw, sink.leaf())
+}
+
 // TestTLSReloaderReadsTheFilesAgainWhenTheyChangeUnderIt checks that a CA
 // file replaced while Reload reads the files is read again: the config it
 // hands over, the CA it keeps for the CRL reloads, and the fingerprint it

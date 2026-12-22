@@ -215,6 +215,51 @@ func TestClientConfigRecoversFromAFailedFirstLoad(t *testing.T) {
 	require.NoError(t, res.serverErr)
 }
 
+// TestClientConfigReadsItsFilesOnceOnFirstLoad checks that the first load of a
+// configuration reads each of its files once, as Vitess read them before they
+// could be reloaded. A deployment can hand a client a file that holds what it
+// has only for the reading, a key from `--tablet-grpc-key <(vault kv get
+// -field=key secret/tls)`, and the load has to build a configuration out of it:
+// read a second time, that file holds nothing, and two reads of it agree on
+// nothing.
+func TestClientConfigReadsItsFilesOnceOnFirstLoad(t *testing.T) {
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	files := newLiveClientFiles(t)
+	files.install(certs)
+
+	var keyReads int
+	t.Cleanup(func() { readFile = os.ReadFile })
+	readFile = func(name string) ([]byte, error) {
+		if name == files.key {
+			keyReads++
+			if keyReads > 1 {
+				// The key has given what it held, as a key from a pipe has
+				// once it has been read.
+				return nil, nil
+			}
+		}
+		return os.ReadFile(name)
+	}
+
+	config, err := files.clientConfig(certs.ServerName)
+	require.NoError(t, err, "a key that holds what it has only for the reading must still load")
+	require.Equal(t, 1, keyReads, "the first load must read the key once")
+	res := handshake(t, serverRequiringClientsOf(t, certs), config)
+	require.NoError(t, res.clientErr)
+	require.NoError(t, res.serverErr, "the certificate and the key the client loaded must belong together")
+
+	// A reload cannot read that key again, whatever it does: it reports it and
+	// leaves the configuration as the load built it. That is what a file that
+	// gives its contents once costs a process that turns reloading on.
+	_, err = ReloadCachedFiles()
+	require.ErrorContains(t, err, files.key)
+	config, err = files.clientConfig(certs.ServerName)
+	require.NoError(t, err)
+	res = handshake(t, serverRequiringClientsOf(t, certs), config)
+	require.NoError(t, res.clientErr)
+	require.NoError(t, res.serverErr, "the failed reload must have left the client's own files alone")
+}
+
 // TestReloadCachedFilesCountsACRLThatOnlyClientConfigRead checks that a
 // CRL change that ClientConfig reads before ReloadCachedFiles does
 // still counts as a change on the next reload, whichever way the file
@@ -360,7 +405,7 @@ func reloadDuringRead(t *testing.T, path string, nth int32, rotate func()) (wait
 
 // TestReloadCachedFilesDoesNotPassByAFirstLoad checks that a reload
 // that runs while a client's files are read for the first time, after
-// a rotation that lands between the reads, loads the rotated files: it
+// a rotation that lands while they are read, loads the rotated files: it
 // must not skip the files that are not cached yet and leave the first
 // load to cache what they held before the rotation.
 func TestReloadCachedFilesDoesNotPassByAFirstLoad(t *testing.T) {
@@ -369,9 +414,9 @@ func TestReloadCachedFilesDoesNotPassByAFirstLoad(t *testing.T) {
 	files := newLiveClientFiles(t)
 	files.install(oldCerts)
 
-	// The rotation and the reload land after the first load's second,
-	// and last, read of the CA, before it caches what it read.
-	wait := reloadDuringRead(t, files.ca, 2, func() { files.install(newCerts) })
+	// The rotation and the reload land after the first load's one read of the
+	// CA, before it caches what it read.
+	wait := reloadDuringRead(t, files.ca, 1, func() { files.install(newCerts) })
 	_, err := files.clientConfig(oldCerts.ServerName)
 	require.NoError(t, err)
 	wait()
