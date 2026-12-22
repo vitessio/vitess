@@ -116,8 +116,8 @@ func (cr *connResetter) dialOptions(endpoints []string) []grpc.DialOption {
 	}
 	return []grpc.DialOption{
 		grpc.WithContextDialer(cr.dial),
-		// The etcd client's own interceptor, which retries reads, runs outside
-		// this one. A read that fails here is retried on the new connection.
+		// The etcd client's own interceptor, which retries reads and some writes,
+		// runs outside this one, so a retry can use the new connection.
 		grpc.WithChainUnaryInterceptor(cr.intercept),
 		grpc.WithChainStreamInterceptor(cr.interceptStream),
 	}
@@ -255,6 +255,10 @@ func isStalled(err error, elapsed, minStall time.Duration) bool {
 	case codes.DeadlineExceeded, codes.Canceled:
 		// The caller gave up. It may do so for its own reasons, or after a
 		// deadline too short to say anything about the member.
+		//
+		// A member also reports DeadlineExceeded, after more than 5s, when it has
+		// no leader to pass a write to. The etcd client then retries the write if
+		// the caller still has time left.
 		return elapsed >= minStall
 	}
 	return memberGaveUp(err)

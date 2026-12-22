@@ -160,6 +160,23 @@ func TestReconnectWhenMemberReportsTimeout(t *testing.T) {
 	}
 }
 
+// TestReconnectWhenMemberTimesOutWrite checks that a write succeeds within a
+// single call when the member it first reaches has no leader to pass it to. That
+// member reports the same error as when the caller's deadline passes.
+func TestReconnectWhenMemberTimesOutWrite(t *testing.T) {
+	etcd := newFakeEtcd(t, nil)
+	etcd.write = func(context.Context) error {
+		return context.DeadlineExceeded
+	}
+	server := newResettingClient(t, etcd, 0)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	_, err := server.Create(ctx, "new", nil)
+	require.NoError(t, err)
+	assert.Equal(t, 2, etcd.connections())
+}
+
 // newResettingClient returns a client that treats a call as stalled after
 // minStall.
 func newResettingClient(t *testing.T, etcd *fakeEtcd, minStall time.Duration) *Server {
