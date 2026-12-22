@@ -2477,6 +2477,23 @@ var validSQL = []struct {
 	input:  "show engine innodb LOGS",
 	output: "show engine `innodb` logs",
 }, {
+	input:  "show engine rocksdb transaction status",
+	output: "show engine `rocksdb` transaction status",
+}, {
+	input:  "SHOW ENGINE INNODB TRANSACTION STATUS",
+	output: "show engine `INNODB` transaction status",
+}, {
+	input: "show engine all transaction status",
+}, {
+	input: "show engine 'rocksdb' transaction status",
+}, {
+	// transaction is also an engine name
+	input:  "show engine transaction status",
+	output: "show engine `transaction` status",
+}, {
+	input:  "show engine transaction transaction status",
+	output: "show engine `transaction` transaction status",
+}, {
 	input: "show engine all status",
 }, {
 	input:  "show engine ALL mutex",
@@ -4517,6 +4534,15 @@ func TestInvalid(t *testing.T) {
 		}, {
 			input: "show engine all",
 			err:   "syntax error at position 16",
+		}, {
+			input: "show engine rocksdb transaction",
+			err:   "syntax error at position 32",
+		}, {
+			input: "show engine rocksdb transaction mutex",
+			err:   "syntax error at position 38 near 'mutex'",
+		}, {
+			input: "show engine rocksdb transaction logs",
+			err:   "syntax error at position 37 near 'logs'",
 		}, {
 			input: "show engine innodb mutexes",
 			err:   "syntax error at position 27 near 'mutexes'",
