@@ -274,3 +274,50 @@ FROM employee_hierarchy h1
          LEFT JOIN
      employee_hierarchy h2 ON h1.manager_id = h2.id
 ORDER BY h1.level, h1.id;
+
+# Recursive CTE that selects the same column twice in its non-recursive part, joined to itself
+WITH RECURSIVE reports AS (SELECT id AS root, id AS employee
+                           FROM employees
+                           WHERE manager_id = 1
+                           UNION ALL
+                           SELECT r.root, e.id
+                           FROM employees e
+                                    INNER JOIN reports r ON e.manager_id = r.employee)
+SELECT r1.employee, r2.employee AS report
+FROM reports r1
+         INNER JOIN reports r2 ON r2.root = r1.employee AND r2.employee > r1.employee;
+
+# Recursive CTE with a column list, whose non-recursive part selects the same literal twice
+WITH RECURSIVE emp_cte(id, boss, depth, hops) AS (SELECT id, manager_id, 0, 0
+                                                  FROM employees
+                                                  WHERE manager_id IS NULL
+                                                  UNION ALL
+                                                  SELECT e.id, e.manager_id, cte.depth + 1, cte.hops + 2
+                                                  FROM employees e
+                                                           INNER JOIN emp_cte cte ON e.manager_id = cte.id)
+SELECT id, boss, depth, hops
+FROM emp_cte;
+
+# Recursive CTE filtered on the outside by a literal that its non-recursive part selects
+WITH RECURSIVE emp_cte AS (SELECT id, name, manager_id, 1 AS level
+                           FROM employees
+                           WHERE manager_id IS NULL
+                           UNION ALL
+                           SELECT e.id, e.name, e.manager_id, cte.level + 1
+                           FROM employees e
+                                    INNER JOIN emp_cte cte ON e.manager_id = cte.id)
+SELECT id, name, level
+FROM emp_cte
+WHERE level > 1;
+
+# Recursive CTE with a column list, ordered on the outside by an expression that both of its parts select
+WITH RECURSIVE emp_cte(id, boss, next_id) AS (SELECT id, manager_id, id + 1
+                                              FROM employees
+                                              WHERE manager_id IS NULL
+                                              UNION ALL
+                                              SELECT e.id, e.manager_id, e.id + 1
+                                              FROM employees e
+                                                       INNER JOIN emp_cte cte ON e.manager_id = cte.id)
+SELECT id, boss
+FROM emp_cte
+ORDER BY id + 1 DESC;

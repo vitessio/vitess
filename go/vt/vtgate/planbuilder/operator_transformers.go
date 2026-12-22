@@ -1076,6 +1076,15 @@ func transformRecurseCTE(ctx *plancontext.PlanningContext, op *operators.Recurse
 	if err != nil {
 		return nil, err
 	}
+	if len(op.Def.Columns) > 0 {
+		// the fields of the result are the seed's
+		names := slice.Map(op.Def.Columns, sqlparser.IdentifierCI.String)
+		indices := make([]int, len(names))
+		for i := range indices {
+			indices[i] = i
+		}
+		seed = &engine.RenameFields{Cols: names, Indices: indices, Input: seed}
+	}
 	term, err := transformToPrimitive(ctx, op.Term())
 	if err != nil {
 		return nil, err
