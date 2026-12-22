@@ -34,6 +34,7 @@ import (
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vschemapb "vitess.io/vitess/go/vt/proto/vschema"
 	vtctldatapb "vitess.io/vitess/go/vt/proto/vtctldata"
 )
 
@@ -150,6 +151,10 @@ func (l *leaseLock) expired() bool {
 // keyspace lock, which another action holds, and that MoveTablesComplete,
 // MoveTablesCancel, and a Migrate's complete and cancel, finish and return a
 // warning when their locks expire because the keep-alive's checks stall.
+//
+// It also checks that a multi-tenant MoveTablesCancel keeps its locks while it
+// waits for the routing rules lock, which another action holds for longer than
+// the lease.
 func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 	const (
 		workflowName       = "wf1"
@@ -205,9 +210,11 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 		query.beforeReturnHook = nil
 		return query
 	}
-	// expectMigrateWorkflow makes the target tablets report the workflow as a
-	// Migrate workflow.
-	expectMigrateWorkflow := func(env *testEnv) {
+	// expectWorkflow makes the target tablets report the workflow with
+	// workflowType and options.
+	expectWorkflow := func(
+		env *testEnv, workflowType binlogdatapb.VReplicationWorkflowType, options string,
+	) {
 		stream := &tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
 			Id: 1,
 			Bls: &binlogdatapb.BinlogSource{
@@ -225,7 +232,8 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 				},
 				res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
 					Workflow:     workflowName,
-					WorkflowType: binlogdatapb.VReplicationWorkflowType_Migrate,
+					WorkflowType: workflowType,
+					Options:      options,
 					Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
 						stream,
 					},
@@ -291,6 +299,9 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 		// targetLockHeld is whether another action holds the target keyspace
 		// lock for lockHold when the run starts.
 		targetLockHeld bool
+		// routingRulesLockHeld is whether another action holds the routing
+		// rules lock for lockHold when the run starts.
+		routingRulesLockHeld bool
 		// keepAliveStalled is whether the keep-alive checks the locks only
 		// once, at the start, as when the topo doesn't answer the checks that
 		// follow.
@@ -408,13 +419,35 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 			},
 		},
 		{
+			name: "multi-tenant MoveTablesCancel waits for the routing rules lock",
+			sourceQueries: []*queryResult{
+				deleteStreams(sourceKeyspaceName, ReverseWorkflowName(workflowName)),
+			},
+			routingRulesLockHeld: true,
+			run: func(t *testing.T, ctx context.Context, env *testEnv) {
+				expectWorkflow(env, binlogdatapb.VReplicationWorkflowType_MoveTables,
+					`{"tenant_id": "1"}`)
+				got, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+					Keyspace: targetKeyspaceName,
+					Workflow: workflowName,
+					KeepData: new(true),
+				})
+				require.NoError(t, err)
+				require.Equal(t, cancelResponse(), got)
+				// The run got the routing rules lock and deleted the rule.
+				rules, err := env.ts.GetKeyspaceRoutingRules(ctx)
+				require.NoError(t, err)
+				require.Empty(t, rules.Rules)
+			},
+		},
+		{
 			name: "Migrate cancel drops the target tables",
 			targetQueries: []*queryResult{
 				deleteStreams(targetKeyspaceName, workflowName),
 				slowDrop(targetKeyspaceName),
 			},
 			run: func(t *testing.T, ctx context.Context, env *testEnv) {
-				expectMigrateWorkflow(env)
+				expectWorkflow(env, binlogdatapb.VReplicationWorkflowType_Migrate, "")
 				got, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
 					Keyspace: targetKeyspaceName,
 					Workflow: workflowName,
@@ -436,7 +469,7 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 			keepAliveStalled: true,
 			leasesLost:       1,
 			run: func(t *testing.T, ctx context.Context, env *testEnv) {
-				expectMigrateWorkflow(env)
+				expectWorkflow(env, binlogdatapb.VReplicationWorkflowType_Migrate, "")
 				got, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
 					Keyspace: targetKeyspaceName,
 					Workflow: workflowName,
@@ -460,7 +493,7 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 			keepAliveStalled: true,
 			leasesLost:       1,
 			run: func(t *testing.T, ctx context.Context, env *testEnv) {
-				expectMigrateWorkflow(env)
+				expectWorkflow(env, binlogdatapb.VReplicationWorkflowType_Migrate, "")
 				got, err := env.ws.MoveTablesComplete(ctx,
 					&vtctldatapb.MoveTablesCompleteRequest{
 						TargetKeyspace: targetKeyspaceName,
@@ -593,10 +626,9 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 				env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKeyspaceName, query)
 			}
 
-			if tc.targetLockHeld {
-				// The test environment's topo server keeps this lock for as
-				// long as it is held.
-				_, unlock, err := env.ts.LockKeyspace(ctx, targetKeyspaceName, "other action")
+			// holdLock releases another action's lock after lockHold. The test
+			// environment's topo server keeps the lock for as long as it is held.
+			holdLock := func(_ context.Context, unlock func(*error), err error) {
 				require.NoError(t, err)
 				unlocked := make(chan error, 1)
 				time.AfterFunc(lockHold, func() {
@@ -605,6 +637,19 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 					unlocked <- err
 				})
 				t.Cleanup(func() { require.NoError(t, <-unlocked) })
+			}
+			if tc.targetLockHeld {
+				holdLock(env.ts.LockKeyspace(ctx, targetKeyspaceName, "other action"))
+			}
+			if tc.routingRulesLockHeld {
+				err := env.ts.CreateKeyspaceRoutingRules(ctx, &vschemapb.KeyspaceRoutingRules{
+					Rules: []*vschemapb.KeyspaceRoutingRule{{
+						FromKeyspace: sourceKeyspaceName,
+						ToKeyspace:   sourceKeyspaceName,
+					}},
+				})
+				require.NoError(t, err)
+				holdLock(env.ts.LockRoutingRules(ctx, "other action"))
 			}
 
 			tc.run(t, ctx, env)
@@ -639,8 +684,8 @@ func TestKeepKeyspaceLocksAliveStopCancelsCheck(t *testing.T) {
 	defaultTimeout := topo.RemoteOperationTimeout
 	topo.RemoteOperationTimeout = time.Hour
 	t.Cleanup(func() { topo.RemoteOperationTimeout = defaultTimeout })
-	// This bounds the hung check, and the cleanup's unlock, which waits for
-	// it, if stop doesn't cancel the check.
+	// This bounds the hung check, and the cleanup's stop, which waits for it,
+	// if stop doesn't cancel the check.
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	t.Cleanup(cancel)
 
@@ -668,7 +713,7 @@ func TestKeepKeyspaceLocksAliveStopCancelsCheck(t *testing.T) {
 	// Only the checks that follow the first one hang.
 	factory.hang.Store(true)
 	// If the test fails before it releases a hung check, release it before
-	// the stop and unlock above, which wait for it.
+	// the stop above, which waits for it.
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(factory.release) }) }
 	t.Cleanup(release)

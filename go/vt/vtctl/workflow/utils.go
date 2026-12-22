@@ -1150,14 +1150,24 @@ func keepWorkflowLocksAlive(
 // version checked, so they are left to finish, and the lost lock is reported
 // at the end.
 //
+// The checks go on while the action waits for another topo lock, such as the
+// routing rules lock, which can also outlast the lease. That needs
+// topo.KeyspaceLockChecker: topo.CheckKeyspaceLocked would wait for that lock.
+//
 // The caller must call stop before it releases the locks. stop cancels an
 // in-flight check rather than wait for it, so that a topo that doesn't answer
 // can't hold up the unlocks, and then waits for the goroutine to return.
 func keepKeyspaceLocksAlive(ctx context.Context, keyspaces ...string) (func(), error) {
-	for _, keyspace := range keyspaces {
-		if err := checkKeyspaceLock(ctx, keyspace); err != nil {
+	checks := make([]func(context.Context) error, len(keyspaces))
+	for i, keyspace := range keyspaces {
+		check, err := topo.KeyspaceLockChecker(ctx, keyspace)
+		if err == nil {
+			err = checkKeyspaceLock(ctx, check)
+		}
+		if err != nil {
 			return nil, vterrors.Wrapf(err, "failed to check the %s keyspace lock", keyspace)
 		}
+		checks[i] = check
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	stopped := make(chan struct{})
@@ -1174,7 +1184,7 @@ func keepKeyspaceLocksAlive(ctx context.Context, keyspaces ...string) (func(), e
 			case <-ticker.C:
 			}
 			for i, keyspace := range keyspaces {
-				err := checkKeyspaceLock(ctx, keyspace)
+				err := checkKeyspaceLock(ctx, checks[i])
 				if ctx.Err() != nil {
 					// stop was called, or the caller's ctx is done, so the check
 					// may have failed only because it was cancelled.
@@ -1195,11 +1205,11 @@ func keepKeyspaceLocksAlive(ctx context.Context, keyspaces ...string) (func(), e
 	}, nil
 }
 
-// checkKeyspaceLock checks the lock that ctx holds on keyspace, within
+// checkKeyspaceLock runs check, which topo.KeyspaceLockChecker returned, within
 // topo.RemoteOperationTimeout. Without the timeout, the etcd topo's check waits
 // for etcd for as long as ctx lasts.
-func checkKeyspaceLock(ctx context.Context, keyspace string) error {
+func checkKeyspaceLock(ctx context.Context, check func(context.Context) error) error {
 	checkCtx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
 	defer cancel()
-	return topo.CheckKeyspaceLocked(checkCtx, keyspace)
+	return check(checkCtx)
 }
