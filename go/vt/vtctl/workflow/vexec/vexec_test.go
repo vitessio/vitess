@@ -207,10 +207,30 @@ func TestCallbackContextLookupTimeout(t *testing.T) {
 	})
 }
 
-// TestCallbackContextShardSubset verifies that CallbackContext runs the callback
-// on each shard of the subset and on no other shard, even when another shard has
-// no primary.
-func TestCallbackContextShardSubset(t *testing.T) {
+// TestCallbackContextLeftoverShardLock verifies that a shard lock without a shard
+// record does not stop CallbackContext from running the callback on every shard
+// that has a record.
+func TestCallbackContextLeftoverShardLock(t *testing.T) {
+	ts := memorytopo.NewServer(t.Context(), testCell)
+	t.Cleanup(ts.Close)
+	shards := []string{"-40", "40-80", "80-c0", "c0-"}
+	addShards(t, ts, shards)
+	conn, err := ts.ConnForCell(t.Context(), topo.GlobalCell)
+	require.NoError(t, err)
+	_, err = conn.Create(t.Context(), "keyspaces/ks/shards/c0-e0/locks/1", nil)
+	require.NoError(t, err)
+
+	var recorder shardRecorder
+	results, err := newTestVExec(ts).CallbackContext(t.Context(), recorder.callback)
+	require.NoError(t, err)
+	assert.Len(t, results, len(shards))
+	assert.Equal(t, shards, recorder.sorted())
+}
+
+// TestCallbackContextIgnoresUntargetedShards verifies that a shard outside the
+// shard subset that has no primary does not stop CallbackContext from running the
+// callback on the subset.
+func TestCallbackContextIgnoresUntargetedShards(t *testing.T) {
 	ts := memorytopo.NewServer(t.Context(), testCell)
 	t.Cleanup(ts.Close)
 	addShards(t, ts, []string{"-40", "40-80", "80-c0", "c0-"})
@@ -275,17 +295,6 @@ func TestCallbackContextLookupFailure(t *testing.T) {
 				require.NoError(t, ts.DeleteTablet(t.Context(), &topodatapb.TabletAlias{Cell: testCell, Uid: 102}))
 			},
 			wantErr: "unable to get primary tablet zone1-0000000102 for shard ks/80-c0",
-		},
-		{
-			name:   "shard without a shard record",
-			shards: shards,
-			setup: func(t *testing.T, ts *topo.Server) {
-				conn, err := ts.ConnForCell(t.Context(), topo.GlobalCell)
-				require.NoError(t, err)
-				_, err = conn.Create(t.Context(), "keyspaces/ks/shards/c0-e0/locks/1", nil)
-				require.NoError(t, err)
-			},
-			wantErr: "no shard record found for shard ks/c0-e0",
 		},
 		{
 			name:    "subset names an unknown shard",

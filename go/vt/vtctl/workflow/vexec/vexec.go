@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sync"
 
 	"vitess.io/vitess/go/sqltypes"
@@ -29,7 +31,6 @@ import (
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/topoproto"
-	"vitess.io/vitess/go/vt/vtctl/workflow/common"
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttablet/tmclient"
 
@@ -258,25 +259,29 @@ func (vx *VExec) initialize(ctx context.Context) error {
 }
 
 // getTargetShards returns the records of the shards in the shard subset, or of
-// every shard in the keyspace if there is no subset.
+// every shard in the keyspace if there is no subset, in order of their names. If
+// the keyspace does not exist, it returns a NoNode topo error.
 func (vx *VExec) getTargetShards(ctx context.Context) ([]*topo.ShardInfo, error) {
-	names, err := common.GetShards(ctx, vx.ts, vx.keyspace, vx.shardSubset)
+	records, err := vx.ts.FindAllShardsInKeyspace(ctx, vx.keyspace, &topo.FindAllShardsInKeyspaceOptions{Shards: vx.shardSubset})
 	if err != nil {
-		return nil, err
-	}
-
-	records, err := vx.ts.FindAllShardsInKeyspace(ctx, vx.keyspace, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	shards := make([]*topo.ShardInfo, 0, len(names))
-	for _, name := range names {
-		shard, ok := records[name]
-		if !ok {
-			return nil, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "no shard record found for shard %s/%s", vx.keyspace, name)
+		if cause := vterrors.RootCause(err); topo.IsErrType(cause, topo.NoNode) {
+			return nil, cause
 		}
-		shards = append(shards, shard)
+		return nil, err
+	}
+
+	for _, name := range vx.shardSubset {
+		if _, ok := records[name]; !ok {
+			return nil, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "shard %s not found in keyspace %s", name, vx.keyspace)
+		}
+	}
+	if len(records) == 0 {
+		return nil, fmt.Errorf("%w %s", ErrNoShardsForKeyspace, vx.keyspace)
+	}
+
+	shards := make([]*topo.ShardInfo, 0, len(records))
+	for _, name := range slices.Sorted(maps.Keys(records)) {
+		shards = append(shards, records[name])
 	}
 	return shards, nil
 }
