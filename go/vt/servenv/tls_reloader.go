@@ -63,10 +63,10 @@ type TLSReloader struct {
 	config *tls.Config
 	ca     vttls.TLSFileContents
 	// crls are the CRLs that the config in force checks client certificates
-	// against: the CRLs of the files that config was built from, together with
-	// every CRL applied to a config since that was kept. A reload that keeps its
-	// config applies the CRL file with these, so that a CRL file holding another
-	// CA's CRL cannot drop the revocations already in force; see reloadCRL.
+	// against. A reload of every file that produced no config applies the CRL file
+	// with these, so that a CRL file holding another CA's CRL cannot drop the
+	// revocations already in force; see reloadCRL. A reload of the CRL alone
+	// replaces them with what the file holds.
 	crls []*x509.RevocationList
 
 	// testHook, when set, runs on every read a reload makes of the files
@@ -249,8 +249,8 @@ func (r *TLSReloader) build(contents vttls.ServerFileContents, fingerprint [sha2
 	// The CRLs the config checks are in its checker, which nothing outside vttls
 	// can reach, so read them off the contents again: one more parse of a CRL
 	// file that was just parsed, and only when a config is built. The reloader
-	// keeps them because a reload that keeps this config applies its CRL file
-	// with them, rather than instead of them, see reloadCRL.
+	// keeps them because a reload that kept this config applies its CRL file
+	// with them, see reloadCRL.
 	crls, err := vttls.ParseCRLs(contents.CRL)
 	if err != nil {
 		return err
@@ -266,7 +266,7 @@ func (r *TLSReloader) build(contents vttls.ServerFileContents, fingerprint [sha2
 
 // publish hands config to the sink and records the CA it was built from,
 // which ReloadCRL validates the CRLs under, the CRLs it checks against, which
-// ReloadCRL keeps with the CRLs of the CRL file, and the fingerprint of the
+// a reload that kept the config applies with the CRLs of the CRL file, and the fingerprint of the
 // contents it was built from.
 func (r *TLSReloader) publish(config *tls.Config, ca vttls.TLSFileContents, crls []*x509.RevocationList, fingerprint [sha256.Size]byte) {
 	r.sink(config)
@@ -286,11 +286,11 @@ func (r *TLSReloader) publish(config *tls.Config, ca vttls.TLSFileContents, crls
 }
 
 // ReloadCRL hands the sink the current config with the CRLs that the CRL file
-// holds now, validated under the CA file the config was built from and applied
-// together with the CRLs that config already checks. The certificate, key and CA
-// stay as they were loaded, and it does nothing for a server without a CRL file.
-// A reload of every file that produced no config applies the CRL the same way,
-// see Reload, except that only this reports the reload as a success, by moving
+// holds now, validated under the CA file the config was built from, and replaces
+// the CRLs that config checks with them. The certificate, key and CA stay as they
+// were loaded, and it does nothing for a server without a CRL file. A reload of
+// every file that produced no config applies the CRL together with the CRLs
+// already in force instead, see failedReload, and only this reports the reload as a success, by moving
 // the gauge: a reload of every file that made no config is a failed reload
 // whatever its CRL reload does.
 func (r *TLSReloader) ReloadCRL() error {
@@ -300,13 +300,13 @@ func (r *TLSReloader) ReloadCRL() error {
 		// Nothing to reload, and nothing to report as a success.
 		return nil
 	}
-	if err := r.reloadCRL(); err != nil {
+	if err := r.reloadCRL(false); err != nil {
 		return r.failed(err)
 	}
 	// Reading the CRL file and applying what it holds is what the gauge of a
 	// successful load reports. It moves here rather than in reloadCRL because this
 	// is the reload whose whole job is the CRL: for a reload of every file that
-	// made no config, reloadCRL only kept revocations from being lost, and an
+	// made no config, reloadCRL only applied the CRL file, and an
 	// alert on the gauge going stale is about exactly the reload that stopped
 	// working.
 	tlsReloadSuccessTimestamp.Set(r.name, time.Now().Unix())
@@ -314,13 +314,15 @@ func (r *TLSReloader) ReloadCRL() error {
 }
 
 // reloadCRL hands the sink the current config with the CRLs the CRL file holds
-// now, together with the CRLs that config already checks. It does nothing for a
-// server without a CRL file, and reports its error unwrapped and uncounted, for
+// now. With merge set it applies them together with the CRLs that config already
+// checks, and without it they replace those, so that a CRL file put back to an
+// earlier one takes effect and the CRLs of earlier files are not kept for the life
+// of the process. It does nothing for a server without a CRL file, and reports its error unwrapped and uncounted, for
 // the caller to report as a failed CRL reload, or, for a reload of every file
 // that has already reported itself, as a line in the log. It reports no success
 // either: the caller knows whether the reload it belongs to succeeded, see
 // ReloadCRL. The caller holds r.mu.
-func (r *TLSReloader) reloadCRL() error {
+func (r *TLSReloader) reloadCRL(merge bool) error {
 	if r.files.CRL == "" {
 		return nil
 	}
@@ -338,13 +340,19 @@ func (r *TLSReloader) reloadCRL() error {
 	if err != nil {
 		return err
 	}
-	// The CRLs already in force are applied with the file's. The file can hold
-	// another CA's CRL while a rotation is going on, which says nothing about the
-	// CA this config still trusts, and dropping the revocations in force would
-	// admit a client the server refuses today; vttls.ServerConfigWithCRL applies
-	// the newest of each issuer, so a CRL that supersedes one in force still
-	// takes effect.
-	inForce := vttls.MergeCRLs(r.crls, crls)
+	// A reload that kept the config for want of a usable certificate, key or CA
+	// applies the CRLs already in force with the file's. The file can hold another
+	// CA's CRL while a rotation is going on, which says nothing about the CA this
+	// config still trusts, and dropping the revocations in force would admit a
+	// client the server refuses today; vttls.ServerConfigWithCRL applies the
+	// newest of each issuer, so a CRL that supersedes one in force still takes
+	// effect. The next reload of every file that succeeds starts the list over.
+	// A reload of the CRL alone takes what the file holds, so that a file put back
+	// to an earlier one takes effect, and the list does not grow with every CRL.
+	inForce := crls
+	if merge {
+		inForce = vttls.MergeCRLs(r.crls, crls)
+	}
 	config, err := vttls.ServerConfigWithCRL(r.config, r.ca, inForce)
 	if err != nil {
 		return err
@@ -382,7 +390,7 @@ func (r *TLSReloader) failed(err error) error {
 // line in the log. The caller holds r.mu.
 func (r *TLSReloader) failedReload(err error) error {
 	err = r.failed(err)
-	if crlErr := r.reloadCRL(); crlErr != nil {
+	if crlErr := r.reloadCRL(true); crlErr != nil {
 		log.Error("Cannot reload a server's CRL after its TLS config failed to load",
 			slog.String("server", r.name), slog.String("crl", r.files.CRL), slog.Any("error", crlErr))
 	}
