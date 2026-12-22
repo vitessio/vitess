@@ -524,15 +524,21 @@ func (itc *internalTabletConn) Execute(
 // and other callback errors are returned directly rather than re-wrapped as
 // tablet RPC errors.
 func wrapStreamCallback[T any](callback func(T) error) (func(T) error, func(error) error) {
+	// MessageStream can return on cancellation while its callback is still running.
+	var mu sync.Mutex
 	var callbackErr error
 	wrapped := func(res T) error {
 		err := callback(res)
 		if err != nil {
+			mu.Lock()
 			callbackErr = err
+			mu.Unlock()
 		}
 		return err
 	}
 	finish := func(err error) error {
+		mu.Lock()
+		defer mu.Unlock()
 		if callbackErr != nil {
 			if callbackErr == io.EOF {
 				return nil
@@ -682,7 +688,14 @@ func (itc *internalTabletConn) BeginStreamExecute(
 // MessageStream is part of queryservice.QueryService
 func (itc *internalTabletConn) MessageStream(ctx context.Context, target *querypb.Target, name string, callback func(*sqltypes.Result) error) error {
 	wrapped, finish := wrapStreamCallback(callback)
-	err := itc.tablet.qsc.QueryService().MessageStream(ctx, target, name, wrapped)
+	err := itc.tablet.qsc.QueryService().MessageStream(ctx, target, name, func(res *sqltypes.Result) error {
+		// Only io.EOF cancels the subscription after the initial fields.
+		// finish returns the original callback error to the caller.
+		if wrapped(res) != nil {
+			return io.EOF
+		}
+		return nil
+	})
 	return finish(err)
 }
 

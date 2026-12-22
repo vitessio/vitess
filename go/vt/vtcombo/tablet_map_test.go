@@ -468,6 +468,7 @@ func (f *fakeStreamController) QueryService() queryservice.QueryService {
 type fakeStreamQueryService struct {
 	queryservice.QueryService
 	tabletErr error
+	batchErr  error
 }
 
 func (f *fakeStreamQueryService) runStream(callback func(*sqltypes.Result) error) error {
@@ -494,9 +495,52 @@ func (f *fakeStreamQueryService) ReserveStreamExecute(_ context.Context, _ query
 }
 
 func (f *fakeStreamQueryService) MessageStream(_ context.Context, _ *querypb.Target, _ string, callback func(*sqltypes.Result) error) error {
-	return f.runStream(callback)
+	if f.tabletErr != nil {
+		return f.tabletErr
+	}
+	results := sqltypes.MakeTestStreamingResults(sqltypes.MakeTestFields("id", "int64"), "1")
+	if err := callback(results[0]); err != nil {
+		return nil
+	}
+	f.batchErr = callback(results[1])
+	return nil
 }
 
+// TestInternalTabletConn_MessageStreamBatchError checks that a failed batch
+// stops the subscription and preserves the caller's error.
+func TestInternalTabletConn_MessageStreamBatchError(t *testing.T) {
+	qs := &fakeStreamQueryService{}
+	itc := &internalTabletConn{tablet: &comboTablet{qsc: &fakeStreamController{qs: qs}}}
+	batchErr := errors.New("message batch rejected")
+	err := itc.MessageStream(t.Context(), nil, "msg", func(res *sqltypes.Result) error {
+		if len(res.Fields) != 0 {
+			return nil
+		}
+		return batchErr
+	})
+	assert.Same(t, io.EOF, qs.batchErr)
+	assert.Same(t, batchErr, err)
+}
+
+// TestWrapStreamCallbackConcurrentFinish exercises cancellation racing with
+// a callback that ends the stream. Either order should return a clean finish.
+func TestWrapStreamCallbackConcurrentFinish(t *testing.T) {
+	started := make(chan struct{})
+	wrapped, finish := wrapStreamCallback(func(*sqltypes.Result) error {
+		close(started)
+		return io.EOF
+	})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		assert.Same(t, io.EOF, wrapped(&sqltypes.Result{}))
+	})
+	<-started
+	assert.NoError(t, finish(nil))
+	wg.Wait()
+}
+
+// TestInternalTabletConn_StreamCallbackErrors checks that callback errors
+// pass through unchanged, EOF ends the stream, and tablet errors are converted.
 func TestInternalTabletConn_StreamCallbackErrors(t *testing.T) {
 	ctx := t.Context()
 	callbackSentinel := errors.New("caller callback error")
