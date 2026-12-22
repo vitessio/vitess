@@ -600,9 +600,9 @@ func TestExecuteRestoreWithTimedOutContext(t *testing.T) {
 	// negative limit, so the restore must still succeed. A vttablet started
 	// with --restore-concurrency -1 depends on this for its startup restore.
 	fakedb = fakesqldb.New(t)
-	defer fakedb.Close()
+	t.Cleanup(fakedb.Close)
 	mysqld = mysqlctl.NewFakeMysqlDaemon(fakedb)
-	defer mysqld.Close()
+	t.Cleanup(mysqld.Close)
 	mysqld.ExpectedExecuteSuperQueryList = []string{"STOP REPLICA", "START REPLICA"}
 	unlimitedParams := restoreParams
 	unlimitedParams.Mysqld = mysqld
