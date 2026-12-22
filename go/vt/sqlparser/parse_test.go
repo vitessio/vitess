@@ -2537,6 +2537,9 @@ var validSQL = []struct {
 }, {
 	input: "show engine 'innodb\\0' status",
 }, {
+	// A string is written back byte for byte, also if it isn't valid UTF-8.
+	input: "show engine 'innodb\xff' status",
+}, {
 	// MySQL reserves except, so it has to stay quoted
 	input: "show engine `except` status",
 }, {

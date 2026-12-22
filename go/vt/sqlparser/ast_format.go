@@ -2439,7 +2439,7 @@ func (node *ShowEngine) Format(buf *TrackedBuffer) {
 	case node.All:
 		buf.literal("all")
 	case node.NameIsString:
-		sqltypes.BufEncodeStringSQL(buf.Builder, node.EngineName)
+		sqltypes.MakeTrusted(sqltypes.VarChar, []byte(node.EngineName)).EncodeSQL(buf)
 	default:
 		// Always back-quoted: a bare name could be a word that MySQL
 		// reserves, or ALL.
