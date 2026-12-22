@@ -292,7 +292,7 @@ Every component listed above already handled `SIGHUP` rather than terminating on
 
 To rotate a CA, first install a CA file that holds both the old and the new CA and reload, then reissue the certificates under the new CA, and remove the old CA last.
 
-Each server exports, labeled by `Server` (`grpc` or `mysql`), `TLSReloadSuccessTimestamp`, the Unix time at which its TLS files were last read successfully, whether or not they had changed, `TLSReloadErrors`, the number of failed reloads, and `TLSCertNotAfter`, the Unix time at which the certificate it presents expires. The reloads of a component's TLS clients are counted in `TLSReloadSuccessTimestamp` and `TLSReloadErrors` under `clients`. Every TLS server logs a line naming the certificate it loaded, and exports `TLSReloadSuccessTimestamp` and `TLSCertNotAfter`, from startup, whether or not either flag is set.
+Each server exports, labeled by `Server` (`grpc` or `mysql`), `TLSReloadSuccessTimestamp`, the Unix time at which its TLS files were last read successfully, whether or not they had changed and which a reload that made no config leaves where it was, `TLSReloadErrors`, the number of failed reloads, and `TLSCertNotAfter`, the Unix time at which the certificate it presents expires. The reloads of a component's TLS clients are counted in `TLSReloadSuccessTimestamp` and `TLSReloadErrors` under `clients`. Every TLS server logs a line naming the certificate it loaded, and exports `TLSReloadSuccessTimestamp` and `TLSCertNotAfter`, from startup, whether or not either flag is set.
 
 ### <a id="breaking-changes"/>Breaking Changes</a>
 

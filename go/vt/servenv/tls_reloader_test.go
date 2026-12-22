@@ -282,6 +282,10 @@ func TestTLSReloaderAppliesTheCRLWhenAReloadOfEveryFileFails(t *testing.T) {
 	require.NoError(t, os.WriteFile(files.Key, nil, 0o600))
 
 	errorsBefore := tlsReloadErrors.Counts()[t.Name()]
+	// Zero the gauge of the last successful reload, so that a reload that wrongly
+	// reports a success is visible: a real success in the same second as this
+	// line would otherwise look the same.
+	tlsReloadSuccessTimestamp.Set(t.Name(), 0)
 	signals <- syscall.SIGHUP
 	assert.Eventually(t, func() bool {
 		return sink.count() == 2
@@ -295,6 +299,8 @@ func TestTLSReloaderAppliesTheCRLWhenAReloadOfEveryFileFails(t *testing.T) {
 	require.Equal(t, readCert(t, certs.ServerCert).Raw, sink.leaf(), "the server must keep serving the certificate it had")
 	assert.Equal(t, errorsBefore+1, tlsReloadErrors.Counts()[t.Name()],
 		"the failed reload must be counted once, whatever the CRL reload does")
+	assert.Zero(t, tlsReloadSuccessTimestamp.Counts()[t.Name()],
+		"a reload that made no config is a failed reload whatever its CRL reload did, and must not move the time of the last successful reload")
 }
 
 // TestTLSReloaderKeepsRevocationsAlreadyInForceWhenTheCRLFileIsAnotherCAs checks
@@ -399,8 +405,10 @@ func TestTLSReloaderReloadCRLRefusesACRLTheCADoesNotValidate(t *testing.T) {
 	require.NoError(t, os.WriteFile(files.CRL, pem.EncodeToMemory(block), 0o600))
 
 	errorsBefore := tlsReloadErrors.Counts()[t.Name()]
+	tlsReloadSuccessTimestamp.Set(t.Name(), 0)
 	require.Error(t, reloader.ReloadCRL(), "the CA the config was built from must not validate the CRL")
 	assert.Equal(t, errorsBefore+1, tlsReloadErrors.Counts()[t.Name()], "the failed reload must be counted")
+	assert.Zero(t, tlsReloadSuccessTimestamp.Counts()[t.Name()], "a CRL reload that failed is not a success to report")
 	require.Equal(t, 1, sink.count(), "the previous config must stay in place")
 	res = tryTLSHandshake(t, sink.current(), client(certs.ClientCert, certs.ClientKey))
 	require.NoError(t, res.serverErr, "the server must keep accepting a client the previous CRL does not revoke")
@@ -428,7 +436,12 @@ func TestTLSReloaderReloadsAfterACRLOnlyReload(t *testing.T) {
 	require.NoError(t, err)
 
 	copyFile(t, files.CRL, certs.ClientCRL)
+	// Zero the gauge of the last successful reload, so that a success is visible:
+	// a real one in the same second as this line would otherwise look the same.
+	tlsReloadSuccessTimestamp.Set(t.Name(), 0)
 	require.NoError(t, reloader.ReloadCRL())
+	require.NotZero(t, tlsReloadSuccessTimestamp.Counts()[t.Name()],
+		"a reload of the CRL alone is a successful load of the CRL file and reports itself as one")
 	res := tryTLSHandshake(t, sink.current(), revokedClient)
 	require.ErrorContains(t, res.serverErr, "Certificate revoked", "the CRL must have been reloaded for this test to be meaningful")
 

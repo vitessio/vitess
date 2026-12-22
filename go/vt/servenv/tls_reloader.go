@@ -290,13 +290,26 @@ func (r *TLSReloader) publish(config *tls.Config, ca vttls.TLSFileContents, crls
 // together with the CRLs that config already checks. The certificate, key and CA
 // stay as they were loaded, and it does nothing for a server without a CRL file.
 // A reload of every file that produced no config applies the CRL the same way,
-// see Reload.
+// see Reload, except that only this reports the reload as a success, by moving
+// the gauge: a reload of every file that made no config is a failed reload
+// whatever its CRL reload does.
 func (r *TLSReloader) ReloadCRL() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.files.CRL == "" {
+		// Nothing to reload, and nothing to report as a success.
+		return nil
+	}
 	if err := r.reloadCRL(); err != nil {
 		return r.failed(err)
 	}
+	// Reading the CRL file and applying what it holds is what the gauge of a
+	// successful load reports. It moves here rather than in reloadCRL because this
+	// is the reload whose whole job is the CRL: for a reload of every file that
+	// made no config, reloadCRL only kept revocations from being lost, and an
+	// alert on the gauge going stale is about exactly the reload that stopped
+	// working.
+	tlsReloadSuccessTimestamp.Set(r.name, time.Now().Unix())
 	return nil
 }
 
@@ -304,7 +317,9 @@ func (r *TLSReloader) ReloadCRL() error {
 // now, together with the CRLs that config already checks. It does nothing for a
 // server without a CRL file, and reports its error unwrapped and uncounted, for
 // the caller to report as a failed CRL reload, or, for a reload of every file
-// that has already reported itself, as a line in the log. The caller holds r.mu.
+// that has already reported itself, as a line in the log. It reports no success
+// either: the caller knows whether the reload it belongs to succeeded, see
+// ReloadCRL. The caller holds r.mu.
 func (r *TLSReloader) reloadCRL() error {
 	if r.files.CRL == "" {
 		return nil
@@ -341,7 +356,6 @@ func (r *TLSReloader) reloadCRL() error {
 	// differ from the one the last full load read: have the next reload
 	// build it from the files again, whatever they hold.
 	r.fingerprint = [sha256.Size]byte{}
-	tlsReloadSuccessTimestamp.Set(r.name, time.Now().Unix())
 	log.Info("Reloaded a server's CRL", slog.String("server", r.name), slog.String("crl", r.files.CRL))
 	return nil
 }
