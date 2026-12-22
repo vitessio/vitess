@@ -118,8 +118,10 @@ type trafficSwitcher struct {
 	wr                 *Wrangler
 	workflow           string
 
-	// If frozen is true, the rest of the fields are not set.
+	// frozen is true if the streams of any target are frozen, and allFrozen
+	// only if the streams of every target are.
 	frozen           bool
+	allFrozen        bool
 	reverseWorkflow  string
 	id               int64
 	sources          map[string]*workflow.MigrationSource
@@ -528,7 +530,36 @@ func (wr *Wrangler) SwitchWrites(ctx context.Context, targetKeyspace, workflowNa
 	}
 
 	if ts.frozen {
-		ts.Logger().Warningf("Writes have already been switched for workflow %s, nothing to do here", ts.WorkflowName())
+		if ts.allFrozen {
+			ts.Logger().Warningf("Writes have already been switched for workflow %s, nothing to do here", ts.WorkflowName())
+			return 0, sw.logs(), nil
+		}
+		if cancel {
+			return handleError("invalid cancel", errors.New("traffic switching has reached the point of no return, cannot cancel"))
+		}
+		// A previous switch switched the writes but failed to freeze the streams,
+		// its last step, on some of the targets. The freeze is the only step left
+		// and is repeated on every target, as freezing an already frozen one
+		// changes nothing.
+		tctx, sourceUnlock, lockErr := sw.lockKeyspace(ctx, ts.SourceKeyspaceName(), "SwitchWrites")
+		if lockErr != nil {
+			return handleError(fmt.Sprintf("failed to lock the %s keyspace", ts.SourceKeyspaceName()), lockErr)
+		}
+		ctx = tctx
+		defer sourceUnlock(&err)
+
+		if ts.TargetKeyspaceName() != ts.SourceKeyspaceName() {
+			tctx, targetUnlock, lockErr := sw.lockKeyspace(ctx, ts.TargetKeyspaceName(), "SwitchWrites")
+			if lockErr != nil {
+				return handleError(fmt.Sprintf("failed to lock the %s keyspace", ts.TargetKeyspaceName()), lockErr)
+			}
+			ctx = tctx
+			defer targetUnlock(&err)
+		}
+
+		if err := sw.freezeTargetVReplication(ctx); err != nil {
+			return handleError(fmt.Sprintf("failed to freeze the workflow in the %s keyspace", ts.TargetKeyspaceName()), err)
+		}
 		return 0, sw.logs(), nil
 	}
 
@@ -951,6 +982,7 @@ func (wr *Wrangler) buildTrafficSwitcher(ctx context.Context, targetKeyspace, wo
 		sources:         make(map[string]*workflow.MigrationSource),
 		targetKeyspace:  targetKeyspace,
 		frozen:          frozen,
+		allFrozen:       tgtInfo.AllFrozen,
 		optCells:        optCells,
 		optTabletTypes:  optTabletTypes,
 		workflowType:    tgtInfo.WorkflowType,

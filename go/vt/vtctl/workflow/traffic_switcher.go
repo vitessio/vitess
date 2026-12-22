@@ -180,8 +180,12 @@ type ITrafficSwitcher interface {
 
 // TargetInfo contains the metadata for a set of targets involved in a workflow.
 type TargetInfo struct {
-	Targets         map[string]*MigrationTarget
+	Targets map[string]*MigrationTarget
+	// Frozen is true if the streams of any target are frozen, and AllFrozen
+	// only if the streams of every target are: a switch that fails to freeze
+	// one target leaves the two different.
 	Frozen          bool
+	AllFrozen       bool
 	OptCells        string
 	OptTabletTypes  string
 	WorkflowType    binlogdatapb.VReplicationWorkflowType
@@ -231,8 +235,10 @@ type trafficSwitcher struct {
 	// Should we continue if we encounter some potentially non-fatal errors such
 	// as partial tablet refreshes?
 	force bool
-	// If frozen is true, the rest of the fields are not set.
+	// frozen is true if the streams of any target are frozen, and allFrozen
+	// only if the streams of every target are.
 	frozen           bool
+	allFrozen        bool
 	reverseWorkflow  string
 	id               int64
 	sources          map[string]*MigrationSource

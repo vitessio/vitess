@@ -2145,6 +2145,72 @@ func checkIfPrimaryServing(t *testing.T, ts *topo.Server, keyspaceShard string, 
 	assert.Equalf(t, want, si.IsPrimaryServing, "IsPrimaryServing(%v): %v, want %v", keyspaceShard, si.IsPrimaryServing, want)
 }
 
+// TestSwitchWritesAfterPartialFreeze checks that SwitchWrites, retried after a
+// previous switch switched the writes but froze the streams of only some of
+// the targets, completes the freeze on the rest, and that a workflow whose
+// streams are frozen, being past the point of no return, cannot be canceled.
+func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
+	ctx := t.Context()
+	tme := newTestTableMigrater(ctx, t)
+	t.Cleanup(func() { tme.close(t) })
+
+	// Freeze the streams of one of the target shards, as a previous switch
+	// that completed its freeze there would have left them.
+	freezeTargetStreams := func(targetClient int) {
+		var rows []string
+		for j, sourceShard := range tme.sourceShards {
+			bls := &binlogdatapb.BinlogSource{
+				Keyspace: "ks1",
+				Shard:    sourceShard,
+				Filter: &binlogdatapb.Filter{
+					Rules: []*binlogdatapb.Rule{{
+						Match:  "t1",
+						Filter: fmt.Sprintf("select * from t1 where in_keyrange('%s')", tme.targetShards[targetClient]),
+					}, {
+						Match:  "t2",
+						Filter: fmt.Sprintf("select * from t2 where in_keyrange('%s')", tme.targetShards[targetClient]),
+					}},
+				},
+			}
+			rows = append(rows, fmt.Sprintf("%d|%v|FROZEN|||1|0|0", j+1, bls))
+		}
+		tme.dbTargetClients[targetClient].addInvariant(streamInfoKs2, sqltypes.MakeTestResult(sqltypes.MakeTestFields(
+			"id|source|message|cell|tablet_types|workflow_type|workflow_sub_type|defer_secondary_keys",
+			"int64|varchar|varchar|varchar|varchar|int64|int64|int64"),
+			rows...))
+	}
+	freezeTargetStreams(0)
+
+	// A cancel is refused: the writes have already been switched.
+	_, _, err := tme.wr.SwitchWrites(ctx, tme.targetKeyspace, "test", time.Second, true /* cancel */, false, false, false, false)
+	require.ErrorContains(t, err, "traffic switching has reached the point of no return, cannot cancel")
+	verifyQueries(t, tme.allDBClients)
+
+	// Retrying the switch freezes the streams of every target, including the
+	// one that is already frozen. The VReplicationExec RPC rewrites the freeze
+	// update into a select of the stream IDs followed by an update by ID, and
+	// then reads each updated stream.
+	expectFreeze := func() {
+		for _, dc := range tme.dbTargetClients {
+			dc.addQuery("select id from _vt.vreplication where db_name = 'vt_ks2' and workflow = 'test'", resultid12, nil)
+			dc.addQuery("update _vt.vreplication set message = 'FROZEN' where id in (1, 2)", &sqltypes.Result{}, nil)
+			dc.addQuery("select * from _vt.vreplication where id = 1", stoppedResult(1), nil)
+			dc.addQuery("select * from _vt.vreplication where id = 2", stoppedResult(2), nil)
+		}
+	}
+	expectFreeze()
+	_, _, err = tme.wr.SwitchWrites(ctx, tme.targetKeyspace, "test", time.Second, false, false, false, false, false)
+	require.NoError(t, err)
+	verifyQueries(t, tme.allDBClients)
+
+	// Once the streams of every target are frozen, a further switch has
+	// nothing left to do.
+	freezeTargetStreams(1)
+	_, _, err = tme.wr.SwitchWrites(ctx, tme.targetKeyspace, "test", time.Second, false, false, false, false, false)
+	require.NoError(t, err)
+	verifyQueries(t, tme.allDBClients)
+}
+
 func getResult(id int, state string, keyspace string, shard string) *sqltypes.Result {
 	return sqltypes.MakeTestResult(sqltypes.MakeTestFields(
 		"id|state|cell|tablet_types|source",

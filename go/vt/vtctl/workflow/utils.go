@@ -368,6 +368,7 @@ func BuildTargets(ctx context.Context, ts *topo.Server, tmc tmclient.TabletManag
 
 	var (
 		frozen          bool
+		allFrozen       = true
 		optCells        string
 		optTabletTypes  string
 		targets         = make(map[string]*MigrationTarget, len(targetShards))
@@ -422,6 +423,8 @@ func BuildTargets(ctx context.Context, ts *topo.Server, tmc tmclient.TabletManag
 		for _, stream := range wf.Streams {
 			if stream.Message == Frozen {
 				frozen = true
+			} else {
+				allFrozen = false
 			}
 			target.Sources[stream.Id] = stream.Bls
 		}
@@ -436,6 +439,7 @@ func BuildTargets(ctx context.Context, ts *topo.Server, tmc tmclient.TabletManag
 	return &TargetInfo{
 		Targets:         targets,
 		Frozen:          frozen,
+		AllFrozen:       allFrozen,
 		OptCells:        optCells,
 		OptTabletTypes:  optTabletTypes,
 		WorkflowType:    workflowType,
@@ -727,6 +731,7 @@ func LegacyBuildTargets(ctx context.Context, ts *topo.Server, tmc tmclient.Table
 ) (*TargetInfo, error) {
 	var (
 		frozen          bool
+		allFrozen       = true
 		optCells        string
 		optTabletTypes  string
 		targets         = make(map[string]*MigrationTarget, len(targetShards))
@@ -801,6 +806,8 @@ func LegacyBuildTargets(ctx context.Context, ts *topo.Server, tmc tmclient.Table
 
 			if row["message"].ToString() == Frozen {
 				frozen = true
+			} else {
+				allFrozen = false
 			}
 
 			target.Sources[id] = &bls
@@ -821,6 +828,7 @@ func LegacyBuildTargets(ctx context.Context, ts *topo.Server, tmc tmclient.Table
 	return &TargetInfo{
 		Targets:         targets,
 		Frozen:          frozen,
+		AllFrozen:       allFrozen,
 		OptCells:        optCells,
 		OptTabletTypes:  optTabletTypes,
 		WorkflowType:    workflowType,

@@ -2477,6 +2477,7 @@ func (s *Server) buildTrafficSwitcher(ctx context.Context, targetKeyspace, workf
 		sources:         make(map[string]*MigrationSource),
 		targetKeyspace:  targetKeyspace,
 		frozen:          frozen,
+		allFrozen:       tgtInfo.AllFrozen,
 		optCells:        optCells,
 		optTabletTypes:  optTabletTypes,
 		workflowType:    tgtInfo.WorkflowType,
@@ -3325,8 +3326,52 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 		return 0, nil, werr
 	}
 
+	// We need to hold the keyspace locks longer than waitTimeout*X -- where X
+	// is the number of sub-steps where the waitTimeout value is used: stopping
+	// existing streams, waiting for replication to catch up, initializing the
+	// target sequences, and completing the detached post-journal tail -- to be
+	// sure the lock is not lost.
+	postJournalTimeout := max(waitTimeout, 30*time.Second)
+	ksLockTTL := waitTimeout*3 + postJournalTimeout
+	startPostJournalCtx := func(ctx context.Context) (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.WithoutCancel(ctx), postJournalTimeout)
+	}
+
 	if ts.frozen {
-		ts.Logger().Warningf("Writes have already been switched for workflow %s, nothing to do here", ts.WorkflowName())
+		if ts.allFrozen {
+			ts.Logger().Warningf("Writes have already been switched for workflow %s, nothing to do here", ts.WorkflowName())
+			return 0, sw.logs(), nil
+		}
+		if cancel {
+			return handleError("invalid cancel", vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "traffic switching has reached the point of no return, cannot cancel"))
+		}
+		// A previous switch switched the writes but failed to freeze the streams,
+		// its last step, on some of the targets. The freeze is the only step left
+		// and is repeated on every target, as freezing an already frozen one
+		// changes nothing. Like the switch's other post-journal steps, it runs
+		// under the same locks and is completed even if the caller is gone.
+		ctx, sourceUnlock, lockErr := sw.lockKeyspace(ctx, ts.SourceKeyspaceName(), "SwitchWrites", topo.WithTTL(ksLockTTL))
+		if lockErr != nil {
+			return handleError(fmt.Sprintf("failed to lock the %s keyspace", ts.SourceKeyspaceName()), lockErr)
+		}
+		defer sourceUnlock(&err)
+
+		if ts.TargetKeyspaceName() != ts.SourceKeyspaceName() {
+			lockCtx, targetUnlock, lockErr := sw.lockKeyspace(ctx, ts.TargetKeyspaceName(), "SwitchWrites", topo.WithTTL(ksLockTTL))
+			if lockErr != nil {
+				return handleError(fmt.Sprintf("failed to lock the %s keyspace", ts.TargetKeyspaceName()), lockErr)
+			}
+			ctx = lockCtx
+			defer targetUnlock(&err)
+		}
+		ctx, postJournalCancel := startPostJournalCtx(ctx)
+		defer postJournalCancel()
+
+		ts.logger.Infof("Marking workflow frozen %s.%s", ts.targetKeyspace, ts.workflow)
+		if err := sw.freezeTargetVReplication(ctx); err != nil {
+			return handleError(fmt.Sprintf("failed to freeze the workflow in the %s keyspace", ts.TargetKeyspaceName()), err)
+		}
+		ts.logger.Infof("Marked workflow frozen %s.%s", ts.targetKeyspace, ts.workflow)
 		return 0, sw.logs(), nil
 	}
 
@@ -3346,17 +3391,6 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 		if err := areTabletsAvailableToStreamFrom(ctx, req, ts, ts.TargetKeyspaceName(), ts.TargetShards()); err != nil {
 			return handleError(fmt.Sprintf("no tablets were available to stream from in the %s keyspace", ts.TargetKeyspaceName()), err)
 		}
-	}
-
-	// We need to hold the keyspace locks longer than waitTimeout*X -- where X
-	// is the number of sub-steps where the waitTimeout value is used: stopping
-	// existing streams, waiting for replication to catch up, initializing the
-	// target sequences, and completing the detached post-journal tail -- to be
-	// sure the lock is not lost.
-	postJournalTimeout := max(waitTimeout, 30*time.Second)
-	ksLockTTL := waitTimeout*3 + postJournalTimeout
-	startPostJournalCtx := func(ctx context.Context) (context.Context, context.CancelFunc) {
-		return context.WithTimeout(context.WithoutCancel(ctx), postJournalTimeout)
 	}
 
 	// Need to lock both source and target keyspaces.
