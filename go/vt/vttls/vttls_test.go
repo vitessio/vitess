@@ -222,6 +222,16 @@ func TestServerConfigRereadsCAForCRLs(t *testing.T) {
 	require.ErrorContains(t, res.serverErr, "Certificate revoked: CommonName="+clientCA.Subject.CommonName)
 }
 
+// fileContents reads file as what a TLS file holds, as a caller that read
+// the files itself hands them to the functions that build a config from
+// contents.
+func fileContents(t *testing.T, file string) TLSFileContents {
+	t.Helper()
+	b, err := os.ReadFile(file)
+	require.NoError(t, err)
+	return TLSFileContents{Path: file, Contents: b}
+}
+
 // TestServerConfigWithCRLKeepsTheConfig checks that ServerConfigWithCRL,
 // with which a server reloads its CRL alone, hands back the config it was
 // given with nothing but its CRLs added: a config that lowered the TLS 1.3
@@ -232,8 +242,6 @@ func TestServerConfigRereadsCAForCRLs(t *testing.T) {
 func TestServerConfigWithCRLKeepsTheConfig(t *testing.T) {
 	root := t.TempDir()
 	certs := tlstest.CreateClientServerCertPairs(root)
-	caPEM, err := os.ReadFile(certs.ClientCA)
-	require.NoError(t, err)
 
 	// Without a CRL, so that the revoked client below is accepted by the
 	// config ServerConfigWithCRL started from and refused by the one it
@@ -243,7 +251,7 @@ func TestServerConfigWithCRLKeepsTheConfig(t *testing.T) {
 	// What a caller whose setting asks for the deprecated TLSv1.2 gives.
 	config.MinVersion = tls.VersionTLS12
 
-	withCRL, err := ServerConfigWithCRL(config, caPEM, certs.ClientCRL)
+	withCRL, err := ServerConfigWithCRL(config, fileContents(t, certs.ClientCA), fileContents(t, certs.ClientCRL))
 	require.NoError(t, err)
 
 	require.Equal(t, uint16(tls.VersionTLS12), withCRL.MinVersion, "a CRL-only reload must keep the floor of the config it reloaded")

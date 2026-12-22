@@ -261,12 +261,76 @@ func ServerTLSEnabled(cert, key, crl string) (bool, error) {
 	return false, nil
 }
 
+// ServerTLSFiles are the files a server's TLS config is built from. An
+// empty field is a file the server does not use.
+type ServerTLSFiles struct {
+	Cert, Key, CA, CRL, ServerCA string
+}
+
+// TLSFileContents are what a TLS file holds, with the path it was read
+// from. A config built from contents that were read already holds what the
+// caller checked, rather than what the file happened to hold the next time
+// it was read, and still names the file in its errors.
+type TLSFileContents struct {
+	Path     string
+	Contents []byte
+}
+
+// used returns whether the file is configured, and so was read.
+func (f TLSFileContents) used() bool { return f.Path != "" }
+
+// ServerFileContents are what the files of a ServerTLSFiles hold.
+type ServerFileContents struct {
+	Cert, Key, CA, CRL, ServerCA TLSFileContents
+}
+
+// Read reads the files of files. A file whose path is empty is not read and
+// holds nothing.
+func (files ServerTLSFiles) Read() (ServerFileContents, error) {
+	contents := ServerFileContents{
+		Cert:     TLSFileContents{Path: files.Cert},
+		Key:      TLSFileContents{Path: files.Key},
+		CA:       TLSFileContents{Path: files.CA},
+		CRL:      TLSFileContents{Path: files.CRL},
+		ServerCA: TLSFileContents{Path: files.ServerCA},
+	}
+	for _, file := range []struct {
+		file *TLSFileContents
+		role string
+	}{
+		{&contents.Cert, "certificate"}, {&contents.Key, "key"}, {&contents.CA, "ca"}, {&contents.CRL, "crl"}, {&contents.ServerCA, "server ca"},
+	} {
+		if !file.file.used() {
+			continue
+		}
+		body, err := os.ReadFile(file.file.Path)
+		if err != nil {
+			return ServerFileContents{}, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to read %s file: %s", file.role, file.file.Path)
+		}
+		file.file.Contents = body
+	}
+	return contents, nil
+}
+
 // ServerConfig returns the TLS config to use for a server to
 // accept client connections. It requires TLS 1.3: only a caller whose
 // setting asks for the deprecated TLSv1.2, see TLSVersionToNumber, lowers
 // its MinVersion. It reads every file anew, so that it picks up
 // certificates, keys, CAs and CRLs that changed on disk.
 func ServerConfig(cert, key, ca, crl, serverCA string) (*tls.Config, error) {
+	contents, err := ServerTLSFiles{Cert: cert, Key: key, CA: ca, CRL: crl, ServerCA: serverCA}.Read()
+	if err != nil {
+		return nil, err
+	}
+	return ServerConfigFromContents(contents)
+}
+
+// ServerConfigFromContents returns the TLS config ServerConfig builds, from
+// what its files hold rather than by reading them, for a caller that read
+// them itself and knows they are one set of files. Like ServerConfig it
+// requires TLS 1.3, and only a caller whose setting asks for the deprecated
+// TLSv1.2 lowers that floor.
+func ServerConfigFromContents(files ServerFileContents) (*tls.Config, error) {
 	config := &tls.Config{
 		MinVersion: tls.VersionTLS13,
 	}
@@ -274,12 +338,21 @@ func ServerConfig(cert, key, ca, crl, serverCA string) (*tls.Config, error) {
 	var certificate tls.Certificate
 	var err error
 
-	if serverCA != "" {
-		certificate, err = readAndCombineTLSCertificates(serverCA, cert, key)
-	} else {
-		certificate, err = tls.LoadX509KeyPair(cert, key)
+	if files.ServerCA.used() {
+		// The chain of the server CA file is presented with the server's
+		// own certificate, so the pair is made of one followed by the
+		// other. The copy keeps the contents of both files as they are.
+		chain := make([]byte, 0, len(files.Cert.Contents)+len(files.ServerCA.Contents))
+		chain = append(chain, files.Cert.Contents...)
+		chain = append(chain, files.ServerCA.Contents...)
+		certificate, err = tls.X509KeyPair(chain, files.Key.Contents)
 		if err != nil {
-			err = vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to load tls certificate, cert %s, key: %s: %v", cert, key, err)
+			err = vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to load and merge tls certificate with CA, ca %s, cert %s, key: %s", files.ServerCA.Path, files.Cert.Path, files.Key.Path)
+		}
+	} else {
+		certificate, err = tls.X509KeyPair(files.Cert.Contents, files.Key.Contents)
+		if err != nil {
+			err = vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to load tls certificate, cert %s, key: %s: %v", files.Cert.Path, files.Key.Path, err)
 		}
 	}
 
@@ -291,28 +364,24 @@ func ServerConfig(cert, key, ca, crl, serverCA string) (*tls.Config, error) {
 	// if specified, load ca to validate client,
 	// and enforce clients present valid certs.
 	var caCertificates []*x509.Certificate
-	if ca != "" {
-		b, err := os.ReadFile(ca)
-		if err != nil {
-			return nil, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to read ca file: %s", ca)
-		}
+	if files.CA.used() {
 		certificatePool := x509.NewCertPool()
-		if !certificatePool.AppendCertsFromPEM(b) {
-			return nil, vterrors.Errorf(vtrpc.Code_UNKNOWN, "failed to append certificates from ca file: %s", ca)
+		if !certificatePool.AppendCertsFromPEM(files.CA.Contents) {
+			return nil, vterrors.Errorf(vtrpc.Code_UNKNOWN, "failed to append certificates from ca file: %s", files.CA.Path)
 		}
-		caCertificates = parseX509Certificates(b)
+		caCertificates = parseX509Certificates(files.CA.Contents)
 
 		config.ClientCAs = certificatePool
 		config.ClientAuth = tls.RequireAndVerifyClientCert
 	}
 
-	if crl != "" {
-		if ca == "" {
+	if files.CRL.used() {
+		if !files.CA.used() {
 			// Without a CA no client certificate is requested, so
 			// there would be nothing to check the CRL against.
 			return nil, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "a CRL is configured without a CA: no client certificate is requested without one, so the CRL could not apply")
 		}
-		crls, err := loadCRLSet(crl)
+		crls, err := parseCRLSet(files.CRL.Path, files.CRL.Contents)
 		if err != nil {
 			return nil, err
 		}
@@ -327,16 +396,16 @@ func ServerConfig(cert, key, ca, crl, serverCA string) (*tls.Config, error) {
 }
 
 // ServerConfigWithCRL returns a copy of config, which ServerConfig built
-// from the CA file contents caPEM, that checks client certificates
-// against the CRLs that the file crl holds now, under the certificates
-// of caPEM. The certificate, key and CA of config stay as they are: a
-// server reloads its CRL alone with it.
-func ServerConfigWithCRL(config *tls.Config, caPEM []byte, crl string) (*tls.Config, error) {
-	crls, err := loadCRLSet(crl)
+// from the CA file ca, that checks client certificates against the CRLs in
+// crl, what that file holds now, under the certificates of ca. The
+// certificate, key and CA of config stay as they are: a server reloads its
+// CRL alone with it.
+func ServerConfigWithCRL(config *tls.Config, ca, crl TLSFileContents) (*tls.Config, error) {
+	crls, err := parseCRLSet(crl.Path, crl.Contents)
 	if err != nil {
 		return nil, err
 	}
-	checker, err := newCRLCheckerFrom(crls, parseX509Certificates(caPEM))
+	checker, err := newCRLCheckerFrom(crls, parseX509Certificates(ca.Contents))
 	if err != nil {
 		return nil, err
 	}
@@ -380,34 +449,4 @@ func parseX509Certificates(b []byte) []*x509.Certificate {
 		certificates = append(certificates, certificate)
 	}
 	return certificates
-}
-
-// readAndCombineTLSCertificates loads the certificate in cert, with
-// the chain in ca appended, and its key in key.
-func readAndCombineTLSCertificates(ca, cert, key string) (tls.Certificate, error) {
-	// Read CA certificates chain
-	caB, err := os.ReadFile(ca)
-	if err != nil {
-		return tls.Certificate{}, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to read ca file: %s", ca)
-	}
-
-	// Read server certificate
-	certB, err := os.ReadFile(cert)
-	if err != nil {
-		return tls.Certificate{}, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to read server cert file: %s", cert)
-	}
-
-	// Read server key file
-	keyB, err := os.ReadFile(key)
-	if err != nil {
-		return tls.Certificate{}, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to read key file: %s", key)
-	}
-
-	// Load CA, server cert and key.
-	crt, err := tls.X509KeyPair(append(certB, caB...), keyB)
-	if err != nil {
-		return tls.Certificate{}, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to load and merge tls certificate with CA, ca %s, cert %s, key: %s", ca, cert, key)
-	}
-
-	return crt, nil
 }

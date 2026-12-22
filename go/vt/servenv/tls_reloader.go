@@ -42,12 +42,6 @@ var (
 	tlsCertNotAfter           = stats.NewGaugesWithSingleLabel("TLSCertNotAfter", "Unix time at which the certificate a server presents expires", "Server")
 )
 
-// TLSServerFiles are the files a server's TLS config is built from.
-// Empty paths are unused.
-type TLSServerFiles struct {
-	Cert, Key, CA, CRL, ServerCA string
-}
-
 // TLSReloader keeps a server's TLS config in step with its files. It
 // builds a new config whenever it is told to, on SIGHUP or on a
 // timer, and hands it to a sink, which stores it where the server's
@@ -55,31 +49,31 @@ type TLSServerFiles struct {
 // over. A reload that fails leaves the previous config in place.
 type TLSReloader struct {
 	name          string
-	files         TLSServerFiles
+	files         vttls.ServerTLSFiles
 	minTLSVersion uint16
 	sink          func(*tls.Config)
 
 	mu sync.Mutex
-	// fingerprint digests the files the current config was built
+	// fingerprint digests the contents the current config was built
 	// from, or is zero once ReloadCRL changed the config.
 	fingerprint [sha256.Size]byte
-	// config is the current config, and caPEM the contents of the CA
-	// file it was built from, which ReloadCRL validates the CRLs under.
+	// config is the current config, and ca the CA file it was built
+	// from, which ReloadCRL validates the CRLs under.
 	config *tls.Config
-	caPEM  []byte
+	ca     vttls.TLSFileContents
 
-	// testHook, when set, runs on every attempt Reload makes to read
-	// the files, between the pre-load digest and the config load, so
-	// a test can change the files in that window. Nil outside tests.
+	// testHook, when set, runs on every read Reload makes of the files
+	// after the first, so a test can change the files in that window.
+	// Nil outside tests.
 	testHook func()
 
 	cancel context.CancelFunc
 	done   chan struct{}
 }
 
-// maxReadAttempts bounds how many times Reload re-reads the files
-// looking for a digest that matches what it actually loaded, before
-// giving up and keeping the previous config.
+// maxReadAttempts bounds how many times a reload reads the files, looking
+// for two reads in a row that hold the same contents, before giving up and
+// keeping the previous config.
 const maxReadAttempts = 5
 
 // NewTLSReloader loads the TLS config of the server that name
@@ -91,7 +85,7 @@ const maxReadAttempts = 5
 // vttls.WarnDeprecatedTLSMinVersion: only the caller knows the name of
 // the setting to name in that warning, and a caller that has no setting,
 // such as a gRPC server, has nothing to warn about.
-func NewTLSReloader(name string, files TLSServerFiles, minTLSVersion uint16, sink func(*tls.Config)) (*TLSReloader, error) {
+func NewTLSReloader(name string, files vttls.ServerTLSFiles, minTLSVersion uint16, sink func(*tls.Config)) (*TLSReloader, error) {
 	r := &TLSReloader{
 		name:          name,
 		files:         files,
@@ -102,20 +96,6 @@ func NewTLSReloader(name string, files TLSServerFiles, minTLSVersion uint16, sin
 		return nil, err
 	}
 	return r, nil
-}
-
-// serverConfig builds a config from the files and gives it the minimal TLS
-// version the reloader was created with. vttls.ServerConfig requires TLS
-// 1.3 and only a setting that asks for the deprecated TLSv1.2 lowers that
-// floor, so the floor is applied here rather than passed in: every config
-// a reload builds keeps what the process started with.
-func (r *TLSReloader) serverConfig() (*tls.Config, error) {
-	config, err := vttls.ServerConfig(r.files.Cert, r.files.Key, r.files.CA, r.files.CRL, r.files.ServerCA)
-	if err != nil {
-		return nil, err
-	}
-	config.MinVersion = r.minTLSVersion
-	return config, nil
 }
 
 // Start reloads the config on every signal received on signals, and
@@ -188,47 +168,41 @@ func (r *TLSReloader) Reload(force bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	var (
-		fingerprint [sha256.Size]byte
-		caPEM       []byte
-		config      *tls.Config
-	)
-	// The files are digested before they are loaded, and again after,
-	// so that a file changing mid-load is caught rather than paired
-	// with a fingerprint of what it contained before the change, which
-	// would have the next reload skip the change. The read is retried,
-	// re-digesting first, until a pre- and post-load digest agree.
-	for attempt := 1; ; attempt++ {
-		var err error
-		if fingerprint, caPEM, err = r.digest(); err != nil {
-			return r.failed(err)
-		}
-		if !force && attempt == 1 && fingerprint == r.fingerprint {
-			return nil
-		}
-		if r.testHook != nil {
-			r.testHook()
-		}
-
-		if config, err = r.serverConfig(); err != nil {
-			return r.failed(err)
-		}
-
-		after, _, err := r.digest()
-		if err != nil {
-			return r.failed(err)
-		}
-		if after == fingerprint {
-			break
-		}
-		if attempt == maxReadAttempts {
-			return r.failed(vterrors.Errorf(vtrpcpb.Code_UNAVAILABLE, "the files kept changing across %d attempts to read them consistently", maxReadAttempts))
-		}
+	// The config is built from contents that two reads in a row agreed
+	// on, so a certificate is never paired with another certificate's
+	// key because the files were replaced while they were read.
+	contents, fingerprint, err := r.readStable(r.files)
+	if err != nil {
+		return r.failed(err)
+	}
+	if !force && fingerprint == r.fingerprint {
+		return nil
 	}
 
+	config, err := vttls.ServerConfigFromContents(contents)
+	if err != nil {
+		// The contents are what the files hold, since two reads agreed
+		// on them: a config that cannot be built from them is a set of
+		// files no reload can use, and the previous config stays in
+		// place until the files change again.
+		return r.failed(err)
+	}
+	// vttls.ServerConfigFromContents requires TLS 1.3, and only a setting
+	// that asks for the deprecated TLSv1.2 lowers that floor: the floor is
+	// applied here rather than passed on, so that every config a reload
+	// builds keeps what the process started with.
+	config.MinVersion = r.minTLSVersion
+	r.publish(config, contents.CA, fingerprint)
+	return nil
+}
+
+// publish hands config to the sink and records the CA it was built from,
+// which ReloadCRL validates the CRLs under, and the fingerprint of the
+// contents it was built from.
+func (r *TLSReloader) publish(config *tls.Config, ca vttls.TLSFileContents, fingerprint [sha256.Size]byte) {
 	r.sink(config)
 	r.fingerprint = fingerprint
-	r.config, r.caPEM = config, caPEM
+	r.config, r.ca = config, ca
 
 	now := time.Now()
 	tlsReloadSuccessTimestamp.Set(r.name, now.Unix())
@@ -240,7 +214,6 @@ func (r *TLSReloader) Reload(force bool) error {
 			slog.String("serial", leaf.SerialNumber.String()),
 			slog.Time("not_after", leaf.NotAfter))
 	}
-	return nil
 }
 
 // ReloadCRL hands the sink the current config with the CRLs that the
@@ -253,7 +226,14 @@ func (r *TLSReloader) ReloadCRL() error {
 	if r.files.CRL == "" {
 		return nil
 	}
-	config, err := vttls.ServerConfigWithCRL(r.config, r.caPEM, r.files.CRL)
+	// Only the CRL file is read, and, as for a full reload, until two
+	// reads in a row hold the same contents, so that a CRL replaced while
+	// it is read is read again rather than failing the reload.
+	crl, err := r.readCRL()
+	if err != nil {
+		return r.failed(err)
+	}
+	config, err := vttls.ServerConfigWithCRL(r.config, r.ca, crl)
 	if err != nil {
 		return r.failed(err)
 	}
@@ -275,26 +255,62 @@ func (r *TLSReloader) failed(err error) error {
 	return err
 }
 
-// digest returns the SHA-256 digest of the files, and the contents of
-// the CA file.
-func (r *TLSReloader) digest() (digest [sha256.Size]byte, caPEM []byte, err error) {
+// readCRL reads the CRL file alone.
+func (r *TLSReloader) readCRL() (vttls.TLSFileContents, error) {
+	onlyCRL := vttls.ServerTLSFiles{CRL: r.files.CRL}
+	contents, _, err := r.readStable(onlyCRL)
+	if err != nil {
+		return vttls.TLSFileContents{}, err
+	}
+	return contents.CRL, nil
+}
+
+// readStable reads files until two reads in a row hold the same contents,
+// so that the contents it returns are of one set of files rather than of
+// two that were each half-replaced, and a certificate is never paired with
+// another certificate's key. It gives up after maxReadAttempts reads.
+func (r *TLSReloader) readStable(files vttls.ServerTLSFiles) (vttls.ServerFileContents, [sha256.Size]byte, error) {
+	// Only the digest of the read before the current one is kept: what two
+	// reads agreed on is what the later of them holds.
+	_, fingerprint, err := r.read(files)
+	if err != nil {
+		return vttls.ServerFileContents{}, [sha256.Size]byte{}, err
+	}
+	for attempt := 2; attempt <= maxReadAttempts; attempt++ {
+		if r.testHook != nil {
+			r.testHook()
+		}
+		contents, contentsFingerprint, err := r.read(files)
+		if err != nil {
+			return vttls.ServerFileContents{}, [sha256.Size]byte{}, err
+		}
+		if contentsFingerprint == fingerprint {
+			return contents, contentsFingerprint, nil
+		}
+		fingerprint = contentsFingerprint
+	}
+	return vttls.ServerFileContents{}, [sha256.Size]byte{}, vterrors.Errorf(vtrpcpb.Code_UNAVAILABLE, "the files kept changing across %d attempts to read them consistently", maxReadAttempts)
+}
+
+// read reads files and digests what they hold.
+func (r *TLSReloader) read(files vttls.ServerTLSFiles) (vttls.ServerFileContents, [sha256.Size]byte, error) {
+	contents, err := files.Read()
+	if err != nil {
+		return vttls.ServerFileContents{}, [sha256.Size]byte{}, err
+	}
+	return contents, digestContents(contents), nil
+}
+
+// digestContents digests the contents of a set of files.
+func digestContents(contents vttls.ServerFileContents) (digest [sha256.Size]byte) {
 	h := sha256.New()
-	for _, path := range []string{r.files.Cert, r.files.Key, r.files.CA, r.files.CRL, r.files.ServerCA} {
-		var content []byte
-		if path != "" {
-			if content, err = os.ReadFile(path); err != nil {
-				return digest, nil, err
-			}
-		}
-		if path == r.files.CA {
-			caPEM = content
-		}
+	for _, body := range [][]byte{contents.Cert.Contents, contents.Key.Contents, contents.CA.Contents, contents.CRL.Contents, contents.ServerCA.Contents} {
 		// Length-prefixed, so that no two sets of files digest alike.
-		_ = binary.Write(h, binary.BigEndian, uint64(len(content)))
-		h.Write(content)
+		_ = binary.Write(h, binary.BigEndian, uint64(len(body)))
+		h.Write(body)
 	}
 	copy(digest[:], h.Sum(nil))
-	return digest, caPEM, nil
+	return digest
 }
 
 // leafCertificate returns the certificate that config presents.

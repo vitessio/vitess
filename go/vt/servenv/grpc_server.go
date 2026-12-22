@@ -232,7 +232,7 @@ func isGRPCEnabled() bool {
 // the config it is given, so a reloaded config reaches handshakes through
 // GetConfigForClient instead, to which gRPC applies its own defaults, such
 // as ALPN.
-func newGRPCServerCreds(files TLSServerFiles, optionalTLS bool) (credentials.TransportCredentials, *TLSReloader, error) {
+func newGRPCServerCreds(files vttls.ServerTLSFiles, optionalTLS bool) (credentials.TransportCredentials, *TLSReloader, error) {
 	var current atomic.Pointer[tls.Config]
 	reloader, err := NewTLSReloader("grpc", files, tls.VersionTLS13, current.Store)
 	if err != nil {
@@ -281,7 +281,7 @@ func createGRPCServer() {
 
 	var opts []grpc.ServerOption
 	if tlsEnabled {
-		creds, reloader, err := newGRPCServerCreds(TLSServerFiles{Cert: gRPCCert, Key: gRPCKey, CA: gRPCCA, CRL: gRPCCRL, ServerCA: gRPCServerCA}, gRPCEnableOptionalTLS)
+		creds, reloader, err := newGRPCServerCreds(vttls.ServerTLSFiles{Cert: gRPCCert, Key: gRPCKey, CA: gRPCCA, CRL: gRPCCRL, ServerCA: gRPCServerCA}, gRPCEnableOptionalTLS)
 		if err != nil {
 			log.Error("Failed to load gRPC cert/key/ca", slog.Any("error", err))
 			os.Exit(1)

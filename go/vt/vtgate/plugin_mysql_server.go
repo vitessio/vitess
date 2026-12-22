@@ -1849,7 +1849,7 @@ func initTLSConfig(
 	// The deprecated TLSv1.2 setting lowers the floor for clients without
 	// TLS 1.3; one that has it still negotiates TLS 1.3. The reloader keeps
 	// that floor for every config it builds on a later reload.
-	reloader, err := servenv.NewTLSReloader("mysql", servenv.TLSServerFiles{
+	reloader, err := servenv.NewTLSReloader("mysql", vttls.ServerTLSFiles{
 		Cert: mysqlSslCert, Key: mysqlSslKey, CA: mysqlSslCa, CRL: mysqlSslCrl, ServerCA: mysqlSslServerCA,
 	}, tlsMinVersion, func(config *tls.Config) {
 		srv.tcpListener.TLSConfig.Store(config)
