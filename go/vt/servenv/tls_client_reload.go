@@ -56,8 +56,8 @@ func init() {
 }
 
 func registerTLSReloadFlags(fs *pflag.FlagSet) {
-	utils.SetFlagDurationVar(fs, &tlsReloadInterval, "tls-reload-interval", tlsReloadInterval, "how often to check the TLS certificate, key, CA and CRL files of the process's gRPC and MySQL servers and clients for changes and reload them, 0 to disable")
-	utils.SetFlagBoolVar(fs, &tlsReloadOnSIGHUP, "tls-reload-on-sighup", tlsReloadOnSIGHUP, "reload the TLS certificate, key, CA and CRL files of the process's gRPC and MySQL servers and clients on SIGHUP; without it, SIGHUP reloads only the CRL of vtgate's MySQL server")
+	utils.SetFlagDurationVar(fs, &tlsReloadInterval, "tls-reload-interval", tlsReloadInterval, "how often to check the TLS certificate, key, CA and CRL files of the process's gRPC and MySQL servers and of its gRPC, MySQL and LDAP clients for changes and reload them, 0 to disable; the etcd topo server (--topo-etcd-tls-*) and the Vault authentication client read their TLS files once at startup and need a restart")
+	utils.SetFlagBoolVar(fs, &tlsReloadOnSIGHUP, "tls-reload-on-sighup", tlsReloadOnSIGHUP, "reload the TLS certificate, key, CA and CRL files of the process's gRPC and MySQL servers and of its gRPC, MySQL and LDAP clients on SIGHUP; without it, SIGHUP reloads only the CRL of vtgate's MySQL server; the etcd topo server (--topo-etcd-tls-*) and the Vault authentication client read their TLS files once at startup and need a restart")
 }
 
 // startClientTLSReload reloads the files of the process's TLS clients
