@@ -548,7 +548,8 @@ func (tmc *testTMClient) VReplicationExec(ctx context.Context, tablet *topodatap
 	if qrs[0].returnContextErr && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if strings.Contains(query, "set message = 'FROZEN'") {
+	// Only a freeze that succeeded leaves the tablet's streams frozen.
+	if qrs[0].err == nil && strings.Contains(query, "set message = 'FROZEN'") {
 		tmc.frozenTablets[tablet.Alias.Uid] = true
 	}
 	return qrs[0].result, qrs[0].err

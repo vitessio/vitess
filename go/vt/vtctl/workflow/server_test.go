@@ -3647,8 +3647,9 @@ func TestWorkflowSwitchTrafficAfterPartialFreeze(t *testing.T) {
 
 // TestSwitchWritesAfterPartialFreeze checks the freeze left when a previous
 // switch switched the writes but froze the streams of only some of the targets:
-// it is completed even once the caller is gone, and, being past the point of no
-// return, cannot be canceled.
+// it is completed under the keyspace locks even once the caller is gone, a
+// failure to complete it is returned, and, being past the point of no return,
+// it cannot be canceled.
 func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 	const (
 		workflowName       = "wf1"
@@ -3675,6 +3676,8 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 		cancelContext bool
 		// cancel asks the switch to cancel the workflow.
 		cancel bool
+		// freezeErr, when set, is the error that the freeze query returns.
+		freezeErr string
 		// wantAllFrozen is whether the streams of every target must end up frozen.
 		wantAllFrozen bool
 		wantErr       string
@@ -3688,6 +3691,11 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 			name:    "cannot be canceled",
 			cancel:  true,
 			wantErr: "traffic switching has reached the point of no return, cannot cancel",
+		},
+		{
+			name:      "returns a freeze failure",
+			freezeErr: "injected freeze failure",
+			wantErr:   "failed to freeze the workflow in the targetks keyspace",
 		},
 	}
 	for _, tc := range testcases {
@@ -3707,13 +3715,24 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 				query:  fmt.Sprintf("update _vt.vreplication set message = 'FROZEN' where db_name='vt_%s' and workflow='%s'", targetKeyspaceName, workflowName),
 				result: &querypb.QueryResult{},
 			}
-			if tc.cancelContext {
-				freezeQR.beforeReturnHook = func(context.Context, *topodatapb.Tablet, string) {
+			freezeQR.beforeReturnHook = func(ctx context.Context, _ *topodatapb.Tablet, _ string) {
+				if tc.cancelContext {
 					cancel()
 				}
+				// The hook runs in the goroutines that freeze the targets, so
+				// the locks must be checked with assert and never with
+				// require, whose FailNow is only allowed on the test's
+				// goroutine.
+				assert.NoError(t, topo.CheckKeyspaceLocked(ctx, sourceKeyspaceName), "the source keyspace was not locked during the freeze")
+				assert.NoError(t, topo.CheckKeyspaceLocked(ctx, targetKeyspaceName), "the target keyspace was not locked during the freeze")
+			}
+			if tc.cancelContext {
 				freezeQR.returnContextErr = true
 			}
-			if tc.wantErr == "" {
+			if tc.freezeErr != "" {
+				freezeQR.err = errors.New(tc.freezeErr)
+			}
+			if !tc.cancel {
 				env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKeyspaceName, freezeQR)
 			}
 
@@ -3726,11 +3745,14 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 			}, ts, state, time.Second, tc.cancel)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
+				if tc.freezeErr != "" {
+					require.ErrorContains(t, err, tc.freezeErr)
+				}
 			} else {
 				require.NoError(t, err)
-				for _, uid := range targetUIDs {
-					require.Empty(t, env.tmc.vrQueries[int(uid)], "the streams on tablet %d were not frozen", uid)
-				}
+			}
+			for _, uid := range targetUIDs {
+				require.Empty(t, env.tmc.vrQueries[int(uid)], "the freeze query was not executed on tablet %d", uid)
 			}
 
 			ts, _, err = env.ws.getWorkflowState(t.Context(), targetKeyspaceName, workflowName)
