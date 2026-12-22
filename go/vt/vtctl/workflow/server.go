@@ -3092,7 +3092,7 @@ func (s *Server) WorkflowSwitchTraffic(ctx context.Context, req *vtctldatapb.Wor
 		resp.StartState = startState.String()
 		s.Logger().Infof("Before reloading workflow state after switching traffic: %+v\n", resp.StartState)
 		_, currentState, err := s.getWorkflowState(ctx, ts.targetKeyspace, ts.workflow)
-		if ts.IsMultiTenantMigration() {
+		if err == nil && ts.IsMultiTenantMigration() {
 			// Multi-tenant migrations use keyspace routing rules, so we need to update the state
 			// using them.
 			sourceKs, targetKs := ts.sourceKeyspace, ts.targetKeyspace
