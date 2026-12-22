@@ -423,8 +423,8 @@ func TestBackup(t *testing.T, setupType int, streamMode string, stripes int, cDe
 			method: testRestoreDoneHookOnFailure,
 		}, //
 		{
-			name:   "DoNotDemoteNewlyPromotedPrimaryIfReparentingDuringBackup",
-			method: doNotDemoteNewlyPromotedPrimaryIfReparentingDuringBackup,
+			name:   "TestPRSRefusedWhileReplicaIsTakingBackup",
+			method: prsRefusedWhileReplicaIsTakingBackup,
 		}, //
 	}
 
@@ -441,7 +441,7 @@ func TestBackup(t *testing.T, setupType int, streamMode string, stripes int, cDe
 			continue
 		}
 		// don't run this one unless specified
-		if len(runSpecific) == 0 && test.name == "DoNotDemoteNewlyPromotedPrimaryIfReparentingDuringBackup" {
+		if len(runSpecific) == 0 && test.name == "TestPRSRefusedWhileReplicaIsTakingBackup" {
 			continue
 		}
 		if retVal := t.Run(test.name, test.method); !retVal {
@@ -915,15 +915,31 @@ func checkTabletType(alias string, tabletType topodata.TabletType) error {
 	return fmt.Errorf("tablet %s type is not %v", alias, tabletType)
 }
 
-func doNotDemoteNewlyPromotedPrimaryIfReparentingDuringBackup(t *testing.T) {
+func prsRefusedWhileReplicaIsTakingBackup(t *testing.T) {
 	require.NoError(t, checkTabletType(primary.Alias, topodata.TabletType_PRIMARY))
 
 	// Start an online backup on replica1. The Backup command blocks until the
-	// backup finishes, so run it in a goroutine and wait until the tablet
-	// reports the backup running before asking PRS to promote it.
+	// backup finishes, so run it in a goroutine. Its init SQL runs after the
+	// tablet reports the backup as running and sleeps, holding the backup open
+	// while PlannedReparentShard checks the primary-elect.
 	backupErrCh := make(chan error, 1)
 	go func() {
-		backupErrCh <- localCluster.VtctldClientProcess.ExecuteCommand("Backup", replica1.Alias)
+		backupErrCh <- localCluster.VtctldClientProcess.ExecuteCommand(
+			"Backup",
+			"--init-backup-sql-queries", "select sleep(10)",
+			"--init-backup-tablet-types=replica",
+			"--init-backup-sql-timeout=30s",
+			replica1.Alias,
+		)
+	}()
+	// Always wait for the backup before the test and its cluster teardown finish.
+	defer func() {
+		select {
+		case err := <-backupErrCh:
+			assert.NoError(t, err, "backup on replica1 failed")
+		case <-time.After(timeout):
+			t.Error("timed out waiting for the backup on replica1 to finish")
+		}
 	}()
 
 	require.Eventually(t, func() bool {
@@ -952,13 +968,6 @@ func doNotDemoteNewlyPromotedPrimaryIfReparentingDuringBackup(t *testing.T) {
 	assert.Equal(t, primary.Alias, topoproto.TabletAliasString(shard.GetShard().GetPrimaryAlias()))
 	require.NoError(t, checkTabletType(primary.Alias, topodata.TabletType_PRIMARY))
 	require.NoError(t, checkTabletType(replica1.Alias, topodata.TabletType_REPLICA))
-
-	select {
-	case err := <-backupErrCh:
-		require.NoError(t, err, "backup on replica1 failed")
-	case <-time.After(timeout):
-		t.Fatal("timed out waiting for the backup on replica1 to finish")
-	}
 }
 
 // test_backup will:
