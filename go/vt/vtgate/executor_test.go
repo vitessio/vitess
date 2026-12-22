@@ -645,7 +645,8 @@ func TestExecutorShow(t *testing.T) {
 	want := "show tables"
 	assert.Equal(t, want, lastQuery, "Got: %v, want %v", lastQuery, want)
 
-	wantqr := showResults
+	wantqr := showResults.Copy()
+	wantqr.Fields[0].Name = "Tables_in_" + KsTestUnsharded
 	utils.MustMatch(t, wantqr, qr, "unexpected results running query: "+query)
 
 	wantErrNoTable := "table unknown_table not found"
