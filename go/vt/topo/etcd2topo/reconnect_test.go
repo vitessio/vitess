@@ -137,11 +137,26 @@ func newResettingClient(t *testing.T, etcd *fakeEtcd, minStall time.Duration) *S
 	return &Server{cli: cli, root: "/", running: make(chan struct{})}
 }
 
+// connect makes the client connect to the member without a leader, so that the
+// time this takes doesn't count against a later call's deadline. It uses a
+// serializable read, which a member answers without its leader.
+func connect(t *testing.T, server *Server) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	_, err := server.cli.Get(ctx, "/key", clientv3.WithSerializable())
+	require.NoError(t, err)
+}
+
 // TestReconnectWhenCallerGivesUp checks that a call the member never answers
 // makes the next call use a new connection, whether the caller's deadline
 // passes or the caller cancels the call.
 func TestReconnectWhenCallerGivesUp(t *testing.T) {
-	const wait = 200 * time.Millisecond
+	// The wait is much longer than the stall, to leave a slow test runner time to
+	// send the call.
+	const (
+		wait     = 500 * time.Millisecond
+		minStall = time.Millisecond
+	)
 	testcases := []struct {
 		name    string
 		giveUp  func(ctx context.Context) (context.Context, context.CancelFunc)
@@ -164,7 +179,9 @@ func TestReconnectWhenCallerGivesUp(t *testing.T) {
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
 			etcd := newFakeEtcd(t, hang)
-			server := newResettingClient(t, etcd, wait/2)
+			server := newResettingClient(t, etcd, minStall)
+
+			connect(t, server)
 
 			ctx, cancel := tc.giveUp(t.Context())
 			defer cancel()
@@ -216,6 +233,7 @@ func TestNoReconnect(t *testing.T) {
 	t.Run("deadline too short", func(t *testing.T) {
 		etcd := newFakeEtcd(t, hang)
 		server := newResettingClient(t, etcd, time.Hour)
+		connect(t, server)
 
 		for range 2 {
 			ctx, cancel := context.WithTimeout(t.Context(), wait)
@@ -256,9 +274,9 @@ func TestNoReconnect(t *testing.T) {
 	})
 }
 
-// TestNoReconnectForTimeSpentConnecting checks that a call that waited a long
-// time for a connection does not count against that connection.
-func TestNoReconnectForTimeSpentConnecting(t *testing.T) {
+// TestReconnectCountsTimeSinceConnecting checks that the time a call waited for a
+// connection does not count against that connection, but the time after that does.
+func TestReconnectCountsTimeSinceConnecting(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { listener.Close() })
@@ -273,6 +291,11 @@ func TestNoReconnectForTimeSpentConnecting(t *testing.T) {
 	resetter.resetIfStalled(p, time.Now().Add(-time.Hour), "method", callErr)
 	_, err = conn.Write([]byte("x"))
 	require.NoError(t, err)
+
+	resetter.conns[listener.Addr().String()].dialed = time.Now().Add(-time.Minute)
+	resetter.resetIfStalled(p, time.Now().Add(-time.Hour), "method", callErr)
+	_, err = conn.Write([]byte("x"))
+	require.ErrorIs(t, err, net.ErrClosed)
 }
 
 // TestConnResetterDialOptions checks which endpoints keep gRPC's own dialer.
