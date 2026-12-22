@@ -397,6 +397,84 @@
     }
   },
   {
+    "comment": "recursive CTE joined in the WHERE clause over unsharded, qualified, tables, one mirrored to unsharded table, other to sharded table",
+    "query": "with recursive cte as (select id, col from unsharded_src2.t2 where col = 1 union all select t2.id, t2.col from cte, unsharded_src1.t2 where t2.col = cte.id) select id from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select id, col from unsharded_src2.t2 where col = 1 union all select t2.id, t2.col from cte, unsharded_src1.t2 where t2.col = cte.id) select id from cte",
+      "Instructions": {
+        "OperatorType": "Mirror",
+        "Variant": "PercentBased",
+        "Percent": 2,
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "cte_id": 0
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Unsharded",
+                "Keyspace": {
+                  "Name": "unsharded_src2",
+                  "Sharded": false
+                },
+                "FieldQuery": "select id, col from t2 where 1 != 1",
+                "Query": "select id, col from t2 where col = 1"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Unsharded",
+                "Keyspace": {
+                  "Name": "unsharded_src1",
+                  "Sharded": false
+                },
+                "FieldQuery": "select t2.id, t2.col from t2 where 1 != 1",
+                "Query": "select t2.id, t2.col from t2 where t2.col = :cte_id"
+              }
+            ]
+          },
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "cte_id1": 0
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Unsharded",
+                "Keyspace": {
+                  "Name": "unsharded_dst2",
+                  "Sharded": false
+                },
+                "FieldQuery": "select id, col from t2 where 1 != 1",
+                "Query": "select id, col from t2 where col = 1"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "sharded_dst1",
+                  "Sharded": true
+                },
+                "FieldQuery": "select t2.id, t2.col from t1 as t2 where 1 != 1",
+                "Query": "select t2.id, t2.col from t1 as t2 where t2.col = :cte_id1"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "sharded_dst1.t1",
+        "unsharded_dst2.t2",
+        "unsharded_src1.t2",
+        "unsharded_src2.t2"
+      ]
+    }
+  },
+  {
     "comment": "inserts are not mirrored",
     "query": "insert into unsharded_src1.t1 (id) values(1)",
     "plan": {

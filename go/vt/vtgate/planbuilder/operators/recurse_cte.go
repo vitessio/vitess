@@ -47,7 +47,7 @@ type RecurseCTE struct {
 	Projections []*plancontext.RecurseExpression
 
 	// Vars is the map of variables that are sent between the two parts of the recursive CTE
-	// It's filled in at offset planning time
+	// It's filled in at offset planning time, and once the queries of the term are built
 	Vars map[string]int
 
 	// MyTableID is the id of the CTE
@@ -307,15 +307,6 @@ func (r *RecurseCTE) checkCols(ctx *plancontext.PlanningContext) []engine.CheckC
 	if !isSelect {
 		panic(vterrors.VT12001("cross-shard recursive CTE with UNION DISTINCT and more than one non-recursive SELECT"))
 	}
-	if term, isSelect := union.Right.(*sqlparser.Select); isSelect && term.Where != nil && ctx.SemTable.DirectDeps(term.Where.Expr).IsOverlapping(r.LeftID) {
-		// Only the predicates of a JOIN ... ON are bound to the rows of the CTE. A term that loses
-		// the others recurses until it is aborted, but would end, with the wrong rows, once duplicates are dropped.
-		panic(vterrors.VT12001("cross-shard recursive CTE with UNION DISTINCT and a WHERE clause that uses the CTE"))
-	}
-	if r.dropsPredicate(r.Term()) {
-		// The query that is sent leaves the CTE out, and the join with it.
-		panic(vterrors.VT12001("cross-shard recursive CTE with UNION DISTINCT and an outer join on the CTE"))
-	}
 
 	collationEnv := ctx.VSchema.Environment().CollationEnv()
 	columns := seed.GetColumns()
@@ -343,16 +334,6 @@ func (r *RecurseCTE) checkCols(ctx *plancontext.PlanningContext) []engine.CheckC
 	return cols
 }
 
-// dropsPredicate returns whether op has a join with the CTE itself that still holds a predicate, as
-// an outer join does: the predicates of an inner one are bound to the CTE and pushed to the other side.
-func (r *RecurseCTE) dropsPredicate(op Operator) bool {
-	join, isJoin := op.(*ApplyJoin)
-	if isJoin && len(join.JoinPredicates.columns) > 0 && (TableID(join.LHS) == r.LeftID || TableID(join.RHS) == r.LeftID) {
-		return true
-	}
-	return slices.ContainsFunc(op.Inputs(), r.dropsPredicate)
-}
-
 // textCheckType returns the type that the text of a seed column is compared by, or why it cannot be compared.
 func textCheckType(ctx *plancontext.PlanningContext, expr sqlparser.Expr, typ evalengine.Type) (evalengine.Type, string) {
 	// The collation of any other expression is not reliable: one that mixes a column
@@ -374,6 +355,20 @@ func textCheckType(ctx *plancontext.PlanningContext, expr sqlparser.Expr, typ ev
 		return evalengine.NewType(sqltypes.VarBinary, collations.CollationBinaryID), ""
 	}
 	return typ, ""
+}
+
+// AddArguments adds the columns of the recursion table that the queries of the term, once they are built, take as arguments
+func (r *RecurseCTE) AddArguments(ctx *plancontext.PlanningContext) error {
+	for expr, name := range ctx.ReservedArguments {
+		if col, isCol := expr.(*sqlparser.ColName); isCol && ctx.SemTable.DirectDeps(col) == r.LeftID {
+			offset := r.columnOffset(col.Name)
+			if offset == -1 {
+				return vterrors.VT13001("couldn't find column")
+			}
+			r.Vars[name] = offset
+		}
+	}
+	return nil
 }
 
 func (r *RecurseCTE) introducesTableID() semantics.TableSet {

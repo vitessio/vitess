@@ -117,12 +117,25 @@ func CreatePlanningContext(stmt sqlparser.Statement,
 	}, nil
 }
 
+// IsRecursionTable returns whether table is the table of a recursive CTE that VTGate runs itself
+func IsRecursionTable(table semantics.TableInfo) bool {
+	cte, isCTE := table.(*semantics.CTETable)
+	return isCTE && !cte.Merged
+}
+
+// IsRecursionColumn returns whether expr is a column of the table of a recursive CTE that VTGate runs itself
+func (ctx *PlanningContext) IsRecursionColumn(expr sqlparser.Expr) bool {
+	table, _ := ctx.SemTable.TableInfoForExpr(expr)
+	return IsRecursionTable(table)
+}
+
 // GetReservedArgumentFor retrieves a reserved argument name for a given expression.
 // If the expression already has a reserved argument, it returns that name;
 // otherwise, it reserves a new name based on the expression type.
 func (ctx *PlanningContext) GetReservedArgumentFor(expr sqlparser.Expr) string {
 	for key, name := range ctx.ReservedArguments {
-		if ctx.SemTable.EqualsExpr(key, expr) {
+		// a derived table can give its column the name of another column of the recursive CTE that it reads
+		if ctx.SemTable.EqualsExpr(key, expr) && ctx.IsRecursionColumn(key) == ctx.IsRecursionColumn(expr) {
 			return name
 		}
 	}

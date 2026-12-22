@@ -463,17 +463,15 @@ A recursive CTE written with `UNION` or `UNION DISTINCT` that VTGate can't send 
 - a text column of the non-recursive part is anything but a column of a table, or is in another character set than the connection's;
 - the non-recursive part is itself a `UNION`;
 - the CTE's `UNION` has a `LIMIT` of its own, which VTGate would otherwise drop;
-- the recursive part has an outer join on the CTE, whose `ON` clause VTGate would otherwise drop;
-- the `WHERE` clause of the recursive part uses the CTE, which VTGate only supports in a `JOIN ... ON` so far;
 - the recursive part returns a value of another kind than its column, such as a `DECIMAL` for an integer column or a `DATETIME` for a `DATE` column, or computes one from a column of the CTE, which reaches MySQL as a literal and can give the result another type, as `coalesce(t.d, cte.d)` over a `DATE` comes back as text.
 
-Where these statements ran before, they returned the rows of a `UNION ALL`, and those with an outer join on the CTE ignored its `ON` clause.
+Where these statements ran before, they returned the rows of a `UNION ALL`.
 
 Text that differs only in trailing spaces stays on separate rows, also in a collation that ignores them, as with every `DISTINCT` that VTGate runs itself ([#21540](https://github.com/vitessio/vitess/issues/21540)).
 
 A `LIMIT` or an `EXISTS` over a CTE that VTGate deduplicates no longer ends its recursion early. A CTE of more than 1,000 rows, which fails with `VT09030` when it's read in full, now fails under them too, except under a plain `LIMIT` in the `OLAP` workload outside a transaction.
 
-**Migration**: a CTE that can't produce duplicate rows returns the same rows when it's written with `UNION ALL`, which runs as it did, before and after the upgrade.
+**Migration**: a CTE that can't produce duplicate rows returns the same rows when it's written with `UNION ALL`, which runs as it did, before and after the upgrade. The exception is a recursive part with an outer join between the CTE and another table, or with a column of the CTE in an `ORDER BY`, `GROUP BY`, `PARTITION BY` or `LIMIT`: VTGate can now fail these with `VT12001` in either form.
 
 See [#20903](https://github.com/vitessio/vitess/issues/20903) for details.
 
