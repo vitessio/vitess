@@ -5418,9 +5418,9 @@ for_channel_opt:
   {
     $$ = ""
   }
-| FOR CHANNEL ci_identifier
+| FOR CHANNEL STRING
   {
-    $$ = " " + string($1) + " " + string($2) + " " + String($3)
+    $$ = " " + string($1) + " " + string($2) + " " + encodeSQLString($3)
   }
 
 comment_opt:

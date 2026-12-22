@@ -2311,14 +2311,19 @@ var validSQL = []struct {
 }, {
 	input: "flush local binary logs, engine logs, error logs, general logs, hosts, logs, privileges, optimizer_costs",
 }, {
-	input:  "flush no_write_to_binlog slow logs, status, user_resources, relay logs, relay logs for channel s",
-	output: "flush local slow logs, status, user_resources, relay logs, relay logs for channel s",
+	input:  "flush no_write_to_binlog slow logs, status, user_resources, relay logs, relay logs for channel 's'",
+	output: "flush local slow logs, status, user_resources, relay logs, relay logs for channel 's'",
 }, {
-	// A channel name that is not a plain identifier stays quoted, so that
-	// MySQL reads it as a single name.
-	input: "flush relay logs for channel `'', privileges`",
+	input:  "flush relay logs for channel \"channel_1\", status",
+	output: "flush relay logs for channel 'channel_1', status",
 }, {
-	input: "flush relay logs for channel `a``b`",
+	input: "flush relay logs for channel ''",
+}, {
+	input:  "flush relay logs for channel ''', privileges'",
+	output: "flush relay logs for channel '\\', privileges'",
+}, {
+	input:  `flush relay logs for channel 'it''s a \\ "name"'`,
+	output: `flush relay logs for channel 'it\'s a \\ "name"'`,
 }, {
 	input: "show binary logs",
 }, {
@@ -6813,6 +6818,12 @@ var invalidSQL = []struct {
 }, {
 	input:  "select *, * from t",
 	output: "syntax error at position 12",
+}, {
+	input:  "flush relay logs for channel channel_1",
+	output: "syntax error at position 39 near 'channel_1'",
+}, {
+	input:  "flush relay logs for channel `channel_1`",
+	output: "syntax error at position 41 near 'channel_1'",
 }}
 
 func TestErrors(t *testing.T) {
