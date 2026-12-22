@@ -136,9 +136,9 @@ func TestQueryExecutorSendsShowEngineAsParsed(t *testing.T) {
 		query string
 		want  string
 	}{
-		{query: "show /*!40100 ENGINE*/ INNODB STATUS", want: "show engine innodb status"},
-		{query: "show engine innodb /*!99999 select 1 */ status", want: "show engine innodb status"},
-		{query: "show engine innodb mutex /*M! , 1 */", want: "show engine innodb mutex"},
+		{query: "show /*!40100 ENGINE*/ INNODB STATUS", want: "show engine `INNODB` status"},
+		{query: "show engine innodb /*!99999 select 1 */ status", want: "show engine `innodb` status"},
+		{query: "show engine innodb mutex /*M! , 1 */", want: "show engine `innodb` mutex"},
 	}
 	for _, tcase := range testcases {
 		t.Run(tcase.query, func(t *testing.T) {
@@ -3472,6 +3472,14 @@ func addQueryExecutorSupportedQueries(db *fakesqldb.DB) {
 			}},
 			Rows: [][]sqltypes.Value{
 				{sqltypes.NewVarBinary("0")},
+			},
+		},
+		"select @@global.lower_case_table_names": {
+			Fields: []*querypb.Field{{
+				Type: sqltypes.Int64,
+			}},
+			Rows: [][]sqltypes.Value{
+				{sqltypes.NewInt64(0)},
 			},
 		},
 		"select @@version_comment from dual where 1 != 1": {

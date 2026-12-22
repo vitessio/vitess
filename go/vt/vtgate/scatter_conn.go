@@ -276,7 +276,7 @@ func (stc *ScatterConn) executeMultiShard(
 			}
 
 			retryRequest := func(exec func()) {
-				retry := checkAndResetShardSession(info, err, session, rs.Target)
+				retry := checkAndResetShardSession(ctx, info, err, session, rs.Target, qs)
 				switch retry {
 				case newQS:
 					// Current tablet is not available, try querying new tablet using gateway.
@@ -369,7 +369,7 @@ func (stc *ScatterConn) runLockQuery(ctx context.Context, session *econtext.Safe
 	}
 }
 
-func checkAndResetShardSession(info *shardActionInfo, err error, session *econtext.SafeSession, target *querypb.Target) reset {
+func checkAndResetShardSession(ctx context.Context, info *shardActionInfo, err error, session *econtext.SafeSession, target *querypb.Target, qs queryservice.QueryService) reset {
 	retry := none
 	if info.reservedID != 0 && info.transactionID == 0 {
 		if wasConnectionClosed(err) {
@@ -380,6 +380,27 @@ func checkAndResetShardSession(info *shardActionInfo, err error, session *econte
 		}
 	}
 	if retry != none {
+		// The shard session is about to be dropped and the query retried on
+		// another tablet. On connection-level failures the tablet releases the
+		// reserved connection itself (the dbconnpool error handler closes and
+		// unlocks the stateful connection), so vtgate must not send a release.
+		// When the tablet rejected the stored target because its type changed,
+		// the tablet cannot know about the now-orphaned reserved connection,
+		// so we release it here: a vttablet that accepts releases for the
+		// previous tablet type reclaims the connection immediately instead of
+		// waiting for the transaction killer.
+		// Rollout order: vttablet before vtgate. An older vttablet rejects
+		// this release with the same wrong-tablet error, which is benign and
+		// logged below: the connection is then reclaimed by the transaction
+		// killer as before.
+		if isWrongTabletType(err) {
+			if relErr := qs.Release(ctx, target, info.transactionID, info.reservedID); relErr != nil {
+				log.Info("release of reserved connection on tablet that changed type was rejected (older vttablet? it will be reclaimed by the transaction killer)",
+					slog.Int64("reservedID", info.reservedID),
+					slog.Any("tablet", info.alias),
+					slog.Any("error", relErr))
+			}
+		}
 		_ = session.ResetShard(info.alias)
 	}
 	return retry
@@ -504,7 +525,7 @@ func (stc *ScatterConn) StreamExecuteMulti(
 			}
 
 			retryRequest := func(exec func()) {
-				retry := checkAndResetShardSession(info, err, session, rs.Target)
+				retry := checkAndResetShardSession(ctx, info, err, session, rs.Target, qs)
 				switch retry {
 				case newQS:
 					// Current tablet is not available, try querying new tablet using gateway.
@@ -919,6 +940,12 @@ func requireNewQS(err error, target *querypb.Target) bool {
 		return (target != nil && target.TabletType == topodatapb.TabletType_PRIMARY) || vterrors.RxOp.MatchString(msg)
 	}
 	return false
+}
+
+// isWrongTabletType reports whether the error is the tablet rejecting the
+// target because its type changed, matching the shape requireNewQS checks.
+func isWrongTabletType(err error) bool {
+	return vterrors.Code(err) == vtrpcpb.Code_FAILED_PRECONDITION && vterrors.RxWrongTablet.MatchString(err.Error())
 }
 
 // actionInfo looks at the current session, and returns information about what needs to be done for this tablet
