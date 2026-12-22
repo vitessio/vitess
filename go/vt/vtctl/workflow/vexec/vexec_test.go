@@ -186,12 +186,12 @@ func TestCallbackContextManyShards(t *testing.T) {
 }
 
 // TestCallbackContextLookupTimeout verifies that CallbackContext runs the
-// callback on no shard when reading all the primary tablets takes longer than
-// the remote operation timeout, even though reading any one of them does not and
-// the caller sets no deadline.
+// callback on no shard when finding all the primaries takes longer than twice the
+// remote operation timeout, even though each read takes less than that timeout
+// and the caller sets no deadline.
 func TestCallbackContextLookupTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		shards, err := key.GenerateShardRanges(128, 0)
+		shards, err := key.GenerateShardRanges(8*int(topo.DefaultReadConcurrency), 0)
 		require.NoError(t, err)
 		ts := newSlowServer(t, shards, 4*time.Second)
 

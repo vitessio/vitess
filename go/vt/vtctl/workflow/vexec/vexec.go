@@ -233,6 +233,9 @@ func (vx *VExec) execCallback(ctx context.Context, callback func(context.Context
 func (vx *VExec) initialize(ctx context.Context) error {
 	vx.primaries = nil
 
+	ctx, cancel := context.WithTimeout(ctx, 2*topo.RemoteOperationTimeout)
+	defer cancel()
+
 	shards, err := vx.getTargetShards(ctx)
 	if err != nil {
 		return err
@@ -243,9 +246,6 @@ func (vx *VExec) initialize(ctx context.Context) error {
 			return fmt.Errorf("%w %s/%s", ErrNoShardPrimary, vx.keyspace, shard.ShardName())
 		}
 	}
-
-	ctx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
-	defer cancel()
 
 	primaries, err := vx.ts.GetPrimaryTablets(ctx, shards)
 	if err != nil {
@@ -260,9 +260,6 @@ func (vx *VExec) initialize(ctx context.Context) error {
 // getTargetShards returns the records of the shards in the shard subset, or of
 // every shard in the keyspace if there is no subset.
 func (vx *VExec) getTargetShards(ctx context.Context) ([]*topo.ShardInfo, error) {
-	ctx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
-	defer cancel()
-
 	names, err := common.GetShards(ctx, vx.ts, vx.keyspace, vx.shardSubset)
 	if err != nil {
 		return nil, err
