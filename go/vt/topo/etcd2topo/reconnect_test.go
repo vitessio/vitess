@@ -46,6 +46,7 @@ import (
 // member.
 type fakeEtcd struct {
 	etcdserverpb.UnimplementedKVServer
+	etcdserverpb.UnimplementedLeaseServer
 
 	addr string
 
@@ -68,6 +69,7 @@ func newFakeEtcd(t *testing.T, stalled func(ctx context.Context, key string) err
 	require.NoError(t, err)
 	f := &fakeEtcd{addr: listener.Addr().String(), stalled: stalled, grpcServer: grpc.NewServer()}
 	etcdserverpb.RegisterKVServer(f.grpcServer, f)
+	etcdserverpb.RegisterLeaseServer(f.grpcServer, f)
 	go f.grpcServer.Serve(listener)
 	t.Cleanup(f.grpcServer.Stop)
 	return f
@@ -104,6 +106,21 @@ func (f *fakeEtcd) Txn(ctx context.Context, req *etcdserverpb.TxnRequest) (*etcd
 		}
 	}
 	return &etcdserverpb.TxnResponse{Header: &etcdserverpb.ResponseHeader{}, Succeeded: true}, nil
+}
+
+func (f *fakeEtcd) LeaseKeepAlive(stream etcdserverpb.Lease_LeaseKeepAliveServer) error {
+	req, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	if f.onStalled(stream.Context()) {
+		return rpctypes.ErrGRPCNoLeader
+	}
+	return stream.Send(&etcdserverpb.LeaseKeepAliveResponse{
+		Header: &etcdserverpb.ResponseHeader{},
+		ID:     req.ID,
+		TTL:    30,
+	})
 }
 
 func (f *fakeEtcd) connections() int {
@@ -150,7 +167,9 @@ func newResettingClient(t *testing.T, etcd *fakeEtcd, minStall time.Duration) *S
 	resetter.minStall = minStall
 	endpoints := []string{etcd.addr}
 	cli, err := clientv3.New(clientv3.Config{
-		Endpoints:   endpoints,
+		Endpoints: endpoints,
+		// This also limits the wait for a lease's first keepalive response.
+		DialTimeout: 30 * time.Second,
 		DialOptions: resetter.dialOptions(endpoints),
 	})
 	require.NoError(t, err)
@@ -350,14 +369,78 @@ func TestConnResetterDialOptions(t *testing.T) {
 	}
 }
 
-// TestReconnectWithWriteInFlight checks what a stalled read does to a write in
+// TestReconnectWhenLockCheckFails checks that a lock check, which uses a stream,
+// makes the next one use a new connection when the member has no leader.
+func TestReconnectWhenLockCheckFails(t *testing.T) {
+	etcd := newFakeEtcd(t, nil)
+	server := newResettingClient(t, etcd, 0)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	lock := &etcdLockDescriptor{s: server, leaseID: 1}
+	err := lock.Check(ctx)
+	require.True(t, topo.IsErrType(err, topo.Timeout), "unexpected error: %v", err)
+	// A check can still start on the closed connection and fail.
+	require.Eventually(t, func() bool {
+		return lock.Check(ctx) == nil
+	}, 30*time.Second, 10*time.Millisecond)
+	assert.Equal(t, 2, etcd.connections())
+}
+
+// TestReconnectWhenKeepAliveFails checks that the client can keep a lease alive in
+// the background when the member it first reaches has no leader.
+func TestReconnectWhenKeepAliveFails(t *testing.T) {
+	etcd := newFakeEtcd(t, nil)
+	server := newResettingClient(t, etcd, 100*time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	responses, err := server.cli.KeepAlive(ctx, 1)
+	require.NoError(t, err)
+	require.NotNil(t, <-responses)
+	assert.Equal(t, 2, etcd.connections())
+}
+
+// TestStreamStalled checks how long a connection must have been of no use before
+// the member ending a stream closes it.
+func TestStreamStalled(t *testing.T) {
+	now := time.Now()
+	testcases := []struct {
+		name       string
+		dialed     time.Time
+		lastServed time.Time
+		wantOpen   bool
+	}{
+		{name: "just dialed", dialed: now, wantOpen: true},
+		{name: "just served", dialed: now.Add(-time.Hour), lastServed: now, wantOpen: true},
+		{name: "never served", dialed: now.Add(-time.Minute)},
+		{name: "served long ago", dialed: now.Add(-time.Hour), lastServed: now.Add(-time.Minute)},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, member := net.Pipe()
+			defer client.Close()
+			defer member.Close()
+			resetter := newConnResetter()
+			resetter.minStall = 30 * time.Second
+			resetter.conns["etcd"] = &trackedConn{Conn: client, dialed: tc.dialed, lastServed: tc.lastServed}
+			p := &peer.Peer{Addr: client.RemoteAddr(), LocalAddr: client.LocalAddr()}
+			resetter.streamStalled(p, "method", rpctypes.ErrGRPCNoLeader)
+			assert.Equal(t, tc.wantOpen, client.SetDeadline(time.Time{}) == nil)
+		})
+	}
+}
+
+// TestReconnectWithWriteInFlight checks what a stalled call does to a write in
 // flight. If the reader gave up, the member may only be slow, so the write gets to
-// finish, and its success keeps the connection open. If the member itself reports
-// a timeout, the client reconnects without waiting for the write.
+// finish, and its success keeps the connection open. The same goes for a failed
+// lock check. If the member itself reports that a read timed out, the client
+// reconnects without waiting for the write.
 func TestReconnectWithWriteInFlight(t *testing.T) {
 	testcases := []struct {
 		name            string
 		memberErr       error
+		lockCheck       bool
 		writeErr        error
 		wantConnections int
 	}{{
@@ -368,6 +451,10 @@ func TestReconnectWithWriteInFlight(t *testing.T) {
 		name:            "reader gives up and write fails",
 		writeErr:        rpctypes.ErrGRPCNoSpace,
 		wantConnections: 2,
+	}, {
+		name:            "lock check fails and write succeeds",
+		lockCheck:       true,
+		wantConnections: 1,
 	}, {
 		name:            "member times out",
 		memberErr:       rpctypes.ErrGRPCTimeout,
@@ -415,13 +502,21 @@ func TestReconnectWithWriteInFlight(t *testing.T) {
 			case <-ctx.Done():
 				require.Fail(t, "the write did not reach etcd")
 			}
-			_, _, err := server.Get(readCtx, "slow")
+			var err error
+			wantCode := topo.Interrupted
+			if tc.lockCheck {
+				lock := &etcdLockDescriptor{s: server, leaseID: 1}
+				err = lock.Check(ctx)
+				wantCode = topo.Timeout
+			} else {
+				_, _, err = server.Get(readCtx, "slow")
+			}
 			if tc.memberErr != nil {
 				// The read was retried on the new connection, and the write cut off.
 				require.NoError(t, err)
 				require.Equal(t, codes.Unavailable, status.Code(<-done))
 			} else {
-				require.True(t, topo.IsErrType(err, topo.Interrupted), "unexpected error: %v", err)
+				require.True(t, topo.IsErrType(err, wantCode), "unexpected error: %v", err)
 				close(release)
 				if err := <-done; tc.writeErr == nil {
 					require.NoError(t, err)

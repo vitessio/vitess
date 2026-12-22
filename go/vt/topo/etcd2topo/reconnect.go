@@ -79,9 +79,11 @@ type trackedConn struct {
 	stall *stall
 }
 
-// stall describes a call that failed because the member is stalled.
+// stall describes a call or stream that failed because the member is stalled.
 type stall struct {
-	method  string
+	method string
+	// elapsed is how long the call took or, for a stream, how long the connection
+	// had not served a call.
 	elapsed time.Duration
 	err     error
 }
@@ -117,6 +119,7 @@ func (cr *connResetter) dialOptions(endpoints []string) []grpc.DialOption {
 		// The etcd client's own interceptor, which retries reads, runs outside
 		// this one. A read that fails here is retried on the new connection.
 		grpc.WithChainUnaryInterceptor(cr.intercept),
+		grpc.WithChainStreamInterceptor(cr.interceptStream),
 	}
 }
 
@@ -186,6 +189,65 @@ func callerGaveUp(ctx context.Context) bool {
 	return ok && !time.Now().Before(deadline)
 }
 
+// interceptStream opens a stream, and closes the connection it uses if the member
+// ends the stream because it is stalled. A member ends lease keepalives, which
+// keep locks alive and check them, but not the watches that Vitess opens.
+func (cr *connResetter) interceptStream(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+	stream, err := streamer(ctx, desc, cc, method, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &resettingStream{ClientStream: stream, resetter: cr, method: method}, nil
+}
+
+type resettingStream struct {
+	grpc.ClientStream
+	resetter *connResetter
+	method   string
+}
+
+// RecvMsg is part of the grpc.ClientStream interface.
+func (rs *resettingStream) RecvMsg(m any) error {
+	err := rs.ClientStream.RecvMsg(m)
+	if memberGaveUp(err) {
+		if p, ok := peer.FromContext(rs.Context()); ok {
+			rs.resetter.streamStalled(p, rs.method, err)
+		}
+	}
+	return err
+}
+
+// streamStalled closes the connection that p describes after the member ended a
+// stream with err because it is stalled. The member can take longer to give up on
+// a write, and the etcd client may then retry that write, so writes in flight get
+// up to maxWriteWait to finish first.
+func (cr *connResetter) streamStalled(p *peer.Peer, method string, err error) {
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	addr, conn := cr.find(p)
+	if conn == nil {
+		return
+	}
+	// A member refuses a new keepalive stream as soon as it has no leader, which
+	// may be only for a moment, and the etcd client soon opens another. So wait
+	// until the connection has been of no use for a while. This also limits how
+	// often the client dials.
+	since := conn.dialed
+	if conn.lastServed.After(since) {
+		since = conn.lastServed
+	}
+	elapsed := time.Since(since)
+	if elapsed < cr.minStall {
+		return
+	}
+	reason := &stall{method: method, elapsed: elapsed, err: err}
+	if cr.writes > 0 {
+		cr.closeAfterWrites(addr, conn, reason)
+		return
+	}
+	cr.close(addr, conn, reason)
+}
+
 // isStalled returns whether err, from a call that took elapsed, suggests that
 // the member cannot serve requests.
 func isStalled(err error, elapsed, minStall time.Duration) bool {
@@ -195,7 +257,12 @@ func isStalled(err error, elapsed, minStall time.Duration) bool {
 		// deadline too short to say anything about the member.
 		return elapsed >= minStall
 	}
-	// The member itself gave up.
+	return memberGaveUp(err)
+}
+
+// memberGaveUp returns whether err is the member's own report that it cannot
+// serve a request.
+func memberGaveUp(err error) bool {
 	switch err := rpctypes.Error(err); {
 	case errors.Is(err, rpctypes.ErrNoLeader),
 		errors.Is(err, rpctypes.ErrTimeout),
