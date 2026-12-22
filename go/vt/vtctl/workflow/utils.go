@@ -1075,20 +1075,27 @@ func processWorkflowActionOptions(opts []WorkflowActionOption) workflowActionOpt
 	return options
 }
 
-// unlockKeyspace releases the lock on keyspace with unlock, which reads and
-// sets err, the caller's result. If the caller succeeded but the release
-// fails, as it does when the lock was lost, it wraps the error to say so. The
-// wrap also keeps a lost lock's topo.NoNode, which the etcd and zk topos
-// return, from being taken for a missing keyspace: vterrors.Wrapf hides it
-// from topo.IsErrType.
-func unlockKeyspace(unlock func(*error), keyspace string, err *error) {
-	actionErr := *err
-	unlock(err)
-	if actionErr == nil && *err != nil {
-		*err = vterrors.Wrapf(*err,
-			"failed to release the %s keyspace lock, which may have been lost while it was held",
-			keyspace)
+// unlockKeyspace releases the lock on keyspace with unlock, for an action that
+// returns *actionErr. If the action succeeded but the release fails, as it does
+// when the lock was lost, it adds a warning to warnings rather than fail the
+// action: the action's work is done, and an error would keep a cancel from
+// deleting the workflow, or make a completed workflow look like it wasn't.
+func unlockKeyspace(
+	unlock func(*error), keyspace string, actionErr *error, warnings *[]string,
+) {
+	err := *actionErr
+	// unlock logs a failed release only if the action failed too.
+	unlock(&err)
+	if *actionErr != nil || err == nil {
+		return
 	}
+	log.Warn("failed to release the keyspace lock",
+		slog.String("keyspace", keyspace),
+		slog.Any("error", err))
+	*warnings = append(*warnings, fmt.Sprintf(
+		"failed to release the %s keyspace lock, which may have been lost while it was held, "+
+			"or may stay held until it expires: %v",
+		keyspace, err))
 }
 
 // keyspaceLockKeepAliveInterval is how often keepKeyspaceLocksAlive checks the
@@ -1136,11 +1143,12 @@ func keepWorkflowLocksAlive(
 // tables that each shard has still to drop, and its later steps up to the
 // first topo update that checks the lock, such as the denied tables update,
 // which fails. Some cleanups, such as a Reshard's and a Migrate's, make no
-// such update, and their unlock fails instead, which unlockKeyspace returns.
-// Cancelling the action once the lease is gone would stop its remaining steps
-// sooner, but not the DROPs in flight. Those steps touch only the workflow's
-// own tables, shards and streams, and the vschema update is version checked,
-// so they are left to finish, and the lost lock is reported at the end.
+// such update, and their unlock fails instead, which unlockKeyspace reports as
+// a warning. Cancelling the action once the lease is gone would stop its
+// remaining steps sooner, but not the DROPs in flight. Those steps touch only
+// the workflow's own tables, shards and streams, and the vschema update is
+// version checked, so they are left to finish, and the lost lock is reported
+// at the end.
 //
 // The caller must call stop before it releases the locks. stop cancels an
 // in-flight check rather than wait for it, so that a topo that doesn't answer

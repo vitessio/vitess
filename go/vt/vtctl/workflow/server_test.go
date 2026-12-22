@@ -4029,8 +4029,10 @@ func TestFinalizeMigrateWorkflow(t *testing.T) {
 				te.tmc.expectVRQuery(210, q, nil)
 			}
 
-			_, err = te.ws.finalizeMigrateWorkflow(ctx, ts, "", tc.cancel, tc.keepData, false, false)
+			var warnings []string
+			_, err = te.ws.finalizeMigrateWorkflow(ctx, ts, "", tc.cancel, tc.keepData, false, false, &warnings)
 			require.NoError(t, err)
+			require.Empty(t, warnings)
 
 			ks, err := te.ts.GetSrvVSchema(ctx, "cell")
 			require.NoError(t, err)

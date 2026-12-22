@@ -148,8 +148,8 @@ func (l *leaseLock) expired() bool {
 // It also checks that MoveTablesComplete and MoveTablesCancel change nothing
 // when the source keyspace lock expires while they wait for the target
 // keyspace lock, which another action holds, and that MoveTablesComplete,
-// MoveTablesCancel and the Migrate cancel return an error when their locks
-// expire because the keep-alive's checks stall.
+// MoveTablesCancel, and a Migrate's complete and cancel, finish and return a
+// warning when their locks expire because the keep-alive's checks stall.
 func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 	const (
 		workflowName       = "wf1"
@@ -232,13 +232,45 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 				},
 			})
 	}
-	// requireLostLockError checks that err reports the lost lock on the
-	// target keyspace, which is released first, rather than a missing
-	// keyspace.
-	requireLostLockError := func(t *testing.T, err error) {
-		require.ErrorContains(t, err, fmt.Sprintf(
-			"failed to release the %s keyspace lock", targetKeyspaceName))
-		require.NotContains(t, err.Error(), "does not exist")
+	// lostLockWarning is the warning for a lock on keyspace that was lost
+	// while it was held.
+	lostLockWarning := func(keyspace string) string {
+		return fmt.Sprintf("failed to release the %s keyspace lock, "+
+			"which may have been lost while it was held, or may stay held until it expires: "+
+			"node doesn't exist: lease", keyspace)
+	}
+	// completeResponse is the response of a complete that finished.
+	completeResponse := func(warnings ...string) *vtctldatapb.MoveTablesCompleteResponse {
+		return &vtctldatapb.MoveTablesCompleteResponse{
+			Summary: fmt.Sprintf("Successfully completed the %s workflow in the %s keyspace",
+				workflowName, targetKeyspaceName),
+			Warnings: warnings,
+		}
+	}
+	// cancelResponse is the response of a MoveTablesCancel that deleted the
+	// workflow's streams on each target tablet.
+	cancelResponse := func(warnings ...string) *vtctldatapb.WorkflowDeleteResponse {
+		return &vtctldatapb.WorkflowDeleteResponse{
+			Summary: fmt.Sprintf("Successfully cancelled the %s workflow in the %s keyspace",
+				workflowName, targetKeyspaceName),
+			Details: []*vtctldatapb.WorkflowDeleteResponse_TabletInfo{
+				{
+					Tablet: &topodatapb.TabletAlias{
+						Cell: defaultCellName,
+						Uid:  startingTargetTabletUID,
+					},
+					Deleted: true,
+				},
+				{
+					Tablet: &topodatapb.TabletAlias{
+						Cell: defaultCellName,
+						Uid:  startingTargetTabletUID + tabletUIDStep,
+					},
+					Deleted: true,
+				},
+			},
+			Warnings: warnings,
+		}
 	}
 
 	// requireNoRoutingRules checks that the workflow's routing rules, which
@@ -287,11 +319,7 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 						Workflow:       workflowName,
 					})
 				require.NoError(t, err)
-				require.Equal(t, &vtctldatapb.MoveTablesCompleteResponse{
-					Summary: fmt.Sprintf(
-						"Successfully completed the %s workflow in the %s keyspace",
-						workflowName, targetKeyspaceName),
-				}, got)
+				require.Equal(t, completeResponse(), got)
 				requireNoRoutingRules(t, ctx, env)
 			},
 		},
@@ -313,27 +341,7 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 					Workflow: workflowName,
 				})
 				require.NoError(t, err)
-				require.Equal(t, &vtctldatapb.WorkflowDeleteResponse{
-					Summary: fmt.Sprintf(
-						"Successfully cancelled the %s workflow in the %s keyspace",
-						workflowName, targetKeyspaceName),
-					Details: []*vtctldatapb.WorkflowDeleteResponse_TabletInfo{
-						{
-							Tablet: &topodatapb.TabletAlias{
-								Cell: defaultCellName,
-								Uid:  startingTargetTabletUID,
-							},
-							Deleted: true,
-						},
-						{
-							Tablet: &topodatapb.TabletAlias{
-								Cell: defaultCellName,
-								Uid:  startingTargetTabletUID + tabletUIDStep,
-							},
-							Deleted: true,
-						},
-					},
-				}, got)
+				require.Equal(t, cancelResponse(), got)
 				requireNoRoutingRules(t, ctx, env)
 			},
 		},
@@ -429,13 +437,59 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 			leasesLost:       1,
 			run: func(t *testing.T, ctx context.Context, env *testEnv) {
 				expectMigrateWorkflow(env)
-				_, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+				got, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
 					Keyspace: targetKeyspaceName,
 					Workflow: workflowName,
 				})
+				require.NoError(t, err)
 				// No topo update after the drop checks the lock, so only the
 				// failed unlock shows that the lock was lost.
-				requireLostLockError(t, err)
+				require.Equal(t, &vtctldatapb.WorkflowDeleteResponse{
+					Summary: fmt.Sprintf(
+						"Successfully cancelled the %s workflow in the %s keyspace",
+						workflowName, targetKeyspaceName),
+					Warnings: []string{lostLockWarning(targetKeyspaceName)},
+				}, got)
+			},
+		},
+		{
+			name: "Migrate complete reports a lost lock",
+			targetQueries: []*queryResult{
+				slowDeleteStreams(targetKeyspaceName, workflowName),
+			},
+			keepAliveStalled: true,
+			leasesLost:       1,
+			run: func(t *testing.T, ctx context.Context, env *testEnv) {
+				expectMigrateWorkflow(env)
+				got, err := env.ws.MoveTablesComplete(ctx,
+					&vtctldatapb.MoveTablesCompleteRequest{
+						TargetKeyspace: targetKeyspaceName,
+						Workflow:       workflowName,
+					})
+				require.NoError(t, err)
+				require.Equal(t, completeResponse(lostLockWarning(targetKeyspaceName)), got)
+			},
+		},
+		{
+			// No query is expected on the source tablets.
+			name: "MoveTablesComplete that ignores the source reports a lost lock",
+			targetQueries: []*queryResult{
+				slowDeleteStreams(targetKeyspaceName, workflowName),
+			},
+			frozen:           true,
+			keepAliveStalled: true,
+			leasesLost:       1,
+			run: func(t *testing.T, ctx context.Context, env *testEnv) {
+				env.updateTableRoutingRules(t, ctx, nil, []string{tableName},
+					sourceKeyspaceName, targetKeyspaceName, targetKeyspaceName)
+				got, err := env.ws.MoveTablesComplete(ctx,
+					&vtctldatapb.MoveTablesCompleteRequest{
+						TargetKeyspace:       targetKeyspaceName,
+						Workflow:             workflowName,
+						IgnoreSourceKeyspace: true,
+					})
+				require.NoError(t, err)
+				require.Equal(t, completeResponse(lostLockWarning(targetKeyspaceName)), got)
 			},
 		},
 		{
@@ -453,12 +507,17 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 			run: func(t *testing.T, ctx context.Context, env *testEnv) {
 				env.updateTableRoutingRules(t, ctx, nil, []string{tableName},
 					sourceKeyspaceName, targetKeyspaceName, targetKeyspaceName)
-				_, err := env.ws.MoveTablesComplete(ctx,
+				got, err := env.ws.MoveTablesComplete(ctx,
 					&vtctldatapb.MoveTablesCompleteRequest{
 						TargetKeyspace: targetKeyspaceName,
 						Workflow:       workflowName,
 					})
-				requireLostLockError(t, err)
+				require.NoError(t, err)
+				require.Equal(t, completeResponse(
+					lostLockWarning(targetKeyspaceName),
+					lostLockWarning(sourceKeyspaceName),
+				), got)
+				requireNoRoutingRules(t, ctx, env)
 			},
 		},
 		{
@@ -474,11 +533,17 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 			run: func(t *testing.T, ctx context.Context, env *testEnv) {
 				env.updateTableRoutingRules(t, ctx, nil, []string{tableName},
 					sourceKeyspaceName, targetKeyspaceName, sourceKeyspaceName)
-				_, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+				got, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
 					Keyspace: targetKeyspaceName,
 					Workflow: workflowName,
 				})
-				requireLostLockError(t, err)
+				require.NoError(t, err)
+				// The workflow is still deleted from the target tablets.
+				require.Equal(t, cancelResponse(
+					lostLockWarning(targetKeyspaceName),
+					lostLockWarning(sourceKeyspaceName),
+				), got)
+				requireNoRoutingRules(t, ctx, env)
 			},
 		},
 	}

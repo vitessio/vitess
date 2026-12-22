@@ -1502,7 +1502,7 @@ func (s *Server) MoveTablesComplete(ctx context.Context, req *vtctldatapb.MoveTa
 	var dryRunResults *[]string
 
 	if state.WorkflowType == TypeMigrate {
-		dryRunResults, err = s.finalizeMigrateWorkflow(ctx, ts, strings.Join(ts.tables, ","), false, keepData, req.KeepRoutingRules, req.DryRun)
+		dryRunResults, err = s.finalizeMigrateWorkflow(ctx, ts, strings.Join(ts.tables, ","), false, keepData, req.KeepRoutingRules, req.DryRun, &warnings)
 		if err != nil {
 			return nil, vterrors.Wrapf(err, "failed to finalize the %s workflow in the %s keyspace",
 				req.Workflow, req.TargetKeyspace)
@@ -1527,7 +1527,7 @@ func (s *Server) MoveTablesComplete(ctx context.Context, req *vtctldatapb.MoveTa
 	} else {
 		renameTable = DropTable
 	}
-	if dryRunResults, err = s.dropSources(ctx, ts, renameTable, keepData, req.KeepRoutingRules, false, req.DryRun, opts...); err != nil {
+	if dryRunResults, err = s.dropSources(ctx, ts, renameTable, keepData, req.KeepRoutingRules, false, req.DryRun, &warnings, opts...); err != nil {
 		return nil, err
 	}
 
@@ -1643,7 +1643,7 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 	}
 
 	if state.WorkflowType == TypeMigrate {
-		_, err = s.finalizeMigrateWorkflow(ctx, ts, "", true, keepData, req.GetKeepRoutingRules(), false)
+		_, err = s.finalizeMigrateWorkflow(ctx, ts, "", true, keepData, req.GetKeepRoutingRules(), false, &warnings)
 		if err != nil {
 			return nil, err
 		}
@@ -1691,7 +1691,7 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 
 	// Cleanup related data and artifacts. There are none for a LookupVindex workflow.
 	if ts.workflowType != binlogdatapb.VReplicationWorkflowType_CreateLookupIndex {
-		if _, err = s.dropTargets(ctx, ts, keepData, req.GetKeepRoutingRules(), false, opts...); err != nil {
+		if _, err = s.dropTargets(ctx, ts, keepData, req.GetKeepRoutingRules(), false, &warnings, opts...); err != nil {
 			if topo.IsErrType(err, topo.NoNode) {
 				return nil, vterrors.Wrapf(err, "%s keyspace does not exist", req.GetKeyspace())
 			}
@@ -2193,11 +2193,11 @@ func (s *Server) optimizeCopyStateTable(tablet *topodatapb.Tablet) {
 // dropTargets cleans up target tables, shards and denied tables if a MoveTables/Reshard
 // is canceled.
 //
-// The results are named so that the deferred unlocks can return an error,
-// such as when a lock was lost.
+// It adds a warning to warnings if it succeeds but can't release a keyspace
+// lock. The results are named so that the deferred unlocks see its error.
 func (s *Server) dropTargets(
 	ctx context.Context, ts *trafficSwitcher, keepData, keepRoutingRules, dryRun bool,
-	opts ...WorkflowActionOption,
+	warnings *[]string, opts ...WorkflowActionOption,
 ) (logs *[]string, err error) {
 	wopts := processWorkflowActionOptions(opts)
 	var (
@@ -2219,7 +2219,7 @@ func (s *Server) dropTargets(
 			return defaultErrorHandler(ts.Logger(), fmt.Sprintf("failed to lock the %s keyspace", ts.TargetKeyspaceName()),
 				lockErr)
 		}
-		defer unlockKeyspace(targetUnlock, ts.TargetKeyspaceName(), &err)
+		defer unlockKeyspace(targetUnlock, ts.TargetKeyspaceName(), &err, warnings)
 	} else {
 		// Lock the source and target keyspaces.
 		ctx, sourceUnlock, lockErr = sw.lockKeyspace(ctx, ts.SourceKeyspaceName(), "DropTargets")
@@ -2227,14 +2227,14 @@ func (s *Server) dropTargets(
 			return defaultErrorHandler(ts.Logger(), fmt.Sprintf("failed to lock the %s keyspace", ts.SourceKeyspaceName()),
 				lockErr)
 		}
-		defer unlockKeyspace(sourceUnlock, ts.SourceKeyspaceName(), &err)
+		defer unlockKeyspace(sourceUnlock, ts.SourceKeyspaceName(), &err, warnings)
 		if ts.TargetKeyspaceName() != ts.SourceKeyspaceName() {
 			ctx, targetUnlock, lockErr = sw.lockKeyspace(ctx, ts.TargetKeyspaceName(), "DropTargets")
 			if lockErr != nil {
 				return defaultErrorHandler(ts.Logger(), fmt.Sprintf("failed to lock the %s keyspace", ts.TargetKeyspaceName()),
 					lockErr)
 			}
-			defer unlockKeyspace(targetUnlock, ts.TargetKeyspaceName(), &err)
+			defer unlockKeyspace(targetUnlock, ts.TargetKeyspaceName(), &err, warnings)
 		}
 	}
 
@@ -2507,11 +2507,12 @@ func (s *Server) dropRelatedArtifacts(ctx context.Context, keepRoutingRules bool
 // dropSources cleans up source tables, shards and denied tables after a
 // MoveTables/Reshard is completed.
 //
-// The results are named so that the deferred unlocks can return an error,
-// such as when a lock was lost.
+// It adds a warning to warnings if it succeeds but can't release a keyspace
+// lock. The results are named so that the deferred unlocks see its error.
 func (s *Server) dropSources(
 	ctx context.Context, ts *trafficSwitcher, removalType TableRemovalType,
-	keepData, keepRoutingRules, force, dryRun bool, opts ...WorkflowActionOption,
+	keepData, keepRoutingRules, force, dryRun bool, warnings *[]string,
+	opts ...WorkflowActionOption,
 ) (logs *[]string, err error) {
 	wopts := processWorkflowActionOptions(opts)
 	var (
@@ -2531,20 +2532,20 @@ func (s *Server) dropSources(
 		if lockErr != nil {
 			return defaultErrorHandler(ts.Logger(), fmt.Sprintf("failed to lock the %s keyspace", ts.TargetKeyspaceName()), lockErr)
 		}
-		defer unlockKeyspace(targetUnlock, ts.TargetKeyspaceName(), &err)
+		defer unlockKeyspace(targetUnlock, ts.TargetKeyspaceName(), &err, warnings)
 	} else {
 		// Lock the source and target keyspaces.
 		ctx, sourceUnlock, lockErr = sw.lockKeyspace(ctx, ts.SourceKeyspaceName(), "DropSources")
 		if lockErr != nil {
 			return defaultErrorHandler(ts.Logger(), fmt.Sprintf("failed to lock the %s keyspace", ts.SourceKeyspaceName()), lockErr)
 		}
-		defer unlockKeyspace(sourceUnlock, ts.SourceKeyspaceName(), &err)
+		defer unlockKeyspace(sourceUnlock, ts.SourceKeyspaceName(), &err, warnings)
 		if ts.TargetKeyspaceName() != ts.SourceKeyspaceName() {
 			ctx, targetUnlock, lockErr = sw.lockKeyspace(ctx, ts.TargetKeyspaceName(), "DropSources")
 			if lockErr != nil {
 				return defaultErrorHandler(ts.Logger(), fmt.Sprintf("failed to lock the %s keyspace", ts.TargetKeyspaceName()), lockErr)
 			}
-			defer unlockKeyspace(targetUnlock, ts.TargetKeyspaceName(), &err)
+			defer unlockKeyspace(targetUnlock, ts.TargetKeyspaceName(), &err, warnings)
 		}
 	}
 
@@ -2774,12 +2775,13 @@ func (s *Server) refreshPrimaryTablets(ctx context.Context, shards []*topo.Shard
 // finalizeMigrateWorkflow deletes the streams for the Migrate workflow.
 // We only cleanup the target for external sources.
 //
-// The results are named so that the deferred unlock can return an error, such
-// as when the lock was lost. That is the only sign of a lost lock here, as no
-// topo update after the drops checks the lock.
+// It adds a warning to warnings if it succeeds but can't release the keyspace
+// lock. That is the only sign of a lost lock here, as no topo update after the
+// drops checks the lock. The results are named so that the deferred unlock
+// sees its error.
 func (s *Server) finalizeMigrateWorkflow(
 	ctx context.Context, ts *trafficSwitcher, tableSpecs string,
-	cancel, keepData, keepRoutingRules, dryRun bool,
+	cancel, keepData, keepRoutingRules, dryRun bool, warnings *[]string,
 ) (logs *[]string, err error) {
 	var sw iswitcher
 	if dryRun {
@@ -2793,7 +2795,7 @@ func (s *Server) finalizeMigrateWorkflow(
 	if lockErr != nil {
 		return defaultErrorHandler(ts.Logger(), fmt.Sprintf("failed to lock the %s keyspace", ts.TargetKeyspaceName()), lockErr)
 	}
-	defer unlockKeyspace(targetUnlock, ts.TargetKeyspaceName(), &err)
+	defer unlockKeyspace(targetUnlock, ts.TargetKeyspaceName(), &err, warnings)
 
 	if !dryRun {
 		// Dropping the tables can take longer than the lock's lease.
