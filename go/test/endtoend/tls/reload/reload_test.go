@@ -219,11 +219,18 @@ func requireMySQLRefused(t *testing.T, err error) {
 // written the request and read the answer, as the connection that vtgate
 // closed. A vtgate that cannot be reached fails it, with "connection
 // refused".
+//
+// What gRPC wraps a failed handshake of its own client in, "authentication
+// handshake failed", is not among these: this suite's clients speak TLS 1.3
+// and are trusted by the CA vtgate loaded, so it is vtgate that refuses
+// them, and the alert or the closed connection is what they read. Were a
+// refusal ever to arrive as that wrapper, the text of the alert it carries
+// is what to match, not the wrapper.
 func requireGRPCRefused(t *testing.T, err error) {
 	t.Helper()
 	require.Error(t, err)
 	for _, refusal := range []string{
-		"remote error: tls:", "authentication handshake failed",
+		"remote error: tls:",
 		"error reading server preface", "error reading from server",
 		"broken pipe", "connection reset by peer", "EOF",
 	} {
