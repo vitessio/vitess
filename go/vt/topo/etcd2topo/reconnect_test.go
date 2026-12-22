@@ -250,6 +250,22 @@ func TestNoReconnect(t *testing.T) {
 		assert.Equal(t, 1, etcd.connections())
 	})
 
+	t.Run("etcd error", func(t *testing.T) {
+		etcd := newFakeEtcd(t, func(context.Context, string) error {
+			return rpctypes.ErrGRPCPermissionDenied
+		})
+		// Without a minimum, only the kind of error can prevent the reconnect.
+		server := newResettingClient(t, etcd, 0)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		for range 2 {
+			_, _, err := server.Get(ctx, "key")
+			require.ErrorIs(t, err, rpctypes.ErrPermissionDenied)
+		}
+		assert.Equal(t, 1, etcd.connections())
+	})
+
 	t.Run("other calls succeed", func(t *testing.T) {
 		reached := make(chan struct{}, 1)
 		etcd := newFakeEtcd(t, func(ctx context.Context, key string) error {
