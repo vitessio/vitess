@@ -4483,38 +4483,23 @@ func TestParallelValid(t *testing.T) {
 	wg.Wait()
 }
 
-// TestShowEngineKeywordNames checks that SHOW ENGINE takes each of the words in
-// show_engine_keyword_name as an engine name. MySQL accepts them there, but
-// Vitess reads them as keywords that sql_id doesn't take.
+// TestShowEngineKeywordNames checks that SHOW ENGINE takes every Vitess keyword
+// that MySQL doesn't reserve as an engine name. A keyword that fails here
+// belongs in non_reserved_keyword or, if it can't go there, in
+// show_engine_keyword_name.
 func TestShowEngineKeywordNames(t *testing.T) {
-	names := []string{
-		"cast",
-		"curdate",
-		"curtime",
-		"escape",
-		"extract",
-		"json_length",
-		"next",
-		"now",
-		"off",
-		"postpone",
-		"revert",
-		"savepoint",
-		"sql_cache",
-		"sql_no_cache",
-		"sql_tsi_microsecond",
-		"substring",
-		"sysdate",
-		"vstream",
-	}
-
+	mysqlReserved := readMySQLKeywords(t)
 	parser := NewTestParser()
-	for _, name := range names {
-		t.Run(name, func(t *testing.T) {
-			stmt, err := parser.Parse("show engine " + name + " status")
-			require.NoError(t, err)
-			assert.Equal(t, "show engine `"+name+"` status", String(stmt))
-		})
+	for _, kw := range keywords {
+		// The character set introducers, such as _utf8mb4, are not in MySQL's
+		// list, but MySQL doesn't take them as a name either.
+		if mysqlReserved[strings.ToUpper(kw.name)] || strings.HasPrefix(kw.name, "_") {
+			continue
+		}
+		stmt, err := parser.Parse("show engine " + kw.name + " status")
+		if assert.NoErrorf(t, err, "%s is not accepted as an engine name", kw.name) {
+			assert.Equal(t, "show engine `"+kw.name+"` status", String(stmt))
+		}
 	}
 }
 
