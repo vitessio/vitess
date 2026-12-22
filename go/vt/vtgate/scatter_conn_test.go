@@ -979,6 +979,9 @@ type midStreamLossConn struct {
 	beginCount        atomic.Int32
 	reserveBeginCount atomic.Int32
 
+	waitForFirstRow <-chan struct{}
+	signalFirstRow  chan struct{}
+
 	streamErr error
 }
 
@@ -994,6 +997,14 @@ func (c *midStreamLossConn) StreamExecute(
 	callback func(*sqltypes.Result) error,
 ) error {
 	c.streamCount.Add(1)
+	// Wait until another shard has delivered its first row, if configured.
+	if c.waitForFirstRow != nil {
+		select {
+		case <-c.waitForFirstRow:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	// Simulate connection loss before delivering any rows.
 	if c.failBeforeFirstRow.CompareAndSwap(true, false) {
 		return c.streamErr
@@ -1008,6 +1019,11 @@ func (c *midStreamLossConn) StreamExecute(
 
 		if err := callback(firstBatch); err != nil {
 			return err
+		}
+
+		// Notify waiting shards after the first row is delivered.
+		if c.signalFirstRow != nil {
+			close(c.signalFirstRow)
 		}
 
 		return c.streamErr
@@ -1428,6 +1444,11 @@ func TestStreamExecuteMultiReservedConnLostOnOneShardRetriesOtherShard(t *testin
 			Gateway: sc.gateway,
 		},
 	}
+
+	// Ensure shard 1 fails only after shard 0 has delivered its first row.
+	firstRowDelivered := make(chan struct{})
+	conn0.signalFirstRow = firstRowDelivered
+	conn1.waitForFirstRow = firstRowDelivered
 
 	// Shard 0 fails after delivering a row.
 	conn0.failNext.Store(true)
