@@ -3110,7 +3110,16 @@ func (node *ShowCreate) FormatFast(buf *TrackedBuffer) {
 // FormatFast formats the node.
 func (node *ShowEngine) FormatFast(buf *TrackedBuffer) {
 	buf.WriteString("show engine ")
-	formatID(buf, node.EngineName, NoAt)
+	switch {
+	case node.All:
+		buf.WriteString("all")
+	case node.NameIsString:
+		sqltypes.MakeTrusted(sqltypes.VarChar, []byte(node.EngineName)).EncodeSQL(buf)
+	default:
+		// Always back-quoted: a bare name could be a word that MySQL
+		// reserves, or ALL.
+		writeEscapedString(buf, node.EngineName)
+	}
 	buf.WriteByte(' ')
 	buf.WriteString(node.Action)
 }
