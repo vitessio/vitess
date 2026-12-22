@@ -2399,6 +2399,16 @@ var (
 	}, {
 		input: "show engine all logs",
 	}, {
+		// MySQL doesn't have this form, but Facebook's MySQL does.
+		input:  "show engine ROCKSDB TRANSACTION STATUS",
+		output: "show engine `ROCKSDB` transaction status",
+	}, {
+		input:  "show engine transaction status",
+		output: "show engine `transaction` status",
+	}, {
+		input:  "show engine transaction transaction status",
+		output: "show engine `transaction` transaction status",
+	}, {
 		input:  "show engine memory status",
 		output: "show engine `memory` status",
 	}, {
@@ -4405,7 +4415,13 @@ func TestInvalid(t *testing.T) {
 		err:   "syntax error at position 19",
 	}, {
 		input: "show engine innodb foo",
-		err:   "expected STATUS, MUTEX or LOGS at position 23 near 'foo'",
+		err:   "expected STATUS, MUTEX, LOGS or TRANSACTION STATUS at position 23 near 'foo'",
+	}, {
+		input: "show engine rocksdb transaction",
+		err:   "syntax error at position 32",
+	}, {
+		input: "show engine rocksdb transaction logs",
+		err:   "syntax error at position 37 near 'logs'",
 	}, {
 		input: "show engine all",
 		err:   "syntax error at position 16",

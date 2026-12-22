@@ -5281,10 +5281,16 @@ show_engine_action:
 | ci_identifier
   {
     if !$1.EqualString("mutex") {
-      yylex.Error("expected STATUS, MUTEX or LOGS")
+      yylex.Error("expected STATUS, MUTEX, LOGS or TRANSACTION STATUS")
       return 1
     }
     $$ = "mutex"
+  }
+| TRANSACTION STATUS
+  {
+    // Not in MySQL. Facebook's MySQL has it, for
+    // SHOW ENGINE ROCKSDB TRANSACTION STATUS.
+    $$ = "transaction status"
   }
 
 for_channel_opt:

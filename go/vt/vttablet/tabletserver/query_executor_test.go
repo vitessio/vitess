@@ -151,6 +151,7 @@ func TestQueryExecutorSendsShowEngineAsParsed(t *testing.T) {
 		{query: "show /*!40100 ENGINE*/ INNODB STATUS", want: "show engine `INNODB` status"},
 		{query: "show engine innodb /*!99999 select 1 */ status", want: "show engine `innodb` status"},
 		{query: "show engine all mutex /*M! , 1 */", want: "show engine all mutex"},
+		{query: "show /*!40100 ENGINE*/ ROCKSDB TRANSACTION STATUS", want: "show engine `ROCKSDB` transaction status"},
 		{query: "show engine /*!99999 memory */ memory status", want: "show engine `memory` status"},
 	}
 	for _, tcase := range testcases {
