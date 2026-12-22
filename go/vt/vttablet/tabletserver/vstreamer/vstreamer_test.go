@@ -2556,8 +2556,9 @@ func streamHeartbeatsInTransaction(t *testing.T, skipEmpty bool) []binlogdatapb.
 // TestVStreamSharedBinlogReader checks that vstreams share one binary log
 // reader once they reach its position, that each gets every row of its table
 // once, that a stalled vstream is detached only while others wait for events,
-// that the reader stops with its last vstream, and that a reader error ends
-// every vstream that shares it.
+// that it doesn't hold back the vstreams of another throttler app, that the
+// reader stops with its last vstream, and that a reader error ends every
+// vstream that shares it.
 func TestVStreamSharedBinlogReader(t *testing.T) {
 	savedShared, savedStall, savedJoin :=
 		sharedBinlogReader, sharedReaderStallTimeout, sharedReaderJoinInterval
@@ -2587,7 +2588,9 @@ func TestVStreamSharedBinlogReader(t *testing.T) {
 		positions []string
 		err       chan error
 	}
-	stream := func(ctx context.Context, table, pos string, beforeSend func()) *result {
+	streamWithOptions := func(ctx context.Context, table, pos string, beforeSend func(),
+		options *binlogdatapb.VStreamOptions,
+	) *result {
 		res := &result{err: make(chan error, 1)}
 		filter := &binlogdatapb.Filter{
 			Rules: []*binlogdatapb.Rule{{Match: table, Filter: "select * from " + table}},
@@ -2611,10 +2614,14 @@ func TestVStreamSharedBinlogReader(t *testing.T) {
 				}
 				return nil
 			}
-			res.err <- engine.Stream(ctx, pos, nil, filter, throttlerapp.VStreamerName, send, nil)
+			res.err <- engine.Stream(ctx, pos, nil, filter, throttlerapp.VStreamerName, send, options)
 		})
 		return res
 	}
+	stream := func(ctx context.Context, table, pos string, beforeSend func()) *result {
+		return streamWithOptions(ctx, table, pos, beforeSend, nil)
+	}
+
 	ids := func(res *result) []string {
 		res.mu.Lock()
 		defer res.mu.Unlock()
@@ -2663,7 +2670,7 @@ func TestVStreamSharedBinlogReader(t *testing.T) {
 	stopped := func() bool {
 		hub.mu.Lock()
 		defer hub.mu.Unlock()
-		return hub.reader == nil && subscribers() == 0
+		return len(hub.readers) == 0 && subscribers() == 0
 	}
 
 	// other returns pos with the transactions from..to of another server.
@@ -2677,19 +2684,20 @@ func TestVStreamSharedBinlogReader(t *testing.T) {
 	// its start position, so only a vstream at that position joins it.
 	start, err := replication.DecodePosition(primaryPosition(t))
 	require.NoError(t, err)
-	unread := &binlogHub{subscribers: stats.NewGauge("", ""), reader: &sharedReader{pos: start}}
-	assert.Nil(t, unread.join(unread.reader, other(start, 1, 1)))
-	assert.NotNil(t, unread.join(unread.reader, copyPosition(start)))
+	fakeHub := &binlogHub{subscribers: stats.NewGauge("", "")}
+	unread := &sharedReader{pos: start}
+	assert.Nil(t, fakeHub.join(unread, other(start, 1, 1)))
+	assert.NotNil(t, fakeHub.join(unread, copyPosition(start)))
 	// Once it has, a vstream joins it unless the vstream lacks transactions it
 	// read, or has more than sharedReaderJoinAhead that it hasn't read.
-	read := &binlogHub{subscribers: stats.NewGauge("", ""), reader: &sharedReader{
+	read := &sharedReader{
 		pos:         other(start, 1, 1),
 		formatEvent: mysql.NewFormatDescriptionEvent(mysql.NewMySQL56BinlogFormat(), mysql.NewFakeBinlogStream()),
-	}}
-	assert.Nil(t, read.join(read.reader, start))
-	assert.NotNil(t, read.join(read.reader, copyPosition(read.reader.pos)))
-	assert.NotNil(t, read.join(read.reader, other(read.reader.pos, 2, sharedReaderJoinAhead+1)))
-	assert.Nil(t, read.join(read.reader, other(read.reader.pos, 2, sharedReaderJoinAhead+2)))
+	}
+	assert.Nil(t, fakeHub.join(read, start))
+	assert.NotNil(t, fakeHub.join(read, copyPosition(read.pos)))
+	assert.NotNil(t, fakeHub.join(read, other(read.pos, 2, sharedReaderJoinAhead+1)))
+	assert.Nil(t, fakeHub.join(read, other(read.pos, 2, sharedReaderJoinAhead+2)))
 
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
@@ -2783,10 +2791,17 @@ func TestVStreamSharedBinlogReader(t *testing.T) {
 	eventually(func() bool {
 		hub.mu.Lock()
 		defer hub.mu.Unlock()
-		return hub.reader != nil && hub.reader.formatEvent != nil
+		reader := hub.readers[throttlerapp.VStreamerName]
+		return reader != nil && reader.formatEvent != nil
 	})
 	streamE2 := stream(ctx, "shared_b", pos, stallIf(&stallE2, &blockedE2))
 	eventually(func() bool { return subscribers() == 2 })
+	// A VTGate VStream at the same position has another throttler app, and so
+	// a reader of its own.
+	vtgateCtx, vtgateCancel := context.WithCancel(ctx)
+	streamVTGate := streamWithOptions(vtgateCtx, "shared_a", pos, nil,
+		&binlogdatapb.VStreamOptions{FromVtgate: true})
+	eventually(func() bool { return subscribers() == 3 })
 	detached = hub.detached.Get()
 	stallE.Store(true)
 	wantE2 := insert("shared_b", 20001, 20002)
@@ -2795,8 +2810,20 @@ func TestVStreamSharedBinlogReader(t *testing.T) {
 	insert("shared_b", 20003, 20004)
 	eventually(blockedE2.Load)
 	wantA = insert("shared_a", 10001, 10040+sharedReaderJoinAhead)
-	assert.Never(t, func() bool { return hub.detached.Get() != detached },
+	require.Never(t, func() bool { return hub.detached.Get() != detached },
 		3*sharedReaderStallTimeout, 10*time.Millisecond)
+	// The VTGate VStream waits for events but gets no vstream of the other app
+	// detached, and they don't hold it back. Its reader stops with it, and
+	// theirs keeps running.
+	eventually(func() bool { return len(ids(streamVTGate)) == len(wantA) })
+	assert.Equal(t, wantA, ids(streamVTGate))
+	vtgateCancel()
+	require.NoError(t, ended(streamVTGate))
+	assert.EqualValues(t, 2, subscribers())
+	hub.mu.Lock()
+	assert.Len(t, hub.readers, 1)
+	assert.NotNil(t, hub.readers[throttlerapp.VStreamerName])
+	hub.mu.Unlock()
 
 	// A vstream far ahead of the held-back reader doesn't join it, and so
 	// doesn't wait for it: it reads over a connection of its own.
@@ -2816,7 +2843,7 @@ func TestVStreamSharedBinlogReader(t *testing.T) {
 	// the transactions it has. It waits for events, so the vstreams that hold
 	// the reader back are detached, both together, not a stall timeout apart.
 	hub.mu.Lock()
-	heldPos := copyPosition(hub.reader.pos)
+	heldPos := copyPosition(hub.readers[throttlerapp.VStreamerName].pos)
 	hub.mu.Unlock()
 	primaryPos, err := replication.DecodePosition(primaryPosition(t))
 	require.NoError(t, err)

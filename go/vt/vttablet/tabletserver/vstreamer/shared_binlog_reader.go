@@ -34,12 +34,15 @@ import (
 	"vitess.io/vitess/go/vt/servenv"
 	"vitess.io/vitess/go/vt/utils"
 	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle/throttlerapp"
 )
 
 // A tablet's vstreams each read the binary log over a connection of their
 // own, and each parses every event in it. With --vstream-shared-binlog-reader,
-// the vstreams that replicate share one connection: a reader sends each event
-// to every vstream that has joined it.
+// the vstreams that replicate and check the throttler with the same app name
+// share one connection: a reader sends each event to every vstream that has
+// joined it. The app names are the few constants that callers of Engine.Stream
+// pass, with or without vtgate-vstream, so they bound the number of readers.
 //
 // A vstream joins the reader when its position contains the reader's and is
 // at most sharedReaderJoinAhead transactions ahead of it, and skips the
@@ -49,12 +52,13 @@ import (
 // most every sharedReaderJoinInterval.
 //
 // The reader goes at the pace of its slowest vstream that takes events, so a
-// throttled vstream slows every vstream on the reader. When the reader has
-// waited sharedReaderStallTimeout for room in a vstream's buffer, and another
-// vstream waited for events at its last two checks, half the timeout apart,
-// it detaches that vstream together with every vstream that has events to
-// take and took none for the timeout. They end with an error that their
-// clients retry.
+// throttled vstream slows every vstream on the reader. Each app has its own
+// reader so that a throttler rule for one doesn't slow another's vstreams.
+// When the reader has waited sharedReaderStallTimeout for room in a vstream's
+// buffer, and another vstream waited for events at its last two checks, half
+// the timeout apart, it detaches that vstream together with every vstream that
+// has events to take and took none for the timeout. They end with an error
+// that their clients retry.
 // Detaching vstreams that are only slower would detach the slowest one again
 // and again whenever the reader is behind the binary log.
 
@@ -89,8 +93,8 @@ func init() {
 func registerSharedBinlogReaderFlags(fs *pflag.FlagSet) {
 	utils.SetFlagBoolVar(fs, &sharedBinlogReader, "vstream-shared-binlog-reader", sharedBinlogReader,
 		"Experimental: let the vstreams that replicate from this tablet share one binary log "+
-			"connection, rather than each open its own, once they reach the same position "+
-			"or are just ahead of it. "+
+			"connection per throttler app, rather than each open its own, once they reach the "+
+			"same position or are just ahead of it. "+
 			"Requires MySQL GTIDs.")
 }
 
@@ -107,17 +111,20 @@ var errSharedReaderDetached = vterrors.Errorf(vtrpcpb.Code_UNAVAILABLE,
 	"vstream fell behind the shared binary log reader; "+
 		"retry to read the binary log over a connection of its own")
 
-// binlogHub runs a tablet's shared binary log reader.
+// binlogHub runs a tablet's shared binary log readers.
 type binlogHub struct {
 	subscribers *stats.Gauge
 	detached    *stats.Counter
 
-	mu     sync.Mutex
-	reader *sharedReader
+	mu sync.Mutex
+	// readers has the running reader of each throttler app.
+	readers map[throttlerapp.Name]*sharedReader
 }
 
 // sharedReader reads the binary log for its subscriptions.
 type sharedReader struct {
+	// app is the throttler app name of every subscription.
+	app    throttlerapp.Name
 	cancel context.CancelFunc
 
 	// The fields below are guarded by binlogHub.mu.
@@ -133,6 +140,7 @@ type sharedReader struct {
 
 // subscription is a vstream's place in a sharedReader.
 type subscription struct {
+	reader *sharedReader
 	events chan mysql.BinlogEvent
 	errs   chan error
 	// done is closed when the vstream leaves.
@@ -169,14 +177,15 @@ func canShare(pos replication.Position) bool {
 	return ok
 }
 
-// subscribe joins the shared reader, and starts it at pos if it isn't
+// subscribe joins app's shared reader, and starts it at pos if it isn't
 // running. It returns nil if the vstream can't join the reader yet.
-func (h *binlogHub) subscribe(cp dbconfigs.Connector, pos replication.Position,
+func (h *binlogHub) subscribe(cp dbconfigs.Connector, app throttlerapp.Name,
+	pos replication.Position,
 ) (*subscription, error) {
 	h.mu.Lock()
-	if h.reader != nil {
+	if reader := h.readers[app]; reader != nil {
 		defer h.mu.Unlock()
-		return h.join(h.reader, pos), nil
+		return h.join(reader, pos), nil
 	}
 	h.mu.Unlock()
 
@@ -194,17 +203,17 @@ func (h *binlogHub) subscribe(cp dbconfigs.Connector, pos replication.Position,
 	}
 
 	h.mu.Lock()
-	if h.reader != nil {
+	if reader := h.readers[app]; reader != nil {
 		// Another vstream started a reader meanwhile.
-		sub := h.join(h.reader, pos)
+		sub := h.join(reader, pos)
 		h.mu.Unlock()
 		cancel()
 		conn.Close()
 		return sub, nil
 	}
 	defer h.mu.Unlock()
-	reader := &sharedReader{cancel: cancel, pos: copyPosition(pos)}
-	h.reader = reader
+	reader := &sharedReader{app: app, cancel: cancel, pos: copyPosition(pos)}
+	h.readers[app] = reader
 	go func() {
 		defer conn.Close()
 		h.run(ctx, reader, events, errs)
@@ -243,6 +252,7 @@ func (h *binlogHub) join(reader *sharedReader, pos replication.Position) *subscr
 // add adds a subscription at pos to reader. The caller holds h.mu.
 func (h *binlogHub) add(reader *sharedReader, pos replication.Position) *subscription {
 	sub := &subscription{
+		reader: reader,
 		events: make(chan mysql.BinlogEvent, sharedReaderBuffer),
 		errs:   make(chan error, 1),
 		done:   make(chan struct{}),
@@ -259,19 +269,28 @@ func (h *binlogHub) add(reader *sharedReader, pos replication.Position) *subscri
 	return sub
 }
 
-// unsubscribe leaves the shared reader, and stops it if it was the last
+// unsubscribe leaves sub's shared reader, and stops it if it was the last
 // subscription.
 func (h *binlogHub) unsubscribe(sub *subscription) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	close(sub.done)
-	reader := h.reader
-	if reader == nil || !h.remove(reader, sub) {
+	reader := sub.reader
+	if !h.remove(reader, sub) {
+		// Detached, or the reader failed.
 		return
 	}
 	if len(reader.subs) == 0 {
 		reader.cancel()
-		h.reader = nil
+		h.forget(reader)
+	}
+}
+
+// forget lets the next vstream of reader's app start a new reader, unless one
+// did already. The caller holds h.mu.
+func (h *binlogHub) forget(reader *sharedReader) {
+	if h.readers[reader.app] == reader {
+		delete(h.readers, reader.app)
 	}
 }
 
@@ -525,9 +544,7 @@ func (h *binlogHub) fail(reader *sharedReader, err error) {
 	h.subscribers.Add(-int64(len(reader.subs)))
 	reader.subs = nil
 	reader.cancel()
-	if h.reader == reader {
-		h.reader = nil
-	}
+	h.forget(reader)
 }
 
 // copyPosition returns a copy of a MySQL 5.6 GTID position that shares no
@@ -565,7 +582,7 @@ func (vs *vstreamer) startSharedSource(ctx context.Context,
 func (vs *vstreamer) feedFromSharedSource(ctx context.Context, out chan<- mysql.BinlogEvent) error {
 	hub := vs.vse.binlogHub
 	pos := copyPosition(vs.pos)
-	sub, err := hub.subscribe(vs.cp, pos)
+	sub, err := hub.subscribe(vs.cp, vs.throttlerApp, pos)
 	if err != nil {
 		return err
 	}
@@ -644,7 +661,7 @@ func (vs *vstreamer) feedUntilJoined(ctx context.Context, out chan<- mysql.Binlo
 			if time.Since(lastTry) >= sharedReaderJoinInterval {
 				lastTry = time.Now()
 				// Every transaction before this one was sent.
-				sub, err := vs.vse.binlogHub.subscribe(vs.cp, pos)
+				sub, err := vs.vse.binlogHub.subscribe(vs.cp, vs.throttlerApp, pos)
 				if err != nil || sub != nil {
 					return sub, err
 				}

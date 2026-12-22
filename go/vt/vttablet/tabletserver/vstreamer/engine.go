@@ -82,7 +82,7 @@ type Engine struct {
 	watcherOnce sync.Once
 	lvschema    *localVSchema
 
-	// binlogHub runs the shared binary log reader, with
+	// binlogHub runs the shared binary log readers, with
 	// --vstream-shared-binlog-reader.
 	binlogHub *binlogHub
 
@@ -132,8 +132,9 @@ func NewEngine(env tabletenv.Env, ts srvtopo.Server, se *schema.Engine, lagThrot
 
 		lvschema: &localVSchema{vschema: &vindexes.VSchema{}},
 		binlogHub: &binlogHub{
-			subscribers: env.Exporter().NewGauge("VStreamerSharedBinlogSubscribers", "Current number of vstreams that read the shared binary log reader"),
-			detached:    env.Exporter().NewCounter("VStreamerSharedBinlogDetached", "Count of vstreams detached from the shared binary log reader for falling behind"),
+			subscribers: env.Exporter().NewGauge("VStreamerSharedBinlogSubscribers", "Current number of vstreams that read the shared binary log readers"),
+			detached:    env.Exporter().NewCounter("VStreamerSharedBinlogDetached", "Count of vstreams detached from a shared binary log reader for falling behind"),
+			readers:     make(map[throttlerapp.Name]*sharedReader),
 		},
 
 		vschemaErrors:  env.Exporter().NewCounter("VSchemaErrors", "Count of VSchema errors"),

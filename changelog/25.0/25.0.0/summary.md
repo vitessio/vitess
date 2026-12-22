@@ -43,7 +43,7 @@
         - [Copied tables whose statistics aren't recalculated automatically are analyzed](#vreplication-analyze-stats-auto-recalc)
         - [Bounded memory for VStreamRows streams](#vreplication-vstream-memory-bounds)
         - [VStream: opt-in `skip_empty_transactions` flag](#vstream-skip-empty-transactions)
-        - [Experimental: vstreams can share one binary log connection per tablet](#vttablet-vstream-shared-binlog-reader)
+        - [Experimental: vstreams can share binary log connections](#vttablet-vstream-shared-binlog-reader)
     - **[VTGate](#minor-changes-vtgate)**
         - [Ingress bytes in query LogStats](#vtgate-logstats-ingress-bytes)
         - [New controls for cross-keyspace reads](#vtgate-cross-keyspace-reads)
@@ -580,9 +580,9 @@ See [#20954](https://github.com/vitessio/vitess/issues/20954) for details.
 
 The new `skip_empty_transactions` VStream flag tells the tablet to skip transactions that have no events for the stream. It still sends about one a second, so the stream's position keeps advancing. This mainly helps clients that open one VStream per table. It is off by default. See [#22564](https://github.com/vitessio/vitess/pull/22564) for the details and trade-offs.
 
-#### <a id="vttablet-vstream-shared-binlog-reader"/>Experimental: vstreams can share one binary log connection per tablet</a>
+#### <a id="vttablet-vstream-shared-binlog-reader"/>Experimental: vstreams can share binary log connections</a>
 
-With the new experimental `vttablet` flag `--vstream-shared-binlog-reader`, the vstreams that replicate from a tablet share one binary log connection, rather than each opening its own. It is off by default. See [#22564](https://github.com/vitessio/vitess/pull/22564) for the details and trade-offs.
+With the new experimental `vttablet` flag `--vstream-shared-binlog-reader`, the vstreams that replicate from a tablet share one binary log connection per throttler app, rather than each opening its own. It is off by default. See [#22564](https://github.com/vitessio/vitess/pull/22564) for the details and trade-offs.
 
 ### <a id="minor-changes-vtgate"/>VTGate</a>
 
