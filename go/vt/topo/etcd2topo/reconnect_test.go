@@ -1,0 +1,286 @@
+/*
+Copyright 2026 The Vitess Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package etcd2topo
+
+import (
+	"context"
+	"net"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/mvccpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
+
+	"vitess.io/vitess/go/vt/topo"
+)
+
+// fakeEtcd stands in for a load balancer in front of an etcd cluster. The first
+// connection leads to a member without a leader, and later ones to a healthy
+// member.
+type fakeEtcd struct {
+	etcdserverpb.UnimplementedKVServer
+
+	addr string
+
+	// stalled handles a linearizable read on the member without a leader.
+	stalled func(ctx context.Context, key string) error
+
+	mu sync.Mutex
+	// clients holds the address of each connection, in order of first use.
+	clients []string
+}
+
+func newFakeEtcd(t *testing.T, stalled func(ctx context.Context, key string) error) *fakeEtcd {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	f := &fakeEtcd{addr: listener.Addr().String(), stalled: stalled}
+	server := grpc.NewServer()
+	etcdserverpb.RegisterKVServer(server, f)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	return f
+}
+
+func (f *fakeEtcd) Range(ctx context.Context, req *etcdserverpb.RangeRequest) (*etcdserverpb.RangeResponse, error) {
+	p, _ := peer.FromContext(ctx)
+	f.mu.Lock()
+	if !slices.Contains(f.clients, p.Addr.String()) {
+		f.clients = append(f.clients, p.Addr.String())
+	}
+	onStalled := f.clients[0] == p.Addr.String()
+	f.mu.Unlock()
+
+	if onStalled && !req.Serializable {
+		if err := f.stalled(ctx, string(req.Key)); err != nil {
+			return nil, err
+		}
+	}
+	return &etcdserverpb.RangeResponse{
+		Header: &etcdserverpb.ResponseHeader{},
+		Kvs:    []*mvccpb.KeyValue{{Key: req.Key, Value: []byte("value")}},
+		Count:  1,
+	}, nil
+}
+
+func (f *fakeEtcd) connections() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.clients)
+}
+
+// hang behaves like a member that has not yet given up on finding its leader.
+func hang(ctx context.Context, key string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestReconnectWhenMemberReportsTimeout checks that a read succeeds within a
+// single call when the member it first reaches gives up on finding its leader.
+func TestReconnectWhenMemberReportsTimeout(t *testing.T) {
+	for _, memberErr := range []error{
+		rpctypes.ErrGRPCNoLeader,
+		rpctypes.ErrGRPCTimeout,
+		rpctypes.ErrGRPCTimeoutDueToLeaderFail,
+		rpctypes.ErrGRPCTimeoutDueToConnectionLost,
+	} {
+		t.Run(memberErr.Error(), func(t *testing.T) {
+			etcd := newFakeEtcd(t, func(context.Context, string) error { return memberErr })
+			server, err := NewServer(etcd.addr, "/vitess")
+			require.NoError(t, err)
+			t.Cleanup(server.Close)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			contents, _, err := server.Get(ctx, "key")
+			require.NoError(t, err)
+			assert.Equal(t, "value", string(contents))
+			assert.Equal(t, 2, etcd.connections())
+		})
+	}
+}
+
+// newResettingClient returns a client that treats a call as stalled after
+// minStall.
+func newResettingClient(t *testing.T, etcd *fakeEtcd, minStall time.Duration) *Server {
+	resetter := newConnResetter()
+	resetter.minStall = minStall
+	endpoints := []string{etcd.addr}
+	cli, err := clientv3.New(clientv3.Config{
+		Endpoints:   endpoints,
+		DialOptions: resetter.dialOptions(endpoints),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { cli.Close() })
+	return &Server{cli: cli, root: "/", running: make(chan struct{})}
+}
+
+// TestReconnectWhenCallerGivesUp checks that a call the member never answers
+// makes the next call use a new connection, whether the caller's deadline
+// passes or the caller cancels the call.
+func TestReconnectWhenCallerGivesUp(t *testing.T) {
+	const wait = 200 * time.Millisecond
+	testcases := []struct {
+		name    string
+		giveUp  func(ctx context.Context) (context.Context, context.CancelFunc)
+		errCode topo.ErrorCode
+	}{{
+		name: "deadline",
+		giveUp: func(ctx context.Context) (context.Context, context.CancelFunc) {
+			return context.WithTimeout(ctx, wait)
+		},
+		errCode: topo.Timeout,
+	}, {
+		name: "cancel",
+		giveUp: func(ctx context.Context) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(ctx)
+			time.AfterFunc(wait, cancel)
+			return ctx, cancel
+		},
+		errCode: topo.Interrupted,
+	}}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			etcd := newFakeEtcd(t, hang)
+			server := newResettingClient(t, etcd, wait/2)
+
+			ctx, cancel := tc.giveUp(t.Context())
+			defer cancel()
+			_, _, err := server.Get(ctx, "key")
+			require.True(t, topo.IsErrType(err, tc.errCode), "unexpected error: %v", err)
+
+			ctx, cancel = context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			_, _, err = server.Get(ctx, "key")
+			require.NoError(t, err)
+			assert.Equal(t, 2, etcd.connections())
+		})
+	}
+}
+
+// TestReconnectIgnoresSerializableReads checks that a member without a leader
+// still counts as stalled when it answers a serializable read in the meantime.
+func TestReconnectIgnoresSerializableReads(t *testing.T) {
+	var once sync.Once
+	reached := make(chan struct{})
+	release := make(chan struct{})
+	etcd := newFakeEtcd(t, func(context.Context, string) error {
+		once.Do(func() { close(reached) })
+		<-release
+		return rpctypes.ErrGRPCTimeout
+	})
+	server := newResettingClient(t, etcd, time.Hour)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := server.Get(ctx, "key")
+		done <- err
+	}()
+	<-reached
+	_, err := server.cli.Get(ctx, "/other", clientv3.WithSerializable())
+	close(release)
+	require.NoError(t, err)
+	require.NoError(t, <-done)
+	assert.Equal(t, 2, etcd.connections())
+}
+
+// TestNoReconnect checks that a call that fails for reasons other than a stalled
+// member leaves the connection alone.
+func TestNoReconnect(t *testing.T) {
+	const wait = 200 * time.Millisecond
+
+	t.Run("deadline too short", func(t *testing.T) {
+		etcd := newFakeEtcd(t, hang)
+		server := newResettingClient(t, etcd, time.Hour)
+
+		for range 2 {
+			ctx, cancel := context.WithTimeout(t.Context(), wait)
+			_, _, err := server.Get(ctx, "key")
+			cancel()
+			require.True(t, topo.IsErrType(err, topo.Timeout), "unexpected error: %v", err)
+		}
+		assert.Equal(t, 1, etcd.connections())
+	})
+
+	t.Run("other calls succeed", func(t *testing.T) {
+		reached := make(chan struct{}, 1)
+		etcd := newFakeEtcd(t, func(ctx context.Context, key string) error {
+			if key != "/slow" {
+				return nil
+			}
+			reached <- struct{}{}
+			return hang(ctx, key)
+		})
+		server := newResettingClient(t, etcd, wait/2)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := server.Get(ctx, "slow")
+			done <- err
+		}()
+		<-reached
+		_, _, err := server.Get(t.Context(), "fast")
+		require.NoError(t, err)
+		time.AfterFunc(wait, cancel)
+		require.True(t, topo.IsErrType(<-done, topo.Interrupted))
+
+		_, _, err = server.Get(t.Context(), "fast")
+		require.NoError(t, err)
+		assert.Equal(t, 1, etcd.connections())
+	})
+}
+
+// TestNoReconnectForTimeSpentConnecting checks that a call that waited a long
+// time for a connection does not count against that connection.
+func TestNoReconnectForTimeSpentConnecting(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { listener.Close() })
+
+	resetter := newConnResetter()
+	conn, err := resetter.dial(t.Context(), listener.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+
+	p := &peer.Peer{Addr: conn.RemoteAddr(), LocalAddr: conn.LocalAddr()}
+	callErr := status.FromContextError(context.DeadlineExceeded).Err()
+	resetter.resetIfStalled(p, time.Now().Add(-time.Hour), "method", callErr)
+	_, err = conn.Write([]byte("x"))
+	require.NoError(t, err)
+}
+
+// TestConnResetterDialOptions checks which endpoints keep gRPC's own dialer.
+func TestConnResetterDialOptions(t *testing.T) {
+	for _, endpoint := range []string{"localhost:2379", "http://localhost:2379", "https://localhost:2379", "unix-etcd:2379"} {
+		assert.NotEmpty(t, newConnResetter().dialOptions([]string{endpoint}), endpoint)
+	}
+	for _, endpoint := range []string{"unix:///tmp/etcd.sock", "unixs:///tmp/etcd.sock", "unix:etcd.sock"} {
+		assert.Empty(t, newConnResetter().dialOptions([]string{"localhost:2379", endpoint}), endpoint)
+	}
+}

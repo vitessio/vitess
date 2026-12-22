@@ -1,0 +1,208 @@
+/*
+Copyright 2026 The Vitess Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package etcd2topo
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
+
+	"vitess.io/vitess/go/vt/log"
+)
+
+// minStallDuration is how long a call must have gone unanswered before its
+// caller giving up on it counts as a sign of a stalled member.
+const minStallDuration = 3 * time.Second
+
+// connResetter closes the etcd client's connection to a member that has stopped
+// serving requests, so that the client dials again.
+//
+// An etcd member that has lost its leader still accepts connections and answers
+// gRPC keepalives, but any request that needs the leader hangs until it times
+// out. The client sees a healthy connection and keeps using it, so when the
+// topo address is a load balancer in front of the etcd members, the client stays
+// on that member for as long as the member has no leader. A new connection gives
+// the load balancer the chance to choose another member.
+//
+// Only the network connection is closed, not the etcd client: the client then
+// resumes its watches and lease keepalives over the new connection.
+type connResetter struct {
+	minStall time.Duration
+
+	mu sync.Mutex
+	// conns holds the latest connection to each endpoint address.
+	conns map[string]*trackedConn
+}
+
+type trackedConn struct {
+	net.Conn
+	dialed time.Time
+	// lastServed is when a call that needs the leader last succeeded.
+	lastServed time.Time
+}
+
+func newConnResetter() *connResetter {
+	return &connResetter{
+		minStall: minStallDuration,
+		conns:    make(map[string]*trackedConn),
+	}
+}
+
+// dialOptions returns the gRPC options that install the resetter in a client of
+// the given endpoints. There are none if an endpoint is a unix socket, which
+// always leads to the same member, or is reached through an HTTP proxy, which
+// gRPC only supports with its own dialer.
+func (cr *connResetter) dialOptions(endpoints []string) []grpc.DialOption {
+	for _, endpoint := range endpoints {
+		if strings.HasPrefix(endpoint, "unix:") || strings.HasPrefix(endpoint, "unixs:") {
+			return nil
+		}
+		host := endpoint
+		if _, after, ok := strings.Cut(endpoint, "://"); ok {
+			host = after
+		}
+		// This is how gRPC decides whether to use a proxy.
+		req := &http.Request{URL: &url.URL{Scheme: "https", Host: host}}
+		if proxy, err := http.ProxyFromEnvironment(req); proxy != nil || err != nil {
+			return nil
+		}
+	}
+	return []grpc.DialOption{
+		grpc.WithContextDialer(cr.dial),
+		// The etcd client's own interceptor, which retries reads, runs outside
+		// this one. A read that fails here is retried on the new connection.
+		grpc.WithChainUnaryInterceptor(cr.intercept),
+	}
+}
+
+// dial connects to addr and tracks the connection. It returns the connection
+// unwrapped because gRPC sets TCP_USER_TIMEOUT only on a *net.TCPConn.
+func (cr *connResetter) dial(ctx context.Context, addr string) (net.Conn, error) {
+	// Like gRPC's own dialer, enable TCP keepalives with the OS's settings.
+	dialer := net.Dialer{
+		KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: -1, Interval: -1, Count: -1},
+	}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	cr.conns[addr] = &trackedConn{Conn: conn, dialed: time.Now()}
+	return conn, nil
+}
+
+// intercept makes a unary call, and closes the connection it used if the call
+// failed because the member is stalled.
+func (cr *connResetter) intercept(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	var p peer.Peer
+	start := time.Now()
+	err := invoker(ctx, method, req, reply, cc, append(slices.Clip(opts), grpc.Peer(&p))...)
+	switch {
+	case p.LocalAddr == nil:
+		// The call never got a connection.
+	case err == nil:
+		// A member answers serializable reads without its leader.
+		if r, ok := req.(*etcdserverpb.RangeRequest); !ok || !r.Serializable {
+			cr.markServed(&p)
+		}
+	default:
+		cr.resetIfStalled(&p, start, method, err)
+	}
+	return err
+}
+
+// isStalled returns whether err, from a call that took elapsed, suggests that
+// the member cannot serve requests.
+func isStalled(err error, elapsed, minStall time.Duration) bool {
+	switch status.Code(err) {
+	case codes.DeadlineExceeded, codes.Canceled:
+		// The caller gave up. It may do so for its own reasons, or after a
+		// deadline too short to say anything about the member.
+		return elapsed >= minStall
+	}
+	// The member itself gave up.
+	switch err := rpctypes.Error(err); {
+	case errors.Is(err, rpctypes.ErrNoLeader),
+		errors.Is(err, rpctypes.ErrTimeout),
+		errors.Is(err, rpctypes.ErrTimeoutDueToLeaderFail),
+		errors.Is(err, rpctypes.ErrTimeoutDueToConnectionLost):
+		return true
+	}
+	return false
+}
+
+// find returns the tracked connection that p describes, and its endpoint
+// address. The caller must hold cr.mu.
+func (cr *connResetter) find(p *peer.Peer) (string, *trackedConn) {
+	for addr, conn := range cr.conns {
+		if conn.LocalAddr().String() == p.LocalAddr.String() && conn.RemoteAddr().String() == p.Addr.String() {
+			return addr, conn
+		}
+	}
+	return "", nil
+}
+
+func (cr *connResetter) markServed(p *peer.Peer) {
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	if _, conn := cr.find(p); conn != nil {
+		conn.lastServed = time.Now()
+	}
+}
+
+// resetIfStalled closes the connection that p describes if err, from a call made
+// at start, shows that the member is stalled. If the connection has served
+// another call since then, the member is working and only the one call was slow.
+func (cr *connResetter) resetIfStalled(p *peer.Peer, start time.Time, method string, err error) {
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	addr, conn := cr.find(p)
+	if conn == nil || conn.lastServed.After(start) {
+		return
+	}
+	// Don't blame the member for time the call spent waiting for a connection.
+	if conn.dialed.After(start) {
+		start = conn.dialed
+	}
+	elapsed := time.Since(start)
+	if !isStalled(err, elapsed, cr.minStall) {
+		return
+	}
+	delete(cr.conns, addr)
+	log.Warn("Reconnecting to etcd because the current member is not serving requests",
+		slog.String("endpoint", addr),
+		slog.String("method", method),
+		slog.Duration("elapsed", elapsed),
+		slog.Any("error", err))
+	conn.Close()
+}
